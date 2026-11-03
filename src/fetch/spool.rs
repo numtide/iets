@@ -307,6 +307,10 @@ impl Tree {
     /// for an archive (tarfile.cc).
     pub fn index_dated(spool: Spool, max_size: u64) -> Result<(Tree, u64)> {
         let Spool(spool) = spool;
+        // only a forge archive is dated, and those are tars
+        if is_zip(&spool) {
+            return Ok((Tree::index_zip(spool, max_size)?, 0));
+        }
         let mut newest = 0u64;
         let mut root = DraftDir::new();
         let mut links: BTreeMap<Parts, Parts> = Default::default();
@@ -467,6 +471,178 @@ impl Tree {
             root: Node::Dir(dereference(Draft::finish(root))),
         };
         Ok((tree, newest))
+    }
+
+    /// [`Tree::index`] for a zip, read through its central directory. Modes
+    /// and file types follow libarchive (archive_read_support_format_zip.c).
+    /// A stored member is read in place. A deflated one is inflated into the
+    /// side file that also holds expanded sparse tar members.
+    fn index_zip(spool: File, max_size: u64) -> Result<Tree> {
+        let zip_err = |e: rawzip::Error| bad(format!("cannot read the zip archive: {e}"));
+        let io_err = |e: io::Error| Error::io("cannot read the spooled archive", e);
+        let spool_len = spool.metadata().map_err(io_err)?.len();
+        let mut room = max_size.saturating_sub(spool_len);
+        let mut buf = vec![0u8; rawzip::RECOMMENDED_BUFFER_SIZE];
+        let archive = rawzip::ZipArchive::from_file(spool.try_clone().map_err(io_err)?, &mut buf)
+            .map_err(zip_err)?;
+        let mut root = DraftDir::new();
+        let mut side: Option<File> = None;
+        let mut side_at = 0u64;
+        let mut in_place = 0u64;
+        // libarchive keys its entries by their local header: only the first
+        // name of a member counts, and members come in the order of the file
+        let mut members = BTreeMap::new();
+        let mut entries = archive.entries(&mut buf);
+        let mut seen = 0u64;
+        while let Some(e) = entries.next_entry().map_err(zip_err)? {
+            seen += 1;
+            members.entry(e.local_header_offset()).or_insert((
+                e.version_made_by().as_u16() >> 8,
+                e.external_attributes(),
+                e.compressed_size_hint(),
+                e.wayfinder(),
+            ));
+        }
+        if seen != archive.entries_hint() {
+            return Err(bad(format!(
+                "the zip archive names {} members but holds {seen}",
+                archive.entries_hint()
+            )));
+        }
+        for (offset, (system, attrs, packed, wayfinder)) in members {
+            let (mut name, local_system, method) = zip_local(&spool, offset).map_err(io_err)?;
+            // Some Windows archivers separate with a backslash. libarchive
+            // tells by the system byte of the local header.
+            if local_system == 0 && !name.contains(&b'/') {
+                for b in &mut name {
+                    if *b == b'\\' {
+                        *b = b'/';
+                    }
+                }
+            }
+            let mut mode = match system {
+                3 => attrs >> 16,
+                0 => {
+                    let m = if attrs & 0x10 != 0 {
+                        S_IFDIR | 0o775
+                    } else {
+                        S_IFREG | 0o664
+                    };
+                    if attrs & 0x01 != 0 { m & 0o555 } else { m }
+                }
+                _ => 0,
+            };
+            if mode == 0 {
+                mode |= 0o664;
+            }
+            if name.ends_with(b"/") {
+                mode = (mode & !S_IFMT) | S_IFDIR | 0o111;
+            } else if mode & S_IFMT == 0 {
+                mode |= S_IFREG;
+            }
+            let shown = String::from_utf8_lossy(&name).into_owned();
+            let parts = parts_of(&unpack::member_path(Path::new(OsStr::from_bytes(&name))));
+            if parts.is_empty() {
+                continue;
+            }
+            if parts.len() > NAR_MAX_DEPTH {
+                return Err(bad(format!(
+                    "zip member '{shown}' is nested deeper than {NAR_MAX_DEPTH} directories"
+                )));
+            }
+            let read_err =
+                |e: io::Error| Error::io(format!("cannot read '{shown}' from the zip archive"), e);
+            match mode & S_IFMT {
+                S_IFDIR => insert(&mut root, &parts, Draft::Dir(DraftDir::new()), true),
+                S_IFLNK => {
+                    if packed > 64 * 1024 {
+                        return Err(bad(format!(
+                            "zip symlink '{shown}' has an oversized target"
+                        )));
+                    }
+                    let local = archive.get_entry(wayfinder).map_err(zip_err)?;
+                    let mut target = Vec::new();
+                    inflating(&local, method, &shown)?
+                        .take(64 * 1024 + 1)
+                        .read_to_end(&mut target)
+                        .map_err(read_err)?;
+                    if target.len() > 64 * 1024 {
+                        return Err(bad(format!(
+                            "zip symlink '{shown}' has an oversized target"
+                        )));
+                    }
+                    room = room.checked_sub(target.len() as u64).ok_or_else(|| {
+                        bad(format!(
+                            "the zip archive expands to over the fetch-max-size of {max_size} bytes"
+                        ))
+                    })?;
+                    insert(&mut root, &parts, Draft::Leaf(Node::Symlink(target)), true);
+                }
+                S_IFCHR | S_IFBLK | S_IFSOCK => {
+                    return Err(bad(format!(
+                        "file '{shown}' in zip archive has unsupported file type {:o}",
+                        mode & S_IFMT
+                    )));
+                }
+                // libarchive reads a fifo as a regular file
+                _ => {
+                    let exec = mode & 0o100 != 0;
+                    let local = archive.get_entry(wayfinder).map_err(zip_err)?;
+                    let (start, end) = local.compressed_data_range();
+                    let at = if method == rawzip::CompressionMethod::STORE {
+                        // members that share bytes would outgrow the limit
+                        in_place += end - start;
+                        if in_place > spool_len {
+                            return Err(bad("the zip archive has overlapping members".into()));
+                        }
+                        // read in place later, so its size and CRC are checked now
+                        let mut stored = inflating(&local, method, &shown)?;
+                        io::copy(&mut stored, &mut io::sink()).map_err(read_err)?;
+                        Blob::Spool {
+                            offset: start,
+                            size: end - start,
+                            sparse: false,
+                        }
+                    } else {
+                        let mut from = inflating(&local, method, &shown)?;
+                        let to = match &mut side {
+                            Some(f) => f,
+                            None => side.insert(scratch()?),
+                        };
+                        let size = copy_within(&mut from, to, side_at, room).map_err(read_err)?;
+                        let size = size.ok_or_else(|| {
+                            bad(format!(
+                                "the zip archive expands to over the fetch-max-size of {max_size} bytes"
+                            ))
+                        })?;
+                        room -= size;
+                        let at = Blob::Spool {
+                            offset: side_at,
+                            size,
+                            sparse: true,
+                        };
+                        side_at += size;
+                        at
+                    };
+                    insert(
+                        &mut root,
+                        &parts,
+                        Draft::Leaf(Node::File { at, exec }),
+                        true,
+                    );
+                }
+            }
+        }
+        // SAFETY: see `Spool`.
+        let map = unsafe { FileMap::new(&spool, spool_len) };
+        Ok(Tree {
+            src: Source::Spool {
+                spool,
+                sparse: side,
+                map,
+            },
+            root: Node::Dir(dereference(Draft::finish(root))),
+        })
     }
 
     /// The spool as one regular file, not executable: what `builtins.fetchurl`
@@ -1072,6 +1248,88 @@ pub(super) fn expand(
         }
     }
     side.set_len(base + size)
+}
+
+const S_IFMT: u32 = 0o170000;
+const S_IFSOCK: u32 = 0o140000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFREG: u32 = 0o100000;
+const S_IFBLK: u32 = 0o060000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFCHR: u32 = 0o020000;
+
+/// Whether the spool holds a zip: libarchive bids on the first local header,
+/// or on the end record of an archive with no member.
+fn is_zip(spool: &File) -> bool {
+    let mut magic = [0u8; 4];
+    sysfs::read_exact_at(spool, &mut magic, 0).is_ok()
+        && matches!(&magic, b"PK\x03\x04" | b"PK\x05\x06")
+}
+
+/// A zip member's bytes as stored, inflated when it is deflated, with the
+/// size and CRC the central directory claims checked at the end.
+fn inflating<'a, R: rawzip::ReaderAt>(
+    local: &rawzip::ZipEntry<'a, R>,
+    method: rawzip::CompressionMethod,
+    shown: &str,
+) -> Result<Box<dyn Read + 'a>> {
+    match method {
+        rawzip::CompressionMethod::STORE => Ok(Box::new(local.verifying_reader(local.reader()))),
+        rawzip::CompressionMethod::DEFLATE => Ok(Box::new(
+            local.verifying_reader(flate2::read::DeflateDecoder::new(local.reader())),
+        )),
+        m => Err(bad(format!(
+            "zip member '{shown}' uses compression method {}, which iets does not read",
+            m.as_u16()
+        ))),
+    }
+}
+
+/// Copies `from` into `to` at `base` and answers the size, or `None` once it
+/// passes `room`.
+fn copy_within(from: &mut dyn Read, to: &File, base: u64, room: u64) -> io::Result<Option<u64>> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut size = 0u64;
+    loop {
+        let n = from.read(&mut buf)?;
+        if n == 0 {
+            return Ok(Some(size));
+        }
+        size += n as u64;
+        if size > room {
+            return Ok(None);
+        }
+        sysfs::write_all_at(to, &buf[..n], base + size - n as u64)?;
+    }
+}
+
+/// The name, the system byte and the compression method of the local header
+/// at `offset`. libarchive takes them from there, not from the central
+/// directory, and prefers the name of an Info-ZIP Unicode Path field whose
+/// checksum fits.
+fn zip_local(spool: &File, offset: u64) -> io::Result<(Vec<u8>, u8, rawzip::CompressionMethod)> {
+    let mut head = [0u8; 30];
+    sysfs::read_exact_at(spool, &mut head, offset)?;
+    let len = |at: usize| usize::from(u16::from_le_bytes([head[at], head[at + 1]]));
+    let mut rest = vec![0u8; len(26) + len(28)];
+    sysfs::read_exact_at(spool, &mut rest, offset + 30)?;
+    let extra = rest.split_off(len(26));
+    let mut name = rest;
+    let mut fields = extra.as_slice();
+    while let [id0, id1, n0, n1, tail @ ..] = fields {
+        let size = usize::from(u16::from_le_bytes([*n0, *n1]));
+        let Some((field, next)) = tail.split_at_checked(size) else {
+            break;
+        };
+        if let ([0x75, 0x70], [1, c0, c1, c2, c3, path @ ..]) = ([*id0, *id1], field)
+            && u32::from_le_bytes([*c0, *c1, *c2, *c3]) == crc32fast::hash(&name)
+        {
+            name = path.to_vec();
+        }
+        fields = next;
+    }
+    let method = u16::from_le_bytes([head[8], head[9]]);
+    Ok((name, head[5], method.into()))
 }
 
 /// The map a format 1.0 sparse member holds at the head of its data: decimal
@@ -1742,5 +2000,257 @@ pub(crate) mod tests {
         let mut h = Hasher::new(HashAlgo::Sha256);
         h.write_all(&streamed).unwrap();
         assert_eq!(h.finish().to_sri(), want.trim());
+    }
+
+    /// A zip of `(name, mode, data, deflate)` entries. `mode` is the Unix mode
+    /// of a member made on Unix, or `None` for one made on MS-DOS. A symlink's
+    /// data is its target.
+    fn zip_of(entries: &[(&str, Option<u32>, &[u8], bool)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut w = rawzip::ZipArchiveWriter::new(&mut out);
+        for (name, mode, data, deflate) in entries {
+            if name.ends_with('/') {
+                let mut d = w.new_dir(*name);
+                if let Some(m) = mode {
+                    d = d.unix_permissions(*m);
+                }
+                d.create().unwrap();
+                continue;
+            }
+            let method = if *deflate {
+                rawzip::CompressionMethod::DEFLATE
+            } else {
+                rawzip::CompressionMethod::STORE
+            };
+            let mut f = w.new_file(*name).compression_method(method);
+            if let Some(m) = mode {
+                f = f.unix_permissions(*m);
+            }
+            let (mut entry, config) = f.start().unwrap();
+            let desc = if *deflate {
+                let enc =
+                    flate2::write::DeflateEncoder::new(&mut entry, flate2::Compression::fast());
+                let mut wr = config.wrap(enc);
+                wr.write_all(data).unwrap();
+                let (enc, desc) = wr.finish().unwrap();
+                enc.finish().unwrap();
+                desc
+            } else {
+                let mut wr = config.wrap(&mut entry);
+                wr.write_all(data).unwrap();
+                wr.finish().unwrap().1
+            };
+            entry.finish(desc).unwrap();
+        }
+        w.finish().unwrap();
+        out
+    }
+
+    /// The NAR the spool writes for the plain archive `bytes`.
+    fn spool_nar(bytes: &[u8], max_size: u64) -> Result<Vec<u8>> {
+        let mut spool = Spool::scratch().unwrap();
+        spool.write_all(bytes).unwrap();
+        let t = Tree::index(spool, max_size)?;
+        let mut nar = Vec::new();
+        t.dump(&mut nar)
+            .map_err(|e| Error::io("cannot dump the spool", e))?;
+        Ok(nar)
+    }
+
+    /// Covers the modes, a deflated symlink, a deflated and a stored member,
+    /// an implied parent, an empty directory, a repeated member, and the
+    /// single top-level directory that is stripped.
+    #[test]
+    fn a_zip_hashes_as_the_tar_of_the_same_tree() {
+        let big = vec![b'z'; 70 * 1024];
+        let zip = zip_of(&[
+            ("t/", Some(0o40755), b"", false),
+            ("t/run", Some(0o100755), b"#!/bin/sh\n", false),
+            ("t/plain", Some(0o100644), b"first", true),
+            ("t/empty/", Some(0o40755), b"", false),
+            ("t/link", Some(0o120777), b"plain", true),
+            ("t/big", Some(0o100644), &big, true),
+            ("t/sub/deep.txt", Some(0o100644), b"d", false),
+            ("t/plain", Some(0o100644), b"second", false),
+        ]);
+        let tar = tar_gz(&[
+            ("t/", DIR, 0o755, b""),
+            ("t/run", REG, 0o755, b"#!/bin/sh\n"),
+            ("t/empty/", DIR, 0o755, b""),
+            ("t/link", SYM, 0o777, b"plain"),
+            ("t/big", REG, 0o644, &big),
+            ("t/sub/deep.txt", REG, 0o644, b"d"),
+            ("t/plain", REG, 0o644, b"second"),
+        ]);
+        let want = spool_nar(&http::decompress(tar).unwrap(), u64::MAX).unwrap();
+        assert_eq!(spool_nar(&zip, u64::MAX).unwrap(), want);
+    }
+
+    /// A member made on MS-DOS has no mode of its own, so it is never
+    /// executable. A backslash separates in a name without a slash when the
+    /// system byte of the local header is zero, which it is on Unix too.
+    #[rstest]
+    #[case::msdos(None)]
+    #[case::unix(Some(0o100644))]
+    fn a_backslash_separates_in_a_name_without_a_slash(#[case] mode: Option<u32>) {
+        let zip = zip_of(&[("d\\b.txt", mode, b"x", true), ("d/c", mode, b"y", false)]);
+        let tar = tar_gz(&[("d/b.txt", REG, 0o644, b"x"), ("d/c", REG, 0o644, b"y")]);
+        let want = spool_nar(&http::decompress(tar).unwrap(), u64::MAX).unwrap();
+        assert_eq!(spool_nar(&zip, u64::MAX).unwrap(), want);
+    }
+
+    #[test]
+    fn a_zip_that_inflates_past_the_fetch_max_size_is_refused() {
+        let zip = zip_of(&[("big", Some(0o100644), &vec![0u8; 300 * 1024], true)]);
+        let e = spool_nar(&zip, zip.len() as u64 + 100 * 1024).unwrap_err();
+        assert!(e.to_string().contains("fetch-max-size"), "{e}");
+    }
+
+    #[test]
+    fn a_member_the_directory_names_twice_has_its_first_name() {
+        let one = zip_of(&[("p/x", Some(0o100644), b"data", false)]);
+        let dir = one.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let end = one.windows(4).position(|w| w == b"PK\x05\x06").unwrap();
+        let entry = &one[dir..end];
+        let mut again = entry.to_vec();
+        let name = again.windows(3).position(|w| w == b"p/x").unwrap();
+        again[name + 2] = b'y';
+        let mut tail = one[end..].to_vec();
+        tail[8..10].copy_from_slice(&2u16.to_le_bytes());
+        tail[10..12].copy_from_slice(&2u16.to_le_bytes());
+        tail[12..16].copy_from_slice(&(2 * entry.len() as u32).to_le_bytes());
+        let twice = [&one[..end], &again, &tail].concat();
+        assert_eq!(
+            spool_nar(&twice, u64::MAX).unwrap(),
+            spool_nar(&one, u64::MAX).unwrap()
+        );
+    }
+
+    /// libarchive reads members in the order of the file, so the later one
+    /// replaces the earlier whatever the directory says.
+    #[test]
+    fn a_repeated_member_is_the_later_one_in_the_file() {
+        let zip = zip_of(&[
+            ("f", Some(0o100644), b"old", false),
+            ("f", Some(0o100644), b"new", false),
+        ]);
+        let at =
+            |sig: &[u8], from: usize| from + zip[from..].windows(4).position(|w| w == sig).unwrap();
+        let first = at(b"PK\x01\x02", 0);
+        let second = at(b"PK\x01\x02", first + 4);
+        let end = at(b"PK\x05\x06", second);
+        let swapped = [
+            &zip[..first],
+            &zip[second..end],
+            &zip[first..second],
+            &zip[end..],
+        ]
+        .concat();
+        let want = zip_of(&[("f", Some(0o100644), b"new", false)]);
+        assert_eq!(
+            spool_nar(&swapped, u64::MAX).unwrap(),
+            spool_nar(&want, u64::MAX).unwrap()
+        );
+    }
+
+    /// A zip of the one member `p/loc`, with `extra` in its local header.
+    fn zip_with_extra(extra: &[u8]) -> Vec<u8> {
+        let mut zip = zip_of(&[("p/loc", Some(0o100644), b"data", false)]);
+        zip[28..30].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        zip.splice(35..35, extra.iter().copied());
+        let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        let dir = u32::from_le_bytes(zip[end + 16..end + 20].try_into().unwrap());
+        zip[end + 16..end + 20].copy_from_slice(&(dir + extra.len() as u32).to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn a_member_has_the_name_of_its_local_header() {
+        let named = |name: &str| {
+            spool_nar(&zip_of(&[(name, Some(0o100644), b"data", false)]), u64::MAX).unwrap()
+        };
+        let mut zip = zip_with_extra(b"");
+        let dir = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let at = dir + zip[dir..].windows(5).position(|w| w == b"p/loc").unwrap();
+        zip[at..at + 5].copy_from_slice(b"p/cen");
+        assert_eq!(spool_nar(&zip, u64::MAX).unwrap(), named("p/loc"));
+
+        let unicode = |crc: u32| {
+            let mut field = vec![0x75, 0x70, 10, 0, 1];
+            field.extend(crc.to_le_bytes());
+            field.extend(b"p/uni");
+            spool_nar(&zip_with_extra(&field), u64::MAX).unwrap()
+        };
+        assert_eq!(unicode(crc32fast::hash(b"p/loc")), named("p/uni"));
+        assert_eq!(unicode(1), named("p/loc"));
+    }
+
+    #[test]
+    fn a_member_is_packed_as_its_local_header_says() {
+        let data = [b'a'; 40];
+        let stored = zip_of(&[("f", Some(0o100644), &data, false)]);
+        for deflate in [false, true] {
+            let mut zip = zip_of(&[("f", Some(0o100644), &data, deflate)]);
+            let dir = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+            zip[dir + 10] ^= 8;
+            assert_eq!(
+                spool_nar(&zip, u64::MAX).unwrap(),
+                spool_nar(&stored, u64::MAX).unwrap()
+            );
+        }
+    }
+
+    /// A stored member inside another one would be counted twice in the
+    /// tree but once in the download.
+    #[test]
+    fn stored_members_that_overlap_are_refused() {
+        let at = |zip: &[u8], sig: &[u8]| zip.windows(4).rposition(|w| w == sig).unwrap();
+        let inner = zip_of(&[("b", Some(0o100644), &[0u8; 1000], false)]);
+        let (dir, end) = (at(&inner, b"PK\x01\x02"), at(&inner, b"PK\x05\x06"));
+        let outer = zip_of(&[("a", Some(0o100644), &inner[..dir], false)]);
+        let mut entry = inner[dir..end].to_vec();
+        entry[42..46].copy_from_slice(&31u32.to_le_bytes());
+        let end = at(&outer, b"PK\x05\x06");
+        let mut tail = outer[end..].to_vec();
+        let size = u32::from_le_bytes(tail[12..16].try_into().unwrap());
+        tail[8..10].copy_from_slice(&2u16.to_le_bytes());
+        tail[10..12].copy_from_slice(&2u16.to_le_bytes());
+        tail[12..16].copy_from_slice(&(size + entry.len() as u32).to_le_bytes());
+        let zip = [&outer[..end], &entry, &tail].concat();
+        let e = spool_nar(&zip, u64::MAX).unwrap_err();
+        assert!(e.to_string().contains("overlapping members"), "{e}");
+    }
+
+    #[test]
+    fn a_damaged_stored_member_is_an_error() {
+        let mut zip = zip_of(&[("f", Some(0o100644), b"stored bytes", false)]);
+        let at = zip.windows(6).position(|w| w == b"stored").unwrap();
+        zip[at] ^= 1;
+        assert!(spool_nar(&zip, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_zip_device_member_is_an_error() {
+        let zip = zip_of(&[("dev", Some(0o20644), b"", false)]);
+        let e = spool_nar(&zip, u64::MAX).unwrap_err();
+        assert!(e.to_string().contains("unsupported file type"), "{e}");
+    }
+
+    #[test]
+    fn a_zip_member_of_another_method_is_an_error() {
+        let mut out = Vec::new();
+        let mut w = rawzip::ZipArchiveWriter::new(&mut out);
+        let (mut entry, config) = w
+            .new_file("x")
+            .compression_method(rawzip::CompressionMethod::BZIP2)
+            .start()
+            .unwrap();
+        let mut wr = config.wrap(&mut entry);
+        wr.write_all(b"BZh9").unwrap();
+        let (_, desc) = wr.finish().unwrap();
+        entry.finish(desc).unwrap();
+        w.finish().unwrap();
+        let e = spool_nar(&out, u64::MAX).unwrap_err();
+        assert!(e.to_string().contains("compression method 12"), "{e}");
     }
 }

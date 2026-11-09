@@ -23,6 +23,8 @@
 //! every run (default 4), `IETS_TEST_NIXPKGS_SELECT` a `--select` that
 //! narrows the job set, for both tools.
 
+#![cfg(unix)]
+
 mod e2e;
 mod hermetic;
 

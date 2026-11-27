@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use crate::error::{self, Error as CrateError};
+use crate::remote::worker::Connection;
 use crate::session::Session;
 use crate::source;
 use crate::store::path::{StorePath, store_dir};
@@ -54,15 +55,54 @@ impl References {
 /// answer. primops.cc:addPath needs them for a store path it is given with a
 /// context, and swallows `queryPathInfo`'s error the same way.
 pub fn references_of(path: &StorePath) -> BTreeSet<StorePath> {
-    references_in(path, &Session::current())
+    ReferenceQuery::new(&Session::current())
+        .with(path, BTreeSet::clone)
+        .unwrap_or_default()
 }
 
-pub(crate) fn references_in(path: &StorePath, session: &Arc<Session>) -> BTreeSet<StorePath> {
-    let full = path.to_string();
-    let (s, _) = session.references.slot(&full);
-    s.get_or_query(|| query_references(&full, session))
-        .cloned()
-        .unwrap_or_default()
+/// One reader's connection. A validation worker can ask for several paths
+/// before dropping it, and the session owns the successful answers.
+pub(crate) struct ReferenceQuery<'a> {
+    session: &'a Arc<Session>,
+    conn: Option<Connection>,
+}
+
+impl<'a> ReferenceQuery<'a> {
+    pub(crate) fn new(session: &'a Arc<Session>) -> Self {
+        Self {
+            session,
+            conn: None,
+        }
+    }
+
+    pub(crate) fn with<T>(
+        &mut self,
+        path: &StorePath,
+        f: impl FnOnce(&BTreeSet<StorePath>) -> T,
+    ) -> Option<T> {
+        let full = path.to_full_string();
+        let (slot, _) = self.session.references.slot(&full);
+        slot.get_or_query(|| self.query(&full)).map(f)
+    }
+
+    fn query(&mut self, full: &str) -> Option<BTreeSet<StorePath>> {
+        // The worker protocol sends daemon activities to the thread's log.
+        let _entered = self.session.enter();
+        if self.conn.is_none() {
+            self.conn = source::local_daemon(self.session);
+        }
+        let info = match self.conn.as_mut()?.query_path_info(full, &mut |_| {}) {
+            Ok(answer) => answer?,
+            Err(_) => {
+                self.conn = None;
+                return None;
+            }
+        };
+        info.references
+            .iter()
+            .map(|r| StorePath::parse(r).ok())
+            .collect()
+    }
 }
 
 const MAX_PREFETCH: usize = 8;
@@ -77,21 +117,9 @@ pub fn prefetch_references(path: StorePath, session: Arc<Session>) {
     let (s, new) = session.references.slot(&full);
     if new && STARTED.fetch_add(1, Ordering::Relaxed) < MAX_PREFETCH {
         thread::spawn(move || {
-            s.get_or_query(|| query_references(&full, &session));
+            s.get_or_query(|| ReferenceQuery::new(&session).query(&full));
         });
     }
-}
-
-fn query_references(full: &str, session: &Arc<Session>) -> Option<BTreeSet<StorePath>> {
-    // The worker protocol sends daemon activities to the thread's log.
-    let _entered = session.enter();
-    let info = source::local_daemon(session)?
-        .query_path_info(full, &mut |_| {})
-        .ok()??;
-    info.references
-        .iter()
-        .map(|r| StorePath::parse(r).ok())
-        .collect()
 }
 
 /// Answers the plan's locator from the local daemon: how each input source was

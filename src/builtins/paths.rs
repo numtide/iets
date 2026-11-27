@@ -891,7 +891,18 @@ fn references(ev: &Evaluator, sp: Option<StorePath>) -> BTreeSet<StorePath> {
         Some(Known {
             pulled: Some(p), ..
         }) => p.references.clone(),
-        _ => locate::references_in(&sp, ev.session()),
+        _ => match locate::ReferenceQuery::new(ev.session()).with(&sp, BTreeSet::clone) {
+            Some(refs) => {
+                ev.trace().store_references(sp, &refs);
+                refs
+            }
+            None => {
+                // The native fallback is empty. The store may answer on the
+                // next evaluation even when the file still has the same bytes.
+                ev.trace().mark_uncacheable();
+                BTreeSet::new()
+            }
+        },
     }
 }
 

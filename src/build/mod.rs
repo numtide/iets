@@ -341,16 +341,21 @@ impl Dispatcher {
         // (NixOS/nix#15517). A daemon may leave out an output whose path the
         // derivation fixes (input-addressed, fixed-output): that path stands
         // in. A success still without a wanted one has nothing to print or
-        // link.
+        // link; with all outputs wanted, every declared one is wanted.
         for t in &batch {
             let drv = t.drv.to_string();
             if let Some(s) = status.get_mut(&drv).filter(|s| s.ok) {
-                for (n, p) in known.get(&drv).into_iter().flatten() {
+                let declared = known.get(&drv);
+                for (n, p) in declared.into_iter().flatten() {
                     if let Some(p) = p {
                         s.outputs.entry(n.clone()).or_insert_with(|| p.clone());
                     }
                 }
-                if let Some(why) = unnamed_output(&t.drv, &t.outputs, &s.outputs) {
+                let wanted: Vec<String> = match (t.outputs.is_empty(), declared) {
+                    (true, Some(k)) => k.keys().cloned().collect(),
+                    _ => t.outputs.clone(),
+                };
+                if let Some(why) = unnamed_output(&t.drv, &wanted, &s.outputs) {
                     *s = backend::Status::failed(why, 1);
                 }
             }
@@ -1369,6 +1374,29 @@ mod tests {
         assert!(got[0].success, "{:?}", got[0].reason);
         assert_eq!(got[0].outputs["out"], out);
         assert_eq!(d.exit, 0);
+    }
+
+    /// All outputs wanted: every output the derivation declares needs a path,
+    /// not just one. A floating `dev` the verdict leaves out fails the target.
+    #[test]
+    fn all_outputs_wanted_needs_every_declared_output() {
+        let aterm = r#"Derive([("dev","","r:sha256",""),("out","","r:sha256","")],[],[],"x86_64-linux","/bin/sh",[],[("dev",""),("out","")])"#;
+        let all = |n: &str| vec![Target::new(n, drv(n), vec![])];
+
+        let mut d = floating(Floating {
+            built: &["out"],
+            ..Floating::new()
+        });
+        let got = d.submit(&mut Holds(aterm.into()), all("a")).unwrap();
+        assert!(!got[0].success);
+        assert_eq!(d.exit, 1);
+        let why = got[0].reason.clone().unwrap_or_default();
+        assert!(why.contains("'dev'"), "{why}");
+
+        let mut d = floating(Floating::new());
+        let got = d.submit(&mut Holds(aterm.into()), all("b")).unwrap();
+        assert!(got[0].success, "{:?}", got[0].reason);
+        assert_eq!(got[0].outputs["dev"], realised(&drv("b"), "dev"));
     }
 
     /// A target the build op came back without leaves no output path, so the

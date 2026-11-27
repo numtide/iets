@@ -57,6 +57,63 @@ fn build(s: &Store, args: &[&str]) -> Output {
     o
 }
 
+#[test]
+fn a_cached_file_context_checks_registered_store_references() {
+    let Some(s) = Store::start_with(&[]) else {
+        return;
+    };
+    let case = make_case(&s, "context", "read-file-refs");
+    let drv = stdout(&ok(s.nix("nix-instantiate").arg(case)));
+    let referenced = s.nix_store(&["-q", "--references", &drv]);
+    let mut expected: Vec<_> = referenced.lines().collect();
+    expected.sort_unstable();
+    assert!(!expected.is_empty());
+    let socket = s.dir().join("eval-socket");
+    let eval = |p: &str| {
+        let expr = format!("builtins.attrNames (builtins.getContext (builtins.readFile {p}))");
+        ok(s.iets()
+            .env("NIX_DAEMON_SOCKET_PATH", &socket)
+            .env("NIX_REMOTE", "daemon")
+            .env("IETS_CACHE", "1")
+            .args(["eval", "--impure", "--json", "--timings", "-E", &expr]))
+    };
+
+    let empty: String = serde_json::from_slice(
+        &ok(s.nix("nix-instantiate").args([
+            "--eval",
+            "--read-write-mode",
+            "--strict",
+            "--json",
+            "-E",
+            "builtins.toFile \"empty-refs\" \"00000000000000000000000000000000\"",
+        ]))
+        .stdout,
+    )
+    .unwrap();
+    let disconnected = eval(&drv);
+    assert_eq!(stdout(&disconnected), "[]");
+    assert!(stderr(&disconnected).contains("uncacheable run"));
+    symlink(s.socket(), &socket).unwrap();
+    let live = eval(&drv);
+    let names: Vec<String> = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(names, expected);
+    let hit = eval(&drv);
+    assert_eq!(live.stdout, hit.stdout);
+    assert!(stderr(&hit).contains("cache: hit"), "{}", stderr(&hit));
+    assert_eq!(stdout(&eval(&empty)), "[]");
+    assert!(stderr(&eval(&empty)).contains("cache: hit"));
+    fs::remove_file(&socket).unwrap();
+    for p in [&drv, &empty] {
+        let missing = eval(p);
+        assert_eq!(stdout(&missing), "[]");
+        assert!(
+            stderr(&missing).contains("uncacheable run"),
+            "{}",
+            stderr(&missing)
+        );
+    }
+}
+
 /// Instantiates `case`, records what Nix made, deletes it, builds through
 /// `url` and checks that iets registered the same bytes.
 fn run_custom(s: &Store, case: &str, url: &str, env: &[(&str, &str)]) {

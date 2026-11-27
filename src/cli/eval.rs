@@ -11,8 +11,12 @@ use crate::{print, treestore};
 
 pub fn run_eval(a: EvalArgs) -> i32 {
     let mut run = run_for(&a).cached(&a, "eval");
-    if run.hit(|c| replay(c, a.attrs.len())).is_some() {
+    if run.cache.is_some() {
+        // Validation may need the same answer as native evaluation. The
+        // session's slot shares the lookup with either consumer.
         run.cfg.prefetch_search_path();
+    }
+    if run.hit(|c| replay(c, a.attrs.len())).is_some() {
         return 0;
     }
     // only the cache and --dump-drvs read the ATerm text after evaluation

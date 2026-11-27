@@ -9,6 +9,7 @@ pub mod validate;
 pub mod watch;
 pub mod wire;
 
+use crate::store::path::StorePath;
 use crate::sys::OsStrExt;
 use crate::sys::{
     self,
@@ -16,7 +17,7 @@ use crate::sys::{
     link_target,
 };
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env::var_os;
 use std::ffi::OsStr;
 use std::io::ErrorKind::{NotADirectory, NotFound};
@@ -140,6 +141,11 @@ pub enum Obs {
         name: Vec<u8>,
         value: Option<Digest32>,
     },
+    /// Registered store references used by readFile or a path copy.
+    StoreReferences {
+        path: StorePath,
+        hash: Digest32,
+    },
     /// A query of an SCM asked in `dir`; `hash` covers its exit status and
     /// stdout. The entry names the query, never the command line it is.
     Cmd {
@@ -177,6 +183,7 @@ impl Obs {
             Self::Cmd { dir, .. } => dir,
             Self::Input { entry, .. } => entry,
             Self::RevMapping { key, .. } => key,
+            Self::StoreReferences { path, .. } => path.base_name().as_bytes(),
         }
     }
 }
@@ -493,6 +500,15 @@ impl Trace {
         self.record_stat(path, follow, &r)
     }
 
+    pub(crate) fn store_references(&self, path: StorePath, refs: &BTreeSet<StorePath>) {
+        if self.is_on() {
+            self.record(Obs::StoreReferences {
+                path,
+                hash: references_digest(refs),
+            });
+        }
+    }
+
     pub fn env(&self, name: &[u8]) {
         if self.is_on() {
             self.record(Obs::Env {
@@ -613,6 +629,15 @@ impl Trace {
             newest,
         });
     }
+}
+
+fn references_digest(refs: &BTreeSet<StorePath>) -> Digest32 {
+    let mut hash = blake3::Hasher::new();
+    for reference in refs {
+        hash.update(reference.base_name().as_bytes());
+        hash.update(&[0]);
+    }
+    *hash.finalize().as_bytes()
 }
 
 pub fn sha256(bytes: &[u8]) -> Digest32 {

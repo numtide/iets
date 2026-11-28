@@ -195,6 +195,17 @@ Each forge gets the header it wants:
 | gitlab | `PAT:T` | `Private-token: T` |
 | gitlab | anything else | split on the first colon, as a header of its own |
 
+### `netrc-file`
+
+A download that carries no `Authorization` header of its own, and whose URL
+names no `user:password`, sends the login and password of its host's entry
+in `netrc-file` as Basic credentials, as libcurl does for Nix. The default
+is `$NIX_CONF_DIR/netrc`; a missing file sends nothing. This is how the
+Git LFS batch API of a private repository cloned over HTTPS gets its
+credentials: a remote over SSH asks `git-lfs-authenticate` instead.
+Like the other headers, the credentials do not follow a redirect to
+another host.
+
 ### What the tree keeps
 
 iets keeps exactly what the git tree behind a locked input keeps, because

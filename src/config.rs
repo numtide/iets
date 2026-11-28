@@ -357,6 +357,10 @@ const SET_OPTIONS_FIELDS: &[&str] = &[
     "substitute",
 ];
 
+/// The store settings iets's own fetcher reads as well (`fetch::http`): a
+/// command that sends a daemon nothing still applies them.
+const FETCHER_READS: &[&str] = &["connect-timeout", "stalled-download-timeout", "netrc-file"];
+
 /// `note_unsent` for `iets build` over `ssh-ng://`, which sends no
 /// `SetOptions` at all, as Nix's `SSHStore` does (ssh-store.cc).
 pub fn note_ssh(overrides: &[(String, String)]) {
@@ -461,7 +465,7 @@ impl Config {
     /// settings.
     pub fn load_native(overrides: &[(String, String)]) -> Result<Config> {
         let why = "this command sends a daemon no settings; classic mode does";
-        note_unsent(overrides, &[], why);
+        note_unsent(overrides, FETCHER_READS, why);
         Config::load(overrides)
     }
 
@@ -870,6 +874,23 @@ mod tests {
         for applied in ["timeout", "max-silent-time"] {
             assert!(!ignored.iter().any(|n| n == applied), "{applied}");
         }
+    }
+
+    /// iets's own fetcher reads these, so a command that sends a daemon
+    /// nothing does not call them ignored.
+    #[test]
+    fn a_native_command_applies_what_its_fetcher_reads() {
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let o = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let read = [
+            o("netrc-file", "/run/netrc"),
+            o("connect-timeout", "5"),
+            o("keep-outputs", "true"),
+        ];
+        Config::load_native(&read).unwrap();
+        let ignored = ignored::noted("ignored-setting");
+        assert_eq!(ignored, ["keep-outputs"]);
     }
 
     /// An `ssh-ng://` builder gets no `SetOptions`, so even its fields are

@@ -645,7 +645,7 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
 const RACY_NS: i64 = 2_000_000_000;
 
 /// Never an mtime a file has, so the next validation rehashes.
-const UNTRUSTED_MTIME: i64 = i64::MIN;
+pub(crate) const UNTRUSTED_MTIME: i64 = i64::MIN;
 
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
     let at = sys::native_path(path);

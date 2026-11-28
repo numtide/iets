@@ -406,6 +406,10 @@ pub enum At<'a> {
 /// A failed read: the verb Nix names the failed step with, and the error.
 pub type Failed = (&'static str, io::Error);
 
+/// File bytes, and the disk path and metadata of the opened file they came
+/// from (`None` for a tree member or bytes in memory).
+pub(crate) type ReadWithMeta = (Vec<u8>, Option<(Vec<u8>, fs::Metadata)>);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     FileBuiltin,
@@ -568,11 +572,35 @@ impl SrcPath {
         )
     }
 
+    /// The path and metadata of this source if it is a regular file on disk.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn disk_file_meta(&self) -> Option<(Vec<u8>, fs::Metadata)> {
+        match self.at()? {
+            At::Disk(p) => {
+                let meta = fs::metadata(os(&p)).ok()?;
+                meta.is_file().then_some((p, meta))
+            }
+            At::Spool(_, _) | At::Mem(_) => None,
+        }
+    }
+
+    /// `read(ev, true)`, with the path and metadata of the file the bytes
+    /// came from when it is on disk. One open serves both, so they describe
+    /// the same file even if a link on the path changes meanwhile.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn read_file_with_meta(&self, ev: &Evaluator) -> Result<ReadWithMeta, Failed> {
+        self.read_with_meta(ev, ReadMode::FileBuiltin)
+    }
+
     pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Vec<u8>, Failed> {
         self.read_with(ev, ReadMode::Import)
     }
 
     fn read_with(&self, ev: &Evaluator, mode: ReadMode) -> Result<Vec<u8>, Failed> {
+        self.read_with_meta(ev, mode).map(|(bytes, _)| bytes)
+    }
+
+    fn read_with_meta(&self, ev: &Evaluator, mode: ReadMode) -> Result<ReadWithMeta, Failed> {
         let sized = mode == ReadMode::FileBuiltin;
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
@@ -596,7 +624,7 @@ impl SrcPath {
                 let bytes =
                     read_disk(&f, meta.len(), sized).map_err(|e| read_failure(e, &f, &p))?;
                 ev.trace().file(&p, &meta, &bytes);
-                Ok(bytes)
+                Ok((bytes, Some((p, meta))))
             }
             At::Spool(tree, name) => match tree.read(&self.rel) {
                 // the type of the member is what the stat would have said
@@ -605,10 +633,10 @@ impl SrcPath {
                 }
                 r => {
                     treestore::record(ev, &tree, name);
-                    r.map_err(|e| (READ, e))
+                    r.map(|b| (b, None)).map_err(|e| (READ, e))
                 }
             },
-            At::Mem(b) => Ok(b.to_vec()),
+            At::Mem(b) => Ok((b.to_vec(), None)),
         }
     }
 

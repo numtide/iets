@@ -1,0 +1,293 @@
+// External store and substituter helper gRPC protocol for iets.
+//
+// Helpers named `iets-store-<scheme>` are spawned with no URI in argv (the
+// full store URI arrives privately in HelloRequest.store_uri). After binding,
+// the helper prints one readiness line on stdout naming its endpoint:
+//
+//   iets-store-helper/1 unix:<socket-path>
+//
+// on Unix, where <socket-path> is the private local Unix domain socket passed
+// in `IETS_STORE_HELPER_SOCKET`, and elsewhere
+//
+//   iets-store-helper/1 tcp://127.0.0.1:<port>
+//
+// for loopback TCP, where every RPC carries the `IETS_STORE_HELPER_TOKEN`
+// value in the `x-iets-helper-token` metadata header, and the helper must
+// refuse a request without it, or with any other value, as UNAUTHENTICATED.
+//
+// All RPCs run as standard HTTP/2 gRPC over that endpoint. Cancellation uses
+// native gRPC stream cancellation (HTTP/2 RST_STREAM), and errors use standard
+// gRPC status codes.
+syntax = "proto3";
+
+package iets.store.helper.v1;
+
+// gRPC service implemented by an `iets-store-<scheme>` helper.
+service StoreHelper {
+  rpc Hello(HelloRequest) returns (HelloResponse);
+  rpc QueryMissing(QueryMissingRequest) returns (QueryMissingResponse);
+  rpc QueryPathInfo(QueryPathInfoRequest) returns (stream PathInfoEntry);
+  rpc UploadObjects(stream UploadChunk) returns (UploadSummary);
+  rpc BuildBatch(stream BuildBatchRequest) returns (stream BuildEvent);
+  rpc FetchOutputs(FetchOutputsRequest) returns (stream FetchOutputsEvent);
+  rpc GetBuildLog(GetBuildLogRequest) returns (stream BuildLogChunk);
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+// Protocol version constants (carried in HelloRequest / HelloResponse).
+enum ProtocolVersion {
+  PROTOCOL_VERSION_UNSPECIFIED = 0;
+  PROTOCOL_VERSION_V1 = 1;
+}
+
+// Optional capabilities advertised by a helper in HelloResponse.
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  // Helper accepts BuildBatch RPCs.
+  CAPABILITY_BUILD = 1;
+  // Helper can satisfy QueryMissing(substitute=true) and FetchOutputs.
+  CAPABILITY_SUBSTITUTE = 2;
+  // Helper implements GetBuildLog.
+  CAPABILITY_LOG = 3;
+  // Helper can read unfiltered local source paths directly from disk via
+  // UploadItemStart.local_path (helper must verify nar_hash itself).
+  CAPABILITY_LOCAL_PATH_HANDOFF = 4;
+  // Helper may materialize fetched outputs under FetchOutputsRequest.dest_dir
+  // via FetchMaterialized instead of streaming raw NAR bytes.
+  CAPABILITY_MATERIALIZED_FETCH = 5;
+}
+
+message HelloRequest {
+  uint32 protocol_version = 1;
+  string store_uri = 2;
+  string system = 3;
+  // Allowlisted non-secret build options (e.g. build-timeout, max-silent-time,
+  // fallback, keep-going, cores, max-jobs, sandbox).
+  map<string, string> options = 4;
+  // Maximum gRPC message size in bytes the client will send or receive.
+  uint32 max_frame_bytes = 5;
+}
+
+message HelloResponse {
+  uint32 protocol_version = 1;
+  string helper_name = 2;
+  string helper_version = 3;
+  repeated Capability capabilities = 4;
+  // Negotiated message cap in bytes: 0 keeps the client's offer, a value above
+  // it is lowered to it, and a nonzero value below 4 KiB fails the handshake.
+  uint32 max_frame_bytes = 5;
+  // Informational only; never relaxes local signature or hash checks.
+  bool trusted = 6;
+}
+
+// As many paths as fit the negotiated message size; iets splits a larger
+// batch over several requests.
+message QueryMissingRequest {
+  repeated string store_paths = 1;
+  // When true (requires CAPABILITY_SUBSTITUTE), realize missing paths before
+  // reporting them in valid_paths.
+  bool substitute = 2;
+}
+
+message QueryMissingResponse {
+  repeated string valid_paths = 1;
+  repeated string missing_paths = 2;
+}
+
+// As many paths as fit the negotiated message size; iets splits a larger
+// batch over several requests.
+message QueryPathInfoRequest {
+  repeated string store_paths = 1;
+}
+
+// The answer for one requested path, each its own message, so only an entry
+// itself has to fit the negotiated message size.
+message PathInfoEntry {
+  string store_path = 1;
+  bool found = 2;
+  // 32-byte raw SHA-256 NAR digest when found is true.
+  bytes nar_hash = 3;
+  uint64 nar_size = 4;
+  repeated string references = 5;
+  string deriver = 6;
+  repeated string sigs = 7;
+  string ca = 8;
+}
+
+enum UploadKind {
+  UPLOAD_KIND_UNSPECIFIED = 0;
+  // Raw Nix derivation ATerm bytes (never NAR-wrapped, inline or streamed).
+  UPLOAD_KIND_DRV = 1;
+  // Raw NAR bytes for a local source path.
+  UPLOAD_KIND_SOURCE = 2;
+  // Raw NAR bytes for a fetched closure object.
+  UPLOAD_KIND_CLOSURE_PATH = 3;
+}
+
+// Header starting one uploaded store object in UploadObjects. It fits one
+// message, references included: iets refuses an upload with a header above
+// the negotiated message size before sending any of it.
+message UploadItemStart {
+  string store_path = 1;
+  UploadKind kind = 2;
+  // 32-byte raw SHA-256 digest and size of the object's NAR. For
+  // UPLOAD_KIND_DRV that is the NAR of the ATerm as one regular file, while
+  // the payload stays the raw ATerm.
+  bytes nar_hash = 3;
+  uint64 nar_size = 4;
+  repeated string references = 5;
+  string deriver = 6;
+  repeated string sigs = 7;
+  string ca = 8;
+  // Payload mode. When unset, raw bytes follow in subsequent UploadChunk.data
+  // messages until the next UploadItemStart or end-of-stream.
+  oneof payload {
+    // Small inline payload (raw ATerm for UPLOAD_KIND_DRV, raw NAR otherwise).
+    bytes inline_payload = 9;
+    // Unfiltered local disk path (only when CAPABILITY_LOCAL_PATH_HANDOFF).
+    string local_path = 10;
+  }
+}
+
+message UploadChunk {
+  oneof part {
+    UploadItemStart start = 1;
+    bytes data = 2;
+  }
+}
+
+message UploadSummary {
+  uint64 uploaded_bytes = 1;
+}
+
+// A derivation to build, named by store path only: it and every derivation
+// it needs are valid in the helper's store before BuildBatch starts (iets
+// uploads the missing ones with UploadObjects), so the helper reads them there.
+message BuildTarget {
+  string drv_path = 1;
+  // The outputs to build, every one when empty. A drv_path whose outputs
+  // overflow one message repeats in the next, and the helper builds the union.
+  repeated string outputs = 2;
+}
+
+message BuildOptions {
+  uint64 build_timeout_secs = 1;
+  uint64 max_silent_time_secs = 2;
+  uint32 cores = 3;
+  uint32 max_jobs = 4;
+  bool keep_going = 5;
+  bool fallback = 6;
+}
+
+// As many of a batch's targets as fit the negotiated message size.
+message BuildTargets {
+  repeated BuildTarget targets = 1;
+}
+
+// One message of a BuildBatch request: BuildOptions first, then the targets
+// in as many BuildTargets as they need. The batch is every target sent before
+// the client half-closes, so no batch outgrows max_frame_bytes.
+message BuildBatchRequest {
+  oneof part {
+    BuildOptions options = 1;
+    BuildTargets targets = 2;
+  }
+}
+
+message BuildStarted {
+  string drv_path = 1;
+  string machine_name = 2;
+}
+
+message BuildPhase {
+  string drv_path = 1;
+  string phase = 2;
+}
+
+message BuildLogLine {
+  string drv_path = 1;
+  bytes line = 2;
+}
+
+message BuildProgress {
+  uint64 done = 1;
+  uint64 expected = 2;
+  uint64 running = 3;
+  uint64 failed = 4;
+}
+
+message BuildOutput {
+  string drv_path = 1;
+  string output_name = 2;
+  string store_path = 3;
+}
+
+message BuildStatus {
+  string drv_path = 1;
+  bool ok = 2;
+  string reason = 3;
+  int32 exit_code = 4;
+}
+
+message BuildBatchDone {
+  bool ok = 1;
+}
+
+message BuildEvent {
+  oneof event {
+    BuildStarted started = 1;
+    BuildPhase phase = 2;
+    BuildLogLine log_line = 3;
+    BuildProgress progress = 4;
+    BuildOutput output = 5;
+    BuildStatus status = 6;
+    BuildBatchDone done = 7;
+  }
+}
+
+// As many paths as fit the negotiated message size; iets splits a larger
+// batch over several requests, each answered by its own stream.
+message FetchOutputsRequest {
+  repeated string store_paths = 1;
+  bool allow_materialized = 2;
+  // Private per-fetch staging directory when allow_materialized is true.
+  string dest_dir = 3;
+}
+
+message FetchChunk {
+  // Zero-based index into FetchOutputsRequest.store_paths.
+  // Chunks must arrive in strict non-decreasing path_index order (0..N-1).
+  uint32 path_index = 1;
+  bytes nar_chunk = 2;
+  bool eof = 3;
+}
+
+message FetchMaterialized {
+  uint32 path_index = 1;
+  // A direct child of FetchOutputsRequest.dest_dir (`<dest_dir>/<name>`), not
+  // a path nested deeper.
+  string local_path = 2;
+}
+
+message FetchDone {
+  bool ok = 1;
+}
+
+message FetchOutputsEvent {
+  oneof event {
+    FetchChunk chunk = 1;
+    FetchMaterialized materialized = 2;
+    FetchDone done = 3;
+  }
+}
+
+message GetBuildLogRequest {
+  string path = 1;
+}
+
+message BuildLogChunk {
+  bytes data = 1;
+}
+
+message ShutdownRequest {}
+message ShutdownResponse {}

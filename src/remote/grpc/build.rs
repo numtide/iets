@@ -92,6 +92,27 @@ pub fn drv_table(drvs: &[Drv]) -> Result<BTreeMap<StorePath, Derivation>> {
     Ok(out)
 }
 
+/// `drv`'s output paths, each fixed statically by its derivation in `drvs`.
+pub fn static_outputs(
+    drvs: &BTreeMap<StorePath, Derivation>,
+    drv: &str,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let path = StorePath::parse(drv)?;
+    let d = drvs
+        .get(&path)
+        .ok_or_else(|| Error::Plan(format!("'{drv}' is not in the batch's closure")))?;
+    let mut out = BTreeMap::new();
+    for (name, o) in &d.outputs {
+        let Some(p) = o.path(&d.name, name)? else {
+            return Err(Error::Plan(format!(
+                "'{drv}': output '{name}' has no statically known path"
+            )));
+        };
+        out.insert(name.clone(), Some(p.to_string()));
+    }
+    Ok(out)
+}
+
 /// The store path of `drv_path!output`, statically.
 pub fn output_path(
     drvs: &BTreeMap<StorePath, Derivation>,
@@ -756,15 +777,69 @@ pub fn fetch_into_dir(
     })
 }
 
+/// A remote store `register_from` copies paths out of.
+pub(crate) trait RemoteNars {
+    /// The closure of `paths`, as path infos.
+    fn closure(&mut self, paths: &[StorePath]) -> Result<HashMap<StorePath, PathInfo>>;
+    /// The NARs of `order`, in that order, as `(index, bytes)` pieces.
+    fn nars(
+        &mut self,
+        order: &[StorePath],
+        infos: &HashMap<StorePath, PathInfo>,
+        on: &mut dyn FnMut(usize, &[u8]) -> io::Result<()>,
+    ) -> Result<()>;
+}
+
+struct GrpcNars<'a> {
+    c: &'a mut Client,
+    t: Timings,
+}
+
+impl RemoteNars for GrpcNars<'_> {
+    fn closure(&mut self, paths: &[StorePath]) -> Result<HashMap<StorePath, PathInfo>> {
+        remote_closure(self.c, paths, &mut self.t)
+    }
+
+    fn nars(
+        &mut self,
+        order: &[StorePath],
+        _infos: &HashMap<StorePath, PathInfo>,
+        on: &mut dyn FnMut(usize, &[u8]) -> io::Result<()>,
+    ) -> Result<()> {
+        fetch_nars(self.c, order, &mut |i, bytes, _eof| on(i, bytes))
+    }
+}
+
+/// `register_from` the farm `c` serves.
+pub fn register(
+    c: &mut Client,
+    paths: &[StorePath],
+    conn: &mut Connection,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<usize> {
+    let hint = format!(
+        "'{}' publishes its outputs to a binary cache. The local daemon checks their \
+         signatures, as `nix copy --from` does, so add the cache's public key to \
+         `trusted-public-keys` in nix.conf, or use --no-link.",
+        c.cfg.url()
+    );
+    let mut src = GrpcNars {
+        c,
+        t: Timings::default(),
+    };
+    register_from(&hint, &mut src, paths, conn, on_event)
+}
+
 /// Registers `paths` and their closure in the local nix-daemon so an out-link
 /// points at a real local store path. The local daemon substitutes first: a
 /// farm publishes outputs under the cache key, while a worker's path infos carry
-/// only the worker's key. The rest comes from the remote: `QueryPathInfos` for
-/// the closure, then `FetchNars` for what the local store lacks, written into
-/// one `AddMultipleToStore` with each path's `ValidPathInfo`, signatures
-/// included, so the daemon checks them as `nix copy --from` does.
-pub fn register(
-    c: &mut Client,
+/// only the worker's key. The rest, the NARs the local store lacks, comes from
+/// `src` into one `AddMultipleToStore` with each path's `ValidPathInfo`, which
+/// the daemon checks as `nix copy --from` does: a refusal comes with `hint`, a
+/// failure of `src` as it is.
+pub(crate) fn register_from(
+    hint: &str,
+    src: &mut dyn RemoteNars,
     paths: &[StorePath],
     conn: &mut Connection,
     on_event: &mut dyn FnMut(Event),
@@ -782,8 +857,7 @@ pub fn register(
     if paths.is_empty() {
         return Ok(0);
     }
-    let mut t = Timings::default();
-    let infos = remote_closure(c, &paths, &mut t)?;
+    let infos = src.closure(&paths)?;
     let all: Vec<String> = infos.keys().map(StorePath::to_string).collect();
     let valid: HashSet<String> = conn
         .query_valid_paths(&all, on_event)?
@@ -797,30 +871,39 @@ pub fn register(
         return Ok(0);
     }
     let n = ordered.len();
-    let cref = &c;
     let infos_ref = &infos;
     let order = &ordered;
+    // how `src` itself fared, which the hint is not about
+    let mut fetched: Result<()> = Ok(());
     let mut body = |w: &mut dyn Write| -> io::Result<()> {
         write_u64(w, n as u64)?;
         let mut started = vec![false; n];
-        fetch_nars(cref, order, &mut |i, bytes, _eof| {
-            if !started[i] {
-                started[i] = true;
-                infos_ref[&order[i]].write(w)?;
-            }
-            w.write_all(bytes)
-        })
-        .map_err(io::Error::other)
+        // a failed write is the daemon's, so it fails `body` itself, not `src`
+        let mut wrote = Ok(());
+        let res = src.nars(order, infos_ref, &mut |i, bytes| {
+            let mut write = || {
+                if !started[i] {
+                    started[i] = true;
+                    infos_ref[&order[i]].write(w)?;
+                }
+                w.write_all(bytes)
+            };
+            write().map_err(|e| {
+                let stop = io::Error::new(e.kind(), e.to_string());
+                wrote = Err(e);
+                stop
+            })
+        });
+        wrote?;
+        fetched = res;
+        match &fetched {
+            Ok(()) => Ok(()),
+            Err(e) => Err(io::Error::other(e.to_string())),
+        }
     };
-    conn.add_multiple_to_store(false, &mut body, on_event)
-        .map_err(|e| {
-            Error::Protocol(format!(
-                "{e}\nhint: '{}' publishes its outputs to a binary cache. The local daemon \
-             checks their signatures, as `nix copy --from` does, so add the cache's public \
-             key to `trusted-public-keys` in nix.conf, or use --no-link.",
-                c.cfg.url()
-            ))
-        })?;
+    let added = conn.add_multiple_to_store(false, &mut body, on_event);
+    fetched?;
+    added.map_err(|e| Error::Protocol(format!("{e}\nhint: {hint}")))?;
     Ok(n)
 }
 

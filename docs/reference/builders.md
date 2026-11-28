@@ -28,9 +28,13 @@ Without the flag, the URL is the `builder` setting in your user
 - `ssh-ng://` runs `ssh host nix-daemon --stdio` and talks over its stdio,
   as Nix's `ssh-ng` store does. It reads `NIX_SSHOPTS`.
 - `grpc://` is a protocol of its own, described under "`grpc://`".
+- Any valid, non-reserved `<scheme>://` URI resolves an executable
+  `iets-store-<scheme>` helper from `PATH`
+  ([store helpers](store-helpers.md) / `iets help store-helpers`).
 
-Any other store URL is the usage error `unsupported builder 'URL':
-expected daemon, unix:///path, ssh-ng://[user@]host or grpc://host:port`.
+Invalid schemes fail closed with `invalid store scheme '...'`; unmatched URLs
+with no helper in `PATH` fail with `unsupported builder 'URL'` naming the
+expected transports and `iets-store-<scheme>`.
 In classic mode, iets falls back to the real nix.
 
 ## What iets sends

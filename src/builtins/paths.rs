@@ -32,7 +32,7 @@ use crate::store::path::{
     make_text_path, split_store_path,
 };
 use crate::store::source::{SourceOrigin, Src, SrcPath};
-use crate::trace::{self, Kind};
+use crate::trace::{self, Kind, Obs};
 use crate::{config, log, treestore};
 
 pub fn register(r: &mut Registry) {
@@ -379,20 +379,34 @@ fn scan_references(bytes: &[u8], refs: BTreeSet<StorePath>) -> BTreeSet<StorePat
     found
 }
 
+fn read_dir_error((verb, e): (&str, io::Error), p: &[u8], pos: Pos) -> Box<Error> {
+    if errno::is_not_directory(&e) {
+        Error::boxed(
+            ErrorKind::Io,
+            format!("'{}' is not a directory", lossy(p)),
+            pos,
+        )
+    } else {
+        io_error(e, verb, p, pos)
+    }
+}
+
+/// `readDir` of `w`, and its `Dir` observation when `want_obs`.
+pub(crate) fn read_dir_attrs(
+    ev: &mut Evaluator,
+    w: Word,
+    want_obs: bool,
+    pos: Pos,
+) -> EvalResult<(Word, Option<Obs>)> {
+    let (at, p, _) = realise_file(ev, w, pos)?;
+    let (listing, obs) = at
+        .read_dir_with_obs(ev, want_obs)
+        .map_err(|e| read_dir_error(e, &p, pos))?;
+    Ok((dir_attrs(ev, listing, pos)?, obs))
+}
+
 fn read_dir(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
-    let (at, p, _) = realise_existing(ev, args[0], Some(Follow::Full), pos)?;
-    let listing = at.read_dir(ev).map_err(|(verb, e)| {
-        if errno::is_not_directory(&e) {
-            Error::boxed(
-                ErrorKind::Io,
-                format!("'{}' is not a directory", lossy(&p)),
-                pos,
-            )
-        } else {
-            io_error(e, verb, &p, pos)
-        }
-    })?;
-    dir_attrs(ev, listing, pos)
+    Ok(read_dir_attrs(ev, args[0], false, pos)?.0)
 }
 
 fn dir_attrs(
@@ -436,8 +450,15 @@ fn read_file_type(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
     Ok(ev.mk_string(kind_name(kind).as_bytes()))
 }
 
-fn path_exists(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
-    let w = ev.force(args[0])?;
+/// `pathExists` of `w`, and its `Stat` observation when `want_obs`. `None`
+/// when pure evaluation denies the path, which `pathExists` answers false.
+pub(crate) fn path_exists_with_obs(
+    ev: &mut Evaluator,
+    w: Word,
+    want_obs: bool,
+    pos: Pos,
+) -> EvalResult<Option<(bool, Option<Obs>)>> {
+    let w = ev.force(w)?;
     let must_be_dir = matches!(
         w.view(),
         Value::String(s) if s.bytes.ends_with(b"/") || s.bytes.ends_with(b"/.")
@@ -450,20 +471,26 @@ fn path_exists(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> 
     };
     let (p, at) = store_hooks::located(ev, p, follow, pos)?;
     if !store_hooks::admits(ev, at.as_ref(), &p, follow, pos)? {
-        return Ok(Word::FALSE);
+        return Ok(None);
     }
     coerce::read_through_copy(ev, &p, pos)?;
     let at = at.unwrap_or_else(|| store_hooks::fs_path(&p));
-    match at.stat(ev, must_be_dir) {
-        Ok(k) => Ok(Word::from_bool(k == Kind::Directory || !must_be_dir)),
+    let (res, obs) = at.stat_with_obs(ev, must_be_dir, want_obs);
+    match res {
+        Ok(k) => Ok(Some((k == Kind::Directory || !must_be_dir, obs))),
         Err(e) if e.kind() == io::ErrorKind::NotFound || errno::is_not_directory(&e) => {
-            Ok(Word::FALSE)
+            Ok(Some((false, obs)))
         }
         Err(e) => {
             let shown = at.local().map_or(p, |l| sys::path_to_internal(&l));
             Err(io_error(e, "getting status of", &shown, pos))
         }
     }
+}
+
+fn path_exists(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    let exists = path_exists_with_obs(ev, args[0], false, pos)?.is_some_and(|(e, _)| e);
+    Ok(Word::from_bool(exists))
 }
 
 fn to_path(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {

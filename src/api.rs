@@ -130,6 +130,8 @@ impl EvalArgs {
             let _entered = base.configured_session().enter();
             self.ir_cache()
         };
+        #[cfg(not(target_os = "wasi"))]
+        let base = base.wasm_disk_cache(!self.no_tracing_cache);
         let c = base.ir_cache(ir_cache).search_path(includes);
         let Some(dir) = &self.dump_drvs else {
             return Ok(c);

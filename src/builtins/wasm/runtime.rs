@@ -1,10 +1,12 @@
 //! Deterministic WebAssembly execution for `builtins.wasm` via Wasmtime.
 
-use std::collections::VecDeque;
-use std::hash::Hash;
+use std::mem;
 use std::ops::Range;
 use std::ptr::NonNull;
+use std::str::from_utf8;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
 
 use smallvec::SmallVec;
 use wasmtime::{
@@ -13,16 +15,19 @@ use wasmtime::{
     StoreLimitsBuilder, Trap, TypedFunc, WasmParams, WasmResults,
 };
 
+use super::cbor;
+use super::fifo::FifoCache;
+use super::memo::{self, AccessStep, Forced, LazyGuard, LazyMemoEntry, MAX_LAZY_GUARDS, WasmMemo};
 use crate::builtins::core::say;
 use crate::builtins::paths;
 use crate::cachefs;
 use crate::compile::canon_path;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::events::Group;
 use crate::parallel;
 use crate::print::lexicographic_order;
 use crate::runtime::{Attr, AttrsObj, Value, ValueType, Word};
 use crate::session::Session;
-use crate::syntax::symbol::FxHashMap;
 use crate::sys;
 use crate::trace::{self, Obs};
 
@@ -48,46 +53,12 @@ const MAX_WASM_VALUES: usize = 1 << 22;
 const MAX_WASM_HOST_BYTES: usize = 256 * 1024 * 1024;
 const WORD_BYTES: usize = size_of::<Word>();
 
-/// Bounded FIFO cache that evicts one entry at a time instead of flushing all entries.
-struct FifoCache<K, V> {
-    cap: usize,
-    map: FxHashMap<K, V>,
-    order: VecDeque<K>,
-}
-
-impl<K: Eq + Hash + Clone, V> FifoCache<K, V> {
-    fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            map: FxHashMap::default(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn get(&self, key: &K) -> Option<&V> {
-        self.map.get(key)
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        if let Some(slot) = self.map.get_mut(&key) {
-            *slot = value;
-            return;
-        }
-        while self.map.len() >= self.cap {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.map.remove(&oldest);
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
-    }
-}
-
-/// A compiled, linked module; cloning it shares the compiled code. `bytes`
-/// compiles it again for the on-demand engine when the pool is full.
+/// A compiled, linked module and the blake3 hash of its bytes, which keys
+/// the memo. Cloning it shares the compiled code. `bytes` compiles it again
+/// for the on-demand engine when the pool is full.
 #[derive(Clone)]
 struct CompiledModule {
+    hash: [u8; 32],
     pre: InstancePre<HostState>,
     bytes: Arc<[u8]>,
 }
@@ -142,7 +113,7 @@ impl WasmRuntime {
         name: &str,
         pos: Pos,
     ) -> EvalResult<InstancePre<HostState>> {
-        let hash = *blake3::hash(&compiled.bytes).as_bytes();
+        let hash = compiled.hash;
         if let Some(found) = self.on_demand_modules.read().unwrap().get(&hash).cloned() {
             return Ok(found);
         }
@@ -173,6 +144,7 @@ impl WasmRuntime {
 
         let (engine, linker) = self.engine_and_linker(session, pos)?;
         let compiled = CompiledModule {
+            hash,
             pre: compile_module(engine, linker, name, bytes, pos)?,
             bytes: bytes.into(),
         };
@@ -336,6 +308,7 @@ struct LoadedCall {
     compiled: CompiledModule,
     name: String,
     function: String,
+    strict: bool,
 }
 
 fn load_call_spec(ev: &mut Evaluator, cfg: Word, pos: Pos) -> EvalResult<LoadedCall> {
@@ -355,14 +328,20 @@ fn load_call_spec(ev: &mut Evaluator, cfg: Word, pos: Pos) -> EvalResult<LoadedC
                 compiled,
                 name,
                 function: "main".to_string(),
+                strict: false,
             })
         }
         Value::Attrs(attrs) => {
             let s_path = ev.s.path;
             let s_wat = ev.sym(b"wat");
             let s_function = ev.sym(b"function");
+            let s_strict = ev.sym(b"strict");
             for attr in attrs.iter() {
-                if attr.sym != s_path && attr.sym != s_wat && attr.sym != s_function {
+                if attr.sym != s_path
+                    && attr.sym != s_wat
+                    && attr.sym != s_function
+                    && attr.sym != s_strict
+                {
                     bail!(
                         ErrorKind::Eval,
                         pos,
@@ -407,6 +386,28 @@ fn load_call_spec(ev: &mut Evaluator, cfg: Word, pos: Pos) -> EvalResult<LoadedC
                 )
             })?;
 
+            let strict = match attrs.get(s_strict) {
+                Some(strict_attr) => {
+                    let w = ev.force(strict_attr.cell.get()).map_err(|mut e| {
+                        e.add_trace(
+                            pos,
+                            "while evaluating the 'strict' attribute of `builtins.wasm`",
+                        );
+                        e
+                    })?;
+                    match w.view() {
+                        Value::Bool(b) => b,
+                        _ => bail!(
+                            ErrorKind::Type,
+                            pos,
+                            "attribute 'strict' of `builtins.wasm` must be a Boolean, got {}",
+                            w.value_type().name()
+                        ),
+                    }
+                }
+                None => false,
+            };
+
             let session = ev.session().clone();
             let (compiled, name) = match source {
                 Ok(path) => session.wasm.load_path_module(ev, path.cell.get(), pos)?,
@@ -426,6 +427,7 @@ fn load_call_spec(ev: &mut Evaluator, cfg: Word, pos: Pos) -> EvalResult<LoadedC
                 compiled,
                 name,
                 function,
+                strict,
             })
         }
         _ => bail!(
@@ -441,17 +443,137 @@ fn module_display_name(path: &[u8]) -> String {
     String::from_utf8_lossy(paths::base_name(path)).into_owned()
 }
 
+fn emit_wasm_event(
+    ev: &Evaluator,
+    module: &str,
+    function: &str,
+    hit: &str,
+    elapsed_ns: u64,
+    pos: Pos,
+) {
+    if let Some(mut rec) = ev.session().events.rec(Group::Wasm, "wasm-call") {
+        let at = ev.describe_pos(pos);
+        rec.set("module", module)
+            .set("function", function)
+            .set("hit", hit)
+            .set("duration_us", elapsed_ns / 1000)
+            .set("at", at.as_str());
+    }
+}
+
 pub fn wasm_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    let want_time = ev.session().settings().stats >= 1 || ev.session().events.on(Group::Wasm);
+    let t0 = want_time.then(Instant::now);
     let call = load_call_spec(ev, args[0], pos)?;
+    let memo = ev.wasm_memo.clone();
+    memo.calls.fetch_add(1, Ordering::Relaxed);
+    let result = call_memoized(ev, &memo, &call, args[1], pos);
+    if let Some(start) = t0 {
+        let ns = start.elapsed().as_nanos() as u64;
+        memo.exec_ns.fetch_add(ns, Ordering::Relaxed);
+        // a helper told to stop did not fail: it has no call to account for
+        let hit = match &result {
+            Ok((_, hit)) => Some(*hit),
+            Err(e) if e.kind == ErrorKind::Cancelled => None,
+            Err(_) => Some("error"),
+        };
+        if let Some(hit) = hit {
+            emit_wasm_event(ev, &call.name, &call.function, hit, ns, pos);
+        }
+    }
+    result.map(|(word, _)| word)
+}
+
+/// The result of `call` on `arg`, from the memo when an entry still holds,
+/// and how it was found: `"memory"`, `"disk"` or `"miss"`.
+fn call_memoized(
+    ev: &mut Evaluator,
+    memo: &WasmMemo,
+    call: &LoadedCall,
+    arg: Word,
+    pos: Pos,
+) -> EvalResult<(Word, &'static str)> {
+    // Unless `strict = true` is set, do not force lazy thunks to build a
+    // strict memo key: already-forced arguments use strict lookup, and lazy
+    // arguments fall back to observed-path lookup.
+    let arg_cbor = if call.strict {
+        // all of it, even past a part with no CBOR form such as a function
+        let arg = ev.force_deep(arg)?;
+        cbor::try_encode_strict(ev, arg)?
+    } else {
+        cbor::try_encode_forced(ev, arg)
+    };
+    let hash = call.compiled.hash;
+    let strict_key = arg_cbor.map(|c| memo::strict_key(&hash, &call.function, &c));
+    let hit = match &strict_key {
+        Some(key) => memo.lookup_strict(ev, key, pos)?,
+        None => memo.lookup_lazy(ev, hash, &call.function, arg, pos)?,
+    };
+    if let Some(hit) = hit {
+        return Ok((hit.word, if hit.from_disk { "disk" } else { "memory" }));
+    }
+
+    memo.cache_misses.fetch_add(1, Ordering::Relaxed);
+    let track_lazy = strict_key.is_none();
     // forced outside `run_pinned`, so evaluating the result can park and fan out
-    execute(ev, &call.compiled, &call.name, &call.function, args[1], pos)
-        .and_then(|w| ev.force(w))
+    let (val, mut meta) = execute(ev, call, arg, track_lazy, pos)
+        .and_then(|(w, meta)| Ok((ev.force(w)?, meta)))
         .map_err(|mut e| {
             if e.kind != ErrorKind::Cancelled {
                 e.add_trace(pos, "while executing a Wasm module");
             }
             e
-        })
+        })?;
+    if meta.impure {
+        return Ok((val, "miss"));
+    }
+    let Some(result_cbor) = cbor::try_encode_forced(ev, val) else {
+        return Ok((val, "miss"));
+    };
+    if let Some(key) = strict_key {
+        memo.store_strict(ev, key, meta.reads, val, &result_cbor);
+    } else if meta.record_lazy {
+        if let Some(path) = meta.return_origin.take() {
+            // the call forced its result only to the outermost constructor
+            meta.guards.push(LazyGuard::Leaf {
+                path,
+                cbor: result_cbor.clone(),
+                forced: Forced::Top,
+            });
+        }
+        if let Some(guards) = memo::with_presence(meta.guards, meta.present) {
+            memo.store_lazy(
+                ev,
+                hash,
+                &call.function,
+                LazyMemoEntry::new(guards, meta.reads, val, result_cbor),
+                pos,
+            );
+        }
+    }
+    Ok((val, "miss"))
+}
+
+/// What a call did that decides whether and how its result is memoized.
+#[derive(Default)]
+struct CallMeta {
+    reads: Vec<Obs>,
+    guards: Vec<LazyGuard>,
+    /// The call applied a function, warned, or read what no observation
+    /// vouches for: its result is not memoized.
+    impure: bool,
+    record_lazy: bool,
+    return_origin: Option<Vec<AccessStep>>,
+    /// Attributes found by `get_attr` on a tracked value, which guard the
+    /// result unless a later guard's path goes through them.
+    present: Vec<(Vec<AccessStep>, String)>,
+}
+
+/// How a value was reached from the root argument, for lazy guards.
+enum Origin {
+    Root,
+    /// The parent value and the step taken from it.
+    Child(ValueId, AccessStep),
 }
 
 struct HostState {
@@ -463,19 +585,24 @@ struct HostState {
     function_name: Option<String>,
     /// Index 0 holds `Word::EMPTY` so `ValueId` 0 marks an absent value.
     values: Vec<Word>,
+    /// Where each value came from, while lazy guards are recorded.
+    origins: Vec<Option<Origin>>,
+    /// A strict memo key covers the argument, so only reads guard the result.
+    strict: bool,
     memory: Option<Memory>,
     alloc_fn: Option<TypedFunc<(i32, i32), i32>>,
     host_error: Option<Box<Error>>,
     /// The entries of the last attrset `copy_attrset` or `copy_attrname`
     /// indexed, in bytewise name order.
     attr_order: Option<(ValueId, Vec<&'static Attr>)>,
+    meta: CallMeta,
     /// Bytes charged against `MAX_WASM_HOST_BYTES`.
     host_bytes: usize,
     limits: StoreLimits,
 }
 
 impl HostState {
-    fn new(ev: NonNull<Evaluator>, pos: Pos, module_name: String) -> Self {
+    fn new(ev: NonNull<Evaluator>, pos: Pos, module_name: String, record_lazy: bool) -> Self {
         let limits = StoreLimitsBuilder::new()
             .memory_size(MAX_WASM_MEMORY_BYTES)
             .table_elements(MAX_WASM_TABLE_ELEMENTS)
@@ -483,16 +610,24 @@ impl HostState {
             .tables(MAX_WASM_TABLES)
             .trap_on_grow_failure(true)
             .build();
+        let mut values = Vec::with_capacity(64);
+        values.push(Word::EMPTY);
         Self {
             ev,
             pos,
             module_name,
             function_name: None,
-            values: vec![Word::EMPTY],
+            values,
+            origins: if record_lazy { vec![None] } else { Vec::new() },
+            strict: !record_lazy,
             memory: None,
             alloc_fn: None,
             host_error: None,
             attr_order: None,
+            meta: CallMeta {
+                record_lazy,
+                ..CallMeta::default()
+            },
             host_bytes: 0,
             limits,
         }
@@ -506,7 +641,77 @@ impl HostState {
         unsafe { self.ev.as_mut() }
     }
 
-    fn add_value(&mut self, w: Word) -> EvalResult<ValueId> {
+    fn ev(&self) -> &Evaluator {
+        // SAFETY: as for `ev_mut`.
+        unsafe { self.ev.as_ref() }
+    }
+
+    /// Whether a file, directory or stat observation can still guard a
+    /// memo entry.
+    fn want_read_obs(&self) -> bool {
+        !self.meta.impure && (self.strict || self.meta.record_lazy)
+    }
+
+    /// The result depends on more than the argument and the reads.
+    fn mark_impure(&mut self) {
+        self.meta.impure = true;
+        self.disable_lazy();
+    }
+
+    fn disable_lazy(&mut self) {
+        self.meta.record_lazy = false;
+        self.meta.guards.clear();
+        self.meta.present.clear();
+        self.origins.clear();
+    }
+
+    fn push_guard(&mut self, guard: LazyGuard) {
+        if !self.meta.record_lazy {
+            return;
+        }
+        if self.meta.guards.len() >= MAX_LAZY_GUARDS {
+            self.disable_lazy();
+            return;
+        }
+        self.meta.guards.push(guard);
+    }
+
+    fn has_origin(&self, id: ValueId) -> bool {
+        self.origins.get(id as usize).is_some_and(Option::is_some)
+    }
+
+    /// The path from the root argument to `id`, if it was reached from it.
+    fn origin_path(&self, id: ValueId) -> Option<Vec<AccessStep>> {
+        let mut steps = Vec::new();
+        let mut cur = id;
+        loop {
+            match self.origins.get(cur as usize)?.as_ref()? {
+                Origin::Root => break,
+                Origin::Child(parent, step) => {
+                    steps.push(step.clone());
+                    cur = *parent;
+                }
+            }
+        }
+        steps.reverse();
+        Some(steps)
+    }
+
+    /// Guards the call on `w`, the value of `id`, if it came from the root
+    /// argument, which the call forced as far as `forced` says. A value with
+    /// no canonical CBOR, such as an unforced thunk, ends lazy tracking.
+    fn record_leaf_guard(&mut self, id: ValueId, w: Word, forced: Forced) {
+        if !self.has_origin(id) {
+            return;
+        }
+        let encoded = cbor::try_encode_forced(self.ev(), w);
+        match (encoded, self.origin_path(id)) {
+            (Some(cbor), Some(path)) => self.push_guard(LazyGuard::Leaf { path, cbor, forced }),
+            _ => self.disable_lazy(),
+        }
+    }
+
+    fn add_value_with_origin(&mut self, w: Word, origin: Option<Origin>) -> EvalResult<ValueId> {
         if self.values.len() >= MAX_WASM_VALUES {
             bail!(
                 ErrorKind::Eval,
@@ -517,7 +722,14 @@ impl HostState {
         }
         let id = self.values.len() as ValueId;
         self.values.push(w);
+        if self.meta.record_lazy {
+            self.origins.push(origin);
+        }
         Ok(id)
+    }
+
+    fn add_value(&mut self, w: Word) -> EvalResult<ValueId> {
+        self.add_value_with_origin(w, None)
     }
 
     /// Counts `bytes` of Nix values about to be built for the guest.
@@ -597,8 +809,12 @@ fn new_store(
     ev: NonNull<Evaluator>,
     pos: Pos,
     module_name: &str,
+    record_lazy: bool,
 ) -> EvalResult<Store<HostState>> {
-    let mut store = Store::new(engine, HostState::new(ev, pos, module_name.to_string()));
+    let mut store = Store::new(
+        engine,
+        HostState::new(ev, pos, module_name.to_string(), record_lazy),
+    );
     store.limiter(|state| &mut state.limits);
     store
         .set_fuel(MAX_WASM_FUEL)
@@ -639,27 +855,30 @@ fn typed_export<P: WasmParams, R: WasmResults>(
         })
 }
 
-/// Runs `function_name` on `arg` and returns its result unforced. The
-/// `Store`, and with it every pointer to `ev`, is gone when this returns.
+/// Runs `call` on `arg` and returns its result unforced. The `Store`, and
+/// with it every pointer to `ev`, is gone when this returns.
 fn execute(
     ev: &mut Evaluator,
-    compiled: &CompiledModule,
-    module_name: &str,
-    function_name: &str,
+    call: &LoadedCall,
     arg: Word,
+    record_lazy: bool,
     pos: Pos,
-) -> EvalResult<Word> {
+) -> EvalResult<(Word, CallMeta)> {
+    let module_name = call.name.as_str();
+    let function_name = call.function.as_str();
+    let pre = &call.compiled.pre;
     parallel::run_pinned(ev, |ev| {
         let session = ev.session().clone();
         let ev_ptr = NonNull::from(&mut *ev);
-        let mut store = new_store(compiled.pre.module().engine(), ev_ptr, pos, module_name)?;
-        let instantiated = match compiled.pre.instantiate(&mut store) {
+        let mut store = new_store(pre.module().engine(), ev_ptr, pos, module_name, record_lazy)?;
+        let instantiated = match pre.instantiate(&mut store) {
             // allocation fails before any guest code runs, so this is a clean retry
             Err(e) if e.is::<PoolConcurrencyLimitError>() => {
-                let pre = session
-                    .wasm
-                    .on_demand_module(&session, compiled, module_name, pos)?;
-                store = new_store(pre.module().engine(), ev_ptr, pos, module_name)?;
+                let pre =
+                    session
+                        .wasm
+                        .on_demand_module(&session, &call.compiled, module_name, pos)?;
+                store = new_store(pre.module().engine(), ev_ptr, pos, module_name, record_lazy)?;
                 pre.instantiate(&mut store)
             }
             other => other,
@@ -719,7 +938,9 @@ fn execute(
             );
         };
 
-        let arg_id = store.data_mut().add_value(arg)?;
+        let arg_id = store
+            .data_mut()
+            .add_value_with_origin(arg, Some(Origin::Root))?;
         store.data_mut().function_name = Some(function_name.to_string());
 
         let ret_raw = entry.call(&mut store, arg_id.cast_signed()).map_err(|e| {
@@ -730,7 +951,13 @@ fn execute(
             )
         })?;
 
-        store.data().get_value(ret_raw.cast_unsigned())
+        let ret_id = ret_raw.cast_unsigned();
+        let ret = store.data().get_value(ret_id)?;
+        let state = store.data_mut();
+        let return_origin = state.origin_path(ret_id);
+        let mut meta = mem::take(&mut state.meta);
+        meta.return_origin = return_origin;
+        Ok((ret, meta))
     })
 }
 
@@ -823,7 +1050,7 @@ fn with_guest_bytes_and_state<R>(
     f(&data[range], state)
 }
 
-/// The values of the `count` `ValueId`s at `ptr`.
+/// The values of the `count` `ValueId`s at `ptr`, each guarded as a leaf.
 fn read_value_ids(
     caller: &mut Caller<'_, HostState>,
     ptr: u32,
@@ -839,7 +1066,13 @@ fn read_value_ids(
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|chunk| state.get_value(u32::from_le_bytes(*chunk)))
+        .map(|chunk| {
+            let id = u32::from_le_bytes(*chunk);
+            let w = state.get_value(id)?;
+            // passed on unread, into a list or a call
+            state.record_leaf_guard(id, w, Forced::Not);
+            Ok(w)
+        })
         .collect()
 }
 
@@ -906,6 +1139,35 @@ fn copy_into_guest(
     Ok(total)
 }
 
+/// Copies `bytes` into a new guest allocation; the packed pointer and length.
+fn alloc_copy_into_guest(
+    caller: &mut Caller<'_, HostState>,
+    bytes: &[u8],
+    what: &str,
+) -> EvalResult<i64> {
+    let total = guest_len(bytes, what, caller.data().pos)?;
+    let ptr = alloc_in_guest(caller, total, 1)?;
+    guest_slice_mut(caller, ptr, bytes.len())?.copy_from_slice(bytes);
+    Ok(pack_ptr_len(ptr, total))
+}
+
+/// Copies `bytes` into the guest buffer at `ptr` when it holds them, else
+/// into a new allocation; the packed pointer and length.
+fn write_or_alloc_guest(
+    caller: &mut Caller<'_, HostState>,
+    bytes: &[u8],
+    ptr: u32,
+    len: u32,
+    what: &str,
+) -> EvalResult<i64> {
+    let total = copy_into_guest(caller, bytes, ptr, len, what)?;
+    if total <= len {
+        Ok(pack_ptr_len(ptr, total))
+    } else {
+        alloc_copy_into_guest(caller, bytes, what)
+    }
+}
+
 fn pack_ptr_len(ptr: u32, len: u32) -> i64 {
     ((u64::from(len) << 32) | u64::from(ptr)).cast_signed()
 }
@@ -951,6 +1213,10 @@ fn register_host_functions(linker: &mut Linker<HostState>) -> wasmtime::Result<(
         "make_app" => host_make_app(fun_id: u32, ptr: u32, len: u32) -> u32,
         "read_file" => host_read_file(path_id: u32, ptr: u32, len: u32) -> u32,
         "read_file_v2" => host_read_file_v2(path_id: u32) -> i64,
+        "read_dir" => host_read_dir(path_id: u32) -> u32,
+        "path_exists" => host_path_exists(path_id: u32) -> i32,
+        "from_cbor" => host_from_cbor(ptr: u32, len: u32) -> u32,
+        "to_cbor" => host_to_cbor(id: u32, ptr: u32, len: u32) -> i64,
     );
     Ok(())
 }
@@ -965,6 +1231,7 @@ fn host_warn(caller: &mut Caller<'_, HostState>, ptr: u32, len: u32) -> EvalResu
     if parallel::journal(caller.data_mut().ev_mut()) {
         bail!(ErrorKind::Cancelled, pos, "cancelled");
     }
+    caller.data_mut().mark_impure();
     let msg = String::from_utf8_lossy(guest_slice(caller, ptr, len as usize)?).into_owned();
     let line = match &caller.data().function_name {
         Some(f) => format!(
@@ -986,7 +1253,17 @@ fn host_warn(caller: &mut Caller<'_, HostState>, ptr: u32, len: u32) -> EvalResu
 fn host_get_type(caller: &mut Caller<'_, HostState>, id: ValueId) -> EvalResult<u32> {
     let w = caller.data().get_value(id)?;
     let forced = caller.data_mut().ev_mut().force(w)?;
-    Ok(match forced.value_type() {
+    let ty = forced.value_type();
+    match ty {
+        ValueType::Attrs | ValueType::List | ValueType::Function => {
+            // a type alone does not guard a container's contents
+            if caller.data().has_origin(id) {
+                caller.data_mut().disable_lazy();
+            }
+        }
+        _ => caller.data_mut().record_leaf_guard(id, forced, Forced::Top),
+    }
+    Ok(match ty {
         ValueType::Int => 1,
         ValueType::Float => 2,
         ValueType::Bool => 3,
@@ -1007,10 +1284,11 @@ fn host_make_int(caller: &mut Caller<'_, HostState>, n: i64) -> EvalResult<Value
 fn host_get_int(caller: &mut Caller<'_, HostState>, id: ValueId) -> EvalResult<i64> {
     let w = caller.data().get_value(id)?;
     let pos = caller.data().pos;
-    caller
-        .data_mut()
-        .ev_mut()
-        .force_int(w, pos, "while evaluating a value from Wasm")
+    let ev = caller.data_mut().ev_mut();
+    let forced = ev.force(w)?;
+    let n = ev.force_int(forced, pos, "while evaluating a value from Wasm")?;
+    caller.data_mut().record_leaf_guard(id, forced, Forced::Top);
+    Ok(n)
 }
 
 fn host_make_float(caller: &mut Caller<'_, HostState>, x: f64) -> EvalResult<ValueId> {
@@ -1022,10 +1300,10 @@ fn host_make_float(caller: &mut Caller<'_, HostState>, x: f64) -> EvalResult<Val
 fn host_get_float(caller: &mut Caller<'_, HostState>, id: ValueId) -> EvalResult<f64> {
     let w = caller.data().get_value(id)?;
     let pos = caller.data().pos;
-    let x = caller
-        .data_mut()
-        .ev_mut()
-        .force_float(w, pos, "while evaluating a value from Wasm")?;
+    let ev = caller.data_mut().ev_mut();
+    let forced = ev.force(w)?;
+    let x = ev.force_float(forced, pos, "while evaluating a value from Wasm")?;
+    caller.data_mut().record_leaf_guard(id, forced, Forced::Top);
     Ok(if x.is_nan() { f64::NAN } else { x })
 }
 
@@ -1052,11 +1330,10 @@ fn host_copy_string(
 ) -> EvalResult<u32> {
     let w = caller.data().get_value(id)?;
     let pos = caller.data().pos;
-    let s =
-        caller
-            .data_mut()
-            .ev_mut()
-            .force_string(w, pos, "while evaluating a value from Wasm")?;
+    let ev = caller.data_mut().ev_mut();
+    let forced = ev.force(w)?;
+    let s = ev.force_string(forced, pos, "while evaluating a value from Wasm")?;
+    caller.data_mut().record_leaf_guard(id, forced, Forced::Top);
     copy_into_guest(caller, s.bytes, ptr, max_len, "string")
 }
 
@@ -1072,6 +1349,9 @@ fn host_make_path(
     let Value::Path(base) = forced.view() else {
         bail!(ErrorKind::Type, pos, "make_path expects a path value");
     };
+    caller
+        .data_mut()
+        .record_leaf_guard(base_id, forced, Forced::Top);
     let base_bytes = base.path;
     caller
         .data_mut()
@@ -1110,6 +1390,7 @@ fn host_copy_path(
     let Value::Path(p) = forced.view() else {
         bail!(ErrorKind::Type, pos, "copy_path expects a path value");
     };
+    caller.data_mut().record_leaf_guard(id, forced, Forced::Top);
     copy_into_guest(caller, p.path, ptr, max_len, "path")
 }
 
@@ -1120,10 +1401,10 @@ fn host_make_bool(caller: &mut Caller<'_, HostState>, b: i32) -> EvalResult<Valu
 fn host_get_bool(caller: &mut Caller<'_, HostState>, id: ValueId) -> EvalResult<i32> {
     let w = caller.data().get_value(id)?;
     let pos = caller.data().pos;
-    let b = caller
-        .data_mut()
-        .ev_mut()
-        .force_bool(w, pos, "while evaluating a value from Wasm")?;
+    let ev = caller.data_mut().ev_mut();
+    let forced = ev.force(w)?;
+    let b = ev.force_bool(forced, pos, "while evaluating a value from Wasm")?;
+    caller.data_mut().record_leaf_guard(id, forced, Forced::Top);
     Ok(i32::from(b))
 }
 
@@ -1150,13 +1431,26 @@ fn host_copy_list(
         .ev_mut()
         .force_list(w, pos, "while getting a list from Wasm")?;
     let count = list.len;
+    if let Some(path) = caller.data().origin_path(id) {
+        caller
+            .data_mut()
+            .push_guard(LazyGuard::ListLen { path, len: count });
+    }
     if count <= max_len {
         let mem = guest_memory(caller)?;
         let (data, state) = mem.data_and_store_mut(&mut *caller);
         let range = guest_array(data.len(), ptr, count, 4, pos)?;
         let dst = &mut data[range];
-        for (slot, cell) in dst.as_chunks_mut::<4>().0.iter_mut().zip(list.cells()) {
-            let val_id = state.add_value(cell.get())?;
+        let tracked = state.has_origin(id);
+        for (i, (slot, cell)) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(list.cells())
+            .enumerate()
+        {
+            let origin = tracked.then_some(Origin::Child(id, AccessStep::Index(i as u32)));
+            let val_id = state.add_value_with_origin(cell.get(), origin)?;
             *slot = val_id.to_le_bytes();
         }
     }
@@ -1191,6 +1485,8 @@ fn host_make_attrset(
         }
         let val = state.get_value(val_id)?;
         state.charge(name.len())?;
+        // passed on unread, into the new attrset
+        state.record_leaf_guard(val_id, val, Forced::Not);
         let sym = state.ev_mut().sym(name);
         entries.push((sym, Pos::NONE, val));
     }
@@ -1218,6 +1514,7 @@ fn host_copy_attrset(
     ptr: u32,
     max_len: u32,
 ) -> EvalResult<u32> {
+    caller.data_mut().disable_lazy();
     let w = caller.data().get_value(id)?;
     let pos = caller.data().pos;
     let attrs =
@@ -1262,6 +1559,7 @@ fn host_copy_attrname(
     ptr: u32,
     len: u32,
 ) -> EvalResult<()> {
+    caller.data_mut().disable_lazy();
     let w = caller.data().get_value(id)?;
     let pos = caller.data().pos;
     let attrs =
@@ -1301,6 +1599,7 @@ fn host_get_attrset(
     ptr: u32,
     len: u32,
 ) -> EvalResult<i64> {
+    caller.data_mut().disable_lazy();
     let pos = caller.data().pos;
     if !ptr.is_multiple_of(4) {
         bail!(
@@ -1383,12 +1682,39 @@ fn host_get_attr(
             .ev_mut()
             .force_attrs(w, pos, "while getting an attribute from Wasm")?;
     with_guest_bytes_and_state(caller, ptr, len as usize, |name, state| {
-        let Some(sym) = state.ev_mut().interner.get(name) else {
-            return Ok(0);
+        let found = state
+            .ev_mut()
+            .interner
+            .get_cached(name)
+            .and_then(|sym| attrs.get(sym));
+        // a step from a tracked value names the attribute, which must be UTF-8
+        let step = match state.has_origin(id).then(|| from_utf8(name)) {
+            Some(Ok(s)) => Some(s.to_string()),
+            Some(Err(_)) => {
+                state.disable_lazy();
+                None
+            }
+            None => None,
         };
-        match attrs.get(sym) {
-            Some(attr) => state.add_value(attr.cell.get()),
-            None => Ok(0),
+        match found {
+            Some(attr) => {
+                // the guest may test the result for 0 without reading it
+                if let Some(name) = &step
+                    && let Some(path) = state.origin_path(id)
+                {
+                    state.meta.present.push((path, name.clone()));
+                }
+                let origin = step.map(|s| Origin::Child(id, AccessStep::Attr(s)));
+                state.add_value_with_origin(attr.cell.get(), origin)
+            }
+            None => {
+                if let Some(name) = step
+                    && let Some(path) = state.origin_path(id)
+                {
+                    state.push_guard(LazyGuard::AttrAbsent { path, name });
+                }
+                Ok(0)
+            }
         }
     })
 }
@@ -1399,6 +1725,7 @@ fn host_call_function(
     ptr: u32,
     len: u32,
 ) -> EvalResult<ValueId> {
+    caller.data_mut().mark_impure();
     let pos = caller.data().pos;
     let fun_w = caller.data().get_value(fun_id)?;
     let args = read_value_ids(caller, ptr, len)?;
@@ -1414,6 +1741,7 @@ fn host_make_app(
     ptr: u32,
     len: u32,
 ) -> EvalResult<ValueId> {
+    caller.data_mut().mark_impure();
     if len == 0 {
         return Ok(fun_id);
     }
@@ -1430,13 +1758,52 @@ fn host_make_app(
     state.add_value(app)
 }
 
-/// The bytes of the file `path_id` names, read like `builtins.readFile`.
+/// The forced path argument `path_id`, guarded as a leaf, and whether its
+/// observation can still guard a memo entry.
+fn force_tracked_path(
+    caller: &mut Caller<'_, HostState>,
+    path_id: ValueId,
+) -> EvalResult<(Word, bool)> {
+    let path_w = caller.data().get_value(path_id)?;
+    let forced = caller.data_mut().ev_mut().force(path_w)?;
+    caller
+        .data_mut()
+        .record_leaf_guard(path_id, forced, Forced::Top);
+    let want_obs = caller.data().want_read_obs();
+    if want_obs && let Value::Path(p) = forced.view() {
+        // in a pure evaluation the read goes where iets resolved the path's
+        // links, and the observation names the end of that walk: the walk
+        // itself guards the entry too, so a link that moves is a miss
+        caller.data_mut().meta.reads.push(Obs::Canon {
+            path: p.path.to_vec(),
+            target: trace::canon_target(p.path),
+        });
+    }
+    Ok((forced, want_obs))
+}
+
+/// The bytes of the file `path_id` names, read like `builtins.readFile`,
+/// and its `File` observation for the memo.
 fn read_guest_file(caller: &mut Caller<'_, HostState>, path_id: ValueId) -> EvalResult<Vec<u8>> {
     let pos = caller.data().pos;
-    let path_w = caller.data().get_value(path_id)?;
+    let (path_w, want_obs) = force_tracked_path(caller, path_id)?;
     let ev = caller.data_mut().ev_mut();
     let (at, shown, _) = paths::realise_file(ev, path_w, pos)?;
-    paths::read_file_bytes(ev, &at, &shown, pos)
+    // stat before the read: a change in between leaves a stale stat, which
+    // validation rehashes, never a stat that vouches for bytes not read
+    let disk = want_obs.then(|| at.disk_file_meta()).flatten();
+    let bytes = paths::read_file_bytes(ev, &at, &shown, pos)?;
+    if let Some((p, meta)) = disk {
+        let state = caller.data_mut();
+        if bytes.len() as u64 == meta.len() {
+            let obs = trace::file_obs(&sys::from_native(&p), &meta, trace::sha256(&bytes));
+            state.meta.reads.push(obs);
+        } else {
+            // a stream such as procfs, which no observation vouches for
+            state.mark_impure();
+        }
+    }
+    Ok(bytes)
 }
 
 fn host_read_file(
@@ -1451,9 +1818,116 @@ fn host_read_file(
 
 fn host_read_file_v2(caller: &mut Caller<'_, HostState>, path_id: ValueId) -> EvalResult<i64> {
     let bytes = read_guest_file(caller, path_id)?;
-    let total = guest_len(&bytes, "file", caller.data().pos)?;
-    let ptr = alloc_in_guest(caller, total, 1)?;
-    let dst = guest_slice_mut(caller, ptr, bytes.len())?;
-    dst.copy_from_slice(&bytes);
-    Ok(pack_ptr_len(ptr, total))
+    alloc_copy_into_guest(caller, &bytes, "file")
+}
+
+fn host_read_dir(caller: &mut Caller<'_, HostState>, path_id: ValueId) -> EvalResult<ValueId> {
+    let pos = caller.data().pos;
+    let (path_w, want_obs) = force_tracked_path(caller, path_id)?;
+    let (attrs, obs) = paths::read_dir_attrs(caller.data_mut().ev_mut(), path_w, want_obs, pos)?;
+    let state = caller.data_mut();
+    state.meta.reads.extend(obs);
+    state.add_value(attrs)
+}
+
+fn host_path_exists(caller: &mut Caller<'_, HostState>, path_id: ValueId) -> EvalResult<i32> {
+    let pos = caller.data().pos;
+    let (path_w, want_obs) = force_tracked_path(caller, path_id)?;
+    let found = paths::path_exists_with_obs(caller.data_mut().ev_mut(), path_w, want_obs, pos)?;
+    let state = caller.data_mut();
+    let exists = match found {
+        Some((exists, obs)) => {
+            state.meta.reads.extend(obs);
+            exists
+        }
+        // pure evaluation denied the path: no observation stands for that
+        None => {
+            state.mark_impure();
+            false
+        }
+    };
+    Ok(i32::from(exists))
+}
+
+fn host_from_cbor(caller: &mut Caller<'_, HostState>, ptr: u32, len: u32) -> EvalResult<ValueId> {
+    caller.data_mut().charge(len as usize)?;
+    with_guest_bytes_and_state(caller, ptr, len as usize, |bytes, state| {
+        let pos = state.pos;
+        let w = cbor::decode_word(state.ev_mut(), bytes, pos)?;
+        state.add_value(w)
+    })
+}
+
+fn host_to_cbor(
+    caller: &mut Caller<'_, HostState>,
+    id: ValueId,
+    ptr: u32,
+    len: u32,
+) -> EvalResult<i64> {
+    let pos = caller.data().pos;
+    let w = caller.data().get_value(id)?;
+    let encoded = cbor::encode_word(caller.data_mut().ev_mut(), w, pos)?;
+    if let Some(path) = caller.data().origin_path(id) {
+        caller.data_mut().push_guard(LazyGuard::Leaf {
+            path,
+            cbor: encoded.clone(),
+            forced: Forced::Deep,
+        });
+    }
+    write_or_alloc_guest(caller, &encoded, ptr, len, "CBOR payload")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval::Evaluator;
+    use crate::runtime::{Value, Word};
+
+    fn attr(ev: &mut Evaluator, set: Word, name: &[u8]) -> Word {
+        let set = ev.force(set).expect("force");
+        let Value::Attrs(a) = set.view() else {
+            panic!("not an attrset");
+        };
+        let sym = ev.sym(name);
+        a.get(sym).expect("attribute").cell.get()
+    }
+
+    /// A value the guest only passes on is not forced to check an entry,
+    /// since a fresh call would leave it alone.
+    #[test]
+    fn a_passed_value_is_not_forced_to_check_an_entry() {
+        let wat = r#"(module
+  (import "env" "get_attr" (func $get (param i32 i32 i32) (result i32)))
+  (import "env" "copy_list" (func $copy (param i32 i32 i32) (result i32)))
+  (import "env" "make_list" (func $list (param i32 i32) (result i32)))
+  (import "env" "make_int" (func $mk (param i64) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "xs")
+  (func (export "f") (param $a i32) (result i32)
+    (drop (call $copy (call $get (local.get $a) (i32.const 0) (i32.const 2))
+      (i32.const 16) (i32.const 4)))
+    (drop (call $list (i32.const 16) (i32.const 1)))
+    (call $mk (i64.const 1))))"#;
+        let expr = format!(
+            r#"let
+              f = builtins.wasm {{ wat = {}; function = "f"; }};
+              mk = n: {{ xs = [ (builtins.trace "unused" n) ]; z = throw "z"; }};
+              arg = mk 7;
+            in {{ r1 = f {{ xs = [ 7 ]; z = throw "z"; }}; r2 = f arg; inherit arg; }}"#,
+            serde_json::to_string(wat).unwrap()
+        );
+        let mut ev = Evaluator::new();
+        let top = ev.eval_string(&expr, b"/").expect("eval");
+        for r in [&b"r1"[..], b"r2"] {
+            let w = attr(&mut ev, top, r);
+            let w = ev.force(w).expect("call");
+            assert!(matches!(w.view(), Value::Int(1)));
+        }
+        let arg = attr(&mut ev, top, b"arg");
+        let xs = attr(&mut ev, arg, b"xs");
+        let xs = ev.force(xs).expect("force");
+        let Value::List(list) = xs.view() else {
+            panic!("not a list");
+        };
+        assert!(list.cells()[0].get().peek_forced().is_none());
+    }
 }

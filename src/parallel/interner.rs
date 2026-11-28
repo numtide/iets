@@ -225,18 +225,27 @@ impl Interner {
 
     fn intern_cached(&mut self, name: &[u8]) -> Sym {
         let hash = hash_bytes(name);
-        let slot = (hash as usize) & (CACHE - 1);
-        let e = &self.cache[slot];
-        if e.hash == hash && e.name == name {
-            return e.sym;
+        if let Some(sym) = self.probe(hash, name) {
+            return sym;
         }
         let (leaked, sym) = self.intern_shared(name, hash);
-        self.cache[slot] = CacheEntry {
-            hash,
-            name: leaked,
-            sym,
-        };
+        self.fill(hash, leaked, sym);
         sym
+    }
+
+    /// The symbol this handle's L1 cache holds for `name`. A handle without
+    /// a cache holds none.
+    #[inline]
+    fn probe(&self, hash: u64, name: &[u8]) -> Option<Sym> {
+        let e = self.cache.get((hash as usize) & (CACHE - 1))?;
+        (e.hash == hash && e.name == name).then_some(e.sym)
+    }
+
+    #[inline]
+    fn fill(&mut self, hash: u64, name: &'static [u8], sym: Sym) {
+        if let Some(e) = self.cache.get_mut((hash as usize) & (CACHE - 1)) {
+            *e = CacheEntry { hash, name, sym };
+        }
     }
 
     fn intern_shared(&self, name: &[u8], hash: u64) -> (&'static [u8], Sym) {
@@ -271,11 +280,21 @@ impl Interner {
     /// A lookup that does not intern: a name no source mentioned has no
     /// symbol (`api::value`).
     pub fn get(&self, name: &[u8]) -> Option<Sym> {
-        self.shard(hash_bytes(name))
-            .read()
-            .unwrap()
-            .get(name)
-            .copied()
+        let hash = hash_bytes(name);
+        self.probe(hash, name)
+            .or_else(|| self.shard(hash).read().unwrap().get(name).copied())
+    }
+
+    /// Like [`Interner::get`], and populates this handle's L1 cache on a shard
+    /// hit so repeated lookups avoid shard locking without interning absent names.
+    pub fn get_cached(&mut self, name: &[u8]) -> Option<Sym> {
+        let hash = hash_bytes(name);
+        if let Some(sym) = self.probe(hash, name) {
+            return Some(sym);
+        }
+        let (&leaked, &sym) = self.shard(hash).read().unwrap().get_key_value(name)?;
+        self.fill(hash, leaked, sym);
+        Some(sym)
     }
 
     pub fn name(&self, s: Sym) -> &'static [u8] {
@@ -392,5 +411,18 @@ mod tests {
             }
         }
         assert_eq!(i.len(), 3000);
+    }
+
+    #[test]
+    fn get_cached_uses_l1_cache_without_interning_missing_names() {
+        let mut a = Interner::new();
+        let sym = a.intern(b"present");
+        let mut b = a.clone();
+        assert_eq!(b.get_cached(b"absent"), None);
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.get_cached(b"present"), Some(sym));
+        assert_eq!(b.get(b"present"), Some(sym));
+        assert_eq!(b.get_cached(b"present"), Some(sym));
+        assert_eq!(a.len(), 1);
     }
 }

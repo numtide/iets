@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{fs, thread};
 
 use super::{
-    Digest32, DirBuf, Kind, Obs, cmd_hash, ctime_ns, dir_hash, env_hash, file_obs, hash_to_digest,
-    link_target, mtime_ns, run_query, stat_metadata, tree_fingerprint_with, tree_rehash_with,
+    Digest32, DirBuf, Kind, Obs, canon_target, cmd_hash, ctime_ns, dir_hash, env_hash, file_obs,
+    hash_to_digest, link_target, mtime_ns, run_query, stat_metadata, tree_fingerprint_with,
+    tree_rehash_with,
 };
 #[cfg(test)]
 use super::{dir_listing_hash, read_dir_kinds};
@@ -215,10 +216,7 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
             })
         }
         Obs::Canon { path, target } => {
-            let now = sys::fs::canonicalize(&sys::native_path(path))
-                .ok()
-                .map(|p| p.as_os_str().as_bytes().to_vec());
-            if now == *target {
+            if canon_target(path) == *target {
                 Outcome::Same
             } else {
                 Outcome::Changed(format!("{} resolves to a different path", lossy(path)))
@@ -290,38 +288,45 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
     let first: Mutex<Option<(usize, String)>> = Mutex::new(None);
     let refreshes: Mutex<Vec<(usize, Obs)>> = Mutex::new(Vec::new());
     let threads = threads.clamp(1, obs.len().max(1));
-    thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(session::bind(|| {
-                let mut mine = Vec::new();
-                let mut dirs = DirBuf::default();
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
+    let seen: &[Obs] = obs;
+    let work = || {
+        let mut mine = Vec::new();
+        let mut dirs = DirBuf::default();
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= seen.len() {
+                break;
+            }
+            match check(&seen[i], &rehashed, &mut dirs) {
+                Outcome::Same => {}
+                Outcome::Refresh(o) => mine.push((i, o)),
+                Outcome::Changed(why) => {
+                    let why = scm::changed(&seen[i]).unwrap_or(why);
+                    failed.store(true, Ordering::Relaxed);
+                    let mut lowest = first.lock().unwrap();
+                    if lowest.as_ref().is_none_or(|(j, _)| i < *j) {
+                        *lowest = Some((i, why));
                     }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= obs.len() {
-                        break;
-                    }
-                    match check(&obs[i], &rehashed, &mut dirs) {
-                        Outcome::Same => {}
-                        Outcome::Refresh(o) => mine.push((i, o)),
-                        Outcome::Changed(why) => {
-                            let why = scm::changed(&obs[i]).unwrap_or(why);
-                            failed.store(true, Ordering::Relaxed);
-                            let mut lowest = first.lock().unwrap();
-                            if lowest.as_ref().is_none_or(|(j, _)| i < *j) {
-                                *lowest = Some((i, why));
-                            }
-                            drop(lowest);
-                            break;
-                        }
-                    }
+                    drop(lowest);
+                    break;
                 }
-                refreshes.lock().unwrap().extend(mine);
-            }));
+            }
         }
-    });
+        refreshes.lock().unwrap().extend(mine);
+    };
+    // one thread is the caller's: a memo hit checks a handful of entries
+    if threads == 1 {
+        work();
+    } else {
+        thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(session::bind(work));
+            }
+        });
+    }
     if failed.load(Ordering::Relaxed) {
         let why = first.into_inner().unwrap().map(|(_, w)| w);
         return Err(Mismatch(why.unwrap_or_default()));

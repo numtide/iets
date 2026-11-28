@@ -159,7 +159,7 @@ pub enum Obs {
 
 impl Obs {
     /// Identity for deduplication: kind and subject, not the observed value.
-    fn dedupe_key(&self) -> (u8, Cow<'_, [u8]>, u8) {
+    pub(crate) fn dedupe_key(&self) -> (u8, Cow<'_, [u8]>, u8) {
         match self {
             Obs::File { path, .. } => (0, Cow::Borrowed(path), 0),
             Obs::Dir { path, .. } => (1, Cow::Borrowed(path), 0),
@@ -174,6 +174,35 @@ impl Obs {
             Obs::Input { entry, .. } => (7, Cow::Borrowed(entry), 0),
         }
     }
+}
+
+/// What `path` resolves to through its links now, as an `Obs::Canon` holds it.
+pub(crate) fn canon_target(path: &[u8]) -> Option<Vec<u8>> {
+    sys::fs::canonicalize(&sys::native_path(path))
+        .ok()
+        .map(|p| p.as_os_str().as_bytes().to_vec())
+}
+
+/// `all` without exact repeats. Two observations of one subject that differ
+/// both stay: each is a constraint, and a later read does not void an
+/// earlier one.
+pub(crate) fn dedupe(all: Vec<Obs>) -> Vec<Obs> {
+    // one pass to find the subjects that repeat, and a second that encodes
+    // only those: comparing each repeat with every earlier observation was
+    // quadratic, and 80,000 of one subject took 12 s
+    let mut counts: HashMap<(u8, Cow<'_, [u8]>, u8), u32> = HashMap::with_capacity(all.len());
+    for o in &all {
+        *counts.entry(o.dedupe_key()).or_default() += 1;
+    }
+    let mut exact: HashSet<Vec<u8>> = HashSet::new();
+    let keep: Vec<bool> = all
+        .iter()
+        .map(|o| counts[&o.dedupe_key()] == 1 || exact.insert(wire::encode_obs(o)))
+        .collect();
+    all.into_iter()
+        .zip(keep)
+        .filter_map(|(o, k)| k.then_some(o))
+        .collect()
 }
 
 /// The queries of a working tree that a run may record. An entry holds the
@@ -421,22 +450,7 @@ impl Trace {
             i.readset.store(next_readset(), Ordering::Relaxed);
             mem::take(&mut *obs)
         };
-        // one pass to find the subjects that repeat, and a second that encodes
-        // only those: comparing each repeat with every earlier observation was
-        // quadratic, and 80,000 of one subject took 12 s
-        let mut counts: HashMap<(u8, Cow<'_, [u8]>, u8), u32> = HashMap::with_capacity(all.len());
-        for o in &all {
-            *counts.entry(o.dedupe_key()).or_default() += 1;
-        }
-        let mut exact: HashSet<Vec<u8>> = HashSet::new();
-        let keep: Vec<bool> = all
-            .iter()
-            .map(|o| counts[&o.dedupe_key()] == 1 || exact.insert(wire::encode_obs(o)))
-            .collect();
-        all.into_iter()
-            .zip(keep)
-            .filter_map(|(o, k)| k.then_some(o))
-            .collect()
+        dedupe(all)
     }
 
     /// A regular file whose bytes are in memory.

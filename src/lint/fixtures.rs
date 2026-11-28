@@ -20,6 +20,7 @@ fn args(name: &str, extra: Option<(&str, Level)>) -> EvalArgs {
     a.strict = true;
     a.no_tracing_cache = true;
     a.no_ir_cache = true;
+    a.no_wasm_cache = true;
     if let Ok(flags) = fs::read_to_string(dir.join(format!("{name}.flags"))) {
         let mut it = flags.split_whitespace();
         while let Some(f) = it.next() {

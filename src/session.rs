@@ -230,6 +230,7 @@ mod tests {
             input: Some(Input::Expr(expr.into())),
             no_ir_cache: true,
             no_tracing_cache: true,
+            no_wasm_cache: true,
             workers: 1,
             ..EvalArgs::new()
         };
@@ -285,6 +286,7 @@ mod tests {
                 input: Some(Input::Expr(EXPR.into())),
                 no_ir_cache: true,
                 no_tracing_cache: true,
+                no_wasm_cache: true,
                 ..EvalArgs::new()
             };
             let w = api::evaluate(ev, a).expect("evaluates");

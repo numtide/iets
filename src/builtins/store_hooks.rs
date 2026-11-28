@@ -493,6 +493,9 @@ pub(crate) struct DiskFile {
 /// or bytes in memory).
 pub(crate) type ReadWithMeta = (Vec<u8>, Option<DiskFile>);
 
+/// Directory entries returned by [`SrcPath::read_dir`].
+pub(crate) type DirEntries = Vec<(Vec<u8>, FileType)>;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     FileBuiltin,
@@ -614,18 +617,38 @@ impl SrcPath {
 
     /// `stat`, or `lstat` unless `follow`, recorded in the read set.
     pub fn stat(&self, ev: &Evaluator, follow: bool) -> io::Result<Kind> {
-        match self.at().ok_or_else(missing)? {
+        self.stat_with_obs(ev, follow, false).0
+    }
+
+    pub(crate) fn stat_with_obs(
+        &self,
+        ev: &Evaluator,
+        follow: bool,
+        want_obs: bool,
+    ) -> (io::Result<Kind>, Option<Obs>) {
+        let Some(at) = self.at() else {
+            return (Err(missing()), None);
+        };
+        match at {
             At::Disk(p) => {
                 let r = trace::stat_metadata(&os(&p), follow);
                 let kind = ev.trace().record_stat(&p, follow, &r);
-                r.map(|_| kind)
+                let obs = want_obs.then(|| Obs::Stat {
+                    path: sys::from_native(&p).into_owned(),
+                    follow,
+                    kind,
+                });
+                (r.map(|_| kind), obs)
             }
             At::Spool(tree, name) => {
                 treestore::record(ev, &tree, name);
-                let kind = tree.stat(&self.rel, follow).ok_or_else(missing)?;
-                Ok(trace::nar_kind(kind))
+                let res = tree
+                    .stat(&self.rel, follow)
+                    .map(trace::nar_kind)
+                    .ok_or_else(missing);
+                (res, None)
             }
-            At::Mem(_) => Ok(Kind::Regular),
+            At::Mem(_) => (Ok(Kind::Regular), None),
         }
     }
 
@@ -744,6 +767,15 @@ impl SrcPath {
     /// (untracked files of a git tree); the `Dir` observation keeps the full
     /// listing, the one validation can re-read.
     pub fn read_dir(&self, ev: &Evaluator) -> Result<Vec<(Vec<u8>, FileType)>, Failed> {
+        self.read_dir_with_obs(ev, false)
+            .map(|(entries, _)| entries)
+    }
+
+    pub(crate) fn read_dir_with_obs(
+        &self,
+        ev: &Evaluator,
+        want_obs: bool,
+    ) -> Result<(DirEntries, Option<Obs>), Failed> {
         let filter = self.filter();
         let notdir = || (STAT, errno::not_a_directory());
         match self.at().ok_or((STAT, enoent()))? {
@@ -751,36 +783,46 @@ impl SrcPath {
                 let rd = fs::read_dir(os(&p)).map_err(|e| ("opening directory", e))?;
                 let mut out = Vec::new();
                 let mut listing = Vec::new();
+                let record_obs = want_obs || ev.trace().is_on();
                 for e in rd {
                     let e = e.map_err(|e| ("reading directory", e))?;
                     let t = FileType::of(e.file_type().map_err(|e| (STAT, e))?);
                     let name = e.file_name().into_vec();
-                    if ev.trace().is_on() {
+                    if record_obs {
                         listing.push((name.clone(), trace::nar_kind(t)));
                     }
                     if filter.is_none_or(|accepted| accepted.contains(&e.path())) {
                         out.push((name, t));
                     }
                 }
-                if ev.trace().is_on() {
-                    ev.trace().record(Obs::Dir {
+                let obs = if record_obs {
+                    let o = Obs::Dir {
                         path: p,
                         hash: trace::dir_listing_hash(&mut listing),
-                    });
-                }
-                Ok(out)
+                    };
+                    if ev.trace().is_on() {
+                        ev.trace().record(o.clone());
+                    }
+                    want_obs.then_some(o)
+                } else {
+                    None
+                };
+                Ok((out, obs))
             }
             At::Spool(tree, name) => {
                 let entries = tree.list(&self.rel).map_err(|e| (STAT, e))?;
                 treestore::record(ev, &tree, name);
-                let Some(accepted) = filter else {
-                    return Ok(entries);
+                let out = match filter {
+                    None => entries,
+                    Some(accepted) => {
+                        let here = self.in_spool();
+                        entries
+                            .into_iter()
+                            .filter(|(n, _)| accepted.contains(&here.join(OsStr::from_bytes(n))))
+                            .collect()
+                    }
                 };
-                let here = self.in_spool();
-                Ok(entries
-                    .into_iter()
-                    .filter(|(n, _)| accepted.contains(&here.join(OsStr::from_bytes(n))))
-                    .collect())
+                Ok((out, None))
             }
             At::Mem(_) => Err(notdir()),
         }

@@ -1,8 +1,18 @@
 //! Deterministic `builtins.wasm` using the `ValueId` handle ABI without WASI.
 
 #[cfg(not(target_os = "wasi"))]
+pub mod cbor;
+#[cfg(not(target_os = "wasi"))]
+mod fifo;
+#[cfg(not(target_os = "wasi"))]
+mod memo;
+#[cfg(not(target_os = "wasi"))]
 mod runtime;
 
+#[cfg(not(target_os = "wasi"))]
+pub(crate) use memo::WasmMemo;
+#[cfg(not(target_os = "wasi"))]
+pub use memo::WasmStats;
 #[cfg(not(target_os = "wasi"))]
 pub(crate) use runtime::WasmRuntime;
 #[cfg(not(target_os = "wasi"))]

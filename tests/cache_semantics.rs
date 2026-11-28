@@ -879,6 +879,57 @@ fn flags_that_turn_the_cache_off(work: Work) {
     }
 }
 
+/// The `builtins.wasm` memo follows the cache switch, not the tracing cache:
+/// `--no-cache` and `IETS_CACHE=0` keep it in memory, and the per-cache flags
+/// leave `wasm-memo` on.
+#[rstest]
+fn the_wasm_memo_follows_the_cache_switch(work: Work) {
+    let expr = r#"(builtins.wasm {
+        wat = ''
+          (module
+            (import "env" "get_int" (func $g (param i32) (result i64)))
+            (import "env" "make_int" (func $m (param i64) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "inc") (param i32) (result i32)
+              (call $m (i64.add (call $g (local.get 0)) (i64.const 1)))))
+        '';
+        function = "inc";
+      }) 41"#;
+    let run = |dir: &str, flags: &[&str], env: &[(&str, &str)]| {
+        let o = hermetic::ok(
+            work.iets()
+                .envs(env.iter().copied())
+                .env("IETS_STATS", "1")
+                .args(["eval", "--cache-dir", dir])
+                .args(flags)
+                .args(["-E", expr]),
+        );
+        assert_eq!(stdout(&o), "42");
+        stderr(&o)
+    };
+    let cases: [(&[&str], bool); 4] = [
+        (&[], true),
+        (&["--no-tracing-cache"], true),
+        (&["--no-ir-cache"], true),
+        (&["--no-cache"], false),
+    ];
+    for (i, (flags, memo)) in cases.into_iter().enumerate() {
+        let dir = work.s(&format!("memo{i}"));
+        run(&dir, flags, &[]);
+        let got = work.path(&format!("memo{i}/wasm-memo")).exists();
+        assert_eq!(got, memo, "{flags:?}");
+    }
+    let dir = work.s("memo-off");
+    run(&dir, &[], &[("IETS_CACHE", "0")]);
+    assert!(!work.path("memo-off/wasm-memo").exists(), "IETS_CACHE=0");
+
+    // without the tracing cache, the second run is answered from the memo on disk
+    let dir = work.s("memo-hit");
+    run(&dir, &["--no-tracing-cache"], &[]);
+    let err = run(&dir, &["--no-tracing-cache"], &[]);
+    assert!(err.contains("hits=1 (disk=1)"), "{err}");
+}
+
 #[rstest]
 fn a_warm_import_preserves_the_callers_warning_order(work: Work) {
     let file = work.write("warnings.nix", "rec { zebra = /first; yak = /second; }");

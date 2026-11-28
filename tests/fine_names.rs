@@ -6,6 +6,7 @@ mod hermetic;
 use hermetic::{Iets, bin};
 use rstest::rstest;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -228,7 +229,7 @@ fn git_directory_changes_reach_negative_lookups(bin: Iets) {
     let incremental = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/incremental");
     let release = home.join("iets-incr/target/release");
     fs::create_dir_all(&release).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_iets"), release.join("iets")).unwrap();
+    symlink(env!("CARGO_BIN_EXE_iets"), release.join("iets")).unwrap();
     fs::copy(incremental.join("fcmp.awk"), home.join("incr/fcmp.awk")).unwrap();
     let changes_dir = home.join("incr/fchg");
     fs::create_dir(&changes_dir).unwrap();

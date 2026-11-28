@@ -31,6 +31,13 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         .build_transport(false)
         .compile_fds(fds)?;
 
+    let helper_fds = protox::compile(["iets_store_helper.proto"], ["proto"])?;
+    tonic_prost_build::configure()
+        .build_server(false)
+        .build_client(true)
+        .build_transport(false)
+        .compile_fds(helper_fds)?;
+
     for p in ["src", "proto", "Cargo.lock", "build.rs"] {
         println!("cargo:rerun-if-changed={p}");
     }

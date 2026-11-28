@@ -87,7 +87,7 @@ fn lookup<'a>(text: &'a str, host: &str) -> Option<(&'a str, &'a str)> {
         .map(|(_, login, password)| (login.unwrap_or(""), password.unwrap_or("")))
 }
 
-/// The whitespace-separated words of a netrc.
+/// The words of a netrc, between spaces, tabs and line breaks.
 struct Tokens<'a> {
     rest: &'a str,
     /// whether `rest` starts a line, where a `#` starts a comment
@@ -127,7 +127,9 @@ impl<'a> Iterator for Tokens<'a> {
             if trimmed.is_empty() {
                 return None;
             }
-            let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+            let end = trimmed
+                .find([' ', '\t', '\r', '\n'])
+                .unwrap_or(trimmed.len());
             let (token, rest) = trimmed.split_at(end);
             (self.rest, self.line_start) = (rest, false);
             return Some(token);
@@ -182,6 +184,15 @@ default login anonymous password guest
                     machine b.example login bob password b-secret\n";
         assert_eq!(lookup(text, "a.example"), Some(("alice", "#a-secret")));
         assert_eq!(lookup(text, "b.example"), Some(("bob", "b-secret")));
+    }
+
+    /// Words end where netrc.c's do, at a space, tab or line break: other
+    /// whitespace, such as a form feed, is part of the word.
+    #[test]
+    fn other_whitespace_is_part_of_a_word() {
+        let text = "machine a login u password p\u{c}\u{a0}\nmachine b login v password q";
+        assert_eq!(lookup(text, "a"), Some(("u", "p\u{c}\u{a0}")));
+        assert_eq!(lookup(text, "b"), Some(("v", "q")));
     }
 
     #[test]

@@ -501,15 +501,37 @@ pub fn setup_cache_more(
     cfg: &EvalConfig,
     more: &[String],
 ) -> Option<Cache> {
-    if a.no_tracing_cache || a.dump_drvs.is_some() {
+    setup_cache_with(a, subcommand, cfg, more, false, |_| false)
+}
+
+/// [`setup_cache_more`] with `extra` hashing a subcommand's own fields into
+/// the key. `extra` is true when one of them names a relative path, so the
+/// key holds the working directory too. A run under `--dump-drvs` has no
+/// cache, as a hit would write none of its files, unless `replays_dumps`:
+/// the caller writes them from the entry's tables.
+pub fn setup_cache_with(
+    a: &EvalArgs,
+    subcommand: &str,
+    cfg: &EvalConfig,
+    more: &[String],
+    replays_dumps: bool,
+    extra: impl FnOnce(&mut Key) -> bool,
+) -> Option<Cache> {
+    if a.no_tracing_cache || (a.dump_drvs.is_some() && !replays_dumps) {
         return None;
     }
-    let key = cache_key(a, subcommand, cfg, more)?;
+    let key = cache_key(a, subcommand, cfg, more, extra)?;
     let _entered = cfg.configured_session().enter();
     Cache::open(a.cache_dir.as_deref(), key, a.timings)
 }
 
-fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) -> Option<Key> {
+fn cache_key(
+    a: &EvalArgs,
+    subcommand: &str,
+    cfg: &EvalConfig,
+    more: &[String],
+    extra: impl FnOnce(&mut Key) -> bool,
+) -> Option<Key> {
     // A manually constructed session may defer reading nix.conf until a
     // builtin needs it. Looking for a cache entry must preserve that choice.
     let conf = cfg.configured_session().nix_conf.get()?;
@@ -602,6 +624,7 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     if !config::reads_built_outputs(cfg.configured_session()) {
         k.field("built-outputs", b"0");
     }
+    needs_cwd |= extra(&mut k);
     if needs_cwd {
         k.field("cwd", &cwd);
     }
@@ -639,7 +662,9 @@ mod tests {
             conf.set("allow-import-from-derivation", allow);
             session.nix_conf.set(conf).unwrap();
             let cfg = EvalConfig::new().session(session);
-            cache_key(&a, "eval", &cfg, &[]).unwrap().finish()
+            cache_key(&a, "eval", &cfg, &[], |_| false)
+                .unwrap()
+                .finish()
         };
         assert_ne!(key("true"), key("false"));
     }
@@ -653,7 +678,9 @@ mod tests {
             let cfg = EvalConfig::new()
                 .pure(true)
                 .project_root(root.map(<[u8]>::to_vec));
-            cache_key(&a, "eval", &cfg, &[]).unwrap().finish()
+            cache_key(&a, "eval", &cfg, &[], |_| false)
+                .unwrap()
+                .finish()
         };
         let none = key(None);
         assert_ne!(key(Some(b"/a")), key(Some(b"/b")));
@@ -665,7 +692,11 @@ mod tests {
         let _entered = configured_session().enter();
         let mut a = EvalArgs::new();
         a.input = Some(Input::Expr("1".into()));
-        let key = |cfg| cache_key(&a, "eval", &cfg, &[]).unwrap().finish();
+        let key = |cfg| {
+            cache_key(&a, "eval", &cfg, &[], |_| false)
+                .unwrap()
+                .finish()
+        };
         let off = EvalConfig::new().lints(lint::Config::off());
         let baseline = key(off.clone());
         assert_ne!(

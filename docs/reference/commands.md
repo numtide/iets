@@ -607,7 +607,10 @@ lines have no `stats`.
 | `--select EXPR` | identical | Applied to the top level after it is called. A result that is not an attrset is fatal. |
 | `--workers N` | different meaning | Worker processes (default: the cores, at most 4; nix-eval-jobs: 1), or fibers of one process with `--max-memory-size 0`. |
 | `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. |
-| `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). |
+| `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). Each chunk caches independently in the tracing cache. |
+| `--dump-drvs DIR` | iets only | Write each derivation's ATerm to `DIR/<drv basename>`. Also served from the tracing cache; with `--no-instantiate`, a hit needs no daemon. |
+| `--dump-sources FILE` | iets only | Write a JSON manifest of evaluated input source origins to `FILE`. Also served from the tracing cache. |
+| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | Controls the tracing and IR caches (`docs/explanation/caching.md`). On a tracing cache hit, `--check-cache-status`, `--gc-roots-dir`, and `--constituents` still query the live daemon. |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
 | `--option k v` | as for `eval` | `allow-import-from-derivation` and `eval-cache` hold on their own: iets never builds during evaluation (`docs/reference/settings.md`) and has no Nix evaluation cache. `restrict-eval`, the other client settings iets has nothing for, and every store setting (substituters) give one `ignored-setting` warning. |

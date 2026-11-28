@@ -566,6 +566,18 @@ impl SrcPath {
         )
     }
 
+    /// The path and metadata of this source if it is a regular file on disk.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn disk_file_meta(&self) -> Option<(Vec<u8>, fs::Metadata)> {
+        match self.at()? {
+            At::Disk(p) => {
+                let meta = fs::metadata(os(&p)).ok()?;
+                meta.is_file().then_some((p, meta))
+            }
+            At::Spool(_, _) | At::Mem(_) => None,
+        }
+    }
+
     pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Vec<u8>, Failed> {
         self.read_with(ev, ReadMode::Import)
     }

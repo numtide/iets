@@ -637,7 +637,7 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
 const RACY_NS: i64 = 2_000_000_000;
 
 /// Never an mtime a file has, so the next validation rehashes.
-const UNTRUSTED_MTIME: i64 = i64::MIN;
+pub(crate) const UNTRUSTED_MTIME: i64 = i64::MIN;
 
 fn link_target(path: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let at = sys::native_path(path);

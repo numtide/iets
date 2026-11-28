@@ -773,6 +773,27 @@ impl Runtime {
             && self.departures.0.load(Ordering::SeqCst) == left
     }
 
+    /// Cancels the helper whose claimer id is `id` and wakes it if it is
+    /// suspended, so it releases the thunks it holds. For a fiber that
+    /// cannot park (`parallel::run_pinned`) and so never reaches the
+    /// deadlock check below.
+    pub(crate) fn cancel_claimer(&self, w: &mut Worker, id: u32) {
+        let all = self.all.lock().unwrap();
+        for &s in all.iter() {
+            // SAFETY: slots live until the teardown; only atomics are read here.
+            let slot = unsafe { &*s };
+            if slot.id != id || slot.is_main {
+                continue;
+            }
+            slot.cancel.store(true, Ordering::Release);
+            if slot.fiber.state.load(Ordering::Acquire) == fiber::SUSPENDED {
+                // SAFETY: `s` comes from `all`.
+                unsafe { self.wake(w, s) };
+            }
+            return;
+        }
+    }
+
     fn resolve_deadlock(&self, w: &mut Worker) {
         // before the wake-ups: a woken fiber can finish main first
         self.deadlocks.fetch_add(1, Ordering::Relaxed);

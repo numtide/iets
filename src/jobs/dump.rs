@@ -1,12 +1,11 @@
 //! `--dump-sources`: the JSON manifest of the source origins an `eval-jobs`
-//! run evaluated. In a worker pool each worker writes its table into a
-//! private directory of the collector's, which merges them into one.
+//! run evaluated. A worker pool's tables reach the collector with the rest
+//! of each worker's trace (`jobs::trace_handoff`).
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 use std::{fs, str};
 
@@ -18,7 +17,6 @@ use crate::store::nar::dump_string;
 use crate::store::path::StorePath;
 use crate::store::source::{SourceKind, SourceOrigin, Src};
 use crate::sys::{OsStrExt, tmp};
-use crate::trace::wire;
 
 type Origins = HashMap<StorePath, SourceOrigin>;
 
@@ -27,44 +25,6 @@ fn utf8(bytes: &[u8]) -> error::Result<&str> {
         let shown = String::from_utf8_lossy(bytes);
         Error::Unsupported(format!("non-UTF-8 source path in manifest: {shown}"))
     })
-}
-
-/// Whether the manifest keeps `new` over `old`, two workers' origins for one
-/// store path: one with NAR metadata, then the least by its fields, its
-/// filter's members last, so the merge does not depend on which handoff is
-/// read first. A worker hands over one origin per path, the last it recorded
-/// (`KnownPaths::add_copy`), so identical sources at two places can still
-/// name the path differently in a single process.
-fn prefer(new: &SourceOrigin, old: &SourceOrigin) -> bool {
-    fn key(o: &SourceOrigin) -> (bool, u8, &[u8], &[u8], Option<usize>) {
-        let (kind, id) = match &o.at.src {
-            Src::Fs { root, .. } => (0, root.as_os_str().as_bytes()),
-            Src::Spool { name, .. } => (1, name.as_bytes()),
-            // the store path names the text, so both are the same bytes
-            Src::Mem(_) => (2, &[][..]),
-        };
-        let filtered = filter(o).map(HashSet::len);
-        (o.nar.is_none(), kind, id, &o.at.rel, filtered)
-    }
-    fn sorted(s: &HashSet<PathBuf>) -> Vec<&PathBuf> {
-        let mut v: Vec<&PathBuf> = s.iter().collect();
-        v.sort_unstable();
-        v
-    }
-    fn filter(o: &SourceOrigin) -> Option<&HashSet<PathBuf>> {
-        match &o.at.src {
-            Src::Fs { accepted, .. } | Src::Spool { accepted, .. } => accepted.as_deref(),
-            Src::Mem(_) => None,
-        }
-    }
-    match key(new).cmp(&key(old)) {
-        Ordering::Equal => match (filter(new), filter(old)) {
-            // the common case, one origin in every worker, sorts nothing
-            (Some(a), Some(b)) if a != b => sorted(a) < sorted(b),
-            _ => false,
-        },
-        order => order.is_lt(),
-    }
 }
 
 /// `o` with its filter cut to the members below its own path, the only ones
@@ -93,48 +53,6 @@ fn pruned(o: &SourceOrigin) -> SourceOrigin {
         );
     }
     o
-}
-
-/// Writes one worker's source table into the collector's handoff `dir`,
-/// each filter `pruned` first: shared in memory, it is not in the file.
-pub fn write_worker_sources(dir: &Path, origins: &Origins) -> error::Result<()> {
-    let origins: Origins = (origins.iter())
-        .map(|(p, o)| (p.clone(), pruned(o)))
-        .collect();
-    let write = || {
-        let mut f = tempfile::NamedTempFile::new_in(dir)?;
-        f.write_all(&wire::encode_sources(&origins))?;
-        f.keep().map(drop).map_err(|e| e.error)
-    };
-    write().map_err(|e| Error::io(format!("writing sources into '{}'", dir.display()), e))
-}
-
-/// The tables all `workers` wrote into `dir`, merged by `prefer`.
-pub fn merge_worker_sources(dir: &Path, workers: usize) -> error::Result<Origins> {
-    let files = fs::read_dir(dir)
-        .and_then(|d| d.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>())
-        .map_err(|e| Error::io(format!("reading handoff directory '{}'", dir.display()), e))?;
-    if files.len() != workers {
-        return Err(Error::Protocol(format!(
-            "cannot write --dump-sources manifest: expected {workers} worker handoff files, found {}",
-            files.len()
-        )));
-    }
-    let mut merged = Origins::new();
-    for path in files {
-        let bytes = fs::read(&path)
-            .map_err(|e| Error::io(format!("reading handoff file '{}'", path.display()), e))?;
-        let origins = wire::decode_sources(&bytes).ok_or_else(|| {
-            let shown = path.display();
-            Error::Protocol(format!("corrupt worker source handoff file '{shown}'"))
-        })?;
-        for (sp, origin) in origins {
-            if merged.get(&sp).is_none_or(|old| prefer(&origin, old)) {
-                merged.insert(sp, origin);
-            }
-        }
-    }
-    Ok(merged)
 }
 
 /// `o`'s NAR hash and size; a `toFile` text is recorded without them, and
@@ -270,68 +188,5 @@ mod tests {
             },
         });
         assert_eq!(parsed, expected);
-    }
-
-    #[test]
-    fn worker_handoff_roundtrips_and_merges_deterministically() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = Hash::from_bytes(HashAlgo::Sha256, &[3u8; 32]).unwrap();
-        let sp = sample_sp("shared");
-        let at = |root: &str| SourceOrigin::tree(SrcPath::fs(root, None), h, 10);
-        write_worker_sources(dir.path(), &Origins::from([(sp.clone(), at("/z/path"))])).unwrap();
-        write_worker_sources(dir.path(), &Origins::from([(sp.clone(), at("/a/path"))])).unwrap();
-
-        let merged = merge_worker_sources(dir.path(), 2).unwrap();
-        let Src::Fs { root, .. } = &merged[&sp].at.src else {
-            panic!("expected fs origin");
-        };
-        assert_eq!(root, Path::new("/a/path"));
-        assert!(merge_worker_sources(dir.path(), 3).is_err());
-    }
-
-    /// A worker hands over only the filter members below each origin.
-    #[test]
-    fn the_handoff_keeps_only_the_filter_below_each_origin() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = Hash::from_bytes(HashAlgo::Sha256, &[5u8; 32]).unwrap();
-        let set: HashSet<PathBuf> = ["/repo/pkg/a.nix", "/repo/other.nix"]
-            .into_iter()
-            .map(PathBuf::from)
-            .collect();
-        let at = SrcPath::fs("/repo", Some(Arc::new(set))).join(b"pkg");
-        let sp = sample_sp("pkg");
-        let origins = Origins::from([(sp.clone(), SourceOrigin::tree(at, h, 10))]);
-        write_worker_sources(dir.path(), &origins).unwrap();
-
-        let merged = merge_worker_sources(dir.path(), 1).unwrap();
-        let Src::Fs {
-            accepted: Some(a), ..
-        } = &merged[&sp].at.src
-        else {
-            panic!("expected a filtered fs origin");
-        };
-        assert_eq!(**a, HashSet::from([PathBuf::from("/repo/pkg/a.nix")]));
-    }
-
-    /// Origins that differ only in their filter merge to the same one, in
-    /// whichever order the handoffs are read.
-    #[test]
-    fn a_tie_is_broken_by_the_filter() {
-        let h = Hash::from_bytes(HashAlgo::Sha256, &[3u8; 32]).unwrap();
-        let filtered = |members: &[&str]| {
-            let set: HashSet<PathBuf> = members.iter().map(PathBuf::from).collect();
-            SourceOrigin::tree(SrcPath::fs("/a", Some(Arc::new(set))), h, 10)
-        };
-        let origins = [
-            SourceOrigin::tree(SrcPath::fs("/a", None), h, 10),
-            filtered(&[]),
-            filtered(&["/a/x"]),
-            filtered(&["/a/y"]),
-        ];
-        for (i, a) in origins.iter().enumerate() {
-            for (j, b) in origins.iter().enumerate() {
-                assert_eq!(prefer(a, b), i < j, "{i} over {j}");
-            }
-        }
     }
 }

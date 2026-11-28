@@ -855,6 +855,8 @@ pub fn stores(cache_dir: Option<&str>) -> Vec<(PathBuf, Shape)> {
         v.push((r.join("git"), Shape::Clones));
         v.push((r.join("lfs"), Shape::Objects));
         v.push((r.join("revs"), Shape::Objects));
+        #[cfg(not(target_os = "wasi"))]
+        v.push((r.join("wasm-memo"), Shape::ShardedFiles));
     }
     v
 }

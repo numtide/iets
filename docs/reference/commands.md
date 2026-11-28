@@ -85,7 +85,7 @@ section lists.
 | `--timings` | report each phase and the cache on stderr |
 | `--no-tracing-cache` | do not read or write the tracing cache |
 | `--no-ir-cache` | do not read or write the compiled-file cache |
-| `--no-cache` | do not read or write either of them, as `IETS_CACHE=0` |
+| `--no-cache` | do not read or write either of them or the `builtins.wasm` memo on disk, as `IETS_CACHE=0` |
 | `--cache-dir DIR` | keep the caches in `DIR/trace`, `DIR/ir` and `DIR/inputs` |
 | `--strict` | evaluate the whole value |
 | `--json` | print the value as JSON |

@@ -2,9 +2,14 @@
 #![cfg(not(target_os = "wasi"))]
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::str::from_utf8;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iets::api::value::Eval;
 use iets::env::Env;
@@ -754,6 +759,644 @@ fn config_and_boundary_validation_errors() {
     );
 }
 
+#[test]
+fn read_dir_matches_builtins_readdir_and_tracks_trace() {
+    let dir = resolved_tempdir();
+    fs::write(dir.path().join("alpha.txt"), b"hi").expect("write");
+    fs::create_dir(dir.path().join("nested")).expect("mkdir");
+    #[cfg(unix)]
+    symlink("alpha.txt", dir.path().join("link")).expect("symlink");
+
+    let wat = r#"
+(module
+  (import "env" "read_dir" (func $read_dir (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "ls") (param $p i32) (result i32)
+    (call $read_dir (local.get $p))
+  )
+)
+"#;
+
+    let cache = tempfile::tempdir().expect("cache dir");
+    let mut ev = private_config(&cache)
+        .pure(true)
+        .project_root(Some(path_to_internal(dir.path())))
+        .trace(true)
+        .build();
+    let root = &path_to_internal(dir.path());
+    let guest = format!(
+        "builtins.wasm {{ wat = {}; function = \"ls\"; }} {}",
+        nix_str(wat),
+        nix_path(dir.path())
+    );
+    let w = ev.eval_string(&guest, root).expect("eval");
+    let w = ev.force_deep(w).expect("force");
+    let listed = format_word(&mut ev, w);
+
+    // the guest's reads alone, before the stock listing records its own
+    let obs = ev.trace().take();
+    let observed_dirs: Vec<&str> = obs
+        .iter()
+        .filter_map(|o| match o {
+            Obs::Dir { path, .. } => from_utf8(path).ok(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        observed_dirs.contains(&internal(dir.path()).as_str()),
+        "read_dir must record Obs::Dir in trace: {observed_dirs:?}"
+    );
+
+    let stock = ev
+        .eval_string(&format!("builtins.readDir {}", nix_path(dir.path())), root)
+        .expect("eval");
+    let stock = ev.force_deep(stock).expect("force");
+    assert_eq!(listed, format_word(&mut ev, stock));
+
+    // Pure evaluation rejects directory listings outside the project root.
+    let outside = tempfile::tempdir().expect("outside dir");
+    let mut pure_ev = private_config(&cache)
+        .pure(true)
+        .project_root(Some(path_to_internal(dir.path())))
+        .build();
+    let esc = format!(
+        "builtins.wasm {{ wat = {}; function = \"ls\"; }} {}",
+        nix_str(wat),
+        nix_path(outside.path())
+    );
+    let err = pure_ev
+        .eval_string(&esc, &path_to_internal(dir.path()))
+        .expect_err("pure eval must block outside read_dir");
+    assert!(err.msg.contains("forbidden in pure evaluation"));
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "the store paths are Unix paths")]
+fn hybrid_lazy_navigation_with_cbor_roundtrip_preserves_paths_and_context() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("note.txt"), b"hello-wasm").expect("write");
+
+    // The guest reads `payload` without forcing the throwing `poison` sibling,
+    // calls `read_dir` and `read_file_v2`, round-trips `payload` through
+    // `to_cbor` with `len = 0` and `from_cbor`, and tests the caller-buffer
+    // path of `to_cbor`.
+    let wat = r#"
+(module
+  (import "env" "get_attr" (func $get_attr (param i32 i32 i32) (result i32)))
+  (import "env" "make_path" (func $make_path (param i32 i32 i32) (result i32)))
+  (import "env" "read_dir" (func $read_dir (param i32) (result i32)))
+  (import "env" "read_file_v2" (func $read_file_v2 (param i32) (result i64)))
+  (import "env" "to_cbor" (func $to_cbor (param i32 i32 i32) (result i64)))
+  (import "env" "from_cbor" (func $from_cbor (param i32 i32) (result i32)))
+  (import "env" "make_int" (func $make_int (param i64) (result i32)))
+  (import "env" "make_attrset" (func $make_attrset (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+
+  (global $bump (mut i32) (i32.const 4096))
+  (func (export "nix_wasm_alloc") (param $size i32) (param $align i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (local.get $ptr) (local.get $size)))
+    (local.get $ptr)
+  )
+
+  (data (i32.const 0) "payload")
+  (data (i32.const 16) "dir")
+  (data (i32.const 32) "note.txt")
+  (data (i32.const 48) "roundtrip")
+  (data (i32.const 64) "entries")
+  (data (i32.const 80) "fileLen")
+  (data (i32.const 96) "fastLen")
+
+  (func (export "hybrid") (param $arg i32) (result i32)
+    (local $payload i32)
+    (local $dir i32)
+    (local $entries i32)
+    (local $note i32)
+    (local $file_packed i64)
+    (local $cbor_packed i64)
+    (local $fast_packed i64)
+    (local $rebuilt i32)
+    (local.set $payload (call $get_attr (local.get $arg) (i32.const 0) (i32.const 7)))
+    (local.set $dir (call $get_attr (local.get $arg) (i32.const 16) (i32.const 3)))
+    (local.set $entries (call $read_dir (local.get $dir)))
+    (local.set $note (call $make_path (local.get $dir) (i32.const 32) (i32.const 8)))
+    (local.set $file_packed (call $read_file_v2 (local.get $note)))
+    ;; Allocation fallback path with len = 0.
+    (local.set $cbor_packed (call $to_cbor (local.get $payload) (i32.const 0) (i32.const 0)))
+    (local.set $rebuilt
+      (call $from_cbor
+        (i32.wrap_i64 (local.get $cbor_packed))
+        (i32.wrap_i64 (i64.shr_u (local.get $cbor_packed) (i64.const 32)))))
+    ;; Caller-buffer path using 2048 bytes of scratch memory at offset 1024.
+    (local.set $fast_packed (call $to_cbor (local.get $entries) (i32.const 1024) (i32.const 2048)))
+    (if (i32.ne (i32.wrap_i64 (local.get $fast_packed)) (i32.const 1024)) (then (unreachable)))
+    ;; Return { roundtrip, entries, fileLen, fastLen }.
+    (i32.store (i32.const 256) (i32.const 48))
+    (i32.store (i32.const 260) (i32.const 9))
+    (i32.store (i32.const 264) (local.get $rebuilt))
+    (i32.store (i32.const 268) (i32.const 64))
+    (i32.store (i32.const 272) (i32.const 7))
+    (i32.store (i32.const 276) (local.get $entries))
+    (i32.store (i32.const 280) (i32.const 80))
+    (i32.store (i32.const 284) (i32.const 7))
+    (i32.store (i32.const 288)
+      (call $make_int (i64.shr_u (local.get $file_packed) (i64.const 32))))
+    (i32.store (i32.const 292) (i32.const 96))
+    (i32.store (i32.const 296) (i32.const 7))
+    (i32.store (i32.const 300)
+      (call $make_int (i64.shr_u (local.get $fast_packed) (i64.const 32))))
+    (call $make_attrset (i32.const 256) (i32.const 4))
+  )
+)
+"#;
+
+    let expr = format!(
+        r#"
+let
+  src = "/nix/store/z4wkdlk69gck09s64a8ghpn6h7bxhkyy-source";
+  drv = "/nix/store/00000000000000000000000000000000-pkg.drv";
+  ctxStr = builtins.appendContext "built" {{
+    ${{src}} = {{ path = true; }};
+    ${{drv}} = {{ allOutputs = true; outputs = [ "out" ]; }};
+  }};
+  res = builtins.wasm {{ wat = {wat}; function = "hybrid"; }} {{
+    poison = throw "must not force sibling";
+    dir = {dir};
+    payload = {{
+      n = -42;
+      f = 3.5;
+      p = /tmp/sample;
+      s = ctxStr;
+      xs = [ true false null "ok" ];
+    }};
+  }};
+in {{
+  fileLen = res.fileLen;
+  fastOk = res.fastLen > 0;
+  entries = res.entries;
+  n = res.roundtrip.n;
+  f = res.roundtrip.f;
+  p = res.roundtrip.p;
+  xs = res.roundtrip.xs;
+  text = builtins.unsafeDiscardStringContext res.roundtrip.s;
+  ctx = builtins.getContext res.roundtrip.s;
+}}
+"#,
+        wat = nix_str(wat),
+        dir = nix_path(dir.path())
+    );
+
+    assert_eq!(
+        eval_expr(&expr),
+        r#"{ ctx = { "/nix/store/00000000000000000000000000000000-pkg.drv" = { allOutputs = true; outputs = [ "out" ]; }; "/nix/store/z4wkdlk69gck09s64a8ghpn6h7bxhkyy-source" = { path = true; }; }; entries = { "note.txt" = "regular"; }; f = 3.5; fastOk = true; fileLen = 10; n = -42; p = /tmp/sample; text = "built"; xs = [ true false null "ok" ]; }"#
+    );
+}
+
+#[test]
+fn pure_call_memoization_hits_and_invalidates_on_file_and_dir_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_file = dir.path().join("val.txt");
+    fs::write(&data_file, b"v1").expect("write v1");
+
+    let wat = r#"
+(module
+  (import "env" "read_file_v2" (func $read_file_v2 (param i32) (result i64)))
+  (import "env" "read_dir" (func $read_dir (param i32) (result i32)))
+  (import "env" "make_string" (func $make_string (param i32 i32) (result i32)))
+  (import "env" "call_function" (func $call_function (param i32 i32 i32) (result i32)))
+  (import "env" "make_int" (func $make_int (param i64) (result i32)))
+  (memory (export "memory") 1)
+
+  (global $bump (mut i32) (i32.const 4096))
+  (func (export "nix_wasm_alloc") (param $size i32) (param $align i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (local.get $ptr) (local.get $size)))
+    (local.get $ptr)
+  )
+
+  (func (export "read_txt") (param $p i32) (result i32)
+    (local $packed i64)
+    (local.set $packed (call $read_file_v2 (local.get $p)))
+    (call $make_string
+      (i32.wrap_i64 (local.get $packed))
+      (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))
+  )
+
+  (func (export "ls") (param $p i32) (result i32)
+    (call $read_dir (local.get $p))
+  )
+
+  (func (export "call_cb") (param $f i32) (result i32)
+    (i32.store (i32.const 0) (call $make_int (i64.const 10)))
+    (call $call_function (local.get $f) (i32.const 0) (i32.const 1))
+  )
+)
+"#;
+
+    let cache = tempfile::tempdir().expect("cache dir");
+    let mut ev = private_config(&cache).trace(true).build();
+    let wat_lit = nix_str(wat);
+    let read_expr = format!(
+        "builtins.wasm {{ wat = {wat_lit}; function = \"read_txt\"; }} {}",
+        nix_path(&data_file)
+    );
+
+    // First call misses the memo table.
+    let w1 = ev.eval_string(&read_expr, b"/").expect("call 1");
+    assert_eq!(format_word(&mut ev, w1), "\"v1\"");
+    assert_eq!(ev.wasm_stats().cache_misses, 1);
+    assert_eq!(ev.wasm_stats().cache_hits, 0);
+
+    // Second call with an unchanged file hits the memo table and records Obs::File.
+    let _ = ev.trace().take();
+    let w2 = ev.eval_string(&read_expr, b"/").expect("call 2");
+    assert_eq!(format_word(&mut ev, w2), "\"v1\"");
+    assert_eq!(ev.wasm_stats().cache_hits, 1);
+    assert_eq!(ev.wasm_stats().cache_misses, 1);
+    let hit_obs = ev.trace().take();
+    assert!(
+        hit_obs
+            .iter()
+            .any(|o| matches!(o, Obs::File { path, .. } if *path == path_to_internal(&data_file))),
+        "memo hit must still record Obs::File in trace"
+    );
+
+    // Modifying the file on disk invalidates the memo entry on the next call.
+    fs::write(&data_file, b"v2-updated").expect("write v2");
+    let w3 = ev.eval_string(&read_expr, b"/").expect("call 3");
+    assert_eq!(format_word(&mut ev, w3), "\"v2-updated\"");
+    assert_eq!(ev.wasm_stats().cache_hits, 1);
+    assert_eq!(ev.wasm_stats().cache_misses, 2);
+
+    // Directory listings hit the memo table when unchanged and invalidate when a new file appears.
+    let dir_expr = format!(
+        "builtins.wasm {{ wat = {wat_lit}; function = \"ls\"; }} {}",
+        nix_path(dir.path())
+    );
+    let d1 = ev.eval_string(&dir_expr, b"/").expect("dir 1");
+    let d1 = ev.force_deep(d1).expect("force");
+    assert_eq!(format_word(&mut ev, d1), r#"{ "val.txt" = "regular"; }"#);
+    assert_eq!(ev.wasm_stats().cache_misses, 3);
+
+    let d2 = ev.eval_string(&dir_expr, b"/").expect("dir 2");
+    let d2 = ev.force_deep(d2).expect("force");
+    assert_eq!(format_word(&mut ev, d2), r#"{ "val.txt" = "regular"; }"#);
+    assert_eq!(ev.wasm_stats().cache_hits, 2);
+
+    fs::write(dir.path().join("extra.txt"), b"x").expect("write extra");
+    let d3 = ev.eval_string(&dir_expr, b"/").expect("dir 3");
+    let d3 = ev.force_deep(d3).expect("force");
+    assert_eq!(
+        format_word(&mut ev, d3),
+        r#"{ "extra.txt" = "regular"; "val.txt" = "regular"; }"#
+    );
+    assert_eq!(ev.wasm_stats().cache_misses, 4);
+
+    // Calls that accept functions or invoke call_function do not enter the memo table.
+    let cb_expr =
+        format!("builtins.wasm {{ wat = {wat_lit}; function = \"call_cb\"; }} (x: x + 5)");
+    let c1 = ev.eval_string(&cb_expr, b"/").expect("cb 1");
+    let c2 = ev.eval_string(&cb_expr, b"/").expect("cb 2");
+    assert_eq!(format_word(&mut ev, c1), "15");
+    assert_eq!(format_word(&mut ev, c2), "15");
+    assert_eq!(ev.wasm_stats().cache_hits, 2);
+    assert_eq!(ev.wasm_stats().cache_misses, 6);
+}
+
+#[test]
+fn persistent_disk_memo_hits_across_evaluators_and_invalidates_on_change() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let data_file = data_dir.path().join("val.txt");
+    fs::write(&data_file, b"from-disk-v1").expect("write v1");
+
+    let wat = r#"
+(module
+  (import "env" "read_file_v2" (func $read_file_v2 (param i32) (result i64)))
+  (import "env" "make_string" (func $make_string (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+
+  (global $bump (mut i32) (i32.const 4096))
+  (func (export "nix_wasm_alloc") (param $size i32) (param $align i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (local.get $ptr) (local.get $size)))
+    (local.get $ptr)
+  )
+
+  (func (export "read_txt") (param $p i32) (result i32)
+    (local $packed i64)
+    (local.set $packed (call $read_file_v2 (local.get $p)))
+    (call $make_string
+      (i32.wrap_i64 (local.get $packed))
+      (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))
+  )
+)
+"#;
+    let expr = format!(
+        r#"builtins.wasm {{ wat = {}; function = "read_txt"; }} {}"#,
+        nix_str(wat),
+        nix_path(&data_file)
+    );
+
+    let run_in_fresh_session = |expr: &str| {
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().trace(true).build();
+        let w = ev.eval_string(expr, b"/").expect("eval");
+        let text = format_word(&mut ev, w);
+        let stats = ev.wasm_stats();
+        let obs = ev.trace().take();
+        (text, stats, obs)
+    };
+
+    let (t1, s1, _) = run_in_fresh_session(&expr);
+    assert_eq!(t1, r#""from-disk-v1""#);
+    assert_eq!(s1.cache_misses, 1);
+    assert_eq!(s1.disk_hits, 0);
+
+    // Brand-new session and evaluator hit the on-disk memo cache and replay Obs::File.
+    let (t2, s2, obs2) = run_in_fresh_session(&expr);
+    assert_eq!(t2, r#""from-disk-v1""#);
+    assert_eq!(s2.cache_hits, 1);
+    assert_eq!(s2.disk_hits, 1);
+    assert_eq!(s2.cache_misses, 0);
+    assert!(
+        obs2.iter()
+            .any(|o| matches!(o, Obs::File { path, .. } if *path == path_to_internal(&data_file))),
+        "disk memo hit must replay Obs::File into trace"
+    );
+
+    // Mutate the file on disk and verify a fresh session invalidates the cached entry.
+    fs::write(&data_file, b"from-disk-v2-changed").expect("write v2");
+    let (t3, s3, _) = run_in_fresh_session(&expr);
+    assert_eq!(t3, r#""from-disk-v2-changed""#);
+    assert_eq!(s3.cache_misses, 1);
+    assert_eq!(s3.disk_hits, 0);
+}
+
+#[test]
+fn lazy_arg_memoization_caches_without_forcing_throwing_siblings() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let wat = r#"
+(module
+  (import "env" "get_attr" (func $get_attr (param i32 i32 i32) (result i32)))
+  (import "env" "get_int" (func $get_int (param i32) (result i64)))
+  (import "env" "make_int" (func $make_int (param i64) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "good")
+  (data (i32.const 16) "opt")
+
+  (func (export "inc_good") (param $arg i32) (result i32)
+    (local $good i32)
+    (local $opt i32)
+    (local.set $good (call $get_attr (local.get $arg) (i32.const 0) (i32.const 4)))
+    (local.set $opt (call $get_attr (local.get $arg) (i32.const 16) (i32.const 3)))
+    (if (result i32) (i32.ne (local.get $opt) (i32.const 0))
+      (then
+        (call $make_int
+          (i64.add (call $get_int (local.get $good)) (call $get_int (local.get $opt)))))
+      (else
+        (call $make_int (i64.add (call $get_int (local.get $good)) (i64.const 1))))
+    )
+  )
+)
+"#;
+    let wat_lit = nix_str(wat);
+
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().build();
+
+    let e1 = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "inc_good"; }} {{ good = 41; poison = throw "must not force"; }}"#
+    );
+    let w1 = ev.eval_string(&e1, b"/").expect("first call");
+    assert_eq!(format_word(&mut ev, w1), "42");
+    assert_eq!(ev.wasm_stats().cache_misses, 1);
+    assert_eq!(ev.wasm_stats().cache_hits, 0);
+
+    // Second call with identical accessed attribute and a throwing sibling hits the lazy memo table.
+    let w2 = ev.eval_string(&e1, b"/").expect("second call");
+    assert_eq!(format_word(&mut ev, w2), "42");
+    assert_eq!(ev.wasm_stats().cache_hits, 1);
+    assert_eq!(ev.wasm_stats().cache_misses, 1);
+
+    // Adding the previously absent "opt" attribute invalidates the AttrAbsent guard.
+    let e2 = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "inc_good"; }} {{ good = 41; opt = 9; poison = throw "must not force"; }}"#
+    );
+    let w3 = ev.eval_string(&e2, b"/").expect("third call");
+    assert_eq!(format_word(&mut ev, w3), "50");
+    assert_eq!(ev.wasm_stats().cache_misses, 2);
+
+    // Fresh session hits the lazy memo entry persisted on disk without forcing poison.
+    drop(_entered);
+    let session2 = private_session(cache_dir.path());
+    let _entered2 = session2.enter();
+    let mut ev2 = EvalConfig::new().build();
+    let w4 = ev2.eval_string(&e1, b"/").expect("disk lazy hit");
+    assert_eq!(format_word(&mut ev2, w4), "42");
+    assert_eq!(ev2.wasm_stats().disk_hits, 1);
+    assert_eq!(ev2.wasm_stats().cache_misses, 0);
+}
+
+#[test]
+fn path_exists_tracks_existence_memo_and_pure_confinement() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let proj_dir = resolved_tempdir();
+    let outside_dir = tempfile::tempdir().expect("outside dir");
+    let outside_file = outside_dir.path().join("secret.txt");
+    fs::write(&outside_file, b"outside").expect("write outside");
+
+    let wat = r#"
+(module
+  (import "env" "path_exists" (func $path_exists (param i32) (result i32)))
+  (import "env" "make_bool" (func $make_bool (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "exists") (param $p i32) (result i32)
+    (call $make_bool (call $path_exists (local.get $p)))
+  )
+)
+"#;
+    let wat_lit = nix_str(wat);
+    let target = proj_dir.path().join("build.rs");
+    let expr = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "exists"; }} {}"#,
+        nix_path(&target)
+    );
+
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().trace(true).build();
+
+    // Missing file returns false and records Obs::Stat(Missing), not Obs::Dir.
+    let w1 = ev.eval_string(&expr, b"/").expect("absent 1");
+    assert_eq!(format_word(&mut ev, w1), "false");
+    assert_eq!(ev.wasm_stats().cache_misses, 1);
+    let obs1 = ev.trace().take();
+    assert!(
+        obs1.iter().any(|o| matches!(
+            o,
+            Obs::Stat { path, kind, .. }
+                if *path == path_to_internal(&target)
+                    && *kind == iets::trace::Kind::Missing
+        )),
+        "expected Obs::Stat(Missing) in trace: {obs1:?}"
+    );
+    assert!(
+        !obs1.iter().any(|o| matches!(o, Obs::Dir { .. })),
+        "path_exists must not list parent directories"
+    );
+
+    // Adding an unrelated sibling in the same directory must NOT invalidate the memo entry.
+    fs::write(proj_dir.path().join("README.md"), b"unrelated").expect("write sibling");
+    let w2 = ev.eval_string(&expr, b"/").expect("absent 2");
+    assert_eq!(format_word(&mut ev, w2), "false");
+    assert_eq!(ev.wasm_stats().cache_hits, 1);
+    assert_eq!(ev.wasm_stats().cache_misses, 1);
+
+    // Fresh session hits the disk memo entry and replays Obs::Stat(Missing).
+    drop(_entered);
+    let session2 = private_session(cache_dir.path());
+    let _entered2 = session2.enter();
+    let mut ev2 = EvalConfig::new().trace(true).build();
+    let w3 = ev2.eval_string(&expr, b"/").expect("absent disk hit");
+    assert_eq!(format_word(&mut ev2, w3), "false");
+    assert_eq!(ev2.wasm_stats().disk_hits, 1);
+    assert_eq!(ev2.wasm_stats().cache_misses, 0);
+    let obs3 = ev2.trace().take();
+    assert!(obs3.iter().any(|o| matches!(
+        o,
+        Obs::Stat { path, kind, .. }
+            if *path == path_to_internal(&target)
+                && *kind == iets::trace::Kind::Missing
+    )));
+
+    // Creating the probed file invalidates the memo entry and returns true.
+    fs::write(&target, b"fn main() {}").expect("create build.rs");
+    let w4 = ev2.eval_string(&expr, b"/").expect("present");
+    assert_eq!(format_word(&mut ev2, w4), "true");
+    assert_eq!(ev2.wasm_stats().cache_misses, 1);
+
+    // Pure-mode confinement denies out-of-tree paths without poisoning impure memo cache.
+    drop(_entered2);
+    let outside_expr = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "exists"; }} {}"#,
+        nix_path(&outside_file)
+    );
+    let pure_session = private_session(cache_dir.path());
+    let _entered_pure = pure_session.enter();
+    let mut pure_ev = EvalConfig::new()
+        .pure(true)
+        .project_root(Some(path_to_internal(proj_dir.path())))
+        .build();
+    let wp = pure_ev
+        .eval_string(&outside_expr, b"/")
+        .expect("pure outside");
+    assert_eq!(format_word(&mut pure_ev, wp), "false");
+
+    drop(_entered_pure);
+    let impure_session = private_session(cache_dir.path());
+    let _entered_impure = impure_session.enter();
+    let mut impure_ev = EvalConfig::new().build();
+    let wi = impure_ev
+        .eval_string(&outside_expr, b"/")
+        .expect("impure outside");
+    assert_eq!(format_word(&mut impure_ev, wi), "true");
+    assert_eq!(impure_ev.wasm_stats().disk_hits, 0);
+}
+
+#[test]
+fn strict_flag_forces_lazy_arg_into_strict_memo_table() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let wat = r#"
+(module
+  (import "env" "get_attr" (func $get_attr (param i32 i32 i32) (result i32)))
+  (import "env" "get_int" (func $get_int (param i32) (result i64)))
+  (import "env" "make_int" (func $make_int (param i64) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "x")
+  (func (export "inc_x") (param $arg i32) (result i32)
+    (call $make_int
+      (i64.add
+        (call $get_int (call $get_attr (local.get $arg) (i32.const 0) (i32.const 1)))
+        (i64.const 1)))
+  )
+)
+"#;
+    let wat_lit = nix_str(wat);
+
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().build();
+
+    // Unforced thunk in argument enters strict memo table when strict = true.
+    let e = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "inc_x"; strict = true; }} {{ x = 20 + 21; }}"#
+    );
+    let w1 = ev.eval_string(&e, b"/").expect("strict 1");
+    assert_eq!(format_word(&mut ev, w1), "42");
+    assert_eq!(ev.wasm_stats().cache_misses, 1);
+
+    let w2 = ev.eval_string(&e, b"/").expect("strict 2");
+    assert_eq!(format_word(&mut ev, w2), "42");
+    assert_eq!(ev.wasm_stats().cache_hits, 1);
+
+    // Fresh session hits the strict disk entry for the same unforced thunk expression.
+    drop(_entered);
+    let session2 = private_session(cache_dir.path());
+    let _entered2 = session2.enter();
+    let mut ev2 = EvalConfig::new().build();
+    let w3 = ev2.eval_string(&e, b"/").expect("strict disk hit");
+    assert_eq!(format_word(&mut ev2, w3), "42");
+    assert_eq!(ev2.wasm_stats().disk_hits, 1);
+
+    // Non-Boolean strict fails with a type error.
+    let bad = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "inc_x"; strict = 1; }} {{ x = 1; }}"#
+    );
+    let err = ev2.eval_string(&bad, b"/").expect_err("non-bool strict");
+    assert!(
+        err.msg.contains("must be a Boolean"),
+        "unexpected error: {}",
+        err.msg
+    );
+
+    // strict = true forces sibling thunks so a throwing sibling propagates its error.
+    let poison = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "inc_x"; strict = true; }} {{ x = 1; boom = throw "strict-boom"; }}"#
+    );
+    let err = ev2.eval_string(&poison, b"/").expect_err("strict boom");
+    assert!(
+        err.msg.contains("strict-boom"),
+        "unexpected error: {}",
+        err.msg
+    );
+
+    // Lazy memo holds more than the old 8-entry limit per (module, fn).
+    let mut ev3 = EvalConfig::new().build();
+    for i in 0..16 {
+        let lazy_e = format!(
+            r#"builtins.wasm {{ wat = {wat_lit}; function = "inc_x"; }} {{ x = {i} + 0; unused = throw "lazy"; }}"#
+        );
+        let w = ev3.eval_string(&lazy_e, b"/").expect("lazy fill");
+        assert_eq!(format_word(&mut ev3, w), format!("{}", i + 1));
+    }
+    assert_eq!(ev3.wasm_stats().cache_misses, 16);
+    for i in 0..16 {
+        let lazy_e = format!(
+            r#"builtins.wasm {{ wat = {wat_lit}; function = "inc_x"; }} {{ x = {i} + 0; unused = throw "lazy"; }}"#
+        );
+        let w = ev3.eval_string(&lazy_e, b"/").expect("lazy hit");
+        assert_eq!(format_word(&mut ev3, w), format!("{}", i + 1));
+    }
+    assert_eq!(ev3.wasm_stats().cache_hits, 16);
+    assert_eq!(ev3.wasm_stats().cache_misses, 16);
+}
+
 /// An unbounded guest loop stops at the fixed fuel budget with a clean error.
 /// The body charges about 40,000 fuel per turn but compiles to nothing, so
 /// the budget runs out in milliseconds.
@@ -884,4 +1527,731 @@ fn a_start_function_can_use_memory() {
         nix_str(wat)
     );
     assert_eq!(eval_expr(&expr), "1");
+}
+
+const READ_TXT: &str = r#"
+(module
+  (import "env" "read_file_v2" (func $read_file_v2 (param i32) (result i64)))
+  (import "env" "make_string" (func $make_string (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (global $bump (mut i32) (i32.const 4096))
+  (func (export "nix_wasm_alloc") (param $size i32) (param $align i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (local.get $ptr) (local.get $size)))
+    (local.get $ptr))
+  (func (export "read_txt") (param $p i32) (result i32)
+    (local $packed i64)
+    (local.set $packed (call $read_file_v2 (local.get $p)))
+    (call $make_string
+      (i32.wrap_i64 (local.get $packed))
+      (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32))))))
+"#;
+
+/// A pure evaluation hits the memo for an unchanged file in its project:
+/// the read's link target is checked against the project in the form the
+/// evaluator names paths, `/C:/...` on Windows, not the OS's.
+#[test]
+fn a_pure_memo_hit_reads_an_unchanged_project_file() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let project = resolved_tempdir();
+    let data = project.path().join("data.txt");
+    fs::write(&data, b"inside").expect("write");
+    let root = path_to_internal(project.path());
+    let expr = format!(
+        r#"builtins.wasm {{ wat = {}; function = "read_txt"; }} {}"#,
+        nix_str(READ_TXT),
+        nix_path(&data)
+    );
+    let run = || {
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new()
+            .pure(true)
+            .project_root(Some(root.clone()))
+            .build();
+        let w = ev.eval_string(&expr, &root).expect("project read");
+        (format_word(&mut ev, w), ev.wasm_stats())
+    };
+    assert_eq!(run().0, r#""inside""#);
+    let (out, stats) = run();
+    assert_eq!(out, r#""inside""#);
+    assert_eq!((stats.disk_hits, stats.cache_misses), (1, 0));
+}
+
+/// A store path that a copy `builtins.path` made serves its files from the
+/// source directory, and only to the evaluation holding the copy: another
+/// evaluation's live read of the same path fails, so it misses the memo.
+#[test]
+#[cfg_attr(windows, ignore = "the store paths are Unix paths")]
+fn a_memo_hit_needs_the_store_copy_a_live_read_goes_through() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let dir = tempfile::tempdir().expect("dir");
+    fs::write(dir.path().join("data.txt"), b"copied").expect("write");
+    let read = |file: &str| {
+        format!(
+            r#"builtins.wasm {{ wat = {}; function = "read_txt"; }} {file}"#,
+            nix_str(READ_TXT)
+        )
+    };
+    let copy = format!(
+        r#"builtins.unsafeDiscardStringContext (builtins.path {{ path = {}; name = "src"; }}) + "/data.txt""#,
+        nix_path(dir.path())
+    );
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().build();
+    let w = ev.eval_string(&copy, b"/").expect("copy");
+    let file = format_word(&mut ev, w);
+    if Path::new(file.trim_matches('"')).exists() {
+        // the copy went into a real store, which serves the path to anyone
+        return;
+    }
+    let w = ev
+        .eval_string(&read(&format!("({copy})")), b"/")
+        .expect("read");
+    assert_eq!(format_word(&mut ev, w), r#""copied""#);
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().build();
+    // unforced like the first, so it looks the call up the same way
+    let err = ev
+        .eval_string(&read(&format!(r#"("" + {file})"#)), b"/")
+        .expect_err("no copy here");
+    assert!(err.msg.contains("data.txt"), "{}", err.msg);
+    assert_eq!(ev.wasm_stats().disk_hits, 0);
+}
+
+/// The return guard counts toward the guard cap: a row past it would not
+/// decode, and would take the function's other rows with it.
+#[test]
+fn a_return_guard_past_the_cap_is_not_stored() {
+    // 128 length checks for each element, then the argument itself
+    let wat = r#"(module
+  (import "env" "copy_list" (func $len (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "checks") (param $arg i32) (result i32)
+    (local $n i32) (local $i i32)
+    (local.set $n (i32.mul (call $len (local.get $arg) (i32.const 0) (i32.const 0)) (i32.const 128)))
+    (local.set $i (i32.const 1))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+      (drop (call $len (local.get $arg) (i32.const 0) (i32.const 0)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next)))
+    (local.get $arg)))"#;
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let run = |list: &str| {
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().build();
+        let expr = format!(
+            r#"builtins.wasm {{ wat = {}; function = "checks"; }} ({list} ++ [])"#,
+            nix_str(wat)
+        );
+        let w = ev.eval_string(&expr, b"/").expect("checks");
+        let w = ev.force_deep(w).expect("force");
+        assert_eq!(format_word(&mut ev, w), list);
+        ev.wasm_stats()
+    };
+    run("[ 1 ]");
+    // 256 guards and the return guard
+    run("[ 1 2 ]");
+    assert_eq!(
+        run("[ 1 2 ]").disk_hits,
+        0,
+        "a row past the cap is not stored"
+    );
+    assert_eq!(run("[ 1 ]").disk_hits, 1);
+}
+
+/// One observation of each subject guards a call however often it probes
+/// it, and a call that keeps probing new paths holds none past the cap and
+/// is not memoized.
+#[test]
+fn a_call_holds_each_observation_once_and_a_bounded_number() {
+    let wat = r#"(module
+  (import "env" "get_int" (func $get_int (param i32) (result i64)))
+  (import "env" "make_string" (func $str (param i32 i32) (result i32)))
+  (import "env" "path_exists" (func $exists (param i32) (result i32)))
+  (import "env" "make_int" (func $int (param i64) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "/nonexistent-iets-probe/aaaaa")
+  (func (export "probe") (param $arg i32) (result i32)
+    (local $mask i32) (local $i i32) (local $k i32)
+    (local.set $mask (i32.wrap_i64 (call $get_int (local.get $arg))))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (i32.const 100000)))
+      (local.set $k (i32.const 0))
+      (block $written (loop $nibble
+        (br_if $written (i32.ge_u (local.get $k) (i32.const 5)))
+        (i32.store8 (i32.add (i32.const 24) (local.get $k))
+          (i32.add (i32.const 97)
+            (i32.and (local.get $mask)
+              (i32.shr_u (local.get $i) (i32.mul (local.get $k) (i32.const 4))))))
+        (local.set $k (i32.add (local.get $k) (i32.const 1)))
+        (br $nibble)))
+      (drop (call $exists (call $str (i32.const 0) (i32.const 29))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next)))
+    (call $int (i64.const 0))))"#;
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let run = |mask: u8| {
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().build();
+        let expr = format!(
+            r#"builtins.wasm {{ wat = {}; function = "probe"; }} {mask}"#,
+            nix_str(wat)
+        );
+        let w = ev.eval_string(&expr, b"/").expect("probe");
+        assert_eq!(format_word(&mut ev, w), "0");
+        ev.wasm_stats()
+    };
+    // one path, probed again and again
+    run(0);
+    assert_eq!(run(0).disk_hits, 1);
+    // a new path each time
+    run(15);
+    assert_eq!(run(15).disk_hits, 0);
+}
+
+/// A string whose context names a store path this evaluation does not
+/// hold is not read from the memo: a live call fails to realise it, even
+/// when the file the string names is unchanged.
+#[test]
+fn a_memo_hit_needs_the_context_a_live_call_realises() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let dir = tempfile::tempdir().expect("dir");
+    let data = dir.path().join("data.txt");
+    fs::write(&data, b"plain").expect("write");
+    let call = |ctx: &str| {
+        format!(
+            r#"builtins.wasm {{ wat = {}; function = "read_txt"; }} ({} + {ctx})"#,
+            nix_str(READ_TXT),
+            nix_str(&internal(&data)),
+        )
+    };
+    // the context of a `toFile` text, which only the evaluation that made it holds
+    let made = r#"builtins.substring 0 0 (builtins.toFile "ctx" "x")"#;
+    {
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().build();
+        let w = ev.eval_string(&call(made), b"/").expect("read");
+        assert_eq!(format_word(&mut ev, w), r#""plain""#);
+        let w = ev
+            .eval_string("builtins.toFile \"ctx\" \"x\"", b"/")
+            .expect("path");
+        let path = format_word(&mut ev, w);
+        // the same string in an evaluation that never made the text
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().build();
+        let forged = format!(r#"builtins.appendContext "" {{ {path} = {{ path = true; }}; }}"#);
+        let err = ev
+            .eval_string(&call(&forged), b"/")
+            .expect_err("a live call cannot realise it");
+        assert!(err.msg.contains("is not valid"), "{}", err.msg);
+        assert_eq!(ev.wasm_stats().disk_hits, 0);
+    }
+}
+
+/// An entry an impure evaluation stored read a file a pure one may not:
+/// the pure evaluation misses and is denied, as it is without the memo.
+#[test]
+fn a_memo_hit_applies_pure_admission() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let project = resolved_tempdir();
+    let outside = tempfile::tempdir().expect("outside");
+    let data = outside.path().join("secret.txt");
+    fs::write(&data, b"secret").expect("write");
+    let expr = format!(
+        r#"builtins.wasm {{ wat = {}; function = "read_txt"; }} {}"#,
+        nix_str(READ_TXT),
+        nix_path(&data)
+    );
+    {
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().build();
+        let w = ev.eval_string(&expr, b"/").expect("impure read");
+        assert_eq!(format_word(&mut ev, w), r#""secret""#);
+    }
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let root = &path_to_internal(project.path());
+    let mut ev = EvalConfig::new()
+        .pure(true)
+        .project_root(Some(root.to_vec()))
+        .build();
+    let err = ev.eval_string(&expr, root).expect_err("denied");
+    assert!(
+        err.msg.contains("forbidden in pure evaluation"),
+        "{}",
+        err.msg
+    );
+    assert_eq!(ev.wasm_stats().disk_hits, 0);
+}
+
+/// A guest that only tests whether `get_attr` found an attribute depends on
+/// its presence, so an argument without it misses.
+#[test]
+fn a_found_attribute_guards_the_entry() {
+    let wat = r#"(module
+  (import "env" "get_attr" (func $get (param i32 i32 i32) (result i32)))
+  (import "env" "get_int" (func $int (param i32) (result i64)))
+  (import "env" "make_int" (func $mk (param i64) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "modeopt")
+  (func (export "f") (param $a i32) (result i32)
+    (call $mk (i64.add
+      (call $int (call $get (local.get $a) (i32.const 0) (i32.const 4)))
+      (select (i64.const 100) (i64.const 0)
+        (call $get (local.get $a) (i32.const 4) (i32.const 3)))))))"#;
+    let expr = format!(
+        r#"let f = builtins.wasm {{ wat = {}; function = "f"; }};
+        in [ (f {{ mode = 1; opt = 5; z = throw "z"; }}) (f {{ mode = 1; z = throw "z"; }}) ]"#,
+        nix_str(wat)
+    );
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().build();
+    let w = ev.eval_string(&expr, b"/").expect("eval");
+    let w = ev.force_deep(w).expect("force");
+    assert_eq!(format_word(&mut ev, w), "[ 101 1 ]");
+}
+
+/// In a pure evaluation iets resolves a path's links itself, so the read
+/// names the target: a link that moves to another target is a miss even
+/// though the old target did not change.
+#[cfg(unix)]
+#[test]
+fn a_moved_link_is_a_memo_miss() {
+    let dir = tempfile::tempdir().expect("project");
+    for (sub, text) in [("a", "A"), ("b", "B")] {
+        fs::create_dir(dir.path().join(sub)).expect("mkdir");
+        fs::write(dir.path().join(sub).join("f"), text).expect("write");
+    }
+    let current = dir.path().join("current");
+    symlink("a", &current).expect("symlink");
+    let root = &path_to_internal(dir.path());
+    let cache = tempfile::tempdir().expect("cache dir");
+    let mut ev = private_config(&cache)
+        .pure(true)
+        .project_root(Some(root.to_vec()))
+        .build();
+    let expr = format!(
+        r#"builtins.wasm {{ wat = {}; function = "read_txt"; }} {}"#,
+        nix_str(READ_TXT),
+        nix_path(&current.join("f"))
+    );
+    let first = ev.eval_string(&expr, root).expect("first");
+    assert_eq!(format_word(&mut ev, first), r#""A""#);
+    fs::remove_file(&current).expect("unlink");
+    symlink("b", &current).expect("symlink");
+    let second = ev.eval_string(&expr, root).expect("second");
+    assert_eq!(format_word(&mut ev, second), r#""B""#);
+}
+
+/// A string names a path as a path value does, so a link on it that moves
+/// is a miss too.
+#[cfg(unix)]
+#[test]
+fn a_moved_link_is_a_memo_miss_for_a_string() {
+    let dir = tempfile::tempdir().expect("project");
+    for (sub, text) in [("a", "A"), ("b", "B")] {
+        fs::create_dir(dir.path().join(sub)).expect("mkdir");
+        fs::write(dir.path().join(sub).join("f"), text).expect("write");
+    }
+    let current = dir.path().join("current");
+    symlink("a", &current).expect("symlink");
+    let root = &path_to_internal(dir.path());
+    let cache = tempfile::tempdir().expect("cache dir");
+    let mut ev = private_config(&cache)
+        .pure(true)
+        .project_root(Some(root.to_vec()))
+        .build();
+    let expr = format!(
+        r#"builtins.wasm {{ wat = {}; function = "read_txt"; }} {}"#,
+        nix_str(READ_TXT),
+        nix_str(&format!("{}/f", internal(&current)))
+    );
+    let first = ev.eval_string(&expr, root).expect("first");
+    assert_eq!(format_word(&mut ev, first), r#""A""#);
+    fs::remove_file(&current).expect("unlink");
+    symlink("b", &current).expect("symlink");
+    let second = ev.eval_string(&expr, root).expect("second");
+    assert_eq!(format_word(&mut ev, second), r#""B""#);
+}
+
+/// A path in the project whose link leads out of it: an impure evaluation
+/// may read it and store the result, a pure one misses and is denied, as a
+/// live read through the link is.
+#[cfg(unix)]
+#[test]
+fn a_memo_hit_applies_pure_admission_where_links_lead() {
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let project = tempfile::tempdir().expect("project");
+    let outside = tempfile::tempdir().expect("outside");
+    fs::write(outside.path().join("secret.txt"), b"secret").expect("write");
+    let link = project.path().join("inproj");
+    symlink(outside.path().join("secret.txt"), &link).expect("symlink");
+    let expr = format!(
+        r#"builtins.wasm {{ wat = {}; function = "read_txt"; }} {}"#,
+        nix_str(READ_TXT),
+        nix_str(&internal(&link))
+    );
+    {
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().build();
+        let w = ev.eval_string(&expr, b"/").expect("impure read");
+        assert_eq!(format_word(&mut ev, w), r#""secret""#);
+    }
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let root = &path_to_internal(project.path());
+    let mut ev = EvalConfig::new()
+        .pure(true)
+        .project_root(Some(root.to_vec()))
+        .build();
+    assert!(ev.eval_string(&expr, root).is_err(), "denied");
+    assert_eq!(ev.wasm_stats().disk_hits, 0);
+}
+
+/// Bytes no file on disk holds, such as `builtins.toFile` text, vouch for
+/// nothing another evaluation can check: the call is not memoized.
+#[test]
+#[cfg_attr(windows, ignore = "the store paths are Unix paths")]
+fn a_read_with_no_file_behind_it_is_not_memoized() {
+    let expr = format!(
+        r#"let
+          f = builtins.wasm {{ wat = {}; function = "read_txt"; }};
+          p = builtins.unsafeDiscardStringContext (builtins.toFile "t" "hi");
+        in [ (f p) (f p) ]"#,
+        nix_str(READ_TXT)
+    );
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().build();
+    let w = ev.eval_string(&expr, b"/").expect("eval");
+    let w = ev.force_deep(w).expect("force");
+    assert_eq!(format_word(&mut ev, w), r#"[ "hi" "hi" ]"#);
+    assert_eq!(ev.wasm_stats().cache_hits, 0);
+}
+
+/// A probe no disk observation backs, such as one `builtins.toFile` text
+/// answers, or a store path's absence, which a later `builtins.toFile` can
+/// change, vouches for nothing another evaluation can check: the call is not
+/// memoized.
+#[test]
+#[cfg_attr(windows, ignore = "the store paths are Unix paths")]
+fn a_probe_no_disk_observation_backs_is_not_memoized() {
+    let wat = r#"(module
+  (import "env" "path_exists" (func $exists (param i32) (result i32)))
+  (import "env" "make_bool" (func $bool (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "exists") (param $p i32) (result i32) (call $bool (call $exists (local.get $p)))))"#;
+    let expr = format!(
+        r#"let
+          f = builtins.wasm {{ wat = {}; function = "exists"; }};
+          made = builtins.unsafeDiscardStringContext (builtins.toFile "t" "hi");
+          gone = builtins.storeDir + "/00000000000000000000000000000000-gone";
+        in [ (f made) (f made) (f gone) (f gone) ]"#,
+        nix_str(wat)
+    );
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let session = private_session(cache_dir.path());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().build();
+    let w = ev.eval_string(&expr, b"/").expect("eval");
+    let w = ev.force_deep(w).expect("force");
+    assert_eq!(format_word(&mut ev, w), "[ true true false false ]");
+    assert_eq!(ev.wasm_stats().cache_hits, 0);
+}
+
+/// A result that holds the caller's attributes holds their positions, which
+/// a hit cannot give back, from memory or from disk: such a call is not
+/// memoized, so each call's `builtins.unsafeGetAttrPos` names its own line.
+#[test]
+fn a_result_with_attribute_positions_is_not_memoized() {
+    let wat = r#"(module (memory (export "memory") 1)
+  (func (export "id") (param i32) (result i32) (local.get 0)))"#;
+    // positions come with a file; `strict` gives the equal sets one key
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("pos.nix");
+    let src = format!(
+        "let\n  f = builtins.wasm {{ wat = {}; function = \"id\"; strict = true; }};\n  x = {{ a = 1; }};\n  y = {{\n    a = 1;\n  }};\nin [ (builtins.unsafeGetAttrPos \"a\" (f x)).line (builtins.unsafeGetAttrPos \"a\" (f y)).line ]\n",
+        nix_str(wat)
+    );
+    fs::write(&file, src).expect("write");
+    let cache = dir.path().join("cache");
+    // a second session would hit what the first stored on disk
+    for _ in 0..2 {
+        let session = private_session(&cache);
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().session(session).build();
+        let w = ev
+            .eval_string(&format!("import {}", nix_path(&file)), b"/")
+            .expect("eval");
+        let w = ev.force_deep(w).expect("force");
+        assert_eq!(format_word(&mut ev, w), "[ 3 5 ]");
+        assert_eq!(ev.wasm_stats().cache_hits, 0);
+    }
+}
+
+/// A result that passes on a set from the argument is not memoized, even
+/// when that set has no positions: an equal set written in a file has them,
+/// and a live call would hand them back.
+#[test]
+fn a_result_passing_an_argument_set_through_is_not_memoized() {
+    let wat = r#"(module (memory (export "memory") 1)
+  (func (export "id") (param i32) (result i32) (local.get 0)))"#;
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("pos.nix");
+    let src = format!(
+        "let\n  f = builtins.wasm {{ wat = {}; function = \"id\"; strict = true; }};\n  x = builtins.fromJSON ''{{\"a\":1}}'';\n  y = {{\n    a = 1;\n  }};\nin [ (f x).a (builtins.unsafeGetAttrPos \"a\" (f y)).line ]\n",
+        nix_str(wat)
+    );
+    fs::write(&file, src).expect("write");
+    let session = private_session(&dir.path().join("cache"));
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().session(session).build();
+    let w = ev
+        .eval_string(&format!("import {}", nix_path(&file)), b"/")
+        .expect("eval");
+    let w = ev.force_deep(w).expect("force");
+    assert_eq!(format_word(&mut ev, w), "[ 1 5 ]");
+    assert_eq!(ev.wasm_stats().cache_hits, 0);
+}
+
+/// `strict = true` forces the whole argument, also past a part with no CBOR
+/// form such as a function.
+#[test]
+fn strict_forces_the_whole_argument() {
+    let wat = r#"(module
+  (import "env" "make_int" (func $mk (param i64) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "one") (param i32) (result i32) (call $mk (i64.const 1))))"#;
+    let err = eval_err(&format!(
+        r#"builtins.wasm {{ wat = {}; function = "one"; strict = true; }} {{ a = x: x; z = throw "strict-boom"; }}"#,
+        nix_str(wat)
+    ));
+    assert!(err.msg.contains("strict-boom"), "{}", err.msg);
+}
+
+/// A lazy entry's reads are checked before its guards: once the selector
+/// file changed, the guard through the attribute it named would throw, but
+/// a fresh call takes another attribute.
+#[test]
+fn a_stale_guard_path_is_a_miss_not_an_error() {
+    let dir = tempfile::tempdir().expect("dir");
+    let sel = dir.path().join("sel.txt");
+    fs::write(&sel, "a").expect("write");
+    let wat = r#"(module
+  (import "env" "get_attr" (func $get (param i32 i32 i32) (result i32)))
+  (import "env" "read_file_v2" (func $read (param i32) (result i64)))
+  (import "env" "get_int" (func $int (param i32) (result i64)))
+  (import "env" "make_int" (func $mk (param i64) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "sel")
+  (data (i32.const 8) "v")
+  (global $bump (mut i32) (i32.const 4096))
+  (func (export "nix_wasm_alloc") (param $size i32) (param $align i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (local.get $ptr) (local.get $size)))
+    (local.get $ptr))
+  (func (export "pick") (param $a i32) (result i32)
+    (local $name i64)
+    (local.set $name (call $read (call $get (local.get $a) (i32.const 0) (i32.const 3))))
+    (call $mk (call $int (call $get
+      (call $get (local.get $a)
+        (i32.wrap_i64 (local.get $name))
+        (i32.wrap_i64 (i64.shr_u (local.get $name) (i64.const 32))))
+      (i32.const 8) (i32.const 1))))))"#;
+    // one evaluation reads a file once, so the change comes between two
+    // that share the disk memo
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let call = |attrs: &str| {
+        let session = private_session(cache_dir.path());
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().build();
+        let expr = format!(
+            r#"builtins.wasm {{ wat = {}; function = "pick"; }} {{ sel = {}; {attrs} }}"#,
+            nix_str(wat),
+            nix_path(&sel)
+        );
+        let w = ev.eval_string(&expr, b"/").expect("eval");
+        format_word(&mut ev, w)
+    };
+    assert_eq!(call(r#"a.v = 1; b = throw "b-boom";"#), "1");
+    fs::write(&sel, "b").expect("write");
+    // the entry's guard on `a.v` would force `a`, which now throws
+    assert_eq!(call(r#"a = throw "a-boom"; b.v = 2;"#), "2");
+}
+
+fn set_mtime(path: &Path, secs: u64) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// A hit that validates a file by its hash after only its stat changed
+/// writes the fresh stat back to `wasm-memo/`, for strict entries and for
+/// the one lazy row it used, and keeps the bucket's other rows.
+#[test]
+fn wasm_memo_refreshes_stat_metadata_on_hash_hit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let data = tmp.path().join("data.txt");
+    fs::write(&data, b"hello-refresh").unwrap();
+    set_mtime(&data, 1_600_000_000);
+    let data2 = tmp.path().join("data2.txt");
+    fs::write(&data2, b"sibling-variant").unwrap();
+    set_mtime(&data2, 1_600_000_000);
+
+    let wat = r#"
+(module
+  (import "env" "read_file" (func $read_file (param i32 i32 i32) (result i32)))
+  (import "env" "get_attr" (func $get_attr (param i32 i32 i32) (result i32)))
+  (import "env" "make_string" (func $make_string (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "path")
+  (func (export "read_strict") (param $arg i32) (result i32)
+    (local $flen i32)
+    (local.set $flen (call $read_file (local.get $arg) (i32.const 1024) (i32.const 4096)))
+    (call $make_string (i32.const 1024) (local.get $flen)))
+  (func (export "read_lazy") (param $arg i32) (result i32)
+    (local $p i32)
+    (local $flen i32)
+    (local.set $p (call $get_attr (local.get $arg) (i32.const 0) (i32.const 4)))
+    (local.set $flen (call $read_file (local.get $p) (i32.const 1024) (i32.const 4096)))
+    (call $make_string (i32.const 1024) (local.get $flen)))
+)
+"#;
+    let wat_lit = nix_str(wat);
+    let (path, path2) = (nix_path(&data), nix_path(&data2));
+
+    // a fresh session each time, so every hit after the first is a disk hit
+    let run_once = |expr: &str| {
+        let session = private_session(&cache);
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().session(session).build();
+        let w = ev.eval_string(expr, b"/").expect("eval ok");
+        (format_word(&mut ev, w), ev.wasm_stats())
+    };
+    let snapshot_memo = || {
+        let mut files = Vec::new();
+        for shard in fs::read_dir(cache.join("wasm-memo")).unwrap().flatten() {
+            if !shard.file_type().unwrap().is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path()).unwrap().flatten() {
+                if entry.path().is_file() {
+                    files.push((entry.path(), fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+
+    let strict = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "read_strict"; strict = true; }} {path}"#
+    );
+    let lazy1 = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "read_lazy"; }} {{ path = {path}; unused = throw "lazy"; }}"#
+    );
+    let lazy2 = format!(
+        r#"builtins.wasm {{ wat = {wat_lit}; function = "read_lazy"; }} {{ path = {path2}; unused = throw "lazy"; }}"#
+    );
+    assert_eq!(run_once(&strict).0, "\"hello-refresh\"");
+    assert_eq!(run_once(&lazy1).0, "\"hello-refresh\"");
+    assert_eq!(run_once(&lazy2).0, "\"sibling-variant\"");
+    let before = snapshot_memo();
+    assert_eq!(before.len(), 2, "one strict entry and one lazy bucket");
+
+    // the same bytes with a new mtime: a hash hit, which refreshes both files
+    set_mtime(&data, 1_650_000_000);
+    let (out, stats) = run_once(&strict);
+    assert_eq!((out.as_str(), stats.disk_hits), ("\"hello-refresh\"", 1));
+    let (out, stats) = run_once(&lazy1);
+    assert_eq!((out.as_str(), stats.disk_hits), ("\"hello-refresh\"", 1));
+    let refreshed = snapshot_memo();
+    assert_eq!(refreshed.len(), 2);
+    for (after, before) in refreshed.iter().zip(&before) {
+        assert_ne!(after.1, before.1, "{:?} kept its old stat", after.0);
+    }
+
+    // the other lazy row is still there and hits without running the guest
+    let (out, stats) = run_once(&lazy2);
+    assert_eq!(out, "\"sibling-variant\"");
+    assert_eq!((stats.disk_hits, stats.cache_misses), (1, 0));
+
+    // a hit on a refreshed entry has nothing to rewrite
+    let (out, stats) = run_once(&strict);
+    assert_eq!((out.as_str(), stats.disk_hits), ("\"hello-refresh\"", 1));
+    assert_eq!(snapshot_memo(), refreshed);
+}
+
+/// A file with a racy mtime is checked by its hash on every hit and comes
+/// back with the same observation: neither a disk hit nor a memory hit then
+/// rewrites the entry on disk.
+#[cfg(unix)]
+#[test]
+fn wasm_memo_racy_hit_leaves_the_disk_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let data = tmp.path().join("data.txt");
+    fs::write(&data, b"racy").unwrap();
+    // racy for as long as the test runs, however slow the machine
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    set_mtime(&data, now.as_secs() + 3600);
+    let wat = r#"
+(module
+  (import "env" "read_file" (func $read_file (param i32 i32 i32) (result i32)))
+  (import "env" "make_string" (func $make_string (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "read") (param $arg i32) (result i32)
+    (call $make_string (i32.const 1024)
+      (call $read_file (local.get $arg) (i32.const 1024) (i32.const 4096)))))
+"#;
+    let call = format!(
+        r#"builtins.wasm {{ wat = {}; function = "read"; strict = true; }} {}"#,
+        nix_str(wat),
+        nix_path(&data)
+    );
+    let run = |expr: &str| {
+        let session = private_session(&cache);
+        let _entered = session.enter();
+        let mut ev = EvalConfig::new().session(session).build();
+        let w = ev.eval_string(expr, b"/").expect("eval ok");
+        (format_word(&mut ev, w), ev.wasm_stats())
+    };
+    let entry = || {
+        let shards = fs::read_dir(cache.join("wasm-memo")).unwrap().flatten();
+        let files: Vec<_> = shards
+            .filter(|d| d.file_type().unwrap().is_dir())
+            .flat_map(|d| fs::read_dir(d.path()).unwrap().flatten())
+            .map(|f| f.path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let md = fs::metadata(&files[0]).unwrap();
+        (md.ino(), fs::read(&files[0]).unwrap())
+    };
+
+    assert_eq!(run(&call).0, "\"racy\"");
+    let stored = entry();
+    // a disk hit, then a memory hit, in one evaluation
+    let (out, stats) = run(&format!("({call}) + ({call})"));
+    assert_eq!(out, "\"racyracy\"");
+    assert_eq!((stats.disk_hits, stats.cache_hits), (1, 2));
+    assert_eq!(entry(), stored, "a hit rewrote the entry");
 }

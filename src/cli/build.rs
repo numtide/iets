@@ -379,6 +379,7 @@ fn build_roots(
     match transport {
         worker::Transport::Grpc(_) => config::note_grpc(&b.overrides),
         worker::Transport::Ssh { .. } => config::note_ssh(&b.overrides),
+        worker::Transport::External(_) => config::note_external(&b.overrides),
         _ => config::note_unsent_overrides(&b.overrides),
     }
     let mut opts = match worker::Options::fields(&b.config) {

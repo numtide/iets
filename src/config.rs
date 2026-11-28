@@ -387,6 +387,26 @@ pub fn note_grpc(overrides: &[(String, String)]) {
     ignored::flush();
 }
 
+/// The settings an `iets-store-<scheme>` builder receives: `store` and
+/// `system` route it, and `Hello` and `BuildBatch` carry the build limits.
+pub const EXTERNAL_APPLIED: &[&str] = &[
+    "store",
+    "system",
+    "timeout",
+    "max-silent-time",
+    "fallback",
+    "keep-going",
+    "cores",
+    "max-jobs",
+];
+
+/// `note_unsent` for an external store helper builder.
+pub fn note_external(overrides: &[(String, String)]) {
+    let why = "an iets-store-<scheme> builder gets only the build limits in Hello and BuildBatch";
+    note_unsent(overrides, EXTERNAL_APPLIED, why);
+    ignored::flush();
+}
+
 fn unimplemented(name: &str) -> Option<(&'static str, &'static str)> {
     let mut all = UNIMPLEMENTED.iter();
     all.find(|(n, _, _)| *n == name)

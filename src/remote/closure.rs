@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,6 +13,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use crate::error::{Error, Result};
 use crate::fetch::http::{self, Limits};
+use crate::remote::external;
 use crate::remote::plan::Object;
 use crate::session::{self, Session};
 use crate::source::nix_conf;
@@ -21,6 +22,32 @@ use crate::store::path::StorePath;
 
 /// More daemon connections than this contend on the store's database.
 const MAX_JOBS: usize = 8;
+
+/// Where a copy reads fetched NARs: the cache over HTTP, or an external
+/// substituter, whose helper sessions it keeps for the whole copy.
+struct Nars {
+    limits: Limits,
+    helpers: external::Substituters,
+}
+
+impl Nars {
+    fn new() -> Result<Nars> {
+        Ok(Nars {
+            limits: Limits::new(nix_conf(&Session::current()))?,
+            helpers: external::Substituters::default(),
+        })
+    }
+
+    /// `f`'s NAR as its store serves it, into `w`.
+    fn fetch(&self, f: &Fetched, w: &mut dyn Write) -> Result<u64> {
+        if external::external_scheme(&f.store).is_some() {
+            self.helpers.fetch_nar(&f.store, &f.info, w)
+        } else {
+            let url = format!("{}/{}", f.store, f.info.url);
+            http::get_or_read(&url, &[], self.limits, false, w)
+        }
+    }
+}
 
 /// What the store lacks of the closures of `roots`, references first.
 pub fn missing(
@@ -114,7 +141,7 @@ pub fn send<C>(
     if missing.is_empty() {
         return Ok(0);
     }
-    let limits = Limits::new(nix_conf(&Session::current()))?;
+    let nars = Nars::new()?;
     let index: HashMap<&StorePath, usize> = missing
         .iter()
         .enumerate()
@@ -187,7 +214,7 @@ pub fn send<C>(
             }
         };
         let f = &missing[i];
-        let n = streamed(f, limits, |r| add(conn, f, r, &mut registrable))?;
+        let n = streamed(f, &nars, |r| add(conn, f, r, &mut registrable))?;
         lock().done(i, n);
         changed.notify_all();
         Ok(())
@@ -239,17 +266,14 @@ pub fn send<C>(
 /// `f`'s NAR as the cache sends it, decompressed, into `use_`.
 fn streamed(
     f: &Fetched,
-    limits: Limits,
+    nars: &Nars,
     use_: impl FnOnce(&mut dyn Read) -> Result<u64>,
 ) -> Result<u64> {
     let decode_error = |e| Error::io("cannot decode the fetched NAR", e);
     let method = http::Compression::nar_method(&f.info.compression).map_err(decode_error)?;
-    let url = format!("{}/{}", f.store, f.info.url);
     let (mut r, mut w) = io::pipe().map_err(|e| Error::io("cannot create a pipe", e))?;
     thread::scope(|scope| {
-        let got = scope.spawn(session::bind(move || {
-            http::get_or_read(&url, &[], limits, false, &mut w)
-        }));
+        let got = scope.spawn(session::bind(move || nars.fetch(f, &mut w)));
         let used = method
             .reader(Box::new(&mut r))
             .map_err(decode_error)
@@ -300,7 +324,7 @@ fn download(paths: &[Arc<Fetched>]) -> Result<Vec<TempPath>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let limits = Limits::new(nix_conf(&Session::current()))?;
+    let nars = Nars::new()?;
     let mut by_size: Vec<usize> = (0..paths.len()).collect();
     by_size.sort_by_key(|&i| Reverse(paths[i].info.file_size));
     let jobs = thread::available_parallelism()
@@ -314,7 +338,7 @@ fn download(paths: &[Arc<Fetched>]) -> Result<Vec<TempPath>> {
         for _ in 0..jobs {
             s.spawn(session::bind(|| {
                 while let Some(&i) = by_size.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let r = one(&paths[i], limits);
+                    let r = one(&paths[i], &nars);
                     let failed = r.is_err();
                     *done[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                     if failed {
@@ -335,10 +359,9 @@ fn download(paths: &[Arc<Fetched>]) -> Result<Vec<TempPath>> {
     Ok(out)
 }
 
-fn one(f: &Fetched, limits: Limits) -> Result<TempPath> {
-    let url = format!("{}/{}", f.store, f.info.url);
+fn one(f: &Fetched, nars: &Nars) -> Result<TempPath> {
     let mut file =
         NamedTempFile::new().map_err(|e| Error::io("cannot create a temporary file", e))?;
-    http::get_or_read(&url, &[], limits, false, file.as_file_mut())?;
+    nars.fetch(f, file.as_file_mut())?;
     Ok(file.into_temp_path())
 }

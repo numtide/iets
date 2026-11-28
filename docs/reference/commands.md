@@ -605,8 +605,8 @@ lines have no `stats`.
 | `--force-recurse`, `--meta`, `--show-input-drvs` | identical | |
 | instantiation (the default) | identical result | Every job's `.drv` is in the store before its line is printed. See **Instantiation** below. |
 | `--no-instantiate` | identical | `system` from the `system` attribute (`unknown` without one), no `requiredSystemFeatures`, no `inputDrvs`, no roots. Refused with `--show-input-drvs`, `--check-cache-status` or `--constituents`, with the same message. |
-| `--dump-drvs DIR` | iets only | Write each created derivation's ATerm to `DIR/<drv basename>`. Works with `--no-instantiate` without a Nix daemon. |
-| `--dump-sources FILE` | iets only | Write a JSON manifest of evaluated input source origins (`SourceOrigin` records for local paths, input-store entries, and `builtins.toFile` texts) to `FILE`. |
+| `--dump-drvs DIR` | iets only | Write each created derivation's ATerm to `DIR/<drv basename>`. Works with `--no-instantiate` without a Nix daemon. Also served from the tracing cache, where a hit with `--no-instantiate` needs no daemon either. |
+| `--dump-sources FILE` | iets only | Write a JSON manifest of evaluated input source origins (`SourceOrigin` records for local paths, input-store entries, and `builtins.toFile` texts) to `FILE`. Also served from the tracing cache. |
 | `--eval-store URL` | supported | `daemon`, `unix:///path`, `ssh-ng://host`. Cache status and constituents read the `.drv`s back from `/nix/store`, so they need the local daemon, as nix-eval-jobs needs a local store. |
 | `--gc-roots-dir DIR` | identical | A `DIR/<drv basename>` link, registered as a GC root, for every job and every rewritten aggregate. Skipped when the link exists. Nothing with `--no-instantiate`. iets creates `DIR`; nix-eval-jobs gives an error per job when it is missing. |
 | `--check-cache-status` | identical | `isCached`, `cacheStatus`, `neededBuilds`, `neededSubstitutes`. See **Cache status** below. |
@@ -615,7 +615,8 @@ lines have no `stats`.
 | `--select EXPR` | identical | Applied to the top level after it is called. A result that is not an attrset is fatal. |
 | `--workers N` | different meaning | Worker processes (default: the cores, at most 4; nix-eval-jobs: 1), or fibers of one process with `--max-memory-size 0`. |
 | `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. |
-| `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). |
+| `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). Each chunk caches independently in the tracing cache. |
+| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | Controls the tracing and IR caches (`docs/explanation/caching.md`). On a tracing cache hit, `--check-cache-status`, `--gc-roots-dir`, and `--constituents` still query the live daemon. |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
 | `--option k v` | as for `eval` | `allow-import-from-derivation`, `restrict-eval`, and `allowed-uris` are applied. `eval-cache` holds on its own: iets has no Nix evaluation cache. Unimplemented client settings and every store setting (substituters) give one `ignored-setting` warning. |

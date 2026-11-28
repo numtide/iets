@@ -7,9 +7,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::{mem, str};
+use std::{io, mem, str};
 
 use indexmap::{IndexMap, map::Entry};
 
@@ -116,6 +116,17 @@ pub struct DrvState {
     keep_source: bool,
     syms: Option<DrvSyms>,
     imported_drv_fn: Option<Word>,
+}
+
+/// `--dump-drvs`: `text`, the ATerm of `drv`, as `dir/<drv basename>`, during
+/// evaluation and from a tracing-cache entry alike. `Err` names the file.
+pub(crate) fn write_dump(
+    dir: &Path,
+    drv: &StorePath,
+    text: &[u8],
+) -> Result<(), (PathBuf, io::Error)> {
+    let file = dir.join(drv.base_name());
+    tmp::replace(&file, |f| f.write_all(text)).map_err(|e| (file, e))
 }
 
 impl DrvState {
@@ -935,8 +946,7 @@ fn derivation_strict_internal(
     // the helper was forcing, so a dump parked on that thunk is dropped
     // while the drvPath that names it is returned
     if let Some(dir) = &ev.drv.dump_dir {
-        let file = dir.join(drv_path.base_name());
-        tmp::replace(&file, |f| f.write_all(&text)).map_err(|e| {
+        write_dump(dir, &drv_path, &text).map_err(|(file, e)| {
             Error::boxed(
                 ErrorKind::Io,
                 format!("writing '{}': {e}", file.display()),

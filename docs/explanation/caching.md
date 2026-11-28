@@ -132,8 +132,9 @@ the store directory, the compile-time lint levels, and `pure-eval`. Without
 constant is stored by name and looked up in the live tables on load, so the
 search path follows the run.
 
-`eval-jobs` uses no other cache, so its effect is easy to see. On
-`nixos/release-small.nix` with four workers on a 16-core EPYC:
+With `--no-tracing-cache`, `eval-jobs` uses only the IR cache, so its effect
+is easy to see. On `nixos/release-small.nix` with four workers on a 16-core
+EPYC:
 
 | tool | run | wall | max RSS |
 |---|---|---|---|
@@ -151,13 +152,13 @@ tracing entry (0.9 MiB) and 56 IR entries (0.5 MiB).
 
 ## The tracing cache: skip evaluation when nothing changed
 
-`iets eval` and `iets build` remember what a run printed, together with
-every observation of the outside world the run made. A later run with the
-same command validates those observations. If nothing changed, it replays
-the result and skips evaluation entirely. `print-dev-env`, `search` and the
-`nix` subcommands and `nix-build` iets serves in classic mode do the
-same, each with a key of its own ([Classic mode](../reference/classic.md)
-says what each entry holds).
+`iets eval`, `iets build`, and `iets eval-jobs` remember what a run printed
+together with its outside-world observations, replaying the result when nothing
+changed. In `eval-jobs`, each `--chunks`/`--chunk` slice caches on its own,
+workers merge their read sets into one entry on miss and skip spawning on hit,
+and `--check-cache-status`, `--gc-roots-dir`, and `--constituents` still query
+the live daemon. `print-dev-env`, `search`, and classic-mode commands do the
+same with their own keys ([Classic mode](../reference/classic.md)).
 
 Every primop that looks at the world records one observation.
 

@@ -147,17 +147,28 @@ fn a_wrong_hash_is_refused_with_the_hash_the_file_has(scratch: Scratch) {
 }
 
 #[rstest]
-fn without_a_hash_no_evaluation_fetches_and_prefetch_gives_the_hash(scratch: Scratch) {
+fn without_a_hash_only_an_impure_evaluation_fetches(scratch: Scratch) {
     let url = &scratch.url;
     let call = format!(r#"builtins.fetchurl "{url}""#);
+    let o = scratch.eval(false, &[], &call);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     let want = format!(
         "error: 'fetchurl' requires a 'sha256' argument: run 'iets prefetch {url}' and pass the hash as 'sha256'"
     );
-    for (flags, code) in [(&[][..], 1), (&["--impure"][..], 3)] {
-        let o = scratch.eval(false, flags, &call);
-        assert_eq!(o.status.code(), Some(code), "{flags:?}: {}", stdout(&o));
-        assert!(stderr(&o).starts_with(&want), "{}", stderr(&o));
-    }
+    assert!(stderr(&o).starts_with(&want), "{}", stderr(&o));
+
+    const PATH: &str = "/nix/store/3ay25cl2lpykmx07i7m22qxz7zwzqmvy-hello.txt";
+    let o = scratch.eval(false, &["--impure"], &call);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), PATH);
+    let read = format!("builtins.readFile ({call})");
+    let o = scratch.eval(false, &["--impure"], &read);
+    assert_eq!(
+        stdout(&o).as_bytes(),
+        BYTES.trim_ascii_end(),
+        "{}",
+        stderr(&o)
+    );
 
     let o = scratch.run(false, &["prefetch", url]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
@@ -168,8 +179,5 @@ fn without_a_hash_no_evaluation_fetches_and_prefetch_gives_the_hash(scratch: Scr
         &format!(r#"builtins.fetchurl {{ url = "{url}"; sha256 = "{sri}"; }}"#),
     );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert_eq!(
-        stdout(&o),
-        "/nix/store/3ay25cl2lpykmx07i7m22qxz7zwzqmvy-hello.txt"
-    );
+    assert_eq!(stdout(&o), PATH);
 }

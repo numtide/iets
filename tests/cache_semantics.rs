@@ -742,7 +742,8 @@ fn uncacheable_runs_write_nothing(work: Work) {
     let r = eval(&clock);
     assert!(r.status.contains("miss (no entry)"), "{}", r.status);
 
-    let fetch = r#"(builtins.tryEval (builtins.fetchTarball "https://x/y.tar.gz")).success"#;
+    let fetch =
+        r#"(builtins.tryEval (builtins.fetchTarball "file:///var/empty/y.tar.gz")).success"#;
     let r = work.eval(&["-E", fetch]);
     assert!(r.rc != 0 && !r.status.contains("wrote"), "{}", r.status);
 

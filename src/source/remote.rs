@@ -41,6 +41,9 @@ pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
         if is_forge_type(attrs) && str_attr(attrs, "rev").is_some_and(flakeref::is_rev) {
             return by_rev(ev, attrs, pos);
         }
+        if !ev.pure() && str_attr(attrs, "type") == Some("tarball") {
+            return unlocked_tarball(ev, attrs, pos);
+        }
         let msg = format!(
             "cannot fetch unlocked input '{}' (no narHash); run nix flake lock",
             to_url(attrs)
@@ -97,39 +100,122 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
                     // This run had to acquire the mapping and publish the fetched tree.
                     ev.trace().mark_uncacheable();
                     log::line(&format!("iets: fetching input '{name}'"));
-                    let got = fetch_unnamed(ev, &url, &headers, &tag).map_err(fail)?;
+                    let (_, hash, date) =
+                        fetch_unnamed(ev, &url, &headers, &tag, "source").map_err(fail)?;
                     if let Some(dir) = &dir {
-                        revs::put(dir, &url, &got.0, got.1);
+                        revs::put(dir, &url, &hash, date);
                     }
-                    got
+                    (hash, date)
                 }
             }
         }
     };
+    named(ev, attrs, &hash, Some(last_modified), pos)
+}
+
+/// A `tarball` input without a `narHash`, in an impure evaluation: what the
+/// URL serves now. The evaluation is not cached, since the next download may
+/// differ.
+fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    let name = to_url(attrs);
+    let fail = |e: String| {
+        Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: cannot fetch input '{name}': {e}"),
+            pos,
+        )
+    };
+    ev.trace().mark_uncacheable();
+    let (url, headers) = tarball_url(nix_conf(ev.session()), attrs).map_err(fail)?;
+    fetchable(&url, pos)?;
+    log::line(&format!("iets: fetching input '{name}'"));
+    let (_, hash, date) =
+        fetch_unnamed(ev, &url, &headers, &url_tag(&url), "source").map_err(fail)?;
+    // tarball.cc: an archive without a date has no `lastModified`
+    named(ev, attrs, &hash, Some(date).filter(|d| *d != 0), pos)
+}
+
+/// The tree of an input that was fetched without a `narHash`, now that the
+/// download gave one.
+fn named(
+    ev: &mut Evaluator,
+    attrs: &Attrs,
+    hash: &Hash,
+    last_modified: Option<u64>,
+    pos: Pos,
+) -> EvalResult<Tree> {
     let mut attrs = attrs.clone();
     attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
-    attrs
-        .entry("lastModified".into())
-        .or_insert(AttrVal::Int(last_modified));
+    if let Some(at) = last_modified {
+        attrs
+            .entry("lastModified".into())
+            .or_insert(AttrVal::Int(at));
+    }
     locked(ev, &attrs, pos)
 }
 
-/// Downloads the archive at `url` into the input store. Returns the NAR hash
-/// of its tree and the newest member time. `tag` names the temporary directory.
+/// An unhashed fetch of a URL that only Nix can fetch is unsupported, so
+/// that classic mode falls back.
+fn fetchable(url: &str, pos: Pos) -> EvalResult<()> {
+    let scheme = url.split_once(':').map_or("", |(s, _)| s);
+    if ["http", "https", "file"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return Ok(());
+    }
+    bail!(
+        ErrorKind::Unsupported,
+        pos,
+        "iets does not fetch '{scheme}' URLs without a hash"
+    )
+}
+
+/// The temporary directory of a download whose store path is not known yet.
+fn url_tag(url: &str) -> String {
+    format!("url-{}", revs::file_name(url))
+}
+
+/// `builtins.fetchTarball` without a `sha256`, in an impure evaluation: the
+/// tree the archive at `url` unpacks to, under `name`.
+pub fn fetch_tarball_unhashed(
+    ev: &mut Evaluator,
+    url: &str,
+    name: &str,
+    pos: Pos,
+) -> EvalResult<StorePath> {
+    ev.trace().mark_uncacheable();
+    fetchable(url, pos)?;
+    let shown = http::shown(url);
+    fetch_unnamed(ev, url, &[], &url_tag(url), name)
+        .map(|(sp, ..)| sp)
+        .map_err(|e| {
+            Error::boxed(
+                ErrorKind::Eval,
+                format!("unable to download '{shown}': {e}"),
+                pos,
+            )
+        })
+}
+
+/// Downloads the archive at `url` into the input store as the tree `name`.
+/// Returns its store path, its NAR hash and the newest member time. `tag`
+/// names the temporary directory.
 fn fetch_unnamed(
     ev: &mut Evaluator,
     url: &str,
     headers: &[(String, String)],
     tag: &str,
-) -> result::Result<(Hash, u64), String> {
+    name: &str,
+) -> result::Result<(StorePath, Hash, u64), String> {
     let staged = treestore::stage(tag).ok_or("no cache directory to hold it")?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| e.to_string())?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| e.to_string())?;
     download(ev, url, None, headers, limits, true, &mut spool)?;
     let (tree, last_modified) =
         spool::Tree::index_dated(spool, limits.max_size).map_err(|e| e.to_string())?;
-    let (_, hash) = store_tree(ev, "source", tree)?;
-    Ok((hash, last_modified))
+    let (sp, hash) = store_tree(ev, name, tree)?;
+    Ok((sp, hash, last_modified))
 }
 
 /// The lock file's name for a locked input, else its attrs as a URL.
@@ -500,46 +586,69 @@ fn store_tree(
 }
 
 /// tarball.cc:downloadFile for `builtins.fetchurl`: the bytes `url` serves, as
-/// the flat fixed output `name` whose bytes hash to `expected`. The path is
-/// known before the download, so `/nix/store` or the input store may hold it
-/// already, as primops/fetchTree.cc:fetch checks first. Not substituted, as in
-/// Nix (NixOS/nix#4313).
+/// the flat fixed output `name` whose bytes hash to `expected`. With it the
+/// path is known before the download, so `/nix/store` or the input store may
+/// hold it already, as primops/fetchTree.cc:fetch checks first. Without it
+/// the download gives the hash. Not substituted, as in Nix (NixOS/nix#4313).
 pub fn fetch_file(
     ev: &mut Evaluator,
     url: &str,
     name: &str,
-    expected: Hash,
+    expected: Option<Hash>,
     pos: Pos,
 ) -> EvalResult<StorePath> {
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
     // before any cache answers, so that what is allowed does not depend on one
     let local = local_file(ev, url, pos)?;
-    let sp = treestore::file_path(name, &expected).map_err(|e| fail(e.to_string()))?;
-    ev.known.lock().entry(sp.clone()).or_default();
-    if valid_in_store(ev, &sp, IngestionMethod::Flat, &expected) {
-        return Ok(sp);
-    }
-    if let Some(entry) = treestore::get(sp.base_name()) {
-        adopt_file(ev, &sp, &entry, expected);
-        return Ok(sp);
-    }
     let shown = http::shown(url);
-    let _fetching = treestore::fetch_lock(sp.base_name(), || {
+    let waiting = || {
         log::line(&format!(
             "iets: waiting for another process to download '{shown}'"
         ))
-    });
-    if let Some(entry) = treestore::reopen(sp.base_name()) {
-        adopt_file(ev, &sp, &entry, expected);
-        return Ok(sp);
-    }
+    };
+    let (tag, _fetching) = match &expected {
+        Some(expected) => {
+            let sp = treestore::file_path(name, expected).map_err(|e| fail(e.to_string()))?;
+            ev.known.lock().entry(sp.clone()).or_default();
+            if valid_in_store(ev, &sp, IngestionMethod::Flat, expected) {
+                return Ok(sp);
+            }
+            if let Some(entry) = treestore::get(sp.base_name()) {
+                adopt_file(ev, &sp, &entry, *expected);
+                return Ok(sp);
+            }
+            let fetching = treestore::fetch_lock(sp.base_name(), waiting);
+            if let Some(entry) = treestore::reopen(sp.base_name()) {
+                adopt_file(ev, &sp, &entry, *expected);
+                return Ok(sp);
+            }
+            (sp.base_name().to_string(), fetching)
+        }
+        // an impure fetch of what the URL serves now
+        None => {
+            ev.trace().mark_uncacheable();
+            fetchable(url, pos)?;
+            let tag = url_tag(url);
+            let fetching = treestore::fetch_lock(&tag, waiting);
+            (tag, fetching)
+        }
+    };
     let cannot = |e: String| fail(format!("unable to download '{shown}': {e}"));
-    let staged = treestore::stage(sp.base_name())
+    let staged = treestore::stage(&tag)
         .ok_or_else(|| cannot("iets has no cache directory to hold it".into()))?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| cannot(e.to_string()))?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| cannot(e.to_string()))?;
     download(ev, url, local, &[], limits, false, &mut spool).map_err(cannot)?;
     let tree = spool::Tree::file(spool).map_err(|e| cannot(e.to_string()))?;
+    let expected = match expected {
+        Some(expected) => expected,
+        None => tree
+            .file_hash(HashAlgo::Sha256)
+            .map_err(|e| cannot(e.to_string()))?
+            .ok_or_else(|| cannot("the download is not one file".into()))?,
+    };
+    let sp = treestore::file_path(name, &expected).map_err(|e| fail(e.to_string()))?;
+    ev.known.lock().entry(sp.clone()).or_default();
     let entry = treestore::put(name, IngestionMethod::Flat, &expected, staged, tree).map_err(
         |e| match e {
             Rejected::Mismatch(got) => {
@@ -996,12 +1105,58 @@ mod tests {
         let internal = sys::path_to_internal(&archive);
         let url = format!("file://{}", String::from_utf8(internal).unwrap());
 
-        let (hash, _) = fetch_unnamed(&mut ev, &url, &[], "r").unwrap();
+        let (_, hash, _) = fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap();
         let sp = treestore::store_path("source", &hash).unwrap();
         let entry = treestore::get(sp.base_name()).expect("the tree is stored");
         assert_eq!(entry.nar_hash(), hash);
         assert_eq!(entry.read(b"f").unwrap(), b"x");
-        assert_eq!(fetch_unnamed(&mut ev, &url, &[], "r").unwrap().0, hash);
+        assert_eq!(
+            fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap().1,
+            hash
+        );
+    }
+
+    #[test]
+    fn only_an_impure_evaluation_fetches_a_tarball_without_a_hash() {
+        let dir = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        session.set_cache_dir(dir.path().join("cache").to_str().unwrap());
+        let archive = dir.path().join("a.tar");
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_mtime(1_700_000_000);
+        tar.append_data(&mut header, "top/f", &b"x"[..]).unwrap();
+        fs::write(&archive, tar.into_inner().unwrap()).unwrap();
+        let internal = sys::path_to_internal(&archive);
+        let url = format!("file://{}", String::from_utf8(internal).unwrap());
+        let input = attrs(&[("type", "tarball"), ("url", &url)]);
+
+        let mut pure = EvalConfig::new()
+            .session(session.clone())
+            .pure(true)
+            .build();
+        assert!(locked(&mut pure, &input, Pos::NONE).is_err());
+
+        let mut ev = EvalConfig::new()
+            .session(session.clone())
+            .pure(false)
+            .build();
+        let Ok(tree) = locked(&mut ev, &input, Pos::NONE) else {
+            panic!("the tarball was not fetched");
+        };
+        let entry = treestore::get(tree.path.base_name()).expect("the tree is stored");
+        assert_eq!(entry.read(b"f").unwrap(), b"x");
+        assert_eq!(
+            str_attr(&tree.attrs, "narHash"),
+            Some(entry.nar_hash().to_sri().as_str())
+        );
+        assert_eq!(
+            tree.attrs.get("lastModified"),
+            Some(&AttrVal::Int(1_700_000_000))
+        );
     }
 
     fn attrs(pairs: &[(&str, &str)]) -> Attrs {

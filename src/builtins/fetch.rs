@@ -269,7 +269,8 @@ pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
 
 /// fetchTree.cc:fetch for `builtins.fetchTarball`: with a `sha256` the store
 /// path is known before the download, so it is the same fetch as a locked
-/// `tarball` input. Without one it is not, and the call is unsupported.
+/// `tarball` input. Without one, an impure evaluation downloads the archive
+/// to learn the path.
 pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     purity::unhashed_fetch(ev, "fetchTarball", args[0], pos)?;
     let FetchArgs {
@@ -286,6 +287,10 @@ pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> Eva
             pos,
             "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument"
         );
+    }
+    if sha256.is_none() {
+        let sp = source::fetch_tarball_unhashed(ev, &url, &name, pos)?;
+        return Ok(paths::store_path_string(ev, &sp));
     }
     let Some(hash) = sha256
         .filter(|h| !h.is_empty())
@@ -366,9 +371,8 @@ fn fetch_args(ev: &mut Evaluator, arg: Word, who: &str, pos: Pos) -> EvalResult<
 }
 
 /// primops/fetchTree.cc:fetch for `builtins.fetchurl`: the file at the URL as
-/// a flat fixed output (`source::fetch_file`). The `sha256` is required in
-/// every mode, where Nix requires it only in pure evaluation. In impure
-/// evaluation its absence is unsupported, as for `fetchTarball`.
+/// a flat fixed output (`source::fetch_file`). Only a pure evaluation requires
+/// the `sha256`.
 pub fn fetchurl_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     purity::unhashed_fetch(ev, "fetchurl", args[0], pos)?;
     let a = fetch_args(ev, args[0], "fetchurl", pos)?;
@@ -393,26 +397,20 @@ pub fn fetchurl_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResu
             e.0
         );
     }
-    let Some(sha256) = a.sha256 else {
-        let kind = if ev.pure() {
-            ErrorKind::Eval
-        } else {
-            ev.trace().mark_uncacheable();
-            ErrorKind::Unsupported
-        };
-        let fix = format!(
-            "run 'iets prefetch {}' and pass the hash as 'sha256'",
-            a.url
-        );
-        let mut e = Error::new(
-            kind,
-            format!("'fetchurl' requires a 'sha256' argument: {fix}"),
-            pos,
-        );
-        e.hint = Some(fix);
-        return Err(Box::new(e));
+    let expected = match a.sha256 {
+        Some(sha256) => Some(paths::parse_sha256_allow_empty(sha256.as_bytes(), pos)?),
+        None if ev.pure() => {
+            let fix = format!(
+                "run 'iets prefetch {}' and pass the hash as 'sha256'",
+                a.url
+            );
+            let msg = format!("'fetchurl' requires a 'sha256' argument: {fix}");
+            let mut e = Error::new(ErrorKind::Eval, msg, pos);
+            e.hint = Some(fix);
+            return Err(Box::new(e));
+        }
+        None => None,
     };
-    let expected = paths::parse_sha256_allow_empty(sha256.as_bytes(), pos)?;
     let sp = source::fetch_file(ev, &a.url, &name, expected, pos)?;
     Ok(paths::store_path_string(ev, &sp))
 }

@@ -575,7 +575,7 @@ async fn stream(
                     return Err(bad(&current, &format!("HTTP status {other}")));
                 };
                 let ms = base << (attempt - 1);
-                log::line(&format!(
+                log::evaluation_message(&format!(
                     "warning: unable to download '{}': HTTP error {other}; \
                      retrying in {ms} ms (attempt {attempt}/{TRIES})",
                     shown(&current)

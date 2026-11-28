@@ -306,7 +306,7 @@ fn open_clone(root: &Path, url: &str) -> Result<(PathBuf, cachefs::WriteLock), S
 fn lock(dir: &Path) -> Result<cachefs::WriteLock, String> {
     let path = cachefs::clone_lock(dir);
     cachefs::try_wait_lock(&path, || {
-        log::line(&format!("waiting for the lock on '{}'", dir.display()))
+        log::evaluation_message(&format!("waiting for the lock on '{}'", dir.display()))
     })
     .map_err(|e| format!("iets: cannot lock '{}': {e}", path.display()))
 }
@@ -356,7 +356,7 @@ fn history(dir: &Path, rev: &str) -> Result<PathBuf, String> {
             return Err(format!("iets: cannot create '{}'", hist.display()));
         }
     }
-    log::line(&format!(
+    log::evaluation_message(&format!(
         "iets: fetching the history of '{url}' to count its commits"
     ));
     let refspec = format!("{rev}:refs/iets/count");

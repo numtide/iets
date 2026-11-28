@@ -86,7 +86,7 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
         None => {
             let tag = format!("rev-{}", revs::file_name(&url));
             let _fetching = treestore::fetch_lock(&tag, || {
-                log::line(&format!(
+                log::evaluation_message(&format!(
                     "iets: waiting for another process to fetch input '{name}'"
                 ))
             });
@@ -95,7 +95,7 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
                 None => {
                     // This run had to acquire the mapping and publish the fetched tree.
                     ev.trace().mark_uncacheable();
-                    log::line(&format!("iets: fetching input '{name}'"));
+                    log::evaluation_message(&format!("iets: fetching input '{name}'"));
                     let got = fetch_unnamed(ev, &url, &headers, &tag).map_err(fail)?;
                     if let Some(dir) = &dir {
                         revs::put(dir, &url, &got.0, got.1);
@@ -317,13 +317,13 @@ fn substitute(ev: &mut Evaluator, store_path: &str) -> bool {
     // the daemon's own lines, such as a substituter it retries
     let mut said = |e: event::Event| {
         if let event::Event::Log(l) = e {
-            log::line(&String::from_utf8_lossy(&l.line));
+            log::evaluation_message(&String::from_utf8_lossy(&l.line));
         }
     };
     match conn.substitute_paths(slice::from_ref(&store_path.to_string()), &mut said) {
         Ok(valid) => valid.iter().any(|p| p == store_path),
         Err(e) => {
-            log::line(&format!("iets: cannot substitute '{store_path}': {e}"));
+            log::evaluation_message(&format!("iets: cannot substitute '{store_path}': {e}"));
             false
         }
     }
@@ -354,7 +354,7 @@ pub fn ensure_readable(
         return Ok(());
     }
     let name = input_name(ev, attrs);
-    log::line(&format!(
+    log::evaluation_message(&format!(
         "iets: input '{name}' is not in the store ({full}), fetching it"
     ));
     if substitute(ev, &full) {
@@ -524,7 +524,7 @@ pub fn fetch_file(
     }
     let shown = http::shown(url);
     let _fetching = treestore::fetch_lock(sp.base_name(), || {
-        log::line(&format!(
+        log::evaluation_message(&format!(
             "iets: waiting for another process to download '{shown}'"
         ))
     });
@@ -760,7 +760,7 @@ fn fetch_tarball(
         .ok_or_else(|| fail(format!("iets: input '{name}' has no usable 'narHash'")))?;
 
     let _fetching = treestore::fetch_lock(sp.base_name(), || {
-        log::line(&format!(
+        log::evaluation_message(&format!(
             "iets: waiting for another process to fetch input '{name}'"
         ))
     });

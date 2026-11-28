@@ -225,7 +225,7 @@ fn build(ev: &mut Evaluator, s: &Search, cache: Option<Cache>) -> error::Result<
         visit(ev, v, &mut path, true, &mut index, s.native)?;
     }
     if let Some(c) = &cache {
-        c.write(ev, &encode(&index), false);
+        c.write(ev.recorded(), &encode(&index));
     }
     Ok(index)
 }

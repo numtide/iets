@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use tempfile::Builder;
+use tempfile::{Builder, TempDir};
 
 /// Writes `dest` through a temporary file beside it, renamed over it once
 /// `write` succeeds, so a reader sees the old contents or the new ones. The
@@ -29,14 +29,20 @@ pub fn replace(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> 
     Ok(())
 }
 
-/// A fresh directory in `$TMPDIR` that only this user can enter. It outlives
-/// the process: an `exec`ed shell still uses it.
-pub fn private_dir(prefix: &str) -> io::Result<PathBuf> {
+/// A fresh directory in `$TMPDIR` that only this user can enter, removed
+/// when it drops.
+pub fn private_tempdir(prefix: &str) -> io::Result<TempDir> {
     let mut b = Builder::new();
     b.prefix(prefix);
     #[cfg(unix)]
     b.permissions(Permissions::from_mode(0o700));
-    Ok(b.tempdir()?.keep())
+    b.tempdir()
+}
+
+/// [`private_tempdir`] that outlives the process: an `exec`ed shell still
+/// uses it.
+pub fn private_dir(prefix: &str) -> io::Result<PathBuf> {
+    Ok(private_tempdir(prefix)?.keep())
 }
 
 #[cfg(test)]

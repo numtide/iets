@@ -307,7 +307,7 @@ pub(super) fn print_cached(
     match cli::run_reported(run, move |ev, cache| {
         let text = f(ev)?;
         if let Some(c) = cache {
-            c.write(ev, &text, false);
+            c.write(ev.recorded(), &text);
         }
         Ok(text)
     }) {

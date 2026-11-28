@@ -110,7 +110,7 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
     let r = match cli::run_reported(run, move |ev, cache| {
         let r = resolve(ev, &flake, &attr)?;
         if let Some(c) = cache {
-            c.write(ev, &remembered(&r.app), false);
+            c.write(ev.recorded(), &remembered(&r.app));
         }
         Ok(r)
     }) {

@@ -33,7 +33,6 @@ use crate::settings::FixHashes;
 use crate::store::path::{StorePath, drv_name};
 use crate::syntax::symbol::FxHashMap;
 use crate::trace::run::Cache;
-use crate::trace::wire;
 
 #[derive(Default)]
 struct BuildArgs {
@@ -231,7 +230,7 @@ fn build_once(argv: &[String]) -> i32 {
         run
     };
     if let Some(code) = run.hit(|c| {
-        let tables = c.read_build()?;
+        let (roots, tables) = c.read_build()?;
         c.replay_warnings();
         if b.timings {
             eprintln!(
@@ -242,7 +241,7 @@ fn build_once(argv: &[String]) -> i32 {
             );
         }
         let prov = Provenance::from_map(SourceMap::from_sources(&tables.sources));
-        Some(build_roots(&b, &tables.roots, tables.inputs(), &prov))
+        Some(build_roots(&b, &roots, tables.inputs(), &prov))
     }) {
         return code;
     }
@@ -316,7 +315,7 @@ fn build_eval(
         );
     }
     if let Some(c) = &cache {
-        c.write(ev, &wire::encode_roots(&roots), true);
+        c.write_build(ev, &roots);
     }
     let prov = Provenance::snapshot(ev);
     let drvs = ev.drv.drvs.lock();

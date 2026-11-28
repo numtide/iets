@@ -24,11 +24,16 @@ pub fn run_eval(a: EvalArgs) -> i32 {
         .keep_site(false);
     let before = run.cfg.configured_session().log.diagnostic_lines();
     match cli::run_parallel(run, move |ev, cache| {
-        let finish = cache.map(|c| c.finish_eval(ev, before));
-        let out = eval_and_print(ev, a, finish.is_some())?;
-        Ok((finish, out))
+        let entry = cache.map(|mut c| {
+            c.release_read();
+            (c, ev.recorder(false).since(before))
+        });
+        let out = eval_and_print(ev, a, entry.is_some())?;
+        Ok((entry, out))
     }) {
-        Ok((Some(write), (out, sizes))) => write(&out, &sizes),
+        Ok((Some((cache, recorder)), (out, sizes))) => {
+            cache.write_sized(recorder.finish(), &out, &sizes);
+        }
         Ok((None, _)) => {}
         Err(code) => return code,
     }

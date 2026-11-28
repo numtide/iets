@@ -8,11 +8,12 @@ use crate::parallel;
 use crate::parallel::fiber::StackError;
 use crate::session::Session;
 use crate::store::path::StorePath;
+use crate::trace::key::Key;
 use crate::trace::run::Cache;
 use crate::trace::store::Part;
 
 use super::build::{self, Plan};
-use super::{EvalArgs, project_root, report, setup_cache, setup_cache_more};
+use super::{EvalArgs, project_root, report, setup_cache, setup_cache_more, setup_cache_with};
 use crate::error::{self, Error};
 
 /// What one run produced: what the caller asked for, an error that was
@@ -85,6 +86,18 @@ impl Run {
         self
     }
 
+    /// [`Run::cached`] with a subcommand's own fields in the key, for one that
+    /// writes the `--dump-drvs` files on a hit (`api::setup_cache_with`).
+    pub fn cached_with(
+        mut self,
+        a: &EvalArgs,
+        subcommand: &str,
+        extra: impl FnOnce(&mut Key) -> bool,
+    ) -> Run {
+        self.cache = setup_cache_with(a, subcommand, &self.cfg, &[], true, extra);
+        self
+    }
+
     pub fn workers(mut self, n: usize) -> Run {
         self.workers = n;
         self
@@ -124,11 +137,11 @@ impl Run {
     /// is a miss, so the evaluation reports it.
     pub fn hit_plan(&self) -> Option<(Roots, Plan)> {
         self.hit(|c| {
-            let t = c.read_build()?;
-            let paths: Vec<StorePath> = t.roots.iter().map(|(p, _)| p.clone()).collect();
-            let plan = build::plan_with(&paths, t.inputs()).ok()?;
+            let (roots, tables) = c.read_build()?;
+            let paths: Vec<StorePath> = roots.iter().map(|(p, _)| p.clone()).collect();
+            let plan = build::plan_with(&paths, tables.inputs()).ok()?;
             c.replay_warnings();
-            Some((t.roots, plan))
+            Some((roots, plan))
         })
     }
 
@@ -366,7 +379,7 @@ mod tests {
             open()
                 .go(|ev, c| {
                     treestore::root().unwrap();
-                    c.unwrap().write(ev, b"1", false);
+                    c.unwrap().write(ev.recorded(), b"1");
                 })
                 .unwrap();
             assert_eq!(open().hit_result().as_deref(), Some(&b"1"[..]));

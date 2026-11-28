@@ -197,9 +197,11 @@ Each forge gets the header it wants:
 
 ### `netrc-file`
 
-A download that carries no `Authorization` header of its own, and whose URL
-names no `user:password`, sends the login and password of its host's entry
-in `netrc-file` as Basic credentials, as libcurl does for Nix. The default
+An HTTPS download that carries no `Authorization` header of its own, and
+whose URL names no `user:password`, sends the login and password of its
+host's entry in `netrc-file` as Basic credentials, as libcurl does for Nix.
+Unlike Nix, a plain `http://` download sends nothing, so a token never
+travels in the clear. The default
 is `$NIX_CONF_DIR/netrc`; a missing file sends nothing. This is how the
 Git LFS batch API of a private repository cloned over HTTPS gets its
 credentials: a remote over SSH asks `git-lfs-authenticate` instead.

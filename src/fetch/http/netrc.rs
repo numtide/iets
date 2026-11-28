@@ -1,7 +1,9 @@
 //! The `netrc-file` setting: filetransfer.cc hands it to libcurl as
 //! `CURLOPT_NETRC_FILE` with `CURL_NETRC_OPTIONAL`, so a request without
 //! credentials of its own sends the login and password of its host's entry
-//! as Basic credentials. A missing file is no error.
+//! as Basic credentials. A missing file is no error. Unlike libcurl, iets
+//! sends them over HTTPS only: a plain `http://` URL would carry them in
+//! the clear.
 //!
 //! The file is read as libcurl's lib/netrc.c reads the common cases: the
 //! first entry that applies wins, a `machine` naming the host or a
@@ -18,7 +20,8 @@ use crate::source::nix_conf;
 use crate::store::hash;
 
 /// The `Authorization` header the netrc gives `url`: none when the caller
-/// sent one, the URL carries its own `user:password`, or no entry matches.
+/// sent one, the URL is not `https` or carries its own `user:password`, or
+/// no entry matches.
 pub(super) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(String, String)> {
     if headers
         .iter()
@@ -38,12 +41,9 @@ pub(super) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(
     Some(("Authorization".into(), format!("Basic {basic}")))
 }
 
-/// The host of an `http` or `https` URL that names no user.
+/// The host of an `https` URL that names no user.
 fn host(url: &str) -> Option<&str> {
-    let (scheme, rest) = url.split_once("://")?;
-    if !matches!(scheme, "http" | "https") {
-        return None;
-    }
+    let rest = url.strip_prefix("https://")?;
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     if authority.contains('@') {
         return None;
@@ -138,6 +138,7 @@ impl<'a> Iterator for Tokens<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::Env;
 
     #[test]
     fn the_first_entry_for_the_host() {
@@ -177,16 +178,40 @@ default login anonymous password guest
     fn a_comment_is_a_whole_line() {
         let text = "  # machine a login no password no\nmachine a login u password #p\n";
         assert_eq!(lookup(text, "a"), Some(("u", "#p")));
+        let text = "machine a.example login alice password #a-secret\n\
+                    machine b.example login bob password b-secret\n";
+        assert_eq!(lookup(text, "a.example"), Some(("alice", "#a-secret")));
+        assert_eq!(lookup(text, "b.example"), Some(("bob", "b-secret")));
     }
 
     #[test]
-    fn a_url_with_a_user_takes_nothing_from_the_netrc() {
-        assert_eq!(
-            host("https://github.com/o/r.git/info/lfs"),
-            Some("github.com")
-        );
-        assert_eq!(host("http://127.0.0.1:8080/x?y"), Some("127.0.0.1"));
+    fn only_an_https_url_without_a_user_takes_from_the_netrc() {
+        let github = Some("github.com");
+        assert_eq!(host("https://github.com/o/r.git/info/lfs"), github);
+        assert_eq!(host("https://github.com:443/x?y"), github);
+        assert_eq!(host("http://github.com/o/r"), None);
         assert_eq!(host("https://u:p@github.com/o/r"), None);
         assert_eq!(host("file:///etc/nix/netrc"), None);
+    }
+
+    /// From `netrc-file`, to a request that has no `Authorization` of its
+    /// own.
+    #[test]
+    fn the_netrc_file_gives_the_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let netrc = dir.path().join("netrc");
+        fs::write(&netrc, "machine github.com login oauth2 password s3cret\n").unwrap();
+        let config = format!("netrc-file = {}", netrc.display());
+        let session = Session::with_env(Env::isolated().with([("NIX_CONFIG", config)]));
+        let _entered = session.enter();
+        let url = "https://github.com/o/r.git/info/lfs/objects/batch";
+        let basic = format!("Basic {}", hash::base64_encode(b"oauth2:s3cret"));
+        assert_eq!(
+            authorization(url, &[]),
+            Some(("Authorization".into(), basic))
+        );
+        let mine = [("authorization".to_string(), "token mine".to_string())];
+        assert_eq!(authorization(url, &mine), None);
+        assert_eq!(authorization("http://github.com/o/r", &[]), None);
     }
 }

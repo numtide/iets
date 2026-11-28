@@ -524,7 +524,6 @@ pub fn decompress(bytes: Vec<u8>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::hash::base64_encode;
     use tempfile::tempdir;
 
     use std::fs;
@@ -725,11 +724,9 @@ mod tests {
         assert!(!seen_other.recv().unwrap().contains("authorization"));
     }
 
-    /// The `netrc-file` entry for the host goes as Basic credentials, as
-    /// libcurl sends it for Nix; a header of the caller's own wins, and a
-    /// redirect to another host takes neither.
+    /// A `netrc-file` entry for the host never goes over plain HTTP.
     #[test]
-    fn a_netrc_entry_is_sent_to_its_host_only() {
+    fn a_netrc_entry_is_not_sent_in_the_clear() {
         let dir = tempdir().unwrap();
         let netrc = dir.path().join("netrc");
         fs::write(&netrc, "machine 127.0.0.1 login oauth2 password s3cret\n").unwrap();
@@ -738,28 +735,12 @@ mod tests {
                 .with([("NIX_CONFIG", format!("netrc-file = {}", netrc.display()))]),
         );
         let _entered = session.enter();
-        let (other, seen_other) = serve(1, |_, c| respond(c, "200 OK", "", b"hello"));
-        let (first, seen_first) = serve(2, move |head, c| match head.starts_with("get /moved ") {
-            true => {
-                let to = format!("location: http://localhost:{other}/x\r\n");
-                respond(c, "302 Found", &to, b"");
-            }
-            false => respond(c, "200 OK", "", b"hello"),
-        });
-        // `serve` lowercases the heads, base64 too
-        let basic =
-            format!("authorization: basic {}", base64_encode(b"oauth2:s3cret")).to_lowercase();
-        let mine = [("Authorization".to_string(), "token mine".to_string())];
-        for (path, headers) in [("moved", &[][..]), ("plain", &mine[..])] {
-            let mut out = Vec::new();
-            let url = format!("http://127.0.0.1:{first}/{path}");
-            get_decompressed(&url, headers, limits(), &mut out).unwrap();
-            assert_eq!(out, b"hello");
-        }
-        assert!(seen_first.recv().unwrap().contains(&basic));
-        assert!(!seen_other.recv().unwrap().contains("authorization"));
-        let plain = seen_first.recv().unwrap();
-        assert!(plain.contains("authorization: token mine") && !plain.contains("basic"));
+        let (port, seen) = serve(1, |_, c| respond(c, "200 OK", "", b"hello"));
+        let mut out = Vec::new();
+        let url = format!("http://127.0.0.1:{port}/");
+        get_decompressed(&url, &[], limits(), &mut out).unwrap();
+        assert_eq!(out, b"hello");
+        assert!(!seen.recv().unwrap().contains("authorization"));
     }
 
     /// A download against a server that sends `sent` and then holds the

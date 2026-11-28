@@ -481,6 +481,18 @@ pub enum At<'a> {
 /// A failed read: the verb Nix names the failed step with, and the error.
 pub type Failed = (&'static str, io::Error);
 
+/// A regular file on disk as one open saw it: its path, its metadata, and
+/// the stamp `sys::fs::opened_stamp` took from the descriptor.
+pub(crate) struct DiskFile {
+    pub path: Vec<u8>,
+    pub meta: fs::Metadata,
+    pub stamp: Option<((u64, u64), i64)>,
+}
+
+/// File bytes, and the file on disk they came from (`None` for a tree member
+/// or bytes in memory).
+pub(crate) type ReadWithMeta = (Vec<u8>, Option<DiskFile>);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     FileBuiltin,
@@ -643,11 +655,42 @@ impl SrcPath {
         )
     }
 
+    /// This source if it is a regular file on disk, opened for its stamp and
+    /// not read.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn disk_file_meta(&self) -> Option<DiskFile> {
+        match self.at()? {
+            At::Disk(p) => {
+                let f = fs::File::open(os(&p)).ok()?;
+                let meta = f.metadata().ok()?;
+                let stamp = sys::fs::opened_stamp(&f, &meta).ok();
+                meta.is_file().then_some(DiskFile {
+                    path: p,
+                    meta,
+                    stamp,
+                })
+            }
+            At::Spool(_, _) | At::Mem(_) => None,
+        }
+    }
+
+    /// `read(ev, true)`, with the path and metadata of the file the bytes
+    /// came from when it is on disk. One open serves both, so they describe
+    /// the same file even if a link on the path changes meanwhile.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn read_file_with_meta(&self, ev: &Evaluator) -> Result<ReadWithMeta, Failed> {
+        self.read_with_meta(ev, ReadMode::FileBuiltin)
+    }
+
     pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Vec<u8>, Failed> {
         self.read_with(ev, ReadMode::Import)
     }
 
     fn read_with(&self, ev: &Evaluator, mode: ReadMode) -> Result<Vec<u8>, Failed> {
+        self.read_with_meta(ev, mode).map(|(bytes, _)| bytes)
+    }
+
+    fn read_with_meta(&self, ev: &Evaluator, mode: ReadMode) -> Result<ReadWithMeta, Failed> {
         let sized = mode == ReadMode::FileBuiltin;
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
@@ -668,9 +711,19 @@ impl SrcPath {
                 }
                 // Imports can also read streams, including completion's FIFO.
                 let sized = sized || mode == ReadMode::Import && meta.is_file();
-                ev.trace()
+                // the stamp is the trace's: from the descriptor, before the read
+                let stamp = sys::fs::opened_stamp(&f, &meta).ok();
+                let bytes = (ev.trace())
                     .read_with(&p, &f, &meta, |f| read_disk(f, meta.len(), sized))
-                    .map_err(|e| read_failure(e, &f, &p))
+                    .map_err(|e| read_failure(e, &f, &p))?;
+                Ok((
+                    bytes,
+                    Some(DiskFile {
+                        path: p,
+                        meta,
+                        stamp,
+                    }),
+                ))
             }
             At::Spool(tree, name) => match tree.read(&self.rel) {
                 // the type of the member is what the stat would have said
@@ -679,10 +732,10 @@ impl SrcPath {
                 }
                 r => {
                     treestore::record(ev, &tree, name);
-                    r.map_err(|e| (READ, e))
+                    r.map(|b| (b, None)).map_err(|e| (READ, e))
                 }
             },
-            At::Mem(b) => Ok(b.to_vec()),
+            At::Mem(b) => Ok((b.to_vec(), None)),
         }
     }
 

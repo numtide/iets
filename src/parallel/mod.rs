@@ -19,7 +19,8 @@ use crate::session::Session;
 
 pub use force::{
     await_build, defer, fanout_attrs_coerce, fanout_attrs_json, fanout_list, fanout_list_coerce,
-    fanout_list_json, force_deep, force_thunk, import_thunk, journal, resubmit, wake_helpers,
+    fanout_list_json, force_deep, force_thunk, import_thunk, journal, resubmit, run_pinned,
+    wake_helpers,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -40,6 +41,8 @@ pub struct Ctx {
     pub frames: u32,
     /// The effects of the thunks this helper is forcing, innermost last.
     pub fx: force::Log,
+    /// Nesting depth of regions that cannot park or migrate threads.
+    pub(crate) no_park: u32,
     pub slot: *mut sched::Slot,
     /// This fiber computes only what the sequential run computes too: the
     /// demand path, or a helper on a fan-out from a certain fiber whose
@@ -64,6 +67,7 @@ impl Default for Ctx {
             stack_lo: 0,
             frames: 0,
             fx: force::Log::default(),
+            no_park: 0,
             slot: ptr::null_mut(),
             certain: true,
             pending: false,

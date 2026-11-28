@@ -3,11 +3,13 @@
 //! and the range tasks helpers run.
 
 use std::collections::HashMap;
+use std::hint;
 use std::mem;
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::sched::{self, Driver, Runtime, Slot, Task, Worker};
 use super::thunk::{self, Claim};
@@ -130,6 +132,7 @@ pub unsafe fn init_ctx(ev: &mut Evaluator, slot: *mut Slot) {
         stack_lo: s.fiber.stack.limit(),
         frames: 0,
         fx: Log::default(),
+        no_park: 0,
         slot,
         certain: s.is_main,
         pending: false,
@@ -169,6 +172,36 @@ fn slot_ref(ev: &Evaluator) -> &'static Slot {
 
 fn cancelled() -> Box<Error> {
     Error::boxed(ErrorKind::Cancelled, "cancelled", Pos::NONE)
+}
+
+/// A fiber inside `run_pinned` found a thunk claimed by `cur`'s owner and
+/// cannot park, so it spins like `thunk::wait` and then backs off on its OS
+/// thread. Past the spin, a helper gives up and is redone on the demand
+/// path; the main fiber cancels the owner, which may be waiting on a thunk
+/// main holds, every 64 rounds while the thunk stays claimed.
+fn pinned_backoff(ev: &mut Evaluator, cur: Word, spins: &mut u32) -> EvalResult<()> {
+    *spins = spins.saturating_add(1);
+    if *spins <= thunk::SPIN {
+        hint::spin_loop();
+        return Ok(());
+    }
+    if !ev.par.is_main {
+        ev.par.cancelled = true;
+        return Err(cancelled());
+    }
+    let rounds = *spins - thunk::SPIN;
+    if rounds % 64 == 1 {
+        // SAFETY: this fiber owns its slot, and no other borrow of it is live.
+        let slot = unsafe { slot_mut(ev) };
+        slot.runtime()
+            .cancel_claimer(slot.worker(), thunk::claimer(cur));
+    }
+    if rounds < 64 {
+        thread::yield_now();
+    } else {
+        thread::sleep(Duration::from_micros(50));
+    }
+    Ok(())
 }
 
 /// The fiber is about to go below the margin above its guard page. A
@@ -252,6 +285,7 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
     //
     // `payload` is the state word the cell held (env, arg, or the map
     // word); a reset stores it back.
+    let mut busy_spins: u32 = 0;
     let payload = loop {
         // a thunk that already failed for another helper is not worth
         // starting again: the demand path evaluates it and reports. The
@@ -277,7 +311,9 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 ));
             }
             Claim::Busy(cur) => {
-                if thunk::wait(unsafe { slot_mut(ev) }, cell, cur).is_err() {
+                if ev.par.no_park > 0 {
+                    pinned_backoff(ev, cur, &mut busy_spins)?;
+                } else if thunk::wait(unsafe { slot_mut(ev) }, cell, cur).is_err() {
                     ev.par.cancelled = true;
                     return Err(cancelled());
                 }
@@ -575,6 +611,19 @@ fn fanout_batched(ev: &Evaluator, kind: u8, obj: Word, n: usize, batch: u32) {
     fanout_range(ev, kind, obj, 0, n, batch)
 }
 
+/// Runs `f` without allowing this fiber to park or migrate threads.
+pub fn run_pinned<R>(ev: &mut Evaluator, f: impl FnOnce(&mut Evaluator) -> R) -> R {
+    struct Guard<'a>(&'a mut Evaluator);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.par.no_park = self.0.par.no_park.saturating_sub(1);
+        }
+    }
+    ev.par.no_park = ev.par.no_park.saturating_add(1);
+    let guard = Guard(ev);
+    f(guard.0)
+}
+
 /// Submit cells `lo..hi` of `obj` as range tasks of `batch` cells.
 /// Disabled parallelism, zero batches and ranges shorter than `MIN_FANOUT` submit no work.
 ///
@@ -582,7 +631,7 @@ fn fanout_batched(ev: &Evaluator, kind: u8, obj: Word, n: usize, batch: u32) {
 /// For active positive batches: reversed ranges or nontrivial ends above `u32::MAX`.
 /// Invalid containers or visited indices can also panic.
 pub fn fanout_range(ev: &Evaluator, kind: u8, obj: Word, lo: usize, hi: usize, batch: u32) {
-    if !ev.par.on || batch == 0 {
+    if !ev.par.on || ev.par.no_park > 0 || batch == 0 {
         return;
     }
     let count = hi.checked_sub(lo).expect("fanout range is reversed");

@@ -498,6 +498,26 @@ impl Trace {
         self.record_bytes(path, meta, bytes, None);
     }
 
+    /// Record a regular file whose bytes hashed to `hash`, as [`Self::read_with`]
+    /// would have, for a caller that kept the hash instead of the bytes.
+    pub(crate) fn file_hashed(
+        &self,
+        path: &[u8],
+        meta: &fs::Metadata,
+        hash: Digest32,
+        stamp: Option<((u64, u64), i64)>,
+    ) {
+        let Some(inner) = &self.0 else { return };
+        self.record(stamped_file_obs(
+            &sys::from_native(path),
+            meta,
+            hash,
+            stamp,
+            true,
+            inner.stable_before,
+        ));
+    }
+
     fn record_bytes(
         &self,
         path: &[u8],
@@ -752,7 +772,7 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
 const RACY_NS: i64 = 2_000_000_000;
 
 /// A recorded mtime that requires validation by content.
-const UNTRUSTED_MTIME: i64 = i64::MIN;
+pub(crate) const UNTRUSTED_MTIME: i64 = i64::MIN;
 
 fn stable_before() -> i64 {
     SystemTime::now()
@@ -765,6 +785,18 @@ fn stable_before() -> i64 {
 /// A caller-supplied digest must be verified before trusting the pathname.
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
     stamped_file_obs(path, meta, hash, None, true, i64::MIN)
+}
+
+/// The observation of a file whose bytes hashed to `hash`, with `stamp` taken
+/// from the descriptor before the read: its mtime is trusted once the file
+/// has been still for a while, as a traced read's is.
+pub(crate) fn opened_file_obs(
+    path: &[u8],
+    meta: &fs::Metadata,
+    hash: Digest32,
+    stamp: Option<((u64, u64), i64)>,
+) -> Obs {
+    stamped_file_obs(path, meta, hash, stamp, true, stable_before())
 }
 
 fn stamped_file_obs(

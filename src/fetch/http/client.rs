@@ -599,7 +599,7 @@ async fn stream(
                 };
                 let asked = retry_after(res.headers(), SystemTime::now());
                 let ms = retry_delay((base << (attempt - 1)).min(MAX_DELAY), asked);
-                log::line(&format!(
+                log::evaluation_message(&format!(
                     "warning: unable to download '{}': HTTP error {other}; \
                      retrying in {ms} ms (attempt {attempt}/{TRIES})",
                     shown(&current)

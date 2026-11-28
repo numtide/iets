@@ -2119,6 +2119,48 @@ fn a_sparse_checkout_is_dirty() {
     f.check("sparse: an entry not on disk makes it dirty", &r, &[]);
 }
 
+/// Fetch notices are not diagnostics, so the run that fetches an input still
+/// writes its entry.
+#[test]
+fn a_cold_input_fetch_caches() {
+    let Some(mut f) = F::new().map(F::local_inputs) else {
+        return;
+    };
+    let w = f.work();
+    let work = w.display();
+    write(&w.join("coldsrc/a"), "cold\n");
+    tar(&w, &format!("{work}/cold.tar.gz"), "coldsrc");
+    let url = format!("file://{work}/cold.tar.gz");
+    let hash = f.nar_hash(&format!("{work}/coldsrc"));
+    let cf = f.w("coldflake");
+    write(
+        Path::new(&format!("{cf}/flake.nix")),
+        &format!(
+            "{{ inputs.tb = {{ url = \"{url}\"; flake = false; }}; outputs = {{ self, tb }}: {{ v = builtins.readFile (tb + \"/a\"); }}; }}"
+        ),
+    );
+    write(
+        Path::new(&format!("{cf}/flake.lock")),
+        &tarball_lock(&[("tb", &url, &hash)]),
+    );
+    let env = f.no_nix();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let args = ["--raw", "--timings", &format!("{cf}#v")];
+    let cold = f.iets_eval(&env, &args);
+    let warm = f.iets_eval(&env, &args);
+    let ok = stdout(&cold) == "cold"
+        && stderr(&cold).contains("fetching it")
+        && stderr(&cold).contains("cache: wrote")
+        && stderr(&warm).contains("cache: hit");
+    f.verdict(ok, || {
+        format!(
+            "cold {} warm {}",
+            last(&stderr(&cold), 3),
+            last(&stderr(&warm), 3)
+        )
+    });
+}
+
 #[test]
 fn a_git_working_tree_caches() {
     let Some(mut f) = F::new() else { return };

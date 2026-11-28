@@ -61,7 +61,7 @@ tonic = { version = "0.14", default-features = false, features = ["codegen", "ch
 tonic-prost = "0.14"
 prost = "0.14"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["net"] }
 # The HTTP client (src/fetch/http/client.rs): the HTTP and TLS halves are the
 # ones tonic already brings.
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }

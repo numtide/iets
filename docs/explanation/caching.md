@@ -14,9 +14,11 @@ directory with no daemon and no signature.
 | Git clones | `~/.cache/iets/git` | one bare repository | the URL |
 | Git LFS objects | `~/.cache/iets/lfs` | one file | the object's sha256 |
 | fetched revisions | `~/.cache/iets/revs` | one file | the URL of the archive |
+| `builtins.wasm` results | `~/.cache/iets/wasm-memo` | one file | the module hash, the function and the argument or its accessed paths |
 
 `--no-tracing-cache` and `--no-ir-cache` turn off one cache each, and
-`--no-cache`, `IETS_CACHE=0` and the `cache` setting turn off both. Nothing
+`--no-cache`, `IETS_CACHE=0` and the `cache` setting turn off both and the
+`builtins.wasm` memo ([builtins.wasm](../reference/wasm.md)). Nothing
 turns off the input store, because a run needs the input's bytes.
 `--cache-dir DIR` moves everything iets keeps there.
 

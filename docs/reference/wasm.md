@@ -158,6 +158,9 @@ entries):
   forces no value further than the call that made the entry did, and a path
   that fails to evaluate is a miss.
 
+`--no-cache`, `IETS_CACHE=0`, and the `cache` setting keep the memo in memory
+only. `--no-tracing-cache` and `--no-ir-cache` leave `wasm-memo` on.
+
 ## Diagnostics and events
 
 `IETS_STATS=1` prints a `wasm:` summary line on stderr (calls, memory and disk

@@ -251,10 +251,12 @@ What each input type needs:
 |---|---|---|
 | `path` | an absolute `path` | also a `narHash` |
 | `github`, `gitlab`, `sourcehut` | a `rev` (a full commit hash) | the same |
-| `git` | a `narHash` | also a `rev` |
+| `git` | a `url` | also a `rev` |
 | `tarball` | a `url` | also a `narHash` |
 
-Other types and a URL argument are errors. A flake's lock file needs a
+Other types are errors. A URL argument names the same inputs as a set. A
+`git` input given as a set is fetched `shallow` unless the set says
+otherwise, as in Nix. A flake's lock file needs a
 `narHash` for every node except a relative `path` input.
 
 A `github`, `gitlab` or `sourcehut` input with only a `rev` is downloaded

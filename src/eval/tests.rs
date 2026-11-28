@@ -769,6 +769,20 @@ fn folded_builtin_select_keeps_the_selections_position() {
 }
 
 #[rstest]
+#[case::flag(
+    r#"verifyCommit = "true";"#,
+    "input attribute 'verifyCommit' is not a Boolean"
+)]
+#[case::key("publicKey = false;", "input attribute 'publicKey' is not a string")]
+#[case::unknown("foo = 1;", "input attribute 'foo' not supported by scheme 'git'")]
+fn fetch_tree_checks_the_attributes_of_a_git_input(#[case] attr: &str, #[case] expected: &str) {
+    let src = format!(r#"builtins.fetchTree {{ type = "git"; url = "file:///x"; {attr} }}"#);
+    let mut ev = EvalConfig::new().pure(false).build();
+    let e = ev.eval_string(&src, b"/").unwrap_err();
+    assert_eq!(e.msg, expected);
+}
+
+#[rstest]
 #[case::missing("", "argument 'type' is missing in call to 'fetchTree'")]
 #[case::integer("type = 17;", "expected a string but found an integer: 17")]
 #[case::context(

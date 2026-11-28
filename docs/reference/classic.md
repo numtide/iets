@@ -456,10 +456,9 @@ A name falls back in these cases:
    - `fetchMercurial`, and `fetchClosure` with `toPath`;
    - `fetchGit` of an SCP-like URL (`user@host:path`) without a `rev` in
      pure evaluation;
-   - `fetchTree` with a URL string, with an input type other than `path`,
-     `github`, `gitlab`, `sourcehut`, `git` or `tarball`, without a
-     `narHash` for `git`, without a `narHash` and a `rev`
-     for `github`, `gitlab` or `sourcehut`, or, in pure evaluation,
+   - `fetchTree` with an input type other than `path`, `github`,
+     `gitlab`, `sourcehut`, `git` or `tarball`, without a `narHash` and
+     a `rev` for `github`, `gitlab` or `sourcehut`, or, in pure evaluation,
      without a `rev` for a type other than `path` and `tarball`;
    - `getFlake` on anything but a local path, a local SCM reference, or a
      `github:` or `gitlab:` reference.

@@ -210,7 +210,7 @@ impl DiskStore {
         let (file, md) = cachefs::open_entry(&path).file()?;
         let Ok(Some(bytes)) = Self::read_checked(key_hex, &file, md.len()) else {
             drop(file);
-            self.discard(key_hex);
+            self.discard_rejected(key_hex, None);
             return None;
         };
         cachefs::touch_open(&file, md.modified().ok());
@@ -246,11 +246,25 @@ impl DiskStore {
         }
     }
 
-    fn discard(&self, key_hex: &str) {
+    /// Remove a rejected entry under the writer lock, as
+    /// `IrCache::discard_rejected` does: `rejected` is the payload that failed
+    /// to decode, or `None` for one that failed its integrity check. A valid
+    /// replacement a sibling process wrote in between is kept.
+    fn discard_rejected(&self, key_hex: &str, rejected: Option<&[u8]>) {
         let Some(_lock) = cachefs::write_lock(&self.root) else {
             return;
         };
-        let _ = fs::remove_file(self.entry_path(key_hex));
+        let path = self.entry_path(key_hex);
+        let Some((file, md)) = cachefs::open_entry(&path).file() else {
+            return;
+        };
+        let Ok(current) = Self::read_checked(key_hex, &file, md.len()) else {
+            return;
+        };
+        drop(file);
+        if current.is_none() || current.as_deref() == rejected {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -340,7 +354,7 @@ impl WasmMemo {
             return Ok(None);
         };
         let Some((mut reads, result_cbor)) = decode_strict_disk(&raw) else {
-            disk.discard(&key_hex);
+            disk.discard_rejected(&key_hex, Some(&raw));
             return Ok(None);
         };
         let Some(refreshed) = check_obs(ev, &mut reads) else {
@@ -348,7 +362,7 @@ impl WasmMemo {
         };
         // a result this binary cannot read back is a miss, not an error
         let Ok(result_word) = cbor::decode_word(ev, &result_cbor, pos) else {
-            disk.discard(&key_hex);
+            disk.discard_rejected(&key_hex, Some(&raw));
             return Ok(None);
         };
         replay_obs(ev, &reads);
@@ -465,7 +479,7 @@ impl WasmMemo {
                             bucket.push(Arc::new(entry));
                         }
                     }
-                    None => disk.discard(&key_hex),
+                    None => disk.discard_rejected(&key_hex, Some(&raw)),
                 }
             }
         }
@@ -851,6 +865,8 @@ fn decode_lazy_disk(raw: &[u8]) -> Option<Vec<LazyDiskRow>> {
 mod tests {
     use super::*;
     use crate::eval::EvalConfig;
+    use std::path::Path;
+    use tempfile::tempdir;
 
     fn file(hash: u8) -> Obs {
         Obs::File {
@@ -892,5 +908,32 @@ mod tests {
             .expect("no error");
         assert!(hit.is_none());
         assert!(disk.read(&hex(&key)).is_none(), "the entry is discarded");
+    }
+
+    fn store(root: &Path) -> DiskStore {
+        assert!(cachefs::prepare(root, Shape::ShardedFiles, false));
+        DiskStore {
+            root: root.to_path_buf(),
+            swept: AtomicBool::new(true),
+        }
+    }
+
+    #[test]
+    fn rejecting_an_entry_preserves_a_siblings_replacement() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("wasm-memo");
+        let (reader, writer) = (store(&root), store(&root));
+        let key = "ab".repeat(32);
+
+        writer.write(&key, b"undecodable");
+        let rejected = reader.read(&key).unwrap();
+        writer.write(&key, b"replacement");
+        reader.discard_rejected(&key, Some(&rejected));
+        reader.discard_rejected(&key, None);
+        assert_eq!(reader.read(&key).as_deref(), Some(&b"replacement"[..]));
+
+        writer.write(&key, &rejected);
+        reader.discard_rejected(&key, Some(&rejected));
+        assert!(!reader.entry_path(&key).exists());
     }
 }

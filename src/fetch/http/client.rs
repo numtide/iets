@@ -381,7 +381,7 @@ impl Kept {
             .header("host", u.authority())
             .header("accept-encoding", ACCEPT_ENCODING)
             .header("user-agent", concat!("iets/", env!("CARGO_PKG_VERSION")));
-        if let Some((name, value)) = u.basic() {
+        if let Some((name, value)) = u.basic().or_else(|| super::netrc::authorization(url, &[])) {
             req = req.header(name.as_str(), value.as_str());
         }
         let req = req

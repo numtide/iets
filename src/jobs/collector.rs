@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -239,8 +239,8 @@ impl Proc {
     }
 
     /// nix-eval-jobs.cc:handleBrokenWorkerPipe: what a dead worker means.
-    fn broken(&mut self, what: &str) -> String {
-        match self.child.0.wait() {
+    fn exit_error(what: &str, status: io::Result<ExitStatus>) -> Error {
+        Error::Protocol(match status {
             Ok(st) if st.code() == Some(1) => format!(
                 "while {what}, evaluation worker exited with exit code 1, (possible infinite recursion)"
             ),
@@ -255,7 +255,7 @@ impl Proc {
                 ),
             },
             Err(e) => format!("while {what}, waitpid for evaluation worker failed: {e}"),
-        }
+        })
     }
 
     /// The next control line; job lines on the way go to `sink`.
@@ -263,7 +263,7 @@ impl Proc {
         let mut buf = Vec::new();
         loop {
             if !read_line(&mut self.from, &mut buf)? {
-                return Err(Error::Protocol(self.broken(what)));
+                return Err(Self::exit_error(what, self.child.0.wait()));
             }
             match buf.as_slice() {
                 b"next" => return Ok(Control::Next),
@@ -316,7 +316,13 @@ impl Proc {
                 (sink.lock().unwrap())(Line::parse(&buf)?);
             }
         }
-        Ok(())
+        // A worker can close its pipe before a queued job has been emitted.
+        let status = self.child.0.wait();
+        if status.as_ref().is_ok_and(ExitStatus::success) {
+            Ok(())
+        } else {
+            Err(Self::exit_error("retiring worker process", status))
+        }
     }
 }
 
@@ -455,5 +461,28 @@ pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<()> 
     match &st.failed {
         Some(e) => Err(Error::Protocol(e.clone())),
         None => Ok(()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsuccessful_retirement_after_stdout_eof() {
+        let mut child = Command::new("sh")
+            .args(["-c", "exec 1>&-; read -r reply; exit 23"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let worker = Proc {
+            to: child.stdin.take().unwrap(),
+            from: BufReader::new(child.stdout.take().unwrap()),
+            child: Reap(child),
+        };
+        let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
+        let err = worker.drain(&sink).unwrap_err();
+        assert!(err.to_string().contains("evaluation worker exited with 23"));
     }
 }

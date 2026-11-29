@@ -498,6 +498,29 @@ fn dynamic_selection_preserves_name_and_value_effect_order(
     assert_eq!(stderr(&o), "trace: NAME\ntrace: VALUE\n");
 }
 
+#[rstest]
+fn json_lambda_errors_point_to_the_definition(bin: Iets) {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("function.nix"), "# definition\n  x: x").unwrap();
+    fs::write(
+        d.path().join("caller.nix"),
+        "let f = import ./function.nix; in { top = f; nested = [ (builtins.seq null f) ]; }",
+    )
+    .unwrap();
+    for attr in ["top", "nested"] {
+        let o = bin
+            .cmd()
+            .current_dir(d.path())
+            .args(["eval", "--json", "-f", "caller.nix", "-A", attr])
+            .output()
+            .unwrap();
+        let err = stderr(&o);
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        let location = err.lines().nth(1).unwrap_or_default();
+        assert!(location.ends_with("function.nix:2:3"), "{err}");
+    }
+}
+
 /// `--strict` names every attribute above a failure, with one worker as
 /// with several.
 #[rstest]

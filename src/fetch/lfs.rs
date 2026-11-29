@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::{env, str, thread};
 
@@ -22,6 +23,7 @@ use crate::source::nix_conf;
 use crate::source::scm::{self, Entry};
 use crate::store::hash::{HashAlgo, hash_bytes};
 use crate::sys;
+use crate::sys::fs as sysfs;
 use crate::trace::Trace;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -295,19 +297,8 @@ pub fn smudge(
             "warning: encountered file '/{shown}' that should have been a git-lfs pointer, but {why}"
         ));
     }
-    let cache = cache_dir()?;
-    let have: HashMap<&str, Vec<u8>> = wanted
-        .values()
-        .filter_map(|p| Some((p.oid.as_str(), cached(&cache, p)?)))
-        .collect();
-    let mut missing: Vec<Pointer> = wanted
-        .values()
-        .filter(|p| !have.contains_key(p.oid.as_str()))
-        .cloned()
-        .collect();
-    missing.sort_by(|a, b| a.oid.cmp(&b.oid));
-    missing.dedup();
-    if !missing.is_empty() {
+    let wanted_objects: Vec<Pointer> = wanted.values().cloned().collect();
+    let have = objects(&wanted_objects, |cache, missing| {
         let limits = Limits::new(nix_conf(&Session::current())).map_err(|e| e.to_string())?;
         let api = api(repo, rev)?;
         // git-lfs's own batch size, which servers may enforce
@@ -320,7 +311,6 @@ pub fn smudge(
             let chunks: Vec<_> = found
                 .chunks(found.len().div_ceil(jobs))
                 .map(|chunk| {
-                    let cache = &cache;
                     s.spawn(session::bind(move || {
                         chunk.iter().try_for_each(|o| download(cache, o, limits))
                     }))
@@ -331,49 +321,121 @@ pub fn smudge(
                 .map(|h| h.join().expect("lfs download"))
                 .collect()
         });
-        results.into_iter().collect::<Result<(), String>>()?;
+        results.into_iter().collect::<Result<(), String>>()
+    })?;
+    // each object goes into the last file that wants it, and is copied only
+    // for those before
+    let mut have = have;
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for p in wanted.values() {
+        *uses.entry(p.oid.as_str()).or_default() += 1;
     }
     for (path, entry) in entries.iter_mut() {
         let (Some(p), Entry::File { bytes, .. }) = (wanted.get(path), entry) else {
             continue;
         };
-        let got = match have.get(p.oid.as_str()) {
-            Some(b) => b.clone(),
-            None => cached(&cache, p)
-                .ok_or_else(|| format!("iets: cannot read the LFS object {}", p.oid))?,
-        };
-        *bytes = got;
+        let oid = p.oid.as_str();
+        let left = uses.get_mut(oid).expect("every wanted object is counted");
+        *left -= 1;
+        *bytes = match *left {
+            0 => have.remove(oid),
+            _ => have.get(oid).cloned(),
+        }
+        .ok_or_else(|| format!("iets: cannot read the LFS object {oid}"))?;
     }
     Ok(())
 }
 
-/// The object, when the cache holds it intact. A damaged one is a miss and
-/// stays: a download replaces it atomically, and removing it here could
-/// remove the object a sibling just put in its place.
-fn cached(cache: &Path, p: &Pointer) -> Option<Vec<u8>> {
-    let path = cache.join(&p.oid);
-    let bytes = fs::read(&path).ok()?;
-    if hash_bytes(HashAlgo::Sha256, &bytes).to_base16() != p.oid {
-        return None;
+/// The bytes of each object in `wanted`, by oid: from the cache's layers,
+/// the primary under `--cache-dir` and then the read-only base, and those
+/// missing from both downloaded by `fetch` into the primary. A run that
+/// cannot write the cache fetches nothing, so a missing object is an error.
+fn objects(
+    wanted: &[Pointer],
+    fetch: impl FnOnce(&Path, &[Pointer]) -> Result<(), String>,
+) -> Result<HashMap<String, Vec<u8>>, String> {
+    let layers = cachefs::Layered::open("lfs", cachefs::Shape::Objects, None, false);
+    let read = |p: &Pointer| cached(layers.as_ref()?, p);
+    let mut have = HashMap::new();
+    let mut missing = Vec::new();
+    for p in wanted {
+        match read(p) {
+            Some(bytes) => {
+                have.insert(p.oid.clone(), bytes);
+            }
+            None => missing.push(p.clone()),
+        }
     }
-    cachefs::touch(&path);
-    Some(bytes)
+    let root = layers.as_ref().and_then(|l| l.writable_root());
+    if let Some(root) = root {
+        cachefs::maybe_sweep(root, cachefs::Shape::Objects, false);
+    }
+    // one path's read may find what a sibling stored since another's missed
+    missing.retain(|p| !have.contains_key(&p.oid));
+    missing.sort_by(|a, b| a.oid.cmp(&b.oid));
+    missing.dedup();
+    if missing.is_empty() {
+        return Ok(have);
+    }
+    let Some(root) = root else {
+        return Err(match (cachefs::is_read_only(), cachefs::root(None)) {
+            (true, _) => format!(
+                "iets: the Git LFS object {} is not in the cache, and --cache-read-only keeps \
+                 iets from fetching it",
+                missing[0].oid
+            ),
+            (false, None) => "iets: no cache directory for Git LFS objects (set HOME)".into(),
+            (false, Some(r)) => format!("iets: cannot use '{}'", r.join("lfs").display()),
+        });
+    };
+    fetch(root, &missing)?;
+    for p in missing {
+        let bytes =
+            read(&p).ok_or_else(|| format!("iets: cannot read the LFS object {}", p.oid))?;
+        have.insert(p.oid, bytes);
+    }
+    Ok(have)
 }
 
-fn cache_dir() -> Result<PathBuf, String> {
-    let dir = cachefs::root(None)
-        .ok_or("iets: no cache directory for Git LFS objects (set HOME)")?
-        .join("lfs");
-    if !cachefs::prepare(&dir, cachefs::Shape::Objects, false) {
-        return Err(format!("iets: cannot use '{}'", dir.display()));
-    }
-    cachefs::maybe_sweep(&dir, cachefs::Shape::Objects, false);
-    Ok(dir)
+/// The object, when a layer of the cache holds it intact: the primary
+/// first, touched when this run writes it, then the base, read as it stands.
+/// A damaged one is a miss and stays: a download replaces it atomically, and
+/// removing it here could remove the object a sibling just put in its place.
+fn cached(layers: &cachefs::Layered, p: &Pointer) -> Option<Vec<u8>> {
+    layers.layers().find_map(|(dir, writable)| {
+        let path = dir.join(&p.oid);
+        // opened as an entry is, so a FIFO in a base cannot hold the run up
+        let f = sysfs::no_follow_no_block(fs::OpenOptions::new().read(true))
+            .open(&path)
+            .ok()?;
+        let md = f.metadata().ok()?;
+        // in a primary read as it stands, one another user owns or can write
+        // could grow under the read: the hash would refuse its bytes, but
+        // only once they are all in memory
+        // and an object is exactly the size its pointer gives, which bounds
+        // what a damaged one in the base can make this read
+        if !md.is_file() || !cachefs::unplanted(&md, layers.trusts(dir)) || md.len() != p.size {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(md.len() as usize);
+        f.take(md.len()).read_to_end(&mut bytes).ok()?;
+        if hash_bytes(HashAlgo::Sha256, &bytes).to_base16() != p.oid {
+            return None;
+        }
+        if writable {
+            cachefs::touch(&path);
+        }
+        Some(bytes)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::Env;
+    use std::slice;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
 
     /// A sibling may have put the good object at the path since, so a damaged
     /// read leaves the path to the download that replaces it.
@@ -386,11 +448,89 @@ mod tests {
             size: good.len() as u64,
         };
         let at = cache.path().join(&p.oid);
+        let layers = cachefs::Layered::writable(cache.path().to_path_buf());
         fs::write(&at, b"damaged").unwrap();
-        assert_eq!(cached(cache.path(), &p), None);
+        assert_eq!(cached(&layers, &p), None);
         assert!(at.exists());
         fs::write(&at, good).unwrap();
-        assert_eq!(cached(cache.path(), &p).as_deref(), Some(&good[..]));
+        assert_eq!(cached(&layers, &p).as_deref(), Some(&good[..]));
+        // the size the pointer gives is the size read, or nothing is
+        let short = Pointer {
+            size: p.size - 1,
+            ..p
+        };
+        assert_eq!(cached(&layers, &short), None);
+    }
+
+    fn object(bytes: &[u8]) -> Pointer {
+        Pointer {
+            oid: hash_bytes(HashAlgo::Sha256, bytes).to_base16(),
+            size: bytes.len() as u64,
+        }
+    }
+
+    /// A session whose cache is `<dir>/primary` over the base `<dir>/base`.
+    fn layered(dir: &Path, read_only: bool) -> Arc<Session> {
+        let (primary, base) = (dir.join("primary"), dir.join("base"));
+        let mut vars = vec![
+            ("IETS_CACHE_DIR", primary.to_str().unwrap().to_string()),
+            ("IETS_CACHE_BASE_DIR", base.to_str().unwrap().to_string()),
+        ];
+        if read_only {
+            vars.push(("IETS_CACHE_READ_ONLY", "1".into()));
+        }
+        Session::with_env(Env::isolated().with(vars.iter().map(|(k, v)| (*k, v.as_str()))))
+    }
+
+    /// The base's object is read where it is: nothing is fetched, the base is
+    /// not touched, and the primary gets no copy.
+    #[test]
+    fn a_base_object_is_read_and_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = layered(dir.path(), false);
+        let _entered = session.enter();
+        let base = dir.path().join("base/lfs");
+        assert!(cachefs::prepare(&base, cachefs::Shape::Objects, false));
+        let p = object(b"from the base");
+        fs::write(base.join(&p.oid), b"from the base").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(90 * 24 * 3600);
+        fs::File::options()
+            .write(true)
+            .open(base.join(&p.oid))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let got = objects(slice::from_ref(&p), |_, _| panic!("nothing to fetch")).unwrap();
+        assert_eq!(got[&p.oid], b"from the base");
+        let mtime = fs::metadata(base.join(&p.oid)).unwrap().modified().unwrap();
+        assert_eq!(mtime, old, "the base is not touched");
+        assert!(!dir.path().join("primary/lfs").join(&p.oid).exists());
+    }
+
+    /// A missing object is downloaded into the primary, and only there.
+    #[test]
+    fn a_missing_object_is_fetched_into_the_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = layered(dir.path(), false);
+        let _entered = session.enter();
+        let p = object(b"fetched");
+        let got = objects(slice::from_ref(&p), |cache, missing| {
+            assert_eq!(cache, dir.path().join("primary/lfs"));
+            assert_eq!(missing, slice::from_ref(&p));
+            fs::write(cache.join(&p.oid), b"fetched").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(got[&p.oid], b"fetched");
+    }
+
+    /// A read-only cache fetches nothing: a missing object is an error.
+    #[test]
+    fn a_read_only_cache_fetches_no_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = layered(dir.path(), true);
+        let _entered = session.enter();
+        let err = objects(&[object(b"cold")], |_, _| panic!("no fetch")).unwrap_err();
+        assert!(err.contains("--cache-read-only"), "{err}");
     }
 
     /// The LFS server chooses the download URL. A `file://` URL from it is

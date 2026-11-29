@@ -48,9 +48,8 @@ pub struct Arena {
     pub(crate) strings: FxHashMap<u64, StrEntry>,
     /// Context slices by content.
     pub(crate) ctxs: FxHashSet<&'static [Ctx]>,
-    /// The session memory the chunks belong to; `None` for a placeholder
-    /// until it first allocates.
-    heap: Option<Arc<Heap>>,
+    /// The session memory the chunks belong to.
+    heap: Arc<Heap>,
     /// The one `[ ]` and the one `{ }`, made on first use. Nothing writes
     /// to an object without entries, so every empty one can be this one.
     pub(crate) empty_list: Option<&'static ListObj>,
@@ -63,6 +62,14 @@ pub struct Mark {
     ptr: *mut u8,
     end: *mut u8,
     bytes: usize,
+}
+
+// A worker lends each fiber its own arena. A host can use a clone directly
+// while another session is entered, so retain the original allocation heap.
+impl Clone for Arena {
+    fn clone(&self) -> Self {
+        Self::placeholder(self.heap.clone())
+    }
 }
 
 impl Default for Arena {
@@ -78,15 +85,13 @@ impl Arena {
     }
 
     pub(crate) fn in_heap(heap: Arc<Heap>) -> Self {
-        let mut a = Arena::placeholder();
+        let mut a = Arena::placeholder(heap);
         a.strings = FxHashMap::with_capacity_and_hasher(1 << 16, Default::default());
-        a.heap = Some(heap);
         a
     }
 
-    /// An arena that reserves nothing, for a slot that a real arena is
-    /// swapped into before anything allocates from it.
-    pub(crate) fn placeholder() -> Self {
+    /// Start without reserving chunks or a string table for a parked fiber.
+    fn placeholder(heap: Arc<Heap>) -> Self {
         Arena {
             ptr: ptr::null_mut(),
             end: ptr::null_mut(),
@@ -96,7 +101,7 @@ impl Arena {
             folded: Box::default(),
             strings: FxHashMap::default(),
             ctxs: FxHashSet::default(),
-            heap: None,
+            heap,
             empty_list: None,
             empty_attrs: None,
         }
@@ -196,9 +201,7 @@ impl Arena {
         // Anonymous mmap, its pages faulted in as they are touched. The
         // chunk goes with the session's heap.
         let base = map_chunk(chunk) as *mut u8;
-        self.heap
-            .get_or_insert_with(|| Session::current().heap.clone())
-            .adopt(base as usize, chunk);
+        self.heap.adopt(base as usize, chunk);
         self.mapped += chunk;
         self.ptr = base;
         self.end = unsafe { base.add(chunk) };

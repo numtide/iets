@@ -14,7 +14,6 @@ use std::time::Instant;
 use std::{ptr, thread};
 
 use crate::eval::Evaluator;
-use crate::runtime::Arena;
 use crate::session::Session;
 
 pub use force::{
@@ -56,16 +55,6 @@ impl Default for Ctx {
             fx: force::Log::default(),
             slot: ptr::null_mut(),
         }
-    }
-}
-
-/// A cloned evaluator starts with a placeholder arena; the worker swaps
-/// its own in on every resume, so this one is never allocated from. It
-/// reserves nothing: a prewarmed string table here cost 210 KB for every
-/// parked fiber.
-impl Clone for Arena {
-    fn clone(&self) -> Arena {
-        Arena::placeholder()
     }
 }
 

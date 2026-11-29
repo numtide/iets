@@ -1290,32 +1290,31 @@ impl Evaluator {
         );
         let file = self.add_file(path, &src);
         let base = self.files[file.0 as usize].base;
-        if let Some(bytes) = cache.read(&key) {
-            let before = self.arena.bytes_allocated;
-            let span = u32::try_from(src.len()).unwrap_or(u32::MAX);
-            let loaded = cache::deserialize(self, &bytes, base, span, cache.stats);
+        let before = self.arena.bytes_allocated;
+        let span = u32::try_from(src.len()).unwrap_or(u32::MAX);
+        let loaded = cache.read_with(&key, |bytes| {
+            cache::deserialize(self, bytes, base, span, cache.stats)
+        });
+        if self.arena.bytes_allocated > before {
             self.arena
                 .stats
                 .note(Stat::Ir, self.arena.bytes_allocated - before);
-            if loaded.is_none() {
-                cache.discard_rejected(&key, Some(&bytes));
+        }
+        if let Some((ir, diags, allows)) = loaded {
+            self.files[file.0 as usize].set_allows(allows);
+            self.report_diags(&diags);
+            if self.prof.on() {
+                self.session.profile.note_ir(ir);
             }
-            if let Some((ir, diags, allows)) = loaded {
-                self.files[file.0 as usize].set_allows(allows);
-                self.report_diags(&diags);
-                if self.prof.on() {
-                    self.session.profile.note_ir(ir);
-                }
-                if cache.stats {
-                    errln!(
-                        "ir-cache load {} {} {}us",
-                        String::from_utf8_lossy(path),
-                        src.len(),
-                        t0.elapsed().as_micros()
-                    );
-                }
-                return Ok(ir);
+            if cache.stats {
+                errln!(
+                    "ir-cache load {} {} {}us",
+                    String::from_utf8_lossy(path),
+                    src.len(),
+                    t0.elapsed().as_micros()
+                );
             }
+            return Ok(ir);
         }
         self.interner.file_symbols = Some(Box::default());
         let compiled = self.compile_source_inner(file, &src, base_dir, None, Some(&lints));
@@ -1324,6 +1323,7 @@ impl Evaluator {
         let t1 = Instant::now();
         let allows = self.files[file.0 as usize].allows();
         let stored = !bypass_ir
+            && cache.writable()
             && cache::serialize_file(self, ir, base, &diags, allows, *symbols)
                 .is_some_and(|bytes| cache.store(&key, &bytes));
         if cache.stats {

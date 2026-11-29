@@ -226,6 +226,7 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
         "--option" => rest.extend([s.to_string(), next(), next()]),
         "--workers"
         | "--cache-dir"
+        | "--cache-base-dir"
         | "-I"
         | "--include"
         | "--log-format"
@@ -285,13 +286,22 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
 
     let t0 = Instant::now();
     let run = run_for(&a).cached(&a, "print-dev-env");
+    let hit = cached_env(&run, &d, a.timings);
     // the caller asked where this run's entry lives, so it can hand that to
-    // `iets cache paths` instead of deriving the key a second time
+    // `iets cache paths` instead of deriving the key a second time: the one a
+    // hit read, which may be in the read-only base, else the one this run writes
     if let Some(f) = &entry_to {
-        let path = run.cache.as_ref().map(|c| c.entry_path());
-        let Some(path) = path else {
+        let Some(cache) = &run.cache else {
             return error::Error::Cache(
                 "--entry-to needs the tracing cache, and this run has none".into(),
+            )
+            .report();
+        };
+        let Some(path) = cache.entry_path(hit.is_some()) else {
+            return error::Error::Cache(
+                "--entry-to has no entry to name: no tracing-cache entry answers this \
+                 run, and it cannot write one (--cache-read-only, or no usable --cache-dir)"
+                    .into(),
             )
             .report();
         };
@@ -303,8 +313,8 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
             .report();
         }
     }
-    if let Some(hit) = print_cached_env(&run, &d, a.timings, t0) {
-        return hit.map_or_else(|e| e.report(), |()| 0);
+    if let Some(hit) = hit {
+        return print_env(hit, a.timings, t0).map_or_else(|e| e.report(), |()| 0);
     }
     // Native errors keep their source position and trace, including Unsupported.
     cli::run_parallel(run, move |ev, cache| {
@@ -331,19 +341,17 @@ pub fn classic_print_dev_env(
         options,
         gc_root: GcRoot::None,
     };
-    if let Some(hit) = print_cached_env(&run, &d, a.timings, t0) {
-        return hit.map_or_else(|e| Outcome::Failed(e.report()), Outcome::Ok);
+    if let Some(hit) = cached_env(&run, &d, a.timings) {
+        let printed = print_env(hit, a.timings, t0);
+        return printed.map_or_else(|e| Outcome::Failed(e.report()), Outcome::Ok);
     }
     cli::run_reported(run, move |ev, cache| dev_env_full(ev, a, &d, cache, t0))
 }
 
-/// Print a cached environment if its output and files are still available.
-fn print_cached_env(
-    run: &Run,
-    d: &DevEnvArgs,
-    timings: bool,
-    t0: Instant,
-) -> Option<error::Result<()>> {
+/// A cached environment, if its output and files are still available: the
+/// script to print, which the caller prints once nothing else can fail, so a
+/// run that fails prints nothing.
+fn cached_env(run: &Run, d: &DevEnvArgs, timings: bool) -> Option<error::Result<Vec<u8>>> {
     run.hit(|c| {
         let bytes = c.part(Part::Result)?;
         let hit = CachedResult::decode(&bytes)?;
@@ -358,11 +366,7 @@ fn print_cached_env(
         match valid {
             Ok(true) => {
                 c.replay_warnings();
-                render::bytes_lossy(&hit.bytes);
-                if timings {
-                    eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
-                }
-                Some(Ok(()))
+                Some(Ok(hit.bytes))
             }
             Ok(false) => {
                 if timings {
@@ -373,6 +377,15 @@ fn print_cached_env(
             Err(e) => Some(Err(e)),
         }
     })
+}
+
+/// Prints the script [`cached_env`] found.
+fn print_env(hit: error::Result<Vec<u8>>, timings: bool, t0: Instant) -> error::Result<()> {
+    render::bytes_lossy(&hit?);
+    if timings {
+        eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+    Ok(())
 }
 
 /// The cache key is shared between stores. Even a local file can belong

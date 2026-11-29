@@ -72,6 +72,8 @@ pub struct EvalArgs {
     /// memory only, without `<cache_root>/wasm-memo`.
     pub no_wasm_cache: bool,
     pub cache_dir: Option<String>,
+    pub cache_base_dir: Option<String>,
+    pub cache_read_only: bool,
     /// `eval-jobs --flake DIR` with no fragment: the whole `callFlake` result,
     /// not its `outputs`.
     pub flake_whole: bool,
@@ -112,6 +114,8 @@ impl Default for EvalArgs {
             no_ir_cache: !cache,
             no_wasm_cache: !cache,
             cache_dir: None,
+            cache_base_dir: None,
+            cache_read_only: false,
             flake_whole: false,
             pure: None,
             reference_lock_file: None,
@@ -134,6 +138,12 @@ impl EvalArgs {
     pub fn config(&self, base: EvalConfig) -> Result<EvalConfig, Box<Error>> {
         if let Some(d) = &self.cache_dir {
             base.configured_session().set_cache_dir(d);
+        }
+        if let Some(d) = &self.cache_base_dir {
+            base.configured_session().set_cache_base_dir(d);
+        }
+        if self.cache_read_only {
+            base.configured_session().set_cache_read_only();
         }
         let includes = includes_in(base.configured_session(), &self.includes);
         let base = base.lints(lint_config(self)?);

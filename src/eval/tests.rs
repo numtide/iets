@@ -11,6 +11,7 @@ use crate::lint::{Config, Level};
 use crate::parallel::try_run;
 use crate::print;
 use crate::runtime::Value;
+use crate::store::json::normalise_structured_attrs;
 use crate::syntax::{self, ast::FileId};
 
 fn eval_with(mut ev: Evaluator, src: &str) -> Result<String, String> {
@@ -642,6 +643,21 @@ fn fetchurl_checks_its_argument_like_nix() {
         eval_err("builtins.fetchurl 1"),
         "expected a string but found an integer: 1"
     );
+}
+
+// The same JSON goes through the language builtin and the structured .drv reader.
+// Locations are those of nix-instantiate 2.34.8 and count bytes.
+#[rstest]
+#[case(r#"{"x":"\ude80"}"#, "line 1, column 12:")]
+#[case(r#"{"x":"\ud800\u0030"}"#, "line 1, column 18:")]
+#[case(r#"{"x":"\ud800\x"}"#, "line 1, column 14:")]
+#[case(r#"{"x":"\ud800\"#, "line 1, column 14:")]
+#[case("{\"x\":\"\\ud800\n\"}", "line 2, column 0:")]
+fn invalid_unicode_escape_points_at_the_observed_byte(#[case] text: &str, #[case] location: &str) {
+    let eval_error = eval_err(&format!("builtins.fromJSON ''{text}''"));
+    let drv_error = normalise_structured_attrs(text.as_bytes()).unwrap_err();
+    assert!(eval_error.contains(location), "{eval_error}");
+    assert!(drv_error.0.contains(location), "{drv_error}");
 }
 
 #[test]

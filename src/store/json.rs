@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::str;
 
-use crate::json_string::unicode_escape;
+use crate::json_string::{escape_error, unicode_escape};
 use crate::print::{json_escape_str, json_float};
 
 use super::drv::DrvError;
@@ -240,7 +240,10 @@ impl Parser<'_> {
                                 "surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF",
                             ) {
                                 Ok(ch) => ch,
-                                Err(reason) => return self.err(&format!("syntax error while parsing value - invalid string: {reason}")),
+                                Err(reason) => {
+                                    let error = escape_error(self.s, self.i, reason);
+                                    return Err(DrvError(format!("cannot process __json attribute: {error}")));
+                                }
                             };
                             out.push(ch);
                         }

@@ -252,6 +252,23 @@ mod tests {
     }
 
     #[test]
+    fn cloned_evaluator_forces_into_its_own_session() {
+        let (owner, other) = (Session::new(), Session::new());
+        let (mut ev, set) = eval_in(&owner, "{ box = (x: x + 1.0) 1.25; }");
+        let name = ev.interner.get(b"box").unwrap();
+        let cell = &set.as_attrs().unwrap().get(name).unwrap().cell;
+        assert!(cell.get().is_thunk());
+        let boxed = {
+            let _entered = other.enter();
+            ev.clone().force_cell(cell).unwrap()
+        };
+        drop(other);
+        assert!(!is_released(boxed.bits() as usize));
+        assert_eq!(cell.get(), boxed);
+        assert_eq!(json(&mut ev, boxed), "2.25");
+    }
+
+    #[test]
     fn a_parallel_run_releases_its_session() {
         let s = Session::new();
         let ev = EvalConfig::new().session(s.clone()).build();

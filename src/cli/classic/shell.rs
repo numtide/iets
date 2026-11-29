@@ -13,8 +13,12 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::str::from_utf8;
 use std::sync::Arc;
-use std::{env, fs, slice, thread};
+#[cfg(not(target_os = "linux"))]
+use std::thread;
+use std::{env, fs, slice};
 
 use super::{Argv, Common, common_flag, eval_config, fallback, lookup_file_arg, shell_settings};
 use crate::api::build::Root;
@@ -497,6 +501,54 @@ fn keep_inputs(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn default_cores() -> u64 {
+    // Nix considers the quota on this cgroup, then the number of online CPUs.
+    // Neither the process affinity nor the quotas of ancestor cgroups cap it.
+    let quota = || {
+        let memberships = fs::read("/proc/self/cgroup").ok()?;
+        let path = memberships
+            .split(|&b| b == b'\n')
+            .find_map(|line| line.strip_prefix(b"0::/"))?;
+        let mounts = fs::read("/proc/mounts").ok()?;
+        let mount = mounts.split(|&b| b == b'\n').find_map(|line| {
+            let mut fields = line.split(|&b| b == b' ');
+            let dir = fields.nth(1)?;
+            (fields.next()? == b"cgroup2").then_some(dir)
+        })?;
+        // proc mounts uses octal escapes for whitespace and backslashes in paths.
+        let mut dir = Vec::with_capacity(mount.len());
+        let mut bytes = mount;
+        while let Some((&b, tail)) = bytes.split_first() {
+            bytes = tail;
+            dir.push(if b == b'\\' {
+                let (digits, rest) = bytes.split_first_chunk::<3>()?;
+                bytes = rest;
+                u8::from_str_radix(from_utf8(digits).ok()?, 8).ok()?
+            } else {
+                b
+            });
+        }
+        let file = Path::new(OsStr::from_bytes(&dir))
+            .join(OsStr::from_bytes(path))
+            .join("cpu.max");
+        let limit = fs::read_to_string(file).ok()?;
+        let mut fields = limit.split_ascii_whitespace();
+        let quota = fields.next()?.parse::<u64>().ok()?;
+        let period = fields.next()?.parse::<u64>().ok()?;
+        (quota != 0 && period != 0).then(|| quota.div_ceil(period))
+    };
+    quota().unwrap_or_else(|| {
+        // SAFETY: sysconf takes only the name of the requested value.
+        unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u64
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_cores() -> u64 {
+    thread::available_parallelism().map_or(1, |n| n.get() as u64)
+}
+
 /// nix-build.cc's `runEnv` tail: the environment, the rc file, `execvp`.
 fn exec(s: &Shell, drv: &Derivation, shell: &str, cores: u64) -> error::Result<()> {
     let tmp_dir = tmp::private_dir("nix-shell-").map_err(|e| {
@@ -524,7 +576,7 @@ fn exec(s: &Shell, drv: &Derivation, shell: &str, cores: u64) -> error::Result<(
     }
     env.insert("NIX_STORE".into(), store_dir().into());
     let cores = match cores {
-        0 => thread::available_parallelism().map_or(1, |n| n.get() as u64),
+        0 => default_cores(),
         n => n,
     };
     env.insert("NIX_BUILD_CORES".into(), cores.to_string().into());

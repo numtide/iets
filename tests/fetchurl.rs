@@ -3,7 +3,7 @@
 
 mod hermetic;
 
-use hermetic::{Iets, bin, stderr, stdout};
+use hermetic::{Iets, bin, ok, stderr, stdout};
 use rstest::{fixture, rstest};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -103,6 +103,29 @@ fn a_hashed_fetch_has_the_store_path_nix_gives(scratch: Scratch) {
     let o = scratch.eval(false, &[], &named);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(stdout(&o), "/nix/store/wi98cklj3li90ii41aggl9mf0w3nqp5y-x");
+}
+
+#[rstest]
+fn a_live_empty_input_reads_after_collection(scratch: Scratch) {
+    let empty = scratch.root.join("empty");
+    fs::write(&empty, b"").unwrap();
+    let expr = format!(
+        r#"builtins.hashFile "sha256" (builtins.fetchurl {{ url = "{}"; name = "iets-empty-gc-test"; sha256 = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }})"#,
+        file_url(&empty)
+    );
+    let eval = || {
+        ok(scratch.bin.cmd().current_dir(&scratch.root).args([
+            "eval",
+            "--raw",
+            "--impure",
+            "--no-tracing-cache",
+            "--expr",
+            &expr,
+        ]))
+    };
+    let before = eval();
+    ok(scratch.bin.cmd().args(["cache", "gc", "--ttl", "30"]));
+    assert_eq!(eval().stdout, before.stdout);
 }
 
 #[rstest]

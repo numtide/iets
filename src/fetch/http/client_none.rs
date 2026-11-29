@@ -31,3 +31,9 @@ impl Kept {
         Ok(body)
     }
 }
+
+/// No request leaves this platform, so none sends credentials, and a
+/// `fetchClosure` walk fails before it records its store URL.
+pub fn has_userinfo(_url: &str) -> bool {
+    false
+}

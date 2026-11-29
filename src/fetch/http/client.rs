@@ -140,6 +140,13 @@ impl tokio::io::AsyncWrite for Watched {
     }
 }
 
+/// Whether a request to `url` would send `user:password` from it, which must
+/// not reach anything iets keeps on disk. It asks the same parser the request
+/// does, so the two cannot disagree.
+pub fn has_userinfo(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| u.userinfo.is_some())
+}
+
 /// What a URL was split into; `target` is the request line's path and query.
 struct Url {
     https: bool,

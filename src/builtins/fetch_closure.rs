@@ -94,6 +94,11 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
             "'fetchClosure' does not support URL query parameters (in '{from_store}')"
         );
     }
+    // every path of the closure records `fromStore`, and the tracing cache
+    // keeps that in its entry, so a URL with credentials is never cached
+    if http::has_userinfo(&from_store) {
+        ev.trace().mark_uncacheable();
+    }
     if to_path {
         bail!(
             ErrorKind::Unsupported,

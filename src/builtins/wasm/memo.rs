@@ -12,12 +12,13 @@
 //! persisted under `<cache_root>/wasm-memo` through `cachefs` when caching is
 //! enabled.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fs;
 use std::io::{self, Read};
 use std::mem;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -194,6 +195,9 @@ pub(crate) struct LazyMemoEntry {
     result_cbor: Vec<u8>,
     /// Read from disk and not hit since, so the next hit counts as a disk hit.
     from_disk: AtomicBool,
+    /// Read from `--cache-base-dir`: a row a call stores for the same guards
+    /// leaves it, as a fresh evaluation would find it there.
+    base: bool,
 }
 
 impl LazyMemoEntry {
@@ -216,6 +220,7 @@ impl LazyMemoEntry {
             result_word: OnceLock::new(),
             result_cbor,
             from_disk: AtomicBool::new(false),
+            base: false,
         }
     }
 
@@ -230,45 +235,67 @@ impl LazyMemoEntry {
     }
 }
 
+/// An entry's payload, and whether it is in a layer this run may write:
+/// `--cache-base-dir`, and everything under `--cache-read-only`, is never
+/// written, touched or discarded.
+struct DiskRead {
+    bytes: Vec<u8>,
+    writable: bool,
+    /// Under `--cache-base-dir`.
+    base: bool,
+}
+
+/// `<cache-dir>/wasm-memo` over an optional `<cache-base-dir>/wasm-memo`
+/// (`cachefs::Layered`).
 struct DiskStore {
-    root: PathBuf,
+    layered: cachefs::Layered,
     swept: AtomicBool,
 }
 
 impl DiskStore {
-    fn open(session: &Session) -> Option<Self> {
+    fn open(session: &Arc<Session>) -> Option<Self> {
         if !session.settings().cache {
             return None;
         }
-        let cache_root = session
-            .cache_dir()
-            .cloned()
-            .or_else(|| session.settings().cache_dir.clone())
-            .or_else(|| cachefs::root(None))?;
-        let root = cache_root.join("wasm-memo");
-        if !cachefs::prepare(&root, Shape::ShardedFiles, false) {
-            return None;
-        }
+        // the session's roots and read-only switch, whichever thread opens
+        // the store first
+        let _entered = session.enter();
+        let layered = cachefs::Layered::open("wasm-memo", Shape::ShardedFiles, None, false)?;
         Some(Self {
-            root,
+            layered,
             swept: AtomicBool::new(false),
         })
     }
 
-    fn entry_path(&self, key_hex: &str) -> PathBuf {
-        self.root.join(&key_hex[..2]).join(&key_hex[2..])
+    /// The valid entry at `key_hex` in each layer, primary first. An entry
+    /// that fails its integrity check is discarded where this run may write.
+    fn read_layers<'a>(&'a self, key_hex: &'a str) -> impl Iterator<Item = DiskRead> + 'a {
+        self.layered.layers().filter_map(move |(dir, writable)| {
+            let path = entry_in(dir, key_hex);
+            let (file, md) = cachefs::open_layer_entry(&path, self.layered.trusts(dir)).file()?;
+            let Ok(Some(bytes)) = Self::read_checked(key_hex, &file, md.len()) else {
+                drop(file);
+                if writable {
+                    self.discard_rejected(key_hex, None);
+                }
+                return None;
+            };
+            if writable {
+                cachefs::touch_open(&file, md.modified().ok());
+            }
+            let base = self.layered.base() == Some(dir);
+            Some(DiskRead {
+                bytes,
+                writable,
+                base,
+            })
+        })
     }
 
-    fn read(&self, key_hex: &str) -> Option<Vec<u8>> {
-        let path = self.entry_path(key_hex);
-        let (file, md) = cachefs::open_entry(&path).file()?;
-        let Ok(Some(bytes)) = Self::read_checked(key_hex, &file, md.len()) else {
-            drop(file);
-            self.discard_rejected(key_hex, None);
-            return None;
-        };
-        cachefs::touch_open(&file, md.modified().ok());
-        Some(bytes)
+    /// The first valid entry at `key_hex`, as a lookup takes it.
+    #[cfg(test)]
+    fn read(&self, key_hex: &str) -> Option<DiskRead> {
+        self.read_layers(key_hex).next()
     }
 
     fn read_checked(key_hex: &str, mut file: &fs::File, len: u64) -> io::Result<Option<Vec<u8>>> {
@@ -284,50 +311,98 @@ impl DiskStore {
         Ok(Some(bytes))
     }
 
+    /// Whether this run writes the store: not under `--cache-read-only`, nor
+    /// with only `--cache-base-dir` usable.
+    fn writable(&self) -> bool {
+        self.layered.writable_root().is_some()
+    }
+
+    /// Writes what `payload` makes, if anything, at `key_hex` in the primary,
+    /// under the writer lock.
+    fn write_with<'a>(&self, key_hex: &str, payload: impl FnOnce() -> Option<Cow<'a, [u8]>>) {
+        let Some(root) = self.layered.writable_root() else {
+            return;
+        };
+        let path = entry_in(root, key_hex);
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let _ = cachefs::create_dir(dir);
+        if let Some(_lock) = cachefs::write_lock(root)
+            && let Some(bytes) = payload()
+        {
+            let sum = cachefs::checksum(key_hex, &[&bytes]);
+            let _ = cachefs::write_atomic(dir, &key_hex[2..], &[&bytes, &sum]);
+        }
+        if !self.swept.swap(true, Ordering::Relaxed) {
+            cachefs::maybe_sweep(root, Shape::ShardedFiles, false);
+        }
+    }
+
     fn write(&self, key_hex: &str, bytes: &[u8]) {
-        self.update(key_hex, |_| Some(bytes.to_vec()));
+        self.write_with(key_hex, || Some(Cow::Borrowed(bytes)));
+    }
+
+    /// What a write at `key_hex` builds on: the primary's entry, else `below`
+    /// when the caller holds the base's payload already, else the base's.
+    /// No touch and no discard, as this runs under the writer lock.
+    fn current<'a>(&self, key_hex: &str, below: Option<&'a [u8]>) -> Option<Cow<'a, [u8]>> {
+        let read = |dir: &Path| {
+            let (file, md) = cachefs::open_entry(&entry_in(dir, key_hex)).file()?;
+            Self::read_checked(key_hex, &file, md.len()).ok().flatten()
+        };
+        let primary = self.layered.writable_root().and_then(read);
+        primary
+            .map(Cow::Owned)
+            .or_else(|| below.map(Cow::Borrowed))
+            .or_else(|| self.layered.base().and_then(read).map(Cow::Owned))
     }
 
     /// Replaces the entry at `key_hex` with `f` of its current payload under
     /// the writer lock, so what another process wrote since this one read it
     /// is merged rather than overwritten. `None` from `f` leaves it alone.
-    fn update(&self, key_hex: &str, f: impl FnOnce(Option<Vec<u8>>) -> Option<Vec<u8>>) {
-        let path = self.entry_path(key_hex);
-        let Some(dir) = path.parent() else {
-            return;
-        };
-        let _ = cachefs::create_dir(dir);
-        if let Some(_lock) = cachefs::write_lock(&self.root) {
-            let current = cachefs::open_entry(&path)
-                .file()
-                .and_then(|(file, md)| Self::read_checked(key_hex, &file, md.len()).ok().flatten());
-            if let Some(bytes) = f(current) {
-                let sum = cachefs::checksum(key_hex, &[&bytes]);
-                let _ = cachefs::write_atomic(dir, &key_hex[2..], &[&bytes, &sum]);
-            }
-        }
-        if !self.swept.swap(true, Ordering::Relaxed) {
-            cachefs::maybe_sweep(&self.root, Shape::ShardedFiles, false);
+    /// With no entry of its own the primary starts from the base's.
+    fn update(
+        &self,
+        key_hex: &str,
+        below: Option<&[u8]>,
+        f: impl FnOnce(Option<Cow<'_, [u8]>>) -> Option<Vec<u8>>,
+    ) {
+        self.write_with(key_hex, || f(self.current(key_hex, below)).map(Cow::Owned));
+    }
+
+    /// Discards `read`, whose payload failed to decode, where this run may
+    /// write: an entry under `--cache-base-dir` is never removed for it.
+    fn reject(&self, key_hex: &str, read: &DiskRead) {
+        if read.writable {
+            self.discard_rejected(key_hex, Some(&read.bytes));
         }
     }
 
     /// Rewrites the strict entry at `key_hex` with the reads `now` a hash hit
-    /// refreshed, while it still holds the reads `was` that hit validated: of
-    /// two evaluations refreshing one entry the second finds the first's
-    /// reads and leaves them. `seen` is the payload and result the hit read
-    /// from disk, which spares decoding the entry again when it is unchanged.
+    /// refreshed, while it still holds the reads `was` that hit validated, or
+    /// is `stale`, the primary's entry the hit passed over for the base's: of
+    /// two evaluations refreshing one entry the second leaves the first's.
+    /// `seen` is the entry and result the hit read from disk, which spares
+    /// decoding it again, and reading the base again when it came from there.
     fn refresh_strict(
         &self,
         key_hex: &str,
         was: &[Obs],
         now: &[Obs],
-        seen: Option<(&[u8], &[u8])>,
+        seen: Option<(&DiskRead, &[u8])>,
+        stale: Option<&[u8]>,
     ) {
-        self.update(key_hex, |current| {
+        let below = seen
+            .filter(|(read, _)| !read.writable)
+            .map(|(read, _)| read.bytes.as_slice());
+        self.update(key_hex, below, |current| {
             let current = current?;
             let decoded;
             let result_cbor = match seen {
-                Some((raw, result_cbor)) if raw == current.as_slice() => result_cbor,
+                Some((read, result_cbor)) if read.bytes == *current || stale == Some(&*current) => {
+                    result_cbor
+                }
                 _ => {
                     let (reads, result_cbor) = decode_strict_disk(&current)?;
                     if reads != was {
@@ -344,13 +419,14 @@ impl DiskStore {
     /// Puts `entry`'s row into the lazy bucket at `key_hex` in place of the
     /// row with the same guards, keeping every other row as it is on disk, as
     /// another evaluation may have added rows since this one read the bucket.
-    /// A refresh of the row `was` a hit validated replaces only `was`: a row
-    /// for those guards that another evaluation stored since is newer.
-    fn merge_lazy_row(&self, key_hex: &str, entry: &LazyMemoEntry, was: Option<&LazyMemoEntry>) {
+    /// A refresh of the row a hit validated replaces only a row in `was`, it
+    /// and the rows the hit passed over for it: a row for those guards that
+    /// another evaluation stored since is newer.
+    fn merge_lazy_row(&self, key_hex: &str, entry: &LazyMemoEntry, was: Option<&[&LazyMemoEntry]>) {
         let Ok(row) = encode_lazy_row(&entry.guards, &entry.reads, &entry.result_cbor) else {
             return;
         };
-        self.update(key_hex, |current| {
+        self.update(key_hex, None, |current| {
             let current = current.unwrap_or_default();
             let mut rows = Vec::new();
             for ((guards, reads, result_cbor), span) in
@@ -361,7 +437,10 @@ impl DiskStore {
                 } else if reads == entry.reads && result_cbor == entry.result_cbor {
                     // the row is on disk as it is
                     return None;
-                } else if was.is_some_and(|w| reads != w.reads || result_cbor != w.result_cbor) {
+                } else if was.is_some_and(|was| {
+                    !was.iter()
+                        .any(|w| reads == w.reads && result_cbor == w.result_cbor)
+                }) {
                     return None;
                 }
             }
@@ -375,10 +454,13 @@ impl DiskStore {
     /// to decode, or `None` for one that failed its integrity check. A valid
     /// replacement a sibling process wrote in between is kept.
     fn discard_rejected(&self, key_hex: &str, rejected: Option<&[u8]>) {
-        let Some(_lock) = cachefs::write_lock(&self.root) else {
+        let Some(root) = self.layered.writable_root() else {
             return;
         };
-        let path = self.entry_path(key_hex);
+        let Some(_lock) = cachefs::write_lock(root) else {
+            return;
+        };
+        let path = entry_in(root, key_hex);
         let Some((file, md)) = cachefs::open_entry(&path).file() else {
             return;
         };
@@ -390,6 +472,12 @@ impl DiskStore {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+/// Where the entry `key_hex` lives in the store directory `dir`, sharded by
+/// its first two characters.
+fn entry_in(dir: &Path, key_hex: &str) -> PathBuf {
+    dir.join(&key_hex[..2]).join(&key_hex[2..])
 }
 
 type LazyFnKey = ([u8; 32], String);
@@ -434,7 +522,7 @@ impl WasmMemo {
         }
     }
 
-    fn disk(&self, session: &Session) -> Option<&DiskStore> {
+    fn disk(&self, session: &Arc<Session>) -> Option<&DiskStore> {
         if !self.disk_enabled {
             return None;
         }
@@ -457,7 +545,7 @@ impl WasmMemo {
                 // there is nothing to write
                 if refreshed && reads != entry.reads {
                     if let Some(disk) = self.disk(ev.session()) {
-                        disk.refresh_strict(&hex(key), &entry.reads, &reads, None);
+                        disk.refresh_strict(&hex(key), &entry.reads, &reads, None, None);
                     }
                     let mut table = self.strict.write().unwrap();
                     if let Some(current) = table.get_mut(key)
@@ -478,36 +566,43 @@ impl WasmMemo {
             return Ok(None);
         };
         let key_hex = hex(key);
-        let Some(raw) = disk.read(&key_hex) else {
-            return Ok(None);
-        };
-        let Some((was, result_cbor)) = decode_strict_disk(&raw) else {
-            disk.discard_rejected(&key_hex, Some(&raw));
-            return Ok(None);
-        };
-        let mut reads = was.clone();
-        let Some(refreshed) = check_obs(ev, &mut reads) else {
-            return Ok(None);
-        };
-        // a result this binary cannot read back is a miss, not an error
-        let Ok(result_word) = cbor::decode_word(ev, &result_cbor, pos) else {
-            disk.discard_rejected(&key_hex, Some(&raw));
-            return Ok(None);
-        };
-        replay_obs(ev, &reads);
-        if refreshed && reads != was {
-            disk.refresh_strict(&key_hex, &was, &reads, Some((&raw, &result_cbor)));
+        // the primary's entry, then the base's: one for files that changed
+        // since does not hide the base's
+        let mut stale = None;
+        for read in disk.read_layers(&key_hex) {
+            let Some((was, result_cbor)) = decode_strict_disk(&read.bytes) else {
+                disk.reject(&key_hex, &read);
+                continue;
+            };
+            let mut reads = was.clone();
+            let Some(refreshed) = check_obs(ev, &mut reads) else {
+                if read.writable {
+                    stale = Some(read.bytes);
+                }
+                continue;
+            };
+            // a result this binary cannot read back is a miss, not an error
+            let Ok(result_word) = cbor::decode_word(ev, &result_cbor, pos) else {
+                disk.reject(&key_hex, &read);
+                continue;
+            };
+            replay_obs(ev, &reads);
+            if refreshed && reads != was {
+                let seen = Some((&read, result_cbor.as_slice()));
+                disk.refresh_strict(&key_hex, &was, &reads, seen, stale.as_deref());
+            }
+            self.strict
+                .write()
+                .unwrap()
+                .insert(*key, Arc::new(MemoEntry { reads, result_word }));
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.disk_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(LookupHit {
+                word: result_word,
+                from_disk: true,
+            }));
         }
-        self.strict
-            .write()
-            .unwrap()
-            .insert(*key, Arc::new(MemoEntry { reads, result_word }));
-        self.cache_hits.fetch_add(1, Ordering::Relaxed);
-        self.disk_hits.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(LookupHit {
-            word: result_word,
-            from_disk: true,
-        }))
+        Ok(None)
     }
 
     pub(crate) fn store_strict(
@@ -522,6 +617,7 @@ impl WasmMemo {
             return;
         };
         if let Some(disk) = self.disk(ev.session())
+            && disk.writable()
             && let Ok(encoded) = encode_strict_disk(&reads, result_cbor)
         {
             disk.write(&hex(&key), &encoded);
@@ -546,28 +642,21 @@ impl WasmMemo {
             Some(bucket) => bucket,
             None => self.load_lazy(ev, &fn_key),
         };
-        for entry in bucket {
-            // the reads first: once a file a guard depends on changed, the
-            // guard's path may lead where a fresh call would not go
-            let mut reads = entry.reads.clone();
-            let Some(refreshed) = check_obs(ev, &mut reads) else {
-                continue;
+        let mut failed: Vec<&Arc<LazyMemoEntry>> = Vec::new();
+        for (i, entry) in bucket.iter().enumerate() {
+            // a row both layers hold fails as the primary's copy did
+            let same = |f: &&Arc<LazyMemoEntry>| {
+                f.guards == entry.guards
+                    && f.reads == entry.reads
+                    && f.result_cbor == entry.result_cbor
             };
-            match validate_lazy_guards(ev, root_arg, &entry.guards) {
-                Ok(true) => {}
-                Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
-                // an error on a guard's path is this candidate's miss: the
-                // call itself may never take that path
-                Ok(false) | Err(_) => continue,
+            if failed.iter().any(same) {
+                continue;
             }
-            // the guards can evaluate anything, during which a file may change
-            let Some(again) = check_obs(ev, &mut reads) else {
+            let Some((reads, refreshed, word)) = Self::matches(ev, entry, root_arg, pos)? else {
+                failed.push(entry);
                 continue;
             };
-            let Some(word) = entry.result(ev, pos) else {
-                continue;
-            };
-            let refreshed = refreshed || again;
             replay_obs(ev, &reads);
             let from_disk = entry.from_disk.swap(false, Ordering::Relaxed);
             if refreshed && reads != entry.reads {
@@ -577,7 +666,12 @@ impl WasmMemo {
                     word,
                     entry.result_cbor.clone(),
                 );
-                self.refresh_lazy(ev, &fn_key, &entry, fresh);
+                // the primary's row for these guards that this hit passed
+                // over for the base's, which it replaces too
+                let stale: Vec<_> = (bucket[..i].iter())
+                    .filter(|e| e.guards == entry.guards)
+                    .collect();
+                self.refresh_lazy(ev, &fn_key, entry, &stale, fresh);
             }
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             if from_disk {
@@ -588,22 +682,63 @@ impl WasmMemo {
         Ok(None)
     }
 
+    /// Whether `entry` answers a call on `root_arg`: its reads, refreshed when
+    /// a hash vouched for a changed stat, whether they were, and its result.
+    fn matches(
+        ev: &mut Evaluator,
+        entry: &LazyMemoEntry,
+        root_arg: Word,
+        pos: Pos,
+    ) -> EvalResult<Option<(Vec<Obs>, bool, Word)>> {
+        // the reads first: once a file a guard depends on changed, the
+        // guard's path may lead where a fresh call would not go
+        let mut reads = entry.reads.clone();
+        let Some(refreshed) = check_obs(ev, &mut reads) else {
+            return Ok(None);
+        };
+        match validate_lazy_guards(ev, root_arg, &entry.guards) {
+            Ok(true) => {}
+            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            // an error on a guard's path is this candidate's miss: the
+            // call itself may never take that path
+            Ok(false) | Err(_) => return Ok(None),
+        }
+        // the guards can evaluate anything, during which a file may change
+        let Some(again) = check_obs(ev, &mut reads) else {
+            return Ok(None);
+        };
+        let Some(word) = entry.result(ev, pos) else {
+            return Ok(None);
+        };
+        Ok(Some((reads, refreshed || again, word)))
+    }
+
     /// Merges the disk bucket of `fn_key` into memory, once until the
     /// memory bucket is evicted, so a miss reads the disk once.
     fn load_lazy(&self, ev: &Evaluator, fn_key: &LazyFnKey) -> LazyBucket {
         let mut bucket = LazyBucket::new();
         if let Some(disk) = self.disk(ev.session()) {
             let key_hex = lazy_disk_key(&fn_key.0, &fn_key.1);
-            if let Some(raw) = disk.read(&key_hex) {
-                match decode_lazy_disk(&raw) {
-                    Some(rows) => {
-                        for (guards, reads, result_cbor) in rows {
-                            let entry = LazyMemoEntry::read(guards, reads, result_cbor);
-                            entry.from_disk.store(true, Ordering::Relaxed);
-                            bucket.push(Arc::new(entry));
-                        }
-                    }
-                    None => disk.discard_rejected(&key_hex, Some(&raw)),
+            // each layer's rows, the primary's first: a row there for files
+            // that changed since does not hide the base's for its guards,
+            // which a lookup tries next, and a base row the primary holds
+            // too stays, for when the primary's is replaced
+            for read in disk.read_layers(&key_hex) {
+                let Some(rows) = raw_lazy_rows(&read.bytes) else {
+                    disk.reject(&key_hex, &read);
+                    continue;
+                };
+                for row in rows {
+                    // a row this binary cannot read back is dropped,
+                    // and the next store rewrites the bucket without it
+                    let Some(reads) = wire::decode_readset(row.reads) else {
+                        continue;
+                    };
+                    let mut entry =
+                        LazyMemoEntry::read(row.guards, reads, row.result_cbor.to_vec());
+                    entry.from_disk.store(true, Ordering::Relaxed);
+                    entry.base = read.base;
+                    bucket.push(Arc::new(entry));
                 }
             }
         }
@@ -642,41 +777,57 @@ impl WasmMemo {
 
     /// Puts `entry` into the bucket of `fn_key`, on disk and then in memory.
     fn save_lazy(&self, ev: &Evaluator, fn_key: &LazyFnKey, entry: LazyMemoEntry) {
-        if let Some(disk) = self.disk(ev.session()) {
+        if let Some(disk) = self.disk(ev.session())
+            && disk.writable()
+        {
             disk.merge_lazy_row(&lazy_disk_key(&fn_key.0, &fn_key.1), &entry, None);
         }
         self.push_lazy_memory(fn_key.clone(), Arc::new(entry));
     }
 
     /// Replaces `was`, the entry a hit validated, with `fresh`, its reads
-    /// refreshed, where it is still there: a row another call stored for
+    /// refreshed, where it is still there, and drops the `stale` entries with
+    /// its guards that the hit passed over: a row another call stored for
     /// the same guards meanwhile stays.
     fn refresh_lazy(
         &self,
         ev: &Evaluator,
         fn_key: &LazyFnKey,
         was: &Arc<LazyMemoEntry>,
+        stale: &[&Arc<LazyMemoEntry>],
         fresh: LazyMemoEntry,
     ) {
-        if let Some(disk) = self.disk(ev.session()) {
-            disk.merge_lazy_row(&lazy_disk_key(&fn_key.0, &fn_key.1), &fresh, Some(was));
+        if let Some(disk) = self.disk(ev.session())
+            && disk.writable()
+        {
+            let seen: Vec<&LazyMemoEntry> = (stale.iter().map(|e| &***e)).chain([&**was]).collect();
+            disk.merge_lazy_row(&lazy_disk_key(&fn_key.0, &fn_key.1), &fresh, Some(&seen));
         }
+        // in the slot, and the layer's place, of the row it refreshes
+        let mut fresh = fresh;
+        fresh.base = was.base;
         let mut table = self.lazy.write().unwrap();
         if let Some(list) = table.get_mut(fn_key)
             && let Some(slot) = list.iter_mut().find(|e| Arc::ptr_eq(e, was))
         {
             *slot = Arc::new(fresh);
+            list.retain(|e| !stale.iter().any(|s| Arc::ptr_eq(e, s)));
         }
     }
 
+    /// Puts `entry` among the bucket's primary rows, in place of the one with
+    /// its guards: the base's rows stay, after them, as a fresh evaluation
+    /// would find them once the files match again.
     fn push_lazy_memory(&self, fn_key: LazyFnKey, entry: Arc<LazyMemoEntry>) {
         let mut table = self.lazy.write().unwrap();
         if let Some(list) = table.get_mut(&fn_key) {
-            list.retain(|e| e.guards != entry.guards);
-            if list.len() >= MAX_LAZY_PER_FN {
+            list.retain(|e| e.base || e.guards != entry.guards);
+            let mut primary = list.iter().take_while(|e| !e.base).count();
+            if primary >= MAX_LAZY_PER_FN {
                 list.remove(0);
+                primary -= 1;
             }
-            list.push(entry);
+            list.insert(primary, entry);
             return;
         }
         table.insert(fn_key, vec![entry]);
@@ -1044,17 +1195,28 @@ fn encode_lazy_disk(rows: &[Vec<u8>]) -> EncResult<Vec<u8>> {
 
 type LazyDiskRow = (Vec<LazyGuard>, Vec<Obs>, Vec<u8>);
 
-fn decode_lazy_disk(raw: &[u8]) -> Option<Vec<LazyDiskRow>> {
-    Some(
-        decode_lazy_rows(raw)?
-            .into_iter()
-            .map(|(row, _)| row)
-            .collect(),
-    )
-}
-
 /// The rows of a lazy bucket on disk, each with its byte span in `raw`.
 fn decode_lazy_rows(raw: &[u8]) -> Option<Vec<(LazyDiskRow, Range<usize>)>> {
+    raw_lazy_rows(raw)?
+        .into_iter()
+        .map(|row| {
+            let reads = wire::decode_readset(row.reads)?;
+            Some(((row.guards, reads, row.result_cbor.to_vec()), row.span))
+        })
+        .collect()
+}
+
+/// One row of a lazy bucket on disk with only its guards decoded: what
+/// decides whether the rest is worth decoding.
+struct RawLazyRow<'a> {
+    guards: Vec<LazyGuard>,
+    /// `wire::encode_readset`'s bytes.
+    reads: &'a [u8],
+    result_cbor: &'a [u8],
+    span: Range<usize>,
+}
+
+fn raw_lazy_rows(raw: &[u8]) -> Option<Vec<RawLazyRow<'_>>> {
     let mut dec = Decoder::new(raw);
     if dec.array().ok()?? != 2 || dec.u8().ok()? != DISK_VERSION {
         return None;
@@ -1068,9 +1230,14 @@ fn decode_lazy_rows(raw: &[u8]) -> Option<Vec<(LazyDiskRow, Range<usize>)>> {
             return None;
         }
         let guards = decode_guards(&mut dec)?;
-        let reads = wire::decode_readset(dec.bytes().ok()?)?;
-        let result_cbor = dec.bytes().ok()?.to_vec();
-        out.push(((guards, reads, result_cbor), start..dec.position()));
+        let reads = dec.bytes().ok()?;
+        let result_cbor = dec.bytes().ok()?;
+        out.push(RawLazyRow {
+            guards,
+            reads,
+            result_cbor,
+            span: start..dec.position(),
+        });
     }
     (dec.position() == raw.len()).then_some(out)
 }
@@ -1199,15 +1366,15 @@ mod tests {
         };
         let (old, newer, refreshed) = (row(1), row(2), row(3));
         let reads_on_disk = || {
-            let rows = decode_lazy_rows(&disk.read(&key).unwrap()).unwrap();
+            let rows = decode_lazy_rows(&disk.read(&key).unwrap().bytes).unwrap();
             assert_eq!(rows.len(), 1);
             rows[0].0.1.clone()
         };
         disk.merge_lazy_row(&key, &old, None);
         disk.merge_lazy_row(&key, &newer, None);
-        disk.merge_lazy_row(&key, &refreshed, Some(&old));
+        disk.merge_lazy_row(&key, &refreshed, Some(&[&old]));
         assert_eq!(reads_on_disk(), newer.reads);
-        disk.merge_lazy_row(&key, &refreshed, Some(&newer));
+        disk.merge_lazy_row(&key, &refreshed, Some(&[&newer]));
         assert_eq!(reads_on_disk(), refreshed.reads);
     }
 
@@ -1245,6 +1412,49 @@ mod tests {
         assert_eq!(bucket.len(), 1);
     }
 
+    /// A row stored for some guards leaves the base's row for them, behind
+    /// the primary's rows: the files may come back to what the base saw.
+    #[test]
+    fn a_stored_row_keeps_the_base_row_behind_it() {
+        let memo = WasmMemo::new(false);
+        let fn_key = ([4; 32], "f".to_string());
+        let mut base = lazy_entry("a");
+        base.base = true;
+        // as a load leaves it: the primary's rows, then the base's
+        let bucket = vec![Arc::new(lazy_entry("b")), Arc::new(base)];
+        memo.lazy.write().unwrap().insert(fn_key.clone(), bucket);
+        memo.push_lazy_memory(fn_key.clone(), Arc::new(lazy_entry("a")));
+        let bucket = memo.lazy.read().unwrap().get(&fn_key).cloned().unwrap();
+        let rows: Vec<_> = (bucket.iter())
+            .map(|e| (e.base, e.guards.clone() == lazy_entry("a").guards))
+            .collect();
+        assert_eq!(rows, [(false, false), (false, true), (true, true)]);
+    }
+
+    /// A refreshed base row keeps its place among the base's rows, behind
+    /// the primary's, which the next store counts.
+    #[test]
+    fn a_refreshed_base_row_stays_with_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = cached_session(&dir);
+        let _entered = session.enter();
+        let ev = EvalConfig::new().build();
+        let memo = WasmMemo::new(false);
+        let fn_key = ([6; 32], "f".to_string());
+        let base_row = |attr| {
+            let mut e = lazy_entry(attr);
+            e.base = true;
+            Arc::new(e)
+        };
+        let (a, b) = (base_row("a"), base_row("b"));
+        let bucket = vec![Arc::new(lazy_entry("p")), a, b.clone()];
+        memo.lazy.write().unwrap().insert(fn_key.clone(), bucket);
+        memo.refresh_lazy(&ev, &fn_key, &b, &[], lazy_entry("b"));
+        let bucket = memo.lazy.read().unwrap().get(&fn_key).cloned().unwrap();
+        let layers: Vec<_> = bucket.iter().map(|e| e.base).collect();
+        assert_eq!(layers, [false, true, true]);
+    }
+
     /// The disk bucket keeps the newest rows that fit both limits.
     #[test]
     fn a_disk_bucket_keeps_the_newest_rows_that_fit() {
@@ -1257,7 +1467,7 @@ mod tests {
     fn store(root: &Path) -> DiskStore {
         assert!(cachefs::prepare(root, Shape::ShardedFiles, false));
         DiskStore {
-            root: root.to_path_buf(),
+            layered: cachefs::Layered::writable(root.to_path_buf()),
             swept: AtomicBool::new(true),
         }
     }
@@ -1270,14 +1480,17 @@ mod tests {
         let key = "ab".repeat(32);
 
         writer.write(&key, b"undecodable");
-        let rejected = reader.read(&key).unwrap();
+        let rejected = reader.read(&key).unwrap().bytes;
         writer.write(&key, b"replacement");
         reader.discard_rejected(&key, Some(&rejected));
         reader.discard_rejected(&key, None);
-        assert_eq!(reader.read(&key).as_deref(), Some(&b"replacement"[..]));
+        assert_eq!(
+            reader.read(&key).map(|r| r.bytes).as_deref(),
+            Some(&b"replacement"[..])
+        );
 
         writer.write(&key, &rejected);
         reader.discard_rejected(&key, Some(&rejected));
-        assert!(!reader.entry_path(&key).exists());
+        assert!(!entry_in(&root, &key).exists());
     }
 }

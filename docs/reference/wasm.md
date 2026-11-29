@@ -46,8 +46,8 @@ Every call runs under a fixed Wasmtime configuration:
   Growing memory or a table past its cap traps; the other caps end the call
   with an evaluation error.
 - With caching enabled, compiled modules persist under `<cache_root>/wasmtime`
-  (`docs/explanation/caching.md`) and are shared across evaluators in one
-  session.
+  (`docs/explanation/caching.md`), except under `--cache-read-only`, and are
+  shared across evaluators in one session.
 - Helper fibers run `builtins.wasm` in parallel while pinned to their OS thread.
 
 On `wasm32-wasi` builds, `builtins.wasm` is registered and fails as
@@ -175,7 +175,11 @@ disagree, is not memoized:
   that fails to evaluate is a miss.
 
 `--no-cache`, `IETS_CACHE=0`, and the `cache` setting keep the memo in memory
-only. `--no-tracing-cache` and `--no-ir-cache` leave `wasm-memo` on.
+only. `--no-tracing-cache` and `--no-ir-cache` leave `wasm-memo` on. A
+lookup that misses in `--cache-dir` reads `--cache-base-dir`'s `wasm-memo`,
+which is never written, touched or discarded; an entry a hit there refreshes
+goes to `--cache-dir`. `--cache-read-only` still reads both and hits, and
+writes, touches, discards and sweeps neither.
 
 ## Diagnostics and events
 

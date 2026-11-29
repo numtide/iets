@@ -325,7 +325,10 @@ fn configure_base_engine(session: &Session) -> Config {
     config.memory_init_cow(true);
     config.consume_fuel(true);
 
-    if session.settings().cache {
+    // Wasmtime's disk cache writes whenever it reads, so a read-only run
+    // keeps compiled code in memory only: by the flag or by the setting
+    let read_only = session.cache_read_only() || session.settings().cache_read_only;
+    if session.settings().cache && !read_only {
         let cache_root = session
             .cache_dir()
             .cloned()

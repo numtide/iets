@@ -5,14 +5,16 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io;
 use std::mem;
 use std::os::windows::fs::{self as winfs, FileExt, MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, ReOpenFile,
 };
 
 /// 100 ns ticks from 1601 to the Unix epoch.
@@ -272,7 +274,26 @@ pub fn touch(path: &Path, follow: bool) {
 
 pub fn touch_open(f: &File) {
     let now = SystemTime::now();
-    let _ = f.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now));
+    let times = fs::FileTimes::new().set_accessed(now).set_modified(now);
+    if f.set_times(times)
+        .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+    {
+        // Cache readers have read-only handles. Reopen the same object, even when
+        // its pathname now refers to a newer cache generation.
+        // SAFETY: f keeps the input handle alive. A successful ReOpenFile returns
+        // a new, owned handle which File closes exactly once.
+        unsafe {
+            let handle = ReOpenFile(
+                f.as_raw_handle(),
+                FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0,
+            );
+            if handle != INVALID_HANDLE_VALUE {
+                let _ = File::from_raw_handle(handle).set_times(times);
+            }
+        }
+    }
 }
 
 pub fn set_times(path: &Path, secs: i64, follow: bool) -> io::Result<()> {

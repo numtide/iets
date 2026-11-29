@@ -115,10 +115,7 @@ impl Cache {
             Opened::Bad => return bad(),
             Opened::Entry(e) => e,
         };
-        let Some(bytes) = entry.part_bytes(Part::Readset) else {
-            return bad();
-        };
-        let Some(mut obs) = wire::decode_readset(bytes) else {
+        let Some(mut obs) = entry.readset() else {
             return bad();
         };
         let threads = thread::available_parallelism().map_or(1, |n| n.get().min(4));

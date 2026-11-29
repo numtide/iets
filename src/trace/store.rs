@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::cachefs;
-use crate::trace::wire;
+use crate::trace::{Obs, wire};
 
 /// The one file of an entry directory.
 pub const ENTRY: &str = "entry";
@@ -102,6 +102,10 @@ impl Entry {
         let key = path.parent()?.file_name()?.to_str()?.to_string();
         let (f, md) = cachefs::open_entry(path).file()?;
         Entry::parse(f, md.len(), &key)
+    }
+
+    pub(crate) fn readset(&self) -> Option<Vec<Obs>> {
+        wire::decode_readset(self.part_bytes(Part::Readset)?)
     }
 
     /// The bytes of one part, from this generation of the entry.

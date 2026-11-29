@@ -6,9 +6,9 @@ use std::path::Path;
 
 use crate::error;
 use crate::store::path;
-use crate::trace::store::{Entry, Part};
+use crate::trace::store::Entry;
+use crate::trace::watch;
 pub use crate::trace::watch::{MAX, Watched};
-use crate::trace::{watch, wire};
 
 /// The watchable paths of the entry file at `entry`, in the order the run
 /// read them, capped at [`MAX`].
@@ -17,9 +17,7 @@ use crate::trace::{watch, wire};
 /// `<cache>/trace/<key>/entry`, so its cache root is three levels up, and a
 /// caller that used `--cache-dir` therefore passes nothing extra.
 pub fn watch_paths(entry: &Path) -> error::Result<Vec<Watched>> {
-    let obs = Entry::open(entry)
-        .and_then(|e| e.part(Part::Readset))
-        .and_then(|b| wire::decode_readset(&b));
+    let obs = Entry::open(entry).and_then(|e| e.readset());
     let Some(obs) = obs else {
         return Err(error::Error::Cache(format!(
             "{} is not a cache entry",

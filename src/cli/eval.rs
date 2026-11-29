@@ -5,17 +5,13 @@ use std::time::Instant;
 
 use crate::cli::{self, EvalArgs, render, report, run_for};
 use crate::eval::{Evaluator, Pos};
+use crate::trace::run::Cache;
 use crate::trace::store::Part;
 use crate::{print, treestore};
 
 pub fn run_eval(a: EvalArgs) -> i32 {
     let mut run = run_for(&a).cached(&a, "eval");
-    if let Some(out) = run.hit(|c| {
-        let out = c.part(Part::Result)?;
-        c.replay_warnings();
-        Some(out)
-    }) {
-        render::bytes(&out);
+    if run.hit(|c| replay(c, a.attrs.len())).is_some() {
         return 0;
     }
     // only the cache and --dump-drvs read the ATerm text after evaluation
@@ -27,14 +23,41 @@ pub fn run_eval(a: EvalArgs) -> i32 {
         let out = eval_and_print(ev, a, finish.is_some())?;
         Ok((finish, out))
     }) {
-        Ok((Some(write), out)) => write(&out),
+        Ok((Some(write), (out, sizes))) => write(&out, &sizes),
         Ok((None, _)) => {}
         Err(code) => return code,
     }
     0
 }
 
-fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<Vec<u8>, i32> {
+fn replay(c: &Cache, selections: usize) -> Option<()> {
+    let mut rest = c.part_bytes(Part::Result)?;
+    let sizes = if selections > 1 {
+        c.part_bytes(Part::OutputSizes)?
+    } else {
+        &[]
+    };
+    let (sizes, tail) = sizes.as_chunks::<8>();
+    if !tail.is_empty() || sizes.len() != selections.saturating_sub(1) {
+        return None;
+    }
+    // Validate all lengths before writing. Empty and multiline raw selections
+    // cannot be recovered from separators in the result.
+    let lengths = sizes.iter().map(|n| u64::from_le_bytes(*n));
+    lengths
+        .clone()
+        .try_fold(rest.len() as u64, u64::checked_sub)?;
+    c.replay_warnings();
+    for len in lengths {
+        let (value, next) = rest.split_at(len as usize);
+        render::bytes(value);
+        rest = next;
+    }
+    render::bytes(rest);
+    Some(())
+}
+
+fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u8>, Vec<u8>), i32> {
     let strict = a.strict;
     let json = a.json;
     let raw = a.raw;
@@ -42,6 +65,8 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<Vec<u8
     let timings = a.timings;
     let evaluating = cli::evaluating(&a);
     let mut out: Vec<u8> = Vec::new();
+    let mut sizes = Vec::new();
+    let mut boundaries = a.attrs.len().saturating_sub(1);
     let r = cli::evaluate_each(ev, &a, |ev, v| {
         let start = out.len();
         if raw {
@@ -77,6 +102,9 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<Vec<u8
         render::bytes(&out[start..]);
         if !cache {
             out.clear();
+        } else if boundaries > 0 {
+            sizes.extend_from_slice(&((out.len() - start) as u64).to_le_bytes());
+            boundaries -= 1;
         }
         Ok(())
     });
@@ -91,5 +119,5 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<Vec<u8
         eprintln!("eval: {:.3}s", t0.elapsed().as_secs_f64());
         treestore::report_timings();
     }
-    Ok(out)
+    Ok((out, sizes))
 }

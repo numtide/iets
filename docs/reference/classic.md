@@ -586,5 +586,4 @@ these:
 - `nix-shell --pure` keeps the lower-case proxy variables (`http_proxy` …)
   and drops the upper-case ones, as Nix does through a bug.
 - `nix-shell` takes `NIX_BUILD_CORES` from the `cores` setting, else from
-  the cgroup2 `cpu.max` of its own cgroup, else from the CPU count. Unlike
-  Nix, it does not check `/proc/mounts`.
+  the cgroup2 `cpu.max` of its own cgroup, else from the online CPU count.

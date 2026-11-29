@@ -5,7 +5,11 @@
 mod e2e;
 mod hermetic;
 
+#[cfg(target_os = "linux")]
+use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -82,6 +86,25 @@ fn nix_shell() {
         "nix-shell --pure --run env",
         &both(&[shell, "--pure", "--run", "env"], &|_| {}),
     );
+    #[cfg(target_os = "linux")]
+    {
+        let allowed = sched_getaffinity(None).unwrap();
+        let core = (0..CpuSet::MAX_CPU)
+            .find(|&cpu| allowed.is_set(cpu))
+            .unwrap();
+        let mut one = CpuSet::new();
+        one.set(core);
+        let limited = |cmd: &mut Command| {
+            // SAFETY: the child only makes the sched_setaffinity syscall before exec.
+            unsafe { cmd.pre_exec(move || sched_setaffinity(None, &one).map_err(Into::into)) };
+        };
+        let b = both(
+            &[shell, "--cores", "0", "--run", "echo $NIX_BUILD_CORES"],
+            &limited,
+        );
+        assert!(b.real.status.success(), "{}", stderr(&b.real));
+        c.same("default shell build cores under restricted affinity", &b);
+    }
     c.same(
         "nix-shell --pure --keep FOO",
         &both(

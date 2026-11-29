@@ -2,7 +2,7 @@
 //! parser with nlohmann::json's acceptance rules (`json-to-value.cc`).
 
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
-use crate::json_string::unicode_escape;
+use crate::json_string::{escape_error, unicode_escape};
 use crate::print;
 use crate::runtime::{Ctx, Word, ctx_to_arena};
 use crate::syntax::lexer;
@@ -241,7 +241,7 @@ impl Parser<'_> {
                                 "low surrogate must follow a high surrogate",
                             ) {
                                 Ok(ch) => ch,
-                                Err(reason) => return self.err(&format!("syntax error while parsing value - invalid string: {reason}")),
+                                Err(reason) => return self.fail(escape_error(self.s, self.i, reason)),
                             };
                             out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
                         }

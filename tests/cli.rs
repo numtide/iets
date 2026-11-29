@@ -5,6 +5,7 @@ mod hermetic;
 
 use hermetic::{Iets, bin, stderr, stdout};
 
+use iets::sys::path_to_internal;
 use rstest::rstest;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -20,6 +21,94 @@ fn run_complete(mut c: Command, words: &[&str]) -> String {
     assert_eq!(o.status.code(), Some(0), "{words:?}: {}", stderr(&o));
     assert!(o.stderr.is_empty(), "{words:?}: {}", stderr(&o));
     String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[rstest]
+#[case("1", "0")]
+#[case("8", "0")]
+#[case("2", "4096")]
+fn eval_jobs_reports_each_derivation_definition(
+    bin: Iets,
+    #[case] workers: &str,
+    #[case] memory: &str,
+) {
+    let d = tempdir().unwrap();
+    let file = d.path().join("jobs.nix");
+    let store = d.path().join("store");
+    fs::create_dir(&store).unwrap();
+    let store_dir = String::from_utf8(path_to_internal(&store)).unwrap();
+    fs::write(
+        &file,
+        concat!(
+            "let\n",
+            "  left = derivation { name = \"same\"; system = \"x\"; builder = \"/bin/sh\"; };\n",
+            "  right = derivation { name = \"same\"; system = \"x\"; builder = \"/bin/sh\"; };\n",
+            "in { a = left; b = right; c = left;\n",
+            "  d = left // { drvPath = { outPath = left.drvPath; }; };\n",
+            "  e = right // { drvPath = { __toString = _: builtins.trace \"coercing e\" right.drvPath; }; };\n",
+            "  f = left // { drvPath = builtins.unsafeDiscardStringContext left.drvPath; };\n",
+            "  g = import left.drvPath; }\n",
+        ),
+    )
+    .unwrap();
+    let seed = bin
+        .cmd()
+        .env("NIX_STORE_DIR", &store_dir)
+        .args(["eval", "--impure", "--no-cache", "--dump-drvs"])
+        .arg(&store)
+        .args(["-A", "a.drvPath"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(seed.status.success(), "{}", stderr(&seed));
+    let o = bin
+        .cmd()
+        .env("NIX_STORE_DIR", &store_dir)
+        .args([
+            "eval-jobs",
+            "--quiet",
+            "--no-tracing-cache",
+            "--max-memory-size",
+            memory,
+            "--impure",
+            "--no-instantiate",
+            "--provenance",
+            "--workers",
+            workers,
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stderr(&o).matches("trace: coercing e").count(), 1);
+    let mut rows: Vec<serde_json::Value> = stdout(&o)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows.sort_by(|a, b| a["attr"].as_str().cmp(&b["attr"].as_str()));
+    assert_eq!(rows.len(), 7);
+    for (row, attr) in rows[5..].iter().zip(["f", "g"]) {
+        assert_eq!(row["attr"], attr);
+        assert_eq!(row["drvPath"], rows[0]["drvPath"]);
+        assert!(row.get("pos").is_none());
+    }
+    for (row, (attr, line, col)) in rows.iter().zip([
+        ("a", 2, 23),
+        ("b", 3, 24),
+        ("c", 2, 23),
+        ("d", 2, 23),
+        ("e", 3, 24),
+    ]) {
+        assert_eq!(row["attr"], attr);
+        assert_eq!(row["drvPath"], rows[0]["drvPath"]);
+        assert_eq!(
+            row["pos"],
+            format!(
+                "{}:{line}:{col}",
+                String::from_utf8(path_to_internal(&file)).unwrap()
+            )
+        );
+    }
 }
 
 #[rstest]

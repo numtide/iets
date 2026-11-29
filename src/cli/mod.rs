@@ -128,6 +128,15 @@ pub fn cache_flag(a: &mut EvalArgs, s: &str, mut next: impl FnMut() -> String) -
             Session::current().set_cache_dir(&d);
             a.cache_dir = Some(d);
         }
+        "--cache-base-dir" => {
+            let d = next();
+            Session::current().set_cache_base_dir(&d);
+            a.cache_base_dir = Some(d);
+        }
+        "--cache-read-only" => {
+            Session::current().set_cache_read_only();
+            a.cache_read_only = true;
+        }
         _ => return false,
     }
     true

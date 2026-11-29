@@ -47,6 +47,11 @@ pub struct Session {
     settings: OnceLock<Settings>,
     /// `--cache-dir`, which comes after the settings are read.
     cache_dir: OnceLock<PathBuf>,
+    /// `--cache-base-dir`, read-only fallback cache root; the last one given
+    /// wins, as `EvalArgs` keeps it.
+    cache_base_dir: Mutex<Option<PathBuf>>,
+    /// `--cache-read-only`: never write, touch, or sweep cache stores.
+    cache_read_only: AtomicBool,
     /// What this run was asked for and does not do (`crate::ignored`).
     pub ignored: Ignored,
     /// The local tree store this run reads fetched trees from
@@ -148,6 +153,32 @@ impl Session {
 
     pub fn cache_dir(&self) -> Option<&PathBuf> {
         self.cache_dir.get()
+    }
+
+    /// Sets this session's read-only base cache directory; a later call
+    /// replaces it. A no-op on the fallback session, which every thread shares.
+    pub fn set_cache_base_dir(&self, dir: &str) {
+        if !ptr::eq(self, &*fallback()) {
+            *self.cache_base_dir.lock().unwrap() = Some(PathBuf::from(dir));
+        }
+    }
+
+    /// `--cache-base-dir`, if given; `cachefs::base_root` adds the settings.
+    pub fn cache_base_dir(&self) -> Option<PathBuf> {
+        self.cache_base_dir.lock().unwrap().clone()
+    }
+
+    /// Marks this session's cache stores read-only. A no-op on the fallback
+    /// session, which every thread shares.
+    pub fn set_cache_read_only(&self) {
+        if !ptr::eq(self, &*fallback()) {
+            self.cache_read_only.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// `--cache-read-only`; `cachefs::is_read_only` adds the settings.
+    pub fn cache_read_only(&self) -> bool {
+        self.cache_read_only.load(Ordering::Relaxed)
     }
 
     /// Settings made elsewhere, for a run whose file did not load.

@@ -12,6 +12,7 @@ use crate::{print, treestore};
 pub fn run_eval(a: EvalArgs) -> i32 {
     let mut run = run_for(&a).cached(&a, "eval");
     if run.hit(|c| replay(c, a.attrs.len())).is_some() {
+        run.cfg.prefetch_search_path();
         return 0;
     }
     // only the cache and --dump-drvs read the ATerm text after evaluation

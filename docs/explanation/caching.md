@@ -330,7 +330,10 @@ leaves its observations in it, which at worst costs an extra miss.
 
 `builtins.trace` and `builtins.warn` write to stderr *during evaluation*,
 and a hit does not evaluate, so a hit prints none of them. Lint warnings
-are different: the entry records them, and a hit replays them.
+are different: the entry records them, and a hit replays them. If a recorded
+file read and the current stderr refer to the same regular file, the run
+evaluates again. A trace can append bytes before the expression reads them,
+even when stderr and the input use different hard links.
 
 `iets eval` waits for its helper workers before it saves the read set and
 lint records. A run that prints a builtin deprecation warning, such as the

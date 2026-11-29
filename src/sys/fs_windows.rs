@@ -13,8 +13,8 @@ use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, ReOpenFile,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, ReOpenFile,
 };
 
 /// 100 ns ticks from 1601 to the Unix epoch.
@@ -131,7 +131,16 @@ pub fn file_id(path: &Path, _m: &Metadata) -> (u64, u64) {
         .unwrap_or((0, 0))
 }
 
-fn open_id(f: &File) -> Option<(u64, u64)> {
+pub(crate) fn stderr_file_id() -> Option<(u64, u64)> {
+    let stderr = io::stderr();
+    // SAFETY: the handle is borrowed from the standard stream.
+    if unsafe { GetFileType(stderr.as_raw_handle()) } != FILE_TYPE_DISK {
+        return None;
+    }
+    Some(open_id(&stderr).unwrap_or((0, 0)))
+}
+
+fn open_id(f: &impl AsRawHandle) -> Option<(u64, u64)> {
     // SAFETY: the handle is open and the struct is the size the call expects.
     let info = unsafe {
         let mut info: BY_HANDLE_FILE_INFORMATION = mem::zeroed();

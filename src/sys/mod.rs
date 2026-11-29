@@ -4,9 +4,13 @@
 //! one process, one thread, no permissions and no signals, so its backends
 //! answer as that one process would.
 
+#[cfg(not(windows))]
+use rustix::fs::{FileType, fstat};
 use std::env;
 use std::ffi::OsStr;
 use std::fs::metadata;
+#[cfg(not(windows))]
+use std::io::stderr;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -52,6 +56,23 @@ pub(crate) use ffi::native_path;
 pub use ffi::{
     OsStrExt, OsStringExt, anchor_len, from_native, path_from_internal, path_to_internal,
 };
+#[cfg(windows)]
+pub(crate) use fs::stderr_file_id;
+
+/// The identity a regular file bound to process stderr has in the read set.
+#[cfg(not(windows))]
+pub(crate) fn stderr_file_id() -> Option<(u64, u64)> {
+    let stat = fstat(stderr()).ok()?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    #[cfg(target_vendor = "apple")]
+    let dev = stat.st_dev as u64;
+    #[cfg(not(target_vendor = "apple"))]
+    let dev = stat.st_dev;
+    Some((dev, stat.st_ino))
+}
+
 pub use imp::{
     advise_huge, beneath, discard, futex_wait, futex_wake, note_allocator_arena, start_writeback,
 };

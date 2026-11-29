@@ -6,7 +6,7 @@ use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::builtins::derivation::DrvInfo;
 use crate::cachefs::{self, Shape};
@@ -134,12 +134,9 @@ impl Cache {
     /// `None` when no cache store can be located, or when its directory is
     /// not iets's to write in.
     pub fn open(cache_dir: Option<&str>, key: Key, timings: bool) -> Option<Cache> {
-        let store = store::Store::locate(cache_dir)?;
-        if !cachefs::prepare(store.root(), Shape::Dirs, timings) {
-            return None;
-        }
+        let store = store::Store::open_layered(cache_dir, timings)?;
         // before any evaluation records an `Env` observation
-        cachefs::use_env_key(store.root());
+        store.use_env_key();
         Some(Cache {
             store,
             key: key.finish(),
@@ -166,10 +163,19 @@ impl Cache {
     }
 
     /// Where this run's entry lives, for a caller that hands the entry to
-    /// `iets cache paths` instead of deriving the key again. The file need
-    /// not exist yet: a first run names the entry it is about to write.
-    pub fn entry_path(&self) -> PathBuf {
-        self.store.entry_dir(&self.key).join(store::ENTRY)
+    /// `iets cache paths` instead of deriving the key again: after a `hit`,
+    /// the one this run read, which may be in the read-only base; otherwise
+    /// the one it writes, which need not exist yet. `None` for a miss that
+    /// writes nothing.
+    pub fn entry_path(&self, hit: bool) -> Option<PathBuf> {
+        if hit && let Opened::Entry(e) = self.opened() {
+            return Some(e.path().to_path_buf());
+        }
+        let dir = self
+            .store
+            .entry_dir(&self.key)
+            .filter(|_| self.store.is_writable())?;
+        Some(dir.join(store::ENTRY))
     }
 
     /// Validates the stored read set; true on a hit. A hit that refreshed
@@ -201,69 +207,76 @@ impl Cache {
 
     fn lookup_notifying(&self, notify: impl FnOnce(Invalidation)) -> bool {
         let t0 = Instant::now();
-        let bad = || {
-            self.store.discard(&self.key, self.opened());
-            if self.timings {
-                errln!("cache: miss (unreadable entry, discarded)");
+        // the generation a caller opened already, else each layer's entry in
+        // turn: a primary entry that is bad or no longer holds need not hide
+        // the base's, which a run that cannot replace the primary would
+        // otherwise never reach. The first entry's miss is the one reported.
+        let mut each = self
+            .entry
+            .get()
+            .is_none()
+            .then(|| self.store.open_each(&self.key));
+        let mut opened = each.is_none();
+        let mut first_miss = None;
+        let mut discarded = false;
+        loop {
+            let candidate = match &mut each {
+                Some(each) => match each.next() {
+                    Some(c) => Some(c),
+                    None => break,
+                },
+                None if opened => {
+                    opened = false;
+                    None
+                }
+                None => break,
+            };
+            let held = candidate.as_ref().unwrap_or_else(|| self.opened());
+            let entry = match held {
+                Opened::None => break,
+                Opened::Bad => {
+                    self.store.discard(&self.key, held);
+                    discarded = true;
+                    continue;
+                }
+                Opened::Entry(e) => e,
+            };
+            let Some(mut obs) = entry.readset() else {
+                self.store.discard(&self.key, held);
+                discarded = true;
+                continue;
+            };
+            let threads = thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            let t_load = t0.elapsed();
+            let env_key = entry.env_key().unwrap_or(cachefs::env_key());
+            match validate::validate_with(&mut obs, threads, env_key) {
+                Ok(r) => {
+                    // whichever layer's entry it is: a hit on one that reads a
+                    // file the run's messages append to is a miss
+                    if aliases_stderr(&obs) {
+                        return false;
+                    }
+                    if let Some(c) = candidate {
+                        let _ = self.entry.set(c);
+                    }
+                    if let Opened::Entry(entry) = self.opened() {
+                        self.hit(entry, obs, &r, t0, t_load);
+                    }
+                    return true;
+                }
+                Err(m) => {
+                    first_miss.get_or_insert((m, obs.len()));
+                }
             }
-            false
-        };
-        let entry = match self.opened() {
-            Opened::None => {
-                if self.timings {
-                    errln!("cache: miss (no entry)");
-                }
-                return false;
-            }
-            Opened::Bad => return bad(),
-            Opened::Entry(e) => e,
-        };
-        let Some(mut obs) = entry.readset() else {
-            return bad();
-        };
-        let threads = thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let t_load = t0.elapsed();
-        match validate::validate(&mut obs, threads) {
-            Ok(r) => {
-                // Evaluation messages can append to a file the expression reads.
-                // Use the current identities, including any the validator refreshed.
-                let mut files = obs
-                    .iter()
-                    .filter_map(|o| match o {
-                        Obs::File { dev, ino, .. } => Some((*dev, *ino)),
-                        _ => None,
-                    })
-                    .peekable();
-                if files.peek().is_some()
-                    && let Some(stderr) = sys::stderr_file_id()
-                    // On Windows, an unavailable file identity is stored as zeros.
-                    && (stderr == (0, 0) || files.any(|id| id == stderr || id == (0, 0)))
-                {
-                    return false;
-                }
-                if r.refreshed > 0 {
-                    self.republish(entry, &wire::encode_readset(&obs));
-                } else {
-                    self.store.touch(&self.key);
-                }
-                if self.timings {
-                    errln!(
-                        "cache: hit, {} entries validated, {} rehashed, load {:.3}s, validate {:.3}s",
-                        r.entries,
-                        r.rehashed,
-                        t_load.as_secs_f64(),
-                        (t0.elapsed() - t_load).as_secs_f64()
-                    );
-                }
-                true
-            }
-            Err(m) => {
+        }
+        match first_miss {
+            Some((m, n)) => {
                 let session = Session::current();
                 let timing = self.timings.then(|| {
                     format!(
                         "cache: miss ({}), {} entries, {:.3}s",
                         m.0,
-                        obs.len(),
+                        n,
                         t0.elapsed().as_secs_f64()
                     )
                 });
@@ -272,8 +285,46 @@ impl Cache {
                     reason: m.0,
                     timing,
                 });
-                false
             }
+            None if self.timings && discarded => {
+                errln!("cache: miss (unreadable entry, discarded)");
+            }
+            None if self.timings => errln!("cache: miss (no entry)"),
+            None => {}
+        }
+        false
+    }
+
+    /// What a hit on `entry`, whose read set validated as `obs`, does: one
+    /// that refreshed stat fields publishes the entry again, and any other
+    /// marks it used.
+    fn hit(
+        &self,
+        entry: &Entry,
+        obs: Vec<Obs>,
+        r: &validate::Report,
+        t0: Instant,
+        t_load: Duration,
+    ) {
+        // a run that cannot write keeps the stale stat fields rather than
+        // encode a generation `publish` would drop. A copy into the primary of
+        // an entry that read a variable would have to hash it under this
+        // store's key, and the value validation checked is not at hand: read
+        // again, it could pair the result with another one
+        let rekeyed = entry.env_key().is_some() && obs.iter().any(|o| matches!(o, Obs::Env { .. }));
+        if r.refreshed > 0 && self.store.is_writable() && !rekeyed {
+            self.republish(entry, &wire::encode_readset(&obs));
+        } else {
+            self.store.touch(&self.key, entry);
+        }
+        if self.timings {
+            errln!(
+                "cache: hit, {} entries validated, {} rehashed, load {:.3}s, validate {:.3}s",
+                r.entries,
+                r.rehashed,
+                t_load.as_secs_f64(),
+                (t0.elapsed() - t_load).as_secs_f64()
+            );
         }
     }
 
@@ -333,6 +384,9 @@ impl Cache {
         tables: Option<&Evaluator>,
         output_sizes: &[u8],
     ) {
+        if !self.store.is_writable() {
+            return;
+        }
         if !trace.is_cacheable() {
             if self.timings {
                 errln!("cache: not written (uncacheable run)");
@@ -395,10 +449,15 @@ impl Cache {
             }
             Err(e) => log::line(&format!(
                 "warning: cannot write cache entry {}: {e}",
-                self.store.entry_dir(&self.key).display()
+                self.store
+                    .entry_dir(&self.key)
+                    .unwrap_or_default()
+                    .display()
             )),
         }
-        cachefs::maybe_sweep(self.store.root(), Shape::Dirs, self.timings);
+        if let Some(root) = self.store.root() {
+            cachefs::maybe_sweep(root, Shape::Dirs, self.timings);
+        }
     }
 
     /// [`Cache::write`] for a command that builds: `roots` is the result, and
@@ -449,6 +508,23 @@ impl Cache {
         }
         tables
     }
+}
+
+/// Whether a file `obs` read is this process's stderr, which the
+/// evaluation's messages append to. The identities are the current ones,
+/// any the validator refreshed among them.
+fn aliases_stderr(obs: &[Obs]) -> bool {
+    let mut files = obs
+        .iter()
+        .filter_map(|o| match o {
+            Obs::File { dev, ino, .. } => Some((*dev, *ino)),
+            _ => None,
+        })
+        .peekable();
+    files.peek().is_some()
+        && sys::stderr_file_id()
+            // On Windows, an unavailable file identity is stored as zeros.
+            .is_some_and(|stderr| stderr == (0, 0) || files.any(|id| id == stderr || id == (0, 0)))
 }
 
 #[cfg(test)]

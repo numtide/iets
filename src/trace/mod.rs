@@ -788,8 +788,13 @@ pub fn sha256(bytes: &[u8]) -> Digest32 {
 /// (`cachefs::env_key`), so the entry says whether the value changed and
 /// nothing else about it.
 pub fn env_hash(name: &[u8]) -> Option<Digest32> {
+    env_hash_with(cachefs::env_key(), name)
+}
+
+/// [`env_hash`] under `key`, the key of the store an entry was read from.
+pub fn env_hash_with(key: &[u8; 32], name: &[u8]) -> Option<Digest32> {
     let v = var_os(OsStr::from_bytes(name))?;
-    let mut h = blake3::Hasher::new_keyed(cachefs::env_key());
+    let mut h = blake3::Hasher::new_keyed(key);
     h.update(&(name.len() as u64).to_le_bytes());
     h.update(name);
     h.update(v.as_bytes());

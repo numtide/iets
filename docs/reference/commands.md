@@ -87,6 +87,8 @@ section lists.
 | `--no-ir-cache` | do not read or write the compiled-file cache |
 | `--no-cache` | do not read or write either of them or the `builtins.wasm` memo on disk, as `IETS_CACHE=0` |
 | `--cache-dir DIR` | keep the caches in `DIR/trace`, `DIR/ir` and `DIR/inputs` |
+| `--cache-base-dir DIR` | read-only fallback cache root consulted on misses in `--cache-dir` |
+| `--cache-read-only` | read the caches without writing, touching, locking or sweeping them; an input, Git commit, LFS object or build output that is not in the cache fails to fetch (for local fetches over a shared baseline, pair `--cache-base-dir` with a writable `--cache-dir` instead) |
 | `--strict` | evaluate the whole value |
 | `--json` | print the value as JSON |
 | `--raw` | print a string as it is |

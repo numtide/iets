@@ -222,7 +222,7 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
         "--builder" => url = Some(next()),
         "--gc-root" => gc_root = Some(next()),
         "--entry-to" => entry_to = Some(next()),
-        "--workers" | "--cache-dir" | "-I" | "--include" | "--log-format" => {
+        "--workers" | "--cache-dir" | "--cache-base-dir" | "-I" | "--include" | "--log-format" => {
             let v = next();
             rest.extend([s.to_string(), v]);
         }
@@ -273,25 +273,7 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
 
     let t0 = Instant::now();
     let run = run_for(&a).cached(&a, "print-dev-env");
-    // the caller asked where this run's entry lives, so it can hand that to
-    // `iets cache paths` instead of deriving the key a second time
-    if let Some(f) = &entry_to {
-        let path = run.cache.as_ref().map(|c| c.entry_path());
-        let Some(path) = path else {
-            return error::Error::Cache(
-                "--entry-to needs the tracing cache, and this run has none".into(),
-            )
-            .report();
-        };
-        if let Err(e) = fs::write(f, path.as_os_str().as_encoded_bytes()) {
-            return error::Error::Io {
-                context: format!("--entry-to '{f}'"),
-                source: e,
-            }
-            .report();
-        }
-    }
-    if let Some(code) = run.hit(|c| {
+    let hit = run.hit(|c| {
         let bytes = c.part(Part::Result)?;
         let hit = CachedResult::decode(&bytes)?;
         match dev_env_hit(&d, &hit) {
@@ -311,7 +293,34 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
             }
             Err(e) => Some(e.report()),
         }
-    }) {
+    });
+    // the caller asked where this run's entry lives, so it can hand that to
+    // `iets cache paths` instead of deriving the key a second time: the one a
+    // hit read, which may be in the read-only base, else the one this run writes
+    if let Some(f) = &entry_to {
+        let Some(cache) = &run.cache else {
+            return error::Error::Cache(
+                "--entry-to needs the tracing cache, and this run has none".into(),
+            )
+            .report();
+        };
+        let Some(path) = cache.entry_path(hit.is_some()) else {
+            return error::Error::Cache(
+                "--entry-to has no entry to name: no tracing-cache entry answers this \
+                 run, and it cannot write one (--cache-read-only, or no usable --cache-dir)"
+                    .into(),
+            )
+            .report();
+        };
+        if let Err(e) = fs::write(f, path.as_os_str().as_encoded_bytes()) {
+            return error::Error::Io {
+                context: format!("--entry-to '{f}'"),
+                source: e,
+            }
+            .report();
+        }
+    }
+    if let Some(code) = hit {
         return code;
     }
     // parallel: eval and the daemon flow run as the main fiber

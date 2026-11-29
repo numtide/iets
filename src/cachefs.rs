@@ -23,7 +23,7 @@ use io::Write;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::str::from_utf8;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io, thread};
 
@@ -108,6 +108,22 @@ pub fn root(override_dir: Option<&str>) -> Option<PathBuf> {
         _ => PathBuf::from(session.env.var_os("HOME")?).join(".cache"),
     };
     Some(base.join("iets"))
+}
+
+/// Optional read-only fallback cache root: `--cache-base-dir DIR`, else
+/// `IETS_CACHE_BASE_DIR`, else `cache-base-dir` in `iets.toml`.
+pub fn base_root() -> Option<PathBuf> {
+    let session = Session::current();
+    session
+        .cache_base_dir()
+        .or_else(|| session.settings().cache_base_dir.clone())
+}
+
+/// `--cache-read-only`, else `IETS_CACHE_READ_ONLY`, else `cache-read-only`:
+/// no cache store is written, touched, locked or swept.
+pub fn is_read_only() -> bool {
+    let session = Session::current();
+    session.cache_read_only() || session.settings().cache_read_only
 }
 
 /// The GC roots iets owns, under `<cache root>/roots`. A root is not a cache
@@ -313,21 +329,75 @@ impl Found {
 /// what it names must be a regular file, and its length must be one an entry
 /// can have. `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer.
 pub fn open_entry(path: &Path) -> Found {
-    match try_open_entry(path) {
+    open_layer_entry(path, true)
+}
+
+/// [`open_entry`] in a layer `trusted` or not ([`Layered::trusts`]): in one
+/// that is not, an entry another user owns or can write is [`Found::Foreign`].
+pub fn open_layer_entry(path: &Path, trusted: bool) -> Found {
+    match try_open_entry(path, trusted) {
         Ok(Some((f, md))) => Found::File(f, md),
         Ok(None) => Found::Foreign,
         Err(_) => Found::Missing,
     }
 }
 
-pub(crate) fn try_open_entry(path: &Path) -> io::Result<Option<(fs::File, fs::Metadata)>> {
+pub(crate) fn try_open_entry(
+    path: &Path,
+    trusted: bool,
+) -> io::Result<Option<(fs::File, fs::Metadata)>> {
     let f = match sysfs::no_follow_no_block(fs::OpenOptions::new().read(true)).open(path) {
         Ok(f) => f,
         Err(_) if path.symlink_metadata().is_ok_and(|md| !md.is_file()) => return Ok(None),
         Err(e) => return Err(e),
     };
     let md = f.metadata()?;
-    Ok((md.is_file() && md.len() <= MAX_ENTRY).then_some((f, md)))
+    Ok((md.is_file() && md.len() <= MAX_ENTRY && unplanted(&md, trusted)).then_some((f, md)))
+}
+
+/// Whether `md`, of a file in a layer `trusted` or not, can be no one else's
+/// doing. A `--cache-dir` read as it stands under `--cache-read-only` is not
+/// made private, and an entry's checksum is no signature: there, one another
+/// user owns or can write is skipped.
+pub(crate) fn unplanted(md: &fs::Metadata, trusted: bool) -> bool {
+    trusted || (sysfs::owned_by_me(md) && sysfs::closed_to_writers(md))
+}
+
+/// Whether everything under `root` is this user's and closed to other
+/// writers, for a tree that is read whole, such as a Git clone.
+pub fn closed_tree(root: &Path) -> bool {
+    walk_closed(root, true)
+}
+
+/// Whether every directory under `root`, and every file too when `files`,
+/// is this user's and closed to other writers, so that no one else can have
+/// put or changed anything in it.
+fn walk_closed(root: &Path, files: bool) -> bool {
+    let mine = |md: &fs::Metadata| sysfs::owned_by_me(md) && sysfs::closed_to_writers(md);
+    if !fs::symlink_metadata(root).is_ok_and(|md| mine(&md)) {
+        return false;
+    }
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for e in rd {
+            let Ok(e) = e else { return false };
+            let Ok(md) = fs::symlink_metadata(e.path()) else {
+                return false;
+            };
+            if md.is_dir() {
+                if !mine(&md) {
+                    return false;
+                }
+                todo.push(e.path());
+            } else if files && !mine(&md) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whose directory a store root is, before iets writes to it.
@@ -392,16 +462,23 @@ fn owner(root: &Path, shape: Shape) -> Owner {
     if !fs::symlink_metadata(root).is_ok_and(|m| sysfs::private_to_me(&m)) {
         return Owner::Untrusted("is open to other users");
     }
+    classify(root, shape)
+}
+
+/// The format half of [`owner`]: what the store-level files of an existing
+/// directory say, read without changing anything.
+fn classify(root: &Path, shape: Shape) -> Owner {
+    // read like entries, so that a FIFO in a base cannot hold the run up
     let version = root.join(VERSION);
-    let v = match fs::read(&version) {
-        Ok(v) => v,
-        Err(_) => {
+    let v = match read_small_entry(&version, 64) {
+        Some(v) => v,
+        None => {
             let state = unversioned(root, shape);
             // A sibling can publish both the version and entries between
             // the first read and the directory scan.
-            match fs::read(version) {
-                Ok(v) => v,
-                Err(_) => return state,
+            match read_small_entry(&version, 64) {
+                Some(v) => v,
+                None => return state,
             }
         }
     };
@@ -411,11 +488,18 @@ fn owner(root: &Path, shape: Shape) -> Owner {
     if root.join(LOCK).is_dir() {
         return Owner::Stale("lock is not a file");
     }
-    match fs::read(root.join(STAMP)) {
-        Ok(s) if stamp_age(&s).is_none() => Owner::Stale("unreadable gc stamp"),
-        _ => Owner::Ready,
+    let stamp = root.join(STAMP);
+    match read_small_entry(&stamp, STAMP_MAX) {
+        Some(s) if stamp_age(&s).is_none() => Owner::Stale("unreadable gc stamp"),
+        Some(_) => Owner::Ready,
+        // no stamp yet, or something in its place no small file is
+        None if fs::symlink_metadata(&stamp).is_err() => Owner::Ready,
+        None => Owner::Stale("unreadable gc stamp"),
     }
 }
+
+/// The most a gc stamp, a decimal count of seconds, is read for.
+const STAMP_MAX: u64 = 4096;
 
 /// Empties a store iets owns, touching only the names its own layout makes:
 /// the store-level files, the temporary files, the entries and the IR
@@ -473,20 +557,8 @@ pub fn prepare(root: &Path, shape: Shape, timings: bool) -> bool {
             }
             wipe(root, shape);
         }
-        Owner::Foreign => {
-            errln!(
-                "error: {} is not an iets cache and is not empty, so iets will not \
-                 use it; point --cache-dir (or IETS_CACHE_DIR) at a new or empty \
-                 directory, or empty this one",
-                root.display()
-            );
-            return false;
-        }
-        Owner::Untrusted(why) => {
-            errln!(
-                "error: the cache {} {why}, so iets will not use it",
-                root.display()
-            );
+        refused @ (Owner::Foreign | Owner::Untrusted(_)) => {
+            refuse(root, &refused, CACHE_DIR_OPTION);
             return false;
         }
     }
@@ -512,38 +584,247 @@ pub fn prepare(root: &Path, shape: Shape, timings: bool) -> bool {
     true
 }
 
-/// The key of this process's `getEnv` hashes, from `<root>/env-key`. An
-/// observation of an environment variable needs only to know whether the
-/// value changed, so an entry holds a keyed hash and never the value; the key
-/// is what keeps that hash from being a guessing game for anyone who reads
-/// the file. One process uses one cache, so the first store to be prepared
-/// sets it; `env_key` without one hashes with zeros, and nothing that run
-/// records reaches disk.
-pub fn use_env_key(root: &Path) {
-    ENV_SECRET.get_or_init(|| {
-        let read = || {
-            fs::read(root.join(ENV_KEY))
-                .ok()
-                .and_then(|b| <[u8; 32]>::try_from(&b[..]).ok())
-        };
-        if let Some(k) = read() {
-            return k;
+const CACHE_DIR_OPTION: &str = "--cache-dir (or IETS_CACHE_DIR)";
+
+/// Says why iets will not use the store at `root`, which `option` names.
+fn refuse(root: &Path, owner: &Owner, option: &str) {
+    match owner {
+        Owner::Foreign => errln!(
+            "error: {} is not an iets cache and is not empty, so iets will not \
+             use it; point {option} at a new or empty directory, or empty this \
+             one",
+            root.display()
+        ),
+        Owner::Untrusted(why) => errln!(
+            "error: the cache {} {why}, so iets will not use it",
+            root.display()
+        ),
+        Owner::Ready | Owner::Stale(_) => {}
+    }
+}
+
+/// Whether the existing primary at `root` can be read as it stands under
+/// `--cache-read-only`, without writing to it or changing its permissions:
+/// skipped when missing or of another format, refused like [`prepare`]
+/// refuses one when not iets's, another user's, or open to other writers,
+/// down to its directories when others can open it. A read-only run cannot
+/// tighten it, and others may read it; an entry they can write is skipped
+/// (`unplanted`).
+#[must_use]
+pub fn prepare_readonly(root: &Path, shape: Shape, timings: bool) -> bool {
+    readable(root, shape, timings, false)
+}
+
+/// [`prepare_readonly`] for a `--cache-base-dir` layer, which is trusted as
+/// the user names it: another user's, or one a group shares, is read.
+#[must_use]
+pub fn prepare_base(root: &Path, shape: Shape, timings: bool) -> bool {
+    readable(root, shape, timings, true)
+}
+
+fn readable(root: &Path, shape: Shape, timings: bool, trusted: bool) -> bool {
+    let owner = match fs::symlink_metadata(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(e) => {
+            if timings {
+                errln!("cache: skipping read-only {} ({e})", root.display());
+            }
+            return false;
         }
+        Ok(m) if m.is_symlink() => Owner::Untrusted("is a symbolic link"),
+        Ok(m) if !m.is_dir() => return false,
+        Ok(m) if !trusted && !sysfs::owned_by_me(&m) => Owner::Untrusted("belongs to another user"),
+        Ok(m) if !trusted && !sysfs::closed_to_writers(&m) => {
+            Owner::Untrusted(sysfs::OPEN_TO_WRITERS)
+        }
+        // one only this user can open has nothing in it others could reach
+        Ok(m) if !trusted && !sysfs::private_to_me(&m) && !walk_closed(root, false) => {
+            Owner::Untrusted("holds a directory another user owns or can write to")
+        }
+        Ok(_) => classify(root, shape),
+    };
+    match owner {
+        Owner::Ready => true,
+        Owner::Stale(why) => {
+            if timings {
+                errln!("cache: skipping read-only {} ({why})", root.display());
+            }
+            false
+        }
+        refused => {
+            let option = match trusted {
+                true => "--cache-base-dir (or IETS_CACHE_BASE_DIR)",
+                false => CACHE_DIR_OPTION,
+            };
+            refuse(root, &refused, option);
+            false
+        }
+    }
+}
+
+/// A cache store's directories: the primary under `--cache-dir`, which this
+/// run writes unless the cache is read-only, and a read-only base under
+/// `--cache-base-dir`. Reads try the primary first.
+#[derive(Clone)]
+pub struct Layered {
+    /// Prepared (read-only when `read_only`); `None` when it is not usable.
+    primary: Option<PathBuf>,
+    base: Option<PathBuf>,
+    read_only: bool,
+    /// The session that opened it, whose read-only switch holds on any
+    /// thread that uses the store.
+    session: Option<Arc<Session>>,
+}
+
+impl Layered {
+    /// Prepares `<cache-dir>/<sub>` and the optional `<cache-base-dir>/<sub>`.
+    /// `None` when neither is usable.
+    pub fn open(
+        sub: &str,
+        shape: Shape,
+        override_dir: Option<&str>,
+        timings: bool,
+    ) -> Option<Layered> {
+        let read_only = is_read_only();
+        let base_dir = base_root();
+        let base = base_dir.as_ref().map(|r| r.join(sub));
+        // a directory both name, however spelled, is the base, which nothing
+        // writes, read once: the roots are compared before the store's
+        // directory exists, so a primary that would make it is not prepared
+        let primary = (root(override_dir))
+            .filter(|r| !base_dir.as_deref().is_some_and(|b| same_dir(r, b)))
+            .map(|r| r.join(sub))
+            .filter(|r| !base.as_deref().is_some_and(|b| same_dir(r, b)))
+            .filter(|r| match read_only {
+                true => prepare_readonly(r, shape, timings),
+                false => prepare(r, shape, timings),
+            });
+        let base = base.filter(|b| prepare_base(b, shape, timings));
+        (primary.is_some() || base.is_some()).then(|| Layered {
+            primary,
+            base,
+            read_only,
+            session: Some(Session::current()),
+        })
+    }
+
+    /// One writable directory, already prepared or never written through
+    /// this value (`iets cache gc`, tests).
+    pub fn writable(root: PathBuf) -> Layered {
+        Layered {
+            primary: Some(root),
+            base: None,
+            read_only: false,
+            session: None,
+        }
+    }
+
+    /// The primary directory, whether or not this run may write it: the only
+    /// one `iets cache gc` may sweep.
+    pub fn primary(&self) -> Option<&Path> {
+        self.primary.as_deref()
+    }
+
+    pub fn base(&self) -> Option<&Path> {
+        self.base.as_deref()
+    }
+
+    /// Read-only as opened, or since: a library may open a store before it
+    /// makes the session read-only, and use it on a thread that never
+    /// entered that session.
+    fn read_only(&self) -> bool {
+        self.read_only
+            || (self.session.as_deref())
+                .is_some_and(|s| s.cache_read_only() || s.settings().cache_read_only)
+    }
+
+    /// The primary, when this run may write, touch, discard or sweep in it.
+    pub fn writable_root(&self) -> Option<&Path> {
+        self.primary.as_deref().filter(|_| !self.read_only())
+    }
+
+    /// The directories to read, primary first, each with whether this run may
+    /// write in it.
+    pub fn layers(&self) -> impl Iterator<Item = (&Path, bool)> {
+        let primary = self.primary.as_deref().map(|p| (p, !self.read_only()));
+        primary
+            .into_iter()
+            .chain(self.base.as_deref().map(|b| (b, false)))
+    }
+
+    /// Whether what `dir`, one of [`Self::layers`], holds is taken as it is:
+    /// the base is trusted as given, and a primary made private when it was
+    /// prepared to be written. A primary read as it stands is not.
+    pub fn trusts(&self, dir: &Path) -> bool {
+        self.base.as_deref() == Some(dir)
+            || (!self.read_only && self.primary.as_deref() == Some(dir))
+    }
+}
+
+/// Whether `a` and `b` name one directory, through links or `..` as well.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!((sys::fs::canonicalize(a), sys::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The key of this process's `getEnv` hashes, from `<layer>/env-key`: an
+/// entry holds a keyed hash of a variable and never its value, and the key
+/// keeps that hash from being a guessing game for anyone who reads the file.
+/// The first writable store prepared sets it; a store a run only reads sets
+/// none, as its entries are validated with their layer's key
+/// (`layer_env_key`) and a later run that writes must record with its own.
+pub fn use_env_key(layers: &Layered) {
+    if ENV_SECRET.get().is_some() {
+        return;
+    }
+    let read = |dir: &Path| layer_env_key(dir, layers.trusts(dir));
+    let Some(root) = layers.writable_root() else {
+        return;
+    };
+    let k = read(root).unwrap_or_else(|| {
         // two cold processes must not each publish a key: the loser's entries
         // would then hash with one the winner's run cannot reproduce
         let _lock = write_lock(root);
-        if let Some(k) = read() {
-            return k;
-        }
-        let mut k = [0u8; 32];
-        sys::random(&mut k);
-        let _ = write_atomic(root, ENV_KEY, &[&k]);
-        k
+        read(root).unwrap_or_else(|| {
+            let mut k = [0u8; 32];
+            sys::random(&mut k);
+            let _ = write_atomic(root, ENV_KEY, &[&k]);
+            k
+        })
     });
+    let _ = ENV_SECRET.set(k);
 }
 
+/// The `getEnv` key a store directory holds, which hashed the `Env`
+/// observations of its entries: an entry read from a layer this run does not
+/// write is validated with that layer's key, not this process's. `trusted`
+/// is the layer's ([`Layered::trusts`]).
+pub fn layer_env_key(dir: &Path, trusted: bool) -> Option<[u8; 32]> {
+    let key = read_entry_of(&dir.join(ENV_KEY), 32, trusted)?;
+    <[u8; 32]>::try_from(&key[..]).ok()
+}
+
+/// A small store-level file, read as an entry is ([`open_entry`]): not
+/// through a link, and not at all when it is no regular file of at most
+/// `max_len` bytes, so a FIFO cannot hold the run up.
+pub(crate) fn read_small_entry(path: &Path, max_len: u64) -> Option<Vec<u8>> {
+    read_entry_of(path, max_len, true)
+}
+
+fn read_entry_of(path: &Path, max_len: u64, trusted: bool) -> Option<Vec<u8>> {
+    let (f, md) = open_layer_entry(path, trusted).file()?;
+    if md.len() > max_len {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(md.len() as usize + 1);
+    io::Read::read_to_end(&mut io::Read::take(f, max_len + 1), &mut buf).ok()?;
+    (buf.len() as u64 <= max_len).then_some(buf)
+}
+
+/// The key `getEnv` hashes record with: zeros until a writable store sets one,
+/// which a hash made before cannot then fix.
 pub fn env_key() -> &'static [u8; 32] {
-    ENV_SECRET.get_or_init(|| [0u8; 32])
+    ENV_SECRET.get().unwrap_or(&[0u8; 32])
 }
 
 static ENV_SECRET: OnceLock<[u8; 32]> = OnceLock::new();
@@ -650,7 +931,7 @@ pub fn try_wait_lock(path: &Path, on_wait: impl FnOnce()) -> io::Result<WriteLoc
 /// Marks `path` as used, at most once per `TOUCH_INTERVAL`: a hot cache on a
 /// busy box does not churn the disk.
 pub fn touch(path: &Path) {
-    if age(path).is_some_and(|a| a < TOUCH_INTERVAL) {
+    if age(path).is_some_and(|a| a < TOUCH_INTERVAL) || is_read_only() {
         return;
     }
     sysfs::touch(path, true);
@@ -658,7 +939,7 @@ pub fn touch(path: &Path) {
 
 /// `touch` for a file already open, with `modified` from its own `fstat`.
 pub fn touch_open(f: &fs::File, modified: Option<SystemTime>) {
-    if touch_due(modified) {
+    if touch_due(modified) && !is_read_only() {
         sysfs::touch_open(f);
     }
 }
@@ -824,9 +1105,11 @@ pub fn sweep(root: &Path, shape: Shape, ttl: Duration, dry_run: bool) -> Swept {
 /// claimed under the writer lock and the walk runs unlocked, so a sweep of a
 /// large store never holds a sibling's write back.
 pub fn maybe_sweep(root: &Path, shape: Shape, timings: bool) {
+    if is_read_only() {
+        return;
+    }
     let due = |root: &Path| {
-        fs::read(root.join(STAMP))
-            .ok()
+        read_small_entry(&root.join(STAMP), STAMP_MAX)
             .and_then(|s| stamp_age(&s))
             .is_none_or(|a| a >= GC_INTERVAL)
     };
@@ -859,11 +1142,15 @@ pub fn maybe_sweep(root: &Path, shape: Shape, timings: bool) {
 /// The stores a `cache gc` run walks.
 pub fn stores(cache_dir: Option<&str>) -> Vec<(PathBuf, Shape)> {
     let mut v = Vec::new();
-    if let Some(s) = store::Store::locate(cache_dir) {
-        v.push((s.root().to_path_buf(), Shape::Dirs));
+    if let Some(s) = store::Store::locate(cache_dir)
+        && let Some(r) = s.root()
+    {
+        v.push((r.to_path_buf(), Shape::Dirs));
     }
-    if let Some(c) = IrCache::locate(cache_dir, false) {
-        v.push((c.root().to_path_buf(), Shape::ShardedFiles));
+    if let Some(c) = IrCache::locate(cache_dir, false)
+        && let Some(r) = c.root()
+    {
+        v.push((r.to_path_buf(), Shape::ShardedFiles));
     }
     if let Some(r) = treestore::locate(cache_dir) {
         v.push((r, Shape::StoreEntries));
@@ -899,8 +1186,13 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+    use crate::env::Env;
     use crate::fetch::spool;
     use crate::store::hash::{HashAlgo, hash_bytes};
+    #[cfg(unix)]
+    use std::process::Command;
+    #[cfg(unix)]
+    use std::sync::mpsc;
     #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
 
@@ -914,6 +1206,92 @@ mod tests {
 
     fn ready(d: &Path) {
         assert!(prepare(d, Shape::Dirs, false), "the store is iets's");
+    }
+
+    /// A FIFO where a base keeps its version or stamp does not hold up the
+    /// run that reads the base: it is not a file, and is not opened as one.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_a_base_does_not_block_the_run() {
+        for name in [VERSION, STAMP] {
+            let d = tempdir().unwrap();
+            ready(d.path());
+            let _ = fs::remove_file(d.path().join(name));
+            let made = Command::new("mkfifo")
+                .arg(d.path().join(name))
+                .status()
+                .expect("mkfifo");
+            assert!(made.success());
+            let root = d.path().to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || tx.send(prepare_base(&root, Shape::Dirs, false)));
+            let prepared = rx.recv_timeout(Duration::from_secs(10));
+            assert_eq!(prepared, Ok(false), "{name}");
+        }
+    }
+
+    /// The session that opened a store decides whether it is read-only, on
+    /// a thread that never entered it too.
+    #[test]
+    fn a_store_is_read_only_as_its_session_is_on_any_thread() {
+        let d = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let layered = {
+            let _entered = session.enter();
+            let _ = session.settings();
+            session.set_cache_dir(d.path().to_str().unwrap());
+            Layered::open("trace", Shape::Dirs, None, false).expect("a store")
+        };
+        session.set_cache_read_only();
+        let other = thread::spawn(move || layered.writable_root().is_none());
+        assert!(other.join().unwrap(), "written for a read-only session");
+    }
+
+    /// A `--cache-dir` that is the base's root however spelled makes no
+    /// store in it, before the store's directory exists to compare.
+    #[test]
+    fn a_primary_that_is_the_base_root_makes_nothing_there() {
+        let d = tempdir().unwrap();
+        let base = d.path().join("base");
+        fs::create_dir_all(base.join("sub")).unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let _ = session.settings();
+        session.set_cache_dir(base.join("sub/..").to_str().unwrap());
+        session.set_cache_base_dir(base.to_str().unwrap());
+        assert!(Layered::open("trace", Shape::Dirs, None, false).is_none());
+        assert!(!base.join("trace").exists());
+    }
+
+    /// A gc stamp that is there and does not read as one leaves the store
+    /// stale, however long it is; one that is not there leaves it ready.
+    #[test]
+    fn a_stamp_that_does_not_read_is_stale() {
+        let d = tempdir().unwrap();
+        ready(d.path());
+        let _ = fs::remove_file(d.path().join(STAMP));
+        assert!(matches!(classify(d.path(), Shape::Dirs), Owner::Ready));
+        for stamp in [&b"x".repeat(65)[..], &b"x".repeat(5000)[..]] {
+            fs::write(d.path().join(STAMP), stamp).unwrap();
+            assert!(matches!(classify(d.path(), Shape::Dirs), Owner::Stale(_)));
+        }
+    }
+
+    /// A store opened writable stops writing once the session turns
+    /// read-only, as a library may make it after opening it.
+    #[test]
+    fn a_store_turns_read_only_with_its_session() {
+        let d = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let _ = session.settings();
+        session.set_cache_dir(d.path().to_str().unwrap());
+        let layered = Layered::open("trace", Shape::Dirs, None, false).expect("a store");
+        assert!(layered.writable_root().is_some());
+        session.set_cache_read_only();
+        assert!(layered.writable_root().is_none());
+        assert!(layered.layers().all(|(_, writable)| !writable));
+        assert!(layered.trusts(layered.primary().unwrap()), "made private");
     }
 
     /// An entry of one shape, and how its users mark it as used.

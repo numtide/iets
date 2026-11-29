@@ -114,7 +114,11 @@ fn check(store: &Store, key: usize) -> Option<usize> {
 fn concurrent_readers_and_writers_never_see_a_torn_entry() {
     let dir = tempdir().unwrap();
     let store = Store::locate(Some(dir.path().to_str().expect("utf-8 path"))).expect("store");
-    assert!(cachefs::prepare(store.root(), cachefs::Shape::Dirs, false));
+    assert!(cachefs::prepare(
+        store.root().unwrap(),
+        cachefs::Shape::Dirs,
+        false
+    ));
     let writing = AtomicUsize::new(8);
     thread::scope(|s| {
         for w in 0..8u8 {
@@ -184,32 +188,32 @@ fn a_corrupt_entry_is_dropped_and_a_corrupt_store_is_wiped() {
     put_hit(&c, &hit_entry());
     assert!(c.lookup(), "a read set that validates is a hit");
 
-    let entry = c.store.entry_dir(&c.key).join(ENTRY);
+    let entry = c.store.entry_dir(&c.key).unwrap().join(ENTRY);
     let good = fs::read(&entry).expect("entry");
     fs::write(&entry, &good[..good.len() / 2]).expect("truncate");
     let c = cached(path);
     assert!(!c.lookup(), "a truncated entry misses");
     assert!(
-        !c.store.entry_dir(&c.key).exists(),
+        !c.store.entry_dir(&c.key).unwrap().exists(),
         "and the entry is dropped, never repaired"
     );
 
     put_hit(&c, b"garbage");
     let c = cached(path);
     assert!(!c.lookup());
-    assert!(!c.store.entry_dir(&c.key).exists());
+    assert!(!c.store.entry_dir(&c.key).unwrap().exists());
 
-    fs::create_dir_all(c.store.entry_dir(&c.key)).expect("entry dir");
+    fs::create_dir_all(c.store.entry_dir(&c.key).unwrap()).expect("entry dir");
     fs::write(&entry, b"not an entry at all").expect("entry");
     let c = cached(path);
     assert!(!c.lookup(), "bytes that are not an entry miss");
-    assert!(!c.store.entry_dir(&c.key).exists());
+    assert!(!c.store.entry_dir(&c.key).unwrap().exists());
 
     put_hit(&c, &hit_entry());
-    fs::write(c.store.root().join("gc-stamp"), b"\x01not a time").expect("stamp");
+    fs::write(c.store.root().unwrap().join("gc-stamp"), b"\x01not a time").expect("stamp");
     let c = cached(path);
     assert!(
-        !c.store.entry_dir(&c.key).exists(),
+        !c.store.entry_dir(&c.key).unwrap().exists(),
         "an unreadable store-level file wipes the store"
     );
     put_hit(&c, &hit_entry());
@@ -226,22 +230,25 @@ fn a_changed_byte_or_a_copied_entry_is_a_miss() {
     let c = cached(path);
     put_hit(&c, &hit_entry());
     assert!(c.lookup(), "the entry it wrote is a hit");
-    let entry = c.store.entry_dir(&c.key).join(ENTRY);
+    let entry = c.store.entry_dir(&c.key).unwrap().join(ENTRY);
     let good = fs::read(&entry).expect("entry");
 
     for i in 0..good.len() {
         let mut bad = good.clone();
         bad[i] ^= 0xff;
-        fs::create_dir_all(c.store.entry_dir(&c.key)).expect("entry dir");
+        fs::create_dir_all(c.store.entry_dir(&c.key).unwrap()).expect("entry dir");
         fs::write(&entry, &bad).expect("entry");
         let c = cached(path);
         assert!(!c.lookup(), "byte {i} changed");
-        assert!(!c.store.entry_dir(&c.key).exists(), "and it is poisoned");
+        assert!(
+            !c.store.entry_dir(&c.key).unwrap().exists(),
+            "and it is poisoned"
+        );
     }
 
     let other = key_of(7);
-    fs::create_dir_all(c.store.entry_dir(&other)).expect("entry dir");
-    fs::write(c.store.entry_dir(&other).join(ENTRY), &good).expect("entry");
+    fs::create_dir_all(c.store.entry_dir(&other).unwrap()).expect("entry dir");
+    fs::write(c.store.entry_dir(&other).unwrap().join(ENTRY), &good).expect("entry");
     assert!(
         matches!(c.store.open(&other), Opened::Bad),
         "an entry under another key is not an entry there"
@@ -369,7 +376,11 @@ fn cache_gc_removes_entries_past_the_ttl(bin: Iets) {
     let dir = tempdir().unwrap();
     let path = dir.path().to_str().expect("utf-8 path");
     let store = Store::locate(Some(path)).expect("store");
-    assert!(cachefs::prepare(store.root(), cachefs::Shape::Dirs, false));
+    assert!(cachefs::prepare(
+        store.root().unwrap(),
+        cachefs::Shape::Dirs,
+        false
+    ));
     for key in 0..3 {
         assert!(
             store
@@ -422,7 +433,7 @@ fn cache_gc_removes_entries_past_the_ttl(bin: Iets) {
     }
     assert!(!ir.join(&ir_key[2..]).exists(), "the IR store is swept too");
     assert!(
-        store.root().join("version").exists(),
+        store.root().unwrap().join("version").exists(),
         "the store stays usable"
     );
 }
@@ -571,14 +582,18 @@ mod unix_only {
     fn an_entry_that_does_not_open_is_a_miss_and_stays() {
         let dir = tempdir().unwrap();
         let store = Store::locate(Some(dir.path().to_str().expect("utf-8 path"))).expect("store");
-        assert!(cachefs::prepare(store.root(), cachefs::Shape::Dirs, false));
+        assert!(cachefs::prepare(
+            store.root().unwrap(),
+            cachefs::Shape::Dirs,
+            false
+        ));
         let key = key_of(0);
         assert!(
             store
                 .publish(&key, &[(Part::Readset, &hit_entry())])
                 .expect("publish")
         );
-        let entry = store.entry_dir(&key).join(ENTRY);
+        let entry = store.entry_dir(&key).unwrap().join(ENTRY);
         fs::set_permissions(&entry, Permissions::from_mode(0o000)).expect("chmod");
         if fs::File::open(&entry).is_ok() {
             // root opens it anyway
@@ -612,8 +627,11 @@ mod unix_only {
                 .publish(&key_of(0), &[(Part::Readset, &hit_entry())])
                 .expect("publish")
         );
-        assert_eq!(mode(&store.entry_dir(&key_of(0))), 0o700);
-        assert_eq!(mode(&store.entry_dir(&key_of(0)).join(ENTRY)), 0o600);
+        assert_eq!(mode(&store.entry_dir(&key_of(0)).unwrap()), 0o700);
+        assert_eq!(
+            mode(&store.entry_dir(&key_of(0)).unwrap().join(ENTRY)),
+            0o600
+        );
         assert_eq!(mode(&root.join("lock")), 0o600);
     }
 }

@@ -296,7 +296,7 @@ mod tests {
         fs::write(root.join(".ledger/head"), "x12 1700000000\n").unwrap();
         let store = store::Store::locate(root.parent().unwrap().to_str()).unwrap();
         assert!(crate::cachefs::prepare(
-            store.root(),
+            store.root().unwrap(),
             crate::cachefs::Shape::Dirs,
             false
         ));

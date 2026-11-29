@@ -49,6 +49,8 @@ common:
   --no-ir-cache         do not use the compiled-file cache
   --no-cache            do not use either of them or the wasm memo on disk
   --cache-dir DIR       keep the three cache stores in DIR
+  --cache-base-dir DIR  read-only fallback cache root for --cache-dir
+  --cache-read-only     read the caches without writing to them
   --log-format F        internal-json: stderr as Nix JSON records
   --show-trace          put the trace in the JSON error records too
 

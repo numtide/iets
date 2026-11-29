@@ -81,7 +81,9 @@ fn setup_components() {
         )
         .unwrap();
     }
-    source.push_str("}; in assert builtins.length (builtins.attrNames value) == 2000; value\n");
+    source.push_str(
+        "}; names = builtins.attrNames value; in assert builtins.length names == 2000; value\n",
+    );
     fs::write("component.nix", source).unwrap();
 }
 
@@ -172,7 +174,7 @@ fn check_ast() {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
     assert_eq!(
-        hash, 0x2229_1a7b_f5ec_e9a7,
+        hash, 0x9279_a97b_1a9b_572a,
         "component AST snapshot changed"
     );
 }

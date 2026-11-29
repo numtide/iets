@@ -83,7 +83,8 @@ or kind it does not know.
 
 - Comments are not in the tree. If you need them, read the file between
   the spans of two nodes.
-- Parentheses make no node. The span of `(a)` is the span of `a`.
+- Parentheses make no node. In `f (a)`, the argument spans `a` and the
+  application spans `f (a)`.
 - The text in `parts`, a name in an attribute path and the `arg` of a
   `lambda` have no span of their own. Their node has one.
 - Some forms of the source give the kind of another form. `let { body =

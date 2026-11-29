@@ -2,16 +2,14 @@
 
 use crate::cli::render;
 use crate::error;
-use crate::trace::store::{Entry, Part};
-use crate::trace::{Obs, wire};
+use crate::trace::Obs;
+use crate::trace::store::Entry;
 
 use std::path::Path;
 
 /// One line per observation of an `entry` file, for debugging misses.
 pub fn cmd_cache_dump(file: &str) -> i32 {
-    let obs = Entry::open(Path::new(file))
-        .and_then(|e| e.part(Part::Readset))
-        .and_then(|b| wire::decode_readset(&b));
+    let obs = Entry::open(Path::new(file)).and_then(|e| e.readset());
     let Some(obs) = obs else {
         return error::Error::Cache(format!("{file} is not a cache entry")).report();
     };

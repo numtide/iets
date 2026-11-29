@@ -137,6 +137,52 @@ fn eval_cache_hit_checks_the_configured_fiber_reservation(work: Work) {
 }
 
 #[rstest]
+fn stderr_trace_can_change_the_value_of_a_file_read(work: Work) {
+    let data = work.path("input");
+    fs::write(&data, b"seed").unwrap();
+    let expr = r#"builtins.trace "T" (builtins.stringLength (builtins.readFile (builtins.getEnv "FILE")))"#;
+    let eval = |sink: Option<&Path>, fresh: bool| {
+        let mut cmd = work.iets();
+        cmd.env("FILE", &data)
+            .args(["eval", "--impure", "-E", expr]);
+        if fresh {
+            cmd.arg("--no-tracing-cache");
+        }
+        if let Some(sink) = sink {
+            cmd.stderr(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(sink)
+                    .unwrap(),
+            );
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        result
+    };
+
+    let seed = eval(None, false);
+    assert_eq!(stdout(&seed), "4");
+    assert_eq!(stderr(&seed), "trace: T\n");
+    let separate = work.path("stderr");
+    assert_eq!(stdout(&eval(Some(&separate), false)), "4");
+    assert!(fs::read(&separate).unwrap().is_empty());
+
+    // The current file can have a new inode and stderr can name a hardlink.
+    let replacement = work.path("new");
+    fs::write(&replacement, b"seed").unwrap();
+    fs::rename(replacement, &data).unwrap();
+    let alias = work.path("alias");
+    fs::hard_link(&data, &alias).unwrap();
+    let warm = eval(Some(&alias), false);
+    fs::write(&data, b"seed").unwrap();
+    let native = eval(Some(&alias), true);
+    assert_eq!(stdout(&native), "13");
+    assert_eq!(warm.stdout, native.stdout);
+}
+
+#[rstest]
 fn explicit_arguments_apply_to_each_final_selection(work: Work) {
     let root = ["--arg", "x", "7", "-E", "{x}: x"];
     let empty = ["--arg", "x", "7", "-E", "{x}: x", "-A", ""];

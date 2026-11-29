@@ -19,9 +19,10 @@ use crate::store::narinfo::Fetched;
 use crate::store::path::StorePath;
 use crate::store::source::SourceOrigin;
 use crate::syntax::symbol::FxHashMap;
+use crate::sys;
 use crate::trace::key::Key;
 use crate::trace::store::{self, Entry, Opened, Part};
-use crate::trace::{Trace, validate, wire};
+use crate::trace::{Obs, Trace, validate, wire};
 
 /// What a `build` entry holds besides its read set.
 pub struct BuildTables {
@@ -122,6 +123,22 @@ impl Cache {
         let t_load = t0.elapsed();
         match validate::validate(&mut obs, threads) {
             Ok(r) => {
+                // Evaluation messages can append to a file the expression reads.
+                // Use the current identities, including any the validator refreshed.
+                let mut files = obs
+                    .iter()
+                    .filter_map(|o| match o {
+                        Obs::File { dev, ino, .. } => Some((*dev, *ino)),
+                        _ => None,
+                    })
+                    .peekable();
+                if files.peek().is_some()
+                    && let Some(stderr) = sys::stderr_file_id()
+                    // On Windows, an unavailable file identity is stored as zeros.
+                    && (stderr == (0, 0) || files.any(|id| id == stderr || id == (0, 0)))
+                {
+                    return false;
+                }
                 if r.refreshed > 0 {
                     self.republish(entry, &wire::encode_readset(&obs));
                 } else {

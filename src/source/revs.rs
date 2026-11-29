@@ -8,7 +8,8 @@
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 
-use super::{keyed, parse_nar_hash};
+use super::keyed::{self, Layer};
+use super::parse_nar_hash;
 use crate::cachefs;
 use crate::store::hash::Hash;
 use crate::trace::{Digest32, Obs, Trace, sha256};
@@ -17,11 +18,20 @@ pub fn dir(cache_dir: Option<&str>) -> Option<PathBuf> {
     Some(cachefs::root(cache_dir)?.join("revs"))
 }
 
-pub fn get(dir: &Path, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
+/// The entry for `key` in the primary `dir`, else in the base's `revs/`
+/// (`keyed::layers`). Either records what it read, which `trace::validate`
+/// checks in the same layers ([`matching_layer`]).
+pub fn lookup(dir: Option<&Path>, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
+    keyed::layers(dir, "revs")
+        .iter()
+        .find_map(|layer| get_in(layer, key, trace))
+}
+
+fn get_in(layer: &Layer, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
     let id = sha256(key.as_bytes());
-    let (f, md, bytes) = keyed::read(dir, &keyed::name(&id), cachefs::MAX_ENTRY)?;
-    let (hash, last_modified) = keyed::checked(key, &bytes)?.split_once(' ')?;
-    let found = (parse_nar_hash(hash).ok()?, last_modified.parse().ok()?);
+    let name = keyed::name(&id);
+    let (f, md, bytes) = keyed::read(&layer.dir, &name, cachefs::MAX_ENTRY, layer.trusted)?;
+    let found = parse(keyed::checked(key, &bytes)?)?;
     if trace.is_on() {
         trace.record(Obs::RevMapping {
             key: id,
@@ -29,19 +39,54 @@ pub fn get(dir: &Path, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
             hash: sha256(&bytes),
         });
     }
-    cachefs::touch_open(&f, md.modified().ok());
+    // the sweep goes by when an entry was last used; the base is never touched
+    if layer.writable {
+        cachefs::touch_open(&f, md.modified().ok());
+    }
     Some(found)
 }
 
-/// The exact record that passed the URL checksum and supplied the hash and date.
-pub fn matching(
-    dir: &Path,
+/// The hash and date a record's text gives.
+fn parse(text: &str) -> Option<(Hash, u64)> {
+    let (hash, last_modified) = text.split_once(' ')?;
+    Some((parse_nar_hash(hash).ok()?, last_modified.parse().ok()?))
+}
+
+/// The exact record that passed the URL checksum and supplied the hash and
+/// date, with whether this run may renew it, when it is still the record
+/// [`lookup`] takes: the first layer's that reads as one decides, so a base's
+/// old record does not vouch for a primary's new one.
+pub fn matching_layer(
     key: &Digest32,
     size: u64,
     hash: &Digest32,
-) -> Option<(File, Metadata)> {
-    let (f, md, bytes) = keyed::read(dir, &keyed::name(key), size)?;
-    (md.len() == size && sha256(&bytes) == *hash).then_some((f, md))
+) -> Option<(File, Metadata, bool)> {
+    let layers = keyed::layers(dir(None).as_deref(), "revs");
+    matching_in(&layers, key, size, hash)
+}
+
+fn matching_in(
+    layers: &[Layer],
+    key: &Digest32,
+    size: u64,
+    hash: &Digest32,
+) -> Option<(File, Metadata, bool)> {
+    let (layer, (f, md, bytes)) = layers.iter().find_map(|l| Some((l, record_in(l, key)?)))?;
+    (md.len() == size && sha256(&bytes) == *hash).then_some((f, md, layer.writable))
+}
+
+/// The record for `key` in `layer`, when it reads as one: its checksum needs
+/// the URL, which the trace keeps only hashed.
+fn record_in(layer: &Layer, key: &Digest32) -> Option<(File, Metadata, Vec<u8>)> {
+    let (f, md, bytes) = keyed::read(
+        &layer.dir,
+        &keyed::name(key),
+        cachefs::MAX_ENTRY,
+        layer.trusted,
+    )?;
+    let text = bytes.len().checked_sub(cachefs::SUM).map(|n| &bytes[..n])?;
+    parse(str::from_utf8(text).ok()?)?;
+    Some((f, md, bytes))
 }
 
 /// Errors are ignored: a missing entry only means another download.
@@ -52,6 +97,7 @@ pub fn put(dir: &Path, key: &str, hash: &Hash, last_modified: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::Env;
     use crate::session::Session;
     use crate::store::hash::{HashAlgo, hash_bytes};
     use crate::sys::path_to_internal;
@@ -61,6 +107,129 @@ mod tests {
     use tempfile::tempdir;
 
     const HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn get(dir: &Path, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
+        lookup(Some(dir), key, trace)
+    }
+
+    fn matching(dir: &Path, key: &Digest32, size: u64, hash: &Digest32) -> Option<File> {
+        let layer = Layer {
+            dir: dir.to_path_buf(),
+            trusted: true,
+            writable: true,
+        };
+        matching_in(&[layer], key, size, hash).map(|(f, ..)| f)
+    }
+
+    /// A miss in the primary reads the base layer's entry and writes nothing.
+    #[test]
+    fn a_miss_falls_back_to_the_base_layer() {
+        let d = tempdir().unwrap();
+        let (primary, base) = (d.path().join("cache/revs"), d.path().join("base"));
+        let hash = parse_nar_hash(HASH).unwrap();
+        {
+            // the base as the run that made it wrote it, its own primary
+            let seeding = Session::with_env(Env::isolated());
+            let _entered = seeding.enter();
+            put(&base.join("revs"), "k", &hash, 7);
+        }
+        let env = Env::isolated().with([("IETS_CACHE_BASE_DIR", base.to_str().unwrap())]);
+        let session = Session::with_env(env);
+        let _entered = session.enter();
+        session.set_cache_dir(d.path().join("cache").to_str().unwrap());
+        let none = Trace::default();
+        assert_eq!(lookup(Some(&primary), "k", &none), Some((hash, 7)));
+        assert_eq!(lookup(Some(&primary), "other", &none), None);
+        assert!(!primary.exists(), "a base hit writes nothing");
+        // named as the primary too, it is still the base, and written by none
+        put(&base.join("revs"), "new", &hash, 7);
+        assert_eq!(lookup(Some(&base.join("revs")), "new", &none), None);
+        assert_eq!(
+            lookup(Some(&base.join("revs")), "k", &none),
+            Some((hash, 7))
+        );
+
+        // the base's record is validated where it was read, and never renewed
+        let trace = Trace::enabled();
+        assert_eq!(lookup(Some(&primary), "k", &trace), Some((hash, 7)));
+        let mut obs = trace.take();
+        assert!(matches!(obs.as_slice(), [Obs::RevMapping { .. }]));
+        let record = base.join("revs").join(keyed::file_name("k"));
+        let old = SystemTime::UNIX_EPOCH;
+        File::options()
+            .write(true)
+            .open(&record)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(validate::validate(&mut obs, 1).is_ok());
+        assert_eq!(fs::metadata(&record).unwrap().modified().unwrap(), old);
+    }
+
+    /// A record the primary gained since the run read the base's is the one
+    /// a lookup takes now, so the base's no longer vouches for that run.
+    #[test]
+    fn a_new_primary_record_outranks_the_base_one_a_run_read() {
+        let d = tempdir().unwrap();
+        let base = d.path().join("base");
+        let hash = parse_nar_hash(HASH).unwrap();
+        {
+            let seeding = Session::with_env(Env::isolated());
+            let _entered = seeding.enter();
+            put(&base.join("revs"), "k", &hash, 7);
+        }
+        let env = Env::isolated().with([("IETS_CACHE_BASE_DIR", base.to_str().unwrap())]);
+        let session = Session::with_env(env);
+        let _entered = session.enter();
+        session.set_cache_dir(d.path().join("cache").to_str().unwrap());
+        let primary = dir(None).unwrap();
+        let trace = Trace::enabled();
+        assert_eq!(lookup(Some(&primary), "k", &trace), Some((hash, 7)));
+        let mut obs = trace.take();
+        assert!(validate::validate(&mut obs, 1).is_ok());
+        put(&primary, "k", &hash, 8);
+        let none = Trace::default();
+        assert_eq!(lookup(Some(&primary), "k", &none), Some((hash, 8)));
+        assert!(validate::validate(&mut obs, 1).is_err());
+        // a record that does not read as one is skipped, as a lookup skips it
+        fs::write(primary.join(keyed::file_name("k")), "damaged").unwrap();
+        assert_eq!(lookup(Some(&primary), "k", &none), Some((hash, 7)));
+        assert!(validate::validate(&mut obs, 1).is_ok());
+    }
+
+    /// A read-only run reads the primary's record and renews nothing. On
+    /// Windows, where iets cannot tell who may write the record, it reads none.
+    #[test]
+    fn a_read_only_run_renews_no_revision() {
+        let d = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let _ = session.settings();
+        session.set_cache_dir(d.path().to_str().unwrap());
+        let dir = dir(None).unwrap();
+        let hash = parse_nar_hash(HASH).unwrap();
+        put(&dir, "k", &hash, 7);
+        session.set_cache_read_only();
+        let record = dir.join(keyed::file_name("k"));
+        let old = SystemTime::UNIX_EPOCH;
+        File::options()
+            .write(true)
+            .open(&record)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let trace = Trace::enabled();
+        if cfg!(windows) {
+            assert_eq!(get(&dir, "k", &trace), None);
+        } else {
+            assert_eq!(get(&dir, "k", &trace), Some((hash, 7)));
+            let mut obs = trace.take();
+            assert!(validate::validate(&mut obs, 1).is_ok());
+        }
+        assert_eq!(fs::metadata(&record).unwrap().modified().unwrap(), old);
+        put(&dir, "other", &hash, 7);
+        assert!(!dir.join(keyed::file_name("other")).exists());
+    }
 
     #[test]
     fn an_entry_reads_back_under_its_own_key_only() {

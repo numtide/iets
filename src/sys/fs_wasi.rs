@@ -182,6 +182,14 @@ pub fn private_to_me(_m: &Metadata) -> bool {
     true
 }
 
+/// A WASI sandbox has one user, as [`owned_by_me`] takes it.
+pub fn closed_to_writers(_m: &Metadata) -> bool {
+    true
+}
+
+/// Why a directory [`closed_to_writers`] refuses is not used.
+pub const OPEN_TO_WRITERS: &str = "is writable by other users";
+
 pub fn make_executable(_f: &File) -> io::Result<()> {
     Ok(())
 }

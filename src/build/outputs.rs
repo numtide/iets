@@ -27,8 +27,20 @@ pub struct Pulled {
     pub references: BTreeSet<StorePath>,
 }
 
-fn store() -> Option<PathBuf> {
-    Some(cachefs::root(None)?.join("outputs"))
+/// The store's directories, primary first, each with whether this run may
+/// write and touch it: `<cache-dir>/outputs`, then the read-only
+/// `<cache-base-dir>/outputs`. A directory both name is the base alone.
+fn layers() -> impl Iterator<Item = (PathBuf, bool)> {
+    let base = cachefs::base_root();
+    let primary =
+        cachefs::root(None).filter(|r| !base.as_deref().is_some_and(|b| cachefs::same_dir(r, b)));
+    let writable = !cachefs::is_read_only();
+    (primary.map(|r| (r.join("outputs"), writable)).into_iter())
+        .chain(base.map(|b| (b.join("outputs"), false)))
+}
+
+fn find(out: &StorePath) -> Option<Pulled> {
+    layers().find_map(|(root, writable)| read(&entry(&root, out), out, writable))
 }
 
 fn entry(root: &Path, out: &StorePath) -> PathBuf {
@@ -39,14 +51,16 @@ fn entry(root: &Path, out: &StorePath) -> PathBuf {
     root.join(key)
 }
 
-fn read(dir: &Path, out: &StorePath) -> Option<Pulled> {
+fn read(dir: &Path, out: &StorePath, touch: bool) -> Option<Pulled> {
     let refs = fs::read_to_string(dir.join(REFS)).ok()?;
     let references = (refs.lines())
         .map(|l| StorePath::from_base_name(l).ok())
         .collect::<Option<_>>()?;
     let root = dir.join(out.base_name());
     fs::symlink_metadata(&root).ok()?;
-    cachefs::touch(dir);
+    if touch {
+        cachefs::touch(dir);
+    }
     Some(Pulled { root, references })
 }
 
@@ -54,18 +68,30 @@ fn read(dir: &Path, out: &StorePath) -> Option<Pulled> {
 // (ARCHITECTURE.md, "Changing the evaluator")
 #[inline(never)]
 pub fn get(out: &StorePath) -> Option<Arc<Pulled>> {
-    let root = store()?;
-    read(&entry(&root, out), out).map(Arc::new)
+    find(out).map(Arc::new)
 }
 
-/// Adds `out`. `fetch` restores it into the given directory under its base
-/// name. An entry a concurrent writer published first wins.
+/// Adds `out` to `--cache-dir`, unless a layer has it. `fetch` restores it
+/// into the given directory under its base name. An entry a concurrent writer
+/// published first wins. A read-only cache stores nothing, so an output in no
+/// layer fails, as an input does.
 pub fn put(
     out: &StorePath,
     references: &BTreeSet<StorePath>,
     fetch: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Arc<Pulled>> {
-    let root = store().ok_or_else(|| Error::Store("no cache directory is known".into()))?;
+    if let Some(p) = find(out) {
+        return Ok(Arc::new(p));
+    }
+    let Some((root, _)) = layers().find(|(_, writable)| *writable) else {
+        return Err(Error::Store(
+            match cachefs::is_read_only() {
+                true => "it is not in the cache, and --cache-read-only keeps iets from storing it",
+                false => "no cache directory is known",
+            }
+            .into(),
+        ));
+    };
     if !cachefs::prepare(&root, Shape::Dirs, false) {
         return Err(Error::Store(format!(
             "the cache '{}' cannot be used",
@@ -73,9 +99,6 @@ pub fn put(
         )));
     }
     let dir = entry(&root, out);
-    if let Some(p) = read(&dir, out) {
-        return Ok(Arc::new(p));
-    }
     // named like a `cachefs` temporary, so the sweep removes a killed writer's
     let staged = (tempfile::Builder::new().prefix(".").suffix(".tmp"))
         .tempdir_in(&root)
@@ -90,19 +113,19 @@ pub fn put(
     });
     // a torn entry may be in the way
     let published = filled.and_then(|()| {
-        if fs::symlink_metadata(&dir).is_ok() && read(&dir, out).is_none() {
+        if fs::symlink_metadata(&dir).is_ok() && read(&dir, out, true).is_none() {
             let _ = fs::remove_dir_all(&dir);
         }
         match fs::rename(&tmp, &dir) {
             Ok(()) => Ok(()),
-            Err(_) if read(&dir, out).is_some() => Ok(()),
+            Err(_) if read(&dir, out, true).is_some() => Ok(()),
             Err(e) => Err(at(e)),
         }
     });
     drop(staged);
     published?;
     cachefs::maybe_sweep(&root, Shape::Dirs, false);
-    read(&dir, out).map(Arc::new).ok_or_else(|| {
+    read(&dir, out, true).map(Arc::new).ok_or_else(|| {
         Error::Store(format!(
             "'{out}' vanished from the cache while it was being written"
         ))
@@ -168,6 +191,31 @@ mod tests {
                 .collect();
             assert_eq!(left, ["version"], "{left:?}");
         });
+    }
+
+    #[test]
+    fn a_read_only_cache_reads_the_base_and_stores_nothing() {
+        let (d, base) = (tempdir().unwrap(), tempdir().unwrap());
+        let out = path("out");
+        let s = Session::new();
+        s.set_cache_dir(d.path().to_str().unwrap());
+        s.set_cache_base_dir(base.path().to_str().unwrap());
+        let _entered = s.enter();
+        let dir = entry(&base.path().join("outputs"), &out);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(out.base_name()), "based").unwrap();
+        fs::write(dir.join(REFS), "").unwrap();
+        let old = fs::metadata(&dir).unwrap().modified().unwrap();
+        let p = get(&out).expect("the base's entry");
+        assert_eq!(fs::read_to_string(&p.root).unwrap(), "based");
+        assert_eq!(fs::metadata(&dir).unwrap().modified().unwrap(), old);
+        s.set_cache_read_only();
+        let other = path("other");
+        let r = put(&other, &BTreeSet::new(), |_| {
+            panic!("fetched into a read-only cache")
+        });
+        assert!(r.unwrap_err().to_string().contains("--cache-read-only"));
+        assert!(!d.path().join("outputs").exists());
     }
 
     #[test]

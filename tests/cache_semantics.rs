@@ -288,6 +288,40 @@ fn absence_does_not_replay_through_a_symlink_loop(work: Work) {
 }
 
 #[rstest]
+fn store_path_revalidates_the_links_it_followed(work: Work) {
+    let store = work.dir.path().canonicalize().unwrap().join("store");
+    let first = store.join("00000000000000000000000000000000-first");
+    let second = store.join("11111111111111111111111111111111-second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::create_dir_all(work.path("other/child")).unwrap();
+    symlink(&first, work.path("pick")).unwrap();
+    symlink(&second, work.path("other/pick")).unwrap();
+    symlink("missing/../pick", work.path("alias")).unwrap();
+
+    let expr = format!(r#"builtins.storePath "{}""#, work.s("alias"));
+    let eval = |extra: &[&str]| {
+        let mut args = vec!["--raw", "-E", &expr];
+        args.extend_from_slice(extra);
+        work.eval_with(&[("NIX_STORE_DIR", store.to_str().unwrap())], &args)
+    };
+    assert_eq!(eval(&[]).out, first.to_str().unwrap());
+    assert!(eval(&[]).status.contains("cache: hit"));
+
+    // A formerly missing component before '..' now leads into other/.
+    symlink("other/child", work.path("missing")).unwrap();
+    let changed = eval(&[]);
+    assert_eq!(changed.out, second.to_str().unwrap());
+    assert_eq!(changed.out, eval(&["--no-tracing-cache"]).out);
+    assert!(changed.status.contains("miss ("), "{}", changed.status);
+    assert!(eval(&[]).status.contains("cache: hit"));
+
+    fs::remove_file(work.path("other/pick")).unwrap();
+    symlink(&first, work.path("other/pick")).unwrap();
+    assert_eq!(eval(&[]).out, first.to_str().unwrap());
+}
+
+#[rstest]
 fn hits_and_misses(work: Work) {
     let main = main_nix(&work);
     let main = strs(&main);

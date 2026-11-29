@@ -179,6 +179,13 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
                     pos,
                 )
             })?,
+            // Record the link, so a cached result is dropped when it changes.
+            // An impure walk skips a link it cannot read. Nothing is recorded
+            // for such a link, so the evaluation is not cached.
+            None if ev.trace().is_on() => ev.trace().read_link(&res).unwrap_or_else(|_| {
+                ev.trace().mark_uncacheable();
+                fs_path(&res).read_link()
+            }),
             None => fs_path(&res).read_link(),
         };
         let Some(target) = target else {

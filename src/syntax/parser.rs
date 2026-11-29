@@ -657,7 +657,7 @@ impl<'a> Parser<'a> {
             *a = args;
             let s = &mut self.ast.spans[func.0 as usize];
             s.start = s.start.min(arg_span.start);
-            s.end = s.end.max(arg_span.end);
+            s.end = self.last_end;
             return func;
         }
         let fs = self.ast.spans[func.0 as usize];
@@ -667,7 +667,7 @@ impl<'a> Parser<'a> {
         self.add(
             Expr::Apply { func, args },
             fs.start.min(arg_span.start),
-            fs.end.max(arg_span.end),
+            self.last_end,
         )
     }
 
@@ -766,19 +766,17 @@ impl<'a> Parser<'a> {
             self.sc_ids.push(a);
         }
         let args = commit(&mut self.ast.ids, &mut self.sc_ids, mark);
-        let last = self.ast.ids(args).last().copied().unwrap();
-        let end = self.ast.spans[last.0 as usize].end;
         if existing {
             let Expr::Apply { args: a, .. } = &mut self.ast.exprs[f.0 as usize] else {
                 unreachable!()
             };
             *a = args;
             let s = &mut self.ast.spans[f.0 as usize];
-            s.end = s.end.max(end);
+            s.end = self.last_end;
             return Ok(f);
         }
         let fs = self.ast.spans[f.0 as usize];
-        Ok(self.add(Expr::Apply { func: f, args }, fs.start, fs.end.max(end)))
+        Ok(self.add(Expr::Apply { func: f, args }, fs.start, self.last_end))
     }
 
     fn parse_select(&mut self) -> R<ExprId> {

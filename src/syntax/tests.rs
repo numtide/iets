@@ -651,6 +651,28 @@ fn json_gives_every_node_its_kind_and_span() {
     );
 }
 
+#[test]
+fn application_span_ends_at_the_final_operand_delimiter() {
+    for (source, call, last_arg) in [
+        ("f (g x)", "f (g x)", "g x"),
+        ("(f (g x)) # after", "f (g x)", "g x"),
+        ("f or ((x))", "f or ((x))", "x"),
+        ("f <| g <| (x)", "f <| g <| (x)", "g <| (x)"),
+        ("x |> (f y)", "x |> (f y)", "x"),
+    ] {
+        let ast = parse(source.as_bytes(), FileId(0), &mut Interner::new()).unwrap();
+        let text = |id| {
+            let span = ast.span(id);
+            &source[span.start as usize..span.end as usize]
+        };
+        assert_eq!(text(ast.root), call);
+        let Expr::Apply { args, .. } = ast.expr(ast.root) else {
+            panic!("expected application, got {source}");
+        };
+        assert_eq!(text(*ast.ids(*args).last().unwrap()), last_arg);
+    }
+}
+
 /// A deeply nested file must give an error, never a stack overflow. The
 /// parse runs on a big stack like `main.rs` gives it.
 #[test]

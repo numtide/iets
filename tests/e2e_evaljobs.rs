@@ -12,8 +12,11 @@ mod hermetic;
 use hermetic::{Iets, bin};
 use rstest::rstest;
 
+use iets::store::hash::{HashAlgo, hash_bytes};
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::str;
@@ -526,6 +529,39 @@ fn job_paths_require_utf8(bin: Iets, #[case] memory: &str) {
         norm(&valid)
             .iter()
             .any(|line| line.contains(r#""attrPath":["<non-utf8>"]"#))
+    );
+}
+
+#[rstest]
+#[case::walk("0")]
+#[case::collector("1024")]
+fn job_argument_bytes(bin: Iets, #[case] memory: &str) {
+    let expr = r#"{ x }: { job = derivation { name = builtins.hashString "sha256" x; system = "x"; builder = ":"; }; }"#;
+    let run = |cmd: &mut Command, value: &[u8]| {
+        let out = ok(cmd.args(["--max-memory-size", memory, "--expr", expr]));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let expected = hash_bytes(HashAlgo::Sha256, value).to_base16();
+        assert_eq!(row["name"], expected);
+    };
+    let mixed = b"a\xf4\x8f\xbe\x80\xff\xf4\x8f\xbf\xbfb";
+    for value in [b"".as_slice(), b"ordinary", mixed] {
+        run(
+            ci(&bin)
+                .args(["--argstr", "x"])
+                .arg(OsStr::from_bytes(value)),
+            value,
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input-\u{10ff80}");
+    fs::write(&path, mixed).unwrap();
+    run(ci(&bin).args(["--arg-from-file", "x"]).arg(&path), mixed);
+    run(
+        ci(&bin)
+            .args(["--arg-from-stdin", "x"])
+            .stdin(File::open(path).unwrap()),
+        mixed,
     );
 }
 

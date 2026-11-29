@@ -10,7 +10,7 @@ use std::thread;
 
 use super::paths::{coerce_to_path, store_path_string, to_store_path};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
-use crate::fetch::http::{self, Limits};
+use crate::fetch::http::{self, Limits, Url};
 use crate::runtime::{Value, Word};
 use crate::session::Session;
 use crate::source::{self, nix_conf};
@@ -79,21 +79,26 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         );
     };
     let in_test = ev.session().env.var("_NIX_IN_TEST").is_some();
-    let scheme = from_store.split_once("://").map(|(s, _)| s);
-    if !matches!(scheme, Some("http" | "https")) && !(in_test && scheme == Some("file")) {
-        bail!(
+    let store = match Url::parse(&from_store) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") || (in_test && u.scheme() == "file") => u,
+        _ => bail!(
             ErrorKind::Eval,
             pos,
             "'fetchClosure' only supports http:// and https:// stores"
-        );
-    }
+        ),
+    };
     source::check_uri(ev, &from_store, pos)?;
-    if from_store.contains('?') {
+    if store.target().contains('?') {
         bail!(
             ErrorKind::Eval,
             pos,
-            "'fetchClosure' does not support URL query parameters (in '{from_store}')"
+            "'fetchClosure' does not support URL query parameters (in '{store}')"
         );
+    }
+    // a `build` hit downloads the closure again, and its entry has no
+    // credentials to do that with
+    if store.has_credentials() {
+        ev.trace().mark_uncacheable();
     }
     if to_path {
         bail!(
@@ -103,7 +108,7 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         );
     }
 
-    let closure = walk(ev, from_store.trim_end_matches('/'), &from_path, pos)?;
+    let closure = walk(ev, &store, &from_path, pos)?;
     let root = &closure[&from_path];
     let shown = from_path.to_full_string();
     match (input_addressed, root.is_content_addressed()) {
@@ -124,7 +129,7 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         _ => {}
     }
     for (p, info) in closure {
-        let store = from_store.trim_end_matches('/').to_string();
+        let store = store.clone();
         ev.known.add_fetched(p, Arc::new(Fetched { store, info }));
     }
     Ok(store_path_string(ev, &from_path))
@@ -155,7 +160,7 @@ fn store_path_arg(ev: &mut Evaluator, v: Word, pos: Pos, hint: &str) -> EvalResu
 /// trusted, as local-store.cc:addToStore requires of a copy.
 fn walk(
     ev: &mut Evaluator,
-    store: &str,
+    store: &Url,
     root: &StorePath,
     pos: Pos,
 ) -> EvalResult<BTreeMap<StorePath, NarInfo>> {
@@ -198,7 +203,7 @@ struct Walk {
 /// The narinfos of `root`'s closure. Each of [`JOBS`] threads keeps one
 /// connection to the cache for the whole walk.
 fn fetch_all(
-    store: &str,
+    store: &Url,
     root: &StorePath,
     limits: Limits,
     session: &Arc<Session>,
@@ -283,11 +288,11 @@ fn fetch_all(
 
 fn narinfo(
     kept: &mut http::Kept,
-    store: &str,
+    store: &Url,
     p: &StorePath,
     limits: Limits,
 ) -> Result<NarInfo, String> {
-    let url = format!("{store}/{}.narinfo", p.hash_part());
+    let url = store.below(&format!("{}.narinfo", p.hash_part()));
     let body = kept.get(&url, limits).map_err(|e| e.to_string())?;
     let shown = http::shown(&url);
     let ni = NarInfo::parse(&String::from_utf8_lossy(&body), &shown).map_err(|e| e.0)?;

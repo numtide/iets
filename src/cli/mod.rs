@@ -139,10 +139,18 @@ pub fn parse_eval_args(argv: &[String]) -> EvalArgs {
 }
 
 fn parse_eval_args_with_overrides(argv: &[String]) -> (EvalArgs, Vec<(String, String)>) {
+    parse_eval_args_with(argv, |_, _, _, _| false)
+}
+
+fn parse_eval_args_with(
+    argv: &[String],
+    mut extra: impl FnMut(usize, &str, &mut dyn FnMut() -> String, &mut EvalFlags) -> bool,
+) -> (EvalArgs, Vec<(String, String)>) {
     let mut a = EvalArgs::new();
     let mut f = EvalFlags::default();
-    each_arg(argv, |s, next| {
+    help::each_arg_at(argv, |index, s, next| {
         match s {
+            _ if extra(index, s, next, &mut f) => {}
             _ if eval_flag(&mut f, s, || Ok(next())).unwrap_or_else(|e| arg_error(e)) => {}
             "--strict" => a.strict = true,
             "--json" => a.json = true,

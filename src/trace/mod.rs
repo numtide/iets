@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::env::var_os;
 use std::ffi::OsStr;
 use std::io::ErrorKind::{NotADirectory, NotFound};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -447,16 +448,70 @@ impl Trace {
             .collect()
     }
 
-    /// A regular file whose bytes are in memory.
+    /// Record bytes provided by a caller that has already read the file.
     pub fn file(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8]) {
         if self.is_on() {
-            // A stream such as procfs can change without updating its size or times.
-            if bytes.len() as u64 != meta.len() {
-                self.mark_uncacheable();
-                return;
-            }
-            self.record(file_obs(&sys::from_native(path), meta, sha256(bytes)));
+            self.record_bytes(path, meta, bytes, None);
         }
+    }
+
+    fn record_bytes(
+        &self,
+        path: &[u8],
+        meta: &fs::Metadata,
+        bytes: &[u8],
+        stamp: Option<((u64, u64), i64)>,
+    ) {
+        // Streams such as procfs can change without updating their size or times.
+        if bytes.len() as u64 != meta.len() {
+            self.mark_uncacheable();
+        } else {
+            self.record(stamped_file_obs(
+                &sys::from_native(path),
+                meta,
+                sha256(bytes),
+                stamp,
+                true,
+            ));
+        }
+    }
+
+    /// Take the stamp before the read, from the descriptor that supplies the bytes.
+    pub(crate) fn read_with(
+        &self,
+        path: &[u8],
+        file: &fs::File,
+        meta: &fs::Metadata,
+        read: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
+        if !self.is_on() {
+            return read(file);
+        }
+        let stamp = sys::fs::opened_stamp(file, meta).ok();
+        let bytes = read(file)?;
+        self.record_bytes(path, meta, &bytes, stamp);
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_open_file(
+        &self,
+        path: &Path,
+        file: &fs::File,
+        meta: &fs::Metadata,
+    ) -> io::Result<Vec<u8>> {
+        self.read_with(path.as_os_str().as_bytes(), file, meta, |mut f| {
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    pub(crate) fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if !self.is_on() {
+            return fs::read(path);
+        }
+        let file = fs::File::open(path)?;
+        self.read_open_file(path, &file, &file.metadata()?)
     }
 
     pub fn stat(&self, path: &[u8], follow: bool, kind: Kind) {
@@ -647,25 +702,25 @@ const RACY_NS: i64 = 2_000_000_000;
 /// Never an mtime a file has, so the next validation rehashes.
 const UNTRUSTED_MTIME: i64 = i64::MIN;
 
+/// A caller-supplied digest must be verified before trusting the pathname.
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
-    let at = sys::native_path(path);
-    let (id, ctime) = sys::fs::followed_stamp(&at, meta).unwrap_or_default();
-    stamped_file_obs(path, meta, hash, id, ctime, true)
+    stamped_file_obs(path, meta, hash, None, true)
 }
 
 fn stamped_file_obs(
     path: &[u8],
     meta: &fs::Metadata,
     hash: Digest32,
-    (dev, ino): (u64, u64),
-    ctime: i64,
+    stamp: Option<((u64, u64), i64)>,
     follow: bool,
 ) -> Obs {
     let mtime = mtime_ns(meta);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i64);
-    let racy = mtime > now.saturating_sub(RACY_NS);
+    // Without a read handle the digest must be verified on reuse.
+    let racy = stamp.is_none() || mtime > now.saturating_sub(RACY_NS);
+    let ((dev, ino), ctime) = stamp.unwrap_or_default();
     Obs::File {
         path: path.to_vec(),
         follow,

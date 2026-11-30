@@ -1128,9 +1128,6 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
         return Ok(None);
     }
     let drv = load_drv(ev, &sp).map_err(|e| drv_err(e, pos))?;
-    let drv_name = Derivation::name_from_path(&sp)
-        .map_err(|e| drv_err(e, pos))?
-        .to_string();
     let (dp, path_bytes) = drv_path_string(ev, path);
     let mut entries = Vec::with_capacity(3 + drv.outputs.len());
     entries.push((ev.s.drv_path, Pos::NONE, dp));
@@ -1138,7 +1135,7 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
     entries.push((ev.s.name, Pos::NONE, name));
     let mut names = Vec::with_capacity(drv.outputs.len());
     for (name, out) in &drv.outputs {
-        let w = output_string(ev, &sp, path_bytes, &drv_name, name, out, pos)?;
+        let w = output_string(ev, &sp, path_bytes, &drv.name, name, out, pos)?;
         entries.push((ev.sym(name.as_bytes()), Pos::NONE, w));
         names.push(ev.mk_string(name.as_bytes()));
     }

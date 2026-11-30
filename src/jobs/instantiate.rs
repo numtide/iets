@@ -98,8 +98,8 @@ fn next_batch<T>(rx: &Receiver<T>, max: usize) -> Option<Vec<T>> {
 
 /// The thread: lines in, instantiated batches out to `sink`, in order.
 pub struct Instantiator {
-    tx: Option<Sender<Line>>,
-    thread: Option<JoinHandle<Result<Store>>>,
+    tx: Sender<Line>,
+    thread: JoinHandle<Result<Store>>,
 }
 
 impl Instantiator {
@@ -128,24 +128,17 @@ impl Instantiator {
                 Ok(store)
             }))
             .expect("spawn instantiate thread");
-        Instantiator {
-            tx: Some(tx),
-            thread: Some(thread),
-        }
+        Instantiator { tx, thread }
     }
 
     pub fn push(&self, line: Line) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(line);
-        }
+        let _ = self.tx.send(line);
     }
 
     /// Flushes the last batch and returns the store for later use.
-    pub fn finish(mut self) -> Result<Store> {
-        drop(self.tx.take());
+    pub fn finish(self) -> Result<Store> {
+        drop(self.tx);
         self.thread
-            .take()
-            .expect("instantiate thread")
             .join()
             .map_err(|_| Error::Protocol("instantiate thread panicked".into()))?
     }

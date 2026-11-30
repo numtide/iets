@@ -1311,21 +1311,28 @@ impl Connection {
 /// indirect-root-store.cc:addPermRoot: a root replaces nothing but a symlink
 /// that already points into the store. Everything else stays as it is.
 pub fn free_for_a_root(root: &Path) -> Result<()> {
-    let Ok(m) = fs::symlink_metadata(root) else {
-        return Ok(());
-    };
-    let into_store = m.file_type().is_symlink()
-        && fs::read_link(root).is_ok_and(|t| {
-            t.to_string_lossy()
-                .starts_with(&format!("{}/", super::super::store::path::store_dir()))
-        });
-    if into_store {
+    if root_is_replaceable(root) {
         return Ok(());
     }
     Err(Error::Store(format!(
         "cannot create symlink \"{}\"; already exists",
         root.display()
     )))
+}
+
+pub(crate) fn root_is_replaceable(root: &Path) -> bool {
+    let Ok(m) = fs::symlink_metadata(root) else {
+        return true;
+    };
+    m.file_type().is_symlink()
+        && fs::read_link(root).is_ok_and(|target| {
+            target.strip_prefix(path::store_dir()).is_ok_and(|rest| {
+                matches!(
+                    rest.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+            })
+        })
 }
 
 /// file-system.cc:replaceSymlink: a temporary link renamed over `link`.

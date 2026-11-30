@@ -352,12 +352,7 @@ pub(crate) fn ensure_gc_root(
             root.display()
         )));
     }
-    if let Ok(m) = fs::symlink_metadata(root)
-        && (!m.file_type().is_symlink()
-            || !fs::read_link(root)
-                .map(|t| t.starts_with(store_dir()))
-                .unwrap_or(false))
-    {
+    if !worker::root_is_replaceable(root) {
         return Err(CrateError::Usage(format!(
             "cannot create symlink {}; already exists",
             root.display()

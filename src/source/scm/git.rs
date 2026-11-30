@@ -170,7 +170,7 @@ fn export_ignored(
     let rel = paths
         .iter()
         .filter_map(|p| p.strip_prefix(root).ok())
-        .map(|p| p.as_os_str().as_bytes().to_vec());
+        .map(|p| p.as_os_str().as_bytes());
     let dropped = attribute_paths(trace, root, "--cached", ("export-ignore", b"set"), rel)?
         .ok_or_else(|| format!("iets: `git check-attr` failed in '{}'", root.display()))?;
     Ok(dropped
@@ -423,7 +423,7 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
             continue;
         }
         let bytes = read.next().expect("one blob per entry");
-        if path.ends_with(b".gitattributes") {
+        if export && path.ends_with(b".gitattributes") {
             oids.insert(path.clone(), oid);
             blobs.insert(path.clone(), bytes.clone());
         }
@@ -435,18 +435,18 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
         };
         entries.push((path, e));
     }
-    let dirs: HashSet<Vec<u8>> = entries
-        .iter()
-        .flat_map(|(p, _)| parents(p))
-        .map(<[u8]>::to_vec)
-        .collect();
     // a bare repository has no working tree or index with more attributes
     if export {
+        let dirs: HashSet<Vec<u8>> = entries
+            .iter()
+            .flat_map(|(p, _)| parents(p))
+            .map(<[u8]>::to_vec)
+            .collect();
         if !is_bare(root) && !same_attributes(trace, root, &dirs, &oids, &blobs)? {
             return Ok(None);
         }
-        let asked = entries.iter().map(|(p, _)| p.clone());
-        let asked = asked.chain(dirs.iter().filter(|d| !d.is_empty()).cloned());
+        let asked = entries.iter().map(|(p, _)| p);
+        let asked = asked.chain(dirs.iter().filter(|d| !d.is_empty()));
         let Some(dropped) = attribute_paths(
             trace,
             root,
@@ -460,8 +460,8 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
         let kept = |p: &[u8]| !dropped.contains(p) && !parents(p).any(|d| dropped.contains(d));
         entries.retain(|(p, _)| kept(p));
         // an export keeps a directory whose entries it all drops
-        for d in dirs.iter().filter(|d| !d.is_empty() && kept(d)) {
-            entries.push((d.clone(), Entry::Empty));
+        for d in dirs.into_iter().filter(|d| !d.is_empty() && kept(d)) {
+            entries.push((d, Entry::Empty));
         }
     }
     Ok(Some(Commit {

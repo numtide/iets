@@ -262,8 +262,12 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             e.bytes(entry);
             e.u8(*version);
         }
-        Obs::RevMapping { key, size, hash } => {
-            e.u8(9);
+        Obs::RevMapping { key, size, hash } | Obs::Tarball { key, size, hash } => {
+            e.u8(if matches!(o, Obs::Tarball { .. }) {
+                17
+            } else {
+                9
+            });
             e.digest(key);
             e.u64(*size);
             e.digest(hash);
@@ -344,6 +348,11 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
         7 => Obs::Input {
             entry: d.vec()?,
             version: d.u8()?,
+        },
+        17 => Obs::Tarball {
+            key: d.digest()?,
+            size: d.u64()?,
+            hash: d.digest()?,
         },
         9 => Obs::RevMapping {
             key: d.digest()?,
@@ -801,7 +810,7 @@ mod tests {
     }
 
     fn obs(tc: &TestCase) -> Obs {
-        match tc.draw(gs::integers::<u8>().max_value(8)) {
+        match tc.draw(gs::integers::<u8>().max_value(9)) {
             0 => Obs::File {
                 path: bytes(tc),
                 size: int(tc) as u64,
@@ -846,6 +855,11 @@ mod tests {
             7 => Obs::Input {
                 entry: bytes(tc),
                 version: tc.draw(gs::integers()),
+            },
+            9 => Obs::Tarball {
+                key: digest(tc),
+                size: tc.draw(gs::integers::<u64>()),
+                hash: digest(tc),
             },
             _ => Obs::RevMapping {
                 key: digest(tc),

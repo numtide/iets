@@ -123,7 +123,7 @@ fn map(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         "while evaluating the first argument passed to builtins.map",
     )?;
     let out = ev.arena.alloc_list_as(l.len as usize, Stat::ListMap);
-    for (o, c) in out.cells().iter().zip(l.cells()) {
+    for (o, c) in out.cells_for_init().iter().zip(l.cells()) {
         let t = ev.arena.mk_thunk_app(f, c.get());
         o.set(t);
     }
@@ -253,7 +253,7 @@ fn gen_list(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         "while evaluating the first argument passed to builtins.genList",
     )?;
     let out = ev.arena.alloc_list_as(n, Stat::ListGen);
-    for (i, c) in out.cells().iter().enumerate() {
+    for (i, c) in out.cells_for_init().iter().enumerate() {
         let t = ev.arena.mk_thunk_app(f, Word::imm_int(i as i64));
         c.set(t);
     }

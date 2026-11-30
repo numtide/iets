@@ -838,12 +838,15 @@ fn hash_tree_entry(h: &mut Sha256, rel: &[u8], kind: Kind) {
 fn hash_tree_stat(h: &mut Sha256, path: &Path, rel: &[u8], st: &fs::Metadata) -> io::Result<Kind> {
     let kind = Kind::of_file_type(&st.file_type());
     hash_tree_entry(h, rel, kind);
-    h.update(st.len().to_le_bytes());
-    h.update(mtime_ns(st).to_le_bytes());
     let (dev, ino) = file_id(path, st);
-    h.update(ctime_ns(path, st).to_le_bytes());
-    h.update(dev.to_le_bytes());
-    h.update(ino.to_le_bytes());
+    let fields = [
+        st.len().to_le_bytes(),
+        mtime_ns(st).to_le_bytes(),
+        ctime_ns(path, st).to_le_bytes(),
+        dev.to_le_bytes(),
+        ino.to_le_bytes(),
+    ];
+    h.update(fields.as_flattened());
     h.update(exec_bit(st).to_le_bytes());
     if kind == Kind::Symlink {
         h.update(fs::read_link(path)?.as_os_str().as_bytes());

@@ -227,15 +227,22 @@ fn add_error_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         Ok(v) => Ok(v),
         Err(mut e) => {
             let mut ctx = Vec::new();
-            let msg = ev.coerce_to_string(
-                args[0],
-                &mut ctx,
-                pos,
-                "while evaluating the error message passed to builtins.addErrorContext",
-                false,
-                false,
-                true,
-            )?;
+            let msg = ev
+                .coerce_to_string(
+                    args[0],
+                    &mut ctx,
+                    pos,
+                    "while evaluating the error message passed to builtins.addErrorContext",
+                    false,
+                    false,
+                    true,
+                )
+                .inspect_err(|message_error| {
+                    // Retrying the helper may make the original operation succeed.
+                    if !e.is_catchable() && message_error.is_catchable() {
+                        parallel::journal(ev);
+                    }
+                })?;
             e.add_trace(Pos::NONE, String::from_utf8_lossy(&msg).into_owned());
             Err(e)
         }

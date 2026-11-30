@@ -218,12 +218,12 @@ fn build() {
     assert!(fs::exists(&out).unwrap(), "{out}");
     assert_eq!(code(s.iets().args(["plumbing", "build", &bad])), 100);
 
-    let gc = s.dir().join("gc");
-    fs::create_dir(&gc).unwrap();
-    let g = plumbing(&s, &["build", "--gc-root", gc.to_str().unwrap(), &hello]);
-    let link = gc.join(out.rsplit('/').next().unwrap());
+    let g = plumbing(&s, &["build", "--gc-root", "gc", &hello]);
+    let link = format!("gc/{}", out.rsplit('/').next().unwrap());
     assert_eq!(g["gcRoots"], json!([link]));
-    assert_eq!(fs::read_link(&link).unwrap().to_str().unwrap(), out);
+    let root = format!("{} -> {out}", s.dir().join(link).display());
+    let roots = s.nix_store(&["-q", "--roots", &out]);
+    assert!(roots.lines().any(|r| r == root), "{roots}");
 
     let n = plumbing(&s, &["build", "--no-build", &hello]);
     assert_eq!(n["outcomes"], json!([]));

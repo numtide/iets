@@ -118,7 +118,7 @@ pub unsafe fn init_ctx(ev: &mut Evaluator, slot: *mut Slot) {
     ev.par = Ctx {
         on: true,
         id: s.id,
-        is_main: s.is_main,
+        is_main: s.is_main(),
         timeline_start: s.runtime().timeline_start,
         cancelled: false,
         stack_lo: s.fiber.stack.limit(),
@@ -911,7 +911,7 @@ fn import_raw(ev: &mut Evaluator, args: &[Word], _pos: Pos) -> EvalResult<Word> 
     if let Some((start, t0)) = timing {
         // SAFETY: this fiber owns its slot; the borrow ends with the
         // statement and nothing else borrows the slot here.
-        let w = unsafe { slot_mut(ev) }.worker().idx;
+        let w = unsafe { slot_mut(ev) }.worker().index();
         errln!(
             "import t={}ms {}us main={} w{} {}",
             start.elapsed().as_millis(),

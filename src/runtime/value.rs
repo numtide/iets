@@ -1087,7 +1087,7 @@ impl Arena {
     /// (about 1 in 2^64 per pair) just skips the sharing.
     #[inline]
     fn str_hash(bytes: &[u8]) -> u64 {
-        symbol::fx_bytes(bytes)
+        symbol::fx_bytes(bytes).max(1)
     }
 
     /// The recorded content equal to `bytes`, if any.
@@ -1907,12 +1907,12 @@ mod alloc_tests {
     #[test]
     fn a_full_string_table_records_no_more_but_still_shares() {
         let mut arena = Arena::new();
-        let first = arena.mk_string(b"s0");
+        let first = arena.mk_string(b"");
         for i in 1..STRINGS_CAP + 10 {
             arena.mk_string(format!("s{i}").as_bytes());
         }
         assert_eq!(arena.strings.len(), STRINGS_CAP);
-        assert_eq!(arena.mk_string(b"s0"), first);
+        assert_eq!(arena.mk_string(b""), first);
         let late = format!("s{}", STRINGS_CAP + 5);
         let w = arena.mk_string(late.as_bytes());
         assert_eq!(w.as_string().unwrap().bytes, late.as_bytes());

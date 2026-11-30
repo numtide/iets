@@ -1024,7 +1024,7 @@ fn under(path: &[u8], root: &[u8]) -> bool {
 }
 
 impl Evaluator {
-    /// A writable classic command can publish a staged path to the daemon while
+    /// A writable evaluation can publish a staged path to the daemon while
     /// evaluating a later context. Such producers must be selected in demand order.
     pub(crate) fn require_writable_store_demand(&mut self) -> EvalResult<()> {
         if self.ensure_context_path.is_some() {

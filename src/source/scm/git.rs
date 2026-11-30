@@ -237,6 +237,26 @@ fn is_bare(root: &Path) -> bool {
     !root.join(".git").exists() && root.join("HEAD").is_file()
 }
 
+/// A linked work tree has a `.git` file that names its git directory.
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = fs::read_to_string(&dot).ok()?;
+    Some(root.join(text.strip_prefix("gitdir: ")?.trim_end()))
+}
+
+/// The directory a linked work tree shares with its main one, which holds
+/// `shallow`; its `commondir` file names it.
+fn common_dir(root: &Path) -> Option<PathBuf> {
+    let dir = git_dir(root)?;
+    match fs::read_to_string(dir.join("commondir")) {
+        Ok(text) => Some(dir.join(text.trim_end())),
+        Err(_) => Some(dir),
+    }
+}
+
 /// The bytes of each blob in `oids`, in order, read by several `git cat-file
 /// --batch` at once: inflating them is the cost, and it is per blob.
 fn cat_blobs(root: &Path, oids: &[&[u8]]) -> Result<Option<Vec<Vec<u8>>>, String> {
@@ -527,8 +547,10 @@ impl Scm for Git {
             Some(h) => of_rev(root, &["log", "-1", "--format=%ct", h])?,
             None => 0,
         };
-        let shallow = root.join(".git/shallow");
-        let shallow = trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing;
+        let shallow = common_dir(root).is_some_and(|d| {
+            let shallow = d.join("shallow");
+            trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing
+        });
         Ok(Snapshot {
             files,
             dirty,
@@ -615,10 +637,10 @@ impl Scm for Git {
             return Ok(0);
         }
         let shallow = match is_bare(root) {
-            true => root.join("shallow"),
-            false => root.join(".git/shallow"),
+            true => Some(root.join("shallow")),
+            false => common_dir(root).map(|d| d.join("shallow")),
         };
-        if !shallow.exists() {
+        if !shallow.is_some_and(|s| s.exists()) {
             return of_rev(root, &["rev-list", "--count", rev]);
         }
         if !clone::is_cached(root) {
@@ -655,18 +677,9 @@ impl Scm for Git {
     }
 
     /// `git ls-files`, `git status` and the `HEAD` queries all change with
-    /// the index: a commit, a checkout and `git add` rewrite it. A linked
-    /// work tree has a `.git` file that names its git directory.
+    /// the index: a commit, a checkout and `git add` rewrite it.
     fn watch(&self, root: &Path) -> Option<PathBuf> {
-        let dot = root.join(".git");
-        if dot.is_dir() {
-            return Some(dot.join("index"));
-        }
-        let text = fs::read_to_string(&dot).ok()?;
-        Some(
-            root.join(text.strip_prefix("gitdir: ")?.trim_end())
-                .join("index"),
-        )
+        Some(git_dir(root)?.join("index"))
     }
 }
 

@@ -431,16 +431,21 @@ fn path_exists(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> 
         Follow::Ancestors
     };
     let (p, at) = store_hooks::located(ev, p, follow, pos)?;
+    let unresolved = at.is_none();
+    let absent = |ev: &mut Evaluator| {
+        if unresolved {
+            store_hooks::require_demand_on_miss(ev, &p)?;
+        }
+        Ok(Word::FALSE)
+    };
     if !store_hooks::admits(ev, at.as_ref(), &p, follow, pos)? {
-        return Ok(Word::FALSE);
+        return absent(ev);
     }
     coerce::read_through_copy(ev, &p, pos)?;
     let at = at.unwrap_or_else(|| store_hooks::fs_path(&p));
     match at.stat(ev, must_be_dir) {
         Ok(k) => Ok(Word::from_bool(k == Kind::Directory || !must_be_dir)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound || errno::is_not_directory(&e) => {
-            Ok(Word::FALSE)
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound || errno::is_not_directory(&e) => absent(ev),
         Err(e) => {
             let shown = at.local().map_or(p, |l| sys::path_to_internal(&l));
             Err(io_error(e, "getting status of", &shown, pos))

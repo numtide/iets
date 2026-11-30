@@ -704,6 +704,7 @@ pub fn copy_path_to_store(
     if let Some(sp) = ev.src_to_store.get(path) {
         return Ok(sp);
     }
+    require_demand(ev)?;
     // the entry is copied as it is, a link included, from where the links
     // above it lead, under a copied tree too
     confine(ev, path, Follow::Ancestors, pos)?;

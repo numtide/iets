@@ -22,6 +22,7 @@ use crate::compile::canon_path;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::flake::{self, flakeref};
 use crate::lint::{LintId, coerce, purity};
+use crate::parallel::force::require_demand;
 use crate::runtime::{self, Ctx, Value, Word, ctx_to_arena};
 use crate::source;
 use crate::store::hash::{Hash, HashAlgo, Hasher, hash_bytes};
@@ -625,9 +626,16 @@ fn add_path_inner(
     if let (Some(sp), Some(h)) = (&expected_sp, &expected)
         && source::valid_in_store(ev, sp, method, h)
     {
+        // An earlier demand may already have admitted this path in pure eval.
+        if !ev.par.is_main && ev.known.lock().contains_key(sp) {
+            return Ok(sp.clone());
+        }
+        require_demand(ev)?;
         ev.known.lock().entry(sp.clone()).or_default();
         return Ok(sp.clone());
     }
+    // Computing a new origin can also run a user-supplied filter.
+    require_demand(ev)?;
     // primops.cc:addPath dumps `path.resolveSymlinks()`, so the copy is of
     // what the links point at and a dangling one is an error.
     let (target, located) = store_hooks::located(ev, path.to_vec(), Follow::Full, pos)?;
@@ -956,6 +964,7 @@ fn to_file(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
             ),
         }
     }
+    require_demand(ev)?;
     let h = hash_bytes(HashAlgo::Sha256, contents.bytes);
     let sp = make_text_path(utf8(name, pos)?, &h, &refs)
         .map_err(|e| Error::boxed(ErrorKind::Eval, e.0, pos))?;

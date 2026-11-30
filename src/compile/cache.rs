@@ -25,6 +25,7 @@ use crate::cachefs::{self, Shape};
 use crate::eval::{Evaluator, Pos};
 use crate::lint::allow::{Allows, Line};
 use crate::lint::{Diag, LintId};
+use crate::parallel::interner::Spelling;
 use crate::runtime::word::{TAG_IMM, TAG_INT};
 use crate::runtime::{self, Kind, Word};
 use crate::session::Session;
@@ -754,6 +755,10 @@ struct De<'a, 'e> {
     ev: &'e mut Evaluator,
     data: &'a [u8],
     syms: Vec<Sym>,
+    known: usize,
+    pending: Vec<(usize, Spelling<'a>)>,
+    overrides: Option<usize>,
+    rec: bool,
     base: u32,
     /// Byte length of the file this entry belongs to: every stored position
     /// is an offset inside it.
@@ -784,29 +789,116 @@ pub fn deserialize(
     stats: bool,
 ) -> Option<(IrRef, Vec<Diag>, Allows)> {
     let t0 = Instant::now();
-    if data.len() < MAGIC.len() || &data[..MAGIC.len()] != MAGIC {
-        return None;
-    }
-    let mut d = De {
-        ev,
-        data: &data[MAGIC.len()..],
-        syms: Vec::new(),
-        base,
-        span,
-        budget: data.len(),
-        frames: Vec::new(),
-        body_of: None,
-        nest: 0,
-        ok: true,
-    };
-    let n = d.count();
-    d.syms.reserve(n);
-    for _ in 0..n {
-        let name = d.bytes()?;
-        let s = d.ev.interner.intern(name);
-        d.syms.push(s);
-    }
+    let mut d = De::open(ev, data, base, span)?;
     let t1 = t0.elapsed();
+    let result = d.finish();
+    if stats {
+        errln!(
+            "ir-cache   syms={} {}us nodes {}us",
+            d.syms.len(),
+            t1.as_micros(),
+            (t0.elapsed() - t1).as_micros()
+        );
+    }
+    result
+}
+
+impl<'a, 'e> De<'a, 'e> {
+    fn open(ev: &'e mut Evaluator, data: &'a [u8], base: u32, span: u32) -> Option<Self> {
+        if data.len() < MAGIC.len() || &data[..MAGIC.len()] != MAGIC {
+            return None;
+        }
+        let mut d = De {
+            known: ev.interner.len(),
+            pending: Vec::new(),
+            ev,
+            data: &data[MAGIC.len()..],
+            syms: Vec::new(),
+            overrides: None,
+            rec: false,
+            base,
+            span,
+            budget: data.len(),
+            frames: Vec::new(),
+            body_of: None,
+            nest: 0,
+            ok: true,
+        };
+        let n = d.count();
+        d.syms.reserve(n);
+        for i in 0..n {
+            let name = d.bytes()?;
+            if name == b"__overrides" {
+                d.overrides = Some(i);
+            }
+            let (known, spelling) = d.ev.interner.prepare(name);
+            let sym = match known {
+                Some(s) if (s.0 as usize) < d.known => s,
+                _ => {
+                    // Each occurrence gets a distinct temporary id. A duplicate
+                    // in raw input coalesces when we publish it.
+                    let id = u32::try_from(d.known.checked_add(d.pending.len())?).ok()?;
+                    d.pending.push((i, spelling));
+                    Sym(id)
+                }
+            };
+            d.syms.push(sym);
+        }
+        Some(d)
+    }
+
+    fn finish(&mut self) -> Option<(IrRef, Vec<Diag>, Allows)> {
+        // Keep two restores from repeatedly invalidating one another's IDs.
+        // Other symbol writers stay independent. Refresh stale predictions
+        // before building the body and check them again at publication.
+        let publishers = (!self.pending.is_empty()).then(|| self.ev.interner.ir_publishers());
+        let _guard = publishers.as_ref().map(|lock| lock.lock().unwrap());
+        let known = self.ev.interner.len();
+        if !self.pending.is_empty() && self.known != known {
+            self.known = known;
+            let mut next = known;
+            for &(i, spelling) in &self.pending {
+                self.syms[i] = match self.ev.interner.get(spelling.name) {
+                    Some(sym) if (sym.0 as usize) < known => sym,
+                    _ => {
+                        let id = u32::try_from(next).ok()?;
+                        next = next.checked_add(1)?;
+                        Sym(id)
+                    }
+                };
+            }
+        }
+        let payload = self.data;
+        let budget = self.budget;
+        let (mut ir, diags, allows) = body(self)?;
+        let mut changed = false;
+        for (i, spelling) in self.pending.drain(..) {
+            let actual = self.ev.interner.publish(spelling);
+            changed |= actual != self.syms[i];
+            self.syms[i] = actual;
+        }
+        if let Some(log) = &mut self.ev.interner.file_symbols {
+            log.extend(self.syms.iter().copied());
+        }
+        if changed {
+            // A concurrent intern changed a proposed id. All names are now stable;
+            // relink the checked body, including the affected frame permutations.
+            self.data = payload;
+            self.budget = budget;
+            ir = self.node();
+            debug_assert!(
+                self.ok,
+                "a bijective frame permutation cannot invalidate a slot"
+            );
+        }
+        if self.rec {
+            self.ev.interner.intern(b"__overrides");
+        }
+        Some((ir, diags, allows))
+    }
+}
+
+fn body(d: &mut De) -> Option<(IrRef, Vec<Diag>, Allows)> {
     let ir = d.node();
     let ndiags = d.count();
     let mut diags = Vec::with_capacity(ndiags.min(1024));
@@ -840,19 +932,7 @@ pub fn deserialize(
             Allows::default()
         }
     };
-    if stats {
-        errln!(
-            "ir-cache   syms={} {}us nodes {}us",
-            n,
-            t1.as_micros(),
-            (t0.elapsed() - t1).as_micros()
-        );
-    }
-    if d.ok && d.data.is_empty() {
-        Some((ir, diags, allows))
-    } else {
-        None
-    }
+    (d.ok && d.data.is_empty()).then_some((ir, diags, allows))
 }
 
 impl Frame {
@@ -932,6 +1012,12 @@ impl<'a> De<'a, '_> {
                 Sym(0)
             }
         }
+    }
+
+    fn existing_sym(&mut self) -> Option<Sym> {
+        // A provisional id can never identify a live builtin or global.
+        let s = self.sym();
+        ((s.0 as usize) < self.known).then_some(s)
     }
 
     fn pos(&mut self) -> Pos {
@@ -1046,8 +1132,10 @@ impl<'a> De<'a, '_> {
             Some(ConstTag::EmptyList) => self.ev.arena.mk_list(&[]),
             Some(ConstTag::EmptyAttrs) => self.ev.arena.mk_attrs_sorted(&[]),
             Some(ConstTag::Global) => {
-                let s = self.sym();
-                match self.ev.globals.table.get(&s) {
+                match self
+                    .existing_sym()
+                    .and_then(|s| self.ev.globals.table.get(&s))
+                {
                     Some(w) => *w,
                     None => {
                         self.ok = false;
@@ -1056,8 +1144,10 @@ impl<'a> De<'a, '_> {
                 }
             }
             Some(ConstTag::Builtin) => {
-                let s = self.sym();
-                match self.ev.globals.builtins.and_then(|b| b.get(s)) {
+                match self
+                    .existing_sym()
+                    .and_then(|s| self.ev.globals.builtins?.get(s))
+                {
                     Some(a) => a.cell.get(),
                     None => {
                         self.ok = false;
@@ -1331,8 +1421,10 @@ impl<'a> De<'a, '_> {
                     self.frames.pop();
                 }
                 let overrides = if rec {
-                    let ov = self.ev.interner.intern(b"__overrides");
-                    binds.iter().position(|b| b.sym == ov).map(|i| i as u32)
+                    self.rec = true;
+                    self.overrides
+                        .and_then(|i| binds.iter().position(|b| b.sym == self.syms[i]))
+                        .map(|i| i as u32)
                 } else {
                     None
                 };
@@ -1521,6 +1613,7 @@ mod tests {
     use std::thread::Builder;
 
     use crate::eval::EvalConfig;
+    use crate::parallel::interner::Interner;
     use crate::print;
 
     const SRC: &str = "let f = a: with { x = a; }; [ x 1 true null \"s\" ./p 2.5 ]; in f 3\n";
@@ -1596,6 +1689,110 @@ mod tests {
         assert_eq!(read(&mut ev, b"/other"), b"/other/payload");
         assert_eq!(read(&mut ev, b"/t"), b"/t/payload");
         assert_eq!(cache.hits(), 1);
+    }
+
+    #[test]
+    fn only_a_valid_entry_can_publish_its_names() {
+        // The duplicate and the implied __overrides must retain normal file-symbol order.
+        let mut bytes = [MAGIC.as_slice(), b"\x04\x05lateZ\x04name\x05lateA\x05lateZ"].concat();
+        let head = bytes.len();
+        let mut ev = Evaluator::new();
+        ev.interner.file_symbols = Some(Box::default());
+        let before = ev.interner.len();
+        let empty_rec = [IrTag::Attrs as u8, 1, 0, 0, 0, 0, 0];
+        for body in [
+            &[IrTag::Local as u8, 0, 0, 0, 0][..], // no enclosing frame
+            &[empty_rec.as_slice(), &[1, 5, 3, 1]].concat(), // inverted allow line
+            &[empty_rec.as_slice(), &[0, 99]].concat(), // trailing bytes
+        ] {
+            bytes.truncate(head);
+            bytes.extend_from_slice(body);
+            assert!(deserialize(&mut ev, &bytes, 0, 8, false).is_none());
+            assert_eq!(ev.interner.len(), before);
+            assert!(ev.interner.get(b"lateZ").is_none());
+            assert!(ev.interner.file_symbols.as_ref().unwrap().is_empty());
+        }
+        bytes.truncate(head);
+        bytes.extend_from_slice(&empty_rec);
+        bytes.push(0);
+        deserialize(&mut ev, &bytes, 0, 8, false).unwrap();
+        let names: Vec<_> = ev
+            .interner
+            .file_symbols
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| ev.interner.name(*s))
+            .collect();
+        assert_eq!(
+            names,
+            [b"lateZ".as_slice(), b"name", b"lateA", b"__overrides"]
+        );
+    }
+
+    #[test]
+    fn repeated_new_names_coalesce_in_a_recursive_set() {
+        let mut ev = Evaluator::new();
+        ev.interner = Interner::new();
+        // The binding names the first occurrence of __overrides. Both must
+        // resolve to the very same id when the completed set is returned.
+        let data = [
+            MAGIC.as_slice(),
+            b"\x02\x0b__overrides\x0b__overrides",
+            &[
+                IrTag::Attrs as u8,
+                1,
+                0,
+                1,
+                0,
+                0,
+                ScopeTag::Own as u8,
+                0,
+                IrTag::Const as u8,
+                ConstTag::EmptyAttrs as u8,
+                0,
+                0,
+                0,
+            ],
+        ]
+        .concat();
+        let (Ir::Attrs(attrs), _, _) = deserialize(&mut ev, &data, 0, 1, false).unwrap() else {
+            panic!("expected a recursive set")
+        };
+        assert_eq!(attrs.overrides, Some(0));
+        assert_eq!(ev.interner.len(), 1);
+    }
+
+    #[test]
+    fn a_concurrent_intern_assigns_the_final_frame_slots_once() {
+        let src =
+            b"let stagedA = 41; stagedB = 3; in rec { a = stagedA - stagedB; b = a + stagedB; }";
+        let mut compiler = Evaluator::new();
+        let f = compiler.add_file(PATH, src);
+        let base = compiler.files[f.0 as usize].base;
+        let ir = compiler.compile_file(PATH, src.to_vec(), b"/t").unwrap();
+        let bytes = serialize(&compiler, ir, base, &[], &Allows::default()).unwrap();
+
+        let mut ev = Evaluator::new();
+        let mut normal = Evaluator::new();
+        let mut writer = ev.interner.clone();
+        let before = ev.arena.bytes_allocated;
+        let mut de = De::open(&mut ev, &bytes, 0, src.len() as u32).unwrap();
+        assert!(de.pending.len() >= 2);
+        // A second handle fills the provisional id range in the opposite order.
+        writer.intern(b"foreign-insert");
+        writer.intern(b"stagedB");
+        writer.intern(b"stagedA");
+        let (restored, _, _) = de.finish().unwrap();
+        let allocated = ev.arena.bytes_allocated - before;
+        for name in [&b"foreign-insert"[..], b"stagedB", b"stagedA"] {
+            normal.interner.intern(name);
+        }
+        let before = normal.arena.bytes_allocated;
+        deserialize(&mut normal, &bytes, 0, src.len() as u32, false).unwrap();
+        assert_eq!(allocated, normal.arena.bytes_allocated - before);
+        assert_eq!(strict_print(&mut ev, restored), "{ a = 38; b = 41; }");
+        assert_eq!(strict_print(&mut compiler, ir), "{ a = 38; b = 41; }");
     }
 
     /// Every case runs against one evaluator: building one and compiling

@@ -1083,20 +1083,29 @@ impl<'a> De<'a, '_> {
 
     /// The permutation that moves entries from their stored order to
     /// `Sym` order: `perm[old] = new`. `extra` identity slots follow.
-    fn perm(syms: &[Sym], extra: usize) -> Option<Vec<u32>> {
-        if syms.windows(2).all(|w| w[0] < w[1]) {
+    fn perm<T>(items: &[T], sym: impl Fn(&T) -> Sym, extra: usize) -> Option<Vec<u32>> {
+        if items.windows(2).all(|w| sym(&w[0]) < sym(&w[1])) {
             return None;
         }
-        let mut order: Vec<u32> = (0..syms.len() as u32).collect();
-        order.sort_by_key(|&i| syms[i as usize]);
-        let mut perm = vec![0u32; syms.len() + extra];
+        let mut order: Vec<u32> = (0..items.len() as u32).collect();
+        order.sort_by_key(|&i| sym(&items[i as usize]));
+        let mut perm = vec![0u32; items.len() + extra];
         for (new, old) in order.iter().enumerate() {
             perm[*old as usize] = new as u32;
         }
-        for (i, p) in perm.iter_mut().enumerate().skip(syms.len()) {
+        for (i, p) in perm.iter_mut().enumerate().skip(items.len()) {
             *p = i as u32;
         }
         Some(perm)
+    }
+
+    fn reorder<T: Clone>(items: &mut [T], perm: Option<Vec<u32>>) {
+        if let Some(perm) = perm {
+            let stored = items.to_vec();
+            for (slot, item) in perm.into_iter().zip(stored) {
+                items[slot as usize] = item;
+            }
+        }
     }
 
     /// A frame of `n` slots, or `n` more slots of the innermost one when
@@ -1144,45 +1153,37 @@ impl<'a> De<'a, '_> {
         extend: bool,
     ) -> (&'static [BindIr], &'static [IrRef], usize) {
         let n = self.count();
-        let mut syms = Vec::with_capacity(n);
-        let mut poss = Vec::with_capacity(n);
-        let mut scopes = Vec::with_capacity(n);
-        for _ in 0..n {
-            syms.push(self.sym());
-            poss.push(self.pos());
-            scopes.push(match ScopeTag::from_u8(self.u8()) {
+        let out = self.fill(n, |d| BindIr {
+            sym: d.sym(),
+            pos: d.pos(),
+            scope: match ScopeTag::from_u8(d.u8()) {
                 Some(ScopeTag::Own) => BindScope::Own,
                 Some(ScopeTag::Outer) => BindScope::Outer,
                 Some(ScopeTag::From) => BindScope::From,
                 None => {
-                    self.ok = false;
+                    d.ok = false;
                     BindScope::Own
                 }
-            });
-        }
+            },
+            value: &Ir::Const(Word::NULL),
+        });
         let nfrom = self.count();
         // a `From` bind is evaluated in the env of the `from` thunks, which
         // `eval::inherit_env` does not make for an empty `from` list
-        if nfrom == 0 && scopes.contains(&BindScope::From) {
+        if nfrom == 0 && out.iter().any(|b| b.scope == BindScope::From) {
             self.ok = false;
         }
-        let perm = Self::perm(&syms, if sorted { nfrom } else { 0 });
+        let perm = Self::perm(out, |b| b.sym, if sorted { nfrom } else { 0 });
         let at = if sorted {
             self.open_frame(extend, n + nfrom, perm.clone())
         } else {
             0
         };
-        let out = self.fill(n, |_| BindIr {
-            sym: Sym(0),
-            value: &Ir::Const(Word::NULL),
-            pos: Pos::NONE,
-            scope: BindScope::Own,
-        });
-        for i in 0..n {
+        for bind in out.iter_mut() {
             if !self.ok {
                 break;
             }
-            let value = match scopes[i] {
+            bind.value = match bind.scope {
                 // `inherit x` reads the scope outside the binds
                 BindScope::Outer if sorted => {
                     let f = if extend {
@@ -1206,14 +1207,8 @@ impl<'a> De<'a, '_> {
                 }
                 _ => self.node(),
             };
-            let new = perm.as_ref().map_or(i, |p| p[i] as usize);
-            out[new] = BindIr {
-                sym: syms[i],
-                value,
-                pos: poss[i],
-                scope: scopes[i],
-            };
         }
+        Self::reorder(out, perm);
         let from = self.fill(nfrom, |d| d.node());
         (out, from, at)
     }
@@ -1370,13 +1365,12 @@ impl<'a> De<'a, '_> {
                     let has_bind = self.u8() != 0;
                     let ellipsis = self.u8() != 0;
                     let n = self.count();
-                    let mut syms = Vec::with_capacity(n);
-                    let mut poss = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        syms.push(self.sym());
-                        poss.push(self.pos());
-                    }
-                    let fperm = Self::perm(&syms, 0);
+                    let formals = self.fill(n, |d| FormalIr {
+                        sym: d.sym(),
+                        pos: d.pos(),
+                        default: None,
+                    });
+                    let fperm = Self::perm(formals, |f| f.sym, 0);
                     let off = u32::from(has_bind);
                     let perm = fperm.as_ref().map(|fp| {
                         let mut perm = Vec::with_capacity(n + off as usize);
@@ -1388,20 +1382,10 @@ impl<'a> De<'a, '_> {
                     });
                     at = self.open_frame(extend, n + off as usize, perm);
                     end = at + n + off as usize;
-                    let formals = self.fill(n, |_| FormalIr {
-                        sym: Sym(0),
-                        default: None,
-                        pos: Pos::NONE,
-                    });
-                    for i in 0..n {
-                        let default = self.opt_node();
-                        let new = fperm.as_ref().map_or(i, |p| p[i] as usize);
-                        formals[new] = FormalIr {
-                            sym: syms[i],
-                            default,
-                            pos: poss[i],
-                        };
+                    for f in formals.iter_mut() {
+                        f.default = self.opt_node();
                     }
+                    Self::reorder(formals, fperm);
                     ParamIr::Formals {
                         has_bind,
                         formals,

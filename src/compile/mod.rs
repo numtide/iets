@@ -300,10 +300,10 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn resolve(&mut self, sym: Sym, pos: Pos) -> CResult<Ir> {
+    fn var_ir(&mut self, sym: Sym, pos: Pos) -> CResult<IrRef> {
         // parser.y makes every __curPos an ExprPos, even when shadowed.
         if sym == self.sym_cur_pos {
-            return Ok(Ir::CurPos(pos));
+            return Ok(self.alloc(Ir::CurPos(pos)));
         }
         let mut withs: Vec<u32> = Vec::new();
         let mut outermost_with = None;
@@ -314,7 +314,7 @@ impl<'a> Compiler<'a> {
                 Scope::Lexical { names, shares } => {
                     if let Some(&idx) = names.get(&sym) {
                         self.note_capture(n - 1 - d);
-                        return Ok(Ir::Local { depth, idx });
+                        return Ok(self.alloc(Ir::Local { depth, idx }));
                     }
                     if !shares {
                         depth += 1;
@@ -332,22 +332,19 @@ impl<'a> Compiler<'a> {
         if let Some(&w) = self.globals.table.get(&sym) {
             self.global_ref(self.interner.name(sym), pos)?;
             if !w.is_thunk() {
-                return Ok(Ir::Const(w));
+                return Ok(self.alloc(Ir::Const(w)));
             }
             // A lazy global such as __currentTime is forced only on demand.
-            return Ok(Ir::WithVar {
+            return Ok(self.alloc(Ir::WithVar {
                 sym,
                 withs: &[],
                 pos,
-            });
+            }));
         }
         if let Some(scope) = outermost_with {
             self.note_capture(scope);
-            return Ok(Ir::WithVar {
-                sym,
-                withs: self.arena.alloc_slice(&withs),
-                pos,
-            });
+            let withs = self.arena.alloc_slice(&withs);
+            return Ok(self.alloc(Ir::WithVar { sym, withs, pos }));
         }
         err(
             ErrorKind::UndefinedVar,
@@ -357,19 +354,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn expr(&mut self, id: ExprId) -> CResult<IrRef> {
-        let ir = self.expr_inner(id)?;
-        Ok(self.alloc(ir))
-    }
-
-    fn expr_inner(&mut self, id: ExprId) -> CResult<Ir> {
         let pos = self.pos(id);
         let ast: &'a Ast = self.ast;
-        Ok(match ast.expr(id) {
+        let ir = match ast.expr(id) {
             Expr::Int(i) => Ir::Const(self.arena.mk_int(*i)),
             Expr::Float(f) => Ir::Const(self.arena.mk_float(*f)),
             Expr::Str(parts) => self.string(ast.parts(*parts), pos)?,
             Expr::Path(p) => self.path(p.kind, ast.parts(p.parts), pos)?,
-            Expr::Var(sym) => self.resolve(*sym, pos)?,
+            Expr::Var(sym) => return self.var_ir(*sym, pos),
             Expr::Select {
                 subject,
                 path,
@@ -389,7 +381,7 @@ impl<'a> Compiler<'a> {
                             self.used_home.set(used_home);
                             result?;
                         }
-                        return Ok(Ir::Const(word));
+                        return Ok(self.alloc(Ir::Const(word)));
                     }
                     let rest = self.attr_path(&path[1..])?;
                     (self.alloc(Ir::Const(word)), rest)
@@ -411,7 +403,8 @@ impl<'a> Compiler<'a> {
                 let merged = self.merge_binds(*rec, ast.binds(*binds), pos)?;
                 // `{ }` too is a value already
                 if merged.statics.is_empty() && merged.dynamics.is_empty() {
-                    return Ok(Ir::Const(self.arena.mk_attrs_sorted(&[])));
+                    let word = self.arena.mk_attrs_sorted(&[]);
+                    return Ok(self.alloc(Ir::Const(word)));
                 }
                 let a = self.lower_attrs(merged)?;
                 Ir::Attrs(a)
@@ -420,7 +413,8 @@ impl<'a> Compiler<'a> {
                 let items = ast.ids(*items);
                 // `[ ]` is a value already: no thunk and no list per evaluation
                 if items.is_empty() {
-                    return Ok(Ir::Const(self.arena.mk_list(&[])));
+                    let word = self.arena.mk_list(&[]);
+                    return Ok(self.alloc(Ir::Const(word)));
                 }
                 let mut v = Vec::with_capacity(items.len());
                 for i in items {
@@ -499,7 +493,7 @@ impl<'a> Compiler<'a> {
                     _ => None,
                 };
                 if let Some(call) = rebound {
-                    return Ok(call);
+                    return Ok(self.alloc(call));
                 }
                 match op {
                     BinOp::Eq => Ir::Eq(l, r, pos),
@@ -526,7 +520,8 @@ impl<'a> Compiler<'a> {
                     BinOp::Div => Ir::Div(l, r, pos),
                 }
             }
-        })
+        };
+        Ok(self.alloc(ir))
     }
 
     /// parser.y desugars `-`, `*`, `/` and the comparisons to calls of
@@ -1116,11 +1111,6 @@ impl<'a> Compiler<'a> {
             from.push(self.expr(e)?);
         }
         Ok((self.arena.alloc_vec(binds), self.alloc_refs(from)))
-    }
-
-    fn var_ir(&mut self, sym: Sym, pos: Pos) -> CResult<IrRef> {
-        let ir = self.resolve(sym, pos)?;
-        Ok(self.alloc(ir))
     }
 
     /// A binding's value; names lambdas after their binding.

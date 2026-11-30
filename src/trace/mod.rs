@@ -95,6 +95,8 @@ pub struct Filtered {
 pub enum Obs {
     File {
         path: Vec<u8>,
+        /// False when the final component was independently observed as regular.
+        follow: bool,
         size: u64,
         mtime_ns: i64,
         /// Changes on every write, and no user program can set it: without
@@ -650,7 +652,7 @@ const UNTRUSTED_MTIME: i64 = i64::MIN;
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
     let at = sys::native_path(path);
     let (id, ctime) = sys::fs::followed_stamp(&at, meta).unwrap_or_default();
-    stamped_file_obs(path, meta, hash, id, ctime)
+    stamped_file_obs(path, meta, hash, id, ctime, true)
 }
 
 fn stamped_file_obs(
@@ -659,6 +661,7 @@ fn stamped_file_obs(
     hash: Digest32,
     (dev, ino): (u64, u64),
     ctime: i64,
+    follow: bool,
 ) -> Obs {
     let mtime = mtime_ns(meta);
     let now = SystemTime::now()
@@ -667,6 +670,7 @@ fn stamped_file_obs(
     let racy = mtime > now.saturating_sub(RACY_NS);
     Obs::File {
         path: path.to_vec(),
+        follow,
         size: meta.len(),
         mtime_ns: if racy { UNTRUSTED_MTIME } else { mtime },
         ctime_ns: ctime,

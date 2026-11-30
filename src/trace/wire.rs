@@ -166,10 +166,13 @@ impl<'a> Dec<'a> {
     }
 }
 
+const REGULAR_FILE: u8 = 13;
+
 fn put_obs(e: &mut Enc, o: &Obs) {
     match o {
         Obs::File {
             path,
+            follow,
             size,
             mtime_ns,
             ctime_ns,
@@ -177,7 +180,7 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             ino,
             hash,
         } => {
-            e.u8(0);
+            e.u8(if *follow { 0 } else { REGULAR_FILE });
             e.bytes(path);
             e.u64(*size);
             e.i64(*mtime_ns);
@@ -273,8 +276,9 @@ fn put_obs(e: &mut Enc, o: &Obs) {
 
 fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
     Ok(match d.u8()? {
-        0 => Obs::File {
+        tag @ (0 | REGULAR_FILE) => Obs::File {
             path: d.vec()?,
+            follow: tag == 0,
             size: d.u64()?,
             mtime_ns: d.i64()?,
             ctime_ns: d.i64()?,
@@ -652,6 +656,7 @@ mod tests {
         let obs = vec![
             Obs::File {
                 path: b"/a".to_vec(),
+                follow: true,
                 size: 3,
                 mtime_ns: -5,
                 ctime_ns: -4,
@@ -803,6 +808,7 @@ mod tests {
     fn obs(tc: &TestCase) -> Obs {
         match tc.draw(gs::integers::<u8>().max_value(8)) {
             0 => Obs::File {
+                follow: tc.draw(gs::booleans()),
                 path: bytes(tc),
                 size: int(tc) as u64,
                 mtime_ns: int(tc),

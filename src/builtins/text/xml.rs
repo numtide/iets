@@ -120,7 +120,12 @@ fn print_xml_inner(
 ) -> EvalResult<()> {
     let w = ev.force(w)?;
     match w.view() {
-        Value::Int(i) => empty_element(out, depth, "int", &[("value", i.to_string().as_bytes())]),
+        Value::Int(i) => empty_element(
+            out,
+            depth,
+            "int",
+            &[("value", itoa::Buffer::new().format(i).as_bytes())],
+        ),
         Value::Bool(b) => empty_element(
             out,
             depth,

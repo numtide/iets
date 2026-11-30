@@ -192,7 +192,7 @@ fn print_value<const MODERN: bool>(
         w
     };
     match w.view() {
-        Value::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Value::Int(i) => out.extend_from_slice(itoa::Buffer::new().format(i).as_bytes()),
         Value::Float(f) => out.extend_from_slice(format_g(f).as_bytes()),
         Value::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
         Value::Null => out.extend_from_slice(b"null"),
@@ -305,7 +305,7 @@ fn show_short(ev: &Evaluator, w: Word, out: &mut String, depth: usize) {
         return;
     }
     match w.view() {
-        Value::Int(i) => out.push_str(&i.to_string()),
+        Value::Int(i) => out.push_str(itoa::Buffer::new().format(i)),
         Value::Float(f) => out.push_str(&format_g(f)),
         Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
         Value::Null => out.push_str("null"),
@@ -460,7 +460,7 @@ fn print_json_inner(
         ));
     }
     match w.view() {
-        Value::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Value::Int(i) => out.extend_from_slice(itoa::Buffer::new().format(i).as_bytes()),
         Value::Float(f) => out.extend_from_slice(json_float(f).as_bytes()),
         Value::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
         Value::Null => out.extend_from_slice(b"null"),

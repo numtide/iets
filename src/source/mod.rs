@@ -35,7 +35,7 @@ pub use remote::LazyStore;
 pub(crate) use remote::{
     Validity, allowed_uris_permits, check_input_uri, check_uri, ensure_readable, fetch_file,
     fetch_tarball_unhashed, local_daemon, locked_unchecked, nix_conf, recheck_fixed_output,
-    resolve_ref, store_commit, valid_in_store,
+    resolve_ref, store_commit, valid_expected, valid_in_store,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

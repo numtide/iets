@@ -916,7 +916,7 @@ fn add_path_inner(
         .transpose()
         .map_err(store_err)?;
     if let (Some(sp), Some(h)) = (&expected_sp, &expected)
-        && source::valid_in_store(ev, sp, method, h)
+        && source::valid_expected(ev, sp, method, h)
     {
         ev.known.lock().entry(sp.clone()).or_default();
         return Ok(sp.clone());

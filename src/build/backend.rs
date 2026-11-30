@@ -322,6 +322,8 @@ impl Timings {
 /// The worker protocol: one serial connection, one op per ready set.
 pub struct Worker {
     pub conn: Connection,
+    /// Report user-requested copies. Materializing a virtual evaluator object is internal.
+    pub(crate) announce_upload: bool,
     transport: Transport,
     options: Options,
     t: Timings,
@@ -340,6 +342,7 @@ impl Worker {
                 ..Timings::default()
             },
             conn,
+            announce_upload: true,
             transport: transport.clone(),
             options: options.clone(),
         })
@@ -390,11 +393,15 @@ impl Backend for Worker {
         let t0 = Instant::now();
         plan::prehash_drvs(objects);
         let before = self.conn.bytes_sent();
-        let mut copying = Copying::new(objects.len(), "local", &self.transport.uri());
+        let mut copying = self
+            .announce_upload
+            .then(|| Copying::new(objects.len(), "local", &self.transport.uri()));
         let mut body = |w: &mut dyn Write| -> io::Result<()> {
             wire::write_u64(w, objects.len() as u64)?;
             for o in objects {
-                let _act = copying.path(&o.store_path().to_string());
+                let _act = copying
+                    .as_mut()
+                    .map(|c| c.path(&o.store_path().to_string()));
                 write_object(w, o)?;
             }
             Ok(())

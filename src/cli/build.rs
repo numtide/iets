@@ -228,9 +228,8 @@ fn build_once(argv: &[String]) -> i32 {
     } else {
         run
     };
-    if let Some(code) = run.hit(|c| {
-        let tables = c.read_build()?;
-        c.replay_warnings();
+    if let Some(tables) = run.hit_data(Cache::read_build) {
+        run.replay_warnings();
         if b.timings {
             eprintln!(
                 "eval: skipped, {} derivations and {} sources from the cache, {:.3}s",
@@ -240,9 +239,7 @@ fn build_once(argv: &[String]) -> i32 {
             );
         }
         let prov = Provenance::from_map(SourceMap::from_sources(&tables.sources));
-        Some(build_roots(&b, &tables.roots, tables.inputs(), &prov))
-    }) {
-        return code;
+        return build_roots(&b, &tables.roots, tables.inputs(), &prov);
     }
     // parallel: eval and build run as the main fiber
     cli::run_parallel(run, move |ev, cache| build_eval(ev, &b, all, t0, cache))

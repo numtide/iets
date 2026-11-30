@@ -24,6 +24,7 @@ use crate::sys;
 use crate::trace::key::Key;
 use crate::trace::store::{self, Entry, Opened, Part};
 use crate::trace::{Kind, Obs, Trace, validate, wire};
+use crate::treestore::PackValidation;
 
 /// Combine adjacent witnesses so a different observation cannot move ahead
 /// of the first failure. Other targets need independent pathname lookups
@@ -147,7 +148,7 @@ impl Cache {
     /// The entry is opened once per [`Cache`], as one run looks its key up
     /// once: everything this run replays comes from that one generation.
     pub fn lookup(&self) -> bool {
-        self.lookup_notifying(drop)
+        self.validated_notifying(false, || Some(()), drop).is_some()
     }
 
     pub(crate) fn take_invalidations(&mut self) -> Vec<Invalidation> {
@@ -156,8 +157,12 @@ impl Cache {
         })
     }
 
-    pub(crate) fn lookup_before_eval(&self) -> bool {
-        self.lookup_notifying(|notice| {
+    pub(crate) fn validated<T>(
+        &self,
+        retained_only: bool,
+        load: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        self.validated_notifying(retained_only, load, |notice| {
             self.invalidations
                 .get_or_init(Default::default)
                 .lock()
@@ -166,21 +171,27 @@ impl Cache {
         })
     }
 
-    fn lookup_notifying(&self, notify: impl FnOnce(Invalidation)) -> bool {
+    fn validated_notifying<T>(
+        &self,
+        retained_only: bool,
+        load: impl FnOnce() -> Option<T>,
+        notify: impl FnOnce(Invalidation),
+    ) -> Option<T> {
+        let packs = PackValidation::for_lookup(retained_only);
         let t0 = Instant::now();
         let bad = || {
             self.store.discard(&self.key, self.opened());
             if self.timings {
                 errln!("cache: miss (unreadable entry, discarded)");
             }
-            false
+            None
         };
         let entry = match self.opened() {
             Opened::None => {
                 if self.timings {
                     errln!("cache: miss (no entry)");
                 }
-                return false;
+                return None;
             }
             Opened::Bad => return bad(),
             Opened::Entry(e) => e,
@@ -190,7 +201,7 @@ impl Cache {
         };
         let threads = thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let t_load = t0.elapsed();
-        match validate::validate(&mut obs, threads) {
+        match validate::validate_with_packs(&mut obs, threads, &packs) {
             Ok(r) => {
                 // Evaluation messages can append to a file the expression reads.
                 // Use the current identities, including any the validator refreshed.
@@ -206,7 +217,19 @@ impl Cache {
                     // On Windows, an unavailable file identity is stored as zeros.
                     && (stderr == (0, 0) || files.any(|id| id == stderr || id == (0, 0)))
                 {
-                    return false;
+                    return None;
+                }
+                let Some(accepted) = load() else {
+                    if self.timings {
+                        errln!("cache: miss (result unavailable)");
+                    }
+                    return None;
+                };
+                if !packs.accept() {
+                    if self.timings {
+                        errln!("cache: miss (input pack listing changed during validation)");
+                    }
+                    return None;
                 }
                 if r.refreshed > 0 {
                     self.republish(entry, &wire::encode_readset(&obs));
@@ -222,7 +245,7 @@ impl Cache {
                         (t0.elapsed() - t_load).as_secs_f64()
                     );
                 }
-                true
+                Some(accepted)
             }
             Err(m) => {
                 let session = Session::current();
@@ -239,7 +262,7 @@ impl Cache {
                     reason: m.0,
                     timing,
                 });
-                false
+                None
             }
         }
     }

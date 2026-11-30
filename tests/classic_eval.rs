@@ -1562,3 +1562,133 @@ in {
         );
     }
 }
+
+#[test]
+fn append_context_ensures_each_writable_key_before_its_value() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let missing = format!(
+        "{}/00000000000000000000000000000000-missing",
+        s.store_dir().display()
+    );
+    let app =
+        |key: &str, info: &str| format!(r#"builtins.appendContext "ok" {{ "{key}" = {info}; }}"#);
+    let eval_with = |real: bool, workers: &str, args: &[&str], expr: &str| {
+        let mut c = if real {
+            f.real("nix-instantiate")
+        } else {
+            f.ours("nix-instantiate")
+        };
+        c.env("IETS_NIX_FALLBACK", "never")
+            .env("IETS_WORKERS", workers)
+            .args(["--eval", "--strict"])
+            .args(args)
+            .args(["-E", expr])
+            .output()
+            .unwrap()
+    };
+    let eval = |real, args: &[&str], expr: &str| eval_with(real, "8", args, expr);
+    let rw = ["--read-write-mode"];
+    let info = r#"builtins.trace "demanded metadata" (throw "metadata failed")"#;
+    for real in [true, false] {
+        assert_eq!(stdout(&eval(real, &[], &app(&missing, "{}"))), r#""ok""#);
+        let ro = eval(real, &[], &app(&missing, info));
+        assert!(!ro.status.success() && stderr(&ro).contains("trace: demanded metadata"));
+        for value in ["{}", info] {
+            let rw = eval(real, &rw, &app(&missing, value));
+            let err = stderr(&rw);
+            assert!(
+                !rw.status.success() && err.contains("no substituter"),
+                "{err}"
+            );
+            assert!(!err.contains("trace: demanded metadata"), "{err}");
+        }
+    }
+    // The read through an independent symlink needs the actual store file
+    // while the metadata is evaluated. A virtual evaluator object is insufficient.
+    let to_file = r#"builtins.toFile "produced" "text""#;
+    let key = stdout(&eval(true, &["--raw"], to_file));
+    let link = s.dir().join("through-link");
+    symlink(&key, &link).unwrap();
+    let local = format!(
+        r#"let p = builtins.unsafeDiscardStringContext ({to_file}); in builtins.appendContext "ok" {{
+        ${{p}} = assert builtins.readFile {} == "text"; {{ path = true; }};
+    }}"#,
+        link.display()
+    );
+    for real in [true, false] {
+        let produced = eval(real, &rw, &local);
+        assert!(produced.status.success(), "{}", stderr(&produced));
+        assert!(
+            !stderr(&produced).contains("copying path"),
+            "{}",
+            stderr(&produced)
+        );
+        e2e::ok(s.nix("nix-store").args(["--delete", &key]));
+    }
+    // An earlier literal key cannot use an object a worker staged for a later element.
+    let first = app(&key, info);
+    let lookahead = format!(
+        r#"builtins.genList (i: if i == 0 then builtins.seq (builtins.foldl' builtins.add 0 (builtins.genList (j: j) 4000)) ({first}) else {to_file}) 128"#
+    );
+    for (real, workers) in [(true, "1"), (false, "1"), (false, "8")] {
+        let early = eval_with(real, workers, &rw, &lookahead);
+        let error = stderr(&early);
+        assert!(
+            !early.status.success() && error.contains("no substituter"),
+            "{error}"
+        );
+        assert!(!error.contains("trace: demanded metadata"), "{error}");
+        assert!(
+            !s.nix("nix-store")
+                .args(["--check-validity", &key])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let path = s.nix_store(&[
+        "--add",
+        s.write("substitutable", "payload").to_str().unwrap(),
+    ]);
+    let cache = format!("file://{}/binary-cache", s.dir().display());
+    e2e::ok(s.nix("nix").args(["copy", "--to", &cache, &path]));
+    for real in [true, false] {
+        e2e::ok(s.nix("nix-store").args(["--delete", &path]));
+        let args = [
+            "--read-write-mode",
+            "--option",
+            "substituters",
+            &cache,
+            "--option",
+            "require-sigs",
+            "false",
+        ];
+        // Strict printing may speculate on later elements. A discarded
+        // appendContext must not substitute the key ahead of the first error.
+        let later = format!(
+            r#"builtins.genList (i: if i == 0 then throw "first" else {}) 128"#,
+            app(&path, info)
+        );
+        let early = eval(real, &args, &later);
+        assert!(!early.status.success() && stderr(&early).contains("error: first"));
+        assert!(
+            !s.nix("nix-store")
+                .args(["--check-validity", &path])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let selected = eval(real, &args, &app(&path, info));
+        let err = stderr(&selected);
+        assert!(
+            !selected.status.success()
+                && err.contains("trace: demanded metadata")
+                && err.contains("error: metadata failed"),
+            "{err}"
+        );
+        e2e::ok(s.nix("nix-store").args(["--check-validity", &path]));
+    }
+}

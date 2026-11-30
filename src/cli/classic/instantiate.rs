@@ -119,7 +119,13 @@ pub fn main(argv: &[String]) -> i32 {
     if !i.readonly && (i.eval_only || store_given(&i.c)) && store != transport {
         fallback(NAME, argv, "the selected store is not the local daemon");
     }
-    let ec = eval_config(&i.c, &cfg);
+    let mut ec = eval_config(&i.c, &cfg);
+    if !i.readonly {
+        ec.ensure_context_path = Some(apibuild::ensure_context_path(
+            transport.clone(),
+            options.clone(),
+        ));
+    }
     let i = Arc::new(i);
     let inst = Arc::clone(&i);
     let eval_options = options.clone();

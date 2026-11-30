@@ -377,7 +377,7 @@ impl LazyStore {
 /// daemon on this machine: a remote store's database says nothing about the
 /// files here.
 #[derive(Default)]
-struct Validity {
+pub(crate) struct Validity {
     conn: Option<Connection>,
     tried: bool,
     valid: HashSet<String>,
@@ -440,6 +440,22 @@ pub fn valid_in_store(
     hash: &Hash,
 ) -> bool {
     let full = sp.to_full_string();
+    match valid_kind(
+        Path::new(&full),
+        method,
+        hash,
+        || registered(ev, &full),
+        valid_paths::dir,
+    ) {
+        Some(kind) => {
+            ev.trace().stat(full.as_bytes(), true, kind);
+            true
+        }
+        None => false,
+    }
+}
+
+fn registered(ev: &Evaluator, full: &str) -> Option<bool> {
     let validity = ev.store.validity.clone();
     let names = ev.input_names.clone();
     // the lock's other inputs that are on disk, in the same query
@@ -451,19 +467,59 @@ pub fn valid_in_store(
             .filter(|p| trace::stat_kind(Path::new(p), true) != trace::Kind::Missing)
             .collect()
     };
-    let registered = || {
-        validity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .registered(ev.session(), &full, locked)
-    };
-    match valid_kind(Path::new(&full), method, hash, registered, valid_paths::dir) {
-        Some(kind) => {
-            ev.trace().stat(full.as_bytes(), true, kind);
-            true
-        }
-        None => false,
+    validity
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .registered(ev.session(), full, locked)
+}
+
+/// Revalidate the choice that can skip the caller's filter or download.
+pub(crate) fn valid_expected(
+    ev: &Evaluator,
+    sp: &StorePath,
+    method: IngestionMethod,
+    hash: &Hash,
+) -> bool {
+    let full = sp.to_full_string();
+    let path = Path::new(&full);
+    let metadata = fs::metadata(path);
+    if metadata.is_err() {
+        ev.trace().record_stat(full.as_bytes(), true, &metadata);
+        return false;
     }
+    let valid = registered(ev, &full).unwrap_or_else(|| hashes_to(path, method, hash));
+    if ev.trace().is_on() {
+        ev.trace().record(trace::Obs::FixedOutput {
+            entry: sp.base_name().as_bytes().to_vec(),
+            recursive: method == IngestionMethod::Recursive,
+            hash: *hash,
+            valid,
+        });
+    }
+    valid
+}
+
+/// The store database may change even when the physical bytes stay identical.
+pub(crate) fn recheck_fixed_output(
+    store: &Mutex<Validity>,
+    entry: &[u8],
+    recursive: bool,
+    hash: &Hash,
+) -> Option<bool> {
+    let sp = StorePath::from_base_name(str::from_utf8(entry).ok()?).ok()?;
+    let full = sp.to_full_string();
+    let path = Path::new(&full);
+    fs::metadata(path).ok()?;
+    let registered = store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .registered(&Session::current(), &full, Vec::new);
+    let method = if recursive {
+        IngestionMethod::Recursive
+    } else {
+        IngestionMethod::Flat
+    };
+    Some(registered.unwrap_or_else(|| hashes_to(path, method, hash)))
 }
 
 /// The kind of `path` when it holds a valid store path. `registered` is the

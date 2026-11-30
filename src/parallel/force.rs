@@ -940,6 +940,9 @@ fn import_raw(ev: &mut Evaluator, args: &[Word], _pos: Pos) -> EvalResult<Word> 
     ev.eval(root, ir)
 }
 
+#[cfg(all(test, not(target_os = "wasi")))]
+mod store_tests;
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_pointer_width = "64")]

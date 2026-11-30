@@ -13,6 +13,7 @@ use crate::sys::OsStrExt;
 use crate::sys::{
     self,
     fs::{ctime_ns, file_id, is_executable, mtime_ns, mtime_secs},
+    link_target,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -645,16 +646,6 @@ const RACY_NS: i64 = 2_000_000_000;
 
 /// Never an mtime a file has, so the next validation rehashes.
 const UNTRUSTED_MTIME: i64 = i64::MIN;
-
-fn link_target(path: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let at = sys::native_path(path);
-    match fs::symlink_metadata(&at) {
-        Ok(m) if m.is_symlink() => fs::read_link(&at).map(|p| Some(sys::path_to_internal(&p))),
-        Ok(_) => Ok(None),
-        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
 
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
     let at = sys::native_path(path);

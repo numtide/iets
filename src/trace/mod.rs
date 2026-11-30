@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
 
 use crate::cachefs;
@@ -98,9 +97,9 @@ pub enum Obs {
         /// False when the final component was independently observed as regular.
         follow: bool,
         size: u64,
+        /// The evaluator read exactly the size reported by metadata.
+        sized: bool,
         mtime_ns: i64,
-        /// Changes on every write, and no user program can set it: without
-        /// it a `cp -p` in place over a file of the same length is a hit.
         ctime_ns: i64,
         dev: u64,
         ino: u64,
@@ -449,13 +448,22 @@ impl Trace {
 
     /// A regular file whose bytes are in memory.
     pub fn file(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8]) {
+        self.file_read(path, meta, bytes, false);
+    }
+
+    pub(crate) fn file_read(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8], sized: bool) {
         if self.is_on() {
             // A stream such as procfs can change without updating its size or times.
             if bytes.len() as u64 != meta.len() {
                 self.mark_uncacheable();
                 return;
             }
-            self.record(file_obs(&sys::from_native(path), meta, sha256(bytes)));
+            self.record(file_obs_for_read(
+                &sys::from_native(path),
+                meta,
+                sha256(bytes),
+                sized,
+            ));
         }
     }
 
@@ -648,18 +656,14 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
     if is_executable(st) { 0o100 } else { 0 }
 }
 
-/// An mtime this close to the present may share its timestamp with a write
-/// still to come: FAT counts in 2 s, and Windows may set it late. A future
-/// one comes from a clock ahead of ours, such as an NFS server's.
-const RACY_NS: i64 = 2_000_000_000;
-
-/// Never an mtime a file has, so the next validation rehashes.
-const UNTRUSTED_MTIME: i64 = i64::MIN;
-
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
+    file_obs_for_read(path, meta, hash, false)
+}
+
+fn file_obs_for_read(path: &[u8], meta: &fs::Metadata, hash: Digest32, sized: bool) -> Obs {
     let at = sys::native_path(path);
     let (id, ctime) = sys::fs::followed_stamp(&at, meta).unwrap_or_default();
-    stamped_file_obs(path, meta, hash, id, ctime, true)
+    stamped_file_obs(path, meta, hash, id, ctime, true, sized)
 }
 
 fn stamped_file_obs(
@@ -669,17 +673,14 @@ fn stamped_file_obs(
     (dev, ino): (u64, u64),
     ctime: i64,
     follow: bool,
+    sized: bool,
 ) -> Obs {
-    let mtime = mtime_ns(meta);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i64);
-    let racy = mtime > now.saturating_sub(RACY_NS);
     Obs::File {
         path: path.to_vec(),
         follow,
         size: meta.len(),
-        mtime_ns: if racy { UNTRUSTED_MTIME } else { mtime },
+        sized,
+        mtime_ns: mtime_ns(meta),
         ctime_ns: ctime,
         dev,
         ino,

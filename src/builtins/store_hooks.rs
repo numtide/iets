@@ -595,7 +595,7 @@ impl SrcPath {
                 let sized = sized || mode == ReadMode::Import && meta.is_file();
                 let bytes =
                     read_disk(&f, meta.len(), sized).map_err(|e| read_failure(e, &f, &p))?;
-                ev.trace().file(&p, &meta, &bytes);
+                ev.trace().file_read(&p, &meta, &bytes, sized);
                 Ok(bytes)
             }
             At::Spool(tree, name) => match tree.read(&self.rel) {

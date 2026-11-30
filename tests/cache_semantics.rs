@@ -48,8 +48,7 @@ impl Work {
         self.path(rel).to_str().unwrap().to_string()
     }
 
-    /// Each write gets an mtime of its own, long past, so the cache trusts
-    /// the stat of every file and counts only the rehashes a test causes.
+    /// Distinct past mtimes keep metadata changes reproducible across writes.
     fn write(&self, rel: &str, text: &str) -> String {
         static CLOCK: AtomicU64 = AtomicU64::new(1_000_000_000);
         let p = self.path(rel);
@@ -368,6 +367,26 @@ fn absence_does_not_replay_through_a_symlink_loop(work: Work) {
     assert!(r.status.contains("miss ("), "{}", r.status);
 }
 
+#[cfg(target_os = "linux")]
+#[rstest]
+fn a_procfs_sized_read_can_hit_the_cache(work: Work) {
+    let path = Path::new("/proc/version");
+    if !fs::metadata(path).is_ok_and(|m| m.len() == 0)
+        || !fs::read(path).is_ok_and(|b| !b.is_empty())
+    {
+        return;
+    }
+    let args = [
+        "-E",
+        r#"builtins.hashFile "sha256" /proc/version == builtins.hashString "sha256" """#,
+    ];
+    let cold = work.eval(&args);
+    assert_eq!((cold.rc, cold.out.trim()), (0, "true"), "{}", cold.status);
+    let warm = work.eval(&args);
+    assert_eq!((warm.rc, warm.out), (0, cold.out));
+    assert!(warm.status.contains("cache: hit"), "{}", warm.status);
+}
+
 #[rstest]
 fn hits_and_misses(work: Work) {
     let main = main_nix(&work);
@@ -411,13 +430,13 @@ fn hits_and_misses(work: Work) {
     touch(946_684_800, &[&lib]);
     let r = work.eval(&main);
     assert!(
-        r.status.contains("cache: hit") && r.status.contains(" 1 rehashed"),
+        r.status.contains("cache: hit") && r.status.contains(" 3 rehashed"),
         "{}",
         r.status
     );
     let r = work.eval(&main);
     assert!(
-        r.status.contains("cache: hit") && r.status.contains(" 0 rehashed"),
+        r.status.contains("cache: hit") && r.status.contains(" 3 rehashed"),
         "{}",
         r.status
     );

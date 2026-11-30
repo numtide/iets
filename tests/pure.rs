@@ -489,11 +489,14 @@ fn a_cached_pure_read_still_checks_confinement(
         assert_eq!(managed.status, native.status);
         assert_eq!(managed.stdout, native.stdout);
         let err = stderr(&managed);
-        let (_, diagnostic) = err
-            .split_once('\n')
-            .filter(|(line, _)| line.starts_with("re-evaluating: "))
-            .unwrap_or(("", &err));
-        assert_eq!(diagnostic, stderr(&native));
+        let native_err = stderr(&native);
+        let notice = err
+            .strip_prefix(&native_err)
+            .unwrap_or_else(|| panic!("{err}"));
+        if !notice.is_empty() {
+            assert!(notice.starts_with("re-evaluating: "), "{notice}");
+            assert_eq!(notice.lines().count(), 1);
+        }
         if exists {
             assert!(managed.status.success(), "{}", stderr(&managed));
             assert_eq!(stdout(&managed), "false");

@@ -17,9 +17,14 @@ use std::io;
 /// the promise that the output reached stdout, and `logger->writeToStdout`
 /// throws for the same reason.
 pub fn bytes(b: &[u8]) {
-    if let Err(e) = write(b) {
-        session::exit(error::Error::io(format!("write of {} bytes", b.len()), e).report())
+    if let Err(e) = try_bytes(b) {
+        session::exit(e.report())
     }
+}
+
+/// Write a selection from inside an evaluation so the run can finish on error.
+pub(super) fn try_bytes(b: &[u8]) -> error::Result<()> {
+    write(b).map_err(|e| error::Error::io(format!("write of {} bytes", b.len()), e))
 }
 
 /// [`bytes`] and a newline.

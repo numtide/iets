@@ -241,6 +241,9 @@ always names the same thing. A run with no entry prints nothing. In
 classic mode the line stays off stderr and the record goes to
 `json-log-path` alone
 ([Known divergences from Nix 2.34](../reference/divergences.md)).
+A command reports the invalidation after native evaluation. A process reading
+the notice from a pipe can change an input, just as a notice written directly
+to a file can change the bytes that the expression reads.
 
 The key is computed from the command *before* evaluation: the build id, the
 subcommand, the expression, or the path of the file or the flake directory,

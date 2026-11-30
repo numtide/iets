@@ -219,6 +219,7 @@ impl Evaluator {
             );
         }
         coerce::store_path_recopy(self, path, pos)?;
+        self.demand_during_dump()?;
         store_hooks::copy_path_to_store(self, path, pos)
     }
 

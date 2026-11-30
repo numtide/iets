@@ -474,6 +474,7 @@ fn load_flake_tree(
 /// base directory, and getFlake passes none. A virtual copy stands for its
 /// local tree.
 pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    ev.demand_during_dump()?;
     let s = ev.force_string_no_ctx(
         args[0],
         pos,

@@ -18,6 +18,9 @@ use crate::lint::Finding;
 use crate::runtime::{AttrsObj, Cell, Kind, ListObj, Value, Word};
 use crate::syntax::symbol::FxHashSet;
 
+#[cfg(all(test, unix))]
+mod dump_tests;
+
 pub const MIN_FANOUT: usize = 4;
 pub const BATCH: u32 = 16;
 

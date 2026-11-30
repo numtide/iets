@@ -52,6 +52,7 @@ const FLAGS: &[&str] = &[
 ];
 
 pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    ev.demand_during_dump()?;
     purity::unhashed_fetch(ev, "fetchGit", args[0], pos)?;
     let mut args = call_attrs(ev, args[0], pos)?;
     let Some(url) = str_attr(&args, "url").map(String::from) else {

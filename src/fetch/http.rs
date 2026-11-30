@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::config;
 use crate::error::{Error, Result};
+use crate::flake::flakeref::split_url_scheme;
 use crate::log::{ACT_FILE_TRANSFER, Activity, LVL_TALKATIVE, RES_PROGRESS};
 use crate::remote::worker;
 use crate::session::Session;
@@ -94,6 +95,71 @@ fn file_path(url: &str) -> Option<&str> {
     };
     let (host, path) = after.split_at(after.find('/')?);
     (host.is_empty() || host.eq_ignore_ascii_case("localhost")).then_some(path)
+}
+
+/// `.` and `..` segments removed, as a URL path has them removed
+/// (RFC 3986:5.2.4). A `..` at the top removes nothing.
+fn normalise(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let root = usize::from(path.starts_with('/'));
+    for seg in path.split('/') {
+        match seg {
+            "." => {}
+            ".." => {
+                if out.len() > root {
+                    out.pop();
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    if path.ends_with("/.") || path.ends_with("/..") {
+        out.push("");
+    }
+    out.join("/")
+}
+
+/// `location` against `base`: absolute, host-relative or path-relative, as
+/// libcurl resolves a redirect and Nix a narinfo's `URL`.
+pub(crate) fn resolve(base: &str, location: &str) -> String {
+    if location.is_empty() || location.starts_with('#') {
+        let base = base.split('#').next().unwrap_or(base);
+        return format!("{base}{location}");
+    }
+    if location.starts_with('?') {
+        let base = base.split(['?', '#']).next().unwrap_or(base);
+        return format!("{base}{location}");
+    }
+    let (scheme, rest, location) = match split_url_scheme(location) {
+        Some((scheme, rest)) if rest.starts_with('/') => (scheme, "", rest),
+        Some(_) => return location.to_owned(),
+        None => {
+            let (scheme, rest) = base.split_once(':').unwrap_or(("https", base));
+            (scheme, rest, location)
+        }
+    };
+    let (slashes, rest) = rest.strip_prefix("//").map_or(("", rest), |r| ("//", r));
+    let authority = if slashes.is_empty() {
+        ""
+    } else {
+        rest.split(['/', '?', '#']).next().unwrap_or(rest)
+    };
+    let (slashes, authority, joined) = if let Some(rest) = location.strip_prefix("//") {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        ("//", &rest[..end], rest[end..].to_string())
+    } else if location.starts_with('/') {
+        (slashes, authority, location.to_string())
+    } else {
+        let path = &rest[authority.len()..];
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        let joined = format!(
+            "{}/{location}",
+            path.rsplit_once('/').map_or("", |(d, _)| d)
+        );
+        (slashes, authority, joined)
+    };
+    let (path, tail) = joined.split_at(joined.find(['?', '#']).unwrap_or(joined.len()));
+    format!("{scheme}:{slashes}{authority}{}{tail}", normalise(path))
 }
 
 /// `GET url` with `headers`, following redirects, with the body decompressed
@@ -509,6 +575,7 @@ pub fn decompress(bytes: Vec<u8>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
     use tempfile::tempdir;
 
     use std::fs;
@@ -528,6 +595,24 @@ mod tests {
         }
         let reader = Compression::Lz4.reader(Box::new(bytes.as_slice())).unwrap();
         assert_eq!(io::read_to_string(reader).unwrap(), "firstlast");
+    }
+
+    /// Relative-reference examples from RFC 3986 sections 5.4.1–5.4.2,
+    /// plus significant empty path segments.
+    #[rstest]
+    #[case("g:h", "g:h")]
+    #[case("https://g/a/../b//c?q=/../d#frag", "https://g/b//c?q=/../d#frag")]
+    #[case("//g", "http://g")]
+    #[case("?y", "http://a/b/c/d;p?y")]
+    #[case("#s", "http://a/b/c/d;p?q#s")]
+    #[case("../..", "http://a/")]
+    #[case("../../../g", "http://a/g")]
+    #[case("g.", "http://a/b/c/g.")]
+    #[case("g//h", "http://a/b/c/g//h")]
+    #[case("g//../h", "http://a/b/c/g/h")]
+    #[case("//g?y#s", "http://g?y#s")]
+    fn relative_reference_examples(#[case] location: &str, #[case] want: &str) {
+        assert_eq!(resolve("http://a/b/c/d;p?q", location), want);
     }
 
     /// libcurl reads `file:/p`, `file:///p` and `file://localhost/p` alike.

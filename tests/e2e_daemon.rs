@@ -79,7 +79,7 @@ fn run_custom(s: &Store, case: &str, url: &str, env: &[(&str, &str)]) {
             .success()
     );
 
-    let fetch = format!("{case}.fetch");
+    let fetch = format!("{case}.fetch-\u{10ff80}");
     let o = s
         .iets()
         .envs(env.iter().copied())

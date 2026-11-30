@@ -541,7 +541,8 @@ fn a_cached_pure_read_still_checks_confinement(
     fs::rename(&source, &external).unwrap();
     symlink(&external, &source).unwrap();
     outside();
-    let permitted = repo.join("inside");
+    // The resolver must read the complete symlink target.
+    let permitted = repo.join("inside".repeat(42));
     fs::remove_file(&source).unwrap();
     fs::rename(&external, &permitted).unwrap();
     symlink(&permitted, &source).unwrap();

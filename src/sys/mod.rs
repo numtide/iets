@@ -4,13 +4,23 @@
 //! one process, one thread, no permissions and no signals, so its backends
 //! answer as that one process would.
 
+#[cfg(target_os = "linux")]
+use rustix::fs::{CWD, readlinkat, readlinkat_raw};
 #[cfg(not(windows))]
 use rustix::fs::{FileType, fstat};
+#[cfg(target_os = "linux")]
+use rustix::io::Errno;
 use std::env;
 use std::ffi::OsStr;
-use std::fs::metadata;
+use std::fs::{metadata, read_link, symlink_metadata};
 #[cfg(not(windows))]
 use std::io::stderr;
+use std::io::{
+    self,
+    ErrorKind::{NotADirectory, NotFound},
+};
+#[cfg(target_os = "linux")]
+use std::mem::MaybeUninit;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -82,6 +92,30 @@ pub use vm::resident;
 #[cfg(test)]
 pub(crate) fn internal_string(p: &Path) -> String {
     String::from_utf8(path_to_internal(p)).expect("utf-8 path")
+}
+
+/// The target of a link, or `None` for a missing entry or a non-link.
+pub(crate) fn link_target(path: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let at = native_path(path);
+    #[cfg(target_os = "linux")]
+    // Rustix allocates to convert longer input paths to C strings.
+    if path.len() < 256 && !path.contains(&0) {
+        let mut buf = [MaybeUninit::uninit(); 256];
+        return match readlinkat_raw(CWD, at.as_ref(), &mut buf) {
+            Ok((target, [])) => readlinkat(CWD, at.as_ref(), Vec::with_capacity(target.len() * 2))
+                .map(|t| Some(t.into_bytes()))
+                .map_err(Into::into),
+            Ok((target, _)) => Ok(Some(target.to_vec())),
+            Err(Errno::INVAL | Errno::NOENT | Errno::NOTDIR) => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+    }
+    match symlink_metadata(&at) {
+        Ok(m) if m.is_symlink() => read_link(&at).map(|p| Some(path_to_internal(&p))),
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The temporary directory, resolved. Windows hands out the short `RUNNER~1`

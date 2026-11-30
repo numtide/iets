@@ -189,6 +189,7 @@ pub(crate) fn path_nar_hash(
 }
 
 pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    ev.demand_during_dump()?;
     purity::unhashed_fetch(ev, "fetchTree", args[0], pos)?;
     let mut attrs = collect_attrs(ev, args[0], pos)?;
     if ev.pure() {
@@ -324,6 +325,7 @@ struct FetchArgs {
 }
 
 fn fetch_args(ev: &mut Evaluator, arg: Word, who: &str, pos: Pos) -> EvalResult<FetchArgs> {
+    ev.demand_during_dump()?;
     let w = ev.force(arg)?;
     let (mut url, mut sha256, mut name) = (None, None, None);
     let Some(a) = w.as_attrs() else {

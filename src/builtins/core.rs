@@ -47,6 +47,7 @@ pub fn register(r: &mut Registry) {
 }
 
 fn import_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>> {
+    ev.demand_during_dump()?;
     let w = ev.force(w)?;
     match w.view() {
         Value::Path(p) => Ok(p.path.to_vec()),

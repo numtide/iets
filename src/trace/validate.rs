@@ -85,22 +85,34 @@ fn open_for_rehash(path: &Path, follow: bool) -> io::Result<fs::File> {
 fn rehash_file(
     path: &[u8],
     mut file: &fs::File,
-    size: u64,
+    meta: &fs::Metadata,
+    (id, ctime): ((u64, u64), i64),
     expected: Digest32,
     follow: bool,
 ) -> io::Result<Option<Obs>> {
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() != size {
-        return Ok(None);
-    }
-    let (id, ctime) = sys::fs::opened_stamp(file, &meta)?;
     let mut h = Hasher::new(HashAlgo::Sha256);
-    if io::copy(&mut file, &mut h)? != size || hash_to_digest(&h.finish()) != expected {
+    if io::copy(&mut file, &mut h)? != meta.len() || hash_to_digest(&h.finish()) != expected {
         return Ok(None);
     }
     Ok(Some(stamped_file_obs(
-        path, &meta, expected, id, ctime, follow,
+        path, meta, expected, id, ctime, follow,
     )))
+}
+
+fn readable_tree_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let m = fs::symlink_metadata(path)?;
+    if m.is_file() {
+        let file = sys::fs::open_nonblocking(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file()
+            || opened.len() != m.len()
+            || mtime_ns(&opened) != mtime_ns(&m)
+            || sys::fs::opened_stamp(&file, &opened)? != sys::fs::followed_stamp(path, &m)?
+        {
+            return Err(io::Error::other("tree member changed during validation"));
+        }
+    }
+    Ok(m)
 }
 
 /// On Unix an exact wire spelling proves membership. A wire-order miss
@@ -169,15 +181,24 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
             if m.len() != *size {
                 return Outcome::Changed(format!("{} changed", lossy(path)));
             }
-            if mtime_ns(&m) == *mt
-                && sys::fs::followed_stamp(&at, &m).ok() == Some(((*dev, *ino), *ct))
-            {
+            let file = match open_for_rehash(&at, *follow) {
+                Ok(file) => file,
+                Err(e) => return unreadable(path, &e),
+            };
+            let meta = match file.metadata() {
+                Ok(m) if m.is_file() && m.len() == *size => m,
+                Ok(_) => return Outcome::Changed(format!("{} changed", lossy(path))),
+                Err(e) => return unreadable(path, &e),
+            };
+            let stamp = match sys::fs::opened_stamp(&file, &meta) {
+                Ok(stamp) => stamp,
+                Err(e) => return unreadable(path, &e),
+            };
+            if mtime_ns(&meta) == *mt && stamp == ((*dev, *ino), *ct) {
                 return Outcome::Same;
             }
             rehashed.fetch_add(1, Ordering::Relaxed);
-            match open_for_rehash(&at, *follow)
-                .and_then(|f| rehash_file(path, &f, *size, *hash, *follow))
-            {
+            match rehash_file(path, &file, &meta, stamp, *hash, *follow) {
                 Ok(Some(o)) => Outcome::Refresh(o),
                 Ok(None) => Outcome::Changed(format!("{} changed", lossy(path))),
                 Err(e) => unreadable(path, &e),
@@ -220,7 +241,12 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
             let mut accept = membership(filtered.as_ref().map(|f| f.accepted.as_slice()));
             let root_p = sys::native_path(root);
             let expected_seen = filtered.as_ref().and_then(|f| f.seen_hash);
-            match tree_fingerprint_with(&root_p, &mut accept, expected_seen.is_some()) {
+            match tree_fingerprint_with(
+                &root_p,
+                &mut accept,
+                expected_seen.is_some(),
+                &readable_tree_metadata,
+            ) {
                 Ok((sh, seen)) if sh == *stat_hash && expected_seen.is_none_or(|s| s == seen) => {
                     return Outcome::Same;
                 }
@@ -548,7 +574,9 @@ mod tests {
         fs::write(&p, b"B").unwrap();
         open_rw(&p).set_modified(mtime).unwrap();
         let path = p.as_os_str().as_bytes();
-        let refreshed = rehash_file(path, &opened, 1, sha256(b"A"), true)
+        let m = opened.metadata().unwrap();
+        let stamp = sys::fs::opened_stamp(&opened, &m).unwrap();
+        let refreshed = rehash_file(path, &opened, &m, stamp, sha256(b"A"), true)
             .unwrap()
             .unwrap();
         assert!(validate(&mut [refreshed], 1).is_err());

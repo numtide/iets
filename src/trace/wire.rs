@@ -354,7 +354,7 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
     })
 }
 
-/// One observation alone, for exact-duplicate detection.
+/// Encode a single observation.
 pub fn encode_obs(o: &Obs) -> Vec<u8> {
     let mut e = Enc(Vec::new());
     put_obs(&mut e, o);
@@ -876,8 +876,7 @@ mod tests {
         b
     }
 
-    /// `Trace::take` drops an observation whose encoding it has seen, so two
-    /// observations must not share one: each decodes to itself.
+    /// Every encoded observation decodes to its original value.
     #[hegel::test(test_cases = 1000)]
     fn any_observation_round_trips(tc: TestCase) {
         let obs = readset(&tc);

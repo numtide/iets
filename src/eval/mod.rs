@@ -3406,8 +3406,8 @@ pub fn dir_of(path: &[u8]) -> &[u8] {
 
 impl Evaluator {
     /// `--arg`/`--argstr` handling: call a formals lambda with the matching
-    /// subset of `args`, unwrapping `__functor` sets first. Anything else
-    /// is returned unchanged.
+    /// subset of `args`, unwrapping `__functor` sets first. The result is
+    /// in weak head normal form, including when no call is needed.
     pub fn auto_call(&mut self, fun: Word, args: Word) -> EvalResult<Word> {
         let mut fun = self.force(fun)?;
         // As eval.cc:autoCallFunction. Bounded like `apply`.

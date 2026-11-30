@@ -236,6 +236,13 @@ fn read_speculated(ev: &mut Evaluator, cell: &Cell, st: Word) {
 
 #[inline(never)]
 fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult<Word> {
+    // A packed map stores its value in the public attribute cell. Computing it
+    // ahead would expose that cell before demand. Let the demand path also
+    // force the exact inputs the mapper reads.
+    if !ev.par.is_main && w.is_packed_map() {
+        ev.par.cancelled = true;
+        return Err(cancelled());
+    }
     let me = ev.par.id;
     let key = cell as *const Cell as u64;
     // SAFETY (every `slot_mut` below): this fiber owns its slot, and each
@@ -306,16 +313,6 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 ev.par.fx.0.truncate(mark);
                 thunk::publish(unsafe { slot_mut(ev) }, cell, payload);
                 Err(cancelled())
-            } else if ev.par.fx.0.len() > mark && w.thunk_kind() == Kind::ThunkMap {
-                // the value of a `mapAttrs` entry goes into the set's own
-                // cell, where a read takes it without its effects: the
-                // entry stays unforced, and the thunk that forced it
-                // carries them
-                if ev.par.frames == 0 {
-                    ev.par.fx.0.truncate(mark);
-                }
-                thunk::publish(unsafe { slot_mut(ev) }, cell, payload);
-                Ok(v)
             } else {
                 let mut done = w.thunk_finish(v, ev.par.is_main);
                 if ev.par.fx.0.len() > mark {
@@ -486,6 +483,7 @@ pub(crate) fn release(ev: &mut Evaluator, cell: &Cell) {
 pub enum CellState {
     Ready(Word),
     Unclaimed,
+    /// An ahead walk skips a claimed cell or an entry reserved for demand.
     Busy,
 }
 
@@ -506,6 +504,9 @@ pub fn take_cell(ev: &mut Evaluator, c: &Cell) -> CellState {
         return CellState::Busy;
     }
     if w.thunk_unforced(s) {
+        if !ev.par.is_main && w.is_packed_map() {
+            return CellState::Busy;
+        }
         return CellState::Unclaimed;
     }
     let v = w.thunk_value();
@@ -519,19 +520,9 @@ pub fn take_cell(ev: &mut Evaluator, c: &Cell) -> CellState {
 }
 
 #[inline]
-fn cell_state(cell: &Cell) -> CellState {
+fn can_start(cell: &Cell) -> bool {
     let w = cell.get();
-    if !w.is_thunk() {
-        return CellState::Ready(w);
-    }
-    let st = w.thunk_state_cell().get();
-    if st.is_blackhole() {
-        CellState::Busy
-    } else if w.thunk_unforced(st) {
-        CellState::Unclaimed
-    } else {
-        CellState::Ready(w.thunk_value())
-    }
+    w.is_thunk() && !w.is_packed_map() && w.thunk_unforced(w.thunk_state_cell().get())
 }
 
 /// Submit `n` cells of `obj` as range tasks on the urgent lane.
@@ -572,8 +563,7 @@ pub fn fanout_range(ev: &Evaluator, kind: u8, obj: Word, lo: usize, hi: usize, b
     let mut start = lo as u32;
     while start < n {
         let len = batch.min(n - start);
-        let worth = (start..start + len)
-            .any(|i| matches!(cell_state(cell(i as usize)), CellState::Unclaimed));
+        let worth = (start..start + len).any(|i| can_start(cell(i as usize)));
         if worth {
             let t = Task {
                 kind,
@@ -939,6 +929,8 @@ mod tests {
     use crate::lint::{Config, Scope};
     use crate::parallel;
     #[cfg(not(target_os = "wasi"))]
+    use crate::print::print_ambiguous;
+    #[cfg(not(target_os = "wasi"))]
     use crate::session::Session;
     #[cfg(not(target_os = "wasi"))]
     use crate::sys;
@@ -1162,5 +1154,64 @@ mod tests {
         })
         .unwrap()
         .unwrap_or_else(|panic| resume_unwind(panic));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn lookahead_skips_a_direct_map_entry_and_finishes_its_sibling() {
+        parallel::try_run(2, Evaluator::new(), |ev| {
+            let list = ev.eval_string(
+                "builtins.attrValues (builtins.mapAttrs (_: v: v) { a = 1; }) ++ [ (builtins.length [ 0 ]) ]",
+                b"/",
+            ).unwrap().as_list().unwrap();
+            let cells = list.cells();
+            assert!(!can_start(&cells[0]));
+            assert!(can_start(&cells[1]));
+            ahead(ev, 0..2, |i| &cells[i]);
+            let map = cells[0].get();
+            assert!(map.thunk_unforced(map.thunk_state_cell().get()));
+            let sibling = cells[1].get();
+            assert!(sibling.thunk_speculated(sibling.thunk_state_cell().get()));
+        }).unwrap();
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn a_mapped_entry_and_its_inputs_become_visible_on_demand() {
+        fn render(ev: &mut Evaluator, value: Word) -> String {
+            let mut out = Vec::new();
+            print_ambiguous(ev, value, 1, &mut out, &mut FxHashSet::default(), 0).unwrap();
+            String::from_utf8(out).unwrap()
+        }
+        for (mapper, input_after) in [("v: v", "{ a = 2; }"), ("v: 2", "{ a = <CODE>; }")] {
+            for nested in [false, true] {
+                parallel::try_run(2, Evaluator::new(), move |ev| {
+                    let expr = format!(
+                        "let s = {{ a = builtins.length [ 0 0 ]; }};
+                             m = builtins.mapAttrs (_: {mapper}) s;
+                             in [ m s (builtins.attrValues m) (m.a + 2) ]"
+                    );
+                    let top = ev.eval_string(&expr, b"/").unwrap().as_list().unwrap();
+                    let m = ev.force_cell(&top.cells()[0]).unwrap();
+                    let s = ev.force_cell(&top.cells()[1]).unwrap();
+                    let values = ev.force_cell(&top.cells()[2]).unwrap().as_list().unwrap();
+                    let demand = if nested {
+                        &top.cells()[3]
+                    } else {
+                        &values.cells()[0]
+                    };
+                    // Use the look-ahead scheduler through the exported alias or a
+                    // computation that reads the map. No OS timing assumptions.
+                    ahead(ev, 0..1, |_| demand);
+                    assert_eq!(render(ev, m), "{ a = <CODE>; }");
+                    assert_eq!(render(ev, s), "{ a = <CODE>; }");
+                    let result = ev.force_cell(demand).unwrap().imm_int_value();
+                    assert_eq!(result, if nested { 4 } else { 2 });
+                    assert_eq!(render(ev, m), "{ a = 2; }");
+                    assert_eq!(render(ev, s), input_after);
+                })
+                .unwrap();
+            }
+        }
     }
 }

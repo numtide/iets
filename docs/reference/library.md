@@ -26,7 +26,7 @@ because a word made up from bits would let a safe call read any address.
 | Environment settings | `Session::settings()`, `Session::load_settings(&opts)` (docs/reference/settings.md) |
 | Where messages go | `Session::log.write_to(Box<dyn Write + Send>)`, `write_to_stderr()` |
 | Arguments of one evaluation | `api::EvalArgs` (`EvalArgs::new()` for the defaults) |
-| What to evaluate | `api::Input::{Expr, File, Flake}`, `api::ArgKind` for `--arg` |
+| What to evaluate | `api::Input::{Expr, File, Flake}`, `api::ArgKind` for `--arg` (argument names in `EvalArgs::args` are bytes) |
 | Evaluate it | `api::evaluate(&mut Evaluator, EvalArgs) -> Result<Word, Box<Error>>` |
 | Run on worker threads | `parallel::try_run(workers, ev, f)`; `parallel::default_workers()` |
 | All of the above as one call | `api::run::Run`: `Run::new(&args)`, `Run::over(config, &args)` or `Run::on(config)`, then `cached`, `workers`, `hit`, and `go` or `eval` |

@@ -896,6 +896,8 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+    use std::str;
+
     use super::*;
     use crate::parallel;
 
@@ -950,6 +952,51 @@ mod tests {
         })
         .unwrap();
         assert_eq!(valid, [true; 3]);
+    }
+
+    #[test]
+    fn generated_drv_visibility_follows_demand_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        let producer = format!(
+            r#"(derivation {{ name = "visibility"; builder = "/bin/sh";
+                     system = "x86_64-linux"; nonce = "{name}"; }}).drvPath"#
+        );
+        let mut other = Evaluator::new();
+        let value = other.eval_string(&producer, b"/").unwrap();
+        let path = other
+            .force_string(value, Pos::NONE, "drvPath")
+            .unwrap()
+            .bytes;
+        let path = str::from_utf8(path).unwrap();
+        for producer_first in [false, true] {
+            let expr = format!(
+                r#"let consume = context: (derivation {{ name = "consumer"; system = "x86_64-linux";
+                    builder = "/bin/sh"; input = builtins.appendContext "a" {{ "{path}" = context; }};
+                }}).drvPath; probe = x: (builtins.tryEval (builtins.addErrorContext (throw "missing") x)).success;
+                in [ ({producer}) (builtins.pathExists "{path}") (probe (consume {{ allOutputs = true; }}))
+                     (probe (consume {{ outputs = [ "out" ]; }})) ]"#
+            );
+            let ev = eval::EvalConfig::new().demand_ordered_aterms().build();
+            let observed = parallel::try_run(2, ev, move |ev| {
+                let list = ev.eval_string(&expr, b"/").unwrap();
+                let cells = list.as_list().unwrap().cells();
+                if producer_first {
+                    for i in 1..cells.len() {
+                        ahead(ev, i..i + 1, |i| &cells[i]);
+                    }
+                    ev.force_cell(&cells[0]).unwrap();
+                } else {
+                    ahead(ev, 0..1, |i| &cells[i]);
+                }
+                cells[1..]
+                    .iter()
+                    .map(|cell| ev.force_cell(cell).unwrap() == Word::TRUE)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+            assert_eq!(observed, [producer_first; 3]);
+        }
     }
 
     #[test]

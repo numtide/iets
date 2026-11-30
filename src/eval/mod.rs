@@ -20,7 +20,7 @@ use std::{fs, io, mem};
 
 pub use error::{Error, ErrorKind, EvalResult, Pos};
 
-use crate::builtins::derivation::DrvState;
+use crate::builtins::derivation::{AtermMode, DrvState};
 use crate::builtins::{self, store_hooks};
 use crate::compile::cache::{self, IrCache};
 use crate::compile::ir::{
@@ -579,7 +579,7 @@ pub struct EvalConfig {
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
-    keep_aterm: bool,
+    aterms: AtermMode,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
     trace: bool,
@@ -597,7 +597,7 @@ impl Default for EvalConfig {
             search_path: Vec::new(),
             lints: Default::default(),
             ir_cache: None,
-            keep_aterm: true,
+            aterms: AtermMode::Retain,
             keep_site: true,
             dump_dir: None,
             trace: false,
@@ -694,7 +694,16 @@ impl EvalConfig {
     /// cache, `--dump-drvs` and `build`. Off for runs that only print
     /// paths: 331 MB on the outpaths chunk (docs/explanation/evaluation.md).
     pub fn keep_aterm(mut self, keep: bool) -> EvalConfig {
-        self.keep_aterm = keep;
+        self.aterms = if keep {
+            AtermMode::Retain
+        } else {
+            AtermMode::Discard
+        };
+        self
+    }
+
+    pub(crate) fn demand_ordered_aterms(mut self) -> EvalConfig {
+        self.aterms = AtermMode::DemandOrdered;
         self
     }
 
@@ -817,7 +826,7 @@ impl EvalConfig {
             lint_enabled: self.lints.enabled_anywhere(),
             lint_config: self.lints,
             lints: Default::default(),
-            drv: DrvState::new(self.keep_aterm, self.keep_site, self.dump_dir),
+            drv: DrvState::new(self.aterms, self.keep_site, self.dump_dir),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {

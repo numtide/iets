@@ -11,6 +11,7 @@ use super::word::{
 };
 use crate::compile::ir::{Ir, LambdaIr};
 use crate::eval::{self, Evaluator, Pos};
+use crate::store::path::strip_store_dir;
 use crate::syntax::symbol::{self, Sym};
 #[cfg(feature = "stats2")]
 use std::sync::atomic::{AtomicPtr, AtomicU8};
@@ -127,6 +128,10 @@ pub fn split_built(drv: &[u8]) -> (Vec<&[u8]>, &[u8]) {
     let mut names = Vec::new();
     let mut rest = drv;
     while let Some(i) = memchr::memchr(b'!', rest) {
+        // Only output layers use '!' as a separator. The store directory can contain it.
+        if strip_store_dir(rest).is_some_and(|tail| i < rest.len() - tail.len()) {
+            break;
+        }
         names.push(&rest[..i]);
         rest = &rest[i + 1..];
     }

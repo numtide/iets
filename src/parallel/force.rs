@@ -902,6 +902,38 @@ mod tests {
     }
 
     #[test]
+    fn an_error_context_cannot_cache_a_transient_store_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        let producer = format!(r#"builtins.toFile "context-probe" "{name}""#);
+        let mut reference = Evaluator::new();
+        let value = reference.eval_string(&producer, b"/").unwrap();
+        let path = reference
+            .force_string(value, Pos::NONE, "path")
+            .unwrap()
+            .bytes;
+        let path = String::from_utf8_lossy(path);
+        let expr = format!(
+            r#"[ ({producer})
+            (builtins.tryEval (builtins.addErrorContext (throw "missing") (builtins.readFile "{path}"))).success ]"#
+        );
+        let ev = eval::EvalConfig::new().pure(false).build();
+        let valid = parallel::try_run(2, ev, move |ev| {
+            let cells = ev
+                .eval_string(&expr, b"/")
+                .unwrap()
+                .as_list()
+                .unwrap()
+                .cells();
+            ahead(ev, 1..2, |i| &cells[i]);
+            ev.force_cell(&cells[0]).unwrap();
+            ev.force_cell(&cells[1]).unwrap() == Word::TRUE
+        })
+        .unwrap();
+        assert!(valid);
+    }
+
+    #[test]
     fn zero_batch_submits_no_work() {
         parallel::try_run(2, Evaluator::new(), |ev| {
             let list = ev.eval_string("[1 2 3 4]", b"/").unwrap();

@@ -365,9 +365,6 @@ pub(crate) fn ensure_gc_root(
     }
     worker::replace_symlink(out_path, root)
         .map_err(|e| CrateError::io(format!("cannot create {}", root.display()), e))?;
-    let root_s = root
-        .to_str()
-        .ok_or_else(|| CrateError::Usage("gc root path is not UTF-8".into()))?;
     let mut opened;
     let conn = match conn {
         Some(c) => c,
@@ -376,7 +373,7 @@ pub(crate) fn ensure_gc_root(
             &mut opened
         }
     };
-    conn.add_indirect_root(root_s, &mut |_| {})
+    conn.add_indirect_root(root, &mut |_| {})
 }
 
 /// What the `-env` build produced: the environment `get-env.sh` dumped, the output that

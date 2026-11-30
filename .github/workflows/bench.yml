@@ -57,7 +57,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: bench-${{ matrix.suite }}
-          retention-days: 1
+          overwrite: true
           path: |
             summary.md
             ab.json
@@ -77,11 +77,12 @@ jobs:
         env:
           MEASURE: ${{ needs.measure.result }}
         run: |
-          cat results/*/summary.md >> "$GITHUB_STEP_SUMMARY"
+          shopt -s globstar
+          cat results/**/summary.md >> "$GITHUB_STEP_SUMMARY"
           shopt -s nullglob
-          profiles=(results/*/target)
+          profiles=(results/**/target)
           if (( ${#profiles[@]} )); then mv "${profiles[@]}" .; fi
-          records=(results/*/ab.json)
+          records=(results/**/ab.json)
           if (( ${#records[@]} )); then jq -es 'add' "${records[@]}" > ab.json; fi
           test "$MEASURE" = success
           test -d target/gungraun
@@ -90,6 +91,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ab
+          overwrite: true
           if-no-files-found: error
           path: |
             ab.json

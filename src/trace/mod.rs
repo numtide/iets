@@ -100,8 +100,8 @@ pub enum Obs {
         follow: bool,
         size: u64,
         mtime_ns: i64,
-        /// Changes on every write, and no user program can set it: without
-        /// it a `cp -p` in place over a file of the same length is a hit.
+        /// A copy can preserve the mtime. Writes in the same filesystem
+        /// timestamp tick can also share this kernel-supplied change time.
         ctime_ns: i64,
         dev: u64,
         ino: u64,
@@ -365,6 +365,8 @@ fn next_readset() -> u64 {
 }
 
 struct Inner {
+    /// Sampled before the reads whose bytes this trace records.
+    stable_before: i64,
     obs: Mutex<Vec<Obs>>,
     readset: AtomicU64,
     uncacheable: AtomicBool,
@@ -385,6 +387,7 @@ impl Trace {
 
     pub fn enabled_in(store: Option<store::Store>) -> Trace {
         Trace(Some(Arc::new(Inner {
+            stable_before: stable_before(),
             obs: Mutex::new(Vec::new()),
             readset: AtomicU64::new(next_readset()),
             uncacheable: AtomicBool::new(false),
@@ -492,9 +495,7 @@ impl Trace {
 
     /// Record bytes provided by a caller that has already read the file.
     pub fn file(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8]) {
-        if self.is_on() {
-            self.record_bytes(path, meta, bytes, None);
-        }
+        self.record_bytes(path, meta, bytes, None);
     }
 
     fn record_bytes(
@@ -504,6 +505,7 @@ impl Trace {
         bytes: &[u8],
         stamp: Option<((u64, u64), i64)>,
     ) {
+        let Some(inner) = &self.0 else { return };
         // Streams such as procfs can change without updating their size or times.
         if bytes.len() as u64 != meta.len() {
             self.mark_uncacheable();
@@ -514,6 +516,7 @@ impl Trace {
                 sha256(bytes),
                 stamp,
                 true,
+                inner.stable_before,
             ));
         }
     }
@@ -745,17 +748,23 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
     if is_executable(st) { 0o100 } else { 0 }
 }
 
-/// An mtime this close to the present may share its timestamp with a write
-/// still to come: FAT counts in 2 s, and Windows may set it late. A future
-/// one comes from a clock ahead of ours, such as an NFS server's.
+/// Filesystems may timestamp distinct writes within two seconds identically.
 const RACY_NS: i64 = 2_000_000_000;
 
-/// Never an mtime a file has, so the next validation rehashes.
+/// A recorded mtime that requires validation by content.
 const UNTRUSTED_MTIME: i64 = i64::MIN;
+
+fn stable_before() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .map_or(i64::MIN, |now| now.saturating_sub(RACY_NS))
+}
 
 /// A caller-supplied digest must be verified before trusting the pathname.
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
-    stamped_file_obs(path, meta, hash, None, true)
+    stamped_file_obs(path, meta, hash, None, true, i64::MIN)
 }
 
 fn stamped_file_obs(
@@ -764,19 +773,18 @@ fn stamped_file_obs(
     hash: Digest32,
     stamp: Option<((u64, u64), i64)>,
     follow: bool,
+    stable_before: i64,
 ) -> Obs {
-    let mtime = mtime_ns(meta);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i64);
-    // Without a read handle the digest must be verified on reuse.
-    let racy = stamp.is_none() || mtime > now.saturating_sub(RACY_NS);
     let ((dev, ino), ctime) = stamp.unwrap_or_default();
+    let mtime = mtime_ns(meta);
+    // A writer can restore mtime. A recent ctime can still match another
+    // write in the same tick, even if a slow read has since finished.
+    let trusted = ctime != 0 && mtime.max(ctime) < stable_before;
     Obs::File {
         path: path.to_vec(),
         follow,
         size: meta.len(),
-        mtime_ns: if racy { UNTRUSTED_MTIME } else { mtime },
+        mtime_ns: if trusted { mtime } else { UNTRUSTED_MTIME },
         ctime_ns: ctime,
         dev,
         ino,

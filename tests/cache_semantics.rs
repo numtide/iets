@@ -48,8 +48,7 @@ impl Work {
         self.path(rel).to_str().unwrap().to_string()
     }
 
-    /// Each write gets an mtime of its own, long past, so the cache trusts
-    /// the stat of every file and counts only the rehashes a test causes.
+    /// Give each write a distinct, old mtime. Its ctime still records the update.
     fn write(&self, rel: &str, text: &str) -> String {
         static CLOCK: AtomicU64 = AtomicU64::new(1_000_000_000);
         let p = self.path(rel);
@@ -409,18 +408,11 @@ fn hits_and_misses(work: Work) {
     }
 
     touch(946_684_800, &[&lib]);
-    let r = work.eval(&main);
-    assert!(
-        r.status.contains("cache: hit") && r.status.contains(" 1 rehashed"),
-        "{}",
-        r.status
-    );
-    let r = work.eval(&main);
-    assert!(
-        r.status.contains("cache: hit") && r.status.contains(" 0 rehashed"),
-        "{}",
-        r.status
-    );
+    for _ in 0..2 {
+        let hit = work.eval(&main);
+        assert!(hit.status.contains("cache: hit"), "{}", hit.status);
+        assert!(hit.out.contains("a = 43"));
+    }
 
     work.write("src/dir/two", "y\n");
     let r = work.eval(&main);

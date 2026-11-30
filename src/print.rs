@@ -182,7 +182,7 @@ fn print_value<const MODERN: bool>(
             } else {
                 out.extend_from_slice(b"<CODE>");
             }
-        } else if w.thunk_unforced(st) || w.thunk_speculated(st) {
+        } else if w.thunk_unforced(st) || w.thunk_speculated(st) || st.failed_index().is_some() {
             out.extend_from_slice(b"<CODE>");
         } else {
             return print_value::<MODERN>(ev, w.thunk_value(), cell, out, seen, depth);
@@ -453,10 +453,15 @@ fn print_json_inner(
 ) -> EvalResult<()> {
     let mut w = if strict { ev.force(w)? } else { w };
     while w.is_thunk() {
-        if w.thunk_state_cell().get() != Word::EMPTY {
+        let state = w.thunk_state_cell().get();
+        if state != Word::EMPTY {
             return Err(Error::boxed(
                 ErrorKind::Type,
-                "cannot convert a thunk to JSON",
+                if state.failed_index().is_some() {
+                    "cannot convert an error to JSON"
+                } else {
+                    "cannot convert a thunk to JSON"
+                },
                 pos,
             ));
         }
@@ -548,8 +553,33 @@ fn print_json_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_g, json_float};
+    use super::{format_g, json_float, print_ambiguous, print_json};
+    use crate::eval::{Evaluator, Pos};
     use rstest::rstest;
+
+    #[test]
+    fn lazy_printers_render_a_saved_failure_in_their_own_formats() {
+        let mut ev = Evaluator::new();
+        let value = ev
+            .eval_string(
+                r#"let x = throw "body"; in builtins.seq (builtins.tryEval x) [ x ]"#,
+                b"/",
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        print_ambiguous(&mut ev, value, 1, &mut out, &mut Default::default(), 0).unwrap();
+        assert_eq!(out, b"[ <CODE> ]");
+        let err = print_json(
+            &mut ev,
+            value,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            false,
+            Pos::NONE,
+        )
+        .unwrap_err();
+        assert_eq!(err.msg, "cannot convert an error to JSON");
+    }
 
     #[rstest]
     #[case(1e23, "9.999999999999999e+22")]

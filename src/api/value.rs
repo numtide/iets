@@ -331,6 +331,9 @@ impl<'e> Eval<'e> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::{ErrorKind, EvalConfig};
+    use crate::sys::path_to_internal;
+    use std::fs;
 
     fn eval<R>(src: &str, f: impl for<'e> FnOnce(&mut Eval<'e>, Value<'e>) -> R) -> R {
         let mut ev = Evaluator::new();
@@ -465,6 +468,29 @@ mod tests {
             names.sort();
             assert_eq!(names, vec![&b"a"[..], &b"b"[..]]);
         });
+    }
+
+    #[test]
+    fn a_failed_demand_survives_a_host_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut evaluator = EvalConfig::default().pure(false).build();
+        let mut e = Eval::new(&mut evaluator);
+        let root = e.eval_expr(
+            b"let x = builtins.readFile ./input; in { first = x; again = x; fresh = builtins.readFile ./input; }",
+            &path_to_internal(dir.path()),
+        ).unwrap();
+        let first = e.attr(root, b"first").unwrap().unwrap();
+        let error = e.force(first).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Io);
+        fs::write(dir.path().join("input"), "now present").unwrap();
+        let again = e.attr(root, b"again").unwrap().unwrap();
+        let second = e.force(again).unwrap_err();
+        assert_eq!((error.kind, error.msg), (second.kind, second.msg));
+        let fresh = e.attr(root, b"fresh").unwrap().unwrap();
+        assert_eq!(
+            e.force(fresh).unwrap().as_bytes(),
+            Some(&b"now present"[..])
+        );
     }
 
     #[test]

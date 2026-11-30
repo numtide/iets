@@ -70,24 +70,41 @@ pub fn peak_rss_mb() -> u64 {
 pub fn run_worker(
     ev: &mut Evaluator,
     root: Word,
-    mut inst: Option<Instantiator>,
+    inst: Option<Instantiator>,
     max_memory_mb: u64,
     out: &Out,
 ) -> Result<()> {
+    let restart = serve_commands(ev, root, inst.as_ref(), max_memory_mb, out);
+    if let Some(inst) = inst
+        && let Err(e) = inst.finish()
+    {
+        if restart.is_ok() {
+            return Err(e);
+        }
+        e.report();
+    }
+    if restart? {
+        write_out(out, MSG_RESTART.as_bytes());
+    }
+    Ok(())
+}
+
+fn serve_commands(
+    ev: &mut Evaluator,
+    root: Word,
+    inst: Option<&Instantiator>,
+    max_memory_mb: u64,
+    out: &Out,
+) -> Result<bool> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let opts = ev.session().jobs.config().opts;
-    let flush = |inst: &mut Option<Instantiator>| -> Result<()> {
-        if let Some(i) = inst.take() {
-            i.finish()?;
-        }
-        Ok(())
-    };
     loop {
         write_out(out, MSG_NEXT.as_bytes());
-        let Some(Ok(cmd)) = lines.next() else {
+        let Some(cmd) = lines.next() else {
             break;
         };
+        let cmd = cmd.map_err(|e| Error::io("reading worker command", e))?;
         if cmd == MSG_EXIT {
             break;
         }
@@ -115,7 +132,7 @@ pub fn run_worker(
                 Ok(Node::Job(mut job)) => {
                     job.extra.insert("stats".into(), stats);
                     let line = Line::Job(job);
-                    match &inst {
+                    match inst {
                         Some(i) => i.push(line),
                         None => write_out(out, &line.render()),
                     }
@@ -158,12 +175,10 @@ pub fn run_worker(
         };
         write_out(out, &response);
         if peak_rss_mb() > max_memory_mb {
-            flush(&mut inst)?;
-            write_out(out, MSG_RESTART.as_bytes());
-            return Ok(());
+            return Ok(true);
         }
     }
-    flush(&mut inst)
+    Ok(false)
 }
 
 pub type Sink = Arc<Mutex<Box<dyn FnMut(Line) + Send>>>;

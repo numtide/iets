@@ -803,7 +803,7 @@ pub fn fetch_file(
         Some(expected) => {
             let sp = treestore::file_path(name, expected).map_err(|e| fail(e.to_string()))?;
             ev.known.lock().entry(sp.clone()).or_default();
-            if valid_in_store(ev, &sp, IngestionMethod::Flat, expected) {
+            if valid_expected(ev, &sp, IngestionMethod::Flat, expected) {
                 return Ok(sp);
             }
             if let Some(entry) = treestore::get(sp.base_name()) {

@@ -225,8 +225,7 @@ fn complete_attr_path(ev: &mut Evaluator, root: Word, args: Word, prefix: &str) 
         } else {
             find_along_attr_path(ev, root, dir, args)?
         };
-        let v = ev.auto_call(v, args)?;
-        Ok(ev.force(v)?.as_attrs())
+        Ok(ev.auto_call(v, args)?.as_attrs())
     };
     let Ok(Some(attrs)) = walk(ev) else {
         return Vec::new();
@@ -255,7 +254,6 @@ pub fn find_along_attr_path(
         .map_err(|e| Error::boxed(ErrorKind::Parse, e.to_string(), Pos::NONE))?;
     for attr in path {
         v = ev.auto_call(v, args)?;
-        v = ev.force(v)?;
         match attr.parse::<u32>() {
             Ok(idx) => {
                 let Some(l) = v.as_list() else {
@@ -491,7 +489,6 @@ pub fn get_drvs_at(
     attr: &str,
 ) -> EvalResult<()> {
     let v = ev.auto_call(v, args)?;
-    let v = ev.force(v)?;
     if one_derivation(ev, v, out, seen, attr)? {
         return Ok(());
     }

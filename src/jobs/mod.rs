@@ -314,7 +314,6 @@ fn is_index(name: &str) -> bool {
 pub fn node(ev: &mut Evaluator, w: Word, path: &[String], hash: u64) -> EvalResult<Node> {
     let cfg = ev.session().jobs.config();
     let v = ev.auto_call(w, cfg.auto_args)?;
-    let v = ev.force(v)?;
     let Some(attrs) = v.as_attrs() else {
         return Ok(Node::Skip);
     };
@@ -349,7 +348,6 @@ pub fn find_along_attr_path(ev: &mut Evaluator, root: Word, path: &[String]) -> 
     let mut v = root;
     for (i, name) in path.iter().enumerate() {
         v = ev.auto_call(v, cfg.auto_args)?;
-        v = ev.force(v)?;
         let selection = fmt::from_fn(|f| f.write_str(&attr_join(&path[..=i])));
         if is_index(name) && v.as_attrs().is_none() {
             let Some(l) = v.as_list() else {

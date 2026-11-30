@@ -8,9 +8,9 @@
 use crate::sys::{self, OsStrExt};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::{fs, iter, str, thread};
 
 use super::{Commit, Entry, Scm, Snapshot};
@@ -64,8 +64,13 @@ fn git_in(root: &Path) -> Command {
 
 /// `git ARGS` in `root` with `stdin` as its input; the exit status and the
 /// output. No observation.
-fn piped(root: &Path, args: &[&str], stdin: Vec<u8>) -> Result<(i32, Vec<u8>), String> {
-    let fail = |e: String| {
+fn piped<T>(
+    root: &Path,
+    args: &[&str],
+    stdin: Vec<u8>,
+    read: impl FnOnce(ChildStdout) -> io::Result<T>,
+) -> Result<(i32, T), String> {
+    let fail = |e: io::Error| {
         format!(
             "iets: `git {}` failed in '{}': {e}",
             args[0],
@@ -79,12 +84,16 @@ fn piped(root: &Path, args: &[&str], stdin: Vec<u8>) -> Result<(i32, Vec<u8>), S
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| fail(e.to_string()))?;
+        .map_err(fail)?;
     let mut input = child.stdin.take().expect("piped");
     let writer = thread::spawn(move || input.write_all(&stdin));
-    let out = child.wait_with_output().map_err(|e| fail(e.to_string()))?;
+    let out = read(child.stdout.take().expect("piped"));
+    let status = child.wait();
     let _ = writer.join();
-    Ok((out.status.code().unwrap_or(-1), out.stdout))
+    Ok((
+        status.map_err(fail)?.code().unwrap_or(-1),
+        out.map_err(fail)?,
+    ))
 }
 
 /// A file that changes an answer and that git tracks nowhere: its bytes, or
@@ -142,7 +151,11 @@ pub(crate) fn attribute_paths(
         stdin.push(0);
     }
     let args = ["-c", &config, "check-attr", source, "-z", "--stdin", attr.0];
-    let (status, out) = piped(root, &args, stdin)?;
+    let (status, out) = piped(root, &args, stdin, |mut pipe| {
+        let mut out = Vec::new();
+        pipe.read_to_end(&mut out)?;
+        Ok(out)
+    })?;
     if status != 0 {
         return Ok(None);
     }
@@ -237,6 +250,30 @@ fn is_bare(root: &Path) -> bool {
     !root.join(".git").exists() && root.join("HEAD").is_file()
 }
 
+/// Reads exactly the requested batch frames directly into their owning buffers.
+fn read_blobs(out: &mut impl BufRead, count: usize) -> io::Result<Option<Vec<Vec<u8>>>> {
+    let mut header = Vec::new();
+    let mut blobs = Vec::with_capacity(count);
+    for _ in 0..count {
+        header.clear();
+        out.read_until(b'\n', &mut header)?;
+        let Some(size) = header
+            .strip_suffix(b"\n")
+            .and_then(|h| h.rsplit(|&b| b == b' ').next())
+            .and_then(|s| str::from_utf8(s).ok()?.parse::<usize>().ok())
+        else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::with_capacity(size.min(64 << 10));
+        out.by_ref().take(size as u64).read_to_end(&mut bytes)?;
+        if bytes.len() != size || out.by_ref().bytes().next().transpose()? != Some(b'\n') {
+            return Ok(None);
+        }
+        blobs.push(bytes);
+    }
+    Ok(Some(blobs))
+}
+
 /// The bytes of each blob in `oids`, in order, read by several `git cat-file
 /// --batch` at once: inflating them is the cost, and it is per blob.
 fn cat_blobs(root: &Path, oids: &[&[u8]]) -> Result<Option<Vec<Vec<u8>>>, String> {
@@ -249,25 +286,11 @@ fn cat_blobs(root: &Path, oids: &[&[u8]]) -> Result<Option<Vec<Vec<u8>>>, String
             stdin.extend_from_slice(oid);
             stdin.push(b'\n');
         }
-        let (status, out) = piped(root, &["cat-file", "--batch"], stdin)?;
-        if status != 0 {
-            return Ok(None);
-        }
-        let mut out = &out[..];
-        let mut blobs = Vec::with_capacity(chunk.len());
-        for _ in chunk {
-            let Some(nl) = out.iter().position(|&b| b == b'\n') else {
-                return Ok(None);
-            };
-            let size = out[..nl].rsplit(|&b| b == b' ').next();
-            let size = size.and_then(|s| str::from_utf8(s).ok()?.parse::<usize>().ok());
-            let Some(size) = size.filter(|s| nl + 1 + s < out.len()) else {
-                return Ok(None);
-            };
-            blobs.push(out[nl + 1..nl + 1 + size].to_vec());
-            out = &out[nl + 2 + size..];
-        }
-        Ok(Some(blobs))
+        let (status, blobs) = piped(root, &["cat-file", "--batch"], stdin, |pipe| {
+            let mut out = BufReader::new(pipe);
+            read_blobs(&mut out, chunk.len())
+        })?;
+        Ok(if status == 0 { blobs } else { None })
     };
     let parts: Vec<_> = thread::scope(|s| {
         let handles: Vec<_> = oids.chunks(per).map(|c| s.spawn(move || read(c))).collect();
@@ -681,6 +704,24 @@ mod tests {
 
     #[cfg(unix)]
     use crate::sys::fs::make_executable;
+
+    #[test]
+    fn batch_frames_keep_binary_bytes_and_reject_incomplete_blobs() {
+        let mut ok = &b"aa blob 3\n\0\nX\nbb blob 0\n\n"[..];
+        assert_eq!(
+            read_blobs(&mut ok, 2).unwrap(),
+            Some(vec![b"\0\nX".to_vec(), vec![]])
+        );
+        for mut broken in [
+            &b"aa missing\n"[..],
+            b"aa blob 3\nXY",
+            b"aa blob 3\nXYZ",
+            b"aa blob 3\nXYZ!",
+            b"aa blob 0",
+        ] {
+            assert_eq!(read_blobs(&mut broken, 1).unwrap(), None);
+        }
+    }
 
     /// A repository's config may name programs; reading it runs none.
     #[cfg(unix)]

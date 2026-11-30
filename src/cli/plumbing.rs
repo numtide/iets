@@ -25,7 +25,7 @@ use crate::remote::worker::{self, Transport};
 use crate::runtime::Word;
 use crate::store::drv;
 use crate::store::hash::HashAlgo;
-use crate::store::path::StorePath;
+use crate::store::path::{StorePath, store_dir};
 
 pub const HELP: &str = "\
 usage: iets plumbing OP [FLAGS] ...
@@ -331,11 +331,15 @@ fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>, wanted: &[String])
         }
     }
     for a in args {
-        let (drv, output) = match a.split_once('!') {
-            Some((d, o)) => (d, Some(o)),
-            None => (a.as_str(), None),
-        };
-        add(drv, output);
+        let tail = a
+            .strip_prefix(store_dir())
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or(a);
+        if let Some((_, output)) = tail.split_once('!') {
+            add(&a[..a.len() - output.len() - 1], Some(output));
+        } else {
+            add(a, None);
+        }
     }
     if found.is_empty() {
         arg_error("nothing to do: give DRV... or --roots -")

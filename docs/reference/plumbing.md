@@ -126,6 +126,7 @@ is set. It always walks a list.
 | `roots[].output` | the output name, or `null` when the value named the derivation and not one output |
 | `roots[].attr` | the attribute path the walk reached the derivation by, or `null` |
 | `drvDir` | with `--dump-drvs DIR` only: `DIR` |
+| `drvDirEncoded` | when absent or false, read `drvDir` literally. When true (a non-UTF-8 directory), U+10FF80 through U+10FFFF encode bytes 0x80 through 0xff. A literal character in that range is encoded one UTF-8 byte at a time. |
 
 Exit: 0; 1 on an evaluation error; 2 on a usage error.
 

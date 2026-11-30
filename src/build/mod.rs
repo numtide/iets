@@ -27,7 +27,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, Builder, JoinHandle};
@@ -484,7 +484,7 @@ impl Dispatcher {
 
     /// `nix build`'s outputs and out-links, on the local daemon whatever the
     /// builder is.
-    pub fn out_links(&mut self, links: &[(String, Option<String>)]) -> Result<()> {
+    pub fn out_links(&mut self, links: &[(String, Option<PathBuf>)]) -> Result<()> {
         self.backend.out_links(links)
     }
 
@@ -834,7 +834,7 @@ mod tests {
             Ok(())
         }
 
-        fn out_links(&mut self, _links: &[(String, Option<String>)]) -> Result<()> {
+        fn out_links(&mut self, _links: &[(String, Option<PathBuf>)]) -> Result<()> {
             Ok(())
         }
 
@@ -1038,7 +1038,7 @@ mod tests {
             Ok(())
         }
 
-        fn out_links(&mut self, _links: &[(String, Option<String>)]) -> Result<()> {
+        fn out_links(&mut self, _links: &[(String, Option<PathBuf>)]) -> Result<()> {
             Ok(())
         }
 

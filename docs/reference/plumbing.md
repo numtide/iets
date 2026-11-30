@@ -230,6 +230,8 @@ iets plumbing build [--builder URL] [--out NAME]... [--fetch-to DIR]
 | `outcomes[].logTail` | the last lines of the failed build's log; `[]` on success |
 | `gcRoots` | with `--gc-root DIR` only: the links that were made |
 
+On Unix, `gcRoots` preserves non-UTF-8 path bytes in JSON. A byte `b` outside a valid UTF-8 sequence is represented by U+10FF00 + `b`. Literal characters U+10FF80 through U+10FFFF use the same encoding for each of their UTF-8 bytes.
+
 Build progress goes to stderr, and under `--log-format internal-json`
 activity records carry it instead (`docs/reference/errors.md`). A hash
 mismatch has no field of its own: it is a failure with the daemon's status

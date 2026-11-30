@@ -475,7 +475,7 @@ fn build_roots(
 
 /// `nix build`'s names (`createOutLinks`): `PREFIX`, `PREFIX-1`, ... per
 /// root, and `-OUTPUT` after it for an output other than `out`.
-fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<String>)> {
+fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<PathBuf>)> {
     let cwd = api::cwd();
     let mut links = Vec::new();
     for (i, o) in outcomes.iter().enumerate() {
@@ -488,7 +488,7 @@ fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<String>)
                 link.push_str(&format!("-{name}"));
             }
             let link = api::abs_pathbuf(&link, &cwd);
-            links.push((path.clone(), Some(link.display().to_string())));
+            links.push((path.clone(), Some(link)));
         }
     }
     links
@@ -634,11 +634,11 @@ mod tests {
             outcome(true, false, &["out"]),
             outcome(true, false, &["dev", "out"]),
         ];
-        let names: Vec<String> = out_links("/r/result", &roots)
+        let names: Vec<PathBuf> = out_links("/r/result", &roots)
             .into_iter()
             .map(|(_, l)| l.unwrap())
             .collect();
-        let native = |p: &str| sys::path_from_internal(p.as_bytes()).display().to_string();
+        let native = |p: &str| sys::path_from_internal(p.as_bytes());
         assert_eq!(
             names,
             [

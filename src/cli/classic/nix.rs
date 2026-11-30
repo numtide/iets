@@ -17,7 +17,7 @@ use crate::api::build::{self, Dispatch, Root};
 use crate::api::{self, flake, installable};
 use crate::build::render::Style;
 use crate::cli::{
-    self, EvalArgs, Input, Outcome, Run, abs_path, auto_args, cwd, devenv, render, report, search,
+    self, EvalArgs, Input, Outcome, Run, auto_args, cwd, devenv, render, report, search,
 };
 use crate::eval::{Error, ErrorKind, EvalConfig, EvalResult, Evaluator, Pos};
 use crate::provenance::Provenance;
@@ -572,7 +572,7 @@ fn realise(
 
     let cwd = cwd();
     let mut out = String::new();
-    let mut links: Vec<(String, Option<String>)> = Vec::new();
+    let mut links = Vec::new();
     let mut kept: Vec<(String, String)> = Vec::new();
     let mut at = 0;
     for (i, t) in targets.iter().enumerate() {
@@ -595,7 +595,7 @@ fn realise(
                     link.push('-');
                     link.push_str(output);
                 }
-                let link = String::from_utf8_lossy(&abs_path(&link, &cwd)).into_owned();
+                let link = api::abs_pathbuf(&link, &cwd);
                 links.push((path.clone(), Some(link)));
             }
             if n.print_out_paths {

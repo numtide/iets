@@ -40,11 +40,7 @@ struct MissingOutputs {
 
 /// Deterministic output order: by name, then full path.
 fn sort_paths(paths: &mut [StorePath]) {
-    paths.sort_by(|a, b| {
-        a.name()
-            .cmp(b.name())
-            .then_with(|| a.to_string().cmp(&b.to_string()))
-    });
+    paths.sort_by(|a, b| a.name().cmp(b.name()).then_with(|| a.cmp(b)));
 }
 
 impl Resolver {
@@ -108,8 +104,8 @@ impl Resolver {
                 .query_valid_paths(&paths, &mut |_| {})?
                 .into_iter()
                 .collect();
-            for p in batch {
-                let is = valid.contains(&p.to_string());
+            for (p, path) in batch.into_iter().zip(paths) {
+                let is = valid.contains(&path);
                 self.valid.insert(p, is);
             }
         }
@@ -125,8 +121,8 @@ impl Resolver {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        for p in batch {
-            let has = infos.contains(&p.to_string());
+        for (p, path) in batch.into_iter().zip(paths) {
+            let has = infos.contains(&path);
             self.probe.insert(p, has);
         }
         Ok(())
@@ -275,7 +271,7 @@ impl Resolver {
             }
         }
         let mut t = Traversal::default();
-        self.visit_drv(&mut t, &job.drv_path.clone(), &BTreeSet::new())?;
+        self.visit_drv(&mut t, &job.drv_path, &BTreeSet::new())?;
         if !self.attempt_complete {
             return Ok(false);
         }

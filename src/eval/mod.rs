@@ -1350,18 +1350,35 @@ impl Evaluator {
             return Ok(w);
         }
         let v = self.force_thunk(w)?;
-        if self.par.is_main {
+        // Nested equality observes the identity of the slot that produced a
+        // function. Its thunk already memoizes the result of forcing it.
+        if self.par.is_main && !v.is_function() {
             cell.set(v);
         }
         Ok(v)
     }
 
+    #[inline]
     fn force_thunk(&mut self, w: Word) -> EvalResult<Word> {
-        if self.par.on {
-            return parallel::force_thunk(self, w); // parallel: claim protocol
-        }
         let state = w.thunk_state_cell();
         let st = state.get();
+        // Function-producing cells keep their origin after demand. Read an
+        // ordinary completed thunk without re-entering either force protocol.
+        if st == Word::EMPTY {
+            return Ok(w.thunk_value(st));
+        }
+        self.force_thunk_from_state(w, state, st)
+    }
+
+    fn force_thunk_from_state(
+        &mut self,
+        w: Word,
+        state: &'static Cell,
+        st: Word,
+    ) -> EvalResult<Word> {
+        if self.par.on {
+            return parallel::force::force_from_state(self, w, state, st);
+        }
         if st.is_blackhole() {
             bail!(
                 ErrorKind::InfiniteRecursion,
@@ -1370,11 +1387,14 @@ impl Evaluator {
             );
         }
         if !w.thunk_unforced(st) {
-            if st == Word::SPECULATED_FX {
-                state.set(Word::EMPTY);
-                parallel::force::release(self, state);
+            // A retained value may come from an earlier parallel run.
+            if w.thunk_speculated(st) {
+                state.set(w.demanded_state(st));
+                if st == Word::SPECULATED_FX {
+                    parallel::force::release(self, state);
+                }
             }
-            return Ok(w.thunk_value());
+            return Ok(w.thunk_value(st));
         }
         state.set(Word::BLACKHOLE);
         #[cfg(feature = "stats2")]

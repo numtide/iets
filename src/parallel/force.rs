@@ -206,13 +206,21 @@ pub fn bail_requested(ev: &Evaluator) -> bool {
 #[inline]
 pub fn force_thunk(ev: &mut Evaluator, w: Word) -> EvalResult<Word> {
     let cell = w.thunk_state_cell();
-    // Acquire pairs with the publish that released the value cell.
-    let st = cell.get();
+    force_from_state(ev, w, cell, cell.get())
+}
+
+#[inline]
+pub(crate) fn force_from_state(
+    ev: &mut Evaluator,
+    w: Word,
+    cell: &'static Cell,
+    st: Word,
+) -> EvalResult<Word> {
     if !st.is_blackhole() && !w.thunk_unforced(st) {
         if w.thunk_speculated(st) {
-            read_speculated(ev, cell, st);
+            read_speculated(ev, w, cell, st);
         }
-        return Ok(w.thunk_value());
+        return Ok(w.thunk_value(st));
     }
     claim_and_run(ev, w, cell)
 }
@@ -223,9 +231,9 @@ pub fn force_thunk(ev: &mut Evaluator, w: Word) -> EvalResult<Word> {
 /// forcing read it, so its effects come out where the demand path would
 /// have run them.
 #[inline]
-fn read_speculated(ev: &mut Evaluator, cell: &Cell, st: Word) {
+fn read_speculated(ev: &mut Evaluator, w: Word, cell: &Cell, st: Word) {
     if ev.par.is_main {
-        cell.set(Word::EMPTY);
+        cell.set(w.demanded_state(st));
         if st == Word::SPECULATED_FX {
             release(ev, cell);
         }
@@ -256,9 +264,9 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
             Claim::Won(p) => break p,
             Claim::Value(st) => {
                 if w.thunk_speculated(st) {
-                    read_speculated(ev, cell, st);
+                    read_speculated(ev, w, cell, st);
                 }
-                return Ok(w.thunk_value());
+                return Ok(w.thunk_value(st));
             }
             Claim::Mine => {
                 return Err(Error::boxed(
@@ -301,16 +309,17 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
     match r {
         Ok(v) => {
             debug_assert!(!v.is_thunk());
+            // An effectful packed function cannot be recomputed while a
+            // speculative caller memoizes comparisons involving its identity.
+            if ev.par.fx.0.len() > mark && w.thunk_kind() == Kind::ThunkMap && v.is_function() {
+                ev.par.cancelled = true;
+            }
             if ev.par.cancelled {
-                // Bailed (or hit an effect) somewhere below: transient.
                 ev.par.fx.0.truncate(mark);
                 thunk::publish(unsafe { slot_mut(ev) }, cell, payload);
                 Err(cancelled())
-            } else if ev.par.fx.0.len() > mark && w.thunk_kind() == Kind::ThunkMap {
-                // the value of a `mapAttrs` entry goes into the set's own
-                // cell, where a read takes it without its effects: the
-                // entry stays unforced, and the thunk that forced it
-                // carries them
+            } else if w.thunk_kind() == Kind::ThunkMap && ev.par.fx.0.len() > mark {
+                // Publishing into the map entry would expose pending effects.
                 if ev.par.frames == 0 {
                     ev.par.fx.0.truncate(mark);
                 }
@@ -508,11 +517,11 @@ pub fn take_cell(ev: &mut Evaluator, c: &Cell) -> CellState {
     if w.thunk_unforced(s) {
         return CellState::Unclaimed;
     }
-    let v = w.thunk_value();
+    let v = w.thunk_value(s);
     if w.thunk_speculated(s) {
-        read_speculated(ev, st, s);
+        read_speculated(ev, w, st, s);
     }
-    if ev.par.is_main {
+    if ev.par.is_main && !v.is_function() {
         c.set(v);
     }
     CellState::Ready(v)
@@ -530,7 +539,7 @@ fn cell_state(cell: &Cell) -> CellState {
     } else if w.thunk_unforced(st) {
         CellState::Unclaimed
     } else {
-        CellState::Ready(w.thunk_value())
+        CellState::Ready(w.thunk_value(st))
     }
 }
 

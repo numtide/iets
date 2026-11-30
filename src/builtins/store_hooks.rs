@@ -764,6 +764,7 @@ pub fn copy_path_to_store(
     path: &'static [u8],
     pos: Pos,
 ) -> EvalResult<&'static [u8]> {
+    ev.require_writable_store_demand()?;
     if let Some(sp) = ev.src_to_store.get(path) {
         return Ok(sp);
     }

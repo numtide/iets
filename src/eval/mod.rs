@@ -28,6 +28,7 @@ use crate::compile::ir::{
     AttrElemIr, AttrsIr, BindIr, BindScope, Ir, IrRef, LambdaIr, LetIr, ParamIr, SelectIr,
 };
 use crate::compile::{self, Compiler, Globals};
+use crate::error::Result as StoreResult;
 use crate::events::{self, Field, Group};
 use crate::lint::allow::Allows;
 use crate::lint::coerce::{or_non_attrs, read_through_copy};
@@ -318,6 +319,8 @@ pub struct WellKnown {
     pub prefix: Sym,
 }
 
+pub(crate) type EnsurePath = Arc<dyn Fn(&Evaluator, &StorePath) -> StoreResult<()> + Send + Sync>;
+
 /// Clone gives a fiber its own evaluator: shared tables by handle, a
 /// fresh arena, private counters (see docs/explanation/evaluation.md).
 #[derive(Clone)]
@@ -393,6 +396,7 @@ pub struct Evaluator {
     /// The eval store, opened on the first flake input that is missing from it
     /// (`crate::source`).
     pub store: LazyStore,
+    pub(crate) ensure_context_path: Option<EnsurePath>,
     /// `==` by Nix's exact rules, not by the shortcut that two equal forced
     /// values are equal. Only the eval fuzz target turns it on, to tell that
     /// known divergence from others (docs/reference/divergences.md).
@@ -625,6 +629,7 @@ pub struct EvalConfig {
     builds: bool,
     builder: realise::Builder,
     builder_options: Option<Options>,
+    pub(crate) ensure_context_path: Option<EnsurePath>,
 }
 
 impl Default for EvalConfig {
@@ -650,6 +655,7 @@ impl Default for EvalConfig {
             builds: false,
             builder: realise::Builder::Configured,
             builder_options: None,
+            ensure_context_path: None,
         }
     }
 }
@@ -984,6 +990,7 @@ impl EvalConfig {
             },
             ir_cache: self.ir_cache,
             store: Default::default(),
+            ensure_context_path: self.ensure_context_path,
             nix_eq: false,
             pure: self.pure,
             restrict_eval: self.restrict_eval,
@@ -1017,6 +1024,15 @@ fn under(path: &[u8], root: &[u8]) -> bool {
 }
 
 impl Evaluator {
+    /// A writable classic command can publish a staged path to the daemon while
+    /// evaluating a later context. Such producers must be selected in demand order.
+    pub(crate) fn require_writable_store_demand(&mut self) -> EvalResult<()> {
+        if self.ensure_context_path.is_some() {
+            parallel::force::require_demand(self)?;
+        }
+        Ok(())
+    }
+
     pub fn new() -> Evaluator {
         EvalConfig::new().build()
     }

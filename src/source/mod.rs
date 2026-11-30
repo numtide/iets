@@ -31,7 +31,7 @@ pub use lock::Lock;
 pub use remote::LazyStore;
 pub(crate) use remote::{
     Validity, ensure_readable, fetch_file, local_daemon, nix_conf, recheck_fixed_output,
-    store_commit, valid_in_store,
+    store_commit, valid_expected,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

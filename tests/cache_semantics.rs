@@ -634,6 +634,54 @@ fn a_pure_run_never_reads_an_impure_entry(work: Work) {
 }
 
 #[rstest]
+fn a_store_path_appearing_can_skip_a_failing_filter(work: Work) {
+    work.write("payload/k", "aa");
+    let hash = iets::store::nar::nar_hash(&work.path("payload")).unwrap();
+    let query = work.write(
+        "query.nix",
+        &format!(
+            r#"(builtins.tryEval (builtins.path {{
+                path = ./payload; name = "payload"; sha256 = "{}";
+                filter = _: _: throw "reject";
+            }})).success"#,
+            hash.to_sri()
+        ),
+    );
+    let store = work.s("store");
+    fs::create_dir(&store).unwrap();
+    let env = [
+        ("NIX_STORE_DIR", store.as_str()),
+        ("NIX_CONFIG", "store = local"),
+    ];
+    let args = ["-f", &query];
+    assert_eq!(work.eval_with(&env, &args).out, "false");
+    let hit = work.eval_with(&env, &args);
+    assert!(hit.status.contains("cache: hit"), "{}", hit.status);
+
+    // With no daemon, native checks the bytes at the fixed-output name.
+    let path_query = work.write(
+        "name.nix",
+        r#"builtins.path { path = ./payload; name = "payload"; }"#,
+    );
+    let name = work.eval_with(&env, &["--no-cache", "--raw", "-f", &path_query]);
+    assert_eq!(name.rc, 0);
+    let output = Path::new(&name.out);
+    assert_eq!(output.parent(), Some(Path::new(&store)));
+    symlink(output, output).unwrap();
+    let inaccessible = work.eval_with(&env, &args);
+    assert_eq!(inaccessible.out, "false");
+    assert!(!inaccessible.status.contains("cache: hit"));
+    assert!(!inaccessible.status.contains("cache: wrote"));
+    fs::remove_file(output).unwrap();
+
+    fs::create_dir(output).unwrap();
+    fs::copy(work.path("payload/k"), output.join("k")).unwrap();
+    assert_eq!(work.eval_with(&env, &args).out, "true");
+    fs::write(output.join("k"), "other bytes").unwrap();
+    assert_eq!(work.eval_with(&env, &args).out, "false");
+}
+
+#[rstest]
 fn tracing_cache_keys_on_the_resolved_store_directory(work: Work) {
     let args = ["--raw", "-E", "builtins.storeDir"];
     for (dir, legacy, expected, status) in [

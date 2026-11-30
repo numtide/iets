@@ -2396,7 +2396,7 @@ impl Evaluator {
     fn eval_k_list(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::List(items) = ir);
         let l = self.arena.alloc_list_as(items.len(), Stat::ListLit);
-        for (c, item) in l.cells().iter().zip(items.iter()) {
+        for (c, item) in l.cells_for_init().iter().zip(items.iter()) {
             let w = self.maybe_thunk(env, item);
             c.set(w);
         }
@@ -3261,7 +3261,7 @@ impl Evaluator {
             bail!(ErrorKind::Eval, pos, "out of memory");
         };
         let out = self.arena.alloc_list_as(total, Stat::ListConcat);
-        let cells = out.cells();
+        let cells = out.cells_for_init();
         let mut k = 0;
         for l in lists {
             for c in l.cells() {

@@ -426,6 +426,12 @@ impl ListObj {
     pub(crate) fn cells(&self) -> &'static [Cell] {
         #[cfg(feature = "stats2")]
         self.flags.store(1, Ordering::Relaxed);
+        self.cells_for_init()
+    }
+
+    /// Filling a fresh list does not count as reading its elements.
+    #[inline]
+    pub(crate) fn cells_for_init(&self) -> &'static [Cell] {
         // SAFETY: the allocator placed `len` cells directly after the header.
         unsafe {
             let p = (self as *const ListObj).add(1) as *const Cell;
@@ -1216,7 +1222,7 @@ impl Arena {
         }))
     }
 
-    /// Allocate a list of `n` cells, all EMPTY. Fill through `cells()`.
+    /// Allocate a list of `n` cells, all EMPTY. Fill through `cells_for_init()`.
     pub(crate) fn alloc_list(&mut self, n: usize) -> &'static ListObj {
         self.alloc_list_as(n, Stat::List)
     }
@@ -1273,29 +1279,17 @@ impl Arena {
     }
 
     pub(crate) fn mk_list(&mut self, items: &[Word]) -> Word {
-        self.mk_list_as(items, Stat::List)
-    }
-
-    pub(crate) fn mk_list_as(&mut self, items: &[Word], bucket: Stat) -> Word {
-        let l = self.alloc_list_as(items.len(), bucket);
-        // SAFETY: `alloc_list_as` placed `len` cells after the header; this
-        // is the fill, not a read, so the census read mark stays clear.
-        let cells = unsafe {
-            slice::from_raw_parts((l as *const ListObj).add(1) as *const Cell, items.len())
-        };
-        for (c, w) in cells.iter().zip(items) {
-            c.set(*w);
-        }
-        Word::from_ref(l)
+        self.mk_list_filled(items.len(), |cells| {
+            for (c, w) in cells.iter().zip(items) {
+                c.set(*w);
+            }
+        })
     }
 
     /// A list of `n` cells that `fill` sets before anything else sees it.
     pub(crate) fn mk_list_filled(&mut self, n: usize, fill: impl FnOnce(&[Cell])) -> Word {
         let l = self.alloc_list_as(n, Stat::List);
-        // SAFETY: as in `mk_list_as`.
-        let cells =
-            unsafe { slice::from_raw_parts((l as *const ListObj).add(1) as *const Cell, n) };
-        fill(cells);
+        fill(l.cells_for_init());
         Word::from_ref(l)
     }
 

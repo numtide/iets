@@ -140,7 +140,7 @@ fn group_list(
     hay: &'static [u8],
 ) -> &'static ListObj {
     let out = ev.arena.alloc_list(groups.len());
-    for (c, g) in out.cells().iter().zip(groups) {
+    for (c, g) in out.cells_for_init().iter().zip(groups) {
         c.set(match *g {
             Some((a, b)) => ev.arena.mk_string_static(&hay[a..b], &[]),
             None => Word::NULL,

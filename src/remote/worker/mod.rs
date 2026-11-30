@@ -8,7 +8,7 @@ use crate::sys::fs::symlink;
 use crate::sys::net::UnixStream;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, absolute};
 use std::process::{Child, Command, Stdio};
 use std::{env, fs, mem, str, thread};
 
@@ -1233,8 +1233,15 @@ impl Connection {
     /// existing symlink into the store that the caller created, as a GC root. The daemon
     /// links `/nix/var/nix/gcroots/auto/<hash>` to it.
     pub fn add_indirect_root(&mut self, path: &str, on_event: &mut dyn FnMut(Event)) -> Result<()> {
+        let full;
+        let path = if Path::new(path).is_relative() {
+            full = absolute(path)?;
+            full.as_os_str().as_encoded_bytes()
+        } else {
+            path.as_bytes()
+        };
         self.op(Op::AddIndirectRoot)?;
-        write_str(self.w(), path.as_bytes())?;
+        write_str(self.w(), path)?;
         self.process_stderr(on_event)?;
         // uds-remote-store.cc:addIndirectRoot: readInt
         wire::read_num(self.r(), u32::MAX.into()).map_err(conn)?;

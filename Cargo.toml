@@ -18,6 +18,7 @@ rustix = { version = "1", features = ["fs", "mm", "net", "param", "thread", "pro
 memchr = "2"
 smallvec = "1"
 indexmap = "2"
+hashbrown = { version = "0.17", default-features = false }
 getrandom = "0.4"
 tempfile = "3"
 toml = "1"

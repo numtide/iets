@@ -2,8 +2,8 @@
 //! lookup, a lock-free id -> name table for `name`. Cloning shares the
 //! table.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use hashbrown::{HashTable, hash_table::Entry};
+use std::hash::{Hash, Hasher};
 use std::process;
 use std::str::from_utf8;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -17,36 +17,17 @@ use std::mem;
 
 const SHARDS: usize = 64;
 
-/// `FxHasher` with a final mix. hashbrown indexes a bucket with the low
-/// bits of the hash, and FxHash leaves its entropy in the high ones: at
-/// four million short names of one shape (`a0`, `a1`, …) the probe chains
-/// were 51 % of a run's cycles, all of it comparing keys. The mix is the
-/// 64-bit finaliser of splitmix64.
-#[derive(Default)]
-struct MixHasher(FxHasher);
+type SharedTable = HashTable<(&'static [u8], Sym)>;
 
-impl Hasher for MixHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.write(bytes);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        mix(self.0.finish())
-    }
-}
-
-/// One multiply carries the entropy up, one fold brings it back down into
-/// the bits hashbrown indexes with. Three instructions: a full
-/// finaliser measured 0.2 % more instructions on nixos-server.
+/// The shared table hashes the length before the bytes, independently of
+/// the shard hash. Mix its high bits down for the bucket index.
 #[inline]
-fn mix(h: u64) -> u64 {
-    let h = h.wrapping_mul(0x9e3779b97f4a7c15);
+fn table_hash(name: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    name.hash(&mut h);
+    let h = h.finish().wrapping_mul(0x9e3779b97f4a7c15);
     h ^ (h >> 32)
 }
-
-type MixBuild = BuildHasherDefault<MixHasher>;
 
 /// Symbols one run may hold. The id table is one `MAP_NORESERVE` mapping
 /// of `MAX_SYMS` words, so a larger cap costs address space and nothing
@@ -67,7 +48,7 @@ fn hash_bytes(b: &[u8]) -> u64 {
 }
 
 struct Inner {
-    shards: Vec<RwLock<HashMap<&'static [u8], Sym, MixBuild>>>,
+    shards: Vec<RwLock<SharedTable>>,
     /// `names[id]` points at a name in `heap`. Written once,
     /// before the id is published through a shard.
     names: *mut AtomicPtr<&'static [u8]>,
@@ -185,9 +166,7 @@ impl Interner {
         let names = per_sym();
         Interner {
             shared: Arc::new(Inner {
-                shards: (0..SHARDS)
-                    .map(|_| RwLock::new(HashMap::with_hasher(MixBuild::default())))
-                    .collect(),
+                shards: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
                 names,
                 prefixes: per_sym(),
                 next: AtomicU32::new(0),
@@ -211,7 +190,7 @@ impl Interner {
     }
 
     #[inline]
-    fn shard(&self, hash: u64) -> &RwLock<HashMap<&'static [u8], Sym, MixBuild>> {
+    fn shard(&self, hash: u64) -> &RwLock<SharedTable> {
         &self.shared.shards[(hash >> 58) as usize % SHARDS]
     }
 
@@ -241,13 +220,15 @@ impl Interner {
 
     fn intern_shared(&self, name: &[u8], hash: u64) -> (&'static [u8], Sym) {
         let shard = self.shard(hash);
-        if let Some((&k, &s)) = shard.read().unwrap().get_key_value(name) {
-            return (k, s);
+        let bucket = table_hash(name);
+        if let Some(&pair) = shard.read().unwrap().find(bucket, |&(k, _)| k == name) {
+            return pair;
         }
         let mut w = shard.write().unwrap();
-        if let Some((&k, &s)) = w.get_key_value(name) {
-            return (k, s);
-        }
+        let slot = match w.entry(bucket, |&(k, _)| k == name, |&(k, _)| table_hash(k)) {
+            Entry::Occupied(slot) => return *slot.get(),
+            Entry::Vacant(slot) => slot,
+        };
         let leaked = self.shared.heap.alloc_bytes(name);
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
         if (id as usize) >= MAX_SYMS {
@@ -265,17 +246,18 @@ impl Interner {
             (*self.shared.prefixes.add(id as usize)).store(prefix(name), Ordering::Relaxed);
             (*self.shared.names.add(id as usize)).store(entry, Ordering::Release);
         }
-        w.insert(leaked, Sym(id));
+        slot.insert((leaked, Sym(id)));
         (leaked, Sym(id))
     }
     /// A lookup that does not intern: a name no source mentioned has no
     /// symbol (`api::value`).
     pub fn get(&self, name: &[u8]) -> Option<Sym> {
-        self.shard(hash_bytes(name))
+        let hash = hash_bytes(name);
+        self.shard(hash)
             .read()
             .unwrap()
-            .get(name)
-            .copied()
+            .find(table_hash(name), |&(k, _)| k == name)
+            .map(|&(_, s)| s)
     }
 
     pub fn name(&self, s: Sym) -> &'static [u8] {

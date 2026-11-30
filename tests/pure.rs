@@ -1004,6 +1004,9 @@ fn relative_file_urls_are_refused_when_confined(bin: Iets, #[values(true, false)
 #[case::fetch_git(r#"builtins.fetchGit "https://example.invalid/r""#)]
 #[case::fetch_tree_git(r#"builtins.fetchTree "git+https://example.invalid/r""#)]
 #[case::fetch_tree_tarball(r#"builtins.fetchTree "https://example.invalid/a.tar.gz""#)]
+#[case::fetch_tree_pinned_tarball(
+    r#"builtins.fetchTree { type = "tarball"; url = "https://example.invalid/a.tar.gz"; narHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }"#
+)]
 #[case::get_flake_git(
     r#"builtins.getFlake "git+https://example.invalid/r?rev=1111111111111111111111111111111111111111""#
 )]

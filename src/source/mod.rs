@@ -34,11 +34,11 @@ pub use lock::Lock;
 pub use remote::LazyStore;
 pub(crate) use remote::{
     allowed_uris_permits, check_input_uri, check_uri, ensure_readable, fetch_file,
-    fetch_tarball_unhashed, local_daemon, locked_unchecked, nix_conf, resolve_ref, store_commit,
-    valid_in_store,
+    fetch_tarball_unhashed, local_daemon, locked_unchecked, nix_conf, public_tarball, resolve_ref,
+    store_commit, tarball_matches, valid_in_store,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AttrVal {
     Str(String),
     Bool(bool),

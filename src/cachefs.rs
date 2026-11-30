@@ -1136,7 +1136,7 @@ mod tests {
                 let (clone, inside) = (clone.clone(), inside.clone());
                 thread::spawn(move || {
                     for _ in 0..100 {
-                        let _l = wait_lock(&clone_lock(&clone), || {}).unwrap();
+                        let _l = try_wait_lock(&clone_lock(&clone), || {}).unwrap();
                         assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0, "two holders");
                         let _ = fs::create_dir_all(clone.join("objects"));
                         // old enough for the sweep to want it the moment it is free

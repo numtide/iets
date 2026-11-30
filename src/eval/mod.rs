@@ -991,6 +991,9 @@ impl Evaluator {
         extra_scope: Option<&[Sym]>,
         lints: Option<&lint::Config>,
     ) -> EvalResult<(IrRef, bool, Vec<Diag>)> {
+        // The parser interns names as it goes. A cached file can still be
+        // restored by a helper when it refers only to published symbols.
+        parallel::force::require_demand(self)?;
         let base = self.files[file.0 as usize].base;
         let ast = syntax::parse(src, file, &mut self.interner)
             .map_err(|e| Error::boxed(ErrorKind::Parse, e.msg, Pos(base + e.span.start)))?;
@@ -1077,7 +1080,7 @@ impl Evaluator {
         );
         let file = self.add_file(path, &src);
         let base = self.files[file.0 as usize].base;
-        if let Some(bytes) = cache.read(&key) {
+        if let Some(bytes) = cache.read_entry(&key) {
             let before = self.arena.bytes_allocated;
             let span = u32::try_from(src.len()).unwrap_or(u32::MAX);
             let loaded = cache::deserialize(self, &bytes, base, span, cache.stats);
@@ -1085,9 +1088,13 @@ impl Evaluator {
                 .stats
                 .note(Stat::Ir, self.arena.bytes_allocated - before);
             if loaded.is_none() {
+                if self.par.cancelled {
+                    return Err(parallel::force::cancelled());
+                }
                 cache.discard_rejected(&key, Some(&bytes));
             }
             if let Some((ir, diags, allows)) = loaded {
+                cache.note_hit();
                 self.files[file.0 as usize].set_allows(allows);
                 self.report_diags(&diags);
                 if self.prof.on() {
@@ -1723,7 +1730,7 @@ impl Evaluator {
         Ok(self.force_string_obj_no_ctx(w, pos, ctx)?.bytes)
     }
 
-    fn force_string_obj_no_ctx(
+    pub(crate) fn force_string_obj_no_ctx(
         &mut self,
         w: Word,
         pos: Pos,
@@ -1808,15 +1815,31 @@ impl Evaluator {
         self.interner.intern(name)
     }
 
+    /// Attribute equality forces fields in symbol-ID order. A helper can use
+    /// a known name, but only demand may allocate a new ID for a dynamic key.
+    pub(crate) fn dynamic_sym(&mut self, name: &[u8]) -> EvalResult<Sym> {
+        if self.par.on && !self.par.is_main {
+            if let Some(sym) = self.interner.get_cached(name) {
+                return Ok(sym);
+            }
+            parallel::force::require_demand(self)?;
+        }
+        Ok(self.interner.intern(name))
+    }
+
     /// `force_string_no_ctx` as a symbol. The symbol is kept in the string
     /// object: names passed again and again, such as the literals of a
     /// `removeAttrs` call, are hashed once.
     pub fn force_sym(&mut self, w: Word, pos: Pos, ctx: &str) -> EvalResult<Sym> {
         let s = self.force_string_obj_no_ctx(w, pos, ctx)?;
+        self.string_sym(s)
+    }
+
+    pub(crate) fn string_sym(&mut self, s: &StringObj) -> EvalResult<Sym> {
         if let Some(sym) = s.cached_sym() {
             return Ok(sym);
         }
-        let sym = self.interner.intern(s.bytes);
+        let sym = self.dynamic_sym(s.bytes)?;
         s.cache_sym(sym);
         Ok(sym)
     }
@@ -3072,7 +3095,7 @@ impl Evaluator {
                 d.pos,
                 "while evaluating the name of a dynamic attribute",
             )?;
-            let sym = self.interner.intern(name);
+            let sym = self.dynamic_sym(name)?;
             if entries.iter().any(|e| e.0 == sym) {
                 bail!(
                     ErrorKind::Eval,

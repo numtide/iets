@@ -249,6 +249,23 @@ impl Interner {
         slot.insert((leaked, Sym(id)));
         (leaked, Sym(id))
     }
+    /// A helper may reuse a published name without assigning a new ID.
+    pub(crate) fn get_cached(&mut self, name: &[u8]) -> Option<Sym> {
+        let hash = hash_bytes(name);
+        let slot = (hash as usize) & (CACHE - 1);
+        let cached = &self.cache[slot];
+        if cached.hash == hash && cached.name == name {
+            return Some(cached.sym);
+        }
+        let &(name, sym) = self
+            .shard(hash)
+            .read()
+            .unwrap()
+            .find(table_hash(name), |&(k, _)| k == name)?;
+        self.cache[slot] = CacheEntry { hash, name, sym };
+        Some(sym)
+    }
+
     /// A lookup that does not intern: a name no source mentioned has no
     /// symbol (`api::value`).
     pub fn get(&self, name: &[u8]) -> Option<Sym> {

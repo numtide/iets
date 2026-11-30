@@ -49,8 +49,8 @@ fn get_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> 
         }
     }
     let s_path = ev.s.path;
-    let s_all = ev.sym(b"allOutputs");
-    let s_outputs = ev.sym(b"outputs");
+    let s_all = ev.dynamic_sym(b"allOutputs")?;
+    let s_outputs = ev.dynamic_sym(b"outputs")?;
     let mut entries = Vec::with_capacity(infos.len());
     for (p, info) in infos {
         let mut inner = Vec::new();
@@ -70,7 +70,7 @@ fn get_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> 
             inner.push((s_outputs, Pos::NONE, l));
         }
         let v = ev.mk_attrs(&mut inner, pos)?;
-        let sym = ev.sym(p);
+        let sym = ev.dynamic_sym(p)?;
         entries.push((sym, Pos::NONE, v));
     }
     ev.mk_attrs(&mut entries, pos)
@@ -88,8 +88,8 @@ fn append_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
         "while evaluating the second argument passed to builtins.appendContext",
     )?;
     let s_path = ev.s.path;
-    let s_all = ev.sym(b"allOutputs");
-    let s_outputs = ev.sym(b"outputs");
+    let s_all = ev.dynamic_sym(b"allOutputs")?;
+    let s_outputs = ev.dynamic_sym(b"outputs")?;
     let mut ctx: Vec<Ctx> = orig.ctx.to_vec();
     for a in attrs.iter() {
         let name = ev.interner.name(a.sym);

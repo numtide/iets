@@ -224,6 +224,12 @@ impl IrCache {
     /// integrity check is verified before the caller decodes anything, and an
     /// entry that fails it is poisoned like one that does not decode.
     pub fn read(&self, key: &str) -> Option<Vec<u8>> {
+        let bytes = self.read_entry(key)?;
+        self.note_hit();
+        Some(bytes)
+    }
+
+    pub(crate) fn read_entry(&self, key: &str) -> Option<Vec<u8>> {
         let (f, md) = cachefs::open_entry(&self.entry(key)).file()?;
         let Ok(Some(bytes)) = Self::read_checked(key, &f, md.len()) else {
             drop(f);
@@ -231,8 +237,11 @@ impl IrCache {
             return None;
         };
         cachefs::touch_open(&f, md.modified().ok());
-        self.hits.fetch_add(1, Ordering::Relaxed);
         Some(bytes)
+    }
+
+    pub(crate) fn note_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
     }
 
     fn read_checked(key: &str, mut file: &fs::File, len: u64) -> io::Result<Option<Vec<u8>>> {
@@ -248,8 +257,7 @@ impl IrCache {
         Ok(Some(bytes))
     }
 
-    /// How many entries this run read, the `ir-cache load` lines of
-    /// `IETS_IR_STATS=1` less the ones that failed to decode.
+    /// Successful raw reads and entries the evaluator restored.
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }
@@ -803,7 +811,7 @@ pub fn deserialize(
     d.syms.reserve(n);
     for _ in 0..n {
         let name = d.bytes()?;
-        let s = d.ev.interner.intern(name);
+        let s = d.ev.dynamic_sym(name).ok()?;
         d.syms.push(s);
     }
     let t1 = t0.elapsed();

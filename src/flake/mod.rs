@@ -9,7 +9,7 @@
 pub mod flakeref;
 
 use std::path::{Component, Path, PathBuf};
-use std::{fs, io, mem};
+use std::{io, mem};
 
 use crate::builtins::fetch::{self, fetch_tree};
 use crate::builtins::fetch_git;
@@ -310,17 +310,6 @@ pub fn parse_attr_path(s: &str) -> Result<Vec<String>> {
     Ok(res)
 }
 
-fn read_traced(ev: &Evaluator, p: &Path) -> io::Result<Vec<u8>> {
-    let meta = fs::metadata(p)?;
-    let bytes = fs::read(p)?;
-    ev.trace().file(
-        <std::ffi::OsStr as crate::sys::OsStrExt>::as_bytes(p.as_os_str()),
-        &meta,
-        &bytes,
-    );
-    Ok(bytes)
-}
-
 /// Evaluates the top-level flake: the `callFlake` result (`_type`, `inputs`,
 /// `outputs`, `sourceInfo` and its fields), as `nix-eval-jobs --flake DIR`
 /// walks it.
@@ -405,7 +394,7 @@ fn load_flake_tree(
         ));
     }
     let read_lock = match &fr.lock {
-        Some(path) => read_traced(ev, path),
+        Some(path) => ev.trace().read_file(path),
         None => store_hooks::resolve(ev, &tree_lock)
             .read(ev, false)
             .map_err(|(_, e)| e),
@@ -880,6 +869,7 @@ fn declared_ref(ev: &mut Evaluator, url: Word) -> EvalResult<Declared> {
 mod tests {
     use super::*;
     use crate::sys::internal_string;
+    use std::fs;
 
     use crate::source::scm;
     use crate::store::nar::tests::{Tree, tree};

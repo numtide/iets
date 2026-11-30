@@ -336,8 +336,18 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
             }
         }
         Err(e) => {
-            if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
-                slot_ref(ev).runtime().note_failed(key);
+            if !ev.par.is_main {
+                let rt = slot_ref(ev).runtime();
+                // After a helper hits an effect, repeated cancellations can
+                // revisit entire dependency chains before the main fiber does.
+                // A cell given up for a pending build is forced again once
+                // the build is done, so it is not marked.
+                let retried = ev.par.pending;
+                if e.kind != ErrorKind::Cancelled
+                    || (rt.effect_bails.load(Ordering::Relaxed) != 0 && !retried)
+                {
+                    rt.note_failed(key);
+                }
             }
             // a `tryEval` above may catch the error and keep its value: the
             // thunk that forced this one carries what it did

@@ -5,7 +5,7 @@
 mod e2e;
 mod hermetic;
 
-use std::fs;
+use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
 
 use e2e::{Store, code, json, ok, parse, pipe, stdout};
 use serde_json::{Value, json};
@@ -149,9 +149,10 @@ fn resolve() {
 fn resolve_dumps_every_drv_whichever_fiber_made_it() {
     let s = store!();
     s.write("many.nix", MANY);
-    let many = plumbing(&s, &["resolve", "--dump-drvs", "many", "many.nix"]);
+    let dir = "many-\u{10ff80}";
+    let many = plumbing(&s, &["resolve", "--dump-drvs", dir, "many.nix"]);
     assert_eq!(many["roots"].as_array().unwrap().len(), 1, "{many}");
-    assert_eq!(count(&s, "many"), 33);
+    assert_eq!(count(&s, dir), 33);
 
     // a held-back dump loses a different subset each run
     s.write("deep.nix", DEEP);
@@ -254,9 +255,12 @@ fn composition() {
         s.iets().args(["plumbing", "plan", "--roots", "-"]),
     );
     assert!(!bare.status.success(), "the drv is in no store");
+    let dir = OsStr::from_bytes(b"dump-\x80");
     let resolve = || {
         let mut c = s.iets();
-        c.args(["plumbing", "resolve", "--dump-drvs", "dump", "fresh.nix"]);
+        c.args(["plumbing", "resolve", "--dump-drvs"])
+            .arg(dir)
+            .arg("fresh.nix");
         c
     };
     let c = pipe(
@@ -266,9 +270,12 @@ fn composition() {
     let c = parse(&c);
     assert_eq!(c["storeDrvs"], 0, "{c}");
     assert_eq!(c["drvs"].as_array().unwrap().len(), 2, "{c}");
+    assert!(s.dir().join(dir).is_dir());
     let cb = pipe(
         &mut resolve(),
-        s.iets().args(["plumbing", "build", "--roots", "-"]),
+        s.iets()
+            .args(["plumbing", "build", "--roots", "-", "--drvs"])
+            .arg(dir),
     );
     let cb = parse(&cb);
     assert_eq!(cb["outcomes"][0]["success"], true, "{cb}");

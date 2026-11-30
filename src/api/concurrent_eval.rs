@@ -5,6 +5,7 @@
 use crate::api::run::Run;
 use crate::api::testkit::eval;
 use crate::api::{self, EvalArgs, Input};
+use crate::argv;
 use crate::env::Env;
 use crate::eval::EvalConfig;
 use crate::lint::Level;
@@ -376,7 +377,7 @@ fn args(c: &Case, workers: usize, dump: Option<&Path>) -> EvalArgs {
         .map(|n| (n.to_string(), Level::Warn))
         .into_iter()
         .collect();
-    a.dump_drvs = dump.map(|d| d.display().to_string());
+    a.dump_drvs = dump.map(|d| argv::encode(d.as_os_str().to_owned()));
     a
 }
 

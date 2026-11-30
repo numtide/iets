@@ -50,6 +50,7 @@ pub struct EvalArgs {
     pub input: Option<Input>,
     /// Installables before `input`. Only `iets build` uses them.
     pub more: Vec<Input>,
+    /// Destination in CLI argument encoding, like a file input.
     pub dump_drvs: Option<String>,
     pub attr: Option<String>,
     /// Every `-A` in order; `attr` is the last. Only `iets eval` reads them all.
@@ -133,14 +134,15 @@ impl EvalArgs {
         let Some(dir) = &self.dump_drvs else {
             return Ok(c);
         };
-        fs::create_dir_all(dir).map_err(|e| {
+        let dir = PathBuf::from(argv::os(dir));
+        fs::create_dir_all(&dir).map_err(|e| {
             Error::boxed(
                 ErrorKind::Io,
-                format!("cannot create '{dir}': {e}"),
+                format!("cannot create '{}': {e}", dir.display()),
                 Pos::NONE,
             )
         })?;
-        Ok(c.dump_dir(dir.into()))
+        Ok(c.dump_dir(dir))
     }
 
     /// The compiled-file cache of `--no-ir-cache` and `--cache-dir`

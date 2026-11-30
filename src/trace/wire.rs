@@ -167,6 +167,9 @@ impl<'a> Dec<'a> {
 }
 
 const REGULAR_FILE: u8 = 13;
+// A stream and a metadata-sized read can observe different bytes on procfs.
+const SIZED_FILE: u8 = 16;
+const SIZED_REGULAR_FILE: u8 = 18;
 
 fn put_obs(e: &mut Enc, o: &Obs) {
     match o {
@@ -174,13 +177,19 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             path,
             follow,
             size,
+            sized,
             mtime_ns,
             ctime_ns,
             dev,
             ino,
             hash,
         } => {
-            e.u8(if *follow { 0 } else { REGULAR_FILE });
+            e.u8(match (*follow, *sized) {
+                (true, false) => 0,
+                (false, false) => REGULAR_FILE,
+                (true, true) => SIZED_FILE,
+                (false, true) => SIZED_REGULAR_FILE,
+            });
             e.bytes(path);
             e.u64(*size);
             e.i64(*mtime_ns);
@@ -276,9 +285,10 @@ fn put_obs(e: &mut Enc, o: &Obs) {
 
 fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
     Ok(match d.u8()? {
-        tag @ (0 | REGULAR_FILE) => Obs::File {
+        tag @ (0 | REGULAR_FILE | SIZED_FILE | SIZED_REGULAR_FILE) => Obs::File {
+            sized: matches!(tag, SIZED_FILE | SIZED_REGULAR_FILE),
             path: d.vec()?,
-            follow: tag == 0,
+            follow: matches!(tag, 0 | SIZED_FILE),
             size: d.u64()?,
             mtime_ns: d.i64()?,
             ctime_ns: d.i64()?,
@@ -656,9 +666,21 @@ mod tests {
     fn readset_roundtrip() {
         let obs = vec![
             Obs::File {
+                path: b"/stream".to_vec(),
+                follow: true,
+                size: 0,
+                sized: false,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                dev: 0,
+                ino: 0,
+                hash: [0; 32],
+            },
+            Obs::File {
                 path: b"/a".to_vec(),
                 follow: true,
                 size: 3,
+                sized: true,
                 mtime_ns: -5,
                 ctime_ns: -4,
                 dev: 66,
@@ -814,6 +836,7 @@ mod tests {
                 follow: tc.draw(gs::booleans()),
                 path: bytes(tc),
                 size: int(tc) as u64,
+                sized: tc.draw(gs::booleans()),
                 mtime_ns: int(tc),
                 ctime_ns: int(tc),
                 dev: int(tc) as u64,

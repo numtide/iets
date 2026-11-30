@@ -367,6 +367,26 @@ fn absence_does_not_replay_through_a_symlink_loop(work: Work) {
     assert!(r.status.contains("miss ("), "{}", r.status);
 }
 
+#[cfg(target_os = "linux")]
+#[rstest]
+fn a_procfs_sized_read_can_hit_the_cache(work: Work) {
+    let path = Path::new("/proc/version");
+    if !fs::metadata(path).is_ok_and(|m| m.len() == 0)
+        || !fs::read(path).is_ok_and(|b| !b.is_empty())
+    {
+        return;
+    }
+    let args = [
+        "-E",
+        r#"builtins.hashFile "sha256" /proc/version == builtins.hashString "sha256" """#,
+    ];
+    let cold = work.eval(&args);
+    assert_eq!((cold.rc, cold.out.trim()), (0, "true"), "{}", cold.status);
+    let warm = work.eval(&args);
+    assert_eq!((warm.rc, warm.out), (0, cold.out));
+    assert!(warm.status.contains("cache: hit"), "{}", warm.status);
+}
+
 #[rstest]
 fn store_path_revalidates_the_links_it_followed(work: Work) {
     let store = work.dir.path().canonicalize().unwrap().join("store");

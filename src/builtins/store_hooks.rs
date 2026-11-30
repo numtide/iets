@@ -669,7 +669,7 @@ impl SrcPath {
                 // Imports can also read streams, including completion's FIFO.
                 let sized = sized || mode == ReadMode::Import && meta.is_file();
                 ev.trace()
-                    .read_with(&p, &f, &meta, |f| read_disk(f, meta.len(), sized))
+                    .read_with(&p, &f, &meta, sized, |f| read_disk(f, meta.len(), sized))
                     .map_err(|e| read_failure(e, &f, &p))
             }
             At::Spool(tree, name) => match tree.read(&self.rel) {

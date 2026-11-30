@@ -163,11 +163,11 @@ Every primop that looks at the world records one observation.
 
 | observation | recorded by | validated by |
 |---|---|---|
-| a file's size, mtime, ctime, device, inode and sha256 | `import`, `readFile`, `hashFile`, every `.drv` read | check the target metadata. A different size invalidates the entry. Other metadata changes trigger a rehash |
+| a file's size, mtime, ctime, device, inode and sha256 | `import`, `readFile`, `hashFile`, every `.drv` read | check the size and hash the bytes the evaluator would read, using the recorded length limit for sized reads |
 | a revision mapping's key, size and sha256 | a forge input fetched by `rev` alone | reread the record that selected both `narHash` and `lastModified`. A successful hit renews its GC timestamp |
 | a directory listing's hash | `readDir` | re-list and rehash |
 | a path's kind | `pathExists`, `readFileType`, the `default.nix` probe, every search-path candidate, every marker the SCM detection probed above a flake directory, a fetched store path that the store has as valid | re-stat |
-| a copied tree's NAR hash and stat hash | `./path` coerced to a string, `builtins.path`, `filterSource`, a flake's working tree, a `path:` input | recompute the stat hash with `lstat` only; on a mismatch re-dump the NAR with the recorded filter and compare. A `path:` input also records its newest mtime, which the evaluation sees as `lastModified`, and the same bytes with another date are a change |
+| a copied tree's NAR hash and stat hash | `./path` coerced to a string, `builtins.path`, `filterSource`, a flake's working tree, a `path:` input | re-dump the NAR using the recorded filter and compare its hash. A `path:` input also records its newest mtime, which the evaluation sees as `lastModified`, and the same bytes with another date are a change |
 | a host path component followed during pure evaluation | the project path resolver | check the link text, including the absence of a link, before validating file contents |
 | a resolved symlink | `storePath`, `builtins.path` and `filterSource` when canonicalizing changed the path | canonicalize again |
 | an environment variable, as a keyed hash | `getEnv`; `HOME` when a `~/` literal is compiled | read it again and hash it again |
@@ -179,16 +179,10 @@ A directory import resolves the directory and then appends `default.nix`.
 On Unix, when a regular final-component observation immediately precedes a byte read at
 that same path, one file record validates both facts using a non-following stat.
 
-An in-place copy can preserve an old mtime while two writes share one ctime.
-The cache trusts file metadata when both timestamps were already over two
-seconds old at the start of the trace or validation that hashed the bytes.
-An earlier observation needs a fresh content check before it can use this shortcut.
-
 On Linux, a later write through an already dirty shared memory mapping can
-change file contents without changing the size, mtime or ctime. A tracing
-cache hit can then replay an old file value or the old store path of a tree
-containing that file. If an input can change this way, run
-`iets eval --no-tracing-cache` to read it again. The IR cache can stay on.
+change file contents while the size, mtime and ctime stay the same. Reading
+the observed file bytes and hashing each copied tree catches these changes
+before a tracing-cache hit.
 
 What follows from an observation is not itself an observation. The date
 and the count of a revision follow from the revision, because a commit is
@@ -211,11 +205,10 @@ same two values by revision in its fetcher cache. The flags that turn the
 tracing cache off turn this off too, so the count is then computed at each
 read.
 
-On a clean nixpkgs checkout with 1,066,246 commits, storing the count
-halves a miss that doesn't read `revCount` (2.23 s to 1.18 s) and a hit
-(1.09 s to 0.63 s). A hit reads the state of each of the 54,000 files of
-the tree (`lstat`) and starts `git ls-files`, `git status` and
-`git rev-parse`.
+With the earlier metadata-only validator, storing the count halved a miss
+that didn't read `revCount` (2.23 s to 1.18 s) and a hit (1.09 s to
+0.63 s) on a clean nixpkgs checkout with 1,066,246 commits. Current hits
+also hash the observed file and tree contents.
 
 One tree is not walked. A `path:` input that names a store path, such as
 `path:/nix/store/…-source`, whose name is the NAR hash of the directory
@@ -299,9 +292,9 @@ untouched, and two writers of one key each publish a whole entry. The cost
 is that a hit that refreshed a stat field publishes the whole entry again,
 17 MB for a `build` of nixos-server.
 
-The cost of recording is about 3 % at one worker on nixos-server, and
-inside the noise at four, because the hashing happens on the fiber that read
-the file and so spreads over the workers. What it buys:
+The following nixos-server and classic-command timings used metadata-only
+validation. Recording cost about 3 % at one worker and was inside the noise
+at four. Current hits also read and hash the observed file and tree contents.
 
 | run | wall (median) | user | sys |
 |---|---|---|---|
@@ -311,9 +304,9 @@ the file and so spreads over the workers. What it buys:
 
 The read set for that run holds 5,340 observations: 3,513 files (37.7 MB
 hashed), 781 directory listings, 643 copied trees, 399 stats and four
-environment variables. The read-set file is 1.1 MB. A hit is 4-5 ms to read
-and decode it, 23-40 ms to validate it on four threads, and the rest is
-process start.
+environment variables. The read-set file was 1.1 MB. The earlier validator
+spent 4–5 ms reading and decoding the file and 23–40 ms validating it on
+four threads. The remaining time was process start.
 
 The classic `nix` subcommands use the same cache, where it competes with
 Nix's own evaluation cache (an sqlite file keyed on the locked flake's

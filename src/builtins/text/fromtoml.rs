@@ -10,7 +10,11 @@ use crate::eval::{ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::runtime::Word;
 use crate::syntax::lexer;
 use crate::syntax::symbol::Sym;
-use ::toml::Value as T;
+use ::toml::{
+    Spanned, Value as T,
+    de::{DeTable, DeValue, ValueDeserializer},
+};
+use serde_core::Deserialize;
 
 pub fn from_toml(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     let s = ev.force_string_no_ctx(
@@ -25,11 +29,40 @@ pub fn from_toml(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
     if let Err(what) = reject_1_1(text) {
         bail!(ErrorKind::Eval, pos, "while parsing TOML: {}", what);
     }
-    let table: ::toml::Table = match ::toml::from_str(text) {
+    let table = match parse_table(text) {
         Ok(t) => t,
         Err(e) => bail!(ErrorKind::Eval, pos, "while parsing TOML: {}", e.message()),
     };
     convert(ev, ::toml::Value::Table(table), pos)
+}
+
+/// The TOML parser distinguishes table and datetime nodes. Going through
+/// serde's untagged map visitor loses that distinction for a table whose
+/// first key is the datetime serializer's private field name.
+fn parse_table(text: &str) -> Result<::toml::Table, ::toml::de::Error> {
+    // A key spelling the private field must contain a dollar sign or a
+    // Unicode escape. Keep the ordinary deserializer for all other documents.
+    if memchr::memchr2(b'$', b'\\', text.as_bytes()).is_none() {
+        ::toml::from_str(text)
+    } else {
+        decode_table(DeTable::parse(text)?.into_inner())
+    }
+}
+
+fn decode_table(table: DeTable<'_>) -> Result<::toml::Table, ::toml::de::Error> {
+    table
+        .into_iter()
+        .map(|(k, value)| Ok((k.into_inner().into_owned(), decode_value(value)?)))
+        .collect()
+}
+
+fn decode_value(value: Spanned<DeValue<'_>>) -> Result<T, ::toml::de::Error> {
+    let span = value.span();
+    Ok(match value.into_inner() {
+        DeValue::Table(t) => T::Table(decode_table(t)?),
+        DeValue::Array(a) => T::Array(a.into_iter().map(decode_value).collect::<Result<_, _>>()?),
+        scalar => T::deserialize(ValueDeserializer::from(Spanned::new(span, scalar)))?,
+    })
 }
 
 /// The TOML 1.1 additions the `toml` crate accepts and toml11 at spec 1.0.0

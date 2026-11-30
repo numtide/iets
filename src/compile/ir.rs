@@ -117,6 +117,7 @@ pub enum BindScope {
     From,
 }
 
+#[derive(Clone)]
 pub struct BindIr {
     pub sym: Sym,
     pub value: IrRef,
@@ -177,6 +178,7 @@ pub enum ParamIr {
     },
 }
 
+#[derive(Clone)]
 pub struct FormalIr {
     pub sym: Sym,
     pub default: Option<IrRef>,

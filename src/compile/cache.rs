@@ -666,7 +666,7 @@ impl Ser {
                 self.opt_sym(l.arg);
                 self.out.push(l.closed as u8);
             }
-            Ir::Apply { func, args, pos } => {
+            Ir::Apply { func, args, pos } | Ir::ApplyConditionalSet { func, args, pos } => {
                 self.tag(IrTag::Apply);
                 self.node(func);
                 self.nodes(args);
@@ -1441,7 +1441,7 @@ impl<'a> De<'a, '_> {
                 let func = self.node();
                 let args = self.nodes();
                 let pos = self.pos();
-                Ir::Apply { func, args, pos }
+                Ir::apply(func, args, pos)
             }
             IrTag::Let => {
                 let extend = body_of.is_some_and(|n| n > 0);

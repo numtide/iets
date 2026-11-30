@@ -11,7 +11,6 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(not(target_os = "wasi"))]
 use std::ptr;
 use std::str::from_utf8;
 use std::sync::{Arc, OnceLock};
@@ -346,6 +345,7 @@ pub struct Evaluator {
     current_system: &'static str,
     pub nr_thunks: u64,
     pub nr_function_calls: u64,
+    conditional_set: Option<(&'static LambdaIr, IrRef)>,
     pub nr_store_adds: u64,
     pub t_compile: Duration,
     /// Where `drv.nr_derivations`, and with `IETS_STATS` those counters, go
@@ -805,6 +805,7 @@ impl EvalConfig {
             current_system: self.system,
             nr_thunks: 0,
             nr_function_calls: 0,
+            conditional_set: None,
             nr_store_adds: 0,
             t_compile: Duration::ZERO,
             totals: Default::default(),
@@ -2285,6 +2286,7 @@ impl Evaluator {
             Ir::List(..) => self.eval_k_list(env, ir),
             Ir::Lambda(..) => self.eval_k_lambda(env, ir),
             Ir::Apply { .. } => self.eval_k_apply(env, ir),
+            Ir::ApplyConditionalSet { .. } => self.eval_k_conditional_set(env, ir),
             Ir::Let(..) => self.eval_k_let(env, ir),
             Ir::With { .. } => self.eval_k_with(env, ir),
             Ir::If { .. } => self.eval_k_if(env, ir),
@@ -2413,15 +2415,111 @@ impl Evaluator {
     fn eval_k_apply(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::Apply { func, args, pos } = ir);
         let f = self.eval_fast(env, func)?;
+        self.apply_args(env, f, args, *pos)
+    }
+
+    #[inline(never)]
+    fn eval_k_conditional_set(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
+        node!(Ir::ApplyConditionalSet { func, args, pos } = ir);
+        node!(
+            [
+                Ir::HasAttr {
+                    subject,
+                    path: [AttrElemIr::Static(key)]
+                },
+                selected
+            ] = *args
+        );
+        let f = self.eval_fast(env, func)?;
+        // An ordinary read of a boxed local updates its slot. The update is
+        // visible even if the thunk was already forced through an alias.
+        if self.call_limit.saturating_sub(self.call_depth) > 2
+            && let Some(source) = Self::peek(env, subject)
+            && matches!(source.heap_kind(), Some(Kind::Attrs | Kind::AttrsUnion))
+            && let Some(receiver) = source.as_attrs()
+            && let Some(empty) = self.conditional_set_else(f)
+        {
+            self.nr_function_calls += 2;
+            return self.eval_fast(
+                env,
+                if receiver.get(*key).is_some() {
+                    selected
+                } else {
+                    empty
+                },
+            );
+        }
+        self.apply_args(env, f, args, *pos)
+    }
+
+    #[inline]
+    fn apply_args(
+        &mut self,
+        env: &'static EnvObj,
+        f: Word,
+        args: &[IrRef],
+        pos: Pos,
+    ) -> EvalResult<Word> {
         if args.len() <= 8 {
             let mut buf: [Word; 8] = [Word::EMPTY; 8];
             for (i, a) in args.iter().enumerate() {
                 buf[i] = self.maybe_thunk(env, a);
             }
-            self.apply(f, &buf[..args.len()], *pos)
+            self.apply(f, &buf[..args.len()], pos)
         } else {
             let v: Vec<Word> = args.iter().map(|a| self.maybe_thunk(env, a)).collect();
-            self.apply(f, &v, *pos)
+            self.apply(f, &v, pos)
+        }
+    }
+
+    /// The fallback of a closed `c: a: if c then a else {}` on the actual callee.
+    fn conditional_set_else(&mut self, word: Word) -> Option<IrRef> {
+        let Value::Lambda(closure) = word.view() else {
+            return None;
+        };
+        let outer = closure.lam;
+        if let Some((lambda, empty)) = self.conditional_set
+            && ptr::eq(lambda, outer)
+        {
+            return Some(empty);
+        }
+        let Ir::Lambda(inner) = outer.body else {
+            return None;
+        };
+        if !outer.closed
+            || outer.no_env
+            || outer.base != 0
+            || inner.no_env
+            || !matches!(outer.param, ParamIr::Ident)
+            || !matches!(inner.param, ParamIr::Ident)
+        {
+            return None;
+        }
+        let Ir::If {
+            cond, then, else_, ..
+        } = inner.body
+        else {
+            return None;
+        };
+        let empty = match else_ {
+            Ir::Attrs(a) => {
+                a.binds.is_empty()
+                    && a.dynamic.is_empty()
+                    && !a.rec
+                    && a.from.is_empty()
+                    && a.overrides.is_none()
+            }
+            Ir::Const(w) => !w.is_thunk() && w.as_attrs().is_some_and(|a| a.is_empty()),
+            _ => false,
+        };
+        if empty
+            && matches!(cond, Ir::Local { depth, idx: 0 } if *depth == u32::from(inner.base == 0))
+            && matches!(then, Ir::Local { depth: 0, idx } if *idx == inner.base)
+        {
+            self.conditional_set = Some((outer, *else_));
+            Some(*else_)
+        } else {
+            None
         }
     }
 
@@ -3371,6 +3469,7 @@ pub fn ir_pos(ir: &Ir) -> Pos {
         | Ir::SearchPath { pos, .. }
         | Ir::Select1 { pos, .. }
         | Ir::Apply { pos, .. }
+        | Ir::ApplyConditionalSet { pos, .. }
         | Ir::With { pos, .. }
         | Ir::If { pos, .. }
         | Ir::Assert { pos, .. }

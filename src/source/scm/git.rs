@@ -704,6 +704,46 @@ mod tests {
         assert!(!marker.exists(), "the fsmonitor ran");
     }
 
+    #[test]
+    fn a_linked_work_tree_of_a_shallow_clone_is_shallow() {
+        let d = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status();
+            assert!(ok.unwrap().success(), "git {args:?}");
+        };
+        let (src, clone, wt) = (
+            d.path().join("src"),
+            d.path().join("clone"),
+            d.path().join("wt"),
+        );
+        fs::create_dir(&src).unwrap();
+        git(&src, &["init", "-q"]);
+        for n in ["a", "b"] {
+            fs::write(src.join(n), n).unwrap();
+            git(&src, &["add", n]);
+            git(&src, &["commit", "-qm", n]);
+        }
+        let url = format!("file://{}", src.display());
+        git(d.path(), &["clone", "-q", "--depth", "1", &url, "clone"]);
+        git(&clone, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+
+        let trace = Trace::enabled();
+        let snap = Git.snapshot(&trace, &wt).unwrap();
+        assert!(!snap.countable, "a shallow work tree counts its revisions");
+        let dot = wt.join(".git");
+        let bad: Vec<_> = crate::trace::watch::watched(&trace.take(), &[])
+            .into_iter()
+            .map(|w| w.path)
+            .filter(|p| Path::new(p).starts_with(&dot))
+            .collect();
+        assert!(bad.is_empty(), "watches below the .git file: {bad:?}");
+    }
+
     #[rstest]
     #[case("https://h/o/r.git", "../x.git", "https://h/o/x.git")]
     #[case("https://h/o/r.git/", "./x", "https://h/o/r.git/x")]

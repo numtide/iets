@@ -565,13 +565,15 @@ pub fn fetch_file(
     let local = local_file(ev, url, pos)?;
     let sp = treestore::file_path(name, &expected).map_err(|e| fail(e.to_string()))?;
     ev.known.lock().entry(sp.clone()).or_default();
-    if valid_in_store(ev, &sp, IngestionMethod::Flat, &expected) {
+    if valid_expected(ev, &sp, IngestionMethod::Flat, &expected) {
         return Ok(sp);
     }
     if let Some(entry) = treestore::get(sp.base_name()) {
         adopt_file(ev, &sp, &entry, expected);
         return Ok(sp);
     }
+    // A miss can emit a wait notice or encounter a transient download error.
+    ev.trace().mark_uncacheable();
     let shown = http::shown(url);
     let _fetching = treestore::fetch_lock(sp.base_name(), || {
         log::line(&format!(

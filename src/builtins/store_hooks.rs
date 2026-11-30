@@ -138,28 +138,30 @@ pub enum Follow {
 /// judge the result. A link the filter hides, or one a pure evaluation may not
 /// read, is left alone, as `maybeLstat` leaves it (filtering-source-accessor.cc).
 pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> EvalResult<Vec<u8>> {
-    let split = |p: &[u8], out: &mut Vec<Vec<u8>>| {
-        out.extend(
-            p.split(|&b| b == b'/')
-                .filter(|c| !c.is_empty())
-                .rev()
-                .map(<[u8]>::to_vec),
-        );
+    let split = |p: &[u8], out: &mut Vec<u8>| {
+        for c in p.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() {
+            out.push(b'/');
+            out.extend_from_slice(c);
+        }
     };
-    let mut todo = Vec::new();
+    let mut todo = Vec::with_capacity(path.len());
     split(path, &mut todo);
     let mut res: Vec<u8> = Vec::with_capacity(path.len());
     let mut hops = 0u32;
-    while let Some(c) = todo.pop() {
-        if c == b"." {
-            continue;
+    while let Some(i) = todo.iter().rposition(|&b| b == b'/') {
+        match &todo[i..] {
+            b"/." => {
+                todo.truncate(i);
+                continue;
+            }
+            b"/.." => {
+                todo.truncate(i);
+                res.truncate(res.iter().rposition(|&b| b == b'/').unwrap_or(0));
+                continue;
+            }
+            component => res.extend_from_slice(component),
         }
-        if c == b".." {
-            res.truncate(res.iter().rposition(|&b| b == b'/').unwrap_or(0));
-            continue;
-        }
-        res.push(b'/');
-        res.extend_from_slice(&c);
+        todo.truncate(i);
         if mode == Follow::Ancestors && todo.is_empty() {
             break;
         }

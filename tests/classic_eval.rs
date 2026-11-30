@@ -292,10 +292,10 @@ fn nix_instantiate() {
                 "--strict",
                 "--json",
                 "--argstr",
-                "who",
+                "\u{10ffff}",
                 "world",
                 "-E",
-                "{ who }: { inherit who; }",
+                "args@{...}: args.\"\u{10ffff}\"",
             ],
         ),
     ];

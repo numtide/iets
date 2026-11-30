@@ -76,9 +76,9 @@ fn read_stdin() -> error::Result<Vec<u8>> {
 }
 
 /// Nix visits the surviving bindings in the byte order of its autoArgs map.
-fn job_arg_order(args: &[(String, ArgKind)]) -> Vec<usize> {
+fn job_arg_order(args: &[(Vec<u8>, ArgKind)]) -> Vec<usize> {
     let mut order = last_auto_args(args);
-    order.sort_by_cached_key(|&i| argv::bytes(&args[i].0));
+    order.sort_unstable_by_key(|&i| args[i].0.as_slice());
     order
 }
 
@@ -176,7 +176,8 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
                     }
                 };
                 j.sources.insert(f.args.len(), source);
-                f.args.push((name, ArgKind::Str(String::new())));
+                f.args
+                    .push((argv::into_bytes(name), ArgKind::Str(String::new())));
             }
             _ => return false,
         }

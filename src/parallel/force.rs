@@ -55,6 +55,10 @@ unsafe impl Sync for SyncEv {}
 unsafe impl Send for SyncEv {}
 
 impl Driver for SyncEv {
+    fn finish_cancelled(&self) -> bool {
+        true
+    }
+
     fn new_user(&self, _rt: &Runtime) -> *mut () {
         let mut ev = self.0.clone();
         // Pre-existing work belongs to the evaluator that did it.
@@ -277,7 +281,9 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 ));
             }
             Claim::Busy(cur) => {
-                if thunk::wait(unsafe { slot_mut(ev) }, cell, cur).is_err() {
+                if slot_ref(ev).runtime().shutdown.load(Ordering::Acquire)
+                    || thunk::wait(unsafe { slot_mut(ev) }, cell, cur).is_err()
+                {
                     ev.par.cancelled = true;
                     return Err(cancelled());
                 }
@@ -1071,7 +1077,12 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     #[cfg(not(target_os = "wasi"))]
-    use std::{fs, sync::Arc};
+    use std::{
+        fs,
+        sync::{Arc, atomic::AtomicUsize},
+        thread,
+        time::Duration,
+    };
 
     use super::*;
     #[cfg(not(target_os = "wasi"))]
@@ -1079,6 +1090,8 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     use crate::lint::{Config, Scope};
     use crate::parallel;
+    #[cfg(not(target_os = "wasi"))]
+    use crate::runtime::PrimFn;
     #[cfg(not(target_os = "wasi"))]
     use crate::session::Session;
     #[cfg(not(target_os = "wasi"))]
@@ -1231,6 +1244,72 @@ mod tests {
             drop(ev);
             assert!(session.upgrade().is_none());
         }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn returned_thunks_retry_after_parked_helpers_are_cancelled() {
+        fn wait_until(done: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(30), "helper timeout");
+                thread::yield_now();
+            }
+        }
+
+        // Each helper owns one thunk and waits on the other. Serial
+        // demand has no competing helper and returns immediately.
+        fn held(ev: &mut Evaluator, args: &[Word], _: Pos) -> EvalResult<Word> {
+            if ev.par.on {
+                wait_until(|| args[0].thunk_state_cell().get().is_blackhole());
+                ev.force(args[0])
+            } else {
+                Ok(Word::TRUE)
+            }
+        }
+
+        static MESSAGES: AtomicUsize = AtomicUsize::new(0);
+        fn message(ev: &mut Evaluator, _: &[Word], _: Pos) -> EvalResult<Word> {
+            MESSAGES.fetch_add(1, Ordering::Relaxed);
+            Ok(ev.mk_string(b"on demand"))
+        }
+
+        let before = MESSAGES.load(Ordering::Relaxed);
+        let mut ev = EvalConfig::new().session(Session::new()).build();
+        for (name, f) in [("held", held as PrimFn), ("message", message)] {
+            let sym = ev.sym(name.as_bytes());
+            let op = ev.arena.mk_primop(name, 1, f, sym);
+            ev.globals.table.insert(sym, op);
+        }
+        let (first, second) = parallel::try_run(3, ev.clone(), |ev| {
+            let list = ev
+                .eval_string(
+                    r#"let a = held b; b = held a;
+                           msg = { __toString = self: message self; };
+                           inner = { item = builtins.seq b (throw "body"); };
+                           outer = { item = inner.item.middle.${message null}; };
+                       in builtins.deepSeq msg
+                         [ a (builtins.addErrorContext msg outer.item.revCount.${message null}) false false ]"#,
+                    b"/",
+                )
+                .unwrap();
+            let rt = slot_ref(ev).runtime();
+            rt.set_eager_wakes();
+            fanout_range(ev, T_LIST_WHNF, list, 0, 4, 1);
+            wait_until(|| rt.stat_fiber_parks.load(Ordering::Acquire) == 2);
+            let cells = list.as_list().unwrap().cells();
+            (cells[0].get(), cells[1].get())
+        })
+        .unwrap();
+
+        assert_eq!(MESSAGES.load(Ordering::Relaxed), before);
+        assert_eq!(ev.force(first).unwrap(), Word::TRUE);
+        let error = ev.force(second).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Throw);
+        assert_eq!(error.msg, "body");
+        assert!(error.trace.iter().any(|(_, text)| text == "on demand"));
+        // Both selection paths and addErrorContext describe the real error on demand.
+        assert_eq!(MESSAGES.load(Ordering::Relaxed), before + 3);
     }
 
     #[test]

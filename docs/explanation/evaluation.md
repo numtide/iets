@@ -172,7 +172,9 @@ force thunks ahead of the demand path and beside it. The parts are:
 - A **task** is work not yet started, such as forcing a range of list or
   attribute cells. It runs in a pooled fiber.
 - The **main fiber** runs the command's own closure. When it returns,
-  evaluation is done.
+  each worker resumes its parked evaluator helpers with cancellation set.
+  They release outstanding thunk claims so a returned value can be forced
+  after the worker threads exit.
 
 Each fiber's evaluator is a clone of the root one. Per-fiber state is
 private. Shared state (the interner, the file table, the import cache, the

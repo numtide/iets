@@ -36,7 +36,7 @@ def write-pins [np: string, iets: string, fix: string, brix: string] {
 def main [...workloads: string] {
   require-real-nix nix-instantiate
   cd ($env.FILE_PWD | path join "..")
-  let np = ($env.NIXPKGS? | default "/nix/store/ah3pxz4xa52hd6vhbx17vcsci0b8bmbr-source")
+  let np = ($env.NIXPKGS? | default "/nix/store/ah3pxz4xa52hd6vhbx17vcsci0b8bmbr-source" | path expand)
   let fix = ($env.FIX? | default $"($env.HOME)/tmp/fix-result/bin/fix")
   let brix = ($env.BRIX? | default $"($env.HOME)/tmp/brix-result/bin/brix")
   let iets = ($env.IETS? | default "./target/release/iets")

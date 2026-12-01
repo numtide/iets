@@ -240,6 +240,15 @@ fn nix_instantiate() {
             &["--eval", "--strict", "--json", "-E", "{ a = 1; }"],
         ),
         ("--eval", &["--eval", "-E", "{ a = 1; b = [ 1 2 ]; }"]),
+        (
+            "--eval --json of a demanded alias",
+            &[
+                "--eval",
+                "--json",
+                "-E",
+                "let x = builtins.length []; in builtins.seq x [x]",
+            ],
+        ),
         ("--eval --raw", &["--eval", "--raw", "-E", "\"x\" + \"y\""]),
         // a path value is copied to the store first
         ("--eval --raw a path", &["--eval", "--raw", "-E", rawp]),

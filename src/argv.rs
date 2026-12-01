@@ -12,7 +12,12 @@ use std::ffi::OsString;
 const BASE: u32 = 0x10FF00;
 
 pub fn encode(arg: OsString) -> String {
-    encode_bytes(&arg.into_vec())
+    let raw = arg.into_vec();
+    // The reserved carriers all start with F4 in UTF-8.
+    if raw.contains(&0xf4) {
+        return encode_bytes(&raw);
+    }
+    String::from_utf8(raw).unwrap_or_else(|err| encode_bytes(err.as_bytes()))
 }
 
 /// Bytes used in a synthesized argument, such as the contents of stdin.

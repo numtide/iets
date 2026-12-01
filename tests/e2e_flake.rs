@@ -1801,13 +1801,15 @@ fn a_git_working_tree_caches() {
     let c = f.work().join("cacheable");
     write(
         &c.join("flake.nix"),
-        "{ outputs = { self }: { v = \"c\"; }; }\n",
+        r#"{ outputs = _: { v = "${./payload}"; }; }"#,
     );
+    write(&c.join("payload/tracked"), "one");
     write(&c.join("flake.lock"), LOCK);
     git(&c, &["init", "-q"]);
     git(&c, &["add", "-A"]);
     let r = format!("{}#v", c.display());
     let cold = f.iets_eval(&[], &["--timings", "--raw", &r]);
+    write(&c.join("payload/untracked"), "ignored");
     let warm = f.iets_eval(&[], &["--timings", "--raw", &r]);
     f.verdict(
         stderr(&cold).contains("cache: wrote") && stderr(&warm).contains("cache: hit"),

@@ -198,7 +198,7 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
             let mut accept = membership(filtered.as_ref().map(|f| f.accepted.as_slice()));
             let root_p = sys::native_path(root);
             let expected_seen = filtered.as_ref().and_then(|f| f.seen_hash);
-            match tree_fingerprint_with(&root_p, &mut accept) {
+            match tree_fingerprint_with(&root_p, &mut accept, expected_seen.is_some()) {
                 Ok((sh, seen)) if sh == *stat_hash && expected_seen.is_none_or(|s| s == seen) => {
                     return Outcome::Same;
                 }

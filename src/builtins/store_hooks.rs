@@ -189,15 +189,35 @@ pub enum Follow {
 /// judge the result. A link the filter hides, or one a pure evaluation may not
 /// read, is left alone, as `maybeLstat` leaves it (filtering-source-accessor.cc).
 pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> EvalResult<Vec<u8>> {
-    let split = |p: &[u8], out: &mut Vec<u8>| {
-        for c in p.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() {
-            out.push(b'/');
-            out.extend_from_slice(c);
+    walk_links::<false>(ev, path, mode, pos)
+}
+
+pub(crate) fn resolve_search_links(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<Vec<u8>> {
+    walk_links::<true>(ev, path, Follow::Full, pos)
+}
+
+fn walk_links<const SEARCH: bool>(
+    ev: &Evaluator,
+    path: &[u8],
+    mode: Follow,
+    pos: Pos,
+) -> EvalResult<Vec<u8>> {
+    let split = |p: &[u8], todo: &mut Vec<u8>, res: &mut Vec<u8>, root: &mut usize| {
+        let mut parts = p.split(|&b| b == b'/').filter(|c| !c.is_empty());
+        if p.starts_with(b"/") {
+            res.clear();
+            sys::append_anchor(&mut parts, res);
+            *root = res.len();
+        }
+        for c in parts.rev() {
+            todo.push(b'/');
+            todo.extend_from_slice(c);
         }
     };
     let mut todo = Vec::with_capacity(path.len());
-    split(path, &mut todo);
     let mut res: Vec<u8> = Vec::with_capacity(path.len());
+    let mut root = 0;
+    split(path, &mut todo, &mut res, &mut root);
     let mut hops = 0u32;
     while let Some(i) = todo.iter().rposition(|&b| b == b'/') {
         match &todo[i..] {
@@ -207,7 +227,7 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
             }
             b"/.." => {
                 todo.truncate(i);
-                res.truncate(res.iter().rposition(|&b| b == b'/').unwrap_or(0));
+                res.truncate(res.iter().rposition(|&b| b == b'/').unwrap_or(0).max(root));
                 continue;
             }
             component => res.extend_from_slice(component),
@@ -221,8 +241,11 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
         }
         // the links above the last component are resolved already
         let target = match locate_in(ev, &res) {
-            Some((at, _)) => at.read_link(),
-            None if ev.confined() => ev.trace().read_link(&res).map_err(|e| {
+            at if SEARCH || (ev.confined() && at.is_none()) => match at {
+                Some((at, _)) => at.lookup_link(ev),
+                None => ev.trace().read_link(&res),
+            }
+            .map_err(|e| {
                 Error::boxed(
                     ErrorKind::Io,
                     format!(
@@ -241,10 +264,9 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
                 fs_path(&res).read_link()
             }),
             None => fs_path(&res).read_link(),
+            Some((at, _)) => at.read_link(),
         };
-        let Some(target) = target else {
-            continue;
-        };
+        let Some(target) = target else { continue };
         hops += 1;
         if hops > 1024 {
             bail!(
@@ -254,12 +276,10 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
                 String::from_utf8_lossy(path)
             );
         }
-        if target.starts_with(b"/") {
-            res.clear();
-        } else {
+        if !target.starts_with(b"/") {
             res.truncate(res.iter().rposition(|&b| b == b'/').unwrap_or(0));
         }
-        split(&target, &mut todo);
+        split(&target, &mut todo, &mut res, &mut root);
     }
     if res.is_empty() {
         res.push(b'/');
@@ -589,14 +609,23 @@ impl SrcPath {
         self.at().is_none()
     }
 
-    /// A symlink's target, `None` for anything else and for an entry the
-    /// tree's filter hides. The tree's own observation covers every target in
-    /// it, so nothing is recorded. A spool member is never one: the entry
-    /// resolves its own links ([`crate::fetch::spool`]).
+    /// A local symlink's target, unless the tree's filter hides it. The
+    /// spool handles its own links on ordinary reads.
     pub fn read_link(&self) -> Option<Vec<u8>> {
         match self.at()? {
             At::Disk(p) => Some(sys::path_to_internal(&fs::read_link(os(&p)).ok()?)),
             At::Spool(..) | At::Mem(_) => None,
+        }
+    }
+
+    fn lookup_link(&self, ev: &Evaluator) -> io::Result<Option<Vec<u8>>> {
+        match self.at() {
+            Some(At::Disk(p)) => ev.trace().read_link(&p),
+            Some(At::Spool(tree, name)) => {
+                treestore::record(ev, &tree, name);
+                Ok(tree.read_link(&self.rel).map(<[u8]>::to_vec))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -878,6 +907,16 @@ mod tests {
     use crate::eval::EvalConfig;
     use crate::store::hash::Hash;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[cfg(windows)]
+    #[test]
+    fn search_path_links_keep_the_drive_or_share_root() {
+        let ev = Evaluator::new();
+        for root in [b"/Q:".as_slice(), b"/UNC/host/share"] {
+            let target = [root, b"/../.."].concat();
+            assert_eq!(resolve_search_links(&ev, &target, Pos::NONE).unwrap(), root);
+        }
+    }
 
     #[test]
     fn filtered_directory_observes_the_full_listing() {

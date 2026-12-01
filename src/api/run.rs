@@ -105,7 +105,8 @@ impl Run {
             }
             parallel::fiber::check_reservation(self.workers, size).ok()?;
         }
-        if !c.lookup() {
+        let _entered = self.cfg.configured_session().enter();
+        if !c.lookup_before_eval() {
             return None;
         }
         c.replay_nix_config();
@@ -135,9 +136,11 @@ impl Run {
     /// on when there is a cache entry to write. The error is the fiber
     /// stacks: the reservation is over the cap, or the kernel refused it.
     pub fn go<R: Send + 'static>(
-        self,
+        mut self,
         f: impl FnOnce(&mut Evaluator, Option<Cache>) -> R + Send + 'static,
     ) -> Result<R, StackError> {
+        // Keep a miss notice that can write an input until the native workers finish.
+        let _notices = self.cache.as_mut().map(Cache::take_invalidations);
         let store = self.cache.as_ref().map(|c| &c.store);
         let ev = self.cfg.trace_in(store).build();
         let cache = self.cache;
@@ -169,6 +172,8 @@ mod tests {
     use crate::config::Config;
     use crate::env::Env;
     use crate::settings::Settings;
+    use crate::sink::Sink;
+    use crate::trace::{Kind, Obs, key::Key, store::Part, wire};
     use crate::{sys, treestore};
     use tempfile::tempdir;
 
@@ -296,6 +301,40 @@ mod tests {
         let four = derivations(args(&expr, d.path(), 4), one);
         assert_eq!(one, n as u64, "one derivation per list element");
         assert_eq!(four, one, "the helper fibers' derivations are counted too");
+    }
+
+    #[test]
+    fn pending_invalidations_use_the_configured_session() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let owner = Session::with_env(Env::isolated());
+        let ambient = Session::with_env(Env::isolated());
+        let (owner_log, ambient_log) = (Sink::default(), Sink::default());
+        owner.log.write_to(Box::new(owner_log.clone()));
+        ambient.log.write_to(Box::new(ambient_log.clone()));
+        let _entered = ambient.enter();
+        let cache = Cache::open(dir.path().to_str(), Key::new("eval"), false).unwrap();
+        let readset = wire::encode_readset(&[Obs::Stat {
+            path: sys::path_to_internal(&missing),
+            follow: true,
+            kind: Kind::Regular,
+        }]);
+        cache
+            .store
+            .publish(&cache.key, &[(Part::Readset, &readset)])
+            .unwrap();
+        assert!(!cache.lookup());
+        let notice = ambient_log.text();
+        assert!(notice.contains("missing"), "{notice}");
+
+        let args = args("1", dir.path(), 1);
+        let mut run = Run::over(EvalConfig::new().session(owner.clone()), &args).unwrap();
+        run.cache = Some(cache);
+        assert!(run.hit_result().is_none());
+        assert!(owner_log.text().is_empty());
+        drop(run);
+        assert_eq!(owner_log.text(), notice);
+        assert_eq!(ambient_log.text(), notice);
     }
 
     #[test]

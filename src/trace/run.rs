@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -58,6 +58,23 @@ pub struct BuildTables {
     pub fetched: HashMap<StorePath, Arc<Fetched>>,
 }
 
+/// Report a delayed miss in the session that performed the lookup.
+pub(crate) struct Invalidation {
+    session: Arc<Session>,
+    reason: String,
+    timing: Option<String>,
+}
+
+impl Drop for Invalidation {
+    fn drop(&mut self) {
+        let _entered = self.session.enter();
+        log::invalidated(mem::take(&mut self.reason));
+        if let Some(timing) = &self.timing {
+            self.session.log.errln(timing);
+        }
+    }
+}
+
 impl BuildTables {
     pub(crate) fn inputs(&self) -> Inputs<'_> {
         Inputs {
@@ -77,6 +94,7 @@ pub struct Cache {
     /// hit replays comes from it, so a sibling that publishes meanwhile
     /// cannot mix its parts into this run.
     entry: OnceLock<Opened>,
+    invalidations: OnceLock<Box<Mutex<Vec<Invalidation>>>>,
 }
 
 impl Cache {
@@ -94,6 +112,7 @@ impl Cache {
             key: key.finish(),
             timings,
             entry: OnceLock::new(),
+            invalidations: OnceLock::new(),
         })
     }
 
@@ -128,6 +147,26 @@ impl Cache {
     /// The entry is opened once per [`Cache`], as one run looks its key up
     /// once: everything this run replays comes from that one generation.
     pub fn lookup(&self) -> bool {
+        self.lookup_notifying(drop)
+    }
+
+    pub(crate) fn take_invalidations(&mut self) -> Vec<Invalidation> {
+        self.invalidations.take().map_or_else(Vec::new, |pending| {
+            pending.into_inner().unwrap_or_else(|e| e.into_inner())
+        })
+    }
+
+    pub(crate) fn lookup_before_eval(&self) -> bool {
+        self.lookup_notifying(|notice| {
+            self.invalidations
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(notice);
+        })
+    }
+
+    fn lookup_notifying(&self, notify: impl FnOnce(Invalidation)) -> bool {
         let t0 = Instant::now();
         let bad = || {
             self.store.discard(&self.key, self.opened());
@@ -186,15 +225,20 @@ impl Cache {
                 true
             }
             Err(m) => {
-                log::invalidated(m.0.clone());
-                if self.timings {
-                    errln!(
+                let session = Session::current();
+                let timing = self.timings.then(|| {
+                    format!(
                         "cache: miss ({}), {} entries, {:.3}s",
                         m.0,
                         obs.len(),
                         t0.elapsed().as_secs_f64()
-                    );
-                }
+                    )
+                });
+                notify(Invalidation {
+                    session,
+                    reason: m.0,
+                    timing,
+                });
                 false
             }
         }

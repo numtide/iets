@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::cli::{self, EvalArgs, render, report, run_for};
-use crate::eval::{Evaluator, Pos};
+use crate::eval::{Error, ErrorKind, Evaluator, Pos};
 use crate::trace::run::Cache;
 use crate::trace::store::Part;
 use crate::{print, treestore};
@@ -100,7 +100,8 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u
             out.push(b'\n');
         }
         // each value goes out as it is made, as in nix-instantiate --eval
-        render::bytes(&out[start..]);
+        render::try_bytes(&out[start..])
+            .map_err(|e| Error::boxed(ErrorKind::Io, e.to_string(), Pos::NONE))?;
         if !cache {
             out.clear();
         } else if boundaries > 0 {

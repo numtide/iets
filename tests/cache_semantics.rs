@@ -8,12 +8,12 @@ mod hermetic;
 use hermetic::{Iets, stderr, stdout};
 use rstest::{fixture, rstest};
 
-use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
 use tempfile::TempDir;
 
@@ -134,6 +134,87 @@ fn eval_cache_hit_checks_the_configured_fiber_reservation(work: Work) {
     assert_eq!(zero.stdout, fresh.stdout);
     assert_eq!(zero.stderr, fresh.stderr);
     assert!(stderr(&fresh).contains("continuing without new fibers"));
+}
+
+#[rstest]
+fn invalidation_does_not_write_a_new_input_before_it_is_read(work: Work) {
+    let rev = work.write("rev", "H");
+    let input = work.write("data", "seed");
+    let expr = r#"
+      let rev = builtins.readFile (builtins.getEnv "REV");
+      in if rev == "H" then "old" else builtins.readFile (builtins.getEnv "DATA")"#;
+    let eval = |fresh| {
+        let mut cmd = work.iets();
+        cmd.env("REV", &rev)
+            .env("DATA", &input)
+            .args(["eval", "--raw", "--impure", "-E", expr])
+            .stderr(fs::OpenOptions::new().append(true).open(&input).unwrap());
+        if fresh {
+            cmd.arg("--no-tracing-cache");
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success());
+        stdout(&result)
+    };
+    assert_eq!(eval(false), "old");
+    work.write("rev", "M");
+    let warm = eval(false);
+    let recorded = fs::read_to_string(&input).unwrap();
+    assert_eq!(recorded, format!("seedre-evaluating: {rev} changed\n"));
+    work.write("data", "seed");
+    assert_eq!(eval(true), "seed");
+    assert_eq!(warm, "seed");
+}
+
+#[rstest]
+#[cfg(target_os = "linux")]
+fn a_failed_stdout_write_still_reports_the_invalidation(work: Work) {
+    let file = work.write("value.nix", "1");
+    let eval = || {
+        let mut cmd = work.iets();
+        cmd.args(["eval", "--workers", "1", "--impure", &file]);
+        cmd
+    };
+    assert!(eval().output().unwrap().status.success());
+    work.write("value.nix", "22");
+    let out = eval()
+        .stdout(fs::File::create("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("write of 3 bytes"), "{err}");
+    assert!(
+        err.trim_end()
+            .ends_with(&format!("re-evaluating: {file} changed")),
+        "{err}"
+    );
+}
+
+#[rstest]
+fn a_pipe_receives_the_invalidation_after_evaluation(work: Work) {
+    let rev = work.write("rev", "H");
+    let expr = r#"if builtins.readFile (builtins.getEnv "REV") == "H" then 1
+                  else builtins.trace "demand" 2"#;
+    let visit = || {
+        let (reader, writer) = io::pipe().unwrap();
+        let status = work
+            .iets()
+            .env("REV", &rev)
+            .args(["eval", "--workers", "1", "--impure", "-E", expr])
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        io::read_to_string(reader).unwrap()
+    };
+    assert_eq!(visit(), "1\n");
+    work.write("rev", "M");
+    assert_eq!(
+        visit(),
+        format!("trace: demand\n2\nre-evaluating: {rev} changed\n")
+    );
 }
 
 #[rstest]

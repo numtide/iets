@@ -304,7 +304,7 @@ impl Profile {
                     }
                 }
                 Ir::List(xs) => todo.extend(*xs),
-                Ir::Apply { func, args, .. } => {
+                Ir::Apply { func, args, .. } | Ir::ApplyConditionalSet { func, args, .. } => {
                     todo.push(func);
                     todo.extend(*args);
                 }

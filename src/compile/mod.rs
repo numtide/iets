@@ -432,11 +432,7 @@ impl<'a> Compiler<'a> {
                 for a in args {
                     v.push(self.expr(*a)?);
                 }
-                Ir::Apply {
-                    func,
-                    args: self.alloc_refs(v),
-                    pos,
-                }
+                Ir::apply(func, self.alloc_refs(v), pos)
             }
             Expr::Let { binds, body } => self.let_in(*binds, *body, pos, None)?,
             Expr::With { scope, body } => {
@@ -532,11 +528,7 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         let func = self.var_ir(sym, pos)?;
-        Ok(Some(Ir::Apply {
-            func,
-            args: self.alloc_refs(args.to_vec()),
-            pos,
-        }))
+        Ok(Some(Ir::apply(func, self.alloc_refs(args.to_vec()), pos)))
     }
 
     fn lexically_bound(&self, sym: Sym) -> bool {

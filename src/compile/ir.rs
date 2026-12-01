@@ -66,6 +66,13 @@ pub enum Ir {
         args: &'static [IrRef],
         pos: Pos,
     },
+    /// An application with a single static membership test and an inert set.
+    /// Retain both original arguments for a different callee or a boxed receiver.
+    ApplyConditionalSet {
+        func: IrRef,
+        args: &'static [IrRef],
+        pos: Pos,
+    },
     /// `let`: new env with `binds.len() + from.len()` slots.
     Let(&'static LetIr),
     /// New env with one slot holding the (thunked) scope attrs.
@@ -104,6 +111,29 @@ pub enum Ir {
 pub enum AttrElemIr {
     Static(Sym),
     Dynamic(IrRef),
+}
+
+impl Ir {
+    pub(crate) fn apply(func: IrRef, args: &'static [IrRef], pos: Pos) -> Self {
+        if !cfg!(target_os = "wasi")
+            && let [
+                Ir::HasAttr {
+                    subject,
+                    path: [AttrElemIr::Static(_)],
+                },
+                Ir::Attrs(fields),
+            ] = args
+            && matches!(subject, Ir::Local { .. } | Ir::Const(_))
+            && !fields.rec
+            && fields.dynamic.is_empty()
+            && fields.overrides.is_none()
+            && fields.from.is_empty()
+        {
+            Ir::ApplyConditionalSet { func, args, pos }
+        } else {
+            Ir::Apply { func, args, pos }
+        }
+    }
 }
 
 /// Where a binding's value expression is evaluated.

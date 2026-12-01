@@ -370,7 +370,7 @@ only timeout and max-silent-time; its URL has 'max-builds'`.
 
 | Setting | Why it holds |
 |:---|:---|
-| `allow-import-from-derivation`, `trace-import-from-derivation` | `iets eval` applies them as in Nix: off, an import fails with Nix's message, and traced, each import prints Nix's warning and the run is not cached. The other commands read only an output that is already in the store, when the settings allow it, and classic mode falls back to the real nix (`docs/reference/divergences.md`). |
+| `allow-import-from-derivation`, `trace-import-from-derivation` | `iets eval`, `iets build` and the classic names that build an import apply them as in Nix: off, an import fails with Nix's message, and traced, each import prints Nix's warning and the run is not cached. The other commands read only an output that is already in the store, when the settings allow it, and the other classic names fall back to the real nix (`docs/reference/divergences.md`). |
 | `eval-cache` | iets has no Nix evaluation cache. Its own caches check every input they read, and `--no-cache` turns them off. |
 | `warn-dirty`, `allow-dirty-locks`, `commit-lock-file-summary` | iets prints no dirty-tree warning and writes no lock file. |
 | `flake-registry`, `use-registries` | iets has no registry. A reference that needs one falls back, or is an error in iets's own commands. |

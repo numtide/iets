@@ -78,6 +78,9 @@ pub struct EvalArgs {
     /// `--reference-lock-file PATH`: the root flake's lock file, in place of
     /// its own `flake.lock`. It must be complete all the same.
     pub reference_lock_file: Option<String>,
+    /// `iets eval --builder URL`: where an import from derivation builds.
+    /// `None` leaves the `builder` setting, else nix.conf's `store`.
+    pub builder: Option<String>,
     /// What the lint configuration reads: `IETS_LINT` and the config home.
     pub env: Env,
 }
@@ -107,6 +110,7 @@ impl Default for EvalArgs {
             flake_whole: false,
             pure: None,
             reference_lock_file: None,
+            builder: None,
             env: Session::current().env.clone(),
         }
     }

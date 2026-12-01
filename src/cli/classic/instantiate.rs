@@ -119,7 +119,11 @@ pub fn main(argv: &[String]) -> i32 {
     if !i.readonly && (i.eval_only || store_given(&i.c)) && store != transport {
         fallback(NAME, argv, "the selected store is not the local daemon");
     }
-    let ec = eval_config(&i.c, &cfg);
+    // Nix builds an import only when it may write to the store: read-only,
+    // the `.drv` is not there, and the real nix says so
+    let ec = eval_config(&i.c, &cfg)
+        .builds(!i.readonly)
+        .builder(Some(transport.uri()));
     let i = Arc::new(i);
     let inst = Arc::clone(&i);
     let eval_options = options.clone();

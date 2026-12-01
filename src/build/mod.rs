@@ -88,6 +88,8 @@ pub struct Outcome {
     pub success: bool,
     pub skipped: bool,
     pub reason: Option<String>,
+    /// The store's full failure message. `reason` is its first line.
+    pub message: Option<String>,
     pub log_tail: Vec<String>,
     /// Output name to store path, for the targets that built.
     pub outputs: BTreeMap<String, String>,
@@ -416,6 +418,7 @@ impl Dispatcher {
                         success: true,
                         skipped: false,
                         reason: None,
+                        message: None,
                         log_tail: Vec::new(),
                         outputs,
                         exit: 0,
@@ -443,6 +446,7 @@ impl Dispatcher {
                         success: false,
                         skipped: false,
                         reason: Some(reason),
+                        message: Some(log::strip_ansi(&full)),
                         log_tail: tail,
                         outputs: BTreeMap::new(),
                         exit: s.exit,
@@ -469,6 +473,7 @@ impl Dispatcher {
                         success: false,
                         skipped: true,
                         reason: Some(why),
+                        message: None,
                         log_tail: Vec::new(),
                         outputs: BTreeMap::new(),
                         exit: 1,

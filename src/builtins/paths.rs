@@ -233,13 +233,21 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
 fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> EvalResult<()> {
     let (allow, trace) = config::import_from_derivation(ev.session());
     let shown = |(drv, output): &(&[u8], &[u8])| format!("{}^{}", lossy(drv), lossy(output));
-    if !allow {
-        bail!(
-            ErrorKind::Eval,
-            pos,
-            "cannot build '{}' during evaluation because the option 'allow-import-from-derivation' is disabled",
-            shown(&built[0])
-        );
+    if !allow || (trace && !ev.realise.builds()) {
+        // a command that does not build leaves both settings to the real nix
+        let kind = match ev.realise.builds() {
+            true => ErrorKind::Eval,
+            false => ErrorKind::Unsupported,
+        };
+        let setting = match allow {
+            false => {
+                "cannot build '{}' during evaluation because the option 'allow-import-from-derivation' is disabled"
+            }
+            true => {
+                "import from derivation: '{}' is not built here, and 'trace-import-from-derivation' is on"
+            }
+        };
+        bail!(kind, pos, "{}", setting.replace("{}", &shown(&built[0])));
     }
     let mut wanted = Vec::with_capacity(built.len());
     for b in built {

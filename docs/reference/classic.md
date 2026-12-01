@@ -195,7 +195,7 @@ Flags: `--json`, `--raw`, `--expr E`, `-f`/`--file FILE`, `--impure`,
 `--extra-experimental-features`, `--accept-flake-config`, `--flake-registry`,
 `-L`/`--print-build-logs`.
 
-- `-L` has no effect: an evaluation that would build falls back.
+- `-L` has no effect: the log of an import's build is always shown.
 - A search path entry that is a URL (`flake:nixpkgs`, `channel:nixos-unstable`,
   `https://…`) is split as Nix splits it, and `<name>` falls back when it
   reaches that entry: iets fetches no search path entry.
@@ -442,6 +442,24 @@ To turn it off, use `--iets-option cache false`, `IETS_CACHE=0`, or
 (`--no-tracing-cache`, `--cache-dir`) are not Nix flags, so under `nix` they
 fall back.
 
+## Import from derivation
+
+`nix-build`, `nix build`, `nix eval` and a writable `nix-instantiate` build
+what their evaluation imports, as Nix does: on the store the command builds
+on, or the local daemon for `nix-instantiate`. The build gets nix.conf's
+daemon settings, with `keep-going` on. A store setting given with
+`--option` does not reach it. stderr shows iets's build lines.
+
+These fall back when an output is missing:
+
+- read-only `nix-instantiate --eval`, where Nix refuses the import;
+- `nix-shell`, `nix develop`, `nix print-dev-env`, `nix fmt`,
+  `nix derivation show`, `nix search` and `nix-eval-jobs`;
+- a builder that is not a daemon on this machine, since the output would
+  not be in the local store;
+- a derivation whose output path is not known before the build;
+- a builder that cannot be reached.
+
 ## Fallback rules
 
 A name falls back in these cases:
@@ -467,9 +485,10 @@ A name falls back in these cases:
      and local SCM sources outside the native allow list also fall back.
    - a flake reference iets does not parse (`hg+…`, an IP-literal host; `docs/reference/divergences.md`);
    - `getContext` on the output of a dynamic derivation;
-   - import from derivation: `import`, `scopedImport`, `readFile`,
+   - import from derivation (`import`, `scopedImport`, `readFile`,
      `readDir`, `pathExists`, `readFileType` or `hashFile` on a derivation
-     output that is not in the store;
+     output that is not in the store), where iets does not build it
+     (**Import from derivation**, below);
    - a second copy of a `toFile` text or `.drv`;
    - a read of a `.drv` this run made under `--no-tracing-cache`;
    - a flake that declares inputs and whose `flake.lock` is missing or

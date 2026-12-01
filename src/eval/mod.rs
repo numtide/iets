@@ -611,6 +611,7 @@ pub struct EvalConfig {
     trace: bool,
     trace_store: Option<store::Store>,
     builds: bool,
+    builder: Option<String>,
 }
 
 impl Default for EvalConfig {
@@ -630,6 +631,7 @@ impl Default for EvalConfig {
             trace: false,
             trace_store: None,
             builds: false,
+            builder: None,
         }
     }
 }
@@ -722,6 +724,13 @@ impl EvalConfig {
     /// only an output already in the store is read.
     pub fn builds(mut self, on: bool) -> EvalConfig {
         self.builds = on;
+        self
+    }
+
+    /// `--builder`. `None` falls back to the `builder` setting, then to
+    /// nix.conf's `store`.
+    pub fn builder(mut self, url: Option<String>) -> EvalConfig {
+        self.builder = url;
         self
     }
 
@@ -854,7 +863,7 @@ impl EvalConfig {
             lint_config: self.lints,
             lints: Default::default(),
             drv: DrvState::new(self.keep_aterm, self.keep_site, self.dump_dir),
-            realise: Realiser::new(self.builds),
+            realise: Realiser::new(self.builds, self.builder),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {

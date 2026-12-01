@@ -10,7 +10,8 @@
 //!
 //! The handle lives in the evaluator and clones by reference. The threads
 //! end, and the connections close, when the last evaluator of the run drops
-//! it. A build that is running then is waited for.
+//! it, or when a command that goes on to build closes it
+//! ([`Realiser::close`]). A build that is running then is waited for.
 //!
 //! An evaluator builds only when its configuration says so
 //! (`EvalConfig::builds`). The default handle is off and answers
@@ -28,10 +29,10 @@ use crate::build::executor::Places;
 use crate::build::render::Style;
 use crate::build::upload::StreamUpload;
 use crate::build::{Dispatcher, Heartbeat, Reporter, Target};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::eval::Evaluator;
 use crate::provenance::Provenance;
-use crate::remote::worker::Options;
+use crate::remote::worker::{Options, Transport};
 use crate::store::path::StorePath;
 use crate::{session, settings};
 
@@ -112,6 +113,7 @@ pub struct Realiser(Arc<Owner>);
 struct Owner {
     shared: Arc<Shared>,
     on: bool,
+    builder: Option<String>,
     /// An output was realised whose closure no pure read walked yet
     /// ([`Realiser::realised`]).
     unwalked: AtomicBool,
@@ -119,24 +121,39 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
+impl Shared {
+    /// Stops new builds, waits for the running ones, and drops the opener,
+    /// which finishes the renderer.
+    fn close(&self) {
         let threads = {
-            let mut s = self.shared.lock();
+            let mut s = self.lock();
             s.closed = true;
+            s.kill("the evaluation is over");
             mem::take(&mut s.threads)
         };
-        self.shared.work.notify_all();
+        self.work.notify_all();
+        self.done.notify_all();
         for t in threads {
             let _ = t.join();
         }
+        // not under the lock: the renderer writes on drop
+        let open = self.lock().open.take();
+        drop(open);
     }
 }
 
 impl Realiser {
-    /// A handle that builds when `on`.
-    pub fn new(on: bool) -> Realiser {
+    /// A handle that builds when `on`, at `builder` when a command named
+    /// one.
+    pub fn new(on: bool, builder: Option<String>) -> Realiser {
         Realiser(Arc::new(Owner {
             shared: Arc::default(),
             on,
+            builder,
             unwalked: AtomicBool::new(false),
         }))
     }
@@ -151,7 +168,17 @@ impl Realiser {
         self.0.unwalked.swap(false, Ordering::AcqRel)
     }
 
-    /// The verdict `drv` already has, without asking for one.
+    /// Whether this evaluation builds at all.
+    pub fn builds(&self) -> bool {
+        self.0.on
+    }
+
+    /// Ends the builds of the evaluation while the evaluator lives on, for a
+    /// command that then builds with a renderer of its own.
+    pub fn close(&self) {
+        self.0.shared.close();
+    }
+
     pub fn known(&self, drv: &StorePath) -> Option<Verdict> {
         self.0.shared.lock().drvs.get(drv)?.clone()
     }
@@ -343,15 +370,20 @@ struct Board {
     reporter: Reporter,
 }
 
-/// The [`Open`] of an evaluation: its tables, and the first place the
-/// `builder` setting names, else nix.conf's `store`. `keep-going` is on, so
+/// The [`Open`] of an evaluation: its tables, and the first place its
+/// command's `--builder` names, else the `builder` setting, else nix.conf's
+/// `store`. The place must be a daemon on this machine: the evaluation reads
+/// the output from this machine's store, so a build anywhere else would be
+/// for nothing. `keep-going` is on, so
 /// one failure leaves no other derivation of a batch without a verdict.
 pub fn opener(ev: &Evaluator) -> Open {
     let (drvs, sources) = (ev.drv.drvs.clone(), ev.known.clone());
     let cfg = ev.session().nix_conf.get().cloned().unwrap_or_default();
+    let url = ev.realise.0.builder.clone();
     let board: Mutex<Option<Board>> = Mutex::new(None);
     Arc::new(move || {
-        let places = Places::parse(&settings::builders(None, &cfg), &cfg.system())?;
+        let specs = settings::builders(url.as_deref(), &cfg);
+        let places = Places::parse(&specs, &cfg.system())?;
         let options = Options {
             keep_going: true,
             ..Options::fields(&cfg)?
@@ -368,10 +400,26 @@ pub fn opener(ev: &Evaluator) -> Open {
             board.reporter.share()
         };
         let transport = &places.get(0).transport;
+        if !matches!(transport, Transport::Unix(_)) {
+            return Err(Error::Unsupported(format!(
+                "the builder '{}' does not share this machine's store",
+                transport.uri()
+            )));
+        }
         let d = Dispatcher::open_with(transport, &options, Provenance::off(), reporter)?;
         let up = StreamUpload::new(drvs.clone(), sources.clone());
         Ok(Box::new(Store { d, up }) as Box<dyn Build>)
     })
+}
+
+/// The store's message without the backend's `status N: ` prefix, as Nix
+/// prints it.
+fn nix_reason(reason: &str) -> String {
+    let text = (reason.strip_prefix("status "))
+        .and_then(|r| r.split_once(": "))
+        .filter(|(n, _)| n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(reason, |(_, text)| text);
+    text.trim_end().to_string()
 }
 
 impl Build for Store {
@@ -385,7 +433,10 @@ impl Build for Store {
             .iter()
             .map(|d| match outcomes.iter().find(|o| o.drv == *d) {
                 Some(o) if o.success => Verdict::Built,
-                Some(o) => Verdict::Failed(o.reason.clone().unwrap_or_default()),
+                Some(o) => {
+                    let why = o.message.as_deref().or(o.reason.as_deref());
+                    Verdict::Failed(nix_reason(why.unwrap_or_default()))
+                }
                 None => Verdict::Unreachable(format!("the builder gave no result for '{d}'")),
             })
             .collect())
@@ -395,7 +446,6 @@ impl Build for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
@@ -404,8 +454,12 @@ mod tests {
         StorePath::from_base_name(&format!("00000000000000000000000000000000-{name}.drv")).unwrap()
     }
 
+    fn building() -> Realiser {
+        Realiser::new(true, None)
+    }
+
     fn with_limit(n: usize) -> Realiser {
-        let r = Realiser::new(true);
+        let r = building();
         r.0.shared.lock().limit = Some(n);
         r
     }
@@ -484,7 +538,7 @@ mod tests {
     #[test]
     fn a_derivation_is_built_once_and_its_verdict_kept() {
         let (batches, opened) = Default::default();
-        let r = Realiser::new(true);
+        let r = building();
         assert_eq!(r.known(&drv("a")), None);
         let v = r.wait(&[drv("a"), drv("bad")], || fake(&batches, &opened));
         assert_eq!(v, [Verdict::Built, Verdict::Failed("exit code 1".into())]);
@@ -498,7 +552,7 @@ mod tests {
     #[test]
     fn nothing_is_opened_before_the_first_derivation() {
         let (batches, opened) = Default::default();
-        let r = Realiser::new(true);
+        let r = building();
         drop(r.clone());
         assert_eq!(r.wait(&[], || fake(&batches, &opened)), []);
         drop(r);
@@ -518,7 +572,7 @@ mod tests {
     #[test]
     fn a_posted_build_is_joined_by_a_later_wait() {
         let (batches, opened) = Default::default();
-        let r = Realiser::new(true);
+        let r = building();
         r.post(&[drv("a")], || fake(&batches, &opened));
         let other = r.clone();
         let waiter = thread::spawn(move || other.wait(&[drv("a")], || panic!("opened twice")));
@@ -529,7 +583,7 @@ mod tests {
     #[test]
     fn a_post_behind_a_running_build_gets_a_connection_of_its_own() {
         let (open, starts, go, opened) = slow(None);
-        let r = Realiser::new(true);
+        let r = building();
         r.post(&[drv("a")], || open);
         assert_eq!(starts.recv().unwrap(), ["a.drv"]);
         r.post(&[drv("b"), drv("c")], || panic!("opened twice"));
@@ -559,7 +613,7 @@ mod tests {
     #[test]
     fn a_refused_second_connection_leaves_its_batch_to_the_first() {
         let (open, starts, go, opened) = slow(Some(1));
-        let r = Realiser::new(true);
+        let r = building();
         r.post(&[drv("a")], || open);
         assert_eq!(starts.recv().unwrap(), ["a.drv"]);
         r.post(&[drv("b")], || panic!("opened twice"));
@@ -600,8 +654,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_reads_as_nix_words_it() {
+        assert_eq!(
+            nix_reason("status 3: Cannot build 'x'."),
+            "Cannot build 'x'."
+        );
+        assert_eq!(nix_reason("status quo: x"), "status quo: x");
+        assert_eq!(
+            nix_reason("the farm never reached it"),
+            "the farm never reached it"
+        );
+    }
+
+    #[test]
+    fn a_closed_handle_builds_nothing_more() {
+        let (batches, opened) = Default::default();
+        let r = building();
+        assert_eq!(
+            r.wait(&[drv("a")], || fake(&batches, &opened)),
+            [Verdict::Built]
+        );
+        r.close();
+        let v = r.wait(&[drv("b")], || panic!("opened twice"));
+        assert!(
+            matches!(&v[0], Verdict::Unreachable(m) if m.contains("is over")),
+            "{v:?}"
+        );
+        assert_eq!(r.known(&drv("a")), Some(Verdict::Built));
+        assert_eq!(batches.lock().unwrap().concat(), ["a.drv"]);
+    }
+
+    #[test]
     fn a_builder_that_cannot_be_reached_answers_every_request() {
-        let r = Realiser::new(true);
+        let r = building();
         let open = || -> Open { Arc::new(|| Err(Error::Protocol("no daemon".into()))) };
         let v = r.wait(&[drv("a")], open);
         assert!(
@@ -618,7 +703,7 @@ mod tests {
     #[test]
     fn a_lost_connection_fails_the_batch_and_what_follows() {
         let (batches, opened) = Default::default();
-        let r = Realiser::new(true);
+        let r = building();
         let v = r.wait(&[drv("broken")], || fake(&batches, &opened));
         assert!(
             matches!(&v[0], Verdict::Unreachable(m) if m.contains("connection reset")),
@@ -653,7 +738,7 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Lost) as Box<dyn Build>)
         });
-        let r = Realiser::new(true);
+        let r = building();
         r.wait(&[drv("broken")], || open);
         let v = r.wait(&[drv("a")], || panic!("opened twice"));
         assert!(

@@ -11,9 +11,9 @@ Each row has a status:
 
 These hold for every builtin:
 
-- **Import from derivation builds in `iets eval` only.** If a path is the
-  output of a derivation, `iets eval` builds the derivation first. In the
-  other commands a read of an output that is not in the store fails. The
+- **Import from derivation builds in `iets eval` and `iets build`.** If a
+  path is the output of a derivation, they build the derivation first. In
+  the other commands a read of an output that is not in the store fails. The
   `ifd` lint reports each import (`docs/reference/divergences.md`). You can
   always `import` a `.drv` file.
 - **Classic mode falls back.** When iets does not support a call, a classic

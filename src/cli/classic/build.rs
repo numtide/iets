@@ -82,7 +82,10 @@ pub fn main(argv: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&b.c, &cfg);
+    // an import from derivation builds where the roots will
+    let ec = eval_config(&b.c, &cfg)
+        .builds(true)
+        .builder(Some(transport.uri()));
     let run_ = cached(&b, ec);
     // a hit skips the evaluation and nothing else: the upload, the build, the
     // links and the printing all happen in `realise`, as on a miss

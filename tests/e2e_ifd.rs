@@ -7,6 +7,7 @@ mod hermetic;
 use std::path::Path;
 use std::process::Output;
 
+use e2e::classic::{Checks, Farm, show};
 use e2e::{Store, stderr, stdout};
 
 /// A derivation named `NAME` whose builder runs `SCRIPT`.
@@ -107,6 +108,31 @@ fn a_failed_build_fails_the_evaluation() {
     assert_eq!(stdout(&o), "", "tryEval does not catch a failed build");
     assert!(err.contains("-bad.drv"), "{err}");
     assert!(err.contains("about to fail"), "the log: {err}");
+    // the store's full message, as Nix prints it
+    assert!(err.contains("error: Cannot build '"), "{err}");
+    let reason = "Reason: builder failed with exit code 1.";
+    assert!(err.contains(reason), "{err}");
+}
+
+/// `--builder` names where an import builds, and a place that does not
+/// share this machine's store is refused before anything is built there.
+#[test]
+fn eval_takes_a_builder() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "import.nix",
+        r#"import (import ./drv.nix "there.nix" "echo 3 > $out")"#,
+    );
+    let o = eval(&s, &["--builder", "ssh-ng://nowhere.invalid", "import.nix"]);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    assert!(err.contains("does not share this machine's store"), "{err}");
+
+    let url = format!("unix://{}", s.socket().display());
+    let o = eval(&s, &["--builder", &url, "import.nix"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "3");
 }
 
 #[test]
@@ -243,8 +269,103 @@ builtins.genList (i: import (drv "n${toString i}.nix" "echo ${toString i} > $out
     }
 }
 
-/// `timed i` is an import whose build takes a second and gives the string
-/// `START-END`, in nanoseconds.
+#[test]
+fn a_build_builds_its_imports_first() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "root.nix",
+        r#"let
+  drv = import ./drv.nix;
+  word = import (drv "word.nix" "echo '\"hello\"' > $out");
+in drv "root" "echo ${word} > $out"
+"#,
+    );
+    let build = |extra: &[&str]| {
+        let o = s
+            .iets()
+            .args(["build", "--builder", "daemon"])
+            .args(extra)
+            .arg("root.nix")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        o
+    };
+    let o = build(&["--no-tracing-cache"]);
+    let err = stderr(&o);
+    let (word, root) = (err.find("building word.nix"), err.find("building root"));
+    assert!(word.is_some() && word < root, "{err}");
+    let out = stdout(&o);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "hello\n");
+
+    assert_eq!(stdout(&build(&[])), out);
+    assert_eq!(stdout(&build(&[])), out);
+}
+
+/// The classic names build an import themselves where Nix builds one, and
+/// leave the read-only `nix-instantiate --eval` to the real nix.
+#[test]
+fn the_classic_names_build_their_imports() {
+    let s = store!();
+    let f = Farm::new(&s);
+    fixture(&s);
+    let mut c = Checks::default();
+    let word = |name: &str| {
+        format!(r#"import (import ./drv.nix "{name}.nix" "echo '\"{name}\"' > $out")"#)
+    };
+    for (name, args) in [
+        ("nix-build", &["--no-out-link", "classic.nix"][..]),
+        ("nix-instantiate", &["classic.nix"]),
+        (
+            "nix-instantiate",
+            &["--eval", "--read-write-mode", "value.nix"],
+        ),
+        ("nix", &["eval", "--impure", "-f", "value.nix"]),
+        (
+            "nix",
+            &[
+                "build",
+                "--impure",
+                "--no-link",
+                "--print-out-paths",
+                "-f",
+                "classic.nix",
+            ],
+        ),
+    ] {
+        let tag = format!("{name}-{}", args[0].trim_start_matches('-'));
+        s.write("value.nix", &word(&tag));
+        s.write(
+            "classic.nix",
+            &format!(
+                r#"import ./drv.nix "root-{tag}" "echo ${{{}}} > $out""#,
+                word(&tag)
+            ),
+        );
+        let b = f.both(name, args);
+        let label = format!("{name} {args:?}");
+        c.same(&label, &b);
+        let err = stderr(&b.ours);
+        c.check(
+            &format!("{label} builds the import itself"),
+            b.ours.status.success()
+                && !err.contains("falling back")
+                && err.contains(&format!("building {tag}.nix")),
+            show(&b),
+        );
+    }
+
+    s.write("value.nix", &word("read-only"));
+    let why = f.reason("nix-instantiate", &["--eval", "value.nix"]);
+    c.check(
+        "a read-only nix-instantiate falls back",
+        why.contains("falling back to nix-instantiate") && !why.contains("building read-only"),
+        why,
+    );
+}
+
+/// An import whose build takes a second and gives `"START-END"` in ns.
 const TIMED: &str = r#"i: import (import ./drv.nix "t${toString i}.nix"
   "s=$(date +%s%N); sleep 1; printf '\"%s-%s\"' $s $(date +%s%N) > $out")
 "#;

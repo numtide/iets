@@ -431,10 +431,15 @@ the revision without the real nix.
 An import from derivation needs the derivation built. Nix builds it,
 unless `allow-import-from-derivation` is off. iets differs in these ways:
 
-- Only `iets eval` builds. Other native commands fail at an unbuilt output,
-  and the classic names fall back to the real nix.
-- The build goes to the `builder` setting, else nix.conf's `store`, and the
-  output must then be in the local store.
+- Only `iets eval` and `iets build` build, and in classic mode `nix-build`,
+  `nix build`, `nix eval` and a writable `nix-instantiate`. Other native
+  commands fail at an unbuilt output, and the other classic names fall back
+  to the real nix.
+- The build goes to `--builder`, else the `builder` setting, else
+  nix.conf's `store`, and the output must then be in the local store. A
+  builder with a store of its own is refused before anything is built
+  there.
+- `iets build --dry-run` and `--no-build` still build imports.
 - Only outputs whose path is known before the build are supported, not
   floating content-addressed or dynamic ones.
 - Each derivation is built with all its outputs.

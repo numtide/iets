@@ -145,7 +145,7 @@ fn parse_eval(argv: &[String]) -> Result<Nix, String> {
         match s {
             "--json" => n.json = true,
             "--raw" => n.raw = true,
-            // an evaluation that would build falls back, so there is no log
+            // build logs are always shown
             "-L" | "--print-build-logs" => {}
             _ => return Ok(false),
         }
@@ -277,11 +277,14 @@ fn eval_main(argv: &[String], rest: &[String]) -> i32 {
         Ok(n) => n,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let (cfg, _, _) = match nix_settings(&mut n.c, n.file.is_some(), true) {
+    let (cfg, transport, _) = match nix_settings(&mut n.c, n.file.is_some(), true) {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&n.c, &cfg);
+    // nix eval builds what the evaluation imports
+    let ec = eval_config(&n.c, &cfg)
+        .builds(true)
+        .builder(Some(transport.uri()));
     let run = n.run(ec, "nix eval", false, n.json);
     print_cached(argv, run, move |ev| eval_run(ev, &n))
 }
@@ -353,7 +356,9 @@ fn build_main(argv: &[String], rest: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&n.c, &cfg);
+    let ec = eval_config(&n.c, &cfg)
+        .builds(true)
+        .builder(Some(transport.uri()));
     let run = n.run(ec, "nix build", false, false);
     // a hit skips the evaluation and nothing else: the upload, the build,
     // the out-links and the roots all happen in `realise`

@@ -246,6 +246,8 @@ fn build_once(argv: &[String]) -> i32 {
     }) {
         return code;
     }
+    let mut run = run;
+    run.cfg = run.cfg.builds(true).builder(b.url.clone());
     // parallel: eval and build run as the main fiber
     cli::run_parallel(run, move |ev, cache| build_eval(ev, &b, all, t0, cache))
 }
@@ -297,7 +299,10 @@ fn build_eval(
     t0: Instant,
     cache: Option<Cache>,
 ) -> i32 {
-    let roots = match resolve_all(ev, all) {
+    let roots = resolve_all(ev, all);
+    // before the roots get a renderer of their own
+    ev.realise.close();
+    let roots = match roots {
         Ok(r) => r,
         Err(e) => return report(ev, &e),
     };
@@ -586,6 +591,7 @@ mod tests {
             success,
             skipped,
             reason: skipped.then(|| "the builder returned no build result".to_string()),
+            message: None,
             log_tail: Vec::new(),
             outputs: outputs
                 .iter()

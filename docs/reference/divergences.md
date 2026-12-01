@@ -428,18 +428,26 @@ the revision without the real nix.
 
 ## Import from derivation
 
-iets never builds during evaluation. Reading a path whose string context
-names a derivation output (`import`, `readFile`, `pathExists` and the other
-builtins that read a file) fails when the output is not in the store. Nix
-builds the derivation first, unless `allow-import-from-derivation` is off.
-In classic mode iets falls back to the real nix, which applies that
-setting (`docs/reference/settings.md`). An output that is already in the
-store is read, as Nix reads it, and the `ifd-local-output` lint warns:
-another machine can give another result. Only an output whose path is known
-without a build counts, not a floating content-addressed one or one of a
-dynamic derivation. With `--no-tracing-cache`, iets does not keep the text
-of a `.drv` it made, so the output of such a derivation counts as missing
-unless the `.drv` is in the store. You can still `import` a `.drv` file.
+An import from derivation needs the derivation built. Nix builds it,
+unless `allow-import-from-derivation` is off. iets differs in these ways:
+
+- Only `iets eval` builds. Other native commands fail at an unbuilt output,
+  and the classic names fall back to the real nix.
+- The build goes to the `builder` setting, else nix.conf's `store`, and the
+  output must then be in the local store.
+- Only outputs whose path is known before the build are supported, not
+  floating content-addressed or dynamic ones.
+- Each derivation is built with all its outputs.
+- A store directory with no daemon builds nothing, and reads what is there.
+- With several workers, only the demand path builds, one request at a time.
+- A cache hit does not check that the built output still exists.
+- A library evaluator builds only with `EvalConfig::builds`.
+
+You can always `import` a `.drv` file.
+
+Observe it: `iets eval -E 'import (derivation { name = "x.nix"; system =
+builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo 42 > $out"
+]; })' --impure` prints `42` after it built `x.nix.drv`.
 
 ## An all-digit name in an `eval-jobs` attribute path
 

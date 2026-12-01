@@ -98,7 +98,7 @@ record's `hint` field.
 | 0 | Success. |
 | 1 | Any error. Also a build failure that has no code of its own. |
 | 2 | A usage error, such as `iets eval --bogus`. Classic mode uses 1, as Nix does. |
-| 3 | A feature iets lacks, such as import from derivation. Classic mode falls back to Nix instead. |
+| 3 | A feature iets lacks, such as an import from derivation it cannot build. Classic mode falls back to Nix instead. |
 | 1, 2 | `iets diff` alone follows `diff(1)`: 0 the two are equal, 1 they differ, 2 a usage error or any other failure (`docs/reference/commands.md`). |
 | 100 | A build failed (`PermanentFailure`, `InputRejected`, `DependencyFailed`). |
 | 101 | A build timed out. |
@@ -261,7 +261,7 @@ site and has the kind the lint reports:
 | `eq-type-mismatch`, `eq-function` | `binary` with `==` or `!=` |
 | `or-non-attrs` | `select` with a `default` |
 | `impure-builtin` | `apply`; if there is none, `select`; if there is none, `var` |
-| `unhashed-fetch`, `ifd`, `ifd-local-output`, `read-through-copy` | `apply` |
+| `unhashed-fetch`, `ifd`, `read-through-copy` | `apply` |
 | `rev-count` | a `name` of an `inherit`; if there is none, `apply` (`builtins.getAttr`); if there is none, `select` |
 | `unknown-allow` | no node: the word in the comment |
 | all other lints | a `bind` or a `name`; if there is none, a `string` with an interpolation, a `binary` with `+`, or an `apply` |

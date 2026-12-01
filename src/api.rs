@@ -599,7 +599,8 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
         "require-sigs",
         conf.str("require-sigs").unwrap_or("").as_bytes(),
     );
-    if !config::reads_built_outputs(cfg.configured_session()) {
+    // a non-default setting fails or warns where the default builds silently
+    if config::import_from_derivation(cfg.configured_session()) != (true, false) {
         k.field("built-outputs", b"0");
     }
     if needs_cwd {

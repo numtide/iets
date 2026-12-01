@@ -218,6 +218,12 @@ bytes. Validating a nixpkgs pinned that way costs two system calls, where one
 `lstat` per file would cost 0.51 s. A store path whose name is not the hash
 of its content, such as a build output, keeps its tree observation.
 
+A derivation output the run built, and anything read below it, is not an
+observation. The derivation fixes the output, and the derivation follows
+from what the run did observe. So a hit needs no output and no builder, even
+after a garbage collection. This assumes, as Nix does, that a rebuild gives
+the same files. `--no-tracing-cache` evaluates and builds again.
+
 A fetch records the kind of its store path only after it checked that the
 path is valid. A hit only stats the path again and asks no daemon: a valid
 path does not change, and the garbage collector deletes what it
@@ -488,6 +494,6 @@ the newest mtime in the tree, so a rewrite to the same bytes is a new date.
 The input store holds trees whose content address is a flake `narHash`. It
 doesn't hold a substitutable-but-absent `/nix/store` path: `builtins.storePath`
 hands such a path to the daemon, which substitutes it before any read, and
-import-from-derivation is unsupported. `git` inputs are cloned into `git/` in the cache
+an import from derivation reads the output from `/nix/store`. `git` inputs are cloned into `git/` in the cache
 directory. The NAR hash of a source tree has no store of its own,
 because the tracing cache's tree observation already holds it.

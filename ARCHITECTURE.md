@@ -129,7 +129,8 @@ Around it:
   (the Nix worker protocol), `grpc/` (nix-grpc-store), `copy.rs`,
   `event.rs`.
 - `build/`: the dispatcher every build goes through, its backends, the
-  uploaders and the renderer.
+  uploaders and the renderer. `realise.rs` runs the builds of import
+  from derivation.
 - `jobs/`: the eval-jobs walk.
 - `cli/search.rs`: the package search and its index.
 - `devenv/`: `print-dev-env`.

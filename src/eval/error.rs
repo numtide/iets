@@ -35,8 +35,8 @@ pub enum ErrorKind {
     /// A parallel helper fiber was told to stop. Never caught.
     Cancelled,
     /// A feature iets does not implement (network fetchers, flakes without a
-    /// lock, import-from-derivation). Classic mode turns this into an exec of
-    /// the real nix; see `crate::cli::classic`.
+    /// lock, an import it cannot build). Classic mode turns this into an exec
+    /// of the real nix; see `crate::cli::classic`.
     Unsupported,
     /// A lint at level `error`. Never caught by `tryEval`.
     Lint,

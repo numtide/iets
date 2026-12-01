@@ -19,6 +19,7 @@ use std::{fs, io, mem};
 
 pub use error::{Error, ErrorKind, EvalResult, Pos};
 
+use crate::build::realise::Realiser;
 use crate::builtins::derivation::DrvState;
 use crate::builtins::{self, store_hooks};
 use crate::compile::cache::{self, IrCache};
@@ -374,6 +375,8 @@ pub struct Evaluator {
     /// The warnings emitted so far.
     pub lints: Lints,
     pub drv: DrvState,
+    /// Import-from-derivation builds.
+    pub realise: Realiser,
     pub par: parallel::Ctx,
     /// This fiber's shadow stack for the sampled profile.
     prof: Stack,
@@ -448,6 +451,9 @@ pub struct Known {
     pub root: bool,
     /// From `builtins.fetchClosure`: a build sends it to a store that lacks it.
     pub fetched: Option<Arc<Fetched>>,
+    /// A realised output whose closure was not yet allowed
+    /// (`builtins::store_hooks::allowed`).
+    pub realised: bool,
 }
 
 impl SharedMap<StorePath, Known> {
@@ -459,10 +465,29 @@ impl SharedMap<StorePath, Known> {
         self.lock().entry(p).or_default().origin = Some(o);
     }
 
-    /// A path that is simply on disk, such as a realised derivation output:
-    /// pure evaluation may read it (primops.cc:realiseContext's `allowPath`).
+    /// A path that is simply on disk: pure evaluation may read it.
     pub fn add_on_disk(&self, p: StorePath) {
         self.lock().entry(p).or_default();
+    }
+
+    /// A realised output: pure evaluation may read its closure
+    /// (primops.cc:realiseContext's `allowClosure`).
+    pub fn add_realised(&self, p: StorePath) {
+        let mut t = self.lock();
+        if !t.contains_key(&p) {
+            t.entry(p).or_default().realised = true;
+        }
+    }
+
+    /// The realised outputs not taken yet.
+    pub fn take_realised(&self) -> Vec<StorePath> {
+        let mut t = self.lock();
+        let mut out = Vec::new();
+        for (p, k) in t.iter_mut().filter(|(_, k)| k.realised) {
+            k.realised = false;
+            out.push(p.clone());
+        }
+        out
     }
 
     pub fn add_fetched(&self, p: StorePath, f: Arc<Fetched>) {
@@ -585,6 +610,7 @@ pub struct EvalConfig {
     dump_dir: Option<PathBuf>,
     trace: bool,
     trace_store: Option<store::Store>,
+    builds: bool,
 }
 
 impl Default for EvalConfig {
@@ -603,6 +629,7 @@ impl Default for EvalConfig {
             dump_dir: None,
             trace: false,
             trace_store: None,
+            builds: false,
         }
     }
 }
@@ -688,6 +715,13 @@ impl EvalConfig {
     /// Compiled-IR cache for imported files; `None` when disabled.
     pub fn ir_cache(mut self, cache: Option<Arc<IrCache>>) -> EvalConfig {
         self.ir_cache = cache;
+        self
+    }
+
+    /// Build what an import from derivation needs (`build::realise`). Off,
+    /// only an output already in the store is read.
+    pub fn builds(mut self, on: bool) -> EvalConfig {
+        self.builds = on;
         self
     }
 
@@ -820,6 +854,7 @@ impl EvalConfig {
             lint_config: self.lints,
             lints: Default::default(),
             drv: DrvState::new(self.keep_aterm, self.keep_site, self.dump_dir),
+            realise: Realiser::new(self.builds),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {

@@ -38,6 +38,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
 use crate::source::scm;
 use crate::store::hash::{HashAlgo, Hasher};
+use crate::store::locate;
 use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
@@ -86,7 +87,31 @@ pub fn resolve(ev: &Evaluator, path: &[u8]) -> SrcPath {
 /// derivation depends on where the checkout is, and `impure-path-in-drv`
 /// reports it (docs/explanation/flakes-and-sources.md).
 pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
-    !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path)
+    !ev.pure()
+        || ev.known.under(path).is_some()
+        || ev.in_project(path)
+        || (allow_closures(ev) && ev.known.under(path).is_some())
+}
+
+/// primops.cc:realiseContext's `allowClosure`, deferred until a read would
+/// be refused: most imports never leave their output. Adds the closures of
+/// the realised outputs to the allow list, and says whether it added any.
+#[cold]
+fn allow_closures(ev: &Evaluator) -> bool {
+    if !ev.realise.take_unwalked() {
+        return false;
+    }
+    let mut todo = ev.known.take_realised();
+    let mut seen = HashSet::new();
+    while let Some(p) = todo.pop() {
+        for r in locate::references_in(&p, ev.session()) {
+            if seen.insert(r.clone()) {
+                ev.known.add_on_disk(r.clone());
+                todo.push(r);
+            }
+        }
+    }
+    !seen.is_empty()
 }
 
 /// [`allowed`] for the path a read of `path` reaches: a path in the project

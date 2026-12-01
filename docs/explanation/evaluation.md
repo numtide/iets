@@ -131,6 +131,9 @@ else handles a derivation with no ATerm, which is also the state of a
 derivation read from `/nix/store`. It was 331 MB of heap on outpaths, and
 dropping it took peak RSS from 7,680 MB to 7,219 MB.
 
+`iets eval` also keeps it while `allow-import-from-derivation` is on, the
+default, because an import sends it to the builder.
+
 ## Memory
 
 There is one bump arena per worker and nothing is ever freed. Every object

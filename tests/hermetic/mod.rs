@@ -60,6 +60,8 @@ impl Iets {
             .env("HOME", home)
             .env("XDG_CONFIG_DIRS", "/nonexistent")
             .env("NIX_CONF_DIR", "/nonexistent")
+            // never build on the machine's daemon
+            .env("NIX_DAEMON_SOCKET_PATH", "/nonexistent")
             // the expected paths are Nix's under /nix/store, on every platform
             .env("NIX_STORE_DIR", "/nix/store");
         c

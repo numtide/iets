@@ -181,6 +181,21 @@ impl Obs {
             Self::RevMapping { key, .. } => key,
         }
     }
+
+    /// Whether this observes the file system at or below `root`.
+    fn is_under(&self, root: &[u8]) -> bool {
+        let path = match self {
+            Self::File { path, .. }
+            | Self::Dir { path, .. }
+            | Self::Stat { path, .. }
+            | Self::Canon { path, .. }
+            | Self::ReadLink { path, .. } => path,
+            Self::Tree { root, .. } => root,
+            _ => return false,
+        };
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+    }
 }
 
 /// The queries of a working tree that a run may record. An entry holds the
@@ -345,6 +360,9 @@ struct Inner {
     obs: Mutex<Vec<Obs>>,
     readset: AtomicU64,
     uncacheable: AtomicBool,
+    /// See [`Trace::realised`]: each realised output, and the number of
+    /// observations in `obs` that came before it.
+    realised: Mutex<Vec<(Vec<u8>, usize)>>,
     /// Where the run keeps its entry, and what follows from a revision.
     store: Option<store::Store>,
 }
@@ -363,8 +381,24 @@ impl Trace {
             obs: Mutex::new(Vec::new()),
             readset: AtomicU64::new(next_readset()),
             uncacheable: AtomicBool::new(false),
+            realised: Mutex::new(Vec::new()),
             store,
         })))
+    }
+
+    /// Nothing at or below the realised output `out` is an observation from
+    /// now on: the derivation fixes it, so a hit needs no output
+    /// (docs/explanation/caching.md). What was recorded before stays: it may
+    /// have seen the output missing, and replay must notice that it is there.
+    pub fn realised(&self, out: &[u8]) {
+        if let Some(i) = &self.0 {
+            // obs, then realised, as `take` locks them
+            let obs = i.obs.lock().unwrap();
+            let mut r = i.realised.lock().unwrap();
+            if !r.iter().any(|(p, _)| p == out) {
+                r.push((out.to_vec(), obs.len()));
+            }
+        }
     }
 
     /// The answer that the store of the run keeps for `key`. It follows
@@ -425,7 +459,21 @@ impl Trace {
         let all = {
             let mut obs = i.obs.lock().unwrap();
             i.readset.store(next_readset(), Ordering::Relaxed);
-            mem::take(&mut *obs)
+            let all = mem::take(&mut *obs);
+            let mut realised = i.realised.lock().unwrap();
+            let all = if realised.is_empty() {
+                all
+            } else {
+                (all.into_iter().enumerate())
+                    .filter(|(n, o)| !realised.iter().any(|(r, at)| n >= at && o.is_under(r)))
+                    .map(|(_, o)| o)
+                    .collect()
+            };
+            // everything recorded from now on comes after the builds
+            for (_, at) in realised.iter_mut() {
+                *at = 0;
+            }
+            all
         };
         // Most subjects have one answer. Hash the full observation only
         // when another answer for the same subject differs from the first.
@@ -993,6 +1041,36 @@ mod tests {
         t.record(o2.clone());
         let v = t.take();
         assert_eq!(v, vec![o1, o2]);
+    }
+
+    /// A read under an output before its build saw it missing. Dropping that
+    /// would let a hit replay `false` once the output is there.
+    #[test]
+    fn a_read_before_the_build_stays_an_observation() {
+        let out = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out";
+        let stat = |path: &[u8], kind| Obs::Stat {
+            path: path.to_vec(),
+            follow: true,
+            kind,
+        };
+        let t = Trace::enabled();
+        let before = stat(out, Kind::Missing);
+        t.record(before.clone());
+        t.realised(out);
+        t.record(stat(out, Kind::Directory));
+        t.record(stat(
+            b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out/f",
+            Kind::Regular,
+        ));
+        let other = stat(
+            b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-outer",
+            Kind::Missing,
+        );
+        t.record(other.clone());
+        assert_eq!(t.take(), vec![before, other]);
+        // the next read set starts after the build
+        t.record(stat(out, Kind::Directory));
+        assert!(t.take().is_empty());
     }
 
     /// `pathExists` on the same path 80,000 times cost 12 s to deduplicate,

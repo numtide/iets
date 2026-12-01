@@ -200,11 +200,26 @@ fn out_links_and_roots() {
         .args(["print-dev-env", &shell])
         .output()
         .unwrap();
-    let b = s.iets().args(["print-dev-env", &shell]).output().unwrap();
+    let run = |root: &str| {
+        s.iets()
+            .args(["print-dev-env", "--gc-root", root, &shell])
+            .output()
+            .unwrap()
+    };
+    let b = run("env-root");
     c.check(
         "nix print-dev-env is iets print-dev-env",
         a.stdout == b.stdout && a.status.code() == b.status.code() && a.status.success(),
         stderr(&a),
+    );
+    let moved = s.dir().join("moved-env-root");
+    fs::rename(s.dir().join("env-root"), &moved).unwrap();
+    let target = link(&moved);
+    let second = run("moved-env-root");
+    c.check(
+        "the daemon registers an existing environment link",
+        second.status.success() && rooted(&s, &target, &moved),
+        stderr(&second),
     );
 }
 

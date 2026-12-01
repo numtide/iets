@@ -153,7 +153,8 @@ fn usable(hit: &Built) -> bool {
 /// daemon will not take one, the formatter still runs, so this warns.
 fn keep(link: Option<&Path>, out_path: &str) {
     let Some(l) = link else { return };
-    let done = link_dir(l).and_then(|()| devenv::ensure_gc_root(&local(), l, out_path, None));
+    let done =
+        link_dir(l).and_then(|()| devenv::ensure_gc_root(&local(), l, out_path, None, false));
     match done {
         Ok(()) => cachefs::touch_link(l),
         Err(e) => log::line(&format!(

@@ -26,6 +26,32 @@ impl Evaluator {
         copy_to_store: bool,
         canonicalize: bool,
     ) -> EvalResult<Cow<'static, [u8]>> {
+        self.coerce_string_with(
+            w,
+            ctx,
+            pos,
+            err_ctx,
+            coerce_more,
+            copy_to_store,
+            canonicalize,
+            |_, bytes| bytes,
+        )
+    }
+
+    /// Complete a coercion with the value that supplied its bytes. Following
+    /// outPath or __toString preserves the leaf without evaluating it twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn coerce_string_with<T>(
+        &mut self,
+        w: Word,
+        ctx: &mut Vec<Ctx>,
+        pos: Pos,
+        err_ctx: &str,
+        coerce_more: bool,
+        copy_to_store: bool,
+        canonicalize: bool,
+        finish: impl FnOnce(Word, Cow<'static, [u8]>) -> T,
+    ) -> EvalResult<T> {
         self.enter_call(pos)?;
         let r = self.coerce_inner(
             w,
@@ -35,13 +61,14 @@ impl Evaluator {
             coerce_more,
             copy_to_store,
             canonicalize,
+            finish,
         );
         self.call_depth -= 1;
         r
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn coerce_inner(
+    fn coerce_inner<T>(
         &mut self,
         w: Word,
         ctx: &mut Vec<Ctx>,
@@ -50,9 +77,10 @@ impl Evaluator {
         coerce_more: bool,
         copy_to_store: bool,
         canonicalize: bool,
-    ) -> EvalResult<Cow<'static, [u8]>> {
+        finish: impl FnOnce(Word, Cow<'static, [u8]>) -> T,
+    ) -> EvalResult<T> {
         let w = self.force(w)?;
-        match w.view() {
+        let bytes: EvalResult<Cow<'static, [u8]>> = match w.view() {
             Value::String(s) => {
                 ctx.extend_from_slice(s.ctx);
                 Ok(Cow::Borrowed(s.bytes))
@@ -76,7 +104,7 @@ impl Evaluator {
                 if let Some(f) = a.get(self.s.to_string) {
                     let f = self.force_cell(&f.cell)?;
                     let r = self.call1(f, w, pos)?;
-                    return self.coerce_to_string(
+                    return self.coerce_string_with(
                         r,
                         ctx,
                         pos,
@@ -84,12 +112,13 @@ impl Evaluator {
                         coerce_more,
                         copy_to_store,
                         canonicalize,
+                        finish,
                     );
                 }
-                match a.get(self.s.out_path) {
+                return match a.get(self.s.out_path) {
                     Some(o) => {
                         let v = o.cell.get();
-                        self.coerce_to_string(
+                        self.coerce_string_with(
                             v,
                             ctx,
                             pos,
@@ -97,10 +126,11 @@ impl Evaluator {
                             coerce_more,
                             copy_to_store,
                             canonicalize,
+                            finish,
                         )
                     }
                     None => self.cannot_coerce(w, pos, err_ctx),
-                }
+                };
             }
             Value::Bool(b) if coerce_more => Ok(Cow::Borrowed(if b { b"1" } else { b"" })),
             Value::Int(i) if coerce_more => Ok(Cow::Owned(i.to_string().into_bytes())),
@@ -145,7 +175,8 @@ impl Evaluator {
                 Ok(Cow::Owned(out))
             }
             _ => self.cannot_coerce(w, pos, err_ctx),
-        }
+        };
+        Ok(finish(w, bytes?))
     }
 
     /// `path` lies under the store directory.

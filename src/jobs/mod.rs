@@ -27,7 +27,7 @@ use crate::runtime::{self, Attr, AttrsObj, Ctx, Value, Word};
 use crate::session::Session;
 use crate::store::drv::{Derivation, DerivationOutput, load_derivation_from_store};
 use crate::store::path::{StorePath, store_dir};
-use crate::syntax::symbol::Sym;
+use crate::syntax::symbol::{FxHashMap, Sym};
 use crate::{log, provenance};
 
 pub use line::{ErrorLine, Job, Line};
@@ -82,6 +82,8 @@ struct Config {
 #[derive(Default)]
 pub struct Run {
     config: OnceLock<Config>,
+    // Each derivationStrict call creates its own drvPath string, even for equal recipes.
+    sites: OnceLock<Mutex<FxHashMap<Word, Pos>>>,
     /// Path hash and depth of every set the walk fanned out, by address, so
     /// a helper handed a range of its cells can apply the chunk rule.
     sets: Mutex<Option<HashMap<u64, (u64, u32)>>>,
@@ -90,6 +92,18 @@ pub struct Run {
 }
 
 impl Run {
+    /// Enable per-constructor positions before forcing any inputs to a job walk.
+    /// `configure` also enables capture for values evaluated during traversal.
+    pub fn enable_provenance(&self) {
+        self.sites.get_or_init(Mutex::default);
+    }
+
+    pub(crate) fn record_drv_site(&self, path: Word, pos: Option<Pos>) {
+        if let (Some(sites), Some(pos)) = (self.sites.get(), pos) {
+            sites.lock().unwrap().insert(path, pos);
+        }
+    }
+
     fn remember_set(&self, a: &'static AttrsObj, hash: u64, depth: u32) {
         self.sets
             .lock()
@@ -129,6 +143,9 @@ pub struct Stats {
 /// set applied to every function met on the way; `apply` the `--apply`
 /// function.
 pub fn configure(ev: &mut Evaluator, opts: Opts, auto_args: Word, apply: Option<Word>) {
+    if opts.provenance {
+        ev.session().jobs.enable_provenance();
+    }
     let syms = Syms {
         meta: ev.sym(b"meta"),
         outputs: ev.sym(b"outputs"),
@@ -394,11 +411,25 @@ pub fn find_along_attr_path(ev: &mut Evaluator, root: Word, path: &[String]) -> 
     Ok(v)
 }
 
-fn coerce_store_path(ev: &mut Evaluator, w: Word, pos: Pos, what: &str) -> EvalResult<StorePath> {
-    let mut ctx = Vec::new();
-    let s = ev.coerce_to_string(w, &mut ctx, pos, what, false, false, true)?;
-    let s = String::from_utf8_lossy(&s);
-    StorePath::parse(&s).map_err(|e| Error::boxed(ErrorKind::Eval, e.0, pos))
+fn coerce_store_path(
+    ev: &mut Evaluator,
+    w: Word,
+    pos: Pos,
+    what: &str,
+) -> EvalResult<(StorePath, Word)> {
+    let (leaf, bytes) = ev.coerce_string_with(
+        w,
+        &mut Vec::new(),
+        pos,
+        what,
+        false,
+        false,
+        true,
+        |leaf, bytes| (leaf, bytes),
+    )?;
+    let path = StorePath::parse(&String::from_utf8_lossy(&bytes))
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e.0, pos))?;
+    Ok((path, leaf))
 }
 
 /// get-drvs.cc:queryOutputs. Without `with_paths` the names are read and
@@ -438,7 +469,7 @@ fn outputs(
                 let Some(p) = va.get(ev.s.out_path) else {
                     continue;
                 };
-                let sp = coerce_store_path(
+                let (sp, _) = coerce_store_path(
                     ev,
                     p.cell.get(),
                     p.pos,
@@ -458,7 +489,7 @@ fn outputs(
                     Pos::NONE,
                 ));
             };
-            let sp = coerce_store_path(
+            let (sp, _) = coerce_store_path(
                 ev,
                 p.cell.get(),
                 p.pos,
@@ -695,9 +726,9 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
             ));
         }
     };
-    let drv_path = match a.get(ev.s.drv_path) {
+    let (drv_path, path_word) = match a.get(ev.s.drv_path) {
         Some(d) => {
-            let p = coerce_store_path(
+            let (p, leaf) = coerce_store_path(
                 ev,
                 d.cell.get(),
                 d.pos,
@@ -710,7 +741,7 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
                     d.pos,
                 ));
             }
-            p
+            (p, leaf)
         }
         None => {
             return Err(Error::boxed(
@@ -779,10 +810,12 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
         extra.insert("meta".into(), m);
     }
     if cfg.opts.provenance
-        && let Some(pos) = {
-            let drvs = ev.drv.drvs.lock();
-            drvs.get(&drv_path).and_then(|i| i.pos)
-        }
+        && let Some(pos) = ev
+            .session()
+            .jobs
+            .sites
+            .get()
+            .and_then(|sites| sites.lock().unwrap().get(&path_word).copied())
         && let Some(s) = provenance::describe_pos(ev, pos)
     {
         extra.insert("pos".into(), line::json_str(&s));
@@ -930,6 +963,43 @@ mod tests {
     use super::*;
     use crate::eval::EvalConfig;
     use crate::lint::{Config, Level, Scope};
+    use crate::sys::path_to_internal;
+    use std::fs;
+
+    #[test]
+    fn a_host_can_capture_positions_before_configuring_the_walk() {
+        let _entered = Session::new().enter();
+        let mut ev = EvalConfig::new().pure(false).build();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("jobs.nix");
+        fs::write(&file, "let d = derivation { name = \"job\"; system = \"x\"; builder = \":\"; }; in builtins.seq d.drvPath { job = d; }").unwrap();
+        let path = path_to_internal(&file);
+        ev.session().jobs.enable_provenance();
+        let root = ev.eval_file(&path, Pos::NONE).unwrap();
+        let args = ev.empty_attrs();
+        configure(
+            &mut ev,
+            Opts {
+                provenance: true,
+                no_instantiate: true,
+                ..Opts::default()
+            },
+            args,
+            None,
+        );
+        let mut positions = Vec::new();
+        run(&mut ev, root, &mut |line| match line {
+            Line::Job(job) => {
+                positions.push(serde_json::from_slice::<String>(&job.extra["pos"]).unwrap())
+            }
+            Line::Error(error) => panic!("{}", error.error),
+        })
+        .unwrap();
+        assert_eq!(
+            positions,
+            [format!("{}:1:22", String::from_utf8(path).unwrap())]
+        );
+    }
 
     #[test]
     fn walk_uses_the_evaluators_chunk() {

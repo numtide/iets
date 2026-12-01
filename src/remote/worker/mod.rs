@@ -1232,16 +1232,21 @@ impl Connection {
     /// `AddIndirectRoot` (uds-remote-store.cc:addIndirectRoot): registers `path`, an
     /// existing symlink into the store that the caller created, as a GC root. The daemon
     /// links `/nix/var/nix/gcroots/auto/<hash>` to it.
-    pub fn add_indirect_root(&mut self, path: &str, on_event: &mut dyn FnMut(Event)) -> Result<()> {
+    pub fn add_indirect_root(
+        &mut self,
+        path: impl AsRef<Path>,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<()> {
+        let path = path.as_ref();
         let full;
-        let path = if Path::new(path).is_relative() {
+        let path = if path.is_relative() {
             full = absolute(path)?;
-            full.as_os_str().as_encoded_bytes()
+            &full
         } else {
-            path.as_bytes()
+            path
         };
         self.op(Op::AddIndirectRoot)?;
-        write_str(self.w(), path)?;
+        write_str(self.w(), path.as_os_str().as_encoded_bytes())?;
         self.process_stderr(on_event)?;
         // uds-remote-store.cc:addIndirectRoot: readInt
         wire::read_num(self.r(), u32::MAX.into()).map_err(conn)?;
@@ -1287,10 +1292,7 @@ impl Connection {
         free_for_a_root(root)?;
         replace_symlink(store_path, root)
             .map_err(|e| Error::io(format!("cannot create {}", root.display()), e))?;
-        let root_s = root
-            .to_str()
-            .ok_or_else(|| Error::Usage("gc root path is not UTF-8".into()))?;
-        self.add_indirect_root(root_s, &mut |_| {})
+        self.add_indirect_root(root, &mut |_| {})
     }
 
     /// `NarFromPath`: `sink` reads exactly the NAR from the connection.

@@ -891,14 +891,22 @@ mod tests {
     #[hegel::test(test_cases = 1000)]
     fn a_sealed_index_is_refused_or_holds_for_every_entry(tc: hegel::TestCase) {
         let d = tempdir().unwrap();
-        let mut w = PackWriter::new(d.path()).unwrap();
-        for o in objects() {
-            w.add(id_of(&o), &o).unwrap();
-        }
-        let path = w.finish().unwrap().unwrap();
-        let mut bad = fs::read(&path).unwrap();
+        static SEED: OnceLock<(PathBuf, Vec<u8>, usize)> = OnceLock::new();
+        let (name, bytes, index) = SEED.get_or_init(|| {
+            let mut w = PackWriter::new(d.path()).unwrap();
+            let entries = objects();
+            for o in &entries {
+                w.add(id_of(o), o).unwrap();
+            }
+            let path = w.finish().unwrap().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let index = bytes.len() - TAIL - entries.len() * ENTRY;
+            (PathBuf::from(path.file_name().unwrap()), bytes, index)
+        });
+        let path = d.path().join(name);
+        let mut bad = bytes.clone();
+        let index = *index;
         let tail = bad.len() - TAIL;
-        let index = tail - objects().len() * ENTRY;
         for _ in 0..tc.draw(gs::integers::<u8>().min_value(1).max_value(3)) {
             // an index entry, the fanout, the count or the index offset
             let at = tc.draw(gs::integers().min_value(index).max_value(tail + 1039));

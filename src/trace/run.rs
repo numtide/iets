@@ -2,6 +2,7 @@
 //! make, the lookup, and the entry it writes.
 
 use std::collections::HashMap;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -22,7 +23,32 @@ use crate::syntax::symbol::FxHashMap;
 use crate::sys;
 use crate::trace::key::Key;
 use crate::trace::store::{self, Entry, Opened, Part};
-use crate::trace::{Obs, Trace, validate, wire};
+use crate::trace::{Kind, Obs, Trace, validate, wire};
+
+/// Combine adjacent witnesses so a different observation cannot move ahead
+/// of the first failure. Other targets need independent pathname lookups
+/// for stamp fields that Unix can refresh from the open descriptor.
+fn combine_regular_files(mut obs: Vec<Obs>) -> Vec<Obs> {
+    if cfg!(unix) {
+        obs.dedup_by(|next, prev| {
+            if let Obs::File { path, follow, .. } = next
+                && let Obs::Stat {
+                    path: checked,
+                    follow: false,
+                    kind: Kind::Regular,
+                } = prev
+                && path == checked
+            {
+                *follow = false;
+                // dedup_by retains prev. Keep the byte receipt in that slot.
+                mem::swap(prev, next);
+                return true;
+            }
+            false
+        });
+    }
+    obs
+}
 
 /// What a `build` entry holds besides its read set.
 pub struct BuildTables {
@@ -237,7 +263,7 @@ impl Cache {
             return;
         }
         let t0 = Instant::now();
-        let obs = trace.take();
+        let obs = combine_regular_files(trace.take());
         let mut warnings = Vec::new();
         for w in lints.records() {
             warnings.extend_from_slice(w.as_bytes());
@@ -349,9 +375,62 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::{file_obs, sha256};
     use super::*;
+    #[cfg(unix)]
+    use crate::sys::path_to_internal;
     use crate::{eval::EvalConfig, session};
+    #[cfg(unix)]
+    use std::{fs, os::unix::fs::symlink};
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_combined_file_preserves_kind_through_refresh_and_wire_roundtrip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("module.nix");
+        fs::write(&path, b"42").unwrap();
+        let name = path_to_internal(&path);
+        let bytes = file_obs(&name, &path.metadata().unwrap(), sha256(b"42"));
+        let stat = |kind| Obs::Stat {
+            path: name.clone(),
+            follow: false,
+            kind,
+        };
+        let mut obs = combine_regular_files(vec![stat(Kind::Regular), bytes.clone()]);
+        assert!(matches!(obs.as_slice(), [Obs::File { follow: false, .. }]));
+        let mixed = vec![
+            bytes.clone(),
+            obs[0].clone(),
+            Obs::RevMapping {
+                key: [0; 32],
+                size: 0,
+                hash: [0; 32],
+            },
+        ];
+        assert_eq!(
+            wire::decode_readset(&wire::encode_readset(&mixed)),
+            Some(mixed)
+        );
+        fs::write(&path, b"77").unwrap();
+        let other = file_obs(&name, &path.metadata().unwrap(), sha256(b"77"));
+        let mut conflict = combine_regular_files(vec![stat(Kind::Regular), bytes.clone(), other]);
+        assert!(validate::validate(&mut conflict, 1).is_err());
+        fs::rename(&path, dir.path().join("previous")).unwrap();
+        fs::write(&path, b"42").unwrap();
+        assert_eq!(validate::validate(&mut obs, 1).unwrap().refreshed, 1);
+        let target = dir.path().join("target");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(validate::validate(&mut obs, 1).is_err());
+        assert!(validate::validate(&mut [bytes.clone()], 1).is_ok());
+
+        let mut conflict =
+            combine_regular_files(vec![bytes, stat(Kind::Regular), stat(Kind::Symlink)]);
+        assert!(conflict.contains(&stat(Kind::Symlink)));
+        assert!(validate::validate(&mut conflict, 1).is_err());
+    }
 
     #[test]
     fn eval_publication_observes_helpers_after_rendering() {

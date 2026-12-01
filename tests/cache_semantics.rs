@@ -391,6 +391,112 @@ fn hits_and_misses(work: Work) {
     assert!(r.rc == 0 && r.status.contains("miss ("), "{}", r.status);
 }
 
+#[rstest]
+fn import_starts_following_a_link(work: Work) {
+    let main = work.write(
+        "main.nix",
+        "builtins.seq (builtins.readFile ./entry.nix) (import ./entry.nix)",
+    );
+    let reader = work.write("read.nix", "builtins.readFile ./entry.nix");
+    let src = "import ./value.nix";
+    let entry = work.write("entry.nix", src);
+    work.write("value.nix", "1");
+    work.write("other/entry.nix", src);
+    work.write("other/value.nix", "2");
+
+    assert_eq!(work.eval(&[&main]).out.trim(), "1");
+    assert!(work.eval(&[&main]).status.contains("cache: hit"));
+    let read = work.eval(&[&reader]).out;
+    fs::remove_file(&entry).unwrap();
+    symlink("other/entry.nix", &entry).unwrap();
+    let r = work.eval(&[&main]);
+    assert_eq!(r.out.trim(), "2");
+    assert!(r.status.contains("cache: miss"), "{}", r.status);
+    assert!(work.eval(&[&main]).status.contains("cache: hit"));
+    // Reading only the bytes still follows the link.
+    let r = work.eval(&[&reader]);
+    assert_eq!(r.out, read);
+    assert!(r.status.contains("cache: hit"), "{}", r.status);
+
+    // Restoring the original regular file changes the relative base back.
+    fs::remove_file(&entry).unwrap();
+    work.write("entry.nix", src);
+    let r = work.eval(&[&main]);
+    assert_eq!(r.out.trim(), "1");
+    assert!(r.status.contains("cache: miss"), "{}", r.status);
+}
+
+#[rstest]
+fn directory_and_explicit_default_keep_their_own_import_bases(work: Work) {
+    let main = work.write("main.nix", "[ (import ./dir) (import ./dir/default.nix) ]");
+    let source = work.write("other/reader.nix", "builtins.readFile ./marker");
+    work.write("dir/marker", "dir");
+    work.write("other/marker", "other");
+    let entry = work.path("dir/default.nix");
+    fs::hard_link(source, &entry).unwrap();
+
+    // The directory import populates the native module memo before the
+    // explicit import resolves the same pathname.
+    let args = ["--json", &main];
+    assert_eq!(work.eval(&args).out.trim(), r#"["dir","dir"]"#);
+    assert!(work.eval(&args).status.contains("cache: hit"));
+
+    // The opened source has the same inode and bytes in both cases.
+    fs::remove_file(&entry).unwrap();
+    symlink("../other/reader.nix", &entry).unwrap();
+    let r = work.eval(&args);
+    assert_eq!(r.out.trim(), r#"["dir","other"]"#);
+    assert!(r.status.contains("cache: miss"), "{}", r.status);
+    assert!(work.eval(&args).status.contains("cache: hit"));
+}
+
+#[rstest]
+fn a_regular_file_check_preserves_the_first_observed_failure(work: Work) {
+    work.write("dir/f.nix", "42");
+    let adjacent = work.write("adjacent.nix", "import ./dir/f.nix");
+    let reversed = work.write(
+        "reversed.nix",
+        "builtins.seq (builtins.readFile ./dir/f.nix) (builtins.readFileType ./dir/f.nix)",
+    );
+    let between = work.write(
+        "between.nix",
+        r#"builtins.seq (builtins.readFileType ./dir/f.nix)
+             (builtins.seq (builtins.getEnv "CACHETEST_VAR") (builtins.readFile ./dir/f.nix))"#,
+    );
+    for main in [&adjacent, &reversed, &between] {
+        assert_eq!(work.eval(&[main]).rc, 0);
+        assert!(work.eval(&[main]).status.contains("cache: hit"));
+    }
+
+    fs::rename(work.path("dir"), work.path("old-dir")).unwrap();
+    work.write("dir", "no longer a directory");
+    for (main, reason) in [
+        (&adjacent, "dir/f.nix is gone"),
+        (&reversed, "dir/f.nix cannot be read"),
+        (&between, "dir/f.nix is gone"),
+    ] {
+        let r = work.eval_with(&[("CACHETEST_VAR", "changed")], &[main]);
+        assert_ne!(r.rc, 0);
+        assert!(r.why.ends_with(reason), "{}", r.why);
+    }
+}
+
+#[rstest]
+fn import_keeps_the_target_directory_spelling(work: Work) {
+    let main = work.write("main.nix", "import ./entry.nix");
+    work.write("source/entry.nix", "baseNameOf (toString ./.)");
+    symlink("source", work.path("alias")).unwrap();
+    symlink("source/entry.nix", work.path("entry.nix")).unwrap();
+    assert_eq!(work.eval(&[&main]).out.trim(), "\"source\"");
+    assert!(work.eval(&[&main]).status.contains("cache: hit"));
+
+    fs::remove_file(work.path("entry.nix")).unwrap();
+    symlink("alias/entry.nix", work.path("entry.nix")).unwrap();
+    let r = work.eval(&[&main]);
+    assert_eq!(r.out.trim(), "\"alias\"");
+    assert!(r.status.contains("cache: miss"), "{}", r.status);
+}
+
 /// `cp -p` in place keeps the size, the mtime and the inode. Only ctime says
 /// the bytes are new.
 #[rstest]

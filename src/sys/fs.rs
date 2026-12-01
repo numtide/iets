@@ -177,9 +177,9 @@ pub fn no_follow(o: &mut OpenOptions) -> &mut OpenOptions {
     o.custom_flags(OFlags::NOFOLLOW.bits() as i32)
 }
 
-/// Refuses a final symbolic link, and does not wait on a FIFO for a writer.
+/// Refuses a final link, never waits for a FIFO writer or acquires a controlling terminal.
 pub fn no_follow_no_block(o: &mut OpenOptions) -> &mut OpenOptions {
-    o.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+    o.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
 }
 
 /// Takes an exclusive lock on `f` if nobody holds it.

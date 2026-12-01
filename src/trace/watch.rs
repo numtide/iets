@@ -130,6 +130,7 @@ mod tests {
         };
         let b = |p: &str| at(p).into_os_string().into_encoded_bytes();
         let file = |path: Vec<u8>| Obs::File {
+            follow: true,
             path,
             size: 0,
             mtime_ns: 0,

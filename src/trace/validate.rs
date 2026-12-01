@@ -72,6 +72,14 @@ fn kind_name(k: Kind) -> &'static str {
     }
 }
 
+fn open_for_rehash(path: &Path, follow: bool) -> io::Result<fs::File> {
+    if follow {
+        sys::fs::open_nonblocking(path)
+    } else {
+        sys::fs::no_follow_no_block(fs::File::options().read(true)).open(path)
+    }
+}
+
 /// Refresh only from the open file that furnished the digest. Its name can
 /// be replaced between the initial stat and open.
 fn rehash_file(
@@ -79,6 +87,7 @@ fn rehash_file(
     mut file: &fs::File,
     size: u64,
     expected: Digest32,
+    follow: bool,
 ) -> io::Result<Option<Obs>> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() != size {
@@ -89,7 +98,9 @@ fn rehash_file(
     if io::copy(&mut file, &mut h)? != size || hash_to_digest(&h.finish()) != expected {
         return Ok(None);
     }
-    Ok(Some(stamped_file_obs(path, &meta, expected, id, ctime)))
+    Ok(Some(stamped_file_obs(
+        path, &meta, expected, id, ctime, follow,
+    )))
 }
 
 /// On Unix an exact wire spelling proves membership. A wire-order miss
@@ -126,6 +137,7 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
     match o {
         Obs::File {
             path,
+            follow,
             size,
             mtime_ns: mt,
             ctime_ns: ct,
@@ -134,8 +146,16 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
             hash,
         } => {
             let at = sys::native_path(path);
-            let m = match fs::metadata(&at) {
+            if !follow && !cfg!(unix) {
+                return Outcome::Changed(format!("{} needs regular-file validation", lossy(path)));
+            }
+            let m = match stat_metadata(&at, *follow) {
                 Ok(m) => m,
+                // The original non-following stat counts a missing ancestor
+                // or an ancestor that is no longer a directory as absence.
+                Err(e) if !follow && e.kind() == ErrorKind::NotADirectory => {
+                    return Outcome::Changed(format!("{} is gone", lossy(path)));
+                }
                 Err(e) => return unreadable(path, &e),
             };
             if !m.is_file() {
@@ -155,7 +175,9 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
                 return Outcome::Same;
             }
             rehashed.fetch_add(1, Ordering::Relaxed);
-            match sys::fs::open_nonblocking(&at).and_then(|f| rehash_file(path, &f, *size, *hash)) {
+            match open_for_rehash(&at, *follow)
+                .and_then(|f| rehash_file(path, &f, *size, *hash, *follow))
+            {
                 Ok(Some(o)) => Outcome::Refresh(o),
                 Ok(None) => Outcome::Changed(format!("{} changed", lossy(path))),
                 Err(e) => unreadable(path, &e),
@@ -374,12 +396,23 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
 mod tests {
     use super::super::{Filtered, Trace, sha256, tree_fingerprint, tree_rehash};
     use super::*;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     use crate::sys::fs::symlink;
     use crate::sys::fs::{ctime_ns, file_id};
     use tempfile::tempdir;
 
     use std::time::{self, Duration, SystemTime};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_combined_file_cannot_follow_a_replacement_link_on_rehash() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("source");
+        fs::write(&path, b"42").unwrap();
+        fs::rename(&path, dir.path().join("target")).unwrap();
+        symlink("target", &path).unwrap();
+        assert!(open_for_rehash(&path, false).is_err());
+    }
 
     #[test]
     fn membership_preserves_native_path_equality_after_misses() {
@@ -515,7 +548,7 @@ mod tests {
         fs::write(&p, b"B").unwrap();
         open_rw(&p).set_modified(mtime).unwrap();
         let path = p.as_os_str().as_bytes();
-        let refreshed = rehash_file(path, &opened, 1, sha256(b"A"))
+        let refreshed = rehash_file(path, &opened, 1, sha256(b"A"), true)
             .unwrap()
             .unwrap();
         assert!(validate(&mut [refreshed], 1).is_err());

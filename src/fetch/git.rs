@@ -305,10 +305,10 @@ fn open_clone(root: &Path, url: &str) -> Result<(PathBuf, cachefs::WriteLock), S
 
 fn lock(dir: &Path) -> Result<cachefs::WriteLock, String> {
     let path = cachefs::clone_lock(dir);
-    cachefs::wait_lock(&path, || {
+    cachefs::try_wait_lock(&path, || {
         log::line(&format!("waiting for the lock on '{}'", dir.display()))
     })
-    .ok_or_else(|| format!("iets: cannot lock '{}'", path.display()))
+    .map_err(|e| format!("iets: cannot lock '{}': {e}", path.display()))
 }
 
 /// The URL submodule URLs are relative to: `origin`'s, else the repository.

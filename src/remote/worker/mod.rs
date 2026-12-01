@@ -8,7 +8,7 @@ use crate::sys::fs::symlink;
 use crate::sys::net::UnixStream;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, absolute};
 use std::process::{Child, Command, Stdio};
 use std::{env, fs, mem, str, thread};
 
@@ -1232,9 +1232,21 @@ impl Connection {
     /// `AddIndirectRoot` (uds-remote-store.cc:addIndirectRoot): registers `path`, an
     /// existing symlink into the store that the caller created, as a GC root. The daemon
     /// links `/nix/var/nix/gcroots/auto/<hash>` to it.
-    pub fn add_indirect_root(&mut self, path: &str, on_event: &mut dyn FnMut(Event)) -> Result<()> {
+    pub fn add_indirect_root(
+        &mut self,
+        path: impl AsRef<Path>,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<()> {
+        let path = path.as_ref();
+        let full;
+        let path = if path.is_relative() {
+            full = absolute(path)?;
+            &full
+        } else {
+            path
+        };
         self.op(Op::AddIndirectRoot)?;
-        write_str(self.w(), path.as_bytes())?;
+        write_str(self.w(), path.as_os_str().as_encoded_bytes())?;
         self.process_stderr(on_event)?;
         // uds-remote-store.cc:addIndirectRoot: readInt
         wire::read_num(self.r(), u32::MAX.into()).map_err(conn)?;
@@ -1280,10 +1292,7 @@ impl Connection {
         free_for_a_root(root)?;
         replace_symlink(store_path, root)
             .map_err(|e| Error::io(format!("cannot create {}", root.display()), e))?;
-        let root_s = root
-            .to_str()
-            .ok_or_else(|| Error::Usage("gc root path is not UTF-8".into()))?;
-        self.add_indirect_root(root_s, &mut |_| {})
+        self.add_indirect_root(root, &mut |_| {})
     }
 
     /// `NarFromPath`: `sink` reads exactly the NAR from the connection.
@@ -1304,21 +1313,28 @@ impl Connection {
 /// indirect-root-store.cc:addPermRoot: a root replaces nothing but a symlink
 /// that already points into the store. Everything else stays as it is.
 pub fn free_for_a_root(root: &Path) -> Result<()> {
-    let Ok(m) = fs::symlink_metadata(root) else {
-        return Ok(());
-    };
-    let into_store = m.file_type().is_symlink()
-        && fs::read_link(root).is_ok_and(|t| {
-            t.to_string_lossy()
-                .starts_with(&format!("{}/", super::super::store::path::store_dir()))
-        });
-    if into_store {
+    if root_is_replaceable(root) {
         return Ok(());
     }
     Err(Error::Store(format!(
         "cannot create symlink \"{}\"; already exists",
         root.display()
     )))
+}
+
+pub(crate) fn root_is_replaceable(root: &Path) -> bool {
+    let Ok(m) = fs::symlink_metadata(root) else {
+        return true;
+    };
+    m.file_type().is_symlink()
+        && fs::read_link(root).is_ok_and(|target| {
+            target.strip_prefix(path::store_dir()).is_ok_and(|rest| {
+                matches!(
+                    rest.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+            })
+        })
 }
 
 /// file-system.cc:replaceSymlink: a temporary link renamed over `link`.

@@ -352,12 +352,7 @@ pub(crate) fn ensure_gc_root(
             root.display()
         )));
     }
-    if let Ok(m) = fs::symlink_metadata(root)
-        && (!m.file_type().is_symlink()
-            || !fs::read_link(root)
-                .map(|t| t.starts_with(store_dir()))
-                .unwrap_or(false))
-    {
+    if !worker::root_is_replaceable(root) {
         return Err(CrateError::Usage(format!(
             "cannot create symlink {}; already exists",
             root.display()
@@ -365,9 +360,6 @@ pub(crate) fn ensure_gc_root(
     }
     worker::replace_symlink(out_path, root)
         .map_err(|e| CrateError::io(format!("cannot create {}", root.display()), e))?;
-    let root_s = root
-        .to_str()
-        .ok_or_else(|| CrateError::Usage("gc root path is not UTF-8".into()))?;
     let mut opened;
     let conn = match conn {
         Some(c) => c,
@@ -376,7 +368,7 @@ pub(crate) fn ensure_gc_root(
             &mut opened
         }
     };
-    conn.add_indirect_root(root_s, &mut |_| {})
+    conn.add_indirect_root(root, &mut |_| {})
 }
 
 /// What the `-env` build produced: the environment `get-env.sh` dumped, the output that

@@ -517,6 +517,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "getrandom 0.4.3",
+ "hashbrown 0.17.1",
  "http-body-util",
  "hyper",
  "hyper-util",

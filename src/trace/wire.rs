@@ -2,6 +2,7 @@
 //! lengths, raw bytes. One format version byte leads every file.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::str;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use crate::store::narinfo::{Fetched, NarInfo};
 use crate::store::path::StorePath;
 use crate::store::source::{Accepted, SourceKind, SourceOrigin, Src, SrcPath};
 use crate::syntax::symbol::FxHashMap;
+use crate::sys::OsStringExt;
 
 const VERSION: u8 = 7;
 
@@ -64,11 +66,15 @@ impl Enc {
         self.0.extend_from_slice(d);
     }
 
-    fn list(&mut self, items: &[Vec<u8>]) {
+    fn list(&mut self, items: impl ExactSizeIterator<Item = impl AsRef<[u8]>>) {
         self.u64(items.len() as u64);
         for i in items {
-            self.bytes(i);
+            self.bytes(i.as_ref());
         }
+    }
+
+    fn store_paths(&mut self, paths: &BTreeSet<StorePath>) {
+        self.list(paths.iter().map(|p| p.base_name().as_bytes()));
     }
 }
 
@@ -213,7 +219,7 @@ fn put_obs(e: &mut Enc, o: &Obs) {
                         }
                         None => e.u8(0),
                     }
-                    e.list(&f.accepted);
+                    e.list(f.accepted.iter());
                 }
             }
             match newest {
@@ -348,7 +354,7 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
     })
 }
 
-/// One observation alone, for exact-duplicate detection.
+/// Encode a single observation.
 pub fn encode_obs(o: &Obs) -> Vec<u8> {
     let mut e = Enc(Vec::new());
     put_obs(&mut e, o);
@@ -384,14 +390,8 @@ pub fn encode_drvs(drvs: &FxHashMap<StorePath, DrvInfo>) -> Vec<u8> {
     e.u64(items.len() as u64);
     for (p, info) in items {
         e.bytes(p.base_name().as_bytes());
-        let outs: Vec<Vec<u8>> = info.outputs.iter().map(|o| o.as_bytes().to_vec()).collect();
-        e.list(&outs);
-        let refs: Vec<Vec<u8>> = info
-            .references
-            .iter()
-            .map(|r| r.base_name().as_bytes().to_vec())
-            .collect();
-        e.list(&refs);
+        e.list(info.outputs.iter().map(String::as_bytes));
+        e.store_paths(&info.references);
         e.bytes(
             info.aterm
                 .as_ref()
@@ -498,11 +498,7 @@ pub fn encode_sources(sources: &HashMap<StorePath, SourceOrigin>) -> Vec<u8> {
             SourceKind::Source => e.u8(0),
             SourceKind::Text { references } => {
                 e.u8(1);
-                let refs: Vec<Vec<u8>> = references
-                    .iter()
-                    .map(|r| r.base_name().as_bytes().to_vec())
-                    .collect();
-                e.list(&refs);
+                e.store_paths(references);
             }
             SourceKind::Flat { hash } => {
                 e.u8(2);
@@ -531,12 +527,9 @@ fn accepted_set(e: &mut Enc, accepted: &Accepted) {
         None => e.u8(0),
         Some(a) => {
             e.u8(1);
-            let mut v: Vec<Vec<u8>> = a
-                .iter()
-                .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
-                .collect();
-            v.sort();
-            e.list(&v);
+            let mut paths: Vec<_> = a.iter().map(|p| p.as_os_str().as_encoded_bytes()).collect();
+            paths.sort_unstable();
+            e.list(paths.into_iter());
         }
     }
 }
@@ -545,7 +538,11 @@ fn read_accepted(d: &mut Dec<'_>) -> Option<Accepted> {
     match d.u8().ok()? {
         0 => Some(None),
         1 => Some(Some(Arc::new(
-            d.list().ok()?.iter().map(|p| path_buf(p)).collect(),
+            d.list()
+                .ok()?
+                .into_iter()
+                .map(|p| PathBuf::from(OsString::from_vec(p)))
+                .collect(),
         ))),
         _ => None,
     }
@@ -879,8 +876,7 @@ mod tests {
         b
     }
 
-    /// `Trace::take` drops an observation whose encoding it has seen, so two
-    /// observations must not share one: each decodes to itself.
+    /// Every encoded observation decodes to its original value.
     #[hegel::test(test_cases = 1000)]
     fn any_observation_round_trips(tc: TestCase) {
         let obs = readset(&tc);

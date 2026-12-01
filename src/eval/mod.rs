@@ -471,7 +471,7 @@ impl SharedMap<StorePath, Known> {
 
     pub fn all_fetched(&self) -> HashMap<StorePath, Arc<Fetched>> {
         (self.lock().iter())
-            .filter_map(|(p, k)| Some((p.clone(), k.fetched.clone()?)))
+            .filter_map(|(p, k)| k.fetched.clone().map(|v| (p.clone(), v)))
             .collect()
     }
 
@@ -520,7 +520,7 @@ impl SharedMap<StorePath, Known> {
         self.lock()
             .iter()
             .filter(|(_, k)| k.origin.as_ref().and_then(|o| o.at.local()).is_none())
-            .filter_map(|(p, k)| Some((p.clone(), k.flake.clone()?)))
+            .filter_map(|(p, k)| k.flake.clone().map(|v| (p.clone(), v)))
             .collect()
     }
 
@@ -528,7 +528,7 @@ impl SharedMap<StorePath, Known> {
     pub fn origins(&self) -> HashMap<StorePath, SourceOrigin> {
         self.lock()
             .iter()
-            .filter_map(|(p, k)| Some((p.clone(), k.origin.clone()?)))
+            .filter_map(|(p, k)| k.origin.clone().map(|v| (p.clone(), v)))
             .collect()
     }
 }
@@ -2396,7 +2396,7 @@ impl Evaluator {
     fn eval_k_list(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::List(items) = ir);
         let l = self.arena.alloc_list_as(items.len(), Stat::ListLit);
-        for (c, item) in l.cells().iter().zip(items.iter()) {
+        for (c, item) in l.cells_for_init().iter().zip(items.iter()) {
             let w = self.maybe_thunk(env, item);
             c.set(w);
         }
@@ -3261,7 +3261,7 @@ impl Evaluator {
             bail!(ErrorKind::Eval, pos, "out of memory");
         };
         let out = self.arena.alloc_list_as(total, Stat::ListConcat);
-        let cells = out.cells();
+        let cells = out.cells_for_init();
         let mut k = 0;
         for l in lists {
             for c in l.cells() {
@@ -3406,8 +3406,8 @@ pub fn dir_of(path: &[u8]) -> &[u8] {
 
 impl Evaluator {
     /// `--arg`/`--argstr` handling: call a formals lambda with the matching
-    /// subset of `args`, unwrapping `__functor` sets first. Anything else
-    /// is returned unchanged.
+    /// subset of `args`, unwrapping `__functor` sets first. The result is
+    /// in weak head normal form, including when no call is needed.
     pub fn auto_call(&mut self, fun: Word, args: Word) -> EvalResult<Word> {
         let mut fun = self.force(fun)?;
         // As eval.cc:autoCallFunction. Bounded like `apply`.

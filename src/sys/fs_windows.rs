@@ -125,7 +125,7 @@ pub fn is_socket(_m: &Metadata) -> bool {
 
 /// The volume and the file index, or zeros when the file cannot be opened.
 pub fn file_id(path: &Path, _m: &Metadata) -> (u64, u64) {
-    open_for_attributes(path)
+    open_for_attributes(path, FILE_FLAG_OPEN_REPARSE_POINT)
         .ok()
         .and_then(|f| open_id(&f))
         .unwrap_or((0, 0))
@@ -156,7 +156,9 @@ fn open_id(f: &impl AsRawHandle) -> Option<(u64, u64)> {
 /// Whether `path` still names the open file `f`: false once it was deleted,
 /// or replaced by another file.
 pub fn same_file(f: &File, path: &Path) -> bool {
-    let at = open_for_attributes(path).ok().and_then(|p| open_id(&p));
+    let at = open_for_attributes(path, FILE_FLAG_OPEN_REPARSE_POINT)
+        .ok()
+        .and_then(|p| open_id(&p));
     at.is_some() && at == open_id(f)
 }
 
@@ -170,20 +172,34 @@ pub fn mtime_ns(m: &Metadata) -> i64 {
 
 /// The last change of the file's metadata, or zero when it cannot be read.
 pub fn ctime_ns(path: &Path, _m: &Metadata) -> i64 {
-    let Ok(f) = open_for_attributes(path) else {
-        return 0;
-    };
+    open_for_attributes(path, FILE_FLAG_OPEN_REPARSE_POINT)
+        .and_then(|f| open_ctime(&f))
+        .unwrap_or(0)
+}
+
+pub fn followed_stamp(path: &Path, m: &Metadata) -> io::Result<((u64, u64), i64)> {
+    opened_stamp(&open_for_attributes(path, 0)?, m)
+}
+
+pub fn opened_stamp(f: &File, _m: &Metadata) -> io::Result<((u64, u64), i64)> {
+    Ok((
+        open_id(f).ok_or_else(io::Error::last_os_error)?,
+        open_ctime(f)?,
+    ))
+}
+
+fn open_ctime(f: &File) -> io::Result<i64> {
     // SAFETY: the handle is open and the struct is the size the call expects.
     let ticks = unsafe {
         let mut info: FILE_BASIC_INFO = mem::zeroed();
         let size = size_of::<FILE_BASIC_INFO>() as u32;
         let p = (&raw mut info).cast();
         if GetFileInformationByHandleEx(f.as_raw_handle(), FileBasicInfo, p, size) == 0 {
-            return 0;
+            return Err(io::Error::last_os_error());
         }
         info.ChangeTime
     };
-    ticks_to_ns(ticks as u64)
+    Ok(ticks_to_ns(ticks as u64))
 }
 
 fn ticks_to_ns(ticks: u64) -> i64 {
@@ -193,11 +209,11 @@ fn ticks_to_ns(ticks: u64) -> i64 {
 }
 
 /// Opens the file itself, or the link, with no access beyond its attributes.
-fn open_for_attributes(path: &Path) -> io::Result<File> {
+fn open_for_attributes(path: &Path, flags: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
         .open(path)
 }
 

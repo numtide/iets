@@ -21,6 +21,7 @@ use crate::{argv, ignored, log};
 use std::fs;
 use std::io::{self, BufWriter, Read};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::Builder;
@@ -548,7 +549,10 @@ fn jobs_collector(
             Err(e) => return e.report(),
         };
         let em = emitter.clone();
-        Some(
+        let abort = Arc::new(AtomicBool::new(false));
+        let cancelled = abort.clone();
+        Some((
+            abort,
             Builder::new()
                 .name("cache-status".into())
                 .stack_size(64 << 20)
@@ -557,6 +561,9 @@ fn jobs_collector(
                         let mut batch = vec![first];
                         while let Ok(l) = rx.try_recv() {
                             batch.push(l);
+                        }
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
                         }
                         resolver.resolve(&mut batch)?;
                         let mut e = em.lock().unwrap();
@@ -567,7 +574,7 @@ fn jobs_collector(
                     Ok(())
                 }))
                 .expect("spawn cache-status thread"),
-        )
+        ))
     } else {
         drop(rx);
         None
@@ -582,15 +589,16 @@ fn jobs_collector(
             None => em.lock().unwrap().emit(line),
         })))
     };
-    let r = run_collector(argv, workers, sink.clone());
-    drop(sink);
-    let r = r.and_then(|_| match resolver_thread {
-        Some(t) => t
+    let collected = run_collector(argv, workers, sink);
+    let resolved = resolver_thread.map_or(Ok(()), |(abort, handle)| {
+        if collected.is_err() {
+            abort.store(true, Ordering::Relaxed);
+        }
+        handle
             .join()
-            .map_err(|_| CrateError::Protocol("cache-status thread panicked".into()))?,
-        None => Ok(()),
+            .map_err(|_| CrateError::Protocol("cache-status thread panicked".into()))?
     });
-    if let Err(e) = r {
+    if let Err(e) = collected.and(resolved) {
         return e.report();
     }
     let mut conn = None;

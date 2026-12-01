@@ -13,8 +13,9 @@ use crate::sys::OsStrExt;
 use crate::sys::{
     self,
     fs::{ctime_ns, file_id, is_executable, mtime_ns, mtime_secs},
+    link_target,
 };
-use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::env::var_os;
 use std::ffi::OsStr;
@@ -34,7 +35,7 @@ use sha2::{Digest, Sha256};
 pub type Digest32 = [u8; 32];
 
 /// What a stat saw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
     Missing,
     Regular,
@@ -80,7 +81,7 @@ impl Kind {
 
 /// The filter result of a `filterSource`/`builtins.path` copy: every entry
 /// the filter was asked about (hashed) and the ones it accepted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Filtered {
     /// `None` when the accepted set came from outside the tree (a git
     /// index), so entries the set does not name cannot change the result.
@@ -90,7 +91,7 @@ pub struct Filtered {
 }
 
 /// One observation of the outside world.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Obs {
     File {
         path: Vec<u8>,
@@ -164,21 +165,18 @@ pub enum Obs {
 }
 
 impl Obs {
-    /// Identity for deduplication: kind and subject, not the observed value.
-    fn dedupe_key(&self) -> (u8, Cow<'_, [u8]>, u8) {
+    fn subject(&self) -> &[u8] {
         match self {
-            Obs::File { path, .. } => (0, Cow::Borrowed(path), 0),
-            Obs::Dir { path, .. } => (1, Cow::Borrowed(path), 0),
-            Obs::Stat { path, follow, .. } => (2, Cow::Borrowed(path), u8::from(*follow)),
-            Obs::Tree { root, filtered, .. } => {
-                (3, Cow::Borrowed(root), u8::from(filtered.is_some()))
-            }
-            Obs::Canon { path, .. } => (4, Cow::Borrowed(path), 0),
-            Obs::ReadLink { path, .. } => (8, Cow::Borrowed(path), 0),
-            Obs::Env { name, .. } => (5, Cow::Borrowed(name), 0),
-            Obs::Cmd { dir, query, .. } => (6, Cow::Borrowed(dir), query.to_u8()),
-            Obs::Input { entry, .. } => (7, Cow::Borrowed(entry), 0),
-            Obs::RevMapping { key, .. } => (9, Cow::Borrowed(key), 0),
+            Self::File { path, .. }
+            | Self::Dir { path, .. }
+            | Self::Stat { path, .. }
+            | Self::Canon { path, .. }
+            | Self::ReadLink { path, .. } => path,
+            Self::Tree { root, .. } => root,
+            Self::Env { name, .. } => name,
+            Self::Cmd { dir, .. } => dir,
+            Self::Input { entry, .. } => entry,
+            Self::RevMapping { key, .. } => key,
         }
     }
 }
@@ -188,7 +186,7 @@ impl Obs {
 /// directory a stranger can write names no program of its own. `Scm`
 /// implementations reach it through [`Trace::cmd`], which refuses a command
 /// the table does not hold.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Query {
     GitLsFiles,
     GitStatus,
@@ -417,8 +415,7 @@ impl Trace {
             .is_some_and(|i| !i.uncacheable.load(Ordering::Relaxed))
     }
 
-    /// Every observation, deduplicated on (kind, subject); two observations
-    /// of one subject with different values are both kept.
+    /// Every distinct observation, in the order it was first recorded.
     pub fn take(&self) -> Vec<Obs> {
         let Some(i) = &self.0 else {
             return Vec::new();
@@ -428,21 +425,23 @@ impl Trace {
             i.readset.store(next_readset(), Ordering::Relaxed);
             mem::take(&mut *obs)
         };
-        // one pass to find the subjects that repeat, and a second that encodes
-        // only those: comparing each repeat with every earlier observation was
-        // quadratic, and 80,000 of one subject took 12 s
-        let mut counts: HashMap<(u8, Cow<'_, [u8]>, u8), u32> = HashMap::with_capacity(all.len());
-        for o in &all {
-            *counts.entry(o.dedupe_key()).or_default() += 1;
-        }
-        let mut exact: HashSet<Vec<u8>> = HashSet::new();
-        let keep: Vec<bool> = all
+        // Most subjects have one answer. Hash the full observation only
+        // when another answer for the same subject differs from the first.
+        let mut first = HashMap::with_capacity(all.len());
+        let mut other = HashSet::new();
+        let keep: Vec<_> = all
             .iter()
-            .map(|o| counts[&o.dedupe_key()] == 1 || exact.insert(wire::encode_obs(o)))
+            .map(|obs| match first.entry(obs.subject()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(obs);
+                    true
+                }
+                Entry::Occupied(entry) => *entry.get() != obs && other.insert(obs),
+            })
             .collect();
         all.into_iter()
             .zip(keep)
-            .filter_map(|(o, k)| k.then_some(o))
+            .filter_map(|(obs, keep)| keep.then_some(obs))
             .collect()
     }
 
@@ -646,19 +645,19 @@ const RACY_NS: i64 = 2_000_000_000;
 /// Never an mtime a file has, so the next validation rehashes.
 const UNTRUSTED_MTIME: i64 = i64::MIN;
 
-fn link_target(path: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let at = sys::native_path(path);
-    match fs::symlink_metadata(&at) {
-        Ok(m) if m.is_symlink() => fs::read_link(&at).map(|p| Some(sys::path_to_internal(&p))),
-        Ok(_) => Ok(None),
-        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
     let at = sys::native_path(path);
-    let (dev, ino) = file_id(&at, meta);
+    let (id, ctime) = sys::fs::followed_stamp(&at, meta).unwrap_or_default();
+    stamped_file_obs(path, meta, hash, id, ctime)
+}
+
+fn stamped_file_obs(
+    path: &[u8],
+    meta: &fs::Metadata,
+    hash: Digest32,
+    (dev, ino): (u64, u64),
+    ctime: i64,
+) -> Obs {
     let mtime = mtime_ns(meta);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -668,7 +667,7 @@ pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
         path: path.to_vec(),
         size: meta.len(),
         mtime_ns: if racy { UNTRUSTED_MTIME } else { mtime },
-        ctime_ns: ctime_ns(&at, meta),
+        ctime_ns: ctime,
         dev,
         ino,
         hash,

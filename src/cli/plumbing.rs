@@ -10,6 +10,7 @@ use crate::api::fetch::{drv_hash, url_hash};
 use crate::api::installable::{self, Prefixes, Want, drv_roots};
 use crate::api::render::{Fetched, Missing, Outcomes, Report};
 use crate::api::{self, build as apibuild};
+use crate::argv;
 use crate::build::Target;
 use crate::build::render::Style;
 use crate::cli::help::{self, arg_error, each_arg};
@@ -25,7 +26,7 @@ use crate::remote::worker::{self, Transport};
 use crate::runtime::Word;
 use crate::store::drv;
 use crate::store::hash::HashAlgo;
-use crate::store::path::StorePath;
+use crate::store::path::{StorePath, store_dir};
 
 pub const HELP: &str = "\
 usage: iets plumbing OP [FLAGS] ...
@@ -264,7 +265,12 @@ fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
     let mut v = serde_json::json!({ "attrPaths": paths, "roots": roots });
     if let Some(dir) = dump {
         // an op downstream reads the closure from there instead of /nix/store
-        v["drvDir"] = dir.into();
+        if let Some(path) = argv::os(&dir).to_str() {
+            v["drvDir"] = path.into();
+        } else {
+            v["drvDir"] = dir.into();
+            v["drvDirEncoded"] = true.into();
+        }
     }
     render::bytes(&render::json(&v, false));
     Ok(())
@@ -310,7 +316,13 @@ fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>, wanted: &[String])
         if let Some(d) = v.get("drvDir").and_then(serde_json::Value::as_str)
             && drv_dir.is_none()
         {
-            drv_dir = Some(d.into());
+            drv_dir = Some(
+                if v.get("drvDirEncoded").and_then(serde_json::Value::as_bool) == Some(true) {
+                    argv::os(d).into()
+                } else {
+                    d.into()
+                },
+            );
         }
         if let Some(rs) = v.get("roots").and_then(|r| r.as_array()) {
             for r in rs {
@@ -331,11 +343,15 @@ fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>, wanted: &[String])
         }
     }
     for a in args {
-        let (drv, output) = match a.split_once('!') {
-            Some((d, o)) => (d, Some(o)),
-            None => (a.as_str(), None),
-        };
-        add(drv, output);
+        let tail = a
+            .strip_prefix(store_dir())
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or(a);
+        if let Some((_, output)) = tail.split_once('!') {
+            add(&a[..a.len() - output.len() - 1], Some(output));
+        } else {
+            add(a, None);
+        }
     }
     if found.is_empty() {
         arg_error("nothing to do: give DRV... or --roots -")
@@ -389,7 +405,7 @@ fn split_flags(
             }
             stdin = true;
         } else if s == "--drvs" {
-            drvs = Some(next().into());
+            drvs = Some(argv::os(&next()).into());
         } else if !f(s, next) {
             if s.starts_with('-') {
                 help::unknown_flag(s)

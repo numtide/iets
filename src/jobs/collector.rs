@@ -13,7 +13,7 @@
 //! `nixConfig`: a worker is hushed, so the collector gives the warnings
 //! that wait for one.
 
-use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
@@ -70,24 +70,41 @@ pub fn peak_rss_mb() -> u64 {
 pub fn run_worker(
     ev: &mut Evaluator,
     root: Word,
-    mut inst: Option<Instantiator>,
+    inst: Option<Instantiator>,
     max_memory_mb: u64,
     out: &Out,
 ) -> Result<()> {
+    let restart = serve_commands(ev, root, inst.as_ref(), max_memory_mb, out);
+    if let Some(inst) = inst
+        && let Err(e) = inst.finish()
+    {
+        if restart.is_ok() {
+            return Err(e);
+        }
+        e.report();
+    }
+    if restart? {
+        write_out(out, MSG_RESTART.as_bytes());
+    }
+    Ok(())
+}
+
+fn serve_commands(
+    ev: &mut Evaluator,
+    root: Word,
+    inst: Option<&Instantiator>,
+    max_memory_mb: u64,
+    out: &Out,
+) -> Result<bool> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let opts = ev.session().jobs.config().opts;
-    let flush = |inst: &mut Option<Instantiator>| -> Result<()> {
-        if let Some(i) = inst.take() {
-            i.finish()?;
-        }
-        Ok(())
-    };
     loop {
         write_out(out, MSG_NEXT.as_bytes());
-        let Some(Ok(cmd)) = lines.next() else {
+        let Some(cmd) = lines.next() else {
             break;
         };
+        let cmd = cmd.map_err(|e| Error::io("reading worker command", e))?;
         if cmd == MSG_EXIT {
             break;
         }
@@ -115,7 +132,7 @@ pub fn run_worker(
                 Ok(Node::Job(mut job)) => {
                     job.extra.insert("stats".into(), stats);
                     let line = Line::Job(job);
-                    match &inst {
+                    match inst {
                         Some(i) => i.push(line),
                         None => write_out(out, &line.render()),
                     }
@@ -158,18 +175,16 @@ pub fn run_worker(
         };
         write_out(out, &response);
         if peak_rss_mb() > max_memory_mb {
-            flush(&mut inst)?;
-            write_out(out, MSG_RESTART.as_bytes());
-            return Ok(());
+            return Ok(true);
         }
     }
-    flush(&mut inst)
+    Ok(false)
 }
 
 pub type Sink = Arc<Mutex<Box<dyn FnMut(Line) + Send>>>;
 
 struct State {
-    todo: BTreeSet<Vec<String>>,
+    todo: Vec<VecDeque<Vec<String>>>,
     active: usize,
     failed: Option<String>,
 }
@@ -339,25 +354,32 @@ fn read_line(from: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<bool> {
     Ok(n > 0)
 }
 
-fn next_job(shared: &Shared) -> Option<Vec<String>> {
+fn next_job(shared: &Shared, worker: usize) -> Option<Vec<String>> {
     let (lock, cv) = shared;
     let mut st = lock.lock().unwrap();
     loop {
-        if (st.todo.is_empty() && st.active == 0) || st.failed.is_some() {
+        if st.failed.is_some() {
             return None;
         }
-        if let Some(p) = st.todo.pop_first() {
+        // Walk our subtree first. A free worker takes the oldest job from the longest queue.
+        let path = st.todo[worker]
+            .pop_back()
+            .or_else(|| st.todo.iter_mut().max_by_key(|q| q.len())?.pop_front());
+        if let Some(p) = path {
             st.active += 1;
             return Some(p);
+        }
+        if st.active == 0 {
+            return None;
         }
         st = cv.wait(st).unwrap();
     }
 }
 
-fn collector(shared: &Shared, args: &[String], sink: &Sink) -> Result<()> {
+fn collector(shared: &Shared, worker: usize, args: &[String], sink: &Sink) -> Result<()> {
     let mut proc: Option<Proc> = None;
     loop {
-        let Some(path) = next_job(shared) else {
+        let Some(path) = next_job(shared, worker) else {
             if let Some(mut p) = proc.take() {
                 // A worker whose pending status is `restart` is leaving on its own.
                 if !matches!(
@@ -429,7 +451,7 @@ fn collector(shared: &Shared, args: &[String], sink: &Sink) -> Result<()> {
         let (lock, cv) = shared;
         let mut st = lock.lock().unwrap();
         st.active -= 1;
-        st.todo.extend(new_attrs);
+        st.todo[worker].extend(new_attrs.into_iter().rev());
         cv.notify_all();
     }
 }
@@ -438,18 +460,23 @@ fn collector(shared: &Shared, args: &[String], sink: &Sink) -> Result<()> {
 /// its own worker process, until the tree is walked. Every line reaches
 /// `sink` in completion order.
 pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<()> {
+    let workers = workers.max(1);
+    let mut todo = vec![VecDeque::new(); workers];
+    todo[0].push_back(Vec::new());
     let shared: Shared = (
         Mutex::new(State {
-            todo: BTreeSet::from([Vec::new()]),
+            todo,
             active: 0,
             failed: None,
         }),
         Condvar::new(),
     );
     thread::scope(|s| {
-        for _ in 0..workers.max(1) {
-            s.spawn(session::bind(|| {
-                if let Err(e) = collector(&shared, args, &sink) {
+        for worker in 0..workers {
+            let shared = &shared;
+            let sink = &sink;
+            s.spawn(session::bind(move || {
+                if let Err(e) = collector(shared, worker, args, sink) {
                     let (lock, cv) = &shared;
                     let mut st = lock.lock().unwrap();
                     st.failed.get_or_insert(e.to_string());

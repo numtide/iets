@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::{io, mem, str};
 
+use indexmap::{IndexMap, map::Entry};
+
 use crate::sys::tmp;
 
 use super::{Registry, store_hooks};
@@ -27,7 +29,7 @@ use crate::store::path::{
     DRV_EXTENSION, IngestionMethod, StorePath, check_name, hash_placeholder, output_path_name,
     render_placeholder,
 };
-use crate::syntax::symbol::Sym;
+use crate::syntax::symbol::{FxBuild, Sym};
 use crate::trace::{self, Trace};
 use crate::{log, parallel, provenance};
 
@@ -624,11 +626,11 @@ fn derivation_strict_internal(
             }
             Ctx::DrvDeep(d) => {
                 let d = parse_store_path(d, pos)?;
-                for (j, outputs) in drv_closure(ev, &d, pos)? {
-                    srcs.push(j.clone());
+                for (j, outputs) in drv_closure(ev, d, pos)? {
                     if let Some(outputs) = outputs {
-                        drv.input_drvs.insert(j, InputNode::of(outputs));
+                        drv.input_drvs.insert(j.clone(), InputNode::of(outputs));
                     }
+                    srcs.push(j);
                 }
             }
         }
@@ -1075,30 +1077,31 @@ fn drv_info(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<DrvInfo> 
 /// already on disk is a leaf, because eval does not ask the daemon.
 fn drv_closure(
     ev: &mut Evaluator,
-    start: &StorePath,
+    start: StorePath,
     pos: Pos,
-) -> EvalResult<Vec<(StorePath, Option<BTreeSet<String>>)>> {
-    let mut seen: BTreeSet<StorePath> = BTreeSet::new();
-    let mut todo = vec![start.clone()];
-    let mut out = Vec::new();
+) -> EvalResult<IndexMap<StorePath, Option<BTreeSet<String>>, FxBuild>> {
+    let mut closure = IndexMap::default();
+    let mut todo = vec![start];
     while let Some(p) = todo.pop() {
-        if !seen.insert(p.clone()) {
+        let Entry::Vacant(slot) = closure.entry(p) else {
             continue;
-        }
-        if p.is_derivation() {
-            let info = drv_info(ev, &p, pos)?;
+        };
+        let p = slot.key();
+        let outputs = if p.is_derivation() {
+            let info = drv_info(ev, p, pos)?;
             todo.extend(info.references);
-            out.push((p, Some(info.outputs)));
+            Some(info.outputs)
         } else {
-            if let Some(o) = ev.known.origin(&p)
+            if let Some(o) = ev.known.origin(p)
                 && let Some(refs) = o.text_refs()
             {
                 todo.extend(refs.iter().cloned());
             }
-            out.push((p, None));
-        }
+            None
+        };
+        slot.insert(outputs);
     }
-    Ok(out)
+    Ok(closure)
 }
 
 /// Mirrors primops.cc:prim_placeholder.
@@ -1128,9 +1131,6 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
         return Ok(None);
     }
     let drv = load_drv(ev, &sp).map_err(|e| drv_err(e, pos))?;
-    let drv_name = Derivation::name_from_path(&sp)
-        .map_err(|e| drv_err(e, pos))?
-        .to_string();
     let (dp, path_bytes) = drv_path_string(ev, path);
     let mut entries = Vec::with_capacity(3 + drv.outputs.len());
     entries.push((ev.s.drv_path, Pos::NONE, dp));
@@ -1138,7 +1138,7 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
     entries.push((ev.s.name, Pos::NONE, name));
     let mut names = Vec::with_capacity(drv.outputs.len());
     for (name, out) in &drv.outputs {
-        let w = output_string(ev, &sp, path_bytes, &drv_name, name, out, pos)?;
+        let w = output_string(ev, &sp, path_bytes, &drv.name, name, out, pos)?;
         entries.push((ev.sym(name.as_bytes()), Pos::NONE, w));
         names.push(ev.mk_string(name.as_bytes()));
     }

@@ -11,6 +11,7 @@ use super::word::{
 };
 use crate::compile::ir::{Ir, LambdaIr};
 use crate::eval::{self, Evaluator, Pos};
+use crate::store::path::strip_store_dir;
 use crate::syntax::symbol::{self, Sym};
 #[cfg(feature = "stats2")]
 use std::sync::atomic::{AtomicPtr, AtomicU8};
@@ -127,6 +128,10 @@ pub fn split_built(drv: &[u8]) -> (Vec<&[u8]>, &[u8]) {
     let mut names = Vec::new();
     let mut rest = drv;
     while let Some(i) = memchr::memchr(b'!', rest) {
+        // Only output layers use '!' as a separator. The store directory can contain it.
+        if strip_store_dir(rest).is_some_and(|tail| i < rest.len() - tail.len()) {
+            break;
+        }
         names.push(&rest[..i]);
         rest = &rest[i + 1..];
     }
@@ -426,6 +431,12 @@ impl ListObj {
     pub(crate) fn cells(&self) -> &'static [Cell] {
         #[cfg(feature = "stats2")]
         self.flags.store(1, Ordering::Relaxed);
+        self.cells_for_init()
+    }
+
+    /// Filling a fresh list does not count as reading its elements.
+    #[inline]
+    pub(crate) fn cells_for_init(&self) -> &'static [Cell] {
         // SAFETY: the allocator placed `len` cells directly after the header.
         unsafe {
             let p = (self as *const ListObj).add(1) as *const Cell;
@@ -1087,7 +1098,7 @@ impl Arena {
     /// (about 1 in 2^64 per pair) just skips the sharing.
     #[inline]
     fn str_hash(bytes: &[u8]) -> u64 {
-        symbol::fx_bytes(bytes)
+        symbol::fx_bytes(bytes).max(1)
     }
 
     /// The recorded content equal to `bytes`, if any.
@@ -1216,7 +1227,7 @@ impl Arena {
         }))
     }
 
-    /// Allocate a list of `n` cells, all EMPTY. Fill through `cells()`.
+    /// Allocate a list of `n` cells, all EMPTY. Fill through `cells_for_init()`.
     pub(crate) fn alloc_list(&mut self, n: usize) -> &'static ListObj {
         self.alloc_list_as(n, Stat::List)
     }
@@ -1273,29 +1284,17 @@ impl Arena {
     }
 
     pub(crate) fn mk_list(&mut self, items: &[Word]) -> Word {
-        self.mk_list_as(items, Stat::List)
-    }
-
-    pub(crate) fn mk_list_as(&mut self, items: &[Word], bucket: Stat) -> Word {
-        let l = self.alloc_list_as(items.len(), bucket);
-        // SAFETY: `alloc_list_as` placed `len` cells after the header; this
-        // is the fill, not a read, so the census read mark stays clear.
-        let cells = unsafe {
-            slice::from_raw_parts((l as *const ListObj).add(1) as *const Cell, items.len())
-        };
-        for (c, w) in cells.iter().zip(items) {
-            c.set(*w);
-        }
-        Word::from_ref(l)
+        self.mk_list_filled(items.len(), |cells| {
+            for (c, w) in cells.iter().zip(items) {
+                c.set(*w);
+            }
+        })
     }
 
     /// A list of `n` cells that `fill` sets before anything else sees it.
     pub(crate) fn mk_list_filled(&mut self, n: usize, fill: impl FnOnce(&[Cell])) -> Word {
         let l = self.alloc_list_as(n, Stat::List);
-        // SAFETY: as in `mk_list_as`.
-        let cells =
-            unsafe { slice::from_raw_parts((l as *const ListObj).add(1) as *const Cell, n) };
-        fill(cells);
+        fill(l.cells_for_init());
         Word::from_ref(l)
     }
 
@@ -1907,12 +1906,12 @@ mod alloc_tests {
     #[test]
     fn a_full_string_table_records_no_more_but_still_shares() {
         let mut arena = Arena::new();
-        let first = arena.mk_string(b"s0");
+        let first = arena.mk_string(b"");
         for i in 1..STRINGS_CAP + 10 {
             arena.mk_string(format!("s{i}").as_bytes());
         }
         assert_eq!(arena.strings.len(), STRINGS_CAP);
-        assert_eq!(arena.mk_string(b"s0"), first);
+        assert_eq!(arena.mk_string(b""), first);
         let late = format!("s{}", STRINGS_CAP + 5);
         let w = arena.mk_string(late.as_bytes());
         assert_eq!(w.as_string().unwrap().bytes, late.as_bytes());

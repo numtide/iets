@@ -8,18 +8,18 @@ use rstest::rstest;
 
 #[rstest]
 fn store_dir_follows_nix_store_dir(bin: Iets) {
-    let expr = r#"[ builtins.storeDir (derivation { name = "x"; system = "x"; builder = "/b"; }).drvPath ]"#;
+    let expr = r#"let mk = dep: derivation { name = "x"; system = "x"; builder = "/b"; inherit dep; }; in [ builtins.storeDir (mk (mk "").outPath).drvPath ]"#;
     let o = bin
         .cmd()
-        .env("NIX_STORE_DIR", "/tmp/other/store")
+        .env("NIX_STORE_DIR", "/tmp/other!dir/store")
         .args(["eval", "--json", "--strict", "--expr", expr])
         .output()
         .expect("run iets");
     let out = stdout(&o);
     assert!(o.status.success(), "{}", stderr(&o));
     let v: Vec<String> = serde_json::from_str(&out).expect("json list");
-    assert_eq!(v[0], "/tmp/other/store");
-    assert!(v[1].starts_with("/tmp/other/store/"), "{out}");
+    assert_eq!(v[0], "/tmp/other!dir/store");
+    assert!(v[1].starts_with("/tmp/other!dir/store/"), "{out}");
 }
 
 // Windows has no daemon socket

@@ -281,8 +281,14 @@ mod ab {
         out
     }
 
-    /// Independent of line order, which eval-jobs's workers do not keep.
-    fn hash_output(r: impl Read, finished: mpsc::Sender<()>) -> io::Result<[u8; 32]> {
+    fn hash_output(r: impl Read, jobs: bool, finished: mpsc::Sender<()>) -> io::Result<[u8; 32]> {
+        if !jobs {
+            let mut digest = blake3::Hasher::new();
+            let read = digest.update_reader(r);
+            let _ = finished.send(());
+            return Ok(read?.finalize().into());
+        }
+        // Parallel job rows can arrive in any order.
         let lines = BufReader::new(r)
             .split(b'\n')
             .map(|line| line.map(|l| Sha256::digest(mask_stats(&l)).into()))
@@ -552,7 +558,8 @@ mod ab {
         let pid = child.id() as libc::pid_t;
         let out = child.stdout.take().expect("piped");
         let (finished, reading) = mpsc::channel();
-        let hasher = thread::spawn(move || hash_output(out, finished));
+        let jobs = args[0] == "eval-jobs";
+        let hasher = thread::spawn(move || hash_output(out, jobs, finished));
         let mut status = 0;
         let mut ru = MaybeUninit::<libc::rusage>::zeroed();
         // SAFETY: the pid is our child, and wait4 fills the structs it is given.
@@ -1113,7 +1120,7 @@ mod ab {
         fn a_writer_outside_the_child_tree_can_keep_stdout_open() {
             let (reader, writer) = io::pipe().unwrap();
             let (finished, reading) = mpsc::channel();
-            let hasher = thread::spawn(move || hash_output(reader, finished));
+            let hasher = thread::spawn(move || hash_output(reader, false, finished));
             assert!(matches!(
                 finish_stdout(reading, hasher, Duration::ZERO),
                 Err(RunError::Cleanup(_))
@@ -1130,9 +1137,17 @@ mod ab {
                 }
             }
             let (finished, reading) = mpsc::channel();
-            let result = hash_output(b"line\n".as_slice().chain(Broken), finished);
+            let result = hash_output(b"line\n".as_slice().chain(Broken), true, finished);
             assert_eq!(result.unwrap_err().to_string(), "broken reader");
             reading.try_recv().unwrap();
+        }
+
+        #[test]
+        fn only_job_rows_may_change_order() {
+            let hash = |bytes: &[u8], jobs| hash_output(bytes, jobs, mpsc::channel().0).unwrap();
+            let (a, b) = (&b"one\ntwo\n"[..], &b"two\none\n"[..]);
+            assert_ne!(hash(a, false), hash(b, false));
+            assert_eq!(hash(a, true), hash(b, true));
         }
 
         #[test]

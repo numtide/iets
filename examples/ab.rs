@@ -33,6 +33,8 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 mod ab {
+    use std::borrow::Cow;
+    use std::cmp::Reverse;
     use std::env;
     use std::fs::{self, File};
     use std::io::{self, BufRead, BufReader, Read};
@@ -41,13 +43,16 @@ mod ab {
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::{self, Command, ExitCode, Stdio};
-    use std::sync::mpsc;
+    use std::range::Range;
+    use std::sync::{LazyLock, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use memchr::{memchr, memmem::Finder};
     #[cfg(target_os = "linux")]
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     use rustix::process::{WaitOptions, wait};
+    use serde_core::de::IgnoredAny;
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
@@ -246,39 +251,74 @@ mod ab {
         }
     }
 
-    /// The numbers in an eval-jobs `"stats":{...}` are time and allocation,
-    /// which a change may move on purpose.
-    fn mask_stats(line: &[u8]) -> Vec<u8> {
-        let Some(at) = memchr::memmem::find(line, b"\"stats\":{") else {
-            return line.to_vec();
-        };
-        let mut out = line[..at].to_vec();
-        let (mut i, mut depth, mut num) = (at, 0, false);
-        while i < line.len() {
-            let b = line[i];
-            i += 1;
-            if num && (b.is_ascii_digit() || b == b'.') {
-                continue;
-            }
-            num = false;
-            out.push(b);
-            match b {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
+    fn measured_fields<'a, const N: usize>(
+        object: &'a [u8],
+        keys: [&str; N],
+    ) -> Option<[Option<&'a [u8]>; N]> {
+        fn ws(s: &[u8]) -> &[u8] {
+            let end = s
+                .iter()
+                .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                .unwrap_or(s.len());
+            &s[end..]
+        }
+        fn take<'a, T: serde_core::Deserialize<'a>>(s: &mut &'a [u8]) -> Option<(T, &'a [u8])> {
+            let mut tokens = serde_json::Deserializer::from_slice(s).into_iter();
+            let value = tokens.next()?.ok()?;
+            let (raw, rest) = s.split_at(tokens.byte_offset());
+            *s = ws(rest);
+            Some((value, raw))
+        }
+
+        let mut fields = [None; N];
+        let mut s = ws(ws(object).strip_prefix(b"{")?);
+        if !s.starts_with(b"}") {
+            loop {
+                let key = match take::<&str>(&mut s) {
+                    Some((key, _)) => Cow::Borrowed(key),
+                    None => Cow::Owned(take::<String>(&mut s)?.0),
+                };
+                s = ws(s.strip_prefix(b":")?);
+                let (_, value) = take::<IgnoredAny>(&mut s)?;
+                if let Some(index) = keys.iter().position(|&k| k == key)
+                    && fields[index].replace(value).is_some()
+                {
+                    return None;
                 }
-                b':' if depth > 0 => {
-                    out.push(b'0');
-                    num = true;
+                if s.starts_with(b"}") {
+                    break;
                 }
-                _ => {}
+                s = ws(s.strip_prefix(b",")?);
             }
         }
-        out.extend_from_slice(&line[i..]);
-        out
+        ws(s.strip_prefix(b"}")?).is_empty().then_some(fields)
+    }
+
+    /// Preserve every output byte except the two measurements on an eval-jobs row.
+    fn mask_stats(line: &mut Vec<u8>) {
+        fn ranges(line: &[u8]) -> Option<[Option<Range<usize>>; 2]> {
+            static KEY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(br#""stats""#));
+            if KEY.find(line).is_none() && memchr(b'\\', line).is_none() {
+                return None;
+            }
+            str::from_utf8(line).ok()?;
+            let [Some(stats)] = measured_fields(line, ["stats"])? else {
+                return None;
+            };
+            let fields = measured_fields(stats, ["allocBytes", "wallMs"])?;
+            Some(fields.map(|field| {
+                let value = field?;
+                matches!(value.first(), Some(b'-' | b'0'..=b'9'))
+                    .then(|| line.subslice_range(value).expect("borrowed JSON value"))
+            }))
+        }
+
+        if let Some(mut ranges) = ranges(line) {
+            ranges.sort_unstable_by_key(|r| Reverse(r.as_ref().map(|r| r.start)));
+            for range in ranges.into_iter().flatten() {
+                line.splice(range, *b"0");
+            }
+        }
     }
 
     fn hash_output(r: impl Read, jobs: bool, finished: mpsc::Sender<()>) -> io::Result<[u8; 32]> {
@@ -289,10 +329,20 @@ mod ab {
             return Ok(read?.finalize().into());
         }
         // Parallel job rows can arrive in any order.
-        let lines = BufReader::new(r)
-            .split(b'\n')
-            .map(|line| line.map(|l| Sha256::digest(mask_stats(&l)).into()))
-            .collect::<io::Result<Vec<[u8; 32]>>>();
+        let lines = (|| -> io::Result<_> {
+            let mut reader = BufReader::new(r);
+            let mut line = Vec::new();
+            let mut hashes = Vec::new();
+            while reader.read_until(b'\n', &mut line)? != 0 {
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                mask_stats(&mut line);
+                hashes.push(<[u8; 32]>::from(Sha256::digest(&line)));
+                line.clear();
+            }
+            Ok(hashes)
+        })();
         // Once reading ends, sorting cannot block on an inherited writer.
         let _ = finished.send(());
         let mut lines = lines?;
@@ -1152,12 +1202,28 @@ mod ab {
 
         #[test]
         fn stats_numbers_are_masked() {
-            let a = mask_stats(br#"{"attr":"x","stats":{"wallMs":12,"allocBytes":3.5},"y":1}"#);
-            let b = mask_stats(br#"{"attr":"x","stats":{"wallMs":99,"allocBytes":7},"y":1}"#);
+            let mask = |line: &[u8]| {
+                let mut line = line.to_vec();
+                mask_stats(&mut line);
+                line
+            };
+            let a = mask(br#"{"attr":"x","stats":{"wallMs":12,"allocBytes":3.5},"y":1}"#);
+            let b = mask(br#"{"attr":"x","stats":{"wallMs":99,"allocBytes":7},"y":1}"#);
             assert_eq!(a, b);
+            let nested = br#"{"meta":{"stats":{"n":4}},"st\u0061ts":{"wallMs":7,"count":8}}"#;
+            assert_eq!(
+                mask(nested),
+                br#"{"meta":{"stats":{"n":4}},"st\u0061ts":{"wallMs":0,"count":8}}"#
+            );
+            let invalid_utf8 = b"{\"attr\":\"\xff\",\"stats\":{\"wallMs\":8}}";
+            assert_eq!(mask(invalid_utf8), invalid_utf8);
+            let invalid = br#"{"stats":{"wallMs":8}} trailing"#;
+            assert_eq!(mask(invalid), invalid);
+            let duplicate = br#"{"stats":{"wallMs":8,"wallMs":9}}"#;
+            assert_eq!(mask(duplicate), duplicate);
             assert_ne!(
                 a,
-                mask_stats(br#"{"attr":"x","stats":{"wallMs":99,"allocBytes":7},"y":2}"#)
+                mask(br#"{"attr":"x","stats":{"wallMs":99,"allocBytes":7},"y":2}"#)
             );
         }
 

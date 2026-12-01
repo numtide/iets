@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use rustix::io::Errno;
 use rustix::mm::{Advice, madvise};
 use rustix::thread::futex;
@@ -127,6 +127,18 @@ pub unsafe fn advise_huge(p: *mut u8, len: usize) {
 /// needed any more.
 pub unsafe fn discard(p: *mut u8, len: usize) {
     let _ = unsafe { madvise(p.cast(), len, Advice::LinuxDontNeed) };
+}
+
+/// Whether every component of this existing path is a non-link.
+pub fn without_symlinks(path: &Path) -> bool {
+    openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .is_ok()
 }
 
 /// Whether resolving `rel` in `root` provably stays below it: `Some(true)`

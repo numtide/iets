@@ -250,7 +250,11 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
             })
         }
         Obs::Canon { path, target } => {
-            let now = sys::fs::canonicalize(&sys::native_path(path))
+            let native = sys::native_path(path);
+            if target.as_deref() == Some(path) && sys::without_symlinks(&native) {
+                return Outcome::Same;
+            }
+            let now = sys::fs::canonicalize(&native)
                 .ok()
                 .map(|p| p.as_os_str().as_bytes().to_vec());
             if now == *target {

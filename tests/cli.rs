@@ -4,6 +4,7 @@
 mod hermetic;
 
 use hermetic::{Iets, bin, stderr, stdout};
+use iets::store::hash::{HashAlgo, hash_bytes};
 
 use iets::sys::path_to_internal;
 use rstest::rstest;
@@ -638,4 +639,44 @@ fn a_concatenation_too_long_for_a_list_is_out_of_memory(bin: Iets) {
         "{}",
         stderr(&o)
     );
+}
+
+#[rstest]
+fn workers_receive_stdin_values_that_argv_cannot_carry(bin: Iets) {
+    let d = tempdir().unwrap();
+    let input = d.path().join("stdin");
+    let expr = r#"{ x }: let d = derivation { name = builtins.hashString "sha256" x;
+      system = "x"; builder = ":"; }; in { a = d; b = d; }"#;
+    for bytes in [b"a\0z".to_vec(), vec![b'a'; 163840], vec![0xff; 163840]] {
+        fs::write(&input, &bytes).unwrap();
+        let expected = hash_bytes(HashAlgo::Sha256, &bytes).to_base16();
+        for memory in ["0", "1"] {
+            let out = hermetic::ok(
+                bin.cmd()
+                    .args([
+                        "eval-jobs",
+                        "--workers",
+                        "1",
+                        "--no-instantiate",
+                        "--max-memory-size",
+                        memory,
+                        "--arg-from-stdin",
+                        "x",
+                        "--expr",
+                        expr,
+                    ])
+                    .stdin(fs::File::open(&input).unwrap()),
+            );
+            let rows: Vec<serde_json::Value> = stdout(&out)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| r["name"] == expected));
+            #[cfg(target_os = "linux")]
+            if memory == "1" {
+                assert!(stderr(&out).contains("3 worker processes spawned"));
+            }
+        }
+    }
 }

@@ -15,8 +15,14 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as WorkerInput;
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+#[cfg(not(unix))]
+use std::process::ChildStdin as WorkerInput;
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -217,23 +223,44 @@ impl Drop for Reap {
 }
 
 struct Proc {
-    to: ChildStdin,
+    to: WorkerInput,
     from: BufReader<ChildStdout>,
     // Close both pipes before waiting, including on protocol errors.
     child: Reap,
 }
 
 impl Proc {
-    fn start(exe: &Path, args: &[String]) -> io::Result<Child> {
-        Command::new(exe)
-            .arg("eval-jobs")
-            .arg("--worker")
-            .env("IETS_SESSION_ID", log::session_id())
-            .args(args.iter().map(|a| argv::os(a)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
+    fn piped(command: &mut Command) -> io::Result<Proc> {
+        // UnixStream writes return EPIPE even with the CLI's default SIGPIPE
+        // disposition. A worker can exit while the collector sends its frame.
+        #[cfg(unix)]
+        let to = {
+            let (to, stdin) = WorkerInput::pair()?;
+            // Darwin's socketpair does not inherit SO_NOSIGPIPE.
+            #[cfg(target_vendor = "apple")]
+            rustix::net::sockopt::set_socket_nosigpipe(&to, true)?;
+            command.stdin(OwnedFd::from(stdin));
+            to
+        };
+        #[cfg(not(unix))]
+        command.stdin(Stdio::piped());
+        let mut child = Reap(command.stdout(Stdio::piped()).spawn()?);
+        #[cfg(not(unix))]
+        let to = child.0.stdin.take().expect("piped child stdin");
+        let from =
+            BufReader::with_capacity(1 << 20, child.0.stdout.take().expect("piped child stdout"));
+        Ok(Proc { to, from, child })
+    }
+
+    fn start(exe: &Path, args: &[String]) -> io::Result<Proc> {
+        Self::piped(
+            Command::new(exe)
+                .arg("eval-jobs")
+                .arg("--worker")
+                .env("IETS_SESSION_ID", log::session_id())
+                .args(args.iter().map(|a| argv::os(a)))
+                .stderr(Stdio::inherit()),
+        )
     }
 
     fn spawn(args: &[String]) -> Result<Proc> {
@@ -242,41 +269,28 @@ impl Proc {
             .spawned
             .fetch_add(1, Ordering::Relaxed);
         let exe = env::current_exe().map_err(|e| Error::io("current_exe", e))?;
-        let (child, framed) = match Self::start(&exe, args) {
-            Ok(child) => (child, false),
+        let mut proc = match Self::start(&exe, args) {
+            Ok(proc) => return Ok(proc),
             Err(e)
                 if e.kind() == io::ErrorKind::ArgumentListTooLong
                     // CreateProcessW reports ERROR_FILENAME_EXCED_RANGE for an overlong command.
                     || (cfg!(windows) && e.raw_os_error() == Some(206))
                     || e.kind() == io::ErrorKind::InvalidInput =>
             {
-                let child = Self::start(&exe, &[argv::WORKER_ARGS_FROM_PIPE.to_string()])
-                    .map_err(|e| Error::io("spawning worker process", e))?;
-                (child, true)
+                Self::start(&exe, &[argv::WORKER_ARGS_FROM_PIPE.to_string()])
+                    .map_err(|e| Error::io("spawning worker process", e))?
             }
             Err(e) => return Err(Error::io("spawning worker process", e)),
         };
-        let mut child = Reap(child);
-        let mut to = child
-            .0
-            .stdin
-            .take()
-            .ok_or_else(|| Error::Protocol("worker process has no stdin pipe".into()))?;
-        let out = child
-            .0
-            .stdout
-            .take()
-            .ok_or_else(|| Error::Protocol("worker process has no stdout pipe".into()))?;
-        if framed {
-            let mut pipe = BufWriter::new(&mut to);
+        {
+            let mut pipe = BufWriter::new(&mut proc.to);
             serde_json::to_writer(&mut pipe, args)
                 .map_err(io::Error::other)
                 .and_then(|_| pipe.write_all(b"\n"))
                 .and_then(|_| pipe.flush())
                 .map_err(|e| Error::io("sending worker arguments", e))?;
         }
-        let from = BufReader::with_capacity(1 << 20, out);
-        Ok(Proc { child, to, from })
+        Ok(proc)
     }
 
     fn send(&mut self, line: &str) -> Result<()> {
@@ -528,20 +542,34 @@ pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<()> 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::sys::tty;
+
+    #[test]
+    fn a_worker_that_closes_stdin_cannot_signal_the_collector() {
+        if env::var_os("IETS_TEST_WORKER_PIPE").is_some() {
+            tty::restore_sigpipe();
+            let mut worker = Proc::piped(Command::new("sh").args(["-c", "exit 23"])).unwrap();
+            assert_eq!(worker.child.0.wait().unwrap().code(), Some(23));
+            assert!(worker.send(MSG_EXIT).is_err());
+            return;
+        }
+        let out = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jobs::collector::tests::a_worker_that_closes_stdin_cannot_signal_the_collector",
+            ])
+            .env("IETS_TEST_WORKER_PIPE", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
 
     #[test]
     fn unsuccessful_retirement_after_stdout_eof() {
-        let mut child = Command::new("sh")
-            .args(["-c", "exec 1>&-; read -r reply; exit 23"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let worker = Proc {
-            to: child.stdin.take().unwrap(),
-            from: BufReader::new(child.stdout.take().unwrap()),
-            child: Reap(child),
-        };
+        let worker =
+            Proc::piped(Command::new("sh").args(["-c", "exec 1>&-; read -r reply; exit 23"]))
+                .unwrap();
         let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
         let err = worker.drain(&sink).unwrap_err();
         assert!(err.to_string().contains("evaluation worker exited with 23"));

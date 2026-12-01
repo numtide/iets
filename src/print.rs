@@ -451,13 +451,16 @@ fn print_json_inner(
     strict: bool,
     pos: Pos,
 ) -> EvalResult<()> {
-    let w = if strict { ev.force(w)? } else { w };
-    if w.is_thunk() {
-        return Err(Error::boxed(
-            ErrorKind::Type,
-            "cannot convert a thunk to JSON",
-            pos,
-        ));
+    let mut w = if strict { ev.force(w)? } else { w };
+    while w.is_thunk() {
+        if w.thunk_state_cell().get() != Word::EMPTY {
+            return Err(Error::boxed(
+                ErrorKind::Type,
+                "cannot convert a thunk to JSON",
+                pos,
+            ));
+        }
+        w = w.thunk_value();
     }
     match w.view() {
         Value::Int(i) => out.extend_from_slice(itoa::Buffer::new().format(i).as_bytes()),

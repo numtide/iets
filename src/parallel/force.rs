@@ -38,6 +38,8 @@ pub const T_LIST_COERCE: u8 = 6;
 pub const T_ATTRS_COERCE: u8 = 7;
 /// `iets eval-jobs` prefetch of a range of attrs (`crate::jobs`).
 pub const T_JOB: u8 = 8;
+/// Task kind flag: the fiber that runs it is certain (`Ctx::certain`).
+const CERTAIN: u8 = 0x80;
 const COERCE_BATCH: u32 = 4;
 
 /// The root evaluator, cloned for every fiber. The `Sync`/`Send` impls
@@ -125,6 +127,8 @@ pub unsafe fn init_ctx(ev: &mut Evaluator, slot: *mut Slot) {
         frames: 0,
         fx: Log::default(),
         slot,
+        certain: s.is_main,
+        pending: false,
     };
     ev.call_depth = 0;
 }
@@ -404,6 +408,34 @@ pub fn journal(ev: &mut Evaluator) -> bool {
     }
 }
 
+/// A fiber met a derivation that must be built before it can go on (import
+/// from derivation). `None` on the demand path, which builds and waits. A
+/// helper never waits: it gives up the cell it is on, as for `journal`, and
+/// the demand path meets the import again. `Some(true)` when the helper is
+/// certain, so the caller posts the build: the sequential run starts it too,
+/// unless it fails before. Such a helper goes on with its next cell
+/// ([`resume`]). A helper on a guessed fan-out posts nothing, because the
+/// program may never ask for the cell.
+pub fn await_build(ev: &mut Evaluator) -> Option<bool> {
+    if !journal(ev) {
+        return None;
+    }
+    ev.par.pending = ev.par.certain;
+    Some(ev.par.certain)
+}
+
+/// At a cell boundary of a range task: whether the task goes on after a cell
+/// was given up for a pending build. No thunk is open here, so clearing the
+/// cancel flag is safe. Any other failure ends the task.
+fn resume(ev: &mut Evaluator) -> bool {
+    if !ev.par.pending || ev.par.frames != 0 {
+        return false;
+    }
+    ev.par.pending = false;
+    ev.par.cancelled = false;
+    true
+}
+
 pub(crate) type Deferred = Box<dyn FnOnce(&mut Evaluator) + Send>;
 
 /// One step of a thunk's effects, in the order its evaluation made it. A
@@ -575,8 +607,14 @@ pub fn fanout_range(ev: &Evaluator, kind: u8, obj: Word, lo: usize, hi: usize, b
         let worth = (start..start + len)
             .any(|i| matches!(cell_state(cell(i as usize)), CellState::Unclaimed));
         if worth {
+            // a certain fiber, and a consumer that forces every cell
+            let certain = ev.par.certain
+                && matches!(
+                    kind,
+                    T_LIST_DEEP | T_ATTRS_DEEP | T_LIST_COERCE | T_ATTRS_COERCE
+                );
             let t = Task {
-                kind,
+                kind: if certain { kind | CERTAIN } else { kind },
                 obj,
                 start,
                 len,
@@ -662,7 +700,7 @@ fn coerce_step(ev: &mut Evaluator, c: &Cell, depth: u32) -> bool {
         CellState::Ready(v) => v,
         CellState::Unclaimed => match ev.force_cell(c) {
             Ok(v) => v,
-            Err(_) => return false,
+            Err(_) => return resume(ev),
         },
     };
     coerce_walk(ev, v, depth + 1)
@@ -778,6 +816,9 @@ fn walk(
                 .and_then(|v| deep_inner(ev, v, seen, demand)),
         };
         if let Err(e) = r {
+            if !demand && resume(ev) {
+                continue;
+            }
             return Err(if demand { decorate(ev, i, e) } else { e });
         }
     }
@@ -807,6 +848,7 @@ fn ahead(ev: &mut Evaluator, range: Range<usize>, cell: impl Fn(usize) -> &'stat
     let is_main = mem::replace(&mut ev.par.is_main, false);
     let frames = mem::replace(&mut ev.par.frames, 0);
     let cancelled = ev.par.cancelled;
+    let pending = ev.par.pending;
     let mut seen = FxHashSet::default();
     for i in range {
         if !range_step(ev, cell(i), true, &mut seen) {
@@ -816,15 +858,18 @@ fn ahead(ev: &mut Evaluator, range: Range<usize>, cell: impl Fn(usize) -> &'stat
     ev.par.is_main = is_main;
     ev.par.frames = frames;
     ev.par.cancelled = cancelled;
+    ev.par.pending = pending;
 }
 
 fn run_task(ev: &mut Evaluator, t: Task) {
     let obj = t.obj;
     let (start, end) = (t.start as usize, (t.start + t.len) as usize);
-    match t.kind {
+    ev.par.certain = t.kind & CERTAIN != 0;
+    let kind = t.kind & !CERTAIN;
+    match kind {
         T_LIST_WHNF | T_LIST_DEEP => {
             let l = obj.as_list().expect("list task");
-            let deep = t.kind == T_LIST_DEEP;
+            let deep = kind == T_LIST_DEEP;
             let mut seen = FxHashSet::default();
             for c in &l.cells()[start..end] {
                 if !range_step(ev, c, deep, &mut seen) {
@@ -834,7 +879,7 @@ fn run_task(ev: &mut Evaluator, t: Task) {
         }
         T_ATTRS_WHNF | T_ATTRS_DEEP => {
             let a = obj.as_attrs().expect("attrs task");
-            let deep = t.kind == T_ATTRS_DEEP;
+            let deep = kind == T_ATTRS_DEEP;
             let mut seen = FxHashSet::default();
             for attr in &a.attrs()[start..end] {
                 if !range_step(ev, &attr.cell, deep, &mut seen) {
@@ -875,19 +920,13 @@ fn range_step(ev: &mut Evaluator, c: &Cell, deep: bool, seen: &mut FxHashSet<u64
     match take_cell(ev, c) {
         CellState::Unclaimed => {}
         CellState::Ready(v) if deep => {
-            return deep_inner(ev, v, seen, false).is_ok();
+            return deep_inner(ev, v, seen, false).is_ok() || resume(ev);
         }
         _ => return true,
     }
     match ev.force_cell(c) {
-        Ok(v) => {
-            if deep {
-                deep_inner(ev, v, seen, false).is_ok()
-            } else {
-                true
-            }
-        }
-        Err(_) => false,
+        Ok(v) => !deep || deep_inner(ev, v, seen, false).is_ok() || resume(ev),
+        Err(_) => resume(ev),
     }
 }
 

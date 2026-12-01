@@ -333,6 +333,25 @@ program that fails only by exceeding the maximum call depth sequentially
 may succeed in parallel. This is listed in
 [Known divergences from Nix 2.34](../reference/divergences.md#parallel-evaluation).
 
+### Builds during evaluation
+
+Only the demand path waits for an import-from-derivation build. A helper
+that needs one gives up its cell, as for `trace`.
+
+A fiber is *certain* when it computes only what the sequential run computes
+too: the demand path, or a helper on a fan-out from a certain fiber whose
+consumer forces every cell (a deep force, or the string coercion of a list
+or a derivation's attributes). A certain helper posts the build and moves on
+to its next cell, so the builds of a range run at once. The list builtins
+are a guess (`filter`, and `any` and `all` stop early), so their helpers
+post nothing.
+
+A certain helper can still start a build the run never reaches, when an
+earlier cell fails, with or without a `tryEval`. Its log is still shown.
+
+`build::realise` opens a connection per concurrent build, up to eight, all
+on one renderer.
+
 ### Deadlocks
 
 Fan-out can claim the two halves of a cycle on two fibers, which then wait

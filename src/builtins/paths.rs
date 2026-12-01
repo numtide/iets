@@ -224,8 +224,9 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
 
 /// Import from derivation (primops.cc:realiseContext): builds the
 /// derivations whose outputs a path names, all of one path in one request,
-/// and waits for them. Only the demand path builds and waits. A helper drops
-/// its task, so a build starts where the sequential run starts it.
+/// and waits for them. Only the demand path waits. A helper gives up the
+/// cell it is on. It posts the builds first when it is certain, so they run
+/// while the demand path is on its way (`parallel::await_build`).
 ///
 /// A realised output is no observation of the tracing cache
 /// ([`trace::Trace::realised`]).
@@ -261,9 +262,21 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
     }
     let drvs: Vec<StorePath> = wanted.iter().map(|(d, _)| d.clone()).collect();
     let done = (drvs.iter()).all(|d| ev.realise.known(d) == Some(Verdict::Built));
-    // what a helper may do in silence is read an output the demand path
-    // already has: the same bytes, and nothing to say
-    if (!done || trace) && parallel::journal(ev) {
+    // a helper may read an output that is already built, unless that
+    // prints the trace warning
+    let gave_up = match done {
+        true => trace && parallel::journal(ev),
+        false => match parallel::await_build(ev) {
+            Some(certain) => {
+                if certain {
+                    ev.realise.post(&drvs, || realise::opener(ev));
+                }
+                true
+            }
+            None => false,
+        },
+    };
+    if gave_up {
         return Err(Error::boxed(ErrorKind::Cancelled, "cancelled", Pos::NONE));
     }
     if trace {

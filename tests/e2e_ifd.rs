@@ -242,3 +242,64 @@ builtins.genList (i: import (drv "n${toString i}.nix" "echo ${toString i} > $out
         assert_eq!(v, (0..24).collect::<Vec<u64>>());
     }
 }
+
+/// `timed i` is an import whose build takes a second and gives the string
+/// `START-END`, in nanoseconds.
+const TIMED: &str = r#"i: import (import ./drv.nix "t${toString i}.nix"
+  "s=$(date +%s%N); sleep 1; printf '\"%s-%s\"' $s $(date +%s%N) > $out")
+"#;
+
+/// The `START-END` intervals in `text`, by start.
+fn intervals(text: &str) -> Vec<(u128, u128)> {
+    let mut all: Vec<(u128, u128)> = text
+        .split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter_map(|w| {
+            let (a, b) = w.split_once('-')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn builds_behind_a_certain_fan_out_run_at_once() {
+    let s = store!();
+    fixture(&s);
+    s.write("timed.nix", TIMED);
+    s.write("deep.nix", "builtins.genList (import ./timed.nix) 8\n");
+    s.write(
+        "coerce.nix",
+        r#"builtins.concatStringsSep " " (map (i: import ./timed.nix (i + 8)) (builtins.genList (i: i) 8))"#,
+    );
+    for args in [&["--strict", "deep.nix"][..], &["--raw", "coerce.nix"]] {
+        let common = ["--workers", "4", "--no-tracing-cache"];
+        let o = eval(&s, &[common.as_slice(), args].concat());
+        assert!(o.status.success(), "{args:?}: {}", stderr(&o));
+        let ran = intervals(&stdout(&o));
+        assert_eq!(ran.len(), 8, "{args:?}: {}", stdout(&o));
+        let overlaps = ran.windows(2).filter(|w| w[1].0 < w[0].1).count();
+        assert!(overlaps > 0, "{args:?}: no two builds overlap: {ran:?}");
+    }
+}
+
+/// `any` stops at the first true element, so a helper that runs ahead of it
+/// may meet an import the program never asks for. It starts no build.
+#[test]
+fn a_guessed_fan_out_starts_no_build() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "any.nix",
+        r#"let drv = import ./drv.nix; in
+builtins.any (x: x) ([ true ] ++ builtins.genList (i: import (drv "g${toString i}.nix" "echo true > $out")) 16)
+"#,
+    );
+    for _ in 0..3 {
+        let o = eval(&s, &["--workers", "4", "--no-tracing-cache", "any.nix"]);
+        let err = stderr(&o);
+        assert!(o.status.success(), "{err}");
+        assert_eq!(stdout(&o), "true");
+        assert!(!err.contains("building g"), "{err}");
+    }
+}

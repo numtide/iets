@@ -14,7 +14,7 @@
 //! that wait for one.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
@@ -54,10 +54,17 @@ pub fn write_out(out: &Out, line: &[u8]) {
 
 /// `VmHWM` of this process, in MB (Linux only; 0 elsewhere).
 pub fn peak_rss_mb() -> u64 {
-    fs::read_to_string("/proc/self/status")
+    read_peak_rss_mb(&mut String::new())
+}
+
+fn read_peak_rss_mb(status: &mut String) -> u64 {
+    status.clear();
+    fs::File::open("/proc/self/status")
+        .and_then(|mut file| file.read_to_string(status))
         .ok()
-        .and_then(|s| {
-            s.lines()
+        .and_then(|_| {
+            status
+                .lines()
                 .find(|l| l.starts_with("VmHWM:"))
                 .and_then(|l| l.split_whitespace().nth(1))
                 .and_then(|kb| kb.parse::<u64>().ok())
@@ -98,6 +105,7 @@ fn serve_commands(
 ) -> Result<bool> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
+    let mut status = String::new();
     let opts = ev.session().jobs.config().opts;
     loop {
         write_out(out, MSG_NEXT.as_bytes());
@@ -174,7 +182,7 @@ fn serve_commands(
             }
         };
         write_out(out, &response);
-        if peak_rss_mb() > max_memory_mb {
+        if read_peak_rss_mb(&mut status) > max_memory_mb {
             return Ok(true);
         }
     }

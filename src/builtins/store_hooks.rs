@@ -766,12 +766,11 @@ pub fn copy_path_to_store(
             };
             let (hash, nar_size) =
                 nar_hash_filtered(&local, HashAlgo::Sha256, &mut filter).map_err(copy_err)?;
-            ev.trace().tree(
-                &local,
-                trace::hash_to_digest(&hash),
-                accepted.as_deref(),
-                fp,
-            );
+            let digest = trace::hash_to_digest(&hash);
+            match accepted.as_deref() {
+                Some(set) => ev.trace().tree_external(&local, digest, set, fp),
+                None => ev.trace().tree(&local, digest, None, fp),
+            }
             if saw_git {
                 purity::git_in_source(ev, path, pos)?;
             }

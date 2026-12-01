@@ -27,6 +27,7 @@ use crate::runtime::Word;
 use crate::store::drv;
 use crate::store::hash::HashAlgo;
 use crate::store::path::{StorePath, store_dir};
+use crate::sys::OsStrExt;
 
 pub const HELP: &str = "\
 usage: iets plumbing OP [FLAGS] ...
@@ -554,7 +555,7 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--gc-root" => {
-            o.gc_root = Some(next().into());
+            o.gc_root = Some(argv::os(&next()).into());
             true
         }
         "--no-build" => {
@@ -601,14 +602,13 @@ fn build(o: &BuildOpts, r: Roots) -> error::Result<i32> {
     if let Some(dir) = &o.gc_root {
         // the links go on the local daemon whatever the builder is, which is
         // what brings the outputs back here (docs/reference/classic.md)
-        let links: Vec<(String, Option<String>)> = (outcomes.iter())
+        let links: Vec<_> = (outcomes.iter())
             .flat_map(|c| c.outputs.values())
             .map(|p| {
                 let link = dir.join(
                     StorePath::parse(p).map_or_else(|_| p.clone(), |sp| sp.base_name().to_string()),
                 );
-                let link = link.to_string_lossy().into_owned();
-                roots.push(link.clone());
+                roots.push(argv::encode_bytes(link.as_os_str().as_bytes()));
                 (p.clone(), Some(link))
             })
             .collect();

@@ -219,12 +219,41 @@ fn build() {
     assert!(fs::exists(&out).unwrap(), "{out}");
     assert_eq!(code(s.iets().args(["plumbing", "build", &bad])), 100);
 
-    let g = plumbing(&s, &["build", "--gc-root", "gc", &hello]);
-    let link = format!("gc/{}", out.rsplit('/').next().unwrap());
-    assert_eq!(g["gcRoots"], json!([link]));
-    let root = format!("{} -> {out}", s.dir().join(link).display());
-    let roots = s.nix_store(&["-q", "--roots", &out]);
-    assert!(roots.lines().any(|r| r == root), "{roots}");
+    let mut registered = Vec::new();
+    let basename = out.rsplit('/').next().unwrap();
+    for (dir, encoded) in [
+        (
+            OsStr::new("gc-\u{10ffff}"),
+            "gc-\u{10fff4}\u{10ff8f}\u{10ffbf}\u{10ffbf}",
+        ),
+        (OsStr::from_bytes(b"gc-\xff"), "gc-\u{10ffff}"),
+    ] {
+        if let Err(e) = fs::create_dir(s.dir().join(dir)) {
+            // Some filesystems require UTF-8 names.
+            assert!(
+                dir.to_str().is_none() && e.raw_os_error() == Some(libc::EILSEQ),
+                "{e}"
+            );
+            continue;
+        }
+        let g = json(
+            s.iets()
+                .args(["plumbing", "build", "--gc-root"])
+                .arg(dir)
+                .arg(&hello),
+        );
+        assert_eq!(g["gcRoots"], json!([format!("{encoded}/{basename}")]));
+        let mut root = s.dir().join(dir).join(basename).into_os_string();
+        root.push(format!(" -> {out}"));
+        registered.push(root);
+    }
+    let roots = ok(s.nix("nix-store").args(["-q", "--roots", &out])).stdout;
+    for root in registered {
+        assert!(
+            roots.split(|&b| b == b'\n').any(|r| r == root.as_bytes()),
+            "{root:?}"
+        );
+    }
 
     let n = plumbing(&s, &["build", "--no-build", &hello]);
     assert_eq!(n["outcomes"], json!([]));

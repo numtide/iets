@@ -13,7 +13,7 @@
 //! out-link needs them registered locally first (docs/reference/builders.md).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -382,12 +382,12 @@ impl Backend for Grpc {
     }
 
     fn add_root(&mut self, store_path: &str, link: &Path) -> Result<()> {
-        self.out_links(&[(store_path.to_string(), Some(link.display().to_string()))])
+        self.out_links(&[(store_path.to_string(), Some(link.to_owned()))])
     }
 
     /// The store published the outputs to its cache, so they are copied into
     /// the local store before the symlink that names them.
-    fn out_links(&mut self, links: &[(String, Option<String>)]) -> Result<()> {
+    fn out_links(&mut self, links: &[(String, Option<PathBuf>)]) -> Result<()> {
         if links.is_empty() {
             return Ok(());
         }

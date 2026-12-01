@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -168,7 +168,7 @@ pub trait Backend {
     /// registered there first, and a symlink with its GC root where a link is
     /// named. `--no-link` names none, yet the path stays valid, as the build
     /// hook leaves it.
-    fn out_links(&mut self, links: &[(String, Option<String>)]) -> Result<()>;
+    fn out_links(&mut self, links: &[(String, Option<PathBuf>)]) -> Result<()>;
 
     fn note_connect(&mut self, d: Duration);
 
@@ -185,7 +185,7 @@ pub fn local() -> Transport {
 }
 
 /// The store paths `out_links` was given.
-pub fn link_targets(links: &[(String, Option<String>)]) -> Result<Vec<StorePath>> {
+pub fn link_targets(links: &[(String, Option<PathBuf>)]) -> Result<Vec<StorePath>> {
     links
         .iter()
         .map(|(p, _)| Ok(StorePath::parse(p)?))
@@ -193,10 +193,10 @@ pub fn link_targets(links: &[(String, Option<String>)]) -> Result<Vec<StorePath>
 }
 
 /// Makes each symlink that was asked for, as a GC root of `conn`'s store.
-pub fn add_roots(conn: &mut Connection, links: &[(String, Option<String>)]) -> Result<()> {
+pub fn add_roots(conn: &mut Connection, links: &[(String, Option<PathBuf>)]) -> Result<()> {
     for (path, link) in links {
         if let Some(link) = link {
-            conn.add_perm_root(path, Path::new(link))?;
+            conn.add_perm_root(path, link)?;
         }
     }
     Ok(())
@@ -511,7 +511,7 @@ impl Backend for Worker {
         self.conn.add_perm_root(store_path, link)
     }
 
-    fn out_links(&mut self, links: &[(String, Option<String>)]) -> Result<()> {
+    fn out_links(&mut self, links: &[(String, Option<PathBuf>)]) -> Result<()> {
         if links.is_empty() {
             return Ok(());
         }

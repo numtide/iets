@@ -324,6 +324,9 @@ fn a_link_inside_the_project_is_followed(bin: Iets, #[case] expr: &str, #[case] 
 #[case::tarball_input(
     r#"builtins.fetchTree { type = "tarball"; url = "file://@UP@/outside.txt"; narHash = "@Z@"; }"#
 )]
+#[case::file_input(
+    r#"builtins.fetchTree { type = "file"; url = "file://@UP@/outside.txt"; narHash = "@Z@"; }"#
+)]
 #[case::path_input(r#"builtins.fetchTree { type = "path"; path = "@UP@"; narHash = "@Z@"; }"#)]
 #[case::get_flake(r#"builtins.getFlake "path:@UP@?narHash=@Z@""#)]
 #[case::fetch_git(

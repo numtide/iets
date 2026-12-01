@@ -447,8 +447,8 @@ fn pure_eval_answers_like_nix() {
         "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input 'gitlab:o/r?host=x.org'",
     );
     err(
-        r#"builtins.fetchTree { type = "file"; url = "https://example.com/x"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }"#,
-        "an unlocked 'file' input 'https://example.com/x' in pure evaluation mode is not supported",
+        r#"builtins.fetchTree { type = "file"; url = "https://example.com/x"; rev = "0000000000000000000000000000000000000001"; }"#,
+        "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input 'https://example.com/x'",
     );
     err(
         r#"builtins.fetchTree { type = "indirect"; id = "nixpkgs"; }"#,

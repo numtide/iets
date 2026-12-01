@@ -18,7 +18,6 @@ use crate::remote::worker::{Connection, Transport};
 use crate::runtime::Word;
 use crate::session::{self, Session};
 use crate::{argv, ignored, log};
-use std::fs;
 use std::io::{self, BufWriter, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +25,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::Builder;
 use std::time::Instant;
+use std::{fs, mem};
 
 /// nix-eval-jobs's `MyArgs::DEFAULT_MAX_MEMORY_SIZE` (eval-args.hh:18): an
 /// arena without a GC cannot shed a walked subtree, so the default needs
@@ -43,8 +43,8 @@ struct JobsArgs {
     /// `--max-memory-size MB`: worker processes restarted above it;
     /// `0` is one process with no ceiling.
     max_memory: u64,
-    /// The argv index of each parsed `--arg-from-stdin` and the value it read.
-    stdin_args: Vec<(usize, String)>,
+    /// Original flag index and parsed value slot for each `--arg-from-stdin`.
+    stdin_args: Vec<(usize, usize)>,
     worker: bool,
     flake: bool,
     /// Its own flag, not `EvalArgs::pure`: nix-eval-jobs.cc lets it beat `--flake`.
@@ -170,9 +170,8 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, Vec<String>) {
             io::stdin()
                 .read_to_end(&mut bytes)
                 .unwrap_or_else(|e| exit(CrateError::io("cannot read stdin", e).report()));
-            let contents = argv::encode_bytes(&bytes);
-            j.stdin_args.push((flag, contents.clone()));
-            rest[slot] = contents;
+            j.stdin_args.push((flag, slot));
+            rest[slot] = argv::encode_bytes(&bytes);
         } else if !j.collector() {
             let path = &rest[slot];
             let bytes = fs::read(argv::os(path)).unwrap_or_else(|e| {
@@ -192,17 +191,17 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, Vec<String>) {
 /// A worker process's arguments: `argv` with each parsed `--arg-from-stdin`
 /// replaced by the `--argstr` the main process read for it. A worker's
 /// stdin is the collector's pipe, so it cannot read the value itself.
-fn worker_argv(argv: &[String], j: &JobsArgs) -> Vec<String> {
+fn worker_argv(argv: &[String], j: &JobsArgs, mut rest: Vec<String>) -> Vec<String> {
     // `--iets-option` left `argv` before this command saw it, and a worker
     // reads its own settings, so the triples go back on here
     let mut out: Vec<String> = Session::current().settings().option_argv();
     let mut start = 0;
-    for &(flag, ref contents) in &j.stdin_args {
+    for &(flag, slot) in &j.stdin_args {
         out.extend_from_slice(&argv[start..flag]);
         out.extend([
             "--argstr".to_string(),
             argv[flag + 1].clone(),
-            contents.clone(),
+            mem::take(&mut rest[slot]),
         ]);
         start = flag + 2;
     }
@@ -286,7 +285,8 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     // nothing itself, and a worker is one evaluator thread with no cache. WASI
     // cannot start a worker, so it is always one process.
     if j.collector() {
-        return jobs_collector(&worker_argv(argv, &j), a.workers, &j, &transport, t0);
+        let argv = worker_argv(argv, &j, rest);
+        return jobs_collector(&argv, a.workers, &j, &transport, t0);
     }
     let mut run = run_for(&a);
     run.cfg = run.cfg.keep_aterm(!j.opts.no_instantiate);

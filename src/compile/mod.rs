@@ -1044,32 +1044,33 @@ impl<'a> Compiler<'a> {
         statics.sort_by_key(|s| s.0);
         // `inherit x` values resolve in the enclosing scope, so compile them
         // before pushing the new frame.
-        let mut outer_vals: Vec<Option<IrRef>> = Vec::with_capacity(statics.len());
-        for (sym, def, bpos) in &statics {
-            outer_vals.push(match def {
-                Def::Inherit => Some(self.var_ir(*sym, *bpos)?),
-                _ => None,
-            });
-        }
         let at = base.unwrap_or(0);
         let mut names = FxHashMap::with_capacity_and_hasher(statics.len(), Default::default());
-        for (i, (sym, _, _)) in statics.iter().enumerate() {
+        let mut outer_vals = Vec::new();
+        for (i, (sym, def, bpos)) in statics.iter().enumerate() {
             names.insert(*sym, at + i as u32);
+            if let Def::Inherit = def {
+                outer_vals.push(self.var_ir(*sym, *bpos)?);
+            }
         }
+        let mut outer_vals = outer_vals.into_iter();
         self.scopes.push(Scope::Lexical {
             names,
             shares: base.is_some(),
         });
         let nbinds = statics.len();
         let mut binds = Vec::with_capacity(nbinds);
-        for (i, (sym, def, bpos)) in statics.into_iter().enumerate() {
+        for (sym, def, bpos) in statics {
             let (value, scope) = match def {
                 Def::Expr(e) => (self.value_expr(e, Some(sym))?, BindScope::Own),
                 Def::Nested(n) => {
                     let a = self.lower_attrs(*n)?;
                     (self.alloc(Ir::Attrs(a)), BindScope::Own)
                 }
-                Def::Inherit => (outer_vals[i].unwrap(), BindScope::Outer),
+                Def::Inherit => (
+                    outer_vals.next().expect("resolved outer inherit"),
+                    BindScope::Outer,
+                ),
                 Def::InheritFrom(fi) => {
                     let subject = self.alloc(Ir::Local {
                         depth: 0,

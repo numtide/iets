@@ -1,38 +1,43 @@
 //! Builds during evaluation (import from derivation).
 //!
-//! One thread per evaluation, started by the first derivation an evaluation
-//! needs built. It owns the connection to the builder, so the evaluator
-//! never speaks to a store. A fiber posts derivations and the demand path
-//! waits for their verdicts. Each derivation is built at most once per run,
-//! with every output, and its verdict is kept: a failure is as final as a
-//! success.
+//! Build threads own the builder connections. The evaluator posts
+//! derivations, and only the demand path waits. Each derivation is built at
+//! most once per run, and its verdict, a failure too, is kept.
 //!
-//! The handle lives in the evaluator and clones by reference. The thread
-//! ends, and the connection closes, when the last evaluator of the run
-//! drops it.
+//! The worker protocol is serial per connection, so a post that finds every
+//! thread busy starts another one, up to [`MAX_CONNECTIONS`]. A thread takes
+//! the whole queue as one build op. All connections share one renderer.
+//!
+//! The handle lives in the evaluator and clones by reference. The threads
+//! end, and the connections close, when the last evaluator of the run drops
+//! it. A build that is running then is waited for.
 //!
 //! An evaluator builds only when its configuration says so
 //! (`EvalConfig::builds`). The default handle is off and answers
 //! [`Verdict::Unreachable`]: evaluating an expression in a library, a test
 //! or a fuzzer starts no build.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{Builder as ThreadBuilder, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
 
 use crate::build::executor::Places;
 use crate::build::render::Style;
 use crate::build::upload::StreamUpload;
-use crate::build::{Dispatcher, Target};
+use crate::build::{Dispatcher, Heartbeat, Reporter, Target};
 use crate::error::Result;
 use crate::eval::Evaluator;
 use crate::provenance::Provenance;
 use crate::remote::worker::Options;
 use crate::store::path::StorePath;
 use crate::{session, settings};
+
+/// The daemon forks per connection, and more than this contend on its
+/// database (`remote::closure`).
+pub const MAX_CONNECTIONS: usize = 8;
 
 /// What became of one derivation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,47 +50,82 @@ pub enum Verdict {
     Unreachable(String),
 }
 
-/// What builds a batch. The real one is [`Store`]; a test brings its own.
+/// One builder connection, [`Store`] outside of tests.
 pub trait Build {
     /// One verdict per derivation of `drvs`, in their order.
     fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>>;
 }
 
-/// Makes the [`Build`] on the build thread, on the first batch.
-pub type Open = Box<dyn FnOnce() -> Result<Box<dyn Build>> + Send>;
+/// Opens a connection, once per build thread.
+pub type Open = Arc<dyn Fn() -> Result<Box<dyn Build>> + Send + Sync>;
 
 #[derive(Default)]
 struct State {
     /// `None` until the verdict.
     drvs: HashMap<StorePath, Option<Verdict>>,
-    tx: Option<Sender<StorePath>>,
-    thread: Option<JoinHandle<()>>,
+    /// Posted, not taken yet.
+    queue: VecDeque<StorePath>,
+    open: Option<Open>,
+    threads: Vec<JoinHandle<()>>,
+    alive: usize,
+    idle: usize,
+    connected: usize,
+    /// Set once the builder refused a connection.
+    limit: Option<usize>,
+    closed: bool,
+    /// Why nothing can be built any more.
+    dead: Option<String>,
+}
+
+impl State {
+    /// Stops all building, and fails what is queued.
+    fn kill(&mut self, why: &str) {
+        self.dead.get_or_insert_with(|| why.to_string());
+        for d in mem::take(&mut self.queue) {
+            self.drvs
+                .insert(d, Some(Verdict::Unreachable(why.to_string())));
+        }
+    }
 }
 
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    /// A verdict was published.
     done: Condvar,
+    /// New work, or closed.
+    work: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Shared on clone. The default one is off.
 #[derive(Clone, Default)]
 pub struct Realiser(Arc<Owner>);
 
-/// Joins the thread when the last handle goes.
+/// Joins the threads when the last handle drops.
 #[derive(Default)]
-/// The flag says an output was realised whose closure no pure read walked
-/// yet ([`Realiser::realised`]).
-struct Owner(Arc<Shared>, bool, AtomicBool);
+struct Owner {
+    shared: Arc<Shared>,
+    on: bool,
+    /// An output was realised whose closure no pure read walked yet
+    /// ([`Realiser::realised`]).
+    unwalked: AtomicBool,
+}
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let thread = {
-            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.tx = None;
-            s.thread.take()
+        let threads = {
+            let mut s = self.shared.lock();
+            s.closed = true;
+            mem::take(&mut s.threads)
         };
-        if let Some(t) = thread {
+        self.shared.work.notify_all();
+        for t in threads {
             let _ = t.join();
         }
     }
@@ -94,149 +134,213 @@ impl Drop for Owner {
 impl Realiser {
     /// A handle that builds when `on`.
     pub fn new(on: bool) -> Realiser {
-        Realiser(Arc::new(Owner(Arc::default(), on, AtomicBool::new(false))))
+        Realiser(Arc::new(Owner {
+            shared: Arc::default(),
+            on,
+            unwalked: AtomicBool::new(false),
+        }))
     }
 
-    /// An output was marked realised in the table of known paths, after the
-    /// mark: its closure is for a pure read to walk.
+    /// An output was marked realised in `Evaluator::known`.
     pub fn realised(&self) {
-        self.0.2.store(true, Ordering::Release);
+        self.0.unwalked.store(true, Ordering::Release);
     }
 
-    /// Whether an output was realised since the last call, before the walk
-    /// of the closures. One atomic swap: a refused pure read asks for every
-    /// component of its path.
+    /// Whether an output was realised since the last call.
     pub fn take_unwalked(&self) -> bool {
-        self.0.2.swap(false, Ordering::AcqRel)
+        self.0.unwalked.swap(false, Ordering::AcqRel)
     }
 
     /// The verdict `drv` already has, without asking for one.
     pub fn known(&self, drv: &StorePath) -> Option<Verdict> {
-        self.0.0.state.lock().unwrap().drvs.get(drv)?.clone()
+        self.0.shared.lock().drvs.get(drv)?.clone()
     }
 
-    /// Asks for `drvs` to be built and does not wait. `open` is called at
-    /// most once per run, on the build thread.
+    /// Queues `drvs` without waiting. `open` is called at most once per run.
     pub fn post(&self, drvs: &[StorePath], open: impl FnOnce() -> Open) {
-        let shared = &self.0.0;
-        let mut s = shared.state.lock().unwrap();
-        let mut open = Some(open);
+        let shared = &self.0.shared;
+        let mut guard = shared.lock();
+        let s = &mut *guard;
+        let mut queued = false;
         for d in drvs {
             let Entry::Vacant(slot) = s.drvs.entry(d.clone()) else {
                 continue;
             };
-            if !self.0.1 {
-                let off = Verdict::Unreachable("this evaluation was given no builder".into());
-                slot.insert(Some(off));
+            let refused = match &s.dead {
+                _ if !self.0.on => Some("this evaluation was given no builder"),
+                Some(why) => Some(why.as_str()),
+                None => None,
+            };
+            if let Some(why) = refused {
+                slot.insert(Some(Verdict::Unreachable(why.to_string())));
                 continue;
             }
             slot.insert(None);
-            // the thread is started once, so `open` is still there
-            let mut why = "the build thread is gone".to_string();
-            if let Some(open) = open.take().filter(|_| s.tx.is_none()) {
-                let (tx, rx) = channel();
-                let (shared, open) = (shared.clone(), open());
-                match ThreadBuilder::new()
-                    .name("realise".into())
-                    .spawn(session::bind(move || run(&shared, rx, open)))
-                {
-                    Ok(t) => {
-                        s.thread = Some(t);
-                        s.tx = Some(tx);
-                    }
-                    Err(e) => why = format!("cannot start the build thread: {e}"),
+            s.queue.push_back(d.clone());
+            queued = true;
+        }
+        if !queued {
+            return;
+        }
+        let open = s.open.get_or_insert_with(open).clone();
+        // an idle thread takes the whole queue, so one is enough
+        if s.idle == 0 && s.alive < s.limit.unwrap_or(MAX_CONNECTIONS) {
+            let theirs = shared.clone();
+            match ThreadBuilder::new()
+                .name("realise".into())
+                .spawn(session::bind(move || run(&theirs, &open)))
+            {
+                Ok(t) => {
+                    s.threads.push(t);
+                    s.alive += 1;
+                }
+                // a busy thread takes the queue later
+                Err(_) if s.alive > 0 => {}
+                Err(e) => {
+                    s.kill(&format!("cannot start a build thread: {e}"));
+                    shared.done.notify_all();
                 }
             }
-            let sent = s.tx.as_ref().is_some_and(|tx| tx.send(d.clone()).is_ok());
-            if !sent {
-                s.drvs.insert(d.clone(), Some(Verdict::Unreachable(why)));
-            }
         }
+        shared.work.notify_one();
     }
 
-    /// [`Realiser::post`], then the verdicts, in the order of `drvs`. Blocks
-    /// the calling thread: only the demand path may wait.
-    // Never inlined into a function that forces: this blocks the thread a
-    // fiber runs on (ARCHITECTURE.md, "Changing the evaluator").
+    /// Posts `drvs` and blocks for their verdicts. Demand path only.
+    // never inlined into a function that forces: it blocks the fiber's
+    // thread (ARCHITECTURE.md, "Changing the evaluator")
     #[inline(never)]
     pub fn wait(&self, drvs: &[StorePath], open: impl FnOnce() -> Open) -> Vec<Verdict> {
         self.post(drvs, open);
-        let shared = &self.0.0;
-        let mut s = shared.state.lock().unwrap();
+        let shared = &self.0.shared;
+        let mut s = shared.lock();
         loop {
             let all: Option<Vec<Verdict>> = drvs.iter().map(|d| s.drvs.get(d)?.clone()).collect();
             match all {
                 Some(v) => return v,
-                None => s = shared.done.wait(s).unwrap(),
+                None => s = shared.done.wait(s).unwrap_or_else(|e| e.into_inner()),
             }
         }
     }
 }
 
+/// Updates the counters and wakes the waiters however a thread ends.
+struct Leave<'a> {
+    shared: &'a Shared,
+    connected: bool,
+}
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        let mut s = self.shared.lock();
+        s.alive -= 1;
+        s.connected -= usize::from(self.connected);
+        if thread::panicking() {
+            let why = "a build thread panicked";
+            for v in s.drvs.values_mut().filter(|v| v.is_none()) {
+                *v = Some(Verdict::Unreachable(why.into()));
+            }
+            s.kill(why);
+        }
+        self.shared.done.notify_all();
+    }
+}
+
 fn publish(shared: &Shared, verdicts: impl IntoIterator<Item = (StorePath, Verdict)>) {
-    let mut s = shared.state.lock().unwrap();
+    let mut s = shared.lock();
     for (d, v) in verdicts {
         s.drvs.insert(d, Some(v));
     }
     shared.done.notify_all();
 }
 
-/// The first derivation and what queued behind it.
-fn next_batch(rx: &Receiver<StorePath>) -> Option<Vec<StorePath>> {
-    let mut batch = vec![rx.recv().ok()?];
-    while let Ok(d) = rx.try_recv() {
-        batch.push(d);
+/// Fails `batch` and stops all building, under one lock: a waiter woken by
+/// the verdict must not find the handle alive and open a new connection.
+fn give_up(shared: &Shared, batch: Vec<StorePath>, why: &str, dead: &str) {
+    let mut s = shared.lock();
+    for d in batch {
+        s.drvs
+            .insert(d, Some(Verdict::Unreachable(why.to_string())));
     }
-    Some(batch)
+    s.kill(dead);
+    shared.done.notify_all();
 }
 
-fn run(shared: &Shared, rx: Receiver<StorePath>, open: Open) {
-    let mut open = Some(open);
-    let mut build: Option<Box<dyn Build>> = None;
-    while let Some(batch) = next_batch(&rx) {
-        if let Some(open) = open.take() {
-            match open() {
-                Ok(b) => build = Some(b),
-                Err(e) => {
-                    let why = Verdict::Unreachable(e.to_string());
-                    publish(shared, batch.into_iter().map(|d| (d, why.clone())));
-                    break;
-                }
-            }
+/// Waits for work and takes the whole queue. `None` once closed.
+fn next_batch(shared: &Shared) -> Option<Vec<StorePath>> {
+    let mut s = shared.lock();
+    loop {
+        if s.closed {
+            return None;
         }
-        let Some(b) = build.as_mut() else { break };
+        if !s.queue.is_empty() {
+            return Some(s.queue.drain(..).collect());
+        }
+        s.idle += 1;
+        s = shared.work.wait(s).unwrap_or_else(|e| e.into_inner());
+        s.idle -= 1;
+    }
+}
+
+fn run(shared: &Shared, open: &Open) {
+    let mut leave = Leave {
+        shared,
+        connected: false,
+    };
+    let mut build: Option<Box<dyn Build>> = None;
+    while let Some(batch) = next_batch(shared) {
+        let b = match &mut build {
+            Some(b) => b,
+            None => match open() {
+                Ok(b) => {
+                    shared.lock().connected += 1;
+                    leave.connected = true;
+                    build.insert(b)
+                }
+                Err(e) => {
+                    let mut s = shared.lock();
+                    if s.connected > 0 {
+                        // the builder refuses more connections, the open
+                        // ones take the batch
+                        s.limit = Some(s.alive - 1);
+                        for d in batch.into_iter().rev() {
+                            s.queue.push_front(d);
+                        }
+                        shared.work.notify_one();
+                    } else {
+                        drop(s);
+                        let why = e.to_string();
+                        give_up(shared, batch, &why, &why);
+                    }
+                    return;
+                }
+            },
+        };
         match b.build(&batch) {
             Ok(v) => publish(shared, batch.into_iter().zip(v)),
             Err(e) => {
-                let why = Verdict::Unreachable(e.to_string());
-                publish(shared, batch.into_iter().map(|d| (d, why.clone())));
-                break;
+                // the batch's state is unknown, and the other
+                // connections reach the same builder
+                let why = e.to_string();
+                let dead = format!("the connection to the builder was lost: {why}");
+                give_up(shared, batch, &why, &dead);
+                return;
             }
-        }
-    }
-    // the connection is gone: what is queued, and what comes later, has an
-    // answer all the same
-    drop(build);
-    let why = Verdict::Unreachable("the connection to the builder was lost".into());
-    loop {
-        {
-            let mut s = shared.state.lock().unwrap();
-            for v in s.drvs.values_mut().filter(|v| v.is_none()) {
-                *v = Some(why.clone());
-            }
-            shared.done.notify_all();
-        }
-        if rx.recv().is_err() {
-            return;
         }
     }
 }
 
-/// The builder of a run: one dispatcher, and the upload that remembers what
-/// the builder holds.
+/// One connection: a dispatcher, and an upload that tracks what the builder
+/// has.
 pub struct Store {
     d: Dispatcher,
     up: StreamUpload,
+}
+
+/// The renderer all connections share, made with the first one.
+struct Board {
+    // dropped first: it stops before the renderer finishes
+    _heartbeat: Heartbeat,
+    reporter: Reporter,
 }
 
 /// The [`Open`] of an evaluation: its tables, and the first place the
@@ -245,15 +349,27 @@ pub struct Store {
 pub fn opener(ev: &Evaluator) -> Open {
     let (drvs, sources) = (ev.drv.drvs.clone(), ev.known.clone());
     let cfg = ev.session().nix_conf.get().cloned().unwrap_or_default();
-    Box::new(move || {
+    let board: Mutex<Option<Board>> = Mutex::new(None);
+    Arc::new(move || {
         let places = Places::parse(&settings::builders(None, &cfg), &cfg.system())?;
         let options = Options {
             keep_going: true,
             ..Options::fields(&cfg)?
         };
+        let reporter = {
+            let mut board = board.lock().unwrap_or_else(|e| e.into_inner());
+            let board = board.get_or_insert_with(|| {
+                let reporter = Reporter::new(Style::detect());
+                Board {
+                    _heartbeat: reporter.heartbeat(),
+                    reporter,
+                }
+            });
+            board.reporter.share()
+        };
         let transport = &places.get(0).transport;
-        let d = Dispatcher::open(transport, &options, Provenance::off(), Style::detect())?;
-        let up = StreamUpload::new(drvs, sources);
+        let d = Dispatcher::open_with(transport, &options, Provenance::off(), reporter)?;
+        let up = StreamUpload::new(drvs.clone(), sources.clone());
         Ok(Box::new(Store { d, up }) as Box<dyn Build>)
     })
 }
@@ -281,16 +397,25 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc::sync_channel;
-    use std::thread;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
 
     fn drv(name: &str) -> StorePath {
         StorePath::from_base_name(&format!("00000000000000000000000000000000-{name}.drv")).unwrap()
     }
 
-    /// Fails a derivation named `bad`, and counts what it was asked.
+    fn with_limit(n: usize) -> Realiser {
+        let r = Realiser::new(true);
+        r.0.shared.lock().limit = Some(n);
+        r
+    }
+
+    type Batches = Arc<Mutex<Vec<Vec<String>>>>;
+
+    /// Fails a derivation named `bad`, loses the connection on `broken`, and
+    /// keeps what it was asked.
     struct Fake {
-        batches: Arc<Mutex<Vec<Vec<String>>>>,
+        batches: Batches,
     }
 
     impl Build for Fake {
@@ -310,12 +435,50 @@ mod tests {
         }
     }
 
-    fn fake(batches: &Arc<Mutex<Vec<Vec<String>>>>, opened: &Arc<AtomicUsize>) -> Open {
+    fn fake(batches: &Batches, opened: &Arc<AtomicUsize>) -> Open {
         let (batches, opened) = (batches.clone(), opened.clone());
-        Box::new(move || {
+        Arc::new(move || {
             opened.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(Fake { batches }) as Box<dyn Build>)
+            Ok(Box::new(Fake {
+                batches: batches.clone(),
+            }) as Box<dyn Build>)
         })
+    }
+
+    /// Says when a build starts and holds it until it is told to go on.
+    struct Slow {
+        started: Sender<Vec<String>>,
+        go: Arc<Mutex<Receiver<()>>>,
+    }
+
+    impl Build for Slow {
+        fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>> {
+            let names = drvs.iter().map(|d| d.name().to_string()).collect();
+            self.started.send(names).unwrap();
+            self.go.lock().unwrap().recv().unwrap();
+            Ok(vec![Verdict::Built; drvs.len()])
+        }
+    }
+
+    /// The opener, the started batches, and a sender that lets one build
+    /// finish. Connection number `refuse` fails to open.
+    fn slow(refuse: Option<usize>) -> (Open, Receiver<Vec<String>>, Sender<()>, Arc<AtomicUsize>) {
+        let (started, starts) = channel();
+        let (go, gate) = channel();
+        let gate = Arc::new(Mutex::new(gate));
+        let started = Mutex::new(started);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        let open: Open = Arc::new(move || {
+            if Some(count.fetch_add(1, Ordering::SeqCst)) == refuse {
+                return Err(Error::Protocol("too many connections".into()));
+            }
+            Ok(Box::new(Slow {
+                started: started.lock().unwrap().clone(),
+                go: gate.clone(),
+            }) as Box<dyn Build>)
+        });
+        (open, starts, go, opened)
     }
 
     #[test]
@@ -329,8 +492,7 @@ mod tests {
         assert_eq!(v, [Verdict::Failed("exit code 1".into()), Verdict::Built]);
         assert_eq!(r.known(&drv("a")), Some(Verdict::Built));
         assert_eq!(opened.load(Ordering::SeqCst), 1);
-        let asked: Vec<String> = batches.lock().unwrap().concat();
-        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert_eq!(*batches.lock().unwrap(), [["a.drv", "bad.drv"]]);
     }
 
     #[test]
@@ -365,44 +527,92 @@ mod tests {
     }
 
     #[test]
-    fn what_queues_behind_a_build_is_one_batch() {
-        struct Slow(Receiver<()>, Arc<Mutex<Vec<usize>>>);
-        impl Build for Slow {
-            fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>> {
-                self.1.lock().unwrap().push(drvs.len());
-                self.0.recv().unwrap();
-                Ok(vec![Verdict::Built; drvs.len()])
-            }
-        }
-        let (go, gate) = sync_channel(0);
-        let sizes: Arc<Mutex<Vec<usize>>> = Default::default();
-        let seen = sizes.clone();
+    fn a_post_behind_a_running_build_gets_a_connection_of_its_own() {
+        let (open, starts, go, opened) = slow(None);
         let r = Realiser::new(true);
-        r.post(&[drv("a")], || {
-            Box::new(move || Ok(Box::new(Slow(gate, seen)) as Box<dyn Build>))
-        });
-        // the first build is running once this send is taken
-        while sizes.lock().unwrap().is_empty() {
-            thread::yield_now();
-        }
+        r.post(&[drv("a")], || open);
+        assert_eq!(starts.recv().unwrap(), ["a.drv"]);
         r.post(&[drv("b"), drv("c")], || panic!("opened twice"));
+        assert_eq!(starts.recv().unwrap(), ["b.drv", "c.drv"]);
+        assert_eq!(r.known(&drv("a")), None);
         go.send(()).unwrap();
         go.send(()).unwrap();
         r.wait(&[drv("a"), drv("b"), drv("c")], || panic!("opened twice"));
-        assert_eq!(*sizes.lock().unwrap(), [1, 2]);
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn at_the_limit_what_queues_behind_a_build_is_one_batch() {
+        let (open, starts, go, opened) = slow(None);
+        let r = with_limit(1);
+        r.post(&[drv("a")], || open);
+        assert_eq!(starts.recv().unwrap(), ["a.drv"]);
+        r.post(&[drv("b")], || panic!("opened twice"));
+        r.post(&[drv("c")], || panic!("opened twice"));
+        go.send(()).unwrap();
+        assert_eq!(starts.recv().unwrap(), ["b.drv", "c.drv"]);
+        go.send(()).unwrap();
+        r.wait(&[drv("a"), drv("b"), drv("c")], || panic!("opened twice"));
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refused_second_connection_leaves_its_batch_to_the_first() {
+        let (open, starts, go, opened) = slow(Some(1));
+        let r = Realiser::new(true);
+        r.post(&[drv("a")], || open);
+        assert_eq!(starts.recv().unwrap(), ["a.drv"]);
+        r.post(&[drv("b")], || panic!("opened twice"));
+        while opened.load(Ordering::SeqCst) < 2 {
+            thread::yield_now();
+        }
+        go.send(()).unwrap();
+        assert_eq!(starts.recv().unwrap(), ["b.drv"]);
+        go.send(()).unwrap();
+        let v = r.wait(&[drv("a"), drv("b")], || panic!("opened twice"));
+        assert_eq!(v, [Verdict::Built, Verdict::Built]);
+        // the refusal set the limit, so no third attempt
+        r.post(&[drv("c")], || panic!("opened twice"));
+        go.send(()).unwrap();
+        assert_eq!(
+            r.wait(&[drv("c")], || panic!("opened twice")),
+            [Verdict::Built]
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_build_nobody_waits_for_is_not_started_after_the_run() {
+        let (open, starts, go, _) = slow(None);
+        let r = with_limit(1);
+        r.post(&[drv("a")], || open);
+        assert_eq!(starts.recv().unwrap(), ["a.drv"]);
+        r.post(&[drv("b")], || panic!("opened twice"));
+        let shared = r.0.shared.clone();
+        let dropper = thread::spawn(move || drop(r));
+        // the running build ends only after the handle closed
+        while !shared.lock().closed {
+            thread::yield_now();
+        }
+        go.send(()).unwrap();
+        dropper.join().unwrap();
+        assert!(starts.try_recv().is_err());
     }
 
     #[test]
     fn a_builder_that_cannot_be_reached_answers_every_request() {
         let r = Realiser::new(true);
-        let open = || -> Open { Box::new(|| Err(Error::Protocol("no daemon".into()))) };
+        let open = || -> Open { Arc::new(|| Err(Error::Protocol("no daemon".into()))) };
         let v = r.wait(&[drv("a")], open);
         assert!(
             matches!(&v[0], Verdict::Unreachable(m) if m.contains("no daemon")),
             "{v:?}"
         );
         let v = r.wait(&[drv("b")], || panic!("opened twice"));
-        assert!(matches!(&v[0], Verdict::Unreachable(_)), "{v:?}");
+        assert!(
+            matches!(&v[0], Verdict::Unreachable(m) if m.contains("no daemon")),
+            "{v:?}"
+        );
     }
 
     #[test]
@@ -415,6 +625,41 @@ mod tests {
             "{v:?}"
         );
         let v = r.wait(&[drv("a")], || panic!("opened twice"));
-        assert!(matches!(&v[0], Verdict::Unreachable(_)), "{v:?}");
+        assert!(
+            matches!(&v[0], Verdict::Unreachable(m) if m.contains("connection reset")),
+            "{v:?}"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    /// A post right after a lost connection opens no new one, even while
+    /// the old one is still closing.
+    #[test]
+    fn a_post_right_after_a_lost_connection_opens_nothing() {
+        struct Lost;
+        impl Build for Lost {
+            fn build(&mut self, _: &[StorePath]) -> Result<Vec<Verdict>> {
+                Err(Error::Protocol("connection reset".into()))
+            }
+        }
+        impl Drop for Lost {
+            fn drop(&mut self) {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        let open: Open = Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Lost) as Box<dyn Build>)
+        });
+        let r = Realiser::new(true);
+        r.wait(&[drv("broken")], || open);
+        let v = r.wait(&[drv("a")], || panic!("opened twice"));
+        assert!(
+            matches!(&v[0], Verdict::Unreachable(m) if m.contains("was lost")),
+            "{v:?}"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 }

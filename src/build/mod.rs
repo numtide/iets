@@ -28,6 +28,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,7 +97,7 @@ pub struct Outcome {
 
 /// The heartbeat thread: pokes the renderer so a CI log shows liveness and
 /// a stalled build gets escalated even while the client sits in a read.
-struct Heartbeat {
+pub(crate) struct Heartbeat {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -142,6 +143,10 @@ pub struct Reporter {
     live: Option<Arc<Session>>,
     /// Per drv: when the build started and how long it ran.
     timing: HashMap<String, (Instant, Option<Duration>)>,
+    /// The derivations of this reporter's running op.
+    op: Vec<String>,
+    /// Made by [`Reporter::share`]: does not finish the renderer.
+    shared: bool,
 }
 
 impl Reporter {
@@ -162,7 +167,27 @@ impl Reporter {
             render: Arc::new(Mutex::new(render)),
             live,
             timing: HashMap::new(),
+            op: Vec::new(),
+            shared: false,
         }
+    }
+
+    /// Another reporter on the same renderer, for another connection. The
+    /// original must outlive it.
+    pub fn share(&self) -> Reporter {
+        Reporter {
+            render: self.render.clone(),
+            live: None,
+            timing: HashMap::new(),
+            op: Vec::new(),
+            shared: true,
+        }
+    }
+
+    /// The thread that keeps the renderer alive between events. One per
+    /// renderer: a dispatcher over a shared reporter starts none.
+    pub(crate) fn heartbeat(&self) -> Heartbeat {
+        Heartbeat::start(self.render.clone())
     }
 
     /// The same, writing the progress somewhere else than stderr.
@@ -171,16 +196,20 @@ impl Reporter {
             render: Arc::new(Mutex::new(Renderer::new(style, out))),
             live: None,
             timing: HashMap::new(),
+            op: Vec::new(),
+            shared: false,
         }
     }
 
     /// The derivations the build op now running reports verdicts for.
     fn owns(&mut self, drvs: impl IntoIterator<Item = String>) {
-        self.render.lock().unwrap().owns(drvs);
+        self.op = drvs.into_iter().collect();
+        self.render.lock().unwrap().owns(self.op.iter().cloned());
     }
 
     fn release(&mut self) {
-        self.render.lock().unwrap().release();
+        let op = mem::take(&mut self.op);
+        self.render.lock().unwrap().release_op(&op);
     }
 
     fn emit(&mut self, e: &BuildEvent) {
@@ -208,6 +237,9 @@ impl Reporter {
 
 impl Drop for Reporter {
     fn drop(&mut self) {
+        if self.shared {
+            return;
+        }
         self.render
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -227,8 +259,8 @@ pub struct Dispatcher {
     /// Nix's failingExitStatus of the failed builds, 0 while none failed.
     pub exit: i32,
     pub upload: upload::Stats,
-    /// Stops when the dispatcher drops.
-    _heartbeat: Heartbeat,
+    /// Stops when the dispatcher drops. `None` over a shared reporter.
+    _heartbeat: Option<Heartbeat>,
 }
 
 impl Dispatcher {
@@ -238,7 +270,16 @@ impl Dispatcher {
         prov: Provenance,
         style: Style,
     ) -> Result<Dispatcher> {
-        let reporter = Reporter::new(style);
+        Dispatcher::open_with(transport, options, prov, Reporter::new(style))
+    }
+
+    /// [`Dispatcher::open`] with a reporter the caller made.
+    pub fn open_with(
+        transport: &Transport,
+        options: &Options,
+        prov: Provenance,
+        reporter: Reporter,
+    ) -> Result<Dispatcher> {
         let render = reporter.render.clone();
         let t0 = Instant::now();
         let mut backend = {
@@ -262,7 +303,7 @@ impl Dispatcher {
         prov: Provenance,
         reporter: Reporter,
     ) -> Dispatcher {
-        let heartbeat = Heartbeat::start(reporter.render.clone());
+        let heartbeat = (!reporter.shared).then(|| reporter.heartbeat());
         Dispatcher {
             backend,
             reporter,
@@ -277,6 +318,15 @@ impl Dispatcher {
     /// Uploads what the batch needs and builds it in one op. Targets whose
     /// drv was already dispatched are dropped.
     pub fn submit(&mut self, up: &mut dyn Uploader, batch: Vec<Target>) -> Result<Vec<Outcome>> {
+        let r = self.submit_op(up, batch);
+        // or the ops of other connections on the renderer wait for it
+        if r.is_err() {
+            self.reporter.release();
+        }
+        r
+    }
+
+    fn submit_op(&mut self, up: &mut dyn Uploader, batch: Vec<Target>) -> Result<Vec<Outcome>> {
         let mut pending = HashSet::new();
         let batch: Vec<Target> = batch
             .into_iter()
@@ -899,6 +949,7 @@ mod tests {
         let targets = || vec![Target::new("a", a.clone(), vec![])];
 
         assert!(d.submit(&mut up, targets()).is_err());
+        assert!(d.reporter.op.is_empty(), "{:?}", d.reporter.op);
         assert!(d.submit(&mut up, targets()).unwrap()[0].success);
         assert_eq!(d.upload.added, 1);
         assert!(d.submit(&mut up, targets()).unwrap().is_empty());

@@ -342,12 +342,24 @@ impl Renderer {
         self.unfinished.extend(drvs);
     }
 
-    /// The derivations the build op now running reports verdicts for.
+    /// The derivations a starting build op reports verdicts for. Several
+    /// connections can each have an op running.
     pub fn owns(&mut self, drvs: impl IntoIterator<Item = String>) {
-        self.owned = drvs.into_iter().collect();
+        self.owned.extend(drvs);
     }
 
-    /// The op is over, so every failure it had to report has been reported and
+    /// The op that owned `drvs` is over. Held verdicts wait for the last op,
+    /// since a held build can be a dependency of another op's.
+    pub fn release_op(&mut self, drvs: &[String]) {
+        for d in drvs {
+            self.owned.remove(d);
+        }
+        if self.owned.is_empty() {
+            self.release();
+        }
+    }
+
+    /// Every op is over, so every failure has been reported and
     /// a held verdict is now known. Then the end of an activity decides a
     /// verdict again.
     pub fn release(&mut self) {

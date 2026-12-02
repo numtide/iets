@@ -101,8 +101,8 @@ back to the real `nix`, so you mostly won't notice.
 * Flakes have to be local and locked. No registry refs like `nixpkgs#hello`,
   no remote roots like `github:NixOS/nixpkgs#hello`, and no `nix flake
   lock`. Remote *inputs* in a `flake.lock` are fine.
-* Import-from-derivation (IFD) builds in `iets eval` and `iets build` only,
-  and not on a `grpc://` builder.
+* Import-from-derivation (IFD) does not build on a `grpc://` builder, and
+  not for an output whose path is not known before the build.
 * `fetchurl` and `fetchTarball` need a `sha256`. No `hg` fetching, and no
   `fetchClosure` with `toPath`.
 * Only a handful of `nix` subcommands are native. The rest run the real

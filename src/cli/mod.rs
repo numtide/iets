@@ -147,6 +147,7 @@ fn parse_eval_args_with(
     mut extra: impl FnMut(usize, &str, &mut dyn FnMut() -> String, &mut EvalFlags) -> bool,
 ) -> (EvalArgs, Vec<(String, String)>) {
     let mut a = EvalArgs::new();
+    a.builds = true;
     let mut f = EvalFlags::default();
     help::each_arg_at(argv, |index, s, next| {
         match s {
@@ -177,9 +178,12 @@ fn parse_eval_args_with(
                 };
                 a.lints.push((s[2..].to_string(), level));
             }
-            // `eval` and `plumbing` write to no store, so it holds for them
+            // `eval`, `plumbing` and `prefetch` write to no store but for
+            // the builds of an import, which Nix refuses in read-only mode
             "--readonly-mode" => {
-                if !matches!(help::command(), Some("eval" | "plumbing" | "prefetch")) {
+                if matches!(help::command(), Some("eval" | "plumbing" | "prefetch")) {
+                    a.builds = false;
+                } else {
                     ignored::flag(
                         s,
                         "this command writes to the store; 'eval' and 'eval-jobs --no-instantiate' do not",

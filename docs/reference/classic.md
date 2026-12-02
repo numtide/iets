@@ -444,17 +444,15 @@ fall back.
 
 ## Import from derivation
 
-`nix-build`, `nix build`, `nix eval` and a writable `nix-instantiate` build
-what their evaluation imports, as Nix does: on the store the command builds
-on, or the local daemon for `nix-instantiate`. The build gets nix.conf's
-daemon settings, with `keep-going` on. A store setting given with
-`--option` does not reach it. stderr shows iets's build lines.
+Every name builds what its evaluation imports, as Nix does: on the store
+the command builds on, the `--eval-store` for `nix-eval-jobs`, or the local
+daemon for `nix-instantiate`, `nix-shell` and `nix develop`. The build gets
+nix.conf's daemon settings, with `keep-going` on. A store setting given
+with `--option` does not reach it. stderr shows iets's build lines.
 
 These fall back when an output is missing:
 
 - read-only `nix-instantiate --eval`, where Nix refuses the import;
-- `nix-shell`, `nix develop`, `nix print-dev-env`, `nix fmt`,
-  `nix derivation show`, `nix search` and `nix-eval-jobs`;
 - a `grpc://` builder, which does not tell the references of an output;
 - a derivation whose output path is not known before the build;
 - a builder that cannot be reached.

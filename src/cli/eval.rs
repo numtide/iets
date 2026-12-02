@@ -18,9 +18,7 @@ pub fn run_eval(a: EvalArgs) -> i32 {
     // an import from derivation sends the ATerm text to the builder
     let ifd = config::import_from_derivation(run.cfg.configured_session()).0;
     let keep = run.cache.is_some() || a.dump_drvs.is_some() || ifd;
-    run.cfg = (run.cfg.keep_aterm(keep).keep_site(false))
-        .builds(true)
-        .builder(a.builder.clone());
+    run.cfg = run.cfg.keep_aterm(keep).keep_site(false);
     let before = run.cfg.configured_session().log.diagnostic_lines();
     match cli::run_parallel(run, move |ev, cache| {
         let finish = cache.map(|c| c.finish_eval(ev, before));

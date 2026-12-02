@@ -84,7 +84,9 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&d.c, &cfg);
+    let ec = eval_config(&d.c, &cfg)
+        .builds(true)
+        .builder(Some(transport.uri()));
     let mut a = parse_eval_args(&[]);
     a.includes = d.c.flags.includes.clone();
     a.pure = d.c.flags.pure;

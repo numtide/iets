@@ -169,11 +169,14 @@ fn run(mut s: Search, classic: Option<&[String]>) -> i32 {
             None => error::Error::Unsupported(why).report(),
         }
     };
-    let (cfg, _, _) = match nix_settings(&mut s.c, s.file.is_some(), true) {
+    let (cfg, transport, _) = match nix_settings(&mut s.c, s.file.is_some(), true) {
         Ok(t) => t,
         Err(why) => return bail(why),
     };
-    let ec = eval_config_with(&s.c, &cfg, &s.cache);
+    // search.cc evaluates every package, and builds what one imports
+    let ec = eval_config_with(&s.c, &cfg, &s.cache)
+        .builds(true)
+        .builder(Some(transport.uri()));
     // The cache key names the file, so `<nixpkgs>` and a directory become the
     // file an import would read. The lookup has an evaluator of its own: the
     // run builds its evaluator in `go`.

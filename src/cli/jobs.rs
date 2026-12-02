@@ -148,8 +148,8 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
                 ));
             }
             "--eval-store" => j.eval_store = next(),
-            // holds by construction: it caps the builds of an import from
-            // derivation, and iets builds nothing while it evaluates
+            // it caps the builds of an import from derivation in
+            // nix-eval-jobs; here the daemon's own limit holds for them
             "--max-jobs" | "-j" => {
                 let _ = next();
             }
@@ -309,6 +309,10 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     let mut run = run_for(&a);
     run.cfg = run.cfg.keep_aterm(!j.opts.no_instantiate);
     run.cfg = run.cfg.keep_site(j.opts.provenance);
+    // an import from derivation builds on the store that gets the `.drv`
+    // files. `--no-instantiate` is nix-eval-jobs's read-only mode, where Nix
+    // refuses the import, and where no derivation text is kept to send
+    run.cfg = (run.cfg.builds(!j.opts.no_instantiate)).builder(Some(transport.uri()));
     if j.worker {
         let run = run.workers(1);
         return cli::run_parallel(run, move |ev, _| jobs_worker(ev, a, &j, &transport));

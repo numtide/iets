@@ -97,7 +97,9 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
     a.input = Some(Input::Flake(".".into()));
     a.attr = Some(attr.clone());
     a.pure = f.c.flags.pure;
-    let ec = eval_config(&f.c, &cfg);
+    let ec = eval_config(&f.c, &cfg)
+        .builds(true)
+        .builder(Some(transport.uri()));
     let run = Run::on(ec).cached(&a, "fmt");
 
     if let Some(hit) = run.hit_result().as_deref().and_then(Built::decode)

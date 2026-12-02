@@ -6,7 +6,7 @@ mod hermetic;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use e2e::classic::{Checks, Farm, show};
@@ -148,6 +148,30 @@ fn eval_takes_a_builder() {
     let o = eval(&s, &["--builder", &url, "import.nix"]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(stdout(&o), "3");
+}
+
+/// `--readonly-mode` writes to no store, so an import is not built, as Nix
+/// refuses it. An output that is there is read.
+#[test]
+fn readonly_mode_builds_no_import() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "import.nix",
+        r#"import (import ./drv.nix "readonly.nix" "echo 5 > $out")"#,
+    );
+    let ro = ["--readonly-mode", "--no-tracing-cache", "import.nix"];
+    let o = eval(&s, &ro);
+    let err = stderr(&o);
+    assert!(!o.status.success(), "{err}");
+    assert!(err.contains("readonly.nix.drv"), "{err}");
+    assert!(!err.contains("building readonly.nix"), "{err}");
+
+    let o = eval(&s, &["import.nix"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = eval(&s, &ro);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "5");
 }
 
 #[test]
@@ -403,6 +427,110 @@ in {
     assert!(b.real(out).exists());
 }
 
+/// A flake whose dev shell and formatter use a word from an import. `tag`
+/// keeps each command's imports apart.
+fn shell_flake(s: &Store, tag: &str) -> PathBuf {
+    let dir = format!("flake-{tag}");
+    for f in ["config.nix", "env.nix"] {
+        let text = fs::read_to_string(s.pkgs().join(f)).unwrap();
+        fs::create_dir_all(s.dir().join(&dir)).unwrap();
+        fs::write(s.dir().join(&dir).join(f), text).unwrap();
+    }
+    let word = format!(
+        r#"import (mkDerivation {{ name = "word-{tag}.nix"; buildCommand = "echo '\"word-{tag}\"' > $out"; }})"#
+    );
+    let shell = fs::read_to_string(s.pkgs().join("shell.nix")).unwrap();
+    let shell = shell.replace(r#"FOO = "from-shell";"#, &format!("FOO = {word};"));
+    assert!(shell.contains("word-"), "shell.nix has no FOO to replace");
+    s.write(&format!("{dir}/shell.nix"), &shell);
+    s.write(
+        &format!("{dir}/flake.nix"),
+        &format!(
+            r#"{{
+  outputs = {{ self }}:
+    let
+      inherit (import ./config.nix) mkDerivation system shell;
+      word = {word};
+    in {{
+      devShells.${{system}}.default = import ./shell.nix;
+      formatter.${{system}} = mkDerivation {{
+        name = "fmtprog";
+        buildCommand = "mkdir -p $out/bin; echo '#!${{shell}}' > $out/bin/fmtprog; echo 'echo formatted-${{word}}' >> $out/bin/fmtprog; chmod +x $out/bin/fmtprog; true";
+      }};
+    }};
+}}
+"#
+        ),
+    );
+    s.write(
+        &format!("{dir}/flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+    );
+    s.dir().join(dir)
+}
+
+#[test]
+fn the_shells_build_their_imports() {
+    let s = store!();
+    let f = Farm::new(&s);
+    fixture(&s);
+    let mut c = Checks::default();
+    let ran = |c: &mut Checks, label: &str, tag: &str, o: Output, want: &str| {
+        let (out, err) = (stdout(&o), stderr(&o));
+        c.check(
+            label,
+            o.status.success()
+                && out.contains(want)
+                && !err.contains("falling back")
+                && err.contains(&format!("word-{tag}.nix")),
+            format!("exit {:?}\n{out}\n{err}", o.status.code()),
+        );
+    };
+
+    let dir = shell_flake(&s, "env");
+    let flake = format!("path:{}", dir.display());
+    let o = s.iets().args(["print-dev-env", &flake]).output().unwrap();
+    ran(&mut c, "print-dev-env", "env", o, "word-env");
+
+    let dir = shell_flake(&s, "develop");
+    let flake = format!("path:{}", dir.display());
+    let o = (f.ours("nix").env("IETS_NIX_FALLBACK", "never"))
+        .args(["develop", &flake, "-c", "sh", "-c", "echo $FOO"])
+        .output()
+        .unwrap();
+    ran(&mut c, "nix develop", "develop", o, "word-develop");
+
+    let dir = shell_flake(&s, "fmt");
+    let o = (f.ours("nix").env("IETS_NIX_FALLBACK", "never"))
+        .current_dir(&dir)
+        .arg("fmt")
+        .output()
+        .unwrap();
+    ran(&mut c, "nix fmt", "fmt", o, "formatted-word-fmt");
+
+    s.write(
+        "ifdshell/shell.nix",
+        r#"derivation {
+  name = "ifd-shell";
+  system = "@SYSTEM@";
+  builder = "@SHELL@";
+  args = [ "-c" "echo hi > $out" ];
+  MARK = import (import ../drv.nix "word-shell.nix" "echo '\"word-shell\"' > $out");
+}
+"#,
+    );
+    let shell = s.dir().join("ifdshell/shell.nix");
+    let b = f.both_with(
+        "nix-shell",
+        &[shell.to_str().unwrap(), "--run", "echo $MARK"],
+        |c| {
+            c.env("NIX_BUILD_SHELL", e2e::resolved("bash"));
+        },
+    );
+    c.same("nix-shell", &b);
+    ran(&mut c, "nix-shell", "shell", b.ours, "word-shell");
+}
+
 #[test]
 fn a_build_builds_its_imports_first() {
     let s = store!();
@@ -437,8 +565,114 @@ in drv "root" "echo ${word} > $out"
     assert_eq!(stdout(&build(&[])), out);
 }
 
-/// The classic names build an import themselves where Nix builds one, and
-/// leave the read-only `nix-instantiate --eval` to the real nix.
+/// With `--no-instantiate`, which is read-only, the job that imports is an
+/// error line.
+#[test]
+fn eval_jobs_builds_what_a_job_imports() {
+    let s = store!();
+    fixture(&s);
+    let jobs = |tag: &str| {
+        format!(
+            r#"let
+  drv = import ./drv.nix;
+  word = import (drv "word-{tag}.nix" "echo '\"{tag}\"' > $out");
+in {{
+  plain = drv "plain-{tag}" "echo plain > $out";
+  imports = drv "imports-${{word}}" "echo ${{word}} > $out";
+}}
+"#
+        )
+    };
+    let run = |tag: &str, extra: &[&str]| {
+        s.write("jobs.nix", &jobs(tag));
+        let o = (s.iets().arg("eval-jobs").args(extra))
+            .args(["--impure", "jobs.nix"])
+            .output()
+            .unwrap();
+        let lines: Vec<serde_json::Value> = (stdout(&o).lines())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let line = |attr: &str| {
+            let l = lines.iter().find(|l| l["attr"] == attr);
+            l.unwrap_or_else(|| panic!("{attr}: {}\n{}", stdout(&o), stderr(&o)))
+                .clone()
+        };
+        (o.status.code(), line("plain"), line("imports"), stderr(&o))
+    };
+    for (tag, extra) in [("procs", &[][..]), ("single", &["--max-memory-size", "0"])] {
+        let (code, plain, imports, err) = run(tag, extra);
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        assert!(plain["drvPath"].is_string(), "{tag}: {plain}");
+        let name = imports["name"].as_str().unwrap_or_default();
+        assert_eq!(name, format!("imports-{tag}"), "{tag}: {imports}\n{err}");
+        assert!(err.contains(&format!("building word-{tag}.nix")), "{err}");
+    }
+
+    let (code, plain, imports, err) = run("readonly", &["--no-instantiate"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(plain["drvPath"].is_string(), "{plain}");
+    let why = imports["error"].as_str().unwrap_or_default();
+    assert!(why.contains("import from derivation"), "{imports}");
+    assert!(!err.contains("building word-readonly"), "{err}");
+}
+
+/// Two packages whose names come from an import. `@TAG@` makes the imports
+/// of one command its own, so each command has them to build.
+const NAMED: &str = r#"let
+  drv = import ./drv.nix;
+  word = w: import (drv "word-${w}.nix" "echo '\"${w}\"' > $out");
+in {
+  a = drv "pkg-${word "@TAG@a"}" "echo a > $out";
+  b = drv "pkg-${word "@TAG@b"}" "echo b > $out";
+}
+"#;
+
+#[test]
+fn the_other_commands_build_their_imports() {
+    let s = store!();
+    let f = Farm::new(&s);
+    fixture(&s);
+    let mut c = Checks::default();
+    let mut ours = |tag: &str, args: &[&str], code: i32, stdout_has: &str| {
+        s.write("named.nix", &NAMED.replace("@TAG@", tag));
+        let o = s.iets().args(args).output().unwrap();
+        let (out, err) = (stdout(&o), stderr(&o));
+        c.check(
+            &format!("iets {args:?}"),
+            o.status.code() == Some(code)
+                && out.contains(stdout_has)
+                && err.contains(&format!("building word-{tag}a.nix")),
+            format!("exit {:?}\n{out}\n{err}", o.status.code()),
+        );
+    };
+    // the sides differ: exit 1
+    ours(
+        "diff",
+        &["diff", "-A", "a", "-A", "b", "named.nix"],
+        1,
+        "pkg-diff",
+    );
+    let search = ["search", "--json", "./named.nix", "^"];
+    ours("search", &search, 0, "pkg-searchb");
+    let resolve = ["plumbing", "resolve", "--impure", "-A", "a", "named.nix"];
+    ours("resolve", &resolve, 0, "-pkg-resolvea.drv");
+
+    s.write("named.nix", &NAMED.replace("@TAG@", "show"));
+    let b = f.both(
+        "nix",
+        &["derivation", "show", "--impure", "-f", "named.nix", "a"],
+    );
+    c.same("nix derivation show", &b);
+    let err = stderr(&b.ours);
+    c.check(
+        "nix derivation show builds the import itself",
+        b.ours.status.success()
+            && !err.contains("falling back")
+            && err.contains("building word-showa.nix"),
+        show(&b),
+    );
+}
+
 #[test]
 fn the_classic_names_build_their_imports() {
     let s = store!();

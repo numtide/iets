@@ -428,13 +428,12 @@ the revision without the real nix.
 
 ## Import from derivation
 
-An import from derivation needs the derivation built. Nix builds it,
+Every command that evaluates builds what an import needs, as Nix does,
 unless `allow-import-from-derivation` is off. iets differs in these ways:
 
-- Only `iets eval` and `iets build` build, and in classic mode `nix-build`,
-  `nix build`, `nix eval` and a writable `nix-instantiate`. Other native
-  commands fail at an unbuilt output, and the other classic names fall back
-  to the real nix.
+- The read-only modes do not build: `eval-jobs --no-instantiate` and
+  `--readonly-mode` make the import an error, and `nix-instantiate --eval`
+  without `--read-write-mode` falls back to the real nix.
 - The build goes to `--builder`, else the `builder` setting, else
   nix.conf's `store`. Nix builds on its own store.
 - With a builder that has its own store (`ssh-ng://`), the output is copied
@@ -448,6 +447,8 @@ unless `allow-import-from-derivation` is off. iets differs in these ways:
   floating content-addressed or dynamic ones.
 - Each derivation is built with all its outputs.
 - A store directory with no daemon builds nothing, and reads what is there.
+- An `eval-jobs` worker process builds one import at a time. `--max-jobs`
+  does not reach those builds.
 - With several workers, builds can start early and run at once. A failed
   run, or a `tryEval` around a deep force, can start a build the sequential
   run would not, and its log is shown (`docs/explanation/evaluation.md`).
@@ -749,7 +750,7 @@ Class 1 covers these flags:
 | `--indirect`, `--add-drv-link` | Nix does nothing with them either (`nix-build.cc`: "obsolete"; `nix-instantiate.cc`: an empty statement). |
 | `--no-gc-warning` on `nix-build`, `nix-shell` | Only `nix-instantiate` prints that warning. `nix-instantiate` implements the flag. |
 | `--no-location` | It changes `--xml` output only, and `--xml` falls back. |
-| `--readonly-mode` on `iets eval` | `iets eval` writes to no store. |
+| `--readonly-mode` on `iets eval` | `iets eval` then builds no import, so it writes to no store. |
 | `-j`, `--cores`, `-k`, `-K` on `nix eval`, `nix-instantiate`, `nix derivation show`, `eval-jobs` | These commands build nothing: iets never builds during evaluation. The building commands send the four values to the daemon. |
 | `--experimental-features`, `--extra-experimental-features` | Every feature is always on (see "Experimental-feature builtins"). |
 | `--show-trace`, `--log-format bar` | iets always prints the full trace, and renders builds its own way; `docs/reference/classic.md` lists both. |

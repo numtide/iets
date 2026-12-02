@@ -164,7 +164,10 @@ pub fn main(argv: &[String]) -> i32 {
     unsafe {
         env::set_var("IN_NIX_SHELL", if s.pure { "pure" } else { "impure" });
     }
-    let ec = eval_config(&s.c, &cfg);
+    // an import from derivation builds where the shell's inputs do
+    let ec = eval_config(&s.c, &cfg)
+        .builds(true)
+        .builder(Some(transport.uri()));
     let s = Arc::new(s);
     let run = Arc::clone(&s);
     let cores = match cfg.cores() {

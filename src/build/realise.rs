@@ -70,11 +70,7 @@ pub enum Want {
     /// One output of a derivation, at the path it is known to get: built,
     /// and copied from a builder with a store of its own. Each output has its
     /// own verdict, so a missing `dev` does not fail an import of `out`.
-    Output {
-        drv: StorePath,
-        output: String,
-        path: StorePath,
-    },
+    Output { drv: StorePath, path: StorePath },
     /// A reference of a copied output, copied. Its name may end in `.drv`.
     Copy(StorePath),
 }
@@ -173,12 +169,21 @@ struct Owner {
     builder: Builder,
     /// The command's `SetOptions`, else nix.conf's.
     options: Option<Options>,
-    pulls: Pulls,
+    /// What the copied outputs this run reads reference.
+    copied: Mutex<HashSet<StorePath>>,
+    /// Lets a run that copied nothing skip the lock.
+    copies: AtomicBool,
     claims: Arc<Claims>,
-    /// See [`Realiser::take_unwalked`].
-    unwalked: AtomicBool,
-    /// See [`Realiser::walk`].
-    walk: Mutex<()>,
+    closures: Mutex<Closures>,
+}
+
+/// The closures pure evaluation may read (`builtins::store_hooks::allowed`).
+#[derive(Default)]
+pub struct Closures {
+    /// Realised outputs whose closure is not allowed yet.
+    pub pending: Vec<StorePath>,
+    /// The paths whose references are allowed.
+    pub walked: HashSet<StorePath>,
 }
 
 /// The derivations the demand path waited for, and the renderer all
@@ -252,27 +257,6 @@ impl Claims {
     }
 }
 
-/// The paths this run reads from the outputs cache.
-type Pulls = Arc<PullTable>;
-
-#[derive(Default)]
-struct PullTable {
-    map: Mutex<HashMap<StorePath, Arc<Pulled>>>,
-    /// Lets a run that copied nothing skip the lock.
-    any: AtomicBool,
-}
-
-impl PullTable {
-    fn lock(&self) -> MutexGuard<'_, HashMap<StorePath, Arc<Pulled>>> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn insert(&self, path: StorePath, pulled: Arc<Pulled>) {
-        self.lock().insert(path, pulled);
-        self.any.store(true, Ordering::Release);
-    }
-}
-
 impl Drop for Owner {
     fn drop(&mut self) {
         self.shared.close();
@@ -305,48 +289,45 @@ impl Realiser {
             on,
             builder,
             options,
-            pulls: Pulls::default(),
+            copied: Mutex::default(),
+            copies: AtomicBool::new(false),
             claims: Arc::default(),
-            unwalked: AtomicBool::new(false),
-            walk: Mutex::new(()),
+            closures: Mutex::default(),
         }))
     }
 
-    /// An output was marked realised in `Evaluator::known`.
-    pub fn realised(&self) {
-        self.0.unwalked.store(true, Ordering::Release);
+    /// `out` was realised: its closure is allowed when a read needs it.
+    pub fn realised(&self, out: StorePath) {
+        let mut c = self.closures();
+        if !c.walked.contains(&out) {
+            c.pending.push(out);
+        }
     }
 
-    /// Whether an output was realised since the last call.
-    pub fn take_unwalked(&self) -> bool {
-        self.0.unwalked.swap(false, Ordering::AcqRel)
+    /// Held while the closures of the realised outputs are allowed, so a
+    /// read that finds the walk taken waits for it.
+    pub fn closures(&self) -> MutexGuard<'_, Closures> {
+        self.0.closures.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Held while the closures of the realised outputs are allowed
-    /// (`builtins::store_hooks::allowed`).
-    pub fn walk(&self) -> MutexGuard<'_, ()> {
-        self.0.walk.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The outputs-cache entry this run reads for `out`.
-    pub fn pulled(&self, out: &StorePath) -> Option<Arc<Pulled>> {
-        self.0.pulls.lock().get(out).cloned()
-    }
-
-    pub fn note_pulled(&self, out: StorePath, pulled: Arc<Pulled>) {
-        self.0.pulls.insert(out, pulled);
+    /// This run reads `pulled` from the outputs cache.
+    pub fn note_copy(&self, pulled: &Pulled) {
+        let mut copied = self.0.copied.lock().unwrap_or_else(|e| e.into_inner());
+        copied.extend(pulled.references.iter().cloned());
+        self.0.copies.store(true, Ordering::Release);
     }
 
     /// Whether this run reads anything from the outputs cache. Cheap: every
     /// path read asks.
     #[inline]
     pub fn reads_pulled(&self) -> bool {
-        self.0.pulls.any.load(Ordering::Acquire)
+        self.0.copies.load(Ordering::Acquire)
     }
 
     /// Whether a path read from the outputs cache references `path`.
     pub fn in_a_pulled_closure(&self, path: &StorePath) -> bool {
-        self.reads_pulled() && (self.0.pulls.lock().values()).any(|p| p.references.contains(path))
+        let copied = || self.0.copied.lock().unwrap_or_else(|e| e.into_inner());
+        self.reads_pulled() && copied().contains(path)
     }
 
     pub fn builds(&self) -> bool {
@@ -492,7 +473,8 @@ fn broke(shared: &Shared, batch: Vec<Want>, b: Broken) {
 /// the last of those to fail gives up on what is queued. With neither, or a
 /// pool that stops, nothing can be built. One lock, so a connection that
 /// opens meanwhile counts, and a stopping pool is given no work.
-fn refused(shared: &Shared, leave: &mut Leave<'_>, batch: Vec<Want>, why: &str) {
+fn refused(leave: &mut Leave<'_>, batch: Vec<Want>, why: &str) {
+    let shared = leave.shared;
     let mut s = shared.lock();
     s.opening -= 1;
     leave.opening = false;
@@ -560,7 +542,7 @@ fn run(shared: &Shared, open: &Open) {
                 }
                 Err(e) => {
                     let batch = mem::take(&mut leave.batch);
-                    return refused(shared, &mut leave, batch, &e.to_string());
+                    return refused(&mut leave, batch, &e.to_string());
                 }
             },
         };
@@ -578,7 +560,6 @@ fn run(shared: &Shared, open: &Open) {
 pub struct Store {
     d: Dispatcher,
     up: StreamUpload,
-    pulls: Pulls,
     claims: Arc<Claims>,
     /// What became of each derivation this connection built: a later want
     /// of another output of it only copies.
@@ -600,7 +581,6 @@ pub fn opener(ev: &Evaluator) -> Open {
     let cfg = ev.session().nix_conf.get().cloned().unwrap_or_default();
     let builder = ev.realise.0.builder.clone();
     let given = ev.realise.0.options.clone();
-    let pulls = ev.realise.0.pulls.clone();
     let claims = ev.realise.0.claims.clone();
     Arc::new(move || {
         let transport = match &builder {
@@ -618,11 +598,10 @@ pub fn opener(ev: &Evaluator) -> Open {
         let reporter = claims.reporter()?;
         let d = Dispatcher::open_with(&transport, &options, Provenance::off(), reporter)?;
         let up = StreamUpload::new(drvs.clone(), sources.clone());
-        let (pulls, claims) = (pulls.clone(), claims.clone());
+        let claims = claims.clone();
         let store = Store {
             d,
             up,
-            pulls,
             claims,
             built: HashMap::new(),
         };
@@ -666,38 +645,26 @@ impl Store {
     /// The outer error broke the connection, as in [`submit`]. The inner one
     /// leaves it good.
     fn pull(&mut self, out: &StorePath) -> Result<Result<()>> {
-        if fs::symlink_metadata(out.on_disk()).is_ok() {
+        if fs::symlink_metadata(out.on_disk()).is_ok() || outputs::get(out).is_some() {
             return Ok(Ok(()));
         }
-        let pulled = match outputs::get(out) {
-            Some(p) => p,
-            None => {
-                let path = out.to_full_string();
-                let copy =
-                    |e: Error| Error::Store(format!("cannot copy '{out}' from the builder: {e}"));
-                let references = match self.d.references(&path) {
-                    Ok(r) => r,
-                    Err(e) if e.is_local() => return Ok(Err(copy(e))),
-                    Err(e) => return Err(e),
-                };
-                // the cache's own errors are local, the fetch's are classified
-                let mut lost = None;
-                let put = outputs::put(out, &references, |dir| {
-                    self.d.fetch(&path, dir).inspect_err(|e| {
-                        if !e.is_local() {
-                            lost = Some(e.to_string());
-                        }
-                    })
-                });
-                match (put, lost) {
-                    (Ok(p), _) => p,
-                    (Err(e), Some(_)) => return Err(e),
-                    (Err(e), None) => return Ok(Err(copy(e))),
-                }
-            }
+        let path = out.to_full_string();
+        let copy = |e: Error| Error::Store(format!("cannot copy '{out}' from the builder: {e}"));
+        let references = match self.d.references(&path) {
+            Ok(r) => r,
+            Err(e) if e.is_local() => return Ok(Err(copy(e))),
+            Err(e) => return Err(e),
         };
-        self.pulls.insert(out.clone(), pulled);
-        Ok(Ok(()))
+        // the cache's own errors are local, the fetch's are classified
+        let mut lost = false;
+        let put = outputs::put(out, &references, |dir| {
+            (self.d.fetch(&path, dir)).inspect_err(|e| lost = !e.is_local())
+        });
+        match put {
+            Ok(_) => Ok(Ok(())),
+            Err(e) if lost => Err(e),
+            Err(e) => Ok(Err(copy(e))),
+        }
     }
 }
 
@@ -819,7 +786,6 @@ mod tests {
     fn drv(name: &str) -> Want {
         Want::Output {
             drv: path(name),
-            output: "out".into(),
             path: StorePath::from_base_name(&format!("11111111111111111111111111111111-{name}"))
                 .unwrap(),
         }
@@ -830,6 +796,15 @@ mod tests {
             Want::Output { drv, .. } => drv.name().to_string(),
             Want::Copy(p) => p.name().to_string(),
         }
+    }
+
+    /// `v` is `Unreachable`, for a reason that says `why`.
+    #[track_caller]
+    fn unreachable(v: &Verdict, why: &str) {
+        assert!(
+            matches!(v, Verdict::Unreachable(m) if m.contains(why)),
+            "{v:?}"
+        );
     }
 
     fn building() -> Realiser {
@@ -844,8 +819,7 @@ mod tests {
 
     type Batches = Arc<Mutex<Vec<Vec<String>>>>;
 
-    /// Fails a derivation named `bad`, loses the connection on `broken`, and
-    /// keeps what it was asked.
+    /// Fails a derivation named `bad`, and keeps what it was asked.
     struct Fake {
         batches: Batches,
     }
@@ -854,9 +828,6 @@ mod tests {
         fn build(&mut self, wants: &[Want]) -> Built {
             let names: Vec<String> = wants.iter().map(name).collect();
             self.batches.lock().unwrap().push(names.clone());
-            if names.iter().any(|n| n == "broken.drv") {
-                return Err(Error::Protocol("connection reset".into()).into());
-            }
             Ok(names
                 .iter()
                 .map(|n| match n.as_str() {
@@ -941,10 +912,7 @@ mod tests {
     fn the_default_handle_builds_nothing() {
         let r = Realiser::default();
         let v = r.wait(&[drv("a")], || panic!("opened"));
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("no builder")),
-            "{v:?}"
-        );
+        unreachable(&v[0], "no builder");
     }
 
     #[test]
@@ -1111,15 +1079,9 @@ mod tests {
         let open: Open = Arc::new(|| Ok(Box::new(Half) as Box<dyn Build>));
         let v = r.wait(&[drv("a"), drv("b")], || open);
         assert_eq!(v[0], Verdict::Built);
-        assert!(
-            matches!(&v[1], Verdict::Unreachable(m) if m.contains("connection reset")),
-            "{v:?}"
-        );
+        unreachable(&v[1], "connection reset");
         let v = r.wait(&[drv("c")], || panic!("opened twice"));
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("was lost")),
-            "{v:?}"
-        );
+        unreachable(&v[0], "was lost");
     }
 
     /// A thread that panics fails its own batch. Another thread's build
@@ -1142,10 +1104,7 @@ mod tests {
         r.post(&[drv("a")], || open);
         assert_eq!(starts.recv().unwrap(), ["a.drv"]);
         let v = r.wait(&[drv("p")], || panic!("opened twice"));
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("panicked")),
-            "{v:?}"
-        );
+        unreachable(&v[0], "panicked");
         assert_eq!(r.known(&drv("a")), None, "still building");
         go.send(()).unwrap();
         assert_eq!(
@@ -1173,20 +1132,11 @@ mod tests {
             opening: true,
             batch: Vec::new(),
         };
-        refused(
-            &r.0.shared,
-            &mut leave,
-            vec![drv("a")],
-            "too many connections",
-        );
+        refused(&mut leave, vec![drv("a")], "too many connections");
         drop(leave);
         let s = r.0.shared.lock();
         assert!(s.queue.is_empty());
-        assert!(
-            matches!(&s.drvs[&drv("a")], Some(Verdict::Unreachable(m)) if m.contains("was lost")),
-            "{:?}",
-            s.drvs[&drv("a")]
-        );
+        unreachable(s.drvs[&drv("a")].as_ref().unwrap(), "was lost");
     }
 
     /// A connection that fails to open while another is still opening
@@ -1227,10 +1177,7 @@ mod tests {
         let r = building();
         let open: Open = Arc::new(|| panic!("a bug in an opener"));
         let v = r.wait(&[drv("a")], || open);
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("panicked")),
-            "{v:?}"
-        );
+        unreachable(&v[0], "panicked");
         assert_eq!(r.0.shared.lock().opening, 0);
     }
 
@@ -1270,11 +1217,7 @@ mod tests {
             exit: 1,
         };
         assert_eq!(verdict_of(&outcome(true, false)), Verdict::Built);
-        let v = verdict_of(&outcome(false, true));
-        assert!(
-            matches!(&v, Verdict::Unreachable(m) if m.contains("earlier build")),
-            "{v:?}"
-        );
+        unreachable(&verdict_of(&outcome(false, true)), "earlier build");
         assert_eq!(
             verdict_of(&outcome(false, false)),
             Verdict::Failed("Cannot build 'a'.".into())
@@ -1304,10 +1247,7 @@ mod tests {
         );
         r.close();
         let v = r.wait(&[drv("b")], || panic!("opened twice"));
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("is over")),
-            "{v:?}"
-        );
+        unreachable(&v[0], "is over");
         assert_eq!(r.known(&drv("a")), Some(Verdict::Built));
         assert_eq!(batches.lock().unwrap().concat(), ["a.drv"]);
     }
@@ -1317,32 +1257,9 @@ mod tests {
         let r = building();
         let open = || -> Open { Arc::new(|| Err(Error::Protocol("no daemon".into()))) };
         let v = r.wait(&[drv("a")], open);
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("no daemon")),
-            "{v:?}"
-        );
+        unreachable(&v[0], "no daemon");
         let v = r.wait(&[drv("b")], || panic!("opened twice"));
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("no daemon")),
-            "{v:?}"
-        );
-    }
-
-    #[test]
-    fn a_lost_connection_fails_the_batch_and_what_follows() {
-        let (batches, opened) = Default::default();
-        let r = building();
-        let v = r.wait(&[drv("broken")], || fake(&batches, &opened));
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("connection reset")),
-            "{v:?}"
-        );
-        let v = r.wait(&[drv("a")], || panic!("opened twice"));
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("connection reset")),
-            "{v:?}"
-        );
-        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        unreachable(&v[0], "no daemon");
     }
 
     /// A post right after a lost connection opens no new one, even while
@@ -1369,10 +1286,7 @@ mod tests {
         let r = building();
         r.wait(&[drv("broken")], || open);
         let v = r.wait(&[drv("a")], || panic!("opened twice"));
-        assert!(
-            matches!(&v[0], Verdict::Unreachable(m) if m.contains("was lost")),
-            "{v:?}"
-        );
+        unreachable(&v[0], "was lost");
         assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 }

@@ -453,11 +453,6 @@ pub struct Known {
     pub root: bool,
     /// From `builtins.fetchClosure`: a build sends it to a store that lacks it.
     pub fetched: Option<Arc<Fetched>>,
-    /// A realised output whose closure was not yet allowed
-    /// (`builtins::store_hooks::allowed`).
-    pub realised: bool,
-    /// In a closure that was allowed already, so it is not walked again.
-    pub walked: bool,
     /// A realised output read from the outputs cache. Not an origin: the
     /// builder has it, so no upload ships it.
     pub pulled: Option<Arc<Pulled>>,
@@ -480,6 +475,11 @@ impl SharedMap<StorePath, Known> {
         }
     }
 
+    /// The copy reads under `p` go to.
+    pub fn pulled(&self, p: &StorePath) -> Option<Arc<Pulled>> {
+        self.lock().get(p)?.pulled.clone()
+    }
+
     pub fn add_pulled(&self, p: StorePath, pulled: Arc<Pulled>) {
         self.lock().entry(p).or_default().pulled = Some(pulled);
     }
@@ -491,36 +491,6 @@ impl SharedMap<StorePath, Known> {
     /// A path that is simply on disk: pure evaluation may read it.
     pub fn add_on_disk(&self, p: StorePath) {
         self.lock().entry(p).or_default();
-    }
-
-    /// A realised output: pure evaluation may read its closure
-    /// (primops.cc:realiseContext's `allowClosure`). A path pulled before
-    /// it reached the store is one too. A source this evaluation added has
-    /// no closure in the store.
-    pub fn add_realised(&self, p: StorePath) {
-        let mut t = self.lock();
-        let k = t.entry(p).or_default();
-        if k.origin.is_none() && !k.walked {
-            k.realised = true;
-        }
-    }
-
-    /// A path in a closure that was allowed: pure evaluation may read it,
-    /// and its own closure is allowed already.
-    pub fn add_walked(&self, p: StorePath) {
-        self.lock().entry(p).or_default().walked = true;
-    }
-
-    /// The realised outputs not taken yet.
-    pub fn take_realised(&self) -> Vec<StorePath> {
-        let mut t = self.lock();
-        let mut out = Vec::new();
-        for (p, k) in t.iter_mut().filter(|(_, k)| k.realised) {
-            k.realised = false;
-            k.walked = true;
-            out.push(p.clone());
-        }
-        out
     }
 
     pub fn add_fetched(&self, p: StorePath, f: Arc<Fetched>) {

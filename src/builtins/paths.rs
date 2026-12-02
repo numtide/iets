@@ -250,7 +250,7 @@ pub fn realise_closure(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResult<
         let Some((Ok(sp), _)) = to_store_path(&at) else {
             return Ok(());
         };
-        if ev.realise.pulled(&sp).is_none() {
+        if ev.known.pulled(&sp).is_none() {
             if ev.known.at(&sp).is_some() || !ev.realise.in_a_pulled_closure(&sp) {
                 return Ok(());
             }
@@ -280,7 +280,7 @@ pub fn import_target(ev: &mut Evaluator, path: Vec<u8>, pos: Pos) -> EvalResult<
     let mut p = path;
     for _ in 0..1024 {
         let copied =
-            matches!(to_store_path(&p), Some((Ok(sp), _)) if ev.realise.pulled(&sp).is_some());
+            matches!(to_store_path(&p), Some((Ok(sp), _)) if ev.known.pulled(&sp).is_some());
         let target = match store_hooks::locate(ev, &p) {
             Some(at) if copied => at.read_link(),
             _ => None,
@@ -302,47 +302,68 @@ pub fn import_target(ev: &mut Evaluator, path: Vec<u8>, pos: Pos) -> EvalResult<
     Ok(p)
 }
 
+/// Where a store path is read on this machine.
+enum Here {
+    Store,
+    Copy(Arc<outputs::Pulled>),
+}
+
+fn here(ev: &Evaluator, sp: &StorePath) -> Option<Here> {
+    if fs::symlink_metadata(sp.on_disk()).is_ok() {
+        return Some(Here::Store);
+    }
+    (ev.known.pulled(sp).or_else(|| outputs::get(sp))).map(Here::Copy)
+}
+
+/// A helper does not wait for a build: a certain one posts `wants`, and
+/// either gives up its cell (`parallel::await_build`).
+fn gives_up(ev: &mut Evaluator, wants: &[Want]) -> bool {
+    match parallel::await_build(ev) {
+        Some(certain) => {
+            if certain {
+                ev.realise.post(wants, || realise::opener(ev));
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn cancelled() -> Box<Error> {
+    Error::boxed(ErrorKind::Cancelled, "cancelled", Pos::NONE)
+}
+
 /// Copies `sp`, a reference of a copied output, into the outputs cache
 /// unless it is in the local store. Only the demand path waits.
 fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
-    if fs::symlink_metadata(sp.on_disk()).is_ok() {
-        // still in a realised closure, which pure evaluation may read
-        add_realised(ev, sp.clone());
-        return Ok(());
-    }
-    let pulled = match (ev.realise.pulled(sp)).or_else(|| outputs::get(sp)) {
-        Some(p) => p,
-        None => {
-            let paths = &[Want::Copy(sp.clone())];
-            if let Some(certain) = parallel::await_build(ev) {
-                if certain {
-                    ev.realise.post(paths, || realise::opener(ev));
-                }
-                return Err(Error::boxed(ErrorKind::Cancelled, "cancelled", Pos::NONE));
-            }
-            match ev.realise.wait(paths, || realise::opener(ev)).remove(0) {
-                Verdict::Built => match ev.realise.pulled(sp) {
-                    Some(p) => p,
-                    // it reached the local store meanwhile
-                    None => {
-                        add_realised(ev, sp.clone());
-                        return Ok(());
-                    }
-                },
-                Verdict::Failed(why) | Verdict::Unreachable(why) => bail!(
-                    ErrorKind::Unsupported,
-                    pos,
-                    "'{sp}' is referenced by an output that was read from its builder, and it cannot be copied from there: {why}"
-                ),
-            }
+    if here(ev, sp).is_none() {
+        let paths = &[Want::Copy(sp.clone())];
+        if gives_up(ev, paths) {
+            return Err(cancelled());
         }
-    };
-    ev.realise.note_pulled(sp.clone(), pulled.clone());
-    ev.trace().realised(sp.to_full_string().as_bytes());
-    ev.trace().realised(&sys::path_to_internal(&pulled.root));
-    ev.known.add_pulled(sp.clone(), pulled);
-    // its references are allowed once a read would be refused
-    add_realised(ev, sp.clone());
+        if let Verdict::Failed(why) | Verdict::Unreachable(why) =
+            ev.realise.wait(paths, || realise::opener(ev)).remove(0)
+        {
+            bail!(
+                ErrorKind::Unsupported,
+                pos,
+                "'{sp}' is referenced by an output that was read from its builder, and it cannot be copied from there: {why}"
+            );
+        }
+    }
+    match here(ev, sp) {
+        // still in a realised closure, which pure evaluation may read
+        Some(Here::Store) => add_realised(ev, sp.clone()),
+        Some(Here::Copy(pulled)) => {
+            ev.trace().realised(sp.to_full_string().as_bytes());
+            note_copy(ev, sp.clone(), pulled);
+        }
+        None => bail!(
+            ErrorKind::Unsupported,
+            pos,
+            "'{sp}' is not on this machine after it was copied from its builder"
+        ),
+    }
     Ok(())
 }
 
@@ -393,46 +414,28 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             ),
         }
     }
-    let wants: Vec<Want> = (built.iter().zip(&wanted))
-        .map(|((_, output), (drv, path))| Want::Output {
+    // a copy in the outputs cache is whole, as it is renamed into place, and
+    // needs no builder. One in the store may still be building. Decided
+    // once: an output copied during the wait is still asked for
+    let cached: Vec<bool> = (wanted.iter())
+        .map(|(_, p)| matches!(here(ev, p), Some(Here::Copy(_))))
+        .collect();
+    let drvs: Vec<Want> = (wanted.iter().zip(&cached))
+        .filter(|(_, c)| !**c)
+        .map(|((drv, path), _)| Want::Output {
             drv: drv.clone(),
-            output: lossy(output).into_owned(),
             path: path.clone(),
         })
-        .collect();
-    // a copy in the outputs cache is whole, as it is renamed into place, and
-    // needs no builder. One in the store may still be building
-    // once: an output copied during the wait is still asked for, and has its
-    // verdict
-    let cached: Vec<bool> = (wants.iter())
-        .map(|w| {
-            let Want::Output { path, .. } = w else {
-                return false;
-            };
-            fs::symlink_metadata(path.on_disk()).is_err() && outputs::get(path).is_some()
-        })
-        .collect();
-    let drvs: Vec<Want> = (wants.iter().zip(&cached))
-        .filter(|(_, c)| !**c)
-        .map(|(w, _)| w.clone())
         .collect();
     let done = (drvs.iter()).all(|d| ev.realise.known(d) == Some(Verdict::Built));
     // a helper may read an output that is already built, unless that
     // prints the trace warning
     let gave_up = match done {
         true => trace && parallel::journal(ev),
-        false => match parallel::await_build(ev) {
-            Some(certain) => {
-                if certain {
-                    ev.realise.post(&drvs, || realise::opener(ev));
-                }
-                true
-            }
-            None => false,
-        },
+        false => gives_up(ev, &drvs),
     };
     if gave_up {
-        return Err(Error::boxed(ErrorKind::Cancelled, "cancelled", Pos::NONE));
+        return Err(cancelled());
     }
     if trace {
         ev.lints.flush();
@@ -452,13 +455,9 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
         })
         .collect();
     for ((drv, out), verdict) in wanted.into_iter().zip(verdicts) {
-        let pulled = match fs::symlink_metadata(out.on_disk()) {
-            Ok(_) => None,
-            Err(_) => (ev.realise.pulled(&out)).or_else(|| outputs::get(&out)),
-        };
-        let present = pulled.is_some() || fs::symlink_metadata(out.on_disk()).is_ok();
+        let at = here(ev, &out);
         match verdict {
-            Verdict::Built if present => {}
+            Verdict::Built if at.is_some() => {}
             Verdict::Built => bail!(
                 ErrorKind::Unsupported,
                 pos,
@@ -466,7 +465,7 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             ),
             Verdict::Failed(reason) => bail!(ErrorKind::Eval, pos, "{reason}"),
             // no daemon, so no build in flight: what is there is whole
-            Verdict::Unreachable(_) if present => {}
+            Verdict::Unreachable(_) if at.is_some() => {}
             Verdict::Unreachable(why) => bail!(
                 ErrorKind::Unsupported,
                 pos,
@@ -474,23 +473,30 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             ),
         }
         ev.trace().realised(out.to_full_string().as_bytes());
-        match pulled {
-            Some(p) => {
-                ev.trace().realised(&sys::path_to_internal(&p.root));
-                ev.realise.note_pulled(out.clone(), p.clone());
-                ev.known.add_pulled(out.clone(), p);
-                add_realised(ev, out);
-            }
-            None => add_realised(ev, out),
+        match at {
+            Some(Here::Copy(p)) => note_copy(ev, out, p),
+            _ => add_realised(ev, out),
         }
     }
     Ok(())
 }
 
+/// Reads under `sp` go to its copy in the outputs cache, which is no
+/// observation, and a pure read may reach its closure.
+fn note_copy(ev: &Evaluator, sp: StorePath, pulled: Arc<outputs::Pulled>) {
+    ev.realise.note_copy(&pulled);
+    ev.trace().realised(&sys::path_to_internal(&pulled.root));
+    ev.known.add_pulled(sp.clone(), pulled);
+    add_realised(ev, sp);
+}
+
 /// Lets a pure read reach the closure of `out` (`store_hooks::allowed`).
 fn add_realised(ev: &Evaluator, out: StorePath) {
-    ev.known.add_realised(out);
-    ev.realise.realised();
+    ev.known.add_on_disk(out.clone());
+    // a source this evaluation added has no closure in the store
+    if ev.known.origin(&out).is_none() {
+        ev.realise.realised(out);
+    }
 }
 
 /// The derivation and its output path, when the path is known before the

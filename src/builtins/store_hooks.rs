@@ -24,6 +24,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
+use std::mem;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
@@ -115,30 +116,23 @@ pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
 /// it, or it would be refused a path the walk is about to add.
 #[cold]
 fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
-    let _walk = ev.realise.walk();
-    if !ev.realise.take_unwalked() {
-        return ev.known.under(path).is_some();
-    }
-    let mut todo = ev.known.take_realised();
-    let mut seen = HashSet::new();
+    let mut closures = ev.realise.closures();
+    let mut todo = mem::take(&mut closures.pending);
     while let Some(p) = todo.pop() {
+        if !closures.walked.insert(p.clone()) {
+            continue;
+        }
         // a copied output's references are the builder's, kept with the copy
-        let refs = match ev.known.get(&p).and_then(|k| k.pulled) {
+        let refs = match ev.known.pulled(&p) {
             Some(pulled) => pulled.references.clone(),
             None => references_in(&p, ev.session()),
         };
         for r in refs {
-            if !seen.insert(r.clone()) {
-                continue;
-            }
-            let copied = ev.known.get(&r).is_some_and(|k| k.pulled.is_some());
-            if copied || fs::symlink_metadata(r.on_disk()).is_ok() {
-                ev.known.add_walked(r.clone());
+            ev.known.add_on_disk(r.clone());
+            // one on the builder only is walked once a read copies it,
+            // which marks it realised (`paths::pull_path`)
+            if ev.known.pulled(&r).is_some() || fs::symlink_metadata(r.on_disk()).is_ok() {
                 todo.push(r);
-            } else {
-                // on the builder only: its references are known once a read
-                // copies it, which marks it realised (`paths::pull_path`)
-                ev.known.add_on_disk(r);
             }
         }
     }

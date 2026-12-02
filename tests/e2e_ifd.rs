@@ -29,25 +29,29 @@ fn eval(s: &Store, args: &[&str]) -> Output {
     s.iets().arg("eval").args(args).output().unwrap()
 }
 
+/// The stdout of a run that must succeed.
+fn out(o: Output) -> String {
+    assert!(o.status.success(), "{}", stderr(&o));
+    stdout(&o)
+}
+
+fn json(o: Output) -> serde_json::Value {
+    serde_json::from_str(&out(o)).unwrap()
+}
+
 fn fixture(s: &Store) {
     s.write("drv.nix", DRV);
 }
 
-#[test]
-fn an_import_builds_the_derivation() {
-    let s = store!();
-    fixture(&s);
-    s.write(
-        "import.nix",
-        r#"import (import ./drv.nix "value.nix" "echo '{ a = 40 + 2; }' > $out")"#,
-    );
-    for workers in ["1", "4"] {
-        let o = eval(&s, &["--workers", workers, "--json", "import.nix"]);
-        assert!(o.status.success(), "{}", stderr(&o));
-        assert_eq!(stdout(&o).trim_end(), r#"{"a":42}"#);
-    }
+/// [`fixture`] in a directory of its own, with no `PATH` from outside it,
+/// so the fixture's store is outside the project.
+fn pure_fixture(s: &Store) {
+    let drv = DRV.replace("  PATH = (import ./pkgs/env.nix).path;\n", "");
+    s.write("pure/drv.nix", &drv);
 }
 
+/// Every reader builds what it reads, at any worker count, and the context
+/// of a read names the references of the output.
 #[test]
 fn every_reader_builds() {
     let s = store!();
@@ -57,46 +61,31 @@ fn every_reader_builds() {
         r#"let
   drv = import ./drv.nix;
   dir = drv "dir" "mkdir $out; echo text > $out/file";
+  dep = drv "dep" "echo dep > $out";
 in {
+  value = import (drv "value.nix" "echo '{ a = 40 + 2; }' > $out");
   file = builtins.readFile "${dir}/file";
   dir = builtins.readDir dir;
   exists = builtins.pathExists "${drv "exists" "echo > $out"}";
   type = builtins.readFileType "${drv "type" "mkdir $out; true"}";
   hash = builtins.hashFile "sha256" "${drv "hash" "printf x > $out"}";
+  refs = builtins.attrNames (builtins.getContext (builtins.readFile (drv "out" "echo ${dep} > $out")));
 }
 "#,
     );
-    let o = eval(&s, &["--json", "--strict", "read.nix"]);
-    assert!(o.status.success(), "{}", stderr(&o));
-    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["file"], "text\n");
-    assert_eq!(v["dir"]["file"], "regular");
-    assert_eq!(v["exists"], true);
-    assert_eq!(v["type"], "directory");
-    assert_eq!(
-        v["hash"],
-        "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
-    );
-}
-
-#[test]
-fn the_context_of_a_read_names_the_references_of_the_output() {
-    let s = store!();
-    fixture(&s);
-    s.write(
-        "refs.nix",
-        r#"let
-  drv = import ./drv.nix;
-  dep = drv "dep" "echo dep > $out";
-  out = drv "out" "echo ${dep} > $out";
-in builtins.attrNames (builtins.getContext (builtins.readFile out))
-"#,
-    );
-    let o = eval(&s, &["--json", "refs.nix"]);
-    assert!(o.status.success(), "{}", stderr(&o));
-    let names: Vec<String> = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(names.len(), 1, "{names:?}");
-    assert!(names[0].ends_with("-dep"), "{names:?}");
+    for workers in ["1", "4"] {
+        let v = json(eval(&s, &["--workers", workers, "--json", "read.nix"]));
+        assert_eq!(v["value"], serde_json::json!({ "a": 42 }));
+        assert_eq!(v["file"], "text\n");
+        assert_eq!(v["dir"]["file"], "regular");
+        assert_eq!(v["exists"], true);
+        assert_eq!(v["type"], "directory");
+        let sha = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+        assert_eq!(v["hash"], sha);
+        let refs = v["refs"].as_array().unwrap();
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert!(refs[0].as_str().unwrap().ends_with("-dep"), "{refs:?}");
+    }
 }
 
 #[test]
@@ -129,155 +118,109 @@ fn eval_takes_a_builder() {
         "import.nix",
         r#"import (import ./drv.nix "there.nix" "echo 3 > $out")"#,
     );
-    let o = eval(
-        &s,
-        &["--builder", "unix:///nonexistent/socket", "import.nix"],
-    );
+    let none = "unix:///nonexistent/socket";
+    let o = eval(&s, &["--builder", none, "import.nix"]);
     let err = stderr(&o);
     assert_eq!(o.status.code(), Some(3), "{err}");
     assert!(err.contains("/nonexistent/socket"), "{err}");
 
     let url = format!("unix://{}", s.socket().display());
-    let o = eval(&s, &["--builder", &url, "import.nix"]);
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(stdout(&o), "3");
+    assert_eq!(out(eval(&s, &["--builder", &url, "import.nix"])), "3");
 }
 
 /// Without the tracing cache the ATerm is not kept. An import renders the
 /// ones it uploads from the attrs again, with what each `__toString` gave
 /// the first time: it does not run again, so its `trace` prints once per
-/// derivation, as in Nix. Structured attrs and a dependency made by the same
-/// evaluation go up too.
+/// derivation, as in Nix. Structured attrs, `__json`, which goes to no `env`
+/// entry, and a dependency made by the same evaluation go up too. A `.drv`
+/// this run made reads from the attrs it was made of.
 #[test]
 fn an_import_renders_the_aterms_it_uploads() {
     let s = store!();
-    fixture(&s);
     s.write(
         "source.nix",
         r#"let
-  tagged = { __toString = _: builtins.trace "to-string ran" "tagged"; };
-  dep = derivation {
-    name = "sa-dep";
+  drv = attrs: derivation ({
     system = "@SYSTEM@";
     builder = "@SHELL@";
+    nonce = "@NONCE@";
+  } // attrs);
+  tagged = { __toString = _: builtins.trace "to-string ran" "tagged"; };
+  dep = drv {
+    name = "sa-dep";
     __structuredAttrs = true;
     note = { a = [ 1 "x" ]; b = tagged; };
-    nonce = "@NONCE@";
     args = [ "-c" "source $NIX_ATTRS_SH_FILE; echo dep > \${outputs[out]}" ];
   };
-  top = derivation {
+  top = drv {
     name = "sa-top.nix";
-    system = "@SYSTEM@";
-    builder = "@SHELL@";
     tag = tagged;
     inherit dep;
-    nonce = "@NONCE@";
     args = [ "-c" "printf '\"%s\"' \"$tag\" > $out" ];
   };
-in import top
-"#,
-    );
-    let o = eval(&s, &["--workers", "1", "--no-tracing-cache", "source.nix"]);
-    let err = stderr(&o);
-    assert!(o.status.success(), "{err}");
-    assert_eq!(stdout(&o).trim_end(), r#""tagged""#);
-    assert_eq!(err.matches("to-string ran").count(), 2, "{err}");
-}
-
-/// `__json` goes to no `env` entry, so what its `__toString` gave is kept
-/// apart. A `.drv` this run made reads from the attrs it was made of.
-#[test]
-fn a_json_attr_and_a_drv_file_render_again() {
-    let s = store!();
-    fixture(&s);
-    s.write(
-        "json.nix",
-        r#"let
-  tagged = { __toString = _: builtins.trace "json ran" ''{"a":1}''; };
-  top = derivation {
+  json = drv {
     name = "json-top.nix";
-    system = "@SYSTEM@";
-    builder = "@SHELL@";
-    __json = tagged;
-    nonce = "@NONCE@";
+    __json = { __toString = _: builtins.trace "json ran" ''{"a":1}''; };
     args = [ "-c" "source $NIX_ATTRS_SH_FILE; echo '{ a = 1; }' > \${outputs[out]}" ];
   };
-  plain = derivation {
-    name = "plain";
-    system = "@SYSTEM@";
-    builder = "@SHELL@";
-    nonce = "@NONCE@";
-  };
+  plain = drv { name = "plain"; };
 in {
+  tagged = import top;
+  json = (import json).a;
   text = builtins.substring 0 6 (builtins.readFile plain.drvPath);
-  value = (import top).a;
 }
 "#,
     );
-    let o = eval(
-        &s,
-        &["--workers", "1", "--no-tracing-cache", "--json", "json.nix"],
-    );
+    let args = [
+        "--workers",
+        "1",
+        "--no-tracing-cache",
+        "--json",
+        "source.nix",
+    ];
+    let o = eval(&s, &args);
     let err = stderr(&o);
-    assert!(o.status.success(), "{err}");
-    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["text"], "Derive");
-    assert_eq!(v["value"], 1);
+    let v = json(o);
+    assert_eq!(
+        v,
+        serde_json::json!({ "tagged": "tagged", "json": 1, "text": "Derive" })
+    );
+    assert_eq!(err.matches("to-string ran").count(), 2, "{err}");
     assert_eq!(err.matches("json ran").count(), 1, "{err}");
 }
 
-/// `--readonly-mode` writes to no store, so an import is not built, as Nix
-/// refuses it. An output that is there is read.
+/// The setting and `--readonly-mode`, which writes to no store, refuse the
+/// build, as Nix does. A read-only run reads an output that is there.
 #[test]
-fn readonly_mode_builds_no_import() {
+fn an_import_is_not_built_when_told_not_to() {
     let s = store!();
     fixture(&s);
     s.write(
         "import.nix",
-        r#"import (import ./drv.nix "readonly.nix" "echo 5 > $out")"#,
+        r#"import (import ./drv.nix "refused.nix" "echo 5 > $out")"#,
     );
-    let ro = ["--readonly-mode", "--no-tracing-cache", "import.nix"];
-    let o = eval(&s, &ro);
-    let err = stderr(&o);
-    assert!(!o.status.success(), "{err}");
-    assert!(err.contains("readonly.nix.drv"), "{err}");
-    assert!(!err.contains("building readonly.nix"), "{err}");
-
-    let o = eval(&s, &["import.nix"]);
-    assert!(o.status.success(), "{}", stderr(&o));
-    let o = eval(&s, &ro);
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(stdout(&o), "5");
-}
-
-#[test]
-fn the_setting_forbids_the_build() {
-    let s = store!();
-    fixture(&s);
-    s.write(
-        "import.nix",
-        r#"import (import ./drv.nix "forbidden.nix" "echo 1 > $out")"#,
-    );
+    let refused = |flags: &[&str], why: &str| {
+        let o = eval(&s, &[flags, &["--no-tracing-cache", "import.nix"]].concat());
+        let err = stderr(&o);
+        assert!(!o.status.success(), "{err}");
+        assert!(err.contains(why), "{err}");
+        assert!(!err.contains("building refused.nix"), "{err}");
+    };
     let off = ["--option", "allow-import-from-derivation", "false"];
-    let o = eval(&s, &[off.as_slice(), &["import.nix"]].concat());
-    let err = stderr(&o);
-    assert!(!o.status.success(), "{err}");
-    assert!(
-        err.contains(
-            "during evaluation because the option 'allow-import-from-derivation' is disabled"
-        ),
-        "{err}"
+    refused(
+        &off,
+        "because the option 'allow-import-from-derivation' is disabled",
     );
-    assert!(!err.contains("building forbidden.nix"), "{err}");
+    refused(&["--readonly-mode"], "refused.nix.drv");
 
     let trace = ["--option", "trace-import-from-derivation", "true"];
     let o = eval(&s, &[trace.as_slice(), &["import.nix"]].concat());
     let err = stderr(&o);
-    assert!(o.status.success(), "{err}");
-    assert!(
-        err.contains("during evaluation due to an import from derivation"),
-        "{err}"
-    );
+    assert_eq!(out(o), "5");
+    let warning = "during evaluation due to an import from derivation";
+    assert!(err.contains(warning), "{err}");
+    let ro = ["--readonly-mode", "--no-tracing-cache", "import.nix"];
+    assert_eq!(out(eval(&s, &ro)), "5");
 }
 
 /// A cache hit needs no output.
@@ -289,48 +232,41 @@ fn a_cache_hit_needs_no_output() {
         "import.nix",
         r#"let d = import ./drv.nix "cached.nix" "echo 7 > $out"; in { v = import d; p = d.outPath; }"#,
     );
-    let run = || eval(&s, &["--json", "--strict", "--timings", "import.nix"]);
-    let cold = run();
-    assert!(cold.status.success(), "{}", stderr(&cold));
-    assert!(
-        stderr(&cold).contains("building cached.nix"),
-        "{}",
-        stderr(&cold)
-    );
-    let v: serde_json::Value = serde_json::from_slice(&cold.stdout).unwrap();
-    let out = v["p"].as_str().unwrap();
-    assert!(Path::new(out).exists());
+    let run = || {
+        let o = eval(&s, &["--json", "--strict", "--timings", "import.nix"]);
+        let err = stderr(&o);
+        (out(o), err)
+    };
+    let (cold, err) = run();
+    assert!(err.contains("building cached.nix"), "{err}");
+    let v: serde_json::Value = serde_json::from_str(&cold).unwrap();
+    let path = v["p"].as_str().unwrap();
+    assert!(Path::new(path).exists());
 
-    let warm = run();
-    assert_eq!(warm.stdout, cold.stdout);
-    assert!(stderr(&warm).contains("cache: hit"), "{}", stderr(&warm));
+    let (warm, err) = run();
+    assert_eq!(warm, cold);
+    assert!(err.contains("cache: hit"), "{err}");
 
-    s.nix_store(&["--delete", out]);
-    assert!(!Path::new(out).exists());
-    let gone = run();
-    assert_eq!(gone.stdout, cold.stdout);
-    assert!(stderr(&gone).contains("cache: hit"), "{}", stderr(&gone));
-    assert!(!Path::new(out).exists(), "a hit builds nothing");
+    s.nix_store(&["--delete", path]);
+    assert!(!Path::new(path).exists());
+    let (gone, err) = run();
+    assert_eq!(gone, cold);
+    assert!(err.contains("cache: hit"), "{err}");
+    assert!(!Path::new(path).exists(), "a hit builds nothing");
 
     s.write(
         "import.nix",
         r#"let d = import ./drv.nix "cached.nix" "echo 7 > $out"; in { p = d.outPath; v = import d; }"#,
     );
-    let again = run();
-    assert!(again.status.success(), "{}", stderr(&again));
-    assert!(Path::new(out).exists());
+    run();
+    assert!(Path::new(path).exists());
 }
 
-/// primops.cc:realiseContext allows the whole closure. The files are in a
-/// directory of their own, so the fixture's store is outside the project.
+/// primops.cc:realiseContext allows the whole closure.
 #[test]
 fn a_pure_evaluation_reads_the_closure_of_an_output() {
     let s = store!();
-    // no PATH from outside the project
-    s.write(
-        "pure/drv.nix",
-        &DRV.replace("  PATH = (import ./pkgs/env.nix).path;\n", ""),
-    );
+    pure_fixture(&s);
     s.write(
         "pure/closure.nix",
         r#"let
@@ -340,9 +276,7 @@ fn a_pure_evaluation_reads_the_closure_of_an_output() {
 in import out
 "#,
     );
-    let o = eval(&s, &["--pure-eval", "pure/closure.nix"]);
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(stdout(&o), "5");
+    assert_eq!(out(eval(&s, &["--pure-eval", "pure/closure.nix"])), "5");
 
     let other = s.nix_store(&["--add", s.write("other", "1").to_str().unwrap()]);
     s.write(
@@ -368,18 +302,9 @@ builtins.genList (i: import (drv "n${toString i}.nix" "echo ${toString i} > $out
 "#,
     );
     for workers in ["4", "1"] {
-        let o = eval(
-            &s,
-            &[
-                "--workers",
-                workers,
-                "--json",
-                "--no-tracing-cache",
-                "many.nix",
-            ],
-        );
-        assert!(o.status.success(), "{}", stderr(&o));
-        let v: Vec<u64> = serde_json::from_slice(&o.stdout).unwrap();
+        let args = ["--workers", workers, "--json", "--no-tracing-cache"];
+        let o = eval(&s, &[args.as_slice(), &["many.nix"]].concat());
+        let v: Vec<u64> = serde_json::from_str(&out(o)).unwrap();
         assert_eq!(v, (0..24).collect::<Vec<u64>>());
     }
 }
@@ -426,9 +351,8 @@ in {
         ];
         eval(&s, &args.concat())
     };
-    let cold = run(&["--no-tracing-cache"]);
-    assert!(cold.status.success(), "{}", stderr(&cold));
-    let v: serde_json::Value = serde_json::from_slice(&cold.stdout).unwrap();
+    let cold = out(run(&["--no-tracing-cache"]));
+    let v: serde_json::Value = serde_json::from_str(&cold).unwrap();
     assert_eq!(v["value"], 42);
     assert_eq!(v["linked"], 42);
     assert_eq!(v["named"], 5);
@@ -449,13 +373,11 @@ in {
     assert_eq!(refs.len(), 2, "{refs:?}");
     let named = |n: &str| refs.iter().any(|r| r.as_str().unwrap().ends_with(n));
     assert!(named("-dep") && named("-unread"), "{refs:?}");
-    let out = v["path"].as_str().unwrap();
-    assert!(!Path::new(out).exists(), "the output stays on the builder");
-    assert!(b.real(out).exists());
+    let path = v["path"].as_str().unwrap();
+    assert!(!Path::new(path).exists(), "the output stays on the builder");
+    assert!(b.real(path).exists());
     let cached = s.dir().join("cache/iets/outputs");
-    let entries = e2e::ls(&cached);
-    let entries: Vec<_> = entries.iter().filter(|n| n.len() == 64).collect();
-    let n = entries.len();
+    let n = e2e::ls(&cached).iter().filter(|n| n.len() == 64).count();
     assert_eq!(n, 4, "the output and the three paths that were read");
 
     // the real nix gives the same value
@@ -463,24 +385,23 @@ in {
         .nix("nix-instantiate")
         .args(["--eval", "--strict", "--json", "--read-write-mode"])
         .arg("far.nix"));
-    let real: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
-    assert_eq!(v, real);
-
-    let again = run(&["--no-tracing-cache"]);
-    assert_eq!(again.stdout, cold.stdout, "{}", stderr(&again));
-    assert!(
-        !stderr(&again).contains("copying path"),
-        "{}",
-        stderr(&again)
+    assert_eq!(
+        v,
+        serde_json::from_slice::<serde_json::Value>(&real.stdout).unwrap()
     );
 
+    let again = run(&["--no-tracing-cache"]);
+    let err = stderr(&again);
+    assert_eq!(out(again), cold);
+    assert!(!err.contains("copying path"), "{err}");
+
     // a cache hit does not need the copy
-    let first = run(&["--timings"]);
-    assert_eq!(first.stdout, cold.stdout, "{}", stderr(&first));
+    assert_eq!(out(run(&["--timings"])), cold);
     fs::remove_dir_all(&cached).unwrap();
     let hit = run(&["--timings"]);
-    assert_eq!(hit.stdout, cold.stdout);
-    assert!(stderr(&hit).contains("cache: hit"), "{}", stderr(&hit));
+    let err = stderr(&hit);
+    assert_eq!(out(hit), cold);
+    assert!(err.contains("cache: hit"), "{err}");
 }
 
 /// A pure evaluation reads the closure of a copied output, also where the
@@ -490,10 +411,7 @@ in {
 fn a_pure_evaluation_reads_the_closure_of_a_copied_output() {
     let s = store!();
     let b = s.builder("purefar", &[]);
-    s.write(
-        "pure/drv.nix",
-        &DRV.replace("  PATH = (import ./pkgs/env.nix).path;\n", ""),
-    );
+    pure_fixture(&s);
     s.write(
         "pure/dep.nix",
         r#"import ./drv.nix "pdep.nix" "echo 5 > $out""#,
@@ -511,17 +429,13 @@ in import out
         eval(&s, &[args.as_slice(), &["pure/far.nix"]].concat())
     };
     // the dependency only on the builder
-    let o = run();
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(stdout(&o), "5");
+    assert_eq!(out(run()), "5");
 
     // and in the local store too
     let dep = ok(s.nix("nix-build").args(["--no-out-link", "pure/dep.nix"]));
     assert!(Path::new(stdout(&dep).trim()).exists());
     fs::remove_dir_all(s.dir().join("cache/iets/outputs")).unwrap();
-    let o = run();
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(stdout(&o), "5");
+    assert_eq!(out(run()), "5");
 }
 
 /// The same over `ssh-ng://`, with an `ssh` that runs a daemon on stdio.
@@ -560,8 +474,7 @@ in {
         .args(["--no-tracing-cache", "ssh.nix"])
         .output()
         .unwrap();
-    assert!(o.status.success(), "{}", stderr(&o));
-    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let v = json(o);
     assert_eq!(v["value"], 42);
     let refs = v["refs"].as_array().unwrap();
     assert_eq!(refs.len(), 1, "{refs:?}");
@@ -858,26 +771,17 @@ fn the_classic_names_build_their_imports() {
     let word = |name: &str| {
         format!(r#"import (import ./drv.nix "{name}.nix" "echo '\"{name}\"' > $out")"#)
     };
-    for (name, args) in [
-        ("nix-build", &["--no-out-link", "classic.nix"][..]),
-        ("nix-instantiate", &["classic.nix"]),
-        (
-            "nix-instantiate",
-            &["--eval", "--read-write-mode", "value.nix"],
-        ),
-        ("nix", &["eval", "--impure", "-f", "value.nix"]),
+    for (name, line) in [
+        ("nix-build", "--no-out-link classic.nix"),
+        ("nix-instantiate", "classic.nix"),
+        ("nix-instantiate", "--eval --read-write-mode value.nix"),
+        ("nix", "eval --impure -f value.nix"),
         (
             "nix",
-            &[
-                "build",
-                "--impure",
-                "--no-link",
-                "--print-out-paths",
-                "-f",
-                "classic.nix",
-            ],
+            "build --impure --no-link --print-out-paths -f classic.nix",
         ),
     ] {
+        let args: Vec<&str> = line.split(' ').collect();
         let tag = format!("{name}-{}", args[0].trim_start_matches('-'));
         s.write("value.nix", &word(&tag));
         s.write(
@@ -887,7 +791,7 @@ fn the_classic_names_build_their_imports() {
                 word(&tag)
             ),
         );
-        let b = f.both(name, args);
+        let b = f.both(name, &args);
         let label = format!("{name} {args:?}");
         c.same(&label, &b);
         let err = stderr(&b.ours);

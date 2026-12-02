@@ -34,7 +34,7 @@ use crate::build::{Dispatcher, Heartbeat, Reporter, Target};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
 use crate::provenance::Provenance;
-use crate::remote::worker::{Options, Transport};
+use crate::remote::worker::Options;
 use crate::store::path::StorePath;
 use crate::{session, settings};
 
@@ -55,7 +55,8 @@ pub enum Verdict {
 
 /// One builder connection, [`Store`] outside of tests.
 pub trait Build {
-    /// One verdict per derivation of `drvs`, in their order.
+    /// One verdict per path, in order. A `.drv` is built. Any other path is
+    /// a reference of a copied output, and is copied too.
     fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>>;
 }
 
@@ -125,8 +126,27 @@ struct Owner {
     walk: Mutex<()>,
 }
 
-/// Output path to its place in the outputs cache.
-type Pulls = Arc<Mutex<HashMap<StorePath, Arc<Pulled>>>>;
+/// Store path to its place in the outputs cache, for every path this run
+/// reads from there.
+type Pulls = Arc<PullTable>;
+
+#[derive(Default)]
+struct PullTable {
+    map: Mutex<HashMap<StorePath, Arc<Pulled>>>,
+    /// Lets a run that copied nothing skip the lock.
+    any: AtomicBool,
+}
+
+impl PullTable {
+    fn lock(&self) -> MutexGuard<'_, HashMap<StorePath, Arc<Pulled>>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn insert(&self, path: StorePath, pulled: Arc<Pulled>) {
+        self.lock().insert(path, pulled);
+        self.any.store(true, Ordering::Release);
+    }
+}
 
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -187,8 +207,23 @@ impl Realiser {
 
     /// The outputs-cache entry this run reads for `out`.
     pub fn pulled(&self, out: &StorePath) -> Option<Arc<Pulled>> {
-        let pulls = self.0.pulls.lock().unwrap_or_else(|e| e.into_inner());
-        pulls.get(out).cloned()
+        self.0.pulls.lock().get(out).cloned()
+    }
+
+    pub fn note_pulled(&self, out: StorePath, pulled: Arc<Pulled>) {
+        self.0.pulls.insert(out, pulled);
+    }
+
+    /// Whether this run reads anything from the outputs cache. Cheap: every
+    /// path read asks.
+    #[inline]
+    pub fn reads_pulled(&self) -> bool {
+        self.0.pulls.any.load(Ordering::Acquire)
+    }
+
+    /// Whether a path read from the outputs cache references `path`.
+    pub fn in_a_pulled_closure(&self, path: &StorePath) -> bool {
+        self.reads_pulled() && (self.0.pulls.lock().values()).any(|p| p.references.contains(path))
     }
 
     pub fn builds(&self) -> bool {
@@ -393,11 +428,9 @@ struct Board {
     reporter: Reporter,
 }
 
-/// The [`Open`] of an evaluation: its tables, and the first place its
-/// command's `--builder` names, else the `builder` setting, else nix.conf's
-/// `store`. A `grpc://` place is refused before anything is built on it: it
-/// does not tell the references of an output. `keep-going` is on, so
-/// one failure leaves no other derivation of a batch without a verdict.
+/// Connects to the first place of `--builder`, the `builder` setting or
+/// nix.conf's `store`. `keep-going` is on, so one failure does not leave the
+/// rest of a batch unbuilt.
 pub fn opener(ev: &Evaluator) -> Open {
     let (drvs, sources) = (ev.drv.drvs.clone(), ev.known.clone());
     let cfg = ev.session().nix_conf.get().cloned().unwrap_or_default();
@@ -423,12 +456,6 @@ pub fn opener(ev: &Evaluator) -> Open {
             board.reporter.share()
         };
         let transport = &places.get(0).transport;
-        if matches!(transport, Transport::Grpc(_)) {
-            return Err(Error::Unsupported(format!(
-                "the builder '{}' does not tell the references of an output",
-                transport.uri()
-            )));
-        }
         let d = Dispatcher::open_with(transport, &options, Provenance::off(), reporter)?;
         let up = StreamUpload::new(drvs.clone(), sources.clone());
         let pulls = pulls.clone();
@@ -447,26 +474,28 @@ fn nix_reason(reason: &str) -> String {
 }
 
 impl Store {
-    /// Every output of `paths` that is not in this machine's store is in the
-    /// outputs cache when this returns.
-    fn pull<'a>(&mut self, paths: impl Iterator<Item = &'a String>) -> Result<()> {
-        for path in paths {
-            let out = StorePath::parse(path)?;
-            if fs::symlink_metadata(out.on_disk()).is_ok() {
-                continue;
+    /// Copies `out` into the outputs cache unless it is in the local store.
+    fn pull(&mut self, out: &StorePath) -> Result<()> {
+        if fs::symlink_metadata(out.on_disk()).is_ok() {
+            return Ok(());
+        }
+        let pulled = match outputs::get(out) {
+            Some(p) => p,
+            None => {
+                let path = out.to_full_string();
+                let copy =
+                    |e: Error| Error::Store(format!("cannot copy '{out}' from the builder: {e}"));
+                let references = self.d.references(&path).map_err(copy)?;
+                outputs::put(out, &references, |dir| self.d.fetch(&path, dir)).map_err(copy)?
             }
-            let pulled = match outputs::get(&out) {
-                Some(p) => p,
-                None => {
-                    let copy = |e: Error| {
-                        Error::Store(format!("cannot copy '{out}' from the builder: {e}"))
-                    };
-                    let references = self.d.references(path).map_err(copy)?;
-                    outputs::put(&out, &references, |dir| self.d.fetch(path, dir)).map_err(copy)?
-                }
-            };
-            let mut pulls = self.pulls.lock().unwrap_or_else(|e| e.into_inner());
-            pulls.insert(out, pulled);
+        };
+        self.pulls.insert(out.clone(), pulled);
+        Ok(())
+    }
+
+    fn pull_all<'a>(&mut self, paths: impl Iterator<Item = &'a String>) -> Result<()> {
+        for path in paths {
+            self.pull(&StorePath::parse(path)?)?;
         }
         Ok(())
     }
@@ -474,18 +503,22 @@ impl Store {
 
 impl Build for Store {
     fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>> {
-        let batch = drvs
-            .iter()
+        let batch: Vec<Target> = (drvs.iter().filter(|d| d.is_derivation()))
             .map(|d| Target::new(d.name(), d.clone(), Vec::new()))
             .collect();
-        let outcomes = self.d.submit(&mut self.up, batch)?;
+        let outcomes = match batch.is_empty() {
+            true => Vec::new(),
+            false => self.d.submit(&mut self.up, batch)?,
+        };
+        let copied = |r: Result<()>| match r {
+            Ok(()) => Verdict::Built,
+            Err(e) => Verdict::Unreachable(e.to_string()),
+        };
         Ok(drvs
             .iter()
             .map(|d| match outcomes.iter().find(|o| o.drv == *d) {
-                Some(o) if o.success => match self.pull(o.outputs.values()) {
-                    Ok(()) => Verdict::Built,
-                    Err(e) => Verdict::Unreachable(e.to_string()),
-                },
+                _ if !d.is_derivation() => copied(self.pull(d)),
+                Some(o) if o.success => copied(self.pull_all(o.outputs.values())),
                 Some(o) => {
                     let why = o.message.as_deref().or(o.reason.as_deref());
                     Verdict::Failed(nix_reason(why.unwrap_or_default()))

@@ -436,12 +436,11 @@ unless `allow-import-from-derivation` is off. iets differs in these ways:
   without `--read-write-mode` falls back to the real nix.
 - The build goes to `--builder`, else the `builder` setting, else
   nix.conf's `store`. Nix builds on its own store.
-- With a builder that has its own store (`ssh-ng://`), the output is copied
-  into iets's cache, not a local store (`docs/explanation/caching.md`).
-  Only the output is copied: a read that leaves it for another store path
-  fails. Error messages name the file in the cache.
-- A `grpc://` builder is refused for an import: it does not tell the
-  references of an output.
+- With a builder that has its own store (`ssh-ng://`, `grpc://`), the
+  output is copied into iets's cache, not a local store
+  (`docs/explanation/caching.md`). The rest of its closure is copied on
+  first read, where Nix copies it all at once. Error messages name the file
+  in the cache.
 - `iets build --dry-run` and `--no-build` still build imports.
 - Only outputs whose path is known before the build are supported, not
   floating content-addressed or dynamic ones.

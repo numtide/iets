@@ -139,7 +139,7 @@ fn query(
 /// `QueryPathInfos`: the 1.16 `UnkeyedValidPathInfo` of each path the store
 /// has, signatures included. The worker substitutes a path it
 /// lacks from the cache first, so this also answers for cached outputs.
-fn query_path_infos(
+pub fn query_path_infos(
     c: &mut Client,
     paths: &[StorePath],
     t: &mut Timings,

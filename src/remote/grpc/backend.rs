@@ -12,8 +12,9 @@
 //! Outputs land in the farm's binary cache, not in a local store, so an
 //! out-link needs them registered locally first (docs/reference/builders.md).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -379,6 +380,16 @@ impl Backend for Grpc {
         self.t.common.fetch += t0.elapsed();
         self.t.common.fetched += 1;
         Ok(())
+    }
+
+    fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        let path = StorePath::parse(store_path)?;
+        let infos = build::query_path_infos(&mut self.c, slice::from_ref(&path), &mut self.t)?;
+        let info = (infos.get(&path))
+            .ok_or_else(|| Error::Store(format!("the builder has no '{store_path}'")))?;
+        (info.references.iter())
+            .map(|r| Ok(StorePath::parse(r)?))
+            .collect()
     }
 
     fn add_root(&mut self, store_path: &str, link: &Path) -> Result<()> {

@@ -467,14 +467,14 @@ impl SharedMap<StorePath, Known> {
         self.lock().get(p)?.origin.clone()
     }
 
-    /// Where a read under `p` goes when the store copy need not exist: the
-    /// origin of a source, or a realised output outside this machine's store.
-    pub fn at(&self, p: &StorePath) -> Option<SrcPath> {
+    /// Where a read under `p` goes instead of the store. The flag is true for
+    /// a copied output.
+    pub fn at(&self, p: &StorePath) -> Option<(SrcPath, bool)> {
         let t = self.lock();
         let k = t.get(p)?;
         match (&k.origin, &k.pulled) {
-            (Some(o), _) => Some(o.at.clone()),
-            (None, Some(p)) => Some(SrcPath::fs(p.root.clone(), None)),
+            (Some(o), _) => Some((o.at.clone(), false)),
+            (None, Some(p)) => Some((SrcPath::fs(p.root.clone(), None), true)),
             (None, None) => None,
         }
     }

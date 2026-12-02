@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use std::sync::Arc;
-use std::{fs, io};
+use std::{fs, io, slice};
 
 use super::Registry;
 use super::derivation::load_drv;
@@ -21,7 +21,7 @@ use super::{fetch, fetch_closure, fetch_git};
 use crate::build::outputs;
 use crate::build::realise::{self, Verdict};
 use crate::compile::canon_path;
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Known, Pos, bail};
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Known, Pos, bail, dir_of};
 use crate::flake::{self, flakeref};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel;
@@ -185,6 +185,12 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
                 {
                     continue;
                 }
+                if let Some((Ok(dep), _)) = to_store_path(sp)
+                    && ev.realise.in_a_pulled_closure(&dep)
+                {
+                    pull_path(ev, &dep, pos)?;
+                    continue;
+                }
                 if let Ok(Ok(d)) = from_utf8(sp).map(StorePath::parse)
                     && ev.drv.drvs.lock().contains_key(&d)
                 {
@@ -220,15 +226,111 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
             e
         })?;
     }
+    realise_closure(ev, &p, pos)?;
     Ok(p)
 }
 
-/// Import from derivation (primops.cc:realiseContext): builds the
-/// derivations whose outputs a path names, all of one path in one request.
-/// Only the demand path waits. A helper gives up its cell, after it posted
-/// the builds when it is certain (`parallel::await_build`). A realised
-/// output is no observation of the tracing cache
-/// ([`trace::Trace::realised`]).
+/// Copies the paths that a read of `path` reaches through the links of a
+/// copied output (`build::outputs`).
+pub fn realise_closure(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResult<()> {
+    if !ev.realise.reads_pulled() {
+        return Ok(());
+    }
+    let mut at = path.to_vec();
+    // one round per store path the links lead into
+    for _ in 0..16 {
+        let Some((Ok(sp), _)) = to_store_path(&at) else {
+            break;
+        };
+        if ev.realise.pulled(&sp).is_none() {
+            if ev.known.at(&sp).is_some() || !ev.realise.in_a_pulled_closure(&sp) {
+                break;
+            }
+            pull_path(ev, &sp, pos)?;
+        }
+        let to = store_hooks::resolve_links(ev, &at, Follow::Full, pos)?;
+        if to == at {
+            break;
+        }
+        at = to;
+    }
+    Ok(())
+}
+
+/// eval.cc:resolveExprPath under a copied output: `import` follows a link in
+/// the last component, which the kernel does for a path in a real store.
+pub fn import_target(ev: &mut Evaluator, path: Vec<u8>, pos: Pos) -> EvalResult<Vec<u8>> {
+    if !ev.realise.reads_pulled() {
+        return Ok(path);
+    }
+    realise_closure(ev, &path, pos)?;
+    let mut p = path;
+    for _ in 0..1024 {
+        let copied =
+            matches!(to_store_path(&p), Some((Ok(sp), _)) if ev.realise.pulled(&sp).is_some());
+        let target = match store_hooks::locate(ev, &p) {
+            Some(at) if copied => at.read_link(),
+            _ => None,
+        };
+        let Some(target) = target else {
+            break;
+        };
+        let mut next = match target.starts_with(b"/") {
+            true => Vec::new(),
+            false => dir_of(&p).to_vec(),
+        };
+        next.push(b'/');
+        next.extend_from_slice(&target);
+        p = canon_path(&next);
+    }
+    Ok(p)
+}
+
+/// Copies `sp`, a reference of a copied output, into the outputs cache
+/// unless it is in the local store. Only the demand path waits.
+fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
+    if fs::symlink_metadata(sp.on_disk()).is_ok() {
+        // still in a realised closure, which pure evaluation may read
+        add_realised(ev, sp.clone());
+        return Ok(());
+    }
+    let pulled = match (ev.realise.pulled(sp)).or_else(|| outputs::get(sp)) {
+        Some(p) => p,
+        None => {
+            let paths = slice::from_ref(sp);
+            if let Some(certain) = parallel::await_build(ev) {
+                if certain {
+                    ev.realise.post(paths, || realise::opener(ev));
+                }
+                return Err(Error::boxed(ErrorKind::Cancelled, "cancelled", Pos::NONE));
+            }
+            match ev.realise.wait(paths, || realise::opener(ev)).remove(0) {
+                Verdict::Built => match ev.realise.pulled(sp) {
+                    Some(p) => p,
+                    // it reached the local store meanwhile
+                    None => {
+                        add_realised(ev, sp.clone());
+                        return Ok(());
+                    }
+                },
+                Verdict::Failed(why) | Verdict::Unreachable(why) => bail!(
+                    ErrorKind::Unsupported,
+                    pos,
+                    "'{sp}' is referenced by an output that was read from its builder, and it cannot be copied from there: {why}"
+                ),
+            }
+        }
+    };
+    ev.realise.note_pulled(sp.clone(), pulled.clone());
+    ev.trace().realised(sp.to_full_string().as_bytes());
+    ev.trace().realised(&sys::path_to_internal(&pulled.root));
+    ev.known.add_pulled(sp.clone(), pulled);
+    Ok(())
+}
+
+/// primops.cc:realiseContext: builds the outputs a path names, in one
+/// request. Only the demand path waits. A certain helper posts the builds
+/// and gives up its cell (`parallel::await_build`).
 fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> EvalResult<()> {
     let (allow, trace) = config::import_from_derivation(ev.session());
     let shown = |(drv, output): &(&[u8], &[u8])| format!("{}^{}", lossy(drv), lossy(output));
@@ -323,6 +425,7 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
         match pulled {
             Some(p) => {
                 ev.trace().realised(&sys::path_to_internal(&p.root));
+                ev.realise.note_pulled(out.clone(), p.clone());
                 ev.known.add_pulled(out, p);
             }
             None => add_realised(ev, out),

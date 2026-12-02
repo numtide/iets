@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use e2e::classic::{Checks, Farm, show};
-use e2e::{Store, stderr, stdout};
+use e2e::{Store, ok, stderr, stdout};
 
 /// A derivation named `NAME` whose builder runs `SCRIPT`. A script must end
 /// in a shell builtin: bash execs a last program, which closes its output
@@ -119,8 +119,8 @@ fn a_failed_build_fails_the_evaluation() {
     assert!(err.contains(reason), "{err}");
 }
 
-/// `--builder` names where an import builds, and a place that does not
-/// share this machine's store is refused before anything is built there.
+/// An unreachable `--builder` is an unsupported import, which classic mode
+/// hands to the real nix.
 #[test]
 fn eval_takes_a_builder() {
     let s = store!();
@@ -136,13 +136,6 @@ fn eval_takes_a_builder() {
     let err = stderr(&o);
     assert_eq!(o.status.code(), Some(3), "{err}");
     assert!(err.contains("/nonexistent/socket"), "{err}");
-
-    // refused before anything is built there: it cannot tell what an output
-    // references
-    let o = eval(&s, &["--builder", "grpc://nowhere.invalid:1", "import.nix"]);
-    let err = stderr(&o);
-    assert_eq!(o.status.code(), Some(3), "{err}");
-    assert!(err.contains("does not tell the references"), "{err}");
 
     let url = format!("unix://{}", s.socket().display());
     let o = eval(&s, &["--builder", &url, "import.nix"]);
@@ -321,11 +314,22 @@ fn an_output_of_another_store_is_read_from_the_cache() {
         r#"let
   drv = import ./drv.nix;
   dep = drv "dep" "echo dep > $out";
-  out = drv "far" "mkdir $out; echo ${dep} > $out/refs; echo '{ a = 6 * 7; }' > $out/default.nix; ln -s default.nix $out/link.nix; true";
+  # three paths of the closure: one a file names, one a link leads to, and
+  # one nothing reads
+  named = drv "named.nix" "echo 5 > $out";
+  target = drv "target.nix" "echo 7 > $out";
+  unread = drv "unread" "echo unread > $out";
+  # a directory behind a link: a file in it keeps the path it was named by
+  tree = drv "tree" "mkdir $out; echo 'baseNameOf (toString ./.)' > $out/base.nix";
+  out = drv "far" "mkdir $out; echo ${dep} ${unread} > $out/refs; echo '{ a = 6 * 7; }' > $out/default.nix; ln -s default.nix $out/link.nix; echo 'import ${named}' > $out/names.nix; ln -s ${target} $out/leads.nix; ln -s ${tree} $out/dir; true";
 in {
   path = out.outPath;
   value = (import out).a;
   linked = (import "${out}/link.nix").a;
+  named = import "${out}/names.nix";
+  led = import "${out}/leads.nix";
+  base = import "${out}/dir/base.nix";
+  through = builtins.readFile "${out}/dir/base.nix";
   dir = builtins.attrNames (builtins.readDir out);
   refs = builtins.attrNames (builtins.getContext (builtins.readFile "${out}/refs"));
 }
@@ -344,24 +348,40 @@ in {
     let v: serde_json::Value = serde_json::from_slice(&cold.stdout).unwrap();
     assert_eq!(v["value"], 42);
     assert_eq!(v["linked"], 42);
-    assert_eq!(
-        v["dir"],
-        serde_json::json!(["default.nix", "link.nix", "refs"])
-    );
+    assert_eq!(v["named"], 5);
+    assert_eq!(v["led"], 7);
+    // the path keeps its text through the link, as with the kernel
+    assert_eq!(v["base"], "dir");
+    assert_eq!(v["through"], "baseNameOf (toString ./.)\n");
+    let dir = [
+        "default.nix",
+        "dir",
+        "leads.nix",
+        "link.nix",
+        "names.nix",
+        "refs",
+    ];
+    assert_eq!(v["dir"], serde_json::json!(dir));
     let refs = v["refs"].as_array().unwrap();
-    assert_eq!(refs.len(), 1, "{refs:?}");
-    assert!(refs[0].as_str().unwrap().ends_with("-dep"), "{refs:?}");
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    let named = |n: &str| refs.iter().any(|r| r.as_str().unwrap().ends_with(n));
+    assert!(named("-dep") && named("-unread"), "{refs:?}");
     let out = v["path"].as_str().unwrap();
     assert!(!Path::new(out).exists(), "the output stays on the builder");
     assert!(b.real(out).exists());
     let cached = s.dir().join("cache/iets/outputs");
     let entries = e2e::ls(&cached);
     let entries: Vec<_> = entries.iter().filter(|n| n.len() == 64).collect();
-    assert_eq!(
-        entries.len(),
-        1,
-        "one entry: dep is not read, so not copied"
-    );
+    let n = entries.len();
+    assert_eq!(n, 4, "the output and the three paths that were read");
+
+    // the real nix gives the same value
+    let real = ok(s
+        .nix("nix-instantiate")
+        .args(["--eval", "--strict", "--json", "--read-write-mode"])
+        .arg("far.nix"));
+    let real: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
+    assert_eq!(v, real);
 
     let again = run(&["--no-tracing-cache"]);
     assert_eq!(again.stdout, cold.stdout, "{}", stderr(&again));
@@ -378,6 +398,47 @@ in {
     let hit = run(&["--timings"]);
     assert_eq!(hit.stdout, cold.stdout);
     assert!(stderr(&hit).contains("cache: hit"), "{}", stderr(&hit));
+}
+
+/// A pure evaluation reads the closure of a copied output, also where the
+/// local store has part of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pure_evaluation_reads_the_closure_of_a_copied_output() {
+    let s = store!();
+    let b = s.builder("purefar", &[]);
+    s.write(
+        "pure/drv.nix",
+        &DRV.replace("  PATH = (import ./pkgs/env.nix).path;\n", ""),
+    );
+    s.write(
+        "pure/dep.nix",
+        r#"import ./drv.nix "pdep.nix" "echo 5 > $out""#,
+    );
+    s.write(
+        "pure/far.nix",
+        r#"let
+  drv = import ./drv.nix;
+  out = drv "pout.nix" "echo 'import ${import ./dep.nix}' > $out";
+in import out
+"#,
+    );
+    let run = || {
+        let args = ["--builder", &b.url(), "--pure-eval", "--no-tracing-cache"];
+        eval(&s, &[args.as_slice(), &["pure/far.nix"]].concat())
+    };
+    // the dependency only on the builder
+    let o = run();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "5");
+
+    // and in the local store too
+    let dep = ok(s.nix("nix-build").args(["--no-out-link", "pure/dep.nix"]));
+    assert!(Path::new(stdout(&dep).trim()).exists());
+    fs::remove_dir_all(s.dir().join("cache/iets/outputs")).unwrap();
+    let o = run();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "5");
 }
 
 /// The same over `ssh-ng://`, with an `ssh` that runs a daemon on stdio.

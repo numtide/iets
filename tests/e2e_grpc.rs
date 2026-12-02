@@ -299,6 +299,45 @@ fn the_same_verdicts_as_the_worker_protocol() {
     assert!(gerr.contains("building fb-chain"), "{gerr}");
 }
 
+/// An import builds on the farm and is read from the outputs cache.
+#[test]
+fn an_import_builds_on_the_farm() {
+    let Some(g) = start() else { return };
+    let s = &g.s;
+    // the scripts end in a builtin (tests/e2e_ifd.rs says why)
+    s.write(
+        "ifd.nix",
+        r#"let
+  drv = name: script: derivation {
+    inherit name;
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    PATH = (import ./pkgs/env.nix).path;
+    args = [ "-c" "echo building ${name} @NONCE@; ${script}" ];
+  };
+  dep = drv "grpc-dep" "echo dep > $out";
+  out = drv "grpc-far" "mkdir $out; echo ${dep} > $out/refs; echo '{ a = 6 * 7; }' > $out/default.nix";
+in {
+  path = out.outPath;
+  value = (import out).a;
+  refs = builtins.attrNames (builtins.getContext (builtins.readFile "${out}/refs"));
+}
+"#,
+    );
+    let o = (s.iets().args(["eval", "--builder", &g.url]))
+        .args(["--json", "--strict", "--no-tracing-cache", "ifd.nix"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}\n{}", stderr(&o), g.log());
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["value"], 42);
+    let refs = v["refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert!(refs[0].as_str().unwrap().ends_with("-grpc-dep"), "{refs:?}");
+    let out = v["path"].as_str().unwrap();
+    assert!(!fs::exists(out).unwrap(), "the output stays on the farm");
+}
+
 #[test]
 fn a_multi_root_build_names_every_attribute() {
     let Some(g) = start() else { return };

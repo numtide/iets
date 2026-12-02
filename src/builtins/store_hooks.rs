@@ -53,16 +53,34 @@ use crate::treestore::{self, StoredTree};
 /// hash of exactly those bytes. A copied output reads its copy
 /// (`crate::build::outputs`). `None` for any other path.
 pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
+    let (at, copied) = locate_in(ev, path)?;
+    // follow the links above the entry, which can lead out of the copy and
+    // which no kernel follows for us
+    if copied
+        && let Ok(to) = resolve_links(ev, path, Follow::Ancestors, Pos::NONE)
+        && to != path
+    {
+        return Some(locate_in(ev, &to).map_or_else(|| fs_path(&to), |(at, _)| at));
+    }
+    Some(at)
+}
+
+/// [`locate`] without following links, and whether the path is under a
+/// copied output.
+fn locate_in(ev: &Evaluator, path: &[u8]) -> Option<(SrcPath, bool)> {
     let (base, sub) = split_store_path(path)?;
     let sub = sub.strip_prefix(b"/").unwrap_or(sub);
     let base = from_utf8(base).ok()?;
     let sp = StorePath::from_base_name(base).ok()?;
-    let at = match ev.known.at(&sp) {
+    let (at, copied) = match ev.known.at(&sp) {
         Some(at) => at,
-        None if base.ends_with(".drv") => SrcPath {
-            src: Src::Mem(ev.drv.aterm(&sp)?),
-            rel: Vec::new(),
-        },
+        None if base.ends_with(".drv") => (
+            SrcPath {
+                src: Src::Mem(ev.drv.aterm(&sp)?),
+                rel: Vec::new(),
+            },
+            false,
+        ),
         None => return None,
     };
     // a vanished entry falls back to the store, which a build has usually filled by then
@@ -71,7 +89,7 @@ pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
     {
         return None;
     }
-    Some(at.join(sub))
+    Some((at.join(sub), copied))
 }
 
 /// [`locate`], else `path` itself on the real file system.
@@ -193,8 +211,9 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
         if !allowed(ev, &res) {
             continue;
         }
-        let target = match locate(ev, &res) {
-            Some(at) => at.read_link(),
+        // the links above the last component are resolved already
+        let target = match locate_in(ev, &res) {
+            Some((at, _)) => at.read_link(),
             None if ev.pure() => ev.trace().read_link(&res).map_err(|e| {
                 Error::boxed(
                     ErrorKind::Io,

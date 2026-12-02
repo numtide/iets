@@ -453,12 +453,11 @@ with `--option` does not reach it. stderr shows iets's build lines.
 These fall back when an output is missing:
 
 - read-only `nix-instantiate --eval`, where Nix refuses the import;
-- a `grpc://` builder, which does not tell the references of an output;
 - a derivation whose output path is not known before the build;
 - a builder that cannot be reached.
 
-With an `ssh-ng://` builder, iets reads a copy of the output in its own
-cache (`docs/reference/divergences.md`).
+With an `ssh-ng://` or `grpc://` builder, iets reads a copy of the output in
+its own cache (`docs/reference/divergences.md`).
 
 ## Fallback rules
 

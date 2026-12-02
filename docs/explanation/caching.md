@@ -435,9 +435,9 @@ it itself. Different inputs still download in parallel.
 ## The outputs store: an import from a builder with its own store
 
 With the local daemon, an imported output is in `/nix/store`. A builder
-with a store of its own, such as `ssh-ng://`, keeps it there, so iets
-copies it into `~/.cache/iets/outputs` and reads the copy. No local store
-or daemon is needed.
+with a store of its own, such as `ssh-ng://` or `grpc://`, keeps it there,
+so iets copies it into `~/.cache/iets/outputs` and reads the copy. No local
+store or daemon is needed.
 
 An entry is a directory named by the sha256 of the output's base name. It
 holds the output, and `refs`, its references as the builder registered them.
@@ -450,9 +450,9 @@ its derivation, not its bytes. An entry is trusted as far as the builder
 that sent it, as Nix trusts a build machine. Later runs reuse it. Remove its
 directory to drop it, or let the TTL sweep take it.
 
-Only the output is copied, not its closure. A read that leaves it for
-another store path fails, unless the same evaluation realised that path
-too.
+The rest of the closure is copied on first read, through a symlink or a
+path a file names. Only paths in the builder's references are copied, so a
+missing store path is still an error.
 
 A tracing-cache entry does not depend on this store.
 

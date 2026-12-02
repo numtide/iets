@@ -865,16 +865,18 @@ pub fn tree_fingerprint(
     root: &Path,
     accepted: Option<&HashSet<PathBuf>>,
 ) -> io::Result<(Digest32, Digest32)> {
-    tree_fingerprint_with(root, &mut |p| accepts(accepted, p))
+    tree_fingerprint_with(root, &mut |p| accepts(accepted, p), true)
 }
 
 fn tree_fingerprint_with(
     root: &Path,
     accept: &mut dyn FnMut(&Path) -> bool,
+    hash_names: bool,
 ) -> io::Result<(Digest32, Digest32)> {
     let mut stat_h = Sha256::new();
     let mut seen_h = Sha256::new();
-    walk_fp(root, &mut Vec::new(), accept, &mut stat_h, &mut seen_h, 0)?;
+    let mut names = hash_names.then_some(&mut seen_h);
+    walk_fp(root, &mut Vec::new(), accept, &mut stat_h, &mut names, 0)?;
     Ok((stat_h.finalize().into(), seen_h.finalize().into()))
 }
 
@@ -883,7 +885,7 @@ fn walk_fp(
     rel: &mut Vec<u8>,
     accept: &mut dyn FnMut(&Path) -> bool,
     stat_h: &mut Sha256,
-    seen_h: &mut Sha256,
+    seen_h: &mut Option<&mut Sha256>,
     depth: usize,
 ) -> io::Result<()> {
     if depth > 64 {
@@ -901,7 +903,9 @@ fn walk_fp(
             child.push(OsStr::from_bytes(&name));
             rel.push(b'/');
             rel.extend_from_slice(&name);
-            hash_tree_entry(seen_h, rel, ekind);
+            if let Some(seen) = seen_h {
+                hash_tree_entry(seen, rel, ekind);
+            }
             if accept(&child) {
                 walk_fp(&child, rel, accept, stat_h, seen_h, depth + 1)?;
             }

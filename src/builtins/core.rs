@@ -201,11 +201,15 @@ fn say(ev: &mut Evaluator, line: String) {
 
 fn trace(ev: &mut Evaluator, args: &[Word], _pos: Pos) -> EvalResult<Word> {
     let w = ev.force(args[0])?;
-    let msg = match w.view() {
-        Value::String(s) => String::from_utf8_lossy(s.bytes).into_owned(),
-        _ => print::show_value_short(ev, w),
+    let line = match w.view() {
+        Value::String(s) => format!("trace: {}", String::from_utf8_lossy(s.bytes)),
+        _ => {
+            let mut out = Vec::new();
+            print::print_trace(ev, w, args[0], &mut out)?;
+            format!("trace: {}", String::from_utf8_lossy(&out))
+        }
     };
-    say(ev, format!("trace: {msg}"));
+    say(ev, line);
     ev.force(args[1])
 }
 

@@ -335,26 +335,43 @@ may succeed in parallel. This is listed in
 
 ### Builds during evaluation
 
-Only the demand path waits for an import-from-derivation build. A helper
-that needs one gives up its cell, as for `trace`.
+An import from derivation needs a build before the evaluation can go on.
+Only the demand path waits for that build. A helper hands the build to a
+build thread, leaves the cell unevaluated and takes its next cell. The
+builds of a whole list therefore run at the same time, while Nix builds
+them one after the other. When a build is done, the cell that needed it is
+queued again, so imports inside the imported file start building before the
+demand path gets there.
 
-A fiber is *certain* when it computes only what the sequential run computes
-too: the demand path, or a helper on a fan-out from a certain fiber whose
-consumer forces every cell (a deep force, or the string coercion of a list
-or a derivation's attributes). A certain helper posts the build and moves on
-to its next cell, so the builds of a range run at once. The list builtins
-are a guess (`filter`, and `any` and `all` stop early), so their helpers
-post nothing.
+A build is a visible side effect, so a helper may start only builds that a
+single-threaded run would also start. Helpers work ahead: they evaluate
+elements of a list or attribute set before the demand path reaches them.
+Whether an element is needed depends on who asked for the list:
 
-A certain helper can still start a build the run never reaches, when an
-earlier cell fails, with or without a `tryEval`. Such a build prints
-nothing: the renderer holds a build's lines until the demand path waits for
-it (`Renderer::park`).
+- A deep force (`--strict`, `--json`) and the string coercion of a list or
+  of a derivation's attributes evaluate every element. A helper working
+  for one of them may start builds.
+- `any` and `all` stop at the first match, and `filter` may skip the
+  element itself. A helper working for one of them leaves the import to
+  the demand path.
 
-`build::realise` opens up to eight connections, all on one renderer. They
-split `max-jobs` between them: with 16 jobs each takes two builds at a
-time, and with one job there is one connection. What the demand path waits
-for is taken first.
+The rule applies all the way up: a helper may start builds only if the work
+that created it was itself certain to be needed. The code calls such a
+helper *certain*.
+
+A certain helper can still start a build the run turns out to skip, when an
+earlier cell fails, with or without `tryEval`. The renderer holds back the
+output of every build until the demand path waits for it
+(`Renderer::park`), so such a build stays silent.
+
+`build::realise` runs the builds on up to eight connections to the builder,
+which share one renderer. Together they run at most `max-jobs` builds. With
+`max-jobs = 16`, each connection runs two builds at a time. With
+`max-jobs = 1` there is one connection, and imports build one at a time, as
+in Nix. A build the demand path waits for goes before the others in the
+queue.
+
+
 
 ### Deadlocks
 

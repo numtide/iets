@@ -1,9 +1,7 @@
 #!/usr/bin/env nu
-# Usage: bench/ifd.nu [workload...]   (default: every one in bench/workloads/ifd)
-# Times import-from-derivation workloads on the local daemon, for
-# nix-instantiate and for iets at 1 and 4 workers. Every run is cold: a nonce
-# goes into each derivation. JOBS is max-jobs for both (default 8), RUNS the
-# runs per cell (default 3), IETS the binary (default ./target/release/iets).
+# Usage: bench/ifd.nu [workload...]   (default: all of bench/workloads/ifd)
+# Times nix-instantiate and iets (1 and 4 workers) on the local daemon.
+# Env: JOBS = max-jobs (8), RUNS = runs per cell (3), IETS = the binary.
 
 use ../scripts/lib.nu [require-real-nix]
 

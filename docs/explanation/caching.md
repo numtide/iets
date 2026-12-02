@@ -432,29 +432,35 @@ process that needs the same tree prints one line, blocks, and then reads the
 entry the first one stored. If the first fetch failed, the second downloads
 it itself. Different inputs still download in parallel.
 
-## The outputs store: an import from a builder with its own store
+## The outputs cache: imports from a remote builder
 
-With the local daemon, an imported output is in `/nix/store`. A builder
-with a store of its own, such as `ssh-ng://` or `grpc://`, keeps it there,
-so iets copies it into `~/.cache/iets/outputs` and reads the copy. No local
-store or daemon is needed.
+An import from derivation reads a build output during evaluation. When the
+local daemon builds it, the output is in `/nix/store` and iets reads it
+there.
 
-An entry is a directory named by the sha256 of the output's base name. It
-holds the output, and `refs`, its references as the builder registered them.
-They are the string context of what the evaluation reads, so they must come
-from the builder. `refs` is written last, before the entry is renamed into
-place.
+A remote builder (`ssh-ng://`, `grpc://`) builds into its own store. iets
+copies the output from the builder into `~/.cache/iets/outputs` and reads
+that copy, so the machine that evaluates can do without a Nix store and a
+daemon. Nix copies the output into its own store.
 
-**An entry does not verify itself.** An input-addressed output is named by
-its derivation, not its bytes. An entry is trusted as far as the builder
-that sent it, as Nix trusts a build machine. Later runs reuse it. Remove its
-directory to drop it, or let the TTL sweep take it.
+Each output is one directory. Its name is the sha256 of the output's base
+name. It contains the output and `refs`, the store paths the output
+references, as registered on the builder. `refs` is the string context of
+everything the evaluation reads from the output. A wrong list would change
+derivation hashes, so iets always takes it from the builder. An entry is
+renamed into place once it is complete.
 
-The rest of the closure is copied on first read, through a symlink or a
-path a file names. Only paths in the builder's references are copied, so a
-missing store path is still an error.
+**iets cannot verify an entry.** The store path of an input-addressed
+output is derived from its derivation, so the contents have no hash to
+check. iets trusts the builder that sent the output, as Nix trusts a build
+machine. Later runs reuse an entry. It stays until you delete its directory
+or the TTL sweep removes it.
 
-A tracing-cache entry does not depend on this store.
+iets copies the rest of the closure lazily. When the evaluation reads a
+store path listed in `refs`, iets copies that path from the builder.
+Reading any other store path that is missing on this machine is an error.
+
+A tracing-cache entry is independent of the outputs cache.
 
 ## The roots store: GC roots iets owns
 
@@ -520,6 +526,6 @@ The input store holds trees whose content address is a flake `narHash`. It
 doesn't hold a substitutable-but-absent `/nix/store` path: `builtins.storePath`
 hands such a path to the daemon, which substitutes it before any read, and
 an import from derivation reads the output from `/nix/store` or from the
-outputs store. `git` inputs are cloned into `git/` in the cache
+outputs cache. `git` inputs are cloned into `git/` in the cache
 directory. The NAR hash of a source tree has no store of its own,
 because the tracing cache's tree observation already holds it.

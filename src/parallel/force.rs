@@ -413,11 +413,9 @@ pub fn journal(ev: &mut Evaluator) -> bool {
     }
 }
 
-/// An import from derivation needs a build. `None` on the demand path,
-/// which waits for it. A helper gives up its cell, as for `journal`, and
-/// gets whether it is certain: then it posts the build, notes it in
-/// `Ctx::awaited` and goes on with its next cell (`resume`). An uncertain
-/// helper posts nothing.
+/// An import needs a build. `None` on the demand path, which waits. A
+/// helper gives up its cell, as for `journal`, and gets whether it is
+/// certain and so posts the build.
 pub fn await_build(ev: &mut Evaluator) -> Option<bool> {
     if !journal(ev) {
         return None;
@@ -636,10 +634,9 @@ pub fn fanout_range(ev: &Evaluator, kind: u8, obj: Word, lo: usize, hi: usize, b
     }
 }
 
-/// Queues a task again whose cells were given up for builds that now have
-/// a verdict. A push wakes no helper while the pushing worker could run the
-/// task itself (`Runtime::notify`), and the demand path is about to block
-/// on a build.
+/// Queues a task again whose builds have a verdict. Wakes every helper:
+/// a push alone wakes none (`Runtime::notify`), and the demand path is
+/// about to block.
 pub fn resubmit(ev: &Evaluator, t: Task) {
     if !ev.par.on {
         return;

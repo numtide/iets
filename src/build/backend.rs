@@ -165,7 +165,7 @@ pub trait Backend {
     /// an evaluation reads from it (primops.cc:prim_readFile).
     fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
         Err(Error::Unsupported(format!(
-            "this builder does not tell the references of '{store_path}'"
+            "this builder cannot report the references of '{store_path}'"
         )))
     }
 

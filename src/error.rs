@@ -34,10 +34,8 @@ pub enum Error {
     Config(String),
     /// Another error and the fix for it, which the record shows as `hint`.
     Hint(Box<Error>, String),
-    /// Another error that leaves the connection to the builder good: it
-    /// happened on this machine before the builder was asked anything, such
-    /// as a source that cannot be dumped, or it is the builder's answer, such
-    /// as a path it does not have.
+    /// An error that leaves the builder connection good: it happened
+    /// before the builder was asked, or it is the builder's answer.
     Local(Box<Error>),
 }
 

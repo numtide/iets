@@ -178,11 +178,9 @@ pub struct Renderer {
     /// Derivations that already got a full verdict block, so the op's own
     /// result does not print the log a second time.
     verdicted: HashSet<String>,
-    /// Derivations the running build ops report a verdict for themselves, and
-    /// how many ops own each: two connections can build the same derivation
-    /// for two of its outputs. The end of their activity says nothing: a
-    /// build hook ends two activities for one build, and only the op's result
-    /// knows whether it succeeded.
+    /// Derivations whose verdict comes from a running op, and how many ops
+    /// own each. The end of their activity is ignored: a build hook ends
+    /// two activities for one build.
     owned: HashMap<String, usize>,
     /// Builds whose activity ended with no failure known yet. The daemon names
     /// a failed dependency only afterwards, so a verdict waits here until the
@@ -289,9 +287,8 @@ impl Renderer {
         }
     }
 
-    /// Prints what `drv` held back, and the rest as it comes, and so for
-    /// the dependencies parked with it. The reports that go with it are the
-    /// caller's to run.
+    /// Prints what `drv` and the dependencies parked with it held back, and
+    /// what they print from now on. The caller runs the returned reports.
     pub fn claim(&mut self, drv: &str) -> Vec<Deferred> {
         let mut calls = Vec::new();
         let mut todo = vec![drv.to_string()];
@@ -476,10 +473,9 @@ impl Renderer {
         self.unfinished.extend(drvs);
     }
 
-    /// The derivations a starting build op reports verdicts for. Several
-    /// connections can each have an op running. An op someone waits for may
-    /// need the dependencies parked so far, so they are claimed: the reports
-    /// that go with them are the caller's to run.
+    /// A build op starts and reports the verdicts of `drvs`. If someone
+    /// waits for it, the dependencies parked so far are claimed, and the
+    /// caller runs their reports.
     pub fn owns(&mut self, drvs: impl IntoIterator<Item = String>) -> Vec<Deferred> {
         let mut claimed = false;
         for d in drvs {
@@ -1191,7 +1187,7 @@ pub(super) mod tests {
 
     /// A parked build prints and counts nothing until it is claimed.
     #[test]
-    fn a_parked_build_speaks_when_it_is_claimed() {
+    fn a_parked_build_prints_when_it_is_claimed() {
         let other = |kind| BuildEvent::new("b", "/nix/store/b.drv", kind, Duration::ZERO);
         let (mut r, s) = ci(false);
         r.park([
@@ -1270,7 +1266,6 @@ pub(super) mod tests {
         assert!(r.owned.is_empty());
     }
 
-    /// A parked build that stopped counts once it is claimed.
     #[test]
     fn a_parked_stop_counts_when_it_is_claimed() {
         let (mut r, s) = ci(false);

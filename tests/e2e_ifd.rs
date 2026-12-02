@@ -12,10 +12,9 @@ use std::process::Output;
 use e2e::classic::{Checks, Farm, show};
 use e2e::{Store, ok, stderr, stdout};
 
-/// A derivation named `NAME` whose builder runs `SCRIPT`. A script must end
-/// in a shell builtin: bash execs a last program, which closes its output
-/// before it exits, and the daemon then kills the builder (signal 9, about
-/// one run in a hundred).
+/// A derivation named `NAME` whose builder runs `SCRIPT`. End a script in
+/// a shell builtin: bash execs a last program, and the daemon then kills
+/// the builder about one run in a hundred.
 const DRV: &str = r#"name: script: derivation {
   inherit name;
   system = "@SYSTEM@";
@@ -27,6 +26,14 @@ const DRV: &str = r#"name: script: derivation {
 
 fn eval(s: &Store, args: &[&str]) -> Output {
     s.iets().arg("eval").args(args).output().unwrap()
+}
+
+/// [`eval`] with four workers and no cache, so helpers reach the imports.
+fn eval4(s: &Store, args: &[&str]) -> Output {
+    eval(
+        s,
+        &[&["--workers", "4", "--no-tracing-cache"], args].concat(),
+    )
 }
 
 /// The stdout of a run that must succeed.
@@ -51,7 +58,7 @@ fn pure_fixture(s: &Store) {
 }
 
 /// Every reader builds what it reads, at any worker count, and the context
-/// of a read names the references of the output.
+/// of a read lists the references of the output.
 #[test]
 fn every_reader_builds() {
     let s = store!();
@@ -128,12 +135,10 @@ fn eval_takes_a_builder() {
     assert_eq!(out(eval(&s, &["--builder", &url, "import.nix"])), "3");
 }
 
-/// Without the tracing cache the ATerm is not kept. An import renders the
-/// ones it uploads from the attrs again, with what each `__toString` gave
-/// the first time: it does not run again, so its `trace` prints once per
-/// derivation, as in Nix. Structured attrs, `__json`, which goes to no `env`
-/// entry, and a dependency made by the same evaluation go up too. A `.drv`
-/// this run made reads from the attrs it was made of.
+/// Without the tracing cache an import renders the ATerms it uploads from
+/// the attrs. A `__toString` does not run again, so its `trace` prints
+/// once. Covers structured attrs, `__json`, a dependency and a `.drv`
+/// read back.
 #[test]
 fn an_import_renders_the_aterms_it_uploads() {
     let s = store!();
@@ -223,7 +228,6 @@ fn an_import_is_not_built_when_told_not_to() {
     assert_eq!(out(eval(&s, &ro)), "5");
 }
 
-/// A cache hit needs no output.
 #[test]
 fn a_cache_hit_needs_no_output() {
     let s = store!();
@@ -322,12 +326,12 @@ fn an_output_of_another_store_is_read_from_the_cache() {
         r#"let
   drv = import ./drv.nix;
   dep = drv "dep" "echo dep > $out";
-  # three paths of the closure: one a file names, one a link leads to, and
+  # three paths of the closure: one a file imports, one a link leads to, and
   # one nothing reads
   named = drv "named.nix" "echo 5 > $out";
   target = drv "target.nix" "echo 7 > $out";
   unread = drv "unread" "echo unread > $out";
-  # a directory behind a link: a file in it keeps the path it was named by
+  # a directory behind a link: a file in it keeps the path it was imported by
   tree = drv "tree" "mkdir $out; echo 'baseNameOf (toString ./.)' > $out/base.nix";
   out = drv "far" "mkdir $out; echo ${dep} ${unread} > $out/refs; echo '{ a = 6 * 7; }' > $out/default.nix; ln -s default.nix $out/link.nix; echo 'import ${named}' > $out/names.nix; ln -s ${target} $out/leads.nix; ln -s ${tree} $out/dir; true";
 in {
@@ -705,8 +709,8 @@ fn the_build_of_an_import_gets_the_commands_settings() {
     assert!(why.contains("max-jobs"), "{line}\n{}", stderr(&o));
 }
 
-/// Two packages named by an import. `@TAG@` keeps each command's imports
-/// apart.
+/// Two packages whose names come from an import. `@TAG@` keeps each
+/// command's imports apart.
 const NAMED: &str = r#"let
   drv = import ./drv.nix;
   word = w: import (drv "word-${w}.nix" "echo '\"${w}\"' > $out");
@@ -842,11 +846,8 @@ fn builds_behind_a_certain_fan_out_run_at_once() {
         r#"builtins.concatStringsSep " " (map (i: import ./timed.nix (i + 8)) (builtins.genList (i: i) 8))"#,
     );
     for args in [&["--strict", "deep.nix"][..], &["--raw", "coerce.nix"]] {
-        let common = ["--workers", "4", "--no-tracing-cache"];
-        let o = eval(&s, &[common.as_slice(), args].concat());
-        assert!(o.status.success(), "{args:?}: {}", stderr(&o));
-        let ran = intervals(&stdout(&o));
-        assert_eq!(ran.len(), 8, "{args:?}: {}", stdout(&o));
+        let ran = intervals(&out(eval4(&s, args)));
+        assert_eq!(ran.len(), 8, "{args:?}");
         let overlaps = ran.windows(2).filter(|w| w[1].0 < w[0].1).count();
         assert!(overlaps > 0, "{args:?}: no two builds overlap: {ran:?}");
     }
@@ -870,27 +871,11 @@ in
 builtins.genList one 4
 "#,
     );
-    let o = eval(
-        &s,
-        &[
-            "--workers",
-            "4",
-            "--no-tracing-cache",
-            "--strict",
-            "nested.nix",
-        ],
-    );
-    assert!(o.status.success(), "{}", stderr(&o));
-    let mut ran = intervals(&stdout(&o));
+    let mut ran = intervals(&out(eval4(&s, &["--strict", "nested.nix"])));
     ran.dedup();
     // the demand path waits for the first element while the others are read
     let meanwhile = ran.iter().filter(|r| r.0 < ran[0].1).count();
-    assert_eq!(
-        meanwhile,
-        5,
-        "builds waited for the demand path: {ran:?}\n{}",
-        stderr(&o)
-    );
+    assert_eq!(meanwhile, 5, "builds waited for the demand path: {ran:?}");
 }
 
 /// The first element throws after a slow build, so helpers start builds
@@ -908,7 +893,7 @@ fn a_build_nobody_asked_for_says_nothing() {
 in (builtins.tryEval (builtins.deepSeq ([ first ] ++ builtins.genList bad 8) 1)).success
 "#,
     );
-    let o = eval(&s, &["--workers", "4", "--no-tracing-cache", "unasked.nix"]);
+    let o = eval4(&s, &["unasked.nix"]);
     let err = stderr(&o);
     assert!(o.status.success(), "{err}");
     assert_eq!(stdout(&o), "false");
@@ -929,7 +914,7 @@ builtins.any (x: x) ([ true ] ++ builtins.genList (i: import (drv "g${toString i
 "#,
     );
     for _ in 0..3 {
-        let o = eval(&s, &["--workers", "4", "--no-tracing-cache", "any.nix"]);
+        let o = eval4(&s, &["any.nix"]);
         let err = stderr(&o);
         assert!(o.status.success(), "{err}");
         assert_eq!(stdout(&o), "true");

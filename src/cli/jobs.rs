@@ -151,7 +151,6 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
                 ));
             }
             "--eval-store" => j.eval_store = next(),
-            // it caps the builds of an import from derivation
             "--max-jobs" | "-j" => {
                 let v = next();
                 if let Err(e) = config::check_value("max-jobs", &v) {

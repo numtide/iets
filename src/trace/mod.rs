@@ -392,11 +392,9 @@ impl Trace {
         })))
     }
 
-    /// Nothing seen at or below the realised output `out` is an observation:
-    /// the derivation fixes it, so a hit needs no output
-    /// (docs/explanation/caching.md). A path seen missing stays, whenever
-    /// it was read: before the build it saw the output missing, and replay
-    /// must notice that it is there.
+    /// What was seen at or below the realised output `out` is no
+    /// observation: the derivation fixes it (docs/explanation/caching.md).
+    /// A path seen missing stays, so replay notices that it is there.
     pub fn realised(&self, out: &[u8]) {
         if let Some(i) = &self.0 {
             i.realised.lock().unwrap().insert(out.to_vec());
@@ -1039,10 +1037,9 @@ mod tests {
         assert_eq!(v, vec![o1, o2]);
     }
 
-    /// A read under an output before its build saw it missing. Dropping that
-    /// would let a hit replay `false` once the output is there. It is kept
-    /// even when it is recorded after the build, as a probe running at the
-    /// same time as the build can be.
+    /// A read that saw the output missing is kept, or a hit would replay
+    /// `false`. Also when recorded after the build, as a concurrent probe
+    /// can be.
     #[test]
     fn a_read_before_the_build_stays_an_observation() {
         let out = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out";

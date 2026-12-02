@@ -109,11 +109,9 @@ pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
     !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path) || allow_closures(ev, path)
 }
 
-/// primops.cc:realiseContext's `allowClosure`, deferred until a read would
-/// be refused: most imports never leave their output. Adds the closures of
-/// the realised outputs to the allow list, and says whether `path` is on
-/// it now. One walk at a time: a read that finds the walk taken waits for
-/// it, or it would be refused a path the walk is about to add.
+/// primops.cc:realiseContext's `allowClosure`, done lazily: most imports
+/// stay inside their output. Allows the closures of the realised outputs
+/// and says whether `path` is among them. Readers wait for a running walk.
 #[cold]
 fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
     let mut closures = ev.realise.closures();

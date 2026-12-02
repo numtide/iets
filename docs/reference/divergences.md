@@ -428,32 +428,23 @@ the revision without the real nix.
 
 ## Import from derivation
 
-Every command that evaluates builds what an import needs, as Nix does,
-unless `allow-import-from-derivation` is off. iets differs in these ways:
+iets builds what an import needs and gets the same value as Nix. It
+differs in these cases:
 
-- The read-only modes do not build: `eval-jobs --no-instantiate` and
-  `--readonly-mode` make the import an error, and `nix-instantiate --eval`
-  without `--read-write-mode` falls back to the real nix.
-- The build goes to `--builder`, else the `builder` setting, else
-  nix.conf's `store`. Nix builds on its own store.
-- With a builder that has its own store (`ssh-ng://`, `grpc://`), the
-  output is copied into iets's cache, not a local store
-  (`docs/explanation/caching.md`). The rest of its closure is copied on
-  first read, where Nix copies it all at once. Error messages name the file
-  in the cache.
-- `iets build --dry-run` and `--no-build` still build imports.
-- Only outputs whose path is known before the build are supported, not
-  floating content-addressed or dynamic ones.
-- Each derivation is built with all its outputs.
-- A store directory with no daemon builds nothing, and reads what is there.
-- An `eval-jobs` worker process builds one import at a time.
-- With several workers, builds can start early and run at once. A failed
-  run, or a `tryEval` around a deep force, can start a build the
-  sequential run would not. Such a build prints nothing, except its
-  `internal-json` activity records and the lines of its dependencies
+- A floating content-addressed or dynamic derivation is an error: iets
+  needs the output path before the build.
+- iets builds through a Nix daemon or a remote builder. With neither, an
+  import whose output is missing from the store fails, where Nix builds it
+  itself.
+- With more than one worker, iets starts the builds of several imports at
+  the same time, before the evaluation reaches them. If the evaluation
+  then fails, iets may have started a build that Nix would have skipped.
+  iets hides the output of such a build
   (`docs/explanation/evaluation.md`).
-- A cache hit does not check that the built output still exists.
-- A library evaluator builds only with `EvalConfig::builds`.
+- With an `ssh-ng://` or `grpc://` builder, iets copies the output to
+  its cache (`~/.cache/iets/outputs` by default) and reads it there, where
+  Nix copies it into the local store (`docs/explanation/caching.md`). An
+  error about a file in the output shows its path in that directory.
 
 You can always `import` a `.drv` file.
 
@@ -750,8 +741,6 @@ Class 1 covers these flags:
 | `--indirect`, `--add-drv-link` | Nix does nothing with them either (`nix-build.cc`: "obsolete"; `nix-instantiate.cc`: an empty statement). |
 | `--no-gc-warning` on `nix-build`, `nix-shell` | Only `nix-instantiate` prints that warning. `nix-instantiate` implements the flag. |
 | `--no-location` | It changes `--xml` output only, and `--xml` falls back. |
-| `--readonly-mode` on `iets eval` | `iets eval` then builds no import, so it writes to no store. |
-| `-j`, `--cores`, `-k`, `-K` on `nix eval`, `nix-instantiate`, `nix derivation show`, `eval-jobs` | These commands build nothing: iets never builds during evaluation. The building commands send the four values to the daemon. |
 | `--experimental-features`, `--extra-experimental-features` | Every feature is always on (see "Experimental-feature builtins"). |
 | `--show-trace`, `--log-format bar` | iets always prints the full trace, and renders builds its own way; `docs/reference/classic.md` lists both. |
 
@@ -759,6 +748,12 @@ These flags are not ignored:
 
 - `nix develop -j N`, `--cores N`, `-k` reach the daemon that builds the
   shell.
+- `-j`, `--cores`, `-k`, `-K` on `nix eval`, `nix-instantiate`,
+  `nix derivation show` and `eval-jobs` reach the daemon that builds their
+  imports. `eval-jobs --no-instantiate` and read-only
+  `nix-instantiate --eval` build nothing.
+- `--readonly-mode` on `iets eval` turns off import builds, so it writes to
+  no store.
 - `nix-instantiate --store URL` falls back when `URL` names another
   daemon; `--eval` does not need a store and stays.
 

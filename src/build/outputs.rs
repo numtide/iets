@@ -1,14 +1,11 @@
-//! Outputs copied from a builder with a store of its own, for import from
-//! derivation without a local store.
+//! Outputs copied from a builder with a store of its own.
 //!
-//! `<cache root>/outputs` follows `crate::cachefs`'s rules. An entry is a
-//! directory named by the sha256 of the output's base name. It holds the
-//! output under its base name, and `refs`, one referenced base name per
-//! line. `refs` is written last, so an entry that has it is whole.
+//! An entry in `<cache root>/outputs` (`crate::cachefs`) is a directory
+//! with the output and `refs`, one referenced base name per line. `refs`
+//! is written last, so an entry that has it is whole.
 //!
-//! Unlike the input store, entries do not verify themselves: an
-//! input-addressed output is named by its derivation, not its bytes. An
-//! entry is trusted as far as the builder that made it.
+//! Entries cannot be verified: the path of an input-addressed output
+//! comes from its derivation. They are trusted as far as the builder.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -105,9 +102,11 @@ pub fn put(
     drop(staged);
     published?;
     cachefs::maybe_sweep(&root, Shape::Dirs, false);
-    read(&dir, out)
-        .map(Arc::new)
-        .ok_or_else(|| Error::Store(format!("the cache lost '{out}' as it was written")))
+    read(&dir, out).map(Arc::new).ok_or_else(|| {
+        Error::Store(format!(
+            "'{out}' vanished from the cache while it was being written"
+        ))
+    })
 }
 
 #[cfg(test)]

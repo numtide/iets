@@ -442,23 +442,6 @@ To turn it off, use `--iets-option cache false`, `IETS_CACHE=0`, or
 (`--no-tracing-cache`, `--cache-dir`) are not Nix flags, so under `nix` they
 fall back.
 
-## Import from derivation
-
-Every name builds what its evaluation imports, as Nix does: on the store
-the command builds on, the `--eval-store` for `nix-eval-jobs`, or the local
-daemon for `nix-instantiate`, `nix-shell` and `nix develop`. The build gets
-the command's own settings, with `keep-going` on. stderr shows iets's build
-lines.
-
-These fall back when an output is missing:
-
-- read-only `nix-instantiate --eval`, where Nix refuses the import;
-- a derivation whose output path is not known before the build;
-- a builder that cannot be reached.
-
-With an `ssh-ng://` or `grpc://` builder, iets reads a copy of the output in
-its own cache (`docs/reference/divergences.md`).
-
 ## Fallback rules
 
 A name falls back in these cases:
@@ -486,8 +469,9 @@ A name falls back in these cases:
    - `getContext` on the output of a dynamic derivation;
    - import from derivation (`import`, `scopedImport`, `readFile`,
      `readDir`, `pathExists`, `readFileType` or `hashFile` on a derivation
-     output that is not in the store), where iets does not build it
-     (**Import from derivation**, below);
+     output that is not in the store), where iets cannot build it:
+     read-only `nix-instantiate --eval`, an output path that is not known
+     before the build, or a builder that cannot be reached;
    - a second copy of a `toFile` text or `.drv`;
    - a read of a `.drv` this run made under `--no-tracing-cache`;
    - a flake that declares inputs and whose `flake.lock` is missing or

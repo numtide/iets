@@ -1179,10 +1179,8 @@ pub fn load_drv_traced(trace: &Trace, p: &StorePath) -> Result<Derivation, DrvEr
     Derivation::parse(&bytes, Derivation::name_from_path(p)?)
 }
 
-/// Renders the ATerm of `root`, and of every derivation of this evaluation
-/// it names, when only its [`Source`] was kept: an import from derivation
-/// uploads them. The attrs are forced and the results of their `__toString`s
-/// kept, so this evaluates no Nix code.
+/// Renders the ATerm of `root` and of the derivations it depends on from
+/// their [`Source`], for an import that uploads them. Evaluates no Nix code.
 pub fn materialize(ev: &mut Evaluator, root: &StorePath, pos: Pos) -> EvalResult<()> {
     if !ev.drv.keep_source {
         return Ok(());
@@ -1220,7 +1218,7 @@ fn render_again(ev: &mut Evaluator, p: &StorePath, source: &Source, pos: Pos) ->
         bail!(
             ErrorKind::Unsupported,
             pos,
-            "rendering '{p}' again gave another derivation: its attributes changed"
+            "rendering '{p}' again gave a different derivation: its attributes changed"
         );
     }
     Ok(())
@@ -1397,7 +1395,6 @@ mod tests {
         );
     }
 
-    /// Making a derivation again keeps the text an import rendered for it.
     #[test]
     fn a_derivation_made_again_keeps_its_rendered_text() {
         let state = DrvState::new(false, false, None, true);

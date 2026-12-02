@@ -288,7 +288,7 @@ pub fn import_target(ev: &mut Evaluator, path: Vec<u8>, pos: Pos) -> EvalResult<
         let Some(target) = target else {
             break;
         };
-        // relative to the directory as named, not where its links lead, and
+        // relative to the directory as written, not where its links lead, and
         // `..` taken lexically: Nix 2.34 reads `${out}/dir/../x` as
         // `${out}/x` even when `dir` is a link
         let mut next = match target.starts_with(b"/") {
@@ -315,8 +315,8 @@ fn here(ev: &Evaluator, sp: &StorePath) -> Option<Here> {
     (ev.known.pulled(sp).or_else(|| outputs::get(sp))).map(Here::Copy)
 }
 
-/// A helper does not wait for a build: a certain one posts `wants`, and
-/// either gives up its cell (`parallel::await_build`).
+/// A helper does not wait for a build: it gives up its cell
+/// (`parallel::await_build`), and a certain one posts `wants` first.
 fn gives_up(ev: &mut Evaluator, wants: &[Want]) -> bool {
     match parallel::await_build(ev) {
         Some(certain) => {
@@ -371,7 +371,7 @@ fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
     Ok(())
 }
 
-/// primops.cc:realiseContext: builds the outputs a path names, in one
+/// primops.cc:realiseContext: builds the outputs in a path's context, in one
 /// request. Only the demand path waits. A certain helper posts the builds
 /// and gives up its cell (`parallel::await_build`).
 fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> EvalResult<()> {

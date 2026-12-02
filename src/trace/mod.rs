@@ -182,9 +182,15 @@ impl Obs {
         }
     }
 
-    /// Whether this observes the file system at or below `root`.
-    fn is_under(&self, root: &[u8]) -> bool {
+    /// Whether this observes the file system at or below one of `roots`,
+    /// and saw something there. A path seen missing stays: it may have been
+    /// read before the build, and replay must notice that it is there now.
+    fn is_under_realised(&self, roots: &HashSet<Vec<u8>>) -> bool {
         let path = match self {
+            Self::Stat {
+                kind: Kind::Missing,
+                ..
+            } => return false,
             Self::File { path, .. }
             | Self::Dir { path, .. }
             | Self::Stat { path, .. }
@@ -193,8 +199,9 @@ impl Obs {
             Self::Tree { root, .. } => root,
             _ => return false,
         };
-        path.strip_prefix(root)
-            .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+        // each ancestor at a component boundary, and the path itself
+        let ends = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+        (ends.map(|(i, _)| i).chain([path.len()])).any(|i| roots.contains(&path[..i]))
     }
 }
 
@@ -360,9 +367,8 @@ struct Inner {
     obs: Mutex<Vec<Obs>>,
     readset: AtomicU64,
     uncacheable: AtomicBool,
-    /// See [`Trace::realised`]: each realised output, and the number of
-    /// observations in `obs` that came before it.
-    realised: Mutex<Vec<(Vec<u8>, usize)>>,
+    /// See [`Trace::realised`].
+    realised: Mutex<HashSet<Vec<u8>>>,
     /// Where the run keeps its entry, and what follows from a revision.
     store: Option<store::Store>,
 }
@@ -381,23 +387,19 @@ impl Trace {
             obs: Mutex::new(Vec::new()),
             readset: AtomicU64::new(next_readset()),
             uncacheable: AtomicBool::new(false),
-            realised: Mutex::new(Vec::new()),
+            realised: Mutex::new(HashSet::new()),
             store,
         })))
     }
 
-    /// Nothing at or below the realised output `out` is an observation from
-    /// now on: the derivation fixes it, so a hit needs no output
-    /// (docs/explanation/caching.md). What was recorded before stays: it may
-    /// have seen the output missing, and replay must notice that it is there.
+    /// Nothing seen at or below the realised output `out` is an observation:
+    /// the derivation fixes it, so a hit needs no output
+    /// (docs/explanation/caching.md). A path seen missing stays, whenever
+    /// it was read: before the build it saw the output missing, and replay
+    /// must notice that it is there.
     pub fn realised(&self, out: &[u8]) {
         if let Some(i) = &self.0 {
-            // obs, then realised, as `take` locks them
-            let obs = i.obs.lock().unwrap();
-            let mut r = i.realised.lock().unwrap();
-            if !r.iter().any(|(p, _)| p == out) {
-                r.push((out.to_vec(), obs.len()));
-            }
+            i.realised.lock().unwrap().insert(out.to_vec());
         }
     }
 
@@ -460,20 +462,14 @@ impl Trace {
             let mut obs = i.obs.lock().unwrap();
             i.readset.store(next_readset(), Ordering::Relaxed);
             let all = mem::take(&mut *obs);
-            let mut realised = i.realised.lock().unwrap();
-            let all = if realised.is_empty() {
+            let realised = i.realised.lock().unwrap();
+            if realised.is_empty() {
                 all
             } else {
-                (all.into_iter().enumerate())
-                    .filter(|(n, o)| !realised.iter().any(|(r, at)| n >= at && o.is_under(r)))
-                    .map(|(_, o)| o)
+                (all.into_iter())
+                    .filter(|o| !o.is_under_realised(&realised))
                     .collect()
-            };
-            // everything recorded from now on comes after the builds
-            for (_, at) in realised.iter_mut() {
-                *at = 0;
             }
-            all
         };
         // Most subjects have one answer. Hash the full observation only
         // when another answer for the same subject differs from the first.
@@ -1044,7 +1040,9 @@ mod tests {
     }
 
     /// A read under an output before its build saw it missing. Dropping that
-    /// would let a hit replay `false` once the output is there.
+    /// would let a hit replay `false` once the output is there. It is kept
+    /// even when it is recorded after the build, as a probe running at the
+    /// same time as the build can be.
     #[test]
     fn a_read_before_the_build_stays_an_observation() {
         let out = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out";
@@ -1057,6 +1055,11 @@ mod tests {
         let before = stat(out, Kind::Missing);
         t.record(before.clone());
         t.realised(out);
+        let late = stat(
+            b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out/none",
+            Kind::Missing,
+        );
+        t.record(late.clone());
         t.record(stat(out, Kind::Directory));
         t.record(stat(
             b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out/f",
@@ -1067,7 +1070,7 @@ mod tests {
             Kind::Missing,
         );
         t.record(other.clone());
-        assert_eq!(t.take(), vec![before, other]);
+        assert_eq!(t.take(), vec![before, late, other]);
         // the next read set starts after the build
         t.record(stat(out, Kind::Directory));
         assert!(t.take().is_empty());

@@ -48,7 +48,7 @@ in
       # no e2e test may skip for want of nix-daemon
       IETS_TEST_E2E = "1";
       # nextest runs no example's tests by default, and examples/ab.rs has some
-      cargoNextestExtraArgs = "--lib --bins --tests --examples";
+      cargoNextestExtraArgs = "--lib --bins --tests --examples --no-fail-fast";
       # cargo would create /homeless-shelter, and then that daemon refuses to
       # build without a sandbox
       postUnpack = "export HOME=$(mktemp -d)";

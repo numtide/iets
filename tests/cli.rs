@@ -8,7 +8,11 @@ use iets::store::hash::{HashAlgo, hash_bytes};
 
 use iets::sys::path_to_internal;
 use rstest::rstest;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::process::{Command, Output};
 use std::{env, fs};
 use tempfile::tempdir;
@@ -462,6 +466,27 @@ fn build_cache_ignores_installable_order(bin: Iets) {
     let second = build_unreachable(&bin, &d.path().join("flake"), Some(&cache), &[B, A]);
     assert!(first.contains("cache: wrote"), "{first}");
     assert!(second.contains("eval: skipped"), "{second}");
+}
+
+/// macOS starts a worker under the classic name of its collector.
+#[cfg(unix)]
+#[rstest]
+fn a_worker_ignores_the_classic_name_it_was_started_as(bin: Iets) {
+    let o = bin
+        .cmd()
+        .arg0("nix-eval-jobs")
+        .args([
+            "eval-jobs",
+            "--worker",
+            "--",
+            "--no-instantiate",
+            "-E",
+            "{ }",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run iets");
+    assert!(o.status.success(), "{}", stderr(&o));
 }
 
 #[rstest]

@@ -210,7 +210,8 @@ fn build() {
     let s = store!();
     let hello = instantiate(&s, "hello.nix", HELLO);
     let bad = instantiate(&s, "bad.nix", BAD);
-    let b = plumbing(&s, &["build", &hello]);
+    let fetch = "fetch-\u{10ff80}";
+    let b = plumbing(&s, &["build", "--fetch-to", fetch, &hello]);
     assert_eq!(b["outcomes"][0]["success"], true, "{b}");
     let out = b["outcomes"][0]["outputs"]["out"]
         .as_str()
@@ -221,6 +222,26 @@ fn build() {
 
     let mut registered = Vec::new();
     let basename = out.rsplit('/').next().unwrap();
+    assert_eq!(
+        fs::read(s.dir().join(fetch).join(basename)).unwrap(),
+        fs::read(&out).unwrap()
+    );
+    let raw_fetch = OsStr::from_bytes(b"fetch-\x80");
+    let raw_dir = s.dir().join(raw_fetch);
+    match fs::create_dir(&raw_dir) {
+        Ok(()) => {
+            ok(s.iets()
+                .args(["plumbing", "build", "--fetch-to"])
+                .arg(raw_fetch)
+                .arg(&hello));
+            assert_eq!(
+                fs::read(raw_dir.join(basename)).unwrap(),
+                fs::read(&out).unwrap()
+            );
+        }
+        // Some filesystems require UTF-8 names.
+        Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}"),
+    }
     for (dir, encoded) in [
         (
             OsStr::new("gc-\u{10ffff}"),

@@ -13,6 +13,7 @@ use crate::api::{self, build as apibuild};
 use crate::argv;
 use crate::build::Target;
 use crate::build::render::Style;
+use crate::cli::build::source_override;
 use crate::cli::help::{self, arg_error, each_arg};
 use crate::cli::{self, EvalArgs, Input, evaluate, parse_eval_args, render, report, run_for};
 use crate::error::{self, Error as CrateError};
@@ -551,7 +552,7 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--fetch-to" => {
-            o.fetch_to = Some(next().into());
+            o.fetch_to = Some(argv::os(&next()).into());
             true
         }
         "--gc-root" => {
@@ -563,11 +564,7 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--source" => {
-            let spec = next();
-            let Some((store, local)) = spec.split_once('=') else {
-                arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
-            };
-            o.sources.insert(store.to_string(), local.into());
+            source_override(&mut o.sources, &next());
             true
         }
         _ => false,

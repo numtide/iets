@@ -12,6 +12,7 @@ use crate::api::build as apibuild;
 use crate::api::build::Dispatch;
 use crate::api::installable::roots_of;
 use crate::api::render::{Outcomes, Report};
+use crate::argv;
 use crate::build::fixhash::{self, Answer};
 use crate::build::render::Style;
 use crate::build::{Outcome, Target};
@@ -108,6 +109,13 @@ pub fn cmd_build(argv: &[String]) -> i32 {
     }
 }
 
+pub(super) fn source_override(sources: &mut HashMap<String, PathBuf>, spec: &str) {
+    let Some((store, local)) = spec.split_once('=') else {
+        arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
+    };
+    sources.insert(store.to_owned(), argv::os(local).into());
+}
+
 fn parse(argv: &[String]) -> (BuildArgs, EvalArgs) {
     let mut b = BuildArgs::default();
     let mut rest: Vec<String> = Vec::new();
@@ -118,16 +126,10 @@ fn parse(argv: &[String]) -> (BuildArgs, EvalArgs) {
         "--dry-run" => b.dry_run = true,
         "--json" => b.json = true,
         "-k" | "--keep-going" => b.keep_going = true,
-        "--fetch-to" => b.fetch_to = Some(next().into()),
+        "--fetch-to" => b.fetch_to = Some(argv::os(&next()).into()),
         "-o" | "--out-link" => b.out_link = Some(next()),
         "--out" => b.outputs.push(next()),
-        "--source" => {
-            let spec = next();
-            let Some((store, local)) = spec.split_once('=') else {
-                arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
-            };
-            b.sources.insert(store.to_string(), local.into());
-        }
+        "--source" => source_override(&mut b.sources, &next()),
         s => rest.push(s.to_string()),
     });
     let (a, overrides) = parse_eval_args_with_overrides(&rest);

@@ -298,8 +298,11 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     cli::run_parallel(run, move |ev, _| jobs_single(ev, a, &j, &transport, t0))
 }
 
-/// worker.cc:initializeRootValue: the root, auto-called with the
-/// `--arg`s, then `--select`ed; `jobs::configure` done on the way.
+/// Evaluates the root that eval-jobs walks, and calls `jobs::configure`.
+/// A file or expression root that is a function is called with the
+/// `--arg`s. A flake root is not called: a `__functor` in its outputs
+/// would replace the flake with its result. Then `--select` is applied.
+/// The order is that of nix-eval-jobs, worker.cc:initializeRootValue.
 fn jobs_root(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs) -> Result<Word, Box<Error>> {
     // CLI arguments can force a derivation before the walker is configured.
     if j.opts.provenance {
@@ -312,6 +315,7 @@ fn jobs_root(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs) -> Result<Word, Box<
         None => None,
     };
     jobs::configure(ev, j.opts, args, apply);
+    let flake = matches!(a.input, Some(Input::Flake(_)));
     let root = evaluate(
         ev,
         EvalArgs {
@@ -319,7 +323,11 @@ fn jobs_root(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs) -> Result<Word, Box<
             ..a
         },
     )?;
-    let root = ev.auto_call(root, args)?;
+    let root = if flake {
+        root
+    } else {
+        ev.auto_call(root, args)?
+    };
     let Some(select) = &j.select else {
         return Ok(root);
     };

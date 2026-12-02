@@ -865,8 +865,31 @@ fn builds_behind_a_certain_fan_out_run_at_once() {
     }
 }
 
-/// `any` stops at the first true element, so a helper that runs ahead of it
-/// may meet an import the program never asks for. It starts no build.
+/// The first element throws after a slow build, so helpers start builds
+/// the program never reaches. They print nothing.
+#[test]
+fn a_build_nobody_asked_for_says_nothing() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "unasked.nix",
+        r#"let
+  drv = import ./drv.nix;
+  first = import (drv "asked.nix" "sleep 1; echo 1 > $out") + throw "stop";
+  bad = i: import (drv "unasked${toString i}.nix" "echo about to fail; exit 1");
+in (builtins.tryEval (builtins.deepSeq ([ first ] ++ builtins.genList bad 8) 1)).success
+"#,
+    );
+    let o = eval(&s, &["--workers", "4", "--no-tracing-cache", "unasked.nix"]);
+    let err = stderr(&o);
+    assert!(o.status.success(), "{err}");
+    assert_eq!(stdout(&o), "false");
+    assert!(err.contains("building asked.nix"), "{err}");
+    assert!(!err.contains("unasked"), "{err}");
+    assert!(!err.contains("about to fail"), "{err}");
+}
+
+/// `any` stops early, so a helper ahead of it starts no build.
 #[test]
 fn a_guessed_fan_out_starts_no_build() {
     let s = store!();

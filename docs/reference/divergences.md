@@ -448,8 +448,10 @@ unless `allow-import-from-derivation` is off. iets differs in these ways:
 - A store directory with no daemon builds nothing, and reads what is there.
 - An `eval-jobs` worker process builds one import at a time.
 - With several workers, builds can start early and run at once. A failed
-  run, or a `tryEval` around a deep force, can start a build the sequential
-  run would not, and its log is shown (`docs/explanation/evaluation.md`).
+  run, or a `tryEval` around a deep force, can start a build the
+  sequential run would not. Such a build prints nothing, except its
+  `internal-json` activity records and the lines of its dependencies
+  (`docs/explanation/evaluation.md`).
 - A cache hit does not check that the built output still exists.
 - A library evaluator builds only with `EvalConfig::builds`.
 

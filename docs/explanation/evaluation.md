@@ -347,7 +347,9 @@ are a guess (`filter`, and `any` and `all` stop early), so their helpers
 post nothing.
 
 A certain helper can still start a build the run never reaches, when an
-earlier cell fails, with or without a `tryEval`. Its log is still shown.
+earlier cell fails, with or without a `tryEval`. Such a build prints
+nothing: the renderer holds a build's lines until the demand path waits for
+it (`Renderer::park`).
 
 `build::realise` opens a connection per concurrent build, up to eight, all
 on one renderer.

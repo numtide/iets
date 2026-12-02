@@ -8,10 +8,8 @@
 //! thread busy starts another one, up to [`MAX_CONNECTIONS`]. A thread takes
 //! the whole queue as one build op. All connections share one renderer.
 //!
-//! The handle lives in the evaluator and clones by reference. The threads
-//! end, and the connections close, when the last evaluator of the run drops
-//! it, or when a command that goes on to build closes it
-//! ([`Realiser::close`]). A build that is running then is waited for.
+//! A helper fiber can post a build the program never reaches. Its output is
+//! held back until the demand path waits for it (`Claims`).
 //!
 //! An output the builder keeps in a store of its own is copied into the
 //! outputs cache (`build::outputs`) before its verdict is published.
@@ -20,17 +18,17 @@
 //! builds (`EvalConfig::builds`).
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
-use std::{fs, mem};
+use std::{fs, mem, slice};
 
 use crate::build::executor::Places;
 use crate::build::outputs::{self, Pulled};
 use crate::build::render::Style;
-use crate::build::upload::StreamUpload;
-use crate::build::{Dispatcher, Heartbeat, Reporter, Target};
+use crate::build::upload::{StreamUpload, Uploader};
+use crate::build::{Dispatcher, Heartbeat, Outcome, Reporter, Target};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
 use crate::provenance::Provenance;
@@ -133,15 +131,45 @@ struct Owner {
     /// The command's `SetOptions`, else nix.conf's.
     options: Option<Options>,
     pulls: Pulls,
-    /// An output was realised whose closure no pure read walked yet
-    /// ([`Realiser::realised`]).
+    claims: Arc<Claims>,
+    /// See [`Realiser::take_unwalked`].
     unwalked: AtomicBool,
     /// See [`Realiser::walk`].
     walk: Mutex<()>,
 }
 
-/// Store path to its place in the outputs cache, for every path this run
-/// reads from there.
+/// The derivations the demand path waited for, and the shared reporter. A
+/// build nobody claimed prints nothing (`Renderer::park`).
+#[derive(Default)]
+struct Claims(Mutex<(HashSet<StorePath>, Option<Reporter>)>);
+
+impl Claims {
+    fn lock(&self) -> MutexGuard<'_, (HashSet<StorePath>, Option<Reporter>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds back the output of the unclaimed `drvs`.
+    fn park(&self, drvs: &[StorePath]) {
+        let s = self.lock();
+        if let (claimed, Some(board)) = &*s {
+            board.park((drvs.iter().filter(|d| !claimed.contains(*d))).map(ToString::to_string));
+        }
+    }
+
+    /// Releases the output of `drvs`.
+    fn claim(&self, drvs: &[StorePath]) {
+        let mut s = self.lock();
+        for d in drvs {
+            if s.0.insert(d.clone())
+                && let Some(board) = &s.1
+            {
+                board.claim(&d.to_string());
+            }
+        }
+    }
+}
+
+/// The paths this run reads from the outputs cache.
 type Pulls = Arc<PullTable>;
 
 #[derive(Default)]
@@ -164,6 +192,7 @@ impl PullTable {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.claims.lock().1 = None;
         self.shared.close();
     }
 }
@@ -197,6 +226,7 @@ impl Realiser {
             builder,
             options,
             pulls: Pulls::default(),
+            claims: Arc::default(),
             unwalked: AtomicBool::new(false),
             walk: Mutex::new(()),
         }))
@@ -251,6 +281,7 @@ impl Realiser {
     /// Ends the builds of the evaluation while the evaluator lives on, for a
     /// command that then builds with a renderer of its own.
     pub fn close(&self) {
+        self.0.claims.lock().1 = None;
         self.0.shared.close();
     }
 
@@ -312,6 +343,7 @@ impl Realiser {
     // thread (ARCHITECTURE.md, "Changing the evaluator")
     #[inline(never)]
     pub fn wait(&self, drvs: &[StorePath], open: impl FnOnce() -> Open) -> Vec<Verdict> {
+        self.0.claims.claim(drvs);
         self.post(drvs, open);
         let shared = &self.0.shared;
         let mut s = shared.lock();
@@ -437,6 +469,7 @@ pub struct Store {
     d: Dispatcher,
     up: StreamUpload,
     pulls: Pulls,
+    claims: Arc<Claims>,
 }
 
 /// The renderer all connections share, made with the first one.
@@ -455,6 +488,7 @@ pub fn opener(ev: &Evaluator) -> Open {
     let builder = ev.realise.0.builder.clone();
     let given = ev.realise.0.options.clone();
     let pulls = ev.realise.0.pulls.clone();
+    let claims = ev.realise.0.claims.clone();
     let board: Mutex<Option<Board>> = Mutex::new(None);
     Arc::new(move || {
         let transport = match &builder {
@@ -473,6 +507,7 @@ pub fn opener(ev: &Evaluator) -> Open {
             let mut board = board.lock().unwrap_or_else(|e| e.into_inner());
             let board = board.get_or_insert_with(|| {
                 let reporter = Reporter::new(Style::detect());
+                claims.lock().1 = Some(reporter.share());
                 Board {
                     _heartbeat: reporter.heartbeat(),
                     reporter,
@@ -482,8 +517,14 @@ pub fn opener(ev: &Evaluator) -> Open {
         };
         let d = Dispatcher::open_with(&transport, &options, Provenance::off(), reporter)?;
         let up = StreamUpload::new(drvs.clone(), sources.clone());
-        let pulls = pulls.clone();
-        Ok(Box::new(Store { d, up, pulls }) as Box<dyn Build>)
+        let (pulls, claims) = (pulls.clone(), claims.clone());
+        let store = Store {
+            d,
+            up,
+            pulls,
+            claims,
+        };
+        Ok(Box::new(store) as Box<dyn Build>)
     })
 }
 
@@ -533,15 +574,59 @@ impl Store {
     }
 }
 
+/// What [`submit`] made of a batch: the outcomes of the builds it sent, and
+/// why it sent none for the others.
+type Submitted = (Vec<Outcome>, HashMap<StorePath, String>);
+
+/// Builds `targets` in one op. A failed preflight sent no build, so one
+/// target that cannot go up, such as a source that cannot be dumped, is
+/// tried on its own and refused alone: the others in its batch may be what
+/// the evaluation waits for. An error after the builds were sent leaves them
+/// in an unknown state, and is returned.
+fn submit(d: &mut Dispatcher, up: &mut dyn Uploader, targets: &[StorePath]) -> Result<Submitted> {
+    let batch = |ts: &[StorePath]| -> Vec<Target> {
+        (ts.iter())
+            .map(|t| Target::new(t.name(), t.clone(), Vec::new()))
+            .collect()
+    };
+    let mut refused = HashMap::new();
+    let alone = match targets {
+        [] => return Ok((Vec::new(), refused)),
+        [one] => one,
+        _ => match d.submit(up, batch(targets)) {
+            Ok(o) => return Ok((o, refused)),
+            Err(e) if d.sent() => return Err(e),
+            Err(_) => return each(d, up, targets),
+        },
+    };
+    match d.submit(up, batch(slice::from_ref(alone))) {
+        Ok(o) => Ok((o, refused)),
+        Err(e) if d.sent() => Err(e),
+        Err(e) => {
+            refused.insert(alone.clone(), e.to_string());
+            Ok((Vec::new(), refused))
+        }
+    }
+}
+
+/// [`submit`] of each target on its own.
+fn each(d: &mut Dispatcher, up: &mut dyn Uploader, targets: &[StorePath]) -> Result<Submitted> {
+    let mut all: Submitted = Default::default();
+    for t in targets {
+        let (outcomes, refused) = submit(d, up, slice::from_ref(t))?;
+        all.0.extend(outcomes);
+        all.1.extend(refused);
+    }
+    Ok(all)
+}
+
 impl Build for Store {
     fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>> {
-        let batch: Vec<Target> = (drvs.iter().filter(|d| d.is_derivation()))
-            .map(|d| Target::new(d.name(), d.clone(), Vec::new()))
+        let targets: Vec<StorePath> = (drvs.iter().filter(|d| d.is_derivation()))
+            .cloned()
             .collect();
-        let outcomes = match batch.is_empty() {
-            true => Vec::new(),
-            false => self.d.submit(&mut self.up, batch)?,
-        };
+        self.claims.park(&targets);
+        let (outcomes, refused) = submit(&mut self.d, &mut self.up, &targets)?;
         let copied = |r: Result<()>| match r {
             Ok(()) => Verdict::Built,
             Err(e) => Verdict::Unreachable(e.to_string()),
@@ -550,6 +635,7 @@ impl Build for Store {
             .iter()
             .map(|d| match outcomes.iter().find(|o| o.drv == *d) {
                 _ if !d.is_derivation() => copied(self.pull(d)),
+                None if refused.contains_key(d) => Verdict::Unreachable(refused[d].clone()),
                 Some(o) if o.success => copied(self.pull_all(o.outputs.values())),
                 Some(o) => {
                     let why = o.message.as_deref().or(o.reason.as_deref());
@@ -564,6 +650,12 @@ impl Build for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::backend::{Backend, Drv};
+    use crate::build::render::Mode;
+    use crate::build::tests::Fan;
+    use crate::build::upload::Stats;
+    use crate::remote::event::Event;
+    use std::io;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
@@ -769,6 +861,58 @@ mod tests {
         go.send(()).unwrap();
         dropper.join().unwrap();
         assert!(starts.try_recv().is_err());
+    }
+
+    /// Refuses to upload a batch with a root named `bad.drv`, the way a
+    /// source that cannot be dumped fails before any build is sent.
+    struct FailOn;
+
+    impl Uploader for FailOn {
+        fn upload(
+            &mut self,
+            _: &mut dyn Backend,
+            roots: &[StorePath],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Stats> {
+            match roots.iter().any(|r| r.name() == "bad.drv") {
+                true => Err(Error::Plan("cannot dump a source".into())),
+                false => Ok(Default::default()),
+            }
+        }
+
+        fn drvs(&self, _: &[StorePath], _: bool) -> Result<Vec<Drv>> {
+            Ok(Vec::new())
+        }
+
+        fn roots_answered(&mut self, _: &[StorePath], _: &HashSet<String>) {}
+    }
+
+    /// A target that fails before its build is sent is refused alone. The
+    /// others in its batch build, and the connection stays up.
+    #[test]
+    fn a_failed_preflight_fails_only_its_own_target() {
+        let backend = Fan {
+            limit: 1,
+            peak: Arc::default(),
+            verdicts: true,
+        };
+        let style = Style {
+            mode: Mode::Ci,
+            color: false,
+            fold: false,
+            quiet: true,
+        };
+        let reporter = Reporter::with_output(style, Box::new(io::sink()));
+        let mut d = Dispatcher::with_backend(Box::new(backend), Provenance::off(), reporter);
+        let (outcomes, refused) =
+            submit(&mut d, &mut FailOn, &[drv("a"), drv("bad"), drv("b")]).unwrap();
+        let built: Vec<&str> = outcomes.iter().map(|o| o.drv.name()).collect();
+        assert_eq!(built, ["a.drv", "b.drv"]);
+        assert!(outcomes.iter().all(|o| o.success));
+        assert_eq!(refused.len(), 1);
+        assert!(refused[&drv("bad")].contains("cannot dump"), "{refused:?}");
+        let (outcomes, refused) = submit(&mut d, &mut FailOn, &[drv("c")]).unwrap();
+        assert!(outcomes[0].success && refused.is_empty());
     }
 
     #[test]

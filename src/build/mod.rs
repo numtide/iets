@@ -187,8 +187,17 @@ impl Reporter {
         }
     }
 
-    /// The thread that keeps the renderer alive between events. One per
-    /// renderer: a dispatcher over a shared reporter starts none.
+    /// Holds back what the builds of `drvs` print (`Renderer::park`).
+    pub fn park(&self, drvs: impl IntoIterator<Item = String>) {
+        self.render.lock().unwrap().park(drvs);
+    }
+
+    /// Lets the build of `drv` print (`Renderer::claim`).
+    pub fn claim(&self, drv: &str) {
+        self.render.lock().unwrap().claim(drv);
+    }
+
+    /// One per renderer: a dispatcher over a shared reporter starts none.
     pub(crate) fn heartbeat(&self) -> Heartbeat {
         Heartbeat::start(self.render.clone())
     }
@@ -262,6 +271,8 @@ pub struct Dispatcher {
     /// Nix's failingExitStatus of the failed builds, 0 while none failed.
     pub exit: i32,
     pub upload: upload::Stats,
+    /// See [`Dispatcher::sent`].
+    sent: bool,
     /// Stops when the dispatcher drops. `None` over a shared reporter.
     _heartbeat: Option<Heartbeat>,
 }
@@ -314,8 +325,16 @@ impl Dispatcher {
             seen: HashSet::new(),
             exit: 0,
             upload: upload::Stats::default(),
+            sent: false,
             _heartbeat: heartbeat,
         }
+    }
+
+    /// Whether the last [`Dispatcher::submit`] got past its preflight. After
+    /// an error, its builds are then in an unknown state. Before, nothing was
+    /// built and the batch can be submitted again.
+    pub fn sent(&self) -> bool {
+        self.sent
     }
 
     /// Uploads what the batch needs and builds it in one op. Targets whose
@@ -330,6 +349,7 @@ impl Dispatcher {
     }
 
     fn submit_op(&mut self, up: &mut dyn Uploader, batch: Vec<Target>) -> Result<Vec<Outcome>> {
+        self.sent = false;
         let mut pending = HashSet::new();
         let batch: Vec<Target> = batch
             .into_iter()
@@ -367,6 +387,7 @@ impl Dispatcher {
         // A failed preflight never dispatched a build. Once submitted, a transport
         // error can leave the remote outcome unknown.
         self.seen.extend(pending);
+        self.sent = true;
         let status = match held {
             true => (by_drv.keys())
                 .map(|d| (d.clone(), backend::Status::ok()))
@@ -798,12 +819,12 @@ mod tests {
 
     /// A backend that builds every job of a batch concurrently, the way the
     /// `grpc://` farm does, and tags every line it streams with its drv.
-    struct Fan {
-        limit: usize,
-        peak: Arc<AtomicBool>,
+    pub(super) struct Fan {
+        pub(super) limit: usize,
+        pub(super) peak: Arc<AtomicBool>,
         /// `false`: the op comes back without a verdict for any job, the way
         /// a store that stopped early leaves its targets.
-        verdicts: bool,
+        pub(super) verdicts: bool,
     }
 
     impl Backend for Fan {
@@ -959,8 +980,10 @@ mod tests {
         let targets = || vec![Target::new("a", a.clone(), vec![])];
 
         assert!(d.submit(&mut up, targets()).is_err());
+        assert!(!d.sent());
         assert!(d.reporter.op.is_empty(), "{:?}", d.reporter.op);
         assert!(d.submit(&mut up, targets()).unwrap()[0].success);
+        assert!(d.sent());
         assert_eq!(d.upload.added, 1);
         assert!(d.submit(&mut up, targets()).unwrap().is_empty());
 

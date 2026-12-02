@@ -189,6 +189,32 @@ pub struct Renderer {
     /// Held builds whose outputs the store lacks. With `keep-going` off the
     /// daemon stops the other builds when one fails, and names only that one.
     unfinished: HashSet<String>,
+    /// The held output of each parked build ([`Renderer::park`]).
+    parked: HashMap<String, Held>,
+}
+
+/// Lines, and the verdict they close, if any.
+type Said = (Option<bool>, Vec<String>);
+
+/// What a parked build said, and how many lines that is.
+#[derive(Default)]
+struct Held {
+    said: VecDeque<Said>,
+    lines: usize,
+}
+
+impl Held {
+    /// Keeps the newest [`BUFFER_LINES`], as [`Build::lines`] does: a
+    /// stalled build streams every line, and nobody may ever claim it. A
+    /// verdict is never dropped.
+    fn push(&mut self, said: Said) {
+        self.lines += said.1.len();
+        self.said.push_back(said);
+        while self.lines > BUFFER_LINES && self.said.front().is_some_and(|s| s.0.is_none()) {
+            let (_, dropped) = self.said.pop_front().expect("a front");
+            self.lines -= dropped.len();
+        }
+    }
 }
 
 impl Renderer {
@@ -210,7 +236,38 @@ impl Renderer {
             owned: HashSet::new(),
             held: HashMap::new(),
             unfinished: HashSet::new(),
+            parked: HashMap::new(),
         }
+    }
+
+    /// Holds back the output and verdicts of `drvs` until
+    /// [`Renderer::claim`], for a build the program may never ask for. The
+    /// progress region still shows them.
+    pub fn park(&mut self, drvs: impl IntoIterator<Item = String>) {
+        for d in drvs {
+            self.parked.entry(d).or_default();
+        }
+    }
+
+    /// Prints what `drv` held back, and the rest as it comes.
+    pub fn claim(&mut self, drv: &str) {
+        for (verdict, lines) in self.parked.remove(drv).unwrap_or_default().said {
+            if let Some(ok) = verdict {
+                self.tally(ok);
+            }
+            self.print(&lines);
+        }
+    }
+
+    fn say(&mut self, drv: &str, verdict: Option<bool>, lines: Vec<String>) {
+        if let Some(held) = self.parked.get_mut(drv) {
+            held.push((verdict, lines));
+            return;
+        }
+        if let Some(ok) = verdict {
+            self.tally(ok);
+        }
+        self.print(&lines);
     }
 
     /// Draws the running builds through `live`.
@@ -375,7 +432,8 @@ impl Renderer {
                     b.label,
                     fmt_duration(b.elapsed())
                 );
-                self.line(self.sgr(DIM, &l));
+                let l = self.sgr(DIM, &l);
+                self.say(&drv, None, vec![l]);
                 continue;
             }
             self.verdicted.insert(drv);
@@ -435,7 +493,7 @@ impl Renderer {
             Kind::Skipped { why } => {
                 if !self.style.quiet {
                     let l = self.sgr(DIM, &format!("· {} skipped: {why}", e.attr));
-                    self.line(l);
+                    self.say(&e.drv, None, vec![l]);
                 }
             }
         }
@@ -467,7 +525,7 @@ impl Renderer {
         // The verdict names the build, so a start line would repeat it.
         if !self.style.quiet && self.style.mode == Mode::Ci {
             let l = format!("▶ building {}", e.attr);
-            self.line(l);
+            self.say(&e.drv, None, vec![l]);
         }
     }
 
@@ -524,7 +582,7 @@ impl Renderer {
         if b.streaming {
             let prefix = b.short.clone();
             let l = self.sgr(DIM, &format!("{prefix}>"));
-            self.line(format!("{l} {text}"));
+            self.say(&key, None, vec![format!("{l} {text}")]);
         }
     }
 
@@ -629,10 +687,9 @@ impl Renderer {
                 self.verdict_block(&b, ok, reason);
             }
             None if !ok => {
-                self.tally(false);
                 let l =
                     self.failed_line(&short_label(&e.attr), e.pos.as_deref(), e.elapsed, reason);
-                self.line(l);
+                self.say(&e.drv, Some(false), vec![l]);
             }
             None => {}
         }
@@ -652,19 +709,25 @@ impl Renderer {
             // The block went out when the activity stopped. Say something
             // only when that block claimed a success the op now contradicts.
             if !self.failed.contains(&e.drv) {
-                self.succeeded = self.succeeded.saturating_sub(1);
-                self.tally(false);
                 let l = self.failed_line(
                     &short_label(&e.attr),
                     e.pos.as_deref(),
                     e.elapsed,
                     Some(reason),
                 );
-                self.line(l);
+                // take back the success that block counted, or still holds
+                match self.parked.get_mut(&e.drv) {
+                    Some(held) => {
+                        if let Some(v) = held.said.iter_mut().rev().find(|v| v.0 == Some(true)) {
+                            v.0 = None;
+                        }
+                    }
+                    None => self.succeeded = self.succeeded.saturating_sub(1),
+                }
+                self.say(&e.drv, Some(false), vec![l]);
             }
             return;
         }
-        self.tally(false);
         let head = self.failed_line(
             &short_label(&e.attr),
             e.pos.as_deref(),
@@ -682,7 +745,7 @@ impl Renderer {
                 &format!("✘ end of log for {} · nix log {}", e.attr, e.drv),
             ));
         }
-        self.print(&out);
+        self.say(&e.drv, Some(false), out);
     }
 
     /// Where the full log is, then its last lines.
@@ -698,7 +761,11 @@ impl Renderer {
     }
 
     fn verdict_block(&mut self, b: &Build, ok: bool, reason: Option<&str>) {
-        self.tally(ok);
+        let out = self.verdict_lines(b, ok, reason);
+        self.say(&b.drv, Some(ok), out);
+    }
+
+    fn verdict_lines(&self, b: &Build, ok: bool, reason: Option<&str>) -> Vec<String> {
         let verdict = if ok {
             format!(
                 "{}  {} {}",
@@ -712,18 +779,15 @@ impl Renderer {
         if b.streaming && ok {
             // the log is already on screen; a failure repeats its tail, whose
             // cause came before the lines the stall showed
-            self.line(verdict);
-            return;
+            return vec![verdict];
         }
         if self.style.quiet || (ok && self.style.mode == Mode::Tty) {
-            self.line(verdict);
-            return;
+            return vec![verdict];
         }
         if self.style.mode == Mode::Tty {
             let mut out = vec![verdict];
             out.extend(self.extract(&b.short, &b.drv, &b.tail(EXTRACT_LINES)));
-            self.print(&out);
-            return;
+            return out;
         }
         let prefix = self.sgr(DIM, &format!("{}>", b.short));
         let body: Vec<String> = if ok {
@@ -755,7 +819,7 @@ impl Renderer {
             out.extend(body);
             out.push(self.sgr(RED, &format!("✘ end of log for {}", b.label)));
         }
-        self.print(&out);
+        out
     }
 
     /// The tail kept for a build that already stopped.
@@ -842,7 +906,7 @@ impl Renderer {
             )];
             out.extend(tail.iter().map(|l| format!("{prefix} {l}")));
             out.push(self.sgr(BOLD, &format!("⚠ {label}: streaming further output live")));
-            self.print(&out);
+            self.say(&drv, None, out);
             if let Some(b) = self.running.get_mut(&drv) {
                 b.streaming = true;
             }
@@ -1005,6 +1069,74 @@ pub(super) mod tests {
         assert!(!t.contains("::group::"), "{t}");
         assert!(t.contains("✘  checks.x.a failed after 0s (status 1)"));
         assert!(t.contains("checks.x.a> boom"));
+    }
+
+    /// A parked build prints and counts nothing until it is claimed.
+    #[test]
+    fn a_parked_build_speaks_when_it_is_claimed() {
+        let other = |kind| BuildEvent::new("b", "/nix/store/b.drv", kind, Duration::ZERO);
+        let (mut r, s) = ci(false);
+        r.park([
+            "/nix/store/a.drv".to_string(),
+            "/nix/store/b.drv".to_string(),
+        ]);
+        r.event(&ev(Kind::Started));
+        r.event(&ev(Kind::Log(b"boom".to_vec())));
+        r.event(&ev(Kind::Failed {
+            reason: "status 1".into(),
+            log_tail: vec![],
+        }));
+        r.event(&other(Kind::Started));
+        assert_eq!(text(&s), "");
+        assert_eq!((r.succeeded, r.failed_count), (0, 0));
+
+        r.claim("/nix/store/a.drv");
+        let t = text(&s);
+        let start = t.find("▶ building checks.x.a").expect("the start");
+        let failed = t.find("✘  checks.x.a failed").expect("the verdict");
+        assert!(start < failed && t.contains("checks.x.a> boom"), "{t}");
+        assert!(!t.contains("building b"), "the other one still waits: {t}");
+        assert_eq!((r.succeeded, r.failed_count), (0, 1));
+
+        // claimed before it ends
+        r.claim("/nix/store/b.drv");
+        assert!(text(&s).contains("▶ building b"));
+        r.stopped("/nix/store/b.drv", true);
+        assert!(text(&s).contains("✔  b"), "{}", text(&s));
+        assert_eq!((r.succeeded, r.failed_count), (1, 1));
+    }
+
+    /// A stalled build streams every line, and a parked one holds them. It
+    /// keeps the newest, as its buffer does.
+    #[test]
+    fn a_parked_build_holds_a_bounded_log() {
+        let (mut r, s) = ci(false);
+        r.park(["/nix/store/a.drv".to_string()]);
+        r.event(&ev(Kind::Started));
+        r.running.get_mut("/nix/store/a.drv").unwrap().streaming = true;
+        for n in 0..BUFFER_LINES + 10 {
+            r.event(&ev(Kind::Log(format!("line {n}").into_bytes())));
+        }
+        r.event(&ev(Kind::Failed {
+            reason: "status 1".into(),
+            log_tail: vec![],
+        }));
+        let held = &r.parked["/nix/store/a.drv"];
+        assert_eq!(
+            held.lines,
+            held.said.iter().map(|s| s.1.len()).sum::<usize>()
+        );
+        assert!(held.lines <= BUFFER_LINES, "{}", held.lines);
+        assert_eq!(text(&s), "");
+        r.claim("/nix/store/a.drv");
+        let t = text(&s);
+        assert!(
+            !t.contains("checks.x.a> line 9\n"),
+            "the oldest are dropped"
+        );
+        assert!(t.contains(&format!("checks.x.a> line {}\n", BUFFER_LINES + 9)));
+        assert!(t.contains("✘  checks.x.a failed"), "the verdict stays");
+        assert_eq!(r.failed_count, 1);
     }
 
     /// Unfolded, the ✔ is the last line of the block: a build that reports

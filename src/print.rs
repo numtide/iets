@@ -185,7 +185,7 @@ fn print_value<const MODERN: bool>(
         } else if w.thunk_unforced(st) || w.thunk_speculated(st) {
             out.extend_from_slice(b"<CODE>");
         } else {
-            return print_value::<MODERN>(ev, w.thunk_value(), cell, out, seen, depth);
+            return print_value::<MODERN>(ev, w.thunk_value(st), cell, out, seen, depth);
         }
         return Ok(());
     } else {
@@ -460,7 +460,7 @@ fn print_json_inner(
                 pos,
             ));
         }
-        w = w.thunk_value();
+        w = w.thunk_value(Word::EMPTY);
     }
     match w.view() {
         Value::Int(i) => out.extend_from_slice(itoa::Buffer::new().format(i).as_bytes()),

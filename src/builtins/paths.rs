@@ -12,14 +12,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use std::sync::Arc;
-use std::{fs, io, slice};
+use std::{fs, io};
 
 use super::Registry;
 use super::derivation::{self, load_drv};
 use super::store_hooks::{self, At, Follow};
 use super::{fetch, fetch_closure, fetch_git};
 use crate::build::outputs;
-use crate::build::realise::{self, Verdict};
+use crate::build::realise::{self, Verdict, Want};
 use crate::compile::canon_path;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Known, Pos, bail, dir_of};
 use crate::flake::{self, flakeref};
@@ -174,60 +174,67 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
         Pos::NONE,
         "while realising the context of a path",
     )?;
-    let mut built = Vec::new();
+    let (mut built, mut opaque) = (Vec::new(), Vec::new());
     for c in &ctx {
-        let mut kind = ErrorKind::Eval;
-        let msg = match c {
-            Ctx::Impure(_) => continue,
-            Ctx::Opaque(sp) | Ctx::DrvDeep(sp) => {
-                if store_hooks::locate(ev, sp).is_some()
-                    || ev.trace().stat_now(sp, true) != trace::Kind::Missing
-                {
-                    continue;
-                }
-                if let Some((Ok(dep), _)) = to_store_path(sp)
-                    && ev.realise.in_a_pulled_closure(&dep)
-                {
-                    pull_path(ev, &dep, pos)?;
-                    continue;
-                }
-                if let Ok(Ok(d)) = from_utf8(sp).map(StorePath::parse)
-                    && ev.drv.drvs.lock().contains_key(&d)
-                {
-                    kind = ErrorKind::Unsupported;
-                    format!(
-                        "'{}' is not in the store and this run did not keep its text (--no-tracing-cache)",
-                        lossy(sp)
-                    )
-                } else {
-                    format!("path '{}' is not valid", lossy(sp))
-                }
-            }
-            Ctx::Built { drv, output } => {
-                built.push((*drv, *output));
-                continue;
-            }
-        };
-        let mut e = Error::new(kind, msg, pos);
-        e.add_trace(
-            pos,
-            format!("while realising the context of path '{}'", lossy(&p)),
-        );
-        return Err(Box::new(e));
+        match c {
+            Ctx::Impure(_) => {}
+            Ctx::Opaque(sp) | Ctx::DrvDeep(sp) => opaque.push(*sp),
+            Ctx::Built { drv, output } => built.push((*drv, *output)),
+        }
     }
+    let realising = |mut e: Box<Error>| {
+        if e.kind != ErrorKind::Cancelled {
+            e.add_trace(
+                pos,
+                format!("while realising the context of path '{}'", lossy(&p)),
+            );
+        }
+        e
+    };
+    // first, as an opaque path may be in the closure of a built output
     if !built.is_empty() {
-        realise_built(ev, &built, pos).map_err(|mut e| {
-            if e.kind != ErrorKind::Cancelled {
-                e.add_trace(
-                    pos,
-                    format!("while realising the context of path '{}'", lossy(&p)),
-                );
-            }
-            e
-        })?;
+        realise_built(ev, &built, pos).map_err(realising)?;
+    }
+    for sp in opaque {
+        realise_opaque(ev, sp, pos).map_err(realising)?;
     }
     realise_closure(ev, &p, pos)?;
     Ok(p)
+}
+
+/// An opaque store path or `.drv` of a context: there, copied from the
+/// builder of an output it is in the closure of, or a derivation this
+/// evaluation made.
+fn realise_opaque(ev: &mut Evaluator, sp: &[u8], pos: Pos) -> EvalResult<()> {
+    let there = |ev: &Evaluator| {
+        store_hooks::locate(ev, sp).is_some()
+            || ev.trace().stat_now(sp, true) != trace::Kind::Missing
+    };
+    if there(ev) {
+        return Ok(());
+    }
+    if let Some((Ok(dep), _)) = to_store_path(sp)
+        && ev.realise.in_a_pulled_closure(&dep)
+    {
+        return pull_path(ev, &dep, pos);
+    }
+    let Ok(Ok(d)) = from_utf8(sp).map(StorePath::parse) else {
+        bail!(ErrorKind::Eval, pos, "path '{}' is not valid", lossy(sp));
+    };
+    if !ev.drv.drvs.lock().contains_key(&d) {
+        bail!(ErrorKind::Eval, pos, "path '{}' is not valid", lossy(sp));
+    }
+    // its text may have been left to be rendered on demand
+    derivation::materialize(ev, &d, pos)?;
+    if there(ev) {
+        return Ok(());
+    }
+    bail!(
+        ErrorKind::Unsupported,
+        pos,
+        "'{}' is not in the store and this run did not keep its text (--no-tracing-cache)",
+        lossy(sp)
+    )
 }
 
 /// Copies the paths that a read of `path` reaches through the links of a
@@ -237,24 +244,30 @@ pub fn realise_closure(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResult<
         return Ok(());
     }
     let mut at = path.to_vec();
-    // one round per store path the links lead into
-    for _ in 0..16 {
+    // one round per store path the links lead into, with the bound of a
+    // link walk (`store_hooks::resolve_links`)
+    for _ in 0..1024 {
         let Some((Ok(sp), _)) = to_store_path(&at) else {
-            break;
+            return Ok(());
         };
         if ev.realise.pulled(&sp).is_none() {
             if ev.known.at(&sp).is_some() || !ev.realise.in_a_pulled_closure(&sp) {
-                break;
+                return Ok(());
             }
             pull_path(ev, &sp, pos)?;
         }
         let to = store_hooks::resolve_links(ev, &at, Follow::Full, pos)?;
         if to == at {
-            break;
+            return Ok(());
         }
         at = to;
     }
-    Ok(())
+    bail!(
+        ErrorKind::Eval,
+        pos,
+        "infinite symlink recursion in path '{}'",
+        lossy(path)
+    )
 }
 
 /// eval.cc:resolveExprPath under a copied output: `import` follows a link in
@@ -275,6 +288,9 @@ pub fn import_target(ev: &mut Evaluator, path: Vec<u8>, pos: Pos) -> EvalResult<
         let Some(target) = target else {
             break;
         };
+        // relative to the directory as named, not where its links lead, and
+        // `..` taken lexically: Nix 2.34 reads `${out}/dir/../x` as
+        // `${out}/x` even when `dir` is a link
         let mut next = match target.starts_with(b"/") {
             true => Vec::new(),
             false => dir_of(&p).to_vec(),
@@ -297,7 +313,7 @@ fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
     let pulled = match (ev.realise.pulled(sp)).or_else(|| outputs::get(sp)) {
         Some(p) => p,
         None => {
-            let paths = slice::from_ref(sp);
+            let paths = &[Want::Copy(sp.clone())];
             if let Some(certain) = parallel::await_build(ev) {
                 if certain {
                     ev.realise.post(paths, || realise::opener(ev));
@@ -325,6 +341,8 @@ fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
     ev.trace().realised(sp.to_full_string().as_bytes());
     ev.trace().realised(&sys::path_to_internal(&pulled.root));
     ev.known.add_pulled(sp.clone(), pulled);
+    // its references are allowed once a read would be refused
+    add_realised(ev, sp.clone());
     Ok(())
 }
 
@@ -375,7 +393,29 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             ),
         }
     }
-    let drvs: Vec<StorePath> = wanted.iter().map(|(d, _)| d.clone()).collect();
+    let wants: Vec<Want> = (built.iter().zip(&wanted))
+        .map(|((_, output), (drv, path))| Want::Output {
+            drv: drv.clone(),
+            output: lossy(output).into_owned(),
+            path: path.clone(),
+        })
+        .collect();
+    // a copy in the outputs cache is whole, as it is renamed into place, and
+    // needs no builder. One in the store may still be building
+    // once: an output copied during the wait is still asked for, and has its
+    // verdict
+    let cached: Vec<bool> = (wants.iter())
+        .map(|w| {
+            let Want::Output { path, .. } = w else {
+                return false;
+            };
+            fs::symlink_metadata(path.on_disk()).is_err() && outputs::get(path).is_some()
+        })
+        .collect();
+    let drvs: Vec<Want> = (wants.iter().zip(&cached))
+        .filter(|(_, c)| !**c)
+        .map(|(w, _)| w.clone())
+        .collect();
     let done = (drvs.iter()).all(|d| ev.realise.known(d) == Some(Verdict::Built));
     // a helper may read an output that is already built, unless that
     // prints the trace warning
@@ -404,7 +444,13 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             ),
         );
     }
-    let verdicts = ev.realise.wait(&drvs, || realise::opener(ev));
+    let mut asked = ev.realise.wait(&drvs, || realise::opener(ev)).into_iter();
+    let verdicts: Vec<Verdict> = (cached.iter())
+        .map(|c| match c {
+            true => Verdict::Built,
+            false => asked.next().expect("a verdict per want"),
+        })
+        .collect();
     for ((drv, out), verdict) in wanted.into_iter().zip(verdicts) {
         let pulled = match fs::symlink_metadata(out.on_disk()) {
             Ok(_) => None,
@@ -432,7 +478,8 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             Some(p) => {
                 ev.trace().realised(&sys::path_to_internal(&p.root));
                 ev.realise.note_pulled(out.clone(), p.clone());
-                ev.known.add_pulled(out, p);
+                ev.known.add_pulled(out.clone(), p);
+                add_realised(ev, out);
             }
             None => add_realised(ev, out),
         }

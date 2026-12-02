@@ -194,7 +194,26 @@ impl Reporter {
 
     /// Lets the build of `drv` print (`Renderer::claim`).
     pub fn claim(&self, drv: &str) {
-        self.render.lock().unwrap().claim(drv);
+        let calls = self.render.lock().unwrap().claim(drv);
+        for f in calls {
+            f();
+        }
+    }
+
+    /// Finishes the renderer and stops it printing: what is still running
+    /// is a build nobody waits for (`Renderer::seal`).
+    pub fn seal(&self) {
+        let mut r = self.render.lock().unwrap_or_else(|e| e.into_inner());
+        r.finish();
+        r.seal();
+    }
+
+    /// Runs `report` with the output of `drv`, once it may print.
+    fn defer(&self, drv: &str, report: render::Deferred) {
+        let now = self.render.lock().unwrap().defer(drv, report);
+        if let Some(f) = now {
+            f();
+        }
     }
 
     /// One per renderer: a dispatcher over a shared reporter starts none.
@@ -216,7 +235,10 @@ impl Reporter {
     /// The derivations the build op now running reports verdicts for.
     fn owns(&mut self, drvs: impl IntoIterator<Item = String>) {
         self.op = drvs.into_iter().collect();
-        self.render.lock().unwrap().owns(self.op.iter().cloned());
+        let calls = self.render.lock().unwrap().owns(self.op.iter().cloned());
+        for f in calls {
+            f();
+        }
     }
 
     fn release(&mut self) {
@@ -271,8 +293,6 @@ pub struct Dispatcher {
     /// Nix's failingExitStatus of the failed builds, 0 while none failed.
     pub exit: i32,
     pub upload: upload::Stats,
-    /// See [`Dispatcher::sent`].
-    sent: bool,
     /// Stops when the dispatcher drops. `None` over a shared reporter.
     _heartbeat: Option<Heartbeat>,
 }
@@ -325,16 +345,8 @@ impl Dispatcher {
             seen: HashSet::new(),
             exit: 0,
             upload: upload::Stats::default(),
-            sent: false,
             _heartbeat: heartbeat,
         }
-    }
-
-    /// Whether the last [`Dispatcher::submit`] got past its preflight. After
-    /// an error, its builds are then in an unknown state. Before, nothing was
-    /// built and the batch can be submitted again.
-    pub fn sent(&self) -> bool {
-        self.sent
     }
 
     /// Uploads what the batch needs and builds it in one op. Targets whose
@@ -349,7 +361,6 @@ impl Dispatcher {
     }
 
     fn submit_op(&mut self, up: &mut dyn Uploader, batch: Vec<Target>) -> Result<Vec<Outcome>> {
-        self.sent = false;
         let mut pending = HashSet::new();
         let batch: Vec<Target> = batch
             .into_iter()
@@ -386,8 +397,7 @@ impl Dispatcher {
         }
         // A failed preflight never dispatched a build. Once submitted, a transport
         // error can leave the remote outcome unknown.
-        self.seen.extend(pending);
-        self.sent = true;
+        self.seen.extend(pending.iter().cloned());
         let status = match held {
             true => (by_drv.keys())
                 .map(|d| (d.clone(), backend::Status::ok()))
@@ -400,7 +410,15 @@ impl Dispatcher {
                     drvs: &drvs,
                 };
                 let mut on_event = event_sink(&mut self.reporter, &self.prov, &by_drv);
-                self.backend.submit(&b, &mut on_event)?
+                match self.backend.submit(&b, &mut on_event) {
+                    Ok(s) => s,
+                    // nothing was sent, so the batch can go again
+                    Err(e) if e.is_local() => {
+                        self.seen.retain(|d| !pending.contains(d));
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
 
@@ -461,7 +479,12 @@ impl Dispatcher {
                         elapsed,
                     ));
                     let full = self.prov.rewrite_str(&s.reason);
-                    log::build_failed(names.pos(&drv), &full, s.exit, None);
+                    // held back with the build's output while nobody claimed it
+                    let (pos, text, exit) = (names.pos(&drv), full.clone(), s.exit);
+                    self.reporter.defer(
+                        &drv,
+                        Box::new(move || log::build_failed(pos, &text, exit, None)),
+                    );
                     out.push(Outcome {
                         attr: t.attr.clone(),
                         drv: t.drv.clone(),
@@ -567,17 +590,19 @@ impl Dispatcher {
     }
 
     /// Restores one output of a remote store into `dir`.
+    /// The errors before the backend is asked are [`Error::Local`].
     pub fn fetch(&mut self, store_path: &str, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir)
-            .map_err(|e| Error::io(format!("cannot create {}", dir.display()), e))?;
-        let sp = StorePath::parse(store_path)?;
+            .map_err(|e| Error::io(format!("cannot create {}", dir.display()), e).local())?;
+        let sp = StorePath::parse(store_path).map_err(|e| Error::from(e).local())?;
         // symlink_metadata: a dangling symlink is a path that is there, and
         // the restore must not write through it
         if fs::symlink_metadata(dir.join(sp.base_name())).is_ok() {
             return Err(Error::Usage(format!(
                 "fetch: '{}' already exists",
                 dir.join(sp.base_name()).display()
-            )));
+            ))
+            .local());
         }
         self.backend.fetch(store_path, dir)
     }
@@ -980,10 +1005,8 @@ mod tests {
         let targets = || vec![Target::new("a", a.clone(), vec![])];
 
         assert!(d.submit(&mut up, targets()).is_err());
-        assert!(!d.sent());
         assert!(d.reporter.op.is_empty(), "{:?}", d.reporter.op);
         assert!(d.submit(&mut up, targets()).unwrap()[0].success);
-        assert!(d.sent());
         assert_eq!(d.upload.added, 1);
         assert!(d.submit(&mut up, targets()).unwrap().is_empty());
 

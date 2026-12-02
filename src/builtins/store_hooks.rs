@@ -122,10 +122,23 @@ fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
     let mut todo = ev.known.take_realised();
     let mut seen = HashSet::new();
     while let Some(p) = todo.pop() {
-        for r in references_in(&p, ev.session()) {
-            if seen.insert(r.clone()) {
+        // a copied output's references are the builder's, kept with the copy
+        let refs = match ev.known.get(&p).and_then(|k| k.pulled) {
+            Some(pulled) => pulled.references.clone(),
+            None => references_in(&p, ev.session()),
+        };
+        for r in refs {
+            if !seen.insert(r.clone()) {
+                continue;
+            }
+            let copied = ev.known.get(&r).is_some_and(|k| k.pulled.is_some());
+            if copied || fs::symlink_metadata(r.on_disk()).is_ok() {
                 ev.known.add_walked(r.clone());
                 todo.push(r);
+            } else {
+                // on the builder only: its references are known once a read
+                // copies it, which marks it realised (`paths::pull_path`)
+                ev.known.add_on_disk(r);
             }
         }
     }

@@ -517,9 +517,10 @@ impl Backend for Worker {
 
     fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
         let info = (self.conn.query_path_info(store_path, &mut |_| {})?)
-            .ok_or_else(|| Error::Store(format!("the builder has no '{store_path}'")))?;
+            .ok_or_else(|| Error::Store(format!("the builder has no '{store_path}'")).local())?;
+        // an answer, so the connection is still good
         (info.references.iter())
-            .map(|r| Ok(StorePath::parse(r)?))
+            .map(|r| StorePath::parse(r).map_err(|e| Error::from(e).local()))
             .collect()
     }
 

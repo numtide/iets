@@ -258,7 +258,8 @@ impl Uploader for StreamUpload {
             batches: 1,
             ..Stats::default()
         };
-        let (drvs, srcs) = self.walk(roots, &self.valid)?;
+        // read on this machine, before the builder is asked anything
+        let (drvs, srcs) = self.walk(roots, &self.valid).map_err(Error::local)?;
         let paths: Vec<&StorePath> = srcs.iter().chain(drvs.iter().map(|d| &d.0)).collect();
         if paths.is_empty() {
             st.time = t0.elapsed();
@@ -279,10 +280,10 @@ impl Uploader for StreamUpload {
                 fetched.push(p.clone());
                 continue;
             }
-            match self.source_info(p)? {
+            match self.source_info(p).map_err(Error::local)? {
                 Some(info) => objects.push(
                     Object::source(p.clone(), info)
-                        .map_err(|e| Error::io(format!("cannot dump '{p}'"), e))?,
+                        .map_err(|e| Error::io(format!("cannot dump '{p}'"), e).local())?,
                 ),
                 None => substitute.push(p.clone()),
             }

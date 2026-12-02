@@ -178,10 +178,12 @@ pub struct Renderer {
     /// Derivations that already got a full verdict block, so the op's own
     /// result does not print the log a second time.
     verdicted: HashSet<String>,
-    /// Derivations the running build op reports a verdict for itself. The end
-    /// of their activity says nothing: a build hook ends two activities for
-    /// one build, and only the op's result knows whether it succeeded.
-    owned: HashSet<String>,
+    /// Derivations the running build ops report a verdict for themselves, and
+    /// how many ops own each: two connections can build the same derivation
+    /// for two of its outputs. The end of their activity says nothing: a
+    /// build hook ends two activities for one build, and only the op's result
+    /// knows whether it succeeded.
+    owned: HashMap<String, usize>,
     /// Builds whose activity ended with no failure known yet. The daemon names
     /// a failed dependency only afterwards, so a verdict waits here until the
     /// op is over or the daemon contradicts it.
@@ -191,16 +193,28 @@ pub struct Renderer {
     unfinished: HashSet<String>,
     /// The held output of each parked build ([`Renderer::park`]).
     parked: HashMap<String, Held>,
+    /// A dependency that started while every running op was parked, and the
+    /// targets of those ops: it is parked too, and claimed with them.
+    deps: HashMap<String, Vec<String>>,
+    /// See [`Renderer::seal`].
+    sealed: bool,
 }
 
-/// Lines, and the verdict they close, if any.
-type Said = (Option<bool>, Vec<String>);
+/// A report that goes out with a parked build's output, such as its failure
+/// record.
+pub type Deferred = Box<dyn FnOnce() + Send>;
 
-/// What a parked build said, and how many lines that is.
+/// Lines, the verdict they close, if any, and which line says it.
+type Said = (Option<bool>, Vec<String>, Option<usize>);
+
+/// What a parked build said, how many lines that is, the stops it counts,
+/// and the reports that go out with it.
 #[derive(Default)]
 struct Held {
     said: VecDeque<Said>,
     lines: usize,
+    stops: usize,
+    calls: Vec<Deferred>,
 }
 
 impl Held {
@@ -211,7 +225,7 @@ impl Held {
         self.lines += said.1.len();
         self.said.push_back(said);
         while self.lines > BUFFER_LINES && self.said.front().is_some_and(|s| s.0.is_none()) {
-            let (_, dropped) = self.said.pop_front().expect("a front");
+            let (_, dropped, _) = self.said.pop_front().expect("a front");
             self.lines -= dropped.len();
         }
     }
@@ -233,10 +247,36 @@ impl Renderer {
             finished: VecDeque::new(),
             failed: HashSet::new(),
             verdicted: HashSet::new(),
-            owned: HashSet::new(),
+            owned: HashMap::new(),
             held: HashMap::new(),
             unfinished: HashSet::new(),
             parked: HashMap::new(),
+            deps: HashMap::new(),
+            sealed: false,
+        }
+    }
+
+    /// After the last build anyone waits for: what is held back is dropped,
+    /// and nothing more is printed or drawn.
+    pub fn seal(&mut self) {
+        self.sealed = true;
+        self.parked.clear();
+        self.deps.clear();
+    }
+
+    /// Runs `report` with the output of `drv`: now, or once it is claimed
+    /// (`Renderer::park`). `Some` when the caller must run it, outside the
+    /// lock this renderer is behind.
+    pub fn defer(&mut self, drv: &str, report: Deferred) -> Option<Deferred> {
+        if self.sealed {
+            return None;
+        }
+        match self.parked.get_mut(drv) {
+            Some(held) => {
+                held.calls.push(report);
+                None
+            }
+            None => Some(report),
         }
     }
 
@@ -249,25 +289,56 @@ impl Renderer {
         }
     }
 
-    /// Prints what `drv` held back, and the rest as it comes.
-    pub fn claim(&mut self, drv: &str) {
-        for (verdict, lines) in self.parked.remove(drv).unwrap_or_default().said {
-            if let Some(ok) = verdict {
-                self.tally(ok);
+    /// Prints what `drv` held back, and the rest as it comes, and so for
+    /// the dependencies parked with it. The reports that go with it are the
+    /// caller's to run.
+    pub fn claim(&mut self, drv: &str) -> Vec<Deferred> {
+        let mut calls = Vec::new();
+        let mut todo = vec![drv.to_string()];
+        while let Some(d) = todo.pop() {
+            let held = self.parked.remove(&d).unwrap_or_default();
+            self.stopped_count += held.stops;
+            for (verdict, lines, _) in held.said {
+                if let Some(ok) = verdict {
+                    self.tally(ok);
+                }
+                self.print(&lines);
             }
-            self.print(&lines);
+            calls.extend(held.calls);
+            let mine: Vec<String> = (self.deps.iter())
+                .filter(|(_, ts)| ts.contains(&d))
+                .map(|(dep, _)| dep.clone())
+                .collect();
+            for dep in mine {
+                self.deps.remove(&dep);
+                todo.push(dep);
+            }
         }
+        calls
     }
 
     fn say(&mut self, drv: &str, verdict: Option<bool>, lines: Vec<String>) {
+        self.say_at(drv, verdict, lines, None);
+    }
+
+    /// [`Renderer::say`] with the index of the line that says the verdict.
+    fn say_at(&mut self, drv: &str, verdict: Option<bool>, lines: Vec<String>, at: Option<usize>) {
         if let Some(held) = self.parked.get_mut(drv) {
-            held.push((verdict, lines));
+            held.push((verdict, lines, at));
             return;
         }
         if let Some(ok) = verdict {
             self.tally(ok);
         }
         self.print(&lines);
+    }
+
+    /// Counts a stopped build, once it may print.
+    fn count_stop(&mut self, drv: &str) {
+        match self.parked.get_mut(drv) {
+            Some(held) => held.stops += 1,
+            None => self.stopped_count += 1,
+        }
     }
 
     /// Draws the running builds through `live`.
@@ -301,7 +372,10 @@ impl Renderer {
 
     /// Log lines are throttled. A state change draws at once.
     fn redraw(&mut self, throttled: bool) {
-        if !self.is_live() || !self.shown() || (throttled && self.last_draw.elapsed() < LOG_REDRAW)
+        if self.sealed
+            || !self.is_live()
+            || !self.shown()
+            || (throttled && self.last_draw.elapsed() < LOG_REDRAW)
         {
             return;
         }
@@ -364,6 +438,9 @@ impl Renderer {
 
     /// Takes the region down and sums up a run of several builds.
     pub fn finish(&mut self) {
+        if self.sealed {
+            return;
+        }
         if let Some(live) = self.live.as_mut() {
             live(Vec::new());
         }
@@ -400,16 +477,32 @@ impl Renderer {
     }
 
     /// The derivations a starting build op reports verdicts for. Several
-    /// connections can each have an op running.
-    pub fn owns(&mut self, drvs: impl IntoIterator<Item = String>) {
-        self.owned.extend(drvs);
+    /// connections can each have an op running. An op someone waits for may
+    /// need the dependencies parked so far, so they are claimed: the reports
+    /// that go with them are the caller's to run.
+    pub fn owns(&mut self, drvs: impl IntoIterator<Item = String>) -> Vec<Deferred> {
+        let mut claimed = false;
+        for d in drvs {
+            claimed |= !self.parked.contains_key(&d);
+            *self.owned.entry(d).or_default() += 1;
+        }
+        if !claimed {
+            return Vec::new();
+        }
+        let deps: Vec<String> = self.deps.drain().map(|(d, _)| d).collect();
+        deps.iter().flat_map(|d| self.claim(d)).collect()
     }
 
     /// The op that owned `drvs` is over. Held verdicts wait for the last op,
     /// since a held build can be a dependency of another op's.
     pub fn release_op(&mut self, drvs: &[String]) {
         for d in drvs {
-            self.owned.remove(d);
+            if let Some(n) = self.owned.get_mut(d) {
+                *n -= 1;
+                if *n == 0 {
+                    self.owned.remove(d);
+                }
+            }
         }
         if self.owned.is_empty() {
             self.release();
@@ -426,7 +519,7 @@ impl Renderer {
         for (drv, b) in held {
             let ok = !self.failed.contains(&drv);
             if ok && self.unfinished.remove(&drv) {
-                self.stopped_count += 1;
+                self.count_stop(&drv);
                 let l = format!(
                     "·  {} stopped after {} (an output is not in the store)",
                     b.label,
@@ -459,6 +552,9 @@ impl Renderer {
     }
 
     fn write(&mut self, lines: &[String]) {
+        if self.sealed {
+            return;
+        }
         for l in lines {
             let _ = writeln!(
                 self.out,
@@ -522,6 +618,14 @@ impl Renderer {
                 streaming: false,
             },
         );
+        // a dependency of builds nobody waits for yet says nothing either
+        let speculative = !self.owned.is_empty()
+            && !self.owned.contains_key(&e.drv)
+            && self.owned.keys().all(|t| self.parked.contains_key(t));
+        if speculative && !self.parked.contains_key(&e.drv) {
+            self.parked.entry(e.drv.clone()).or_default();
+            (self.deps).insert(e.drv.clone(), self.owned.keys().cloned().collect());
+        }
         // The verdict names the build, so a start line would repeat it.
         if !self.style.quiet && self.style.mode == Mode::Ci {
             let l = format!("▶ building {}", e.attr);
@@ -623,7 +727,7 @@ impl Renderer {
     }
 
     fn settle(&mut self, drv: &str) {
-        if self.owned.contains(drv) {
+        if self.owned.contains_key(drv) {
             if let Some(b) = self.running.get_mut(drv)
                 && b.ended.is_none()
             {
@@ -715,14 +819,24 @@ impl Renderer {
                     e.elapsed,
                     Some(reason),
                 );
-                // take back the success that block counted, or still holds
-                match self.parked.get_mut(&e.drv) {
-                    Some(held) => {
-                        if let Some(v) = held.said.iter_mut().rev().find(|v| v.0 == Some(true)) {
-                            v.0 = None;
+                // a success still held back is replaced by the failure, so
+                // the claim prints no ✔ it takes back. A printed one is
+                // taken back
+                if let Some(held) = self.parked.get_mut(&e.drv)
+                    && let Some(v) = held.said.iter_mut().rev().find(|v| v.0 == Some(true))
+                {
+                    v.0 = Some(false);
+                    match v.2 {
+                        Some(i) => {
+                            let fold = v.1[i].starts_with("::group::");
+                            v.1[i] = if fold { format!("::group::{l}") } else { l };
                         }
+                        None => v.1.push(l),
                     }
-                    None => self.succeeded = self.succeeded.saturating_sub(1),
+                    return;
+                }
+                if !self.parked.contains_key(&e.drv) {
+                    self.succeeded = self.succeeded.saturating_sub(1);
                 }
                 self.say(&e.drv, Some(false), vec![l]);
             }
@@ -761,11 +875,12 @@ impl Renderer {
     }
 
     fn verdict_block(&mut self, b: &Build, ok: bool, reason: Option<&str>) {
-        let out = self.verdict_lines(b, ok, reason);
-        self.say(&b.drv, Some(ok), out);
+        let (out, at) = self.verdict_lines(b, ok, reason);
+        self.say_at(&b.drv, Some(ok), out, Some(at));
     }
 
-    fn verdict_lines(&self, b: &Build, ok: bool, reason: Option<&str>) -> Vec<String> {
+    /// The block, and the index of the line that says the verdict.
+    fn verdict_lines(&self, b: &Build, ok: bool, reason: Option<&str>) -> (Vec<String>, usize) {
         let verdict = if ok {
             format!(
                 "{}  {} {}",
@@ -779,15 +894,15 @@ impl Renderer {
         if b.streaming && ok {
             // the log is already on screen; a failure repeats its tail, whose
             // cause came before the lines the stall showed
-            return vec![verdict];
+            return (vec![verdict], 0);
         }
         if self.style.quiet || (ok && self.style.mode == Mode::Tty) {
-            return vec![verdict];
+            return (vec![verdict], 0);
         }
         if self.style.mode == Mode::Tty {
             let mut out = vec![verdict];
             out.extend(self.extract(&b.short, &b.drv, &b.tail(EXTRACT_LINES)));
-            return out;
+            return (out, 0);
         }
         let prefix = self.sgr(DIM, &format!("{}>", b.short));
         let body: Vec<String> = if ok {
@@ -799,6 +914,7 @@ impl Renderer {
                 .collect()
         };
         let mut out = Vec::with_capacity(body.len() + 3);
+        let mut at = 0;
         if ok && self.style.fold {
             out.push(format!("::group::{verdict}"));
             out.extend(body);
@@ -808,6 +924,7 @@ impl Renderer {
             // not keep talking. Folding needs it first, and so does a failure,
             // whose head is what a reader scrolls back to.
             out.extend(body);
+            at = out.len();
             out.push(verdict);
         } else {
             let dropped = if b.dropped {
@@ -819,7 +936,7 @@ impl Renderer {
             out.extend(body);
             out.push(self.sgr(RED, &format!("✘ end of log for {}", b.label)));
         }
-        out
+        (out, at)
     }
 
     /// The tail kept for a build that already stopped.
@@ -971,6 +1088,7 @@ pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::io;
+    use std::slice;
     use std::sync::{Arc, Mutex};
 
     use crate::session::Session;
@@ -1137,6 +1255,77 @@ pub(super) mod tests {
         assert!(t.contains(&format!("checks.x.a> line {}\n", BUFFER_LINES + 9)));
         assert!(t.contains("✘  checks.x.a failed"), "the verdict stays");
         assert_eq!(r.failed_count, 1);
+    }
+
+    /// Two ops can own one derivation. The first to end leaves it owned.
+    #[test]
+    fn a_derivation_two_ops_own_stays_owned_until_both_end() {
+        let (mut r, _) = ci(false);
+        let a = "/nix/store/a.drv".to_string();
+        let _ = r.owns([a.clone()]);
+        let _ = r.owns([a.clone()]);
+        r.release_op(slice::from_ref(&a));
+        assert!(r.owned.contains_key(&a));
+        r.release_op(slice::from_ref(&a));
+        assert!(r.owned.is_empty());
+    }
+
+    /// A parked build that stopped counts once it is claimed.
+    #[test]
+    fn a_parked_stop_counts_when_it_is_claimed() {
+        let (mut r, s) = ci(false);
+        r.park(["/nix/store/a.drv".to_string()]);
+        r.event(&ev(Kind::Started));
+        r.stopped("/nix/store/a.drv", false);
+        r.unfinished(["/nix/store/a.drv".to_string()]);
+        r.release();
+        assert_eq!((r.stopped_count, text(&s).as_str()), (0, ""));
+        let _ = r.claim("/nix/store/a.drv");
+        assert_eq!(r.stopped_count, 1);
+        assert!(text(&s).contains("stopped after"), "{}", text(&s));
+    }
+
+    /// A dependency of builds nobody waits for says nothing until one of
+    /// them is claimed, or an op someone waits for starts.
+    #[test]
+    fn a_dependency_of_parked_builds_is_parked() {
+        let dep = |kind| BuildEvent::new("dep", "/nix/store/d.drv", kind, Duration::ZERO);
+        for by_claim in [true, false] {
+            let (mut r, s) = ci(false);
+            let t = "/nix/store/t.drv".to_string();
+            r.park([t.clone()]);
+            let _ = r.owns([t.clone()]);
+            r.event(&dep(Kind::Started));
+            r.stopped("/nix/store/d.drv", true);
+            assert_eq!(text(&s), "");
+            match by_claim {
+                true => drop(r.claim(&t)),
+                false => drop(r.owns(["/nix/store/u.drv".to_string()])),
+            }
+            assert!(text(&s).contains("✔  dep"), "{}", text(&s));
+            assert_eq!(r.succeeded, 1);
+        }
+    }
+
+    /// A parked build whose success the op contradicts prints only the
+    /// failure once claimed, with its log.
+    #[test]
+    fn a_parked_success_the_op_contradicts_prints_no_check_mark() {
+        let (mut r, s) = ci(false);
+        r.park(["/nix/store/a.drv".to_string()]);
+        r.event(&ev(Kind::Started));
+        r.event(&ev(Kind::Log(b"line one".to_vec())));
+        r.stopped("/nix/store/a.drv", true);
+        r.event(&ev(Kind::Failed {
+            reason: "status 1".into(),
+            log_tail: vec![],
+        }));
+        let _ = r.claim("/nix/store/a.drv");
+        let t = text(&s);
+        assert!(!t.contains('✔'), "{t}");
+        assert!(t.contains("checks.x.a> line one"), "{t}");
+        assert!(t.contains("✘  checks.x.a failed"), "{t}");
+        assert_eq!((r.succeeded, r.failed_count), (0, 1));
     }
 
     /// Unfolded, the ✔ is the last line of the block: a build that reports

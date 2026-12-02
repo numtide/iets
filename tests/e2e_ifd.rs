@@ -184,6 +184,48 @@ in import top
     assert_eq!(err.matches("to-string ran").count(), 2, "{err}");
 }
 
+/// `__json` goes to no `env` entry, so what its `__toString` gave is kept
+/// apart. A `.drv` this run made reads from the attrs it was made of.
+#[test]
+fn a_json_attr_and_a_drv_file_render_again() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "json.nix",
+        r#"let
+  tagged = { __toString = _: builtins.trace "json ran" ''{"a":1}''; };
+  top = derivation {
+    name = "json-top.nix";
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    __json = tagged;
+    nonce = "@NONCE@";
+    args = [ "-c" "source $NIX_ATTRS_SH_FILE; echo '{ a = 1; }' > \${outputs[out]}" ];
+  };
+  plain = derivation {
+    name = "plain";
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    nonce = "@NONCE@";
+  };
+in {
+  text = builtins.substring 0 6 (builtins.readFile plain.drvPath);
+  value = (import top).a;
+}
+"#,
+    );
+    let o = eval(
+        &s,
+        &["--workers", "1", "--no-tracing-cache", "--json", "json.nix"],
+    );
+    let err = stderr(&o);
+    assert!(o.status.success(), "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["text"], "Derive");
+    assert_eq!(v["value"], 1);
+    assert_eq!(err.matches("json ran").count(), 1, "{err}");
+}
+
 /// `--readonly-mode` writes to no store, so an import is not built, as Nix
 /// refuses it. An output that is there is read.
 #[test]

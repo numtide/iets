@@ -21,8 +21,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
-use std::{fs, mem, slice};
+use std::thread::{self, Builder as ThreadBuilder};
+use std::{fs, mem, result, slice};
 
 use crate::build::executor::Places;
 use crate::build::outputs::{self, Pulled};
@@ -64,11 +64,53 @@ pub enum Verdict {
     Unreachable(String),
 }
 
+/// What the evaluation asks a builder for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Want {
+    /// One output of a derivation, at the path it is known to get: built,
+    /// and copied from a builder with a store of its own. Each output has its
+    /// own verdict, so a missing `dev` does not fail an import of `out`.
+    Output {
+        drv: StorePath,
+        output: String,
+        path: StorePath,
+    },
+    /// A reference of a copied output, copied. Its name may end in `.drv`.
+    Copy(StorePath),
+}
+
+impl Want {
+    /// The derivation, for the renderer and the claims.
+    fn drv(&self) -> Option<&StorePath> {
+        match self {
+            Want::Output { drv, .. } => Some(drv),
+            Want::Copy(_) => None,
+        }
+    }
+}
+
+/// A connection broke during a build op: the verdicts known by then, one
+/// per want or none, and the error.
+pub struct Broken {
+    pub done: Vec<Option<Verdict>>,
+    pub error: Error,
+}
+
+impl From<Error> for Broken {
+    fn from(error: Error) -> Broken {
+        Broken {
+            done: Vec::new(),
+            error,
+        }
+    }
+}
+
+/// One verdict per want, in order, or what a broken connection knew.
+pub type Built = result::Result<Vec<Verdict>, Broken>;
+
 /// One builder connection, [`Store`] outside of tests.
 pub trait Build {
-    /// One verdict per path, in order. A `.drv` is built. Any other path is
-    /// a reference of a copied output, and is copied too.
-    fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>>;
+    fn build(&mut self, wants: &[Want]) -> Built;
 }
 
 /// Opens a connection, once per build thread.
@@ -77,14 +119,15 @@ pub type Open = Arc<dyn Fn() -> Result<Box<dyn Build>> + Send + Sync>;
 #[derive(Default)]
 struct State {
     /// `None` until the verdict.
-    drvs: HashMap<StorePath, Option<Verdict>>,
+    drvs: HashMap<Want, Option<Verdict>>,
     /// Posted, not taken yet.
-    queue: VecDeque<StorePath>,
+    queue: VecDeque<Want>,
     open: Option<Open>,
-    threads: Vec<JoinHandle<()>>,
     alive: usize,
     idle: usize,
     connected: usize,
+    /// Threads opening a connection, which may yet succeed.
+    opening: usize,
     /// Set once the builder refused a connection.
     limit: Option<usize>,
     closed: bool,
@@ -138,33 +181,73 @@ struct Owner {
     walk: Mutex<()>,
 }
 
-/// The derivations the demand path waited for, and the shared reporter. A
-/// build nobody claimed prints nothing (`Renderer::park`).
+/// The derivations the demand path waited for, and the renderer all
+/// connections share. A build nobody claimed prints nothing
+/// (`Renderer::park`).
 #[derive(Default)]
-struct Claims(Mutex<(HashSet<StorePath>, Option<Reporter>)>);
+struct Claims(Mutex<ClaimState>);
+
+#[derive(Default)]
+struct ClaimState {
+    claimed: HashSet<StorePath>,
+    board: Option<Board>,
+    /// The evaluation is over: no connection opens, nothing prints.
+    closed: bool,
+}
 
 impl Claims {
-    fn lock(&self) -> MutexGuard<'_, (HashSet<StorePath>, Option<Reporter>)> {
+    fn lock(&self) -> MutexGuard<'_, ClaimState> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A reporter on the shared renderer, made with the first connection.
+    fn reporter(&self) -> Result<Reporter> {
+        let mut s = self.lock();
+        if s.closed {
+            return Err(Error::Protocol("the evaluation is over".into()));
+        }
+        let board = s.board.get_or_insert_with(|| {
+            let reporter = Reporter::new(Style::detect());
+            Board {
+                _heartbeat: reporter.heartbeat(),
+                reporter,
+            }
+        });
+        Ok(board.reporter.share())
     }
 
     /// Holds back the output of the unclaimed `drvs`.
     fn park(&self, drvs: &[StorePath]) {
         let s = self.lock();
-        if let (claimed, Some(board)) = &*s {
-            board.park((drvs.iter().filter(|d| !claimed.contains(*d))).map(ToString::to_string));
+        if let Some(board) = &s.board {
+            let unclaimed = drvs.iter().filter(|d| !s.claimed.contains(*d));
+            board.reporter.park(unclaimed.map(ToString::to_string));
         }
     }
 
     /// Releases the output of `drvs`.
-    fn claim(&self, drvs: &[StorePath]) {
+    fn claim<'a>(&self, drvs: impl IntoIterator<Item = &'a StorePath>) {
         let mut s = self.lock();
         for d in drvs {
-            if s.0.insert(d.clone())
-                && let Some(board) = &s.1
+            if s.claimed.insert(d.clone())
+                && let Some(board) = &s.board
             {
-                board.claim(&d.to_string());
+                board.reporter.claim(&d.to_string());
             }
+        }
+    }
+
+    /// Finishes the renderer and seals it: a build still running, which
+    /// nobody waits for, says nothing more, and no connection opens.
+    fn close(&self) {
+        let board = {
+            let mut s = self.lock();
+            s.closed = true;
+            s.board.take()
+        };
+        // not under the lock: the renderer writes
+        if let Some(board) = board {
+            board.reporter.seal();
         }
     }
 }
@@ -192,28 +275,25 @@ impl PullTable {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.claims.lock().1 = None;
         self.shared.close();
+        self.claims.close();
     }
 }
 
 impl Shared {
-    /// Stops new builds, waits for the running ones, and drops the opener,
-    /// which finishes the renderer.
+    /// Stops new builds. A build still running is one nobody waits for: the
+    /// demand path waits for the verdicts of a whole batch. It is not
+    /// waited for either. Its thread ends with its build op, and the daemon
+    /// cancels the build when the process exits.
     fn close(&self) {
-        let threads = {
+        let open = {
             let mut s = self.lock();
             s.closed = true;
             s.kill("the evaluation is over");
-            mem::take(&mut s.threads)
+            s.open.take()
         };
         self.work.notify_all();
         self.done.notify_all();
-        for t in threads {
-            let _ = t.join();
-        }
-        // not under the lock: the renderer writes on drop
-        let open = self.lock().open.take();
         drop(open);
     }
 }
@@ -281,16 +361,16 @@ impl Realiser {
     /// Ends the builds of the evaluation while the evaluator lives on, for a
     /// command that then builds with a renderer of its own.
     pub fn close(&self) {
-        self.0.claims.lock().1 = None;
         self.0.shared.close();
+        self.0.claims.close();
     }
 
-    pub fn known(&self, drv: &StorePath) -> Option<Verdict> {
-        self.0.shared.lock().drvs.get(drv)?.clone()
+    pub fn known(&self, want: &Want) -> Option<Verdict> {
+        self.0.shared.lock().drvs.get(want)?.clone()
     }
 
     /// Queues `drvs` without waiting. `open` is called at most once per run.
-    pub fn post(&self, drvs: &[StorePath], open: impl FnOnce() -> Open) {
+    pub fn post(&self, drvs: &[Want], open: impl FnOnce() -> Open) {
         let shared = &self.0.shared;
         let mut guard = shared.lock();
         let s = &mut *guard;
@@ -319,14 +399,12 @@ impl Realiser {
         // an idle thread takes the whole queue, so one is enough
         if s.idle == 0 && s.alive < s.limit.unwrap_or(MAX_CONNECTIONS) {
             let theirs = shared.clone();
+            // not joined: see `Shared::close`
             match ThreadBuilder::new()
                 .name("realise".into())
                 .spawn(session::bind(move || run(&theirs, &open)))
             {
-                Ok(t) => {
-                    s.threads.push(t);
-                    s.alive += 1;
-                }
+                Ok(_) => s.alive += 1,
                 // a busy thread takes the queue later
                 Err(_) if s.alive > 0 => {}
                 Err(e) => {
@@ -342,8 +420,8 @@ impl Realiser {
     // never inlined into a function that forces: it blocks the fiber's
     // thread (ARCHITECTURE.md, "Changing the evaluator")
     #[inline(never)]
-    pub fn wait(&self, drvs: &[StorePath], open: impl FnOnce() -> Open) -> Vec<Verdict> {
-        self.0.claims.claim(drvs);
+    pub fn wait(&self, drvs: &[Want], open: impl FnOnce() -> Open) -> Vec<Verdict> {
+        self.0.claims.claim(drvs.iter().filter_map(Want::drv));
         self.post(drvs, open);
         let shared = &self.0.shared;
         let mut s = shared.lock();
@@ -361,6 +439,10 @@ impl Realiser {
 struct Leave<'a> {
     shared: &'a Shared,
     connected: bool,
+    opening: bool,
+    /// The batch this thread builds. A panic fails it, and what is queued,
+    /// but not what the other threads build.
+    batch: Vec<Want>,
 }
 
 impl Drop for Leave<'_> {
@@ -368,10 +450,11 @@ impl Drop for Leave<'_> {
         let mut s = self.shared.lock();
         s.alive -= 1;
         s.connected -= usize::from(self.connected);
+        s.opening -= usize::from(self.opening);
         if thread::panicking() {
             let why = "a build thread panicked";
-            for v in s.drvs.values_mut().filter(|v| v.is_none()) {
-                *v = Some(Verdict::Unreachable(why.into()));
+            for w in mem::take(&mut self.batch) {
+                s.drvs.insert(w, Some(Verdict::Unreachable(why.into())));
             }
             s.kill(why);
         }
@@ -379,7 +462,7 @@ impl Drop for Leave<'_> {
     }
 }
 
-fn publish(shared: &Shared, verdicts: impl IntoIterator<Item = (StorePath, Verdict)>) {
+fn publish(shared: &Shared, verdicts: impl IntoIterator<Item = (Want, Verdict)>) {
     let mut s = shared.lock();
     for (d, v) in verdicts {
         s.drvs.insert(d, Some(v));
@@ -387,26 +470,63 @@ fn publish(shared: &Shared, verdicts: impl IntoIterator<Item = (StorePath, Verdi
     shared.done.notify_all();
 }
 
-/// Fails `batch` and stops all building, under one lock: a waiter woken by
-/// the verdict must not find the handle alive and open a new connection.
-fn give_up(shared: &Shared, batch: Vec<StorePath>, why: &str, dead: &str) {
+/// Publishes what a broken connection knew, fails the rest of `batch`, and
+/// stops all building, under one lock: a waiter woken by the verdict must
+/// not find the handle alive and open a new connection. The other
+/// connections reach the same builder.
+fn broke(shared: &Shared, batch: Vec<Want>, b: Broken) {
+    let why = b.error.to_string();
     let mut s = shared.lock();
-    for d in batch {
-        s.drvs
-            .insert(d, Some(Verdict::Unreachable(why.to_string())));
+    let mut done = b.done.into_iter();
+    for w in batch {
+        let v = done.next().flatten();
+        let v = v.unwrap_or_else(|| Verdict::Unreachable(why.clone()));
+        s.drvs.insert(w, Some(v));
     }
-    s.kill(dead);
+    s.kill(&format!("the connection to the builder was lost: {why}"));
     shared.done.notify_all();
 }
 
-/// Waits for work and takes the whole queue. `None` once closed.
-fn next_batch(shared: &Shared) -> Option<Vec<StorePath>> {
+/// A connection that would not open. The open ones take the batch, as when
+/// the builder refuses more connections, and so do the ones still opening:
+/// the last of those to fail gives up on what is queued. With neither, or a
+/// pool that stops, nothing can be built. One lock, so a connection that
+/// opens meanwhile counts, and a stopping pool is given no work.
+fn refused(shared: &Shared, leave: &mut Leave<'_>, batch: Vec<Want>, why: &str) {
+    let mut s = shared.lock();
+    s.opening -= 1;
+    leave.opening = false;
+    if (s.connected > 0 || s.opening > 0) && s.dead.is_none() && !s.closed {
+        s.limit = Some(s.alive - 1);
+        for w in batch.into_iter().rev() {
+            s.queue.push_front(w);
+        }
+        shared.work.notify_one();
+        return;
+    }
+    let why = s.dead.clone().unwrap_or_else(|| why.to_string());
+    for w in batch {
+        s.drvs.insert(w, Some(Verdict::Unreachable(why.clone())));
+    }
+    s.kill(&why);
+    shared.done.notify_all();
+}
+
+/// Waits for work and takes the whole queue. `None` once closed. A thread
+/// with no connection counts as opening one under the same lock, so a
+/// refused open elsewhere never sees the pool empty while this one tries.
+fn next_batch(leave: &mut Leave<'_>, opens: bool) -> Option<Vec<Want>> {
+    let shared = leave.shared;
     let mut s = shared.lock();
     loop {
         if s.closed {
             return None;
         }
         if !s.queue.is_empty() {
+            if opens {
+                s.opening += 1;
+                leave.opening = true;
+            }
             return Some(s.queue.drain(..).collect());
         }
         s.idle += 1;
@@ -419,46 +539,36 @@ fn run(shared: &Shared, open: &Open) {
     let mut leave = Leave {
         shared,
         connected: false,
+        opening: false,
+        batch: Vec::new(),
     };
     let mut build: Option<Box<dyn Build>> = None;
-    while let Some(batch) = next_batch(shared) {
+    while let Some(batch) = next_batch(&mut leave, build.is_none()) {
+        // held by `leave` from here on, so a panic fails it
+        leave.batch = batch;
         let b = match &mut build {
             Some(b) => b,
             None => match open() {
                 Ok(b) => {
-                    shared.lock().connected += 1;
+                    let mut s = shared.lock();
+                    s.opening -= 1;
+                    s.connected += 1;
+                    leave.opening = false;
                     leave.connected = true;
+                    drop(s);
                     build.insert(b)
                 }
                 Err(e) => {
-                    let mut s = shared.lock();
-                    if s.connected > 0 {
-                        // the builder refuses more connections, the open
-                        // ones take the batch
-                        s.limit = Some(s.alive - 1);
-                        for d in batch.into_iter().rev() {
-                            s.queue.push_front(d);
-                        }
-                        shared.work.notify_one();
-                    } else {
-                        drop(s);
-                        let why = e.to_string();
-                        give_up(shared, batch, &why, &why);
-                    }
-                    return;
+                    let batch = mem::take(&mut leave.batch);
+                    return refused(shared, &mut leave, batch, &e.to_string());
                 }
             },
         };
-        match b.build(&batch) {
+        let r = b.build(&leave.batch);
+        let batch = mem::take(&mut leave.batch);
+        match r {
             Ok(v) => publish(shared, batch.into_iter().zip(v)),
-            Err(e) => {
-                // the batch's state is unknown, and the other
-                // connections reach the same builder
-                let why = e.to_string();
-                let dead = format!("the connection to the builder was lost: {why}");
-                give_up(shared, batch, &why, &dead);
-                return;
-            }
+            Err(b) => return broke(shared, batch, b),
         }
     }
 }
@@ -470,6 +580,9 @@ pub struct Store {
     up: StreamUpload,
     pulls: Pulls,
     claims: Arc<Claims>,
+    /// What became of each derivation this connection built: a later want
+    /// of another output of it only copies.
+    built: HashMap<StorePath, Verdict>,
 }
 
 /// The renderer all connections share, made with the first one.
@@ -489,7 +602,6 @@ pub fn opener(ev: &Evaluator) -> Open {
     let given = ev.realise.0.options.clone();
     let pulls = ev.realise.0.pulls.clone();
     let claims = ev.realise.0.claims.clone();
-    let board: Mutex<Option<Board>> = Mutex::new(None);
     Arc::new(move || {
         let transport = match &builder {
             Builder::Transport(t) => t.clone(),
@@ -503,18 +615,7 @@ pub fn opener(ev: &Evaluator) -> Open {
                 None => Options::fields(&cfg)?,
             }
         };
-        let reporter = {
-            let mut board = board.lock().unwrap_or_else(|e| e.into_inner());
-            let board = board.get_or_insert_with(|| {
-                let reporter = Reporter::new(Style::detect());
-                claims.lock().1 = Some(reporter.share());
-                Board {
-                    _heartbeat: reporter.heartbeat(),
-                    reporter,
-                }
-            });
-            board.reporter.share()
-        };
+        let reporter = claims.reporter()?;
         let d = Dispatcher::open_with(&transport, &options, Provenance::off(), reporter)?;
         let up = StreamUpload::new(drvs.clone(), sources.clone());
         let (pulls, claims) = (pulls.clone(), claims.clone());
@@ -523,6 +624,7 @@ pub fn opener(ev: &Evaluator) -> Open {
             up,
             pulls,
             claims,
+            built: HashMap::new(),
         };
         Ok(Box::new(store) as Box<dyn Build>)
     })
@@ -534,6 +636,19 @@ fn first_place(url: Option<&str>, cfg: &config::Config) -> Result<Transport> {
     let specs = settings::builders(url, cfg);
     let places = Places::parse(&specs, &cfg.system())?;
     Ok(places.get(0).transport.clone())
+}
+
+/// What an outcome says of its derivation. A target the store never got to,
+/// because an earlier build failed, was not built and did not fail.
+fn verdict_of(o: &Outcome) -> Verdict {
+    match o {
+        o if o.success => Verdict::Built,
+        o if o.skipped => Verdict::Unreachable(o.reason.clone().unwrap_or_default()),
+        o => {
+            let why = o.message.as_deref().or(o.reason.as_deref());
+            Verdict::Failed(nix_reason(why.unwrap_or_default()))
+        }
+    }
 }
 
 /// The store's message without the backend's `status N: ` prefix, as Nix
@@ -548,9 +663,11 @@ fn nix_reason(reason: &str) -> String {
 
 impl Store {
     /// Copies `out` into the outputs cache unless it is in the local store.
-    fn pull(&mut self, out: &StorePath) -> Result<()> {
+    /// The outer error broke the connection, as in [`submit`]. The inner one
+    /// leaves it good.
+    fn pull(&mut self, out: &StorePath) -> Result<Result<()>> {
         if fs::symlink_metadata(out.on_disk()).is_ok() {
-            return Ok(());
+            return Ok(Ok(()));
         }
         let pulled = match outputs::get(out) {
             Some(p) => p,
@@ -558,92 +675,126 @@ impl Store {
                 let path = out.to_full_string();
                 let copy =
                     |e: Error| Error::Store(format!("cannot copy '{out}' from the builder: {e}"));
-                let references = self.d.references(&path).map_err(copy)?;
-                outputs::put(out, &references, |dir| self.d.fetch(&path, dir)).map_err(copy)?
+                let references = match self.d.references(&path) {
+                    Ok(r) => r,
+                    Err(e) if e.is_local() => return Ok(Err(copy(e))),
+                    Err(e) => return Err(e),
+                };
+                // the cache's own errors are local, the fetch's are classified
+                let mut lost = None;
+                let put = outputs::put(out, &references, |dir| {
+                    self.d.fetch(&path, dir).inspect_err(|e| {
+                        if !e.is_local() {
+                            lost = Some(e.to_string());
+                        }
+                    })
+                });
+                match (put, lost) {
+                    (Ok(p), _) => p,
+                    (Err(e), Some(_)) => return Err(e),
+                    (Err(e), None) => return Ok(Err(copy(e))),
+                }
             }
         };
         self.pulls.insert(out.clone(), pulled);
-        Ok(())
-    }
-
-    fn pull_all<'a>(&mut self, paths: impl Iterator<Item = &'a String>) -> Result<()> {
-        for path in paths {
-            self.pull(&StorePath::parse(path)?)?;
-        }
-        Ok(())
+        Ok(Ok(()))
     }
 }
 
-/// What [`submit`] made of a batch: the outcomes of the builds it sent, and
-/// why it sent none for the others.
-type Submitted = (Vec<Outcome>, HashMap<StorePath, String>);
-
-/// Builds `targets` in one op. A failed preflight sent no build, so one
-/// target that cannot go up, such as a source that cannot be dumped, is
-/// tried on its own and refused alone: the others in its batch may be what
-/// the evaluation waits for. An error after the builds were sent leaves them
-/// in an unknown state, and is returned.
-fn submit(d: &mut Dispatcher, up: &mut dyn Uploader, targets: &[StorePath]) -> Result<Submitted> {
-    let batch = |ts: &[StorePath]| -> Vec<Target> {
-        (ts.iter())
-            .map(|t| Target::new(t.name(), t.clone(), Vec::new()))
-            .collect()
-    };
-    let mut refused = HashMap::new();
-    let alone = match targets {
-        [] => return Ok((Vec::new(), refused)),
-        [one] => one,
-        _ => match d.submit(up, batch(targets)) {
-            Ok(o) => return Ok((o, refused)),
-            Err(e) if d.sent() => return Err(e),
-            Err(_) => return each(d, up, targets),
-        },
-    };
-    match d.submit(up, batch(slice::from_ref(alone))) {
-        Ok(o) => Ok((o, refused)),
-        Err(e) if d.sent() => Err(e),
-        Err(e) => {
-            refused.insert(alone.clone(), e.to_string());
-            Ok((Vec::new(), refused))
-        }
-    }
+/// What [`submit`] made of a batch: the outcomes of the builds it sent,
+/// why it sent none for some, and the error that broke the connection.
+#[derive(Default)]
+struct Submitted {
+    outcomes: Vec<Outcome>,
+    refused: HashMap<StorePath, String>,
+    lost: Option<Error>,
 }
 
-/// [`submit`] of each target on its own.
-fn each(d: &mut Dispatcher, up: &mut dyn Uploader, targets: &[StorePath]) -> Result<Submitted> {
-    let mut all: Submitted = Default::default();
-    for t in targets {
-        let (outcomes, refused) = submit(d, up, slice::from_ref(t))?;
-        all.0.extend(outcomes);
-        all.1.extend(refused);
+/// Builds `drvs`, with every output, in one op. A local error sent no build
+/// and leaves the connection good, so one target that cannot go up, such as
+/// a source that cannot be dumped, is tried on its own and refused alone:
+/// the others in its batch may be what the evaluation waits for. Any other
+/// error broke the connection. The outcomes known by then are kept.
+fn submit(d: &mut Dispatcher, up: &mut dyn Uploader, drvs: &[StorePath]) -> Submitted {
+    let mut s = Submitted::default();
+    let batch = (drvs.iter())
+        .map(|t| Target::new(t.name(), t.clone(), Vec::new()))
+        .collect();
+    match d.submit(up, batch) {
+        Ok(o) => s.outcomes = o,
+        Err(e) if !e.is_local() => s.lost = Some(e),
+        Err(e) if drvs.len() == 1 => {
+            s.refused.insert(drvs[0].clone(), e.to_string());
+        }
+        Err(_) => {
+            for t in drvs {
+                let one = submit(d, up, slice::from_ref(t));
+                s.outcomes.extend(one.outcomes);
+                s.refused.extend(one.refused);
+                if one.lost.is_some() {
+                    s.lost = one.lost;
+                    break;
+                }
+            }
+        }
     }
-    Ok(all)
+    s
 }
 
 impl Build for Store {
-    fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>> {
-        let targets: Vec<StorePath> = (drvs.iter().filter(|d| d.is_derivation()))
-            .cloned()
-            .collect();
-        self.claims.park(&targets);
-        let (outcomes, refused) = submit(&mut self.d, &mut self.up, &targets)?;
-        let copied = |r: Result<()>| match r {
-            Ok(()) => Verdict::Built,
-            Err(e) => Verdict::Unreachable(e.to_string()),
-        };
-        Ok(drvs
-            .iter()
-            .map(|d| match outcomes.iter().find(|o| o.drv == *d) {
-                _ if !d.is_derivation() => copied(self.pull(d)),
-                None if refused.contains_key(d) => Verdict::Unreachable(refused[d].clone()),
-                Some(o) if o.success => copied(self.pull_all(o.outputs.values())),
-                Some(o) => {
-                    let why = o.message.as_deref().or(o.reason.as_deref());
-                    Verdict::Failed(nix_reason(why.unwrap_or_default()))
-                }
-                None => Verdict::Unreachable(format!("the builder gave no result for '{d}'")),
-            })
-            .collect())
+    fn build(&mut self, wants: &[Want]) -> Built {
+        let mut drvs: Vec<StorePath> = Vec::new();
+        for d in wants.iter().filter_map(Want::drv) {
+            if !self.built.contains_key(d) && !drvs.contains(d) {
+                drvs.push(d.clone());
+            }
+        }
+        self.claims.park(&drvs);
+        let sub = submit(&mut self.d, &mut self.up, &drvs);
+        for o in &sub.outcomes {
+            if drvs.contains(&o.drv) {
+                self.built.insert(o.drv.clone(), verdict_of(o));
+            }
+        }
+        let mut lost = sub.lost;
+        let mut done = Vec::with_capacity(wants.len());
+        for w in wants {
+            let copy = match w {
+                Want::Copy(p) => Some(p),
+                Want::Output { drv, path, .. } => match self.built.get(drv) {
+                    Some(Verdict::Built) => Some(path),
+                    _ => None,
+                },
+            };
+            let v = match (w, copy) {
+                // a copy needs the connection
+                (_, Some(_)) if lost.is_some() => None,
+                (_, Some(p)) => match self.pull(&p.clone()) {
+                    Ok(Ok(())) => Some(Verdict::Built),
+                    Ok(Err(e)) => Some(Verdict::Unreachable(e.to_string())),
+                    Err(e) => {
+                        lost = Some(e);
+                        None
+                    }
+                },
+                (Want::Output { drv, .. }, None) => match self.built.get(drv) {
+                    Some(v) => Some(v.clone()),
+                    _ if sub.refused.contains_key(drv) => {
+                        Some(Verdict::Unreachable(sub.refused[drv].clone()))
+                    }
+                    _ if lost.is_some() => None,
+                    _ => Some(Verdict::Unreachable(format!(
+                        "the builder gave no result for '{drv}'"
+                    ))),
+                },
+                (Want::Copy(_), None) => unreachable!("a copy always copies"),
+            };
+            done.push(v);
+        }
+        match lost {
+            Some(error) => Err(Broken { done, error }),
+            None => Ok(done.into_iter().map(|v| v.expect("a verdict")).collect()),
+        }
     }
 }
 
@@ -660,8 +811,25 @@ mod tests {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
 
-    fn drv(name: &str) -> StorePath {
+    fn path(name: &str) -> StorePath {
         StorePath::from_base_name(&format!("00000000000000000000000000000000-{name}.drv")).unwrap()
+    }
+
+    /// The `out` of the derivation `name`.
+    fn drv(name: &str) -> Want {
+        Want::Output {
+            drv: path(name),
+            output: "out".into(),
+            path: StorePath::from_base_name(&format!("11111111111111111111111111111111-{name}"))
+                .unwrap(),
+        }
+    }
+
+    fn name(w: &Want) -> String {
+        match w {
+            Want::Output { drv, .. } => drv.name().to_string(),
+            Want::Copy(p) => p.name().to_string(),
+        }
     }
 
     fn building() -> Realiser {
@@ -683,11 +851,11 @@ mod tests {
     }
 
     impl Build for Fake {
-        fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>> {
-            let names: Vec<String> = drvs.iter().map(|d| d.name().to_string()).collect();
+        fn build(&mut self, wants: &[Want]) -> Built {
+            let names: Vec<String> = wants.iter().map(name).collect();
             self.batches.lock().unwrap().push(names.clone());
             if names.iter().any(|n| n == "broken.drv") {
-                return Err(Error::Protocol("connection reset".into()));
+                return Err(Error::Protocol("connection reset".into()).into());
             }
             Ok(names
                 .iter()
@@ -716,11 +884,11 @@ mod tests {
     }
 
     impl Build for Slow {
-        fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>> {
-            let names = drvs.iter().map(|d| d.name().to_string()).collect();
+        fn build(&mut self, wants: &[Want]) -> Built {
+            let names = wants.iter().map(name).collect();
             self.started.send(names).unwrap();
             self.go.lock().unwrap().recv().unwrap();
-            Ok(vec![Verdict::Built; drvs.len()])
+            Ok(vec![Verdict::Built; wants.len()])
         }
     }
 
@@ -853,18 +1021,19 @@ mod tests {
         assert_eq!(starts.recv().unwrap(), ["a.drv"]);
         r.post(&[drv("b")], || panic!("opened twice"));
         let shared = r.0.shared.clone();
-        let dropper = thread::spawn(move || drop(r));
-        // the running build ends only after the handle closed
-        while !shared.lock().closed {
+        // the end of the run does not wait for the build nobody waits for
+        drop(r);
+        assert!(shared.lock().closed);
+        go.send(()).unwrap();
+        while shared.lock().alive > 0 {
             thread::yield_now();
         }
-        go.send(()).unwrap();
-        dropper.join().unwrap();
         assert!(starts.try_recv().is_err());
     }
 
     /// Refuses to upload a batch with a root named `bad.drv`, the way a
-    /// source that cannot be dumped fails before any build is sent.
+    /// source that cannot be dumped fails before any build is sent, and
+    /// loses the connection on `lost.drv`.
     struct FailOn;
 
     impl Uploader for FailOn {
@@ -874,8 +1043,11 @@ mod tests {
             roots: &[StorePath],
             _: &mut dyn FnMut(Event),
         ) -> Result<Stats> {
+            if roots.iter().any(|r| r.name() == "lost.drv") {
+                return Err(Error::Protocol("connection reset".into()));
+            }
             match roots.iter().any(|r| r.name() == "bad.drv") {
-                true => Err(Error::Plan("cannot dump a source".into())),
+                true => Err(Error::Plan("cannot dump a source".into()).local()),
                 false => Ok(Default::default()),
             }
         }
@@ -904,15 +1076,209 @@ mod tests {
         };
         let reporter = Reporter::with_output(style, Box::new(io::sink()));
         let mut d = Dispatcher::with_backend(Box::new(backend), Provenance::off(), reporter);
-        let (outcomes, refused) =
-            submit(&mut d, &mut FailOn, &[drv("a"), drv("bad"), drv("b")]).unwrap();
-        let built: Vec<&str> = outcomes.iter().map(|o| o.drv.name()).collect();
+        let s = submit(&mut d, &mut FailOn, &[path("a"), path("bad"), path("b")]);
+        assert!(s.lost.is_none());
+        let built: Vec<&str> = s.outcomes.iter().map(|o| o.drv.name()).collect();
         assert_eq!(built, ["a.drv", "b.drv"]);
-        assert!(outcomes.iter().all(|o| o.success));
-        assert_eq!(refused.len(), 1);
-        assert!(refused[&drv("bad")].contains("cannot dump"), "{refused:?}");
-        let (outcomes, refused) = submit(&mut d, &mut FailOn, &[drv("c")]).unwrap();
-        assert!(outcomes[0].success && refused.is_empty());
+        assert!(s.outcomes.iter().all(|o| o.success));
+        assert_eq!(s.refused.len(), 1);
+        let why = &s.refused[&path("bad")];
+        assert!(why.contains("cannot dump"), "{why}");
+        let s = submit(&mut d, &mut FailOn, &[path("c")]);
+        assert!(s.outcomes[0].success && s.refused.is_empty());
+        // a lost connection is not retried target by target
+        let s = submit(&mut d, &mut FailOn, &[path("e"), path("lost")]);
+        assert!(s.outcomes.is_empty() && s.refused.is_empty());
+        assert!(s.lost.is_some_and(|e| !e.is_local()));
+    }
+
+    /// A connection that breaks keeps the verdicts it knew. The rest of the
+    /// batch, and what follows, cannot be built.
+    #[test]
+    fn a_broken_connection_keeps_what_it_knew() {
+        struct Half;
+        impl Build for Half {
+            fn build(&mut self, wants: &[Want]) -> Built {
+                Err(Broken {
+                    done: (wants.iter())
+                        .map(|w| (name(w) == "a.drv").then_some(Verdict::Built))
+                        .collect(),
+                    error: Error::Protocol("connection reset".into()),
+                })
+            }
+        }
+        let r = building();
+        let open: Open = Arc::new(|| Ok(Box::new(Half) as Box<dyn Build>));
+        let v = r.wait(&[drv("a"), drv("b")], || open);
+        assert_eq!(v[0], Verdict::Built);
+        assert!(
+            matches!(&v[1], Verdict::Unreachable(m) if m.contains("connection reset")),
+            "{v:?}"
+        );
+        let v = r.wait(&[drv("c")], || panic!("opened twice"));
+        assert!(
+            matches!(&v[0], Verdict::Unreachable(m) if m.contains("was lost")),
+            "{v:?}"
+        );
+    }
+
+    /// A thread that panics fails its own batch. Another thread's build
+    /// still gives its verdict.
+    #[test]
+    fn a_panic_fails_only_its_own_batch() {
+        struct Panics;
+        impl Build for Panics {
+            fn build(&mut self, _: &[Want]) -> Built {
+                panic!("a bug in a build thread")
+            }
+        }
+        let (slow_open, starts, go, _) = slow(None);
+        let count = AtomicUsize::new(0);
+        let open: Open = Arc::new(move || match count.fetch_add(1, Ordering::SeqCst) {
+            0 => slow_open(),
+            _ => Ok(Box::new(Panics) as Box<dyn Build>),
+        });
+        let r = building();
+        r.post(&[drv("a")], || open);
+        assert_eq!(starts.recv().unwrap(), ["a.drv"]);
+        let v = r.wait(&[drv("p")], || panic!("opened twice"));
+        assert!(
+            matches!(&v[0], Verdict::Unreachable(m) if m.contains("panicked")),
+            "{v:?}"
+        );
+        assert_eq!(r.known(&drv("a")), None, "still building");
+        go.send(()).unwrap();
+        assert_eq!(
+            r.wait(&[drv("a")], || panic!("opened twice")),
+            [Verdict::Built]
+        );
+    }
+
+    /// A connection that fails to open while the pool stops gets no work
+    /// back: its batch fails, and nothing waits on it.
+    #[test]
+    fn a_refused_connection_in_a_stopping_pool_fails_its_batch() {
+        let r = building();
+        {
+            let mut s = r.0.shared.lock();
+            s.connected = 1;
+            s.alive = 2;
+            s.opening = 1;
+            s.dead = Some("the connection to the builder was lost: x".into());
+            s.drvs.insert(drv("a"), None);
+        }
+        let mut leave = Leave {
+            shared: &r.0.shared,
+            connected: false,
+            opening: true,
+            batch: Vec::new(),
+        };
+        refused(
+            &r.0.shared,
+            &mut leave,
+            vec![drv("a")],
+            "too many connections",
+        );
+        drop(leave);
+        let s = r.0.shared.lock();
+        assert!(s.queue.is_empty());
+        assert!(
+            matches!(&s.drvs[&drv("a")], Some(Verdict::Unreachable(m)) if m.contains("was lost")),
+            "{:?}",
+            s.drvs[&drv("a")]
+        );
+    }
+
+    /// A connection that fails to open while another is still opening
+    /// leaves its batch to that one, which may yet open.
+    #[test]
+    fn a_refused_connection_waits_for_one_still_opening() {
+        let (go, gate) = channel::<()>();
+        let gate = Mutex::new(gate);
+        let (batches, opened) = <(Batches, Arc<AtomicUsize>)>::default();
+        let inner = fake(&batches, &opened);
+        let count = AtomicUsize::new(0);
+        let open: Open = Arc::new(move || match count.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                gate.lock().unwrap().recv().unwrap();
+                inner()
+            }
+            _ => Err(Error::Protocol("too many connections".into())),
+        });
+        let r = building();
+        r.post(&[drv("a")], || open);
+        while r.0.shared.lock().opening == 0 {
+            thread::yield_now();
+        }
+        r.post(&[drv("b")], || panic!("opened twice"));
+        // the second thread was refused and gave its batch back
+        while r.0.shared.lock().alive > 1 {
+            thread::yield_now();
+        }
+        assert!(r.0.shared.lock().dead.is_none());
+        go.send(()).unwrap();
+        let v = r.wait(&[drv("a"), drv("b")], || panic!("opened twice"));
+        assert_eq!(v, [Verdict::Built, Verdict::Built]);
+    }
+
+    /// An opener that panics fails the batch it was opening for.
+    #[test]
+    fn a_panic_while_opening_fails_the_batch() {
+        let r = building();
+        let open: Open = Arc::new(|| panic!("a bug in an opener"));
+        let v = r.wait(&[drv("a")], || open);
+        assert!(
+            matches!(&v[0], Verdict::Unreachable(m) if m.contains("panicked")),
+            "{v:?}"
+        );
+        assert_eq!(r.0.shared.lock().opening, 0);
+    }
+
+    /// A thread with no connection counts as opening one when it takes its
+    /// batch, under the same lock.
+    #[test]
+    fn taking_a_batch_to_open_for_counts_as_opening() {
+        let r = building();
+        r.0.shared.lock().queue.push_back(drv("a"));
+        let mut leave = Leave {
+            shared: &r.0.shared,
+            connected: false,
+            opening: false,
+            batch: Vec::new(),
+        };
+        r.0.shared.lock().alive = 1;
+        assert_eq!(next_batch(&mut leave, true), Some(vec![drv("a")]));
+        assert!(leave.opening);
+        assert_eq!(r.0.shared.lock().opening, 1);
+        drop(leave);
+        assert_eq!(r.0.shared.lock().opening, 0);
+    }
+
+    /// A target the store skipped after an earlier failure was not built,
+    /// and did not fail.
+    #[test]
+    fn a_skipped_target_is_unreachable() {
+        let outcome = |success, skipped| Outcome {
+            attr: "a".into(),
+            drv: path("a"),
+            success,
+            skipped,
+            reason: Some("an earlier build in the batch failed".into()),
+            message: Some("status 1: Cannot build 'a'.".into()),
+            log_tail: Vec::new(),
+            outputs: Default::default(),
+            exit: 1,
+        };
+        assert_eq!(verdict_of(&outcome(true, false)), Verdict::Built);
+        let v = verdict_of(&outcome(false, true));
+        assert!(
+            matches!(&v, Verdict::Unreachable(m) if m.contains("earlier build")),
+            "{v:?}"
+        );
+        assert_eq!(
+            verdict_of(&outcome(false, false)),
+            Verdict::Failed("Cannot build 'a'.".into())
+        );
     }
 
     #[test]
@@ -985,8 +1351,8 @@ mod tests {
     fn a_post_right_after_a_lost_connection_opens_nothing() {
         struct Lost;
         impl Build for Lost {
-            fn build(&mut self, _: &[StorePath]) -> Result<Vec<Verdict>> {
-                Err(Error::Protocol("connection reset".into()))
+            fn build(&mut self, _: &[Want]) -> Built {
+                Err(Error::Protocol("connection reset".into()).into())
             }
         }
         impl Drop for Lost {

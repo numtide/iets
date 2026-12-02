@@ -158,7 +158,8 @@ impl DrvState {
         }
     }
 
-    /// Refresh generated metadata while keeping any site already named by the walk.
+    /// Refresh generated metadata while keeping any site already named by the walk,
+    /// and a text an import rendered: another fiber can make the derivation again.
     fn record_created(&self, path: StorePath, mut info: DrvInfo) {
         self.drvs
             .lock()
@@ -167,6 +168,9 @@ impl DrvState {
                 if old.attr.is_some() {
                     info.attr = old.attr.take();
                     info.pos = old.pos.or(info.pos);
+                }
+                if info.aterm.is_none() {
+                    info.aterm = old.aterm.take();
                 }
             })
             .insert_entry(info);
@@ -347,6 +351,8 @@ struct Builder<'a> {
     lint_owner: Option<Pos>,
     /// A second run ([`Mode::Replay`]): no warning is printed again.
     replay: bool,
+    /// The coerced `__json`, which goes to no `env` entry, for a [`Kept`].
+    json_raw: Option<Vec<u8>>,
 }
 
 impl Builder<'_> {
@@ -556,6 +562,7 @@ fn process_attr(
         }
         b.drv.structured_attrs =
             Some(normalise_structured_attrs(&raw).map_err(|e| drv_err(e, Pos::NONE))?);
+        b.json_raw = Some(raw.into_owned());
         return Ok(());
     }
     let st = utf8(&raw, pos)?;
@@ -652,6 +659,7 @@ fn derivation_strict_internal(
         submits_outputs: false,
         lint_owner,
         replay: replay.is_some(),
+        json_raw: None,
     };
 
     for attr in lexicographic_order(ev, attrs) {
@@ -686,6 +694,7 @@ fn derivation_strict_internal(
         if keeps_source && calls_to_string(ev, attr.cell.get(), json_mode, 0) {
             let bytes = match &b.json {
                 Some(j) => j[json_at..].to_vec(),
+                None if attr.sym == s.json => b.json_raw.clone().unwrap_or_default(),
                 None => b
                     .drv
                     .env
@@ -1457,6 +1466,29 @@ mod tests {
         assert_eq!(
             render_placeholder(&h),
             "/16v25j0s9i1rfcgz7lcr8hlsh14m83b35f0c63lkgcpwj9nj4c9s"
+        );
+    }
+
+    /// Making a derivation again keeps the text an import rendered for it.
+    #[test]
+    fn a_derivation_made_again_keeps_its_rendered_text() {
+        let state = DrvState::new(false, false, None, true);
+        let p = StorePath::parse("/nix/store/y86qixskwxs9z8i9gbd9x06h3q0hy1ji-p.drv").unwrap();
+        let info = |aterm: Option<&[u8]>| DrvInfo {
+            outputs: BTreeSet::new(),
+            references: BTreeSet::new(),
+            aterm: aterm.map(|a| Arc::new(a.to_vec())),
+            pos: None,
+            attr: None,
+            source: None,
+        };
+        state.record_created(p.clone(), info(None));
+        assert_eq!(state.aterm(&p), None);
+        state.record_created(p.clone(), info(Some(b"Derive(...)")));
+        state.record_created(p.clone(), info(None));
+        assert_eq!(
+            state.aterm(&p).as_deref().map(Vec::as_slice),
+            Some(&b"Derive(...)"[..])
         );
     }
 

@@ -167,6 +167,7 @@ mod tests {
             aterm: Some(Arc::new(aterm)),
             pos: None,
             attr: None,
+            source: None,
         };
         (root.clone(), FxHashMap::from_iter([(root, info)]))
     }

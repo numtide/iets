@@ -15,10 +15,13 @@ pub fn run_eval(a: EvalArgs) -> i32 {
         run.cfg.prefetch_search_path();
         return 0;
     }
-    // an import from derivation sends the ATerm text to the builder
+    // only the cache and --dump-drvs read the ATerm text after evaluation.
+    // An import from derivation renders the ones it uploads again
     let ifd = config::import_from_derivation(run.cfg.configured_session()).0;
-    let keep = run.cache.is_some() || a.dump_drvs.is_some() || ifd;
-    run.cfg = run.cfg.keep_aterm(keep).keep_site(false);
+    let keep = run.cache.is_some() || a.dump_drvs.is_some();
+    run.cfg = (run.cfg.keep_aterm(keep))
+        .keep_drv_source(ifd && !keep)
+        .keep_site(false);
     let before = run.cfg.configured_session().log.diagnostic_lines();
     match cli::run_parallel(run, move |ev, cache| {
         let finish = cache.map(|c| c.finish_eval(ev, before));

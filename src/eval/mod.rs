@@ -639,6 +639,7 @@ pub struct EvalConfig {
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
     keep_aterm: bool,
+    drv_source: bool,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
     trace: bool,
@@ -660,6 +661,7 @@ impl Default for EvalConfig {
             lints: Default::default(),
             ir_cache: None,
             keep_aterm: true,
+            drv_source: false,
             keep_site: true,
             dump_dir: None,
             trace: false,
@@ -791,6 +793,14 @@ impl EvalConfig {
         self
     }
 
+    /// Without `keep_aterm`: keep what each derivation was made of, so an
+    /// import from derivation can render the ATerms it uploads
+    /// (`builtins::derivation::materialize`).
+    pub fn keep_drv_source(mut self, keep: bool) -> EvalConfig {
+        self.drv_source = keep;
+        self
+    }
+
     /// Find each derivation's source position (`DrvInfo::pos`), which only
     /// build progress lines and `eval-jobs --provenance` show; the search
     /// walks the attributes of every derivation.
@@ -911,7 +921,12 @@ impl EvalConfig {
             lint_enabled: self.lints.enabled_anywhere(),
             lint_config: self.lints,
             lints: Default::default(),
-            drv: DrvState::new(self.keep_aterm, self.keep_site, self.dump_dir),
+            drv: DrvState::new(
+                self.keep_aterm,
+                self.keep_site,
+                self.dump_dir,
+                self.drv_source,
+            ),
             realise: Realiser::new(self.builds, self.builder, self.builder_options),
             par: Default::default(),
             prof: Default::default(),
@@ -1008,6 +1023,16 @@ impl Evaluator {
     #[inline]
     pub fn trace(&self) -> &Trace {
         &self.trace
+    }
+
+    /// Runs `f` with no lint and no read set: work the run did once already.
+    pub(crate) fn muted<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let lints = mem::replace(&mut self.lint_enabled, 0);
+        let trace = mem::take(&mut self.trace);
+        let r = f(self);
+        self.lint_enabled = lints;
+        self.trace = trace;
+        r
     }
 
     #[inline]

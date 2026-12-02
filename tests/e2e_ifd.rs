@@ -143,6 +143,47 @@ fn eval_takes_a_builder() {
     assert_eq!(stdout(&o), "3");
 }
 
+/// Without the tracing cache the ATerm is not kept. An import renders the
+/// ones it uploads from the attrs again, with what each `__toString` gave
+/// the first time: it does not run again, so its `trace` prints once per
+/// derivation, as in Nix. Structured attrs and a dependency made by the same
+/// evaluation go up too.
+#[test]
+fn an_import_renders_the_aterms_it_uploads() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "source.nix",
+        r#"let
+  tagged = { __toString = _: builtins.trace "to-string ran" "tagged"; };
+  dep = derivation {
+    name = "sa-dep";
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    __structuredAttrs = true;
+    note = { a = [ 1 "x" ]; b = tagged; };
+    nonce = "@NONCE@";
+    args = [ "-c" "source $NIX_ATTRS_SH_FILE; echo dep > \${outputs[out]}" ];
+  };
+  top = derivation {
+    name = "sa-top.nix";
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    tag = tagged;
+    inherit dep;
+    nonce = "@NONCE@";
+    args = [ "-c" "printf '\"%s\"' \"$tag\" > $out" ];
+  };
+in import top
+"#,
+    );
+    let o = eval(&s, &["--workers", "1", "--no-tracing-cache", "source.nix"]);
+    let err = stderr(&o);
+    assert!(o.status.success(), "{err}");
+    assert_eq!(stdout(&o).trim_end(), r#""tagged""#);
+    assert_eq!(err.matches("to-string ran").count(), 2, "{err}");
+}
+
 /// `--readonly-mode` writes to no store, so an import is not built, as Nix
 /// refuses it. An output that is there is read.
 #[test]

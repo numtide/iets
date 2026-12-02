@@ -442,6 +442,7 @@ pub fn decode_drvs(b: &[u8]) -> Option<FxHashMap<StorePath, DrvInfo>> {
                 aterm: Some(Arc::new(aterm)),
                 pos: None,
                 attr,
+                source: None,
             },
         );
     }
@@ -710,6 +711,7 @@ mod tests {
                 aterm: Some(Arc::new(b"Derive(...)".to_vec())),
                 pos: None,
                 attr: None,
+                source: None,
             },
         );
         drvs.insert(
@@ -720,6 +722,7 @@ mod tests {
                 aterm: None,
                 pos: None,
                 attr: None,
+                source: None,
             },
         );
         let back = decode_drvs(&encode_drvs(&drvs)).unwrap();
@@ -916,6 +919,7 @@ mod tests {
                 aterm: Some(Arc::new(b"Derive(...)".to_vec())),
                 pos: None,
                 attr: Some("x".to_string()),
+                source: None,
             },
         )]
         .into_iter()

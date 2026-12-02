@@ -2,7 +2,9 @@
 //! derivationStrictInternal): attrs -> `Derivation` -> output paths ->
 //! drvPath. Also `placeholder` and `import` of a `.drv` store path.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
+use std::fmt;
 use std::fs::{File, Metadata};
 use std::io::Write;
 use std::path::PathBuf;
@@ -18,7 +20,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel::shared::SharedMap;
 use crate::print::{json_escape_str, lexicographic_order, print_json};
-use crate::runtime::{AttrsObj, Ctx, Word, split_built};
+use crate::runtime::{AttrsObj, Ctx, Value, Word, split_built};
 use crate::store::drv::{
     Derivation, DerivationOutput, DrvError, DrvHashCache, InputNode, finalize_with_inputs,
     hash_derivation_modulo, hash_derivation_modulo_with, load_derivation_from_store,
@@ -58,6 +60,55 @@ pub struct DrvInfo {
     pub pos: Option<Pos>,
     /// The attribute path a cli walk reached this derivation by.
     pub attr: Option<String>,
+    /// What the ATerm is rendered from again when it was not kept
+    /// ([`materialize`]).
+    pub source: Option<Arc<Source>>,
+}
+
+/// The attrs a derivation was made of, for an import from derivation that
+/// needs its ATerm when the text was not kept. They are forced and stay in
+/// the arena, so rendering them again evaluates nothing new.
+pub struct Source {
+    attrs: &'static AttrsObj,
+    pos: Pos,
+    name_pos: Pos,
+    /// What the first run made of each attribute that went through a
+    /// `__toString`: the second run calls no Nix function, so a `trace` in
+    /// one prints once, as in Nix.
+    kept: Vec<(Sym, Kept)>,
+}
+
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Source")
+            .field("kept", &self.kept.len())
+            .finish()
+    }
+}
+
+impl Source {
+    fn kept(&self, sym: Sym) -> Option<&Kept> {
+        self.kept.iter().find(|(s, _)| *s == sym).map(|(_, k)| k)
+    }
+}
+
+/// What the first run made of one attribute: its `env` value, or under
+/// structured attrs its whole `,"key":value` fragment, or its `args`, and
+/// the context it added.
+#[derive(Clone, Debug)]
+struct Kept {
+    bytes: Vec<u8>,
+    args: Vec<Vec<u8>>,
+    ctx: Vec<Ctx>,
+}
+
+/// A first run, or a second one that renders the ATerm only.
+enum Mode<'a> {
+    First,
+    Replay {
+        source: &'a Source,
+        out: Option<(StorePath, Vec<u8>)>,
+    },
 }
 
 /// Per-evaluator derivation state (derivations.cc:drvHashes plus the
@@ -70,6 +121,8 @@ pub struct DrvState {
     pub nr_derivations: u64,
     keep_aterm: bool,
     keep_site: bool,
+    /// Without `keep_aterm`: keep a [`Source`] instead.
+    keep_source: bool,
     syms: Option<DrvSyms>,
     imported_drv_fn: Option<Word>,
 }
@@ -119,8 +172,13 @@ impl DrvState {
             .insert_entry(info);
     }
 
-    /// The three settings of `eval::EvalConfig`.
-    pub(crate) fn new(keep_aterm: bool, keep_site: bool, dump_dir: Option<PathBuf>) -> DrvState {
+    /// The four settings of `eval::EvalConfig`.
+    pub(crate) fn new(
+        keep_aterm: bool,
+        keep_site: bool,
+        dump_dir: Option<PathBuf>,
+        keep_source: bool,
+    ) -> DrvState {
         DrvState {
             hash_cache: Default::default(),
             drvs: Default::default(),
@@ -128,6 +186,7 @@ impl DrvState {
             nr_derivations: 0,
             keep_aterm,
             keep_site,
+            keep_source,
             syms: None,
             imported_drv_fn: None,
         }
@@ -252,16 +311,19 @@ fn derivation_strict(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         })?;
     let drv_name = utf8(drv_name, pos)?;
     let s = syms(ev);
-    derivation_strict_internal(ev, drv_name, attrs, pos, name_attr.pos, &s).map_err(|mut e| {
-        e.add_trace(
+    let mode = &mut Mode::First;
+    derivation_strict_internal(ev, drv_name, attrs, pos, name_attr.pos, &s, mode).map_err(
+        |mut e| {
+            e.add_trace(
             Pos::NONE,
             format!(
                 "while evaluating derivation '{drv_name}'\n  whose name attribute is located at {}",
                 ev.describe_pos(name_attr.pos)
             ),
         );
-        e
-    })
+            e
+        },
+    )
 }
 
 struct Builder<'a> {
@@ -283,6 +345,8 @@ struct Builder<'a> {
     /// The derivation's own site for `drv-bool-null` and `drv-list`
     /// (`lint::coerce::drv_owner`); `None` keeps both silent.
     lint_owner: Option<Pos>,
+    /// A second run ([`Mode::Replay`]): no warning is printed again.
+    replay: bool,
 }
 
 impl Builder<'_> {
@@ -342,7 +406,9 @@ const BUILDER_RPC_V0: &[u8] = b"builder-rpc-v0";
 
 /// One iteration of the attribute loop in derivationStrictInternal. `key`
 /// is the attribute name; attributes arrive in lexicographic order, so
-/// pushing onto `drv.env` keeps it sorted.
+/// pushing onto `drv.env` keeps it sorted. `kept` is what a first run made
+/// of it, which a second run takes instead of coercing it again.
+#[allow(clippy::too_many_arguments)]
 fn process_attr(
     ev: &mut Evaluator,
     b: &mut Builder<'_>,
@@ -351,6 +417,7 @@ fn process_attr(
     w: Word,
     pos: Pos,
     attr_pos: Pos,
+    kept: Option<&Kept>,
 ) -> EvalResult<()> {
     let s = *b.s;
     if b.ignore_nulls && ev.force(w)? == Word::NULL {
@@ -373,6 +440,11 @@ fn process_attr(
         return Ok(());
     }
     if sym == s.args {
+        if let Some(k) = kept {
+            b.context.extend_from_slice(&k.ctx);
+            b.drv.args.extend(k.args.iter().cloned());
+            return Ok(());
+        }
         let l = ev.force_list(w, pos, "")?;
         for c in l.cells() {
             let st = ev.coerce_to_string(
@@ -392,12 +464,20 @@ fn process_attr(
         if sym == s.structured_attrs {
             return Ok(());
         }
-        if json.len() > 1 {
-            json.push(b',');
+        match kept {
+            Some(k) => {
+                json.extend_from_slice(&k.bytes);
+                b.context.extend_from_slice(&k.ctx);
+            }
+            None => {
+                if json.len() > 1 {
+                    json.push(b',');
+                }
+                json_escape_str(json, key);
+                json.push(b':');
+                print_json(ev, w, json, &mut b.context, true, pos)?;
+            }
         }
-        json_escape_str(json, key);
-        json.push(b':');
-        print_json(ev, w, json, &mut b.context, true, pos)?;
         if sym == s.builder {
             let st = ev.force_string(w, pos, "")?;
             b.context.extend_from_slice(st.ctx);
@@ -441,7 +521,13 @@ fn process_attr(
         coerce::drv_value(ev, key, forced, site)?;
     }
     // the attribute's own position, so a coercion lint names the binding
-    let raw = ev.coerce_to_string(w, &mut b.context, attr_pos, "", true, true, true)?;
+    let raw = match kept {
+        Some(k) => {
+            b.context.extend_from_slice(&k.ctx);
+            Cow::Owned(k.bytes.clone())
+        }
+        None => ev.coerce_to_string(w, &mut b.context, attr_pos, "", true, true, true)?,
+    };
     let is_text = [
         s.json,
         s.builder,
@@ -462,10 +548,12 @@ fn process_attr(
         return Ok(());
     }
     if sym == s.json {
-        log::line(&format!(
-            "warning: In derivation '{}': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.",
-            b.drv.name
-        ));
+        if !b.replay {
+            log::line(&format!(
+                "warning: In derivation '{}': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.",
+                b.drv.name
+            ));
+        }
         b.drv.structured_attrs =
             Some(normalise_structured_attrs(&raw).map_err(|e| drv_err(e, Pos::NONE))?);
         return Ok(());
@@ -499,7 +587,16 @@ fn derivation_strict_internal(
     pos: Pos,
     name_pos: Pos,
     s: &DrvSyms,
+    mode: &mut Mode<'_>,
 ) -> EvalResult<Word> {
+    let replay = match mode {
+        Mode::First => None,
+        Mode::Replay { source, .. } => Some(*source),
+    };
+    // what a second run needs kept, when the ATerm is not
+    let keeps_source =
+        replay.is_none() && ev.drv.keep_source && !ev.drv.keep_aterm && ev.drv.dump_dir.is_none();
+    let mut captured = Vec::new();
     if let Err(e) = check_name(drv_name) {
         bail!(
             ErrorKind::Eval,
@@ -530,7 +627,9 @@ fn derivation_strict_internal(
     let mut fallback = |ev: &mut Evaluator| {
         *lint_fallback.get_or_insert_with(|| coerce::drv_fallback(ev, attrs, pos, name_pos))
     };
-    let lint_owner = if ev.lint_on(LintId::DrvBoolNull) || ev.lint_on(LintId::DrvList) {
+    let lint_owner = if replay.is_some() {
+        None
+    } else if ev.lint_on(LintId::DrvBoolNull) || ev.lint_on(LintId::DrvList) {
         let builder_pos = attrs.get(s.builder).map_or(Pos::NONE, |a| a.pos);
         coerce::drv_owner(ev, pos, builder_pos)
     } else {
@@ -552,6 +651,7 @@ fn derivation_strict_internal(
         json: json_mode.then(|| vec![b'{']),
         submits_outputs: false,
         lint_owner,
+        replay: replay.is_some(),
     };
 
     for attr in lexicographic_order(ev, attrs) {
@@ -561,17 +661,44 @@ fn derivation_strict_internal(
         let key = str::from_utf8(ev.interner.name(attr.sym))
             .map_err(|_| Error::boxed(ErrorKind::Eval, "string is not valid UTF-8", pos))?;
         let before = b.context.len();
-        process_attr(ev, &mut b, attr.sym, key, attr.cell.get(), pos, attr.pos).map_err(
-            |mut e| {
-                e.add_trace(
-                    attr.pos,
-                    format!("while evaluating attribute '{key}' of derivation '{drv_name}'"),
-                );
-                e
-            },
-        )?;
+        let (env_at, args_at) = (b.drv.env.len(), b.drv.args.len());
+        let json_at = b.json.as_ref().map_or(0, Vec::len);
+        let kept = replay.and_then(|r| r.kept(attr.sym));
+        process_attr(
+            ev,
+            &mut b,
+            attr.sym,
+            key,
+            attr.cell.get(),
+            pos,
+            attr.pos,
+            kept,
+        )
+        .map_err(|mut e| {
+            e.add_trace(
+                attr.pos,
+                format!("while evaluating attribute '{key}' of derivation '{drv_name}'"),
+            );
+            e
+        })?;
+        // checked after the attribute is forced, so the order of evaluation
+        // and the errors stay those of the first run
+        if keeps_source && calls_to_string(ev, attr.cell.get(), json_mode, 0) {
+            let bytes = match &b.json {
+                Some(j) => j[json_at..].to_vec(),
+                None => b
+                    .drv
+                    .env
+                    .get(env_at)
+                    .map(|e| e.1.clone())
+                    .unwrap_or_default(),
+            };
+            let args = b.drv.args[args_at..].to_vec();
+            let ctx = b.context[before..].to_vec();
+            captured.push((attr.sym, Kept { bytes, args, ctx }));
+        }
         let ctx = &b.context[before..];
-        if ctx.iter().any(|c| !c.is_store()) {
+        if replay.is_none() && ctx.iter().any(|c| !c.is_store()) {
             let fallback = fallback(ev);
             let site = coerce::drv_attr_pos(ev, attr.pos, fallback);
             purity::marks_in_drv(ev, drv_name, key, ctx, site, attr.pos)?;
@@ -692,17 +819,19 @@ fn derivation_strict_internal(
             };
             let zero = Hash::from_bytes(algo, &vec![0u8; algo.size()])
                 .map_err(|e| Error::boxed(ErrorKind::Eval, e.0, pos))?;
-            log::line(&format!(
-                "warning: found empty hash, assuming '{}'",
-                zero.to_sri()
-            ));
+            if replay.is_none() {
+                log::line(&format!(
+                    "warning: found empty hash, assuming '{}'",
+                    zero.to_sri()
+                ));
+            }
             zero
         } else {
             Hash::parse_any(&h, output_hash_algo)
                 .map_err(|e| Error::boxed(ErrorKind::Eval, e.0, pos))?
         };
         let method = ingestion_method.unwrap_or(IngestionMethod::Flat);
-        if ev.lint_on(LintId::Fod) {
+        if replay.is_none() && ev.lint_on(LintId::Fod) {
             let mode = match method {
                 IngestionMethod::Flat => "flat",
                 IngestionMethod::Recursive => "recursive",
@@ -759,7 +888,8 @@ fn derivation_strict_internal(
     let produces_drv = ingestion_method == Some(IngestionMethod::Text);
     // the ATerm is only kept when something asks for it; the path it is
     // hashed into is all a plain evaluation wants
-    let keep_text = ev.drv.keep_aterm || ev.drv.dump_dir.is_some() || produces_drv;
+    let keep_text =
+        ev.drv.keep_aterm || ev.drv.dump_dir.is_some() || produces_drv || replay.is_some();
     let (drv_path, text) = drv
         .with_aterm_from(modulo.as_ref(), |t| {
             (
@@ -769,6 +899,10 @@ fn derivation_strict_internal(
         })
         .map_err(|e| drv_err(e, pos))?;
     let drv_path = drv_path.map_err(|e| drv_err(e, pos))?;
+    if let Mode::Replay { out, .. } = mode {
+        *out = Some((drv_path, text));
+        return Ok(Word::NULL);
+    }
     let h = match &modulo {
         Some(inputs) => hash_derivation_modulo_with(&drv, false, inputs),
         None if drv.is_fixed() => {
@@ -834,6 +968,14 @@ fn derivation_strict_internal(
     } else {
         None
     };
+    let source = (keeps_source && !produces_drv).then(|| {
+        Arc::new(Source {
+            attrs,
+            pos,
+            name_pos,
+            kept: captured,
+        })
+    });
     ev.drv.record_created(
         drv_path.clone(),
         DrvInfo {
@@ -842,6 +984,7 @@ fn derivation_strict_internal(
             aterm: (ev.drv.keep_aterm || produces_drv).then(|| Arc::new(text)),
             pos: site,
             attr: None,
+            source,
         },
     );
 
@@ -1048,6 +1191,104 @@ pub fn load_drv_traced(trace: &Trace, p: &StorePath) -> Result<Derivation, DrvEr
     Derivation::parse(&bytes, Derivation::name_from_path(p)?)
 }
 
+/// Whether coercing the forced `w` calls a `__toString`, as a derivation
+/// attribute: a list element-wise, a set through its `outPath`, and under
+/// structured attrs (`deep`) every attribute of a set too.
+fn calls_to_string(ev: &mut Evaluator, w: Word, deep: bool, depth: u32) -> bool {
+    if depth > 64 {
+        return true;
+    }
+    let Ok(w) = ev.force(w) else {
+        return true;
+    };
+    match w.view() {
+        Value::Attrs(a) => {
+            if a.get(ev.s.to_string).is_some() {
+                return true;
+            }
+            if let Some(o) = a.get(ev.s.out_path) {
+                return calls_to_string(ev, o.cell.get(), deep, depth + 1);
+            }
+            deep && a
+                .iter()
+                .any(|x| calls_to_string(ev, x.cell.get(), deep, depth + 1))
+        }
+        Value::List(l) => (l.cells().iter()).any(|c| calls_to_string(ev, c.get(), deep, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Renders the ATerm of `root`, and of every derivation of this evaluation
+/// it names, when only its [`Source`] was kept: an import from derivation
+/// uploads them. The attrs are forced and the results of their `__toString`s
+/// kept, so this evaluates no Nix code.
+pub fn materialize(ev: &mut Evaluator, root: &StorePath, pos: Pos) -> EvalResult<()> {
+    if !ev.drv.keep_source {
+        return Ok(());
+    }
+    let mut todo = vec![root.clone()];
+    let mut seen = HashSet::new();
+    while let Some(p) = todo.pop() {
+        if !seen.insert(p.clone()) {
+            continue;
+        }
+        let Some(info) = ev.drv.drvs.get(&p) else {
+            continue;
+        };
+        todo.extend(
+            info.references
+                .iter()
+                .filter(|r| r.is_derivation())
+                .cloned(),
+        );
+        let (None, Some(source)) = (&info.aterm, &info.source) else {
+            continue;
+        };
+        let text = ev.muted(|ev| render_again(ev, &p, source, pos))?;
+        if let Some(i) = ev.drv.drvs.lock().get_mut(&p) {
+            i.aterm.get_or_insert_with(|| Arc::new(text));
+        }
+    }
+    Ok(())
+}
+
+/// The ATerm of `p` from its attrs, checked against the path the first run
+/// gave it.
+fn render_again(
+    ev: &mut Evaluator,
+    p: &StorePath,
+    source: &Source,
+    pos: Pos,
+) -> EvalResult<Vec<u8>> {
+    let name = Derivation::name_from_path(p).map_err(|e| drv_err(e, pos))?;
+    let s = syms(ev);
+    let mut mode = Mode::Replay { source, out: None };
+    derivation_strict_internal(
+        ev,
+        name,
+        source.attrs,
+        source.pos,
+        source.name_pos,
+        &s,
+        &mut mode,
+    )?;
+    let Mode::Replay {
+        out: Some((again, text)),
+        ..
+    } = mode
+    else {
+        unreachable!("a replay renders the ATerm");
+    };
+    if again != *p {
+        bail!(
+            ErrorKind::Unsupported,
+            pos,
+            "rendering '{p}' again gave '{again}': its attributes changed"
+        );
+    }
+    Ok(text)
+}
+
 /// The derivation as this evaluation wrote it, else from the store.
 pub fn load_drv(ev: &Evaluator, p: &StorePath) -> Result<Derivation, DrvError> {
     ev.drv
@@ -1070,6 +1311,7 @@ fn drv_info(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<DrvInfo> 
         aterm: None,
         pos: None,
         attr: None,
+        source: None,
     };
     Ok(ev.drv.drvs.get_or_insert(p.clone(), info))
 }

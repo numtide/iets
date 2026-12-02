@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::{fs, io, slice};
 
 use super::Registry;
-use super::derivation::load_drv;
+use super::derivation::{self, load_drv};
 use super::store_hooks::{self, At, Follow};
 use super::{fetch, fetch_closure, fetch_git};
 use crate::build::outputs;
@@ -349,6 +349,12 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             }
         };
         bail!(kind, pos, "{}", setting.replace("{}", &shown(&built[0])));
+    }
+    // the upload and `static_output` read the ATerms of the closure
+    for (drv, _) in built {
+        if let Ok(Ok(d)) = from_utf8(drv).map(StorePath::parse) {
+            derivation::materialize(ev, &d, pos)?;
+        }
     }
     let mut wanted = Vec::with_capacity(built.len());
     for b in built {

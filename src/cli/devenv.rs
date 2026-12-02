@@ -572,6 +572,7 @@ fn dev_env_build(ev: &mut Evaluator, a: EvalArgs, d: &DevEnvArgs) -> Result<DevE
                 aterm: Some(Arc::new(text)),
                 pos: None,
                 attr: None,
+                source: None,
             },
         );
         ev.known.add(

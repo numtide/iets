@@ -1570,11 +1570,14 @@ impl Evaluator {
             );
         }
         if !w.thunk_unforced(st) {
-            if st == Word::SPECULATED_FX {
+            let v = w.thunk_value(st);
+            if w.thunk_kind() == Kind::ThunkMap && st != Word::EMPTY {
+                state.set(w.thunk_finish(v, true));
+            } else if st == Word::SPECULATED_FX {
                 state.set(Word::EMPTY);
                 parallel::force::release(self, state);
             }
-            return Ok(w.thunk_value());
+            return Ok(v);
         }
         state.set(Word::BLACKHOLE);
         #[cfg(feature = "stats2")]

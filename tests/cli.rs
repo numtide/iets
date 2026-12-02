@@ -701,12 +701,18 @@ fn a_concatenation_too_long_for_a_list_is_out_of_memory(bin: Iets) {
 }
 
 #[rstest]
-fn workers_receive_stdin_values_that_argv_cannot_carry(bin: Iets) {
+fn workers_receive_stdin_values_verbatim(bin: Iets) {
     let d = tempdir().unwrap();
     let input = d.path().join("stdin");
     let expr = r#"{ x }: let d = derivation { name = builtins.hashString "sha256" x;
       system = "x"; builder = ":"; }; in { a = d; b = d; }"#;
-    for bytes in [b"a\0z".to_vec(), vec![b'a'; 163840], vec![0xff; 163840]] {
+    for bytes in [
+        b"--iets-option".to_vec(),
+        b"--max-memory-size".to_vec(),
+        b"a\0z".to_vec(),
+        vec![b'a'; 163840],
+        vec![0xff; 163840],
+    ] {
         fs::write(&input, &bytes).unwrap();
         let expected = hash_bytes(HashAlgo::Sha256, &bytes).to_base16();
         for memory in ["0", "1"] {
@@ -738,4 +744,34 @@ fn workers_receive_stdin_values_that_argv_cannot_carry(bin: Iets) {
             }
         }
     }
+}
+
+#[rstest]
+fn framed_worker_keeps_a_global_option_name_as_a_value(bin: Iets) {
+    let d = tempdir().unwrap();
+    let input = d.path().join("stdin");
+    let expr = r#"{ x }: assert x == "--iets-option"; { good = null; }"#;
+    let args = serde_json::json!([
+        "--iets-option",
+        "workers",
+        "1",
+        "--",
+        "--no-instantiate",
+        "--argstr",
+        "x",
+        "--iets-option",
+        "--expr",
+        expr
+    ]);
+    fs::write(&input, format!("{args}\ndo []\nexit\n")).unwrap();
+    let out = hermetic::ok(
+        bin.cmd()
+            .args(["eval-jobs", "--worker", "--worker-args-from-pipe"])
+            .stdin(fs::File::open(&input).unwrap()),
+    );
+    assert!(
+        stdout(&out)
+            .lines()
+            .any(|line| line.contains(r#""attrs":["good"]"#))
+    );
 }

@@ -156,6 +156,8 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             "--flake" => j.flake = true,
             "--impure" => j.impure = true,
             "--worker" => j.worker = true,
+            // The collector shields forwarded operands from global option parsing.
+            "--" if flag == 1 && argv.first().is_some_and(|arg| arg == "--worker") => {}
             "--quiet" => j.quiet = true,
             "--verbose" | "--debug" => ignored::flag(s, ignored::ONE_LOG_LEVEL),
             "--override-input" | "--override-flake" => unsupported(
@@ -208,6 +210,9 @@ fn worker_argv(argv: &[String], j: &mut JobsArgs) -> Vec<String> {
     // `--iets-option` left `argv` before this command saw it, and a worker
     // reads its own settings, so the triples go back on here
     let mut out: Vec<String> = Session::current().settings().option_argv();
+    // The collector already extracted every global option. Its captured stdin
+    // can contain exactly "--iets-option", which must reach the worker as data.
+    out.push("--".to_string());
     let mut start = 0;
     for source in j.sources.values_mut() {
         let Source::Stdin { flag, contents } = source else {

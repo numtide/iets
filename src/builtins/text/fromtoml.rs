@@ -85,9 +85,7 @@ fn reject_1_1(text: &str) -> Result<(), &'static str> {
         let c = b[i];
         match c {
             b'#' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
+                i += memchr::memchr(b'\n', &b[i..]).unwrap_or(b.len() - i);
             }
             b'\n' => {
                 if open.last() == Some(&b'{') {

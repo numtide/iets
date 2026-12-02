@@ -349,6 +349,12 @@ lint records. A run that prints a builtin deprecation warning, such as the
 old `base32` spelling in `convertHash`, skips the cache write so the next
 evaluation can print that warning too.
 
+A locked `builtins.fetchurl` can use a verified file from the input store.
+Its read set includes the absence of the expected path in the system store.
+When that path exists, the local daemon decides whether it is registered,
+or iets checks the content if the daemon is unavailable. Cached results repeat
+that decision. A run that still needs to fetch the file skips the cache write.
+
 ## The input store: why it needs no trust
 
 A locked flake input that is not in `/nix/store` is downloaded into

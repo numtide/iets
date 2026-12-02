@@ -106,6 +106,71 @@ fn a_hashed_fetch_has_the_store_path_nix_gives(scratch: Scratch) {
 }
 
 #[rstest]
+fn a_flat_fetch_rechecks_the_store_before_using_the_url(scratch: Scratch) {
+    let store = scratch.root.join("store");
+    fs::create_dir(&store).unwrap();
+    let expr = format!(
+        r#"builtins.fetchurl {{ url = "{}"; sha256 = "{SHA256}"; }}"#,
+        scratch.url
+    );
+    let fetch = |cache: &str| {
+        scratch
+            .bin
+            .cmd()
+            .current_dir(&scratch.root)
+            .env("IETS_CACHE_DIR", scratch.root.join(cache))
+            .env("NIX_STORE_DIR", &store)
+            .env("NIX_STATE_DIR", scratch.root.join("state"))
+            .args(["eval", "--impure", "--raw", "--timings", "--expr", &expr])
+            .output()
+            .unwrap()
+    };
+    // Learn its path from a genuine fetch into a separate input store.
+    let supplied = fetch("seed");
+    assert!(supplied.status.success(), "{}", stderr(&supplied));
+    let expected = PathBuf::from(stdout(&supplied));
+    assert_eq!(expected.parent(), Some(store.as_path()));
+    fs::remove_file(scratch.hello()).unwrap();
+    fs::write(&expected, BYTES).unwrap();
+    let physical = fetch("test-cache");
+    assert!(physical.status.success(), "{}", stderr(&physical));
+    assert_eq!(physical.stdout, supplied.stdout);
+
+    // No local daemon. The file still exists but no longer has the pinned hash,
+    // so the current fetch must try the now-missing URL.
+    fs::write(&expected, b"wrong").unwrap();
+    let changed = fetch("test-cache");
+    assert!(!changed.status.success());
+    assert!(
+        stderr(&changed).contains("unable to download"),
+        "{}",
+        stderr(&changed)
+    );
+
+    // While the physical file is absent, the verified managed input can be reused.
+    fs::remove_file(&expected).unwrap();
+    let from_pack = fetch("seed");
+    assert!(from_pack.status.success(), "{}", stderr(&from_pack));
+    let hit = fetch("seed");
+    assert_eq!(hit.stdout, supplied.stdout);
+    assert!(stderr(&hit).contains("cache: hit"), "{}", stderr(&hit));
+    fs::write(&expected, BYTES).unwrap();
+    let appeared = fetch("seed");
+    assert_eq!(appeared.stdout, hit.stdout);
+    assert!(
+        !stderr(&appeared).contains("cache: hit"),
+        "{}",
+        stderr(&appeared)
+    );
+    let checked = fetch("seed");
+    assert!(
+        stderr(&checked).contains("cache: hit"),
+        "{}",
+        stderr(&checked)
+    );
+}
+
+#[rstest]
 fn a_live_empty_input_reads_after_collection(scratch: Scratch) {
     let empty = scratch.root.join("empty");
     fs::write(&empty, b"").unwrap();

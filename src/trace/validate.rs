@@ -17,7 +17,7 @@ use super::{
 #[cfg(test)]
 use super::{dir_listing_hash, read_dir_kinds};
 use crate::cachefs;
-use crate::source::{revs, scm};
+use crate::source::{self, Validity, revs, scm};
 use crate::store::hash::{HashAlgo, Hasher};
 use crate::{session, treestore};
 
@@ -133,7 +133,7 @@ fn membership(paths: Option<&[Vec<u8>]>) -> impl FnMut(&Path) -> bool + '_ {
     }
 }
 
-fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
+fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, store: &Mutex<Validity>) -> Outcome {
     match o {
         Obs::File {
             path,
@@ -278,6 +278,18 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
                 lossy(dir)
             )),
         },
+        Obs::FixedOutput {
+            entry,
+            recursive,
+            hash,
+            valid,
+        } => {
+            if source::recheck_fixed_output(store, entry, *recursive, hash) == Some(*valid) {
+                Outcome::Same
+            } else {
+                Outcome::Changed(format!("fixed output {} changed validity", lossy(entry)))
+            }
+        }
         Obs::RevMapping { key, size, hash } => {
             match revs::dir(None).and_then(|d| revs::matching(&d, key, *size, hash)) {
                 Some((_, md)) if cachefs::touch_due(md.modified().ok()) => Outcome::Touch,
@@ -326,6 +338,7 @@ fn validate_links(obs: &[Obs]) -> Result<(), Mismatch> {
 /// the check it started, so the lowest failing index is among the ones seen.
 pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
     validate_links(obs)?;
+    let store = Mutex::new(Validity::default());
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let rehashed = AtomicUsize::new(0);
@@ -346,7 +359,7 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
                     if i >= obs.len() {
                         break;
                     }
-                    match check(&obs[i], &rehashed, &mut dirs) {
+                    match check(&obs[i], &rehashed, &mut dirs, &store) {
                         Outcome::Same => {}
                         Outcome::Touch => touches.lock().unwrap().push(i),
                         Outcome::Refresh(o) => mine.push((i, o)),

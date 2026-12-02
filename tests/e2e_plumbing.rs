@@ -250,11 +250,8 @@ fn build() {
         (OsStr::from_bytes(b"gc-\xff"), "gc-\u{10ffff}"),
     ] {
         if let Err(e) = fs::create_dir(s.dir().join(dir)) {
-            // Some filesystems require UTF-8 names.
-            assert!(
-                dir.to_str().is_none() && e.raw_os_error() == Some(libc::EILSEQ),
-                "{e}"
-            );
+            // Some filesystems require UTF-8 names. APFS also refuses U+10FFFF.
+            assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}");
             continue;
         }
         let g = json(
@@ -305,7 +302,15 @@ fn composition() {
         s.iets().args(["plumbing", "plan", "--roots", "-"]),
     );
     assert!(!bare.status.success(), "the drv is in no store");
-    let dir = OsStr::from_bytes(b"dump-\x80");
+    let mut dir = OsStr::from_bytes(b"dump-\x80");
+    match fs::create_dir(s.dir().join(dir)) {
+        Ok(()) => fs::remove_dir(s.dir().join(dir)).unwrap(),
+        // Some filesystems require UTF-8 names.
+        Err(e) => {
+            assert_eq!(e.raw_os_error(), Some(libc::EILSEQ), "{e}");
+            dir = OsStr::new("dump");
+        }
+    }
     let resolve = || {
         let mut c = s.iets();
         c.args(["plumbing", "resolve", "--dump-drvs"])

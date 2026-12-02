@@ -20,12 +20,13 @@ pub mod event;
 pub mod executor;
 pub mod fanout;
 pub mod fixhash;
+pub mod outputs;
 pub mod realise;
 pub mod render;
 pub mod upload;
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::mem;
@@ -558,6 +559,10 @@ impl Dispatcher {
             )));
         }
         self.backend.fetch(store_path, dir)
+    }
+
+    pub fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        self.backend.references(store_path)
     }
 
     /// `--timings`: the backend's own per-phase report.

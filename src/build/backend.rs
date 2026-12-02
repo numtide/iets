@@ -161,6 +161,14 @@ pub trait Backend {
     /// Restores one output into `dir`, whose existence the caller checked.
     fn fetch(&mut self, store_path: &str, dir: &Path) -> Result<()>;
 
+    /// The references of `store_path`. They are the string context of what
+    /// an evaluation reads from it (primops.cc:prim_readFile).
+    fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        Err(Error::Unsupported(format!(
+            "this builder does not tell the references of '{store_path}'"
+        )))
+    }
+
     /// An indirect GC root at `link` for `store_path`.
     fn add_root(&mut self, store_path: &str, link: &Path) -> Result<()>;
 
@@ -505,6 +513,14 @@ impl Backend for Worker {
         self.t.fetch += t0.elapsed();
         self.t.fetched += 1;
         Ok(())
+    }
+
+    fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        let info = (self.conn.query_path_info(store_path, &mut |_| {})?)
+            .ok_or_else(|| Error::Store(format!("the builder has no '{store_path}'")))?;
+        (info.references.iter())
+            .map(|r| Ok(StorePath::parse(r)?))
+            .collect()
     }
 
     fn add_root(&mut self, store_path: &str, link: &Path) -> Result<()> {

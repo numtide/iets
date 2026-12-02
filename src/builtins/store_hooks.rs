@@ -38,7 +38,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
 use crate::source::scm;
 use crate::store::hash::{HashAlgo, Hasher};
-use crate::store::locate;
+use crate::store::locate::references_in;
 use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
@@ -50,15 +50,15 @@ use crate::treestore::{self, StoredTree};
 /// (`"${./x}"`, `builtins.path`, the flake root, a `path:` input) reads the
 /// local tree instead, and a path under a fetched input reads that input's
 /// spool. The content is the same by construction: the store path is the NAR
-/// hash of exactly those bytes. `None` when `path` is under no such store
-/// path.
+/// hash of exactly those bytes. A copied output reads its copy
+/// (`crate::build::outputs`). `None` for any other path.
 pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
     let (base, sub) = split_store_path(path)?;
     let sub = sub.strip_prefix(b"/").unwrap_or(sub);
     let base = from_utf8(base).ok()?;
     let sp = StorePath::from_base_name(base).ok()?;
-    let at = match ev.known.origin(&sp) {
-        Some(o) => o.at,
+    let at = match ev.known.at(&sp) {
+        Some(at) => at,
         None if base.ends_with(".drv") => SrcPath {
             src: Src::Mem(ev.drv.aterm(&sp)?),
             rel: Vec::new(),
@@ -87,31 +87,31 @@ pub fn resolve(ev: &Evaluator, path: &[u8]) -> SrcPath {
 /// derivation depends on where the checkout is, and `impure-path-in-drv`
 /// reports it (docs/explanation/flakes-and-sources.md).
 pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
-    !ev.pure()
-        || ev.known.under(path).is_some()
-        || ev.in_project(path)
-        || (allow_closures(ev) && ev.known.under(path).is_some())
+    !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path) || allow_closures(ev, path)
 }
 
 /// primops.cc:realiseContext's `allowClosure`, deferred until a read would
 /// be refused: most imports never leave their output. Adds the closures of
-/// the realised outputs to the allow list, and says whether it added any.
+/// the realised outputs to the allow list, and says whether `path` is on
+/// it now. One walk at a time: a read that finds the walk taken waits for
+/// it, or it would be refused a path the walk is about to add.
 #[cold]
-fn allow_closures(ev: &Evaluator) -> bool {
+fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
+    let _walk = ev.realise.walk();
     if !ev.realise.take_unwalked() {
-        return false;
+        return ev.known.under(path).is_some();
     }
     let mut todo = ev.known.take_realised();
     let mut seen = HashSet::new();
     while let Some(p) = todo.pop() {
-        for r in locate::references_in(&p, ev.session()) {
+        for r in references_in(&p, ev.session()) {
             if seen.insert(r.clone()) {
-                ev.known.add_on_disk(r.clone());
+                ev.known.add_walked(r.clone());
                 todo.push(r);
             }
         }
     }
-    !seen.is_empty()
+    ev.known.under(path).is_some()
 }
 
 /// [`allowed`] for the path a read of `path` reaches: a path in the project

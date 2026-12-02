@@ -14,6 +14,7 @@ directory with no daemon and no signature.
 | Git clones | `~/.cache/iets/git` | one bare repository | the URL |
 | Git LFS objects | `~/.cache/iets/lfs` | one file | the object's sha256 |
 | fetched revisions | `~/.cache/iets/revs` | one file | the URL of the archive |
+| build outputs | `~/.cache/iets/outputs` | one directory | the output's store path |
 
 `--no-tracing-cache` and `--no-ir-cache` turn off one cache each, and
 `--no-cache`, `IETS_CACHE=0` and the `cache` setting turn off both. Nothing
@@ -431,6 +432,30 @@ process that needs the same tree prints one line, blocks, and then reads the
 entry the first one stored. If the first fetch failed, the second downloads
 it itself. Different inputs still download in parallel.
 
+## The outputs store: an import from a builder with its own store
+
+With the local daemon, an imported output is in `/nix/store`. A builder
+with a store of its own, such as `ssh-ng://`, keeps it there, so iets
+copies it into `~/.cache/iets/outputs` and reads the copy. No local store
+or daemon is needed.
+
+An entry is a directory named by the sha256 of the output's base name. It
+holds the output, and `refs`, its references as the builder registered them.
+They are the string context of what the evaluation reads, so they must come
+from the builder. `refs` is written last, before the entry is renamed into
+place.
+
+**An entry does not verify itself.** An input-addressed output is named by
+its derivation, not its bytes. An entry is trusted as far as the builder
+that sent it, as Nix trusts a build machine. Later runs reuse it. Remove its
+directory to drop it, or let the TTL sweep take it.
+
+Only the output is copied, not its closure. A read that leaves it for
+another store path fails, unless the same evaluation realised that path
+too.
+
+A tracing-cache entry does not depend on this store.
+
 ## The roots store: GC roots iets owns
 
 `~/.cache/iets/roots` is where iets keeps the GC roots it owns. Every
@@ -494,6 +519,7 @@ the newest mtime in the tree, so a rewrite to the same bytes is a new date.
 The input store holds trees whose content address is a flake `narHash`. It
 doesn't hold a substitutable-but-absent `/nix/store` path: `builtins.storePath`
 hands such a path to the daemon, which substitutes it before any read, and
-an import from derivation reads the output from `/nix/store`. `git` inputs are cloned into `git/` in the cache
+an import from derivation reads the output from `/nix/store` or from the
+outputs store. `git` inputs are cloned into `git/` in the cache
 directory. The NAR hash of a source tree has no store of its own,
 because the tracing cache's tree observation already holds it.

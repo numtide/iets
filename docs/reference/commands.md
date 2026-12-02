@@ -142,9 +142,9 @@ Evaluate and print the value. It takes the shared flags.
   is forced first, `--strict` or not, as `nix eval --json` does.
 - `--raw` turns the value into a string and prints the bytes with no
   quotes and no newline at the end.
-- `--builder URL` names where an import from derivation builds: `daemon`
-  or `unix:///path`. The default is the `builder` setting. The place must
-  share this machine's store (`docs/reference/divergences.md`).
+- `--builder URL` names where an import from derivation builds: `daemon`,
+  `unix:///path`, `ssh-ng://[user@]host` or `grpc://host:port`. The
+  default is the `builder` setting.
 
 Streams and exit codes:
 

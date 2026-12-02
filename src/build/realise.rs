@@ -13,19 +13,21 @@
 //! it, or when a command that goes on to build closes it
 //! ([`Realiser::close`]). A build that is running then is waited for.
 //!
-//! An evaluator builds only when its configuration says so
-//! (`EvalConfig::builds`). The default handle is off and answers
-//! [`Verdict::Unreachable`]: evaluating an expression in a library, a test
-//! or a fuzzer starts no build.
+//! An output the builder keeps in a store of its own is copied into the
+//! outputs cache (`build::outputs`) before its verdict is published.
+//!
+//! The default handle is off, so a library, test or fuzzer evaluator never
+//! builds (`EvalConfig::builds`).
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
+use std::{fs, mem};
 
 use crate::build::executor::Places;
+use crate::build::outputs::{self, Pulled};
 use crate::build::render::Style;
 use crate::build::upload::StreamUpload;
 use crate::build::{Dispatcher, Heartbeat, Reporter, Target};
@@ -114,10 +116,17 @@ struct Owner {
     shared: Arc<Shared>,
     on: bool,
     builder: Option<String>,
+    /// The outputs this run copied from its builder, or found copied.
+    pulls: Pulls,
     /// An output was realised whose closure no pure read walked yet
     /// ([`Realiser::realised`]).
     unwalked: AtomicBool,
+    /// See [`Realiser::walk`].
+    walk: Mutex<()>,
 }
+
+/// Output path to its place in the outputs cache.
+type Pulls = Arc<Mutex<HashMap<StorePath, Arc<Pulled>>>>;
 
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -154,7 +163,9 @@ impl Realiser {
             shared: Arc::default(),
             on,
             builder,
+            pulls: Pulls::default(),
             unwalked: AtomicBool::new(false),
+            walk: Mutex::new(()),
         }))
     }
 
@@ -168,7 +179,18 @@ impl Realiser {
         self.0.unwalked.swap(false, Ordering::AcqRel)
     }
 
-    /// Whether this evaluation builds at all.
+    /// Held while the closures of the realised outputs are allowed
+    /// (`builtins::store_hooks::allowed`).
+    pub fn walk(&self) -> MutexGuard<'_, ()> {
+        self.0.walk.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The outputs-cache entry this run reads for `out`.
+    pub fn pulled(&self, out: &StorePath) -> Option<Arc<Pulled>> {
+        let pulls = self.0.pulls.lock().unwrap_or_else(|e| e.into_inner());
+        pulls.get(out).cloned()
+    }
+
     pub fn builds(&self) -> bool {
         self.0.on
     }
@@ -361,6 +383,7 @@ fn run(shared: &Shared, open: &Open) {
 pub struct Store {
     d: Dispatcher,
     up: StreamUpload,
+    pulls: Pulls,
 }
 
 /// The renderer all connections share, made with the first one.
@@ -372,14 +395,14 @@ struct Board {
 
 /// The [`Open`] of an evaluation: its tables, and the first place its
 /// command's `--builder` names, else the `builder` setting, else nix.conf's
-/// `store`. The place must be a daemon on this machine: the evaluation reads
-/// the output from this machine's store, so a build anywhere else would be
-/// for nothing. `keep-going` is on, so
+/// `store`. A `grpc://` place is refused before anything is built on it: it
+/// does not tell the references of an output. `keep-going` is on, so
 /// one failure leaves no other derivation of a batch without a verdict.
 pub fn opener(ev: &Evaluator) -> Open {
     let (drvs, sources) = (ev.drv.drvs.clone(), ev.known.clone());
     let cfg = ev.session().nix_conf.get().cloned().unwrap_or_default();
     let url = ev.realise.0.builder.clone();
+    let pulls = ev.realise.0.pulls.clone();
     let board: Mutex<Option<Board>> = Mutex::new(None);
     Arc::new(move || {
         let specs = settings::builders(url.as_deref(), &cfg);
@@ -400,15 +423,16 @@ pub fn opener(ev: &Evaluator) -> Open {
             board.reporter.share()
         };
         let transport = &places.get(0).transport;
-        if !matches!(transport, Transport::Unix(_)) {
+        if matches!(transport, Transport::Grpc(_)) {
             return Err(Error::Unsupported(format!(
-                "the builder '{}' does not share this machine's store",
+                "the builder '{}' does not tell the references of an output",
                 transport.uri()
             )));
         }
         let d = Dispatcher::open_with(transport, &options, Provenance::off(), reporter)?;
         let up = StreamUpload::new(drvs.clone(), sources.clone());
-        Ok(Box::new(Store { d, up }) as Box<dyn Build>)
+        let pulls = pulls.clone();
+        Ok(Box::new(Store { d, up, pulls }) as Box<dyn Build>)
     })
 }
 
@@ -422,6 +446,32 @@ fn nix_reason(reason: &str) -> String {
     text.trim_end().to_string()
 }
 
+impl Store {
+    /// Every output of `paths` that is not in this machine's store is in the
+    /// outputs cache when this returns.
+    fn pull<'a>(&mut self, paths: impl Iterator<Item = &'a String>) -> Result<()> {
+        for path in paths {
+            let out = StorePath::parse(path)?;
+            if fs::symlink_metadata(out.on_disk()).is_ok() {
+                continue;
+            }
+            let pulled = match outputs::get(&out) {
+                Some(p) => p,
+                None => {
+                    let copy = |e: Error| {
+                        Error::Store(format!("cannot copy '{out}' from the builder: {e}"))
+                    };
+                    let references = self.d.references(path).map_err(copy)?;
+                    outputs::put(&out, &references, |dir| self.d.fetch(path, dir)).map_err(copy)?
+                }
+            };
+            let mut pulls = self.pulls.lock().unwrap_or_else(|e| e.into_inner());
+            pulls.insert(out, pulled);
+        }
+        Ok(())
+    }
+}
+
 impl Build for Store {
     fn build(&mut self, drvs: &[StorePath]) -> Result<Vec<Verdict>> {
         let batch = drvs
@@ -432,7 +482,10 @@ impl Build for Store {
         Ok(drvs
             .iter()
             .map(|d| match outcomes.iter().find(|o| o.drv == *d) {
-                Some(o) if o.success => Verdict::Built,
+                Some(o) if o.success => match self.pull(o.outputs.values()) {
+                    Ok(()) => Verdict::Built,
+                    Err(e) => Verdict::Unreachable(e.to_string()),
+                },
                 Some(o) => {
                     let why = o.message.as_deref().or(o.reason.as_deref());
                     Verdict::Failed(nix_reason(why.unwrap_or_default()))

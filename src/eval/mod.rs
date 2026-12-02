@@ -19,6 +19,7 @@ use std::{fs, io, mem};
 
 pub use error::{Error, ErrorKind, EvalResult, Pos};
 
+use crate::build::outputs::Pulled;
 use crate::build::realise::Realiser;
 use crate::builtins::derivation::DrvState;
 use crate::builtins::{self, store_hooks};
@@ -454,11 +455,32 @@ pub struct Known {
     /// A realised output whose closure was not yet allowed
     /// (`builtins::store_hooks::allowed`).
     pub realised: bool,
+    /// In a closure that was allowed already, so it is not walked again.
+    pub walked: bool,
+    /// A realised output read from the outputs cache. Not an origin: the
+    /// builder has it, so no upload ships it.
+    pub pulled: Option<Arc<Pulled>>,
 }
 
 impl SharedMap<StorePath, Known> {
     pub fn origin(&self, p: &StorePath) -> Option<SourceOrigin> {
         self.lock().get(p)?.origin.clone()
+    }
+
+    /// Where a read under `p` goes when the store copy need not exist: the
+    /// origin of a source, or a realised output outside this machine's store.
+    pub fn at(&self, p: &StorePath) -> Option<SrcPath> {
+        let t = self.lock();
+        let k = t.get(p)?;
+        match (&k.origin, &k.pulled) {
+            (Some(o), _) => Some(o.at.clone()),
+            (None, Some(p)) => Some(SrcPath::fs(p.root.clone(), None)),
+            (None, None) => None,
+        }
+    }
+
+    pub fn add_pulled(&self, p: StorePath, pulled: Arc<Pulled>) {
+        self.lock().entry(p).or_default().pulled = Some(pulled);
     }
 
     pub fn add(&self, p: StorePath, o: SourceOrigin) {
@@ -471,12 +493,21 @@ impl SharedMap<StorePath, Known> {
     }
 
     /// A realised output: pure evaluation may read its closure
-    /// (primops.cc:realiseContext's `allowClosure`).
+    /// (primops.cc:realiseContext's `allowClosure`). A path pulled before
+    /// it reached the store is one too. A source this evaluation added has
+    /// no closure in the store.
     pub fn add_realised(&self, p: StorePath) {
         let mut t = self.lock();
-        if !t.contains_key(&p) {
-            t.entry(p).or_default().realised = true;
+        let k = t.entry(p).or_default();
+        if k.origin.is_none() && !k.walked {
+            k.realised = true;
         }
+    }
+
+    /// A path in a closure that was allowed: pure evaluation may read it,
+    /// and its own closure is allowed already.
+    pub fn add_walked(&self, p: StorePath) {
+        self.lock().entry(p).or_default().walked = true;
     }
 
     /// The realised outputs not taken yet.
@@ -485,6 +516,7 @@ impl SharedMap<StorePath, Known> {
         let mut out = Vec::new();
         for (p, k) in t.iter_mut().filter(|(_, k)| k.realised) {
             k.realised = false;
+            k.walked = true;
             out.push(p.clone());
         }
         out

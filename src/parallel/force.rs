@@ -408,14 +408,10 @@ pub fn journal(ev: &mut Evaluator) -> bool {
     }
 }
 
-/// A fiber met a derivation that must be built before it can go on (import
-/// from derivation). `None` on the demand path, which builds and waits. A
-/// helper never waits: it gives up the cell it is on, as for `journal`, and
-/// the demand path meets the import again. `Some(true)` when the helper is
-/// certain, so the caller posts the build: the sequential run starts it too,
-/// unless it fails before. Such a helper goes on with its next cell
-/// ([`resume`]). A helper on a guessed fan-out posts nothing, because the
-/// program may never ask for the cell.
+/// An import from derivation needs a build. `None` on the demand path,
+/// which waits for it. A helper gives up its cell, as for `journal`, and
+/// gets whether it is certain: then it posts the build and goes on with its
+/// next cell (`resume`). An uncertain helper posts nothing.
 pub fn await_build(ev: &mut Evaluator) -> Option<bool> {
     if !journal(ev) {
         return None;

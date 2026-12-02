@@ -852,6 +852,8 @@ pub fn stores(cache_dir: Option<&str>) -> Vec<(PathBuf, Shape)> {
         v.push((r, Shape::Links));
     }
     if let Some(r) = root(cache_dir) {
+        // `crate::build::outputs`
+        v.push((r.join("outputs"), Shape::Dirs));
         v.push((r.join("git"), Shape::Clones));
         v.push((r.join("lfs"), Shape::Objects));
         v.push((r.join("revs"), Shape::Objects));

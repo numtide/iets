@@ -4,13 +4,18 @@
 mod e2e;
 mod hermetic;
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Output;
 
 use e2e::classic::{Checks, Farm, show};
 use e2e::{Store, stderr, stdout};
 
-/// A derivation named `NAME` whose builder runs `SCRIPT`.
+/// A derivation named `NAME` whose builder runs `SCRIPT`. A script must end
+/// in a shell builtin: bash execs a last program, which closes its output
+/// before it exits, and the daemon then kills the builder (signal 9, about
+/// one run in a hundred).
 const DRV: &str = r#"name: script: derivation {
   inherit name;
   system = "@SYSTEM@";
@@ -56,7 +61,7 @@ in {
   file = builtins.readFile "${dir}/file";
   dir = builtins.readDir dir;
   exists = builtins.pathExists "${drv "exists" "echo > $out"}";
-  type = builtins.readFileType "${drv "type" "mkdir $out"}";
+  type = builtins.readFileType "${drv "type" "mkdir $out; true"}";
   hash = builtins.hashFile "sha256" "${drv "hash" "printf x > $out"}";
 }
 "#,
@@ -124,10 +129,20 @@ fn eval_takes_a_builder() {
         "import.nix",
         r#"import (import ./drv.nix "there.nix" "echo 3 > $out")"#,
     );
-    let o = eval(&s, &["--builder", "ssh-ng://nowhere.invalid", "import.nix"]);
+    let o = eval(
+        &s,
+        &["--builder", "unix:///nonexistent/socket", "import.nix"],
+    );
     let err = stderr(&o);
     assert_eq!(o.status.code(), Some(3), "{err}");
-    assert!(err.contains("does not share this machine's store"), "{err}");
+    assert!(err.contains("/nonexistent/socket"), "{err}");
+
+    // refused before anything is built there: it cannot tell what an output
+    // references
+    let o = eval(&s, &["--builder", "grpc://nowhere.invalid:1", "import.nix"]);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    assert!(err.contains("does not tell the references"), "{err}");
 
     let url = format!("unix://{}", s.socket().display());
     let o = eval(&s, &["--builder", &url, "import.nix"]);
@@ -269,6 +284,125 @@ builtins.genList (i: import (drv "n${toString i}.nix" "echo ${toString i} > $out
     }
 }
 
+/// With a builder that has its own store, the output is read from the
+/// outputs cache.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_output_of_another_store_is_read_from_the_cache() {
+    let s = store!();
+    fixture(&s);
+    let b = s.builder("far", &[]);
+    s.write(
+        "far.nix",
+        r#"let
+  drv = import ./drv.nix;
+  dep = drv "dep" "echo dep > $out";
+  out = drv "far" "mkdir $out; echo ${dep} > $out/refs; echo '{ a = 6 * 7; }' > $out/default.nix; ln -s default.nix $out/link.nix; true";
+in {
+  path = out.outPath;
+  value = (import out).a;
+  linked = (import "${out}/link.nix").a;
+  dir = builtins.attrNames (builtins.readDir out);
+  refs = builtins.attrNames (builtins.getContext (builtins.readFile "${out}/refs"));
+}
+"#,
+    );
+    let run = |extra: &[&str]| {
+        let args = [
+            &["--builder", &b.url(), "--json", "--strict"],
+            extra,
+            &["far.nix"],
+        ];
+        eval(&s, &args.concat())
+    };
+    let cold = run(&["--no-tracing-cache"]);
+    assert!(cold.status.success(), "{}", stderr(&cold));
+    let v: serde_json::Value = serde_json::from_slice(&cold.stdout).unwrap();
+    assert_eq!(v["value"], 42);
+    assert_eq!(v["linked"], 42);
+    assert_eq!(
+        v["dir"],
+        serde_json::json!(["default.nix", "link.nix", "refs"])
+    );
+    let refs = v["refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert!(refs[0].as_str().unwrap().ends_with("-dep"), "{refs:?}");
+    let out = v["path"].as_str().unwrap();
+    assert!(!Path::new(out).exists(), "the output stays on the builder");
+    assert!(b.real(out).exists());
+    let cached = s.dir().join("cache/iets/outputs");
+    let entries = e2e::ls(&cached);
+    let entries: Vec<_> = entries.iter().filter(|n| n.len() == 64).collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "one entry: dep is not read, so not copied"
+    );
+
+    let again = run(&["--no-tracing-cache"]);
+    assert_eq!(again.stdout, cold.stdout, "{}", stderr(&again));
+    assert!(
+        !stderr(&again).contains("copying path"),
+        "{}",
+        stderr(&again)
+    );
+
+    // a cache hit does not need the copy
+    let first = run(&["--timings"]);
+    assert_eq!(first.stdout, cold.stdout, "{}", stderr(&first));
+    fs::remove_dir_all(&cached).unwrap();
+    let hit = run(&["--timings"]);
+    assert_eq!(hit.stdout, cold.stdout);
+    assert!(stderr(&hit).contains("cache: hit"), "{}", stderr(&hit));
+}
+
+/// The same over `ssh-ng://`, with an `ssh` that runs a daemon on stdio.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_import_builds_over_ssh() {
+    let s = store!();
+    fixture(&s);
+    let b = s.builder("overssh", &[]);
+    let shim = format!(
+        "#!/bin/sh\nNIX_REMOTE='{}' exec nix-daemon --stdio --option sandbox-fallback false --option sandbox-paths /nix/store\n",
+        b.store()
+    );
+    let ssh = s.write("sshbin/ssh", &shim);
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        ssh.parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+    s.write(
+        "ssh.nix",
+        r#"let
+  drv = import ./drv.nix;
+  dep = drv "ssh-dep" "echo dep > $out";
+  out = drv "ssh-far" "mkdir $out; echo ${dep} > $out/refs; echo '{ a = 6 * 7; }' > $out/default.nix";
+in {
+  path = out.outPath;
+  value = (import out).a;
+  refs = builtins.attrNames (builtins.getContext (builtins.readFile "${out}/refs"));
+}
+"#,
+    );
+    let o = (s.iets().env("PATH", &path))
+        .args(["eval", "--builder", "ssh-ng://shim", "--json", "--strict"])
+        .args(["--no-tracing-cache", "ssh.nix"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["value"], 42);
+    let refs = v["refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert!(refs[0].as_str().unwrap().ends_with("-ssh-dep"), "{refs:?}");
+    let out = v["path"].as_str().unwrap();
+    assert!(!Path::new(out).exists(), "the output stays on the builder");
+    assert!(b.real(out).exists());
+}
+
 #[test]
 fn a_build_builds_its_imports_first() {
     let s = store!();
@@ -297,7 +431,7 @@ in drv "root" "echo ${word} > $out"
     let (word, root) = (err.find("building word.nix"), err.find("building root"));
     assert!(word.is_some() && word < root, "{err}");
     let out = stdout(&o);
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "hello\n");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "hello\n");
 
     assert_eq!(stdout(&build(&[])), out);
     assert_eq!(stdout(&build(&[])), out);

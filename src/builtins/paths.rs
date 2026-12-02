@@ -18,9 +18,10 @@ use super::Registry;
 use super::derivation::load_drv;
 use super::store_hooks::{self, At, Follow};
 use super::{fetch, fetch_closure, fetch_git};
+use crate::build::outputs;
 use crate::build::realise::{self, Verdict};
 use crate::compile::canon_path;
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Known, Pos, bail};
 use crate::flake::{self, flakeref};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel;
@@ -223,12 +224,10 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
 }
 
 /// Import from derivation (primops.cc:realiseContext): builds the
-/// derivations whose outputs a path names, all of one path in one request,
-/// and waits for them. Only the demand path waits. A helper gives up the
-/// cell it is on. It posts the builds first when it is certain, so they run
-/// while the demand path is on its way (`parallel::await_build`).
-///
-/// A realised output is no observation of the tracing cache
+/// derivations whose outputs a path names, all of one path in one request.
+/// Only the demand path waits. A helper gives up its cell, after it posted
+/// the builds when it is certain (`parallel::await_build`). A realised
+/// output is no observation of the tracing cache
 /// ([`trace::Trace::realised`]).
 fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> EvalResult<()> {
     let (allow, trace) = config::import_from_derivation(ev.session());
@@ -299,13 +298,17 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
     }
     let verdicts = ev.realise.wait(&drvs, || realise::opener(ev));
     for ((drv, out), verdict) in wanted.into_iter().zip(verdicts) {
-        let present = fs::symlink_metadata(out.on_disk()).is_ok();
+        let pulled = match fs::symlink_metadata(out.on_disk()) {
+            Ok(_) => None,
+            Err(_) => (ev.realise.pulled(&out)).or_else(|| outputs::get(&out)),
+        };
+        let present = pulled.is_some() || fs::symlink_metadata(out.on_disk()).is_ok();
         match verdict {
             Verdict::Built if present => {}
             Verdict::Built => bail!(
                 ErrorKind::Unsupported,
                 pos,
-                "import from derivation: '{out}' was built on a builder that does not share this machine's store"
+                "import from derivation: '{out}' is not on this machine after its build"
             ),
             Verdict::Failed(reason) => bail!(ErrorKind::Eval, pos, "{reason}"),
             // no daemon, so no build in flight: what is there is whole
@@ -317,7 +320,13 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             ),
         }
         ev.trace().realised(out.to_full_string().as_bytes());
-        add_realised(ev, out);
+        match pulled {
+            Some(p) => {
+                ev.trace().realised(&sys::path_to_internal(&p.root));
+                ev.known.add_pulled(out, p);
+            }
+            None => add_realised(ev, out),
+        }
     }
     Ok(())
 }
@@ -707,6 +716,9 @@ fn references(ev: &Evaluator, sp: Option<StorePath>) -> BTreeSet<StorePath> {
             .and_then(|o| o.text_refs().cloned())
             .unwrap_or_default(),
         Some(k) if k.flake.is_some() => BTreeSet::new(),
+        Some(Known {
+            pulled: Some(p), ..
+        }) => p.references.clone(),
         _ => locate::references_in(&sp, ev.session()),
     }
 }

@@ -455,10 +455,12 @@ These fall back when an output is missing:
 - read-only `nix-instantiate --eval`, where Nix refuses the import;
 - `nix-shell`, `nix develop`, `nix print-dev-env`, `nix fmt`,
   `nix derivation show`, `nix search` and `nix-eval-jobs`;
-- a builder that is not a daemon on this machine, since the output would
-  not be in the local store;
+- a `grpc://` builder, which does not tell the references of an output;
 - a derivation whose output path is not known before the build;
 - a builder that cannot be reached.
+
+With an `ssh-ng://` builder, iets reads a copy of the output in its own
+cache (`docs/reference/divergences.md`).
 
 ## Fallback rules
 

@@ -18,7 +18,7 @@ use crate::session::Session;
 
 pub use force::{
     defer, fanout_attrs_coerce, fanout_list, fanout_list_coerce, force_deep, force_thunk,
-    import_thunk, journal,
+    import_thunk, journal, run_pinned,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -39,6 +39,8 @@ pub struct Ctx {
     pub frames: u32,
     /// The effects of the thunks this helper is forcing, innermost last.
     pub fx: force::Log,
+    /// Nesting depth of regions that cannot park or migrate threads.
+    pub(crate) no_park: u32,
     pub slot: *mut sched::Slot,
 }
 
@@ -53,6 +55,7 @@ impl Default for Ctx {
             stack_lo: 0,
             frames: 0,
             fx: force::Log::default(),
+            no_park: 0,
             slot: ptr::null_mut(),
         }
     }

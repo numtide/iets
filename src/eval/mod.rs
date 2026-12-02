@@ -20,6 +20,8 @@ use std::{fs, io, mem};
 pub use error::{Error, ErrorKind, EvalResult, Pos};
 
 use crate::builtins::derivation::DrvState;
+#[cfg(not(target_os = "wasi"))]
+use crate::builtins::wasm::{WasmMemo, WasmStats};
 use crate::builtins::{self, store_hooks};
 use crate::compile::cache::{self, IrCache};
 use crate::compile::ir::{
@@ -374,6 +376,9 @@ pub struct Evaluator {
     /// The warnings emitted so far.
     pub lints: Lints,
     pub drv: DrvState,
+    /// Per-evaluator pure-call memoization table and counters for `builtins.wasm`.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) wasm_memo: Arc<WasmMemo>,
     pub par: parallel::Ctx,
     /// This fiber's shadow stack for the sampled profile.
     prof: Stack,
@@ -580,6 +585,8 @@ pub struct EvalConfig {
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
+    #[cfg(not(target_os = "wasi"))]
+    wasm_disk_cache: bool,
     keep_aterm: bool,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
@@ -598,6 +605,8 @@ impl Default for EvalConfig {
             search_path: Vec::new(),
             lints: Default::default(),
             ir_cache: None,
+            #[cfg(not(target_os = "wasi"))]
+            wasm_disk_cache: true,
             keep_aterm: true,
             keep_site: true,
             dump_dir: None,
@@ -688,6 +697,13 @@ impl EvalConfig {
     /// Compiled-IR cache for imported files; `None` when disabled.
     pub fn ir_cache(mut self, cache: Option<Arc<IrCache>>) -> EvalConfig {
         self.ir_cache = cache;
+        self
+    }
+
+    /// Persistent on-disk pure-call memoization for `builtins.wasm`.
+    #[cfg(not(target_os = "wasi"))]
+    pub fn wasm_disk_cache(mut self, enabled: bool) -> EvalConfig {
+        self.wasm_disk_cache = enabled;
         self
     }
 
@@ -820,6 +836,8 @@ impl EvalConfig {
             lint_config: self.lints,
             lints: Default::default(),
             drv: DrvState::new(self.keep_aterm, self.keep_site, self.dump_dir),
+            #[cfg(not(target_os = "wasi"))]
+            wasm_memo: Arc::new(WasmMemo::new(self.wasm_disk_cache)),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {
@@ -1077,32 +1095,31 @@ impl Evaluator {
         );
         let file = self.add_file(path, &src);
         let base = self.files[file.0 as usize].base;
-        if let Some(bytes) = cache.read(&key) {
-            let before = self.arena.bytes_allocated;
-            let span = u32::try_from(src.len()).unwrap_or(u32::MAX);
-            let loaded = cache::deserialize(self, &bytes, base, span, cache.stats);
+        let before = self.arena.bytes_allocated;
+        let span = u32::try_from(src.len()).unwrap_or(u32::MAX);
+        let loaded = cache.read_with(&key, |bytes| {
+            cache::deserialize(self, bytes, base, span, cache.stats)
+        });
+        if self.arena.bytes_allocated > before {
             self.arena
                 .stats
                 .note(Stat::Ir, self.arena.bytes_allocated - before);
-            if loaded.is_none() {
-                cache.discard_rejected(&key, Some(&bytes));
+        }
+        if let Some((ir, diags, allows)) = loaded {
+            self.files[file.0 as usize].set_allows(allows);
+            self.report_diags(&diags);
+            if self.prof.on() {
+                self.session.profile.note_ir(ir);
             }
-            if let Some((ir, diags, allows)) = loaded {
-                self.files[file.0 as usize].set_allows(allows);
-                self.report_diags(&diags);
-                if self.prof.on() {
-                    self.session.profile.note_ir(ir);
-                }
-                if cache.stats {
-                    errln!(
-                        "ir-cache load {} {} {}us",
-                        String::from_utf8_lossy(path),
-                        src.len(),
-                        t0.elapsed().as_micros()
-                    );
-                }
-                return Ok(ir);
+            if cache.stats {
+                errln!(
+                    "ir-cache load {} {} {}us",
+                    String::from_utf8_lossy(path),
+                    src.len(),
+                    t0.elapsed().as_micros()
+                );
             }
+            return Ok(ir);
         }
         self.interner.file_symbols = Some(Box::default());
         let compiled = self.compile_source_inner(file, &src, base_dir, None, Some(&lints));
@@ -1111,6 +1128,7 @@ impl Evaluator {
         let t1 = Instant::now();
         let allows = self.files[file.0 as usize].allows();
         let stored = !bypass_ir
+            && cache.writable()
             && cache::serialize_file(self, ir, base, &diags, allows, *symbols)
                 .is_some_and(|bytes| cache.store(&key, &bytes));
         if cache.stats {
@@ -3581,6 +3599,12 @@ impl Evaluator {
 }
 
 impl Evaluator {
+    /// Call counts and memoization counters for `builtins.wasm`.
+    #[cfg(not(target_os = "wasi"))]
+    pub fn wasm_stats(&self) -> WasmStats {
+        self.wasm_memo.stats()
+    }
+
     /// Thunks, calls, derivations and compile time of the whole run: this
     /// fiber's own counters plus every fiber that folded into the totals.
     /// Read it, not the fields, to report a number. Without `IETS_STATS`
@@ -3747,6 +3771,20 @@ impl Evaluator {
             self.import_cache.len(),
             crate::builtins::text::regex_cache_len()
         );
+        #[cfg(not(target_os = "wasi"))]
+        {
+            let w = self.wasm_stats();
+            if w.calls > 0 {
+                errln!(
+                    "wasm: calls={} hits={} (disk={}) misses={} time={:.1}ms",
+                    w.calls,
+                    w.cache_hits,
+                    w.disk_hits,
+                    w.cache_misses,
+                    w.exec_ns as f64 / 1_000_000.0
+                );
+            }
+        }
         // SAFETY: a null argument prints to stderr.
         #[cfg(not(target_os = "wasi"))]
         unsafe {

@@ -68,7 +68,12 @@ pub struct EvalArgs {
     pub no_tracing_cache: bool,
     /// `--no-ir-cache` or `IETS_CACHE=0`: compile every import from source.
     pub no_ir_cache: bool,
+    /// `--no-cache` or `IETS_CACHE=0`: keep the `builtins.wasm` memo in
+    /// memory only, without `<cache_root>/wasm-memo`.
+    pub no_wasm_cache: bool,
     pub cache_dir: Option<String>,
+    pub cache_base_dir: Option<String>,
+    pub cache_read_only: bool,
     /// `eval-jobs --flake DIR` with no fragment: the whole `callFlake` result,
     /// not its `outputs`.
     pub flake_whole: bool,
@@ -103,7 +108,10 @@ impl Default for EvalArgs {
             timings: false,
             no_tracing_cache: !cache,
             no_ir_cache: !cache,
+            no_wasm_cache: !cache,
             cache_dir: None,
+            cache_base_dir: None,
+            cache_read_only: false,
             flake_whole: false,
             pure: None,
             reference_lock_file: None,
@@ -124,12 +132,20 @@ impl EvalArgs {
         if let Some(d) = &self.cache_dir {
             base.configured_session().set_cache_dir(d);
         }
+        if let Some(d) = &self.cache_base_dir {
+            base.configured_session().set_cache_base_dir(d);
+        }
+        if self.cache_read_only {
+            base.configured_session().set_cache_read_only();
+        }
         let includes = includes_in(base.configured_session(), &self.includes);
         let base = base.lints(lint_config(self)?);
         let ir_cache = {
             let _entered = base.configured_session().enter();
             self.ir_cache()
         };
+        #[cfg(not(target_os = "wasi"))]
+        let base = base.wasm_disk_cache(!self.no_wasm_cache);
         let c = base.ir_cache(ir_cache).search_path(includes);
         let Some(dir) = &self.dump_drvs else {
             return Ok(c);

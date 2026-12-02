@@ -17,6 +17,7 @@ use std::{result, slice};
 use super::scm::{Commit, Entry};
 use super::{AttrVal, Attrs, Tree, parse_nar_hash, revs, str_attr, to_url};
 use crate::builtins::{fetch_git, store_hooks};
+use crate::cachefs;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::fetch::http::{self, Limits};
 use crate::fetch::spool;
@@ -80,7 +81,7 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     };
     let (url, headers) = tarball_url(nix_conf(ev.session()), attrs).map_err(fail)?;
     let dir = revs::dir(None);
-    let known = |dir: &Option<_>| dir.as_deref().and_then(|d| revs::get(d, &url, ev.trace()));
+    let known = |dir: &Option<_>| revs::lookup(dir.as_deref(), &url, ev.trace());
     let (hash, last_modified) = match known(&dir) {
         Some(known) => known,
         None => {
@@ -121,7 +122,7 @@ fn fetch_unnamed(
     headers: &[(String, String)],
     tag: &str,
 ) -> result::Result<(Hash, u64), String> {
-    let staged = treestore::stage(tag).ok_or("no cache directory to hold it")?;
+    let staged = treestore::stage(tag).ok_or_else(treestore::unstaged)?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| e.to_string())?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| e.to_string())?;
     download(ev, url, None, headers, limits, true, &mut spool)?;
@@ -475,6 +476,7 @@ fn store_tree(
 ) -> result::Result<(StorePath, Hash), String> {
     let mut h = Hasher::new(HashAlgo::Sha256);
     tree.dump(&mut h).map_err(|e| e.to_string())?;
+    let nar_size = h.bytes_written();
     let hash = h.finish();
     let sp = treestore::store_path(name, &hash).map_err(|e| e.to_string())?;
     ev.known.lock().entry(sp.clone()).or_default();
@@ -483,16 +485,19 @@ fn store_tree(
     }
     let entry = match treestore::get(sp.base_name()) {
         Some(entry) => entry,
-        None => {
-            let staged = treestore::stage(sp.base_name())
-                .ok_or("iets has no cache directory to hold the tree")?;
-            treestore::put(name, IngestionMethod::Recursive, &hash, staged, tree).map_err(|e| {
-                match e {
-                    Rejected::Io(e) => e.to_string(),
-                    _ => "iets cannot keep the tree in the input store".into(),
-                }
-            })?
-        }
+        None => match treestore::stage(sp.base_name()) {
+            Some(staged) => treestore::put(name, IngestionMethod::Recursive, &hash, staged, tree)
+                .map_err(|e| match e {
+                Rejected::Io(e) => e.to_string(),
+                _ => "iets cannot keep the tree in the input store".into(),
+            })?,
+            // a read-only cache keeps no new entry: the tree, read already, as
+            // out of a cached clone, is served from its spool for this run
+            None if cachefs::is_read_only() => {
+                treestore::hold(sp.base_name(), tree, hash, nar_size)
+            }
+            None => return Err("iets has no cache directory to hold the tree".into()),
+        },
     };
     adopt(ev, &sp, &entry);
     Ok((sp, hash))
@@ -533,8 +538,8 @@ pub fn fetch_file(
         return Ok(sp);
     }
     let cannot = |e: String| fail(format!("unable to download '{shown}': {e}"));
-    let staged = treestore::stage(sp.base_name())
-        .ok_or_else(|| cannot("iets has no cache directory to hold it".into()))?;
+    let staged =
+        treestore::stage(sp.base_name()).ok_or_else(|| cannot(treestore::unstaged().into()))?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| cannot(e.to_string()))?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| cannot(e.to_string()))?;
     download(ev, url, local, &[], limits, false, &mut spool).map_err(cannot)?;
@@ -768,9 +773,8 @@ fn fetch_tarball(
         return Ok(entry);
     }
     let staged = treestore::stage(sp.base_name()).ok_or_else(|| {
-        fail(format!(
-            "iets: cannot fetch input '{name}': no cache directory to hold it"
-        ))
+        let why = treestore::unstaged();
+        fail(format!("iets: cannot fetch input '{name}': {why}"))
     })?;
     let mut spool = spool::Spool::create_in(staged.dir())
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;

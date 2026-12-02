@@ -145,7 +145,7 @@ tags! {
 }
 
 pub struct IrCache {
-    root: PathBuf,
+    layered: cachefs::Layered,
     /// Sources below this size compile faster than their entry loads.
     pub min_size: usize,
     /// `IETS_IR_STATS=1`: one line per file on stderr.
@@ -161,16 +161,13 @@ impl IrCache {
     /// `--cache-dir DIR`, else `IETS_CACHE_DIR`, else `$XDG_CACHE_HOME/iets`,
     /// else `~/.cache/iets`; the entries live in its `ir/` subdirectory, so
     /// the directory the user names is never a removal target. `None` when
-    /// that subdirectory is not iets's to write in.
+    /// neither primary nor base store is usable.
     pub fn locate(override_dir: Option<&str>, timings: bool) -> Option<IrCache> {
         let session = Session::current();
         let set = session.settings();
-        let root = cachefs::root(override_dir)?.join("ir");
-        if !cachefs::prepare(&root, Shape::ShardedFiles, timings) {
-            return None;
-        }
+        let layered = cachefs::Layered::open("ir", Shape::ShardedFiles, override_dir, timings)?;
         Some(IrCache {
-            root,
+            layered,
             min_size: set.ir_min,
             stats: set.ir_stats,
             swept: AtomicBool::new(false),
@@ -178,8 +175,9 @@ impl IrCache {
         })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// The primary store, the one `iets cache gc` sweeps; never the base.
+    pub fn root(&self) -> Option<&Path> {
+        self.layered.primary()
     }
 
     /// Everything the compiler folds out of the evaluator's configuration is
@@ -215,24 +213,49 @@ impl IrCache {
         h.finalize().to_hex().to_string()
     }
 
-    fn entry(&self, key: &str) -> PathBuf {
-        self.root.join(&key[..2]).join(&key[2..])
-    }
-
     /// A hit marks the entry as used from the same `fstat` that sizes the
     /// read, and only when the mark is due (`cachefs::touch_open`). The
     /// integrity check is verified before the caller decodes anything, and an
-    /// entry that fails it is poisoned like one that does not decode.
+    /// entry that fails it is poisoned like one that does not decode. The
+    /// primary answers first; the base layer is read, never touched or
+    /// poisoned.
     pub fn read(&self, key: &str) -> Option<Vec<u8>> {
-        let (f, md) = cachefs::open_entry(&self.entry(key)).file()?;
-        let Ok(Some(bytes)) = Self::read_checked(key, &f, md.len()) else {
-            drop(f);
-            self.discard_rejected(key, None);
-            return None;
-        };
-        cachefs::touch_open(&f, md.modified().ok());
+        self.read_with(key, |bytes| Some(bytes.to_vec()))
+    }
+
+    /// Whether a store would write: what a miss's serialization is for.
+    pub fn writable(&self) -> bool {
+        self.layered.writable_root().is_some()
+    }
+
+    /// [`IrCache::read`] of the first entry, primary first, that `decode`
+    /// accepts: one it refuses is poisoned where this run may write, and the
+    /// next layer answers instead of a compile.
+    pub fn read_with<T>(&self, key: &str, mut decode: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
+        let found = (self.layered.layers()).find_map(|(dir, writable)| {
+            let (f, md) =
+                cachefs::open_layer_entry(&entry_in(dir, key), self.layered.trusts(dir)).file()?;
+            let Ok(Some(bytes)) = Self::read_checked(key, &f, md.len()) else {
+                drop(f);
+                if writable {
+                    self.discard_rejected(key, None);
+                }
+                return None;
+            };
+            let Some(found) = decode(&bytes) else {
+                drop(f);
+                if writable {
+                    self.discard_rejected(key, Some(&bytes));
+                }
+                return None;
+            };
+            if writable {
+                cachefs::touch_open(&f, md.modified().ok());
+            }
+            Some(found)
+        })?;
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(bytes)
+        Some(found)
     }
 
     fn read_checked(key: &str, mut file: &fs::File, len: u64) -> io::Result<Option<Vec<u8>>> {
@@ -261,11 +284,14 @@ impl IrCache {
     }
 
     pub(crate) fn store(&self, key: &str, bytes: &[u8]) -> bool {
-        let path = self.entry(key);
+        let Some(root) = self.layered.writable_root() else {
+            return false;
+        };
+        let path = entry_in(root, key);
         let dir = path.parent().expect("entry has a parent");
         let _ = cachefs::create_dir(dir);
         let name = &key[2..];
-        let stored = if let Some(_lock) = cachefs::write_lock(&self.root) {
+        let stored = if let Some(_lock) = cachefs::write_lock(root) {
             let sum = cachefs::checksum(key, &[bytes]);
             cachefs::write_atomic(dir, name, &[bytes, &sum]).is_ok()
         } else {
@@ -275,7 +301,7 @@ impl IrCache {
             false
         };
         if !self.swept.swap(true, Ordering::Relaxed) {
-            cachefs::maybe_sweep(&self.root, Shape::ShardedFiles, self.stats);
+            cachefs::maybe_sweep(root, Shape::ShardedFiles, self.stats);
         }
         stored
     }
@@ -283,10 +309,13 @@ impl IrCache {
     /// Recheck under the writer lock. Preserve any valid replacement whose
     /// bytes differ from the payload that failed to decode.
     pub(crate) fn discard_rejected(&self, key: &str, rejected: Option<&[u8]>) {
-        let Some(_lock) = cachefs::write_lock(&self.root) else {
+        let Some(root) = self.layered.writable_root() else {
             return;
         };
-        let path = self.entry(key);
+        let Some(_lock) = cachefs::write_lock(root) else {
+            return;
+        };
+        let path = entry_in(root, key);
         let Some((file, md)) = cachefs::open_entry(&path).file() else {
             return;
         };
@@ -301,8 +330,16 @@ impl IrCache {
 
     /// Remove the entry currently at this key.
     pub fn discard(&self, key: &str) {
-        let _ = fs::remove_file(self.entry(key));
+        if let Some(root) = self.layered.writable_root() {
+            let _ = fs::remove_file(entry_in(root, key));
+        }
     }
+}
+
+/// Where the entry `key` lives in the store directory `dir`, sharded by its
+/// first two characters.
+fn entry_in(dir: &Path, key: &str) -> PathBuf {
+    dir.join(&key[..2]).join(&key[2..])
 }
 
 fn put_u32(out: &mut Vec<u8>, mut v: u32) {
@@ -1520,8 +1557,10 @@ mod tests {
     use std::sync::Arc;
     use std::thread::Builder;
 
+    use crate::env::Env;
     use crate::eval::EvalConfig;
     use crate::print;
+    use crate::session::Session;
 
     const SRC: &str = "let f = a: with { x = a; }; [ x 1 true null \"s\" ./p 2.5 ]; in f 3\n";
     const PATH: &[u8] = b"/t/test.nix";
@@ -1744,7 +1783,34 @@ mod tests {
 
         writer.write(&key, &rejected);
         reader.discard_rejected(&key, Some(&rejected));
-        assert!(!reader.entry(&key).exists());
+        assert!(!entry_in(reader.root().unwrap(), &key).exists());
+    }
+
+    /// A primary entry whose payload passes its check and does not decode is
+    /// poisoned, and the base's for the key answers instead of a compile.
+    #[test]
+    fn the_base_answers_past_a_primary_payload_that_does_not_decode() {
+        let (primary, base) = (tempdir().unwrap(), tempdir().unwrap());
+        let (primary_root, base_root) = (
+            primary.path().to_str().unwrap(),
+            base.path().to_str().unwrap(),
+        );
+        let key = "ab".repeat(32);
+        let (mut ev, valid, at, span) = entry();
+        IrCache::locate(Some(base_root), false)
+            .unwrap()
+            .write(&key, &valid);
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let _ = session.settings();
+        session.set_cache_base_dir(base_root);
+        let cache = IrCache::locate(Some(primary_root), false).unwrap();
+        cache.write(&key, b"not IR");
+        let decoded = cache.read_with(&key, |bytes| {
+            deserialize(&mut ev, bytes, at, span, false).map(|_| bytes.to_vec())
+        });
+        assert_eq!(decoded, Some(valid));
+        assert!(!entry_in(cache.root().unwrap(), &key).exists(), "poisoned");
     }
 
     /// The same flips through the store, where the integrity check makes each

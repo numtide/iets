@@ -372,6 +372,7 @@ fn args(c: &Case, workers: usize, dump: Option<&Path>) -> EvalArgs {
     a.workers = workers;
     a.no_tracing_cache = true;
     a.no_ir_cache = true;
+    a.no_wasm_cache = true;
     a.lints = c
         .lint
         .map(|n| (n.to_string(), Level::Warn))
@@ -540,6 +541,7 @@ fn arena_bytes(workers: usize) -> f64 {
     a.workers = workers;
     a.no_tracing_cache = true;
     a.no_ir_cache = true;
+    a.no_wasm_cache = true;
     // the arenas fold into the total only when a stats line will read it
     let session = Session::new();
     session.set_stats_for_test(1);

@@ -14,11 +14,38 @@ directory with no daemon and no signature.
 | Git clones | `~/.cache/iets/git` | one bare repository | the URL |
 | Git LFS objects | `~/.cache/iets/lfs` | one file | the object's sha256 |
 | fetched revisions | `~/.cache/iets/revs` | one file | the URL of the archive |
+| `builtins.wasm` results | `~/.cache/iets/wasm-memo` | one file; a lazy call's memo file holds a row for each set of paths it accessed | the module hash, the function and, unless the call is lazy, the argument |
 
 `--no-tracing-cache` and `--no-ir-cache` turn off one cache each, and
-`--no-cache`, `IETS_CACHE=0` and the `cache` setting turn off both. Nothing
-turns off the input store, because a run needs the input's bytes.
-`--cache-dir DIR` moves everything iets keeps there.
+`--no-cache`, `IETS_CACHE=0` and the `cache` setting turn off both and the
+`builtins.wasm` memo on disk ([builtins.wasm](../reference/wasm.md)); its
+memory memo stays on. Nothing turns off the input store, because a run
+needs the input's bytes.
+`--cache-dir DIR` moves everything iets keeps there. `--cache-read-only`
+reads the tracing runs, compiled IR, fetched inputs and revisions, Git
+clones, Git LFS objects and `builtins.wasm` results without writing,
+touching, locking, sweeping or changing permissions. A commit already in a clone is read from it, its refs
+however old, as `IETS_OFFLINE` reads them; an input, commit or LFS object
+that is in no layer fails to fetch, since iets stages a download nowhere but
+the cache. Because it cannot make the `--cache-dir` it reads private, it
+refuses one that is another user's, that others can write to, or that
+others can open and holds a directory they can write to, and reads one
+that others can only read, skipping an entry in it they could write. On
+Windows, where iets does not read a directory's ACL to tell who may write
+it, a read-only `--cache-dir` is refused; a shared read-only cache goes in
+`--cache-base-dir` there. A WASI guest sees no other users, so there a
+read-only `--cache-dir` is read as the host grants it: preopen one that no
+one else can write.
+`--cache-base-dir DIR` adds a trusted read-only fallback layer for those
+seven stores, taken as given: reads check `--cache-dir` first, then
+`--cache-base-dir`; writes, fetches and refreshed stat entries go only to
+`--cache-dir`, and a commit in a base clone is read there without a fetch.
+A directory both options name, however spelled, is the base alone, and
+nothing writes it.
+An entry from the base is checked with the base's own `getEnv` key, so one
+that read a variable still hits. For a read-only shared baseline with local
+fetches of whatever it lacks, pair `--cache-base-dir` with a writable
+`--cache-dir` rather than `--cache-read-only`.
 
 `~/.cache/iets/roots` holds the GC roots iets owns
 ([The roots store](#the-roots-store-gc-roots-iets-owns)). The design

@@ -390,6 +390,14 @@ iets has no such `Value`, so it uses the slot. Using the list itself would
 turn the difference around, because Nix prints `let x = [ x ]; in x`
 as `[ [ «repeated» ] ]`, which needs two slots for one list.
 
+With `builtins.trace`, a demanded thunk can still identify the list's
+original slot. After `deepSeq` replaces two distinct slots with the same
+raw list, iets can print `«repeated»` for the second one. For example,
+`let a = [1 2]; b = builtins.seq null a; p = [a b]; in builtins.deepSeq p
+(builtins.trace p 1)` traces `[ [ 1 2 ] «repeated» ]`. Nix prints both
+lists in full. For `let a = [a]; in builtins.deepSeq a (builtins.trace a 1)`,
+iets prints `[ [ «repeated» ] ]` and Nix prints `[ «repeated» ]`.
+
 ## The limits of a run
 
 Both evaluators stop on a program that asks for too much, with the same

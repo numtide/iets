@@ -36,13 +36,59 @@ pub struct Fetched {
     pub r#ref: String,
 }
 
-fn cache_root() -> Option<PathBuf> {
-    Some(cachefs::root(None)?.join("git"))
+/// The clone stores: the primary `git/` under `--cache-dir`, which this run
+/// fetches into unless the cache is read-only, then the base's.
+fn layers() -> Option<cachefs::Layered> {
+    cachefs::Layered::open("git", cachefs::Shape::Clones, None, false)
 }
 
-/// Whether `dir` is a clone this module keeps.
+/// Whether `dir` is a clone this module keeps, in either layer.
 pub fn is_cached(dir: &Path) -> bool {
-    cache_root().is_some_and(|r| dir.starts_with(r))
+    let primary = cachefs::root(None).map(|r| r.join("git"));
+    let base = cachefs::base_root().map(|r| r.join("git"));
+    primary.into_iter().chain(base).any(|r| dir.starts_with(r))
+}
+
+/// Why there is no clone to fetch into, for `what` of `url`.
+fn unfetchable(url: &str, what: &str) -> String {
+    match cachefs::is_read_only() {
+        true => format!(
+            "iets: cannot fetch {what} of Git repository '{url}': it is not in the cache, and \
+             --cache-read-only keeps iets from fetching it"
+        ),
+        false => match cachefs::root(None) {
+            None => "iets: no cache directory for Git clones (set HOME)".into(),
+            Some(r) => format!("iets: cannot use '{}'", r.join("git").display()),
+        },
+    }
+}
+
+/// What `want` names in the clone at `dir`, read as it stands: no init,
+/// config, fetch, touch or lock. A pinned commit is read from any clone; a
+/// ref is the clone's own however old, so it is read only when `refs`, for a
+/// run that cannot fetch, as `IETS_OFFLINE` reads it.
+fn read_clone(dir: &Path, want: &Want, refs: bool) -> Option<Fetched> {
+    let head = cachefs::read_small_entry(&dir.join("HEAD"), 4096)?;
+    let head = String::from_utf8(head).ok()?;
+    let r#ref = match (want.r#ref, want.rev) {
+        (Some(r), _) => r.to_string(),
+        (None, Some(_)) => "HEAD".into(),
+        // a detached `HEAD` names its commit itself
+        (None, None) if refs => match head.strip_prefix("ref: ") {
+            Some(target) => target.trim().to_string(),
+            None => "HEAD".into(),
+        },
+        (None, None) => return None,
+    };
+    if !safe_ref(&r#ref) || (want.rev.is_none() && !refs) {
+        return None;
+    }
+    let rev = resolve(dir, want, &r#ref).ok()?;
+    Some(Fetched {
+        repo: dir.to_path_buf(),
+        rev,
+        r#ref,
+    })
 }
 
 /// Whether `url` names a repository on this machine.
@@ -203,15 +249,52 @@ pub fn open(want: &Want) -> Result<Fetched, String> {
     Ok(Fetched { repo, rev, r#ref })
 }
 
+/// The clone or history clone `name` in each layer this run does not write,
+/// primary first, that may be read as it stands: a primary read under
+/// `--cache-read-only` is not made private, so it serves only when no one
+/// else can have changed anything in it.
+fn cached_in<'a>(
+    layers: Option<&'a cachefs::Layered>,
+    name: &'a str,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    (layers.into_iter())
+        .flat_map(|l| l.layers().map(move |(root, w)| (l, root, w)))
+        .filter(|(_, _, writable)| !writable)
+        .map(move |(l, root, _)| (l.trusts(root), root.join(name)))
+        .filter(|(trusted, dir)| *trusted || cachefs::closed_tree(dir))
+        .map(|(_, dir)| dir)
+}
+
 fn fetch(want: &Want) -> Result<Fetched, String> {
     let offline = Session::current().settings().offline;
-    let root = cache_root().ok_or("iets: no cache directory for Git clones (set HOME)")?;
-    if !cachefs::prepare(&root, cachefs::Shape::Clones, false) {
-        return Err(format!("iets: cannot use '{}'", root.display()));
+    let layers = layers();
+    let name = clone_name(want.url);
+    // the primary first. A clone this run does not write is read as it
+    // stands, its refs too when no fetch could update them; one it writes
+    // goes through the fetch below, under its lock, which updates a stale ref
+    let writable = layers.as_ref().and_then(|l| l.writable_root());
+    let refs = writable.is_none() || offline;
+    let cached =
+        |refs| cached_in(layers.as_ref(), &name).find_map(|dir| read_clone(&dir, want, refs));
+    let in_writable =
+        writable.is_some_and(|root| read_clone(&root.join(&name), want, refs).is_some());
+    if !in_writable && let Some(found) = cached(refs) {
+        return Ok(found);
     }
-    let (dir, _lock) = open_clone(&root, want.url)?;
-    if !dir.join("HEAD").exists()
-        && !git(&root, &["init", "-q", "--bare", &dir.to_string_lossy()]).0
+    let Some(root) = writable else {
+        let what = match (want.rev, want.r#ref) {
+            (Some(rev), _) => format!("commit {rev}"),
+            (None, Some(r)) => format!("ref '{r}'"),
+            (None, None) => "the default branch".into(),
+        };
+        return Err(unfetchable(want.url, &what));
+    };
+    let (dir, _lock) = match open_clone(root, want.url) {
+        Ok(opened) => opened,
+        // a primary clone this run cannot lock: the base's, if it answers
+        Err(e) => return cached(refs).ok_or(e),
+    };
+    if !dir.join("HEAD").exists() && !git(root, &["init", "-q", "--bare", &dir.to_string_lossy()]).0
     {
         return Err(format!(
             "iets: cannot create a Git repository at '{}'",
@@ -245,8 +328,22 @@ fn fetch(want: &Want) -> Result<Fetched, String> {
         Some(_) => resolve(&dir, want, &r#ref).is_err(),
         None => want.all_refs || !fresh(&local_ref, ttl),
     };
-    if stale && offline && (want.rev.is_some() || !local_ref.exists()) {
+    // what the clone resolves, a packed ref too, needs no fetch
+    if stale && offline && (want.rev.is_some() || resolve(&dir, want, &r#ref).is_err()) {
+        // the primary's clone may have gone since, as a sweep takes one
+        if let Some(found) = cached(true) {
+            return Ok(found);
+        }
         return Err(format!("cannot fetch '{}': IETS_OFFLINE is set", want.url));
+    }
+    // a pinned commit the primary's clone lost since it was looked at, as
+    // a sweep takes one, is in the base still: no download
+    if stale
+        && !offline
+        && want.rev.is_some()
+        && let Some(found) = cached(false)
+    {
+        return Ok(found);
     }
     if stale && !offline {
         let refspec = match want.rev {
@@ -268,7 +365,15 @@ fn fetch(want: &Want) -> Result<Fetched, String> {
             &refspec,
         ];
         if !loud(&dir, &args, want.local_ok) {
-            if want.rev.is_some() || !local_ref.exists() {
+            if want.rev.is_some() || resolve(&dir, want, &r#ref).is_err() {
+                // the base's clone, its ref however old, rather than nothing
+                if let Some(found) = cached(true) {
+                    log::line(&format!(
+                        "warning: could not fetch Git repository '{}'; continuing with the cached base clone",
+                        want.url
+                    ));
+                    return Ok(found);
+                }
                 return Err(format!("Failed to fetch git repository '{}'", want.url));
             }
             log::line(&format!(
@@ -297,10 +402,15 @@ fn fetch(want: &Want) -> Result<Fetched, String> {
 /// The clone of `url`, locked. The daily sweep runs after the lock is taken,
 /// so it never removes the clone this fetch is about to use.
 fn open_clone(root: &Path, url: &str) -> Result<(PathBuf, cachefs::WriteLock), String> {
-    let dir = root.join(hash_bytes(HashAlgo::Sha256, url.as_bytes()).to_nix32());
+    let dir = root.join(clone_name(url));
     let lock = lock(&dir)?;
     cachefs::maybe_sweep(root, cachefs::Shape::Clones, false);
     Ok((dir, lock))
+}
+
+/// The name of `url`'s clone in a `git/` store.
+fn clone_name(url: &str) -> String {
+    hash_bytes(HashAlgo::Sha256, url.as_bytes()).to_nix32()
 }
 
 fn lock(dir: &Path) -> Result<cachefs::WriteLock, String> {
@@ -332,12 +442,32 @@ pub fn rev_count(dir: &Path, rev: &str) -> Result<u64, String> {
 fn history(dir: &Path, rev: &str) -> Result<PathBuf, String> {
     let url = origin_url(dir);
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
-    let hist = dir.with_file_name(format!("{name}-history"));
+    let name = format!("{name}-history");
+    let commit = format!("{rev}^{{commit}}");
+    let layers = layers();
+    let holds = |hist: &Path| git(hist, &["cat-file", "-e", &commit]).0;
+    // the primary first: a history clone this run does not write is read as
+    // it stands, one it writes under its lock below, and a new one goes in
+    // the primary, whichever layer `dir` is in
+    let writable = layers.as_ref().and_then(|l| l.writable_root());
+    let cached = || cached_in(layers.as_ref(), &name).find(|hist| holds(hist));
+    let in_writable = writable.is_some_and(|root| holds(&root.join(&name)));
+    if !in_writable && let Some(hist) = cached() {
+        return Ok(hist);
+    }
+    let Some(root) = writable else {
+        return Err(unfetchable(&url, &format!("the history behind {rev}")));
+    };
+    let hist = root.join(&name);
     let _lock = lock(&hist)?;
-    if git(&hist, &["cat-file", "-e", &format!("{rev}^{{commit}}")]).0 {
+    if git(&hist, &["cat-file", "-e", &commit]).0 {
         return Ok(hist);
     }
     if Session::current().settings().offline {
+        // the primary's may have gone since, as a sweep takes one
+        if let Some(hist) = cached() {
+            return Ok(hist);
+        }
         return Err(format!(
             "cannot fetch the history of '{url}': IETS_OFFLINE is set"
         ));

@@ -92,19 +92,38 @@ pub struct Pack {
     index: Vec<u8>,
     fanout: [u32; 256],
     len: u64,
+    /// In a layer whose files are taken as they are (`cachefs::unplanted`).
+    trusted: bool,
+}
+
+fn planted() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "another user owns or can write it",
+    )
 }
 
 impl Pack {
     /// `Ok(None)` when the file is not a whole, well-formed pack: the caller
     /// removes it rather than reading anything it says.
     pub fn open(path: &Path) -> io::Result<Option<Pack>> {
+        Self::open_as(path, true)
+    }
+
+    /// [`Pack::open`] in a layer `trusted` or not.
+    pub fn open_as(path: &Path, trusted: bool) -> io::Result<Option<Pack>> {
         let file = sysfs::no_follow_no_block(File::options().read(true)).open(path)?;
         let md = file.metadata()?;
         if !md.is_file() {
             return Ok(None);
         }
-        let pack = Pack::parse(&file, path, md.len())?;
-        if let Some(p) = &pack {
+        // skipped, not removed: a read-only run removes nothing
+        if !cachefs::unplanted(&md, trusted) {
+            return Err(planted());
+        }
+        let mut pack = Pack::parse(&file, path, md.len())?;
+        if let Some(p) = &mut pack {
+            p.trusted = trusted;
             let _ = p.retain(file);
         }
         Ok(pack)
@@ -127,12 +146,20 @@ impl Pack {
     /// path is the pack that was parsed, or is not there.
     fn with_file<T>(&self, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
         if let Some(file) = self.file.get() {
+            // a mode changed since the listing holds for a handle kept open
+            if !self.trusted && !cachefs::unplanted(&file.metadata()?, false) {
+                return Err(planted());
+            }
             return f(file);
         }
         let file = sysfs::no_follow_no_block(File::options().read(true)).open(&self.path)?;
         let md = file.metadata()?;
         if !md.is_file() || md.len() != self.len {
             return Err(corrupt("changed since it was listed"));
+        }
+        // the file opened again is held to what the listing held the first to
+        if !cachefs::unplanted(&md, self.trusted) {
+            return Err(planted());
         }
         match self.retain(file) {
             Ok(file) => f(file),
@@ -187,6 +214,7 @@ impl Pack {
             index,
             fanout,
             len,
+            trusted: true,
         };
         Ok(pack.well_formed(start).then_some(pack))
     }
@@ -529,10 +557,10 @@ impl PackSet {
     /// Every whole pack in `dir`. Only regular files count, so a link never
     /// leads a later removal out of the store.
     pub fn load(dir: &Path) -> PackSet {
-        Self::list(dir, |_, _| {})
+        Self::list(dir, true, |_, _| {})
     }
 
-    fn list(dir: &Path, mut on_error: impl FnMut(&Path, io::Error)) -> PackSet {
+    fn list(dir: &Path, trusted: bool, mut on_error: impl FnMut(&Path, io::Error)) -> PackSet {
         let mut set = PackSet::default();
         let rd = match fs::read_dir(dir) {
             Ok(rd) => rd,
@@ -553,7 +581,7 @@ impl PackSet {
             };
             let path = entry.path();
             if path.extension().is_some_and(|x| x == "pack")
-                && let Err(e) = set.add_entry(&path, &entry)
+                && let Err(e) = set.add_entry(&path, &entry, trusted)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 on_error(&path, e);
@@ -562,9 +590,9 @@ impl PackSet {
         set
     }
 
-    fn add_entry(&mut self, path: &Path, entry: &fs::DirEntry) -> io::Result<()> {
+    fn add_entry(&mut self, path: &Path, entry: &fs::DirEntry, trusted: bool) -> io::Result<()> {
         if entry.file_type()?.is_file() {
-            match Pack::open(path)? {
+            match Pack::open_as(path, trusted)? {
                 Some(p) => self.packs.push(Arc::new(p)),
                 None => self
                     .broken
@@ -593,13 +621,20 @@ impl PackSet {
 pub struct Packs {
     dir: PathBuf,
     set: RwLock<Arc<PackSet>>,
+    trusted: bool,
 }
 
 impl Packs {
     pub fn open(dir: &Path) -> Packs {
+        Self::open_as(dir, true)
+    }
+
+    /// [`Packs::open`] in a layer `trusted` or not (`cachefs::unplanted`).
+    pub fn open_as(dir: &Path, trusted: bool) -> Packs {
         Packs {
             dir: dir.to_path_buf(),
-            set: RwLock::new(Arc::new(PackSet::load(dir))),
+            set: RwLock::new(Arc::new(PackSet::list(dir, trusted, |_, _| {}))),
+            trusted,
         }
     }
 
@@ -616,7 +651,7 @@ impl Packs {
     }
 
     fn refresh_with(&self, on_error: impl FnMut(&Path, io::Error)) -> Arc<PackSet> {
-        let fresh = Arc::new(PackSet::list(&self.dir, on_error));
+        let fresh = Arc::new(PackSet::list(&self.dir, self.trusted, on_error));
         *self.set.write().unwrap() = fresh.clone();
         fresh
     }
@@ -677,9 +712,13 @@ impl Packs {
 
     fn read_listing(&self, id: &Id, mut list: impl FnMut() -> Arc<PackSet>) -> io::Result<Vec<u8>> {
         let mut set = self.snapshot();
+        // a pack another user can write now is left out of the next listing,
+        // which may hold the object in another; with none, that is the error
+        let mut denied = None;
         for _ in 0..LISTINGS {
             match set.find(id).map(|(p, loc)| p.read(loc)) {
                 Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                Some(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
                 Some(r) => return r,
                 None => {}
             }
@@ -687,10 +726,12 @@ impl Packs {
         }
         match set.find(id) {
             Some((p, loc)) => p.read(loc),
-            None => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "an object of this input is missing from the input store",
-            )),
+            None => Err(denied.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "an object of this input is missing from the input store",
+                )
+            })),
         }
     }
 }
@@ -733,7 +774,7 @@ fn remove(path: &Path, dry_run: bool) -> bool {
 pub fn collect(dir: &Path, live: &HashSet<Id>, dry_run: bool) -> io::Result<Collected> {
     let mut out = Collected::default();
     let mut complete = true;
-    let set = PackSet::list(dir, |path, e| {
+    let set = PackSet::list(dir, true, |path, e| {
         complete = false;
         errln!("cache: skipping input pack {}: {e}", path.display());
     });
@@ -1090,7 +1131,54 @@ mod tests {
             index: p.index.clone(),
             fanout: p.fanout,
             len,
+            trusted: p.trusted,
         })
+    }
+
+    /// A pack of a layer not taken as it is, read past the bound of open
+    /// packs, is held to the listing's check again when it is opened anew.
+    #[cfg(unix)]
+    #[test]
+    fn a_pack_opened_again_is_checked_again() {
+        let _held = OPEN_IN_TESTS.read().unwrap();
+        let d = tempdir().unwrap();
+        let path = one_pack(d.path(), b"object");
+        let listed = Pack::open_as(&path, false).unwrap().unwrap();
+        let loc = listed.find(&id_of(b"object")).unwrap();
+        let again = || closed(&listed, &path, listed.len);
+        assert_eq!(again().read(loc).unwrap(), b"object");
+        assert_eq!(listed.read(loc).unwrap(), b"object");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        // opened again, and through the handle the listing kept
+        for pack in [&again(), &Arc::new(listed)] {
+            let err = pack.read(loc).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    /// A read that finds its pack open to other writers now lists the packs
+    /// again, and a copy of the object in another answers it; with none, the
+    /// error says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_pack_rejected_on_read_gives_way_to_another_copy() {
+        let _held = OPEN_IN_TESTS.read().unwrap();
+        let d = tempdir().unwrap();
+        let first = one_pack(d.path(), b"object");
+        let packs = Packs::open_as(d.path(), false);
+        fs::set_permissions(&first, fs::Permissions::from_mode(0o666)).unwrap();
+        let err = packs.read(&id_of(b"object")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&first, fs::Permissions::from_mode(0o600)).unwrap();
+        let packs = Packs::open_as(d.path(), false);
+        assert!(packs.snapshot().find(&id_of(b"object")).is_some());
+        fs::set_permissions(&first, fs::Permissions::from_mode(0o666)).unwrap();
+        // another pack, by another name, that holds the object too
+        let mut w = PackWriter::new(d.path()).unwrap();
+        w.add(id_of(b"object"), b"object").unwrap();
+        w.add(id_of(b"other"), b"other").unwrap();
+        w.finish().unwrap().unwrap();
+        assert_eq!(packs.read(&id_of(b"object")).unwrap(), b"object");
     }
 
     fn set_of(packs: impl Iterator<Item = Arc<Pack>>) -> Arc<PackSet> {
@@ -1109,6 +1197,7 @@ mod tests {
         let reader = Packs {
             dir: d.path().to_path_buf(),
             set: RwLock::new(gone("first.pack")),
+            trusted: true,
         };
         let mut stale = Some(gone("second.pack"));
         let read = reader.read_listing(&id_of(b"object"), || {
@@ -1126,6 +1215,7 @@ mod tests {
         let reader = Packs {
             dir: d.path().to_path_buf(),
             set: RwLock::new(empty()),
+            trusted: true,
         };
         let mut stale = Some(empty());
         let read = reader.read_listing(&id_of(b"object"), || {
@@ -1174,6 +1264,7 @@ mod tests {
         let reader = Packs {
             dir: d.path().to_path_buf(),
             set: RwLock::new(set_of(closed)),
+            trusted: true,
         };
 
         Packs::open(d.path()).merge().unwrap();

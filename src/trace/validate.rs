@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{fs, thread};
 
 use super::{
-    Digest32, DirBuf, Kind, Obs, cmd_hash, dir_hash, env_hash, hash_to_digest, link_target,
+    Digest32, DirBuf, Kind, Obs, cmd_hash, dir_hash, env_hash_with, hash_to_digest, link_target,
     mtime_ns, run_query, stamped_file_obs, stat_metadata, tree_fingerprint_with, tree_rehash_with,
 };
 #[cfg(test)]
@@ -133,7 +133,7 @@ fn membership(paths: Option<&[Vec<u8>]>) -> impl FnMut(&Path) -> bool + '_ {
     }
 }
 
-fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
+fn check(o: &Obs, env_key: &[u8; 32], rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
     match o {
         Obs::File {
             path,
@@ -261,7 +261,7 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
         }
         Obs::ReadLink { .. } => Outcome::Same, // checked before following any path below
         Obs::Env { name, value } => {
-            let now = env_hash(name);
+            let now = env_hash_with(env_key, name);
             let what = match (&now, value) {
                 _ if now == *value => return Outcome::Same,
                 (Some(_), None) => "is now set",
@@ -278,13 +278,12 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
                 lossy(dir)
             )),
         },
-        Obs::RevMapping { key, size, hash } => {
-            match revs::dir(None).and_then(|d| revs::matching(&d, key, *size, hash)) {
-                Some((_, md)) if cachefs::touch_due(md.modified().ok()) => Outcome::Touch,
-                Some(_) => Outcome::Same,
-                None => Outcome::Changed("archive revision mapping changed".into()),
-            }
-        }
+        // in the layer the record was read from, the base's too
+        Obs::RevMapping { key, size, hash } => match revs::matching_layer(key, *size, hash) {
+            Some((_, md, true)) if cachefs::touch_due(md.modified().ok()) => Outcome::Touch,
+            Some(_) => Outcome::Same,
+            None => Outcome::Changed("archive revision mapping changed".into()),
+        },
         // One `stat` per entry, no bytes: the name is the content address, so an
         // entry that is still there still holds what the run read.
         Obs::Input { entry, version } => {
@@ -325,6 +324,16 @@ fn validate_links(obs: &[Obs]) -> Result<(), Mismatch> {
 /// failure: every index below it was already handed out, and a thread finishes
 /// the check it started, so the lowest failing index is among the ones seen.
 pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
+    validate_with(obs, threads, cachefs::env_key())
+}
+
+/// [`validate`] for an entry whose `Env` observations were hashed under
+/// `env_key`, the key of the store it was read from.
+pub fn validate_with(
+    obs: &mut [Obs],
+    threads: usize,
+    env_key: &[u8; 32],
+) -> Result<Report, Mismatch> {
     validate_links(obs)?;
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -346,7 +355,7 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
                     if i >= obs.len() {
                         break;
                     }
-                    match check(&obs[i], &rehashed, &mut dirs) {
+                    match check(&obs[i], env_key, &rehashed, &mut dirs) {
                         Outcome::Same => {}
                         Outcome::Touch => touches.lock().unwrap().push(i),
                         Outcome::Refresh(o) => mine.push((i, o)),
@@ -374,8 +383,7 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
     // mapping open across validation can exhaust the process descriptor limit.
     for i in touches.into_inner().unwrap() {
         if let Obs::RevMapping { key, size, hash } = &obs[i]
-            && let Some(dir) = revs::dir(None)
-            && let Some((file, md)) = revs::matching(&dir, key, *size, hash)
+            && let Some((file, md, true)) = revs::matching_layer(key, *size, hash)
         {
             cachefs::touch_open(&file, md.modified().ok());
         }

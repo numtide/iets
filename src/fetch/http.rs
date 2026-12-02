@@ -23,7 +23,7 @@ use crate::sys;
 #[cfg_attr(target_os = "wasi", path = "http/client_none.rs")]
 mod client;
 
-pub use client::Kept;
+pub use client::{Kept, has_userinfo};
 
 /// The zip-bomb guard: past `RATIO_AFTER` bytes out, a stream that gives more
 /// than `MAX_RATIO` bytes out per byte in is refused. The narHash is checked
@@ -876,6 +876,16 @@ mod tests {
         assert!(!e.contains("s3cret"), "{e}");
         assert!(e.contains("user:***@"), "{e}");
         assert_eq!(shown("https://x.example/a?u=1"), "https://x.example/a?u=1");
+    }
+
+    #[test]
+    fn userinfo_is_found_only_in_the_authority() {
+        assert!(has_userinfo("https://user:s3cret@cache.example"));
+        assert!(has_userinfo("https://token@cache.example/a"));
+        assert!(!has_userinfo("https://cache.example/a@b"));
+        assert!(!has_userinfo("https://cache.example?x=a@b"));
+        assert!(!has_userinfo("file:///nix/cache"));
+        assert!(!has_userinfo("no-scheme@host"));
     }
 
     /// filetransfer.cc retries a 5xx and gives up on a 404.

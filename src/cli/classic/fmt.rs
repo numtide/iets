@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str;
 
-use super::{Argv, Common, eval_config, fallback, local, nix};
+use super::{Argv, Common, building, eval_config, fallback, local, nix};
 use crate::api::build::{self, Dispatch, Options, Plan, Root, Style, Transport};
 use crate::api::flake::{self, FlakeRef};
 use crate::api::installable::{self, Prefixes, Want};
@@ -97,9 +97,7 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
     a.input = Some(Input::Flake(".".into()));
     a.attr = Some(attr.clone());
     a.pure = f.c.flags.pure;
-    let ec = eval_config(&f.c, &cfg)
-        .builds(true)
-        .builder(Some(transport.uri()));
+    let ec = building(eval_config(&f.c, &cfg), &transport, &options);
     let run = Run::on(ec).cached(&a, "fmt");
 
     if let Some(hit) = run.hit_result().as_deref().and_then(Built::decode)

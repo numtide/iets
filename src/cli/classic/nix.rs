@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::{
-    Argv, Common, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt, local,
-    lookup_file_arg, settings, shell_settings, store_given,
+    Argv, Common, building, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt,
+    local, lookup_file_arg, settings, shell_settings, store_given,
 };
 use crate::api::build::{self, Dispatch, Root};
 use crate::api::{self, flake, installable};
@@ -277,14 +277,11 @@ fn eval_main(argv: &[String], rest: &[String]) -> i32 {
         Ok(n) => n,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let (cfg, transport, _) = match nix_settings(&mut n.c, n.file.is_some(), true) {
+    let (cfg, transport, options) = match nix_settings(&mut n.c, n.file.is_some(), true) {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    // nix eval builds what the evaluation imports
-    let ec = eval_config(&n.c, &cfg)
-        .builds(true)
-        .builder(Some(transport.uri()));
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
     let run = n.run(ec, "nix eval", false, n.json);
     print_cached(argv, run, move |ev| eval_run(ev, &n))
 }
@@ -356,9 +353,7 @@ fn build_main(argv: &[String], rest: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&n.c, &cfg)
-        .builds(true)
-        .builder(Some(transport.uri()));
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
     let run = n.run(ec, "nix build", false, false);
     // a hit skips the evaluation and nothing else: the upload, the build,
     // the out-links and the roots all happen in `realise`

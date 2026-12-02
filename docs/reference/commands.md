@@ -619,7 +619,7 @@ lines have no `stats`.
 | `--option k v` | as for `eval` | `allow-import-from-derivation` is applied: an import builds on the `--eval-store`, and is an error with `--no-instantiate`. `eval-cache` holds on its own: iets has no Nix evaluation cache. `restrict-eval`, the other client settings iets has nothing for, and every store setting (substituters) give one `ignored-setting` warning. |
 | `--quiet`, `--verbose`, `--debug` | `--quiet` only | `--quiet` drops the stderr summary. `--verbose` and `--debug` give one `ignored-flag` warning: iets has one log level. |
 | `--log-format F` | accepted | `internal-json`: stderr is Nix's `@nix {...}` records, with a `code` and a `hint` on each error. `raw`, `raw-with-logs`, `bar`, `bar-with-logs`: plain lines. |
-| `--max-jobs N` | accepted | In nix-eval-jobs it limits the builds of an import from derivation. Here those builds run under the daemon's own limit. |
+| `--max-jobs N` | identical | It limits the builds of an import from derivation. `0` refuses them. |
 | `--provenance` | iets only | Adds a `pos` key to each job: the `file:line:col` of the derivation, mapped back to your local tree (`docs/explanation/provenance.md`). nix-eval-jobs 2.35 has no such key, so the flag is off by default. |
 | `--reference-lock-file PATH` | supported, no merging | The root flake's lock is read from `PATH` instead of `DIR/flake.lock`. Nix locks the flake again, starting from `PATH`; iets takes `PATH` as the lock, so it must be complete for the inputs `flake.nix` declares. Nothing is written either way. |
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |

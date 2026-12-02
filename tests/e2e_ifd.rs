@@ -677,8 +677,40 @@ in {{
     assert!(!err.contains("building word-readonly"), "{err}");
 }
 
-/// Two packages whose names come from an import. `@TAG@` makes the imports
-/// of one command its own, so each command has them to build.
+#[test]
+fn the_build_of_an_import_gets_the_commands_settings() {
+    let s = store!();
+    let f = Farm::new(&s);
+    fixture(&s);
+    s.write(
+        "slow.nix",
+        r#"import ./drv.nix "root" "echo ${import (import ./drv.nix "slow.nix" "sleep 20; echo 1 > $out")} > $out""#,
+    );
+    let o = (f.ours("nix-build").env("IETS_NIX_FALLBACK", "never"))
+        .args(["--option", "timeout", "1", "--no-out-link", "slow.nix"])
+        .output()
+        .unwrap();
+    let err = stderr(&o);
+    assert!(!o.status.success(), "{err}");
+    assert!(err.contains("timed out after 1 seconds"), "{err}");
+    assert!(!err.contains("falling back"), "{err}");
+
+    s.write(
+        "jobs.nix",
+        r#"{ a = import ./drv.nix "a-${import (import ./drv.nix "capped.nix" "echo '\"x\"' > $out")}" "echo > $out"; }"#,
+    );
+    let o = (s.iets().args(["eval-jobs", "--max-jobs", "0", "--impure"]))
+        .arg("jobs.nix")
+        .output()
+        .unwrap();
+    let line: serde_json::Value = serde_json::from_str(stdout(&o).lines().next().unwrap())
+        .unwrap_or_else(|e| panic!("{e}: {}\n{}", stdout(&o), stderr(&o)));
+    let why = line["error"].as_str().unwrap_or_default();
+    assert!(why.contains("max-jobs"), "{line}\n{}", stderr(&o));
+}
+
+/// Two packages named by an import. `@TAG@` keeps each command's imports
+/// apart.
 const NAMED: &str = r#"let
   drv = import ./drv.nix;
   word = w: import (drv "word-${w}.nix" "echo '\"${w}\"' > $out");

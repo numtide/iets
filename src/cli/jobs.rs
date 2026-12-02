@@ -13,10 +13,10 @@ use crate::jobs::collector::{MSG_NIX_CONFIG, Out, Sink, run_collector, run_worke
 use crate::jobs::emit::Emitter;
 use crate::jobs::instantiate::{self, Instantiator, Store};
 use crate::jobs::{self, Line, Opts};
-use crate::remote::worker::{Connection, Transport};
+use crate::remote::worker::{self, Connection, Transport};
 use crate::runtime::Word;
 use crate::session::{self, Session};
-use crate::{argv, ignored, log};
+use crate::{argv, config, ignored, log};
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Read};
 use std::path::PathBuf;
@@ -47,6 +47,8 @@ struct JobsArgs {
     sources: BTreeMap<usize, Source>,
     worker: bool,
     flake: bool,
+    /// `--max-jobs`: caps the builds of imports.
+    max_jobs: Option<String>,
     /// Its own flag, not `EvalArgs::pure`: nix-eval-jobs.cc lets it beat `--flake`.
     impure: bool,
     quiet: bool,
@@ -110,6 +112,7 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         sources: BTreeMap::new(),
         worker: false,
         flake: false,
+        max_jobs: None,
         impure: false,
         quiet: false,
     };
@@ -148,10 +151,13 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
                 ));
             }
             "--eval-store" => j.eval_store = next(),
-            // it caps the builds of an import from derivation in
-            // nix-eval-jobs; here the daemon's own limit holds for them
+            // it caps the builds of an import from derivation
             "--max-jobs" | "-j" => {
-                let _ = next();
+                let v = next();
+                if let Err(e) = config::check_value("max-jobs", &v) {
+                    arg_error(format!("{s}: {e}"))
+                }
+                j.max_jobs = Some(v);
             }
             "--flake" => j.flake = true,
             "--impure" => j.impure = true,
@@ -309,10 +315,23 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     let mut run = run_for(&a);
     run.cfg = run.cfg.keep_aterm(!j.opts.no_instantiate);
     run.cfg = run.cfg.keep_site(j.opts.provenance);
-    // an import from derivation builds on the store that gets the `.drv`
-    // files. `--no-instantiate` is nix-eval-jobs's read-only mode, where Nix
-    // refuses the import, and where no derivation text is kept to send
-    run.cfg = (run.cfg.builds(!j.opts.no_instantiate)).builder(Some(transport.uri()));
+    // imports build on the eval store. `--no-instantiate` is read-only, where
+    // Nix refuses the import
+    let mut conf = Session::current()
+        .nix_conf
+        .get()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(n) = &j.max_jobs {
+        conf.set("max-jobs", n);
+    }
+    let options = match worker::Options::fields(&conf) {
+        Ok(o) => o,
+        Err(e) => return e.report(),
+    };
+    run.cfg = (run.cfg.builds(!j.opts.no_instantiate))
+        .builder_transport(transport.clone())
+        .builder_options(Some(options));
     if j.worker {
         let run = run.workers(1);
         return cli::run_parallel(run, move |ev, _| jobs_worker(ev, a, &j, &transport));

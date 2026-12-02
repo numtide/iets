@@ -446,8 +446,7 @@ unless `allow-import-from-derivation` is off. iets differs in these ways:
   floating content-addressed or dynamic ones.
 - Each derivation is built with all its outputs.
 - A store directory with no daemon builds nothing, and reads what is there.
-- An `eval-jobs` worker process builds one import at a time. `--max-jobs`
-  does not reach those builds.
+- An `eval-jobs` worker process builds one import at a time.
 - With several workers, builds can start early and run at once. A failed
   run, or a `tryEval` around a deep force, can start a build the sequential
   run would not, and its log is shown (`docs/explanation/evaluation.md`).

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::{
-    Argv, Common, common_flag, eval_config, eval_input, fallback, local, shell_settings,
+    Argv, Common, building, common_flag, eval_config, eval_input, fallback, local, shell_settings,
     store_given,
 };
 use crate::api::build::{Dispatch, Root};
@@ -119,11 +119,8 @@ pub fn main(argv: &[String]) -> i32 {
     if !i.readonly && (i.eval_only || store_given(&i.c)) && store != transport {
         fallback(NAME, argv, "the selected store is not the local daemon");
     }
-    // Nix builds an import only when it may write to the store: read-only,
-    // the `.drv` is not there, and the real nix says so
-    let ec = eval_config(&i.c, &cfg)
-        .builds(!i.readonly)
-        .builder(Some(transport.uri()));
+    // read-only, Nix refuses the import because the `.drv` is not in the store
+    let ec = building(eval_config(&i.c, &cfg), &transport, &options).builds(!i.readonly);
     let i = Arc::new(i);
     let inst = Arc::clone(&i);
     let eval_options = options.clone();

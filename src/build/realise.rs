@@ -34,13 +34,26 @@ use crate::build::{Dispatcher, Heartbeat, Reporter, Target};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
 use crate::provenance::Provenance;
-use crate::remote::worker::Options;
+use crate::remote::worker::{Options, Transport};
 use crate::store::path::StorePath;
-use crate::{session, settings};
+use crate::{config, session, settings};
 
 /// The daemon forks per connection, and more than this contend on its
 /// database (`remote::closure`).
 pub const MAX_CONNECTIONS: usize = 8;
+
+/// Where an import builds.
+#[derive(Clone, Debug, Default)]
+pub enum Builder {
+    /// The `builder` setting, else nix.conf's `store`.
+    #[default]
+    Configured,
+    /// `--builder`: a URL or a machine line.
+    Url(String),
+    /// The command's own store, with every parameter its URL had. Its
+    /// display name, [`Transport::uri`], drops the SSH ones.
+    Transport(Transport),
+}
 
 /// What became of one derivation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,8 +129,9 @@ pub struct Realiser(Arc<Owner>);
 struct Owner {
     shared: Arc<Shared>,
     on: bool,
-    builder: Option<String>,
-    /// The outputs this run copied from its builder, or found copied.
+    builder: Builder,
+    /// The command's `SetOptions`, else nix.conf's.
+    options: Option<Options>,
     pulls: Pulls,
     /// An output was realised whose closure no pure read walked yet
     /// ([`Realiser::realised`]).
@@ -176,13 +190,12 @@ impl Shared {
 }
 
 impl Realiser {
-    /// A handle that builds when `on`, at `builder` when a command named
-    /// one.
-    pub fn new(on: bool, builder: Option<String>) -> Realiser {
+    pub fn new(on: bool, builder: Builder, options: Option<Options>) -> Realiser {
         Realiser(Arc::new(Owner {
             shared: Arc::default(),
             on,
             builder,
+            options,
             pulls: Pulls::default(),
             unwalked: AtomicBool::new(false),
             walk: Mutex::new(()),
@@ -228,6 +241,11 @@ impl Realiser {
 
     pub fn builds(&self) -> bool {
         self.0.on
+    }
+
+    #[cfg(test)]
+    pub(crate) fn builder(&self) -> &Builder {
+        &self.0.builder
     }
 
     /// Ends the builds of the evaluation while the evaluator lives on, for a
@@ -428,21 +446,28 @@ struct Board {
     reporter: Reporter,
 }
 
-/// Connects to the first place of `--builder`, the `builder` setting or
-/// nix.conf's `store`. `keep-going` is on, so one failure does not leave the
-/// rest of a batch unbuilt.
+/// Connects to the command's store, else the first place of `--builder`,
+/// the `builder` setting or nix.conf's `store`. `keep-going` is on, so one
+/// failure does not leave the rest of a batch unbuilt.
 pub fn opener(ev: &Evaluator) -> Open {
     let (drvs, sources) = (ev.drv.drvs.clone(), ev.known.clone());
     let cfg = ev.session().nix_conf.get().cloned().unwrap_or_default();
-    let url = ev.realise.0.builder.clone();
+    let builder = ev.realise.0.builder.clone();
+    let given = ev.realise.0.options.clone();
     let pulls = ev.realise.0.pulls.clone();
     let board: Mutex<Option<Board>> = Mutex::new(None);
     Arc::new(move || {
-        let specs = settings::builders(url.as_deref(), &cfg);
-        let places = Places::parse(&specs, &cfg.system())?;
+        let transport = match &builder {
+            Builder::Transport(t) => t.clone(),
+            Builder::Url(url) => first_place(Some(url), &cfg)?,
+            Builder::Configured => first_place(None, &cfg)?,
+        };
         let options = Options {
             keep_going: true,
-            ..Options::fields(&cfg)?
+            ..match &given {
+                Some(o) => o.clone(),
+                None => Options::fields(&cfg)?,
+            }
         };
         let reporter = {
             let mut board = board.lock().unwrap_or_else(|e| e.into_inner());
@@ -455,12 +480,19 @@ pub fn opener(ev: &Evaluator) -> Open {
             });
             board.reporter.share()
         };
-        let transport = &places.get(0).transport;
-        let d = Dispatcher::open_with(transport, &options, Provenance::off(), reporter)?;
+        let d = Dispatcher::open_with(&transport, &options, Provenance::off(), reporter)?;
         let up = StreamUpload::new(drvs.clone(), sources.clone());
         let pulls = pulls.clone();
         Ok(Box::new(Store { d, up, pulls }) as Box<dyn Build>)
     })
+}
+
+/// The transport of the first place of `url`, the `builder` setting or
+/// nix.conf's `store`.
+fn first_place(url: Option<&str>, cfg: &config::Config) -> Result<Transport> {
+    let specs = settings::builders(url, cfg);
+    let places = Places::parse(&specs, &cfg.system())?;
+    Ok(places.get(0).transport.clone())
 }
 
 /// The store's message without the backend's `status N: ` prefix, as Nix
@@ -541,7 +573,7 @@ mod tests {
     }
 
     fn building() -> Realiser {
-        Realiser::new(true, None)
+        Realiser::new(true, Builder::Configured, None)
     }
 
     fn with_limit(n: usize) -> Realiser {

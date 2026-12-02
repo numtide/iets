@@ -20,7 +20,7 @@ use std::{fs, io, mem};
 pub use error::{Error, ErrorKind, EvalResult, Pos};
 
 use crate::build::outputs::Pulled;
-use crate::build::realise::Realiser;
+use crate::build::realise::{self, Realiser};
 use crate::builtins::derivation::DrvState;
 use crate::builtins::{self, store_hooks};
 use crate::compile::cache::{self, IrCache};
@@ -34,6 +34,7 @@ use crate::lint::coerce::{or_non_attrs, read_through_copy};
 use crate::lint::{self, Diag, Lints, purity};
 use crate::parallel::shared::{ArenaUse, Counts, Files, SharedMap, SymWords, Totals};
 use crate::profile::{self, Stack};
+use crate::remote::worker::{Options, Transport};
 use crate::runtime::arena::{self, STAT_NAMES, Stat};
 #[cfg(feature = "stats2")]
 use crate::runtime::census;
@@ -643,7 +644,8 @@ pub struct EvalConfig {
     trace: bool,
     trace_store: Option<store::Store>,
     builds: bool,
-    builder: Option<String>,
+    builder: realise::Builder,
+    builder_options: Option<Options>,
 }
 
 impl Default for EvalConfig {
@@ -663,7 +665,8 @@ impl Default for EvalConfig {
             trace: false,
             trace_store: None,
             builds: false,
-            builder: None,
+            builder: realise::Builder::Configured,
+            builder_options: None,
         }
     }
 }
@@ -762,7 +765,21 @@ impl EvalConfig {
     /// `--builder`. `None` falls back to the `builder` setting, then to
     /// nix.conf's `store`.
     pub fn builder(mut self, url: Option<String>) -> EvalConfig {
-        self.builder = url;
+        self.builder = url.map_or(realise::Builder::Configured, realise::Builder::Url);
+        self
+    }
+
+    /// The command's own store as the builder, with every parameter of its
+    /// URL.
+    pub fn builder_transport(mut self, transport: Transport) -> EvalConfig {
+        self.builder = realise::Builder::Transport(transport);
+        self
+    }
+
+    /// The command's `SetOptions`, so an import builds with the same
+    /// settings as its roots. `None` takes them from nix.conf.
+    pub fn builder_options(mut self, options: Option<Options>) -> EvalConfig {
+        self.builder_options = options;
         self
     }
 
@@ -895,7 +912,7 @@ impl EvalConfig {
             lint_config: self.lints,
             lints: Default::default(),
             drv: DrvState::new(self.keep_aterm, self.keep_site, self.dump_dir),
-            realise: Realiser::new(self.builds, self.builder),
+            realise: Realiser::new(self.builds, self.builder, self.builder_options),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {

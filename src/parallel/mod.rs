@@ -17,8 +17,8 @@ use crate::eval::Evaluator;
 use crate::session::Session;
 
 pub use force::{
-    await_build, defer, fanout_attrs_coerce, fanout_list, fanout_list_coerce, force_deep,
-    force_thunk, import_thunk, journal,
+    await_build, defer, fanout_attrs_coerce, fanout_attrs_json, fanout_list, fanout_list_coerce,
+    fanout_list_json, force_deep, force_thunk, import_thunk, journal,
 };
 use std::sync::atomic::Ordering::Relaxed;
 

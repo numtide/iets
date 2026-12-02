@@ -38,6 +38,10 @@ pub const T_LIST_COERCE: u8 = 6;
 pub const T_ATTRS_COERCE: u8 = 7;
 /// `iets eval-jobs` prefetch of a range of attrs (`crate::jobs`).
 pub const T_JOB: u8 = 8;
+/// The same walk for `toJSON` and structured attrs, where a set with no
+/// `outPath` is printed attribute by attribute.
+pub const T_LIST_JSON: u8 = 9;
+pub const T_ATTRS_JSON: u8 = 10;
 /// Task kind flag: the fiber that runs it is certain (`Ctx::certain`).
 const CERTAIN: u8 = 0x80;
 const COERCE_BATCH: u32 = 4;
@@ -593,7 +597,9 @@ pub fn fanout_range(ev: &Evaluator, kind: u8, obj: Word, lo: usize, hi: usize, b
     let w = slot.worker();
     let cell = |i: usize| -> &'static Cell {
         match kind {
-            T_LIST_WHNF | T_LIST_DEEP | T_LIST_COERCE => &obj.as_list().unwrap().cells()[i],
+            T_LIST_WHNF | T_LIST_DEEP | T_LIST_COERCE | T_LIST_JSON => {
+                &obj.as_list().unwrap().cells()[i]
+            }
             _ => &obj.as_attrs().unwrap().attrs()[i].cell,
         }
     };
@@ -607,7 +613,12 @@ pub fn fanout_range(ev: &Evaluator, kind: u8, obj: Word, lo: usize, hi: usize, b
             let certain = ev.par.certain
                 && matches!(
                     kind,
-                    T_LIST_DEEP | T_ATTRS_DEEP | T_LIST_COERCE | T_ATTRS_COERCE
+                    T_LIST_DEEP
+                        | T_ATTRS_DEEP
+                        | T_LIST_COERCE
+                        | T_ATTRS_COERCE
+                        | T_LIST_JSON
+                        | T_ATTRS_JSON
                 );
             let t = Task {
                 kind: if certain { kind | CERTAIN } else { kind },
@@ -654,17 +665,38 @@ pub fn fanout_attrs_coerce(ev: &mut Evaluator, a: &'static AttrsObj) {
     }
 }
 
+/// A list `print_json` is about to print.
+#[inline]
+pub fn fanout_list_json(ev: &Evaluator, l: &'static ListObj) {
+    if ev.par.on && fanout_mask(ev) & 2 != 0 {
+        let n = l.len as usize;
+        fanout_batched(ev, T_LIST_JSON, Word::from_ref(l), n, COERCE_BATCH);
+    }
+}
+
+/// A set `print_json` is about to print.
+#[inline]
+pub fn fanout_attrs_json(ev: &mut Evaluator, a: &'static AttrsObj) {
+    if ev.par.on && fanout_mask(ev) & 2 != 0 {
+        let a = ev.arena.flat(a);
+        fanout_batched(ev, T_ATTRS_JSON, Word::from_ref(a), a.len(), COERCE_BATCH);
+    }
+}
+
 /// Helper-side coercion walk of a forced value. Never parks on busy
-/// cells; returns false when the task should stop.
-fn coerce_walk(ev: &mut Evaluator, v: Word, depth: u32) -> bool {
+/// cells; returns false when the task should stop. A nested set with no
+/// `__toString` and no `outPath` is walked for `json` only: coercion to a
+/// string rejects it.
+fn coerce_walk(ev: &mut Evaluator, v: Word, depth: u32, json: bool) -> bool {
     if depth > 64 || bail_requested(ev) {
         return false;
     }
     match v.view() {
         Value::List(l) => {
-            fanout_batched(ev, T_LIST_COERCE, v, l.len as usize, COERCE_BATCH);
+            let kind = if json { T_LIST_JSON } else { T_LIST_COERCE };
+            fanout_batched(ev, kind, v, l.len as usize, COERCE_BATCH);
             for c in l.cells() {
-                if !coerce_step(ev, c, depth) {
+                if !coerce_step(ev, c, depth, json) {
                     return false;
                 }
             }
@@ -675,12 +707,15 @@ fn coerce_walk(ev: &mut Evaluator, v: Word, depth: u32) -> bool {
                 return true;
             }
             if let Some(o) = a.get(ev.s.out_path) {
-                return coerce_step(ev, &o.cell, depth);
+                return coerce_step(ev, &o.cell, depth, json);
+            }
+            if !json {
+                return true;
             }
             let a = ev.arena.flat(a);
-            fanout_batched(ev, T_ATTRS_COERCE, Word::from_ref(a), a.len(), COERCE_BATCH);
+            fanout_batched(ev, T_ATTRS_JSON, Word::from_ref(a), a.len(), COERCE_BATCH);
             for attr in a.attrs() {
-                if !coerce_step(ev, &attr.cell, depth) {
+                if !coerce_step(ev, &attr.cell, depth, json) {
                     return false;
                 }
             }
@@ -690,7 +725,7 @@ fn coerce_walk(ev: &mut Evaluator, v: Word, depth: u32) -> bool {
     }
 }
 
-fn coerce_step(ev: &mut Evaluator, c: &Cell, depth: u32) -> bool {
+fn coerce_step(ev: &mut Evaluator, c: &Cell, depth: u32, json: bool) -> bool {
     let v = match take_cell(ev, c) {
         CellState::Busy => return true,
         CellState::Ready(v) => v,
@@ -699,7 +734,7 @@ fn coerce_step(ev: &mut Evaluator, c: &Cell, depth: u32) -> bool {
             Err(_) => return resume(ev),
         },
     };
-    coerce_walk(ev, v, depth + 1)
+    coerce_walk(ev, v, depth + 1, json)
 }
 
 /// Parallel `Evaluator::force_deep`.
@@ -883,18 +918,18 @@ fn run_task(ev: &mut Evaluator, t: Task) {
                 }
             }
         }
-        T_LIST_COERCE => {
+        T_LIST_COERCE | T_LIST_JSON => {
             let l = obj.as_list().expect("list task");
             for c in &l.cells()[start..end] {
-                if !coerce_step(ev, c, 0) {
+                if !coerce_step(ev, c, 0, kind == T_LIST_JSON) {
                     return;
                 }
             }
         }
-        T_ATTRS_COERCE => {
+        T_ATTRS_COERCE | T_ATTRS_JSON => {
             let a = obj.as_attrs().expect("attrs task");
             for attr in &a.attrs()[start..end] {
-                if !coerce_step(ev, &attr.cell, 0) {
+                if !coerce_step(ev, &attr.cell, 0, kind == T_ATTRS_JSON) {
                     return;
                 }
             }
@@ -1133,15 +1168,15 @@ mod tests {
         ev.par.is_main = false;
         // Cancellation short-circuits before accessing a runtime slot.
         ev.par.cancelled = true;
-        assert!(!coerce_walk(&mut ev, Word::TRUE, 0));
-        assert!(!coerce_step(&mut ev, &Cell::new(Word::TRUE), 0));
+        assert!(!coerce_walk(&mut ev, Word::TRUE, 0, false));
+        assert!(!coerce_step(&mut ev, &Cell::new(Word::TRUE), 0, false));
     }
 
     #[test]
     fn coercion_walk_depth_limit_is_unchanged() {
         let mut ev = Evaluator::new();
-        assert!(coerce_walk(&mut ev, Word::TRUE, 64));
-        assert!(!coerce_walk(&mut ev, Word::TRUE, 65));
+        assert!(coerce_walk(&mut ev, Word::TRUE, 64, false));
+        assert!(!coerce_walk(&mut ev, Word::TRUE, 65, false));
     }
 
     #[test]

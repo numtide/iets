@@ -489,7 +489,7 @@ fn print_json_inner(
                 return print_json(ev, o.cell.get(), out, ctx, strict, o.pos);
             }
             if strict {
-                parallel::fanout_attrs_coerce(ev, a); // parallel
+                parallel::fanout_attrs_json(ev, a); // parallel
             }
             out.push(b'{');
             let mut first = true;
@@ -515,7 +515,7 @@ fn print_json_inner(
         }
         Value::List(l) => {
             if strict {
-                parallel::fanout_list_coerce(ev, l); // parallel
+                parallel::fanout_list_json(ev, l); // parallel
             }
             out.push(b'[');
             for (i, c) in l.cells().iter().enumerate() {

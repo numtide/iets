@@ -376,7 +376,15 @@ impl Proc {
         let mut buf = Vec::new();
         while read_line(&mut self.from, &mut buf)? {
             if buf.first() == Some(&b'{') {
-                (sink.lock().unwrap())(Line::parse(&buf)?);
+                let fields = split_object(&buf)?;
+                if let [(key, raw)] = fields.as_slice()
+                    && key == "error"
+                    && let Ok(msg) = serde_json::from_slice::<String>(raw)
+                {
+                    return Err(Error::Protocol(format!("worker error: {msg}")));
+                }
+                let line = Line::from_fields(fields)?;
+                (sink.lock().unwrap())(line);
             }
         }
         // A worker can close its pipe before a queued job has been emitted.
@@ -563,6 +571,16 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn retirement_preserves_the_worker_diagnostic() {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"printf '%s\n' '{"error":"flush failed"}'; exit 1"#]);
+        let worker = Proc::piped(&mut command).unwrap();
+        let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
+        let err = worker.drain(&sink).unwrap_err();
+        assert!(err.to_string().contains("worker error: flush failed"));
     }
 
     #[test]

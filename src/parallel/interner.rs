@@ -5,6 +5,7 @@
 use hashbrown::{HashTable, hash_table::Entry};
 use std::hash::{Hash, Hasher};
 use std::process;
+use std::ptr;
 use std::str::from_utf8;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -229,7 +230,8 @@ impl Interner {
             Entry::Occupied(slot) => return *slot.get(),
             Entry::Vacant(slot) => slot,
         };
-        let leaked = self.shared.heap.alloc_bytes(name);
+        let entry = self.shared.heap.alloc_name(name);
+        let leaked = *entry;
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
         if (id as usize) >= MAX_SYMS {
             // no way back from here: the id is already handed out, and the
@@ -237,14 +239,12 @@ impl Interner {
             errln!("error: too many symbols (more than {MAX_SYMS})");
             process::exit(1);
         }
-        let entry = self.shared.heap.alloc(size_of::<&[u8]>()) as *mut &'static [u8];
-        // SAFETY: fresh, aligned and sized for one slice reference.
-        unsafe { entry.write(leaked) };
         // SAFETY: id < MAX_SYMS indexes the mappings. The prefix is stored
         // first, so the release of the name publishes it too.
         unsafe {
             (*self.shared.prefixes.add(id as usize)).store(prefix(name), Ordering::Relaxed);
-            (*self.shared.names.add(id as usize)).store(entry, Ordering::Release);
+            (*self.shared.names.add(id as usize))
+                .store(ptr::from_ref(entry).cast_mut(), Ordering::Release);
         }
         slot.insert((leaked, Sym(id)));
         (leaked, Sym(id))

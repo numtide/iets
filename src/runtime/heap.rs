@@ -42,7 +42,7 @@ impl Heap {
     }
 
     /// `len` bytes at alignment 8 that live as long as the session.
-    pub(crate) fn alloc(&self, len: usize) -> *mut u8 {
+    fn alloc(&self, len: usize) -> *mut u8 {
         let len = len.max(1).next_multiple_of(8);
         let mut g = self.inner.lock().unwrap();
         if g.end - g.next < len {
@@ -60,14 +60,16 @@ impl Heap {
         p as *mut u8
     }
 
-    /// `b` copied into this session's memory.
-    pub(crate) fn alloc_bytes(&self, b: &[u8]) -> &'static [u8] {
-        let p = self.alloc(b.len());
-        // SAFETY: fresh allocation of at least `b.len()` bytes, valid until
-        // the heap drops, which outlives every reference by the session rule.
+    /// Store a symbol's slice reference followed by its bytes in one allocation.
+    pub(crate) fn alloc_name(&self, b: &[u8]) -> &'static &'static [u8] {
+        let header = self.alloc(size_of::<&[u8]>() + b.len()).cast::<&[u8]>();
+        // SAFETY: the allocation is aligned for the header and has room for
+        // the disjoint byte slice. Both live for the session.
         unsafe {
-            ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
-            slice::from_raw_parts(p, b.len())
+            let bytes = header.add(1).cast::<u8>();
+            ptr::copy_nonoverlapping(b.as_ptr(), bytes, b.len());
+            header.write(slice::from_raw_parts(bytes, b.len()));
+            &*header
         }
     }
 }
@@ -149,7 +151,7 @@ mod tests {
     #[test]
     fn release_tombstones_every_chunk() {
         let h = Heap::default();
-        let a = h.alloc_bytes(b"outPath");
+        let a = *h.alloc_name(b"outPath");
         let big = h.alloc(3 << 20);
         let at = a.as_ptr() as usize;
         assert_eq!(a, b"outPath");

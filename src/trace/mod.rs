@@ -598,7 +598,16 @@ impl Trace {
             // never read, 8.4 MB for one observation.
             let mut accepted: Vec<Vec<u8>> = a
                 .iter()
-                .filter(|p| p.starts_with(root))
+                .filter(|p| {
+                    let bytes = p.as_os_str().as_bytes();
+                    let root_bytes = root.as_os_str().as_bytes();
+                    // A literal slash is a component boundary on Unix.
+                    (cfg!(unix)
+                        && bytes
+                            .strip_prefix(root_bytes)
+                            .is_some_and(|rest| rest.starts_with(b"/")))
+                        || p.starts_with(root)
+                })
                 .map(|p| p.as_os_str().as_bytes().to_vec())
                 .collect();
             accepted.sort();

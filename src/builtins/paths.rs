@@ -683,12 +683,7 @@ fn add_path_inner(
             hash_bytes(HashAlgo::Sha256, &bytes)
         }
         IngestionMethod::Recursive => {
-            // The observation records `accepted`, which is the dump's own decisions unless
-            // an enclosing tree's `parent` set is the only thing narrowing them: then the
-            // recorded filter is accept-all and only a separate walk matches it.
-            let mut fp = (on_disk && (filter.is_some() || parent.is_none()))
-                .then(|| ev.trace().fp(&resolved))
-                .flatten();
+            let mut fp = on_disk.then(|| ev.trace().fp(&resolved)).flatten();
             let mut err: Option<Box<Error>> = None;
             let git_lint = on_disk && ev.lint_on(LintId::GitInSource);
             let mut saw_git = false;
@@ -732,8 +727,12 @@ fn add_path_inner(
             nar_size = h.bytes_written();
             let h = h.finish();
             if on_disk {
-                ev.trace()
-                    .tree(&resolved, trace::hash_to_digest(&h), accepted.as_ref(), fp);
+                let hash = trace::hash_to_digest(&h);
+                match (accepted.as_ref(), parent.as_deref()) {
+                    // The parent already observed the filter that produced this set.
+                    (None, Some(set)) => ev.trace().tree_external(&resolved, hash, set, fp),
+                    (filter, _) => ev.trace().tree(&resolved, hash, filter, fp),
+                }
             }
             if saw_git {
                 purity::git_in_source(ev, path, pos)?;

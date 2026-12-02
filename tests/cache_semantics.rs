@@ -578,6 +578,37 @@ fn import_keeps_the_target_directory_spelling(work: Work) {
     assert!(r.status.contains("cache: miss"), "{}", r.status);
 }
 
+#[rstest]
+fn a_recursive_copy_reuses_its_parents_filter(work: Work) {
+    work.write("data/keep", "one");
+    work.write("data/hidden", "before");
+    let main = work.write(
+        "main.nix",
+        r#"let parent = builtins.path {
+             path = ./data;
+             filter = p: _: baseNameOf p != "hidden";
+           }; in builtins.path { path = parent; name = "copy"; }"#,
+    );
+    let first = work.eval(&[&main]);
+    assert_eq!(first.rc, 0, "{}", first.status);
+    work.write("data/hidden", "after");
+    let hit = work.eval(&[&main]);
+    assert!(
+        hit.rc == 0 && hit.status.contains("cache: hit"),
+        "{}",
+        hit.status
+    );
+    assert_eq!(hit.out, first.out);
+    work.write("data/new", "two");
+    let changed = work.eval(&[&main]);
+    assert!(
+        changed.rc == 0 && changed.status.contains("cache: miss"),
+        "{}",
+        changed.status
+    );
+    assert_ne!(changed.out, first.out);
+}
+
 /// `cp -p` in place keeps the size, the mtime and the inode. Only ctime says
 /// the bytes are new.
 #[rstest]

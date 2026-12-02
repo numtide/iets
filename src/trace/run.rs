@@ -97,6 +97,39 @@ pub struct Cache {
     invalidations: OnceLock<Box<Mutex<Vec<Invalidation>>>>,
 }
 
+/// A parent filter already validates the same tree and its selected members.
+fn compact_filtered_copies(obs: &mut Vec<Obs>) {
+    let mut parents = HashMap::new();
+    let mut redundant = Vec::new();
+    for (i, o) in obs.iter().enumerate() {
+        let Obs::Tree {
+            root,
+            nar_hash,
+            stat_hash,
+            filtered: Some(f),
+            newest,
+        } = o
+        else {
+            continue;
+        };
+        let answer = (nar_hash, stat_hash, newest, &f.accepted);
+        if f.seen_hash.is_some() {
+            parents.insert(root, answer);
+        } else if parents.get(root) == Some(&answer) {
+            redundant.push(i);
+        }
+    }
+    if !redundant.is_empty() {
+        let mut redundant = redundant.into_iter().peekable();
+        let mut i = 0;
+        obs.retain(|_| {
+            let keep = redundant.next_if_eq(&i).is_none();
+            i += 1;
+            keep
+        });
+    }
+}
+
 impl Cache {
     /// `None` when no cache store can be located, or when its directory is
     /// not iets's to write in.
@@ -307,7 +340,8 @@ impl Cache {
             return;
         }
         let t0 = Instant::now();
-        let obs = combine_regular_files(trace.take());
+        let mut obs = combine_regular_files(trace.take());
+        compact_filtered_copies(&mut obs);
         let mut warnings = Vec::new();
         for w in lints.records() {
             warnings.extend_from_slice(w.as_bytes());
@@ -424,6 +458,7 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::sys::path_to_internal;
+    use crate::trace::Filtered;
     use crate::{eval::EvalConfig, session};
     #[cfg(unix)]
     use std::{fs, os::unix::fs::symlink};
@@ -474,6 +509,31 @@ mod tests {
             combine_regular_files(vec![bytes, stat(Kind::Regular), stat(Kind::Symlink)]);
         assert!(conflict.contains(&stat(Kind::Symlink)));
         assert!(validate::validate(&mut conflict, 1).is_err());
+    }
+
+    #[test]
+    fn a_copy_is_covered_only_by_a_matching_earlier_filter() {
+        let tree = |seen_hash, member| Obs::Tree {
+            root: b"/src".to_vec(),
+            nar_hash: [1; 32],
+            stat_hash: [2; 32],
+            filtered: Some(Filtered {
+                seen_hash,
+                accepted: vec![vec![member]],
+            }),
+            newest: None,
+        };
+        let parent = tree(Some([3; 32]), b'a');
+        let other = tree(None, b'b');
+        let later = tree(Some([3; 32]), b'b');
+        let mut obs = vec![
+            parent.clone(),
+            tree(None, b'a'),
+            other.clone(),
+            later.clone(),
+        ];
+        compact_filtered_copies(&mut obs);
+        assert_eq!(obs, [parent, other, later]);
     }
 
     #[test]

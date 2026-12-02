@@ -134,6 +134,9 @@ fn eval_hit_prefetches_for_the_next_use(store: &Store, subject: &str) {
                 Err(e) => panic!("expected a search-path prefetch: {e}"),
             }
         };
+        // macOS hands the listener's O_NONBLOCK to the accepted socket, and
+        // nix-daemon then fails its first read with EAGAIN
+        stream.set_nonblocking(false).unwrap();
         let output = store
             .nix("nix-daemon")
             .args(["--stdio", "--store", "local"])

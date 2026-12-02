@@ -202,9 +202,10 @@ fn nix_instantiate() {
         let i = format!("nixpkgs={np}");
         for (label, attrs) in [
             ("hello", &["-A", "hello"][..]),
-            ("glibc, multi-output", &["-A", "glibc"]),
-            ("glibc.dev, an output suffix", &["-A", "glibc.dev"]),
-            ("two -A in one run", &["-A", "hello", "-A", "glibc.dev"]),
+            // zlib, because glibc is no package on macOS
+            ("zlib, multi-output", &["-A", "zlib"]),
+            ("zlib.dev, an output suffix", &["-A", "zlib.dev"]),
+            ("two -A in one run", &["-A", "hello", "-A", "zlib.dev"]),
             // one getDerivations per attribute path: printed twice
             (
                 "two -A that name one derivation",

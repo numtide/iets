@@ -41,6 +41,9 @@ fn on_big_stack(f: impl FnOnce() -> i32 + Send + 'static) -> i32 {
 }
 
 pub fn dispatch(session: &Session, mut argv: Vec<String>, classic: Option<String>) -> i32 {
+    // on macOS `current_exe` is the classic link the collector ran as, so
+    // its worker comes back under that name
+    let classic = classic.filter(|_| !argv.starts_with(&["eval-jobs".into(), "--worker".into()]));
     // Decode the collector's startup frame before interpreter-wide options.
     // The rest of stdin remains the worker's ordinary request stream.
     if argv == ["eval-jobs", "--worker", WORKER_ARGS_FROM_PIPE] {

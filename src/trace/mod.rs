@@ -702,12 +702,18 @@ pub(crate) fn stat_metadata(p: &Path, follow: bool) -> io::Result<fs::Metadata> 
 /// sha256 of the sorted `(name, type)` listing of a directory, as `readDir`
 /// reports it.
 pub fn dir_listing_hash(entries: &mut [(Vec<u8>, Kind)]) -> Digest32 {
-    entries.sort();
+    hash_dir_entries(entries, |(name, kind)| (name, *kind))
+}
+
+pub(crate) fn hash_dir_entries<T>(
+    entries: &mut [T],
+    entry: impl Fn(&T) -> (&[u8], Kind),
+) -> Digest32 {
+    entries.sort_unstable_by(|a, b| entry(a).cmp(&entry(b)));
     let mut h = Sha256::new();
-    for (name, kind) in entries.iter() {
-        h.update((name.len() as u64).to_le_bytes());
-        h.update(name);
-        h.update([kind.to_u8()]);
+    for item in entries.iter() {
+        let (name, kind) = entry(item);
+        hash_tree_entry(&mut h, name, kind);
     }
     h.finalize().into()
 }

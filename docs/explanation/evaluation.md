@@ -284,8 +284,10 @@ as a helper would, then takes the cells from the busy one on, in order
 (`parallel::force::walk`). A thunk that fails keeps its effects with the
 thunk that forced it, because a `tryEval` can catch the error.
 
-A `--dump-drvs` file is written where the derivation is made. A parked dump goes missing while the `drvPath` that names it is
-returned.
+With `--dump-drvs`, the demand path writes each requested derivation and
+performs filesystem reads, including directory listings and source copies.
+A read through a symlink can observe the same dump. Helpers can still
+evaluate expressions that use neither the filesystem nor a derivation.
 
 ### Failed thunks
 

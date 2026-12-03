@@ -327,8 +327,13 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
             }
         }
         Err(e) => {
-            if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
-                slot_ref(ev).runtime().note_failed(key);
+            if !ev.par.is_main {
+                let rt = slot_ref(ev).runtime();
+                // After a helper hits an effect, repeated cancellations can
+                // revisit entire dependency chains before the main fiber does.
+                if e.kind != ErrorKind::Cancelled || rt.effect_bails.load(Ordering::Relaxed) != 0 {
+                    rt.note_failed(key);
+                }
             }
             // a `tryEval` above may catch the error and keep its value: the
             // thunk that forced this one carries what it did
@@ -401,6 +406,16 @@ pub fn journal(ev: &mut Evaluator) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Retry a helper on demand before observing or publishing order-dependent state.
+#[inline]
+pub(crate) fn require_demand(ev: &mut Evaluator) -> EvalResult<()> {
+    if journal(ev) {
+        Err(cancelled())
+    } else {
+        Ok(())
     }
 }
 
@@ -932,6 +947,8 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     use std::{fs, sync::Arc};
 
+    use std::str;
+
     use super::*;
     #[cfg(not(target_os = "wasi"))]
     use crate::eval::EvalConfig;
@@ -1110,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn an_error_context_cannot_cache_a_transient_store_miss() {
+    fn a_helper_cannot_cache_a_transient_store_miss() {
         let tmp = tempfile::tempdir().unwrap();
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let producer = format!(r#"builtins.toFile "context-probe" "{name}""#);
@@ -1122,8 +1139,10 @@ mod tests {
             .bytes;
         let path = String::from_utf8_lossy(path);
         let expr = format!(
-            r#"[ ({producer})
-            (builtins.tryEval (builtins.addErrorContext (throw "missing") (builtins.readFile "{path}"))).success ]"#
+            r#"let p = "{path}"; in [ ({producer})
+            (builtins.tryEval (builtins.addErrorContext (throw "missing") (builtins.readFile p))).success
+            (builtins.pathExists p)
+            (toString (builtins.findFile [ {{ prefix = "x"; path = p; }} {{ prefix = "x"; path = "/"; }} ] "x") == p) ]"#
         );
         let ev = eval::EvalConfig::new().pure(false).build();
         let valid = parallel::try_run(2, ev, move |ev| {
@@ -1133,12 +1152,59 @@ mod tests {
                 .as_list()
                 .unwrap()
                 .cells();
-            ahead(ev, 1..2, |i| &cells[i]);
+            for i in 1..cells.len() {
+                ahead(ev, i..i + 1, |j| &cells[j]);
+            }
             ev.force_cell(&cells[0]).unwrap();
-            ev.force_cell(&cells[1]).unwrap() == Word::TRUE
+            [1, 2, 3].map(|i| ev.force_cell(&cells[i]).unwrap() == Word::TRUE)
         })
         .unwrap();
-        assert!(valid);
+        assert_eq!(valid, [true; 3]);
+    }
+
+    #[test]
+    fn generated_drv_visibility_follows_demand_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        let producer = format!(
+            r#"(derivation {{ name = "visibility"; builder = "/bin/sh";
+                     system = "x86_64-linux"; nonce = "{name}"; }}).drvPath"#
+        );
+        let mut other = Evaluator::new();
+        let value = other.eval_string(&producer, b"/").unwrap();
+        let path = other
+            .force_string(value, Pos::NONE, "drvPath")
+            .unwrap()
+            .bytes;
+        let path = str::from_utf8(path).unwrap();
+        for producer_first in [false, true] {
+            let expr = format!(
+                r#"let consume = context: (derivation {{ name = "consumer"; system = "x86_64-linux";
+                    builder = "/bin/sh"; input = builtins.appendContext "a" {{ "{path}" = context; }};
+                }}).drvPath; probe = x: (builtins.tryEval (builtins.addErrorContext (throw "missing") x)).success;
+                in [ ({producer}) (builtins.pathExists "{path}") (probe (consume {{ allOutputs = true; }}))
+                     (probe (consume {{ outputs = [ "out" ]; }})) ]"#
+            );
+            let ev = eval::EvalConfig::new().demand_ordered_aterms().build();
+            let observed = parallel::try_run(2, ev, move |ev| {
+                let list = ev.eval_string(&expr, b"/").unwrap();
+                let cells = list.as_list().unwrap().cells();
+                if producer_first {
+                    for i in 1..cells.len() {
+                        ahead(ev, i..i + 1, |i| &cells[i]);
+                    }
+                    ev.force_cell(&cells[0]).unwrap();
+                } else {
+                    ahead(ev, 0..1, |i| &cells[i]);
+                }
+                cells[1..]
+                    .iter()
+                    .map(|cell| ev.force_cell(cell).unwrap() == Word::TRUE)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+            assert_eq!(observed, [producer_first; 3]);
+        }
     }
 
     #[test]

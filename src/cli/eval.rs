@@ -15,9 +15,10 @@ pub fn run_eval(a: EvalArgs) -> i32 {
         run.cfg.prefetch_search_path();
         return 0;
     }
-    // only the cache and --dump-drvs read the ATerm text after evaluation
-    let keep = run.cache.is_some() || a.dump_drvs.is_some();
-    run.cfg = run.cfg.keep_aterm(keep).keep_site(false);
+    if run.cache.is_none() && a.dump_drvs.is_none() {
+        run.cfg = run.cfg.demand_ordered_aterms();
+    }
+    run.cfg = run.cfg.keep_site(false);
     let before = run.cfg.configured_session().log.diagnostic_lines();
     match cli::run_parallel(run, move |ev, cache| {
         let finish = cache.map(|c| c.finish_eval(ev, before));

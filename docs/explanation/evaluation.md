@@ -125,11 +125,10 @@ the bytes instead of by their hash cost 6 % and 12 %, so the hash stayed.
 
 ## ATerm text
 
-A derivation's ATerm text is kept only for the runs that read it back:
-instantiation, the tracing cache, `build` and `print-dev-env`. Everything
-else handles a derivation with no ATerm, which is also the state of a
-derivation read from `/nix/store`. It was 331 MB of heap on outpaths, and
-dropping it took peak RSS from 7,680 MB to 7,219 MB.
+Uncached `eval` keeps generated derivations readable within the evaluation,
+subject to the ordinary pure-evaluation path permissions. A helper publishes its
+recipe, references and modulo hash when its result is demanded. Commands that
+only enumerate paths can discard the text.
 
 ## Memory
 

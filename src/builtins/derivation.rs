@@ -60,6 +60,13 @@ pub struct DrvInfo {
     pub attr: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtermMode {
+    Discard,
+    Retain,
+    DemandOrdered,
+}
+
 /// Per-evaluator derivation state (derivations.cc:drvHashes plus the
 /// derivations this evaluation created).
 #[derive(Clone)]
@@ -68,7 +75,7 @@ pub struct DrvState {
     pub drvs: SharedMap<StorePath, DrvInfo>,
     dump_dir: Option<PathBuf>,
     pub nr_derivations: u64,
-    keep_aterm: bool,
+    aterms: AtermMode,
     keep_site: bool,
     syms: Option<DrvSyms>,
     imported_drv_fn: Option<Word>,
@@ -120,13 +127,13 @@ impl DrvState {
     }
 
     /// The three settings of `eval::EvalConfig`.
-    pub(crate) fn new(keep_aterm: bool, keep_site: bool, dump_dir: Option<PathBuf>) -> DrvState {
+    pub(crate) fn new(aterms: AtermMode, keep_site: bool, dump_dir: Option<PathBuf>) -> DrvState {
         DrvState {
             hash_cache: Default::default(),
             drvs: Default::default(),
             dump_dir,
             nr_derivations: 0,
-            keep_aterm,
+            aterms,
             keep_site,
             syms: None,
             imported_drv_fn: None,
@@ -195,9 +202,9 @@ fn parse_store_path(p: &[u8], pos: Pos) -> EvalResult<StorePath> {
 /// the shared cache under its lock so the hashing runs without it: one lock
 /// held across the hashing serialized every helper making a derivation.
 /// `None` in a sequential run, which hashes under the lock.
-fn input_hashes(ev: &Evaluator, drv: &Derivation) -> Option<(DrvHashCache, usize)> {
+fn input_hashes(ev: &mut Evaluator, drv: &Derivation) -> EvalResult<Option<(DrvHashCache, usize)>> {
     if !ev.par.on {
-        return None;
+        return Ok(None);
     }
     let local = ev
         .drv
@@ -206,7 +213,10 @@ fn input_hashes(ev: &Evaluator, drv: &Derivation) -> Option<(DrvHashCache, usize
         .unwrap()
         .subset(drv.input_drvs.keys());
     let known = local.len();
-    Some((local, known))
+    if known < drv.input_drvs.len() && ev.drv.aterms == AtermMode::DemandOrdered {
+        parallel::force::require_demand(ev)?;
+    }
+    Ok(Some((local, known)))
 }
 
 /// What the hashing with `input_hashes`' cache learned goes back.
@@ -736,7 +746,7 @@ fn derivation_strict_internal(
             drv.env_set(o, Vec::new());
             drv.outputs.insert(o.clone(), DerivationOutput::Deferred);
         }
-        modulo = match input_hashes(ev, &drv) {
+        modulo = match input_hashes(ev, &drv)? {
             None => finalize_with_inputs(
                 &mut drv,
                 &mut ev.drv.hash_cache.lock().unwrap(),
@@ -757,9 +767,8 @@ fn derivation_strict_internal(
     // producer is kept whatever the flags say. There are as many of these as
     // there are dynamic derivations, which is none in nixpkgs.
     let produces_drv = ingestion_method == Some(IngestionMethod::Text);
-    // the ATerm is only kept when something asks for it; the path it is
-    // hashed into is all a plain evaluation wants
-    let keep_text = ev.drv.keep_aterm || ev.drv.dump_dir.is_some() || produces_drv;
+    let retain = ev.drv.aterms != AtermMode::Discard || produces_drv;
+    let keep_text = retain || ev.drv.dump_dir.is_some();
     let (drv_path, text) = drv
         .with_aterm_from(modulo.as_ref(), |t| {
             (
@@ -774,7 +783,7 @@ fn derivation_strict_internal(
         None if drv.is_fixed() => {
             hash_derivation_modulo(&drv, false, &mut DrvHashCache::default(), &mut loader)
         }
-        None => match input_hashes(ev, &drv) {
+        None => match input_hashes(ev, &drv)? {
             None => hash_derivation_modulo(
                 &drv,
                 false,
@@ -789,11 +798,20 @@ fn derivation_strict_internal(
         },
     }
     .map_err(|e| drv_err(e, pos))?;
-    ev.drv
-        .hash_cache
-        .lock()
-        .unwrap()
-        .insert(drv_path.clone(), h);
+    // The recipe, closure and modulo hash become visible to unrelated lookups together.
+    let pending_hash = if ev.drv.aterms == AtermMode::DemandOrdered && !ev.par.is_main {
+        if ev.par.frames == 0 {
+            parallel::force::require_demand(ev)?;
+        }
+        Some(h)
+    } else {
+        ev.drv
+            .hash_cache
+            .lock()
+            .unwrap()
+            .insert(drv_path.clone(), h);
+        None
+    };
     ev.drv.nr_derivations += 1;
 
     // not held back like a warning: the value this derivation is part of
@@ -834,16 +852,22 @@ fn derivation_strict_internal(
     } else {
         None
     };
-    ev.drv.record_created(
-        drv_path.clone(),
-        DrvInfo {
-            outputs,
-            references,
-            aterm: (ev.drv.keep_aterm || produces_drv).then(|| Arc::new(text)),
-            pos: site,
-            attr: None,
-        },
-    );
+    let info = DrvInfo {
+        outputs,
+        references,
+        aterm: retain.then(|| Arc::new(text)),
+        pos: site,
+        attr: None,
+    };
+    if let Some(h) = pending_hash {
+        let path = drv_path.clone();
+        parallel::force::defer(ev, move |ev| {
+            ev.drv.hash_cache.lock().unwrap().insert(path.clone(), h);
+            ev.drv.record_created(path, info);
+        });
+    } else {
+        ev.drv.record_created(drv_path.clone(), info);
+    }
 
     let (dp, drv_path_bytes) = drv_path_string(ev, drv_path.to_full_string().as_bytes());
     if ev.drv.keep_site {
@@ -1059,6 +1083,9 @@ pub fn load_drv(ev: &Evaluator, p: &StorePath) -> Result<Derivation, DrvError> {
 fn drv_info(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<DrvInfo> {
     if let Some(i) = ev.drv.drvs.get(p) {
         return Ok(i);
+    }
+    if ev.drv.aterms == AtermMode::DemandOrdered {
+        parallel::force::require_demand(ev)?;
     }
     let drv = load_drv_traced(ev.trace(), p).map_err(|e| drv_err(e, pos))?;
     let references = (drv.input_srcs.into_iter())

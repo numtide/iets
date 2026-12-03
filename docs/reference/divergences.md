@@ -515,6 +515,14 @@ lock that only a full lock computation finds:
 nix-conformance's `flake/fail-*` cases refuse the stale locks the root's
 `flake.nix` can show.
 
+## A `flake.nix` that is not written as an attribute set
+
+Nix reads `flake.nix` without evaluating it: the file must be an attribute
+set as written, so `let … in { … }` is an error there. iets evaluates the
+file to an attribute set and accepts it. The attributes inside are checked
+as in Nix: an unknown top-level attribute, a `description` that is not a
+string, and an input attribute that needs evaluation are errors.
+
 ## Tarball inputs
 
 The tree of an archive input is the git sink's

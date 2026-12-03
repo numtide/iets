@@ -379,6 +379,7 @@ fn load_flake_tree(
     };
     let v = ev.eval_file(&[flake_dir, b"/flake.nix"].concat(), pos)?;
     let attrs = ev.force_attrs(v, pos, "while evaluating flake.nix")?;
+    check_schema(ev, attrs)?;
     let inputs = match attrs.get(ev.sym(b"inputs")) {
         Some(a) => Some(ev.force_attrs(
             a.cell.get(),
@@ -771,6 +772,40 @@ fn refetch_self(
     Ok(Some(tree))
 }
 
+/// flake.cc:readFlake: `flake.nix` has only the attributes Nix knows, and a
+/// `description` that is a string without being evaluated.
+fn check_schema(ev: &mut Evaluator, attrs: &'static AttrsObj) -> EvalResult<()> {
+    for a in attrs.iter() {
+        let name = ev.interner.name(a.sym);
+        if !matches!(name, b"description" | b"inputs" | b"outputs" | b"nixConfig") {
+            bail!(
+                ErrorKind::Eval,
+                a.pos,
+                "flake has an unsupported attribute '{}'",
+                String::from_utf8_lossy(name)
+            );
+        }
+        let v = a.cell.get();
+        if name == b"description" && (v.is_thunk() || v.as_string().is_none()) {
+            bail!(
+                ErrorKind::Eval,
+                a.pos,
+                "expected a string but got {}",
+                literal_type(v)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What flake.cc calls a value it does not evaluate.
+fn literal_type(v: Word) -> &'static str {
+    match v.is_thunk() {
+        true => "a thunk",
+        false => v.value_type().name(),
+    }
+}
+
 /// Every input flake.nix declares, except the root tree options in
 /// `inputs.self`, must have a lock entry.
 fn check_declared_inputs(
@@ -847,6 +882,16 @@ fn check_inputs(
             format!("{path}/{name}")
         };
         let decl = ev.force_attrs(a.cell.get(), pos, "while evaluating a flake input")?;
+        // flake.cc:parseFlakeInput reads an attribute without evaluating it
+        for d in decl.iter() {
+            if d.cell.get().is_thunk() && ev.interner.name(d.sym) != b"inputs" {
+                bail!(
+                    ErrorKind::Eval,
+                    d.pos,
+                    "expected a string or a path but got a thunk"
+                );
+            }
+        }
         let mut get = |k: &[u8]| decl.get(ev.sym(k)).map(|x| x.cell.get());
         let (url, follows, sub) = (get(b"url"), get(b"follows"), get(b"inputs"));
         let is_ref = url.is_some() || get(b"type").is_some();

@@ -816,6 +816,10 @@ fn check_declared_inputs(
     pos: Pos,
 ) -> EvalResult<()> {
     let self_sym = ev.sym(b"self");
+    // before 'outputs' is forced, which can evaluate a computed declaration
+    if let Some(inputs) = inputs {
+        check_inputs(ev, lock, &lock.root, "", inputs, pos)?;
+    }
     let mut declared = Vec::new();
     if let Some(a) = inputs {
         declared.extend(a.iter().filter(|a| a.sym != self_sym).map(|a| (a.sym, "")));
@@ -846,9 +850,6 @@ fn check_declared_inputs(
                 pos,
             ));
         }
-    }
-    if let Some(inputs) = inputs {
-        check_inputs(ev, lock, &lock.root, "", inputs, pos)?;
     }
     Ok(())
 }

@@ -741,7 +741,8 @@ fn ref_url(
     let r#ref = str_attr(attrs, "ref").unwrap_or("HEAD");
     let url = match str_attr(attrs, "type").unwrap_or("") {
         "gitlab" => format!(
-            "https://{host}/api/v4/projects/{owner}%2F{repo}/repository/commits?ref_name={ref}"
+            "https://{host}/api/v4/projects/{owner}%2F{repo}/repository/commits?ref_name={}",
+            flakeref::encode(r#ref, "/")
         ),
         "github" if host == "github.com" => {
             format!("https://api.{host}/repos/{owner}/{repo}/commits/{ref}")
@@ -1114,6 +1115,10 @@ mod tests {
         assert_eq!(
             of(&[("type", "gitlab"), ("ref", "main")]).unwrap(),
             "https://gitlab.com/api/v4/projects/o%2Fr/repository/commits?ref_name=main"
+        );
+        assert_eq!(
+            of(&[("type", "gitlab"), ("ref", "a/b&c")]).unwrap(),
+            "https://gitlab.com/api/v4/projects/o%2Fr/repository/commits?ref_name=a/b%26c"
         );
         assert!(of(&[("type", "sourcehut")]).is_err());
 

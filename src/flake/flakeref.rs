@@ -105,9 +105,11 @@ fn split_scheme(s: &str) -> (Option<&str>, &str) {
     s.split_once('+').map_or((None, s), |(a, t)| (Some(a), t))
 }
 
-fn is_scheme(s: &str) -> bool {
+pub(crate) fn split_url_scheme(url: &str) -> Option<(&str, &str)> {
     let ok = |c: u8| c.is_ascii_alphanumeric() || b"+-.".contains(&c);
-    s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.bytes().all(ok)
+    url.split_once(':').filter(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(ok)
+    })
 }
 
 fn listed(list: &str, k: &str) -> bool {
@@ -116,7 +118,7 @@ fn listed(list: &str, k: &str) -> bool {
 
 /// url.cc:parseURL, without boost.url's character checks.
 fn parse_url(s: &str) -> R<Url> {
-    let Some((scheme, rest)) = s.split_once(':').filter(|(sc, _)| is_scheme(sc)) else {
+    let Some((scheme, rest)) = split_url_scheme(s) else {
         return unsupported(format_args!("URL '{s}'"));
     };
     let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
@@ -409,7 +411,7 @@ pub struct Parsed {
 pub fn parse(s: &str) -> R<Parsed> {
     let (loc, frag) = s.split_once('#').unwrap_or((s, ""));
     let id = !loc.starts_with("flake:") && is_indirect(loc);
-    let bare = !id && !s.split_once(':').is_some_and(|(sc, _)| is_scheme(sc));
+    let bare = !id && split_url_scheme(s).is_none();
     let (input, dir, fragment) = if id {
         let path: Vec<&str> = loc.split('/').filter(|s| !s.is_empty()).collect();
         (indirect(&path, loc)?, String::new(), decode(frag)?)

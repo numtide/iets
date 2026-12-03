@@ -181,6 +181,12 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
                     pos,
                 )
             })?,
+            // An impure walk ignores readlink errors. If the probe cannot
+            // establish the target, preserve the ordinary walk without caching.
+            None if ev.trace().is_on() => ev.trace().read_link(&res).unwrap_or_else(|_| {
+                ev.trace().mark_uncacheable();
+                fs_path(&res).read_link()
+            }),
             None => fs_path(&res).read_link(),
         };
         let Some(target) = target else {

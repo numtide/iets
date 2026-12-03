@@ -21,11 +21,13 @@
 //! `import` included, comes back out of those packs instead of out of
 //! `/nix/store` (docs/reference/flakes.md).
 
+use rawzip::time::ZipDateTimeKind;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::mem;
 
 use crate::sys::OsStrExt;
 use crate::sys::fs as sysfs;
@@ -300,16 +302,19 @@ impl Tree {
     /// kept for `dump`. `max_size` is `fetch-max-size`: the spool and everything
     /// a sparse member expands to must fit in it together.
     pub fn index(spool: Spool, max_size: u64) -> Result<Tree> {
-        Tree::index_dated(spool, max_size).map(|(tree, _)| tree)
+        Tree::index_with_date(spool, max_size, false).map(|(tree, _)| tree)
     }
 
     /// [`Tree::index`], plus the newest member mtime: Nix's `lastModified`
     /// for an archive (tarfile.cc).
     pub fn index_dated(spool: Spool, max_size: u64) -> Result<(Tree, u64)> {
+        Tree::index_with_date(spool, max_size, true)
+    }
+
+    fn index_with_date(spool: Spool, max_size: u64, date_zip: bool) -> Result<(Tree, u64)> {
         let Spool(spool) = spool;
-        // only a forge archive is dated, and those are tars
         if is_zip(&spool) {
-            return Ok((Tree::index_zip(spool, max_size)?, 0));
+            return Tree::index_zip(spool, max_size, date_zip);
         }
         let mut newest = 0u64;
         let mut root = DraftDir::new();
@@ -477,7 +482,7 @@ impl Tree {
     /// and file types follow libarchive (archive_read_support_format_zip.c).
     /// A stored member is read in place. A deflated one is inflated into the
     /// side file that also holds expanded sparse tar members.
-    fn index_zip(spool: File, max_size: u64) -> Result<Tree> {
+    fn index_zip(spool: File, max_size: u64, dated: bool) -> Result<(Tree, u64)> {
         let zip_err = |e: rawzip::Error| bad(format!("cannot read the zip archive: {e}"));
         let io_err = |e: io::Error| Error::io("cannot read the spooled archive", e);
         let spool_len = spool.metadata().map_err(io_err)?.len();
@@ -501,6 +506,7 @@ impl Tree {
                 e.external_attributes(),
                 e.compressed_size_hint(),
                 e.wayfinder(),
+                dated.then(|| e.last_modified()),
             ));
         }
         if seen != archive.entries_hint() {
@@ -509,7 +515,23 @@ impl Tree {
                 archive.entries_hint()
             )));
         }
-        for (offset, (system, attrs, packed, wayfinder)) in members {
+        let mut newest = 0;
+        if dated {
+            // Local name and extra-field lengths are two independent u16s.
+            buf.resize(2 * usize::from(u16::MAX), 0);
+        }
+        for (offset, (system, attrs, packed, wayfinder, central_time)) in members {
+            if let Some(central) = central_time {
+                let local = archive.get_entry(wayfinder).map_err(zip_err)?;
+                let header = local.local_header(&mut buf).map_err(zip_err)?;
+                // A DOS timestamp has two-second precision. libarchive preserves
+                // the central extended timestamp when the local header omits it.
+                let mtime = match (header.last_modified(), central) {
+                    (ZipDateTimeKind::Local(_), precise @ ZipDateTimeKind::Utc(_)) => precise,
+                    (local, _) => local,
+                };
+                newest = newest.max(zip_mtime(mtime));
+            }
             let (mut name, local_system, method) = zip_local(&spool, offset).map_err(io_err)?;
             // Some Windows archivers separate with a backslash. libarchive
             // tells by the system byte of the local header.
@@ -635,14 +657,17 @@ impl Tree {
         }
         // SAFETY: see `Spool`.
         let map = unsafe { FileMap::new(&spool, spool_len) };
-        Ok(Tree {
-            src: Source::Spool {
-                spool,
-                sparse: side,
-                map,
+        Ok((
+            Tree {
+                src: Source::Spool {
+                    spool,
+                    sparse: side,
+                    map,
+                },
+                root: Node::Dir(dereference(Draft::finish(root))),
             },
-            root: Node::Dir(dereference(Draft::finish(root))),
-        })
+            newest,
+        ))
     }
 
     /// The spool as one regular file, not executable: what `builtins.fetchurl`
@@ -1346,6 +1371,38 @@ fn zip_local(spool: &File, offset: u64) -> io::Result<(Vec<u8>, u8, rawzip::Comp
     }
     let method = u16::from_le_bytes([head[8], head[9]]);
     Ok((name, head[5], method.into()))
+}
+
+/// ZIP extended timestamps are UTC. The DOS fallback is local civil time,
+/// including daylight saving time, as in libarchive.
+fn zip_mtime(time: ZipDateTimeKind) -> u64 {
+    let secs = match time {
+        ZipDateTimeKind::Utc(t) => t.to_unix(),
+        ZipDateTimeKind::Local(t) => {
+            // SAFETY: Zero initializes the scalar and pointer fields of C's tm.
+            let mut tm: libc::tm = unsafe { mem::zeroed() };
+            tm.tm_year = i32::from(t.year()) - 1900;
+            tm.tm_mon = i32::from(t.month()) - 1;
+            tm.tm_mday = i32::from(t.day());
+            tm.tm_hour = i32::from(t.hour());
+            tm.tm_min = i32::from(t.minute());
+            tm.tm_sec = i32::from(t.second());
+            tm.tm_isdst = -1;
+            #[cfg(not(windows))]
+            // SAFETY: mktime receives an initialized, exclusively borrowed tm.
+            let secs = unsafe { libc::mktime(&mut tm) } as i64;
+            #[cfg(windows)]
+            let secs = {
+                unsafe extern "C" {
+                    fn _mktime64(tm: *mut libc::tm) -> i64;
+                }
+                // SAFETY: the CRT receives the same initialized tm.
+                unsafe { _mktime64(&mut tm) }
+            };
+            secs
+        }
+    };
+    secs.max(0) as u64
 }
 
 /// The map a format 1.0 sparse member holds at the head of its data: decimal

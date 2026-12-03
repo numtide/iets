@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use super::{Limits, bad, get_or_read};
+use super::{Limits, Transfer, bad, get_or_read};
 use crate::error::Result;
 
 pub(super) fn fetch(
@@ -11,8 +11,9 @@ pub(super) fn fetch(
     _: &[(String, String)],
     _: Option<Vec<u8>>,
     _: Limits,
+    _: bool,
     _: impl FnOnce(Box<dyn Read>, &[String]) -> Result<u64>,
-) -> Result<u64> {
+) -> Result<(u64, Transfer)> {
     Err(bad(url, "this platform has no network"))
 }
 

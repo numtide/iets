@@ -158,6 +158,12 @@ pub enum Obs {
         entry: Vec<u8>,
         version: u8,
     },
+    /// The HTTP tarball metadata that was fresh when the public fetch returned.
+    Tarball {
+        key: Digest32,
+        size: u64,
+        hash: Digest32,
+    },
     /// The checked archive-revision record that supplied a NAR hash and date.
     RevMapping {
         key: Digest32,
@@ -178,7 +184,7 @@ impl Obs {
             Self::Env { name, .. } => name,
             Self::Cmd { dir, .. } => dir,
             Self::Input { entry, .. } => entry,
-            Self::RevMapping { key, .. } => key,
+            Self::RevMapping { key, .. } | Self::Tarball { key, .. } => key,
         }
     }
 }

@@ -260,10 +260,15 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             e.u8(query.to_u8());
             e.digest(hash);
         }
-        Obs::Input { entry, version } => {
-            e.u8(7);
+        Obs::Input {
+            entry,
+            version,
+            index_hash,
+        } => {
+            e.u8(15);
             e.bytes(entry);
             e.u8(*version);
+            e.digest(index_hash);
         }
         Obs::RevMapping { key, size, hash } => {
             e.u8(9);
@@ -345,9 +350,11 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
             query: Query::from_u8(d.u8()?).ok_or(())?,
             hash: d.digest()?,
         },
-        7 => Obs::Input {
+        // Tag 7 carried only a name and version. It cannot validate an index.
+        15 => Obs::Input {
             entry: d.vec()?,
             version: d.u8()?,
+            index_hash: d.digest()?,
         },
         9 => Obs::RevMapping {
             key: d.digest()?,
@@ -852,6 +859,7 @@ mod tests {
             7 => Obs::Input {
                 entry: bytes(tc),
                 version: tc.draw(gs::integers()),
+                index_hash: digest(tc),
             },
             _ => Obs::RevMapping {
                 key: digest(tc),

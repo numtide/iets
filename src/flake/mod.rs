@@ -509,6 +509,12 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         }
         return load_flake(ev, &fr, false);
     }
+    if matches!(
+        source::str_attr(&p.input, "type"),
+        Some("github" | "gitlab")
+    ) {
+        return forge_flake(ev, p, &s, pos);
+    }
     const PATH_ATTRS: [&str; 6] = ["type", "path", "narHash", "lastModified", "rev", "revCount"];
     if !p.dir.is_empty() || p.input.keys().any(|k| !PATH_ATTRS.contains(&k.as_str())) {
         return Err(unsupported("(only a local path)"));
@@ -564,6 +570,37 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         attrs,
         subdir: String::new(),
         counter: None,
+    };
+    load_flake_tree(ev, &fr, root, false, true)
+}
+
+/// [`get_flake`] on a `github` or `gitlab` reference. Without a `rev`, the
+/// forge says which commit the reference names, and that commit replaces the
+/// `ref`, as in github.cc.
+fn forge_flake(ev: &mut Evaluator, p: flakeref::Parsed, s: &str, pos: Pos) -> EvalResult<Word> {
+    let mut attrs = p.input;
+    if !attrs.contains_key("rev") {
+        if ev.pure() {
+            // flake-primops.cc prints the primop's position, which it never has
+            bail!(
+                ErrorKind::Eval,
+                pos,
+                "cannot call 'getFlake' on unlocked flake reference '{s}', at «none»:0 (use --impure to override)"
+            );
+        }
+        let rev = source::resolve_ref(ev, &attrs, pos)?;
+        attrs.remove("ref");
+        attrs.insert("rev".into(), AttrVal::Str(rev));
+    }
+    let source = SourceRef::Locked(attrs);
+    let mut root = source::tree(ev, &source, pos)?;
+    root.subdir = p.dir;
+    let fr = FlakeRef {
+        dir: PathBuf::from(root.path.to_full_string()),
+        source,
+        attr: Vec::new(),
+        probed: false,
+        lock: None,
     };
     load_flake_tree(ev, &fr, root, false, true)
 }

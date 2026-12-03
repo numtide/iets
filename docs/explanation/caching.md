@@ -402,6 +402,10 @@ an input-store entry, these files are not verified: anyone who can write
 the cache directory can change which tree a revision maps to. Nix's fetcher
 cache is the same.
 
+`refs/` holds the commit that a forge named for an unlocked `getFlake`
+reference, one file per API URL. The age of the file is the age of the
+answer, and iets asks again after `tarball-ttl`.
+
 The sweep removes entries, and a collection under the store's lock then
 removes the packs no entry names and rewrites a pack that is mostly dead. A
 fetch that relied on a removed pack notices under the same lock and writes

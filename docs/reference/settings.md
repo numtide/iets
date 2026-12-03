@@ -327,7 +327,7 @@ Each Nix setting falls in a class for iets. Other pages refer to the numbers.
 | `show-trace` | the same as `--show-trace` |
 | `json-log-path` | `docs/reference/errors.md` |
 | `access-tokens`, `connect-timeout`, `stalled-download-timeout` | the flake input fetcher. The timeouts default to 15 s and 300 s; 0 is no limit, as in `filetransfer.hh`. `--option` reaches the fetcher too: the session keeps the settings of the first load |
-| `tarball-ttl` | how long iets reuses a fetched Git branch before asking the remote again; 3600 s, as in Nix |
+| `tarball-ttl` | how long iets reuses a fetched Git branch, or the commit that a forge named for a `getFlake` reference, before asking the remote again; 3600 s, as in Nix |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | `nix develop` |
 | `experimental-features` | ignored, as iets has every feature (`docs/reference/divergences.md`) |
 
@@ -494,7 +494,7 @@ Classic mode falls back to the real nix on these, so the answer is Nix's:
 
 - an unlocked `git` input: Nix names it with query parameters
   (`?shallow=1`) that iets does not reproduce;
-- `getFlake` on a reference that may be locked, one with a `rev` or a
+- `getFlake` on a `path` reference that may be locked, one with a `rev` or a
   `narHash`;
 - `restrict-eval`, which is a separate setting. It has no effect, and gives
   one `ignored-setting` warning (**How each setting is handled**, class 4).

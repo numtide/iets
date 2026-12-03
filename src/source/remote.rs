@@ -12,10 +12,11 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use std::{result, slice};
 
 use super::scm::{Commit, Entry};
-use super::{AttrVal, Attrs, Tree, parse_nar_hash, revs, str_attr, to_url};
+use super::{AttrVal, Attrs, Tree, parse_nar_hash, refs, revs, str_attr, to_url};
 use crate::builtins::{fetch_git, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::fetch::http::{self, Limits};
@@ -697,6 +698,105 @@ fn access_header(ty: &str, token: &str) -> (String, String) {
     }
 }
 
+struct Forge<'a> {
+    host: &'a str,
+    owner: &'a str,
+    repo: &'a str,
+    headers: Vec<(String, String)>,
+}
+
+fn forge<'a>(cfg: &config::Config, attrs: &'a Attrs) -> result::Result<Forge<'a>, String> {
+    let ty = str_attr(attrs, "type").unwrap_or("");
+    let owner = str_attr(attrs, "owner").ok_or("the lock has no 'owner'")?;
+    let repo = str_attr(attrs, "repo").ok_or("the lock has no 'repo'")?;
+    let default_host = match ty {
+        "gitlab" => "gitlab.com",
+        "sourcehut" => "git.sr.ht",
+        _ => "github.com",
+    };
+    let host = str_attr(attrs, "host").unwrap_or(default_host);
+    let headers = access_token(cfg, host, &format!("{host}/{owner}/{repo}"))
+        .map(|t| vec![access_header(ty, &t)])
+        .unwrap_or_default();
+    Ok(Forge {
+        host,
+        owner,
+        repo,
+        headers,
+    })
+}
+
+/// github.cc:getRevFromRef for `github` and `gitlab`: the request that asks
+/// the forge which commit `ref` names, `HEAD` without one.
+fn ref_url(
+    cfg: &config::Config,
+    attrs: &Attrs,
+) -> result::Result<(String, Vec<(String, String)>), String> {
+    let Forge {
+        host,
+        owner,
+        repo,
+        headers,
+    } = forge(cfg, attrs)?;
+    let r#ref = str_attr(attrs, "ref").unwrap_or("HEAD");
+    let url = match str_attr(attrs, "type").unwrap_or("") {
+        "gitlab" => format!(
+            "https://{host}/api/v4/projects/{owner}%2F{repo}/repository/commits?ref_name={ref}"
+        ),
+        "github" if host == "github.com" => {
+            format!("https://api.{host}/repos/{owner}/{repo}/commits/{ref}")
+        }
+        "github" => format!("https://{host}/api/v3/repos/{owner}/{repo}/commits/{ref}"),
+        ty => return Err(format!("iets cannot resolve the ref of a '{ty}' input")),
+    };
+    Ok((url, headers))
+}
+
+/// The `rev` in a forge's answer to [`ref_url`].
+fn rev_in(ty: &str, body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let rev = match ty {
+        "gitlab" => v.get(0)?.get("id")?,
+        _ => v.get("sha")?,
+    };
+    rev.as_str()
+        .filter(|r| flakeref::is_rev(r))
+        .map(str::to_owned)
+}
+
+/// The commit an unlocked `github` or `gitlab` reference names now. The
+/// answer changes with time, so the run is not cached.
+pub fn resolve_ref(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<String> {
+    let name = to_url(attrs);
+    let fail = |e: String| {
+        Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: cannot resolve the ref of input '{name}': {e}"),
+            pos,
+        )
+    };
+    let cfg = nix_conf(ev.session());
+    let (url, headers) = ref_url(cfg, attrs).map_err(fail)?;
+    let ttl = cfg.int("tarball-ttl").ok().flatten().unwrap_or(3600);
+    let limits = Limits::new(cfg).map_err(|e| fail(e.to_string()))?;
+    ev.trace().mark_uncacheable();
+    let dir = refs::dir(None);
+    if let Some(rev) = dir
+        .as_deref()
+        .and_then(|d| refs::get(d, &url, Duration::from_secs(ttl)))
+    {
+        return Ok(rev);
+    }
+    let mut body = Vec::new();
+    http::get(&url, &headers, limits, false, &mut body).map_err(|e| fail(e.to_string()))?;
+    let ty = str_attr(attrs, "type").unwrap_or("");
+    let rev = rev_in(ty, &body).ok_or_else(|| fail("the forge named no commit".into()))?;
+    if let Some(dir) = &dir {
+        refs::put(dir, &url, &rev);
+    }
+    Ok(rev)
+}
+
 /// github.cc:getDownloadUrl and tarball.cc: the URL and headers Nix downloads a
 /// locked archive input from. The `rev` is the 40 hex digits the lock holds.
 fn tarball_url(
@@ -708,18 +808,13 @@ fn tarball_url(
         let url = str_attr(attrs, "url").ok_or("the lock has no 'url'")?;
         return Ok((url.to_string(), Vec::new()));
     }
-    let owner = str_attr(attrs, "owner").ok_or("the lock has no 'owner'")?;
-    let repo = str_attr(attrs, "repo").ok_or("the lock has no 'repo'")?;
+    let Forge {
+        host,
+        owner,
+        repo,
+        headers,
+    } = forge(cfg, attrs)?;
     let rev = str_attr(attrs, "rev").ok_or("the lock has no 'rev'")?;
-    let default_host = match ty {
-        "gitlab" => "gitlab.com",
-        "sourcehut" => "git.sr.ht",
-        _ => "github.com",
-    };
-    let host = str_attr(attrs, "host").unwrap_or(default_host);
-    let headers: Vec<(String, String)> = access_token(cfg, host, &format!("{host}/{owner}/{repo}"))
-        .map(|t| vec![access_header(ty, &t)])
-        .unwrap_or_default();
     let url = match ty {
         "gitlab" => format!(
             "https://{host}/api/v4/projects/{owner}%2F{repo}/repository/archive.tar.gz?sha={rev}"
@@ -998,6 +1093,44 @@ mod tests {
         );
 
         assert!(tarball_url(&none, &attrs(&[("type", "github")])).is_err());
+    }
+
+    #[test]
+    fn ref_urls_match_the_fetchers() {
+        let none = conf("");
+        let of = |pairs: &[(&str, &str)]| {
+            let mut a = attrs(&[("owner", "o"), ("repo", "r")]);
+            a.extend(attrs(pairs));
+            ref_url(&none, &a).map(|(url, _)| url)
+        };
+        assert_eq!(
+            of(&[("type", "github"), ("ref", "v1")]).unwrap(),
+            "https://api.github.com/repos/o/r/commits/v1"
+        );
+        assert_eq!(
+            of(&[("type", "github"), ("host", "ghe.example")]).unwrap(),
+            "https://ghe.example/api/v3/repos/o/r/commits/HEAD"
+        );
+        assert_eq!(
+            of(&[("type", "gitlab"), ("ref", "main")]).unwrap(),
+            "https://gitlab.com/api/v4/projects/o%2Fr/repository/commits?ref_name=main"
+        );
+        assert!(of(&[("type", "sourcehut")]).is_err());
+
+        let gh = attrs(&[("type", "github"), ("owner", "o"), ("repo", "r")]);
+        let (_, headers) = ref_url(&conf("access-tokens = github.com=T"), &gh).unwrap();
+        assert_eq!(headers, [("Authorization".into(), "token T".into())]);
+    }
+
+    #[test]
+    fn the_rev_is_read_from_each_forge_answer() {
+        let gh = format!(r#"{{"sha":"{REV}","commit":{{}}}}"#);
+        assert_eq!(rev_in("github", gh.as_bytes()).as_deref(), Some(REV));
+        let gl = format!(r#"[{{"id":"{REV}"}},{{"id":"x"}}]"#);
+        assert_eq!(rev_in("gitlab", gl.as_bytes()).as_deref(), Some(REV));
+        assert_eq!(rev_in("gitlab", b"[]"), None);
+        assert_eq!(rev_in("github", br#"{"sha":"main"}"#), None);
+        assert_eq!(rev_in("github", b"Not Found"), None);
     }
 
     /// github.cc:getAccessToken: the longest key that is a prefix of

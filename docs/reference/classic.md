@@ -462,7 +462,8 @@ A name falls back in these cases:
      `narHash` for `git` or `tarball`, without a `narHash` and a `rev`
      for `github`, `gitlab` or `sourcehut`, or, in pure evaluation,
      without a `rev` for a type other than `path` and `tarball`;
-   - `getFlake` on anything but a local path or local SCM reference.
+   - `getFlake` on anything but a local path, a local SCM reference, or a
+     `github:` or `gitlab:` reference.
      Pure evaluation needs a matching `narHash` for a path or a locked SCM revision,
      and local SCM sources outside the native allow list also fall back.
    - a flake reference iets does not parse (`hg+…`, an IP-literal host; `docs/reference/divergences.md`);

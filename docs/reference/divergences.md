@@ -6,14 +6,41 @@ you can see it for yourself. Classic mode adds more, listed in
 `docs/reference/classic.md`.
 
 The reference is Nix 2.34.8, the `nixVersions.stable` of the nixpkgs in
-`flake.lock`. iets is not tested against a newer Nix: where Nix 2.35 or
-later changed a behavior, iets keeps the 2.34.8 one unless this page says
-otherwise.
+`flake.lock`: the end-to-end tests compare iets with it. The cases of
+nix-conformance and the fuzz oracles have the answers of Nix 2.36.0.
+Where Nix 2.35 or later changed a behavior, iets keeps the 2.34.8 one
+unless this page says otherwise.
+
+## Where iets follows Nix 2.36
+
+nix-conformance has the answers of Nix 2.36.0. In these places Nix
+changed between 2.34.8 and 2.36.0, and iets gives the newer answer:
+
+- **A `.drv` file must be in canonical form** (the "Canonical form" part
+  of `doc/manual/source/protocols/derivation-aterm.md` in Nix). The
+  outputs, the input derivations, the input sources and the `env` entries
+  are in ascending order, with none twice. A newline, a carriage return,
+  a tab, `"` and `\` are written as an escape, and there is no other
+  escape. An output name, `system` and a store path have no escape at
+  all. The key of an input derivation ends in `.drv` and names an output.
+  The path of a fixed output is the one its hash gives. Nothing follows
+  the last `)`. Nix 2.34.8 read a file that broke these rules; iets
+  refuses it, as Nix 2.36.0 does. Nix writes only the canonical form, so
+  a store made by Nix has no such file.
+- **`__json` is kept as written.** Nix 2.34.8 parsed the text and wrote
+  it again in its normal form. Nix 2.36.0 keeps the bytes, because they
+  are part of the hash (NixOS/nix#16284). So `{ "a" : 1 }` and `{"a":1}`
+  give two derivations.
+- **A home path is canonical.** `~/a/../b` is `$HOME/b`. Nix 2.34.8 kept
+  the `..` (NixOS/nix#16651).
+- **A `github:`, `gitlab:` or `sourcehut:` reference with an unknown
+  query parameter is an error.** Nix 2.34.8 dropped the parameter
+  (NixOS/nix#15331).
 
 ## How parity is checked
 
 `checks.conformance` runs the cases of nix-conformance against the answers
-Nix 2.34.8 gave, including every entry of the regex and TOML corpora
+Nix 2.36.0 gave, including every entry of the regex and TOML corpora
 (`lang/corpora/`). `fuzz/conformance-known` lists the cases iets fails on
 purpose, each under its section of this page. The cases that need `--xml`
 output are skipped (`docs/reference/fuzz.md`).
@@ -80,10 +107,10 @@ recurses and a worker stack is 256 MiB. Nix has no limit.
 
 ## The `__json` derivation attribute
 
-iets parses the text with the `fromJSON` parser and writes it again, so
-the `.drv` holds the same normal form as Nix. That parser refuses a whole
-number above 9223372036854775807, which Nix keeps as an unsigned value and
-writes back unchanged. Only a hand-written `__json` can hold one:
+iets checks the text with the `fromJSON` parser and writes it to the
+`.drv` unchanged, as Nix 2.36.0 does ("Where iets follows Nix 2.36").
+That parser refuses a whole number above 9223372036854775807, which Nix
+reads as an unsigned value. Only a hand-written `__json` can hold one:
 `builtins.toJSON` cannot produce it.
 
 ## Bytes that are not UTF-8 in a derivation
@@ -123,7 +150,8 @@ in real stores, and `fuzz/conformance-known` lists the case.
 
 ## Reading a `.drv` file
 
-iets reads a `.drv` as Nix 2.34.8 does, with these exceptions. The
+iets reads a `.drv` as Nix 2.36.0 does ("Where iets follows Nix 2.36"),
+with these exceptions. The
 `drv-read` and `drv-gen` fuzz targets find each one; `fuzz/divergences.toml`
 names them.
 
@@ -147,11 +175,6 @@ names them.
   `/nix/store/<hash>Xname`: Nix's `StorePath` checks the length, the hash
   characters and the name, but not the byte between them (`path.cc`).
   iets refuses the path with `missing dash`. (`store-path-without-dash`)
-- **A store path that is not in canonical form**, such as
-  `/nix/store/<hash>-name/` or `/nix/store//<hash>-name`: Nix's
-  `parseStorePath` makes it canonical first (`canonPath`,
-  `store-dir-config.cc`), so it reads the path. iets refuses it with `is
-  not in the Nix store`. (`store-path-not-canonical`)
 
 ## `builtins.genericClosure`
 
@@ -349,11 +372,25 @@ code that branches on it (flake-compat) takes the `fetchTree` branch.
 
 The same holds for a derivation: `outputHashMode = "text"` needs
 `dynamic-derivations` in Nix, and `outputHashAlgo = "blake3"` needs
-`blake3-hashes`. iets gives the drvPath of each. Only with
-`dynamic-derivations` does Nix check `requiredSystemFeatures`. iets always
-does. The drv-eval fuzz target meets all three
-(`drv-eval-*-without-feature`). Its oracle has `ca-derivations` on,
-so `__contentAddressed` is compared.
+`blake3-hashes`. iets gives the drvPath of each. The drv-eval fuzz
+target meets both (`drv-eval-*-without-feature`). Its oracle has
+`ca-derivations` on, so `__contentAddressed` is compared.
+
+## Derivation options under `__structuredAttrs`
+
+With `__structuredAttrs = true`, Nix 2.36.0 reads the options of the
+derivation when it makes it, and stops when one has the wrong type:
+`allowSubstitutes = 0` gives `Expected JSON value to be of type 'boolean'
+but it is of type 'number'`. Nix 2.34.8 did not check. The options are
+`allowSubstitutes`, `preferLocalBuild`, `__noChroot`,
+`__darwinAllowLocalNetworking`, `__sandboxProfile`, `__impureHostDeps`,
+`impureEnvVars`, `unsafeDiscardReferences`, `outputChecks` and
+`exportReferencesGraph`.
+
+iets checks only `requiredSystemFeatures`. For the others it gives the
+drvPath, the one Nix 2.34.8 gave. A derivation that Nix 2.36.0 accepts
+has the same drvPath in iets. The drv-eval fuzz target meets this
+(`drv-eval-option-type`).
 
 `builtins.outputOf` works. The one thing a run cannot do is read back a
 producer that it did not make and that is not in the store. Nix writes

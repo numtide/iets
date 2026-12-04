@@ -1,6 +1,6 @@
 # Fuzz targets
 
-`fuzz/` gives the same input to iets and to Nix 2.34.8, compares the two
+`fuzz/` gives the same input to iets and to Nix 2.36.0, compares the two
 answers, and reports each difference. This page says what each target
 compares, which kinds of difference it reports, and how the list of known
 divergences is written. `docs/how-to/fuzz.md` shows how to run the targets.
@@ -26,11 +26,11 @@ input and a test suite any Nix implementation can run.
 
 | Oracle | Links | Mode |
 |:---|:---|:---|
-| `parse-oracle` | libnixexpr 2.34.8 | |
-| `nar-oracle` | libnixutil 2.34.8 | |
-| `eval-oracle` | libnixexpr 2.34.8 | pure, `ca-derivations` on, a store of its own in a temporary directory |
-| `wire-oracle` | Nix 2.34.8's `RemoteStore` | |
-| `drv-oracle` | libnixstore 2.34.8 | |
+| `parse-oracle` | libnixexpr 2.36.0 | |
+| `nar-oracle` | libnixutil 2.36.0 | |
+| `eval-oracle` | libnixexpr 2.36.0 | pure, `ca-derivations` on, a store of its own in a temporary directory |
+| `wire-oracle` | Nix 2.36.0's `RemoteStore` | |
+| `drv-oracle` | libnixstore 2.36.0 | |
 
 ## parse
 
@@ -106,7 +106,7 @@ frames, and the reply of one operation (`connect`, `path-info`,
 sometimes wrong, and the script can stop at any byte.
 
 A thread serves the script on a Unix socket. iets's client and Nix
-2.34.8's `RemoteStore` each connect and run the operation, and their
+2.36.0's `RemoteStore` each connect and run the operation, and their
 answers must be the same line (SPEC.md of nix-conformance).
 
 The script never holds the replies that crash Nix's own client
@@ -134,7 +134,7 @@ refers to itself, so each evaluation ends. Sometimes a value of the wrong
 type takes the place of a correct one, to compare the type errors.
 
 iets evaluates the expression in the fuzzer's process, in pure mode.
-`eval-oracle` evaluates it with Nix 2.34.8 in pure mode. Both
+`eval-oracle` evaluates it with Nix 2.36.0 in pure mode. Both
 force the value deeply. The two must print the same value, or both must
 fail. Error messages are not compared.
 

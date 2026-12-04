@@ -585,7 +585,7 @@ fn fetch_git() {
     };
     for (label, arg, mode) in [
         ("of a clean working tree", path.clone(), "--impure"),
-        ("of a file URL", url, "--impure"),
+        ("of a file URL", url.clone(), "--impure"),
         (
             "with name, shallow and exportIgnore = false",
             format!(r#"{{ url = {path}; name = "x"; shallow = true; exportIgnore = false; }}"#),
@@ -639,6 +639,49 @@ fn fetch_git() {
     ] {
         one(&mut c, label, &arg, mode);
     }
+    let tree_cases = [
+        ("of a set", format!(r#"{{ type = "git"; url = {url}; }}"#)),
+        (
+            "of a rev",
+            format!(r#"{{ type = "git"; url = {url}; rev = "{rev}"; }}"#),
+        ),
+        (
+            "that is not shallow",
+            format!(r#"{{ type = "git"; url = {url}; shallow = false; }}"#),
+        ),
+        ("of a URL", format!("\"git+{}", &url[1..])),
+    ];
+    let tree = |c: &mut Checks, state: &str| {
+        for (label, arg) in &tree_cases {
+            let expr = format!(
+                r#"let r = builtins.fetchTree ({arg}); in builtins.removeAttrs r [ "outPath" ] // {{ out = r.outPath; }}"#
+            );
+            let args = ["eval", "--impure", "--json", "--expr", &expr];
+            c.same(
+                &format!("fetchTree {label}, {state}"),
+                &native(&f, &s, &args),
+            );
+        }
+    };
+    tree(&mut c, "clean");
+    let empty = s.dir().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "-q"]);
+    let no_commit = |c: &mut Checks, state: &str| {
+        let expr = format!(
+            r#"builtins.removeAttrs (builtins.fetchTree {{ type = "git"; url = "file://{}"; }}) [ "outPath" ]"#,
+            empty.display()
+        );
+        let args = ["eval", "--impure", "--json", "--expr", &expr];
+        c.same(
+            &format!("fetchTree without a commit, {state}"),
+            &native(&f, &s, &args),
+        );
+    };
+    no_commit(&mut c, "clean");
+    fs::write(empty.join("staged"), "s\n").unwrap();
+    git(&empty, &["add", "staged"]);
+    no_commit(&mut c, "dirty");
     // a rev locks the result, not where a pure evaluation reads it from: the
     // repository is no part of the run, so iets refuses where nix reads it
     // (docs/reference/divergences.md)
@@ -661,6 +704,7 @@ fn fetch_git() {
     fs::write(repo.join(".gitattributes"), "sub/b export-ignore\n").unwrap();
     git(&repo, &["add", ".gitattributes"]);
     one(&mut c, "of a dirty working tree", &path, "--impure");
+    tree(&mut c, "dirty");
     let o = f
         .ours("nix")
         .args([

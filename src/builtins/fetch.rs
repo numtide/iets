@@ -6,9 +6,9 @@
 
 use std::path::Path;
 
-use crate::builtins::{paths, store_hooks};
+use crate::builtins::{fetch_git, paths, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
-use crate::flake::flakeref;
+use crate::flake::{self, flakeref};
 use crate::lint::purity::{self, tree_level};
 use crate::lint::{Level, LintId};
 use crate::runtime::{AttrsObj, Ctx, Taint, Value, Word};
@@ -21,16 +21,23 @@ use crate::store::path::{IngestionMethod, check_name};
 use crate::syntax::symbol::Sym;
 use crate::{print, provenance, sys, treestore};
 
+/// The input a URL argument of `fetchTree` names (fetchers.cc:Input::fromURL).
+fn url_attrs(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Attrs> {
+    let what = "while evaluating the first argument passed to the fetcher";
+    let url = String::from_utf8_lossy(ev.force_string_no_ctx(w, pos, what)?).into_owned();
+    match flakeref::parse(&url) {
+        Ok(p) if url.contains(':') => Ok(p.input),
+        Ok(_) => bail!(ErrorKind::Eval, pos, "'{url}' doesn't have a scheme"),
+        Err(e) => Err(flake::eval_error(e, pos)),
+    }
+}
+
 /// The attrs `fetchTree` accepts: strings and paths, booleans, non-negative
 /// integers (fetchTree.cc).
 fn collect_attrs(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Attrs> {
     let w = ev.force(w)?;
     let Some(a) = w.as_attrs() else {
-        bail!(
-            ErrorKind::Unsupported,
-            pos,
-            "'fetchTree' with a URL argument is not supported; pass the locked attribute set"
-        );
+        return url_attrs(ev, w, pos);
     };
     let Some(ty) = a.get(ev.s.type_) else {
         bail!(
@@ -189,6 +196,7 @@ pub(crate) fn path_nar_hash(
 
 pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     purity::unhashed_fetch(ev, "fetchTree", args[0], pos)?;
+    let from_url = ev.force(args[0])?.as_attrs().is_none();
     let mut attrs = collect_attrs(ev, args[0], pos)?;
     if ev.pure() {
         check_locked(&attrs, pos)?;
@@ -250,6 +258,7 @@ pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
                 counter: None,
             }
         }
+        "git" if !attrs.contains_key("narHash") => fetch_git::unhashed(ev, attrs, !from_url, pos)?,
         "github" | "gitlab" | "sourcehut" | "git" | "tarball" => {
             source::tree(ev, &SourceRef::Locked(attrs), pos)?
         }

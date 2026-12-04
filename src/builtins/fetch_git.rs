@@ -75,6 +75,9 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
     let shown = input_string(&args, &fixed).unwrap_or(url.clone());
     let mut tree = tree(ev, &args, &fixed, &shown, pos)?;
     // fetchTree.cc:emitTreeAttrs with `emptyRevFallback`
+    tree.attrs
+        .entry("rev".into())
+        .or_insert_with(|| AttrVal::Str(NULL_REV.into()));
     if tree.counter.is_none() {
         tree.attrs
             .entry("revCount".into())
@@ -82,6 +85,27 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
     }
     check_nar_hash(&args, &tree, &shown, pos)?;
     emit_tree_attrs(ev, &tree, None, pos)
+}
+
+/// A `git` input that `fetchTree` got without a `narHash`. The set form of
+/// `fetchTree` fetches `shallow` unless told otherwise (fetchTree.cc).
+pub(super) fn unhashed(
+    ev: &mut Evaluator,
+    mut args: Attrs,
+    shallow: bool,
+    pos: Pos,
+) -> EvalResult<Tree> {
+    let Some(url) = str_attr(&args, "url").map(String::from) else {
+        bail!(ErrorKind::Eval, pos, "input attribute 'url' is missing");
+    };
+    let fixed = flakeref::fix_git_url(&url).map_err(|e| eval_error(e, pos))?;
+    args.remove("type");
+    check_attrs(&args, pos)?;
+    if shallow {
+        args.entry("shallow".into()).or_insert(AttrVal::Bool(true));
+    }
+    let shown = input_string(&args, &fixed).unwrap_or(url);
+    tree(ev, &args, &fixed, &shown, pos)
 }
 
 /// git.cc:getAccessor reads an unpinned local checkout from the working tree.
@@ -189,7 +213,12 @@ fn call_attrs(ev: &mut Evaluator, arg: Word, pos: Pos) -> EvalResult<Attrs> {
         bail!(ErrorKind::Eval, pos, "unexpected argument 'type'");
     }
     let attrs = input_attrs(ev, a, "fetchGit", pos)?;
-    // fetchers.cc:Input::fromAttrs, then git.cc:inputFromAttrs
+    check_attrs(&attrs, pos)?;
+    Ok(attrs)
+}
+
+/// fetchers.cc:Input::fromAttrs, then git.cc:inputFromAttrs.
+fn check_attrs(attrs: &Attrs, pos: Pos) -> EvalResult<()> {
     if let Some(k) = attrs.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
         bail!(
             ErrorKind::Eval,
@@ -208,7 +237,18 @@ fn call_attrs(ev: &mut Evaluator, arg: Word, pos: Pos) -> EvalResult<Attrs> {
             "input attribute '{k}' is not a Boolean"
         );
     }
-    Ok(attrs)
+    // a key of another type would turn verification off without a word
+    if attrs
+        .get("publicKey")
+        .is_some_and(|v| !matches!(v, AttrVal::Str(_)))
+    {
+        bail!(
+            ErrorKind::Eval,
+            pos,
+            "input attribute 'publicKey' is not a string"
+        );
+    }
+    Ok(())
 }
 
 /// fetchers.cc:Input::to_string of the input `args` make.
@@ -280,8 +320,11 @@ fn from_workdir(ev: &mut Evaluator, args: &Attrs, root: &Path, pos: Pos) -> Eval
     }
     let a = &mut tree.attrs;
     a.insert("submodules".into(), AttrVal::Bool(submodules));
-    a.entry("rev".into())
-        .or_insert_with(|| AttrVal::Str(NULL_REV.into()));
+    // a clean repository without a commit
+    if !dirty {
+        a.entry("rev".into())
+            .or_insert_with(|| AttrVal::Str(NULL_REV.into()));
+    }
     Ok(tree)
 }
 

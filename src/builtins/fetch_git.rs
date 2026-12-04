@@ -89,7 +89,7 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
 
 /// A `git` input that `fetchTree` got without a `narHash`. The set form of
 /// `fetchTree` fetches `shallow` unless told otherwise (fetchTree.cc).
-pub(super) fn unhashed(
+pub(crate) fn unhashed(
     ev: &mut Evaluator,
     mut args: Attrs,
     shallow: bool,

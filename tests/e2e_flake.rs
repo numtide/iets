@@ -517,6 +517,79 @@ fn get_flake_of_a_local_git_subdirectory() {
     check("--pure-eval", &format!("rev={rev}&dir=alias"));
 }
 
+/// `getFlake` on a reference that a fetcher resolves: a Git `ref` without a
+/// `rev`, and an archive.
+#[test]
+fn get_flake_of_a_fetched_reference() {
+    let Some(mut f) = F::new() else { return };
+    let repo = f.work().join("fetched");
+    let flake = |v: &str| format!(r#"{{ outputs = {{ self }}: {{ v = "{v}"; }}; }}"#);
+    write(&repo.join("flake.nix"), &flake("one"));
+    write(&repo.join("sub/flake.nix"), &flake("sub"));
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "one"]);
+    git(&repo, &["tag", "v1"]);
+    write(&repo.join("flake.nix"), &flake("two"));
+    git(&repo, &["commit", "-qam", "two"]);
+    // an archive member named `.git` is refused by Nix
+    let packed = f.work().join("packed");
+    write(&packed.join("flake.nix"), &flake("two"));
+    write(&packed.join("sub/flake.nix"), &flake("sub"));
+    let archive = f.w("packed.tar.gz");
+    tar(&f.work(), &archive, "packed");
+
+    let git_url = format!("git+file://{}", repo.display());
+    let refs = [
+        format!("{git_url}?ref=main"),
+        format!("{git_url}?ref=refs/tags/v1"),
+        format!("{git_url}?ref=v1"),
+        format!("{git_url}?ref=main&shallow=1"),
+        format!("{git_url}?ref=main&dir=sub"),
+        format!("file://{archive}"),
+        format!("tarball+file://{archive}"),
+        format!("file://{archive}?dir=sub"),
+    ];
+    for r in &refs {
+        let expr = format!(
+            r#"let f = builtins.getFlake "{r}"; in builtins.toJSON {{
+  inherit (f) v narHash outPath;
+  rev = f.rev or null;
+  revCount = f.revCount or null;
+  lastModified = f.lastModified or null;
+  names = builtins.attrNames f;
+}}"#
+        );
+        let n = f.nix(&["eval", "--raw", "--impure", "--expr", &expr]);
+        let i = f.iets_eval(
+            &[("IETS_NIX_FALLBACK", "never")],
+            &["--raw", "--no-cache", "--impure", "--expr", &expr],
+        );
+        let (exp, got) = (stdout(&n), stdout(&i));
+        f.verdict(!exp.is_empty() && exp == got, || {
+            format!(
+                "{r}\n  nix:  {exp} {}\n  iets: {got} {}",
+                last(&stderr(&n), 3),
+                last(&stderr(&i), 3)
+            )
+        });
+    }
+
+    let pure = f.iets_eval(
+        &[("IETS_NIX_FALLBACK", "never")],
+        &[
+            "--no-cache",
+            "--pure-eval",
+            "--expr",
+            &format!(r#"(builtins.getFlake "file://{archive}").v"#),
+        ],
+    );
+    f.verdict(
+        !pure.status.success() && stderr(&pure).contains("on unlocked flake reference"),
+        || format!("pure: {}", stderr(&pure)),
+    );
+}
+
 /// A git flake with a `path:` input, a relative `path:` input (no narHash in
 /// the lock) and a `follows`, in every state a working tree can be in.
 #[test]

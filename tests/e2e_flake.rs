@@ -1613,6 +1613,37 @@ fn without_a_lock() {
     );
 }
 
+/// With a `type`, `url` is an attribute of the reference: the lock holds
+/// it as fixGitURL gives it, not as a flake reference would parse.
+#[test]
+fn an_input_written_as_attributes() {
+    let Some(mut f) = F::new() else { return };
+    let dep = f.work().join("dep");
+    write(&dep.join("data"), "first\n");
+    git(&dep, &["init", "-q"]);
+    git(&dep, &["add", "data"]);
+    git(&dep, &["commit", "-q", "-m", "initial"]);
+    let top = f.w("typed");
+    write(
+        Path::new(&format!("{top}/flake.nix")),
+        &format!(
+            "{{\n  inputs.dep = {{ type = \"git\"; url = \"{}\"; flake = false; }};\n  outputs = {{ self, dep }}: {{ v = builtins.readFile \"${{dep}}/data\"; }};\n}}\n",
+            dep.display()
+        ),
+    );
+    let lk = f.lock(&top);
+    f.verdict(lk.status.success(), || {
+        format!("nix flake lock: {}", stderr(&lk))
+    });
+    let r = format!("path:{top}#v");
+    let n = f.nix_eval(&r);
+    let i = f.iets_eval(&[], &["--raw", "--impure", "--no-tracing-cache", &r]);
+    f.verdict(
+        stdout(&n).trim() == "first" && stdout(&i) == stdout(&n),
+        || format!("typed: {} | {}", last(&stderr(&n), 2), last(&stderr(&i), 2)),
+    );
+}
+
 /// A locked remote input that no substituter has and no forge serves.
 #[test]
 fn an_unfetchable_input() {

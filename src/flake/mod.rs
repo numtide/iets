@@ -812,7 +812,8 @@ fn check_inputs(
         let decl = ev.force_attrs(a.cell.get(), pos, "while evaluating a flake input")?;
         let mut get = |k: &[u8]| decl.get(ev.sym(k)).map(|x| x.cell.get());
         let (url, follows, sub) = (get(b"url"), get(b"follows"), get(b"inputs"));
-        let is_ref = url.is_some() || get(b"type").is_some();
+        let typed = get(b"type").is_some();
+        let is_ref = url.is_some() || typed;
         let want = match (follows, url) {
             (Some(_), _) if is_ref => {
                 let m = format!(
@@ -830,6 +831,7 @@ fn check_inputs(
                         .collect(),
                 )
             }
+            (None, _) if typed => declared_attrs(ev, decl)?,
             (None, Some(u)) => declared_ref(ev, u)?,
             (None, None) => Declared::Unknown,
         };
@@ -845,6 +847,41 @@ fn check_inputs(
         }
     }
     Ok(())
+}
+
+/// flake.cc:parseFlakeInput with a `type`: every attribute is one of the
+/// reference, and `url` is not a flake reference. An attribute that is not
+/// a string, a boolean or a natural number is not compared.
+fn declared_attrs(ev: &mut Evaluator, decl: &'static AttrsObj) -> EvalResult<Declared> {
+    let mut original = serde_json::Map::new();
+    for a in decl.iter() {
+        let k = String::from_utf8_lossy(ev.interner.name(a.sym)).into_owned();
+        if ["flake", "inputs", "follows"].contains(&k.as_str()) {
+            continue;
+        }
+        let v = match ev.force(a.cell.get())?.view() {
+            Value::String(s) => match str::from_utf8(s.bytes) {
+                Ok(s) => serde_json::Value::String(s.into()),
+                Err(_) => return Ok(Declared::Unknown),
+            },
+            Value::Bool(b) => serde_json::Value::Bool(b),
+            Value::Int(n) if n >= 0 => serde_json::Value::from(n),
+            _ => return Ok(Declared::Unknown),
+        };
+        original.insert(k, v);
+    }
+    let str_of = |m: &serde_json::Map<_, serde_json::Value>, k: &str| {
+        m.get(k).and_then(|v| v.as_str()).map(str::to_owned)
+    };
+    let shown = str_of(&original, "url").unwrap_or_default();
+    // git.cc:inputFromAttrs stores the url that fixGitURL gives
+    if str_of(&original, "type").as_deref() == Some("git") {
+        match flakeref::fix_git_url(&shown) {
+            Ok(u) => original.insert("url".into(), u.into()),
+            Err(_) => return Ok(Declared::Unknown),
+        };
+    }
+    Ok(Declared::Ref(shown, original))
 }
 
 /// A url string as the lock's `original` holds it; a path value or a url

@@ -24,7 +24,7 @@ use crate::store::drv::{
     hash_derivation_modulo, hash_derivation_modulo_with, load_derivation_from_store,
 };
 use crate::store::hash::{Hash, HashAlgo, hash_bytes};
-use crate::store::json::normalise_structured_attrs;
+use crate::store::json::check_structured_attrs;
 use crate::store::path::{
     DRV_EXTENSION, IngestionMethod, StorePath, check_name, hash_placeholder, output_path_name,
     render_placeholder,
@@ -467,7 +467,7 @@ fn process_attr(
             b.drv.name
         ));
         b.drv.structured_attrs =
-            Some(normalise_structured_attrs(&raw).map_err(|e| drv_err(e, Pos::NONE))?);
+            Some(check_structured_attrs(&raw).map_err(|e| drv_err(e, Pos::NONE))?);
         return Ok(());
     }
     let st = utf8(&raw, pos)?;

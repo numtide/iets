@@ -1,4 +1,4 @@
-# StructuredAttrs::parse then unparse: nlohmann writes the normal form
+# __json is kept as written: its encoding is part of the derivation (NixOS/nix#16284)
 let d = j: (derivation { name = "jn"; system = "x"; builder = "/bin/sh"; __json = j; }).drvPath;
 in [
   (d "{ \"b\" : 1, \"a\": [1, 2.50, null] }")

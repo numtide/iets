@@ -491,6 +491,10 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
                 "without a locked revision in pure evaluation mode",
             ));
         }
+        if scm.name() == "git" && git_is_fetched(&p.input) {
+            let tree = fetch_git::unhashed(ev, p.input.clone(), false, pos)?;
+            return fetched_flake(ev, p.input, tree, p.dir);
+        }
         let root = scm_root(&p, scm, &s).map_err(|e| eval_error(e, pos))?;
         let root = store_hooks::local_dir(ev, &sys::path_to_internal(&root), pos)
             // Nix can fetch a locked source outside the native allow list.
@@ -515,6 +519,22 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         Some("github" | "gitlab")
     ) {
         return forge_flake(ev, p, &s, pos);
+    }
+    if source::str_attr(&p.input, "type") == Some("tarball") {
+        if ev.pure() && !p.input.contains_key("narHash") {
+            // flake-primops.cc prints the primop's position, which it never has
+            bail!(
+                ErrorKind::Eval,
+                pos,
+                "cannot call 'getFlake' on unlocked flake reference '{s}', at «none»:0 (use --impure to override)"
+            );
+        }
+        let source = SourceRef::Locked(p.input);
+        let tree = source::tree(ev, &source, pos)?;
+        let SourceRef::Locked(input) = source else {
+            unreachable!()
+        };
+        return fetched_flake(ev, input, tree, p.dir);
     }
     const PATH_ATTRS: [&str; 6] = ["type", "path", "narHash", "lastModified", "rev", "revCount"];
     if !p.dir.is_empty() || p.input.keys().any(|k| !PATH_ATTRS.contains(&k.as_str())) {
@@ -593,12 +613,31 @@ fn forge_flake(ev: &mut Evaluator, p: flakeref::Parsed, s: &str, pos: Pos) -> Ev
         attrs.remove("ref");
         attrs.insert("rev".into(), AttrVal::Str(rev));
     }
-    let source = SourceRef::Locked(attrs);
-    let mut root = source::tree(ev, &source, pos)?;
-    root.subdir = p.dir;
+    let root = source::tree(ev, &SourceRef::Locked(attrs.clone()), pos)?;
+    fetched_flake(ev, attrs, root, p.dir)
+}
+
+/// A `git` reference that [`get_flake`] gets from the fetcher: a repository
+/// that is not a local directory, or a `ref` or `shallow` without a `rev`.
+/// The other local references are read in place (`scm_flake`).
+fn git_is_fetched(input: &source::Attrs) -> bool {
+    let url = source::str_attr(input, "url").unwrap_or("");
+    let local = flakeref::file_url_path(url).is_some_and(|r| r.starts_with('/'));
+    !local
+        || (!input.contains_key("rev") && ["ref", "shallow"].iter().any(|k| input.contains_key(*k)))
+}
+
+/// The flake in `dir` of the tree that a fetcher gave for `input`.
+fn fetched_flake(
+    ev: &mut Evaluator,
+    input: source::Attrs,
+    mut root: source::Tree,
+    dir: String,
+) -> EvalResult<Word> {
+    root.subdir = dir;
     let fr = FlakeRef {
         dir: PathBuf::from(root.path.to_full_string()),
-        source,
+        source: SourceRef::Locked(input),
         attr: Vec::new(),
         probed: false,
         lock: None,
@@ -738,6 +777,20 @@ fn refetch_self(
     }
     if !git || attrs == root.attrs {
         return Ok(None);
+    }
+    if let SourceRef::Locked(input) = &fr.source {
+        // the reference `get_flake` fetched, again with the flags, at the
+        // commit the first fetch gave
+        let mut input = input.clone();
+        for k in ["lfs", "submodules"] {
+            input.extend(attrs.get(k).map(|v| (k.to_string(), v.clone())));
+        }
+        if let Some(rev) = root.rev() {
+            input.insert("rev".into(), AttrVal::Str(rev.to_string()));
+        }
+        let mut tree = fetch_git::unhashed(ev, input, false, pos)?;
+        tree.subdir.clone_from(&root.subdir);
+        return Ok(Some(tree));
     }
     let (repo, shallow) = match &fr.source {
         SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => (root, false),

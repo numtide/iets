@@ -416,16 +416,19 @@ fn is_rev(r: &str) -> bool {
     r.len() == 40 && r != NULL_REV && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// A plain branch or tag name. It cannot start with `-`, so git never reads
-/// it as an option.
+/// A branch or tag name by the rules of `git check-ref-format`. It cannot
+/// start with `-`, so git never reads it as an option.
 fn is_ref_name(r: &str) -> bool {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'+');
+    let bad = |b: u8| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b);
     !r.is_empty()
-        && !r.starts_with(['-', '/', '.'])
-        && !r.ends_with(['/', '.'])
+        && r != "@"
+        && !r.starts_with('-')
+        && !r.ends_with('.')
         && !r.contains("..")
-        && !r.contains("//")
-        && r.bytes().all(plain)
+        && !r.contains("@{")
+        && !r.bytes().any(bad)
+        && r.split('/')
+            .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
 }
 
 #[cfg(test)]
@@ -444,14 +447,28 @@ mod tests {
 
     #[rstest]
     fn a_plain_ref_name_is_read_by_iets(
-        #[values("main", "HEAD", "v1.0", "refs/tags/v1", "a_b+c")] r: &str,
+        #[values(
+            "main",
+            "HEAD",
+            "v1.0",
+            "refs/tags/v1",
+            "a_b+c",
+            "release@2026",
+            "a=b",
+            "a@b{c}"
+        )]
+        r: &str,
     ) {
         assert!(is_ref_name(r));
     }
 
     #[rstest]
     fn a_ref_name_git_would_refuse_is_not(
-        #[values("", "-x", "/a", "a/", "a..b", "a//b", "a b", "a~1", "a^", "x.", ".x")] r: &str,
+        #[values(
+            "", "-x", "/a", "a/", "a..b", "a//b", "a b", "a~1", "a^", "x.", ".x", "a/.b", "@",
+            "a@{1}", "a.lock", "a.lock/b", "a:b", "a?", "a*", "a[", "a\\b", "a\tb"
+        )]
+        r: &str,
     ) {
         assert!(!is_ref_name(r));
     }

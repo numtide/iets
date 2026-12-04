@@ -41,12 +41,28 @@ fn main() {
             let mut a = vec!["eval", "--impure", "--strict"];
             a.extend(flags.iter().map(String::as_str));
             a.push(file);
-            iets(&a)
+            // flake/CASE/expr.nix: `getFlake` and `fetchTree`
+            match Path::new(file).file_name().is_some_and(|n| n == "expr.nix") {
+                true => fetching(&a),
+                false => iets(&a),
+            }
         }
         "flake" => {
             let dir = Path::new(file).parent().unwrap_or(Path::new("."));
-            let flake = format!("path:{}#result", absolute(&dir.to_string_lossy()));
-            iets(&["eval", "--strict", "--json", "--no-cache", &flake])
+            let attr = flags.first().map_or("result", String::as_str);
+            // iets looks an output up under the host's system, and has no
+            // flag for another one
+            if attr != "result" && !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+                exit(UNSUPPORTED);
+            }
+            let flake = format!("path:{}#{attr}", absolute(&dir.to_string_lossy()));
+            fetching(&["eval", "--strict", "--json", "--no-cache", &flake])
+        }
+        // a bare path, so that a Git repository around it is the source
+        "flake-unlocked" => {
+            let dir = Path::new(file).parent().unwrap_or(Path::new("."));
+            let flake = format!("{}#result", absolute(&dir.to_string_lossy()));
+            fetching(&["eval", "--strict", "--json", "--no-cache", &flake])
         }
         "wire" => answer_wire(file, flags),
         _ => UNSUPPORTED,
@@ -157,6 +173,19 @@ const TIMED_OUT: i32 = 124;
 /// Runs iets; past `CASE_TIMEOUT` kills it and exits `TIMED_OUT`. Any
 /// failing exit passes an `eval-fail` case, so the check (nix/fuzz.nix)
 /// fails on this code itself.
+/// [`iets`] with a cache directory of its own, which a fetch needs: the
+/// runner's `HOME` is not writable.
+fn fetching(args: &[&str]) -> i32 {
+    let Ok(dir) = tmp::private_dir("iets-conformance-") else {
+        return 2;
+    };
+    // SAFETY: the adapter has one thread
+    unsafe { env::set_var("IETS_CACHE_DIR", &dir) };
+    let code = iets(args);
+    let _ = fs::remove_dir_all(&dir);
+    code
+}
+
 fn iets(args: &[&str]) -> i32 {
     let bin = env::var("IETS").unwrap_or_else(|_| "iets".into());
     let mut child = match Command::new(&bin).args(args).spawn() {

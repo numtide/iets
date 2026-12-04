@@ -14,6 +14,7 @@
 
 mod local;
 pub mod lock;
+pub(crate) mod refs;
 mod remote;
 pub(crate) mod revs;
 pub mod scm;
@@ -30,7 +31,7 @@ pub(crate) use local::{commit_tree, path_tree, tracked_source, workdir};
 pub use lock::Lock;
 pub use remote::LazyStore;
 pub(crate) use remote::{
-    ensure_readable, fetch_file, local_daemon, nix_conf, store_commit, valid_in_store,
+    ensure_readable, fetch_file, local_daemon, nix_conf, resolve_ref, store_commit, valid_in_store,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

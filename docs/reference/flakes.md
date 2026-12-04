@@ -101,9 +101,9 @@ Each scheme keeps the query parameters Nix keeps for it. As in Nix,
 
 ## `builtins.getFlake`
 
-`builtins.getFlake REF` takes an absolute path, `/abs` or `path:/abs`, or a
-local SCM reference such as `git+file:///abs?ref=main&rev=SHA`, and returns
-what `callFlake` returns.
+`builtins.getFlake REF` takes an absolute path, `/abs` or `path:/abs`, a
+local SCM reference such as `git+file:///abs?ref=main&rev=SHA`, or a
+`github:` or `gitlab:` reference, and returns what `callFlake` returns.
 
 ```nix
 (builtins.getFlake "/home/you/project").outputs
@@ -120,8 +120,11 @@ what `callFlake` returns.
   tree.
 - The lock rule holds. Nix locks a missing input in memory; iets
   falls back to Nix.
-- Remote references (`github:`, `git+https:`) and the tree of a fetched
-  input are unsupported.
+- A `github:` or `gitlab:` reference without a `rev` asks the forge which
+  commit the `ref` names, `HEAD` without one. iets keeps the answer for
+  `tarball-ttl`. Such a run is not cached. Pure evaluation needs the `rev`.
+- Other remote references (`git+https:`, `sourcehut:`, a tarball URL, a
+  registry id) and the tree of a fetched input are unsupported.
 
 ## Locked inputs
 

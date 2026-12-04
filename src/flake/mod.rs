@@ -379,6 +379,7 @@ fn load_flake_tree(
     };
     let v = ev.eval_file(&[flake_dir, b"/flake.nix"].concat(), pos)?;
     let attrs = ev.force_attrs(v, pos, "while evaluating flake.nix")?;
+    check_schema(ev, attrs)?;
     let inputs = match attrs.get(ev.sym(b"inputs")) {
         Some(a) => Some(ev.force_attrs(
             a.cell.get(),
@@ -509,6 +510,12 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         }
         return load_flake(ev, &fr, false);
     }
+    if matches!(
+        source::str_attr(&p.input, "type"),
+        Some("github" | "gitlab")
+    ) {
+        return forge_flake(ev, p, &s, pos);
+    }
     const PATH_ATTRS: [&str; 6] = ["type", "path", "narHash", "lastModified", "rev", "revCount"];
     if !p.dir.is_empty() || p.input.keys().any(|k| !PATH_ATTRS.contains(&k.as_str())) {
         return Err(unsupported("(only a local path)"));
@@ -564,6 +571,37 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         attrs,
         subdir: String::new(),
         counter: None,
+    };
+    load_flake_tree(ev, &fr, root, false, true)
+}
+
+/// [`get_flake`] on a `github` or `gitlab` reference. Without a `rev`, the
+/// forge says which commit the reference names, and that commit replaces the
+/// `ref`, as in github.cc.
+fn forge_flake(ev: &mut Evaluator, p: flakeref::Parsed, s: &str, pos: Pos) -> EvalResult<Word> {
+    let mut attrs = p.input;
+    if !attrs.contains_key("rev") {
+        if ev.pure() {
+            // flake-primops.cc prints the primop's position, which it never has
+            bail!(
+                ErrorKind::Eval,
+                pos,
+                "cannot call 'getFlake' on unlocked flake reference '{s}', at «none»:0 (use --impure to override)"
+            );
+        }
+        let rev = source::resolve_ref(ev, &attrs, pos)?;
+        attrs.remove("ref");
+        attrs.insert("rev".into(), AttrVal::Str(rev));
+    }
+    let source = SourceRef::Locked(attrs);
+    let mut root = source::tree(ev, &source, pos)?;
+    root.subdir = p.dir;
+    let fr = FlakeRef {
+        dir: PathBuf::from(root.path.to_full_string()),
+        source,
+        attr: Vec::new(),
+        probed: false,
+        lock: None,
     };
     load_flake_tree(ev, &fr, root, false, true)
 }
@@ -734,6 +772,40 @@ fn refetch_self(
     Ok(Some(tree))
 }
 
+/// flake.cc:readFlake: `flake.nix` has only the attributes Nix knows, and a
+/// `description` that is a string without being evaluated.
+fn check_schema(ev: &mut Evaluator, attrs: &'static AttrsObj) -> EvalResult<()> {
+    for a in attrs.iter() {
+        let name = ev.interner.name(a.sym);
+        if !matches!(name, b"description" | b"inputs" | b"outputs" | b"nixConfig") {
+            bail!(
+                ErrorKind::Eval,
+                a.pos,
+                "flake has an unsupported attribute '{}'",
+                String::from_utf8_lossy(name)
+            );
+        }
+        let v = a.cell.get();
+        if name == b"description" && (v.is_thunk() || v.as_string().is_none()) {
+            bail!(
+                ErrorKind::Eval,
+                a.pos,
+                "expected a string but got {}",
+                literal_type(v)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What flake.cc calls a value it does not evaluate.
+fn literal_type(v: Word) -> &'static str {
+    match v.is_thunk() {
+        true => "a thunk",
+        false => v.value_type().name(),
+    }
+}
+
 /// Every input flake.nix declares, except the root tree options in
 /// `inputs.self`, must have a lock entry.
 fn check_declared_inputs(
@@ -744,6 +816,10 @@ fn check_declared_inputs(
     pos: Pos,
 ) -> EvalResult<()> {
     let self_sym = ev.sym(b"self");
+    // before 'outputs' is forced, which can evaluate a computed declaration
+    if let Some(inputs) = inputs {
+        check_inputs(ev, lock, &lock.root, "", inputs, pos)?;
+    }
     let mut declared = Vec::new();
     if let Some(a) = inputs {
         declared.extend(a.iter().filter(|a| a.sym != self_sym).map(|a| (a.sym, "")));
@@ -774,9 +850,6 @@ fn check_declared_inputs(
                 pos,
             ));
         }
-    }
-    if let Some(inputs) = inputs {
-        check_inputs(ev, lock, &lock.root, "", inputs, pos)?;
     }
     Ok(())
 }
@@ -810,6 +883,16 @@ fn check_inputs(
             format!("{path}/{name}")
         };
         let decl = ev.force_attrs(a.cell.get(), pos, "while evaluating a flake input")?;
+        // flake.cc:parseFlakeInput reads an attribute without evaluating it
+        for d in decl.iter() {
+            if d.cell.get().is_thunk() && ev.interner.name(d.sym) != b"inputs" {
+                bail!(
+                    ErrorKind::Eval,
+                    d.pos,
+                    "expected a string or a path but got a thunk"
+                );
+            }
+        }
         let mut get = |k: &[u8]| decl.get(ev.sym(k)).map(|x| x.cell.get());
         let (url, follows, sub) = (get(b"url"), get(b"follows"), get(b"inputs"));
         let is_ref = url.is_some() || get(b"type").is_some();

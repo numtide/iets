@@ -69,7 +69,7 @@ fn unreserved(c: u8) -> bool {
 }
 
 /// url.cc:percentEncode.
-fn encode(s: &str, keep: &str) -> String {
+pub(crate) fn encode(s: &str, keep: &str) -> String {
     let keep = |c: u8| unreserved(c) || keep.as_bytes().contains(&c);
     let enc = s.bytes().map(|c| match keep(c) {
         true => (c as char).to_string(),

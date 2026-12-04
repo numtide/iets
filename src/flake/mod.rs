@@ -868,6 +868,10 @@ fn declared_attrs(ev: &mut Evaluator, decl: &'static AttrsObj) -> EvalResult<Dec
             Value::Int(n) if n >= 0 => serde_json::Value::from(n),
             _ => return Ok(Declared::Unknown),
         };
+        // flakeref.cc:toAttrs leaves out an empty `dir`
+        if k == "dir" && v == "" {
+            continue;
+        }
         original.insert(k, v);
     }
     let str_of = |m: &serde_json::Map<_, serde_json::Value>, k: &str| {

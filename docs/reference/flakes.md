@@ -274,6 +274,15 @@ evaluation, and that evaluation is not cached. Its `lastModified` is the
 newest member time of the archive. A zip gets none from iets, where Nix
 reads its member times in the local time zone.
 
+A server can name the locked form of a tarball URL: it answers with the
+header `Link: <URL>; rel="immutable"` (the lockable tarball protocol of
+Nix). iets then takes the `rev`,
+`revCount` and `lastModified` of that URL for the tree, as Nix does. A
+`narHash` in it is not used: the tree has the hash of the download. The
+URL must be a tarball URL; any other reference is an error. A tarball
+input that has a `narHash` is not downloaded for this, so it has no such
+attributes.
+
 The result has the attributes Nix returns:
 
 - `outPath` and `narHash`;

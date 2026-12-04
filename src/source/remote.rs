@@ -100,7 +100,7 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
                     // This run had to acquire the mapping and publish the fetched tree.
                     ev.trace().mark_uncacheable();
                     log::line(&format!("iets: fetching input '{name}'"));
-                    let (_, hash, date) =
+                    let (_, hash, date, _) =
                         fetch_unnamed(ev, &url, &headers, &tag, "source").map_err(fail)?;
                     if let Some(dir) = &dir {
                         revs::put(dir, &url, &hash, date);
@@ -115,7 +115,8 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
 
 /// A `tarball` input without a `narHash`, in an impure evaluation: what the
 /// URL serves now. The evaluation is not cached, since the next download may
-/// differ.
+/// differ. When the server names an immutable URL (the lockable tarball
+/// protocol), the tree is the input of that URL.
 fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     let name = to_url(attrs);
     let fail = |e: String| {
@@ -129,10 +130,37 @@ fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<T
     let (url, headers) = tarball_url(nix_conf(ev.session()), attrs).map_err(fail)?;
     fetchable(&url, pos)?;
     log::line(&format!("iets: fetching input '{name}'"));
-    let (_, hash, date) =
+    let (_, hash, date, link) =
         fetch_unnamed(ev, &url, &headers, &url_tag(&url), "source").map_err(fail)?;
+    let immutable = link
+        .map(|l| immutable_input(&l))
+        .transpose()
+        .map_err(fail)?;
     // tarball.cc: an archive without a date has no `lastModified`
-    named(ev, attrs, &hash, Some(date).filter(|d| *d != 0), pos)
+    named(
+        ev,
+        immutable.as_ref().unwrap_or(attrs),
+        &hash,
+        Some(date).filter(|d| *d != 0),
+        pos,
+    )
+}
+
+/// tarball.cc:getAccessor: the input that the `Link: <URL>; rel="immutable"`
+/// header of a download names. Its `rev`, `revCount` and `lastModified`
+/// describe the tree; its `narHash` gives way to the hash of the download.
+fn immutable_input(link: &str) -> result::Result<Attrs, String> {
+    let mut input = flakeref::parse(link).map_err(|e| e.to_string())?.input;
+    if str_attr(&input, "type") != Some("tarball") {
+        return Err(
+            "tarball 'Link' headers that redirect to non-tarball URLs are not supported".into(),
+        );
+    }
+    if let Some(rev) = str_attr(&input, "rev").filter(|r| !flakeref::is_rev(r)) {
+        return Err(format!("'{rev}' in the 'Link' header is not a revision"));
+    }
+    input.remove("narHash");
+    Ok(input)
 }
 
 /// The tree of an input that was fetched without a `narHash`, now that the
@@ -199,23 +227,25 @@ pub fn fetch_tarball_unhashed(
 }
 
 /// Downloads the archive at `url` into the input store as the tree `name`.
-/// Returns its store path, its NAR hash and the newest member time. `tag`
-/// names the temporary directory.
+/// Returns its store path, its NAR hash, the newest member time, and the
+/// immutable URL the server named, if any. `tag` names the temporary
+/// directory.
 fn fetch_unnamed(
     ev: &mut Evaluator,
     url: &str,
     headers: &[(String, String)],
     tag: &str,
     name: &str,
-) -> result::Result<(StorePath, Hash, u64), String> {
+) -> result::Result<(StorePath, Hash, u64, Option<String>), String> {
     let staged = treestore::stage(tag).ok_or("no cache directory to hold it")?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| e.to_string())?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| e.to_string())?;
-    download(ev, url, None, headers, limits, true, &mut spool)?;
+    let (_, link) = http::get_or_read_linked(url, headers, limits, true, &mut spool)
+        .map_err(|e| e.to_string())?;
     let (tree, last_modified) =
         spool::Tree::index_dated(spool, limits.max_size).map_err(|e| e.to_string())?;
     let (sp, hash) = store_tree(ev, name, tree)?;
-    Ok((sp, hash, last_modified))
+    Ok((sp, hash, last_modified, link))
 }
 
 /// The lock file's name for a locked input, else its attrs as a URL.
@@ -1117,7 +1147,7 @@ mod tests {
         let internal = sys::path_to_internal(&archive);
         let url = format!("file://{}", String::from_utf8(internal).unwrap());
 
-        let (_, hash, _) = fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap();
+        let (_, hash, ..) = fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap();
         let sp = treestore::store_path("source", &hash).unwrap();
         let entry = treestore::get(sp.base_name()).expect("the tree is stored");
         assert_eq!(entry.nar_hash(), hash);

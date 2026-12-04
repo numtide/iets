@@ -11,9 +11,12 @@ mod hermetic;
 
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
 
 use e2e::{Checks, Store, git, ok, records, stderr, stdout};
 use serde_json::{Value, json};
@@ -588,6 +591,74 @@ fn get_flake_of_a_fetched_reference() {
         !pure.status.success() && stderr(&pure).contains("on unlocked flake reference"),
         || format!("pure: {}", stderr(&pure)),
     );
+}
+
+/// The lockable tarball protocol: a server answers for a mutable URL and
+/// names the immutable one in a `Link` header. Its `rev`, `revCount` and
+/// `lastModified` are those of the tree.
+#[test]
+fn a_tarball_with_an_immutable_link() {
+    let Some(mut f) = F::new() else { return };
+    let dir = f.work().join("linked");
+    write(
+        &dir.join("flake.nix"),
+        r#"{ outputs = { self }: { v = "linked"; }; }"#,
+    );
+    let archive = f.w("linked.tar.gz");
+    tar(&f.work(), &archive, "linked");
+    let body = fs::read(&archive).unwrap();
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let link = format!(
+        "link: <{base}/v1.tar.gz?rev={rev}&revCount=7&lastModified=1234567890>; rel=\"immutable\"\r\n"
+    );
+    thread::spawn(move || {
+        for conn in server.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_lowercase();
+            let extra = match head.split(' ').nth(1) {
+                Some("/latest.tar.gz") => &link,
+                _ => "",
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(&[reply.as_bytes(), &body].concat());
+        }
+    });
+
+    let pick = "t: builtins.toJSON ((builtins.removeAttrs t [ \"outPath\" ]) // { names = builtins.attrNames t; })";
+    let flake = "f: builtins.toJSON { inherit (f) v narHash; rev = f.rev or null; revCount = f.revCount or null; lastModified = f.lastModified or null; names = builtins.attrNames f; }";
+    let cases = [
+        ("latest", "fetchTree", pick),
+        ("v1", "fetchTree", pick),
+        ("latest", "getFlake", flake),
+    ];
+    for (name, builtin, select) in cases {
+        let expr = format!(r#"({select}) (builtins.{builtin} "{base}/{name}.tar.gz")"#);
+        let n = f.nix(&["eval", "--raw", "--impure", "--expr", &expr]);
+        let i = f.iets_eval(
+            &[("IETS_NIX_FALLBACK", "never")],
+            &["--raw", "--no-cache", "--impure", "--expr", &expr],
+        );
+        let (exp, got) = (stdout(&n), stdout(&i));
+        let linked = name != "latest" || exp.contains(rev);
+        f.verdict(linked && !exp.is_empty() && exp == got, || {
+            format!(
+                "{builtin} {name}\n  nix:  {exp} {}\n  iets: {got} {}",
+                last(&stderr(&n), 3),
+                last(&stderr(&i), 3)
+            )
+        });
+    }
 }
 
 /// A flake that `getFlake` fetched by its `ref` asks for its submodules in

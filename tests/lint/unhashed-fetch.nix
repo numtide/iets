@@ -1,1 +1,1 @@
-builtins.fetchTarball "https://example.com/x.tar.gz"
+builtins.fetchTarball "file:///var/empty/x.tar.gz"

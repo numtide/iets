@@ -383,10 +383,10 @@ nix. `fetchTarball` and `fetchTree` work for some inputs;
 
 `builtins.fetchurl` differs from Nix in these ways:
 
-- It needs a `sha256` in every mode. Nix needs one only in pure
-  evaluation, and keeps a file without one for `tarball-ttl`. In
-  classic mode an impure call without a `sha256` falls back to the real
-  nix. `iets prefetch URL` prints the hash.
+- Without a `sha256`, an impure evaluation downloads the file each time.
+  Nix keeps it for `tarball-ttl`. The same holds for `fetchTarball` and
+  for a `tarball` input without a `narHash`. `iets prefetch URL` prints
+  the hash.
 - A hash mismatch exits with 1. Nix exits with 102.
 - A download error has iets's own text, not curl's.
 

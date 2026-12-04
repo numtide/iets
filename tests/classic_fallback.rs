@@ -452,7 +452,7 @@ fn fetchers() {
     fs::write(Path::new(&t).join("f"), "stale\n").unwrap();
 
     c.same(
-        "fetchTarball falls back and prints the real result",
+        "fetchTarball without a hash prints the real result",
         &f.both(
             "nix-instantiate",
             &["--eval", "-E", &format!("builtins.fetchTarball \"{tgz}\"")],
@@ -477,7 +477,7 @@ fn fetchers() {
             ),
         ),
         (
-            "fetchurl without a hash falls back in an impure evaluation",
+            "fetchurl without a hash in an impure evaluation",
             "nix-instantiate",
             vec!["--eval", "-E"],
             format!(r#"builtins.fetchurl "{fu}""#),

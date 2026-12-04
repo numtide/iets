@@ -40,9 +40,9 @@ Every builtin that is not in this table works as it does in Nix.
 | `fetchClosure` | partial | Evaluation and builds work. Evaluation cannot read a path that is missing from the store yet. `toPath` fails. |
 | `fetchGit` | works | iets does the fetch itself, Git LFS files included. In pure evaluation, an SCP-like URL (`user@host:path`) without a `rev` fails. |
 | `fetchMercurial` | fails | |
-| `fetchTarball` | partial | Needs a `sha256`. |
-| `fetchTree` | partial | Type `path` works for an absolute path. Types `github`, `gitlab` and `sourcehut` need a `rev`, a full commit hash; with only a `narHash` the tree must already be in a store. Types `git` and `tarball` need a `narHash`. Other types fail. In pure evaluation, `path` also needs a `narHash`, and every type but `path` and `tarball` needs a `rev`. In classic mode it needs the `fetch-tree` or `flakes` feature, as in Nix. |
-| `fetchurl` | partial | Needs a `sha256` in every mode. Nix needs one only in pure evaluation. `iets prefetch URL` prints it. A hash mismatch exits with 1. Nix exits with 102. |
+| `fetchTarball` | partial | Without a `sha256`, an impure evaluation downloads the archive each time. |
+| `fetchTree` | partial | Type `path` works for an absolute path. Types `github`, `gitlab` and `sourcehut` need a `rev`, a full commit hash; with only a `narHash` the tree must already be in a store. Type `git` needs a `narHash`. Type `tarball` without one is downloaded on each impure evaluation. Other types fail. In pure evaluation, `path` also needs a `narHash`, and every type but `path` and `tarball` needs a `rev`. In classic mode it needs the `fetch-tree` or `flakes` feature, as in Nix. |
+| `fetchurl` | partial | Without a `sha256`, an impure evaluation downloads the file each time. `iets prefetch URL` prints the hash. A hash mismatch exits with 1. Nix exits with 102. |
 | `flakeRefToString` | works | Accepts some references that Nix refuses. A `git` input that is not a URL fails. |
 | `fromJSON` | works | Error text differs. Refuses nesting deeper than 100,000 levels. |
 | `fromTOML` | works | TOML 1.0, as in Nix. A datetime fails when it is used. Error text differs. |

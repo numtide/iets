@@ -252,7 +252,7 @@ What each input type needs:
 | `path` | an absolute `path` | also a `narHash` |
 | `github`, `gitlab`, `sourcehut` | a `rev` (a full commit hash) | the same |
 | `git` | a `narHash` | also a `rev` |
-| `tarball` | a `narHash` | the same |
+| `tarball` | a `url` | also a `narHash` |
 
 Other types and a URL argument are errors. A flake's lock file needs a
 `narHash` for every node except a relative `path` input.
@@ -260,6 +260,11 @@ Other types and a URL argument are errors. A flake's lock file needs a
 A `github`, `gitlab` or `sourcehut` input with only a `rev` is downloaded
 on first use. Later runs reuse it. With only a `narHash`, it is read from
 a store that already has the tree, but cannot be downloaded.
+
+A `tarball` input without a `narHash` is downloaded on every impure
+evaluation, and that evaluation is not cached. Its `lastModified` is the
+newest member time of the archive. A zip gets none from iets, where Nix
+reads its member times in the local time zone.
 
 The result has the attributes Nix returns:
 

@@ -509,11 +509,22 @@ fn pure_eval_answers_like_nix() {
     );
 }
 
-/// Nix fetches without a `sha256` in impure evaluation; iets refuses in every
-/// mode, as unsupported where Nix would fetch.
 #[rstest]
-fn fetchurl_needs_a_sha256_in_every_mode(
-    #[values(true, false)] pure: bool,
+fn an_unhashed_fetch_of_a_scheme_iets_cannot_fetch_is_unsupported(
+    #[values(
+        r#"builtins.fetchurl "s3://b/k""#,
+        r#"builtins.fetchTarball "s3://b/k.tar""#,
+        r#"builtins.fetchTree { type = "tarball"; url = "s3://b/k.tar"; }"#
+    )]
+    src: &str,
+) {
+    let mut ev = EvalConfig::new().pure(false).build();
+    let e = ev.eval_string(src, b"/").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported, "{}", e.msg);
+}
+
+#[rstest]
+fn fetchurl_needs_a_sha256_in_pure_evaluation(
     #[values(
         r#"builtins.fetchurl "https://example.com/x""#,
         r#"builtins.fetchurl { url = "https://example.com/x"; name = "y"; }"#
@@ -521,14 +532,9 @@ fn fetchurl_needs_a_sha256_in_every_mode(
     src: &str,
 ) {
     let want = "'fetchurl' requires a 'sha256' argument: run 'iets prefetch https://example.com/x' and pass the hash as 'sha256'";
-    let mut ev = EvalConfig::new().pure(pure).build();
+    let mut ev = EvalConfig::new().pure(true).build();
     let e = ev.eval_string(src, b"/").unwrap_err();
-    let kind = if pure {
-        ErrorKind::Eval
-    } else {
-        ErrorKind::Unsupported
-    };
-    assert_eq!((e.kind, e.msg.as_str()), (kind, want));
+    assert_eq!((e.kind, e.msg.as_str()), (ErrorKind::Eval, want));
 }
 
 /// A hash locks what a fetch gives, not where a pure evaluation takes it

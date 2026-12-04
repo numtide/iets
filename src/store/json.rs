@@ -20,6 +20,14 @@ enum Node {
     Object(BTreeMap<String, usize>),
 }
 
+/// The `__json` value of a `.drv` as it is written, when Nix reads it as a
+/// JSON object, else Nix's error. The text is kept: its encoding is part of
+/// the derivation (parsed-derivations.cc:StructuredAttrs::parse).
+pub fn check_structured_attrs(text: &[u8]) -> Result<String, DrvError> {
+    normalise_structured_attrs(text)?;
+    Ok(String::from_utf8(text.to_vec()).expect("the JSON parser takes only UTF-8"))
+}
+
 /// The `__json` value of a `.drv` in the form Nix writes it, or Nix's
 /// error.
 pub fn normalise_structured_attrs(text: &[u8]) -> Result<String, DrvError> {

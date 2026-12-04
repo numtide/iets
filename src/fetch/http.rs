@@ -196,7 +196,7 @@ pub fn get(
     decompress: bool,
     sink: &mut dyn Write,
 ) -> Result<u64> {
-    request(url, headers, None, limits, decompress, sink)
+    request(url, headers, None, limits, decompress, sink).map(|(n, _)| n)
 }
 
 /// [`get`] of a URL the user named, which may be a `file:` URL that libcurl
@@ -209,13 +209,25 @@ pub fn get_or_read(
     decompress: bool,
     sink: &mut dyn Write,
 ) -> Result<u64> {
+    get_or_read_linked(url, headers, limits, decompress, sink).map(|(n, _)| n)
+}
+
+/// [`get_or_read`], and the URL of the `Link: <URL>; rel="immutable"`
+/// header of the answer, when the server sent one. A `file:` URL has none.
+pub fn get_or_read_linked(
+    url: &str,
+    headers: &[(String, String)],
+    limits: Limits,
+    decompress: bool,
+    sink: &mut dyn Write,
+) -> Result<(u64, Option<String>)> {
     let Some(path) = local_path(url) else {
-        return get(url, headers, limits, decompress, sink);
+        return request(url, headers, None, limits, decompress, sink);
     };
     offline(url)?;
     let file = File::open(sys::path_from_internal(path.as_bytes()))
         .map_err(|e| Error::io(format!("cannot read '{path}'"), e))?;
-    read(url, Box::new(file), limits, decompress, &[], sink)
+    read(url, Box::new(file), limits, decompress, &[], sink).map(|n| (n, None))
 }
 
 /// [`get`] with a POST of `body`, for an API such as Git LFS's batch API.
@@ -226,7 +238,7 @@ pub fn post(
     limits: Limits,
     sink: &mut dyn Write,
 ) -> Result<u64> {
-    request(url, headers, Some(body), limits, false, sink)
+    request(url, headers, Some(body), limits, false, sink).map(|(n, _)| n)
 }
 
 fn request(
@@ -236,7 +248,7 @@ fn request(
     limits: Limits,
     decompress: bool,
     sink: &mut dyn Write,
-) -> Result<u64> {
+) -> Result<(u64, Option<String>)> {
     offline(url)?;
     client::fetch(url, headers, body, limits, |queued, codings| {
         read(url, queued, limits, decompress, codings, sink)
@@ -767,7 +779,8 @@ mod tests {
                 let n = read(&url, raw, limits, true, codings, &mut body)?;
                 decoded.send(()).unwrap();
                 Ok(n)
-            });
+            })
+            .map(|(n, _)| n);
             assert_eq!(body, b"decoded");
             if let Some(expected) = error {
                 let e = result.unwrap_err();
@@ -776,6 +789,48 @@ mod tests {
                 assert_eq!(result.unwrap(), 7);
             }
         }
+    }
+
+    #[test]
+    fn the_immutable_link_of_an_answer() {
+        let link = |answers: &'static [(&str, &str)]| {
+            let (port, _) = serve(answers.len(), move |head, c| {
+                let at = answers.iter().position(|(path, _)| head.contains(path));
+                let (_, extra) = answers[at.unwrap()];
+                let status = ["200 OK", "302 Found"][usize::from(extra.contains("location"))];
+                respond(c, status, extra, b"x");
+            });
+            let url = format!("http://127.0.0.1:{port}/a");
+            let mut body = Vec::new();
+            get_or_read_linked(&url, &[], limits(), false, &mut body)
+                .unwrap()
+                .1
+        };
+        assert_eq!(link(&[("/a", "")]), None);
+        assert_eq!(
+            link(&[("/a", "Link: <http://x/b?rev=1>; rel=\"immutable\"\r\n")]).as_deref(),
+            Some("http://x/b?rev=1")
+        );
+        assert_eq!(
+            link(&[("/a", "x-amz-meta-link: <http://x/c>; rel=\"immutable\"\r\n")]).as_deref(),
+            Some("http://x/c")
+        );
+        assert_eq!(
+            link(&[("/a", "Link: <http://x/b>; rel=\"next\"\r\n")]),
+            None
+        );
+        // filetransfer.cc keeps the link of a redirect
+        assert_eq!(
+            link(&[
+                (
+                    "/a",
+                    "location: /b\r\nLink: <http://x/d>; rel=\"immutable\"\r\n"
+                ),
+                ("/b", ""),
+            ])
+            .as_deref(),
+            Some("http://x/d")
+        );
     }
 
     #[test]

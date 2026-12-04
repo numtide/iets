@@ -427,13 +427,13 @@ pub(super) fn fetch(
     body: Option<Vec<u8>>,
     limits: Limits,
     read: impl FnOnce(Box<dyn Read>, &[String]) -> Result<u64>,
-) -> Result<u64> {
+) -> Result<(u64, Option<String>)> {
     let (tx, rx) = tokio::sync::mpsc::channel(QUEUE);
     let (head, codings) = oneshot::channel();
     let (cancel, cancelled) = oneshot::channel::<()>();
     let target = url.to_string();
     let sent = headers.to_vec();
-    let download = thread::spawn(move || -> Result<()> {
+    let download = thread::spawn(move || -> Result<Option<String>> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -441,7 +441,7 @@ pub(super) fn fetch(
         rt.block_on(async {
             tokio::select! {
                 result = stream(&target, &sent, body, limits, head, tx) => result,
-                _ = cancelled => Ok(()),
+                _ = cancelled => Ok(None),
             }
         })
     });
@@ -463,8 +463,9 @@ pub(super) fn fetch(
     if let Ok(Err(e)) = got {
         return Err(e);
     }
-    sent?;
-    got.map_err(|_| bad(url, "missing HTTP response headers"))?
+    let immutable = sent?;
+    let n = got.map_err(|_| bad(url, "missing HTTP response headers"))??;
+    Ok((n, immutable))
 }
 
 /// The reading half of the queue: hyper's frames, one after the other.
@@ -493,7 +494,21 @@ impl Read for Queued {
     }
 }
 
-/// Follows redirects and pushes the frames of the 200 into `tx`.
+/// filetransfer.cc: the URL of a `Link: <URL>; rel="immutable"` header, by
+/// which a server names the locked form of the URL it answered for.
+fn immutable_link(headers: &hyper::HeaderMap) -> Option<String> {
+    ["link", "x-amz-meta-link"]
+        .iter()
+        .flat_map(|name| headers.get_all(*name))
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| v.trim().strip_prefix('<')?.split_once('>'))
+        .filter(|(_, rel)| rel.eq_ignore_ascii_case("; rel=\"immutable\""))
+        .map(|(url, _)| url.to_string())
+        .next_back()
+}
+
+/// Follows redirects and pushes the frames of the 200 into `tx`. Returns the
+/// [`immutable_link`] of the last response that had one, a redirect included.
 async fn stream(
     url: &str,
     headers: &[(String, String)],
@@ -501,7 +516,7 @@ async fn stream(
     limits: Limits,
     head: oneshot::Sender<Vec<String>>,
     tx: tokio::sync::mpsc::Sender<result::Result<Vec<u8>, String>>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let first = Url::parse(url)?;
     let mut sent = headers.to_vec();
     sent.extend(first.basic());
@@ -509,10 +524,14 @@ async fn stream(
     let mut current = url.to_string();
     let mut credentials = true;
     let (mut redirects, mut attempt) = (0usize, 0u32);
+    let mut immutable = None;
     loop {
         let creds = if credentials { headers } else { &[] };
         let (mut res, driver) = once(&current, creds, body.as_deref(), limits).await?;
         let status = res.status().as_u16();
+        if matches!(status, 200 | 301 | 302 | 303 | 307 | 308) {
+            immutable = immutable_link(res.headers()).or(immutable);
+        }
         match status {
             200 => {
                 let _ = head.send(content_codings(&current, res.headers())?);
@@ -548,7 +567,7 @@ async fn stream(
                     let _ = tx.send(Err(e.to_string())).await;
                 }
                 driver.abort();
-                return sent;
+                return sent.map(|()| immutable);
             }
             301 | 302 | 303 | 307 | 308 => {
                 driver.abort();

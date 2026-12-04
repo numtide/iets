@@ -225,16 +225,32 @@ fn indirect(p: &[&str], shown: &str) -> R<Attrs> {
 const CURL: &str = "url narHash name unpack rev revCount lastModified";
 const GIT_FLAGS: &str = "shallow submodules lfs exportIgnore allRefs verifyCommit";
 
-/// fetchers.cc:Input::fromURL with requireTree.
-fn input_from_url(mut url: Url) -> R<Attrs> {
+/// fetchers.cc:Input::fromURL.
+fn input_from_url(mut url: Url, require_tree: bool) -> R<Attrs> {
     let scheme = url.scheme.clone();
     let (app, transport) = split_scheme(&scheme);
     let mut a = Attrs::new();
     let curl = ["file", "http", "https"].contains(&transport);
     match (app, scheme.as_str()) {
         (None | Some("file" | "tarball"), _) if curl => {
-            // tarball.cc:CurlInputScheme::inputFromURL
-            let ty = ["tarball", "file"][usize::from(app == Some("file"))];
+            // tarball.cc: a non-flake curl input defaults to a file unless
+            // the URL's last path segment has an archive extension; hasSuffix
+            // is case-sensitive, so `x.TAR.GZ` is a file.
+            let plain_file = match app {
+                Some(app) => app == "file",
+                None => {
+                    !require_tree
+                        && !url.path.last().is_some_and(|name| {
+                            [
+                                ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2",
+                                ".tar.zst",
+                            ]
+                            .iter()
+                            .any(|ext| name.ends_with(ext))
+                        })
+                }
+            };
+            let ty = if plain_file { "file" } else { "tarball" };
             a.insert("type".into(), st(ty));
             for k in ["narHash", "rev", "revCount", "lastModified"] {
                 a.extend(url.query.get(k).and_then(|v| attr(k.into(), v)));
@@ -407,6 +423,10 @@ pub struct Parsed {
 
 /// flakeref.cc:parseFlakeRefWithFragment without a base directory.
 pub fn parse(s: &str) -> R<Parsed> {
+    parse_with_tree(s, true)
+}
+
+pub(super) fn parse_with_tree(s: &str, require_tree: bool) -> R<Parsed> {
     let (loc, frag) = s.split_once('#').unwrap_or((s, ""));
     let id = !loc.starts_with("flake:") && is_indirect(loc);
     let bare = !id && !s.split_once(':').is_some_and(|(sc, _)| is_scheme(sc));
@@ -422,7 +442,7 @@ pub fn parse(s: &str) -> R<Parsed> {
         let mut url = parse_url(s)?;
         let dir = url.query.remove("dir").unwrap_or_default();
         let fragment = mem::take(&mut url.fragment);
-        (input_from_url(url)?, dir, fragment)
+        (input_from_url(url, require_tree)?, dir, fragment)
     };
     Ok(Parsed {
         input,
@@ -556,6 +576,15 @@ mod tests {
             parse_absolute("file+https://x.org/a").unwrap().get("type"),
             Some("file")
         );
+        for (url, ty) in [
+            ("https://x.org/a.keys", "file"),
+            ("https://x.org/a.tar.gz", "tarball"),
+            ("https://x.org/a.tar.gz?x=1", "tarball"),
+            ("https://x.org/a.TAR.GZ", "file"),
+        ] {
+            let p = parse_with_tree(url, false).unwrap();
+            assert_eq!(p.get("type"), Some(ty), "{url}");
+        }
         let p = parse_absolute(&format!("nixpkgs/release/{REV}")).unwrap();
         assert_eq!(
             (p.get("id"), p.get("ref")),

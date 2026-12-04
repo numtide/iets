@@ -148,8 +148,8 @@ The root tree and `path:` inputs never need this.
    Other repositories use a clone under `$XDG_CACHE_HOME/iets/git/`.
    The tree must match the lock's `narHash`.
 
-`file` inputs are not supported. Their store path is the flat hash of the
-bytes, which the lock's `narHash` does not give.
+A `file` input is downloaded without unpacking. Its `outPath` is a regular
+file named by the lock's `narHash`, not by the flat hash of its bytes.
 
 With `IETS_OFFLINE=1`, any download is an error that names the URL. A flake
 whose inputs are all in the input store still evaluates.
@@ -252,7 +252,7 @@ What each input type needs:
 | `path` | an absolute `path` | also a `narHash` |
 | `github`, `gitlab`, `sourcehut` | a `rev` (a full commit hash) | the same |
 | `git` | a `url` | also a `rev` |
-| `tarball` | a `url` | also a `narHash` |
+| `tarball`, `file` | a `url` | also a `narHash` |
 
 Other types are errors. A URL argument names the same inputs as a set. A
 `git` input given as a set is fetched `shallow` unless the set says

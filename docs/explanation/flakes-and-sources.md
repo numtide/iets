@@ -239,9 +239,10 @@ lock's `narHash`. Reading `revCount` also fetches the commit history.
 
 `hg` inputs are not supported.
 
-`file` inputs are not supported. A `file` input's store path is the *flat*
-hash of the bytes under the input's name, and the lock's `narHash` does not
-give that, so iets cannot say where the file belongs before it has it.
+**`file`.** iets downloads the file without unpacking it and checks the
+NAR of that single file against the lock. `fetchTree` returns the recursive
+store path, so the lock's `narHash` names it before download. This differs
+from `builtins.fetchurl`, whose store path uses the flat hash of the bytes.
 
 ## Remote root flakes
 

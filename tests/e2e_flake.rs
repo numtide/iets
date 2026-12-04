@@ -1251,6 +1251,85 @@ fn iets_fetches_a_tarball_input() {
     );
 }
 
+#[test]
+fn a_locked_file_input_matches_nix() {
+    let Some(f) = F::new().map(F::local_inputs) else {
+        return;
+    };
+    let payload = f.w("payload");
+    let contents = format!("file input at {payload}\n");
+    write(Path::new(&payload), &contents);
+    let url = format!("file://{payload}");
+    let hash = f.nar_hash(&payload);
+    let flake = f.work().join("file-input");
+    write(
+        &flake.join("flake.nix"),
+        &format!(
+            r#"{{
+  inputs.payload = {{ url = "{url}"; flake = false; }};
+  outputs = {{ self, payload }}: {{ result = payload.outPath + "\n" + builtins.readFile payload; }};
+}}"#
+        ),
+    );
+    let lock = |hash: &str| {
+        json!({
+            "nodes": {
+                "root": { "inputs": { "payload": "payload" } },
+                "payload": {
+                    "flake": false,
+                    "locked": { "type": "file", "url": url, "narHash": hash },
+                    "original": { "type": "file", "url": url },
+                },
+            },
+            "root": "root",
+            "version": 7,
+        })
+        .to_string()
+    };
+    write(&flake.join("flake.lock"), &lock(&hash));
+    let reference = format!("{}#result", flake.display());
+    let args = ["--raw", "--no-tracing-cache", &reference];
+    let no_nix = f.no_nix();
+    let mut vars: Vec<_> = no_nix
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    vars.push(("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon"));
+    let cold = f.iets_eval(&vars, &args);
+    assert!(cold.status.success(), "{}", stderr(&cold));
+    assert!(stderr(&cold).contains("fetching it"), "{}", stderr(&cold));
+
+    let reference_result = f.nix_eval(&reference);
+    assert!(
+        reference_result.status.success(),
+        "{}",
+        stderr(&reference_result)
+    );
+    assert_eq!(cold.stdout, reference_result.stdout);
+    assert!(stdout(&cold).ends_with(contents.trim_end()));
+
+    let prefetch = f
+        .iets()
+        .envs(vars.iter().copied())
+        .env("IETS_OFFLINE", "1")
+        .args(["nix", "flake", "prefetch-inputs", "--impure"])
+        .arg(&flake)
+        .output()
+        .unwrap();
+    assert!(prefetch.status.success(), "{}", stderr(&prefetch));
+
+    let wrong = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    write(&flake.join("flake.lock"), &lock(wrong));
+    let mismatch = f.iets_eval(&vars, &args);
+    assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
+    let diagnostic = stderr(&mismatch);
+    assert!(diagnostic.contains("NAR hash mismatch"), "{diagnostic}");
+    assert!(
+        diagnostic.contains(wrong) && diagnostic.contains(&hash),
+        "{diagnostic}"
+    );
+}
+
 /// `"${root}"` of a fetched tree's top, as `"${pkgs.path}"` is: Nix copies it
 /// under its base name, so the name holds two hashes, whether or not the
 /// store has the tree yet.

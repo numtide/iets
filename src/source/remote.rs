@@ -1,7 +1,7 @@
 //! A locked reference's tree: read from `/nix/store` when it is there, else
 //! from the user-level input store (`crate::treestore`), else substituted by
 //! a daemon if one is reachable, else fetched by iets itself (`github`,
-//! `gitlab`, `sourcehut`, `tarball`, and `git`).
+//! `gitlab`, `sourcehut`, `tarball`, `file`, and `git`).
 //!
 //! The `narHash` is known before the fetch, so the tree names itself and the
 //! input store refuses anything that does not hash to it. A forge input with
@@ -418,7 +418,7 @@ fn substitute(ev: &mut Evaluator, store_path: &str) -> bool {
 
 /// A remote input's tree must be readable at its store path so `import` reads
 /// exactly what Nix reads. `/nix/store` is used when it has the tree, then the
-/// user-level input store; a tarball-shaped input in neither is downloaded into
+/// user-level input store; archives and files in neither are downloaded into
 /// that, and reads come out of the spool by offset (`crate::treestore`). A
 /// reachable daemon is asked to substitute first, since a local copy beats a
 /// download. Git inputs use their local checkout or a clone.
@@ -444,13 +444,18 @@ pub fn ensure_readable(
     log::line(&format!(
         "iets: input '{name}' is not in the store ({full}), fetching it"
     ));
+    let plain_file = str_attr(attrs, "type") == Some("file");
     if substitute(ev, &full) {
-        ev.trace()
-            .stat(full.as_bytes(), true, trace::Kind::Directory);
+        let kind = if plain_file {
+            trace::Kind::Regular
+        } else {
+            trace::Kind::Directory
+        };
+        ev.trace().stat(full.as_bytes(), true, kind);
         return Ok(());
     }
-    if is_tarball_type(attrs) {
-        let entry = fetch_tarball(ev, sp, attrs, pos)?;
+    if plain_file || is_tarball_type(attrs) {
+        let entry = fetch_locked_download(ev, sp, attrs, plain_file, pos)?;
         adopt(ev, sp, &entry);
         return Ok(());
     }
@@ -752,9 +757,7 @@ pub fn nix_conf(s: &Session) -> &config::Config {
 /// The types whose fetch is "download one archive and unpack it"
 /// (github.cc:GitArchiveInputScheme, tarball.cc:TarballInputScheme). `git` is
 /// not here: it needs a repository (`fetch_git_input`).
-/// `file` is not either: its store path is the flat hash of the bytes under the
-/// input's name, which the lock's `narHash` does not give, so iets cannot say
-/// where the file belongs before it has it.
+/// `file` is downloaded as-is, without unpacking.
 fn is_tarball_type(attrs: &Attrs) -> bool {
     matches!(
         str_attr(attrs, "type").unwrap_or(""),
@@ -942,23 +945,27 @@ fn tarball_url(
     Ok((url, headers))
 }
 
-/// Downloads the input's archive into the input store, indexes it like Nix
-/// unpacks it, checks the NAR hash against the lock and keeps the spool. The
-/// archive is streamed: the only copy is the decompressed tar, which the NAR is
-/// written out of once to hash it. A tree whose hash is not the lock's is thrown
-/// away, so a wrong tree is never named, never read and never uploaded. Nothing
-/// is registered anywhere: `remote::plan` sends the NAR out of this spool when a
-/// build needs it, and evaluation needs no store at all.
-fn fetch_tarball(
+/// Downloads a file or archive into the input store and checks its NAR
+/// against the lock. Nix may download a file into a flat store path first,
+/// but fetchTree exposes the recursive store path of the single-file NAR.
+fn fetch_locked_download(
     ev: &mut Evaluator,
     sp: &StorePath,
     attrs: &Attrs,
+    plain_file: bool,
     pos: Pos,
 ) -> EvalResult<Arc<StoredTree>> {
     let name = input_name(ev, attrs);
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
-    let (url, headers) = tarball_url(nix_conf(ev.session()), attrs)
-        .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
+    let request = if plain_file {
+        str_attr(attrs, "url")
+            .map(|url| (url.to_string(), Vec::new()))
+            .ok_or_else(|| "the lock has no 'url'".to_string())
+    } else {
+        tarball_url(nix_conf(ev.session()), attrs)
+    };
+    let (url, headers) =
+        request.map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
     let expected = str_attr(attrs, "narHash")
         .and_then(|h| parse_nar_hash(h).ok())
         .ok_or_else(|| fail(format!("iets: input '{name}' has no usable 'narHash'")))?;
@@ -981,10 +988,15 @@ fn fetch_tarball(
     let limits = Limits::new(nix_conf(ev.session()))
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
     let local = local_file(ev, &url, pos)?;
-    download(ev, &url, local, &headers, limits, true, &mut spool)
+    download(ev, &url, local, &headers, limits, !plain_file, &mut spool)
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
-    let tree = spool::Tree::index(spool, limits.max_size)
-        .map_err(|e| fail(format!("iets: cannot unpack input '{name}': {e}")))?;
+    let tree = if plain_file {
+        spool::Tree::file(spool)
+            .map_err(|e| fail(format!("iets: cannot read input '{name}': {e}")))?
+    } else {
+        spool::Tree::index(spool, limits.max_size)
+            .map_err(|e| fail(format!("iets: cannot unpack input '{name}': {e}")))?
+    };
 
     // the store verifies the tree against the lock's hash and names it by
     // what it hashes to, so a wrong tree is never named, read or uploaded

@@ -915,7 +915,15 @@ fn check_inputs(
                 )
             }
             (None, _) if typed => declared_attrs(ev, decl)?,
-            (None, Some(u)) => declared_ref(ev, u)?,
+            (None, Some(u)) => {
+                let require_tree = match get(b"flake") {
+                    Some(flag) => {
+                        ev.force_bool(flag, pos, "while evaluating the 'flake' input attribute")?
+                    }
+                    None => true,
+                };
+                declared_ref(ev, u, require_tree)?
+            }
             (None, None) => Declared::Unknown,
         };
         if let Some(why) = lock.disagrees(node, &name, &want) {
@@ -973,12 +981,12 @@ fn declared_attrs(ev: &mut Evaluator, decl: &'static AttrsObj) -> EvalResult<Dec
 
 /// A url string as the lock's `original` holds it; a path value or a url
 /// iets cannot parse is not compared.
-fn declared_ref(ev: &mut Evaluator, url: Word) -> EvalResult<Declared> {
+fn declared_ref(ev: &mut Evaluator, url: Word, require_tree: bool) -> EvalResult<Declared> {
     let Value::String(s) = ev.force(url)?.view() else {
         return Ok(Declared::Unknown);
     };
     let url = String::from_utf8_lossy(s.bytes).into_owned();
-    let Ok(mut p) = flakeref::parse(&url) else {
+    let Ok(mut p) = flakeref::parse_with_tree(&url, require_tree) else {
         return Ok(Declared::Unknown);
     };
     if !p.dir.is_empty() {

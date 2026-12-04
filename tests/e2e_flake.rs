@@ -590,6 +590,59 @@ fn get_flake_of_a_fetched_reference() {
     );
 }
 
+/// A flake that `getFlake` fetched by its `ref` asks for its submodules in
+/// `inputs.self`, and gets them.
+#[test]
+fn get_flake_of_a_ref_with_self_submodules() {
+    let Some(mut f) = F::new() else { return };
+    let dep = f.work().join("selfdep");
+    write(&dep.join("file"), "data\n");
+    git(&dep, &["init", "-q", "-b", "main"]);
+    git(&dep, &["add", "."]);
+    git(&dep, &["commit", "-qm", "dep"]);
+    let repo = f.work().join("selfsub");
+    write(
+        &repo.join("flake.nix"),
+        r#"{
+  inputs.self.submodules = true;
+  outputs = { self }: { v = builtins.readFile (self + "/sub/file") + toString self.submodules; };
+}"#,
+    );
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            dep.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "with a submodule"]);
+
+    let expr = format!(
+        r#"(builtins.getFlake "git+file://{}?ref=main").v"#,
+        repo.display()
+    );
+    let n = f.nix(&["eval", "--raw", "--impure", "--expr", &expr]);
+    let i = f.iets_eval(
+        &[("IETS_NIX_FALLBACK", "never")],
+        &["--raw", "--no-cache", "--impure", "--expr", &expr],
+    );
+    let (exp, got) = (stdout(&n), stdout(&i));
+    f.verdict(exp == "data\n1" && exp == got, || {
+        format!(
+            "nix:  {exp} {}\n  iets: {got} {}",
+            last(&stderr(&n), 3),
+            last(&stderr(&i), 3)
+        )
+    });
+}
+
 /// A git flake with a `path:` input, a relative `path:` input (no narHash in
 /// the lock) and a `follows`, in every state a working tree can be in.
 #[test]

@@ -234,13 +234,13 @@ fn input_from_url(mut url: Url, require_tree: bool) -> R<Attrs> {
     match (app, scheme.as_str()) {
         (None | Some("file" | "tarball"), _) if curl => {
             // tarball.cc: a non-flake curl input defaults to a file unless
-            // the URL's last path segment has an archive extension.
+            // the URL's last path segment has an archive extension; hasSuffix
+            // is case-sensitive, so `x.TAR.GZ` is a file.
             let plain_file = match app {
                 Some(app) => app == "file",
                 None => {
                     !require_tree
                         && !url.path.last().is_some_and(|name| {
-                            let name = name.to_ascii_lowercase();
                             [
                                 ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2",
                                 ".tar.zst",
@@ -576,6 +576,15 @@ mod tests {
             parse_absolute("file+https://x.org/a").unwrap().get("type"),
             Some("file")
         );
+        for (url, ty) in [
+            ("https://x.org/a.keys", "file"),
+            ("https://x.org/a.tar.gz", "tarball"),
+            ("https://x.org/a.tar.gz?x=1", "tarball"),
+            ("https://x.org/a.TAR.GZ", "file"),
+        ] {
+            let p = parse_with_tree(url, false).unwrap();
+            assert_eq!(p.get("type"), Some(ty), "{url}");
+        }
         let p = parse_absolute(&format!("nixpkgs/release/{REV}")).unwrap();
         assert_eq!(
             (p.get("id"), p.get("ref")),

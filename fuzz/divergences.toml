@@ -1,4 +1,4 @@
-# Known divergences of the fuzz targets from Nix 2.34.8: each one a hit
+# Known divergences of the fuzz targets from Nix 2.36.0: each one a hit
 # the fuzzer reports as expected, not as a bug. A hit matches an entry
 # when every field the entry gives matches. Format and meaning:
 # docs/reference/fuzz.md.
@@ -123,12 +123,6 @@ doc = "docs/reference/divergences.md#reading-a-drv-file"
 kind = "nix-only"
 iets = "is not a valid store path: missing dash"
 
-[[drv]]
-id = "store-path-not-canonical"
-doc = "docs/reference/divergences.md#reading-a-drv-file"
-kind = "nix-only"
-iets = "is not in the Nix store"
-
 [[drv-eval]]
 id = "drv-eval-builder-not-utf8"
 doc = "docs/reference/divergences.md#bytes-that-are-not-utf-8-in-a-derivation"
@@ -158,11 +152,25 @@ input = "\"outputHashMode\" = \"text\""
 nix = "dynamic-derivations"
 
 [[drv-eval]]
-id = "drv-eval-system-features-without-feature"
-doc = "docs/reference/divergences.md#experimental-feature-builtins"
-kind = "nix-only"
-input = "\"requiredSystemFeatures\""
-iets = "expected a "
+id = "drv-eval-option-type"
+doc = "docs/reference/divergences.md#derivation-options-under-__structuredattrs"
+kind = "iets-only"
+input = "\"__structuredAttrs\" = true"
+nix = "Expected JSON value to be of type"
+
+[[drv-eval]]
+id = "drv-eval-option-type"
+doc = "docs/reference/divergences.md#derivation-options-under-__structuredattrs"
+kind = "iets-only"
+input = "\"__structuredAttrs\" = true"
+nix = "json.exception.type_error"
+
+[[drv-eval]]
+id = "drv-eval-option-type"
+doc = "docs/reference/divergences.md#derivation-options-under-__structuredattrs"
+kind = "iets-only"
+input = "\"__structuredAttrs\" = true"
+nix = "'exportReferencesGraph' value is not an array or a string"
 
 [[drv-eval]]
 id = "drv-eval-blake3-without-feature"

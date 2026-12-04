@@ -228,11 +228,11 @@ impl Canon<'_> {
             literal.len()
         });
         let mut resolved = match p.kind {
-            PathKind::Home => [HOME.as_bytes(), token].concat(),
+            PathKind::Home => canon_path(&[HOME.as_bytes(), token].concat()),
             PathKind::Absolute => canon_path(token),
             _ => canon_path(&[BASE.as_bytes(), b"/", token].concat()),
         };
-        if p.kind != PathKind::Home && token.len() > 1 && token.ends_with(b"/") {
+        if (p.kind == PathKind::Home || token.len() > 1) && token.ends_with(b"/") {
             resolved.push(b'/');
         }
         let head = node("path", vec![Sx::Str(resolved)]);

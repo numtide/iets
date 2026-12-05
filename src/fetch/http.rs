@@ -14,6 +14,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::config;
+#[cfg(test)]
+use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::log::{ACT_FILE_TRANSFER, Activity, LVL_TALKATIVE, RES_PROGRESS};
 use crate::remote::worker;
@@ -731,8 +733,7 @@ mod tests {
         let netrc = dir.path().join("netrc");
         fs::write(&netrc, "machine 127.0.0.1 login oauth2 password s3cret\n").unwrap();
         let session = Session::with_env(
-            crate::env::Env::isolated()
-                .with([("NIX_CONFIG", format!("netrc-file = {}", netrc.display()))]),
+            Env::isolated().with([("NIX_CONFIG", format!("netrc-file = {}", netrc.display()))]),
         );
         let _entered = session.enter();
         let (port, seen) = serve(1, |_, c| respond(c, "200 OK", "", b"hello"));

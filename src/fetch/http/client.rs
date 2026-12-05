@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 
 use super::{Limits, MAX_FILTERS, bad, get_or_read, local_path, read, shown};
 use crate::error::{Error, Result};
-use crate::fetch::roots;
+use crate::fetch::{http::netrc, roots};
 use crate::log;
 use crate::remote::worker;
 use crate::session::Session;
@@ -381,7 +381,7 @@ impl Kept {
             .header("host", u.authority())
             .header("accept-encoding", ACCEPT_ENCODING)
             .header("user-agent", concat!("iets/", env!("CARGO_PKG_VERSION")));
-        if let Some((name, value)) = u.basic().or_else(|| super::netrc::authorization(url, &[])) {
+        if let Some((name, value)) = u.basic().or_else(|| netrc::authorization(url, &[])) {
             req = req.header(name.as_str(), value.as_str());
         }
         let req = req

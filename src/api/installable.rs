@@ -11,7 +11,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::runtime::{self, AttrsObj, Cell, Ctx, Word};
 use crate::store::path::StorePath;
 
-use super::{Input, abs_path, auto_args, cwd, flake, flake_ref};
+use super::{Input, abs_path, cwd, flake, flake_ref};
 
 /// Which `getActualAttrPaths` table a fragment is tried against
 /// (installable-flake.cc, with each command's own defaults and prefixes).
@@ -153,7 +153,7 @@ pub fn complete_in_input(ev: &mut Evaluator, input: &Input, prefix: &str) -> Opt
         Input::File(f) => ev.eval_file(&abs_path(f, &cwd), Pos::NONE).ok()?,
         Input::Flake(_) => return None,
     };
-    let args = auto_args(ev, &[], &cwd).ok()?;
+    let args = ev.empty_attrs();
     Some(complete_attr_path(ev, root, args, prefix))
 }
 

@@ -43,6 +43,15 @@ fn carrier(b: u8) -> Option<char> {
     char::from_u32(BASE + u32::from(b))
 }
 
+/// Recover an owned argument without copying ordinary UTF-8 names.
+pub(crate) fn into_bytes(s: String) -> Vec<u8> {
+    if memchr::memchr(0xf4, s.as_bytes()).is_some() {
+        bytes(&s)
+    } else {
+        s.into_bytes()
+    }
+}
+
 pub fn bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for c in s.chars() {

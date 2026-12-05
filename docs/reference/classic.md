@@ -529,7 +529,7 @@ these:
 
 - `store = auto` is the daemon socket. The real Nix uses the local store
   directly when it can write to it.
-- `-Q`/`--no-build-output` drops the daemon's log lines. In Nix 2.34 it only
+- `-Q`/`--no-build-output` drops the daemon's log lines. In Nix 2.36 it only
   switches the log format to `raw`. `--quiet` does the same here. In Nix it
   lowers the log level by one.
 - A flag or setting that has no effect gives one warning on stderr, where
@@ -578,9 +578,11 @@ these:
   registry, and that needs a fetcher iets does not have. The builder of a
   derivation that `nix develop` accepts is a `bin/bash` in the store. In a
   nixpkgs dev shell it is the same store path Nix picks, so `SHELL` and the
-  `PATH` prefix come out the same. If there is no such file, iets takes
-  `bash` from `PATH` and leaves out the `PATH` prefix line, as Nix does when
-  `bashInteractive` fails.
+  `PATH` prefix come out the same. If the builder is no file in the
+  store, iets takes `bash` from `PATH` and leaves out the `PATH` prefix
+  line. Nix 2.36.0 has another fallback for another case: when it cannot
+  build `bashInteractive`, it takes the bash it was built with. iets is
+  built with no bash, and to add one makes the closure of iets larger.
 - `nix develop` sets no profile, so `--profile` falls back.
 - `nix-shell --pure` keeps the lower-case proxy variables (`http_proxy` …)
   and drops the upper-case ones, as Nix does through a bug.

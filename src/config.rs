@@ -47,8 +47,9 @@ fn is(name: &str, k: Kind) -> bool {
 /// The integer settings Nix keeps in a 32-bit field, so a larger value is an
 /// error there. `max-jobs` is one of them.
 const NARROW: &str = "\
-    build-poll-interval cores download-attempts download-speed \
-    eval-attrset-update-layer-rhs-threshold eval-profiler-frequency id-count \
+    build-poll-interval cores download-speed \
+    eval-attrset-update-layer-rhs-threshold eval-profiler-frequency \
+    filetransfer-retry-attempts id-count \
     max-call-depth max-jobs max-substitution-jobs narinfo-cache-meta-ttl \
     narinfo-cache-negative-ttl narinfo-cache-positive-ttl start-id tarball-ttl";
 

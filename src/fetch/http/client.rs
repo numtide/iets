@@ -14,7 +14,7 @@ use std::io::{self, ErrorKind, Read};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{result, thread};
 
 use http_body_util::BodyExt;
@@ -27,13 +27,17 @@ use crate::log;
 use crate::remote::worker;
 use crate::session::Session;
 use crate::store::hash;
+use crate::sys;
 
 /// filetransfer.cc:CURLOPT_MAXREDIRS.
 const MAX_REDIRECTS: usize = 10;
 
-/// filetransfer.hh:`download-attempts`. The setting itself is the daemon's
-/// (`docs/reference/settings.md`), so this is its default, fixed.
+/// filetransfer.hh:`filetransfer-retry-attempts`. The setting itself is the
+/// daemon's (`docs/reference/settings.md`), so this is its default, fixed.
 const TRIES: u32 = 5;
+
+/// filetransfer.hh:`filetransfer-retry-max-delay`, in ms.
+const MAX_DELAY: u64 = 60_000;
 
 /// Body frames in flight between hyper and the reader. hyper's frames are tens
 /// of kilobytes, so this is the download's whole memory cost.
@@ -593,7 +597,8 @@ async fn stream(
                 let Some(base) = transient(other).filter(|_| attempt < TRIES) else {
                     return Err(bad(&current, &format!("HTTP status {other}")));
                 };
-                let ms = base << (attempt - 1);
+                let asked = retry_after(res.headers(), SystemTime::now());
+                let ms = retry_delay((base << (attempt - 1)).min(MAX_DELAY), asked);
                 log::line(&format!(
                     "warning: unable to download '{}': HTTP error {other}; \
                      retrying in {ms} ms (attempt {attempt}/{TRIES})",
@@ -605,15 +610,17 @@ async fn stream(
     }
 }
 
-/// filetransfer.cc:finish: the statuses Nix treats as transient, and the delay
-/// each one starts from (`RETRY_TIME_MS_DEFAULT`, and a minute for 429). 404,
-/// 410 and the authorisation failures are final, as are 501, 505 and 511.
+/// filetransfer.cc:finish and maybeRetry: the statuses Nix treats as
+/// transient, and the delay each one starts from, in ms
+/// (`filetransfer-retry-delay`, and `filetransfer-retry-delay-rate-limited`
+/// for 429 and 503). 404, 410 and the authorisation failures are final, as
+/// are 501, 505 and 511.
 fn transient(status: u16) -> Option<u64> {
     match status {
-        429 => Some(60_000),
-        408 => Some(250),
+        429 | 503 => Some(5000),
+        408 => Some(100),
         501 | 505 | 511 => None,
-        _ if (500..600).contains(&status) => Some(250),
+        _ if (500..600).contains(&status) => Some(100),
         _ => None,
     }
 }
@@ -623,6 +630,66 @@ type Started = (hyper::Response<hyper::body::Incoming>, Driver);
 /// One request: the status, the `Location` header, the body not yet read, and
 /// the connection task that must live as long as the body. The wait for the
 /// status line counts as a stall.
+/// filetransfer.cc:computeRetryDelayMs with `filetransfer-retry-jitter` on:
+/// a random wait from `asked` to `asked + backoff`, in ms. `asked` is what
+/// the server gave in `Retry-After`, and no limit applies to it.
+fn retry_delay(backoff: u64, asked: Option<u64>) -> u64 {
+    let mut seed = [0u8; 8];
+    sys::random(&mut seed);
+    let part = u64::from_le_bytes(seed) % (backoff + 1);
+    asked.unwrap_or(0).saturating_add(part)
+}
+
+/// The wait that `Retry-After` asks for, in ms: a count of seconds, or a
+/// date in the one form RFC 9110 lets a server send. A date in the past
+/// is 0.
+fn retry_after(headers: &hyper::HeaderMap, now: SystemTime) -> Option<u64> {
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    let seconds = match value.parse::<u32>() {
+        Ok(n) => u64::from(n),
+        Err(_) => {
+            let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+            imf_fixdate(value)?.saturating_sub(now)
+        }
+    };
+    Some(seconds.saturating_mul(1000))
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT` as seconds since the epoch.
+fn imf_fixdate(s: &str) -> Option<u64> {
+    let mut words = s.split(' ');
+    let (_weekday, day, month, year, time, zone) = (
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+    );
+    if zone != "GMT" || words.next().is_some() {
+        return None;
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.iter().position(|m| *m == month)? as u64;
+    let (day, year) = (day.parse::<u64>().ok()?, year.parse::<u64>().ok()?);
+    let mut clock = time.split(':').map(|n| n.parse::<u64>().ok());
+    let (h, m, sec) = (clock.next()??, clock.next()??, clock.next()??);
+    let in_range =
+        (1..=31).contains(&day) && (1970..=9999).contains(&year) && h < 24 && m < 60 && sec < 61;
+    if !in_range || clock.next().is_some() {
+        return None;
+    }
+    // days from civil, with the year starting in March
+    let y = if month < 2 { year - 1 } else { year };
+    let shifted = (month + 10) % 12;
+    let day_of_year = (153 * shifted + 2) / 5 + day - 1;
+    let day_of_era = (y % 400) * 365 + (y % 400) / 4 - (y % 400) / 100 + day_of_year;
+    let days = (y / 400) * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + h * 3600 + m * 60 + sec)
+}
+
 async fn once(
     url: &str,
     headers: &[(String, String)],
@@ -697,6 +764,46 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Stream for 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn asked(value: &str, now: u64) -> Option<u64> {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("retry-after", value.parse().unwrap());
+        retry_after(&headers, UNIX_EPOCH + Duration::from_secs(now))
+    }
+
+    #[test]
+    fn retry_after_is_seconds_or_a_date() {
+        assert_eq!(asked("120", 0), Some(120_000));
+        assert_eq!(asked(" 0 ", 0), Some(0));
+        assert_eq!(asked("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_777), Some(0));
+        assert_eq!(
+            asked("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_747),
+            Some(30_000)
+        );
+        assert_eq!(
+            asked("Thu, 29 Feb 2024 00:00:00 GMT", 1_709_164_790),
+            Some(10_000)
+        );
+        assert_eq!(asked("Sun, 06 Nov 1994 08:49:37 GMT", 900_000_000), Some(0));
+        assert_eq!(asked("-1", 0), None);
+        assert_eq!(asked("soon", 0), None);
+        assert_eq!(
+            asked("Sun, 06 Nov 18446744073709551615 08:49:37 GMT", 0),
+            None
+        );
+        assert_eq!(asked("Sunday, 06-Nov-94 08:49:37 GMT", 0), None);
+        assert_eq!(retry_after(&hyper::HeaderMap::new(), UNIX_EPOCH), None);
+    }
+
+    #[test]
+    fn the_retry_delay_starts_at_what_the_server_asked() {
+        for _ in 0..200 {
+            assert!(retry_delay(100, None) <= 100);
+            assert!((5000..=5100).contains(&retry_delay(100, Some(5000))));
+        }
+        assert_eq!(retry_delay(0, Some(7)), 7);
+        assert_eq!(retry_delay(100, Some(u64::MAX)), u64::MAX);
+    }
 
     use std::future::poll_fn;
     use std::io::Write;

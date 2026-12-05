@@ -246,7 +246,7 @@ runs in parallel, and the lowest-indexed failure wins, so one change
 always names the same thing. A run with no entry prints nothing. In
 classic mode the line stays off stderr and the record goes to
 `json-log-path` alone
-([Known divergences from Nix 2.34](../reference/divergences.md)).
+([Known divergences from Nix 2.36](../reference/divergences.md)).
 A command reports the invalidation after native evaluation. A process reading
 the notice from a pipe can change an input, just as a notice written directly
 to a file can change the bytes that the expression reads.
@@ -461,7 +461,7 @@ both default on and are separate switches, because the lifetimes differ. A
 shell root pins a large closure for as long as somebody keeps entering that
 project. A build root pins an output the caller is about to use. On the
 classic mode it diverges from Nix on purpose
-([Known divergences from Nix 2.34](../reference/divergences.md)), which is
+([Known divergences from Nix 2.36](../reference/divergences.md)), which is
 reason enough to turn it off there.
 
 Most of "Store safety" doesn't apply to roots. A

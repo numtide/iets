@@ -1,4 +1,4 @@
-//! Differential fuzzing of iets against Nix 2.34.8 (docs/how-to/fuzz.md).
+//! Differential fuzzing of iets against Nix 2.36.0 (docs/how-to/fuzz.md).
 
 pub mod canon;
 pub mod drv;

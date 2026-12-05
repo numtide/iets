@@ -45,7 +45,7 @@ dash means the code has no kind of its own.
 | `hash-fixed` | — | a level-3 record: the hash `fix-hashes` wrote, at the file, line and column it changed, with the byte span and the new text |
 | `ignored-flag` | — | a level-1 record: a flag that has no effect, and why (`docs/reference/divergences.md`) |
 | `ignored-setting` | — | a level-1 record: a Nix setting that has no effect, and why (`docs/reference/settings.md`) |
-| `unknown-setting` | — | a level-1 record: a setting Nix 2.34.8 does not know either, with Nix's text |
+| `unknown-setting` | — | a level-1 record: a setting Nix 2.36.0 does not know either, with Nix's text |
 | `unknown-lint` | — | a level-1 record: a lint name in an `iets.toml` or in `IETS_LINT` that the registry does not have (`docs/reference/lints.md`) |
 | `cache-invalidated` | — | a level-3 record: what changed under a tracing cache entry, so the run evaluates again |
 | `io` | `ErrorKind::Io`, `Error::Io` | a file that cannot be read or written |
@@ -222,7 +222,7 @@ build still go out.
 ## `sid`: the session
 
 Every record carries a `sid`, activity records too, on stderr and in the
-`json-log-path` file. Use it to group the records of one run. Nix 2.34.8 has
+`json-log-path` file. Use it to group the records of one run. Nix 2.36.0 has
 no such field. By default each run makes a new UUIDv7, for example
 `019e037b-f603-7443-8071-cfd8585ec8c6`, which sorts by start time.
 `IETS_SESSION_ID=ID` sets it, and `eval-jobs` passes its own id to its

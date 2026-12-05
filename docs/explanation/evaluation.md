@@ -328,7 +328,7 @@ Trace lines on stderr come in the order of a sequential run, because only
 the demand path prints them. A helper starts at call depth zero, so a
 program that fails only by exceeding the maximum call depth sequentially
 may succeed in parallel. This is listed in
-[Known divergences from Nix 2.34](../reference/divergences.md#parallel-evaluation).
+[Known divergences from Nix 2.36](../reference/divergences.md#parallel-evaluation).
 
 ### Deadlocks
 

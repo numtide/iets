@@ -1,6 +1,6 @@
 //! Locked flakes: `PATH#attr.path` on the command line and
 //! `builtins.getFlake`, evaluated through
-//! Nix 2.34.8's `call-flake.nix` (embedded verbatim) with `fetchTree` for
+//! Nix 2.36.0's `call-flake.nix` (embedded verbatim) with `fetchTree` for
 //! the locked inputs and the root tree copied like Nix copies it. Only a
 //! complete `flake.lock` is accepted, or none for a flake without inputs;
 //! nothing is locked or looked up in a registry. See
@@ -1033,14 +1033,17 @@ fn declared_attrs(ev: &mut Evaluator, decl: &'static AttrsObj) -> EvalResult<Dec
 }
 
 /// A url string as the lock's `original` holds it; a path value or a url
-/// iets cannot parse is not compared.
+/// of a form iets does not support is not compared.
 fn declared_ref(ev: &mut Evaluator, url: Word, require_tree: bool) -> EvalResult<Declared> {
     let Value::String(s) = ev.force(url)?.view() else {
         return Ok(Declared::Unknown);
     };
     let url = String::from_utf8_lossy(s.bytes).into_owned();
-    let Ok(mut p) = flakeref::parse_with_tree(&url, require_tree) else {
-        return Ok(Declared::Unknown);
+    let mut p = match flakeref::parse_with_tree(&url, require_tree) {
+        Ok(p) => p,
+        // Nix refuses the url before it reads the lock
+        Err(e @ Error::Flake(_)) => return Err(eval_error(e, Pos::NONE)),
+        Err(_) => return Ok(Declared::Unknown),
     };
     if !p.dir.is_empty() {
         p.input

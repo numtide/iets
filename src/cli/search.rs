@@ -3,7 +3,9 @@
 //! (docs/reference/commands.md).
 
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::OsString;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::str;
 use std::sync::Arc;
@@ -27,6 +29,18 @@ const NAME: &str = "nix";
 const BOLD: &[u8] = b"\x1b[0;1m";
 const GREEN: &[u8] = b"\x1b[32;1m";
 const NORMAL: &[u8] = b"\x1b[0m";
+
+/// terminal.cc:shouldANSI for standard output, which `nix search` prints its
+/// results to (`Logger::writeStyledToStdout`).
+fn should_ansi() -> bool {
+    let set = |name: &str| env::var_os(name).is_some();
+    if set("NO_COLOR") || set("NOCOLOR") {
+        return false;
+    }
+    set("CLICOLOR_FORCE")
+        || set("FORCE_COLOR")
+        || (io::stdout().is_terminal() && env::var_os("TERM").is_some_and(|t| t != "dumb"))
+}
 
 /// One package: what the index keeps, what the output prints, and what the
 /// regexes match on.
@@ -523,6 +537,11 @@ fn show_results(
     let mut out = Vec::new();
     let mut json: BTreeMap<&[u8], &Entry> = BTreeMap::new();
     let mut results = 0;
+    let ansi = should_ansi();
+    let [bold, green, normal] = match ansi {
+        true => [BOLD, GREEN, NORMAL],
+        false => [&b""[..]; 3],
+    };
     for e in index {
         let Some((paths, descs)) = matched(e, res, exclude, s)? else {
             continue;
@@ -535,20 +554,29 @@ fn show_results(
         if results > 1 {
             out.push(b'\n');
         }
-        out.extend_from_slice(b"* ");
-        out.extend_from_slice(BOLD);
-        out.extend_from_slice(&hilite(&e.path, paths, GREEN, BOLD));
-        out.extend_from_slice(NORMAL);
-        if !e.version.is_empty() {
-            out.extend_from_slice(b" (");
-            out.extend_from_slice(&e.version);
-            out.push(b')');
-        }
-        out.push(b'\n');
-        if !e.desc.is_empty() {
-            out.extend_from_slice(b"  ");
-            out.extend_from_slice(&hilite(&e.desc, descs, GREEN, NORMAL));
+        // search.cc:coutStyled: an escape that does not end stops at the
+        // end of its line
+        let mut put = |line: Vec<u8>| {
+            match ansi {
+                true => out.extend_from_slice(&line),
+                false => out.extend_from_slice(&log::strip_escapes(&line)),
+            }
             out.push(b'\n');
+        };
+        let mut line = b"* ".to_vec();
+        line.extend_from_slice(bold);
+        line.extend_from_slice(&hilite(&e.path, paths, green, bold));
+        line.extend_from_slice(normal);
+        if !e.version.is_empty() {
+            line.extend_from_slice(b" (");
+            line.extend_from_slice(&e.version);
+            line.push(b')');
+        }
+        put(line);
+        if !e.desc.is_empty() {
+            let mut line = b"  ".to_vec();
+            line.extend_from_slice(&hilite(&e.desc, descs, green, normal));
+            put(line);
         }
     }
     if s.json {

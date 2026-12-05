@@ -351,8 +351,10 @@ earlier cell fails, with or without a `tryEval`. Such a build prints
 nothing: the renderer holds a build's lines until the demand path waits for
 it (`Renderer::park`).
 
-`build::realise` opens a connection per concurrent build, up to eight, all
-on one renderer.
+`build::realise` opens up to eight connections, all on one renderer. They
+split `max-jobs` between them: with 16 jobs each takes two builds at a
+time, and with one job there is one connection. What the demand path waits
+for is taken first.
 
 ### Deadlocks
 

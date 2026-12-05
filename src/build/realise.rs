@@ -5,8 +5,11 @@
 //! most once per run, and its verdict, a failure too, is kept.
 //!
 //! The worker protocol is serial per connection, so a post that finds every
-//! thread busy starts another one, up to [`MAX_CONNECTIONS`]. A thread takes
-//! the whole queue as one build op. All connections share one renderer.
+//! thread busy starts another one, up to [`MAX_CONNECTIONS`]. The connections
+//! split `max-jobs` between them: a thread takes that share of the queue as
+//! one build op, so a verdict does not wait for the whole queue, and no
+//! more builds run than the setting allows. All connections share one
+//! renderer.
 //!
 //! A helper fiber can post a build the program never reaches. Its output is
 //! held back until the demand path waits for it (`Claims`).
@@ -19,7 +22,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, Builder as ThreadBuilder};
 use std::{fs, mem, result, slice};
@@ -126,6 +129,10 @@ struct State {
     opening: usize,
     /// Set once the builder refused a connection.
     limit: Option<usize>,
+    /// The wants a thread takes at once, 0 for the whole queue, and the
+    /// most threads, 0 for [`MAX_CONNECTIONS`] ([`split`]).
+    share: usize,
+    most: usize,
     closed: bool,
     /// Why nothing can be built any more.
     dead: Option<String>,
@@ -175,6 +182,9 @@ struct Owner {
     copies: AtomicBool,
     claims: Arc<Claims>,
     closures: Mutex<Closures>,
+    /// `max-jobs`, which the connections split between them ([`split`]).
+    /// 0 until the first opener.
+    jobs: AtomicUsize,
 }
 
 /// The closures pure evaluation may read (`builtins::store_hooks::allowed`).
@@ -293,6 +303,7 @@ impl Realiser {
             copies: AtomicBool::new(false),
             claims: Arc::default(),
             closures: Mutex::default(),
+            jobs: AtomicUsize::new(0),
         }))
     }
 
@@ -376,25 +387,11 @@ impl Realiser {
         if !queued {
             return;
         }
-        let open = s.open.get_or_insert_with(open).clone();
-        // an idle thread takes the whole queue, so one is enough
-        if s.idle == 0 && s.alive < s.limit.unwrap_or(MAX_CONNECTIONS) {
-            let theirs = shared.clone();
-            // not joined: see `Shared::close`
-            match ThreadBuilder::new()
-                .name("realise".into())
-                .spawn(session::bind(move || run(&theirs, &open)))
-            {
-                Ok(_) => s.alive += 1,
-                // a busy thread takes the queue later
-                Err(_) if s.alive > 0 => {}
-                Err(e) => {
-                    s.kill(&format!("cannot start a build thread: {e}"));
-                    shared.done.notify_all();
-                }
-            }
+        s.open.get_or_insert_with(open);
+        if let jobs @ 1.. = self.0.jobs.load(Ordering::Relaxed) {
+            (s.share, s.most) = split(jobs);
         }
-        shared.work.notify_one();
+        staff(shared, s);
     }
 
     /// Posts `drvs` and blocks for their verdicts. Demand path only.
@@ -406,6 +403,13 @@ impl Realiser {
         self.post(drvs, open);
         let shared = &self.0.shared;
         let mut s = shared.lock();
+        // what the evaluation waits for goes before what a helper posted
+        for d in drvs.iter().rev() {
+            if let Some(i) = s.queue.iter().position(|q| q == d) {
+                let w = s.queue.remove(i).expect("in range");
+                s.queue.push_front(w);
+            }
+        }
         loop {
             let all: Option<Vec<Verdict>> = drvs.iter().map(|d| s.drvs.get(d)?.clone()).collect();
             match all {
@@ -418,7 +422,7 @@ impl Realiser {
 
 /// Updates the counters and wakes the waiters however a thread ends.
 struct Leave<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     connected: bool,
     opening: bool,
     /// The batch this thread builds. A panic fails it, and what is queued,
@@ -494,7 +498,8 @@ fn refused(leave: &mut Leave<'_>, batch: Vec<Want>, why: &str) {
     shared.done.notify_all();
 }
 
-/// Waits for work and takes the whole queue. `None` once closed. A thread
+/// Waits for work and takes this thread's share of the queue, and gets a
+/// thread for the rest. `None` once closed. A thread
 /// with no connection counts as opening one under the same lock, so a
 /// refused open elsewhere never sees the pool empty while this one tries.
 fn next_batch(leave: &mut Leave<'_>, opens: bool) -> Option<Vec<Want>> {
@@ -509,7 +514,13 @@ fn next_batch(leave: &mut Leave<'_>, opens: bool) -> Option<Vec<Want>> {
                 s.opening += 1;
                 leave.opening = true;
             }
-            return Some(s.queue.drain(..).collect());
+            let n = match s.share {
+                0 => s.queue.len(),
+                n => n.min(s.queue.len()),
+            };
+            let batch = s.queue.drain(..n).collect();
+            staff(shared, &mut s);
+            return Some(batch);
         }
         s.idle += 1;
         s = shared.work.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -517,7 +528,44 @@ fn next_batch(leave: &mut Leave<'_>, opens: bool) -> Option<Vec<Want>> {
     }
 }
 
-fn run(shared: &Shared, open: &Open) {
+/// How the connections split `jobs` build slots: the wants one takes at
+/// once, and how many connections there are. Each has a `max-jobs` of its
+/// own on the daemon, so together they would run a multiple of the setting.
+fn split(jobs: usize) -> (usize, usize) {
+    let share = jobs.div_ceil(MAX_CONNECTIONS).max(1);
+    (share, jobs.div_ceil(share).max(1))
+}
+
+/// Gets a thread for what is queued: an idle one takes it, else a new one
+/// is started while the builder takes more connections.
+fn staff(shared: &Arc<Shared>, s: &mut State) {
+    let Some(open) = s.open.clone().filter(|_| !s.queue.is_empty()) else {
+        return;
+    };
+    let most = match s.most {
+        0 => MAX_CONNECTIONS,
+        n => n,
+    };
+    if s.idle == 0 && s.alive < s.limit.unwrap_or(most).min(most) {
+        let theirs = shared.clone();
+        // not joined: see `Shared::close`
+        match ThreadBuilder::new()
+            .name("realise".into())
+            .spawn(session::bind(move || run(&theirs, &open)))
+        {
+            Ok(_) => s.alive += 1,
+            // a busy thread takes the queue later
+            Err(_) if s.alive > 0 => {}
+            Err(e) => {
+                s.kill(&format!("cannot start a build thread: {e}"));
+                shared.done.notify_all();
+            }
+        }
+    }
+    shared.work.notify_one();
+}
+
+fn run(shared: &Arc<Shared>, open: &Open) {
     let mut leave = Leave {
         shared,
         connected: false,
@@ -582,6 +630,14 @@ pub fn opener(ev: &Evaluator) -> Open {
     let builder = ev.realise.0.builder.clone();
     let given = ev.realise.0.options.clone();
     let claims = ev.realise.0.claims.clone();
+    // each connection has its own `max-jobs` on the daemon
+    let jobs = match &given {
+        Some(o) => o.max_jobs,
+        None => cfg.max_jobs().unwrap_or(1),
+    };
+    let jobs = usize::try_from(jobs).unwrap_or(usize::MAX);
+    ev.realise.0.jobs.store(jobs, Ordering::Relaxed);
+    let share = split(jobs).0 as u64;
     Arc::new(move || {
         let transport = match &builder {
             Builder::Transport(t) => t.clone(),
@@ -594,6 +650,10 @@ pub fn opener(ev: &Evaluator) -> Open {
                 Some(o) => o.clone(),
                 None => Options::fields(&cfg)?,
             }
+        };
+        let options = Options {
+            max_jobs: options.max_jobs.min(share),
+            ..options
         };
         let reporter = claims.reporter()?;
         let d = Dispatcher::open_with(&transport, &options, Provenance::off(), reporter)?;
@@ -767,6 +827,8 @@ impl Build for Store {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::build::backend::{Backend, Drv};
     use crate::build::render::Mode;
@@ -882,6 +944,71 @@ mod tests {
             }) as Box<dyn Build>)
         });
         (open, starts, go, opened)
+    }
+
+    fn with_share(limit: usize, share: usize) -> Realiser {
+        let r = with_limit(limit);
+        r.0.shared.lock().share = share;
+        r
+    }
+
+    #[rstest]
+    #[case(1, (1, 1))]
+    #[case(4, (1, 4))]
+    #[case(12, (2, 6))]
+    #[case(16, (2, 8))]
+    #[case(64, (8, 8))]
+    fn the_connections_split_the_build_slots(
+        #[case] jobs: usize,
+        #[case] expected: (usize, usize),
+    ) {
+        assert_eq!(split(jobs), expected);
+    }
+
+    /// A thread leaves what is over its share to the others, and to its own
+    /// next turn.
+    #[test]
+    fn a_thread_takes_its_share_of_the_queue() {
+        let (batches, opened) = Default::default();
+        let r = with_share(1, 2);
+        let wants = ["a", "b", "c", "d", "e"].map(drv);
+        r.wait(&wants, || fake(&batches, &opened));
+        let expected: [&[&str]; 3] = [&["a.drv", "b.drv"], &["c.drv", "d.drv"], &["e.drv"]];
+        assert_eq!(*batches.lock().unwrap(), expected);
+    }
+
+    /// The queue over one share starts the next connection without a post.
+    #[test]
+    fn a_queue_over_one_share_opens_another_connection() {
+        let (open, starts, go, opened) = slow(None);
+        let r = with_share(2, 1);
+        r.post(&[drv("a"), drv("b")], || open);
+        let mut started = [starts.recv().unwrap(), starts.recv().unwrap()].concat();
+        started.sort();
+        assert_eq!(started, ["a.drv", "b.drv"]);
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        r.wait(&[drv("a"), drv("b")], || panic!("opened twice"));
+    }
+
+    /// What the evaluation waits for is built before what a helper posted.
+    #[test]
+    fn a_waited_build_goes_before_the_posted_ones() {
+        let (open, starts, go, _) = slow(None);
+        let r = with_share(1, 1);
+        r.post(&[drv("a"), drv("b"), drv("c")], || open);
+        assert_eq!(starts.recv().unwrap(), ["a.drv"]);
+        let other = r.clone();
+        let waiter = thread::spawn(move || other.wait(&[drv("c")], || panic!("opened twice")));
+        while r.0.shared.lock().queue.front() != Some(&drv("c")) {
+            thread::yield_now();
+        }
+        go.send(()).unwrap();
+        assert_eq!(starts.recv().unwrap(), ["c.drv"]);
+        go.send(()).unwrap();
+        assert_eq!(waiter.join().unwrap(), [Verdict::Built]);
+        go.send(()).unwrap();
     }
 
     #[test]

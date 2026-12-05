@@ -13,7 +13,9 @@ use crate::api::{self, EvalArgs, Input, cwd, flake, installable, report};
 use crate::builtins::strings::parse_drv_name_bytes;
 use crate::builtins::text::regex::{self, Prog};
 use crate::cli::classic::nix::{global_flag, nix_settings};
-use crate::cli::classic::{Argv, Common, check_file, eval_config_with, fallback, lookup_file_arg};
+use crate::cli::classic::{
+    Argv, Common, building, check_file, eval_config_with, fallback, lookup_file_arg,
+};
 use crate::cli::{self, help, render};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::parallel::force::{T_ATTRS_WHNF, fanout};
@@ -169,11 +171,11 @@ fn run(mut s: Search, classic: Option<&[String]>) -> i32 {
             None => error::Error::Unsupported(why).report(),
         }
     };
-    let (cfg, _, _) = match nix_settings(&mut s.c, s.file.is_some(), true) {
+    let (cfg, transport, options) = match nix_settings(&mut s.c, s.file.is_some(), true) {
         Ok(t) => t,
         Err(why) => return bail(why),
     };
-    let ec = eval_config_with(&s.c, &cfg, &s.cache);
+    let ec = building(eval_config_with(&s.c, &cfg, &s.cache), &transport, &options);
     // The cache key names the file, so `<nixpkgs>` and a directory become the
     // file an import would read. The lookup has an evaluator of its own: the
     // run builds its evaluator in `go`.

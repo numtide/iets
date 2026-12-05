@@ -239,6 +239,8 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
     // the environment runs here, so its inputs belong in the local store:
     // the `builder` setting does not apply
     let url = url.unwrap_or_else(|| cfg.store());
+    // imports build there too
+    a.builder = Some(url.clone());
     let Some(transport) = Transport::parse(&url) else {
         return CrateError::Usage(
             "print-dev-env needs a Nix daemon: --builder daemon, unix:///path or ssh-ng://host"
@@ -570,6 +572,7 @@ fn dev_env_build(ev: &mut Evaluator, a: EvalArgs, d: &DevEnvArgs) -> Result<DevE
                 aterm: Some(Arc::new(text)),
                 pos: None,
                 attr: None,
+                source: None,
             },
         );
         ev.known.add(

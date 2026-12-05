@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use super::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::builtins::store_hooks;
 use crate::lint::{LintId, coerce};
+use crate::parallel::fanout_list_coerce;
 use crate::runtime::{Cell, Ctx, Taint, Value, ValueType, Word};
 
 impl Evaluator {
@@ -102,6 +103,7 @@ impl Evaluator {
             }
             Value::Attrs(a) => {
                 if let Some(f) = a.get(self.s.to_string) {
+                    self.to_string_calls = self.to_string_calls.wrapping_add(1);
                     let f = self.force_cell(&f.cell)?;
                     let r = self.call1(f, w, pos)?;
                     return self.coerce_string_with(
@@ -145,6 +147,9 @@ impl Evaluator {
             )),
             Value::Null if coerce_more => Ok(Cow::Borrowed(b"")),
             Value::List(l) if coerce_more => {
+                // a helper that walks ahead skips this list while its cell is
+                // being forced here, and would not come back to it
+                fanout_list_coerce(self, l);
                 let mut out: Vec<u8> = Vec::new();
                 let cells = l.cells();
                 for (n, c) in cells.iter().enumerate() {

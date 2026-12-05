@@ -224,14 +224,13 @@ fn user_conf_files_in(env: &Env) -> Vec<PathBuf> {
     files
 }
 
-/// Whether an evaluation may read a derivation output that is already in the
-/// store. Nix refuses that read when `allow-import-from-derivation` is off and
-/// warns with `trace-import-from-derivation`, so both leave it to the real nix.
-pub fn reads_built_outputs(s: &Session) -> bool {
-    s.nix_conf.get().is_none_or(|c| {
-        c.bool("allow-import-from-derivation").ok().flatten() != Some(false)
-            && c.bool("trace-import-from-derivation").ok().flatten() != Some(true)
-    })
+/// `allow-import-from-derivation` and `trace-import-from-derivation`.
+pub fn import_from_derivation(s: &Session) -> (bool, bool) {
+    let get = |name| s.nix_conf.get().and_then(|c| c.bool(name).ok().flatten());
+    (
+        get("allow-import-from-derivation") != Some(false),
+        get("trace-import-from-derivation") == Some(true),
+    )
 }
 
 /// `configuration.cc:BaseSetting<bool>::parse`.

@@ -78,6 +78,10 @@ pub struct EvalArgs {
     /// `--reference-lock-file PATH`: the root flake's lock file, in place of
     /// its own `flake.lock`. It must be complete all the same.
     pub reference_lock_file: Option<String>,
+    /// Build what an import from derivation needs. Off in a library.
+    pub builds: bool,
+    /// `--builder`: where an import from derivation builds.
+    pub builder: Option<String>,
     /// What the lint configuration reads: `IETS_LINT` and the config home.
     pub env: Env,
 }
@@ -107,6 +111,8 @@ impl Default for EvalArgs {
             flake_whole: false,
             pure: None,
             reference_lock_file: None,
+            builds: false,
+            builder: None,
             env: Session::current().env.clone(),
         }
     }
@@ -118,7 +124,8 @@ impl EvalArgs {
     }
 
     /// `base` plus what these arguments set: the lints, the IR cache, the
-    /// search path and `--dump-drvs`. `base` holds the system and `pure-eval`.
+    /// search path, `--dump-drvs` and whether an import from derivation
+    /// builds. `base` holds the system and `pure-eval`.
     /// `cache_dir` goes on `base`'s session.
     pub fn config(&self, base: EvalConfig) -> Result<EvalConfig, Box<Error>> {
         if let Some(d) = &self.cache_dir {
@@ -130,7 +137,9 @@ impl EvalArgs {
             let _entered = base.configured_session().enter();
             self.ir_cache()
         };
-        let c = base.ir_cache(ir_cache).search_path(includes);
+        let c = (base.ir_cache(ir_cache).search_path(includes))
+            .builds(self.builds)
+            .builder(self.builder.clone());
         let Some(dir) = &self.dump_drvs else {
             return Ok(c);
         };
@@ -599,7 +608,8 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
         "require-sigs",
         conf.str("require-sigs").unwrap_or("").as_bytes(),
     );
-    if !config::reads_built_outputs(cfg.configured_session()) {
+    // a non-default setting fails or warns where the default builds silently
+    if config::import_from_derivation(cfg.configured_session()) != (true, false) {
         k.field("built-outputs", b"0");
     }
     if needs_cwd {

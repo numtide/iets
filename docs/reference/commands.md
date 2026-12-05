@@ -95,7 +95,7 @@ section lists.
 | `--lint-root DIR` | report lint sites under `DIR` too |
 | `--lint-scope root\|all` | report sites in the lint roots only, or everywhere |
 | `--lint-absolute-path-literals MODE`, `--lint-short-path-literals MODE`, `--lint-url-literals MODE` | Nix's three lint settings |
-| `--readonly-mode` | holds for `eval`, which writes to no store; one `ignored-flag` warning on a command that writes to the store |
+| `--readonly-mode` | `eval` builds no import from derivation, so it writes to no store: an import whose output is not in the store is an error, as in Nix; one `ignored-flag` warning on a command that writes to the store |
 | `--experimental-features F`, `--extra-experimental-features F` | ignored, as every feature is always on |
 
 `-E` and a `FILE` together are the usage error
@@ -142,11 +142,15 @@ Evaluate and print the value. It takes the shared flags.
   is forced first, `--strict` or not, as `nix eval --json` does.
 - `--raw` turns the value into a string and prints the bytes with no
   quotes and no newline at the end.
+- `--builder URL` sets where an import from derivation builds: `daemon`,
+  `unix:///path`, `ssh-ng://[user@]host` or `grpc://host:port`. The
+  default is the `builder` setting.
 
 Streams and exit codes:
 
 - stdout: the value, with one newline at the end except under `--raw`.
-- stderr: warnings, lint lines, `--timings`.
+- stderr: warnings, lint lines, `--timings`, and the build lines of an
+  import from derivation.
 - Exit: 0, 1 on an evaluation error, 2 on a usage error.
 
 ## `build`
@@ -363,7 +367,9 @@ iets diff [FLAGS] -A X -A Y (-E EXPR | FILE | FLAKEREF)
 ```
 
 Print why two derivations are not the same. Use it instead of `nix-diff`.
-It builds nothing and writes nothing to the store. A derivation that an
+It builds only what an evaluated side imports. The derivations it makes
+to compare are not written to the store. An import build is: with the
+local daemon, its output lands in `/nix/store`. A derivation that an
 evaluation made is read from memory. Any other derivation is read from
 `/nix/store`.
 
@@ -610,10 +616,10 @@ lines have no `stats`.
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
-| `--option k v` | as for `eval` | `allow-import-from-derivation` and `eval-cache` hold on their own: iets never builds during evaluation (`docs/reference/settings.md`) and has no Nix evaluation cache. `restrict-eval`, the other client settings iets has nothing for, and every store setting (substituters) give one `ignored-setting` warning. |
+| `--option k v` | as for `eval` | `allow-import-from-derivation` is applied: an import builds on the `--eval-store`, and is an error with `--no-instantiate`. `eval-cache` holds on its own: iets has no Nix evaluation cache. `restrict-eval`, the other client settings iets has nothing for, and every store setting (substituters) give one `ignored-setting` warning. |
 | `--quiet`, `--verbose`, `--debug` | `--quiet` only | `--quiet` drops the stderr summary. `--verbose` and `--debug` give one `ignored-flag` warning: iets has one log level. |
 | `--log-format F` | accepted | `internal-json`: stderr is Nix's `@nix {...}` records, with a `code` and a `hint` on each error. `raw`, `raw-with-logs`, `bar`, `bar-with-logs`: plain lines. |
-| `--max-jobs N` | holds | It limits the builds of an import from derivation, and iets never builds during evaluation. |
+| `--max-jobs N` | identical | It limits the builds of an import from derivation. `0` refuses them. |
 | `--provenance` | iets only | Adds a `pos` key to each job: the `file:line:col` of the derivation, mapped back to your local tree (`docs/explanation/provenance.md`). nix-eval-jobs 2.35 has no such key, so the flag is off by default. |
 | `--reference-lock-file PATH` | supported, no merging | The root flake's lock is read from `PATH` instead of `DIR/flake.lock`. Nix locks the flake again, starting from `PATH`; iets takes `PATH` as the lock, so it must be complete for the inputs `flake.nix` declares. Nothing is written either way. |
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |

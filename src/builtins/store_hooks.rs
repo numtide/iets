@@ -24,6 +24,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
+use std::mem;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
@@ -38,6 +39,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
 use crate::source::scm;
 use crate::store::hash::{HashAlgo, Hasher};
+use crate::store::locate::references_in;
 use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
@@ -49,19 +51,37 @@ use crate::treestore::{self, StoredTree};
 /// (`"${./x}"`, `builtins.path`, the flake root, a `path:` input) reads the
 /// local tree instead, and a path under a fetched input reads that input's
 /// spool. The content is the same by construction: the store path is the NAR
-/// hash of exactly those bytes. `None` when `path` is under no such store
-/// path.
+/// hash of exactly those bytes. A copied output reads its copy
+/// (`crate::build::outputs`). `None` for any other path.
 pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
+    let (at, copied) = locate_in(ev, path)?;
+    // follow the links above the entry, which can lead out of the copy and
+    // which no kernel follows for us
+    if copied
+        && let Ok(to) = resolve_links(ev, path, Follow::Ancestors, Pos::NONE)
+        && to != path
+    {
+        return Some(locate_in(ev, &to).map_or_else(|| fs_path(&to), |(at, _)| at));
+    }
+    Some(at)
+}
+
+/// [`locate`] without following links, and whether the path is under a
+/// copied output.
+fn locate_in(ev: &Evaluator, path: &[u8]) -> Option<(SrcPath, bool)> {
     let (base, sub) = split_store_path(path)?;
     let sub = sub.strip_prefix(b"/").unwrap_or(sub);
     let base = from_utf8(base).ok()?;
     let sp = StorePath::from_base_name(base).ok()?;
-    let at = match ev.known.origin(&sp) {
-        Some(o) => o.at,
-        None if base.ends_with(".drv") => SrcPath {
-            src: Src::Mem(ev.drv.aterm(&sp)?),
-            rel: Vec::new(),
-        },
+    let (at, copied) = match ev.known.at(&sp) {
+        Some(at) => at,
+        None if base.ends_with(".drv") => (
+            SrcPath {
+                src: Src::Mem(ev.drv.aterm(&sp)?),
+                rel: Vec::new(),
+            },
+            false,
+        ),
         None => return None,
     };
     // a vanished entry falls back to the store, which a build has usually filled by then
@@ -70,7 +90,7 @@ pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
     {
         return None;
     }
-    Some(at.join(sub))
+    Some((at.join(sub), copied))
 }
 
 /// [`locate`], else `path` itself on the real file system.
@@ -86,7 +106,35 @@ pub fn resolve(ev: &Evaluator, path: &[u8]) -> SrcPath {
 /// derivation depends on where the checkout is, and `impure-path-in-drv`
 /// reports it (docs/explanation/flakes-and-sources.md).
 pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
-    !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path)
+    !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path) || allow_closures(ev, path)
+}
+
+/// primops.cc:realiseContext's `allowClosure`, done lazily: most imports
+/// stay inside their output. Allows the closures of the realised outputs
+/// and says whether `path` is among them. Readers wait for a running walk.
+#[cold]
+fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
+    let mut closures = ev.realise.closures();
+    let mut todo = mem::take(&mut closures.pending);
+    while let Some(p) = todo.pop() {
+        if !closures.walked.insert(p.clone()) {
+            continue;
+        }
+        // a copied output's references are the builder's, kept with the copy
+        let refs = match ev.known.pulled(&p) {
+            Some(pulled) => pulled.references.clone(),
+            None => references_in(&p, ev.session()),
+        };
+        for r in refs {
+            ev.known.add_on_disk(r.clone());
+            // one on the builder only is walked once a read copies it,
+            // which marks it realised (`paths::pull_path`)
+            if ev.known.pulled(&r).is_some() || fs::symlink_metadata(r.on_disk()).is_ok() {
+                todo.push(r);
+            }
+        }
+    }
+    ev.known.under(path).is_some()
 }
 
 /// [`allowed`] for the path a read of `path` reaches: a path in the project
@@ -168,8 +216,9 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
         if !allowed(ev, &res) {
             continue;
         }
-        let target = match locate(ev, &res) {
-            Some(at) => at.read_link(),
+        // the links above the last component are resolved already
+        let target = match locate_in(ev, &res) {
+            Some((at, _)) => at.read_link(),
             None if ev.pure() => ev.trace().read_link(&res).map_err(|e| {
                 Error::boxed(
                     ErrorKind::Io,

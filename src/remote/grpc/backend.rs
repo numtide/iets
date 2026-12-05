@@ -12,8 +12,9 @@
 //! Outputs land in the farm's binary cache, not in a local store, so an
 //! out-link needs them registered locally first (docs/reference/builders.md).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -95,7 +96,9 @@ fn build_batch(
         .map(|j| {
             drvs.get_key_value(&j.drv)
                 .map(|(k, _)| (k, j.outputs.as_slice()))
-                .ok_or_else(|| Error::Plan(format!("'{}' is not in the batch's closure", j.drv)))
+                .ok_or_else(|| {
+                    Error::Plan(format!("'{}' is not in the batch's closure", j.drv)).local()
+                })
         })
         .collect::<Result<Vec<_>>>()?;
     let needs = missing_drvs(drvs, &roots, &mut |names| {
@@ -108,9 +111,11 @@ fn build_batch(
         if !needs.contains(drv_path) {
             continue;
         }
+        // nothing was sent yet
         let srcs = basic_input_srcs(drv_path, drv, &|dep, output| {
             build::output_path(drvs, dep, output)
-        })?;
+        })
+        .map_err(Error::local)?;
         index.insert(drv_path, jobs.len());
         jobs.push(build::Job::new(drv_path.clone(), drv.clone(), srcs, limits));
     }
@@ -327,9 +332,11 @@ impl Backend for Grpc {
         batch: &Batch<'_>,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<HashMap<String, Status>> {
-        // The client walks the closure, so it needs all of it.
-        let drvs = (batch.drvs)(true)?;
-        self.drvs.extend(build::drv_table(&drvs)?);
+        // The client walks the closure, so it needs all of it. Read on this
+        // machine, before the farm is asked anything.
+        let drvs = (batch.drvs)(true).map_err(Error::local)?;
+        self.drvs
+            .extend(build::drv_table(&drvs).map_err(Error::local)?);
 
         let t0 = Instant::now();
         let r = build_batch(
@@ -379,6 +386,17 @@ impl Backend for Grpc {
         self.t.common.fetch += t0.elapsed();
         self.t.common.fetched += 1;
         Ok(())
+    }
+
+    fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        let path = StorePath::parse(store_path)?;
+        let infos = build::query_path_infos(&mut self.c, slice::from_ref(&path), &mut self.t)?;
+        let info = (infos.get(&path))
+            .ok_or_else(|| Error::Store(format!("the builder has no '{store_path}'")).local())?;
+        // an answer, so the connection is still good
+        (info.references.iter())
+            .map(|r| StorePath::parse(r).map_err(|e| Error::from(e).local()))
+            .collect()
     }
 
     fn add_root(&mut self, store_path: &str, link: &Path) -> Result<()> {

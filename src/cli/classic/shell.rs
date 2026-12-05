@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::thread;
 use std::{env, fs, slice};
 
-use super::{Argv, Common, common_flag, eval_config, fallback, lookup_file_arg, shell_settings};
+use super::{
+    Argv, Common, building, common_flag, eval_config, fallback, lookup_file_arg, shell_settings,
+};
 use crate::api::build::Root;
 use crate::api::{build as apibuild, installable};
 use crate::build::backend::Worker;
@@ -164,7 +166,7 @@ pub fn main(argv: &[String]) -> i32 {
     unsafe {
         env::set_var("IN_NIX_SHELL", if s.pure { "pure" } else { "impure" });
     }
-    let ec = eval_config(&s.c, &cfg);
+    let ec = building(eval_config(&s.c, &cfg), &transport, &options);
     let s = Arc::new(s);
     let run = Arc::clone(&s);
     let cores = match cfg.cores() {

@@ -428,18 +428,29 @@ the revision without the real nix.
 
 ## Import from derivation
 
-iets never builds during evaluation. Reading a path whose string context
-names a derivation output (`import`, `readFile`, `pathExists` and the other
-builtins that read a file) fails when the output is not in the store. Nix
-builds the derivation first, unless `allow-import-from-derivation` is off.
-In classic mode iets falls back to the real nix, which applies that
-setting (`docs/reference/settings.md`). An output that is already in the
-store is read, as Nix reads it, and the `ifd-local-output` lint warns:
-another machine can give another result. Only an output whose path is known
-without a build counts, not a floating content-addressed one or one of a
-dynamic derivation. With `--no-tracing-cache`, iets does not keep the text
-of a `.drv` it made, so the output of such a derivation counts as missing
-unless the `.drv` is in the store. You can still `import` a `.drv` file.
+iets builds what an import needs and gets the same value as Nix. It
+differs in these cases:
+
+- A floating content-addressed or dynamic derivation is an error: iets
+  needs the output path before the build.
+- iets builds through a Nix daemon or a remote builder. With neither, an
+  import whose output is missing from the store fails, where Nix builds it
+  itself.
+- With more than one worker, iets starts the builds of several imports at
+  the same time, before the evaluation reaches them. If the evaluation
+  then fails, iets may have started a build that Nix would have skipped.
+  iets hides the output of such a build
+  (`docs/explanation/evaluation.md`).
+- With an `ssh-ng://` or `grpc://` builder, iets copies the output to
+  its cache (`~/.cache/iets/outputs` by default) and reads it there, where
+  Nix copies it into the local store (`docs/explanation/caching.md`). An
+  error about a file in the output shows its path in that directory.
+
+You can always `import` a `.drv` file.
+
+Observe it: `iets eval -E 'import (derivation { name = "x.nix"; system =
+builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo 42 > $out"
+]; })' --impure` prints `42` after it built `x.nix.drv`.
 
 ## An all-digit name in an `eval-jobs` attribute path
 
@@ -742,8 +753,6 @@ Class 1 covers these flags:
 | `--indirect`, `--add-drv-link` | Nix does nothing with them either (`nix-build.cc`: "obsolete"; `nix-instantiate.cc`: an empty statement). |
 | `--no-gc-warning` on `nix-build`, `nix-shell` | Only `nix-instantiate` prints that warning. `nix-instantiate` implements the flag. |
 | `--no-location` | It changes `--xml` output only, and `--xml` falls back. |
-| `--readonly-mode` on `iets eval` | `iets eval` writes to no store. |
-| `-j`, `--cores`, `-k`, `-K` on `nix eval`, `nix-instantiate`, `nix derivation show`, `eval-jobs` | These commands build nothing: iets never builds during evaluation. The building commands send the four values to the daemon. |
 | `--experimental-features`, `--extra-experimental-features` | Every feature is always on (see "Experimental-feature builtins"). |
 | `--show-trace`, `--log-format bar` | iets always prints the full trace, and renders builds its own way; `docs/reference/classic.md` lists both. |
 
@@ -751,6 +760,12 @@ These flags are not ignored:
 
 - `nix develop -j N`, `--cores N`, `-k` reach the daemon that builds the
   shell.
+- `-j`, `--cores`, `-k`, `-K` on `nix eval`, `nix-instantiate`,
+  `nix derivation show` and `eval-jobs` reach the daemon that builds their
+  imports. `eval-jobs --no-instantiate` and read-only
+  `nix-instantiate --eval` build nothing.
+- `--readonly-mode` on `iets eval` turns off import builds, so it writes to
+  no store.
 - `nix-instantiate --store URL` falls back when `URL` names another
   daemon; `--eval` does not need a store and stays.
 

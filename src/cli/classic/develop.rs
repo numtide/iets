@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{Argv, Common, eval_config, fallback, nix};
+use super::{Argv, Common, building, eval_config, fallback, nix};
 use crate::cli::devenv::{self, DevEnv};
 use crate::cli::{self, Input, parse_eval_args};
 use crate::devenv::{escape_shell_arg_always as esc, make_rc_script};
@@ -84,7 +84,7 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&d.c, &cfg);
+    let ec = building(eval_config(&d.c, &cfg), &transport, &options);
     let mut a = parse_eval_args(&[]);
     a.includes = d.c.flags.includes.clone();
     a.pure = d.c.flags.pure;

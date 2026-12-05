@@ -33,6 +33,7 @@ fn daemon_socket_follows_nix_state_dir(bin: Iets) {
     ] {
         let o = bin
             .cmd()
+            .env_remove("NIX_DAEMON_SOCKET_PATH")
             .env("NIX_STATE_DIR", "/nonexistent/state")
             .args(args)
             .output()

@@ -195,7 +195,7 @@ Flags: `--json`, `--raw`, `--expr E`, `-f`/`--file FILE`, `--impure`,
 `--extra-experimental-features`, `--accept-flake-config`, `--flake-registry`,
 `-L`/`--print-build-logs`.
 
-- `-L` has no effect: an evaluation that would build falls back.
+- `-L` has no effect: the log of an import's build is always shown.
 - A search path entry that is a URL (`flake:nixpkgs`, `channel:nixos-unstable`,
   `https://…`) is split as Nix splits it, and `<name>` falls back when it
   reaches that entry: iets fetches no search path entry.
@@ -466,9 +466,11 @@ A name falls back in these cases:
      and local SCM sources outside the native allow list also fall back.
    - a flake reference iets does not parse (`hg+…`, an IP-literal host; `docs/reference/divergences.md`);
    - `getContext` on the output of a dynamic derivation;
-   - import from derivation: `import`, `scopedImport`, `readFile`,
+   - import from derivation (`import`, `scopedImport`, `readFile`,
      `readDir`, `pathExists`, `readFileType` or `hashFile` on a derivation
-     output that is not in the store;
+     output that is not in the store), where iets cannot build it:
+     read-only `nix-instantiate --eval`, an output path that is not known
+     before the build, or a builder that cannot be reached;
    - a second copy of a `toFile` text or `.drv`;
    - a read of a `.drv` this run made under `--no-tracing-cache`;
    - a flake that declares inputs and whose `flake.lock` is missing or

@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use std::{ptr, thread};
 
+use crate::build::realise::Want;
 use crate::eval::Evaluator;
 use crate::session::Session;
 
 pub use force::{
-    defer, fanout_attrs_coerce, fanout_list, fanout_list_coerce, force_deep, force_thunk,
-    import_thunk, journal,
+    await_build, defer, fanout_attrs_coerce, fanout_attrs_json, fanout_list, fanout_list_coerce,
+    fanout_list_json, force_deep, force_thunk, import_thunk, journal, resubmit, wake_helpers,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -40,6 +41,16 @@ pub struct Ctx {
     /// The effects of the thunks this helper is forcing, innermost last.
     pub fx: force::Log,
     pub slot: *mut sched::Slot,
+    /// This fiber computes only what the sequential run computes too: the
+    /// demand path, or a helper on a fan-out from a certain fiber whose
+    /// consumer forces every cell. Only a certain fiber starts a build.
+    pub certain: bool,
+    /// The helper gave up a cell for a build it posted. Cleared at the next
+    /// cell (`force::resume`).
+    pub pending: bool,
+    /// The builds this task gave cells up for: it runs again when they
+    /// are built (`Realiser::retry`).
+    pub awaited: Vec<Want>,
 }
 
 impl Default for Ctx {
@@ -54,6 +65,9 @@ impl Default for Ctx {
             frames: 0,
             fx: force::Log::default(),
             slot: ptr::null_mut(),
+            certain: true,
+            pending: false,
+            awaited: Vec::new(),
         }
     }
 }

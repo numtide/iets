@@ -65,6 +65,9 @@ Evaluate an expression, a file or a locked flake and print the value.
   --json                print the value as JSON
   --raw                 print a string as it is, without quotes or newline
   --dump-drvs DIR       write the ATerm of each derivation to DIR
+  --builder URL         where an import from derivation builds: daemon,
+                        unix:///path, ssh-ng://[user@]host or
+                        grpc://host:port (default: the builder setting)
   --lint NAME=LEVEL     set a lint to off, warn or error
   --lint-root DIR       report lint sites under DIR too
   --lint-scope root|all  report sites in the lint roots only, or everywhere

@@ -19,6 +19,8 @@ use std::{fs, io, mem};
 
 pub use error::{Error, ErrorKind, EvalResult, Pos};
 
+use crate::build::outputs::Pulled;
+use crate::build::realise::{self, Realiser};
 use crate::builtins::derivation::DrvState;
 use crate::builtins::{self, store_hooks};
 use crate::compile::cache::{self, IrCache};
@@ -32,6 +34,7 @@ use crate::lint::coerce::{or_non_attrs, read_through_copy};
 use crate::lint::{self, Diag, Lints, purity};
 use crate::parallel::shared::{ArenaUse, Counts, Files, SharedMap, SymWords, Totals};
 use crate::profile::{self, Stack};
+use crate::remote::worker::{Options, Transport};
 use crate::runtime::arena::{self, STAT_NAMES, Stat};
 #[cfg(feature = "stats2")]
 use crate::runtime::census;
@@ -335,6 +338,9 @@ pub struct Evaluator {
     /// `(prefix, path)` entries, `-I` first then `NIX_PATH`.
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     pub call_depth: u32,
+    /// `__toString` calls this fiber made coercing a value, for
+    /// `derivationStrict` to tell which attributes ran one.
+    pub to_string_calls: u32,
     /// `MAX_CALL_DEPTH`, or 0 in a profiled run: the call path's one
     /// compare picks the profiled copy.
     call_limit: u32,
@@ -374,6 +380,8 @@ pub struct Evaluator {
     /// The warnings emitted so far.
     pub lints: Lints,
     pub drv: DrvState,
+    /// Import-from-derivation builds.
+    pub realise: Realiser,
     pub par: parallel::Ctx,
     /// This fiber's shadow stack for the sampled profile.
     prof: Stack,
@@ -448,6 +456,9 @@ pub struct Known {
     pub root: bool,
     /// From `builtins.fetchClosure`: a build sends it to a store that lacks it.
     pub fetched: Option<Arc<Fetched>>,
+    /// A realised output read from the outputs cache. Not an origin: the
+    /// builder has it, so no upload ships it.
+    pub pulled: Option<Arc<Pulled>>,
 }
 
 impl SharedMap<StorePath, Known> {
@@ -455,12 +466,32 @@ impl SharedMap<StorePath, Known> {
         self.lock().get(p)?.origin.clone()
     }
 
+    /// Where a read under `p` goes instead of the store. The flag is true for
+    /// a copied output.
+    pub fn at(&self, p: &StorePath) -> Option<(SrcPath, bool)> {
+        let t = self.lock();
+        let k = t.get(p)?;
+        match (&k.origin, &k.pulled) {
+            (Some(o), _) => Some((o.at.clone(), false)),
+            (None, Some(p)) => Some((SrcPath::fs(p.root.clone(), None), true)),
+            (None, None) => None,
+        }
+    }
+
+    /// The copy reads under `p` go to.
+    pub fn pulled(&self, p: &StorePath) -> Option<Arc<Pulled>> {
+        self.lock().get(p)?.pulled.clone()
+    }
+
+    pub fn add_pulled(&self, p: StorePath, pulled: Arc<Pulled>) {
+        self.lock().entry(p).or_default().pulled = Some(pulled);
+    }
+
     pub fn add(&self, p: StorePath, o: SourceOrigin) {
         self.lock().entry(p).or_default().origin = Some(o);
     }
 
-    /// A path that is simply on disk, such as a realised derivation output:
-    /// pure evaluation may read it (primops.cc:realiseContext's `allowPath`).
+    /// A path that is simply on disk: pure evaluation may read it.
     pub fn add_on_disk(&self, p: StorePath) {
         self.lock().entry(p).or_default();
     }
@@ -581,10 +612,14 @@ pub struct EvalConfig {
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
     keep_aterm: bool,
+    drv_source: bool,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
     trace: bool,
     trace_store: Option<store::Store>,
+    builds: bool,
+    builder: realise::Builder,
+    builder_options: Option<Options>,
 }
 
 impl Default for EvalConfig {
@@ -599,10 +634,14 @@ impl Default for EvalConfig {
             lints: Default::default(),
             ir_cache: None,
             keep_aterm: true,
+            drv_source: false,
             keep_site: true,
             dump_dir: None,
             trace: false,
             trace_store: None,
+            builds: false,
+            builder: realise::Builder::Configured,
+            builder_options: None,
         }
     }
 }
@@ -691,11 +730,47 @@ impl EvalConfig {
         self
     }
 
+    /// Build what an import from derivation needs (`build::realise`). Off,
+    /// only an output already in the store is read.
+    pub fn builds(mut self, on: bool) -> EvalConfig {
+        self.builds = on;
+        self
+    }
+
+    /// `--builder`. `None` falls back to the `builder` setting, then to
+    /// nix.conf's `store`.
+    pub fn builder(mut self, url: Option<String>) -> EvalConfig {
+        self.builder = url.map_or(realise::Builder::Configured, realise::Builder::Url);
+        self
+    }
+
+    /// The command's own store as the builder, with every parameter of its
+    /// URL.
+    pub fn builder_transport(mut self, transport: Transport) -> EvalConfig {
+        self.builder = realise::Builder::Transport(transport);
+        self
+    }
+
+    /// The command's `SetOptions`, so an import builds with the same
+    /// settings as its roots. `None` takes them from nix.conf.
+    pub fn builder_options(mut self, options: Option<Options>) -> EvalConfig {
+        self.builder_options = options;
+        self
+    }
+
     /// Keep the ATerm text of every derivation for instantiation, the
     /// cache, `--dump-drvs` and `build`. Off for runs that only print
     /// paths: 331 MB on the outpaths chunk (docs/explanation/evaluation.md).
     pub fn keep_aterm(mut self, keep: bool) -> EvalConfig {
         self.keep_aterm = keep;
+        self
+    }
+
+    /// Without `keep_aterm`: keep what each derivation was made of, so an
+    /// import from derivation can render the ATerms it uploads
+    /// (`builtins::derivation::materialize`).
+    pub fn keep_drv_source(mut self, keep: bool) -> EvalConfig {
+        self.drv_source = keep;
         self
     }
 
@@ -795,6 +870,7 @@ impl EvalConfig {
                 self.search_path
             },
             call_depth: 0,
+            to_string_calls: 0,
             call_limit: if self.session.profile.on() {
                 0
             } else {
@@ -819,7 +895,13 @@ impl EvalConfig {
             lint_enabled: self.lints.enabled_anywhere(),
             lint_config: self.lints,
             lints: Default::default(),
-            drv: DrvState::new(self.keep_aterm, self.keep_site, self.dump_dir),
+            drv: DrvState::new(
+                self.keep_aterm,
+                self.keep_site,
+                self.dump_dir,
+                self.drv_source,
+            ),
+            realise: Realiser::new(self.builds, self.builder, self.builder_options),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {
@@ -915,6 +997,16 @@ impl Evaluator {
     #[inline]
     pub fn trace(&self) -> &Trace {
         &self.trace
+    }
+
+    /// Runs `f` with no lint and no read set: work the run did once already.
+    pub(crate) fn muted<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let lints = mem::replace(&mut self.lint_enabled, 0);
+        let trace = mem::take(&mut self.trace);
+        let r = f(self);
+        self.lint_enabled = lints;
+        self.trace = trace;
+        r
     }
 
     #[inline]

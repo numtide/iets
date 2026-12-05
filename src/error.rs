@@ -34,6 +34,9 @@ pub enum Error {
     Config(String),
     /// Another error and the fix for it, which the record shows as `hint`.
     Hint(Box<Error>, String),
+    /// An error that leaves the builder connection good: it happened
+    /// before the builder was asked, or it is the builder's answer.
+    Local(Box<Error>),
 }
 
 pub type Result<T> = result::Result<T, Error>;
@@ -68,7 +71,7 @@ impl Error {
             Error::Eval(e) => e.kind.code(),
             Error::Usage(_) => "usage",
             Error::Config(_) => "config",
-            Error::Hint(e, _) => e.code(),
+            Error::Hint(e, _) | Error::Local(e) => e.code(),
         }
     }
 
@@ -76,12 +79,26 @@ impl Error {
         let hint = match self {
             Error::Eval(e) => e.hint.clone(),
             Error::Hint(_, h) => Some(h.clone()),
+            Error::Local(e) => return e.to_report(),
             _ => None,
         };
         log::Report {
             hint,
             ..log::Report::new(self.code(), self.to_string())
         }
+    }
+
+    /// [`Error::Local`] of `self`.
+    pub fn local(self) -> Error {
+        match self {
+            Error::Local(_) => self,
+            e => Error::Local(Box::new(e)),
+        }
+    }
+
+    /// Whether the connection to the builder is still good after this.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Error::Local(_))
     }
 
     /// `error: MSG` on stderr, or its record; returns the exit code.
@@ -104,7 +121,7 @@ impl fmt::Display for Error {
             | Error::Usage(m)
             | Error::Config(m) => f.write_str(m),
             Error::Eval(e) => f.write_str(&e.msg),
-            Error::Hint(e, _) => e.fmt(f),
+            Error::Hint(e, _) | Error::Local(e) => e.fmt(f),
         }
     }
 }
@@ -113,6 +130,7 @@ impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Error::Io { source, .. } => Some(source),
+            Error::Local(e) => e.source(),
             _ => None,
         }
     }

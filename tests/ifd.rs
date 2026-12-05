@@ -1,5 +1,6 @@
 //! A read of a derivation output that is already in the store, under a
-//! store directory of the test's own.
+//! store directory of the test's own, with no daemon. tests/e2e_ifd.rs has
+//! the builds.
 
 mod hermetic;
 
@@ -24,8 +25,6 @@ fn store_dir(dir: &Path) -> String {
     }
 }
 
-/// With the tracing cache on: only a run with a cache keeps the text of the
-/// `.drv` that gives the output path.
 fn iets(bin: &Iets, dir: &Path, args: &[&str]) -> Output {
     bin.cmd()
         .args(args)
@@ -47,7 +46,7 @@ fn fails_unbuilt(o: &Output) {
 }
 
 #[rstest]
-fn an_output_in_the_store_is_read_with_a_warning(bin: Iets) {
+fn an_output_in_the_store_is_read(bin: Iets) {
     let d = tempdir().unwrap();
     let dir = d.path();
     fs::create_dir(dir.join("store")).unwrap();
@@ -69,37 +68,41 @@ fn an_output_in_the_store_is_read_with_a_warning(bin: Iets) {
 
     let file = dir.join("store").join(out.rsplit('/').next().unwrap());
     fs::write(&file, "\"hello\"\n").unwrap();
-    let warning = format!("warning: [ifd-local-output] import from derivation: '{out}'");
     for _ in 0..2 {
         let o = iets(&bin, dir, &["eval", "read.nix"]);
         let err = text(&o.stderr);
         assert!(o.status.success(), "{err}");
         assert_eq!(text(&o.stdout).trim_end(), "\"hello\"");
-        assert!(err.contains(&warning), "{err}");
+        assert!(!err.contains("warning"), "{err}");
     }
 
-    fails_unbuilt(&iets(
-        &bin,
-        dir,
-        &[
-            "eval",
-            "--option",
-            "allow-import-from-derivation",
-            "false",
-            "read.nix",
-        ],
-    ));
-
+    let off = ["--option", "allow-import-from-derivation", "false"];
     let o = iets(
         &bin,
         dir,
-        &["eval", "--lint", "ifd-local-output=error", "read.nix"],
+        &[&["eval"], off.as_slice(), &["read.nix"]].concat(),
     );
     let err = text(&o.stderr);
-    assert!(err.starts_with("error: [ifd-local-output]"), "{err}");
+    assert!(!o.status.success(), "{err}");
+    assert!(
+        err.contains("because the option 'allow-import-from-derivation' is disabled"),
+        "{err}"
+    );
 
+    // a hit needs no output
     fs::remove_file(&file).unwrap();
-    fails_unbuilt(&iets(&bin, dir, &["eval", "read.nix"]));
+    let o = iets(&bin, dir, &["eval", "read.nix"]);
+    assert_eq!(
+        text(&o.stdout).trim_end(),
+        "\"hello\"",
+        "{}",
+        text(&o.stderr)
+    );
+    fails_unbuilt(&iets(
+        &bin,
+        dir,
+        &["eval", "--no-tracing-cache", "read.nix"],
+    ));
 }
 
 #[rstest]

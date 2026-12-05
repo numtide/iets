@@ -165,6 +165,7 @@ pub fn drv_info(path: &StorePath, text: Vec<u8>) -> Result<DrvInfo> {
         aterm: Some(Arc::new(text)),
         pos: None,
         attr: None,
+        source: None,
     })
 }
 

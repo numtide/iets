@@ -478,6 +478,7 @@ fn print_json_inner(
         }
         Value::Attrs(a) => {
             if let Some(f) = a.get(ev.s.to_string) {
+                ev.to_string_calls = ev.to_string_calls.wrapping_add(1);
                 let f = ev.force_cell(&f.cell)?;
                 let r = ev.call1(f, w, pos)?;
                 let mut c2 = Vec::new();
@@ -489,7 +490,7 @@ fn print_json_inner(
                 return print_json(ev, o.cell.get(), out, ctx, strict, o.pos);
             }
             if strict {
-                parallel::fanout_attrs_coerce(ev, a); // parallel
+                parallel::fanout_attrs_json(ev, a); // parallel
             }
             out.push(b'{');
             let mut first = true;
@@ -515,7 +516,7 @@ fn print_json_inner(
         }
         Value::List(l) => {
             if strict {
-                parallel::fanout_list_coerce(ev, l); // parallel
+                parallel::fanout_list_json(ev, l); // parallel
             }
             out.push(b'[');
             for (i, c) in l.cells().iter().enumerate() {

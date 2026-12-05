@@ -238,6 +238,13 @@ pub fn eval_config_with(c: &Common, cfg: &Config, cache: &EvalArgs) -> EvalConfi
         .lint_root(&entry)
 }
 
+/// `ec` that builds imports on `transport` with the command's own `options`.
+pub fn building(ec: EvalConfig, transport: &Transport, options: &Options) -> EvalConfig {
+    ec.builds(true)
+        .builder_transport(transport.clone())
+        .builder_options(Some(options.clone()))
+}
+
 /// Nix reads `--file -` from stdin. Delegate before looking up a cached result.
 pub(super) fn check_file(file: Option<&str>) -> Result<(), String> {
     if file == Some("-") {
@@ -275,6 +282,27 @@ mod tests {
         let all: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         let mut a = Argv { all: &all, i: 0 };
         nix::global_flag(&mut Common::default(), &mut a, &all[0])
+    }
+
+    /// An import builds on the command's store as its URL says, not on the
+    /// display name, which drops the SSH parameters.
+    #[test]
+    fn an_import_builds_on_the_whole_store_url() {
+        let url =
+            "ssh-ng://u@host:2222?remote-program=/opt/nix/bin/nix-daemon&ssh-key=/k&compress=true";
+        let t = transport_of(url, config::DEFAULT_SYSTEM).unwrap();
+        assert!(matches!(
+            &t,
+            Transport::Ssh {
+                port: Some(2222),
+                key: Some(_),
+                compress: true,
+                ..
+            }
+        ));
+        let ev = building(EvalConfig::new(), &t, &Options::default()).build();
+        let builder = format!("{:?}", ev.realise.builder());
+        assert_eq!(builder, format!("Transport({t:?})"));
     }
 
     #[test]

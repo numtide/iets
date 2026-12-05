@@ -290,9 +290,8 @@ fn fallbacks() {
         .output()
         .unwrap();
     c.check(
-        "iets eval refuses import from derivation",
-        o.status.code() == Some(3)
-            && stderr(&o).contains("import from derivation is not supported"),
+        "iets eval builds an import from derivation",
+        o.status.success() && stdout(&o) == "42",
         stderr(&o),
     );
 

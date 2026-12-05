@@ -20,13 +20,16 @@ pub mod event;
 pub mod executor;
 pub mod fanout;
 pub mod fixhash;
+pub mod outputs;
+pub mod realise;
 pub mod render;
 pub mod upload;
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,6 +89,8 @@ pub struct Outcome {
     pub success: bool,
     pub skipped: bool,
     pub reason: Option<String>,
+    /// The store's full failure message. `reason` is its first line.
+    pub message: Option<String>,
     pub log_tail: Vec<String>,
     /// Output name to store path, for the targets that built.
     pub outputs: BTreeMap<String, String>,
@@ -95,7 +100,7 @@ pub struct Outcome {
 
 /// The heartbeat thread: pokes the renderer so a CI log shows liveness and
 /// a stalled build gets escalated even while the client sits in a read.
-struct Heartbeat {
+pub(crate) struct Heartbeat {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -141,6 +146,10 @@ pub struct Reporter {
     live: Option<Arc<Session>>,
     /// Per drv: when the build started and how long it ran.
     timing: HashMap<String, (Instant, Option<Duration>)>,
+    /// The derivations of this reporter's running op.
+    op: Vec<String>,
+    /// Made by [`Reporter::share`]: does not finish the renderer.
+    shared: bool,
 }
 
 impl Reporter {
@@ -161,7 +170,55 @@ impl Reporter {
             render: Arc::new(Mutex::new(render)),
             live,
             timing: HashMap::new(),
+            op: Vec::new(),
+            shared: false,
         }
+    }
+
+    /// Another reporter on the same renderer, for another connection. The
+    /// original must outlive it.
+    pub fn share(&self) -> Reporter {
+        Reporter {
+            render: self.render.clone(),
+            live: None,
+            timing: HashMap::new(),
+            op: Vec::new(),
+            shared: true,
+        }
+    }
+
+    /// Holds back what the builds of `drvs` print (`Renderer::park`).
+    pub fn park(&self, drvs: impl IntoIterator<Item = String>) {
+        self.render.lock().unwrap().park(drvs);
+    }
+
+    /// Lets the build of `drv` print (`Renderer::claim`).
+    pub fn claim(&self, drv: &str) {
+        let calls = self.render.lock().unwrap().claim(drv);
+        for f in calls {
+            f();
+        }
+    }
+
+    /// Finishes the renderer and stops it printing: what is still running
+    /// is a build nobody waits for (`Renderer::seal`).
+    pub fn seal(&self) {
+        let mut r = self.render.lock().unwrap_or_else(|e| e.into_inner());
+        r.finish();
+        r.seal();
+    }
+
+    /// Runs `report` with the output of `drv`, once it may print.
+    fn defer(&self, drv: &str, report: render::Deferred) {
+        let now = self.render.lock().unwrap().defer(drv, report);
+        if let Some(f) = now {
+            f();
+        }
+    }
+
+    /// One per renderer: a dispatcher over a shared reporter starts none.
+    pub(crate) fn heartbeat(&self) -> Heartbeat {
+        Heartbeat::start(self.render.clone())
     }
 
     /// The same, writing the progress somewhere else than stderr.
@@ -170,16 +227,23 @@ impl Reporter {
             render: Arc::new(Mutex::new(Renderer::new(style, out))),
             live: None,
             timing: HashMap::new(),
+            op: Vec::new(),
+            shared: false,
         }
     }
 
     /// The derivations the build op now running reports verdicts for.
     fn owns(&mut self, drvs: impl IntoIterator<Item = String>) {
-        self.render.lock().unwrap().owns(drvs);
+        self.op = drvs.into_iter().collect();
+        let calls = self.render.lock().unwrap().owns(self.op.iter().cloned());
+        for f in calls {
+            f();
+        }
     }
 
     fn release(&mut self) {
-        self.render.lock().unwrap().release();
+        let op = mem::take(&mut self.op);
+        self.render.lock().unwrap().release_op(&op);
     }
 
     fn emit(&mut self, e: &BuildEvent) {
@@ -207,6 +271,9 @@ impl Reporter {
 
 impl Drop for Reporter {
     fn drop(&mut self) {
+        if self.shared {
+            return;
+        }
         self.render
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -226,8 +293,8 @@ pub struct Dispatcher {
     /// Nix's failingExitStatus of the failed builds, 0 while none failed.
     pub exit: i32,
     pub upload: upload::Stats,
-    /// Stops when the dispatcher drops.
-    _heartbeat: Heartbeat,
+    /// Stops when the dispatcher drops. `None` over a shared reporter.
+    _heartbeat: Option<Heartbeat>,
 }
 
 impl Dispatcher {
@@ -237,7 +304,16 @@ impl Dispatcher {
         prov: Provenance,
         style: Style,
     ) -> Result<Dispatcher> {
-        let reporter = Reporter::new(style);
+        Dispatcher::open_with(transport, options, prov, Reporter::new(style))
+    }
+
+    /// [`Dispatcher::open`] with a reporter the caller made.
+    pub fn open_with(
+        transport: &Transport,
+        options: &Options,
+        prov: Provenance,
+        reporter: Reporter,
+    ) -> Result<Dispatcher> {
         let render = reporter.render.clone();
         let t0 = Instant::now();
         let mut backend = {
@@ -261,7 +337,7 @@ impl Dispatcher {
         prov: Provenance,
         reporter: Reporter,
     ) -> Dispatcher {
-        let heartbeat = Heartbeat::start(reporter.render.clone());
+        let heartbeat = (!reporter.shared).then(|| reporter.heartbeat());
         Dispatcher {
             backend,
             reporter,
@@ -276,6 +352,15 @@ impl Dispatcher {
     /// Uploads what the batch needs and builds it in one op. Targets whose
     /// drv was already dispatched are dropped.
     pub fn submit(&mut self, up: &mut dyn Uploader, batch: Vec<Target>) -> Result<Vec<Outcome>> {
+        let r = self.submit_op(up, batch);
+        // or the ops of other connections on the renderer wait for it
+        if r.is_err() {
+            self.reporter.release();
+        }
+        r
+    }
+
+    fn submit_op(&mut self, up: &mut dyn Uploader, batch: Vec<Target>) -> Result<Vec<Outcome>> {
         let mut pending = HashSet::new();
         let batch: Vec<Target> = batch
             .into_iter()
@@ -312,7 +397,7 @@ impl Dispatcher {
         }
         // A failed preflight never dispatched a build. Once submitted, a transport
         // error can leave the remote outcome unknown.
-        self.seen.extend(pending);
+        self.seen.extend(pending.iter().cloned());
         let status = match held {
             true => (by_drv.keys())
                 .map(|d| (d.clone(), backend::Status::ok()))
@@ -325,7 +410,15 @@ impl Dispatcher {
                     drvs: &drvs,
                 };
                 let mut on_event = event_sink(&mut self.reporter, &self.prov, &by_drv);
-                self.backend.submit(&b, &mut on_event)?
+                match self.backend.submit(&b, &mut on_event) {
+                    Ok(s) => s,
+                    // nothing was sent, so the batch can go again
+                    Err(e) if e.is_local() => {
+                        self.seen.retain(|d| !pending.contains(d));
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
 
@@ -365,6 +458,7 @@ impl Dispatcher {
                         success: true,
                         skipped: false,
                         reason: None,
+                        message: None,
                         log_tail: Vec::new(),
                         outputs,
                         exit: 0,
@@ -385,13 +479,19 @@ impl Dispatcher {
                         elapsed,
                     ));
                     let full = self.prov.rewrite_str(&s.reason);
-                    log::build_failed(names.pos(&drv), &full, s.exit, None);
+                    // held back with the build's output while nobody claimed it
+                    let (pos, text, exit) = (names.pos(&drv), full.clone(), s.exit);
+                    self.reporter.defer(
+                        &drv,
+                        Box::new(move || log::build_failed(pos, &text, exit, None)),
+                    );
                     out.push(Outcome {
                         attr: t.attr.clone(),
                         drv: t.drv.clone(),
                         success: false,
                         skipped: false,
                         reason: Some(reason),
+                        message: Some(log::strip_ansi(&full)),
                         log_tail: tail,
                         outputs: BTreeMap::new(),
                         exit: s.exit,
@@ -418,6 +518,7 @@ impl Dispatcher {
                         success: false,
                         skipped: true,
                         reason: Some(why),
+                        message: None,
                         log_tail: Vec::new(),
                         outputs: BTreeMap::new(),
                         exit: 1,
@@ -489,19 +590,25 @@ impl Dispatcher {
     }
 
     /// Restores one output of a remote store into `dir`.
+    /// The errors before the backend is asked are [`Error::Local`].
     pub fn fetch(&mut self, store_path: &str, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir)
-            .map_err(|e| Error::io(format!("cannot create {}", dir.display()), e))?;
-        let sp = StorePath::parse(store_path)?;
+            .map_err(|e| Error::io(format!("cannot create {}", dir.display()), e).local())?;
+        let sp = StorePath::parse(store_path).map_err(|e| Error::from(e).local())?;
         // symlink_metadata: a dangling symlink is a path that is there, and
         // the restore must not write through it
         if fs::symlink_metadata(dir.join(sp.base_name())).is_ok() {
             return Err(Error::Usage(format!(
                 "fetch: '{}' already exists",
                 dir.join(sp.base_name()).display()
-            )));
+            ))
+            .local());
         }
         self.backend.fetch(store_path, dir)
+    }
+
+    pub fn references(&mut self, store_path: &str) -> Result<BTreeSet<StorePath>> {
+        self.backend.references(store_path)
     }
 
     /// `--timings`: the backend's own per-phase report.
@@ -737,12 +844,12 @@ mod tests {
 
     /// A backend that builds every job of a batch concurrently, the way the
     /// `grpc://` farm does, and tags every line it streams with its drv.
-    struct Fan {
-        limit: usize,
-        peak: Arc<AtomicBool>,
+    pub(super) struct Fan {
+        pub(super) limit: usize,
+        pub(super) peak: Arc<AtomicBool>,
         /// `false`: the op comes back without a verdict for any job, the way
         /// a store that stopped early leaves its targets.
-        verdicts: bool,
+        pub(super) verdicts: bool,
     }
 
     impl Backend for Fan {
@@ -898,6 +1005,7 @@ mod tests {
         let targets = || vec![Target::new("a", a.clone(), vec![])];
 
         assert!(d.submit(&mut up, targets()).is_err());
+        assert!(d.reporter.op.is_empty(), "{:?}", d.reporter.op);
         assert!(d.submit(&mut up, targets()).unwrap()[0].success);
         assert_eq!(d.upload.added, 1);
         assert!(d.submit(&mut up, targets()).unwrap().is_empty());

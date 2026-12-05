@@ -101,7 +101,8 @@ back to the real `nix`, so you mostly won't notice.
 * Flakes have to be local and locked. No registry refs like `nixpkgs#hello`,
   no remote roots like `github:NixOS/nixpkgs#hello`, and no `nix flake
   lock`. Remote *inputs* in a `flake.lock` are fine.
-* No import-from-derivation (IFD).
+* No import-from-derivation (IFD) of a content-addressed or dynamic
+  derivation.
 * `fetchurl` and `fetchTarball` need a `sha256`. No `hg` fetching, and no
   `fetchClosure` with `toPath`.
 * Only a handful of `nix` subcommands are native. The rest run the real

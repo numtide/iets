@@ -102,6 +102,8 @@ fn parse(argv: &[String]) -> (Opts, Vec<Side>) {
             includes: f.includes.clone(),
             args: f.args.clone(),
             pure: f.pure,
+            builds: true,
+            builder: o.builder.clone(),
             ..EvalArgs::new()
         })),
     };

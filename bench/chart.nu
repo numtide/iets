@@ -26,8 +26,10 @@ def load [files: list<string>]: nothing -> table {
     let stem = ($f | path parse | get stem)
     let cold = ($stem | str ends-with "-cold")
     let w = ($stem | str replace -r '-cold$' "")
+    # hyperfine 2 gives each run and no summary
     open $f | get results | each {|r|
-      { workload: $w, cache: (if $cold { "cold" } else { "warm" }), name: $r.command, mean: $r.mean, min: $r.min, max: $r.max, runs: ($r.times | length) }
+      let t = ($r.measurements | each {|m| $m.time_wall_clock.value })
+      { workload: $w, cache: (if $cold { "cold" } else { "warm" }), name: $r.name, mean: ($t | math avg), min: ($t | math min), max: ($t | math max), runs: ($t | length) }
     }
   } | flatten
 }

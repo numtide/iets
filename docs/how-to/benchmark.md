@@ -92,3 +92,17 @@ printf 'import %s/ci/eval/outpaths.nix { path = %s; systems = [ "x86_64-linux" ]
 
 Vary `--workers` for scaling comparisons. Compare records independently of line
 order, excluding diagnostic `stats` and retaining errors.
+
+## Time imports from derivation
+
+```sh
+IETS=./result/bin/iets bench/ifd.nu
+```
+
+The workloads in `bench/workloads/ifd` build on the local daemon: imports in
+a list (`wide`), in the inputs of a derivation (`deps`), imports that give
+more imports (`tree`), ones only the demand path reaches (`seq`), and ones
+that each need the value of the last (`chain`). A build is a `sleep`, and a
+nonce makes every run cold. The table has the median of `RUNS` runs for
+`nix-instantiate` and for iets with one and four workers. `JOBS` is
+`max-jobs` for both.

@@ -49,9 +49,12 @@ changed between 2.34.8 and 2.36.0, and iets now gives the newer answer:
   `CLICOLOR_FORCE` or `FORCE_COLOR`; `NO_COLOR` turns them off.
 - **In `--log-format internal-json`, the error of a missing attribute
   has no position.** Nix 2.36.0 gives the place in a trace line.
-- **A download that fails is tried again sooner**: after 100 ms, then
-  200, 400 and 800, and after 5 s for the statuses 429 and 503. Nix
-  2.34.8 began at 250 ms, and at one minute for 429.
+- **A download that fails is tried again sooner**: after at most 100 ms,
+  then 200, 400 and 800, and 5 s for the statuses 429 and 503. Nix
+  2.34.8 began at 250 ms, and at one minute for 429. The wait is a random
+  part of that time, so many clients do not all come back at one moment.
+  When the server sends `Retry-After`, the wait is that time plus the
+  random part.
 - **The settings** are those of Nix 2.36.0. `download-attempts` is now an
   alias of `filetransfer-retry-attempts`, and `impersonate-linux-26` is
   gone.
@@ -205,6 +208,11 @@ hash. Nix 2.34.8 downloaded the archive.
 iets reads a path only when the store says it is valid, so it downloads
 the archive and gives the tree that the hash names. `fetchurl` is the same
 in both: neither takes such a file.
+
+The reason: the directory can be half of a tree, or a tree that someone
+changed. To read it gives a result that the `sha256` does not name, and
+the evaluation does not say so. iets keeps the rule that a store path is
+read only when it is valid.
 
 ## `builtins.genericClosure`
 
@@ -434,6 +442,14 @@ nix. `fetchTarball` and `fetchTree` work for some inputs;
 
 `builtins.fetchurl` differs from Nix in these ways:
 
+- A `Retry-After` header with a date is read only in the form
+  `Sun, 06 Nov 1994 08:49:37 GMT`. Nix reads every form that curl knows.
+  The reason: RFC 9110 (section 5.6.7) lets a server send only this form,
+  and a parser for the two obsolete forms is code with no known user. With
+  another form iets waits the time it had without the header.
+- `filetransfer-retry-jitter = false` has no effect: the wait is always
+  random. The reason: the transfer settings are the daemon's
+  (`docs/reference/settings.md`), and a fixed wait helps no one.
 - Without a `sha256`, an impure evaluation downloads the file each time.
   Nix keeps it for `tarball-ttl`. The same holds for `fetchTarball` and
   for a `tarball` input without a `narHash`. `iets prefetch URL` prints

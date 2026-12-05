@@ -42,8 +42,9 @@ changed between 2.34.8 and 2.36.0, and iets now gives the newer answer:
   `__structuredAttrs`. One difference stays: iets refuses one of these
   options when its value is nested deeper than 128 levels, and Nix reads
   it. The reason: the JSON reader that iets checks the options with stops
-  at that depth, and to let such a value pass is to skip the check. No
-  correct value of these options is that deep.
+  at that depth, and to let such a value pass is to skip the check. Only
+  a field that Nix ignores, such as an unknown one below `outputChecks`,
+  can be that deep and correct.
 - **A home path is canonical.** `~/a/../b` is `$HOME/b`. Nix 2.34.8 kept
   the `..` (NixOS/nix#16651).
 - **A `github:`, `gitlab:` or `sourcehut:` reference with an unknown
@@ -58,10 +59,10 @@ changed between 2.34.8 and 2.36.0, and iets now gives the newer answer:
 - **In `--log-format internal-json`, the error of a missing attribute
   has no position.** Nix 2.36.0 gives the place in a trace line.
 - **A download is tried again sooner** after a status that can pass:
-  408, 429 and the 5xx statuses other than 501, 505 and 511. The wait is
-  at most 100 ms, then 200, 400 and 800. After 429 and 503 it is at most
-  5 s, then 10, 20 and 40. Nix 2.34.8 began at 250 ms, and at one minute
-  for 429. The wait is a random part of that time, so many clients do
+  408, 429 and the 5xx statuses other than 501, 505 and 511. The first
+  wait is at most 100 ms, and at most 5 s after 429 and 503. Each later
+  attempt of the same download has twice the limit of the one before it.
+  Nix 2.34.8 began at 250 ms, and at one minute for 429. The wait is a random part of that time, so many clients do
   not all come back at one moment. When the server sends `Retry-After`,
   the wait is that time plus the random part.
 - **The settings** are those of Nix 2.36.0. `download-attempts` is now an

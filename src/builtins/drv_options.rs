@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::store::drv::Derivation;
 use crate::store::json::members;
 use crate::store::path::{StorePath, store_dir};
-use crate::syntax::symbol::FxHashSet;
+use crate::syntax::symbol::{FxHashMap, FxHashSet};
 
 type R<T = ()> = Result<T, String>;
 
@@ -183,9 +183,9 @@ fn graph_pairs(text: &str) -> R {
 /// whole text of each nixpkgs derivation costs 5 % of a NixOS evaluation.
 pub(super) fn check(drv: &Derivation, made: Option<&[(&'static str, Range<usize>)]>) -> R {
     let Some(json) = &drv.structured_attrs else {
-        return drv
-            .env_str("exportReferencesGraph")
-            .map_or(Ok(()), graph_pairs);
+        // lossy: bytes that are not UTF-8 name no store path, as in Nix
+        return (drv.env_get("exportReferencesGraph"))
+            .map_or(Ok(()), |bytes| graph_pairs(&String::from_utf8_lossy(bytes)));
     };
     match made {
         Some(options) => {
@@ -198,7 +198,7 @@ pub(super) fn check(drv: &Derivation, made: Option<&[(&'static str, Range<usize>
 }
 
 fn option(name: &'static str, text: &str) -> R {
-    if RIGHT.with_borrow(|right| right.contains(&(name, text))) {
+    if RIGHT.with_borrow(|right| right.get(name).is_some_and(|texts| texts.contains(text))) {
         return Ok(());
     }
     // serde_json stops at 128 levels and nlohmann does not; to let the
@@ -208,8 +208,9 @@ fn option(name: &'static str, text: &str) -> R {
     structured(&Map::from_iter([(name.to_string(), value)]))?;
     if text.len() <= SHORT {
         RIGHT.with_borrow_mut(|right| {
-            if right.len() < KEPT {
-                right.insert((name, text.to_owned().leak()));
+            let texts = right.entry(name).or_default();
+            if texts.len() < KEPT {
+                texts.insert(text.into());
             }
         });
     }
@@ -217,14 +218,14 @@ fn option(name: &'static str, text: &str) -> R {
 }
 
 const SHORT: usize = 4096;
-const KEPT: usize = 256;
+const KEPT: usize = 32;
 
 thread_local! {
     /// The option values that passed. Most derivations of nixpkgs give the
     /// same few, such as the `impureEnvVars` of `fetchurl`, and to parse
     /// each one again costs 1.5 % of a NixOS evaluation. At most `KEPT`
-    /// texts of `SHORT` bytes are kept, for the life of the thread.
-    static RIGHT: RefCell<FxHashSet<(&'static str, &'static str)>> = RefCell::default();
+    /// texts of `SHORT` bytes are kept for each option.
+    static RIGHT: RefCell<FxHashMap<&'static str, FxHashSet<Box<str>>>> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -328,6 +329,7 @@ mod tests {
     #[case("a", "odd number of tokens")]
     #[case("1a /x", "invalid file name '1a'")]
     #[case("a b", "path 'b' is not in the Nix store")]
+    #[case("a \u{fffd}", "is not in the Nix store")]
     fn a_graph_without_structured_attrs(#[case] text: &str, #[case] why: &str) {
         let e = graph_pairs(text).unwrap_err();
         assert!(e.contains(why), "{e}");

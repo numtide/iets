@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::env::var_os;
 use std::ffi::OsStr;
 use std::io::ErrorKind::{NotADirectory, NotFound};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -99,8 +100,8 @@ pub enum Obs {
         follow: bool,
         size: u64,
         mtime_ns: i64,
-        /// Changes on every write, and no user program can set it: without
-        /// it a `cp -p` in place over a file of the same length is a hit.
+        /// A copy can preserve the mtime. Writes in the same filesystem
+        /// timestamp tick can also share this kernel-supplied change time.
         ctime_ns: i64,
         dev: u64,
         ino: u64,
@@ -118,6 +119,7 @@ pub enum Obs {
     Tree {
         root: Vec<u8>,
         nar_hash: Digest32,
+        /// UNTRUSTED_TREE requires checking the NAR content.
         stat_hash: Digest32,
         filtered: Option<Filtered>,
         /// The newest `lstat` mtime in the tree, in seconds, when the
@@ -342,6 +344,8 @@ fn next_readset() -> u64 {
 }
 
 struct Inner {
+    /// Sampled before the reads whose bytes this trace records.
+    stable_before: i64,
     obs: Mutex<Vec<Obs>>,
     readset: AtomicU64,
     uncacheable: AtomicBool,
@@ -360,6 +364,7 @@ impl Trace {
 
     pub fn enabled_in(store: Option<store::Store>) -> Trace {
         Trace(Some(Arc::new(Inner {
+            stable_before: stable_before(),
             obs: Mutex::new(Vec::new()),
             readset: AtomicU64::new(next_readset()),
             uncacheable: AtomicBool::new(false),
@@ -447,16 +452,70 @@ impl Trace {
             .collect()
     }
 
-    /// A regular file whose bytes are in memory.
+    /// Record bytes provided by a caller that has already read the file.
     pub fn file(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8]) {
-        if self.is_on() {
-            // A stream such as procfs can change without updating its size or times.
-            if bytes.len() as u64 != meta.len() {
-                self.mark_uncacheable();
-                return;
-            }
-            self.record(file_obs(&sys::from_native(path), meta, sha256(bytes)));
+        self.record_bytes(path, meta, bytes, None);
+    }
+
+    fn record_bytes(
+        &self,
+        path: &[u8],
+        meta: &fs::Metadata,
+        bytes: &[u8],
+        stamp: Option<((u64, u64), i64)>,
+    ) {
+        let Some(inner) = &self.0 else { return };
+        // Streams such as procfs can change without updating their size or times.
+        if bytes.len() as u64 != meta.len() {
+            self.mark_uncacheable();
+        } else {
+            self.record(stamped_file_obs(
+                &sys::from_native(path),
+                meta,
+                sha256(bytes),
+                stamp,
+                true,
+                inner.stable_before,
+            ));
         }
+    }
+
+    /// Take the stamp before the read, from the descriptor that supplies the bytes.
+    pub(crate) fn read_with(
+        &self,
+        path: &[u8],
+        file: &fs::File,
+        meta: &fs::Metadata,
+        read: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
+        if !self.is_on() {
+            return read(file);
+        }
+        let stamp = sys::fs::opened_stamp(file, meta).ok();
+        let bytes = read(file)?;
+        self.record_bytes(path, meta, &bytes, stamp);
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_open_file(
+        &self,
+        path: &Path,
+        file: &fs::File,
+        meta: &fs::Metadata,
+    ) -> io::Result<Vec<u8>> {
+        self.read_with(path.as_os_str().as_bytes(), file, meta, |mut f| {
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    pub(crate) fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if !self.is_on() {
+            return fs::read(path);
+        }
+        let file = fs::File::open(path)?;
+        self.read_open_file(path, &file, &file.metadata()?)
     }
 
     pub fn stat(&self, path: &[u8], follow: bool, kind: Kind) {
@@ -543,7 +602,7 @@ impl Trace {
 
     /// A tree copied to the store. `accepted` is the filter result, `None`
     /// for an unfiltered copy. `fp` is what the NAR dump's filter recorded;
-    /// without it the tree is walked once more with `lstat` only.
+    /// without it validation must check the NAR content.
     pub fn tree(
         &self,
         root: &Path,
@@ -583,12 +642,17 @@ impl Trace {
         if !self.is_on() {
             return;
         }
-        let Some((stat_hash, seen_hash)) = fp
-            .and_then(TreeFp::finish)
-            .or_else(|| tree_fingerprint(root, accepted).ok())
-        else {
-            self.mark_uncacheable();
-            return;
+        let (stat_hash, seen_hash) = match fp.and_then(TreeFp::finish_for_cache) {
+            Some(pair) => pair,
+            // A later walk cannot certify the bytes, filter calls, or mtime
+            // of the original dump. A bare NAR digest can still be checked.
+            None if newest.is_none() && !(keep_seen && accepted.is_some()) => {
+                (UNTRUSTED_TREE, [0; 32])
+            }
+            None => {
+                self.mark_uncacheable();
+                return;
+            }
         };
         let filtered = accepted.map(|a| {
             // Only the members under this root can decide this tree. The set
@@ -648,38 +712,43 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
     if is_executable(st) { 0o100 } else { 0 }
 }
 
-/// An mtime this close to the present may share its timestamp with a write
-/// still to come: FAT counts in 2 s, and Windows may set it late. A future
-/// one comes from a clock ahead of ours, such as an NFS server's.
+/// Filesystems may timestamp distinct writes within two seconds identically.
 const RACY_NS: i64 = 2_000_000_000;
 
-/// Never an mtime a file has, so the next validation rehashes.
+/// A recorded mtime that requires validation by content.
 const UNTRUSTED_MTIME: i64 = i64::MIN;
 
+fn stable_before() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .map_or(i64::MIN, |now| now.saturating_sub(RACY_NS))
+}
+
+/// A caller-supplied digest must be verified before trusting the pathname.
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
-    let at = sys::native_path(path);
-    let (id, ctime) = sys::fs::followed_stamp(&at, meta).unwrap_or_default();
-    stamped_file_obs(path, meta, hash, id, ctime, true)
+    stamped_file_obs(path, meta, hash, None, true, i64::MIN)
 }
 
 fn stamped_file_obs(
     path: &[u8],
     meta: &fs::Metadata,
     hash: Digest32,
-    (dev, ino): (u64, u64),
-    ctime: i64,
+    stamp: Option<((u64, u64), i64)>,
     follow: bool,
+    stable_before: i64,
 ) -> Obs {
+    let ((dev, ino), ctime) = stamp.unwrap_or_default();
     let mtime = mtime_ns(meta);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i64);
-    let racy = mtime > now.saturating_sub(RACY_NS);
+    // A writer can restore mtime. A recent ctime can still match another
+    // write in the same tick, even if a slow read has since finished.
+    let trusted = ctime != 0 && mtime.max(ctime) < stable_before;
     Obs::File {
         path: path.to_vec(),
         follow,
         size: meta.len(),
-        mtime_ns: if racy { UNTRUSTED_MTIME } else { mtime },
+        mtime_ns: if trusted { mtime } else { UNTRUSTED_MTIME },
         ctime_ns: ctime,
         dev,
         ino,
@@ -775,6 +844,8 @@ fn accepts(accepted: Option<&HashSet<PathBuf>>, p: &Path) -> bool {
     accepted.is_none_or(|a| a.contains(p))
 }
 
+const UNTRUSTED_TREE: Digest32 = [0; 32];
+
 /// The same two hashes `tree_fingerprint` computes, taken from the NAR dump
 /// that is already walking the tree. The dump offers every directory entry to
 /// its filter in NAR order, which is the order `tree_fingerprint` walks in, so
@@ -782,6 +853,9 @@ fn accepts(accepted: Option<&HashSet<PathBuf>>, p: &Path) -> bool {
 /// second `read_dir` walk is needed.
 pub struct TreeFp {
     root_len: usize,
+    /// A regular file newer than this cutoff may still change within its timestamp tick.
+    stable_before: i64,
+    trusted: bool,
     stat_h: Sha256,
     seen_h: Sha256,
     /// The newest mtime among the root and the accepted entries, in seconds.
@@ -801,8 +875,14 @@ impl TreeFp {
     /// Seeds the fingerprint with the root's own `lstat`, the one node the
     /// dump never offers to the filter. `None` when the root cannot be read.
     pub fn new(root: &Path) -> Option<TreeFp> {
+        Self::with_cutoff(root, stable_before())
+    }
+
+    fn with_cutoff(root: &Path, stable_before: i64) -> Option<TreeFp> {
         let mut fp = TreeFp {
             root_len: nar::walk_root(root).len(),
+            stable_before,
+            trusted: true,
             stat_h: Sha256::new(),
             seen_h: Sha256::new(),
             newest: i64::MIN,
@@ -828,9 +908,17 @@ impl TreeFp {
             return;
         };
         self.newest = self.newest.max(mtime_secs(&st));
-        if hash_tree_stat(&mut self.stat_h, p, rel, &st).is_err() {
-            self.ok = false;
+        match hash_tree_stat(&mut self.stat_h, p, rel, &st) {
+            Ok((Kind::Regular, last_change)) => self.trusted &= last_change < self.stable_before,
+            Ok(_) => {}
+            Err(_) => self.ok = false,
         }
+    }
+
+    fn finish_for_cache(self) -> Option<(Digest32, Digest32)> {
+        let trusted = self.trusted;
+        self.finish()
+            .map(|(stat, seen)| (if trusted { stat } else { UNTRUSTED_TREE }, seen))
     }
 
     /// `(stat_hash, seen_hash)`, or `None` when any `lstat` on the way failed
@@ -847,14 +935,21 @@ fn hash_tree_entry(h: &mut Sha256, rel: &[u8], kind: Kind) {
     h.update([kind.to_u8()]);
 }
 
-fn hash_tree_stat(h: &mut Sha256, path: &Path, rel: &[u8], st: &fs::Metadata) -> io::Result<Kind> {
+fn hash_tree_stat(
+    h: &mut Sha256,
+    path: &Path,
+    rel: &[u8],
+    st: &fs::Metadata,
+) -> io::Result<(Kind, i64)> {
     let kind = Kind::of_file_type(&st.file_type());
     hash_tree_entry(h, rel, kind);
     let (dev, ino) = file_id(path, st);
+    let mtime = mtime_ns(st);
+    let ctime = ctime_ns(path, st);
     let fields = [
         st.len().to_le_bytes(),
-        mtime_ns(st).to_le_bytes(),
-        ctime_ns(path, st).to_le_bytes(),
+        mtime.to_le_bytes(),
+        ctime.to_le_bytes(),
         dev.to_le_bytes(),
         ino.to_le_bytes(),
     ];
@@ -863,7 +958,14 @@ fn hash_tree_stat(h: &mut Sha256, path: &Path, rel: &[u8], st: &fs::Metadata) ->
     if kind == Kind::Symlink {
         h.update(fs::read_link(path)?.as_os_str().as_bytes());
     }
-    Ok(kind)
+    Ok((
+        kind,
+        if ctime == 0 {
+            i64::MAX
+        } else {
+            mtime.max(ctime)
+        },
+    ))
 }
 
 /// Walks `root` like the NAR dump does (sorted entries, no descent into
@@ -901,7 +1003,7 @@ fn walk_fp(
         return Err(io::Error::other("tree too deep"));
     }
     let st = fs::symlink_metadata(path)?;
-    let kind = hash_tree_stat(stat_h, path, rel, &st)?;
+    let (kind, _) = hash_tree_stat(stat_h, path, rel, &st)?;
     if kind == Kind::Directory {
         let mut entries = read_dir_kinds(path)?;
         entries.sort();
@@ -931,14 +1033,16 @@ pub fn tree_rehash(
     root: &Path,
     accepted: Option<&HashSet<PathBuf>>,
 ) -> io::Result<(Digest32, Digest32, Digest32, i64)> {
-    tree_rehash_with(root, &mut |p| accepts(accepted, p))
+    tree_rehash_with(root, &mut |p| accepts(accepted, p), None)
 }
 
 fn tree_rehash_with(
     root: &Path,
     accept: &mut dyn FnMut(&Path) -> bool,
+    cache_cutoff: Option<i64>,
 ) -> io::Result<(Digest32, Digest32, Digest32, i64)> {
-    let mut fp = TreeFp::new(root).ok_or_else(|| io::Error::other("tree is gone"))?;
+    let mut fp = TreeFp::with_cutoff(root, cache_cutoff.unwrap_or(i64::MIN))
+        .ok_or_else(|| io::Error::other("tree is gone"))?;
     let mut filter = |p: &Path, t: FileType| -> bool {
         let keep = accept(p);
         fp.entry(p, t, keep);
@@ -946,9 +1050,12 @@ fn tree_rehash_with(
     };
     let (h, _) = nar::nar_hash_filtered(root, HashAlgo::Sha256, &mut filter)?;
     let newest = fp.newest;
-    let (stat_hash, seen_hash) = fp
-        .finish()
-        .ok_or_else(|| io::Error::other("tree changed while it was read"))?;
+    let (stat_hash, seen_hash) = if cache_cutoff.is_some() {
+        fp.finish_for_cache()
+    } else {
+        fp.finish()
+    }
+    .ok_or_else(|| io::Error::other("tree changed while it was read"))?;
     Ok((hash_to_digest(&h), seen_hash, stat_hash, newest))
 }
 

@@ -133,6 +133,7 @@ mod tests {
             follow: true,
             path,
             size: 0,
+            sized: false,
             mtime_ns: 0,
             ctime_ns: 0,
             dev: 0,

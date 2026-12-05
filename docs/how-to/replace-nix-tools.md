@@ -50,11 +50,12 @@ iets search --timings -I nixpkgs=$nixpkgs fd find
 ```
 
 ```
-cache: hit, 56568 entries validated, 0 rehashed, load 0.017s, validate 0.038s
+cache: hit, 56568 entries validated, … rehashed, load …, validate …
 ```
 
-On the pinned nixpkgs, the first search took 6.5 s when last measured, and a
-hit takes under 0.1 s. Real `nix search` took 21 s on the same installable.
+On the pinned nixpkgs, the first search took 6.5 s when last measured.
+Real `nix search` took 21 s on the same installable. Warm validation
+rehashes the files and trees the search observed.
 
 With no installable, `iets search` searches `<nixpkgs>` from `-I` or
 `NIX_PATH`. To search something else, name it:

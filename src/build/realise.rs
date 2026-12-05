@@ -56,8 +56,10 @@ pub enum Verdict {
     Built,
     /// The build failed, with the builder's reason.
     Failed(String),
-    /// The builder could not be asked: no connection, or it broke.
+    /// The builder was not asked: no connection, or it broke before.
     Unreachable(String),
+    /// The connection broke after the build was sent, so it may have run.
+    Lost(String),
 }
 
 /// What the evaluation asks a builder for.
@@ -148,6 +150,16 @@ impl State {
             n => n,
         };
         self.limit.unwrap_or(most).min(most)
+    }
+
+    /// Whether `wants` are all built, once each has a verdict. A cell given
+    /// up for a build that failed would only fail again.
+    fn outcome(&self, wants: &[Want]) -> Option<bool> {
+        let mut built = true;
+        for w in wants {
+            built &= *self.drvs.get(w)?.as_ref()? == Verdict::Built;
+        }
+        Some(built)
     }
 
     /// Stops all building, and fails what is queued.
@@ -371,8 +383,10 @@ impl Realiser {
     /// a verdict: here, or through [`Realiser::wait`].
     pub fn retry(&self, wants: Vec<Want>, task: Task) -> Option<Task> {
         let mut s = self.0.shared.lock();
-        if wants.iter().all(|w| matches!(s.drvs.get(w), Some(Some(_)))) {
-            return Some(task);
+        match s.outcome(&wants) {
+            Some(true) => return Some(task),
+            Some(false) => return None,
+            None => {}
         }
         // a task that gives up again waits for all it gave up for
         match s.retries.iter_mut().find(|(_, t)| t.0 == task) {
@@ -388,6 +402,12 @@ impl Realiser {
 
     /// Queues `drvs` without waiting. `open` is called at most once per run.
     pub fn post(&self, drvs: &[Want], open: impl FnOnce() -> Open) {
+        self.queue(drvs, open, false);
+    }
+
+    /// `first`: the evaluation waits for `drvs`, so they go before what a
+    /// helper posted, under the lock that queues them.
+    fn queue(&self, drvs: &[Want], open: impl FnOnce() -> Open, first: bool) {
         let shared = &self.0.shared;
         let mut guard = shared.lock();
         let s = &mut *guard;
@@ -408,6 +428,12 @@ impl Realiser {
             slot.insert(None);
             s.queue.push_back(d.clone());
             queued = true;
+        }
+        for d in drvs.iter().rev().filter(|_| first) {
+            if let Some(i) = s.queue.iter().position(|q| q == d) {
+                let w = s.queue.remove(i).expect("in range");
+                s.queue.push_front(w);
+            }
         }
         if !queued {
             return;
@@ -431,26 +457,21 @@ impl Realiser {
         mut again: impl FnMut(Task),
     ) -> Vec<Verdict> {
         self.0.claims.claim(drvs.iter().filter_map(Want::drv));
-        self.post(drvs, open);
+        self.queue(drvs, open, true);
         let shared = &self.0.shared;
         let mut s = shared.lock();
-        // what the evaluation waits for goes before what a helper posted
-        for d in drvs.iter().rev() {
-            if let Some(i) = s.queue.iter().position(|q| q == d) {
-                let w = s.queue.remove(i).expect("in range");
-                s.queue.push_front(w);
-            }
-        }
         loop {
-            let State {
-                retries,
-                drvs: known,
-                ..
-            } = &mut *s;
-            let built = |ws: &[Want]| ws.iter().all(|w| matches!(known.get(w), Some(Some(_))));
-            for (_, t) in retries.extract_if(.., |(ws, _)| built(ws)) {
-                again(t.0);
-            }
+            let mut ready = Vec::new();
+            let mut retries = mem::take(&mut s.retries);
+            retries.retain(|(ws, t)| match s.outcome(ws) {
+                Some(built) => {
+                    ready.extend(built.then_some(t.0));
+                    false
+                }
+                None => true,
+            });
+            s.retries = retries;
+            ready.into_iter().for_each(&mut again);
             let all: Option<Vec<Verdict>> = drvs.iter().map(|d| s.drvs.get(d)?.clone()).collect();
             match all {
                 Some(v) => return v,
@@ -479,7 +500,11 @@ impl Drop for Leave<'_> {
         if thread::panicking() {
             let why = "a build thread panicked";
             for w in mem::take(&mut self.batch) {
-                s.drvs.insert(w, Some(Verdict::Unreachable(why.into())));
+                let v = match self.connected {
+                    true => Verdict::Lost(why.into()),
+                    false => Verdict::Unreachable(why.into()),
+                };
+                s.drvs.insert(w, Some(v));
             }
             s.kill(why);
         }
@@ -504,7 +529,7 @@ fn broke(shared: &Shared, batch: Vec<Want>, b: Broken) {
     let mut done = b.done.into_iter();
     for w in batch {
         let v = done.next().flatten();
-        let v = v.unwrap_or_else(|| Verdict::Unreachable(why.clone()));
+        let v = v.unwrap_or_else(|| Verdict::Lost(why.clone()));
         s.drvs.insert(w, Some(v));
     }
     s.kill(&format!("the connection to the builder was lost: {why}"));
@@ -577,7 +602,8 @@ fn next_batch(leave: &mut Leave<'_>, opens: bool) -> Option<Vec<Want>> {
 /// own on the daemon, so together they would run a multiple of the setting.
 fn split(jobs: usize) -> (usize, usize) {
     let share = jobs.div_ceil(MAX_CONNECTIONS).max(1);
-    (share, jobs.div_ceil(share).max(1))
+    // rounded down: 9 jobs are 4 connections of 2, not 5
+    (share, (jobs / share).max(1))
 }
 
 /// Gets a thread for what is queued: an idle one takes it, else a new one
@@ -998,7 +1024,9 @@ mod tests {
     #[rstest]
     #[case(1, (1, 1))]
     #[case(4, (1, 4))]
+    #[case(9, (2, 4))]
     #[case(12, (2, 6))]
+    #[case(17, (3, 5))]
     #[case(16, (2, 8))]
     #[case(64, (8, 8))]
     fn the_connections_split_the_build_slots(
@@ -1076,6 +1104,24 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(waiter.join().unwrap(), [task(1)]);
         assert_eq!(r.retry(vec![drv("a")], task(2)), Some(task(2)));
+    }
+
+    /// Forcing the cell again would fail again, and give it up again.
+    #[test]
+    fn a_task_does_not_come_back_for_a_failed_build() {
+        let task = Task {
+            kind: 0,
+            obj: Word::EMPTY,
+            start: 1,
+            len: 1,
+        };
+        let (open, starts, go, _) = slow(None);
+        let (batches, opened) = Default::default();
+        let r = building();
+        r.wait(&[drv("bad")], || fake(&batches, &opened), drop);
+        assert_eq!(r.retry(vec![drv("bad")], task), None);
+        assert!(r.0.shared.lock().retries.is_empty());
+        drop((open, starts, go));
     }
 
     #[test]
@@ -1270,7 +1316,7 @@ mod tests {
         let open: Open = Arc::new(|| Ok(Box::new(Half) as Box<dyn Build>));
         let v = r.wait(&[drv("a"), drv("b")], || open, drop);
         assert_eq!(v[0], Verdict::Built);
-        unreachable(&v[1], "connection reset");
+        assert!(matches!(&v[1], Verdict::Lost(m) if m.contains("connection reset")));
         let v = r.wait(&[drv("c")], no_open, drop);
         unreachable(&v[0], "was lost");
     }
@@ -1295,7 +1341,7 @@ mod tests {
         r.post(&[drv("a")], || open);
         assert_eq!(starts.recv().unwrap(), ["a.drv"]);
         let v = r.wait(&[drv("p")], no_open, drop);
-        unreachable(&v[0], "panicked");
+        assert_eq!(v, [Verdict::Lost("a build thread panicked".into())]);
         assert_eq!(r.known(&drv("a")), None, "still building");
         go.send(()).unwrap();
         assert_eq!(r.wait(&[drv("a")], no_open, drop), [Verdict::Built]);

@@ -858,7 +858,7 @@ fn builds_behind_a_certain_fan_out_run_at_once() {
 /// not as the demand path gets to them.
 #[test]
 fn builds_behind_a_built_import_run_at_once() {
-    let s = store!();
+    let s = store!(("max-jobs", "8"));
     fixture(&s);
     s.write("timed.nix", TIMED);
     s.write(
@@ -866,16 +866,24 @@ fn builds_behind_a_built_import_run_at_once() {
         r#"let
   inner = import ./drv.nix "inner.nix"
     "echo 'timed: builtins.genList timed 4' > $out";
-  one = i: if i == 0 then import ./timed.nix 9 else import inner (import ./timed.nix);
+  # long enough for the others to be built and read on a slow machine
+  slow = import ./drv.nix "slow.nix"
+    "s=$(date +%s%N); sleep 5; printf '\"%s-%s\"' $s $(date +%s%N) > $out";
+  one = i: if i == 0 then import slow else import inner (import ./timed.nix);
 in
 builtins.genList one 4
 "#,
     );
-    let mut ran = intervals(&out(eval4(&s, &["--strict", "nested.nix"])));
+    let o = eval4(&s, &["--strict", "nested.nix"]);
+    let dbg = stderr(&o);
+    let mut ran = intervals(&out(o));
     ran.dedup();
     // the demand path waits for the first element while the others are read
     let meanwhile = ran.iter().filter(|r| r.0 < ran[0].1).count();
-    assert_eq!(meanwhile, 5, "builds waited for the demand path: {ran:?}");
+    assert_eq!(
+        meanwhile, 5,
+        "builds waited for the demand path: {ran:?}\n{dbg}"
+    );
 }
 
 /// The first element throws after a slow build, so helpers start builds

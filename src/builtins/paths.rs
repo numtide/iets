@@ -250,8 +250,10 @@ pub fn realise_closure(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResult<
         let Some((Ok(sp), _)) = to_store_path(&at) else {
             return Ok(());
         };
+        // read first: a pull by another thread in between is then seen
+        let known = ev.known.at(&sp).is_some();
         if ev.known.pulled(&sp).is_none() {
-            if ev.known.at(&sp).is_some() || !ev.realise.in_a_pulled_closure(&sp) {
+            if known || !ev.realise.in_a_pulled_closure(&sp) {
                 return Ok(());
             }
             pull_path(ev, &sp, pos)?;
@@ -343,7 +345,7 @@ fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
             return Err(cancelled());
         }
         parallel::wake_helpers(ev);
-        if let Verdict::Failed(why) | Verdict::Unreachable(why) = ev
+        if let Verdict::Failed(why) | Verdict::Unreachable(why) | Verdict::Lost(why) = ev
             .realise
             .wait(paths, || realise::opener(ev), |t| parallel::resubmit(ev, t))
             .remove(0)
@@ -472,9 +474,9 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
                 "import from derivation: '{out}' is not on this machine after its build"
             ),
             Verdict::Failed(reason) => bail!(ErrorKind::Eval, pos, "{reason}"),
-            // no daemon, so no build in flight: what is there is whole
+            // not asked, so no build in flight: what is there is whole
             Verdict::Unreachable(_) if at.is_some() => {}
-            Verdict::Unreachable(why) => bail!(
+            Verdict::Unreachable(why) | Verdict::Lost(why) => bail!(
                 ErrorKind::Unsupported,
                 pos,
                 "import from derivation: '{drv}' is not built, and it cannot be built here: {why}"

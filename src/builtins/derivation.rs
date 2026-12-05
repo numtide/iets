@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::fs::{File, Metadata};
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::{io, mem, str};
@@ -277,6 +278,8 @@ struct Builder<'a> {
     /// The structured-attrs JSON object under construction, when
     /// `__structuredAttrs = true`.
     json: Option<Vec<u8>>,
+    /// Where the value of each option that `drv_options` reads is in `json`.
+    options: Vec<(&'static str, Range<usize>)>,
     /// `requiredSystemFeatures` holds `builder-rpc-v0`: the builder
     /// registers its outputs, so the environment names none.
     submits_outputs: bool,
@@ -397,7 +400,11 @@ fn process_attr(
         }
         json_escape_str(json, key);
         json.push(b':');
+        let start = json.len();
         print_json(ev, w, json, &mut b.context, true, pos)?;
+        if let Some(name) = drv_options::name(key) {
+            b.options.push((name, start..json.len()));
+        }
         if sym == s.builder {
             let st = ev.force_string(w, pos, "")?;
             b.context.extend_from_slice(st.ctx);
@@ -550,6 +557,7 @@ fn derivation_strict_internal(
         ingestion_method: None,
         outputs: ["out".to_string()].into_iter().collect(),
         json: json_mode.then(|| vec![b'{']),
+        options: Vec::new(),
         submits_outputs: false,
         lint_owner,
     };
@@ -587,10 +595,12 @@ fn derivation_strict_internal(
         ingestion_method,
         outputs,
         json,
+        options,
         submits_outputs,
         ..
     } = b;
 
+    let made_here = json.is_some();
     if let Some(mut json) = json {
         json.push(b'}');
         debug_assert!(str::from_utf8(&json).is_ok());
@@ -760,7 +770,8 @@ fn derivation_strict_internal(
     // the ATerm is only kept when something asks for it; the path it is
     // hashed into is all a plain evaluation wants
     let keep_text = ev.drv.keep_aterm || ev.drv.dump_dir.is_some() || produces_drv;
-    drv_options::check(&drv).map_err(|e| Error::boxed(ErrorKind::Eval, e, pos))?;
+    drv_options::check(&drv, made_here.then_some(&options[..]))
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e, pos))?;
     let (drv_path, text) = drv
         .with_aterm_from(modulo.as_ref(), |t| {
             (

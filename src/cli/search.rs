@@ -554,28 +554,34 @@ fn show_results(
         if results > 1 {
             out.push(b'\n');
         }
-        out.extend_from_slice(b"* ");
-        out.extend_from_slice(bold);
-        out.extend_from_slice(&hilite(&e.path, paths, green, bold));
-        out.extend_from_slice(normal);
-        if !e.version.is_empty() {
-            out.extend_from_slice(b" (");
-            out.extend_from_slice(&e.version);
-            out.push(b')');
-        }
-        out.push(b'\n');
-        if !e.desc.is_empty() {
-            out.extend_from_slice(b"  ");
-            out.extend_from_slice(&hilite(&e.desc, descs, green, normal));
+        // search.cc:coutStyled: an escape that does not end stops at the
+        // end of its line
+        let mut put = |line: Vec<u8>| {
+            match ansi {
+                true => out.extend_from_slice(&line),
+                false => out.extend_from_slice(&log::strip_escapes(&line)),
+            }
             out.push(b'\n');
+        };
+        let mut line = b"* ".to_vec();
+        line.extend_from_slice(bold);
+        line.extend_from_slice(&hilite(&e.path, paths, green, bold));
+        line.extend_from_slice(normal);
+        if !e.version.is_empty() {
+            line.extend_from_slice(b" (");
+            line.extend_from_slice(&e.version);
+            line.push(b')');
+        }
+        put(line);
+        if !e.desc.is_empty() {
+            let mut line = b"  ".to_vec();
+            line.extend_from_slice(&hilite(&e.desc, descs, green, normal));
+            put(line);
         }
     }
     if s.json {
         let pretty = s.pretty.unwrap_or_else(render::pretty);
         out = render::json(&json_out(&json)?, pretty);
-    } else if !ansi {
-        // search.cc:writeStyledToStdout: a description can hold its own escapes
-        out = log::strip_escapes(&out);
     }
     Ok((out, results))
 }

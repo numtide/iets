@@ -3,11 +3,15 @@
 //! them only to refuse what Nix refuses: an option of the wrong type, and an
 //! `exportReferencesGraph` that names no store path.
 
-use serde_json::Value;
+use std::cell::RefCell;
+use std::ops::Range;
+
+use serde_json::{Map, Value};
 
 use crate::store::drv::Derivation;
-use crate::store::json::document_of;
+use crate::store::json::members;
 use crate::store::path::{StorePath, store_dir};
+use crate::syntax::symbol::FxHashSet;
 
 type R<T = ()> = Result<T, String>;
 
@@ -69,7 +73,25 @@ fn graph_paths(v: &Value) -> R {
     }
 }
 
-fn structured(attrs: &serde_json::Map<String, Value>) -> R {
+/// `key` when `structured` reads it.
+pub(super) fn name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "outputChecks" => "outputChecks",
+        "unsafeDiscardReferences" => "unsafeDiscardReferences",
+        "exportReferencesGraph" => "exportReferencesGraph",
+        "__sandboxProfile" => "__sandboxProfile",
+        "__noChroot" => "__noChroot",
+        "__impureHostDeps" => "__impureHostDeps",
+        "impureEnvVars" => "impureEnvVars",
+        "__darwinAllowLocalNetworking" => "__darwinAllowLocalNetworking",
+        "requiredSystemFeatures" => "requiredSystemFeatures",
+        "preferLocalBuild" => "preferLocalBuild",
+        "allowSubstitutes" => "allowSubstitutes",
+        _ => return None,
+    })
+}
+
+fn structured(attrs: &Map<String, Value>) -> R {
     if let Some(checks) = attrs.get("outputChecks") {
         for output in expect(checks, "object")?
             .as_object()
@@ -155,18 +177,54 @@ fn graph_pairs(text: &str) -> R {
     Ok(())
 }
 
-/// What Nix refuses in the options of `drv`.
-pub(super) fn check(drv: &Derivation) -> R {
+/// What Nix refuses in the options of `drv`. `made` is where the option
+/// values are in a `__json` text that `derivationStrict` wrote, and `None`
+/// for a text the caller gave. Only the options are parsed: to parse the
+/// whole text of each nixpkgs derivation costs 5 % of a NixOS evaluation.
+pub(super) fn check(drv: &Derivation, made: Option<&[(&'static str, Range<usize>)]>) -> R {
     let Some(json) = &drv.structured_attrs else {
         return drv
             .env_str("exportReferencesGraph")
             .map_or(Ok(()), graph_pairs);
     };
-    // text that is no JSON object was refused when the derivation took it
-    match serde_json::from_str::<Value>(document_of(json)) {
-        Ok(Value::Object(attrs)) => structured(&attrs),
-        _ => Ok(()),
+    match made {
+        Some(options) => {
+            (options.iter()).try_for_each(|(name, at)| option(name, &json[at.clone()]))
+        }
+        None => {
+            (members(json.as_bytes(), name).iter()).try_for_each(|(name, text)| option(name, text))
+        }
     }
+}
+
+fn option(name: &'static str, text: &str) -> R {
+    if RIGHT.with_borrow(|right| right.contains(&(name, text))) {
+        return Ok(());
+    }
+    // serde_json stops at 128 levels and nlohmann does not; to let the
+    // value pass is to skip the check (docs/reference/divergences.md)
+    let value = serde_json::from_str(text)
+        .map_err(|_| format!("the '{name}' attribute is nested deeper than 128 levels"))?;
+    structured(&Map::from_iter([(name.to_string(), value)]))?;
+    if text.len() <= SHORT {
+        RIGHT.with_borrow_mut(|right| {
+            if right.len() < KEPT {
+                right.insert((name, text.to_owned().leak()));
+            }
+        });
+    }
+    Ok(())
+}
+
+const SHORT: usize = 4096;
+const KEPT: usize = 256;
+
+thread_local! {
+    /// The option values that passed. Most derivations of nixpkgs give the
+    /// same few, such as the `impureEnvVars` of `fetchurl`, and to parse
+    /// each one again costs 1.5 % of a NixOS evaluation. At most `KEPT`
+    /// texts of `SHORT` bytes are kept, for the life of the thread.
+    static RIGHT: RefCell<FxHashSet<(&'static str, &'static str)>> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -175,10 +233,39 @@ mod tests {
     use rstest::rstest;
 
     fn with(json: &str) -> R {
-        check(&Derivation {
+        check(
+            &Derivation {
+                structured_attrs: Some(json.into()),
+                ..Derivation::default()
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn only_the_given_places_are_parsed() {
+        let json = r#"{"a":not json,"allowSubstitutes":0}"#;
+        let drv = Derivation {
             structured_attrs: Some(json.into()),
             ..Derivation::default()
-        })
+        };
+        let at = json.find('0').unwrap();
+        let e = check(&drv, Some(&[("allowSubstitutes", at..at + 1)])).unwrap_err();
+        assert!(e.contains("of type 'boolean'"), "{e}");
+        check(&drv, Some(&[])).unwrap();
+    }
+
+    #[test]
+    fn depth_outside_an_option_is_no_way_past_the_check() {
+        let nest = |n: usize| format!("{}0{}", "[".repeat(n), "]".repeat(n));
+        let e = with(&format!(
+            r#"{{"allowSubstitutes":0,"nested":{}}}"#,
+            nest(300)
+        ))
+        .unwrap_err();
+        assert!(e.contains("of type 'boolean'"), "{e}");
+        let e = with(&format!(r#"{{"impureEnvVars":{}}}"#, nest(300))).unwrap_err();
+        assert!(e.contains("nested deeper than 128 levels"), "{e}");
     }
 
     #[rstest]
@@ -195,6 +282,7 @@ mod tests {
         "of type 'boolean' but it is of type 'null': null"
     )]
     #[case(r#"{"__sandboxProfile":1}"#, "of type 'string'")]
+    #[case(r#"{"a":[{"b":1}],"\u005f_noChroot":1,"z":null}"#, "of type 'boolean'")]
     #[case(r#"{"impureEnvVars":1}"#, "of type 'array'")]
     #[case(r#"{"__impureHostDeps":[1]}"#, "of type 'string'")]
     #[case(r#"{"unsafeDiscardReferences":1}"#, "of type 'object'")]

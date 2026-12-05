@@ -14,7 +14,7 @@ use crate::store::drv::{
     Derivation, DerivationOutput, DrvHashCache, DrvLoader, finalize_input_addressed_outputs,
 };
 use crate::store::hash::{HashAlgo, hash_bytes};
-use crate::store::json::{document_of, normalise_structured_attrs};
+use crate::store::json::normalise_structured_attrs;
 use crate::store::path::{StorePath, make_text_path};
 use crate::sys::tmp;
 use serde_json::{Map, Value as J};
@@ -115,17 +115,19 @@ pub fn env_derivation(
 /// develop.cc drops the text the derivation had (`verbatim.reset()`), so the JSON is
 /// written in the normal form also when the key is absent.
 fn erase_output_checks(json: &str) -> Result<String> {
-    let mut v: serde_json::Value = serde_json::from_str(document_of(json))
+    let normal =
+        |text: &str| normalise_structured_attrs(text.as_bytes()).map_err(|e| Error::Store(e.0));
+    // the normal form first: serde_json reads `-0` as a float, nlohmann as 0
+    let text = normal(json)?;
+    let mut v: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| Error::Store(format!("structured attrs are not valid JSON: {e}")))?;
     let removed = v
         .as_object_mut()
         .is_some_and(|o| o.remove("outputChecks").is_some());
-    let text = if removed {
-        v.to_string()
-    } else {
-        json.to_string()
-    };
-    normalise_structured_attrs(text.as_bytes()).map_err(|e| Error::Store(e.0))
+    match removed {
+        true => normal(&v.to_string()),
+        false => Ok(text),
+    }
 }
 
 /// develop.cc:BuildEnvironment::Value.

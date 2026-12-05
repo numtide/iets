@@ -676,7 +676,8 @@ fn imf_fixdate(s: &str) -> Option<u64> {
     let (day, year) = (day.parse::<u64>().ok()?, year.parse::<u64>().ok()?);
     let mut clock = time.split(':').map(|n| n.parse::<u64>().ok());
     let (h, m, sec) = (clock.next()??, clock.next()??, clock.next()??);
-    let in_range = (1..=31).contains(&day) && year >= 1970 && h < 24 && m < 60 && sec < 61;
+    let in_range =
+        (1..=31).contains(&day) && (1970..=9999).contains(&year) && h < 24 && m < 60 && sec < 61;
     if !in_range || clock.next().is_some() {
         return None;
     }
@@ -786,6 +787,10 @@ mod tests {
         assert_eq!(asked("Sun, 06 Nov 1994 08:49:37 GMT", 900_000_000), Some(0));
         assert_eq!(asked("-1", 0), None);
         assert_eq!(asked("soon", 0), None);
+        assert_eq!(
+            asked("Sun, 06 Nov 18446744073709551615 08:49:37 GMT", 0),
+            None
+        );
         assert_eq!(asked("Sunday, 06-Nov-94 08:49:37 GMT", 0), None);
         assert_eq!(retry_after(&hyper::HeaderMap::new(), UNIX_EPOCH), None);
     }

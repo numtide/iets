@@ -81,19 +81,18 @@ fn record_path_tree(trace: &Trace, dir: &Path, hash: &Hash, mtime: i64, fp: Opti
     if fp.as_ref().is_none_or(|fp| !fp.is_complete()) {
         // A later stat walk cannot validate the mtime this walk returned.
         trace.mark_uncacheable();
-    } else if names_its_content(dir, hash) {
+    } else if is_store_path_of(dir, hash) {
         trace.stat(dir.as_os_str().as_bytes(), false, trace::Kind::Directory);
     } else {
         trace.tree_dated(dir, trace::hash_to_digest(hash), mtime, fp);
     }
 }
 
-/// A store path that is the fixed-output path of the tree just hashed: a
-/// locked input that is already in `/nix/store`. Its name is its NAR hash, so
-/// the tracing cache checks that it is still there and walks none of it, as
-/// it does for an input store entry (docs/explanation/caching.md). Any other
-/// directory, in the store or not, keeps its `Tree` observation.
-fn names_its_content(dir: &Path, hash: &Hash) -> bool {
+/// Whether `dir` is the store path that `hash` and the path's own name
+/// compute: a locked input that is already in `/nix/store`. The tracing cache
+/// then checks that it is still there and walks none of it, as it does for an
+/// input store entry (docs/explanation/caching.md).
+fn is_store_path_of(dir: &Path, hash: &Hash) -> bool {
     let Some(p) = dir.to_str().and_then(|s| StorePath::parse(s).ok()) else {
         return false;
     };
@@ -459,15 +458,15 @@ mod tests {
     /// hash under the same name, another name, a path below it and a
     /// directory outside the store all keep their `Tree` observation.
     #[test]
-    fn only_a_content_addressed_store_path_names_its_content() {
+    fn is_store_path_of_takes_only_the_path_its_hash_computes() {
         let hash = hash::hash_bytes(HashAlgo::Sha256, b"a tree");
         let other = hash::hash_bytes(HashAlgo::Sha256, b"another tree");
         let p = treestore::store_path("source", &hash).unwrap().to_string();
-        assert!(names_its_content(Path::new(&p), &hash));
-        assert!(!names_its_content(Path::new(&p), &other));
-        assert!(!names_its_content(Path::new(&format!("{p}x")), &hash));
-        assert!(!names_its_content(Path::new(&format!("{p}/sub")), &hash));
-        assert!(!names_its_content(Path::new("/home/u/source"), &hash));
+        assert!(is_store_path_of(Path::new(&p), &hash));
+        assert!(!is_store_path_of(Path::new(&p), &other));
+        assert!(!is_store_path_of(Path::new(&format!("{p}x")), &hash));
+        assert!(!is_store_path_of(Path::new(&format!("{p}/sub")), &hash));
+        assert!(!is_store_path_of(Path::new("/home/u/source"), &hash));
     }
 
     #[test]

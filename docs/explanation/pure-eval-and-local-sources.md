@@ -110,6 +110,12 @@ The check comes before `/nix/store` and the input store are asked. So what
 is allowed does not change with what a cache holds, and a hash the
 evaluation knows does not buy the bytes of a file it may not read.
 
+There is one exception. A `path` input may point at a store path named
+`source` when its `narHash` is the hash that store path was made from. The
+store path is derived from the hash, so only someone who already knows the
+content can write it. A link in such a tree is resolved like any other: one
+that leaves what the evaluation may read is refused.
+
 A plain read in a project is judged the same way. `readFile`, `readDir`,
 `hashFile`, `builtins.path`, `import` and the copy of `"${./x}"` resolve the
 links below the project on the text of the path, or let the kernel prove
@@ -147,7 +153,7 @@ work on two checkouts at once. iets refuses it, and `--impure` is the way to
 say that the machine's files are fair game. A relative `path:` input is not
 affected: it is read below its parent's tree. An input that is already in
 `/nix/store` or in the input store is not exempt, because the check comes
-first.
+first, unless it is the store path its `narHash` computes.
 
 **A `path` input inside a working tree.** It is read through the root
 tree's filter, so an untracked file is not part of it, and its `narHash` is

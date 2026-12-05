@@ -4,7 +4,7 @@
 mod hermetic;
 
 use hermetic::{Iets, bin, stderr, stdout};
-use rstest::rstest;
+use rstest::{fixture, rstest};
 
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -470,6 +470,157 @@ fn a_local_fetch_under_a_flake_stays_in_its_tree(bin: Iets) {
         assert!(e.contains(FORBIDDEN), "{attr}: {e}");
         assert!(!e.contains("got"), "{attr}: {e}");
     }
+}
+
+/// A store of its own in `dir/store`, a project in `dir/repo`, and a file
+/// `dir/secret` outside both.
+#[cfg(unix)]
+struct Scratch {
+    bin: Iets,
+    dir: PathBuf,
+    _tmp: TempDir,
+}
+
+#[cfg(unix)]
+#[fixture]
+fn scratch(bin: Iets) -> Scratch {
+    let tmp = tempdir().unwrap();
+    let dir = resolved(tmp.path());
+    fs::create_dir(dir.join("store")).unwrap();
+    fs::create_dir(dir.join("repo")).unwrap();
+    fs::write(dir.join("secret"), "secret").unwrap();
+    Scratch {
+        bin,
+        dir,
+        _tmp: tmp,
+    }
+}
+
+#[cfg(unix)]
+impl Scratch {
+    fn eval(&self, args: &[&str], expr: &str) -> Output {
+        self.bin
+            .cmd()
+            .args(["eval", "--raw"])
+            .args(args)
+            .args(["--expr", expr])
+            .current_dir(self.dir.join("repo"))
+            .env("IETS_CACHE", "0")
+            .env("NIX_STORE_DIR", self.dir.join("store"))
+            .output()
+            .expect("run iets")
+    }
+
+    /// A tree with a file `f` and a link `out` to the secret.
+    fn tree(&self, at: &Path) {
+        fs::create_dir(at).unwrap();
+        fs::write(at.join("f"), "in").unwrap();
+        symlink(self.dir.join("secret"), at.join("out")).unwrap();
+    }
+
+    /// The NAR hash of the tree at `at` and its store path under `name`.
+    fn address(&self, at: &Path, name: &str) -> (String, String) {
+        let e = format!(
+            r#"(builtins.fetchTree {{ type = "path"; path = "{0}"; }}).narHash + " " + builtins.path {{ path = "{0}"; name = "{name}"; }}"#,
+            at.display()
+        );
+        let o = self.eval(&["--impure"], &e);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        let out = stdout(&o);
+        let (hash, path) = out.split_once(' ').unwrap();
+        (hash.to_owned(), path.to_owned())
+    }
+}
+
+#[cfg(unix)]
+fn fetch_tree(path: &str, hash: &str) -> String {
+    format!(r#"(builtins.fetchTree {{ type = "path"; path = "{path}"; narHash = "{hash}"; }})"#)
+}
+
+/// A pure evaluation may fetch a store path whose name matches its `narHash`.
+#[cfg(unix)]
+#[rstest]
+fn a_store_path_matching_its_nar_hash_is_fetched(#[from(scratch)] s: Scratch) {
+    let src = s.dir.join("src");
+    s.tree(&src);
+    let (hash, path) = s.address(&src, "source");
+    let (_, patched) = s.address(&src, "patched");
+    s.tree(Path::new(&path));
+    s.tree(Path::new(&patched));
+
+    let read = |path: &str, hash: &str, file: &str| {
+        let tree = fetch_tree(path, hash);
+        s.eval(
+            &[],
+            &format!(r#"builtins.readFile ({tree}.outPath + "/{file}")"#),
+        )
+    };
+    let o = read(&path, &hash, "f");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "in");
+
+    // a wrong hash, a name `fetchTree` does not give its result, and a link
+    // out of the tree
+    for (path, hash, file) in [
+        (&path, ZERO, "f"),
+        (&patched, &hash[..], "f"),
+        (&path, &hash[..], "out"),
+    ] {
+        let o = read(path, hash, file);
+        assert_eq!(o.status.code(), Some(1), "{path} {file}: {}", stdout(&o));
+        let e = stderr(&o);
+        assert!(e.contains(FORBIDDEN), "{path} {file}: {e}");
+        assert!(!e.contains("got"), "{path} {file}: {e}");
+    }
+
+    // a missing path is reported as missing, not as forbidden
+    fs::remove_dir_all(&path).unwrap();
+    let o = read(&path, &hash, "f");
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let e = stderr(&o);
+    assert!(!e.contains(FORBIDDEN), "{e}");
+    assert!(e.contains("No such file or directory"), "{e}");
+}
+
+/// `lastModified` of a store path is 0 as in Nix, whether the tree is on disk
+/// or one this evaluation holds.
+#[cfg(unix)]
+#[rstest]
+fn a_fetched_store_path_has_no_last_modified(#[from(scratch)] s: Scratch) {
+    let sub = s.dir.join("repo/sub");
+    s.tree(&sub);
+    let (hash, path) = s.address(&sub, "source");
+    let held = fetch_tree(sub.to_str().unwrap(), &hash);
+    let through_held = format!(
+        "let t = {held}; in toString {}.lastModified",
+        fetch_tree("${t.outPath}", &hash)
+    );
+    let o = s.eval(&[], &through_held);
+    assert_eq!(stdout(&o), "0", "{}", stderr(&o));
+    s.tree(Path::new(&path));
+    let on_disk = format!("toString {}.lastModified", fetch_tree(&path, &hash));
+    for e in [&through_held, &on_disk] {
+        let o = s.eval(&[], e);
+        assert_eq!(stdout(&o), "0", "{}", stderr(&o));
+    }
+}
+
+/// A store path found on disk is read as the store holds it, so a link in it
+/// that leaves what the evaluation may read is refused.
+#[cfg(unix)]
+#[rstest]
+fn a_link_out_of_a_store_path_on_disk_is_forbidden(#[from(scratch)] s: Scratch) {
+    let sub = s.dir.join("repo/sub");
+    s.tree(&sub);
+    let (hash, path) = s.address(&sub, "source");
+    s.tree(Path::new(&path));
+    let e = format!(
+        r#"builtins.readFile (builtins.path {{ path = ./sub; name = "source"; sha256 = "{hash}"; }} + "/out")"#
+    );
+    let o = s.eval(&[], &e);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let e = stderr(&o);
+    assert!(e.contains(FORBIDDEN), "{e}");
 }
 
 #[cfg(unix)]

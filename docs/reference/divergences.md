@@ -39,7 +39,11 @@ changed between 2.34.8 and 2.36.0, and iets now gives the newer answer:
   error: `allowSubstitutes = 0` gives `Expected JSON value to be of type
   'boolean' but it is of type 'number': 0`. An `exportReferencesGraph`
   that names no store path is an error with and without
-  `__structuredAttrs`.
+  `__structuredAttrs`. One difference stays: iets refuses one of these
+  options when its value is nested deeper than 128 levels, and Nix reads
+  it. The reason: the JSON reader that iets checks the options with stops
+  at that depth, and to let such a value pass is to skip the check. No
+  correct value of these options is that deep.
 - **A home path is canonical.** `~/a/../b` is `$HOME/b`. Nix 2.34.8 kept
   the `..` (NixOS/nix#16651).
 - **A `github:`, `gitlab:` or `sourcehut:` reference with an unknown
@@ -53,12 +57,13 @@ changed between 2.34.8 and 2.36.0, and iets now gives the newer answer:
   `CLICOLOR_FORCE` or `FORCE_COLOR`; `NO_COLOR` turns them off.
 - **In `--log-format internal-json`, the error of a missing attribute
   has no position.** Nix 2.36.0 gives the place in a trace line.
-- **A download that fails is tried again sooner**: after at most 100 ms,
-  then 200, 400 and 800, and 5 s for the statuses 429 and 503. Nix
-  2.34.8 began at 250 ms, and at one minute for 429. The wait is a random
-  part of that time, so many clients do not all come back at one moment.
-  When the server sends `Retry-After`, the wait is that time plus the
-  random part.
+- **A download is tried again sooner** after a status that can pass:
+  408, 429 and the 5xx statuses other than 501, 505 and 511. The wait is
+  at most 100 ms, then 200, 400 and 800. After 429 and 503 it is at most
+  5 s, then 10, 20 and 40. Nix 2.34.8 began at 250 ms, and at one minute
+  for 429. The wait is a random part of that time, so many clients do
+  not all come back at one moment. When the server sends `Retry-After`,
+  the wait is that time plus the random part.
 - **The settings** are those of Nix 2.36.0. `download-attempts` is now an
   alias of `filetransfer-retry-attempts`, and `impersonate-linux-26` is
   gone.

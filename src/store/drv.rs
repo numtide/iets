@@ -9,7 +9,7 @@ use crate::syntax::symbol::FxHashMap;
 use super::hash::{
     Hash, HashAlgo, HashError, HashFormat, base16_encode_into, base16_encode_into_bytes, hash_bytes,
 };
-use super::json::check_structured_attrs;
+use super::json::{check_structured_attrs, document_of};
 use super::path::{
     DRV_EXTENSION, IngestionMethod, StorePath, StorePathError, make_fixed_output_path,
     make_output_path, make_text_path_sorted, output_path_name, store_dir,
@@ -725,7 +725,7 @@ impl Derivation {
                 .map(str::to_owned)
                 .collect();
         };
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json)
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(document_of(json))
             && let Some(features) = v.get("requiredSystemFeatures").and_then(|v| v.as_array())
         {
             features

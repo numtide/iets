@@ -742,7 +742,10 @@ impl Report {
             "raw_msg": self.raw,
         });
         let o = v.as_object_mut().expect("an object");
-        o.extend(pos_fields(self.pos.as_deref()));
+        // Nix 2.36 gives the place of a missing attribute as a trace line
+        // ("while evaluating the attribute"), and the error has none
+        let no_pos = classic() && self.code == "missing-attr";
+        o.extend(pos_fields(self.pos.as_deref().filter(|_| !no_pos)));
         if let Some(h) = &self.hint {
             o.insert("hint".into(), h.as_str().into());
         }

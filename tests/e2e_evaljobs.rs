@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::str;
 
-use e2e::{Store, ok, stderr};
+use e2e::{Store, ok, stderr, stdout};
 use serde_json::Value;
 
 struct Ctx {
@@ -569,12 +569,50 @@ fn the_collector_does_not_drain_file_arguments(bin: Iets) {
     assert_eq!(row["system"], "aarch64-linux");
 }
 
+/// The key holds an argument file's bytes, whichever process evaluates, so
+/// new contents are a miss and the same contents a hit.
+#[rstest]
+#[case::walk("0")]
+#[case::collector("1024")]
+fn file_argument_contents_key_the_cache(bin: Iets, #[case] memory: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tag");
+    let run = |tag: &str| {
+        fs::write(&file, tag).unwrap();
+        let mut c = ci(&bin);
+        c.args([
+            "--timings",
+            "--max-memory-size",
+            memory,
+            "--arg-from-file",
+            "tag",
+        ])
+        .arg(&file)
+        .args([
+            "--expr",
+            r#"{ tag }: { job = derivation { name = tag; system = "x"; builder = ":"; }; }"#,
+        ]);
+        let out = ok(&mut c);
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (row["name"].as_str().unwrap().to_string(), stderr(&out))
+    };
+    assert_eq!(run("v1").0, "v1");
+    let (name, err) = run("v2");
+    assert_eq!(name, "v2", "{err}");
+    assert!(!err.contains("cache: hit,"), "{err}");
+    let (name, err) = run("v2");
+    assert_eq!(name, "v2", "{err}");
+    assert!(err.contains("cache: hit,"), "{err}");
+}
+
 #[rstest]
 #[case::walk("0")]
 #[case::collector("1024")]
 fn job_argument_bytes(bin: Iets, #[case] memory: &str) {
     let expr = r#"{ x }: { job = derivation { name = builtins.hashString "sha256" x; system = "x"; builder = ":"; }; }"#;
     let run = |cmd: &mut Command, value: &[u8]| {
+        // a hit on the `--argstr` run's entry would leave the workers unread
+        cmd.arg("--no-tracing-cache");
         let out = ok(cmd.args(["--max-memory-size", memory, "--expr", expr]));
         let row: Value = serde_json::from_slice(&out.stdout).unwrap();
         let expected = hash_bytes(HashAlgo::Sha256, value).to_base16();
@@ -873,4 +911,301 @@ fn worker_requests_only_admitted_children_at_the_chunk_depth(bin: Iets) {
         let response: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
         assert_eq!(response["attrs"], serde_json::json!(names));
     }
+}
+
+/// A derivation named `name`, which may interpolate.
+fn drv(name: &str) -> String {
+    format!(r#"derivation {{ name = "{name}"; system = "x86_64-linux"; builder = "/bin/sh"; }}"#)
+}
+
+#[rstest]
+#[case::single("0")]
+#[case::collector("4096")]
+fn tracing_cache_hits_and_invalidates_across_modes(bin: Iets, #[case] max_memory: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let jobset = dir.path().join("jobs.nix");
+    let write_jobs = |ver: &str| {
+        let (a, b) = (drv(&format!("a-{ver}")), drv(&format!("b-{ver}")));
+        fs::write(&jobset, format!("{{ a = {a}; b = {b}; }}")).unwrap();
+    };
+    write_jobs("v1");
+
+    let run = |extra: &[&str]| {
+        let mut c = bin.cmd();
+        c.args([
+            "eval-jobs",
+            "--no-instantiate",
+            "--timings",
+            "--workers",
+            "2",
+            "--max-memory-size",
+            max_memory,
+            "--cache-dir",
+        ])
+        .arg(&cache)
+        .args(extra)
+        .arg(&jobset);
+        ok(&mut c)
+    };
+
+    let first = run(&[]);
+    let first_err = stderr(&first);
+    assert!(first_err.contains("cache: wrote "), "{first_err}");
+    assert!(stdout(&first).contains("a-v1"));
+
+    let second = run(&[]);
+    let second_err = stderr(&second);
+    assert!(second_err.contains("cache: hit,"), "{second_err}");
+    if max_memory != "0" {
+        assert!(
+            second_err.contains("0 worker processes spawned"),
+            "{second_err}"
+        );
+    }
+    assert_eq!(norm(&first), norm(&second));
+
+    // --no-tracing-cache skips the cache entry.
+    let nocache = run(&["--no-tracing-cache"]);
+    let nocache_err = stderr(&nocache);
+    assert!(!nocache_err.contains("cache: hit,"), "{nocache_err}");
+
+    // Modifying the evaluated file invalidates the entry.
+    write_jobs("v2");
+    let third = run(&[]);
+    let third_err = stderr(&third);
+    assert!(third_err.contains("cache: miss ("), "{third_err}");
+    assert!(stdout(&third).contains("a-v2"));
+}
+
+#[rstest]
+fn tracing_cache_isolates_chunks(bin: Iets) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let a_file = dir.path().join("a.nix");
+    let b_file = dir.path().join("b.nix");
+    let root = dir.path().join("jobs.nix");
+    fs::write(&a_file, drv("alpha-v1")).unwrap();
+    fs::write(&b_file, drv("beta-v1")).unwrap();
+    fs::write(&root, "{ a = import ./a.nix; b = import ./b.nix; }\n").unwrap();
+
+    // FNV-1a (src/jobs/mod.rs:fnv_step) puts `a` in chunk 0 and `b` in chunk 1.
+    let run_chunk = |chunk: &str| {
+        let mut c = bin.cmd();
+        c.args([
+            "eval-jobs",
+            "--no-instantiate",
+            "--timings",
+            "--workers",
+            "1",
+            "--chunks",
+            "2",
+            "--chunk",
+            chunk,
+            "--chunk-depth",
+            "1",
+            "--cache-dir",
+        ])
+        .arg(&cache)
+        .arg(&root);
+        ok(&mut c)
+    };
+    assert!(stdout(&run_chunk("0")).contains("alpha-v1"));
+    assert!(stdout(&run_chunk("1")).contains("beta-v1"));
+
+    // Edit only b.nix: a's chunk stays cached, b's chunk invalidates.
+    fs::write(&b_file, drv("beta-v2")).unwrap();
+    let a_again = run_chunk("0");
+    let a_err = stderr(&a_again);
+    assert!(a_err.contains("cache: hit,"), "{a_err}");
+    assert!(a_err.contains("0 worker processes spawned"), "{a_err}");
+
+    let b_again = run_chunk("1");
+    let b_err = stderr(&b_again);
+    assert!(b_err.contains("cache: miss ("), "{b_err}");
+    assert!(stdout(&b_again).contains("beta-v2"));
+}
+
+/// Workers hash an environment read with the cache store's key, as the
+/// collector that validates the merged entry does.
+#[rstest]
+fn tracing_cache_hits_on_env_reads_in_worker_pool(bin: Iets) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let jobset = dir.path().join("jobs.nix");
+    let a = drv(r#"a-${builtins.getEnv "IETS_JOB_TAG"}"#);
+    fs::write(&jobset, format!("{{ a = {a}; }}")).unwrap();
+    let run = |tag: &str| {
+        let mut c = bin.cmd();
+        c.env("IETS_JOB_TAG", tag)
+            .args([
+                "eval-jobs",
+                "--impure",
+                "--no-instantiate",
+                "--timings",
+                "--workers",
+                "1",
+                "--max-memory-size",
+                "4096",
+                "--cache-dir",
+            ])
+            .arg(&cache)
+            .arg(&jobset);
+        ok(&mut c)
+    };
+
+    let first_err = stderr(&run("v1"));
+    assert!(first_err.contains("cache: wrote "), "{first_err}");
+    let second = run("v1");
+    let second_err = stderr(&second);
+    assert!(second_err.contains("cache: hit,"), "{second_err}");
+    assert!(stdout(&second).contains("a-v1"));
+    let third = run("v2");
+    let third_err = stderr(&third);
+    assert!(third_err.contains("cache: miss ("), "{third_err}");
+    assert!(stdout(&third).contains("a-v2"));
+}
+
+/// `--dump-drvs` and `--dump-sources` write on a miss and replay from the
+/// tracing cache into new paths, with no daemon, in both process modes; an
+/// entry without tables does not serve them.
+#[rstest]
+fn dump_drvs_and_sources_replay_from_the_tracing_cache(bin: Iets) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/hello.txt"), "hello-source\n").unwrap();
+    let jobset = dir.path().join("jobs.nix");
+    let a = r#"derivation {
+    name = "dump-a";
+    system = "x86_64-linux";
+    builder = "/bin/sh";
+    src = ./src;
+    note = builtins.toFile "note.txt" "inline-text";
+  }"#;
+    fs::write(&jobset, format!("{{ a = {a}; b = {}; }}", drv("dump-b"))).unwrap();
+    let files = |d: &Path| -> Vec<(String, Vec<u8>)> {
+        let names = e2e::ls(d);
+        names
+            .into_iter()
+            .map(|n| (n.clone(), fs::read(d.join(n)).unwrap()))
+            .collect()
+    };
+    // `cache` None is `--no-cache`
+    let eval_jobs = |cache: Option<&Path>, max_mem: &str, dumps: &[(&str, PathBuf)]| {
+        let mut c = bin.cmd();
+        c.env("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon")
+            .args([
+                "eval-jobs",
+                "--no-instantiate",
+                "--timings",
+                "--workers",
+                "1",
+            ])
+            .args(["--max-memory-size", max_mem]);
+        match cache {
+            Some(cache) => c.arg("--cache-dir").arg(cache),
+            None => c.arg("--no-cache"),
+        };
+        for (flag, path) in dumps {
+            c.arg(flag).arg(path);
+        }
+        ok(c.arg(&jobset))
+    };
+
+    for max_mem in ["0", "64"] {
+        let at = |name: &str| dir.path().join(format!("{max_mem}-{name}"));
+        let cache = at("cache");
+        let dumps = |n: &str| {
+            // a directory name that is not UTF-8: a hit dumps where a run does
+            let mut drvs = at(&format!("drvs{n}-")).into_os_string();
+            drvs.push(OsStr::from_bytes(b"\x80"));
+            [
+                ("--dump-drvs", PathBuf::from(drvs)),
+                ("--dump-sources", at(&format!("sources{n}.json"))),
+            ]
+        };
+        // an entry without tables, under the same flags otherwise
+        eval_jobs(Some(&cache), max_mem, &[]);
+        let (d1, d2) = (dumps("1"), dumps("2"));
+        let first = eval_jobs(Some(&cache), max_mem, &d1);
+        let first_err = stderr(&first);
+        assert!(first_err.contains("cache: wrote "), "{first_err}");
+        let drvs = files(&d1[0].1);
+        assert_eq!(drvs.len(), 2, "{max_mem}: {drvs:?}");
+        let manifest = fs::read_to_string(&d1[1].1).unwrap();
+        let origins: Value = serde_json::from_str(&manifest).unwrap();
+        let kinds: Vec<_> = origins
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| {
+                (
+                    v["kind"].as_str().unwrap(),
+                    v["origin"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert!(kinds.contains(&("source", "fs")), "{manifest}");
+        assert!(kinds.contains(&("text", "mem")), "{manifest}");
+
+        let second = eval_jobs(Some(&cache), max_mem, &d2);
+        let second_err = stderr(&second);
+        assert!(second_err.contains("cache: hit,"), "{second_err}");
+        if max_mem != "0" {
+            assert!(
+                second_err.contains("0 worker processes spawned"),
+                "{second_err}"
+            );
+        }
+        assert_eq!(norm(&second), norm(&first));
+        assert_eq!(files(&d2[0].1), drvs);
+        assert_eq!(fs::read_to_string(&d2[1].1).unwrap(), manifest);
+    }
+
+    // the workers hand their source tables over with no cache to write
+    let manifest = dir.path().join("sources-nocache.json");
+    eval_jobs(None, "64", &[("--dump-sources", manifest.clone())]);
+    let origins: Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert!(origins.as_object().unwrap().len() >= 2, "{origins}");
+}
+
+/// The collector's temporary paths and an argument file's path reach the
+/// workers byte for byte, so a `$TMPDIR` and a file name that are not UTF-8
+/// still hand over the snapshot and the traces an entry is made from.
+#[rstest]
+fn worker_paths_keep_every_byte(bin: Iets) {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join(OsStr::from_bytes(b"tmp-\xff"));
+    fs::create_dir(&tmp).unwrap();
+    let arg = dir.path().join(OsStr::from_bytes(b"tag-\xfe.txt"));
+    fs::write(&arg, "v1").unwrap();
+    let jobset = dir.path().join("jobs.nix");
+    fs::write(
+        &jobset,
+        format!("{{ tag }}: {{ a = {}; }}", drv("a-${tag}")),
+    )
+    .unwrap();
+    let run = || {
+        let mut c = bin.cmd();
+        c.env("TMPDIR", &tmp)
+            .args([
+                "eval-jobs",
+                "--no-instantiate",
+                "--timings",
+                "--workers",
+                "1",
+            ])
+            .args(["--max-memory-size", "4096", "--cache-dir"])
+            .arg(dir.path().join("cache"))
+            .args(["--arg-from-file", "tag"])
+            .arg(&arg)
+            .arg(&jobset);
+        ok(&mut c)
+    };
+    let first = run();
+    let first_err = stderr(&first);
+    assert!(stdout(&first).contains("a-v1"), "{first_err}");
+    assert!(first_err.contains("cache: wrote "), "{first_err}");
+    let second_err = stderr(&run());
+    assert!(second_err.contains("cache: hit,"), "{second_err}");
 }

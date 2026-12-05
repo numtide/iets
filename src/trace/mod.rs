@@ -427,24 +427,7 @@ impl Trace {
             i.readset.store(next_readset(), Ordering::Relaxed);
             mem::take(&mut *obs)
         };
-        // Most subjects have one answer. Hash the full observation only
-        // when another answer for the same subject differs from the first.
-        let mut first = HashMap::with_capacity(all.len());
-        let mut other = HashSet::new();
-        let keep: Vec<_> = all
-            .iter()
-            .map(|obs| match first.entry(obs.subject()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(obs);
-                    true
-                }
-                Entry::Occupied(entry) => *entry.get() != obs && other.insert(obs),
-            })
-            .collect();
-        all.into_iter()
-            .zip(keep)
-            .filter_map(|(obs, keep)| keep.then_some(obs))
-            .collect()
+        dedupe_obs(all)
     }
 
     /// A regular file whose bytes are in memory.
@@ -624,6 +607,28 @@ impl Trace {
             newest,
         });
     }
+}
+
+/// Every distinct observation, in the order it was first recorded.
+pub fn dedupe_obs(all: Vec<Obs>) -> Vec<Obs> {
+    // Most subjects have one answer. Hash the full observation only
+    // when another answer for the same subject differs from the first.
+    let mut first = HashMap::with_capacity(all.len());
+    let mut other = HashSet::new();
+    let keep: Vec<_> = all
+        .iter()
+        .map(|obs| match first.entry(obs.subject()) {
+            Entry::Vacant(entry) => {
+                entry.insert(obs);
+                true
+            }
+            Entry::Occupied(entry) => *entry.get() != obs && other.insert(obs),
+        })
+        .collect();
+    all.into_iter()
+        .zip(keep)
+        .filter_map(|(obs, keep)| keep.then_some(obs))
+        .collect()
 }
 
 pub fn sha256(bytes: &[u8]) -> Digest32 {

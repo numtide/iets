@@ -10,10 +10,11 @@ use std::time::Instant;
 
 use crate::builtins::derivation::DrvInfo;
 use crate::cachefs::{self, Shape};
-use crate::eval::Evaluator;
+use crate::eval::{Evaluator, Known};
 use crate::ignored;
 use crate::lint::Lints;
 use crate::log;
+use crate::parallel::shared::SharedMap;
 use crate::remote::plan::Inputs;
 use crate::session::Session;
 use crate::store::narinfo::Fetched;
@@ -48,6 +49,65 @@ fn combine_regular_files(mut obs: Vec<Obs>) -> Vec<Obs> {
         });
     }
     obs
+}
+
+/// The drv, source, and fetched-closure tables stored alongside a cached
+/// evaluation that may need daemon upload on replay.
+#[derive(Default)]
+pub struct EvalTables {
+    pub drvs: FxHashMap<StorePath, DrvInfo>,
+    pub sources: HashMap<StorePath, SourceOrigin>,
+    pub fetched: HashMap<StorePath, Arc<Fetched>>,
+}
+
+impl EvalTables {
+    pub(crate) fn encode(&self) -> Tables {
+        Tables::encode(&self.drvs, &self.sources, &self.fetched)
+    }
+
+    /// `fetched` is `None` when the entry has no fetched closures.
+    pub(crate) fn decode(drvs: &[u8], sources: &[u8], fetched: Option<&[u8]>) -> Option<Self> {
+        Some(EvalTables {
+            drvs: wire::decode_drvs(drvs)?,
+            sources: wire::decode_sources(sources)?,
+            fetched: match fetched {
+                Some(b) => wire::decode_fetched(b)?,
+                None => HashMap::new(),
+            },
+        })
+    }
+}
+
+/// The tables an evaluation is building, before they are encoded.
+pub(crate) type Shared<'a> = (
+    &'a SharedMap<StorePath, DrvInfo>,
+    &'a SharedMap<StorePath, Known>,
+);
+
+/// [`EvalTables`] encoded for an entry's parts.
+pub(crate) struct Tables {
+    pub drvs: Vec<u8>,
+    pub sources: Vec<u8>,
+    /// `None` when `builtins.fetchClosure` checked nothing.
+    pub fetched: Option<Vec<u8>>,
+}
+
+impl Tables {
+    fn encode(
+        drvs: &FxHashMap<StorePath, DrvInfo>,
+        sources: &HashMap<StorePath, SourceOrigin>,
+        fetched: &HashMap<StorePath, Arc<Fetched>>,
+    ) -> Tables {
+        Tables {
+            drvs: wire::encode_drvs(drvs),
+            sources: wire::encode_sources(sources),
+            fetched: (!fetched.is_empty()).then(|| wire::encode_fetched(fetched)),
+        }
+    }
+
+    pub(crate) fn of((drvs, known): Shared<'_>) -> Tables {
+        Tables::encode(&drvs.lock(), &known.origins(), &known.all_fetched())
+    }
 }
 
 /// What a `build` entry holds besides its read set.
@@ -202,10 +262,7 @@ impl Cache {
     fn lookup_notifying(&self, notify: impl FnOnce(Invalidation)) -> bool {
         let t0 = Instant::now();
         let bad = || {
-            self.store.discard(&self.key, self.opened());
-            if self.timings {
-                errln!("cache: miss (unreadable entry, discarded)");
-            }
+            self.discard_bad();
             false
         };
         let entry = match self.opened() {
@@ -304,25 +361,58 @@ impl Cache {
         ev: &Evaluator,
         before: u64,
     ) -> impl FnOnce(&[u8], &[u8]) + Send + 'static + use<> {
+        self.finish_eval_tables(ev, before, false)
+    }
+
+    /// Like [`Cache::finish_eval`], optionally recording the drv, source, and
+    /// fetched-closure tables after all fibers have joined.
+    pub(crate) fn finish_eval_tables(
+        mut self,
+        ev: &Evaluator,
+        before: u64,
+        with_tables: bool,
+    ) -> impl FnOnce(&[u8], &[u8]) + Send + 'static + use<> {
+        self.release_read();
         let trace = ev.trace().clone();
         // The worker has not evaluated yet, so its local lint caches are empty.
         let lints = ev.lints.clone();
         let session = ev.session().clone();
+        let tables = with_tables.then(|| (ev.drv.drvs.clone(), ev.known.clone()));
         move |result, sizes| {
             let _entered = session.enter();
             if session.log.diagnostic_lines() == before {
-                self.write_result(&trace, &lints, result, None, sizes);
-            } else if self.timings {
-                errln!("cache: not written (unrecorded evaluation diagnostic)");
+                self.write_result(
+                    &trace,
+                    &lints,
+                    result,
+                    tables.as_ref().map(|(d, k)| (d, k)),
+                    sizes,
+                );
+            } else {
+                self.not_written("unrecorded evaluation diagnostic");
             }
         }
+    }
+
+    /// Drops the generation a miss read: the entry this run writes replaces
+    /// it, so its bytes need not stay in memory while the run evaluates.
+    pub fn release_read(&mut self) {
+        self.entry.take();
     }
 
     /// Writes the entry after a successful run; a run that observed
     /// `currentTime` or called a fetcher writes nothing. `tables` adds the
     /// drv and source tables, which only a `build` hit reads back.
     pub fn write(&self, ev: &Evaluator, result: &[u8], tables: bool) {
-        self.write_result(ev.trace(), &ev.lints, result, tables.then_some(ev), &[]);
+        let shared = tables.then_some((&ev.drv.drvs, &ev.known));
+        self.write_result(ev.trace(), &ev.lints, result, shared, &[]);
+    }
+
+    /// Under `--timings`, why this run writes no entry.
+    pub fn not_written(&self, why: &str) {
+        if self.timings {
+            errln!("cache: not written ({why})");
+        }
     }
 
     fn write_result(
@@ -330,49 +420,66 @@ impl Cache {
         trace: &Trace,
         lints: &Lints,
         result: &[u8],
-        tables: Option<&Evaluator>,
+        tables: Option<Shared<'_>>,
         output_sizes: &[u8],
     ) {
         if !trace.is_cacheable() {
-            if self.timings {
-                errln!("cache: not written (uncacheable run)");
-            }
+            self.not_written("uncacheable run");
             return;
         }
-        let t0 = Instant::now();
         let mut obs = combine_regular_files(trace.take());
         compact_filtered_copies(&mut obs);
-        let mut warnings = Vec::new();
-        for w in lints.records() {
-            warnings.extend_from_slice(w.as_bytes());
-            warnings.push(b'\n');
-        }
-        let readset = wire::encode_readset(&obs);
-        let (drvs, sources) = if let Some(ev) = tables {
-            (
-                wire::encode_drvs(&ev.drv.drvs.lock()),
-                wire::encode_sources(&ev.known.origins()),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let fetched = tables.and_then(|ev| {
-            let rows = ev.known.all_fetched();
-            (!rows.is_empty()).then(|| wire::encode_fetched(&rows))
-        });
-        let mut parts: Vec<(Part, &[u8])> = Vec::with_capacity(5);
+        let tables = tables.map(Tables::of);
+        self.write_encoded(
+            &obs,
+            &encode_lint_warnings(lints),
+            ignored::nix_config_was_seen(),
+            result,
+            tables.as_ref(),
+            output_sizes,
+        );
+    }
+
+    /// Writes a cache entry from pre-merged observations and optional tables
+    /// (for multi-process commands such as `eval-jobs`).
+    pub fn write_merged(
+        &self,
+        obs: &[Obs],
+        warnings: &[u8],
+        nix_config: bool,
+        result: &[u8],
+        tables: Option<&EvalTables>,
+    ) {
+        let mut obs = combine_regular_files(obs.to_vec());
+        compact_filtered_copies(&mut obs);
+        let tables = tables.map(EvalTables::encode);
+        self.write_encoded(&obs, warnings, nix_config, result, tables.as_ref(), &[]);
+    }
+
+    fn write_encoded(
+        &self,
+        obs: &[Obs],
+        warnings: &[u8],
+        nix_config: bool,
+        result: &[u8],
+        tables: Option<&Tables>,
+        output_sizes: &[u8],
+    ) {
+        let t0 = Instant::now();
+        let readset = wire::encode_readset(obs);
+        let mut parts: Vec<(Part, &[u8])> = Vec::with_capacity(6);
         if !warnings.is_empty() {
-            parts.push((Part::Warnings, &warnings));
+            parts.push((Part::Warnings, warnings));
         }
-        if ignored::nix_config_was_seen() {
+        if nix_config {
             parts.push((Part::NixConfig, &[]));
         }
-        if tables.is_some() {
-            parts.push((Part::Drvs, &drvs));
-            parts.push((Part::Sources, &sources));
-        }
-        if let Some(f) = &fetched {
-            parts.push((Part::Fetched, f));
+        if let Some(t) = tables {
+            parts.push((Part::Drvs, &t.drvs));
+            parts.push((Part::Sources, &t.sources));
+            if let Some(f) = &t.fetched {
+                parts.push((Part::Fetched, f));
+            }
         }
         if !output_sizes.is_empty() {
             parts.push((Part::OutputSizes, output_sizes));
@@ -401,6 +508,14 @@ impl Cache {
         cachefs::maybe_sweep(self.store.root(), Shape::Dirs, self.timings);
     }
 
+    /// Discards the opened entry after a caller rejected its payload bytes.
+    pub fn discard_bad(&self) {
+        self.store.discard(&self.key, self.opened());
+        if self.timings {
+            errln!("cache: miss (unreadable entry, discarded)");
+        }
+    }
+
     /// [`Cache::write`] for a command that builds: `roots` is the result, and
     /// the tables go with it, for [`Cache::read_build`].
     pub fn write_build(&self, ev: &Evaluator, roots: &[(StorePath, Option<String>)]) {
@@ -423,23 +538,14 @@ impl Cache {
         }
     }
 
-    /// The roots, drv table, source table and fetched closures of a `build`
-    /// entry.
-    pub fn read_build(&self) -> Option<BuildTables> {
+    /// The drv table, source table, and fetched closures of a cached entry.
+    pub fn read_tables(&self) -> Option<EvalTables> {
         let tables = (|| {
-            let roots = wire::decode_roots(&self.part(Part::Result)?)?;
-            let drvs = wire::decode_drvs(&self.part(Part::Drvs)?)?;
-            let sources = wire::decode_sources(&self.part(Part::Sources)?)?;
-            let fetched = match self.part(Part::Fetched) {
-                Some(b) => wire::decode_fetched(&b)?,
-                None => HashMap::new(),
-            };
-            Some(BuildTables {
-                roots,
-                drvs,
-                sources,
-                fetched,
-            })
+            EvalTables::decode(
+                &self.part(Part::Drvs)?,
+                &self.part(Part::Sources)?,
+                self.part(Part::Fetched).as_deref(),
+            )
         })();
         if tables.is_none() {
             self.store.discard(&self.key, self.opened());
@@ -449,6 +555,31 @@ impl Cache {
         }
         tables
     }
+
+    /// The roots, drv table, source table and fetched closures of a `build`
+    /// entry.
+    pub fn read_build(&self) -> Option<BuildTables> {
+        let Some(roots) = self.part(Part::Result).and_then(|b| wire::decode_roots(&b)) else {
+            self.discard_bad();
+            return None;
+        };
+        let t = self.read_tables()?;
+        Some(BuildTables {
+            roots,
+            drvs: t.drvs,
+            sources: t.sources,
+            fetched: t.fetched,
+        })
+    }
+}
+
+pub(crate) fn encode_lint_warnings(lints: &Lints) -> Vec<u8> {
+    let mut warnings = Vec::new();
+    for w in lints.records() {
+        warnings.extend_from_slice(w.as_bytes());
+        warnings.push(b'\n');
+    }
+    warnings
 }
 
 #[cfg(test)]

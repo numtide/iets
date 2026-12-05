@@ -507,7 +507,15 @@ fn fetchers() {
     ];
     for (label, name, mut a, e) in cases {
         a.push(&e);
-        c.same(label, &f.both(name, &a));
+        let b = f.both(name, &a);
+        // Nix 2.36 reads the tree at the path of a `fetchTarball` with a
+        // hash when the store did not register it (docs/reference/divergences.md)
+        if label == "fetchTarball does not take an invalid path" {
+            let ok = stdout(&b.ours) == "hi" && stdout(&b.real) == "stale";
+            c.check(label, ok, show(&b));
+            continue;
+        }
+        c.same(label, &b);
     }
     // a mismatch exits 1, where nix exits 102 (docs/reference/builtins.md)
     let e = format!(

@@ -31,9 +31,12 @@ use crate::store::hash;
 /// filetransfer.cc:CURLOPT_MAXREDIRS.
 const MAX_REDIRECTS: usize = 10;
 
-/// filetransfer.hh:`download-attempts`. The setting itself is the daemon's
-/// (`docs/reference/settings.md`), so this is its default, fixed.
+/// filetransfer.hh:`filetransfer-retry-attempts`. The setting itself is the
+/// daemon's (`docs/reference/settings.md`), so this is its default, fixed.
 const TRIES: u32 = 5;
+
+/// filetransfer.hh:`filetransfer-retry-max-delay`, in ms.
+const MAX_DELAY: u64 = 60_000;
 
 /// Body frames in flight between hyper and the reader. hyper's frames are tens
 /// of kilobytes, so this is the download's whole memory cost.
@@ -593,7 +596,7 @@ async fn stream(
                 let Some(base) = transient(other).filter(|_| attempt < TRIES) else {
                     return Err(bad(&current, &format!("HTTP status {other}")));
                 };
-                let ms = base << (attempt - 1);
+                let ms = (base << (attempt - 1)).min(MAX_DELAY);
                 log::line(&format!(
                     "warning: unable to download '{}': HTTP error {other}; \
                      retrying in {ms} ms (attempt {attempt}/{TRIES})",
@@ -605,15 +608,19 @@ async fn stream(
     }
 }
 
-/// filetransfer.cc:finish: the statuses Nix treats as transient, and the delay
-/// each one starts from (`RETRY_TIME_MS_DEFAULT`, and a minute for 429). 404,
-/// 410 and the authorisation failures are final, as are 501, 505 and 511.
+/// filetransfer.cc:finish and maybeRetry: the statuses Nix treats as
+/// transient, and the delay each one starts from, in ms
+/// (`filetransfer-retry-delay`, and `filetransfer-retry-delay-rate-limited`
+/// for 429 and 503). 404, 410 and the authorisation failures are final, as
+/// are 501, 505 and 511. Nix waits a random part of the delay
+/// (`filetransfer-retry-jitter`) and at least what `Retry-After` says; iets
+/// waits the whole delay and does not read the header.
 fn transient(status: u16) -> Option<u64> {
     match status {
-        429 => Some(60_000),
-        408 => Some(250),
+        429 | 503 => Some(5000),
+        408 => Some(100),
         501 | 505 | 511 => None,
-        _ if (500..600).contains(&status) => Some(250),
+        _ if (500..600).contains(&status) => Some(100),
         _ => None,
     }
 }

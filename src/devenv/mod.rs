@@ -1,5 +1,5 @@
 //! `iets print-dev-env`: the shell environment of a derivation, computed as
-//! `nix print-dev-env` (src/nix/develop.cc, Nix 2.34.8) computes it. This module
+//! `nix print-dev-env` (src/nix/develop.cc, Nix 2.36.0) computes it. This module
 //! holds the pure parts: the `-env` derivation, the JSON `get-env.sh` writes,
 //! and the bash `makeRcScript` prints. The daemon flow lives in `src/cli/devenv.rs`.
 //! See docs/reference/commands.md.
@@ -14,14 +14,15 @@ use crate::store::drv::{
     Derivation, DerivationOutput, DrvHashCache, DrvLoader, finalize_input_addressed_outputs,
 };
 use crate::store::hash::{HashAlgo, hash_bytes};
+use crate::store::json::normalise_structured_attrs;
 use crate::store::path::{StorePath, make_text_path};
 use crate::sys::tmp;
 use serde_json::{Map, Value as J};
 
-/// src/nix/get-env.sh, verbatim: the builder script of the `-env` derivation. Nix embeds
-/// the file through `get-env.sh.gen.hh`, a raw string literal whose opening delimiter is
-/// followed by a newline, so the text Nix adds to the store starts with one.
-pub const GET_ENV_SH: &str = concat!("\n", include_str!("get-env.sh"));
+/// src/nix/get-env.sh, verbatim: the builder script of the `-env` derivation. Nix 2.36
+/// embeds the bytes of the file (`#embed`). Before that it went through a raw string
+/// literal and began with a newline, which gave another store path.
+pub const GET_ENV_SH: &str = include_str!("get-env.sh");
 
 /// develop.cc:Common::ignoreVars.
 pub const IGNORE_VARS: &[&str] = &[
@@ -110,19 +111,21 @@ pub fn env_derivation(
     Ok(drv)
 }
 
-/// `structuredAttrs.erase("outputChecks")` followed by nlohmann's compact `dump()`;
-/// unchanged when the key is absent, so the eval-time encoding stays byte-exact.
+/// `structuredAttrs.erase("outputChecks")` followed by nlohmann's compact `dump()`.
+/// develop.cc drops the text the derivation had (`verbatim.reset()`), so the JSON is
+/// written in the normal form also when the key is absent.
 fn erase_output_checks(json: &str) -> Result<String> {
     let mut v: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| Error::Store(format!("structured attrs are not valid JSON: {e}")))?;
     let removed = v
         .as_object_mut()
         .is_some_and(|o| o.remove("outputChecks").is_some());
-    Ok(if removed {
+    let text = if removed {
         v.to_string()
     } else {
         json.to_string()
-    })
+    };
+    normalise_structured_attrs(text.as_bytes()).map_err(|e| Error::Store(e.0))
 }
 
 /// develop.cc:BuildEnvironment::Value.
@@ -585,13 +588,13 @@ mod tests {
         assert_eq!(env.rewritten(&rewrites).is_ok(), ok);
     }
 
-    /// Nix 2.34.8 added this file with `nix print-dev-env`; the path is in every `-env.drv`
+    /// Nix 2.36.0 added this file with `nix print-dev-env`; the path is in every `-env.drv`
     /// it wrote (`grep get-env.sh /nix/store/*-env.drv`).
     #[test]
     fn get_env_sh_store_path_matches_nix() {
         assert_eq!(
             get_env_sh_path().to_string(),
-            "/nix/store/hyhh9rhzxhzmfspllmpf75xzkzns109r-get-env.sh"
+            "/nix/store/kwl2469wkl5cc59zfmyapqx8qss0006n-get-env.sh"
         );
     }
 
@@ -627,13 +630,15 @@ mod tests {
     }
 
     #[test]
-    fn output_checks_are_erased_only_when_present() {
+    fn output_checks_are_erased_and_the_json_is_normal() {
         assert_eq!(
             erase_output_checks(r#"{"b":1,"outputChecks":{"out":{}},"a":"x"}"#).unwrap(),
             r#"{"a":"x","b":1}"#
         );
-        let same = r#"{"z":1,"a":[1,2]}"#;
-        assert_eq!(erase_output_checks(same).unwrap(), same);
+        assert_eq!(
+            erase_output_checks(r#"{ "z" : 1, "a": [1, 2] }"#).unwrap(),
+            r#"{"a":[1,2],"z":1}"#
+        );
     }
 
     #[test]

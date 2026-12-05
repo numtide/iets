@@ -352,22 +352,9 @@ impl Backend for Grpc {
     ) -> Result<BTreeMap<String, Option<String>>> {
         let _ = on_event;
         let t0 = Instant::now();
-        let path = StorePath::parse(drv)?;
-        let d = self
-            .drvs
-            .get(&path)
-            .ok_or_else(|| Error::Plan(format!("'{drv}' is not in the batch's closure")))?;
-        let mut out = BTreeMap::new();
-        for (name, o) in &d.outputs {
-            let Some(p) = o.path(&d.name, name)? else {
-                return Err(Error::Plan(format!(
-                    "'{drv}': output '{name}' has no statically known path"
-                )));
-            };
-            out.insert(name.clone(), Some(p.to_string()));
-        }
+        let out = build::static_outputs(&self.drvs, drv);
         self.t.common.outputs += t0.elapsed();
-        Ok(out)
+        out
     }
 
     fn fetch(&mut self, store_path: &str, dir: &Path) -> Result<()> {

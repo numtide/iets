@@ -9,8 +9,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use super::paths::{coerce_to_path, store_path_string, to_store_path};
+use crate::config::DEFAULT_SYSTEM;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::fetch::http::{self, Limits};
+use crate::remote::external::{
+    self, ExternalConfig, external_scheme, helper_binary_name, redact_uri,
+};
 use crate::runtime::{Value, Word};
 use crate::session::Session;
 use crate::source::nix_conf;
@@ -80,14 +84,40 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
     };
     let in_test = ev.session().env.var("_NIX_IN_TEST").is_some();
     let scheme = from_store.split_once("://").map(|(s, _)| s);
-    if !matches!(scheme, Some("http" | "https")) && !(in_test && scheme == Some("file")) {
-        bail!(
-            ErrorKind::Eval,
-            pos,
-            "'fetchClosure' only supports http:// and https:// stores"
-        );
+    let is_http = matches!(scheme, Some("http" | "https")) || (in_test && scheme == Some("file"));
+    let external_cfg = if is_http {
+        None
+    } else {
+        match ExternalConfig::parse(&from_store, DEFAULT_SYSTEM, &ev.session().env) {
+            Some(Ok(cfg)) => Some(cfg),
+            Some(Err(e)) => bail!(ErrorKind::Eval, pos, "{e}"),
+            None => {
+                if let Some(ext) = external_scheme(&from_store) {
+                    let helper = helper_binary_name(ext);
+                    bail!(
+                        ErrorKind::Eval,
+                        pos,
+                        "'fetchClosure' found no '{helper}' helper in PATH for '{}'",
+                        redact_uri(&from_store)
+                    );
+                }
+                bail!(
+                    ErrorKind::Eval,
+                    pos,
+                    "'fetchClosure' only supports http:// and https:// stores"
+                );
+            }
+        }
+    };
+    // A helper URI is opaque, so anything past its host may be a credential,
+    // and a cached run keeps the URI in trace/ (`Part::Fetched`).
+    if external_cfg
+        .as_ref()
+        .is_some_and(ExternalConfig::may_hold_credentials)
+    {
+        ev.trace().mark_uncacheable();
     }
-    if from_store.contains('?') {
+    if external_cfg.is_none() && from_store.contains('?') {
         bail!(
             ErrorKind::Eval,
             pos,
@@ -102,7 +132,12 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         );
     }
 
-    let closure = walk(ev, from_store.trim_end_matches('/'), &from_path, pos)?;
+    let store_key = if external_cfg.is_some() {
+        from_store.as_str()
+    } else {
+        from_store.trim_end_matches('/')
+    };
+    let closure = walk(ev, store_key, &from_path, external_cfg.as_ref(), pos)?;
     let root = &closure[&from_path];
     let shown = from_path.to_full_string();
     match (input_addressed, root.is_content_addressed()) {
@@ -123,8 +158,13 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         _ => {}
     }
     for (p, info) in closure {
-        let store = from_store.trim_end_matches('/').to_string();
-        ev.known.add_fetched(p, Arc::new(Fetched { store, info }));
+        ev.known.add_fetched(
+            p,
+            Arc::new(Fetched {
+                store: store_key.to_string(),
+                info,
+            }),
+        );
     }
     Ok(store_path_string(ev, &from_path))
 }
@@ -156,6 +196,7 @@ fn walk(
     ev: &mut Evaluator,
     store: &str,
     root: &StorePath,
+    external_cfg: Option<&ExternalConfig>,
     pos: Pos,
 ) -> EvalResult<BTreeMap<StorePath, NarInfo>> {
     let session = ev.session().clone();
@@ -167,7 +208,11 @@ fn walk(
         .bool("require-sigs")
         .map_err(|e| fail(e.to_string()))?
         .unwrap_or(true);
-    let infos = fetch_all(store, root, limits, &session).map_err(fail)?;
+    let infos = if let Some(ext) = external_cfg {
+        external::walk_substituter_narinfo(ext, root).map_err(|e| fail(e.to_string()))?
+    } else {
+        fetch_all(store, root, limits, &session).map_err(fail)?
+    };
     let mut closure = BTreeMap::new();
     for ni in infos {
         let present = ev

@@ -92,7 +92,7 @@ impl GrpcConfig {
 
 /// `tonic::transport::Error` prints only "transport error"; the reason (a TLS
 /// alert, a refused connection) is in its source chain.
-fn causes(e: &dyn error::Error) -> String {
+pub(crate) fn causes(e: &dyn error::Error) -> String {
     let mut s = e.to_string();
     let mut src = e.source();
     while let Some(e) = src {

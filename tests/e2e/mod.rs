@@ -385,8 +385,11 @@ const CHECKS_FLAKE: &str = r#"{
         chain = drv system "fb-chain" {
           args = [ "-c" "echo building fb-chain ${nonce}; while read -r l; do echo \"$l\"; done < ${dep} > $out" ];
         };
+        # On macOS the daemon loses the lines of a builder that exits right
+        # after it printed them, so this one stays for a moment. The builder
+        # has no sleep.
         bad = drv system "fb-bad" {
-          args = [ "-c" "echo about to fail ${nonce}; echo line2; exit 1" ];
+          args = [ "-c" "echo about to fail ${nonce}; echo line2; i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done; exit 1" ];
         };
       });
       packages = forAll (system: {

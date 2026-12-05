@@ -170,8 +170,14 @@ in
       after=${lib.getExe' iets "iets"}
       status=0
       subset=()
+      allow=()
+      case "''${3:-}" in
+        --allow-output-change) allow=("$3") ;;
+        "") ;;
+        *) echo "unknown option: $3" >&2; exit 2 ;;
+      esac
       case "''${2:-}" in
-        --eval) exec iets-bench-ab "$before" "$after" --threshold 5 --json ab.json --skip nixpkgs/outpaths ;;
+        --eval) exec iets-bench-ab "$before" "$after" --threshold 5 --json ab.json --skip nixpkgs/outpaths "''${allow[@]}" ;;
         --outpaths) subset=(--only nixpkgs/outpaths) ;;
         ""|--ramdisk) ;;
         *) echo "unknown comparison: $2" >&2; exit 2 ;;
@@ -179,7 +185,7 @@ in
       if [[ "''${2:-}" == --ramdisk ]]; then
         filters=('eval::nixpkgs::job::initial_ramdisk')
       else
-        iets-bench-ab "$before" "$after" --threshold 5 --json ab.json "''${subset[@]}" || status=$?
+        iets-bench-ab "$before" "$after" --threshold 5 --json ab.json "''${subset[@]}" "''${allow[@]}" || status=$?
         filters=('eval::evaluation::*' 'eval::components::*' 'eval::nixpkgs::job::hello')
       fi
       printf '\n| Callgrind workload | Base instructions | Candidate instructions | Change |\n'

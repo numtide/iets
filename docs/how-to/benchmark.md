@@ -28,7 +28,11 @@ The GitHub Actions job summary shows the native paired intervals followed by
 a table of base and candidate Callgrind instructions. Open the **Summary**
 page of the **bench** workflow run and scroll to the **ab** job summary. Each workload runs both binaries on the same hosted Linux VM. CI runs the outpaths cases and Callgrind on one PR runner and the
 remaining native cases on another. The 5% gates use the lower bound
-of each native interval and the change in total guest instructions. To run the CI comparison locally, use
+of each native interval and the change in total guest instructions. The
+job also fails when the two binaries give different output. For a PR that
+changes the output on purpose, set the label `output-change` and run the
+job again: the difference is then shown as `OUTPUT DIFFERS (allowed)` and
+does not fail. To run the CI comparison locally, use
 `nix run .#bench-compare -- /absolute/path/to/baseline/iets` in a writable
 directory with the candidate flake. The `ab` artifact contains `ab.json`,
 including the Linux one-minute system load sampled before each native run

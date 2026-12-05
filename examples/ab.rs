@@ -1,7 +1,7 @@
 //! A/B of two iets binaries over the work CI gives iets.
 //!
 //! `cargo run --release --example ab -- BEFORE AFTER [--full] [--only SUBSTR] [--skip SUBSTR]
-//! [--rounds N] [--max-rounds N] [--threshold PCT] [--json FILE]`
+//! [--rounds N] [--max-rounds N] [--threshold PCT] [--json FILE] [--allow-output-change]`
 //!
 //! Each scenario runs at least `--rounds` rounds (6), and more, up to
 //! `--max-rounds` (20), until each interval is narrower than the threshold
@@ -13,6 +13,9 @@
 //! `NIXPKGS` names the nixpkgs tree, by default the flake's locked input.
 //! Exits 1 when a run fails, the outputs differ, or with `--threshold` when
 //! a wall-time, peak RSS or instruction interval lies wholly above it.
+//! `--allow-output-change` is for a change that alters the output on purpose:
+//! a difference between the two binaries is shown and does not fail. An
+//! output that differs between two runs of one binary still fails.
 //! Hardware counters are omitted unless every event ran for its entire enabled
 //! time; multiplexed counts are not treated as totals or scaled estimates.
 //! Two zero counts give a paired ratio of 1. A positive count after zero
@@ -725,12 +728,13 @@ mod ab {
         max_rounds: usize,
         threshold: Option<f64>,
         json: Option<PathBuf>,
+        allow_output_change: bool,
     }
 
     fn usage() -> ! {
         eprintln!(
             "usage: cargo run --release --example ab -- BEFORE AFTER [--full] [--only SUBSTR] [--skip SUBSTR] \
-             [--rounds N] [--max-rounds N] [--threshold PCT] [--json FILE]"
+             [--rounds N] [--max-rounds N] [--threshold PCT] [--json FILE] [--allow-output-change]"
         );
         process::exit(2);
     }
@@ -748,6 +752,7 @@ mod ab {
             max_rounds: 20,
             threshold: None,
             json: None,
+            allow_output_change: false,
         };
         while let Some(a) = args.next() {
             let mut val = || args.next().unwrap_or_else(|| usage());
@@ -759,6 +764,7 @@ mod ab {
                 "--max-rounds" => o.max_rounds = val().parse().unwrap_or_else(|_| usage()),
                 "--threshold" => o.threshold = Some(val().parse().unwrap_or_else(|_| usage())),
                 "--json" => o.json = Some(val().into()),
+                "--allow-output-change" => o.allow_output_change = true,
                 s if s.starts_with('-') => usage(),
                 _ => bins.push(PathBuf::from(a)),
             }
@@ -879,12 +885,15 @@ mod ab {
         Ok(row)
     }
 
+    const DIFFERS: &str = "OUTPUT DIFFERS";
+    const DIFFERS_ALLOWED: &str = "OUTPUT DIFFERS (allowed)";
+
     fn check_output(sc: &Scenario, runs: &[Vec<Run>; 2]) -> String {
         let [a, b] = runs;
         if sc.cache == Cache::Edit {
             let differs = a.iter().zip(b).any(|(x, y)| x.out != y.out);
             return if differs {
-                "OUTPUT DIFFERS".into()
+                DIFFERS.into()
             } else {
                 String::new()
             };
@@ -895,7 +904,7 @@ mod ab {
             }
         }
         if a[0].out != b[0].out {
-            return "OUTPUT DIFFERS".into();
+            return DIFFERS.into();
         }
         String::new()
     }
@@ -1047,6 +1056,9 @@ mod ab {
                 unreachable!()
             };
             coverage = Some(coverage.map_or(wall.coverage, |c| c.min(wall.coverage)));
+            if o.allow_output_change && row.status == DIFFERS {
+                row.status = DIFFERS_ALLOWED.into();
+            }
             if let Some(t) = o.threshold {
                 let t = 1.0 + t / 100.0;
                 let mut slow = Vec::new();
@@ -1066,7 +1078,7 @@ mod ab {
                         .into();
                 }
             }
-            failed |= !row.status.is_empty();
+            failed |= !row.status.is_empty() && row.status != DIFFERS_ALLOWED;
             let after = |f: fn(&Run) -> f64| median(&row.runs[1].iter().map(f).collect::<Vec<_>>());
             let change =
                 |i: &Interval| format!("{} % [{}, {}]", pct(i.median), pct(i.lo), pct(i.hi));

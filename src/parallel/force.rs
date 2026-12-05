@@ -210,9 +210,9 @@ pub fn force_thunk(ev: &mut Evaluator, w: Word) -> EvalResult<Word> {
     let st = cell.get();
     if !st.is_blackhole() && !w.thunk_unforced(st) {
         if w.thunk_speculated(st) {
-            read_speculated(ev, cell, st);
+            read_speculated(ev, w, cell, st);
         }
-        return Ok(w.thunk_value());
+        return Ok(w.thunk_value(st));
     }
     claim_and_run(ev, w, cell)
 }
@@ -223,8 +223,11 @@ pub fn force_thunk(ev: &mut Evaluator, w: Word) -> EvalResult<Word> {
 /// forcing read it, so its effects come out where the demand path would
 /// have run them.
 #[inline]
-fn read_speculated(ev: &mut Evaluator, cell: &Cell, st: Word) {
+fn read_speculated(ev: &mut Evaluator, w: Word, cell: &Cell, st: Word) {
     if ev.par.is_main {
+        if w.thunk_kind() == Kind::ThunkMap {
+            w.thunk_finish(st, true);
+        }
         cell.set(Word::EMPTY);
         if st == Word::SPECULATED_FX {
             release(ev, cell);
@@ -256,9 +259,9 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
             Claim::Won(p) => break p,
             Claim::Value(st) => {
                 if w.thunk_speculated(st) {
-                    read_speculated(ev, cell, st);
+                    read_speculated(ev, w, cell, st);
                 }
-                return Ok(w.thunk_value());
+                return Ok(w.thunk_value(st));
             }
             Claim::Mine => {
                 return Err(Error::boxed(
@@ -307,10 +310,8 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 thunk::publish(unsafe { slot_mut(ev) }, cell, payload);
                 Err(cancelled())
             } else if ev.par.fx.0.len() > mark && w.thunk_kind() == Kind::ThunkMap {
-                // the value of a `mapAttrs` entry goes into the set's own
-                // cell, where a read takes it without its effects: the
-                // entry stays unforced, and the thunk that forced it
-                // carries them
+                // A map state can hold the pure result or its original word.
+                // Keep an effectful entry lazy and let its caller carry effects.
                 if ev.par.frames == 0 {
                     ev.par.fx.0.truncate(mark);
                 }
@@ -508,9 +509,9 @@ pub fn take_cell(ev: &mut Evaluator, c: &Cell) -> CellState {
     if w.thunk_unforced(s) {
         return CellState::Unclaimed;
     }
-    let v = w.thunk_value();
+    let v = w.thunk_value(s);
     if w.thunk_speculated(s) {
-        read_speculated(ev, st, s);
+        read_speculated(ev, w, st, s);
     }
     if ev.par.is_main {
         c.set(v);
@@ -530,7 +531,7 @@ fn cell_state(cell: &Cell) -> CellState {
     } else if w.thunk_unforced(st) {
         CellState::Unclaimed
     } else {
-        CellState::Ready(w.thunk_value())
+        CellState::Ready(w.thunk_value(st))
     }
 }
 
@@ -1090,6 +1091,37 @@ mod tests {
             drop(ev);
             assert!(session.upgrade().is_none());
         }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[rstest::rstest]
+    fn pure_map_results_publish_to_aliases_on_demand(#[values(1, 2)] workers: usize) {
+        let base = Evaluator::new();
+        let (set, list) = parallel::try_run(2, base.clone(), |ev| {
+            let set = ev
+                .eval_string("builtins.mapAttrs (_: v: v + 1) { a = 6; }", b"/")
+                .unwrap();
+            let original = &set.as_attrs().unwrap().attrs_raw()[0].cell;
+            let mapped = original.get();
+            let list = ev.mk_list(&[mapped]);
+            let copy = &list.as_list().unwrap().cells()[0];
+            assert_eq!(mapped.thunk_kind(), Kind::ThunkMap);
+            ahead(ev, 0..1, |_| copy);
+            assert_eq!(original.get(), mapped);
+            assert_eq!(copy.get(), mapped);
+            assert_eq!(mapped.thunk_state_cell().get(), Word::imm_int(7));
+            (set, list)
+        })
+        .unwrap();
+        parallel::try_run(workers, base, move |ev| {
+            let original = &set.as_attrs().unwrap().attrs_raw()[0].cell;
+            let mapped = original.get();
+            let copy = &list.as_list().unwrap().cells()[0];
+            assert_eq!(ev.force_cell(copy).unwrap(), Word::imm_int(7));
+            assert_eq!(original.get(), Word::imm_int(7));
+            assert_eq!(mapped.thunk_state_cell().get(), Word::EMPTY);
+        })
+        .unwrap();
     }
 
     #[test]

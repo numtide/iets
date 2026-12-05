@@ -531,7 +531,7 @@ these:
 
 - `store = auto` is the daemon socket. The real Nix uses the local store
   directly when it can write to it.
-- `-Q`/`--no-build-output` drops the daemon's log lines. In Nix 2.34 it only
+- `-Q`/`--no-build-output` drops the daemon's log lines. In Nix 2.36 it only
   switches the log format to `raw`. `--quiet` does the same here. In Nix it
   lowers the log level by one.
 - A flag or setting that has no effect gives one warning on stderr, where

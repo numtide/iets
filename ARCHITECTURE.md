@@ -97,7 +97,7 @@ The evaluator:
   are `Deferred`, and two consumers that take different outputs differ in
   the `env` that carries the placeholder.
 - `corepkgs/`: `derivation.nix` and `fetchurl.nix`, embedded from Nix
-  2.34.8.
+  2.36.0.
 - `print.rs`: the `nix-instantiate --eval` printer, and JSON.
 
 Around it:

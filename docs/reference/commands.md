@@ -262,7 +262,7 @@ iets search [INSTALLABLE] [FLAGS] REGEX...
 ```
 
 Print the packages whose attribute path, name or description match every
-`REGEX`. The output is Nix 2.34.8's, byte for byte. `^` matches every
+`REGEX`. The output is Nix 2.36.0's, byte for byte. `^` matches every
 package.
 
 ```

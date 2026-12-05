@@ -1,5 +1,5 @@
 //! `builtins.fetchClosure` from a `file://` binary cache made here, with the
-//! messages of Nix 2.34.8.
+//! messages of Nix 2.36.0.
 
 mod hermetic;
 

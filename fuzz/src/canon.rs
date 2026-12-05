@@ -1,6 +1,6 @@
 //! iets's syntax tree in the form `parse-oracle` prints Nix's: the
 //! desugaring of `parser.y` and the attribute merge of `parser-state.hh`
-//! (Nix 2.34.8), applied to the raw tree iets's parser keeps.
+//! (Nix 2.36.0), applied to the raw tree iets's parser keeps.
 
 use crate::sx::{Sx, atom, float, node};
 use iets::syntax::ast::{

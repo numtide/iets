@@ -7,7 +7,7 @@ where iets hands the job to a real `nix`.
 
 The reference syntax is in [Commands](../reference/commands.md). The corners
 the parser leaves out are in
-[Known divergences from Nix 2.34](../reference/divergences.md).
+[Known divergences from Nix 2.36](../reference/divergences.md).
 
 ## Projects
 
@@ -38,7 +38,7 @@ and nothing is staged. A path keeps naming your checkout: `toString ./x` is
 `/home/me/repo/x`, and so are the positions in an error. The file set isn't
 filtered, so an untracked or ignored file reads like any other. These
 consequences are deliberate
-([Known divergences from Nix 2.34](../reference/divergences.md)):
+([Known divergences from Nix 2.36](../reference/divergences.md)):
 
 - Under a flake, `toString ./x` is a store path, because the root tree is a
   virtual store copy. Under a project it is the checkout path.

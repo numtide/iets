@@ -152,27 +152,6 @@ input = "\"outputHashMode\" = \"text\""
 nix = "dynamic-derivations"
 
 [[drv-eval]]
-id = "drv-eval-option-type"
-doc = "docs/reference/divergences.md#derivation-options-under-__structuredattrs"
-kind = "iets-only"
-input = "\"__structuredAttrs\" = true"
-nix = "Expected JSON value to be of type"
-
-[[drv-eval]]
-id = "drv-eval-option-type"
-doc = "docs/reference/divergences.md#derivation-options-under-__structuredattrs"
-kind = "iets-only"
-input = "\"__structuredAttrs\" = true"
-nix = "json.exception.type_error"
-
-[[drv-eval]]
-id = "drv-eval-option-type"
-doc = "docs/reference/divergences.md#derivation-options-under-__structuredattrs"
-kind = "iets-only"
-input = "\"__structuredAttrs\" = true"
-nix = "'exportReferencesGraph' value is not an array or a string"
-
-[[drv-eval]]
 id = "drv-eval-blake3-without-feature"
 doc = "docs/reference/divergences.md#experimental-feature-builtins"
 kind = "iets-only"

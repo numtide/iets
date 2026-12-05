@@ -263,7 +263,7 @@ fn paths(v: &BTreeSet<StorePath>) -> Value {
 }
 
 /// Each pair is one `.drv` and what `nix derivation show` printed for it,
-/// captured from `nix (Nix) 2.34.8` on a case built for it.
+/// captured from `nix (Nix) 2.36.0` on a case built for it.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,7 +304,7 @@ mod tests {
         );
     }
 
-    /// The forms `nix (Nix) 2.34.8` printed for the same values.
+    /// The forms `nix (Nix) 2.36.0` printed for the same values.
     #[test]
     fn floats_take_nlohmanns_form() {
         let v: Value = serde_json::from_str(

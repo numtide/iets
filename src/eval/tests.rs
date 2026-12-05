@@ -391,7 +391,7 @@ fn eval_pure(src: &str) -> Result<String, String> {
     eval_with(EvalConfig::new().pure(true).build(), src)
 }
 
-/// The answers of `nix-instantiate --pure-eval --read-write-mode` (Nix 2.34.8).
+/// The answers of `nix-instantiate --pure-eval --read-write-mode` (Nix 2.36.0).
 #[test]
 fn pure_eval_answers_like_nix() {
     let ok = |src: &str, want: &str| assert_eq!(eval_pure(src), Ok(want.to_string()), "{src}");
@@ -540,7 +540,7 @@ fn fetchurl_needs_a_sha256_in_pure_evaluation(
 /// A hash locks what a fetch gives, not where a pure evaluation takes it
 /// from. A source on this machine is a read, so the allow list judges it, and
 /// the error holds neither the hash of the file nor whether it is there. Nix
-/// 2.34.8 reads each of these
+/// 2.36.0 reads each of these
 /// (docs/explanation/pure-eval-and-local-sources.md).
 #[rstest]
 #[case::fetchurl(
@@ -599,7 +599,7 @@ fn a_local_fetch_is_a_read_in_pure_evaluation(#[case] src: &str, #[case] path: &
 }
 
 /// The errors `nix-instantiate --eval` gives before `fetchurl` downloads
-/// anything (Nix 2.34.8, primops/fetchTree.cc:fetch).
+/// anything (Nix 2.36.0, primops/fetchTree.cc:fetch).
 #[test]
 fn fetchurl_checks_its_argument_like_nix() {
     let h = "113a52l57f2jv9fh9igj2xh2mi0is40flxbkqi69wbh7nlybkcbm";
@@ -652,7 +652,7 @@ fn fetchurl_checks_its_argument_like_nix() {
 }
 
 // The same JSON goes through the language builtin and the structured .drv reader.
-// Locations are those of nix-instantiate 2.34.8 and count bytes.
+// Locations are those of nix-instantiate 2.36.0 and count bytes.
 #[rstest]
 #[case(r#"{"x":"\ude80"}"#, "line 1, column 12:")]
 #[case(r#"{"x":"\ud800\u0030"}"#, "line 1, column 18:")]
@@ -688,7 +688,7 @@ fn from_json_and_toml_reject_null_bytes() {
     );
 }
 
-/// The `.drvPath` answers of `nix-instantiate --eval --strict` (Nix 2.34.8). A
+/// The `.drvPath` answers of `nix-instantiate --eval --strict` (Nix 2.36.0). A
 /// Nix string is bytes, and the `.drv` path hashes them as they are.
 /// `byte` is a string that is not UTF-8.
 #[rstest]
@@ -706,7 +706,7 @@ fn derivation_keeps_env_and_args_that_are_not_utf8(#[case] attrs: &str, #[case] 
 }
 
 /// `nix-instantiate --eval --arg a $'\n\n1' --arg b '  throw "b"'` names
-/// `«string»:1:3` for the throw (Nix 2.34.8).
+/// `«string»:1:3` for the throw (Nix 2.36.0).
 #[test]
 fn a_second_pseudo_file_keeps_its_own_positions() {
     let mut ev = Evaluator::new();

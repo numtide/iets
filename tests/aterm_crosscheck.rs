@@ -1,4 +1,4 @@
-//! The ATerm code against data it was not written from: Nix 2.34.8's own
+//! The ATerm code against data it was not written from: Nix 2.36.0's own
 //! libstore unit-test data (`src/libstore-tests/data/derivation`, copied to
 //! `tests/fixtures/aterm` and `INVARIANTS` below), and the hand-written cases
 //! harmonia (github.com/nix-community/harmonia, MIT) checks its ATerm code with.

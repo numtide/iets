@@ -258,7 +258,7 @@ takes the first place and warns about the rest.
 
 ## `nix.conf`
 
-iets reads Nix's settings files as Nix 2.34.8 does:
+iets reads Nix's settings files as Nix 2.36.0 does:
 `globals.cc:loadConfFile` for finding them,
 `configuration.cc:parseConfigFiles` for the line syntax.
 
@@ -309,7 +309,7 @@ with exit 1. iets gives the same text at the same place:
 | an integer | digits, with a `K`, `M`, `G` or `T` suffix for 2^10, 2^20, 2^30 or 2^40 | `setting 'NAME' has invalid value 'V'` |
 
 Nix holds some integer settings in 32 bits (`cores`, `max-jobs`,
-`max-call-depth`, `download-attempts`, the `narinfo-cache-*` TTLs and a few
+`max-call-depth`, `filetransfer-retry-attempts`, the `narinfo-cache-*` TTLs and a few
 more), so a value above 4294967295 is an error for them.
 
 ### How each setting is handled
@@ -332,7 +332,7 @@ Each Nix setting falls in a class for iets. Other pages refer to the numbers.
 | `experimental-features` | ignored, as iets has every feature (`docs/reference/divergences.md`) |
 
 An old name is its setting: `build-cores` is `cores`, `binary-caches` is
-`substituters`, and so on for every alias in Nix 2.34.8.
+`substituters`, and so on for every alias in Nix 2.36.0.
 
 **2. It goes to the daemon.** `max-jobs`, `cores`, `keep-going`,
 `keep-failed`, `substitute`, `fallback` and `max-silent-time` go as the
@@ -420,7 +420,7 @@ Nix prints nothing for these, so the warning is a difference on stderr
 **5. Nix does not know it either.** You get `warning: unknown setting 'NAME'`,
 Nix's own text, once per name, with the code `unknown-setting`. The value is
 kept, but it never reaches a daemon: the override map takes only the settings
-of Nix 2.34.8. So a `nix.conf` written for a fork of Nix, with settings of its
+of Nix 2.36.0. So a `nix.conf` written for a fork of Nix, with settings of its
 own, gives these warnings and changes no result. As a flag, such a setting
 (`--NAME`) is an unknown flag: a usage error, or a fallback under a classic
 name.
@@ -438,7 +438,7 @@ Some settings are out of reach:
 
 ## `pure-eval`
 
-`pure-eval` works as in Nix 2.34.8: the evaluation depends only on its
+`pure-eval` works as in Nix 2.36.0: the evaluation depends only on its
 locked inputs, and the answers and error messages are Nix's. The one rule
 iets adds is the one on a fetch from the local file system, under **What it
 changes**.

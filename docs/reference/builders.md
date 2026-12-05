@@ -87,7 +87,7 @@ The stdout of classic mode is byte for byte the real nix's
 
 ## The worker protocol
 
-iets's client is written from the C++ source of Nix 2.34.8, with no Nix
+iets's client is written from the C++ source of Nix 2.36.0, with no Nix
 library.
 
 ### Handshake

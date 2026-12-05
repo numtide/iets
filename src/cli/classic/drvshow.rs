@@ -1,4 +1,4 @@
-//! `nix derivation show` (src/nix/derivation-show.cc, Nix 2.34.8): the JSON of
+//! `nix derivation show` (src/nix/derivation-show.cc, Nix 2.36.0): the JSON of
 //! the store derivations the installables evaluate to, and with `-r` of their
 //! whole input-derivation closure. The document is
 //! `crate::api::drvshow`'s; this file is the command line and the printing.

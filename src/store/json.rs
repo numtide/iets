@@ -406,7 +406,7 @@ impl Parser<'_> {
 mod tests {
     use super::normalise_structured_attrs as norm;
 
-    /// What the `drv-oracle` of nix-conformance (Nix 2.34.8) wrote for
+    /// What the `drv-oracle` of nix-conformance (Nix 2.36.0) wrote for
     /// each `__json` text.
     #[test]
     fn as_nix_writes_it() {

@@ -538,14 +538,29 @@ impl Runtime {
                     s.worker = ptr::null_mut();
                     w.pool.push(slot);
                 }
-                // A waker may already have moved PARKING to WOKEN.
-                fiber::PARKING | fiber::WOKEN => {
-                    if s.fiber.state.swap(fiber::SUSPENDED, Ordering::AcqRel) == fiber::WOKEN {
-                        self.push_ready(w, slot);
-                    }
-                }
+                fiber::PARKING | fiber::WOKEN => self.settle_parked(w, slot),
                 st => panic!("fiber switched out in state {st}"),
             }
+        }
+    }
+
+    /// `slot` just switched out to park: leave it SUSPENDED, or, when a
+    /// waker already moved it to WOKEN, queue it as RUNNABLE. A queued fiber
+    /// is never SUSPENDED, so a later `wake` (or `cancel_claimer`) cannot
+    /// queue it a second time and have two workers resume it.
+    fn settle_parked(&self, w: &mut Worker, slot: *mut Slot) {
+        // SAFETY: the caller owns `slot`, which has just switched out.
+        let st = unsafe { &(*slot).fiber.state };
+        let parked = st.compare_exchange(
+            fiber::PARKING,
+            fiber::SUSPENDED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        // a waker moves PARKING only to WOKEN, and nothing moves WOKEN
+        if parked.is_err() {
+            st.store(fiber::RUNNABLE, Ordering::Release);
+            self.push_ready(w, slot);
         }
     }
 
@@ -768,6 +783,27 @@ impl Runtime {
             && !self.has_work()
             && !self.main_done.load(Ordering::Acquire)
             && self.departures.0.load(Ordering::SeqCst) == left
+    }
+
+    /// Cancels the helper whose claimer id is `id` and wakes it if it is
+    /// suspended, so it releases the thunks it holds. For a fiber that
+    /// cannot park (`parallel::run_pinned`) and so never reaches the
+    /// deadlock check below.
+    pub(crate) fn cancel_claimer(&self, w: &mut Worker, id: u32) {
+        let all = self.all.lock().unwrap();
+        for &s in all.iter() {
+            // SAFETY: slots live until the teardown; only atomics are read here.
+            let slot = unsafe { &*s };
+            if slot.id != id || slot.is_main {
+                continue;
+            }
+            slot.cancel.store(true, Ordering::Release);
+            if slot.fiber.state.load(Ordering::Acquire) == fiber::SUSPENDED {
+                // SAFETY: `s` comes from `all`.
+                unsafe { self.wake(w, s) };
+            }
+            return;
+        }
     }
 
     fn resolve_deadlock(&self, w: &mut Worker) {
@@ -1132,6 +1168,35 @@ mod tests {
                     assert_eq!(rt.take_task(w), Some(task));
                 }
                 assert_eq!(rt.pending_tasks.0.load(Ordering::Relaxed), 0);
+            }),
+        )
+        .unwrap();
+    }
+
+    /// A fiber woken while it was still switching out goes on the ready
+    /// queue once: cancelling its claimer before a worker takes it must not
+    /// queue it again.
+    #[test]
+    fn a_woken_fiber_is_queued_once() {
+        let rt = Runtime::start(1, Box::new(TestDriver(counter())), 1 << 20).unwrap();
+        rt.run_main(
+            ptr::null_mut(),
+            Box::new(|slot| {
+                let rt = slot.runtime();
+                let w = slot.worker();
+                let helper = rt.new_helper_slot().unwrap();
+                // SAFETY: the helper never ran; only its state is touched.
+                let (id, st) = unsafe { ((*helper).id, &(*helper).fiber.state) };
+                st.store(fiber::WOKEN, Ordering::Release);
+                rt.settle_parked(w, helper);
+                assert_eq!(st.load(Ordering::Acquire), fiber::RUNNABLE);
+                rt.cancel_claimer(w, id);
+                // SAFETY: as above.
+                unsafe { rt.wake(w, helper) };
+                assert_eq!(rt.pending_ready.0.load(Ordering::Acquire), 1);
+                assert_eq!(rt.take_ready(w), Some(helper));
+                assert_eq!(rt.take_ready(w), None);
+                st.store(fiber::NEW, Ordering::Release);
             }),
         )
         .unwrap();

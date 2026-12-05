@@ -15,6 +15,7 @@ use crate::sys::{
     fs::{ctime_ns, file_id, is_executable, mtime_ns, mtime_secs},
     link_target,
 };
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::env::var_os;
@@ -181,6 +182,55 @@ impl Obs {
             Self::RevMapping { key, .. } => key,
         }
     }
+
+    /// Kind and subject of an observation, not the observed value.
+    pub(crate) fn dedupe_key(&self) -> (u8, Cow<'_, [u8]>, u8) {
+        match self {
+            Obs::File { path, .. } => (0, Cow::Borrowed(path), 0),
+            Obs::Dir { path, .. } => (1, Cow::Borrowed(path), 0),
+            Obs::Stat { path, follow, .. } => (2, Cow::Borrowed(path), u8::from(*follow)),
+            Obs::Tree { root, filtered, .. } => {
+                (3, Cow::Borrowed(root), u8::from(filtered.is_some()))
+            }
+            Obs::Canon { path, .. } => (4, Cow::Borrowed(path), 0),
+            Obs::ReadLink { path, .. } => (8, Cow::Borrowed(path), 0),
+            Obs::Env { name, .. } => (5, Cow::Borrowed(name), 0),
+            Obs::Cmd { dir, query, .. } => (6, Cow::Borrowed(dir), query.to_u8()),
+            Obs::Input { entry, .. } => (7, Cow::Borrowed(entry), 0),
+            Obs::RevMapping { key, .. } => (9, Cow::Borrowed(key), 0),
+        }
+    }
+}
+
+/// What `path` resolves to through its links now, as an `Obs::Canon` holds it.
+pub(crate) fn canon_target(path: &[u8]) -> Option<Vec<u8>> {
+    sys::fs::canonicalize(&sys::native_path(path))
+        .ok()
+        .map(|p| p.as_os_str().as_bytes().to_vec())
+}
+
+/// `all` without exact repeats. Two observations of one subject that differ
+/// both stay: each is a constraint, and a later read does not void an
+/// earlier one.
+pub(crate) fn dedupe(all: Vec<Obs>) -> Vec<Obs> {
+    // Most subjects have one answer. Hash the full observation only
+    // when another answer for the same subject differs from the first.
+    let mut first = HashMap::with_capacity(all.len());
+    let mut other = HashSet::new();
+    let keep: Vec<_> = all
+        .iter()
+        .map(|obs| match first.entry(obs.subject()) {
+            Entry::Vacant(entry) => {
+                entry.insert(obs);
+                true
+            }
+            Entry::Occupied(entry) => *entry.get() != obs && other.insert(obs),
+        })
+        .collect();
+    all.into_iter()
+        .zip(keep)
+        .filter_map(|(obs, keep)| keep.then_some(obs))
+        .collect()
 }
 
 /// The queries of a working tree that a run may record. An entry holds the
@@ -427,24 +477,7 @@ impl Trace {
             i.readset.store(next_readset(), Ordering::Relaxed);
             mem::take(&mut *obs)
         };
-        // Most subjects have one answer. Hash the full observation only
-        // when another answer for the same subject differs from the first.
-        let mut first = HashMap::with_capacity(all.len());
-        let mut other = HashSet::new();
-        let keep: Vec<_> = all
-            .iter()
-            .map(|obs| match first.entry(obs.subject()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(obs);
-                    true
-                }
-                Entry::Occupied(entry) => *entry.get() != obs && other.insert(obs),
-            })
-            .collect();
-        all.into_iter()
-            .zip(keep)
-            .filter_map(|(obs, keep)| keep.then_some(obs))
-            .collect()
+        dedupe(all)
     }
 
     /// A regular file whose bytes are in memory.
@@ -654,7 +687,7 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
 const RACY_NS: i64 = 2_000_000_000;
 
 /// Never an mtime a file has, so the next validation rehashes.
-const UNTRUSTED_MTIME: i64 = i64::MIN;
+pub(crate) const UNTRUSTED_MTIME: i64 = i64::MIN;
 
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
     let at = sys::native_path(path);

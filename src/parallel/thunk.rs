@@ -13,7 +13,7 @@ use super::sched::{Runtime, Slot};
 use crate::runtime::{Cell, Word};
 
 const SHARDS: usize = 64;
-const SPIN: u32 = 256;
+pub(super) const SPIN: u32 = 256;
 /// Set in a BLACKHOLE word when the waiter table may hold fibers for it.
 pub const WAITERS_BIT: u64 = 0x80;
 

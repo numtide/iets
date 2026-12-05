@@ -993,6 +993,22 @@ impl Word {
         state == Word::SPECULATED || state == Word::SPECULATED_FX
     }
 
+    /// Returns the already-forced value without forcing any thunk.
+    /// Returns `None` when `self` is an unforced, blackholed, or speculated thunk.
+    #[cfg(not(target_os = "wasi"))]
+    #[inline]
+    pub(crate) fn peek_forced(self) -> Option<Word> {
+        let mut w = self;
+        while w.is_thunk() {
+            let st = w.thunk_state_cell().get();
+            if st.is_blackhole() || w.thunk_unforced(st) || w.thunk_speculated(st) {
+                return None;
+            }
+            w = w.thunk_value();
+        }
+        Some(w)
+    }
+
     /// The forced value once the state is EMPTY.
     #[inline]
     pub(crate) fn thunk_value(self) -> Word {

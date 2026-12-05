@@ -621,6 +621,10 @@ outside its own tree therefore needs `--impure`. A relative `path:` input
 that stays in the root is not affected. The check comes before `/nix/store`
 and the input store are asked, so it does not depend on what a cache holds.
 
+A `path` input is fetched from outside the root in one case, as in Nix: its
+`path` is the store path named `source` that its `narHash` was made from.
+Any other store path is forbidden, whatever `narHash` is given.
+
 Inside the root two things differ:
 
 - A source below the root flake's directory is read through the root tree,

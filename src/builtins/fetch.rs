@@ -17,7 +17,7 @@ use crate::source::{
     parse_nar_hash, scm, str_attr, to_url,
 };
 use crate::store::hash::{Hash, HashAlgo};
-use crate::store::path::{IngestionMethod, check_name};
+use crate::store::path::{IngestionMethod, check_name, split_store_path};
 use crate::syntax::symbol::Sym;
 use crate::{print, provenance, sys, treestore};
 
@@ -168,11 +168,30 @@ pub(crate) fn path_nar_hash(
     expect: Option<&Hash>,
     pos: Pos,
 ) -> EvalResult<Result<(Hash, i64), Hash>> {
-    // a pure evaluation copies a local tree only from where it may read
-    let (path, _) = store_hooks::local_source(ev, path.as_bytes(), pos)?;
+    // The store path a tree with the expected hash has is addressed by its
+    // content, like a locked remote input. Any other local tree is a read.
+    let locked = expect.and_then(|e| {
+        let sp = treestore::store_path("source", e).ok()?;
+        let (base, rest) = split_store_path(path.as_bytes())?;
+        (rest.is_empty() && base == sp.base_name().as_bytes()).then_some((sp, *e))
+    });
+    let path = match locked {
+        Some(_) => path.as_bytes().to_vec(),
+        None => store_hooks::local_source(ev, path.as_bytes(), pos)?.0,
+    };
+    // path.cc:getAccessor takes such a path as it is and walks no tree, so
+    // its lastModified is 0. Any other store tree's mtimes are all 1.
+    let mtime = if locked.is_some() { 0 } else { 1 };
     Ok(match store_hooks::locate(ev, &path) {
-        None => source::path_tree(ev, &sys::path_from_internal(&path), expect, pos)?,
-        // a store tree's mtimes are all 1, so that is its lastModified
+        None => {
+            if let Some((sp, hash)) = locked
+                && source::valid_in_store(ev, &sp, IngestionMethod::Recursive, &hash)
+            {
+                ev.known.lock().entry(sp).or_default();
+                return Ok(Ok((hash, mtime)));
+            }
+            source::path_tree(ev, &sys::path_from_internal(&path), expect, pos)?
+        }
         Some(_) => {
             let sp = paths::add_path(
                 ev,
@@ -188,7 +207,7 @@ pub(crate) fn path_nar_hash(
             let hash = nar.expect("add_path records a recursive copy").0;
             match expect {
                 Some(e) if *e != hash => Err(hash),
-                _ => Ok((hash, 1)),
+                _ => Ok((hash, mtime)),
             }
         }
     })

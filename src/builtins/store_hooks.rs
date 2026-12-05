@@ -211,9 +211,10 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
 /// Where a read of `path` goes once the symlinks `mode` names are resolved,
 /// and its place in the (virtual) store, `None` for one the real file system
 /// answers. [`resolve_links`] runs under a store path copied from a local
-/// tree, and in a pure evaluation under the project, where the kernel would
-/// follow a link out of an allow list judged on the text of the path.
-/// Elsewhere the kernel or the spool resolves as the accessor would.
+/// tree, and in a pure evaluation under the project or a store path on disk,
+/// where the kernel would follow a link out of an allow list judged on the
+/// text of the path. Elsewhere the kernel or the spool resolves as the
+/// accessor would.
 pub fn located(
     ev: &Evaluator,
     path: Vec<u8>,
@@ -223,7 +224,7 @@ pub fn located(
     let at = locate(ev, &path);
     let walk = match &at {
         Some(at) => matches!(at.src, Src::Fs { .. }),
-        None => ev.pure() && ev.in_project(&path),
+        None => ev.pure() && (ev.in_project(&path) || ev.known.under(&path).is_some()),
     };
     if !walk {
         return Ok((path, at));

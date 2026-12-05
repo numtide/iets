@@ -2850,16 +2850,9 @@ impl Evaluator {
             // Nix evaluates the next name before forcing the selected value,
             // but only after this lookup succeeds (a default can stop here).
             next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
-            v = self.force_cell(&attr.cell).map_err(|mut e| {
-                e.add_trace(
-                    attr.pos,
-                    format!(
-                        "while evaluating the attribute '{}'",
-                        self.show_attr_path(env, path)
-                    ),
-                );
-                e
-            })?;
+            v = self
+                .force_cell(&attr.cell)
+                .map_err(|e| self.selection_error(e, attr.pos, env, path))?;
         }
         Ok(v)
     }
@@ -2891,11 +2884,7 @@ impl Evaluator {
                 true => purity::count_read(self, &a.cell, s.pos),
                 false => self.force_cell(&a.cell),
             };
-            v = read.map_err(|mut e| {
-                let path = self.show_attr_path(env, s.path);
-                e.add_trace(a.pos, format!("while evaluating the attribute '{path}'"));
-                e
-            })?;
+            v = read.map_err(|e| self.selection_error(e, a.pos, env, s.path))?;
         }
         Ok(v)
     }
@@ -2943,6 +2932,21 @@ impl Evaluator {
             );
             e
         })
+    }
+
+    fn selection_error(
+        &mut self,
+        mut error: Box<Error>,
+        pos: Pos,
+        env: &'static EnvObj,
+        path: &[AttrElemIr],
+    ) -> Box<Error> {
+        // Formatting the path can evaluate dynamic names beyond the failing lookup.
+        if error.kind != ErrorKind::Cancelled {
+            let path = self.show_attr_path(env, path);
+            error.add_trace(pos, format!("while evaluating the attribute '{path}'"));
+        }
+        error
     }
 
     fn show_attr_path(&mut self, env: &'static EnvObj, path: &[AttrElemIr]) -> String {

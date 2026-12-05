@@ -15,7 +15,7 @@ use indexmap::{IndexMap, map::Entry};
 
 use crate::sys::tmp;
 
-use super::{Registry, store_hooks};
+use super::{Registry, drv_options, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel::shared::SharedMap;
@@ -875,6 +875,7 @@ fn derivation_strict_internal(
     // hashed into is all a plain evaluation wants
     let keep_text =
         ev.drv.keep_aterm || ev.drv.dump_dir.is_some() || produces_drv || replay.is_some();
+    drv_options::check(&drv).map_err(|e| Error::boxed(ErrorKind::Eval, e, pos))?;
     let (drv_path, text) = drv
         .with_aterm_from(modulo.as_ref(), |t| {
             (
@@ -1342,7 +1343,7 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
     Ok(Some(ev.call1(f, attrs, pos)?))
 }
 
-/// Nix 2.34.8 src/libexpr/imported-drv-to-derivation.nix.
+/// Nix 2.36.0 src/libexpr/imported-drv-to-derivation.nix.
 const IMPORTED_DRV_TO_DERIVATION: &[u8] = b"attrs@{ drvPath, outputs, name, ... }:
 let
   commonAttrs = (builtins.listToAttrs outputsList) // {

@@ -12,13 +12,16 @@ use std::{fs, thread};
 
 use super::{
     Digest32, DirBuf, Kind, Obs, cmd_hash, dir_hash, env_hash, hash_to_digest, link_target,
-    mtime_ns, run_query, stamped_file_obs, stat_metadata, tree_fingerprint_with, tree_rehash_with,
+    mtime_ns, references_digest, run_query, stamped_file_obs, stat_metadata, tree_fingerprint_with,
+    tree_rehash_with,
 };
 #[cfg(test)]
 use super::{dir_listing_hash, read_dir_kinds};
 use crate::cachefs;
+use crate::session::Session;
 use crate::source::{revs, scm};
 use crate::store::hash::{HashAlgo, Hasher};
+use crate::store::locate::ReferenceQuery;
 use crate::{session, treestore};
 
 #[derive(Debug, Default)]
@@ -133,7 +136,12 @@ fn membership(paths: Option<&[Vec<u8>]>) -> impl FnMut(&Path) -> bool + '_ {
     }
 }
 
-fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
+fn check(
+    o: &Obs,
+    rehashed: &AtomicUsize,
+    dirs: &mut DirBuf,
+    refs: &mut ReferenceQuery<'_>,
+) -> Outcome {
     match o {
         Obs::File {
             path,
@@ -285,6 +293,15 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
                 None => Outcome::Changed("archive revision mapping changed".into()),
             }
         }
+        Obs::StoreReferences { path, hash } => {
+            if refs.with(path, references_digest) == Some(*hash) {
+                Outcome::Same
+            } else {
+                Outcome::Changed(format!(
+                    "store references for {path} changed or are unavailable"
+                ))
+            }
+        }
         // One `stat` per entry, no bytes: the name is the content address, so an
         // entry that is still there still holds what the run read.
         Obs::Input { entry, version } => {
@@ -333,11 +350,13 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
     let touches = Mutex::new(Vec::new());
     let refreshes: Mutex<Vec<(usize, Obs)>> = Mutex::new(Vec::new());
     let threads = threads.clamp(1, obs.len().max(1));
+    let session = Session::current();
     thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(session::bind(|| {
                 let mut mine = Vec::new();
                 let mut dirs = DirBuf::default();
+                let mut refs = ReferenceQuery::new(&session);
                 loop {
                     if failed.load(Ordering::Relaxed) {
                         break;
@@ -346,7 +365,7 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
                     if i >= obs.len() {
                         break;
                     }
-                    match check(&obs[i], &rehashed, &mut dirs) {
+                    match check(&obs[i], &rehashed, &mut dirs, &mut refs) {
                         Outcome::Same => {}
                         Outcome::Touch => touches.lock().unwrap().push(i),
                         Outcome::Refresh(o) => mine.push((i, o)),

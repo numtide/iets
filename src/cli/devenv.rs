@@ -289,36 +289,50 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
             .report();
         }
     }
-    if let Some(code) = run.hit(|c| {
-        let bytes = c.part(Part::Result)?;
-        let hit = CachedResult::decode(&bytes)?;
-        match dev_env_hit(&d, &hit) {
-            Ok(true) => {
-                c.replay_warnings();
-                render::bytes_lossy(&hit.bytes);
-                if a.timings {
-                    eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
-                }
-                Some(0)
-            }
+    let mut absent = None;
+    let inspect = |c: &Cache| {
+        let hit = CachedResult::decode(c.part_bytes(Part::Result)?)?;
+        match env_present(&d, &hit) {
+            Ok(true) => Some(Ok(hit)),
             Ok(false) => {
-                if a.timings {
-                    eprintln!("cache: env output '{}' is gone, rebuilding", hit.out_path);
-                }
+                absent = Some(hit.out_path);
                 None
             }
-            Err(e) => Some(e.report()),
+            Err(e) => Some(Err(e)),
         }
-    }) {
-        return code;
+    };
+    let cached = if matches!(d.transport, Transport::Unix(_)) {
+        run.hit_data(inspect)
+    } else {
+        // A remote decision can open a connection and consult the daemon.
+        run.hit(inspect)
+    };
+    if let Some(hit) = cached {
+        let hit = match hit {
+            Ok(hit) => hit,
+            Err(e) => return e.report(),
+        };
+        if let Err(e) = d.gc_root.register(&d.transport, &hit.out_path, None) {
+            return e.report();
+        }
+        run.replay_warnings();
+        render::bytes_lossy(&hit.bytes);
+        if a.timings {
+            eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
+        }
+        return 0;
+    }
+    if a.timings
+        && let Some(path) = absent
+    {
+        eprintln!("cache: env output '{path}' is gone, rebuilding");
     }
     // parallel: eval and the daemon flow run as the main fiber
     cli::run_parallel(run, move |ev, cache| dev_env_full(ev, a, &d, cache, t0))
 }
 
-/// A cache hit is usable when the env output (and the files the script names) still exist;
-/// a requested GC root must also be registered with the daemon.
-fn dev_env_hit(d: &DevEnvArgs, hit: &CachedResult) -> error::Result<bool> {
+/// A cached environment needs its output and the files the script names.
+fn env_present(d: &DevEnvArgs, hit: &CachedResult) -> error::Result<bool> {
     let present = match &d.transport {
         Transport::Unix(_) => Path::new(&hit.out_path).exists(),
         Transport::Ssh { .. } | Transport::Grpc(_) => {
@@ -328,11 +342,7 @@ fn dev_env_hit(d: &DevEnvArgs, hit: &CachedResult) -> error::Result<bool> {
                 .is_empty()
         }
     };
-    if !present || !hit.files.iter().all(|f| f.exists()) {
-        return Ok(false);
-    }
-    d.gc_root.register(&d.transport, &hit.out_path, None)?;
-    Ok(true)
+    Ok(present && hit.files.iter().all(|f| f.exists()))
 }
 
 /// indirect-root-store.cc:addPermRoot: a symlink at `root` to `out_path`, then
@@ -407,11 +417,8 @@ pub fn dev_env(
     if matches!(d.transport, crate::remote::worker::Transport::Unix(_)) {
         run = run.cached(&a, "develop");
     }
-    if let Some(env) = run.hit(|c| {
-        let env = remembered_env(&c.part(Part::Result)?)?;
-        c.replay_warnings();
-        Some(env)
-    }) {
+    if let Some(env) = run.hit_data(|c| remembered_env(c.part_bytes(Part::Result)?)) {
+        run.replay_warnings();
         return match d.gc_root.register(&d.transport, &env.out_path, None) {
             Ok(()) => Ok(env),
             Err(e) => Err(e.report()),

@@ -1,20 +1,20 @@
-# Known divergences from Nix 2.34
+# Known divergences from Nix 2.36
 
-iets aims to give you exactly what Nix 2.34.8 gives. This page lists every
+iets aims to give you exactly what Nix 2.36.0 gives. This page lists every
 place where it knowingly doesn't. Each entry says what differs, why, and how
 you can see it for yourself. Classic mode adds more, listed in
 `docs/reference/classic.md`.
 
-The reference is Nix 2.34.8, the `nixVersions.stable` of the nixpkgs in
-`flake.lock`: the end-to-end tests compare iets with it. The cases of
-nix-conformance and the fuzz oracles have the answers of Nix 2.36.0.
-Where Nix 2.35 or later changed a behavior, iets keeps the 2.34.8 one
-unless this page says otherwise.
+The reference is Nix 2.36.0, `nixVersions.nix_2_36` of the nixpkgs in
+`flake.lock`. The end-to-end tests, the cases of nix-conformance and the
+fuzz oracles all compare iets with it. iets is not tested against a newer
+Nix: where a later Nix changed a behavior, iets keeps the 2.36.0 one unless
+this page says otherwise.
 
-## Where iets follows Nix 2.36
+## What changed with the move from Nix 2.34
 
-nix-conformance has the answers of Nix 2.36.0. In these places Nix
-changed between 2.34.8 and 2.36.0, and iets gives the newer answer:
+Until version 0.3.0 the reference was Nix 2.34.8. In these places Nix
+changed between 2.34.8 and 2.36.0, and iets now gives the newer answer:
 
 - **A `.drv` file must be in canonical form** (the "Canonical form" part
   of `doc/manual/source/protocols/derivation-aterm.md` in Nix). The
@@ -24,18 +24,37 @@ changed between 2.34.8 and 2.36.0, and iets gives the newer answer:
   escape. An output name, `system` and a store path have no escape at
   all. The key of an input derivation ends in `.drv` and names an output.
   The path of a fixed output is the one its hash gives. Nothing follows
-  the last `)`. Nix 2.34.8 read a file that broke these rules; iets
-  refuses it, as Nix 2.36.0 does. Nix writes only the canonical form, so
-  a store made by Nix has no such file.
+  the last `)`. Nix 2.34.8 read a file that broke these rules. Nix writes
+  only the canonical form, so a store made by Nix has no such file.
 - **`__json` is kept as written.** Nix 2.34.8 parsed the text and wrote
   it again in its normal form. Nix 2.36.0 keeps the bytes, because they
   are part of the hash (NixOS/nix#16284). So `{ "a" : 1 }` and `{"a":1}`
   give two derivations.
+- **The options of a derivation are checked when it is made.** With
+  `__structuredAttrs`, an option of the wrong type is an error:
+  `allowSubstitutes = 0` gives `Expected JSON value to be of type
+  'boolean' but it is of type 'number': 0`. An `exportReferencesGraph`
+  that names no store path is an error with and without
+  `__structuredAttrs`.
 - **A home path is canonical.** `~/a/../b` is `$HOME/b`. Nix 2.34.8 kept
   the `..` (NixOS/nix#16651).
 - **A `github:`, `gitlab:` or `sourcehut:` reference with an unknown
   query parameter is an error.** Nix 2.34.8 dropped the parameter
   (NixOS/nix#15331).
+- **`builtins.nixVersion` is `"2.36.0"`.**
+- **`nix develop` and `nix print-dev-env`** give the environment that
+  Nix 2.36.0 builds. Its `get-env.sh` has another store path, so the
+  `-env` derivation and `NIX_GCROOT` differ from those of Nix 2.34.8.
+- **`nix search` prints colours only to a terminal**, or with
+  `CLICOLOR_FORCE` or `FORCE_COLOR`; `NO_COLOR` turns them off.
+- **In `--log-format internal-json`, the error of a missing attribute
+  has no position.** Nix 2.36.0 gives the place in a trace line.
+- **A download that fails is tried again sooner**: after 100 ms, then
+  200, 400 and 800, and after 5 s for the statuses 429 and 503. Nix
+  2.34.8 began at 250 ms, and at one minute for 429.
+- **The settings** are those of Nix 2.36.0. `download-attempts` is now an
+  alias of `filetransfer-retry-attempts`, and `impersonate-linux-26` is
+  gone.
 
 ## How parity is checked
 
@@ -108,7 +127,7 @@ recurses and a worker stack is 256 MiB. Nix has no limit.
 ## The `__json` derivation attribute
 
 iets checks the text with the `fromJSON` parser and writes it to the
-`.drv` unchanged, as Nix 2.36.0 does ("Where iets follows Nix 2.36").
+`.drv` unchanged, as Nix does.
 That parser refuses a whole number above 9223372036854775807, which Nix
 reads as an unsigned value. Only a hand-written `__json` can hold one:
 `builtins.toJSON` cannot produce it.
@@ -150,8 +169,7 @@ in real stores, and `fuzz/conformance-known` lists the case.
 
 ## Reading a `.drv` file
 
-iets reads a `.drv` as Nix 2.36.0 does ("Where iets follows Nix 2.36"),
-with these exceptions. The
+iets reads a `.drv` as Nix 2.36.0 does, with these exceptions. The
 `drv-read` and `drv-gen` fuzz targets find each one; `fuzz/divergences.toml`
 names them.
 
@@ -175,6 +193,18 @@ names them.
   `/nix/store/<hash>Xname`: Nix's `StorePath` checks the length, the hash
   characters and the name, but not the byte between them (`path.cc`).
   iets refuses the path with `missing dash`. (`store-path-without-dash`)
+
+## A leftover tree at the path of a `fetchTarball`
+
+`builtins.fetchTarball` with a `sha256` knows its store path before the
+download. When a directory is at that path and the store has not
+registered it (a build or a copy that did not end), Nix 2.36.0 reads that
+directory and does not download. Its content is not checked against the
+hash. Nix 2.34.8 downloaded the archive.
+
+iets reads a path only when the store says it is valid, so it downloads
+the archive and gives the tree that the hash names. `fetchurl` is the same
+in both: neither takes such a file.
 
 ## `builtins.genericClosure`
 
@@ -257,9 +287,9 @@ Both evaluators go through a set in symbol order, as in the entry "Which
 of several clashes an error names": a name's place is the time the
 evaluator first saw it.
 
-Nix 2.34.8 creates 52 symbols before any other (`StaticEvalSymbols`,
+Nix 2.36.0 creates 53 symbols before any other (`StaticEvalSymbols`,
 eval.hh), among them `""`, `key`, `system`, `builder`, `args`, `meta`,
-`self` and `description`. iets creates the same 52 first, in the same
+`self` and `description`. iets creates the same 53 first, in the same
 order, so both report `key` here:
 
 ```nix
@@ -268,7 +298,7 @@ order, so both report `key` here:
 
 iets creates the names `success`, `revCount` and `version` when it starts,
 and Nix only when it first needs them. With `success` in place of `key`,
-Nix reports `zz` and iets `success`. After the 52, each evaluator creates
+Nix reports `zz` and iets `success`. After the 53, each evaluator creates
 the names of its builtins in its own order. `builtins.toJSON` and
 `builtins.attrValues` go through the names in sorted order, so they agree.
 
@@ -280,7 +310,7 @@ identifier). The warning quotes the source and passes the text to
 `%` in the quoted text then fails in boost: `f "%" or` gives
 `error: boost::bad_format_string: format-string is ill-formed`, and
 `f "%d" or` gives `boost::too_few_args`. With more `%` signs a boost
-assertion fails and Nix aborts. This is a bug of Nix 2.34.8.
+assertion fails and Nix aborts. This is a bug of Nix, in 2.34.8 and in 2.36.0.
 iets parses both, as Nix does without the `%`.
 
 `fuzz/divergences.toml` holds this case as `percent-in-a-cursed-or` and
@@ -375,22 +405,6 @@ The same holds for a derivation: `outputHashMode = "text"` needs
 `blake3-hashes`. iets gives the drvPath of each. The drv-eval fuzz
 target meets both (`drv-eval-*-without-feature`). Its oracle has
 `ca-derivations` on, so `__contentAddressed` is compared.
-
-## Derivation options under `__structuredAttrs`
-
-With `__structuredAttrs = true`, Nix 2.36.0 reads the options of the
-derivation when it makes it, and stops when one has the wrong type:
-`allowSubstitutes = 0` gives `Expected JSON value to be of type 'boolean'
-but it is of type 'number'`. Nix 2.34.8 did not check. The options are
-`allowSubstitutes`, `preferLocalBuild`, `__noChroot`,
-`__darwinAllowLocalNetworking`, `__sandboxProfile`, `__impureHostDeps`,
-`impureEnvVars`, `unsafeDiscardReferences`, `outputChecks` and
-`exportReferencesGraph`.
-
-iets checks only `requiredSystemFeatures`. For the others it gives the
-drvPath, the one Nix 2.34.8 gave. A derivation that Nix 2.36.0 accepts
-has the same drvPath in iets. The drv-eval fuzz target meets this
-(`drv-eval-option-type`).
 
 `builtins.outputOf` works. The one thing a run cannot do is read back a
 producer that it did not make and that is not in the store. Nix writes
@@ -492,7 +506,7 @@ builder = "/bin/sh"; }; }` as the file of both tools.
 
 ## Flake references (`parseFlakeRef`, `flakeRefToString`, the command line)
 
-iets parses and renders the common schemes like Nix 2.34.8 (flakeref.cc,
+iets parses and renders the common schemes like Nix 2.36.0 (flakeref.cc,
 url.cc and the libfetchers schemes): indirect ids,
 `flake:`, `github:`, `gitlab:`, `sourcehut:`, `path:` and absolute paths, `git:` and
 `git+…`, `tarball+…`, `file+…` and plain `http(s)`/`file` URLs, with the
@@ -587,12 +601,11 @@ Nix gives one: a clean tree with its full history. It differs in these ways:
   `revCount` of a locked input is silent unless `[lint.inputs.<node>]`
   gives the lint a level. Nix gives no warning. stdout, the `.drv` paths
   and the exit code do not change.
-- **The count is computed when the evaluation reads it.** Nix 2.34.8
-  counts the revisions of a git working tree before the evaluation
-  (git.cc:getAccessorFromWorkdir). iets counts when the evaluation reads
-  the attribute, as Nix 2.35 does (fetchTree.cc:emitLazyAttrThunk). So an
-  error of the count (a repository that lacks a commit) comes at the read.
-  An evaluation that does not read the attribute has no such error.
+- **The count is computed when the evaluation reads it**, as in Nix
+  (fetchTree.cc:emitLazyAttrThunk). So an error of the count (a repository
+  that lacks a commit) comes at the read. An evaluation that does not read
+  the attribute has no such error. Nix 2.34.8 counted the revisions of a
+  git working tree before the evaluation.
 
 Observe it: in a git repository, evaluate `toString self.revCount` from a
 flake with `iets eval` and with `nix eval`. stdout is the same, and only
@@ -602,7 +615,7 @@ tree and a shallow clone.
 
 ## A symlinked flake subdirectory
 
-Nix 2.34 rejects a local Git flake reference with `?dir=alias` when `alias`
+Nix 2.36 rejects a local Git flake reference with `?dir=alias` when `alias`
 is a symlink. iets follows links within the source tree and uses the
 resolved directory in `self.outPath`. A link that leads outside the source
 tree fails evaluation.
@@ -681,7 +694,7 @@ hash of the file. `tests/pure.rs` has the cases.
 
 ## Daemon protocol versions
 
-Nix 2.34.8's client talks to a daemon of protocol 1.18 or newer
+Nix 2.36.0's client talks to a daemon of protocol 1.18 or newer
 (`WorkerProto::minimum`, worker-protocol.cc). iets needs 1.35 and refuses
 an older daemon at the handshake with
 `the Nix daemon speaks protocol 1.N; this client needs 1.35 or newer`.
@@ -692,7 +705,7 @@ nix-conformance below 1.35 are in `fuzz/conformance-known`.
 
 ## Padding in a NAR from the daemon
 
-For `NarFromPath`, Nix 2.34.8's client copies the NAR with `copyNAR`
+For `NarFromPath`, Nix 2.36.0's client copies the NAR with `copyNAR`
 (src/libutil/archive.cc). It parses into a `NullFileSystemObjectSink`,
 which skips the contents of a file with their padding and does not check
 that the padding is zero. iets reads the NAR in full and refuses
@@ -702,7 +715,7 @@ that the padding is zero. iets reads the NAR in full and refuses
 
 ## A store path without a dash
 
-Nix 2.34.8 takes the name of a store path from the bytes after the 32
+Nix 2.36.0 takes the name of a store path from the bytes after the 32
 characters of the hash part, and does not check that the byte between them
 is `-` (path.cc:StorePath::StorePath). So `/nix/store/<hash>6n-` is a
 valid store path to Nix, with the name `n-`. iets refuses it with
@@ -719,7 +732,7 @@ own evaluation cache for flakes is keyed on the locked fingerprint and is
 off for a dirty tree, `-f` and `--expr`; iets's is keyed on the command and
 validated by what the run read. stdout and the exit code of a hit are those
 of the run that wrote the entry, which `tests/classic_cache.rs`
-compares with Nix 2.34.8.
+compares with Nix 2.36.0.
 
 On stderr:
 
@@ -895,7 +908,7 @@ stdout and the exit code are the same.
 ## Errors, exit codes and `--log-format internal-json`
 
 `docs/reference/errors.md` has the codes and the record format. These
-things differ from Nix 2.34:
+things differ from Nix 2.36:
 
 - **Build exit codes.** `iets build` exits 100, 101, 102 or 104 on a
   failed build (`failingExitStatus`) through a daemon, where Nix exits 1.

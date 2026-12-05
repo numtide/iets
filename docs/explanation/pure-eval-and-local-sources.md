@@ -29,7 +29,7 @@ evaluation may take them from.
 
 ## What a hash lets through
 
-Nix 2.34 answers each of these in pure evaluation. `Z` is the zero hash.
+Nix 2.36 answers each of these in pure evaluation. `Z` is the zero hash.
 
 | Expression | What the evaluation gets |
 |:---|:---|

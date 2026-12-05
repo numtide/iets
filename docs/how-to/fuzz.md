@@ -1,6 +1,6 @@
 # Fuzz iets against Nix
 
-`fuzz/` feeds the same input to iets and to Nix 2.34.8 and tells you when
+`fuzz/` feeds the same input to iets and to Nix 2.36.0 and tells you when
 their answers differ. Each target, its kinds of difference and the file
 formats are in [Fuzz targets](../reference/fuzz.md).
 

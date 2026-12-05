@@ -1,5 +1,5 @@
 //! The CA roots of both TLS clients: `NIX_SSL_CERT_FILE`, else `SSL_CERT_FILE`
-//! (Nix 2.34.8, libstore/filetransfer.cc), else the platform store, else the
+//! (Nix 2.36.0, libstore/filetransfer.cc), else the platform store, else the
 //! Mozilla set compiled in.
 
 use std::env;

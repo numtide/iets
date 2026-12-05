@@ -1,6 +1,6 @@
 //! Locked flakes: `PATH#attr.path` on the command line and
 //! `builtins.getFlake`, evaluated through
-//! Nix 2.34.8's `call-flake.nix` (embedded verbatim) with `fetchTree` for
+//! Nix 2.36.0's `call-flake.nix` (embedded verbatim) with `fetchTree` for
 //! the locked inputs and the root tree copied like Nix copies it. Only a
 //! complete `flake.lock` is accepted, or none for a flake without inputs;
 //! nothing is locked or looked up in a registry. See

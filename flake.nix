@@ -44,8 +44,8 @@
             };
           });
           # the Nix that iets is compared with (docs/reference/divergences.md);
-          # `nix` of nixpkgs is a later release
-          referenceNix = pkgs.nixVersions.nix_2_34;
+          # `nix` of nixpkgs is another release
+          referenceNix = pkgs.nixVersions.nix_2_36;
           # runs in a browser (docs/explanation/webassembly.md)
           ietsWasi = (scopeFor pkgs.pkgsCross.wasi32).iets;
           classic = final.callPackage ./nix/classic.nix { };

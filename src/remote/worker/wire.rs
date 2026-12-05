@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(out, expect);
     }
 
-    // what Nix 2.34.8's client refuses in a reply, found by fuzz/ (wire)
+    // what Nix 2.36.0's client refuses in a reply, found by fuzz/ (wire)
     #[test]
     fn replies_are_read_as_nix_reads_them() {
         let enc = |s: &str| {

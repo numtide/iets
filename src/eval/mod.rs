@@ -231,13 +231,13 @@ fn masks64_scalar(b: &[u8; 64]) -> (u64, bool) {
     (nl, cr)
 }
 
-/// The symbols Nix 2.34.8 creates before any other, in its order
+/// The symbols Nix 2.36.0 creates before any other, in its order
 /// (eval.hh, `StaticEvalSymbols::preallocate`). A set's attributes are in
 /// symbol order, and `==` on two sets compares them in that order, so
 /// which of a differing and a throwing attribute it meets first depends on
 /// it: `{ a = 1; meta = throw "t"; } == { a = 2; meta = 1; }` throws in
 /// Nix. The names must stay first and in this order.
-const NIX_STATIC_SYMBOLS: [&[u8]; 52] = [
+const NIX_STATIC_SYMBOLS: [&[u8]; 53] = [
     b"<with>",
     b"outPath",
     b"drvPath",
@@ -282,6 +282,7 @@ const NIX_STATIC_SYMBOLS: [&[u8]; 52] = [
     b"path",
     b"prefix",
     b"outputSpecified",
+    b"requiredSystemFeatures",
     b"__sub",
     b"__lessThan",
     b"__mul",

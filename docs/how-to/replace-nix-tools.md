@@ -16,7 +16,7 @@ of that in one binary. Here is what to type instead of each.
 
 Every flag is in [Commands](../reference/commands.md), and the deliberate
 differences are in
-[Known divergences from Nix 2.34](../reference/divergences.md). To keep your
+[Known divergences from Nix 2.36](../reference/divergences.md). To keep your
 habits, iets also answers to `nix`, `nix-build`, `nix-instantiate`,
 `nix-shell` and `nix-eval-jobs`, and runs the real `nix` for the rest
 ([Classic mode](../reference/classic.md)).
@@ -38,9 +38,9 @@ iets search -I nixpkgs=$nixpkgs '^ripgrep$'
   Utility that combines the usability of The Silver Searcher with the raw speed of grep
 ```
 
-The output is Nix 2.34.8's, byte for byte, escape sequences included, so
-the colors are written even when stdout is not a terminal. Use `--json` when
-a program is reading.
+The output is Nix 2.36.0's, byte for byte. The colors are written only
+when stdout is a terminal, or with `CLICOLOR_FORCE` or `FORCE_COLOR` set;
+`NO_COLOR` turns them off. Use `--json` when a program is reading.
 
 The first search over a package set has to evaluate it. iets caches the index
 of packages, so every later search over the same set is a hit:

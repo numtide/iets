@@ -104,7 +104,7 @@ pub static PAGES: &[Page] = &[
     ),
     embedded(
         "divergences",
-        "where iets differs from Nix 2.34.8",
+        "where iets differs from Nix 2.36.0",
         include_str!("../../docs/reference/divergences.md"),
     ),
     embedded(

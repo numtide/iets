@@ -1251,7 +1251,7 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drv")
     }
 
-    /// Copies of /nix/store/*.drv produced by Nix 2.34.8 (`cp /nix/store/<name> tests/fixtures/drv/`).
+    /// Copies of /nix/store/*.drv produced by Nix 2.36.0 (`cp /nix/store/<name> tests/fixtures/drv/`).
     /// The file name is the store path, so `drv_path()` is checked against it.
     fn fixtures() -> Vec<(StorePath, Vec<u8>)> {
         let mut v: Vec<(StorePath, Vec<u8>)> = fs::read_dir(fixture_dir())

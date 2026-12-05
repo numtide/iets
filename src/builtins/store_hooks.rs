@@ -36,6 +36,7 @@ use std::sync::Arc;
 use crate::compile::canon_path;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
+use crate::parallel::force::require_demand;
 use crate::source::scm;
 use crate::store::hash::{HashAlgo, Hasher};
 use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
@@ -71,6 +72,18 @@ pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
         return None;
     }
     Some(at.join(sub))
+}
+
+/// An earlier demand can publish a store object before the program reaches this missing probe.
+pub(crate) fn require_demand_on_miss(ev: &mut Evaluator, path: &[u8]) -> EvalResult<()> {
+    if !ev.par.is_main
+        && let Some((base, _)) = split_store_path(path)
+        && let Ok(base) = from_utf8(base)
+        && StorePath::from_base_name(base).is_ok()
+    {
+        require_demand(ev)?;
+    }
+    Ok(())
 }
 
 /// [`locate`], else `path` itself on the real file system.
@@ -694,6 +707,7 @@ pub fn copy_path_to_store(
     if let Some(sp) = ev.src_to_store.get(path) {
         return Ok(sp);
     }
+    require_demand(ev)?;
     // the entry is copied as it is, a link included, from where the links
     // above it lead, under a copied tree too
     confine(ev, path, Follow::Ancestors, pos)?;

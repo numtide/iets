@@ -158,7 +158,7 @@ fn slot_ref(ev: &Evaluator) -> &'static Slot {
     unsafe { &*ev.par.slot }
 }
 
-fn cancelled() -> Box<Error> {
+pub(crate) fn cancelled() -> Box<Error> {
     Error::boxed(ErrorKind::Cancelled, "cancelled", Pos::NONE)
 }
 
@@ -327,8 +327,13 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
             }
         }
         Err(e) => {
-            if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
-                slot_ref(ev).runtime().note_failed(key);
+            if !ev.par.is_main {
+                let rt = slot_ref(ev).runtime();
+                // After a helper hits an effect, repeated cancellations can
+                // revisit entire dependency chains before the main fiber does.
+                if e.kind != ErrorKind::Cancelled || rt.effect_bails.load(Ordering::Relaxed) != 0 {
+                    rt.note_failed(key);
+                }
             }
             // a `tryEval` above may catch the error and keep its value: the
             // thunk that forced this one carries what it did
@@ -401,6 +406,16 @@ pub fn journal(ev: &mut Evaluator) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Retry a helper on demand before observing or publishing order-dependent state.
+#[inline]
+pub(crate) fn require_demand(ev: &mut Evaluator) -> EvalResult<()> {
+    if journal(ev) {
+        Err(cancelled())
+    } else {
+        Ok(())
     }
 }
 
@@ -934,6 +949,8 @@ mod tests {
 
     use super::*;
     #[cfg(not(target_os = "wasi"))]
+    use crate::compile::cache::IrCache;
+    #[cfg(not(target_os = "wasi"))]
     use crate::eval::EvalConfig;
     #[cfg(not(target_os = "wasi"))]
     use crate::lint::{Config, Scope};
@@ -942,15 +959,17 @@ mod tests {
     use crate::session::Session;
     #[cfg(not(target_os = "wasi"))]
     use crate::sys;
+    #[cfg(not(target_os = "wasi"))]
+    use crate::{runtime::Ctx, sys::path_to_internal};
 
     #[cfg(not(target_os = "wasi"))]
-    fn lint_evaluator(session: Arc<Session>) -> Evaluator {
+    fn lint_eval_config(session: Arc<Session>) -> EvalConfig {
         let mut lints = Config::off();
         lints.scope = Scope::All;
         lints.set_pair("dir-copy-unfiltered=warn").unwrap();
         lints.set_pair("eq-type-mismatch=warn").unwrap();
         lints.set_pair("url-literal=warn").unwrap();
-        EvalConfig::new().session(session).lints(lints).build()
+        EvalConfig::new().session(session).lints(lints)
     }
 
     #[cfg(not(target_os = "wasi"))]
@@ -969,14 +988,22 @@ mod tests {
         let base = sys::path_to_internal(dir.path());
         let expr = r#"let shared = builtins.seq (import ./child.nix) (1 == "child");
             in [ (builtins.seq (0 == "before") (builtins.seq shared (3 == "after"))) shared ]"#;
-        let mut serial = lint_evaluator(Session::new());
+        // A helper may load compiled IR but cannot parse a cold import.
+        let mut cache = IrCache::locate(Some(dir.path().to_str().unwrap()), false).unwrap();
+        cache.min_size = 0;
+        let cache = Arc::new(cache);
+        let mut serial = lint_eval_config(Session::new())
+            .ir_cache(Some(cache.clone()))
+            .build();
         let list = serial.eval_string(expr, &base).unwrap();
         serial.force_deep(list).unwrap();
         let expected = serial.lints.records();
         assert_eq!(expected.len(), 4);
 
         for workers in [1, 2] {
-            let original = lint_evaluator(Session::new());
+            let original = lint_eval_config(Session::new())
+                .ir_cache(Some(cache.clone()))
+                .build();
             let base = base.clone();
             let (list, completed) = parallel::try_run(2, original.clone(), move |ev| {
                 let list = ev.eval_string(expr, &base).unwrap();
@@ -1012,13 +1039,13 @@ mod tests {
     #[test]
     fn late_findings_deduplicate_in_the_original_file_table() {
         let session = Session::new();
-        let first = parallel::try_run(2, lint_evaluator(session.clone()), |ev| {
+        let first = parallel::try_run(2, lint_eval_config(session.clone()).build(), |ev| {
             let list = ev.eval_string(r#"[ (1 == "x") ]"#, b"/").unwrap();
             speculate_first(ev, list)
         })
         .unwrap();
         assert_eq!(first.thunk_state_cell().get(), Word::SPECULATED_FX);
-        let mut other = lint_evaluator(session);
+        let mut other = lint_eval_config(session).build();
         // The same offset in another file table has its own finding.
         let list = other.eval_string("[ (1 == true) ]", b"/").unwrap();
         other.force_deep(list).unwrap();
@@ -1038,7 +1065,9 @@ mod tests {
                 drop(session);
                 ev.force(child).unwrap();
             });
-            ev.eval_string("true == []", b"/")
+            let empty = ev.mk_list(&[]);
+            ev.eq_values_top(Word::TRUE, empty, Pos::NONE)
+                .map(Word::from_bool)
         }
 
         fn parked_callback(ev: &mut Evaluator) -> Word {
@@ -1053,10 +1082,10 @@ mod tests {
         }
 
         for workers in [1, 2] {
-            let owner = lint_evaluator(Session::new());
+            let owner = lint_eval_config(Session::new()).build();
             parallel::try_run(2, owner, move |ev| {
                 let thunk = parked_callback(ev);
-                let other = lint_evaluator(ev.session().clone());
+                let other = lint_eval_config(ev.session().clone()).build();
                 parallel::try_run(workers, other, move |other| {
                     other.force(thunk).unwrap();
                     let records = other.lints.records();
@@ -1069,7 +1098,7 @@ mod tests {
         }
 
         for (same_run, later, count) in [(true, false, 2), (false, true, 1), (false, false, 0)] {
-            let mut ev = lint_evaluator(Session::new());
+            let mut ev = lint_eval_config(Session::new()).build();
             let session = Arc::downgrade(ev.session());
             let thunk = parallel::try_run(2, ev.clone(), move |ev| {
                 let thunk = parked_callback(ev);
@@ -1162,5 +1191,68 @@ mod tests {
         })
         .unwrap()
         .unwrap_or_else(|panic| resume_unwind(panic));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn dynamic_names_are_interned_in_demand_order() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("97732101"), b"").unwrap();
+        fs::write(dir.path().join("producer.nix"), br#"{ "97732101" = 0; }"#).unwrap();
+        for producer in [
+            "import ./producer.nix",
+            r#"builtins.derivationStrict { name = "p"; system = "test"; builder = "/test"; outputs = ["97732101"]; }"#,
+            "builtins.groupBy toString [ 97732101 97732102 ]",
+            r#"builtins.fromJSON ''{"97732101":0,"97732102":0}''"#,
+            r#"{ "${toString 97732101}"=0; "${toString 97732102}"=0; }"#,
+            r#"builtins.fromTOML ''"97732101"=0''"#,
+            r#"builtins.unsafeGetAttrPos "97732101" {}"#,
+            "builtins.readDir ./.",
+        ] {
+            let expr = r#"
+              let compare = n: builtins.listToAttrs [
+                { name = "97732102"; value = n; }
+                { name = "97732101"; value = throw "compared the other field"; }
+              ];
+              in [ (PRODUCER) (builtins.tryEval (compare 0 == compare 1)).success ]
+            "#
+            .replace("PRODUCER", producer);
+            for demand in [false, true] {
+                let expr = expr.clone();
+                let base = path_to_internal(dir.path());
+                let ev = EvalConfig::new().pure(false).build();
+                let success = parallel::try_run(2, ev, move |ev| {
+                    let list = ev.eval_string(&expr, &base).unwrap();
+                    let cells = list.as_list().unwrap().cells();
+                    ahead(ev, 0..1, |i| &cells[i]);
+                    if demand {
+                        ev.force_cell(&cells[0]).unwrap();
+                    }
+                    ev.force_cell(&cells[1]).unwrap() == Word::TRUE
+                })
+                .unwrap();
+                assert_eq!(success, !demand, "producer={producer}, demand={demand}");
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn get_context_interns_store_paths_when_demanded() {
+        const PATH: &[u8] = b"/nix/store/00000000000000000000000000000000-context-name";
+        parallel::try_run(2, Evaluator::new(), |ev| {
+            ev.sym(b"allOutputs");
+            ev.sym(b"outputs");
+            let op = ev.eval_string("builtins.getContext", b"/").unwrap();
+            let value = ev.arena.mk_string_ctx(b"x", &[Ctx::Opaque(PATH)]);
+            let call = ev.arena.mk_thunk_app(op, value);
+            let list = ev.mk_list(&[call]);
+            let cell = &list.as_list().unwrap().cells()[0];
+            ahead(ev, 0..1, |_| cell);
+            assert!(ev.interner.get(PATH).is_none());
+            let set = ev.force_cell(cell).unwrap().as_attrs().unwrap();
+            assert!(set.get(ev.interner.get(PATH).unwrap()).is_some());
+        })
+        .unwrap();
     }
 }

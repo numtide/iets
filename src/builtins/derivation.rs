@@ -800,6 +800,13 @@ fn derivation_strict_internal(
     // escapes into its cell whether or not the demand path takes the thunk
     // the helper was forcing, so a dump parked on that thunk is dropped
     // while the drvPath that names it is returned
+    // A helper must be able to name every result before publishing the drv.
+    // Demand interns them in the result loop, at their usual position.
+    if ev.par.on && !ev.par.is_main {
+        for name in drv.outputs.keys() {
+            ev.dynamic_sym(name.as_bytes())?;
+        }
+    }
     if let Some(dir) = &ev.drv.dump_dir {
         let file = dir.join(drv_path.base_name());
         tmp::replace(&file, |f| f.write_all(&text)).map_err(|e| {
@@ -853,7 +860,7 @@ fn derivation_strict_internal(
     entries.push((ev.s.drv_path, Pos::NONE, dp));
     for (name, out) in &drv.outputs {
         entries.push((
-            ev.sym(name.as_bytes()),
+            ev.dynamic_sym(name.as_bytes())?,
             Pos::NONE,
             output_string(ev, &drv_path, drv_path_bytes, drv_name, name, out, pos)?,
         ));
@@ -1142,7 +1149,7 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
     let mut names = Vec::with_capacity(drv.outputs.len());
     for (name, out) in &drv.outputs {
         let w = output_string(ev, &sp, path_bytes, &drv.name, name, out, pos)?;
-        entries.push((ev.sym(name.as_bytes()), Pos::NONE, w));
+        entries.push((ev.dynamic_sym(name.as_bytes())?, Pos::NONE, w));
         names.push(ev.mk_string(name.as_bytes()));
     }
     let outputs_sym = syms(ev).outputs;

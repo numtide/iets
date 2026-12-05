@@ -1063,6 +1063,47 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// terminal.cc:eatEscape: the index after the escape sequence at `i`, and
+/// the final byte of a CSI sequence, else 0.
+fn eat_escape(b: &[u8], mut i: usize) -> (usize, u8) {
+    i += 1;
+    match b.get(i) {
+        Some(b'[') => csi(b, i + 1),
+        Some(b']') => {
+            i += 1;
+            while b.get(i).is_some_and(|c| *c != 0x1b && *c != 0x07) {
+                i += 1;
+            }
+            if let Some(v) = b.get(i).copied() {
+                i += 1;
+                if v == 0x1b && b.get(i) == Some(&b'\\') {
+                    i += 1;
+                }
+            }
+            (i, 0)
+        }
+        Some(c) if (0x40..=0x5f).contains(c) => (i + 1, 0),
+        _ => (i, 0),
+    }
+}
+
+/// terminal.cc:stripANSIEscapes: `s` without the sequences that Nix reads
+/// as an escape. A tab and a carriage return stay.
+pub fn strip_escapes(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            0x1b => (i, _) = eat_escape(s, i),
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// terminal.cc:filterANSIEscapes, what every line Nix writes to stderr goes
 /// through: only a colour sequence survives, and only when the reader is a
 /// terminal. Cursor movement, a clear screen and an OSC string never do.
@@ -1075,27 +1116,8 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
         match b[i] {
             0x1b => {
                 let start = i;
-                i += 1;
-                let mut last = 0u8;
-                match b.get(i) {
-                    Some(b'[') => {
-                        (i, last) = csi(b, i + 1);
-                    }
-                    Some(b']') => {
-                        i += 1;
-                        while b.get(i).is_some_and(|c| *c != 0x1b && *c != 0x07) {
-                            i += 1;
-                        }
-                        if let Some(v) = b.get(i).copied() {
-                            i += 1;
-                            if v == 0x1b && b.get(i) == Some(&b'\\') {
-                                i += 1;
-                            }
-                        }
-                    }
-                    Some(c) if (0x40..=0x5f).contains(c) => i += 1,
-                    _ => {}
-                }
+                let last;
+                (i, last) = eat_escape(b, i);
                 if !filter_all && last == b'm' {
                     out.push_str(&String::from_utf8_lossy(&b[start..i]));
                 }
@@ -1302,6 +1324,14 @@ mod tests {
         log.errln("plain");
         assert_eq!(s.rows()[0], "plain");
         assert!(s.rows().iter().all(|r| r != "region"));
+    }
+
+    #[test]
+    fn escapes_go_and_a_tab_stays() {
+        assert_eq!(
+            strip_escapes(b"a\x1b[31mb\x1b[0m\tc\rd \x1b]8;;u\x07e\x1b]8;;\x1b\\ \x1bMf\x1b"),
+            b"ab\tc\rd e f"
+        );
     }
 
     #[test]

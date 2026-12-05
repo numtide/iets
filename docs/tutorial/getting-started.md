@@ -8,7 +8,7 @@ You need a working `nix` with flakes, and a running `nix-daemon`.
 Stay in one terminal and run the commands in order, because later steps use files and variables from earlier ones.
 
 iets is tested against Nix 2.36.0, and "the same answers" means the answers
-of that release. Newer releases, such as Nix 2.35, aren't tested. The places
+of that release. Newer releases aren't tested. The places
 where iets knowingly differs are in
 [Known divergences from Nix 2.36](../reference/divergences.md).
 

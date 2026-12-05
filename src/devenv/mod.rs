@@ -14,7 +14,7 @@ use crate::store::drv::{
     Derivation, DerivationOutput, DrvHashCache, DrvLoader, finalize_input_addressed_outputs,
 };
 use crate::store::hash::{HashAlgo, hash_bytes};
-use crate::store::json::normalise_structured_attrs;
+use crate::store::json::{document_of, normalise_structured_attrs};
 use crate::store::path::{StorePath, make_text_path};
 use crate::sys::tmp;
 use serde_json::{Map, Value as J};
@@ -115,7 +115,7 @@ pub fn env_derivation(
 /// develop.cc drops the text the derivation had (`verbatim.reset()`), so the JSON is
 /// written in the normal form also when the key is absent.
 fn erase_output_checks(json: &str) -> Result<String> {
-    let mut v: serde_json::Value = serde_json::from_str(json)
+    let mut v: serde_json::Value = serde_json::from_str(document_of(json))
         .map_err(|e| Error::Store(format!("structured attrs are not valid JSON: {e}")))?;
     let removed = v
         .as_object_mut()
@@ -599,14 +599,14 @@ mod tests {
     }
 
     /// Both fixtures are this repo's devShell: `nix eval --raw .#devShells.x86_64-linux.default.drvPath`
-    /// names the shell drv and `nix print-dev-env .` writes the `-env.drv` (2026-09-17); the
+    /// names the shell drv and `nix print-dev-env .` writes the `-env.drv` (Nix 2.36.0, 2026-12-05); the
     /// transformation must reproduce the `-env.drv` byte for byte. Needs the shell's input
     /// closure in /nix/store for the hash modulo: 1815 .drv files, too many to vendor.
     #[test]
     #[ignore = "needs the devShell input .drv closure in /nix/store"]
     fn env_derivation_matches_nix() {
-        let shell_path = "1rpf3nddnjznxv3q2bf64vpn8zdz1ciw-nix-shell.drv";
-        let env_path = "vlcxckkq3qad5dp748a5xypnkwq76azw-nix-shell-env.drv";
+        let shell_path = "il05i1k46791mdm62zv857x82c16sn8p-nix-shell.drv";
+        let env_path = "j7zarvp7cxklhd6zna29aaycfivzncag-nix-shell-env.drv";
         let shell = Derivation::parse(fixture(shell_path).as_bytes(), "nix-shell").unwrap();
         let mut cache = DrvHashCache::new();
         let mut loader = load_derivation_from_store;

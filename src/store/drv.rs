@@ -580,7 +580,7 @@ impl Derivation {
             p.expect(b"(")?;
             let id = p.plain()?;
             p.expect(b",")?;
-            let path = p.plain()?;
+            let path = p.path_text()?;
             p.expect(b",")?;
             let hash_algo = p.string()?;
             p.expect(b",")?;
@@ -937,7 +937,17 @@ impl Parser<'_> {
 
     /// Mirrors aterm.cc:parseStorePath.
     fn store_path(&mut self) -> Result<StorePath, DrvError> {
-        Ok(StorePath::parse(&self.plain()?)?)
+        Ok(StorePath::parse(&self.path_text()?)?)
+    }
+
+    /// Mirrors aterm.cc:parseStorePathString: a store path has no escape,
+    /// unless the store directory is a Windows one, which `print_store_path`
+    /// writes with its backslashes escaped.
+    fn path_text(&mut self) -> Result<String, DrvError> {
+        match store_dir().contains('\\') {
+            true => self.string(),
+            false => self.plain(),
+        }
     }
 
     /// Mirrors aterm.cc:parseStrings.

@@ -537,7 +537,8 @@ fn show_results(
     let mut out = Vec::new();
     let mut json: BTreeMap<&[u8], &Entry> = BTreeMap::new();
     let mut results = 0;
-    let [bold, green, normal] = match should_ansi() {
+    let ansi = should_ansi();
+    let [bold, green, normal] = match ansi {
         true => [BOLD, GREEN, NORMAL],
         false => [&b""[..]; 3],
     };
@@ -572,6 +573,9 @@ fn show_results(
     if s.json {
         let pretty = s.pretty.unwrap_or_else(render::pretty);
         out = render::json(&json_out(&json)?, pretty);
+    } else if !ansi {
+        // search.cc:writeStyledToStdout: a description can hold its own escapes
+        out = log::strip_escapes(&out);
     }
     Ok((out, results))
 }

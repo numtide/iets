@@ -175,7 +175,7 @@ impl<'a> Compiler<'a> {
             var_uses: None,
             base_dir: base_dir.to_vec(),
             base,
-            home: env::var_os("HOME").map(|h| h.into_encoded_bytes()),
+            home: env::var_os("HOME").map(|h| sys::from_native(h.as_encoded_bytes()).into_owned()),
             used_home: Cell::new(false),
             lints,
             diags: Vec::new(),

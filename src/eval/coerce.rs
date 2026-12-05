@@ -102,6 +102,7 @@ impl Evaluator {
             }
             Value::Attrs(a) => {
                 if let Some(f) = a.get(self.s.to_string) {
+                    self.to_string_calls = self.to_string_calls.wrapping_add(1);
                     let f = self.force_cell(&f.cell)?;
                     let r = self.call1(f, w, pos)?;
                     return self.coerce_string_with(

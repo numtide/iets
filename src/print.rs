@@ -478,6 +478,7 @@ fn print_json_inner(
         }
         Value::Attrs(a) => {
             if let Some(f) = a.get(ev.s.to_string) {
+                ev.to_string_calls = ev.to_string_calls.wrapping_add(1);
                 let f = ev.force_cell(&f.cell)?;
                 let r = ev.call1(f, w, pos)?;
                 let mut c2 = Vec::new();

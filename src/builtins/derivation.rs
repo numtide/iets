@@ -20,7 +20,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel::shared::SharedMap;
 use crate::print::{json_escape_str, lexicographic_order, print_json};
-use crate::runtime::{AttrsObj, Ctx, Value, Word, split_built};
+use crate::runtime::{AttrsObj, Ctx, Word, split_built};
 use crate::store::drv::{
     Derivation, DerivationOutput, DrvError, DrvHashCache, InputNode, finalize_with_inputs,
     hash_derivation_modulo, hash_derivation_modulo_with, load_derivation_from_store,
@@ -656,6 +656,7 @@ fn derivation_strict_internal(
         let before = b.context.len();
         let (env_at, args_at) = (b.drv.env.len(), b.drv.args.len());
         let json_at = b.json.as_ref().map_or(0, Vec::len);
+        let calls_at = ev.to_string_calls;
         process_attr(ev, &mut b, attr.sym, key, attr.cell.get(), pos, attr.pos).map_err(
             |mut e| {
                 e.add_trace(
@@ -665,9 +666,8 @@ fn derivation_strict_internal(
                 e
             },
         )?;
-        // checked after the attribute is forced, so the order of evaluation
-        // and the errors stay those of the first run
-        if keeps_source && calls_to_string(ev, attr.cell.get(), json_mode, 0) {
+        // an attribute that ran a `__toString`, also in a thunk it forced
+        if keeps_source && ev.to_string_calls != calls_at {
             let bytes = match &b.json {
                 Some(j) => j[json_at..].to_vec(),
                 None if attr.sym == s.json => b.json_raw.clone().unwrap_or_default(),
@@ -1177,33 +1177,6 @@ pub fn load_drv_traced(trace: &Trace, p: &StorePath) -> Result<Derivation, DrvEr
     })?;
     trace.file(p.to_full_string().as_bytes(), &meta, &bytes);
     Derivation::parse(&bytes, Derivation::name_from_path(p)?)
-}
-
-/// Whether coercing the forced `w` calls a `__toString`, as a derivation
-/// attribute: a list element-wise, a set through its `outPath`, and under
-/// structured attrs (`deep`) every attribute of a set too.
-fn calls_to_string(ev: &mut Evaluator, w: Word, deep: bool, depth: u32) -> bool {
-    if depth > 64 {
-        return true;
-    }
-    let Ok(w) = ev.force(w) else {
-        return true;
-    };
-    match w.view() {
-        Value::Attrs(a) => {
-            if a.get(ev.s.to_string).is_some() {
-                return true;
-            }
-            if let Some(o) = a.get(ev.s.out_path) {
-                return calls_to_string(ev, o.cell.get(), deep, depth + 1);
-            }
-            deep && a
-                .iter()
-                .any(|x| calls_to_string(ev, x.cell.get(), deep, depth + 1))
-        }
-        Value::List(l) => (l.cells().iter()).any(|c| calls_to_string(ev, c.get(), deep, depth + 1)),
-        _ => false,
-    }
 }
 
 /// Renders the ATerm of `root`, and of every derivation of this evaluation

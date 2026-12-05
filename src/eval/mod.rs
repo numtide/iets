@@ -338,6 +338,9 @@ pub struct Evaluator {
     /// `(prefix, path)` entries, `-I` first then `NIX_PATH`.
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     pub call_depth: u32,
+    /// `__toString` calls this fiber made coercing a value, for
+    /// `derivationStrict` to tell which attributes ran one.
+    pub to_string_calls: u32,
     /// `MAX_CALL_DEPTH`, or 0 in a profiled run: the call path's one
     /// compare picks the profiled copy.
     call_limit: u32,
@@ -867,6 +870,7 @@ impl EvalConfig {
                 self.search_path
             },
             call_depth: 0,
+            to_string_calls: 0,
             call_limit: if self.session.profile.on() {
                 0
             } else {

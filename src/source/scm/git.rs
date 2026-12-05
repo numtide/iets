@@ -250,6 +250,26 @@ fn is_bare(root: &Path) -> bool {
     !root.join(".git").exists() && root.join("HEAD").is_file()
 }
 
+/// A linked work tree has a `.git` file that names its git directory.
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = fs::read_to_string(&dot).ok()?;
+    Some(root.join(text.strip_prefix("gitdir: ")?.trim_end()))
+}
+
+/// The directory a linked work tree shares with its main one, which holds
+/// `shallow`; its `commondir` file names it.
+fn common_dir(root: &Path) -> Option<PathBuf> {
+    let dir = git_dir(root)?;
+    match fs::read_to_string(dir.join("commondir")) {
+        Ok(text) => Some(dir.join(text.trim_end())),
+        Err(_) => Some(dir),
+    }
+}
+
 /// Reads exactly the requested batch frames directly into their owning buffers.
 fn read_blobs(out: &mut impl BufRead, count: usize) -> io::Result<Option<Vec<Vec<u8>>>> {
     let mut header = Vec::new();
@@ -550,8 +570,10 @@ impl Scm for Git {
             Some(h) => of_rev(root, &["log", "-1", "--format=%ct", h])?,
             None => 0,
         };
-        let shallow = root.join(".git/shallow");
-        let shallow = trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing;
+        let shallow = common_dir(root).is_some_and(|d| {
+            let shallow = d.join("shallow");
+            trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing
+        });
         Ok(Snapshot {
             files,
             dirty,
@@ -638,10 +660,10 @@ impl Scm for Git {
             return Ok(0);
         }
         let shallow = match is_bare(root) {
-            true => root.join("shallow"),
-            false => root.join(".git/shallow"),
+            true => Some(root.join("shallow")),
+            false => common_dir(root).map(|d| d.join("shallow")),
         };
-        if !shallow.exists() {
+        if !shallow.is_some_and(|s| s.exists()) {
             return of_rev(root, &["rev-list", "--count", rev]);
         }
         if !clone::is_cached(root) {
@@ -678,18 +700,9 @@ impl Scm for Git {
     }
 
     /// `git ls-files`, `git status` and the `HEAD` queries all change with
-    /// the index: a commit, a checkout and `git add` rewrite it. A linked
-    /// work tree has a `.git` file that names its git directory.
+    /// the index: a commit, a checkout and `git add` rewrite it.
     fn watch(&self, root: &Path) -> Option<PathBuf> {
-        let dot = root.join(".git");
-        if dot.is_dir() {
-            return Some(dot.join("index"));
-        }
-        let text = fs::read_to_string(&dot).ok()?;
-        Some(
-            root.join(text.strip_prefix("gitdir: ")?.trim_end())
-                .join("index"),
-        )
+        Some(git_dir(root)?.join("index"))
     }
 }
 
@@ -743,6 +756,46 @@ mod tests {
         git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
         Git.snapshot(&Trace::default(), root).unwrap();
         assert!(!marker.exists(), "the fsmonitor ran");
+    }
+
+    #[test]
+    fn a_linked_work_tree_of_a_shallow_clone_is_shallow() {
+        let d = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status();
+            assert!(ok.unwrap().success(), "git {args:?}");
+        };
+        let (src, clone, wt) = (
+            d.path().join("src"),
+            d.path().join("clone"),
+            d.path().join("wt"),
+        );
+        fs::create_dir(&src).unwrap();
+        git(&src, &["init", "-q"]);
+        for n in ["a", "b"] {
+            fs::write(src.join(n), n).unwrap();
+            git(&src, &["add", n]);
+            git(&src, &["commit", "-qm", n]);
+        }
+        let url = format!("file://{}", src.display());
+        git(d.path(), &["clone", "-q", "--depth", "1", &url, "clone"]);
+        git(&clone, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+
+        let trace = Trace::enabled();
+        let snap = Git.snapshot(&trace, &wt).unwrap();
+        assert!(!snap.countable, "a shallow work tree counts its revisions");
+        let dot = wt.join(".git");
+        let bad: Vec<_> = crate::trace::watch::watched(&trace.take(), &[])
+            .into_iter()
+            .map(|w| w.path)
+            .filter(|p| Path::new(p).starts_with(&dot))
+            .collect();
+        assert!(bad.is_empty(), "watches below the .git file: {bad:?}");
     }
 
     #[rstest]

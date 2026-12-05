@@ -10,316 +10,316 @@
 <text x="0" y="72" font-weight="600" fill="#f0f6fc">nixos-plasma</text><text x="378" y="72" text-anchor="end" fill="#9198a1">warm page cache, 5 runs</text>
 <line x1="100" x2="100" y1="78" y2="236" stroke="#3d444d"/>
 <text x="94" y="93.0" text-anchor="end" fill="#c3c2b7">Nix</text>
-<g><title>nix, nixos-plasma warm: mean 3.45 s, min 3.44 s, max 3.46 s, 5 runs</title>
-<path d="M100 82h83.30000000000001a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-83.30000000000001z" fill="#3987e5"/>
-<line x1="187.1" x2="187.7" y1="89.0" y2="89.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="187.1" x2="187.1" y1="85.0" y2="93.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="187.7" x2="187.7" y1="85.0" y2="93.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="193.7" y="93.0" fill="#f0f6fc">3.45 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
+<g><title>nix, nixos-plasma warm: mean 3.47 s, min 3.44 s, max 3.51 s, 5 runs</title>
+<path d="M100 82h84.30000000000001a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-84.30000000000001z" fill="#3987e5"/>
+<line x1="187.6" x2="189.5" y1="89.0" y2="89.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="187.6" x2="187.6" y1="85.0" y2="93.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="189.5" x2="189.5" y1="85.0" y2="93.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="195.5" y="93.0" fill="#f0f6fc">3.47 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
 <text x="94" y="115.0" text-anchor="end" fill="#c3c2b7">Lix</text>
-<g><title>lix, nixos-plasma warm: mean 3.71 s, min 3.69 s, max 3.74 s, 5 runs</title>
-<path d="M100 104h90.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-90.0z" fill="#008300"/>
-<line x1="193.3" x2="194.8" y1="111.0" y2="111.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="193.3" x2="193.3" y1="107.0" y2="115.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="194.8" x2="194.8" y1="107.0" y2="115.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="200.8" y="115.0" fill="#f0f6fc">3.71 s<tspan dx="6" fill="#c3c2b7">· 1.1× slower</tspan></text>
+<g><title>lix, nixos-plasma warm: mean 3.69 s, min 3.67 s, max 3.70 s, 5 runs</title>
+<path d="M100 104h89.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-89.9z" fill="#008300"/>
+<line x1="193.5" x2="194.3" y1="111.0" y2="111.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="193.5" x2="193.5" y1="107.0" y2="115.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="194.3" x2="194.3" y1="107.0" y2="115.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="200.3" y="115.0" fill="#f0f6fc">3.69 s<tspan dx="6" fill="#c3c2b7">· 1.1× slower</tspan></text>
 <text x="94" y="137.0" text-anchor="end" fill="#c3c2b7">fix, 1 worker</text>
-<g><title>fix w1, nixos-plasma warm: mean 4.14 s, min 4.13 s, max 4.15 s, 5 runs</title>
-<path d="M100 126h100.80000000000001a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-100.80000000000001z" fill="#d55181"/>
-<line x1="204.6" x2="205.0" y1="133.0" y2="133.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="204.6" x2="204.6" y1="129.0" y2="137.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="205.0" x2="205.0" y1="129.0" y2="137.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="211.0" y="137.0" fill="#f0f6fc">4.14 s<tspan dx="6" fill="#c3c2b7">· 1.2× slower</tspan></text>
+<g><title>fix w1, nixos-plasma warm: mean 4.15 s, min 4.14 s, max 4.17 s, 5 runs</title>
+<path d="M100 126h101.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-101.6z" fill="#d55181"/>
+<line x1="205.3" x2="206.1" y1="133.0" y2="133.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="205.3" x2="205.3" y1="129.0" y2="137.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="206.1" x2="206.1" y1="129.0" y2="137.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="212.1" y="137.0" fill="#f0f6fc">4.15 s<tspan dx="6" fill="#c3c2b7">· 1.2× slower</tspan></text>
 <text x="94" y="159.0" text-anchor="end" fill="#c3c2b7">fix, 4 workers</text>
-<g><title>fix w4, nixos-plasma warm: mean 1.94 s, min 1.70 s, max 2.12 s, 5 runs</title>
-<path d="M100 148h45.19999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-45.19999999999999z" fill="#c98500"/>
-<line x1="143.0" x2="153.7" y1="155.0" y2="155.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="143.0" x2="143.0" y1="151.0" y2="159.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="153.7" x2="153.7" y1="151.0" y2="159.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="159.7" y="159.0" fill="#f0f6fc">1.94 s<tspan dx="6" fill="#c3c2b7">· 1.8× faster</tspan></text>
+<g><title>fix w4, nixos-plasma warm: mean 1.85 s, min 1.73 s, max 2.06 s, 5 runs</title>
+<path d="M100 148h43.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-43.0z" fill="#c98500"/>
+<line x1="144.0" x2="152.5" y1="155.0" y2="155.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="144.0" x2="144.0" y1="151.0" y2="159.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="152.5" x2="152.5" y1="151.0" y2="159.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="158.5" y="159.0" fill="#f0f6fc">1.85 s<tspan dx="6" fill="#c3c2b7">· 1.9× faster</tspan></text>
 <text x="94" y="181.0" text-anchor="end" fill="#c3c2b7">Brix</text>
-<g><title>brix, nixos-plasma warm: mean 2.60 s, min 2.58 s, max 2.61 s, 5 runs</title>
-<path d="M100 170h61.69999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-61.69999999999999z" fill="#c9302f"/>
-<line x1="165.2" x2="166.2" y1="177.0" y2="177.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="165.2" x2="165.2" y1="173.0" y2="181.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="166.2" x2="166.2" y1="173.0" y2="181.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="172.2" y="181.0" fill="#f0f6fc">2.60 s<tspan dx="6" fill="#c3c2b7">· 1.3× faster</tspan></text>
+<g><title>brix, nixos-plasma warm: mean 2.58 s, min 2.57 s, max 2.59 s, 5 runs</title>
+<path d="M100 170h61.599999999999994a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-61.599999999999994z" fill="#c9302f"/>
+<line x1="165.4" x2="165.9" y1="177.0" y2="177.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="165.4" x2="165.4" y1="173.0" y2="181.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="165.9" x2="165.9" y1="173.0" y2="181.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="171.9" y="181.0" fill="#f0f6fc">2.58 s<tspan dx="6" fill="#c3c2b7">· 1.3× faster</tspan></text>
 <text x="94" y="203.0" text-anchor="end" fill="#c3c2b7">iets, 1 worker</text>
-<g><title>iets w1, nixos-plasma warm: mean 1.31 s, min 1.31 s, max 1.32 s, 5 runs</title>
-<path d="M100 192h29.19999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-29.19999999999999z" fill="#199e70"/>
-<line x1="133.1" x2="133.5" y1="199.0" y2="199.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="133.1" x2="133.1" y1="195.0" y2="203.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="133.5" x2="133.5" y1="195.0" y2="203.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="139.5" y="203.0" fill="#f0f6fc">1.31 s<tspan dx="6" fill="#c3c2b7">· 2.6× faster</tspan></text>
+<g><title>iets w1, nixos-plasma warm: mean 1.28 s, min 1.28 s, max 1.30 s, 5 runs</title>
+<path d="M100 192h28.69999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-28.69999999999999z" fill="#199e70"/>
+<line x1="132.6" x2="133.0" y1="199.0" y2="199.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="132.6" x2="132.6" y1="195.0" y2="203.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="133.0" x2="133.0" y1="195.0" y2="203.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="139.0" y="203.0" fill="#f0f6fc">1.28 s<tspan dx="6" fill="#c3c2b7">· 2.7× faster</tspan></text>
 <text x="94" y="225.0" text-anchor="end" fill="#c3c2b7">iets, 4 workers</text>
-<g><title>iets w4, nixos-plasma warm: mean 0.56 s, min 0.55 s, max 0.57 s, 5 runs</title>
+<g><title>iets w4, nixos-plasma warm: mean 0.55 s, min 0.55 s, max 0.56 s, 5 runs</title>
 <path d="M100 214h10.099999999999994a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-10.099999999999994z" fill="#9085e9"/>
-<line x1="113.9" x2="114.4" y1="221.0" y2="221.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="113.9" x2="114.3" y1="221.0" y2="221.0" stroke="#f0f6fc" stroke-width="1.5"/>
 <line x1="113.9" x2="113.9" y1="217.0" y2="225.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="114.4" x2="114.4" y1="217.0" y2="225.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="120.4" y="225.0" fill="#f0f6fc">0.56 s<tspan dx="6" fill="#c3c2b7">· 6.2× faster</tspan></text>
+<line x1="114.3" x2="114.3" y1="217.0" y2="225.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="120.3" y="225.0" fill="#f0f6fc">0.55 s<tspan dx="6" fill="#c3c2b7">· 6.3× faster</tspan></text>
 <text x="414" y="72" font-weight="600" fill="#f0f6fc">nixos-plasma</text><text x="792" y="72" text-anchor="end" fill="#9198a1">cold page cache, 5 runs</text>
 <line x1="514" x2="514" y1="78" y2="236" stroke="#3d444d"/>
 <text x="508" y="93.0" text-anchor="end" fill="#c3c2b7">Nix</text>
-<g><title>nix, nixos-plasma cold: mean 4.33 s, min 4.29 s, max 4.34 s, 5 runs</title>
-<path d="M514 82h105.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-105.5z" fill="#3987e5"/>
-<line x1="622.7" x2="624.0" y1="89.0" y2="89.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="622.7" x2="622.7" y1="85.0" y2="93.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="624.0" x2="624.0" y1="85.0" y2="93.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="630.0" y="93.0" fill="#f0f6fc">4.33 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
+<g><title>nix, nixos-plasma cold: mean 4.33 s, min 4.32 s, max 4.34 s, 5 runs</title>
+<path d="M514 82h106.20000000000005a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-106.20000000000005z" fill="#3987e5"/>
+<line x1="623.9" x2="624.5" y1="89.0" y2="89.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="623.9" x2="623.9" y1="85.0" y2="93.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="624.5" x2="624.5" y1="85.0" y2="93.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="630.5" y="93.0" fill="#f0f6fc">4.33 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
 <text x="508" y="115.0" text-anchor="end" fill="#c3c2b7">Lix</text>
-<g><title>lix, nixos-plasma cold: mean 4.56 s, min 4.53 s, max 4.59 s, 5 runs</title>
-<path d="M514 104h111.39999999999998a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-111.39999999999998z" fill="#008300"/>
-<line x1="628.7" x2="630.2" y1="111.0" y2="111.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="628.7" x2="628.7" y1="107.0" y2="115.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="630.2" x2="630.2" y1="107.0" y2="115.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="636.2" y="115.0" fill="#f0f6fc">4.56 s<tspan dx="6" fill="#c3c2b7">· 1.1× slower</tspan></text>
+<g><title>lix, nixos-plasma cold: mean 4.56 s, min 4.52 s, max 4.58 s, 5 runs</title>
+<path d="M514 104h112.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-112.0z" fill="#008300"/>
+<line x1="629.2" x2="630.7" y1="111.0" y2="111.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="629.2" x2="629.2" y1="107.0" y2="115.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="630.7" x2="630.7" y1="107.0" y2="115.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="636.7" y="115.0" fill="#f0f6fc">4.56 s<tspan dx="6" fill="#c3c2b7">· 1.1× slower</tspan></text>
 <text x="508" y="137.0" text-anchor="end" fill="#c3c2b7">fix, 1 worker</text>
-<g><title>fix w1, nixos-plasma cold: mean 5.00 s, min 4.96 s, max 5.06 s, 5 runs</title>
-<path d="M514 126h122.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-122.5z" fill="#d55181"/>
-<line x1="639.5" x2="642.0" y1="133.0" y2="133.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="639.5" x2="639.5" y1="129.0" y2="137.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<g><title>fix w1, nixos-plasma cold: mean 5.01 s, min 5.00 s, max 5.03 s, 5 runs</title>
+<path d="M514 126h123.60000000000002a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-123.60000000000002z" fill="#d55181"/>
+<line x1="641.2" x2="642.0" y1="133.0" y2="133.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="641.2" x2="641.2" y1="129.0" y2="137.0" stroke="#f0f6fc" stroke-width="1.5"/>
 <line x1="642.0" x2="642.0" y1="129.0" y2="137.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="648.0" y="137.0" fill="#f0f6fc">5.00 s<tspan dx="6" fill="#c3c2b7">· 1.2× slower</tspan></text>
+<text x="648.0" y="137.0" fill="#f0f6fc">5.01 s<tspan dx="6" fill="#c3c2b7">· 1.2× slower</tspan></text>
 <text x="508" y="159.0" text-anchor="end" fill="#c3c2b7">fix, 4 workers</text>
-<g><title>fix w4, nixos-plasma cold: mean 2.17 s, min 2.11 s, max 2.29 s, 5 runs</title>
-<path d="M514 148h51.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-51.0z" fill="#c98500"/>
-<line x1="567.3" x2="572.0" y1="155.0" y2="155.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="567.3" x2="567.3" y1="151.0" y2="159.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="572.0" x2="572.0" y1="151.0" y2="159.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="578.0" y="159.0" fill="#f0f6fc">2.17 s<tspan dx="6" fill="#c3c2b7">· 2.0× faster</tspan></text>
+<g><title>fix w4, nixos-plasma cold: mean 2.21 s, min 2.06 s, max 2.42 s, 5 runs</title>
+<path d="M514 148h52.299999999999955a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-52.299999999999955z" fill="#c98500"/>
+<line x1="566.5" x2="575.6" y1="155.0" y2="155.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="566.5" x2="566.5" y1="151.0" y2="159.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="575.6" x2="575.6" y1="151.0" y2="159.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="581.6" y="159.0" fill="#f0f6fc">2.21 s<tspan dx="6" fill="#c3c2b7">· 2.0× faster</tspan></text>
 <text x="508" y="181.0" text-anchor="end" fill="#c3c2b7">Brix</text>
-<g><title>brix, nixos-plasma cold: mean 3.42 s, min 3.38 s, max 3.49 s, 5 runs</title>
-<path d="M514 170h82.70000000000005a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-82.70000000000005z" fill="#c9302f"/>
-<line x1="599.6" x2="602.5" y1="177.0" y2="177.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="599.6" x2="599.6" y1="173.0" y2="181.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="602.5" x2="602.5" y1="173.0" y2="181.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="608.5" y="181.0" fill="#f0f6fc">3.42 s<tspan dx="6" fill="#c3c2b7">· 1.3× faster</tspan></text>
+<g><title>brix, nixos-plasma cold: mean 3.46 s, min 3.36 s, max 3.55 s, 5 runs</title>
+<path d="M514 170h84.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-84.0z" fill="#c9302f"/>
+<line x1="599.7" x2="604.4" y1="177.0" y2="177.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="599.7" x2="599.7" y1="173.0" y2="181.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="604.4" x2="604.4" y1="173.0" y2="181.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="610.4" y="181.0" fill="#f0f6fc">3.46 s<tspan dx="6" fill="#c3c2b7">· 1.3× faster</tspan></text>
 <text x="508" y="203.0" text-anchor="end" fill="#c3c2b7">iets, 1 worker</text>
-<g><title>iets w1, nixos-plasma cold: mean 2.11 s, min 2.10 s, max 2.12 s, 5 runs</title>
-<path d="M514 192h49.39999999999998a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-49.39999999999998z" fill="#199e70"/>
-<line x1="567.3" x2="567.8" y1="199.0" y2="199.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="567.3" x2="567.3" y1="195.0" y2="203.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="567.8" x2="567.8" y1="195.0" y2="203.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="573.8" y="203.0" fill="#f0f6fc">2.11 s<tspan dx="6" fill="#c3c2b7">· 2.0× faster</tspan></text>
+<g><title>iets w1, nixos-plasma cold: mean 2.14 s, min 2.11 s, max 2.22 s, 5 runs</title>
+<path d="M514 192h50.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-50.5z" fill="#199e70"/>
+<line x1="567.7" x2="570.5" y1="199.0" y2="199.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="567.7" x2="567.7" y1="195.0" y2="203.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="570.5" x2="570.5" y1="195.0" y2="203.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="576.5" y="203.0" fill="#f0f6fc">2.14 s<tspan dx="6" fill="#c3c2b7">· 2.0× faster</tspan></text>
 <text x="508" y="225.0" text-anchor="end" fill="#c3c2b7">iets, 4 workers</text>
-<g><title>iets w4, nixos-plasma cold: mean 0.86 s, min 0.86 s, max 0.87 s, 5 runs</title>
-<path d="M514 214h17.899999999999977a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-17.899999999999977z" fill="#9085e9"/>
-<line x1="535.6" x2="536.0" y1="221.0" y2="221.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="535.6" x2="535.6" y1="217.0" y2="225.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="536.0" x2="536.0" y1="217.0" y2="225.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="542.0" y="225.0" fill="#f0f6fc">0.86 s<tspan dx="6" fill="#c3c2b7">· 5.0× faster</tspan></text>
+<g><title>iets w4, nixos-plasma cold: mean 0.87 s, min 0.87 s, max 0.88 s, 5 runs</title>
+<path d="M514 214h18.200000000000045a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-18.200000000000045z" fill="#9085e9"/>
+<line x1="536.2" x2="536.3" y1="221.0" y2="221.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="536.2" x2="536.2" y1="217.0" y2="225.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="536.3" x2="536.3" y1="217.0" y2="225.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="542.3" y="225.0" fill="#f0f6fc">0.87 s<tspan dx="6" fill="#c3c2b7">· 5.0× faster</tspan></text>
 <text x="0" y="272" font-weight="600" fill="#f0f6fc">nixos-server</text><text x="378" y="272" text-anchor="end" fill="#9198a1">warm page cache, 5 runs</text>
 <line x1="100" x2="100" y1="278" y2="436" stroke="#3d444d"/>
 <text x="94" y="293.0" text-anchor="end" fill="#c3c2b7">Nix</text>
-<g><title>nix, nixos-server warm: mean 2.13 s, min 2.12 s, max 2.14 s, 5 runs</title>
-<path d="M100 282h77.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-77.6z" fill="#3987e5"/>
-<line x1="181.2" x2="181.9" y1="289.0" y2="289.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="181.2" x2="181.2" y1="285.0" y2="293.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="181.9" x2="181.9" y1="285.0" y2="293.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="187.9" y="293.0" fill="#f0f6fc">2.13 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
+<g><title>nix, nixos-server warm: mean 2.13 s, min 2.13 s, max 2.15 s, 5 runs</title>
+<path d="M100 282h78.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-78.0z" fill="#3987e5"/>
+<line x1="181.7" x2="182.6" y1="289.0" y2="289.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="181.7" x2="181.7" y1="285.0" y2="293.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="182.6" x2="182.6" y1="285.0" y2="293.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="188.6" y="293.0" fill="#f0f6fc">2.13 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
 <text x="94" y="315.0" text-anchor="end" fill="#c3c2b7">Lix</text>
-<g><title>lix, nixos-server warm: mean 2.20 s, min 2.20 s, max 2.21 s, 5 runs</title>
-<path d="M100 304h80.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-80.5z" fill="#008300"/>
-<line x1="184.2" x2="184.7" y1="311.0" y2="311.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="184.2" x2="184.2" y1="307.0" y2="315.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="184.7" x2="184.7" y1="307.0" y2="315.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="190.7" y="315.0" fill="#f0f6fc">2.20 s<tspan dx="6" fill="#c3c2b7">· ≈ Nix</tspan></text>
+<g><title>lix, nixos-server warm: mean 2.21 s, min 2.20 s, max 2.22 s, 5 runs</title>
+<path d="M100 304h80.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-80.9z" fill="#008300"/>
+<line x1="184.6" x2="185.2" y1="311.0" y2="311.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="184.6" x2="184.6" y1="307.0" y2="315.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="185.2" x2="185.2" y1="307.0" y2="315.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="191.2" y="315.0" fill="#f0f6fc">2.21 s<tspan dx="6" fill="#c3c2b7">· ≈ Nix</tspan></text>
 <text x="94" y="337.0" text-anchor="end" fill="#c3c2b7">fix, 1 worker</text>
-<g><title>fix w1, nixos-server warm: mean 2.72 s, min 2.71 s, max 2.74 s, 5 runs</title>
-<path d="M100 326h100.30000000000001a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-100.30000000000001z" fill="#d55181"/>
-<line x1="203.7" x2="205.0" y1="333.0" y2="333.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="203.7" x2="203.7" y1="329.0" y2="337.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="205.0" x2="205.0" y1="329.0" y2="337.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="211.0" y="337.0" fill="#f0f6fc">2.72 s<tspan dx="6" fill="#c3c2b7">· 1.3× slower</tspan></text>
+<g><title>fix w1, nixos-server warm: mean 2.72 s, min 2.71 s, max 2.75 s, 5 runs</title>
+<path d="M100 326h100.69999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-100.69999999999999z" fill="#d55181"/>
+<line x1="204.2" x2="205.6" y1="333.0" y2="333.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="204.2" x2="204.2" y1="329.0" y2="337.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="205.6" x2="205.6" y1="329.0" y2="337.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="211.6" y="337.0" fill="#f0f6fc">2.72 s<tspan dx="6" fill="#c3c2b7">· 1.3× slower</tspan></text>
 <text x="94" y="359.0" text-anchor="end" fill="#c3c2b7">fix, 4 workers</text>
-<g><title>fix w4, nixos-server warm: mean 1.31 s, min 1.22 s, max 1.42 s, 5 runs</title>
-<path d="M100 348h46.30000000000001a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-46.30000000000001z" fill="#c98500"/>
-<line x1="146.9" x2="154.3" y1="355.0" y2="355.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="146.9" x2="146.9" y1="351.0" y2="359.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="154.3" x2="154.3" y1="351.0" y2="359.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="160.3" y="359.0" fill="#f0f6fc">1.31 s<tspan dx="6" fill="#c3c2b7">· 1.6× faster</tspan></text>
+<g><title>fix w4, nixos-server warm: mean 1.29 s, min 1.24 s, max 1.40 s, 5 runs</title>
+<path d="M100 348h45.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-45.5z" fill="#c98500"/>
+<line x1="147.5" x2="153.7" y1="355.0" y2="355.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="147.5" x2="147.5" y1="351.0" y2="359.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="153.7" x2="153.7" y1="351.0" y2="359.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="159.7" y="359.0" fill="#f0f6fc">1.29 s<tspan dx="6" fill="#c3c2b7">· 1.7× faster</tspan></text>
 <text x="94" y="381.0" text-anchor="end" fill="#c3c2b7">Brix</text>
-<g><title>brix, nixos-server warm: mean 1.77 s, min 1.75 s, max 1.80 s, 5 runs</title>
-<path d="M100 370h63.900000000000006a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-63.900000000000006z" fill="#c9302f"/>
-<line x1="167.3" x2="168.9" y1="377.0" y2="377.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="167.3" x2="167.3" y1="373.0" y2="381.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="168.9" x2="168.9" y1="373.0" y2="381.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="174.9" y="381.0" fill="#f0f6fc">1.77 s<tspan dx="6" fill="#c3c2b7">· 1.2× faster</tspan></text>
+<g><title>brix, nixos-server warm: mean 1.76 s, min 1.74 s, max 1.78 s, 5 runs</title>
+<path d="M100 370h63.69999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-63.69999999999999z" fill="#c9302f"/>
+<line x1="167.0" x2="168.3" y1="377.0" y2="377.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="167.0" x2="167.0" y1="373.0" y2="381.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="168.3" x2="168.3" y1="373.0" y2="381.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="174.3" y="381.0" fill="#f0f6fc">1.76 s<tspan dx="6" fill="#c3c2b7">· 1.2× faster</tspan></text>
 <text x="94" y="403.0" text-anchor="end" fill="#c3c2b7">iets, 1 worker</text>
-<g><title>iets w1, nixos-server warm: mean 0.83 s, min 0.82 s, max 0.84 s, 5 runs</title>
-<path d="M100 392h27.80000000000001a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-27.80000000000001z" fill="#199e70"/>
-<line x1="131.6" x2="132.1" y1="399.0" y2="399.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<g><title>iets w1, nixos-server warm: mean 0.82 s, min 0.82 s, max 0.83 s, 5 runs</title>
+<path d="M100 392h27.69999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-27.69999999999999z" fill="#199e70"/>
+<line x1="131.6" x2="131.7" y1="399.0" y2="399.0" stroke="#f0f6fc" stroke-width="1.5"/>
 <line x1="131.6" x2="131.6" y1="395.0" y2="403.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="132.1" x2="132.1" y1="395.0" y2="403.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="138.1" y="403.0" fill="#f0f6fc">0.83 s<tspan dx="6" fill="#c3c2b7">· 2.6× faster</tspan></text>
+<line x1="131.7" x2="131.7" y1="395.0" y2="403.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="137.7" y="403.0" fill="#f0f6fc">0.82 s<tspan dx="6" fill="#c3c2b7">· 2.6× faster</tspan></text>
 <text x="94" y="425.0" text-anchor="end" fill="#c3c2b7">iets, 4 workers</text>
-<g><title>iets w4, nixos-server warm: mean 0.44 s, min 0.43 s, max 0.45 s, 5 runs</title>
-<path d="M100 414h12.900000000000006a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-12.900000000000006z" fill="#9085e9"/>
-<line x1="116.5" x2="117.3" y1="421.0" y2="421.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="116.5" x2="116.5" y1="417.0" y2="425.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="117.3" x2="117.3" y1="417.0" y2="425.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="123.3" y="425.0" fill="#f0f6fc">0.44 s<tspan dx="6" fill="#c3c2b7">· 4.8× faster</tspan></text>
+<g><title>iets w4, nixos-server warm: mean 0.44 s, min 0.43 s, max 0.44 s, 5 runs</title>
+<path d="M100 414h12.799999999999997a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-12.799999999999997z" fill="#9085e9"/>
+<line x1="116.6" x2="117.1" y1="421.0" y2="421.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="116.6" x2="116.6" y1="417.0" y2="425.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="117.1" x2="117.1" y1="417.0" y2="425.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="123.1" y="425.0" fill="#f0f6fc">0.44 s<tspan dx="6" fill="#c3c2b7">· 4.9× faster</tspan></text>
 <text x="414" y="272" font-weight="600" fill="#f0f6fc">nixos-server</text><text x="792" y="272" text-anchor="end" fill="#9198a1">cold page cache, 5 runs</text>
 <line x1="514" x2="514" y1="278" y2="436" stroke="#3d444d"/>
 <text x="508" y="293.0" text-anchor="end" fill="#c3c2b7">Nix</text>
-<g><title>nix, nixos-server cold: mean 2.77 s, min 2.75 s, max 2.79 s, 5 runs</title>
-<path d="M514 282h102.10000000000002a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-102.10000000000002z" fill="#3987e5"/>
-<line x1="619.5" x2="621.0" y1="289.0" y2="289.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="619.5" x2="619.5" y1="285.0" y2="293.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="621.0" x2="621.0" y1="285.0" y2="293.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="627.0" y="293.0" fill="#f0f6fc">2.77 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
+<g><title>nix, nixos-server cold: mean 2.75 s, min 2.73 s, max 2.79 s, 5 runs</title>
+<path d="M514 282h101.79999999999995a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-101.79999999999995z" fill="#3987e5"/>
+<line x1="619.1" x2="621.2" y1="289.0" y2="289.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="619.1" x2="619.1" y1="285.0" y2="293.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="621.2" x2="621.2" y1="285.0" y2="293.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="627.2" y="293.0" fill="#f0f6fc">2.75 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
 <text x="508" y="315.0" text-anchor="end" fill="#c3c2b7">Lix</text>
-<g><title>lix, nixos-server cold: mean 2.85 s, min 2.82 s, max 2.86 s, 5 runs</title>
-<path d="M514 304h105.10000000000002a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-105.10000000000002z" fill="#008300"/>
-<line x1="622.3" x2="623.8" y1="311.0" y2="311.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="622.3" x2="622.3" y1="307.0" y2="315.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="623.8" x2="623.8" y1="307.0" y2="315.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="629.8" y="315.0" fill="#f0f6fc">2.85 s<tspan dx="6" fill="#c3c2b7">· ≈ Nix</tspan></text>
+<g><title>lix, nixos-server cold: mean 2.85 s, min 2.83 s, max 2.86 s, 5 runs</title>
+<path d="M514 304h105.39999999999998a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-105.39999999999998z" fill="#008300"/>
+<line x1="622.9" x2="624.0" y1="311.0" y2="311.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="622.9" x2="622.9" y1="307.0" y2="315.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="624.0" x2="624.0" y1="307.0" y2="315.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="630.0" y="315.0" fill="#f0f6fc">2.85 s<tspan dx="6" fill="#c3c2b7">· ≈ Nix</tspan></text>
 <text x="508" y="337.0" text-anchor="end" fill="#c3c2b7">fix, 1 worker</text>
-<g><title>fix w1, nixos-server cold: mean 3.33 s, min 3.31 s, max 3.34 s, 5 runs</title>
-<path d="M514 326h123.60000000000002a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-123.60000000000002z" fill="#d55181"/>
-<line x1="640.8" x2="642.0" y1="333.0" y2="333.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="640.8" x2="640.8" y1="329.0" y2="337.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<g><title>fix w1, nixos-server cold: mean 3.33 s, min 3.32 s, max 3.33 s, 5 runs</title>
+<path d="M514 326h123.79999999999995a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-123.79999999999995z" fill="#d55181"/>
+<line x1="641.6" x2="642.0" y1="333.0" y2="333.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="641.6" x2="641.6" y1="329.0" y2="337.0" stroke="#f0f6fc" stroke-width="1.5"/>
 <line x1="642.0" x2="642.0" y1="329.0" y2="337.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
 <text x="648.0" y="337.0" fill="#f0f6fc">3.33 s<tspan dx="6" fill="#c3c2b7">· 1.2× slower</tspan></text>
 <text x="508" y="359.0" text-anchor="end" fill="#c3c2b7">fix, 4 workers</text>
-<g><title>fix w4, nixos-server cold: mean 1.52 s, min 1.43 s, max 1.65 s, 5 runs</title>
-<path d="M514 348h54.39999999999998a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-54.39999999999998z" fill="#c98500"/>
-<line x1="568.9" x2="577.2" y1="355.0" y2="355.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="568.9" x2="568.9" y1="351.0" y2="359.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="577.2" x2="577.2" y1="351.0" y2="359.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="583.2" y="359.0" fill="#f0f6fc">1.52 s<tspan dx="6" fill="#c3c2b7">· 1.8× faster</tspan></text>
+<g><title>fix w4, nixos-server cold: mean 1.51 s, min 1.50 s, max 1.51 s, 5 runs</title>
+<path d="M514 348h54.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-54.0z" fill="#c98500"/>
+<line x1="571.5" x2="572.2" y1="355.0" y2="355.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="571.5" x2="571.5" y1="351.0" y2="359.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="572.2" x2="572.2" y1="351.0" y2="359.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="578.2" y="359.0" fill="#f0f6fc">1.51 s<tspan dx="6" fill="#c3c2b7">· 1.8× faster</tspan></text>
 <text x="508" y="381.0" text-anchor="end" fill="#c3c2b7">Brix</text>
-<g><title>brix, nixos-server cold: mean 2.33 s, min 2.31 s, max 2.34 s, 5 runs</title>
-<path d="M514 370h85.29999999999995a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-85.29999999999995z" fill="#c9302f"/>
-<line x1="602.7" x2="603.8" y1="377.0" y2="377.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="602.7" x2="602.7" y1="373.0" y2="381.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="603.8" x2="603.8" y1="373.0" y2="381.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="609.8" y="381.0" fill="#f0f6fc">2.33 s<tspan dx="6" fill="#c3c2b7">· 1.2× faster</tspan></text>
+<g><title>brix, nixos-server cold: mean 2.32 s, min 2.32 s, max 2.33 s, 5 runs</title>
+<path d="M514 370h85.39999999999998a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-85.39999999999998z" fill="#c9302f"/>
+<line x1="603.1" x2="603.5" y1="377.0" y2="377.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="603.1" x2="603.1" y1="373.0" y2="381.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="603.5" x2="603.5" y1="373.0" y2="381.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="609.5" y="381.0" fill="#f0f6fc">2.32 s<tspan dx="6" fill="#c3c2b7">· 1.2× faster</tspan></text>
 <text x="508" y="403.0" text-anchor="end" fill="#c3c2b7">iets, 1 worker</text>
 <g><title>iets w1, nixos-server cold: mean 1.39 s, min 1.38 s, max 1.39 s, 5 runs</title>
-<path d="M514 392h49.299999999999955a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-49.299999999999955z" fill="#199e70"/>
-<line x1="567.1" x2="567.4" y1="399.0" y2="399.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<path d="M514 392h49.200000000000045a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-49.200000000000045z" fill="#199e70"/>
+<line x1="567.1" x2="567.5" y1="399.0" y2="399.0" stroke="#f0f6fc" stroke-width="1.5"/>
 <line x1="567.1" x2="567.1" y1="395.0" y2="403.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="567.4" x2="567.4" y1="395.0" y2="403.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="573.4" y="403.0" fill="#f0f6fc">1.39 s<tspan dx="6" fill="#c3c2b7">· 2.0× faster</tspan></text>
+<line x1="567.5" x2="567.5" y1="395.0" y2="403.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="573.5" y="403.0" fill="#f0f6fc">1.39 s<tspan dx="6" fill="#c3c2b7">· 2.0× faster</tspan></text>
 <text x="508" y="425.0" text-anchor="end" fill="#c3c2b7">iets, 4 workers</text>
 <g><title>iets w4, nixos-server cold: mean 0.67 s, min 0.66 s, max 0.68 s, 5 runs</title>
-<path d="M514 414h21.799999999999955a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-21.799999999999955z" fill="#9085e9"/>
-<line x1="539.4" x2="540.1" y1="421.0" y2="421.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="539.4" x2="539.4" y1="417.0" y2="425.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="540.1" x2="540.1" y1="417.0" y2="425.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="546.1" y="425.0" fill="#f0f6fc">0.67 s<tspan dx="6" fill="#c3c2b7">· 4.1× faster</tspan></text>
+<path d="M514 414h21.899999999999977a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-21.899999999999977z" fill="#9085e9"/>
+<line x1="539.5" x2="540.3" y1="421.0" y2="421.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="539.5" x2="539.5" y1="417.0" y2="425.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="540.3" x2="540.3" y1="417.0" y2="425.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="546.3" y="425.0" fill="#f0f6fc">0.67 s<tspan dx="6" fill="#c3c2b7">· 4.1× faster</tspan></text>
 <text x="0" y="472" font-weight="600" fill="#f0f6fc">nixos-minimal</text><text x="378" y="472" text-anchor="end" fill="#9198a1">warm page cache, 5 runs</text>
 <line x1="100" x2="100" y1="478" y2="636" stroke="#3d444d"/>
 <text x="94" y="493.0" text-anchor="end" fill="#c3c2b7">Nix</text>
-<g><title>nix, nixos-minimal warm: mean 1.66 s, min 1.64 s, max 1.67 s, 5 runs</title>
-<path d="M100 482h76.19999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-76.19999999999999z" fill="#3987e5"/>
-<line x1="179.6" x2="181.0" y1="489.0" y2="489.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="179.6" x2="179.6" y1="485.0" y2="493.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="181.0" x2="181.0" y1="485.0" y2="493.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="187.0" y="493.0" fill="#f0f6fc">1.66 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
+<g><title>nix, nixos-minimal warm: mean 1.65 s, min 1.63 s, max 1.67 s, 5 runs</title>
+<path d="M100 482h77.19999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-77.19999999999999z" fill="#3987e5"/>
+<line x1="180.2" x2="181.9" y1="489.0" y2="489.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="180.2" x2="180.2" y1="485.0" y2="493.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="181.9" x2="181.9" y1="485.0" y2="493.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="187.9" y="493.0" fill="#f0f6fc">1.65 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
 <text x="94" y="515.0" text-anchor="end" fill="#c3c2b7">Lix</text>
-<g><title>lix, nixos-minimal warm: mean 1.74 s, min 1.72 s, max 1.75 s, 5 runs</title>
-<path d="M100 504h80.19999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-80.19999999999999z" fill="#008300"/>
-<line x1="183.3" x2="184.6" y1="511.0" y2="511.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="183.3" x2="183.3" y1="507.0" y2="515.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="184.6" x2="184.6" y1="507.0" y2="515.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="190.6" y="515.0" fill="#f0f6fc">1.74 s<tspan dx="6" fill="#c3c2b7">· ≈ Nix</tspan></text>
+<g><title>lix, nixos-minimal warm: mean 1.73 s, min 1.73 s, max 1.74 s, 5 runs</title>
+<path d="M100 504h81.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-81.1z" fill="#008300"/>
+<line x1="184.8" x2="185.4" y1="511.0" y2="511.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="184.8" x2="184.8" y1="507.0" y2="515.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="185.4" x2="185.4" y1="507.0" y2="515.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="191.4" y="515.0" fill="#f0f6fc">1.73 s<tspan dx="6" fill="#c3c2b7">· ≈ Nix</tspan></text>
 <text x="94" y="537.0" text-anchor="end" fill="#c3c2b7">fix, 1 worker</text>
-<g><title>fix w1, nixos-minimal warm: mean 2.08 s, min 2.08 s, max 2.11 s, 5 runs</title>
-<path d="M100 526h96.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-96.9z" fill="#d55181"/>
-<line x1="200.5" x2="202.0" y1="533.0" y2="533.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="200.5" x2="200.5" y1="529.0" y2="537.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="202.0" x2="202.0" y1="529.0" y2="537.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="208.0" y="537.0" fill="#f0f6fc">2.08 s<tspan dx="6" fill="#c3c2b7">· 1.3× slower</tspan></text>
+<g><title>fix w1, nixos-minimal warm: mean 2.08 s, min 2.07 s, max 2.10 s, 5 runs</title>
+<path d="M100 526h98.30000000000001a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-98.30000000000001z" fill="#d55181"/>
+<line x1="201.5" x2="203.2" y1="533.0" y2="533.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="201.5" x2="201.5" y1="529.0" y2="537.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="203.2" x2="203.2" y1="529.0" y2="537.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="209.2" y="537.0" fill="#f0f6fc">2.08 s<tspan dx="6" fill="#c3c2b7">· 1.3× slower</tspan></text>
 <text x="94" y="559.0" text-anchor="end" fill="#c3c2b7">fix, 4 workers</text>
-<g><title>fix w4, nixos-minimal warm: mean 0.91 s, min 0.81 s, max 1.04 s, 5 runs</title>
-<path d="M100 548h39.900000000000006a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-39.900000000000006z" fill="#c98500"/>
-<line x1="139.2" x2="150.1" y1="555.0" y2="555.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="139.2" x2="139.2" y1="551.0" y2="559.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="150.1" x2="150.1" y1="551.0" y2="559.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="156.1" y="559.0" fill="#f0f6fc">0.91 s<tspan dx="6" fill="#c3c2b7">· 1.8× faster</tspan></text>
+<g><title>fix w4, nixos-minimal warm: mean 0.90 s, min 0.85 s, max 0.95 s, 5 runs</title>
+<path d="M100 548h40.30000000000001a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-40.30000000000001z" fill="#c98500"/>
+<line x1="141.9" x2="146.9" y1="555.0" y2="555.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="141.9" x2="141.9" y1="551.0" y2="559.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="146.9" x2="146.9" y1="551.0" y2="559.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="152.9" y="559.0" fill="#f0f6fc">0.90 s<tspan dx="6" fill="#c3c2b7">· 1.8× faster</tspan></text>
 <text x="94" y="581.0" text-anchor="end" fill="#c3c2b7">Brix</text>
-<g><title>brix, nixos-minimal warm: mean 1.44 s, min 1.41 s, max 1.46 s, 5 runs</title>
-<path d="M100 570h65.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-65.5z" fill="#c9302f"/>
-<line x1="168.5" x2="170.8" y1="577.0" y2="577.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="168.5" x2="168.5" y1="573.0" y2="581.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="170.8" x2="170.8" y1="573.0" y2="581.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="176.8" y="581.0" fill="#f0f6fc">1.44 s<tspan dx="6" fill="#c3c2b7">· 1.2× faster</tspan></text>
+<g><title>brix, nixos-minimal warm: mean 1.43 s, min 1.42 s, max 1.44 s, 5 runs</title>
+<path d="M100 570h66.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-66.4z" fill="#c9302f"/>
+<line x1="170.0" x2="170.9" y1="577.0" y2="577.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="170.0" x2="170.0" y1="573.0" y2="581.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="170.9" x2="170.9" y1="573.0" y2="581.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="176.9" y="581.0" fill="#f0f6fc">1.43 s<tspan dx="6" fill="#c3c2b7">· 1.2× faster</tspan></text>
 <text x="94" y="603.0" text-anchor="end" fill="#c3c2b7">iets, 1 worker</text>
-<g><title>iets w1, nixos-minimal warm: mean 0.66 s, min 0.65 s, max 0.66 s, 5 runs</title>
-<path d="M100 592h27.69999999999999a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-27.69999999999999z" fill="#199e70"/>
-<line x1="131.6" x2="132.1" y1="599.0" y2="599.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="131.6" x2="131.6" y1="595.0" y2="603.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="132.1" x2="132.1" y1="595.0" y2="603.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="138.1" y="603.0" fill="#f0f6fc">0.66 s<tspan dx="6" fill="#c3c2b7">· 2.5× faster</tspan></text>
+<g><title>iets w1, nixos-minimal warm: mean 0.65 s, min 0.65 s, max 0.66 s, 5 runs</title>
+<path d="M100 592h28.099999999999994a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-28.099999999999994z" fill="#199e70"/>
+<line x1="131.9" x2="132.2" y1="599.0" y2="599.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="131.9" x2="131.9" y1="595.0" y2="603.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="132.2" x2="132.2" y1="595.0" y2="603.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="138.2" y="603.0" fill="#f0f6fc">0.65 s<tspan dx="6" fill="#c3c2b7">· 2.5× faster</tspan></text>
 <text x="94" y="625.0" text-anchor="end" fill="#c3c2b7">iets, 4 workers</text>
-<g><title>iets w4, nixos-minimal warm: mean 0.37 s, min 0.36 s, max 0.37 s, 5 runs</title>
-<path d="M100 614h13.900000000000006a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-13.900000000000006z" fill="#9085e9"/>
-<line x1="117.6" x2="118.0" y1="621.0" y2="621.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="117.6" x2="117.6" y1="617.0" y2="625.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="118.0" x2="118.0" y1="617.0" y2="625.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="124.0" y="625.0" fill="#f0f6fc">0.37 s<tspan dx="6" fill="#c3c2b7">· 4.5× faster</tspan></text>
+<g><title>iets w4, nixos-minimal warm: mean 0.37 s, min 0.37 s, max 0.38 s, 5 runs</title>
+<path d="M100 614h14.299999999999997a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-14.299999999999997z" fill="#9085e9"/>
+<line x1="118.0" x2="118.8" y1="621.0" y2="621.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="118.0" x2="118.0" y1="617.0" y2="625.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="118.8" x2="118.8" y1="617.0" y2="625.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="124.8" y="625.0" fill="#f0f6fc">0.37 s<tspan dx="6" fill="#c3c2b7">· 4.4× faster</tspan></text>
 <text x="414" y="472" font-weight="600" fill="#f0f6fc">nixos-minimal</text><text x="792" y="472" text-anchor="end" fill="#9198a1">cold page cache, 5 runs</text>
 <line x1="514" x2="514" y1="478" y2="636" stroke="#3d444d"/>
 <text x="508" y="493.0" text-anchor="end" fill="#c3c2b7">Nix</text>
-<g><title>nix, nixos-minimal cold: mean 2.18 s, min 2.17 s, max 2.20 s, 5 runs</title>
-<path d="M514 482h101.39999999999998a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-101.39999999999998z" fill="#3987e5"/>
-<line x1="618.8" x2="620.3" y1="489.0" y2="489.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="618.8" x2="618.8" y1="485.0" y2="493.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="620.3" x2="620.3" y1="485.0" y2="493.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="626.3" y="493.0" fill="#f0f6fc">2.18 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
+<g><title>nix, nixos-minimal cold: mean 2.17 s, min 2.15 s, max 2.18 s, 5 runs</title>
+<path d="M514 482h102.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-102.5z" fill="#3987e5"/>
+<line x1="619.6" x2="621.3" y1="489.0" y2="489.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="619.6" x2="619.6" y1="485.0" y2="493.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="621.3" x2="621.3" y1="485.0" y2="493.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="627.3" y="493.0" fill="#f0f6fc">2.17 s<tspan dx="6" fill="#c3c2b7"></tspan></text>
 <text x="508" y="515.0" text-anchor="end" fill="#c3c2b7">Lix</text>
-<g><title>lix, nixos-minimal cold: mean 2.28 s, min 2.26 s, max 2.29 s, 5 runs</title>
-<path d="M514 504h106.20000000000005a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-106.20000000000005z" fill="#008300"/>
-<line x1="623.5" x2="625.1" y1="511.0" y2="511.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="623.5" x2="623.5" y1="507.0" y2="515.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="625.1" x2="625.1" y1="507.0" y2="515.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="631.1" y="515.0" fill="#f0f6fc">2.28 s<tspan dx="6" fill="#c3c2b7">· ≈ Nix</tspan></text>
+<g><title>lix, nixos-minimal cold: mean 2.27 s, min 2.26 s, max 2.29 s, 5 runs</title>
+<path d="M514 504h107.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-107.5z" fill="#008300"/>
+<line x1="624.9" x2="626.7" y1="511.0" y2="511.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="624.9" x2="624.9" y1="507.0" y2="515.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="626.7" x2="626.7" y1="507.0" y2="515.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="632.7" y="515.0" fill="#f0f6fc">2.27 s<tspan dx="6" fill="#c3c2b7">· ≈ Nix</tspan></text>
 <text x="508" y="537.0" text-anchor="end" fill="#c3c2b7">fix, 1 worker</text>
-<g><title>fix w1, nixos-minimal cold: mean 2.61 s, min 2.59 s, max 2.64 s, 5 runs</title>
-<path d="M514 526h122.29999999999995a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-122.29999999999995z" fill="#d55181"/>
-<line x1="639.4" x2="642.0" y1="533.0" y2="533.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="639.4" x2="639.4" y1="529.0" y2="537.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<g><title>fix w1, nixos-minimal cold: mean 2.60 s, min 2.59 s, max 2.61 s, 5 runs</title>
+<path d="M514 526h123.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-123.5z" fill="#d55181"/>
+<line x1="641.2" x2="642.0" y1="533.0" y2="533.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="641.2" x2="641.2" y1="529.0" y2="537.0" stroke="#f0f6fc" stroke-width="1.5"/>
 <line x1="642.0" x2="642.0" y1="529.0" y2="537.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="648.0" y="537.0" fill="#f0f6fc">2.61 s<tspan dx="6" fill="#c3c2b7">· 1.2× slower</tspan></text>
+<text x="648.0" y="537.0" fill="#f0f6fc">2.60 s<tspan dx="6" fill="#c3c2b7">· 1.2× slower</tspan></text>
 <text x="508" y="559.0" text-anchor="end" fill="#c3c2b7">fix, 4 workers</text>
-<g><title>fix w4, nixos-minimal cold: mean 1.05 s, min 1.01 s, max 1.14 s, 5 runs</title>
-<path d="M514 548h46.60000000000002a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-46.60000000000002z" fill="#c98500"/>
-<line x1="562.8" x2="569.0" y1="555.0" y2="555.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="562.8" x2="562.8" y1="551.0" y2="559.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="569.0" x2="569.0" y1="551.0" y2="559.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="575.0" y="559.0" fill="#f0f6fc">1.05 s<tspan dx="6" fill="#c3c2b7">· 2.1× faster</tspan></text>
+<g><title>fix w4, nixos-minimal cold: mean 1.04 s, min 1.00 s, max 1.15 s, 5 runs</title>
+<path d="M514 548h47.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-47.0z" fill="#c98500"/>
+<line x1="562.9" x2="570.7" y1="555.0" y2="555.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="562.9" x2="562.9" y1="551.0" y2="559.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="570.7" x2="570.7" y1="551.0" y2="559.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="576.7" y="559.0" fill="#f0f6fc">1.04 s<tspan dx="6" fill="#c3c2b7">· 2.1× faster</tspan></text>
 <text x="508" y="581.0" text-anchor="end" fill="#c3c2b7">Brix</text>
-<g><title>brix, nixos-minimal cold: mean 1.93 s, min 1.89 s, max 2.00 s, 5 runs</title>
-<path d="M514 570h89.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-89.5z" fill="#c9302f"/>
-<line x1="605.5" x2="610.7" y1="577.0" y2="577.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="605.5" x2="605.5" y1="573.0" y2="581.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="610.7" x2="610.7" y1="573.0" y2="581.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="616.7" y="581.0" fill="#f0f6fc">1.93 s<tspan dx="6" fill="#c3c2b7">· 1.1× faster</tspan></text>
+<g><title>brix, nixos-minimal cold: mean 1.91 s, min 1.88 s, max 1.94 s, 5 runs</title>
+<path d="M514 570h89.70000000000005a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-89.70000000000005z" fill="#c9302f"/>
+<line x1="606.3" x2="609.0" y1="577.0" y2="577.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="606.3" x2="606.3" y1="573.0" y2="581.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="609.0" x2="609.0" y1="573.0" y2="581.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="615.0" y="581.0" fill="#f0f6fc">1.91 s<tspan dx="6" fill="#c3c2b7">· 1.1× faster</tspan></text>
 <text x="508" y="603.0" text-anchor="end" fill="#c3c2b7">iets, 1 worker</text>
-<g><title>iets w1, nixos-minimal cold: mean 1.12 s, min 1.11 s, max 1.12 s, 5 runs</title>
-<path d="M514 592h50.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-50.0z" fill="#199e70"/>
-<line x1="567.8" x2="568.1" y1="599.0" y2="599.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="567.8" x2="567.8" y1="595.0" y2="603.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="568.1" x2="568.1" y1="595.0" y2="603.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="574.1" y="603.0" fill="#f0f6fc">1.12 s<tspan dx="6" fill="#c3c2b7">· 2.0× faster</tspan></text>
+<g><title>iets w1, nixos-minimal cold: mean 1.11 s, min 1.10 s, max 1.12 s, 5 runs</title>
+<path d="M514 592h50.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-50.5z" fill="#199e70"/>
+<line x1="568.0" x2="569.1" y1="599.0" y2="599.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="568.0" x2="568.0" y1="595.0" y2="603.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="569.1" x2="569.1" y1="595.0" y2="603.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="575.1" y="603.0" fill="#f0f6fc">1.11 s<tspan dx="6" fill="#c3c2b7">· 2.0× faster</tspan></text>
 <text x="508" y="625.0" text-anchor="end" fill="#c3c2b7">iets, 4 workers</text>
-<g><title>iets w4, nixos-minimal cold: mean 0.58 s, min 0.57 s, max 0.59 s, 5 runs</title>
-<path d="M514 614h24.200000000000045a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-24.200000000000045z" fill="#9085e9"/>
-<line x1="541.8" x2="542.4" y1="621.0" y2="621.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="541.8" x2="541.8" y1="617.0" y2="625.0" stroke="#f0f6fc" stroke-width="1.5"/>
-<line x1="542.4" x2="542.4" y1="617.0" y2="625.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
-<text x="548.4" y="625.0" fill="#f0f6fc">0.58 s<tspan dx="6" fill="#c3c2b7">· 3.7× faster</tspan></text>
-<text x="0" y="662" font-size="11" fill="#9198a1">date: 2026-12-05T14:24:54Z</text>
+<g><title>iets w4, nixos-minimal cold: mean 0.58 s, min 0.58 s, max 0.58 s, 5 runs</title>
+<path d="M514 614h24.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-24.5z" fill="#9085e9"/>
+<line x1="542.3" x2="542.7" y1="621.0" y2="621.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="542.3" x2="542.3" y1="617.0" y2="625.0" stroke="#f0f6fc" stroke-width="1.5"/>
+<line x1="542.7" x2="542.7" y1="617.0" y2="625.0" stroke="#f0f6fc" stroke-width="1.5"/></g>
+<text x="548.7" y="625.0" fill="#f0f6fc">0.58 s<tspan dx="6" fill="#c3c2b7">· 3.7× faster</tspan></text>
+<text x="0" y="662" font-size="11" fill="#9198a1">date: 2026-12-05T15:58:51Z</text>
 <text x="0" y="678" font-size="11" fill="#9198a1">host: agents, 32 cores, AMD Ryzen 9 7950X3D 16-Core Processor, kernel 6.18.58</text>
 <text x="0" y="694" font-size="11" fill="#9198a1">nix: nix-instantiate (Nix) 2.36.0</text>
 <text x="0" y="710" font-size="11" fill="#9198a1">lix: nix-instantiate (Lix, like Nix) 2.95.2</text>
 <text x="0" y="726" font-size="11" fill="#9198a1">fix: fix 0.3.0 (Nix language compatibility 2.18.3), e0c1f6d6</text>
 <text x="0" y="742" font-size="11" fill="#9198a1">brix: brix (brix 0.1.0, compatible with Nix 2.35.3) 2.35.3, 1b2852d8, brix-pgo-bolt</text>
-<text x="0" y="758" font-size="11" fill="#9198a1">iets: 3329d2b2, sha256 8c53cb391b2d5f61</text>
+<text x="0" y="758" font-size="11" fill="#9198a1">iets: b28be1a8, sha256 bf66d15d1654059f</text>
 <text x="0" y="774" font-size="11" fill="#9198a1">nixpkgs: 26.11 a831408e6378bc02ebf8cc09b52c96ca86f6bab4</text>
 <text x="0" y="790" font-size="11" fill="#9198a1">hyperfine: hyperfine 2.0.0</text>
 <text x="0" y="806" font-size="11" fill="#9198a1">Bars: mean. Whiskers: min to max. Eval caches off; cold drops the page cache before each run.</text>

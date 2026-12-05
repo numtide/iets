@@ -74,6 +74,7 @@ pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
 /// A forge input with a `rev` and no `narHash`: the archive is downloaded and
 /// its tree named by its own hash. `revs` keeps the hash for the next run.
 fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    ev.require_writable_store_demand()?;
     let name = to_url(attrs);
     let fail = |e: String| {
         Error::boxed(
@@ -460,6 +461,7 @@ pub fn ensure_readable(
     attrs: &Attrs,
     pos: Pos,
 ) -> EvalResult<()> {
+    ev.require_writable_store_demand()?;
     check_local(ev, attrs, pos)?;
     ev.known.lock().entry(sp.clone()).or_default();
     let full = sp.to_full_string();
@@ -556,6 +558,7 @@ pub fn store_commit(
     commit: Commit,
     pos: Pos,
 ) -> EvalResult<(StorePath, Hash)> {
+    ev.require_writable_store_demand()?;
     let fail = |e: String| Error::boxed(ErrorKind::Io, e, pos);
     let mut file = spool::scratch().map_err(|e| fail(e.to_string()))?;
     let mut offset = 0;
@@ -632,6 +635,7 @@ pub fn fetch_file(
     expected: Option<Hash>,
     pos: Pos,
 ) -> EvalResult<StorePath> {
+    ev.require_writable_store_demand()?;
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
     // before any cache answers, so that what is allowed does not depend on one
     let local = local_file(ev, url, pos)?;

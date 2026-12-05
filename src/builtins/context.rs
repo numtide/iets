@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use std::str;
 
 use super::Registry;
-use crate::eval::{ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::error::Error as StoreError;
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::parallel;
+use crate::print::print_attr_name;
 use crate::runtime::{Ctx, Word, ctx_to_arena, split_built};
 use crate::store::path::StorePath;
 
@@ -97,14 +100,27 @@ fn append_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
             .ok()
             .and_then(|n| StorePath::parse(n).ok());
         let Some(sp) = sp else {
+            let mut printed = Vec::new();
+            print_attr_name(&mut printed, name);
             bail!(
                 ErrorKind::Eval,
                 a.pos,
-                "context key '\"{}\"' is not a store path",
-                String::from_utf8_lossy(name)
+                "context key '{}' is not a store path",
+                String::from_utf8_lossy(&printed)
             );
         };
         let name = ev.arena.alloc_bytes(name);
+        if let Some(ensure) = ev.ensure_context_path.clone() {
+            // Ensuring can substitute or fail. Only the demand fiber may do it.
+            parallel::force::require_demand(ev)?;
+            ensure(ev, &sp).map_err(|e| {
+                let kind = match e {
+                    StoreError::Unsupported(_) => ErrorKind::Unsupported,
+                    _ => ErrorKind::Io,
+                };
+                Error::boxed(kind, e.to_string(), a.pos)
+            })?;
+        }
         let v = ev.force_attrs(
             a.cell.get(),
             a.pos,

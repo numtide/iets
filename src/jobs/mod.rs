@@ -243,7 +243,7 @@ pub fn error_line(ev: &Evaluator, path: &[String], e: &Error) -> ErrorLine {
     ErrorLine {
         attr: attr_join(path),
         attr_path: path.to_vec(),
-        error: r.text(),
+        error: log::strip_ansi(&r.text()),
         fatal: e.kind == ErrorKind::StackOverflow,
         stats: None,
     }

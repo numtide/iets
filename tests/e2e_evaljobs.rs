@@ -874,3 +874,70 @@ fn worker_requests_only_admitted_children_at_the_chunk_depth(bin: Iets) {
         assert_eq!(response["attrs"], serde_json::json!(names));
     }
 }
+
+#[test]
+fn writable_context_keys_are_ensured_before_their_metadata() {
+    let Some(c) = setup() else { return };
+    let donor = c.s.write("context-donor", "registered");
+    let registered = c.s.nix_store(&["--add", donor.to_str().unwrap()]);
+    let file = c.dir.join("context.nix");
+    fs::write(
+        &file,
+        r#"{ registered, name }:
+        let
+          missing = builtins.storeDir + "/00000000000000000000000000000000-missing";
+          made = builtins.unsafeDiscardStringContext (builtins.toFile name "local");
+          job = name: path: info: assert builtins.hasContext (builtins.appendContext "x" { ${path} = info; });
+            derivation { inherit name; system = "x86_64-linux"; builder = "/unused"; };
+        in {
+          absent = job "absent" missing { path = true; };
+          first = job "first" missing (throw "context metadata");
+          valid = job "valid" registered { path = true; };
+          virtual = job "virtual" made { path = true; };
+        }"#,
+    )
+    .unwrap();
+    for dry in [false, true] {
+        for mode in ["stock", "0", "4096"] {
+            let mut cmd = if mode == "stock" {
+                c.nej(&[])
+            } else {
+                let mut cmd = c.iets(&[]);
+                cmd.args(["--max-memory-size", mode]);
+                cmd.env("NIX_DAEMON_SOCKET_PATH", c.dir.join("no-daemon"));
+                if !dry {
+                    cmd.arg("--eval-store")
+                        .arg(format!("unix://{}", c.s.socket().display()));
+                }
+                cmd
+            };
+            if dry {
+                cmd.arg("--no-instantiate");
+            }
+            cmd.args(["--workers", "2", "--argstr", "registered", &registered])
+                .args(["--argstr", "name", &format!("context-{mode}-{dry}")])
+                .arg(&file);
+            let out = ok(&mut cmd);
+            let rows: Vec<Value> = out
+                .stdout
+                .split(|&c| c == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 4, "{mode}, dry={dry}: {}", stderr(&out));
+            for row in rows {
+                let error = row["error"].as_str();
+                assert!(error.is_none_or(|msg| !msg.contains('\x1b')), "{row}");
+                match (row["attr"].as_str().unwrap(), dry) {
+                    ("absent" | "first", false) => {
+                        assert!(error.unwrap().contains("no substituter"), "{row}")
+                    }
+                    ("first", true) => {
+                        assert!(error.unwrap().contains("context metadata"), "{row}")
+                    }
+                    _ => assert!(row["drvPath"].is_string() && error.is_none(), "{row}"),
+                }
+            }
+        }
+    }
+}

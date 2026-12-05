@@ -218,6 +218,7 @@ fn give_back(ev: &Evaluator, local: DrvHashCache, known: usize) {
 
 /// Mirrors primops.cc:prim_derivationStrict.
 fn derivation_strict(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    ev.require_writable_store_demand()?;
     let attrs = ev.force_attrs(
         args[0],
         pos,

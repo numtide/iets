@@ -874,18 +874,29 @@ pub fn tree_fingerprint(
     root: &Path,
     accepted: Option<&HashSet<PathBuf>>,
 ) -> io::Result<(Digest32, Digest32)> {
-    tree_fingerprint_with(root, &mut |p| accepts(accepted, p), true)
+    tree_fingerprint_with(root, &mut |p| accepts(accepted, p), true, &|p| {
+        fs::symlink_metadata(p)
+    })
 }
 
 fn tree_fingerprint_with(
     root: &Path,
     accept: &mut dyn FnMut(&Path) -> bool,
     hash_names: bool,
+    metadata: &dyn Fn(&Path) -> io::Result<fs::Metadata>,
 ) -> io::Result<(Digest32, Digest32)> {
     let mut stat_h = Sha256::new();
     let mut seen_h = Sha256::new();
     let mut names = hash_names.then_some(&mut seen_h);
-    walk_fp(root, &mut Vec::new(), accept, &mut stat_h, &mut names, 0)?;
+    walk_fp(
+        root,
+        &mut Vec::new(),
+        accept,
+        metadata,
+        &mut stat_h,
+        &mut names,
+        0,
+    )?;
     Ok((stat_h.finalize().into(), seen_h.finalize().into()))
 }
 
@@ -893,6 +904,7 @@ fn walk_fp(
     path: &Path,
     rel: &mut Vec<u8>,
     accept: &mut dyn FnMut(&Path) -> bool,
+    metadata: &dyn Fn(&Path) -> io::Result<fs::Metadata>,
     stat_h: &mut Sha256,
     seen_h: &mut Option<&mut Sha256>,
     depth: usize,
@@ -900,7 +912,7 @@ fn walk_fp(
     if depth > 64 {
         return Err(io::Error::other("tree too deep"));
     }
-    let st = fs::symlink_metadata(path)?;
+    let st = metadata(path)?;
     let kind = hash_tree_stat(stat_h, path, rel, &st)?;
     if kind == Kind::Directory {
         let mut entries = read_dir_kinds(path)?;
@@ -916,7 +928,7 @@ fn walk_fp(
                 hash_tree_entry(seen, rel, ekind);
             }
             if accept(&child) {
-                walk_fp(&child, rel, accept, stat_h, seen_h, depth + 1)?;
+                walk_fp(&child, rel, accept, metadata, stat_h, seen_h, depth + 1)?;
             }
             rel.truncate(parent_len);
         }

@@ -133,6 +133,7 @@ pub unsafe fn init_ctx(ev: &mut Evaluator, slot: *mut Slot) {
         slot,
         certain: s.is_main,
         pending: false,
+        awaited: Vec::new(),
     };
     ev.call_depth = 0;
 }
@@ -414,8 +415,9 @@ pub fn journal(ev: &mut Evaluator) -> bool {
 
 /// An import from derivation needs a build. `None` on the demand path,
 /// which waits for it. A helper gives up its cell, as for `journal`, and
-/// gets whether it is certain: then it posts the build and goes on with its
-/// next cell (`resume`). An uncertain helper posts nothing.
+/// gets whether it is certain: then it posts the build, notes it in
+/// `Ctx::awaited` and goes on with its next cell (`resume`). An uncertain
+/// helper posts nothing.
 pub fn await_build(ev: &mut Evaluator) -> Option<bool> {
     if !journal(ev) {
         return None;
@@ -634,6 +636,31 @@ pub fn fanout_range(ev: &Evaluator, kind: u8, obj: Word, lo: usize, hi: usize, b
     }
 }
 
+/// Queues a task again whose cells were given up for builds that now have
+/// a verdict. A push wakes no helper while the pushing worker could run the
+/// task itself (`Runtime::notify`), and the demand path is about to block
+/// on a build.
+pub fn resubmit(ev: &Evaluator, t: Task) {
+    if !ev.par.on {
+        return;
+    }
+    // SAFETY: as in `fanout_range`.
+    let slot = unsafe { slot_mut(ev) };
+    let rt = slot.runtime();
+    if rt.submit_urgent(slot.worker(), t) {
+        rt.wake_all();
+    }
+}
+
+/// The demand path is about to block its thread on a build. A push wakes
+/// no helper while the pushing worker could run the task itself
+/// (`Runtime::notify`), and this one cannot any more.
+pub fn wake_helpers(ev: &Evaluator) {
+    if ev.par.on {
+        slot_ref(ev).runtime().wake_all();
+    }
+}
+
 /// Fan out a list a strict builtin is about to walk (elements to WHNF).
 #[inline]
 pub fn fanout_list(ev: &Evaluator, l: &'static ListObj) {
@@ -771,6 +798,7 @@ fn deep_inner(
                 attrs.len(),
                 seen,
                 demand,
+                (T_ATTRS_DEEP, Word::from_ref(a)),
                 |i| &attrs[i].cell,
                 |ev, i, e| {
                     let mut e = e;
@@ -798,6 +826,7 @@ fn deep_inner(
                 cells.len(),
                 seen,
                 demand,
+                (T_LIST_DEEP, w),
                 |i| &cells[i],
                 |_, i, mut e| {
                     e.add_list_trace(Pos::NONE, i);
@@ -820,6 +849,8 @@ fn walk(
     n: usize,
     seen: &mut FxHashSet<u64>,
     demand: bool,
+    // the kind and object of the range tasks over these cells
+    of: (u8, Word),
     cell: impl Fn(usize) -> &'static Cell,
     decorate: impl Fn(&mut Evaluator, usize, Box<Error>) -> Box<Error>,
 ) -> EvalResult<()> {
@@ -854,7 +885,7 @@ fn walk(
         }
     }
     if busy + 1 < n {
-        ahead(ev, busy + 1..n, &cell);
+        ahead(ev, busy + 1..n, &cell, Some(of));
     }
     for i in busy..n {
         let c = cell(i);
@@ -875,14 +906,32 @@ fn walk(
 /// otherwise wait on a busy cell before them. The effects of what this
 /// forces park on its thunks, outside the thunk this fiber is forcing, if
 /// any: the walk that takes the cells next reads them in order.
-fn ahead(ev: &mut Evaluator, range: Range<usize>, cell: impl Fn(usize) -> &'static Cell) {
+fn ahead(
+    ev: &mut Evaluator,
+    range: Range<usize>,
+    cell: impl Fn(usize) -> &'static Cell,
+    of: Option<(u8, Word)>,
+) {
     let is_main = mem::replace(&mut ev.par.is_main, false);
     let frames = mem::replace(&mut ev.par.frames, 0);
     let cancelled = ev.par.cancelled;
     let pending = ev.par.pending;
     let mut seen = FxHashSet::default();
     for i in range {
-        if !range_step(ev, cell(i), true, &mut seen) {
+        let go = range_step(ev, cell(i), true, &mut seen);
+        match of {
+            Some((kind, obj)) if ev.par.certain => {
+                let t = Task {
+                    kind: kind | CERTAIN,
+                    obj,
+                    start: 0,
+                    len: 0,
+                };
+                again(ev, t, i);
+            }
+            _ => ev.par.awaited.clear(),
+        }
+        if !go {
             break;
         }
     }
@@ -902,8 +951,10 @@ fn run_task(ev: &mut Evaluator, t: Task) {
             let l = obj.as_list().expect("list task");
             let deep = kind == T_LIST_DEEP;
             let mut seen = FxHashSet::default();
-            for c in &l.cells()[start..end] {
-                if !range_step(ev, c, deep, &mut seen) {
+            for i in start..end {
+                let go = range_step(ev, &l.cells()[i], deep, &mut seen);
+                again(ev, t, i);
+                if !go {
                     return;
                 }
             }
@@ -912,24 +963,30 @@ fn run_task(ev: &mut Evaluator, t: Task) {
             let a = obj.as_attrs().expect("attrs task");
             let deep = kind == T_ATTRS_DEEP;
             let mut seen = FxHashSet::default();
-            for attr in &a.attrs()[start..end] {
-                if !range_step(ev, &attr.cell, deep, &mut seen) {
+            for i in start..end {
+                let go = range_step(ev, &a.attrs()[i].cell, deep, &mut seen);
+                again(ev, t, i);
+                if !go {
                     return;
                 }
             }
         }
         T_LIST_COERCE | T_LIST_JSON => {
             let l = obj.as_list().expect("list task");
-            for c in &l.cells()[start..end] {
-                if !coerce_step(ev, c, 0, kind == T_LIST_JSON) {
+            for i in start..end {
+                let go = coerce_step(ev, &l.cells()[i], 0, kind == T_LIST_JSON);
+                again(ev, t, i);
+                if !go {
                     return;
                 }
             }
         }
         T_ATTRS_COERCE | T_ATTRS_JSON => {
             let a = obj.as_attrs().expect("attrs task");
-            for attr in &a.attrs()[start..end] {
-                if !coerce_step(ev, &attr.cell, 0, kind == T_ATTRS_JSON) {
+            for i in start..end {
+                let go = coerce_step(ev, &a.attrs()[i].cell, 0, kind == T_ATTRS_JSON);
+                again(ev, t, i);
+                if !go {
                     return;
                 }
             }
@@ -939,6 +996,23 @@ fn run_task(ev: &mut Evaluator, t: Task) {
             jobs::prefetch_range(ev, a, start, end);
         }
         k => panic!("unknown task kind {k}"),
+    }
+}
+
+/// After cell `i` of `t`: when it was given up for builds, in whole or in a
+/// cell under it, it is forced again once they have a verdict
+/// (`Realiser::retry`).
+fn again(ev: &mut Evaluator, t: Task, i: usize) {
+    if !ev.par.awaited.is_empty() {
+        let wants = mem::take(&mut ev.par.awaited);
+        let one = Task {
+            start: i as u32,
+            len: 1,
+            ..t
+        };
+        if let Some(t) = ev.realise.retry(wants, one) {
+            resubmit(ev, t);
+        }
     }
 }
 
@@ -1027,7 +1101,7 @@ mod tests {
     fn speculate_first(ev: &mut Evaluator, list: Word) -> Word {
         let cells = list.as_list().unwrap().cells();
         let first = cells[0].get();
-        ahead(ev, 0..1, |i| &cells[i]);
+        ahead(ev, 0..1, |i| &cells[i], None);
         first
     }
 
@@ -1203,7 +1277,7 @@ mod tests {
                 .as_list()
                 .unwrap()
                 .cells();
-            ahead(ev, 1..2, |i| &cells[i]);
+            ahead(ev, 1..2, |i| &cells[i], None);
             ev.force_cell(&cells[0]).unwrap();
             ev.force_cell(&cells[1]).unwrap() == Word::TRUE
         })

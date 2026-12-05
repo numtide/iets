@@ -322,6 +322,7 @@ fn gives_up(ev: &mut Evaluator, wants: &[Want]) -> bool {
         Some(certain) => {
             if certain {
                 ev.realise.post(wants, || realise::opener(ev));
+                ev.par.awaited.extend(wants.iter().cloned());
             }
             true
         }
@@ -341,8 +342,11 @@ fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
         if gives_up(ev, paths) {
             return Err(cancelled());
         }
-        if let Verdict::Failed(why) | Verdict::Unreachable(why) =
-            ev.realise.wait(paths, || realise::opener(ev)).remove(0)
+        parallel::wake_helpers(ev);
+        if let Verdict::Failed(why) | Verdict::Unreachable(why) = ev
+            .realise
+            .wait(paths, || realise::opener(ev), |t| parallel::resubmit(ev, t))
+            .remove(0)
         {
             bail!(
                 ErrorKind::Unsupported,
@@ -447,7 +451,11 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
             ),
         );
     }
-    let mut asked = ev.realise.wait(&drvs, || realise::opener(ev)).into_iter();
+    parallel::wake_helpers(ev);
+    let mut asked = ev
+        .realise
+        .wait(&drvs, || realise::opener(ev), |t| parallel::resubmit(ev, t))
+        .into_iter();
     let verdicts: Vec<Verdict> = (cached.iter())
         .map(|c| match c {
             true => Verdict::Built,

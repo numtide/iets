@@ -852,6 +852,47 @@ fn builds_behind_a_certain_fan_out_run_at_once() {
     }
 }
 
+/// An import gives four more. A helper gave up the first for its build, and
+/// forces it again when it is built, so the builds behind it run at once and
+/// not as the demand path gets to them.
+#[test]
+fn builds_behind_a_built_import_run_at_once() {
+    let s = store!();
+    fixture(&s);
+    s.write("timed.nix", TIMED);
+    s.write(
+        "nested.nix",
+        r#"let
+  inner = import ./drv.nix "inner.nix"
+    "echo 'timed: builtins.genList timed 4' > $out";
+  one = i: if i == 0 then import ./timed.nix 9 else import inner (import ./timed.nix);
+in
+builtins.genList one 4
+"#,
+    );
+    let o = eval(
+        &s,
+        &[
+            "--workers",
+            "4",
+            "--no-tracing-cache",
+            "--strict",
+            "nested.nix",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let mut ran = intervals(&stdout(&o));
+    ran.dedup();
+    // the demand path waits for the first element while the others are read
+    let meanwhile = ran.iter().filter(|r| r.0 < ran[0].1).count();
+    assert_eq!(
+        meanwhile,
+        5,
+        "builds waited for the demand path: {ran:?}\n{}",
+        stderr(&o)
+    );
+}
+
 /// The first element throws after a slow build, so helpers start builds
 /// the program never reaches. They print nothing.
 #[test]

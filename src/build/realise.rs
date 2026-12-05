@@ -34,6 +34,7 @@ use crate::build::upload::{StreamUpload, Uploader};
 use crate::build::{Dispatcher, Heartbeat, Outcome, Reporter, Target};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
+use crate::parallel::sched::Task;
 use crate::provenance::Provenance;
 use crate::remote::worker::{Options, Transport};
 use crate::store::path::StorePath;
@@ -104,6 +105,12 @@ impl From<Error> for Broken {
     }
 }
 
+/// A helper task that gave cells up for builds.
+struct Retry(Task);
+
+// SAFETY: the scheduler hands a task from worker to worker as it is.
+unsafe impl Send for Retry {}
+
 /// One verdict per want, in order, or what a broken connection knew.
 pub type Built = result::Result<Vec<Verdict>, Broken>;
 
@@ -133,12 +140,23 @@ struct State {
     /// most threads, 0 for [`MAX_CONNECTIONS`] ([`split`]).
     share: usize,
     most: usize,
+    /// Helper tasks to run again once their builds have a verdict.
+    retries: Vec<(Vec<Want>, Retry)>,
     closed: bool,
     /// Why nothing can be built any more.
     dead: Option<String>,
 }
 
 impl State {
+    /// The most build threads: what `max-jobs` and the builder allow.
+    fn most(&self) -> usize {
+        let most = match self.most {
+            0 => MAX_CONNECTIONS,
+            n => n,
+        };
+        self.limit.unwrap_or(most).min(most)
+    }
+
     /// Stops all building, and fails what is queued.
     fn kill(&mut self, why: &str) {
         self.dead.get_or_insert_with(|| why.to_string());
@@ -357,6 +375,23 @@ impl Realiser {
         self.0.claims.close();
     }
 
+    /// A helper `task` gave cells up for `wants`. It is handed back once
+    /// they all have a verdict: now, or to the demand path in [`wait`].
+    ///
+    /// [`wait`]: Realiser::wait
+    pub fn retry(&self, wants: Vec<Want>, task: Task) -> Option<Task> {
+        let mut s = self.0.shared.lock();
+        if wants.iter().all(|w| matches!(s.drvs.get(w), Some(Some(_)))) {
+            return Some(task);
+        }
+        // a task that gives up again waits for all it gave up for
+        match s.retries.iter_mut().find(|(_, t)| t.0 == task) {
+            Some((known, _)) => known.extend(wants),
+            None => s.retries.push((wants, Retry(task))),
+        }
+        None
+    }
+
     pub fn known(&self, want: &Want) -> Option<Verdict> {
         self.0.shared.lock().drvs.get(want)?.clone()
     }
@@ -395,10 +430,17 @@ impl Realiser {
     }
 
     /// Posts `drvs` and blocks for their verdicts. Demand path only.
+    /// Meanwhile `again` gets each task of [`Realiser::retry`] whose builds
+    /// are done, so what is behind an import is found while this waits.
     // never inlined into a function that forces: it blocks the fiber's
     // thread (ARCHITECTURE.md, "Changing the evaluator")
     #[inline(never)]
-    pub fn wait(&self, drvs: &[Want], open: impl FnOnce() -> Open) -> Vec<Verdict> {
+    pub fn wait(
+        &self,
+        drvs: &[Want],
+        open: impl FnOnce() -> Open,
+        mut again: impl FnMut(Task),
+    ) -> Vec<Verdict> {
         self.0.claims.claim(drvs.iter().filter_map(Want::drv));
         self.post(drvs, open);
         let shared = &self.0.shared;
@@ -411,6 +453,15 @@ impl Realiser {
             }
         }
         loop {
+            let State {
+                retries,
+                drvs: known,
+                ..
+            } = &mut *s;
+            let built = |ws: &[Want]| ws.iter().all(|w| matches!(known.get(w), Some(Some(_))));
+            for (_, t) in retries.extract_if(.., |(ws, _)| built(ws)) {
+                again(t.0);
+            }
             let all: Option<Vec<Verdict>> = drvs.iter().map(|d| s.drvs.get(d)?.clone()).collect();
             match all {
                 Some(v) => return v,
@@ -516,7 +567,15 @@ fn next_batch(leave: &mut Leave<'_>, opens: bool) -> Option<Vec<Want>> {
             }
             let n = match s.share {
                 0 => s.queue.len(),
-                n => n.min(s.queue.len()),
+                // spread over the threads that can still take some, so a
+                // quick build does not wait for a slow one in its op
+                share => {
+                    let free = s
+                        .most()
+                        .saturating_sub(s.alive.saturating_sub(s.idle + 1))
+                        .max(1);
+                    s.queue.len().div_ceil(free).min(share)
+                }
             };
             let batch = s.queue.drain(..n).collect();
             staff(shared, &mut s);
@@ -542,11 +601,7 @@ fn staff(shared: &Arc<Shared>, s: &mut State) {
     let Some(open) = s.open.clone().filter(|_| !s.queue.is_empty()) else {
         return;
     };
-    let most = match s.most {
-        0 => MAX_CONNECTIONS,
-        n => n,
-    };
-    if s.idle == 0 && s.alive < s.limit.unwrap_or(most).min(most) {
+    if s.idle == 0 && s.alive < s.most() {
         let theirs = shared.clone();
         // not joined: see `Shared::close`
         match ThreadBuilder::new()
@@ -835,6 +890,7 @@ mod tests {
     use crate::build::tests::Fan;
     use crate::build::upload::Stats;
     use crate::remote::event::Event;
+    use crate::runtime::Word;
     use std::io;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -972,7 +1028,7 @@ mod tests {
         let (batches, opened) = Default::default();
         let r = with_share(1, 2);
         let wants = ["a", "b", "c", "d", "e"].map(drv);
-        r.wait(&wants, || fake(&batches, &opened));
+        r.wait(&wants, || fake(&batches, &opened), drop);
         let expected: [&[&str]; 3] = [&["a.drv", "b.drv"], &["c.drv", "d.drv"], &["e.drv"]];
         assert_eq!(*batches.lock().unwrap(), expected);
     }
@@ -989,7 +1045,7 @@ mod tests {
         assert_eq!(opened.load(Ordering::SeqCst), 2);
         go.send(()).unwrap();
         go.send(()).unwrap();
-        r.wait(&[drv("a"), drv("b")], || panic!("opened twice"));
+        r.wait(&[drv("a"), drv("b")], || panic!("opened twice"), drop);
     }
 
     /// What the evaluation waits for is built before what a helper posted.
@@ -1000,7 +1056,8 @@ mod tests {
         r.post(&[drv("a"), drv("b"), drv("c")], || open);
         assert_eq!(starts.recv().unwrap(), ["a.drv"]);
         let other = r.clone();
-        let waiter = thread::spawn(move || other.wait(&[drv("c")], || panic!("opened twice")));
+        let waiter =
+            thread::spawn(move || other.wait(&[drv("c")], || panic!("opened twice"), drop));
         while r.0.shared.lock().queue.front() != Some(&drv("c")) {
             thread::yield_now();
         }
@@ -1011,14 +1068,40 @@ mod tests {
         go.send(()).unwrap();
     }
 
+    /// A task that gave a cell up for a build comes back when it is built:
+    /// to whoever waits meanwhile, or at once.
+    #[test]
+    fn a_task_comes_back_once_its_build_has_a_verdict() {
+        let task = |start| Task {
+            kind: 0,
+            obj: Word::EMPTY,
+            start,
+            len: 1,
+        };
+        let (open, starts, go, _) = slow(None);
+        let r = building();
+        r.post(&[drv("a")], || open);
+        starts.recv().unwrap();
+        assert_eq!(r.retry(vec![drv("a")], task(1)), None);
+        let other = r.clone();
+        let waiter = thread::spawn(move || {
+            let mut again = Vec::new();
+            other.wait(&[drv("a")], || panic!("opened twice"), |t| again.push(t));
+            again
+        });
+        go.send(()).unwrap();
+        assert_eq!(waiter.join().unwrap(), [task(1)]);
+        assert_eq!(r.retry(vec![drv("a")], task(2)), Some(task(2)));
+    }
+
     #[test]
     fn a_derivation_is_built_once_and_its_verdict_kept() {
         let (batches, opened) = Default::default();
         let r = building();
         assert_eq!(r.known(&drv("a")), None);
-        let v = r.wait(&[drv("a"), drv("bad")], || fake(&batches, &opened));
+        let v = r.wait(&[drv("a"), drv("bad")], || fake(&batches, &opened), drop);
         assert_eq!(v, [Verdict::Built, Verdict::Failed("exit code 1".into())]);
-        let v = r.wait(&[drv("bad"), drv("a")], || panic!("opened twice"));
+        let v = r.wait(&[drv("bad"), drv("a")], || panic!("opened twice"), drop);
         assert_eq!(v, [Verdict::Failed("exit code 1".into()), Verdict::Built]);
         assert_eq!(r.known(&drv("a")), Some(Verdict::Built));
         assert_eq!(opened.load(Ordering::SeqCst), 1);
@@ -1030,7 +1113,7 @@ mod tests {
         let (batches, opened) = Default::default();
         let r = building();
         drop(r.clone());
-        assert_eq!(r.wait(&[], || fake(&batches, &opened)), []);
+        assert_eq!(r.wait(&[], || fake(&batches, &opened), drop), []);
         drop(r);
         assert_eq!(opened.load(Ordering::SeqCst), 0);
     }
@@ -1038,7 +1121,7 @@ mod tests {
     #[test]
     fn the_default_handle_builds_nothing() {
         let r = Realiser::default();
-        let v = r.wait(&[drv("a")], || panic!("opened"));
+        let v = r.wait(&[drv("a")], || panic!("opened"), drop);
         unreachable(&v[0], "no builder");
     }
 
@@ -1048,7 +1131,8 @@ mod tests {
         let r = building();
         r.post(&[drv("a")], || fake(&batches, &opened));
         let other = r.clone();
-        let waiter = thread::spawn(move || other.wait(&[drv("a")], || panic!("opened twice")));
+        let waiter =
+            thread::spawn(move || other.wait(&[drv("a")], || panic!("opened twice"), drop));
         assert_eq!(waiter.join().unwrap(), [Verdict::Built]);
         assert_eq!(batches.lock().unwrap().concat(), ["a.drv"]);
     }
@@ -1064,7 +1148,11 @@ mod tests {
         assert_eq!(r.known(&drv("a")), None);
         go.send(()).unwrap();
         go.send(()).unwrap();
-        r.wait(&[drv("a"), drv("b"), drv("c")], || panic!("opened twice"));
+        r.wait(
+            &[drv("a"), drv("b"), drv("c")],
+            || panic!("opened twice"),
+            drop,
+        );
         assert_eq!(opened.load(Ordering::SeqCst), 2);
     }
 
@@ -1079,7 +1167,11 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(starts.recv().unwrap(), ["b.drv", "c.drv"]);
         go.send(()).unwrap();
-        r.wait(&[drv("a"), drv("b"), drv("c")], || panic!("opened twice"));
+        r.wait(
+            &[drv("a"), drv("b"), drv("c")],
+            || panic!("opened twice"),
+            drop,
+        );
         assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 
@@ -1096,13 +1188,13 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(starts.recv().unwrap(), ["b.drv"]);
         go.send(()).unwrap();
-        let v = r.wait(&[drv("a"), drv("b")], || panic!("opened twice"));
+        let v = r.wait(&[drv("a"), drv("b")], || panic!("opened twice"), drop);
         assert_eq!(v, [Verdict::Built, Verdict::Built]);
         // the refusal set the limit, so no third attempt
         r.post(&[drv("c")], || panic!("opened twice"));
         go.send(()).unwrap();
         assert_eq!(
-            r.wait(&[drv("c")], || panic!("opened twice")),
+            r.wait(&[drv("c")], || panic!("opened twice"), drop),
             [Verdict::Built]
         );
         assert_eq!(opened.load(Ordering::SeqCst), 2);
@@ -1204,10 +1296,10 @@ mod tests {
         }
         let r = building();
         let open: Open = Arc::new(|| Ok(Box::new(Half) as Box<dyn Build>));
-        let v = r.wait(&[drv("a"), drv("b")], || open);
+        let v = r.wait(&[drv("a"), drv("b")], || open, drop);
         assert_eq!(v[0], Verdict::Built);
         unreachable(&v[1], "connection reset");
-        let v = r.wait(&[drv("c")], || panic!("opened twice"));
+        let v = r.wait(&[drv("c")], || panic!("opened twice"), drop);
         unreachable(&v[0], "was lost");
     }
 
@@ -1230,12 +1322,12 @@ mod tests {
         let r = building();
         r.post(&[drv("a")], || open);
         assert_eq!(starts.recv().unwrap(), ["a.drv"]);
-        let v = r.wait(&[drv("p")], || panic!("opened twice"));
+        let v = r.wait(&[drv("p")], || panic!("opened twice"), drop);
         unreachable(&v[0], "panicked");
         assert_eq!(r.known(&drv("a")), None, "still building");
         go.send(()).unwrap();
         assert_eq!(
-            r.wait(&[drv("a")], || panic!("opened twice")),
+            r.wait(&[drv("a")], || panic!("opened twice"), drop),
             [Verdict::Built]
         );
     }
@@ -1294,7 +1386,7 @@ mod tests {
         }
         assert!(r.0.shared.lock().dead.is_none());
         go.send(()).unwrap();
-        let v = r.wait(&[drv("a"), drv("b")], || panic!("opened twice"));
+        let v = r.wait(&[drv("a"), drv("b")], || panic!("opened twice"), drop);
         assert_eq!(v, [Verdict::Built, Verdict::Built]);
     }
 
@@ -1303,7 +1395,7 @@ mod tests {
     fn a_panic_while_opening_fails_the_batch() {
         let r = building();
         let open: Open = Arc::new(|| panic!("a bug in an opener"));
-        let v = r.wait(&[drv("a")], || open);
+        let v = r.wait(&[drv("a")], || open, drop);
         unreachable(&v[0], "panicked");
         assert_eq!(r.0.shared.lock().opening, 0);
     }
@@ -1369,11 +1461,11 @@ mod tests {
         let (batches, opened) = Default::default();
         let r = building();
         assert_eq!(
-            r.wait(&[drv("a")], || fake(&batches, &opened)),
+            r.wait(&[drv("a")], || fake(&batches, &opened), drop),
             [Verdict::Built]
         );
         r.close();
-        let v = r.wait(&[drv("b")], || panic!("opened twice"));
+        let v = r.wait(&[drv("b")], || panic!("opened twice"), drop);
         unreachable(&v[0], "is over");
         assert_eq!(r.known(&drv("a")), Some(Verdict::Built));
         assert_eq!(batches.lock().unwrap().concat(), ["a.drv"]);
@@ -1383,9 +1475,9 @@ mod tests {
     fn a_builder_that_cannot_be_reached_answers_every_request() {
         let r = building();
         let open = || -> Open { Arc::new(|| Err(Error::Protocol("no daemon".into()))) };
-        let v = r.wait(&[drv("a")], open);
+        let v = r.wait(&[drv("a")], open, drop);
         unreachable(&v[0], "no daemon");
-        let v = r.wait(&[drv("b")], || panic!("opened twice"));
+        let v = r.wait(&[drv("b")], || panic!("opened twice"), drop);
         unreachable(&v[0], "no daemon");
     }
 
@@ -1411,8 +1503,8 @@ mod tests {
             Ok(Box::new(Lost) as Box<dyn Build>)
         });
         let r = building();
-        r.wait(&[drv("broken")], || open);
-        let v = r.wait(&[drv("a")], || panic!("opened twice"));
+        r.wait(&[drv("broken")], || open, drop);
+        let v = r.wait(&[drv("a")], || panic!("opened twice"), drop);
         unreachable(&v[0], "was lost");
         assert_eq!(opened.load(Ordering::SeqCst), 1);
     }

@@ -16,6 +16,7 @@ use crate::eval::Evaluator;
 use crate::print;
 use crate::remote::plan::{load_drv, walk};
 use crate::store::drv::{Derivation, DerivationOutput, InputNode};
+use crate::store::json::document_of;
 use crate::store::path::{IngestionMethod, StorePath};
 use crate::syntax::symbol::FxHashMap;
 
@@ -168,7 +169,7 @@ fn derivation(drv: &Derivation) -> Result<Value> {
     if let Some(json) = &drv.structured_attrs {
         // nix parses `__json` out of the env and dumps the parsed value, so a
         // non-canonical text is renormalised rather than passed through.
-        let parsed = serde_json::from_str(json).map_err(|e| {
+        let parsed = serde_json::from_str(document_of(json)).map_err(|e| {
             Error::Store(format!(
                 "derivation '{}' has unparsable structured attrs: {e}",
                 drv.name

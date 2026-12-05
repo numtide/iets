@@ -1862,6 +1862,25 @@ fn without_a_lock() {
             && stderr(&de).contains("flake.lock missing or incomplete, run nix flake lock (input 'sub' has no lock entry)"),
         || format!("declared: {}", last(&stderr(&de), 2)),
     );
+
+    // an invalid declared url is an error also when the lock has an entry
+    let up = f.w("unknown-param");
+    write(
+        Path::new(&format!("{up}/flake.nix")),
+        "{\n  inputs.dep = { url = \"github:a/b?ref=new&unknown=1\"; flake = false; };\n  outputs = { self, dep }: { v = \"x\"; };\n}\n",
+    );
+    write(
+        Path::new(&format!("{up}/flake.lock")),
+        r#"{"nodes":{"dep":{"flake":false,"locked":{"lastModified":1,"narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","owner":"a","repo":"b","rev":"0000000000000000000000000000000000000001","type":"github"},"original":{"owner":"a","ref":"old","repo":"b","type":"github"}},"root":{"inputs":{"dep":"dep"}}},"root":"root","version":7}"#,
+    );
+    let ue = f.iets_eval(
+        &[],
+        &["--raw", "--no-tracing-cache", &format!("path:{up}#v")],
+    );
+    f.verdict(
+        !ue.status.success() && stderr(&ue).contains("contains unknown parameter 'unknown'"),
+        || format!("unknown parameter: {}", last(&stderr(&ue), 2)),
+    );
     let lk = f.lock(&dl);
     f.verdict(lk.status.success(), || {
         format!("nix flake lock: {}", stderr(&lk))

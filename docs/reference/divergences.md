@@ -31,8 +31,12 @@ changed between 2.34.8 and 2.36.0, and iets now gives the newer answer:
   are part of the hash (NixOS/nix#16284). So `{ "a" : 1 }` and `{"a":1}`
   give two derivations.
 - **The options of a derivation are checked when it is made.** With
-  `__structuredAttrs`, an option of the wrong type is an error:
-  `allowSubstitutes = 0` gives `Expected JSON value to be of type
+  `__structuredAttrs`, Nix reads these options with a type:
+  `allowSubstitutes`, `preferLocalBuild`, `requiredSystemFeatures`,
+  `outputChecks`, `unsafeDiscardReferences`, `impureEnvVars`,
+  `__noChroot`, `__sandboxProfile`, `__impureHostDeps` and
+  `__darwinAllowLocalNetworking`. One of them with the wrong type is an
+  error: `allowSubstitutes = 0` gives `Expected JSON value to be of type
   'boolean' but it is of type 'number': 0`. An `exportReferencesGraph`
   that names no store path is an error with and without
   `__structuredAttrs`.

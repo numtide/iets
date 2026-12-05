@@ -25,7 +25,16 @@ enum Node {
 /// the derivation (parsed-derivations.cc:StructuredAttrs::parse).
 pub fn check_structured_attrs(text: &[u8]) -> Result<String, DrvError> {
     normalise_structured_attrs(text)?;
-    Ok(String::from_utf8(text.to_vec()).expect("the JSON parser takes only UTF-8"))
+    // the parser stops at a NUL, so the bytes after it are not checked
+    String::from_utf8(text.to_vec())
+        .map_err(|_| DrvError("cannot process __json attribute: it is not UTF-8".into()))
+}
+
+/// The part of a kept `__json` text that is the JSON document. nlohmann
+/// skips a byte order mark and stops at a NUL; serde_json does neither.
+pub fn document_of(text: &str) -> &str {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.split('\0').next().unwrap_or(text)
 }
 
 /// The `__json` value of a `.drv` in the form Nix writes it, or Nix's
@@ -404,7 +413,7 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalise_structured_attrs as norm;
+    use super::{check_structured_attrs, document_of, normalise_structured_attrs as norm};
 
     /// What the `drv-oracle` of nix-conformance (Nix 2.36.0) wrote for
     /// each `__json` text.
@@ -442,6 +451,13 @@ mod tests {
         ] {
             assert_eq!(norm(text.as_bytes()).as_deref(), Ok(nix), "{text}");
         }
+    }
+
+    #[test]
+    fn bytes_after_a_nul_are_no_panic() {
+        assert!(check_structured_attrs(b"{}\0\xff").is_err());
+        assert_eq!(check_structured_attrs(b"{}\0}").as_deref(), Ok("{}\0}"));
+        assert_eq!(document_of("\u{feff}{}\0}"), "{}");
     }
 
     #[test]

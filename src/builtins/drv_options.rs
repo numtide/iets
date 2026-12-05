@@ -6,6 +6,7 @@
 use serde_json::Value;
 
 use crate::store::drv::Derivation;
+use crate::store::json::document_of;
 use crate::store::path::{StorePath, store_dir};
 
 type R<T = ()> = Result<T, String>;
@@ -162,7 +163,7 @@ pub(super) fn check(drv: &Derivation) -> R {
             .map_or(Ok(()), graph_pairs);
     };
     // text that is no JSON object was refused when the derivation took it
-    match serde_json::from_str::<Value>(json) {
+    match serde_json::from_str::<Value>(document_of(json)) {
         Ok(Value::Object(attrs)) => structured(&attrs),
         _ => Ok(()),
     }
@@ -213,6 +214,7 @@ mod tests {
         "of type 'array'"
     )]
     #[case(r#"{"exportReferencesGraph":{"a":1}}"#, "is not an array or a string")]
+    #[case("\u{feff}{\"allowSubstitutes\":0}\0}", "of type 'boolean'")]
     #[case(
         r#"{"exportReferencesGraph":{"a":["/x"]}}"#,
         "path '/x' is not in the Nix store"

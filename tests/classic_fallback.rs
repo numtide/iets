@@ -510,7 +510,8 @@ fn fetchers() {
         // Nix 2.36 reads the tree at the path of a `fetchTarball` with a
         // hash when the store did not register it (docs/reference/divergences.md)
         if label == "fetchTarball does not take an invalid path" {
-            let ok = stdout(&b.ours) == "hi" && stdout(&b.real) == "stale";
+            let ran = b.ours.status.success() && b.real.status.success();
+            let ok = ran && stdout(&b.ours) == "hi" && stdout(&b.real) == "stale";
             c.check(label, ok, show(&b));
             continue;
         }

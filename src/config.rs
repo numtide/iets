@@ -333,11 +333,12 @@ fn acts_in_store(name: &str) -> bool {
 }
 
 /// One `ignored-setting` warning for each `--option` that acts in the store
-/// and is not in `applied`, for a command line whose store takes none.
+/// and is not in `applied` or read by iets's own fetcher, for a command line
+/// whose store takes none.
 pub fn note_unsent(overrides: &[(String, String)], applied: &[&str], why: &str) {
     for (name, _) in overrides {
         let name = canonical(name);
-        if acts_in_store(name) && !applied.contains(&name) {
+        if acts_in_store(name) && !applied.contains(&name) && !FETCHER_READS.contains(&name) {
             let raw = format!("setting '{name}' is ignored: {why}");
             ignored::note("ignored-setting", name, raw);
         }
@@ -357,8 +358,8 @@ const SET_OPTIONS_FIELDS: &[&str] = &[
     "substitute",
 ];
 
-/// The store settings iets's own fetcher reads as well (`fetch::http`): a
-/// command that sends a daemon nothing still applies them.
+/// The store settings iets's own fetcher reads as well (`fetch::http`): every
+/// command evaluates, so it applies them whatever its store takes.
 const FETCHER_READS: &[&str] = &["connect-timeout", "stalled-download-timeout", "netrc-file"];
 
 /// `note_unsent` for `iets build` over `ssh-ng://`, which sends no
@@ -465,7 +466,7 @@ impl Config {
     /// settings.
     pub fn load_native(overrides: &[(String, String)]) -> Result<Config> {
         let why = "this command sends a daemon no settings; classic mode does";
-        note_unsent(overrides, FETCHER_READS, why);
+        note_unsent(overrides, &[], why);
         Config::load(overrides)
     }
 
@@ -891,6 +892,23 @@ mod tests {
         Config::load_native(&read).unwrap();
         let ignored = ignored::noted("ignored-setting");
         assert_eq!(ignored, ["keep-outputs"]);
+    }
+
+    /// `iets build` evaluates too, so whatever its builder takes, the
+    /// fetcher applies what it reads.
+    #[test]
+    fn a_builder_leaves_what_the_fetcher_reads_unnoted() {
+        let read: Vec<_> = FETCHER_READS
+            .iter()
+            .map(|n| (n.to_string(), "1".to_string()))
+            .collect();
+        note_ssh(&read);
+        note_grpc(&read);
+        note_unsent_overrides(&read);
+        let ignored = ignored::noted("ignored-setting");
+        for applied in FETCHER_READS {
+            assert!(!ignored.iter().any(|n| n == applied), "{applied}");
+        }
     }
 
     /// An `ssh-ng://` builder gets no `SetOptions`, so even its fields are

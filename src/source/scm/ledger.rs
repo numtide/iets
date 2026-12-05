@@ -21,9 +21,7 @@ const ENTRIES: [&str; 3] = ["/.ledger/tracked", "/.ledger/head", "/.ledger/dirty
 
 fn read(trace: &Trace, p: &Path) -> Result<String, String> {
     let err = |e: io::Error| format!("ledger: {}: {e}", p.display());
-    let meta = fs::metadata(p).map_err(err)?;
-    let bytes = fs::read(p).map_err(err)?;
-    trace.file(p.as_os_str().as_bytes(), &meta, &bytes);
+    let bytes = trace.read_file(p).map_err(err)?;
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 

@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{fs, thread};
 
 use super::{
-    Digest32, DirBuf, Kind, Obs, cmd_hash, dir_hash, env_hash, hash_to_digest, link_target,
-    mtime_ns, run_query, stamped_file_obs, stat_metadata, tree_fingerprint_with, tree_rehash_with,
+    Digest32, DirBuf, Kind, Obs, UNTRUSTED_MTIME, cmd_hash, dir_hash, env_hash, hash_to_digest,
+    link_target, mtime_ns, run_query, stable_before, stamped_file_obs, stat_metadata,
+    tree_fingerprint_with, tree_rehash_with,
 };
 #[cfg(test)]
 use super::{dir_listing_hash, read_dir_kinds};
@@ -88,18 +89,24 @@ fn rehash_file(
     size: u64,
     expected: Digest32,
     follow: bool,
+    stable_before: i64,
 ) -> io::Result<Option<Obs>> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() != size {
         return Ok(None);
     }
-    let (id, ctime) = sys::fs::opened_stamp(file, &meta)?;
+    let stamp = sys::fs::opened_stamp(file, &meta)?;
     let mut h = Hasher::new(HashAlgo::Sha256);
     if io::copy(&mut file, &mut h)? != size || hash_to_digest(&h.finish()) != expected {
         return Ok(None);
     }
     Ok(Some(stamped_file_obs(
-        path, &meta, expected, id, ctime, follow,
+        path,
+        &meta,
+        expected,
+        Some(stamp),
+        follow,
+        stable_before,
     )))
 }
 
@@ -133,7 +140,7 @@ fn membership(paths: Option<&[Vec<u8>]>) -> impl FnMut(&Path) -> bool + '_ {
     }
 }
 
-fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
+fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64) -> Outcome {
     match o {
         Obs::File {
             path,
@@ -169,16 +176,18 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
             if m.len() != *size {
                 return Outcome::Changed(format!("{} changed", lossy(path)));
             }
-            if mtime_ns(&m) == *mt
+            if *mt != UNTRUSTED_MTIME
+                && mtime_ns(&m) == *mt
                 && sys::fs::followed_stamp(&at, &m).ok() == Some(((*dev, *ino), *ct))
             {
                 return Outcome::Same;
             }
             rehashed.fetch_add(1, Ordering::Relaxed);
             match open_for_rehash(&at, *follow)
-                .and_then(|f| rehash_file(path, &f, *size, *hash, *follow))
+                .and_then(|f| rehash_file(path, &f, *size, *hash, *follow, stable_before))
             {
-                Ok(Some(o)) => Outcome::Refresh(o),
+                Ok(Some(current)) if current == *o => Outcome::Same,
+                Ok(Some(current)) => Outcome::Refresh(current),
                 Ok(None) => Outcome::Changed(format!("{} changed", lossy(path))),
                 Err(e) => unreadable(path, &e),
             }
@@ -325,6 +334,14 @@ fn validate_links(obs: &[Obs]) -> Result<(), Mismatch> {
 /// failure: every index below it was already handed out, and a thread finishes
 /// the check it started, so the lowest failing index is among the ones seen.
 pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
+    validate_with_cutoff(obs, threads, stable_before())
+}
+
+fn validate_with_cutoff(
+    obs: &mut [Obs],
+    threads: usize,
+    stable_before: i64,
+) -> Result<Report, Mismatch> {
     validate_links(obs)?;
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -346,7 +363,7 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
                     if i >= obs.len() {
                         break;
                     }
-                    match check(&obs[i], &rehashed, &mut dirs) {
+                    match check(&obs[i], &rehashed, &mut dirs, stable_before) {
                         Outcome::Same => {}
                         Outcome::Touch => touches.lock().unwrap().push(i),
                         Outcome::Refresh(o) => mine.push((i, o)),
@@ -394,11 +411,11 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Filtered, Trace, sha256, tree_fingerprint, tree_rehash};
+    use super::super::{Filtered, Trace, file_obs, sha256, tree_fingerprint, tree_rehash};
     use super::*;
+    use crate::sys::fs::file_id;
     #[cfg(unix)]
     use crate::sys::fs::symlink;
-    use crate::sys::fs::{ctime_ns, file_id};
     use tempfile::tempdir;
 
     use std::time::{self, Duration, SystemTime};
@@ -474,17 +491,16 @@ mod tests {
         }
         let dir = tempdir().unwrap();
         let path = dir.path().join("file");
-        let native = path.as_os_str().as_bytes();
         fs::write(&path, &bytes).unwrap();
         let trace = Trace::enabled();
-        trace.file(native, &fs::metadata(&path).unwrap(), &bytes);
+        assert_eq!(trace.read_file(&path).unwrap(), bytes);
         let mut obs = trace.take();
 
         fs::remove_file(&path).unwrap();
         symlink(proc, &path).unwrap();
         assert!(validate(&mut obs, 1).is_err());
 
-        trace.file(native, &fs::metadata(&path).unwrap(), &bytes);
+        assert_eq!(trace.read_file(&path).unwrap(), bytes);
         assert!(!trace.is_cacheable());
     }
 
@@ -492,19 +508,20 @@ mod tests {
     /// as it was, so a file that fresh is hashed again.
     #[test]
     fn a_file_written_just_now_is_rehashed() {
+        let trace = Trace::enabled();
+        let cutoff = stable_before();
         let d = tempdir().unwrap();
         let f = d.path().join("a.nix");
         fs::write(&f, b"1").unwrap();
-        let m = fs::metadata(&f).unwrap();
-        let p = f.as_os_str().as_bytes().to_vec();
-        let mut obs = vec![super::super::file_obs(&p, &m, sha256(b"1"))];
-        let r = validate(&mut obs, 2).unwrap();
-        assert_eq!(r.rehashed, 1);
+        trace.read_file(&f).unwrap();
+        let mut obs = trace.take();
+        let r = validate_with_cutoff(&mut obs, 2, cutoff).unwrap();
+        assert_eq!((r.rehashed, r.refreshed), (1, 0));
 
         let ahead = SystemTime::now() + Duration::from_secs(60);
         open_rw(&f).set_modified(ahead).unwrap();
-        let m = fs::metadata(&f).unwrap();
-        let mut obs = vec![super::super::file_obs(&p, &m, sha256(b"1"))];
+        trace.read_file(&f).unwrap();
+        let mut obs = trace.take();
         let r = validate(&mut obs, 2).unwrap();
         assert_eq!(r.rehashed, 1, "a future mtime is not trusted either");
     }
@@ -520,14 +537,18 @@ mod tests {
         open_rw(&f).set_modified(earlier).unwrap();
         let m = fs::metadata(&f).unwrap();
         let p = f.as_os_str().as_bytes().to_vec();
-        let mut obs = vec![super::super::file_obs(&p, &m, sha256(b"1"))];
+        let mut obs = vec![file_obs(&p, &m, sha256(b"1"))];
+        // A later validation rehashes the previously untrusted observation
+        // and promotes it only after both timestamps are old.
+        let r = validate_with_cutoff(&mut obs, 2, i64::MAX).unwrap();
+        assert_eq!((r.rehashed, r.refreshed), (1, 1));
         let r = validate(&mut obs, 2).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (0, 0));
 
         // same content, new mtime: rehash once, refresh
         let later = SystemTime::now() - Duration::from_secs(30);
         open_rw(&f).set_modified(later).unwrap();
-        let r = validate(&mut obs, 2).unwrap();
+        let r = validate_with_cutoff(&mut obs, 2, i64::MAX).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (1, 1));
         let r = validate(&mut obs, 2).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (0, 0));
@@ -548,13 +569,27 @@ mod tests {
         fs::write(&p, b"B").unwrap();
         open_rw(&p).set_modified(mtime).unwrap();
         let path = p.as_os_str().as_bytes();
-        let refreshed = rehash_file(path, &opened, 1, sha256(b"A"), true)
+        let supplied = file_obs(path, &p.metadata().unwrap(), sha256(b"A"));
+        assert!(validate(&mut [supplied], 1).is_err());
+
+        let refreshed = rehash_file(path, &opened, 1, sha256(b"A"), true, i64::MAX)
             .unwrap()
             .unwrap();
         assert!(validate(&mut [refreshed], 1).is_err());
+
+        let trace = Trace::enabled();
+        let mut opened = opened;
+        io::Seek::rewind(&mut opened).unwrap();
+        assert_eq!(
+            trace
+                .read_open_file(&p, &opened, &opened.metadata().unwrap())
+                .unwrap(),
+            b"A"
+        );
+        assert!(validate(&mut trace.take(), 1).is_err());
     }
 
-    /// `flake::read_traced` hands the recorder the bytes of a native path.
+    /// The recorder reads a native path.
     /// The validator must read back what the recorder stored.
     #[test]
     fn what_a_native_path_records_validates() {
@@ -564,15 +599,12 @@ mod tests {
         open_rw(&f)
             .set_modified(SystemTime::now() - Duration::from_secs(60))
             .unwrap();
-        let meta = fs::metadata(&f).unwrap();
-        let native = f.as_os_str().as_bytes();
         let trace = Trace::enabled();
-        trace.file(native, &meta, b"1");
+        assert_eq!(trace.read_file(&f).unwrap(), b"1");
         trace.stat_now(d.path().join("missing").as_os_str().as_bytes(), true);
         let mut obs = trace.take();
         assert_eq!(obs.len(), 2);
-        let r = validate(&mut obs, 2).unwrap();
-        assert_eq!((r.rehashed, r.refreshed), (0, 0));
+        validate(&mut obs, 2).unwrap();
         fs::write(&f, b"22").unwrap();
         assert!(validate(&mut obs, 2).is_err());
     }
@@ -599,26 +631,19 @@ mod tests {
     fn a_copy_in_place_that_keeps_the_stat_still_misses() {
         let d = tempdir().unwrap();
         let f = d.path().join("a.nix");
-        let other = d.path().join("b.nix");
+        let trace = Trace::enabled();
         fs::write(&f, b"AAAA").unwrap();
-        fs::write(&other, b"BBBB").unwrap();
         let fixed = time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        for p in [&f, &other] {
-            open_rw(p).set_modified(fixed).unwrap();
-        }
+        open_rw(&f).set_modified(fixed).unwrap();
         let m = fs::metadata(&f).unwrap();
-        let p = f.as_os_str().as_bytes().to_vec();
-        let mut obs = vec![super::super::file_obs(&p, &m, sha256(b"AAAA"))];
-        validate(&mut obs, 1).unwrap();
+        trace.read_file(&f).unwrap();
+        let mut obs = trace.take();
+        assert_eq!(
+            validate(&mut obs, 1).unwrap().rehashed,
+            1,
+            "a preserved mtime does not age the ctime"
+        );
 
-        // the kernel stamps ctime from a clock that ticks every few
-        // milliseconds, so wait until a write can get a new one
-        while {
-            open_rw(&other).set_modified(fixed).unwrap();
-            ctime_ns(&other, &fs::metadata(&other).unwrap()) == ctime_ns(&f, &m)
-        } {
-            thread::sleep(Duration::from_millis(1));
-        }
         let mut bytes = fs::File::create(&f).unwrap();
         io::Write::write_all(&mut bytes, b"BBBB").unwrap();
         drop(bytes);

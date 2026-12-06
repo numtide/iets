@@ -6,6 +6,7 @@ mod bits;
 pub mod context;
 pub mod core;
 pub mod derivation;
+mod drv_options;
 pub mod fetch;
 pub mod fetch_closure;
 pub mod fetch_git;
@@ -74,7 +75,7 @@ pub fn install(ev: &mut Evaluator) {
         let sys = ev.mk_string(ev.current_system().as_bytes());
         r.constant("__currentSystem", sys);
     }
-    let ver = ev.mk_string(b"2.34.8");
+    let ver = ev.mk_string(b"2.36.0");
     r.constant("__nixVersion", ver);
     r.constant("__langVersion", Word::imm_int(6));
     let sd = ev.store_dir.clone();

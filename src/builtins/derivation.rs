@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs::{File, Metadata};
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::{io, mem, str};
@@ -15,7 +16,7 @@ use indexmap::{IndexMap, map::Entry};
 
 use crate::sys::tmp;
 
-use super::{Registry, store_hooks};
+use super::{Registry, drv_options, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel::shared::SharedMap;
@@ -26,7 +27,7 @@ use crate::store::drv::{
     hash_derivation_modulo, hash_derivation_modulo_with, load_derivation_from_store,
 };
 use crate::store::hash::{Hash, HashAlgo, hash_bytes};
-use crate::store::json::normalise_structured_attrs;
+use crate::store::json::check_structured_attrs;
 use crate::store::path::{
     DRV_EXTENSION, IngestionMethod, StorePath, check_name, hash_placeholder, output_path_name,
     render_placeholder,
@@ -333,6 +334,8 @@ struct Builder<'a> {
     /// The structured-attrs JSON object under construction, when
     /// `__structuredAttrs = true`.
     json: Option<Vec<u8>>,
+    /// Where the value of each option that `drv_options` reads is in `json`.
+    options: Vec<(&'static str, Range<usize>)>,
     /// `requiredSystemFeatures` holds `builder-rpc-v0`: the builder
     /// registers its outputs, so the environment names none.
     submits_outputs: bool,
@@ -460,6 +463,7 @@ fn process_attr(
             return Ok(());
         }
         match kept {
+            // no option range: the first run checked this value
             Some(k) => {
                 json.extend_from_slice(&k.bytes);
                 b.context.extend_from_slice(&k.ctx);
@@ -470,7 +474,11 @@ fn process_attr(
                 }
                 json_escape_str(json, key);
                 json.push(b':');
+                let start = json.len();
                 print_json(ev, w, json, &mut b.context, true, pos)?;
+                if let Some(name) = drv_options::name(key) {
+                    b.options.push((name, start..json.len()));
+                }
             }
         }
         if sym == s.builder {
@@ -550,7 +558,7 @@ fn process_attr(
             ));
         }
         b.drv.structured_attrs =
-            Some(normalise_structured_attrs(&raw).map_err(|e| drv_err(e, Pos::NONE))?);
+            Some(check_structured_attrs(&raw).map_err(|e| drv_err(e, Pos::NONE))?);
         b.json_raw = Some(raw.into_owned());
         return Ok(());
     }
@@ -641,6 +649,7 @@ fn derivation_strict_internal(
         ingestion_method: None,
         outputs: ["out".to_string()].into_iter().collect(),
         json: json_mode.then(|| vec![b'{']),
+        options: Vec::new(),
         submits_outputs: false,
         lint_owner,
         replay,
@@ -699,10 +708,12 @@ fn derivation_strict_internal(
         ingestion_method,
         outputs,
         json,
+        options,
         submits_outputs,
         ..
     } = b;
 
+    let made_here = json.is_some();
     if let Some(mut json) = json {
         json.push(b'}');
         debug_assert!(str::from_utf8(&json).is_ok());
@@ -875,6 +886,8 @@ fn derivation_strict_internal(
     // hashed into is all a plain evaluation wants
     let keep_text =
         ev.drv.keep_aterm || ev.drv.dump_dir.is_some() || produces_drv || replay.is_some();
+    drv_options::check(&drv, made_here.then_some(&options[..]))
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e, pos))?;
     let (drv_path, text) = drv
         .with_aterm_from(modulo.as_ref(), |t| {
             (
@@ -1342,7 +1355,7 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
     Ok(Some(ev.call1(f, attrs, pos)?))
 }
 
-/// Nix 2.34.8 src/libexpr/imported-drv-to-derivation.nix.
+/// Nix 2.36.0 src/libexpr/imported-drv-to-derivation.nix.
 const IMPORTED_DRV_TO_DERIVATION: &[u8] = b"attrs@{ drvPath, outputs, name, ... }:
 let
   commonAttrs = (builtins.listToAttrs outputsList) // {

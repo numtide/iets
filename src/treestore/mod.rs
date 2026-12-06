@@ -834,7 +834,7 @@ mod tests {
     }
 
     /// A download is named by the hash of its bytes, as `nix eval` names
-    /// `builtins.fetchurl` of the same file (Nix 2.34.8), and reads back
+    /// `builtins.fetchurl` of the same file (Nix 2.36.0), and reads back
     /// whole; any other hash is refused with the one the bytes have.
     #[test]
     fn a_flat_file_is_named_by_the_hash_of_its_bytes() {

@@ -38,6 +38,7 @@ use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
 use crate::runtime::{Value, Word};
 use crate::store::drv::{Derivation, DerivationOutput};
+use crate::store::json::document_of;
 use crate::store::path::{StorePath, hash_placeholder, store_dir};
 use crate::syntax::symbol::Sym;
 use crate::{cachefs, log};
@@ -688,7 +689,7 @@ fn prepare_structured_attrs(
     sa: &str,
     outputs: &BTreeMap<String, DerivationOutput>,
 ) -> error::Result<serde_json::Map<String, Json>> {
-    let mut json: serde_json::Map<String, Json> = serde_json::from_str(sa)
+    let mut json: serde_json::Map<String, Json> = serde_json::from_str(document_of(sa))
         .map_err(|e| CrateError::Store(format!("structured attrs are not valid JSON: {e}")))?;
     let exports = match json.get("exportReferencesGraph") {
         None | Some(Json::Null) => false,

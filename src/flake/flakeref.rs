@@ -282,11 +282,10 @@ fn input_from_url(mut url: Url, require_tree: bool) -> R<Attrs> {
                 let k = ["ref", "rev"][usize::from(p.len() == 3 && is_rev(p[2]))];
                 a.insert(k.into(), AttrVal::Str(p[2..].join("/")));
             }
-            for (k, v) in url
-                .query
-                .iter()
-                .filter(|(k, _)| listed("rev ref host narHash", k))
-            {
+            for (k, v) in &url.query {
+                if !listed("rev ref host narHash", k) {
+                    return fail(format!("URL '{url}' contains unknown parameter '{k}'"));
+                }
                 if a.contains_key(k) {
                     let what = if k == "rev" {
                         "commit hashes"

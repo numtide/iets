@@ -14,7 +14,7 @@ const USAGE: &str = "usage: fuzz-diff [--json] [--nix-only] TARGET PATH...
 Gives each file under PATH to TARGET (parse, eval, nar-read, nar-gen, wire,
 drv-read, drv-gen,
 nar-tree), which
-compares iets with Nix 2.34.8.
+compares iets with Nix 2.36.0.
 A directory is walked; with --nix-only only its *.nix files are read.
 --json prints one JSON object per divergence and a summary object.";
 

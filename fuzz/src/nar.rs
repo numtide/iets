@@ -314,7 +314,9 @@ fn build(u: &mut Unstructured, path: &Path, depth: usize) -> io::Result<()> {
             let target: &[u8] = u.arbitrary().map_err(bad)?;
             symlink(OsStr::from_bytes(target), path).or_else(|_| symlink("x", path))
         }
-        6 => rustix::fs::mkfifoat(
+        // not as the root: Nix 2.36.0 opens the root of a dump, which blocks
+        // on a FIFO that has no writer
+        6 if depth > 0 => rustix::fs::mkfifoat(
             rustix::fs::CWD,
             path,
             rustix::fs::Mode::from_raw_mode(0o644),

@@ -175,7 +175,7 @@ impl<'a> Compiler<'a> {
             var_uses: None,
             base_dir: base_dir.to_vec(),
             base,
-            home: env::var_os("HOME").map(|h| h.into_encoded_bytes()),
+            home: env::var_os("HOME").map(|h| sys::from_native(h.as_encoded_bytes()).into_owned()),
             used_home: Cell::new(false),
             lints,
             diags: Vec::new(),
@@ -687,13 +687,11 @@ impl<'a> Compiler<'a> {
                 p.extend_from_slice(text);
                 canon_path(&p)
             }
-            // parser.y's HPATH rule joins `$HOME` and the text and does not
-            // call absPath, so `~/a/../b` keeps its `..`
             PathKind::Home => {
                 self.used_home.set(true);
                 let mut p = self.home.clone().unwrap_or_else(|| b"/".to_vec());
                 p.extend_from_slice(text);
-                p
+                canon_path(&p)
             }
             // `<x>` is a lookup, not a literal: `path` returns before this.
             PathKind::Search => unreachable!("a search path has no literal to resolve"),

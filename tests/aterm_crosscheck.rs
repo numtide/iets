@@ -1,4 +1,4 @@
-//! The ATerm code against data it was not written from: Nix 2.34.8's own
+//! The ATerm code against data it was not written from: Nix 2.36.0's own
 //! libstore unit-test data (`src/libstore-tests/data/derivation`, copied to
 //! `tests/fixtures/aterm` and `INVARIANTS` below), and the hand-written cases
 //! harmonia (github.com/nix-community/harmonia, MIT) checks its ATerm code with.
@@ -85,18 +85,15 @@ fn upstream_bad_drvs_are_rejected() {
 }
 
 /// Nix's parser benchmark data. Its hashes were blanked to `aaaa…`, which left
-/// the input derivations out of the order Nix prints, so it cannot roundtrip
-/// byte for byte; printing what was parsed must still be a fixpoint.
+/// the input derivations out of the order Nix prints. That is not the
+/// canonical form, so Nix 2.36 refuses it, and so does iets.
 #[rstest]
 #[case::hello("hello.drv", "hello-2.12.2")]
 #[case::firefox("firefox.drv", "firefox")]
-fn upstream_bench_drvs_parse_and_reprint_stably(#[case] file: &str, #[case] name: &str) {
+fn upstream_bench_drvs_are_not_canonical(#[case] file: &str, #[case] name: &str) {
     pin_store_dir("/nix/store");
-    let drv = Derivation::parse(&fixture(file), name).unwrap();
-    let printed = drv.unparse().unwrap();
-    let again = Derivation::parse(&printed, name).unwrap();
-    assert_eq!(again, drv);
-    assert_eq!(again.unparse().unwrap(), printed);
+    let e = Derivation::parse(&fixture(file), name).unwrap_err();
+    assert!(e.0.contains("does not appear in a sorted order"), "{e}");
 }
 
 /// The input-addressed fixtures with no input derivations: their output paths
@@ -293,22 +290,34 @@ fn harmonia_cases_roundtrip(#[case] input: &str, #[case] name: &str) {
     assert_eq!(drv.unparse().unwrap(), input.as_bytes());
 }
 
-/// derivations.cc:parseDerivationOutput only checks that a fixed output's path
-/// starts with `/`; unparse prints the path the content address gives.
+/// aterm.cc:parseOutput: the path of a fixed output must be the one its
+/// content address gives.
 #[test]
-fn fixed_output_path_is_recomputed_not_trusted() {
+fn a_fixed_output_path_must_match_its_content_address() {
     pin_store_dir("/nix/store");
     let wrong = r#"Derive([("out","/nix/store/00000000000000000000000000000000-linux-6.16.tar.xz","sha256","1a4be2fe6b5246aa4ac8987a8a4af34c42a8dd7d08b46ab48516bcc1befbcd83")],[],[],"builtin","builtin:fetchurl",[],[("name","linux-6.16.tar.xz")])"#;
-    let drv = Derivation::parse(wrong.as_bytes(), "linux-6.16.tar.xz").unwrap();
-    assert_eq!(
-        drv.unparse().unwrap(),
-        wrong
-            .replace(
-                "00000000000000000000000000000000",
-                "6fr8dalasgpy0bpykhjq2b9q65lb4j8y"
-            )
-            .into_bytes()
+    let e = Derivation::parse(wrong.as_bytes(), "linux-6.16.tar.xz").unwrap_err();
+    assert!(e.0.contains("does not match its content address"), "{e}");
+}
+
+/// The canonical form of derivation-aterm.md: each of these is a second
+/// spelling of a derivation, and is refused.
+#[rstest]
+#[case::unsorted_env(r#"[("b","1"),("a","2")]"#, "sorted order")]
+#[case::duplicate_env(r#"[("a","1"),("a","2")]"#, "duplicate")]
+#[case::raw_newline("[(\"a\",\"x\ny\")]", "invalid character")]
+#[case::unknown_escape(r#"[("a","\q")]"#, "unknown escape")]
+#[case::trailing_comma(r#"[("a","1"),]"#, "expected string")]
+fn a_spelling_that_is_not_canonical_is_refused(#[case] env: &str, #[case] why: &str) {
+    pin_store_dir("/nix/store");
+    let text = format!(
+        r#"Derive([("out","/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x","","")],[],[],"x86_64-linux","/bin/sh",[],{env})"#
     );
+    let e = Derivation::parse(text.as_bytes(), "x").unwrap_err();
+    assert!(e.0.contains(why), "{e}");
+    let more = text.replace(&format!("{env})"), "[])x");
+    let e = Derivation::parse(more.as_bytes(), "x").unwrap_err();
+    assert!(e.0.contains("end of file"), "{e}");
 }
 
 /// harmonia-store-aterm/src/parser.rs and raw_output.rs: errors, not panics.

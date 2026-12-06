@@ -6,7 +6,7 @@ in
     "sourcehut:~a/b"
     "sourcehut:~a/b/${rev}"
     "sourcehut:~a/b/release/v1.0?dir=sub"
-    "sourcehut:a/b?ref=x%2Fy&host=git.example.org&unknown=1"
+    "sourcehut:a/b?ref=x%2Fy&host=git.example.org"
     "sourcehut:~a/b?rev=${rev}&narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
   ];
   shown = map builtins.flakeRefToString [

@@ -1,5 +1,5 @@
 //! `builtins.fetchurl` of a `file://` URL, against the store paths and the
-//! messages of `nix eval` (Nix 2.34.8) for the same file.
+//! messages of `nix eval` (Nix 2.36.0) for the same file.
 
 mod hermetic;
 

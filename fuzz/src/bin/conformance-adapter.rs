@@ -65,7 +65,9 @@ fn main() {
         "flake-unlocked" => {
             let dir = Path::new(file).parent().unwrap_or(Path::new("."));
             let flake = format!("{}#result", absolute(&dir.to_string_lossy()));
-            fetching(&["eval", "--strict", "--json", "--no-cache", &flake])
+            // the tree of a case is not ours to change
+            let keep = "--no-write-lock-file";
+            fetching(&["eval", "--strict", "--json", "--no-cache", keep, &flake])
         }
         "flake-lock" => flake_lock(file, flags),
         "wire" => answer_wire(file, flags),

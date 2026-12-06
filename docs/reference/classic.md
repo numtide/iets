@@ -382,7 +382,8 @@ or `warning: updating lock file`, without the list of changes that Nix
 prints after it. A flake without inputs gets no file, as in Nix.
 
 Falls back on: a flake reference that is not local, more than one flake,
-and any other flag.
+and any other flag. An input that the locker cannot lock is an error here:
+a Git working tree with changes, or a name that only a registry knows.
 
 #### `nix flake prefetch-inputs [FLAKEREF]`
 

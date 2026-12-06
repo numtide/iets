@@ -5,12 +5,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
-use std::fs::{File, Metadata};
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::{io, mem, str};
+use std::{mem, str};
 
 use indexmap::{IndexMap, map::Entry};
 
@@ -1177,18 +1176,10 @@ pub fn load_drv_traced(trace: &Trace, p: &StorePath) -> Result<Derivation, DrvEr
     if !trace.is_on() {
         return load_derivation_from_store(p);
     }
-    let read = || -> io::Result<(Metadata, Vec<u8>)> {
-        let mut f = File::open(p.on_disk())?;
-        let meta = f.metadata()?;
-        let mut d = Vec::with_capacity(meta.len() as usize);
-        io::Read::read_to_end(&mut f, &mut d)?;
-        Ok((meta, d))
-    };
-    let (meta, bytes) = read().map_err(|e| {
+    let bytes = trace.read_file(&p.on_disk()).map_err(|e| {
         trace.mark_uncacheable();
         DrvError(format!("cannot read derivation '{p}': {e}"))
     })?;
-    trace.file(p.to_full_string().as_bytes(), &meta, &bytes);
     Derivation::parse(&bytes, Derivation::name_from_path(p)?)
 }
 

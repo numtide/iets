@@ -100,16 +100,18 @@ fn piped<T>(
 /// its absence, become an observation.
 fn observe(trace: &Trace, p: &Path) -> Option<Vec<u8>> {
     let path = p.as_os_str().as_bytes();
-    match (fs::metadata(p), fs::read(p)) {
-        (Ok(meta), Ok(bytes)) if meta.is_file() => {
-            trace.file(path, &meta, &bytes);
-            Some(bytes)
+    let bytes = (|| {
+        let file = sys::fs::open_nonblocking(p).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
         }
-        _ => {
-            trace.stat_now(path, true);
-            None
-        }
+        trace.read_open_file(p, &file, &meta).ok()
+    })();
+    if bytes.is_none() {
+        trace.stat_now(path, true);
     }
+    bytes
 }
 
 /// The attribute files that libgit2 reads beside the `.gitattributes` of

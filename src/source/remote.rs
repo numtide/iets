@@ -16,7 +16,7 @@ use std::time::Duration;
 use std::{result, slice};
 
 use super::scm::{Commit, Entry};
-use super::{AttrVal, Attrs, Tree, parse_nar_hash, refs, revs, str_attr, to_url};
+use super::{AttrVal, Attrs, Tree, attrs_to_json, parse_nar_hash, refs, revs, str_attr, to_url};
 use crate::builtins::{fetch_git, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::fetch::credential;
@@ -835,6 +835,12 @@ fn access_token(cfg: &config::Config, host: &str, host_and_path: &str) -> Option
     best.map(|(_, v)| v).or(for_host)
 }
 
+/// github.cc's `hostRegex`: `[a-zA-Z0-9.-]*`.
+fn is_forge_host(host: &str) -> bool {
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
 /// The `Authorization`-style header each forge wants for its token
 /// (github.cc:accessHeaderFromToken, one override per scheme).
 fn access_header(ty: &str, token: &str) -> (String, String) {
@@ -882,6 +888,13 @@ fn forge<'a>(cfg: &config::Config, attrs: &'a Attrs) -> result::Result<Forge<'a>
         _ => "github.com",
     };
     let host = str_attr(attrs, "host").unwrap_or(default_host);
+    // github.cc:inputFromAttrs; the parser takes any host (divergences.md),
+    // so only this check keeps a user, a port or a line break out of the
+    // helper's question and the URL's authority
+    if !is_forge_host(host) {
+        let attrs = attrs_to_json(attrs);
+        return Err(format!("input {attrs} contains an invalid instance host"));
+    }
     let headers = access_token(cfg, host, &format!("{host}/{owner}/{repo}"))
         .map(|t| access_header(ty, &t))
         .or_else(|| credential::login("https", host).map(|l| helper_header(ty, &l)))
@@ -1145,6 +1158,7 @@ mod tests {
     use super::*;
     use crate::env::Env;
     use crate::eval::EvalConfig;
+    use crate::settings::Settings;
     use crate::sys;
     use rstest::rstest;
     use tempfile::tempdir;
@@ -1368,6 +1382,50 @@ mod tests {
         let gh = attrs(&[("type", "github"), ("owner", "o"), ("repo", "r")]);
         let (_, headers) = ref_url(&conf("access-tokens = github.com=T"), &gh).unwrap();
         assert_eq!(headers, [("Authorization".into(), "token T".into())]);
+    }
+
+    /// github.cc:inputFromAttrs: a `host` outside `[a-zA-Z0-9.-]*` is an
+    /// error before the helper is asked and before the URL is made.
+    #[test]
+    fn a_forge_host_outside_the_pattern_of_nix_is_an_error() {
+        let dir = tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let session = Session::with_env(Env::isolated());
+        session.use_settings(Settings {
+            credential_helper: vec![format!(
+                "!f() {{ touch {}; echo password=p; }}; f",
+                asked.display()
+            )],
+            ..Default::default()
+        });
+        let _entered = session.enter();
+        let none = conf("");
+        let input = |ty: &str, host: &str| {
+            attrs(&[("type", ty), ("owner", "o"), ("repo", "r"), ("host", host)])
+        };
+        for host in [
+            "github.com\n\nq@attacker.example",
+            "u@ghe.example",
+            "ghe.example:8443",
+            "ghe.example/x",
+            "ghe.example?x",
+            "ghe.example#x",
+            "ghe.example\r",
+            "ghe\0.example",
+        ] {
+            for ty in ["github", "gitlab", "sourcehut"] {
+                let mut locked = input(ty, host);
+                locked.insert("rev".into(), AttrVal::Str(REV.into()));
+                let e = tarball_url(&none, &locked).unwrap_err();
+                assert!(e.ends_with("contains an invalid instance host"), "{e}");
+            }
+            let e = ref_url(&none, &input("github", host)).unwrap_err();
+            assert!(e.ends_with("contains an invalid instance host"), "{e}");
+        }
+        assert!(!asked.exists());
+        let (_, headers) = ref_url(&none, &input("github", "git-1.Corp.example")).unwrap();
+        assert_eq!(headers, [("Authorization".into(), "token p".into())]);
+        assert!(asked.exists());
     }
 
     #[test]

@@ -68,6 +68,19 @@ fn now() -> u64 {
 /// port when the URL names one. A process asks once for each host, and
 /// again when the password is about to expire.
 pub fn login(protocol: &str, host: &str) -> Option<Login> {
+    // a line break starts a new key in the question, and a NUL ends the
+    // value for a helper in C; git dies on both (credential.c,
+    // credential_write_item)
+    if [protocol, host]
+        .iter()
+        .any(|v| v.contains(['\n', '\r', '\0']))
+    {
+        let question = format!("{protocol}://{host}");
+        log::line(&format!(
+            "warning: credential-helper not asked for {question:?}: it holds a line break or a NUL"
+        ));
+        return None;
+    }
     let chain = chain(Session::current().settings(), protocol, host);
     if chain.is_empty() {
         return None;
@@ -385,6 +398,29 @@ mod tests {
         assert_eq!(first.as_deref(), Some("t1"));
         let second = password(login("grpc", "farm.example:50051"));
         assert_eq!(second.as_deref(), Some("t2"));
+    }
+
+    /// A question with a line break or a NUL never reaches a helper.
+    #[test]
+    fn a_line_break_or_a_nul_asks_no_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let helper = format!("!f() {{ touch {}; echo password=p; }}; f", asked.display());
+        let session = with_helper(&helper);
+        let _entered = session.enter();
+        for host in [
+            "github.com\n\nhost=attacker.example",
+            "a.example\r",
+            "a\0.example",
+        ] {
+            assert_eq!(login("https", host), None);
+        }
+        assert_eq!(login("https\nhost=b.example", "a.example"), None);
+        let url = "https://github.com\n.attacker.example/a";
+        assert_eq!(authorization(url, &[]), None);
+        assert!(!asked.exists());
+        assert!(login("https", "a.example").is_some());
+        assert!(asked.exists());
     }
 
     #[test]

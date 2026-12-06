@@ -286,6 +286,9 @@ The rules:
   builder, and the answer never follows a redirect to another host.
 - Git may not prompt (`GIT_TERMINAL_PROMPT=0`). A host the helper does not
   know gets no credentials.
+- A `protocol` or `host` with a line break or a NUL byte is never sent to
+  a helper. Git refuses such a value too. The request then gets no
+  credentials, and iets prints a warning.
 - A process asks the chain once for each host, also when several threads
   want it at the same time. With `password_expiry_utc` in the
   answer, it asks again 60 seconds before that time, so a helper can hand

@@ -568,7 +568,7 @@ Nix fails:
   `https://x.org/é`), and a `%` followed by `+` and a hex digit;
 - a branch or tag name libgit2 refuses (`a..b`, `-x`), a `rev` next to a
   `ref`, a repeated parameter, an indirect id or `host` outside Nix's
-  patterns;
+  patterns (a fetch refuses such a `host`, as Nix does);
 - an attribute or query parameter the scheme doesn't allow (`path:/a?x=1`
   keeps `x`), a `revCount` or `lastModified` that is no number (dropped), an
   attribute of the wrong type (ignored), and a `rev` or `narHash` Nix can't

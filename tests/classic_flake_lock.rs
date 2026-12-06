@@ -7,11 +7,15 @@ mod e2e;
 mod hermetic;
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Output;
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use e2e::classic::Farm;
-use e2e::{Checks, Store, git, git_commit, stderr, stdout};
+use e2e::{Checks, Store, git, git_commit, ok, stderr, stdout};
 
 fn write(p: &Path, text: &str) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -547,4 +551,223 @@ fn the_lock_graph_is_that_of_nix() {
     );
     t.top = own.clone();
     t.same_lock("inputs.self", None, &["flake", "lock"]);
+}
+
+/// `git daemon` on a free port of 127.0.0.1, serving the repositories in
+/// `base`. It stops on drop.
+struct GitDaemon(Child, u16);
+
+impl GitDaemon {
+    fn start(base: &Path) -> GitDaemon {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        // `git daemon` would leave its `git-daemon` child behind on a kill
+        let exec = stdout(&ok(Command::new("git").arg("--exec-path")));
+        let child = Command::new(Path::new(exec.trim()).join("git-daemon"))
+            .args(["--reuseaddr", "--export-all", "--listen=127.0.0.1"])
+            .arg(format!("--port={port}"))
+            .arg(format!("--base-path={}", base.display()))
+            .arg(base)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "git daemon did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+        GitDaemon(child, port)
+    }
+}
+
+impl Drop for GitDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// An HTTP server that answers each request with `body`, and a `Link`
+/// header to `/v1.tar.gz` for `/latest.tar.gz`.
+fn tarball_server(body: Vec<u8>) -> String {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let link = format!(
+        "link: <{base}/v1.tar.gz?rev={rev}&revCount=7&lastModified=1234567890>; rel=\"immutable\"\r\n"
+    );
+    thread::spawn(move || {
+        for conn in server.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_lowercase();
+            let extra = match head.split(' ').nth(1) {
+                Some("/latest.tar.gz") => &link,
+                _ => "",
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(&[reply.as_bytes(), &body].concat());
+        }
+    });
+    base
+}
+
+/// The fetchers: what the lock records of a fetched tree, and the checks
+/// on the way.
+#[test]
+fn fetched_inputs_lock_as_nix_locks_them() {
+    let Some(s) = store() else {
+        return;
+    };
+    let w = |rel: &str| format!("{}/{rel}", s.dir().display());
+    let top = w("top");
+    let mut t = T::new(&s, &top);
+    let flake = |text: &str| write(Path::new(&format!("{top}/flake.nix")), text);
+
+    // git.cc: the options of a Git input select its tree, and the lock
+    // keeps them
+    let lib = w("lib");
+    write(Path::new(&format!("{lib}/dropped")), "dropped\n");
+    write(
+        Path::new(&format!("{lib}/.gitattributes")),
+        "dropped export-ignore\n",
+    );
+    repo(Path::new(&lib), "{ outputs = { self }: { v = 1; }; }\n");
+    flake(&format!(
+        r#"{{
+  inputs.a.url = "git+file://{lib}?exportIgnore=1";
+  inputs.b = {{ type = "git"; url = "file://{lib}"; shallow = true; name = "named"; }};
+  inputs.c = {{ type = "git"; url = "file://{lib}"; submodules = false; exportIgnore = false; lfs = false; }};
+  inputs.d = {{ type = "git"; url = "file://{lib}"; allRefs = true; ref = "main"; }};
+  outputs = {{ self, ... }}: {{ }};
+}}
+"#
+    ));
+    t.same_lock("the options of a Git input", None, &["flake", "lock"]);
+
+    // fetchers.cc:Input::checkLocks: a declared narHash must match. Nix
+    // exits 102 (docs/reference/divergences.md).
+    let data = w("data");
+    write(Path::new(&format!("{data}/file")), "data\n");
+    let wrong = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    for (what, input) in [
+        (
+            "file",
+            format!("type = \"file\"; url = \"file://{data}/file\";"),
+        ),
+        ("path", format!("type = \"path\"; path = \"{data}\";")),
+        ("git", format!("type = \"git\"; url = \"file://{lib}\";")),
+    ] {
+        flake(&format!(
+            "{{ inputs.i = {{ {input} narHash = \"{wrong}\"; flake = false; }}; outputs = {{ self, i }}: {{ }}; }}\n"
+        ));
+        let _ = fs::remove_file(t.lock_path());
+        let (real, ours) = (
+            t.run(false, &["flake", "lock"]),
+            t.run(true, &["flake", "lock"]),
+        );
+        t.c.check(
+            &format!("a wrong narHash of a {what} input"),
+            !real.status.success()
+                && !ours.status.success()
+                && stderr(&ours).contains("NAR hash mismatch")
+                && !Path::new(&t.lock_path()).exists(),
+            format!("nix: {}\niets: {}", stderr(&real), stderr(&ours)),
+        );
+    }
+
+    // a remote repository goes through the fetcher of fetchGit: its clone
+    // cache, its lock and its transports
+    let served = w("served");
+    fs::create_dir_all(&served).unwrap();
+    git(Path::new(&served), &["init", "-q", "--bare", "r.git"]);
+    let bare = format!("{served}/r.git");
+    git(
+        Path::new(&lib),
+        &["push", "-q", &bare, "HEAD:refs/heads/main"],
+    );
+    git(
+        Path::new(&bare),
+        &["symbolic-ref", "HEAD", "refs/heads/main"],
+    );
+    fs::write(format!("{lib}/two"), "two\n").unwrap();
+    git(Path::new(&lib), &["add", "-A"]);
+    git_commit(Path::new(&lib), "second", "2024-02-03T04:05:06Z");
+    git(
+        Path::new(&lib),
+        &["push", "-q", &bare, "HEAD:refs/heads/dev"],
+    );
+    let daemon = GitDaemon::start(Path::new(&served));
+    let r = format!("git://127.0.0.1:{}/r.git", daemon.1);
+    flake(&format!(
+        r#"{{
+  inputs.a.url = "{r}";
+  inputs.b.url = "{r}?ref=dev";
+  inputs.c = {{ type = "git"; url = "{r}"; shallow = true; exportIgnore = true; }};
+  outputs = {{ self, ... }}: {{ }};
+}}
+"#
+    ));
+    let remote = t.same_lock("a remote Git input", None, &["flake", "lock"]);
+    t.c.check(
+        "the lock of the remote",
+        remote.contains("\"ref\": \"refs/heads/main\"") && remote.contains("\"revCount\": 2"),
+        &remote,
+    );
+    drop(daemon);
+
+    // GIT_ALLOW_PROTOCOL holds whatever the user's git config allows
+    let mark = w("mark");
+    flake(&format!(
+        "{{ inputs.e = {{ type = \"git\"; url = \"ext::sh -c touch% {mark}\"; }}; outputs = {{ self, e }}: {{ }}; }}\n"
+    ));
+    let o = t
+        .farm
+        .ours("nix")
+        .env("IETS_NIX_FALLBACK", "never")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "protocol.allow")
+        .env("GIT_CONFIG_VALUE_0", "always")
+        .args(["flake", "lock"])
+        .current_dir(&top)
+        .output()
+        .unwrap();
+    t.c.check(
+        "an ext:: transport",
+        !o.status.success() && !Path::new(&mark).exists(),
+        stderr(&o),
+    );
+
+    // tarball.cc: the immutable URL a server names is the input
+    let linked = w("linked");
+    write(
+        Path::new(&format!("{linked}/flake.nix")),
+        "{ outputs = { self }: { v = \"linked\"; }; }\n",
+    );
+    let archive = w("linked.tar.gz");
+    ok(Command::new("tar")
+        .arg("-C")
+        .arg(s.dir())
+        .args(["-czf", &archive, "linked"]));
+    let base = tarball_server(fs::read(&archive).unwrap());
+    flake(&format!(
+        "{{ inputs.t.url = \"{base}/latest.tar.gz\"; outputs = {{ self, t }}: {{ }}; }}\n"
+    ));
+    let linked = t.same_lock("a tarball with an immutable link", None, &["flake", "lock"]);
+    t.c.check(
+        "the lock names the immutable URL",
+        linked.contains("v1.tar.gz") && linked.contains("\"revCount\": 7"),
+        &linked,
+    );
 }

@@ -251,6 +251,7 @@ fn mount_submodules(
                         r#ref: branch,
                         all_refs: true,
                         local_ok,
+                        refresh: false,
                     };
                     let got = fetch::git::open(&want)?;
                     let scm = scm::named("git").expect("iets knows git");

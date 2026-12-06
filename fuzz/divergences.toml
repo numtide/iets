@@ -100,6 +100,12 @@ kind = "nix-only"
 iets = "non-UTF-8 string in derivation"
 
 [[drv]]
+id = "drv-json-not-utf8"
+doc = "docs/reference/divergences.md#reading-a-drv-file"
+kind = "nix-only"
+iets = "cannot process __json attribute: it is not UTF-8"
+
+[[drv]]
 id = "drv-blake3-without-feature"
 doc = "docs/reference/divergences.md#reading-a-drv-file"
 kind = "iets-only"

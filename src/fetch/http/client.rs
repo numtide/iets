@@ -20,13 +20,11 @@ use std::{result, thread};
 use http_body_util::BodyExt;
 use tokio::sync::oneshot;
 
-use super::{Limits, MAX_FILTERS, bad, get_or_read, local_path, read, shown};
+use super::{Limits, MAX_FILTERS, Url, bad, get_or_read, local_path, read, shown};
 use crate::error::{Error, Result};
 use crate::fetch::{http::netrc, roots};
 use crate::log;
-use crate::remote::worker;
 use crate::session::Session;
-use crate::store::hash;
 use crate::sys;
 
 /// filetransfer.cc:CURLOPT_MAXREDIRS.
@@ -144,70 +142,13 @@ impl tokio::io::AsyncWrite for Watched {
     }
 }
 
-/// What a URL was split into; `target` is the request line's path and query.
-struct Url {
-    https: bool,
-    host: String,
-    port: u16,
-    target: String,
-    /// `user:password` before the host, percent-decoded.
-    userinfo: Option<String>,
-}
-
-impl Url {
-    fn parse(url: &str) -> Result<Url> {
-        let (scheme, rest) = url.split_once("://").ok_or_else(|| bad(url, "no scheme"))?;
-        let https = match scheme {
-            "https" => true,
-            "http" => false,
-            other => return Err(bad(url, &format!("unsupported scheme '{other}'"))),
-        };
-        let (authority, path) = match rest.find(['/', '?', '#']) {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        let (userinfo, authority) = match authority.rsplit_once('@') {
-            Some((u, h)) => (Some(worker::percent_decode(u)), h),
-            None => (None, authority),
-        };
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-                (h, p.parse::<u16>().map_err(|_| bad(url, "bad port"))?)
-            }
-            _ => (authority, if https { 443 } else { 80 }),
-        };
-        if host.is_empty() {
-            return Err(bad(url, "no host"));
-        }
-        Ok(Url {
-            https,
-            host: host.to_string(),
-            port,
-            target: if path.is_empty() {
-                "/".to_string()
-            } else {
-                path.to_string()
-            },
-            userinfo,
-        })
-    }
-
-    /// libcurl sends the URL's `user:password` as Basic credentials on the
-    /// first request, without waiting for a challenge (`CURLAUTH_BASIC` is its
-    /// default `CURLOPT_HTTPAUTH`).
-    fn basic(&self) -> Option<(String, String)> {
-        let u = self.userinfo.as_ref()?;
-        let b64 = hash::base64_encode(u.as_bytes());
-        Some(("Authorization".into(), format!("Basic {b64}")))
-    }
-
-    fn authority(&self) -> String {
-        let default = if self.https { 443 } else { 80 };
-        if self.port == default {
-            self.host.clone()
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
+/// Only `http` and `https`, so that a redirect never reads a file on this
+/// machine.
+fn remote(url: &str) -> Result<Url> {
+    let u = Url::parse(url).map_err(|why| bad(url, &why))?;
+    match u.scheme() {
+        "http" | "https" => Ok(u),
+        other => Err(bad(url, &format!("unsupported scheme '{other}'"))),
     }
 }
 
@@ -219,12 +160,10 @@ impl Url {
 /// covers `Private-token` too. An https-to-http redirect is refused: libcurl
 /// allows it, but it drops TLS from a download nothing has verified yet.
 fn redirect(first: &Url, from: &Url, to: &Url) -> result::Result<bool, &'static str> {
-    if from.https && !to.https {
+    if from.scheme() == "https" && to.scheme() != "https" {
         return Err("refusing a redirect from https to http");
     }
-    Ok(first.https == to.https
-        && first.host.eq_ignore_ascii_case(&to.host)
-        && first.port == to.port)
+    Ok(first.scheme() == to.scheme() && first.host() == to.host() && first.port() == to.port())
 }
 
 /// Whether `location` starts with a scheme, and so is absolute. What comes
@@ -359,12 +298,8 @@ impl Kept {
         url: &str,
         limits: Limits,
     ) -> Result<Option<(Vec<u8>, Vec<String>)>> {
-        let u = Url::parse(url)?;
-        let origin = format!(
-            "{}://{}",
-            if u.https { "https" } else { "http" },
-            u.authority()
-        );
+        let u = remote(url)?;
+        let origin = format!("{}://{}", u.scheme(), u.authority());
         if conn
             .as_ref()
             .is_none_or(|(o, s, _)| *o != origin || s.is_closed())
@@ -381,7 +316,7 @@ impl Kept {
             .await
             .map_err(|e| bad(url, &format!("request failed: {e}")))?;
         let mut req = hyper::Request::builder()
-            .uri(&u.target)
+            .uri(u.target())
             .header("host", u.authority())
             .header("accept-encoding", ACCEPT_ENCODING)
             .header("user-agent", concat!("iets/", env!("CARGO_PKG_VERSION")));
@@ -521,11 +456,11 @@ async fn stream(
     head: oneshot::Sender<Vec<String>>,
     tx: tokio::sync::mpsc::Sender<result::Result<Vec<u8>, String>>,
 ) -> Result<Option<String>> {
-    let first = Url::parse(url)?;
+    let first = remote(url)?;
     let mut sent = headers.to_vec();
     sent.extend(first.basic());
     let headers = &sent[..];
-    let mut current = url.to_string();
+    let mut current = first.for_request().to_string();
     let mut credentials = true;
     let (mut redirects, mut attempt) = (0usize, 0u32);
     let mut immutable = None;
@@ -587,7 +522,7 @@ async fn stream(
                 if !matches!(status, 307 | 308) {
                     body = None;
                 }
-                credentials = redirect(&first, &Url::parse(&current)?, &Url::parse(&next)?)
+                credentials = redirect(&first, &remote(&current)?, &remote(&next)?)
                     .map_err(|why| bad(&next, why))?;
                 current = next;
             }
@@ -696,12 +631,12 @@ async fn once(
     body: Option<&[u8]>,
     limits: Limits,
 ) -> Result<Started> {
-    let u = Url::parse(url)?;
+    let u = remote(url)?;
     let (mut sender, driver) = connect(&u, url, limits).await?;
 
     let mut req = hyper::Request::builder()
         .method(if body.is_some() { "POST" } else { "GET" })
-        .uri(&u.target)
+        .uri(u.target())
         .header("host", u.authority())
         .header("accept-encoding", ACCEPT_ENCODING)
         .header("user-agent", concat!("iets/", env!("CARGO_PKG_VERSION")));
@@ -731,7 +666,7 @@ type Driver = tokio::task::JoinHandle<result::Result<(), hyper::Error>>;
 async fn connect(u: &Url, url: &str, limits: Limits) -> Result<(Sender, Driver)> {
     let timed_out = || bad(url, "the connection timed out (connect-timeout)");
     let io = within(limits.connect, timed_out, async {
-        let stream = tokio::net::TcpStream::connect((u.host.as_str(), u.port))
+        let stream = tokio::net::TcpStream::connect((u.host(), u.port()))
             .await
             .map_err(|e| Error::io(format!("cannot connect to '{}'", u.authority()), e))?;
         let stream = Watched {
@@ -739,16 +674,16 @@ async fn connect(u: &Url, url: &str, limits: Limits) -> Result<(Sender, Driver)>
             limit: limits.stall,
             wait: None,
         };
-        if !u.https {
+        if u.scheme() != "https" {
             return Ok(Box::new(stream) as Box<dyn Stream>);
         }
-        let name = rustls::pki_types::ServerName::try_from(u.host.clone())
+        let name = rustls::pki_types::ServerName::try_from(u.host().to_string())
             .map_err(|_| bad(url, "the host is not a valid TLS name"))?;
         let tls = tokio_rustls::TlsConnector::from(tls()?);
         let tls = tls
             .connect(name, stream)
             .await
-            .map_err(|e| Error::io(format!("TLS handshake with '{}'", u.host), e))?;
+            .map_err(|e| Error::io(format!("TLS handshake with '{}'", u.host()), e))?;
         Ok(Box::new(tls) as Box<dyn Stream>)
     })
     .await?;
@@ -812,31 +747,11 @@ mod tests {
     use tokio::io::AsyncRead;
 
     #[test]
-    fn urls_split() {
-        let u = Url::parse("https://api.github.com/repos/a/b/tarball/c").unwrap();
-        assert!(u.https);
-        assert_eq!((u.host.as_str(), u.port), ("api.github.com", 443));
-        assert_eq!(u.target, "/repos/a/b/tarball/c");
-        assert_eq!(u.authority(), "api.github.com");
-
-        let u = Url::parse("http://localhost:8080").unwrap();
-        assert!(!u.https);
-        assert_eq!(
-            (u.host.as_str(), u.port, u.target.as_str()),
-            ("localhost", 8080, "/")
-        );
-        assert_eq!(u.authority(), "localhost:8080");
-
-        let u =
-            Url::parse("https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz?sha=d")
-                .unwrap();
-        assert_eq!(
-            u.target,
-            "/api/v4/projects/a%2Fb/repository/archive.tar.gz?sha=d"
-        );
-
-        assert!(Url::parse("ftp://x/y").is_err());
-        assert!(Url::parse("nonsense").is_err());
+    fn a_request_goes_to_http_or_https() {
+        assert_eq!(remote("https://x:443/").unwrap().authority(), "x");
+        assert_eq!(remote("http://x:8080").unwrap().authority(), "x:8080");
+        assert!(remote("ftp://x/y").is_err());
+        assert!(remote("nonsense").is_err());
     }
 
     #[test]
@@ -873,7 +788,7 @@ mod tests {
 
     #[test]
     fn redirects_keep_credentials_only_on_the_same_origin() {
-        let u = |s: &str| Url::parse(s).unwrap();
+        let u = |s: &str| remote(s).unwrap();
         let first = u("https://api.github.com/a");
         assert_eq!(
             redirect(&first, &first, &u("https://API.github.com/b")),

@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::str::from_utf8;
 
 use crate::api::build::Root;
+use crate::builtins::derivation::downstream_placeholder;
 use crate::builtins::strings::parse_drv_name_bytes;
 use crate::cachefs;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
@@ -671,6 +672,22 @@ pub struct Program {
     pub program: String,
 }
 
+impl Program {
+    /// app.cc:resolveString: the program with the placeholder of each
+    /// content-addressed root replaced by the path the build gave it.
+    /// `built` is one output path per root, in the order of `roots`.
+    pub fn resolved(&self, built: &[String]) -> String {
+        let mut program = self.program.clone();
+        for (r, path) in self.roots.iter().zip(built) {
+            if let Some(name) = r.drv.name().strip_suffix(".drv") {
+                let placeholder = downstream_placeholder(&r.drv, name, &r.output);
+                program = program.replace(&placeholder, path);
+            }
+        }
+        program
+    }
+}
+
 /// app.cc:InstallableValue::toApp. `path` is the attribute path the value was
 /// found at: under `apps` or `defaultApp` it must be an app, anywhere else a
 /// derivation. The errors are those of eval-cache.cc's `getAttr` and
@@ -771,11 +788,10 @@ pub fn to_program(ev: &mut Evaluator, v: Word, path: &[String]) -> EvalResult<Pr
     }
     // eval-cache.cc:getStringWithContext gives a path the context of the
     // tree it is in; `toString ./x` in a flake has none and Nix runs it too,
-    // because its flake trees are in the store. Here a tree is in memory.
-    if roots.is_empty()
-        && sources.is_empty()
-        && let Some(held) = cachefs::output_of_program(&program)
-    {
+    // because its flake trees are in the store. Here a tree is in memory,
+    // whatever else the context names; `register_sources` leaves an output
+    // alone.
+    if let Some(held) = cachefs::output_of_program(&program) {
         sources.push(parse_drv(held.as_bytes())?);
     }
     Ok(Program {

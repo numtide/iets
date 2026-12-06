@@ -482,12 +482,13 @@ pub(super) fn resolve(ev: &mut Evaluator, n: &Nix, what: &str, cwd: &[u8]) -> Ev
 /// `nix run`: the program of the one installable, and the closure to upload.
 /// installable-value.cc:getCursors auto-calls an `--expr`/`--file` value;
 /// a flake output is taken as it is. The sources the program is in go to the
-/// local store here, where it runs: only the evaluator has them.
+/// local store here, where it runs: only the evaluator has them. The last
+/// part is `build::static_outputs` of the roots.
 pub(super) fn program(
     ev: &mut Evaluator,
     n: &Nix,
     options: &Options,
-) -> error::Result<(installable::Program, Box<Plan>)> {
+) -> error::Result<(installable::Program, Box<Plan>, Option<Vec<String>>)> {
     let cwd = cwd();
     let what = n.installables.first().map_or(".", String::as_str);
     let mut found = find(ev, n, what, &cwd, installable::Prefixes::App)?;
@@ -498,7 +499,8 @@ pub(super) fn program(
     let p = installable::to_program(ev, found.value, &found.path)?;
     build::register_sources(ev, &p.sources, &local(), options)?;
     let plan = build::plan(ev, &Root::paths(&p.roots))?;
-    Ok((p, Box::new(plan)))
+    let outputs = build::static_outputs(&plan, &p.roots);
+    Ok((p, Box::new(plan), outputs))
 }
 
 /// [`resolve`] with the attribute path the value was found at, which is

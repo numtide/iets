@@ -698,3 +698,102 @@ fn nix_run() {
         stderr(&o),
     );
 }
+
+const RUN_CONTEXT_FLAKE: &str = r#"{
+  outputs = { self }:
+    let
+      inherit (import ./config.nix) mkDerivation system shell;
+      prog = name: args: mkDerivation ({
+        inherit name;
+        buildCommand = ''
+          mkdir -p $out/bin
+          printf '#!%s\necho "%s:$1"\n' ${shell} ${name} > $out/bin/${name}
+          chmod +x $out/bin/${name}
+        '';
+      } // args);
+      ca = prog "run-ca" {
+        __contentAddressed = true;
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+      };
+      plain = prog "run-plain" { };
+      broken = mkDerivation { name = "run-broken"; buildCommand = "exit 1"; };
+      also = s: drv: builtins.appendContext s (builtins.getContext "${drv}");
+    in {
+      packages.${system}.ca = ca;
+      apps.${system} = {
+        ca = { type = "app"; program = "${ca}/bin/run-ca"; };
+        mixed = { type = "app"; program = also (toString ./script.sh) plain; };
+        partial = { type = "app"; program = also "${plain}/bin/run-plain" broken; };
+      };
+    };
+}
+"#;
+
+/// What the string context of a program names beside the program's own
+/// output: a tree only the evaluator has, a build that fails, and an output
+/// that has no path before the build.
+#[test]
+fn nix_run_context() {
+    let s = store!(("extra-experimental-features", "ca-derivations"));
+    let f = Farm::new(&s);
+    let mut c = Checks::default();
+    let dir = s.dir().join("ctxflake");
+    fs::create_dir(&dir).unwrap();
+    for n in ["config.nix", "env.nix"] {
+        fs::copy(s.pkgs().join(n), dir.join(n)).unwrap();
+    }
+    s.write("ctxflake/flake.nix", RUN_CONTEXT_FLAKE);
+    s.write(
+        "ctxflake/flake.lock",
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+    );
+    let script = s.write("ctxflake/script.sh", "#!@SHELL@\necho \"script:$1\"\n");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let cache = s.dir().join("ctxcache");
+    let both = |a: &[&str]| {
+        f.both_with("nix", a, |c| {
+            c.env("IETS_CACHE_DIR", &cache).current_dir(&dir);
+        })
+    };
+
+    // before the real Nix runs: it copies the tree of the flake to the store
+    let o = f
+        .ours("nix")
+        .env("IETS_CACHE_DIR", &cache)
+        .current_dir(&dir)
+        .args(["run", ".#mixed", "m"])
+        .output()
+        .unwrap();
+    c.check(
+        "nix run: a program in the flake's tree with a build in its context",
+        o.status.success() && stdout(&o) == "script:m",
+        stderr(&o),
+    );
+
+    for n in 1..=2 {
+        let b = both(&["run", ".#partial"]);
+        c.same(&format!("nix run: a context that fails, run {n}"), &b);
+        c.check(
+            &format!("nix run: a context that fails stops run {n}"),
+            b.ours.status.code() == Some(1) && stdout(&b.ours).is_empty(),
+            show(&b),
+        );
+    }
+
+    for (what, label) in [(".#ca", "package"), (".#apps", "app")] {
+        let what = match label {
+            "app" => format!(".#apps.{}.ca", e2e::system()),
+            _ => what.to_string(),
+        };
+        let b = both(&["run", &what, "x"]);
+        c.same(&format!("nix run: a content-addressed {label}"), &b);
+        c.check(
+            &format!("nix run: a content-addressed {label} runs"),
+            b.ours.status.success()
+                && stdout(&b.ours) == "run-ca:x"
+                && !stderr(&b.ours).contains("falling back"),
+            show(&b),
+        );
+    }
+}

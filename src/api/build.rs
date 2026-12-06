@@ -188,6 +188,22 @@ pub(crate) fn register_sources(
     Dispatch::open(transport, options, plan, Provenance::off(), style)?.upload_only(&sources)
 }
 
+/// The output path of each root, when every derivation names its path before
+/// the build. `None` when one is content-addressed, or is not in `plan`.
+pub fn static_outputs(plan: &Plan, roots: &[Root]) -> Option<Vec<String>> {
+    (roots.iter())
+        .map(|r| {
+            let aterm = plan.drvs.iter().find_map(|o| match o {
+                plan::Object::Drv { path, aterm, .. } if *path == r.drv => Some(aterm),
+                _ => None,
+            })?;
+            let drv = Derivation::parse(aterm, Derivation::name_from_path(&r.drv).ok()?).ok()?;
+            let out = drv.outputs.get(&r.output)?;
+            Some(out.path(&drv.name, &r.output).ok()??.to_full_string())
+        })
+        .collect()
+}
+
 /// [`plan()`] over a derivation table the caller holds: a cache hit, a rewritten
 /// fixed-output derivation, or nothing at all, in which case every input drv
 /// is read from `/nix/store`.

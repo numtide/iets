@@ -6,6 +6,7 @@ use std::env;
 use std::mem;
 use std::path::Path;
 use std::process::Command;
+use std::str;
 use std::sync::Arc;
 
 use super::fmt::realise;
@@ -80,43 +81,85 @@ fn run(mut r: Run, classic: Option<&[String]>) -> i32 {
     let ec = building(eval_config(&r.n.c, &cfg), &transport, &options);
     let run = r.n.run(ec, "nix run", false, false);
 
-    if let Some(program) = run.hit_result().and_then(|b| String::from_utf8(b).ok())
-        && usable(&program)
+    if let Some(hit) = run.hit_result().as_deref().and_then(Remembered::decode)
+        && hit.usable()
     {
-        return exec(&program, &r);
+        return exec(&hit.program, &r);
     }
 
     let r = Arc::new(r);
     let m = Arc::clone(&r);
     let eval_options = options.clone();
     let (app, plan) = match cli::run_reported(run, move |ev, cache| {
-        let found = nix::program(ev, &m.n, &eval_options)?;
-        if let Some(c) = cache {
-            c.write(ev, found.0.program.as_bytes(), false);
+        let (app, plan, outputs) = nix::program(ev, &m.n, &eval_options)?;
+        // a content-addressed output has no path yet, so nothing can say
+        // on a hit that the build still stands
+        if let (Some(c), Some(outputs)) = (cache, outputs)
+            && let Some(entry) = (Remembered {
+                program: app.program.clone(),
+                outputs,
+            })
+            .encode()
+        {
+            c.write(ev, &entry, false);
         }
-        Ok(found)
+        Ok((app, plan))
     }) {
         Outcome::Failed(code) => return code,
         Outcome::Unsupported(why) => return bail(why),
         Outcome::Ok(found) => found,
     };
+    let mut built = Vec::new();
     if !app.roots.is_empty() {
         let quiet = r.n.c.quiet || !r.print_build_logs;
-        match realise(&app.roots, *plan, &transport, &options, quiet) {
-            Ok(0) => {}
-            Ok(code) => return code,
+        built = match realise(&app.roots, *plan, &transport, &options, quiet) {
+            Ok(Some(paths)) => paths,
+            Ok(None) => return 1,
             Err(e) => return e.report(),
-        }
+        };
     }
-    exec(&app.program, &r)
+    exec(&app.resolved(&built), &r)
 }
 
-/// A cache hit is usable while the store path that holds the program is
-/// still there: nothing roots it, so a collection may have taken it. The
-/// entry may only ever name a program inside the store directory
-/// (`cachefs::program_of_output`).
-fn usable(program: &str) -> bool {
-    cachefs::output_of_program(program).is_some_and(|out| Path::new(&out).exists())
+/// What a run remembers: the program, and the output path of every
+/// derivation output its string context names. One per line.
+struct Remembered {
+    program: String,
+    outputs: Vec<String>,
+}
+
+impl Remembered {
+    fn decode(bytes: &[u8]) -> Option<Remembered> {
+        let mut lines = str::from_utf8(bytes).ok()?.lines().map(str::to_string);
+        Some(Remembered {
+            program: lines.next()?,
+            outputs: lines.collect(),
+        })
+    }
+
+    /// `None` for a program that does not fit on a line.
+    fn encode(&self) -> Option<Vec<u8>> {
+        if self.program.contains('\n') {
+            return None;
+        }
+        let mut text = format!("{}\n", self.program);
+        for o in &self.outputs {
+            text.push_str(o);
+            text.push('\n');
+        }
+        Some(text.into_bytes())
+    }
+
+    /// A cache hit is usable while the store path that holds the program and
+    /// every output of the context are still there: nothing roots them, a
+    /// collection may have taken one, and a build that failed left none.
+    /// The entry may only ever name paths of the store directory
+    /// (`cachefs::program_of_output`).
+    fn usable(&self) -> bool {
+        let there =
+            |p: &str| cachefs::output_of_program(p).is_some_and(|out| Path::new(&out).exists());
+        there(&self.program) && self.outputs.iter().all(|o| there(o))
+    }
 }
 
 /// app.cc:UnresolvedApp::resolve, then run.cc:execProgramInStore: the program
@@ -158,6 +201,15 @@ mod tests {
         let r = parse(&args(&["--", ".#a", "--version"])).unwrap();
         assert_eq!(r.n.installables, [".#a"]);
         assert_eq!(r.args, ["--version"]);
+        let r = parse(&args(&["--", "--help"])).unwrap();
+        assert_eq!(r.n.installables, ["--help"]);
+        assert!(r.args.is_empty());
+        let entry = Remembered {
+            program: "/nix/store/p/bin/x".into(),
+            outputs: vec!["/nix/store/p".into(), "/nix/store/q".into()],
+        };
+        let back = Remembered::decode(&entry.encode().unwrap()).unwrap();
+        assert_eq!((back.program, back.outputs), (entry.program, entry.outputs));
         let r = parse(&args(&[])).unwrap();
         assert_eq!(r.n.installables, ["."]);
         assert!(r.args.is_empty());

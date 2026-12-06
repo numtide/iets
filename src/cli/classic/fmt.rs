@@ -125,11 +125,11 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
         output: app.output.clone(),
     }];
     match realise(&roots, *plan, &transport, &options, true) {
-        Ok(0) => {
+        Ok(Some(_)) => {
             keep(link.as_deref(), &app.out_path);
             exec(&app.program, &f.args, &fr.dir)
         }
-        Ok(code) => code,
+        Ok(None) => 1,
         Err(e) => e.report(),
     }
 }
@@ -207,14 +207,15 @@ fn resolve(ev: &mut Evaluator, fr: &FlakeRef, attr: &str) -> error::Result<Resol
 
 /// Builds `roots` and brings their closures to the local store, because the
 /// program runs here whatever the builder is (docs/reference/classic.md).
-/// The exit code is that of the build; nothing roots what this leaves behind.
+/// The answer is one output path per root, or `None` for a build that failed
+/// and reported itself. Nothing roots what this leaves behind.
 pub(super) fn realise(
     roots: &[Root],
     plan: Plan,
     transport: &Transport,
     options: &Options,
     quiet: bool,
-) -> error::Result<i32> {
+) -> error::Result<Option<Vec<String>>> {
     let style = Style {
         quiet,
         ..Style::detect()
@@ -222,13 +223,12 @@ pub(super) fn realise(
     let mut d = Dispatch::open(transport, options, plan, Provenance::off(), style)?;
     let built = d.realise(roots, &|p| p.name().to_string())?;
     if d.d.exit != 0 {
-        return Ok(1);
+        return Ok(None);
     }
-    let here: Vec<_> = (built.paths(roots)?.into_iter())
-        .map(|p| (p, None))
-        .collect();
+    let paths = built.paths(roots)?;
+    let here: Vec<_> = paths.iter().map(|p| (p.clone(), None)).collect();
     d.d.out_links(&here)?;
-    Ok(0)
+    Ok(Some(paths))
 }
 
 /// formatter.cc: the program with the user's arguments after it, `PRJ_ROOT`

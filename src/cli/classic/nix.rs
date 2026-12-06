@@ -20,13 +20,13 @@ use crate::build::render::Style;
 use crate::cli::{
     self, EvalArgs, Input, Outcome, Run, auto_args, cwd, devenv, render, report, search,
 };
-use crate::eval::{Error, ErrorKind, EvalConfig, EvalResult, Evaluator, Pos};
+use crate::eval::{Error, ErrorKind, EvalConfig, EvalResult, Evaluator, FlakeLock, Pos};
 use crate::provenance::Provenance;
 use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
 use crate::runtime::Word;
 use crate::store::path::{StorePath, store_dir};
-use crate::{argv, config, error, ignored, print, session, sys};
+use crate::{argv, config, error, ignored, log, print, session, sys};
 
 const NAME: &str = "nix";
 /// filetransfer.hh: the default of `http-connections`.
@@ -76,6 +76,8 @@ pub(super) struct Nix {
     pub recursive: bool,
     /// `--pretty`/`--no-pretty`; `None` leaves the terminal default.
     pub pretty: Option<bool>,
+    no_update_lock_file: bool,
+    no_write_lock_file: bool,
 }
 
 /// Runs `nix <subcommand>`. `argv` is everything after `argv[0]`.
@@ -101,6 +103,10 @@ pub fn main(argv: &[String]) -> i32 {
         "flake" if rest.get(k).is_some_and(|s| s == "prefetch-inputs") => {
             rest.remove(k);
             prefetch_inputs_main(argv, &rest)
+        }
+        "flake" if rest.get(k).is_some_and(|s| s == "lock" || s == "update") => {
+            let update = rest.remove(k) == "update";
+            flake_lock_main(argv, &rest, update)
         }
         s => fallback(NAME, argv, &format!("subcommand '{s}'")),
     }
@@ -206,6 +212,8 @@ impl Nix {
                 match s.as_str() {
                     "--expr" => self.expr = Some(a.value(&s)?),
                     "-f" | "--file" => self.file = Some(a.value(&s)?),
+                    "--no-write-lock-file" => self.no_write_lock_file = true,
+                    "--no-update-lock-file" => self.no_update_lock_file = true,
                     _ if global_flag(&mut self.c, &mut a, &s)? => {}
                     _ if s.starts_with('-') => return Err(format!("'{s}' is not implemented")),
                     _ => self.installables.push(s),
@@ -250,6 +258,8 @@ impl Nix {
         }
         a.args = self.c.flags.args.clone();
         a.pure = self.c.flags.pure;
+        a.no_update_lock_file = self.no_update_lock_file;
+        a.no_write_lock_file = self.no_write_lock_file;
         a.strict = strict;
         a.json = json;
         a.raw = self.raw;
@@ -498,6 +508,76 @@ pub(super) fn check_flake_installable(what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `nix flake lock` and `nix flake update`: the lock of a local flake,
+/// written beside its `flake.nix` or to `--output-lock-file`. `update`
+/// takes input names and locks them again; without a name, all of them.
+fn flake_lock_main(argv: &[String], rest: &[String], update: bool) -> i32 {
+    let mut c = Common::default();
+    let (mut refs, mut names, mut overrides) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut out, mut write) = (None, true);
+    let mut a = Argv { all: rest, i: 0 };
+    let next = |a: &mut Argv, flag: &str| {
+        a.i += 1;
+        let v = rest.get(a.i).cloned();
+        v.unwrap_or_else(|| fallback(NAME, argv, &format!("'{flag}' needs an argument")))
+    };
+    while a.i < rest.len() {
+        let s = rest[a.i].clone();
+        match s.as_str() {
+            "--output-lock-file" => out = Some(next(&mut a, &s)),
+            "--no-write-lock-file" => write = false,
+            "--override-input" => {
+                let name = next(&mut a, &s);
+                overrides.push((name, next(&mut a, &s)));
+            }
+            "--update-input" => names.push(next(&mut a, &s)),
+            "--flake" if update => refs.push(next(&mut a, &s)),
+            _ => match global_flag(&mut c, &mut a, &s) {
+                Ok(true) => {}
+                Ok(false) if !s.starts_with('-') && update => names.push(s),
+                Ok(false) if !s.starts_with('-') => refs.push(s),
+                Ok(false) => fallback(NAME, argv, &format!("'{s}' is not implemented")),
+                Err(why) => fallback(NAME, argv, &why),
+            },
+        }
+        a.i += 1;
+    }
+    if refs.len() > 1 {
+        fallback(NAME, argv, "'nix flake lock' takes one flake");
+    }
+    let fr = api::flake_ref(refs.first().map_or(".", String::as_str), &cwd())
+        .unwrap_or_else(|e| fallback(NAME, argv, &e.to_string()));
+    let system = config::Config::load(&c.flags.overrides)
+        .unwrap_or_else(|e| fallback(NAME, argv, &e.to_string()))
+        .system();
+    let which = match (update, names.is_empty()) {
+        (true, true) => api::lock::Update::All,
+        (_, false) => api::lock::Update::Only(names),
+        (false, true) => api::lock::Update::Nothing,
+    };
+    // a lock names what is on this machine and on the network now
+    let cfg = EvalConfig::new().system(&system).pure(false);
+    let locked = match api::lock::lock_flake(cfg, &fr.dir, &overrides, which) {
+        Ok(l) => l,
+        Err(e) => {
+            log::line(&format!("error: {e}"));
+            return 1;
+        }
+    };
+    if !write {
+        return 0;
+    }
+    let (target, in_git) = match out {
+        Some(path) => (PathBuf::from(path), false),
+        None => (fr.dir.join("flake.lock"), fr.in_git()),
+    };
+    if let Err(e) = api::lock::write(&target, &locked.bytes, in_git) {
+        log::line(&format!("error: cannot write '{}': {e}", target.display()));
+        return 1;
+    }
+    0
+}
+
 /// `nix print-dev-env`: `iets print-dev-env` on the classic settings. The
 /// environment runs here, so it takes `store` and not `builder`, as `nix
 /// develop` does.
@@ -522,6 +602,8 @@ fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
     a.includes = n.c.flags.includes.clone();
     a.pure = n.c.flags.pure;
     a.json = n.json;
+    a.no_update_lock_file = n.no_update_lock_file;
+    a.no_write_lock_file = n.no_write_lock_file;
     let installable = n.installables.pop().unwrap_or_else(|| ".".into());
     a.input = Some(Input::Flake(installable));
     match devenv::classic_print_dev_env(ec, a, transport, options) {
@@ -595,6 +677,10 @@ fn find(
     }
     check_flake_installable(what)
         .map_err(|why| Error::boxed(ErrorKind::Unsupported, why, Pos::NONE))?;
+    ev.flake_lock = FlakeLock {
+        no_update: n.no_update_lock_file,
+        no_write: n.no_write_lock_file,
+    };
     let (loc, fragment) = what.split_once('#').unwrap_or((what, ""));
     let fr = cli::flake_ref(loc, cwd)
         .map_err(|e| Error::boxed(ErrorKind::Unsupported, e.to_string(), Pos::NONE))?;

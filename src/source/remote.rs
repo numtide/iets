@@ -1648,40 +1648,51 @@ pub fn git_dirty(root: &Path) -> bool {
         .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
-/// registry.cc: the entries of the user, system and global registries, in
-/// that order of precedence, as `(from, to)` attribute maps.
-pub fn flake_registry(
-    ev: &Evaluator,
-) -> Vec<(
-    serde_json::Map<String, serde_json::Value>,
-    serde_json::Map<String, serde_json::Value>,
-)> {
-    let mut files: Vec<Vec<u8>> = Vec::new();
+/// One entry of a flake registry (registry.cc). `global`: it is in the
+/// registry that `flake-registry` names. `exact`: it matches a reference
+/// only when the two are equal.
+pub struct RegistryEntry {
+    pub global: bool,
+    pub exact: bool,
+    pub from: serde_json::Map<String, serde_json::Value>,
+    pub to: serde_json::Map<String, serde_json::Value>,
+}
+
+/// registry.cc:getRegistries without the flag registry: the user, system
+/// and global registries, in that order of precedence.
+pub fn flake_registry(ev: &Evaluator) -> Vec<RegistryEntry> {
+    let mut files: Vec<(bool, Vec<u8>)> = Vec::new();
     let user = config::config_home().join("nix/registry.json");
-    files.extend(fs::read(user).ok());
-    files.extend(fs::read("/etc/nix/registry.json").ok());
+    files.extend(fs::read(user).ok().map(|b| (false, b)));
+    let system = config::conf_dir().join("registry.json");
+    files.extend(fs::read(system).ok().map(|b| (false, b)));
     let global = nix_conf(ev.session())
         .str("flake-registry")
         .unwrap_or("https://channels.nixos.org/flake-registry.json")
         .to_string();
     if !global.is_empty() {
         if global.starts_with('/') {
-            files.extend(fs::read(&global).ok());
+            files.extend(fs::read(&global).ok().map(|b| (true, b)));
         } else if let Ok(limits) = Limits::new(nix_conf(ev.session())) {
             let mut body = Vec::new();
             if http::get(&global, &[], limits, true, &mut body).is_ok() {
-                files.push(body);
+                files.push((true, body));
             }
         }
     }
     let mut out = Vec::new();
-    for bytes in files {
+    for (global, bytes) in files {
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             continue;
         };
         for f in v["flakes"].as_array().into_iter().flatten() {
             if let (Some(from), Some(to)) = (f["from"].as_object(), f["to"].as_object()) {
-                out.push((from.clone(), to.clone()));
+                out.push(RegistryEntry {
+                    global,
+                    exact: f["exact"].as_bool().unwrap_or(false),
+                    from: from.clone(),
+                    to: to.clone(),
+                });
             }
         }
     }

@@ -391,10 +391,15 @@ locked to that URL. A `narHash` in `flake.nix` must match the tree.
 
 Falls back on: a flake reference that is not local, a `git+file:`
 reference with a `rev`, more than one flake, an input that the locker
-cannot lock (such as a Git working tree with changes, a Git option that
-iets does not read, or a name that the registries iets reads do not
-have), and any other flag. Other errors, such as a NAR hash mismatch or
-a lock entry without a hash, are iets's own, with exit status 1.
+cannot lock (such as a Git working tree with changes, or a Git option
+that iets does not read), and any other flag. Other errors, such as a
+NAR hash mismatch, a lock entry without a hash, or a name that no
+registry has, are iets's own, with exit status 1.
+
+As in Nix, a name of an input is looked up in the registry that
+`flake-registry` names only. A flake of `--override-input` is also looked
+up in the user registry and in `$NIX_CONF_DIR/registry.json`.
+`--override-flake`, and an entry that names another name, fall back.
 
 #### `nix flake prefetch-inputs [FLAKEREF]`
 

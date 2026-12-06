@@ -381,12 +381,20 @@ Flags: `--override-input INPUT REF`, `--update-input INPUT`,
 or `warning: updating lock file`, without the list of changes that Nix
 prints after it. A flake without inputs gets no file, as in Nix.
 
+An input is fetched as an evaluation fetches it. A Git input keeps its
+options in the lock (`exportIgnore`, `submodules`, `lfs`, `shallow`,
+`name`), and they select its tree. A remote Git repository goes into
+the clone cache of `builtins.fetchGit`, over the same Git transports,
+and is asked again whatever `tarball-ttl` says, as in Nix. A tarball
+whose server names an immutable URL (`docs/reference/flakes.md`) is
+locked to that URL. A `narHash` in `flake.nix` must match the tree.
+
 Falls back on: a flake reference that is not local, a `git+file:`
 reference with a `rev`, more than one flake, an input that the locker
-cannot lock (such as a Git working tree with changes, or a name that the
-registries iets reads do not have), and any other flag. Other errors,
-such as a NAR hash mismatch or a lock entry without a hash, are iets's
-own, with exit status 1.
+cannot lock (such as a Git working tree with changes, a Git option that
+iets does not read, or a name that the registries iets reads do not
+have), and any other flag. Other errors, such as a NAR hash mismatch or
+a lock entry without a hash, are iets's own, with exit status 1.
 
 #### `nix flake prefetch-inputs [FLAKEREF]`
 

@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -32,7 +32,7 @@ use crate::store::nar;
 use crate::store::path::{IngestionMethod, StorePath};
 use crate::store::source::{SourceOrigin, SrcPath};
 use crate::treestore::{self, Rejected, StoredTree};
-use crate::{cachefs, config, trace};
+use crate::{config, trace};
 
 /// A locked input's tree, named by the lock's `narHash` and readable at that
 /// store path when this returns. The `fetchTree` builtin and `nix flake
@@ -150,7 +150,7 @@ fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<T
 /// tarball.cc:getAccessor: the input that the `Link: <URL>; rel="immutable"`
 /// header of a download names. Its `rev`, `revCount` and `lastModified`
 /// describe the tree; its `narHash` gives way to the hash of the download.
-fn immutable_input(link: &str) -> result::Result<Attrs, String> {
+pub(crate) fn immutable_input(link: &str) -> result::Result<Attrs, String> {
     let mut input = flakeref::parse(link).map_err(|e| e.to_string())?.input;
     if str_attr(&input, "type") != Some("tarball") {
         return Err(
@@ -1481,8 +1481,8 @@ pub fn fetch_unlocked_tarball(
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| fail(e.to_string()))?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| fail(e.to_string()))?;
     log::line(&format!("iets: fetching input '{name}' to lock it"));
-    download(ev, &url, None, &headers, limits, !plain_file, &mut spool).map_err(fail)?;
-    let immutable = None;
+    let (_, immutable) = http::get_or_read_linked(&url, &headers, limits, !plain_file, &mut spool)
+        .map_err(|e| fail(e.to_string()))?;
     let (tree, newest) = match plain_file {
         true => (
             spool::Tree::file(spool).map_err(|e| fail(e.to_string()))?,
@@ -1613,73 +1613,23 @@ pub fn forge_git_url(
     Ok((url, headers))
 }
 
-/// A clone of the Git repository at `url` in the iets cache, with `want`
-/// fetched into it: a revision, a ref, or `HEAD` for none. Gives the clone
-/// and the revision. The clone keeps the whole history, which `revCount`
-/// needs.
-pub fn git_clone(url: &str, want: Option<&str>) -> result::Result<(PathBuf, String), String> {
-    let root = cachefs::root(None).ok_or("iets has no cache directory for Git clones")?;
-    let dir = root
-        .join("git")
-        .join(&blake3::hash(url.as_bytes()).to_hex()[..32]);
-    let git = |args: &[&str]| -> result::Result<Vec<u8>, String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|e| format!("cannot run git: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("git {} failed for '{url}'", args.join(" ")));
-        }
-        Ok(out.stdout)
-    };
-    if !dir.join("HEAD").exists() {
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        git(&["init", "--bare", "-q"])?;
-    }
-    let is_rev = |s: &str| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit());
-    match want {
-        Some(rev) if is_rev(rev) => {
-            if git(&["cat-file", "-e", &format!("{rev}^{{commit}}")]).is_err() {
-                git(&["fetch", "-q", "--no-tags", url, rev])?;
-            }
-            Ok((dir, rev.to_string()))
-        }
-        _ => {
-            let spec = format!("+{}:refs/iets/want", want.unwrap_or("HEAD"));
-            git(&["fetch", "-q", "--no-tags", url, &spec])?;
-            let rev = git(&["rev-parse", "refs/iets/want^{commit}"])?;
-            Ok((dir, String::from_utf8_lossy(&rev).trim().to_string()))
-        }
-    }
-}
-
-/// git.cc:getDefaultRef: the ref `HEAD` names in the repository at `at`, a
-/// directory or a URL; `HEAD` itself when it names none.
-pub fn git_head_ref(at: &str, local: bool) -> String {
-    let args: &[&str] = match local {
-        true => &["-C", at, "symbolic-ref", "-q", "HEAD"],
-        false => &["ls-remote", "--symref", at, "HEAD"],
-    };
+/// git.cc:getDefaultRef of the local repository at `root`: the ref `HEAD`
+/// names, or `HEAD` itself when it names none.
+pub fn git_head_ref(root: &Path) -> String {
     let out = Command::new("git")
-        .args(args)
+        .arg("-C")
+        .arg(root)
+        .args(["symbolic-ref", "-q", "HEAD"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
     let text = out.map(|o| o.stdout).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let line = text.lines().next().unwrap_or("");
-    let name = match local {
-        true => line.trim(),
-        false => line
-            .strip_prefix("ref: ")
-            .and_then(|l| l.split_whitespace().next())
-            .unwrap_or(""),
-    };
-    match name {
+    match String::from_utf8_lossy(&text)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+    {
         "" => "HEAD".into(),
         name => name.into(),
     }

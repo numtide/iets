@@ -376,6 +376,7 @@ pub(crate) fn from_commit(
                 r#ref,
                 all_refs: bool_attr(args, "allRefs").unwrap_or(false),
                 local_ok: true,
+                refresh: false,
             };
             let got = fetch::git::open(&want).map_err(io)?;
             (got.repo, got.rev, got.r#ref)

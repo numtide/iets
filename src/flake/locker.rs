@@ -13,19 +13,41 @@ use std::{fmt, fs, io, iter};
 use serde_json::{Map, Value};
 
 use crate::builtins::fetch::path_nar_hash;
+use crate::builtins::fetch_git;
 use crate::compile::ir::ParamIr;
 use crate::eval::{Error as EvalError, ErrorKind, EvalConfig, EvalResult, Evaluator, Pos};
+use crate::fetch;
 use crate::flake::{flakeref, original_of};
 use crate::runtime::{AttrsObj, Value as V};
 use crate::source::lock::normal;
 use crate::source::scm;
-use crate::source::{AttrVal, Attrs, remote};
+use crate::source::{self, AttrVal, Attrs, bool_attr, remote};
 use crate::store::path::store_dir;
 use crate::trace::Trace;
 use crate::{log, sys, treestore};
 
 type Json = Map<String, Value>;
 type Path_ = Vec<String>;
+
+/// The attributes of a `git` input that the locker reproduces. The lock
+/// keeps them, as git.cc does; any other attribute is unsupported.
+const GIT_ATTRS: &[&str] = &[
+    "type",
+    "url",
+    "ref",
+    "rev",
+    "shallow",
+    "submodules",
+    "lfs",
+    "exportIgnore",
+    "allRefs",
+    "name",
+    "narHash",
+    "verifyCommit",
+    "keytype",
+    "publicKey",
+    "publicKeys",
+];
 
 /// Why there is no lock. `Unsupported`: Nix locks it and iets does not, so
 /// classic mode hands the command to Nix.
@@ -612,6 +634,7 @@ impl<'a> Locker<'a> {
         let err =
             |e: Box<EvalError>| LockError::from(e).under(&format!("cannot lock input '{shown}'"));
         let ty = get(&attrs, "type").unwrap_or_default();
+        let declared = get(&attrs, "narHash");
         let (mut locked, tree): (Json, PathBuf) = match ty.as_str() {
             "github" | "gitlab" | "sourcehut" => {
                 if get(&attrs, "rev").is_none() {
@@ -651,34 +674,44 @@ impl<'a> Locker<'a> {
                 (l, PathBuf::from(sp.to_full_string()))
             }
             "tarball" => {
-                let (sp, hash, newest, immutable) =
+                let (sp, hash, newest, link) =
                     remote::fetch_unlocked_tarball(self.ev(), &attrs, pos).map_err(err)?;
-                let mut l: Json = attrs
+                // tarball.cc:getAccessor: the immutable URL a server names
+                // is the input
+                let input = match link {
+                    Some(u) => remote::immutable_input(&u)
+                        .map_err(|e| format!("cannot lock input '{shown}': {e}"))?,
+                    None => attrs.clone(),
+                };
+                let mut l: Json = input
                     .iter()
                     .map(|(k, v)| (k.clone(), attr_value(v)))
                     .collect();
-                if let Some(u) = immutable {
-                    l.extend(immutable_attrs(&u));
-                }
                 l.insert("narHash".into(), hash.to_sri().into());
-                l.entry("lastModified").or_insert(newest.into());
+                if newest != 0 {
+                    l.entry("lastModified").or_insert(newest.into());
+                }
                 (l, PathBuf::from(sp.to_full_string()))
             }
             "git" => {
                 let url = get(&attrs, "url")
                     .ok_or_else(|| format!("cannot lock input '{shown}': no 'url'"))?;
+                if let Some(k) = attrs.keys().find(|k| !GIT_ATTRS.contains(&k.as_str())) {
+                    return Err(LockError::Unsupported(format!(
+                        "cannot lock input '{shown}': iets does not lock a Git input with '{k}'"
+                    )));
+                }
+                if bool_attr(&attrs, "submodules") == Some(true)
+                    && bool_attr(&attrs, "exportIgnore") == Some(true)
+                {
+                    return Err(LockError::Unsupported(format!(
+                        "cannot lock input '{shown}': exportIgnore and submodules are not supported together yet"
+                    )));
+                }
                 let want_rev = get(&attrs, "rev");
                 let want_ref = get(&attrs, "ref");
                 let git = scm::named("git").ok_or("iets knows no git")?;
-                let local = url.strip_prefix("file://");
-                // git.cc: a ref is locked as it is written; without one it
-                // is what HEAD names, or `HEAD` beside a revision
-                let locked_ref = match (&want_ref, &want_rev) {
-                    (Some(r), _) => r.clone(),
-                    (None, Some(_)) => "HEAD".into(),
-                    (None, None) => remote::git_head_ref(local.unwrap_or(&url), local.is_some()),
-                };
-                let (root, rev) = match local {
+                let (root, rev, locked_ref) = match url.strip_prefix("file://") {
                     Some(local) => {
                         let root = PathBuf::from(local);
                         if want_rev.is_none() && want_ref.is_none() && remote::git_dirty(&root) {
@@ -698,34 +731,51 @@ impl<'a> Locker<'a> {
                                     format!("cannot lock input '{shown}': no such ref")
                                 })?,
                         };
-                        (root, rev)
+                        // git.cc: a ref is locked as it is written; without
+                        // one it is what HEAD names, or `HEAD` beside a rev
+                        let locked_ref = match (&want_ref, &want_rev) {
+                            (Some(r), _) => r.clone(),
+                            (None, Some(_)) => "HEAD".into(),
+                            (None, None) => remote::git_head_ref(&root),
+                        };
+                        (root, rev, locked_ref)
                     }
-                    None => remote::git_clone(&url, want_rev.as_deref().or(want_ref.as_deref()))
-                        .map_err(|e| format!("cannot lock input '{shown}': {e}"))?,
+                    None => {
+                        let want = fetch::git::Want {
+                            url: &url,
+                            rev: want_rev.as_deref(),
+                            r#ref: want_ref.as_deref(),
+                            all_refs: bool_attr(&attrs, "allRefs").unwrap_or(false),
+                            local_ok: false,
+                            refresh: true,
+                        };
+                        let got = fetch::git::open(&want)
+                            .map_err(|e| format!("cannot lock input '{shown}': {e}"))?;
+                        (got.repo, got.rev, got.r#ref)
+                    }
                 };
-                let commit = git
-                    .tree_at(&Trace::default(), &root, &rev, false)?
-                    .ok_or_else(|| {
-                        format!("cannot lock input '{shown}': git has no revision {}", rev)
-                    })?;
-                let last_modified = commit.last_modified;
-                let rev_count = git.rev_count(&root, &rev)?;
-                let (sp, hash) =
-                    remote::store_commit(self.ev(), "source", commit, pos).map_err(err)?;
-                let mut l = Json::new();
-                l.insert("lastModified".into(), last_modified.into());
-                l.insert("narHash".into(), hash.to_sri().into());
-                l.insert("ref".into(), locked_ref.into());
-                l.insert("rev".into(), rev.into());
-                let shallow = attrs.get("shallow") == Some(&AttrVal::Bool(true));
-                if shallow {
-                    l.insert("shallow".into(), true.into());
-                } else {
-                    l.insert("revCount".into(), rev_count.into());
+                let mut args = attrs.clone();
+                for k in ["type", "url", "narHash"] {
+                    args.remove(k);
                 }
-                l.insert("type".into(), "git".into());
-                l.insert("url".into(), url.into());
-                (l, PathBuf::from(sp.to_full_string()))
+                args.insert("rev".into(), AttrVal::Str(rev.clone()));
+                let tree = fetch_git::from_commit(self.ev(), &args, &url, Some(&root), pos)
+                    .map_err(err)?;
+                let mut l: Json = attrs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), attr_value(v)))
+                    .collect();
+                for k in ["lastModified", "narHash"] {
+                    if let Some(v) = tree.attrs.get(k) {
+                        l.insert(k.into(), attr_value(v));
+                    }
+                }
+                l.insert("ref".into(), locked_ref.into());
+                if bool_attr(&attrs, "shallow") != Some(true) {
+                    l.insert("revCount".into(), git.rev_count(&root, &rev)?.into());
+                }
+                l.insert("rev".into(), rev.into());
+                (l, PathBuf::from(tree.path.to_full_string()))
             }
             "path" => {
                 let p = get(&attrs, "path")
@@ -768,6 +818,18 @@ impl<'a> Locker<'a> {
                 )));
             }
         };
+        // fetchers.cc:Input::checkLocks
+        let got = locked.get("narHash").and_then(Value::as_str);
+        if let (Some(want), Some(got)) = (declared, got) {
+            let want = source::parse_nar_hash(&want)
+                .map_err(|e| format!("cannot lock input '{shown}': {e}"))?
+                .to_sri();
+            if want != got {
+                return Err(LockError::Failed(format!(
+                    "NAR hash mismatch in input '{shown}', expected '{want}' but got '{got}'"
+                )));
+            }
+        }
         if let Some(d) = dir {
             locked.insert("dir".into(), d);
         }
@@ -1072,36 +1134,6 @@ fn dump(v: &Value, level: usize, s: &mut String) {
     }
 }
 
-/// tarball.cc: the attributes an immutable URL locks a tarball input to.
-/// `rev`, `revCount` and `lastModified` ride in its query and leave it.
-fn immutable_attrs(u: &str) -> Json {
-    let mut out = Json::new();
-    let (base, query) = u.split_once('?').unwrap_or((u, ""));
-    let mut kept = Vec::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        match k {
-            "rev" => {
-                out.insert("rev".into(), v.into());
-            }
-            "revCount" | "lastModified" => {
-                if let Ok(n) = v.parse::<u64>() {
-                    out.insert(k.into(), n.into());
-                }
-            }
-            "narHash" => {}
-            _ => kept.push(pair),
-        }
-    }
-    let url = if kept.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?{}", kept.join("&"))
-    };
-    out.insert("url".into(), url.into());
-    out
-}
-
 /// A file of a fetched tree: on disk, or in the input store, which holds a
 /// tree that `/nix/store` does not.
 fn read_tree_file(p: &Path) -> Option<Vec<u8>> {
@@ -1301,14 +1333,5 @@ mod tests {
         assert_eq!(v["nodes"]["a"]["inputs"]["x"], "x");
         assert_eq!(v["nodes"]["root"]["inputs"]["x"], "x_2");
         assert_eq!(v["nodes"]["x"]["locked"]["n"], 3);
-    }
-
-    #[test]
-    fn immutable_urls_carry_rev_and_rev_count() {
-        let a = immutable_attrs("https://h/f/x.tar.gz?rev=abc&revCount=69&narHash=sha256-x&keep=1");
-        assert_eq!(a["url"], "https://h/f/x.tar.gz?keep=1");
-        assert_eq!(a["rev"], "abc");
-        assert_eq!(a["revCount"], 69);
-        assert!(a.get("narHash").is_none());
     }
 }

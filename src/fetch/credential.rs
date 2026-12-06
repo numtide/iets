@@ -17,6 +17,7 @@ use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,9 +51,17 @@ type Asked = (Vec<String>, String, String);
 
 static ANSWERS: Mutex<Option<HashMap<Asked, Option<Login>>>> = Mutex::new(None);
 
-/// One lock for each question, held while its helpers run: two threads
-/// that want the same host start one helper, and no other host waits.
-static ASKING: Mutex<Option<HashMap<Asked, Arc<Mutex<()>>>>> = Mutex::new(None);
+/// The runs of the chain for one question. `last` is locked while the
+/// helpers run: two threads that want the same host start one helper, and
+/// no other host waits. A thread that waited takes the answer in `last`.
+#[derive(Default)]
+struct Asking {
+    /// How many runs ended.
+    runs: AtomicU64,
+    last: Mutex<Option<Login>>,
+}
+
+static ASKING: Mutex<Option<HashMap<Asked, Arc<Asking>>>> = Mutex::new(None);
 
 /// A password is asked for again this long before it expires, so that a
 /// request that starts now does not arrive with a dead token.
@@ -86,26 +95,32 @@ pub fn login(protocol: &str, host: &str) -> Option<Login> {
         return None;
     }
     let key = (chain, protocol.to_string(), host.to_string());
+    // counted before ANSWERS is read, so that a run that ends in between is
+    // seen in one of the two
+    let (asking, runs) = {
+        let mut asking = ASKING.lock().unwrap();
+        let of_key = asking.get_or_insert_default().entry(key.clone());
+        let of_key = of_key.or_default();
+        (of_key.clone(), of_key.runs.load(Ordering::Acquire))
+    };
     let fresh = |l: &Option<Login>| {
         let expiry = l.as_ref().and_then(|l| l.expiry);
         expiry.is_none_or(|at| at > now() + MARGIN)
     };
-    let known = || {
-        let mut answers = ANSWERS.lock().unwrap();
-        answers.get_or_insert_default().get(&key).cloned()
-    };
-    if let Some(known) = known().filter(fresh) {
-        return known;
-    }
-    let asking = {
-        let mut asking = ASKING.lock().unwrap();
-        let of_key = asking.get_or_insert_default().entry(key.clone());
-        of_key.or_default().clone()
-    };
-    let _asking = asking.lock().unwrap();
-    let old = known();
+    let old = ANSWERS
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .get(&key)
+        .cloned();
     if let Some(known) = old.clone().filter(fresh) {
         return known;
+    }
+    let mut last = asking.last.lock().unwrap();
+    // a run that ended since the count answers this call too, also when its
+    // answer is not fresh; else each thread that waited runs the chain again
+    if asking.runs.load(Ordering::Acquire) != runs {
+        return last.clone();
     }
     let mut answer = None;
     for helper in &key.0 {
@@ -118,13 +133,16 @@ pub fn login(protocol: &str, host: &str) -> Option<Login> {
     // a renewal that gives nothing keeps the password while it is good, and
     // the old entry stays, so the next lookup asks again
     let alive = |l: &Login| l.expiry.is_some_and(|at| at > now());
-    if answer.is_none()
-        && let Some(old) = old.flatten()
-    {
-        return Some(old).filter(alive);
-    }
-    let mut answers = ANSWERS.lock().unwrap();
-    answers.get_or_insert_default().insert(key, answer.clone());
+    let answer = match old.flatten() {
+        Some(old) if answer.is_none() => Some(old).filter(alive),
+        _ => {
+            let mut answers = ANSWERS.lock().unwrap();
+            answers.get_or_insert_default().insert(key, answer.clone());
+            answer
+        }
+    };
+    *last = answer.clone();
+    asking.runs.fetch_add(1, Ordering::Release);
     answer
 }
 
@@ -300,6 +318,7 @@ fn answer(text: &str, now: u64) -> Option<Login> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::thread;
     use std::time::Duration;
 
@@ -583,6 +602,75 @@ mod tests {
         let _entered = session.enter();
         assert_eq!(login("https", "fast.example"), None);
         assert_eq!(slow.join().unwrap().as_deref(), Some("ok"));
+    }
+
+    /// Callers that wait while the chain runs take its answer, also one that
+    /// is not fresh: a password that expires within the margin, or the old
+    /// password after a renewal that gave nothing. A later call asks again.
+    #[test]
+    fn callers_that_wait_take_the_answer_of_the_run() {
+        for renews in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (count, go) = (dir.path().join("count"), dir.path().join("go"));
+            let answer = match renews {
+                true => format!(
+                    "echo password=t$(wc -l < {} | tr -d ' '); \
+                     echo password_expiry_utc=$(($(date +%s) + 30))",
+                    count.display()
+                ),
+                false => "true".into(),
+            };
+            let helper = format!(
+                "!f() {{ echo x >> {count}; i=0; \
+                 while test $i -lt 100 && ! test -e {go}; do sleep 0.1; i=$((i+1)); done; \
+                 {answer}; }}; f",
+                count = count.display(),
+                go = go.display()
+            );
+            let session = with_helper(&helper);
+            let host = "share.example";
+            let key = (vec![helper], "https".to_string(), host.to_string());
+            if !renews {
+                let old = Login {
+                    user: String::new(),
+                    password: "old".into(),
+                    ready: None,
+                    expiry: Some(now() + 30),
+                };
+                let mut answers = ANSWERS.lock().unwrap();
+                answers
+                    .get_or_insert_default()
+                    .insert(key.clone(), Some(old));
+            }
+            let callers: Vec<_> = (0..3)
+                .map(|_| {
+                    let session = session.clone();
+                    thread::spawn(move || {
+                        let _entered = session.enter();
+                        login("https", host).map(|l| l.password)
+                    })
+                })
+                .collect();
+            // the map holds one reference, and each caller one
+            let in_login = || {
+                let asking = ASKING.lock().unwrap();
+                let of_key = asking.as_ref().and_then(|a| a.get(&key));
+                of_key.map_or(0, |a| Arc::strong_count(a) - 1)
+            };
+            while in_login() < 3 && !callers.iter().any(|c| c.is_finished()) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            fs::write(&go, "").unwrap();
+            let got: Vec<_> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+            let runs = || fs::read_to_string(&count).unwrap().lines().count();
+            let first = if renews { "t1" } else { "old" };
+            assert_eq!(got, vec![Some(first.to_string()); 3]);
+            assert_eq!(runs(), 1);
+            let _entered = session.enter();
+            let later = login("https", host).map(|l| l.password);
+            assert_eq!(later.as_deref(), Some(if renews { "t2" } else { "old" }));
+            assert_eq!(runs(), 2);
+        }
     }
 
     #[test]

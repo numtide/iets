@@ -297,6 +297,10 @@ The rules:
   process. A host that had a login is: when the renewal gives nothing, the
   old password stays in use until it expires, and each later request asks
   the chain again.
+- Requests that wait while the chain runs for their host take the answer
+  of that run, also an answer that expires within 60 seconds or a renewal
+  that gave nothing. Only a request that starts after the run ends asks
+  again.
 - A forge input with an `access-tokens` entry gets nothing from the
   helper, also when the entry gives a header with a name of its own
   (GitLab, not `PAT:` or `OAuth2:`).

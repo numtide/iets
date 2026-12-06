@@ -4,7 +4,7 @@
 //! `PATH`.
 
 use iets::api::lock::{Update, lock_flake};
-use iets::eval::EvalConfig;
+use iets::eval::{ErrorKind, EvalConfig};
 use iets::store::drv::Derivation;
 use iets::store::nar;
 use iets::syntax::{self, ast::FileId, symbol::Interner};
@@ -106,8 +106,10 @@ fn flake_lock(file: &str, flags: &[String]) -> i32 {
                 2
             }
         },
+        // classic mode hands such a flake to Nix
+        Err(e) if e.kind == ErrorKind::Unsupported => UNSUPPORTED,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", e.msg);
             1
         }
     }

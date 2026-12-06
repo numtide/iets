@@ -179,6 +179,7 @@ may set it. It is not a warning, because a repository that tries to set
 | `cache-dir` | point the caches at a directory it ships, so a planted entry answers for an evaluation; or write the caches anywhere |
 | `source-map` | make errors, provenance and lint roots name local directories outside the clone |
 | `fetch-max-size` | lift the cap that stops a decompression bomb |
+| `credential-helper`, `credential-helpers` | name a program that iets runs, and that then gets asked for your passwords |
 | `nix-fallback` | `auto` or `always` brings back the real nix on a machine whose admin turned it off |
 | `shell-gc-root`, `build-gc-root` | pin closures on the disk, or let them go: the disk is the user's to budget |
 | `workers`, `fiber-stack-mb` | take every core, or reserve address space until the run fails |
@@ -197,6 +198,8 @@ given there, and these, which have no environment variable:
 | `builder` | one URL, or a list of them, or a list of `{url, systems, features}` tables: `daemon`, `unix://PATH`, `ssh-ng://[user@]host`, `grpc://host:port`; not used by the shell commands (`docs/reference/classic.md`) | the nix.conf `store` setting (itself `auto`) |
 | `source-map` | array of `"STOREPATH=LOCALDIR"` strings | empty |
 | `fetch-max-size` | integer (bytes) | 17179869184 (16 GiB) |
+| `credential-helper` | string or list of strings; the settings file only, not `--iets-option` or `$IETS_CONFIG` | none |
+| `credential-helpers` | table of URL pattern to string or list of strings; the settings file only | none |
 | `shell-gc-root` | bool | `true` |
 | `build-gc-root` | bool | `true` |
 | `pure` | bool | `true` |
@@ -227,6 +230,69 @@ Neither switch touches the roots you name yourself: `nix-instantiate
 download, together with what a sparse member of the archive expands to. A
 stream that decompresses to more than 1000 times its size, past its first
 16 MiB, is refused too.
+
+**`credential-helper`** and **`credential-helpers`** name programs that
+give the login for a host, in the protocol of a Git credential helper
+(gitcredentials(7)). They are Git's `credential.helper` and
+`credential.<url>.helper`. Nix has no such setting
+(`docs/reference/divergences.md`). Without them, iets runs no helper.
+
+```toml
+credential-helper = "git"            # for every URL: ask `git credential fill`
+
+[credential-helpers]                 # more helpers, by URL pattern
+"grpc://farm.example.com:50051" = "farm"   # `git credential-farm`
+"https://*.example.com" = "!pass-helper"   # a shell snippet
+"https://cache.example.org" = ["", "/run/current-system/sw/bin/my-helper"]
+```
+
+A helper string follows Git's rules: `!` starts a shell snippet, an
+absolute path is used as written, and a name `x` is `git credential-x`.
+One value is not Git's: `git` asks `git credential fill`, which runs the
+helpers of your Git configuration.
+
+A pattern is `scheme://host[:port]` and matches as in Git: the scheme and
+the port are equal, and the host is equal or the pattern has `*` for one
+label of it. `https://*.example.com` matches `a.example.com`, and not
+`a.b.example.com` or `example.com`. A pattern with a path matches nothing,
+because iets asks for a host.
+
+The helpers of a host form a chain: those of `credential-helper`, then
+those of a matching pattern with `*`, then those of the exact host. iets
+asks each in turn and stops at the first login, or when a helper answers
+`quit=1`. An empty string empties the chain so far, as an empty `helper =`
+does in Git: the last line above asks only `my-helper` for that cache. Git
+orders the chain by the place in its config file; a TOML table has no
+such order.
+
+iets asks in three places, each time only when the request has no
+credentials of its own:
+
+| Request | `protocol` and `host` the helper gets | How the answer is sent |
+|:---|:---|:---|
+| a `github:`, `gitlab:` or `sourcehut:` input without an `access-tokens` entry | `https`, the forge host | the password as the forge's token |
+| any other HTTPS download: a tarball, a binary cache, Git LFS | `https`, the host with its port | Basic credentials, before `netrc-file` |
+| a `grpc://` builder without `token-file` and without a client certificate | `grpc`, `host:port` | `authorization: Bearer <password>` |
+
+The rules:
+
+- An answer with `authtype` and `credential` (Git 2.45) is sent as it
+  is: `Authorization: <authtype> <credential>`. This is how a helper gives
+  a bearer token to a host that takes no Basic credentials. iets does not
+  read `state[]` and `continue`, which are for logins with several rounds.
+- iets sends `get` only. It never sends `store` or `erase`, so a request
+  that fails does not delete a credential.
+- A helper is never asked for a plain `http://` URL or an `insecure`
+  builder, and the answer never follows a redirect to another host.
+- Git may not prompt (`GIT_TERMINAL_PROMPT=0`). A host the helper does not
+  know gets no credentials.
+- A process asks the chain once for each host. With `password_expiry_utc` in the
+  answer, it asks again 60 seconds before that time, so a helper can hand
+  out short-lived tokens for a long build.
+- A `git` fetch runs Git, which uses your Git helpers with or without this
+  setting.
+- A download that the Nix daemon makes, such as a substitution during a
+  local build, does not use the helper.
 
 **`builder`** is where derivations are built. iets has no local store of
 its own, so `auto` and an empty value both mean the local daemon.

@@ -503,6 +503,15 @@ Observe it: `iets eval -E 'builtins.fetchMercurial ./.'` fails, and
 `iets eval -E '(builtins.fetchGit ./.).rev'` in a clean git checkout prints
 the revision without the real nix.
 
+## `credential-helper`
+
+Nix sends the credentials of `access-tokens` and `netrc-file` only. iets
+can also ask a Git credential helper, when `credential-helper` or
+`credential-helpers` is set in `iets.toml` (`docs/reference/settings.md`). The reason is that a private
+repository, a private binary cache or a builder then needs no token in a
+file: the helper that Git already uses gives it. The setting is off by
+default, so a request without it sends what Nix sends.
+
 ## Import from derivation
 
 iets builds what an import needs and gets the same value as Nix. It

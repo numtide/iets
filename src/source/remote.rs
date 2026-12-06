@@ -19,6 +19,7 @@ use super::scm::{Commit, Entry};
 use super::{AttrVal, Attrs, Tree, parse_nar_hash, refs, revs, str_attr, to_url};
 use crate::builtins::{fetch_git, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::fetch::credential;
 use crate::fetch::http::{self, Limits};
 use crate::fetch::spool;
 use crate::flake::flakeref;
@@ -840,6 +841,17 @@ fn access_header(ty: &str, token: &str) -> (String, String) {
     }
 }
 
+/// The header for a token that came from `credential-helper`. It has no
+/// `PAT:` or `OAuth2:` prefix to say what it is; a GitLab instance takes
+/// both kinds as a bearer token.
+fn helper_header(ty: &str, login: &credential::Login) -> (String, String) {
+    let value = login.header(|token| match ty {
+        "github" => format!("token {token}"),
+        _ => format!("Bearer {token}"),
+    });
+    ("Authorization".into(), value)
+}
+
 struct Forge<'a> {
     host: &'a str,
     owner: &'a str,
@@ -858,8 +870,10 @@ fn forge<'a>(cfg: &config::Config, attrs: &'a Attrs) -> result::Result<Forge<'a>
     };
     let host = str_attr(attrs, "host").unwrap_or(default_host);
     let headers = access_token(cfg, host, &format!("{host}/{owner}/{repo}"))
-        .map(|t| vec![access_header(ty, &t)])
-        .unwrap_or_default();
+        .map(|t| access_header(ty, &t))
+        .or_else(|| credential::login("https", host).map(|l| helper_header(ty, &l)))
+        .into_iter()
+        .collect();
     Ok(Forge {
         host,
         owner,

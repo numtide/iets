@@ -17,6 +17,7 @@ use crate::config;
 #[cfg(test)]
 use crate::env::Env;
 use crate::error::{Error, Result};
+use crate::fetch::credential;
 use crate::log::{ACT_FILE_TRANSFER, Activity, LVL_TALKATIVE, RES_PROGRESS};
 use crate::remote::worker;
 use crate::session::Session;
@@ -254,7 +255,8 @@ fn request(
 ) -> Result<(u64, Option<String>)> {
     offline(url)?;
     let mut headers = headers.to_vec();
-    headers.extend(netrc::authorization(url, &headers));
+    let login = credential::authorization(url, &headers);
+    headers.extend(login.or_else(|| netrc::authorization(url, &headers)));
     client::fetch(url, &headers, body, limits, |queued, codings| {
         read(url, queued, limits, decompress, codings, sink)
     })

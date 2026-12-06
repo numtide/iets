@@ -297,7 +297,7 @@ pub struct Locker<'a> {
     parents: Vec<Json>,
     cfg: EvalConfig,
     ev: Option<Evaluator>,
-    registry: Option<Vec<(Json, Json)>>,
+    registry: Option<Vec<remote::RegistryEntry>>,
     /// Whether anything was fetched: a lock built from the old one alone.
     pub fetched: bool,
 }
@@ -524,7 +524,9 @@ impl<'a> Locker<'a> {
                 self.compute(idx, sub, path, Some(r), None)?;
                 continue;
             }
-            let (locked, tree) = self.fetch(&target, &path, base.as_deref())?;
+            // flake.cc: a flake from the command line may name any registry
+            let all = forced.is_some() && flake;
+            let (locked, tree) = self.fetch(&target, &path, base.as_deref(), all)?;
             self.fetched = true;
             let subdir = locked.get("dir").and_then(Value::as_str).unwrap_or("");
             let flake_dir = tree.join(subdir);
@@ -565,7 +567,7 @@ impl<'a> Locker<'a> {
         Ok(())
     }
 
-    fn registry(&mut self) -> &[(Json, Json)] {
+    fn registry(&mut self) -> &[remote::RegistryEntry] {
         if self.registry.is_none() {
             let r = remote::flake_registry(self.ev());
             self.registry = Some(r);
@@ -574,29 +576,42 @@ impl<'a> Locker<'a> {
     }
 
     /// registry.cc:lookupInRegistries: the reference an `indirect` one
-    /// stands for, with its `ref` and `rev` carried over.
-    fn resolve(&mut self, original: &Json) -> Result<Json, LockError> {
+    /// stands for, with its `ref` and `rev` carried over. `all`: every
+    /// registry, else only the global one, as flake.cc reads an input.
+    fn resolve(&mut self, original: &Json, all: bool) -> Result<Json, LockError> {
         let id = original.get("id").and_then(Value::as_str).unwrap_or("");
         if !self.opts.registry {
             return Err(LockError::Unsupported(format!(
                 "input '{id}' is a flake registry name, which iets does not look up in an evaluation; write a full flake reference, or lock it with nix flake lock"
             )));
         }
-        let found = self.registry().iter().find(|(from, _)| {
-            from.get("id").and_then(Value::as_str) == Some(id)
-                && ["ref", "rev"]
-                    .iter()
-                    .all(|k| from.get(*k).is_none_or(|v| original.get(*k) == Some(v)))
+        let found = self.registry().iter().find(|e| {
+            let from = &e.from;
+            (all || e.global)
+                && match e.exact {
+                    true => from == original,
+                    false => {
+                        from.get("id").and_then(Value::as_str) == Some(id)
+                            && ["ref", "rev"]
+                                .iter()
+                                .all(|k| from.get(*k).is_none_or(|v| original.get(*k) == Some(v)))
+                    }
+                }
         });
-        let Some((from, to)) = found else {
-            // iets may not read every registry that Nix reads
-            return Err(LockError::Unsupported(format!(
+        let Some(e) = found else {
+            return Err(LockError::Failed(format!(
                 "cannot find flake 'flake:{id}' in the flake registries"
             )));
         };
-        let mut to = to.clone();
+        if e.to.get("type").and_then(Value::as_str) == Some("indirect") {
+            return Err(LockError::Unsupported(format!(
+                "the registry entry of 'flake:{id}' names another registry entry"
+            )));
+        }
+        let mut to = e.to.clone();
         for k in ["ref", "rev"] {
-            if from.get(k).is_none()
+            if !e.exact
+                && e.from.get(k).is_none()
                 && let Some(v) = original.get(k)
             {
                 to.insert(k.into(), v.clone());
@@ -606,17 +621,19 @@ impl<'a> Locker<'a> {
     }
 
     /// The `locked` of `original` and the directory its tree is readable
-    /// at. `base` is the directory a relative path is read from.
+    /// at. `base` is the directory a relative path is read from, and
+    /// `all_registries` says where a name is looked up (`resolve`).
     fn fetch(
         &mut self,
         original: &Json,
         path: &[String],
         base: Option<&Path>,
+        all_registries: bool,
     ) -> Result<(Json, PathBuf), LockError> {
         let shown = path.join("/");
         let ty = original.get("type").and_then(Value::as_str).unwrap_or("");
         let resolved = if ty == "indirect" {
-            self.resolve(original)?
+            self.resolve(original, all_registries)?
         } else {
             original.clone()
         };

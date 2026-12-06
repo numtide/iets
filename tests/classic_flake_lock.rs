@@ -772,3 +772,66 @@ fn fetched_inputs_lock_as_nix_locks_them() {
         &linked,
     );
 }
+
+/// A registry file with one entry: `named` stands for `to`.
+fn registry(at: &Path, to: &str) {
+    fs::write(
+        at,
+        format!(
+            r#"{{"flakes":[{{"from":{{"id":"named","type":"indirect"}},"to":{{"path":"{to}","type":"path"}}}}],"version":2}}"#
+        ),
+    )
+    .unwrap();
+}
+
+/// registry.cc:lookupInRegistries: flake.cc looks an input up in the global
+/// registry (`flake-registry`) only, and a flake of `--override-input` in
+/// the user and system registries too.
+#[test]
+fn a_name_is_looked_up_in_the_registries_of_nix() {
+    let (Some(global), Some(system)) = (store(), Store::start_with(&[("flake-registry", "")]))
+    else {
+        return;
+    };
+    let top = |s: &Store| format!("{}/top", s.dir().display());
+    let mut ts = [
+        T::new(&global, &top(&global)),
+        T::new(&system, &top(&system)),
+    ];
+    // the harness names `conf/registry.json` in `flake-registry`; `conf` is
+    // $NIX_CONF_DIR and `xdg` is $XDG_CONFIG_HOME
+    let cases = [
+        (0, "conf/registry.json", "global"),
+        (1, "conf/registry.json", "system"),
+        (1, "xdg/nix/registry.json", "user"),
+    ];
+    for (i, file, label) in cases {
+        let t = &mut ts[i];
+        let dir = t.farm.s.dir().to_path_buf();
+        let other = leaf(&dir.display().to_string(), "other", "other");
+        let empty = r#"{"flakes":[],"version":2}"#;
+        fs::write(dir.join("conf/registry.json"), empty).unwrap();
+        write(&dir.join(file), "");
+        registry(&dir.join(file), &other);
+        let flake = |text: &str| write(Path::new(&format!("{}/flake.nix", top(t.farm.s))), text);
+        flake("{ outputs = { self, named }: { }; }\n");
+        let found = t.same_lock(
+            &format!("a name in the {label} registry"),
+            None,
+            &["flake", "lock"],
+        );
+        t.c.check(
+            &format!("the {label} registry for an input"),
+            found.contains(&other) == (label == "global"),
+            &found,
+        );
+        flake("{ inputs.x.url = \"path:/nonexistent\"; outputs = { self, x }: { }; }\n");
+        let args = ["flake", "lock", "--override-input", "x", "flake:named"];
+        let found = t.same_lock(&format!("an override in the {label} registry"), None, &args);
+        t.c.check(
+            &format!("the {label} registry for an override"),
+            found.contains(&other),
+            &found,
+        );
+    }
+}

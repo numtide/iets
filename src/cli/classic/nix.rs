@@ -497,6 +497,13 @@ fn flake_lock_main(argv: &[String], rest: &[String], update: bool) -> i32 {
     }
     let fr = api::flake_ref(refs.first().map_or(".", String::as_str), &cwd())
         .unwrap_or_else(|e| fallback(NAME, argv, &e.to_string()));
+    if !fr.in_place() {
+        fallback(
+            NAME,
+            argv,
+            "iets locks a flake only in a directory or a working tree",
+        );
+    }
     let system = config::Config::load(&c.flags.overrides)
         .unwrap_or_else(|e| fallback(NAME, argv, &e.to_string()))
         .system();
@@ -509,8 +516,9 @@ fn flake_lock_main(argv: &[String], rest: &[String], update: bool) -> i32 {
     let cfg = EvalConfig::new().system(&system).pure(false);
     let locked = match api::lock::lock_flake(cfg, &fr.dir, &overrides, which) {
         Ok(l) => l,
+        Err(e) if e.kind == ErrorKind::Unsupported => fallback(NAME, argv, &e.msg),
         Err(e) => {
-            log::line(&format!("error: {e}"));
+            log::line(&format!("error: {}", e.msg));
             return 1;
         }
     };

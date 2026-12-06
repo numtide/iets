@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::{fs, io, iter};
+use std::{fmt, fs, io, iter};
 
 use serde_json::{Map, Value};
 
 use crate::builtins::fetch::path_nar_hash;
 use crate::compile::ir::ParamIr;
-use crate::eval::{Error as EvalError, EvalConfig, EvalResult, Evaluator, Pos};
+use crate::eval::{Error as EvalError, ErrorKind, EvalConfig, EvalResult, Evaluator, Pos};
 use crate::flake::{flakeref, original_of};
 use crate::runtime::{AttrsObj, Value as V};
 use crate::source::lock::normal;
@@ -27,11 +27,70 @@ use crate::{log, sys, treestore};
 type Json = Map<String, Value>;
 type Path_ = Vec<String>;
 
+/// Why there is no lock. `Unsupported`: Nix locks it and iets does not, so
+/// classic mode hands the command to Nix.
+#[derive(Debug)]
+pub enum LockError {
+    Failed(String),
+    Unsupported(String),
+}
+
+impl LockError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            LockError::Failed(_) => ErrorKind::Eval,
+            LockError::Unsupported(_) => ErrorKind::Unsupported,
+        }
+    }
+
+    pub fn msg(&self) -> &str {
+        match self {
+            LockError::Failed(m) | LockError::Unsupported(m) => m,
+        }
+    }
+
+    /// The same error, its message after `what`.
+    fn under(self, what: &str) -> LockError {
+        match self {
+            LockError::Failed(m) => LockError::Failed(format!("{what}: {m}")),
+            LockError::Unsupported(m) => LockError::Unsupported(format!("{what}: {m}")),
+        }
+    }
+}
+
+impl fmt::Display for LockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.msg())
+    }
+}
+
+impl From<String> for LockError {
+    fn from(m: String) -> LockError {
+        LockError::Failed(m)
+    }
+}
+
+impl From<&str> for LockError {
+    fn from(m: &str) -> LockError {
+        LockError::Failed(m.to_string())
+    }
+}
+
+impl From<Box<EvalError>> for LockError {
+    fn from(e: Box<EvalError>) -> LockError {
+        match e.kind {
+            ErrorKind::Unsupported => LockError::Unsupported(e.msg),
+            _ => LockError::Failed(e.msg),
+        }
+    }
+}
+
 /// Writes `lock` to `target` when it differs from what is there, with the
 /// newline flake.cc ends the file with, and says whether it wrote. A flake
 /// without inputs gets no file. `in_git`: the flake is in a Git working
 /// tree, where git.cc:putFile makes the new file known to Git, or the
-/// tree of the next evaluation would not have it.
+/// tree of the next evaluation would not have it. As in Nix, the file is
+/// written in place, and a failed `git add` is an error after the write.
 pub fn write(target: &Path, lock: &[u8], in_git: bool) -> io::Result<bool> {
     let mut text = lock.to_vec();
     text.push(b'\n');
@@ -49,33 +108,53 @@ pub fn write(target: &Path, lock: &[u8], in_git: bool) -> io::Result<bool> {
     ));
     fs::write(target, &text)?;
     if in_git && let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
-        let git = |args: &[&str]| {
+        let git = |args: &[&str], errors: Stdio| {
             let mut c = Command::new(sys::program(OsStr::new("git")));
             c.arg("-C").arg(dir).args(args).arg(name);
-            c.stdout(Stdio::null()).stderr(Stdio::null()).status()
+            c.stdout(Stdio::null()).stderr(errors).status()
         };
-        // exit 1: not ignored
-        if git(&["check-ignore", "--quiet", "--"])?.code() == Some(1) {
-            git(&["add", "--intent-to-add", "--"])?;
+        if !git(&["check-ignore", "--quiet", "--"], Stdio::null())?.success() {
+            let added = git(&["add", "--intent-to-add", "--"], Stdio::inherit())?;
+            if !added.success() {
+                return Err(io::Error::other(format!(
+                    "'git add --intent-to-add' failed ({added})"
+                )));
+            }
         }
     }
     Ok(true)
 }
 
+/// fetchers.cc:Input::isLocked of a lock's `locked` attributes.
+fn is_locked(locked: &Value) -> bool {
+    match locked["type"].as_str() {
+        Some("git" | "github" | "gitlab" | "sourcehut" | "hg") => locked.get("rev").is_some(),
+        _ => locked.get("narHash").is_some(),
+    }
+}
+
+/// path.cc:isRelative: a `path` input that names no absolute path.
+fn is_relative(input: &Json) -> bool {
+    input.get("type").and_then(Value::as_str) == Some("path")
+        && input
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.starts_with('/'))
+}
+
 /// lockfile.cc:isUnlocked: the name of an input whose lock does not fix
-/// its content, such as a Git working tree with changes.
+/// its content, such as a Git working tree with changes. A relative path
+/// is part of its parent's tree, which fixes it.
 pub fn unlocked_input(lock: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(lock).ok()?;
     let root = v["root"].as_str()?;
     let nodes = v["nodes"].as_object()?;
-    let fixed = |locked: &Value| match locked["type"].as_str() {
-        Some("git" | "github" | "gitlab" | "sourcehut" | "hg") => locked.get("rev").is_some(),
-        _ => locked.get("narHash").is_some(),
-    };
-    let mut unlocked = nodes
+    let unlocked =
+        |locked: &Value| !is_locked(locked) && !locked.as_object().is_some_and(is_relative);
+    let mut found = nodes
         .iter()
-        .filter(|(name, node)| *name != root && !fixed(&node["locked"]));
-    unlocked.next().map(|(name, _)| name.clone())
+        .filter(|(name, node)| *name != root && unlocked(&node["locked"]));
+    found.next().map(|(name, _)| name.clone())
 }
 
 #[derive(Clone, Debug)]
@@ -132,13 +211,33 @@ struct OldLock {
 }
 
 impl OldLock {
-    fn parse(bytes: &[u8]) -> Result<OldLock, String> {
+    /// `unlocked`: a node may name a tree that its lock does not fix.
+    fn parse(bytes: &[u8], unlocked: bool) -> Result<OldLock, LockError> {
         let v: Value =
             serde_json::from_slice(bytes).map_err(|e| format!("cannot parse a lock: {e}"))?;
-        Ok(OldLock {
+        let lock = OldLock {
             nodes: v["nodes"].as_object().cloned().unwrap_or_default(),
             root: v["root"].as_str().unwrap_or("root").to_string(),
-        })
+        };
+        // lockfile.cc:LockedNode: a NAR hash checks a tree all the same
+        let loose = |n: &Value| {
+            let l = &n["locked"];
+            l.is_object()
+                && !is_locked(l)
+                && l.get("narHash").is_none()
+                && !l.as_object().is_some_and(is_relative)
+        };
+        let found = lock
+            .nodes
+            .iter()
+            .find(|(k, n)| **k != lock.root && loose(n));
+        if let Some((_, n)) = found.filter(|_| !unlocked) {
+            return Err(LockError::Failed(format!(
+                "Lock file contains unlocked input '{}'. Use '--allow-dirty-locks' to accept this lock file.",
+                n["locked"]
+            )));
+        }
+        Ok(lock)
     }
 
     fn node(&self, key: &str) -> Option<&Json> {
@@ -175,10 +274,10 @@ impl<'a> Locker<'a> {
         cfg: EvalConfig,
         opts: &'a Options,
         old: Option<&[u8]>,
-    ) -> Result<Locker<'a>, String> {
+    ) -> Result<Locker<'a>, LockError> {
         let locks = match old {
             None => Vec::new(),
-            Some(bytes) => vec![OldLock::parse(bytes)?],
+            Some(bytes) => vec![OldLock::parse(bytes, opts.unlocked_paths)?],
         };
         Ok(Locker {
             opts,
@@ -199,7 +298,7 @@ impl<'a> Locker<'a> {
     }
 
     /// The lock of `inputs`, the root's declared inputs, as Nix writes it.
-    pub fn lock(mut self, inputs: BTreeMap<String, Decl>) -> Result<(String, bool), String> {
+    pub fn lock(mut self, inputs: BTreeMap<String, Decl>) -> Result<(String, bool), LockError> {
         self.nodes.push(Node {
             original: Json::new(),
             locked: Json::new(),
@@ -224,7 +323,7 @@ impl<'a> Locker<'a> {
         mut self,
         dir: &Path,
         overrides: Vec<(Path_, Json)>,
-    ) -> Result<(String, bool), String> {
+    ) -> Result<(String, bool), LockError> {
         let decls = self.flake_inputs(&dir.join("flake.nix"), &Vec::new())?;
         self.cli.extend(overrides);
         self.lock(decls)
@@ -259,7 +358,7 @@ impl<'a> Locker<'a> {
         prefix: Path_,
         old: Option<OldRef>,
         dir: Option<PathBuf>,
-    ) -> Result<(), String> {
+    ) -> Result<(), LockError> {
         for (name, d) in &decls {
             let mut p = prefix.clone();
             p.push(name.clone());
@@ -373,7 +472,7 @@ impl<'a> Locker<'a> {
                 let subdir = locked.get("dir").and_then(Value::as_str).unwrap_or("");
                 let flake_dir = tree.join(subdir);
                 if let Some(bytes) = read_tree_file(&flake_dir.join("flake.lock")) {
-                    let l = OldLock::parse(&bytes)?;
+                    let l = OldLock::parse(&bytes, self.opts.unlocked_paths)?;
                     deps = Some(OldRef {
                         lock: self.locks.len(),
                         key: l.root.clone(),
@@ -409,12 +508,12 @@ impl<'a> Locker<'a> {
 
     /// registry.cc:lookupInRegistries: the reference an `indirect` one
     /// stands for, with its `ref` and `rev` carried over.
-    fn resolve(&mut self, original: &Json) -> Result<Json, String> {
+    fn resolve(&mut self, original: &Json) -> Result<Json, LockError> {
         let id = original.get("id").and_then(Value::as_str).unwrap_or("");
         if !self.opts.registry {
-            return Err(format!(
+            return Err(LockError::Unsupported(format!(
                 "input '{id}' is a flake registry name, which iets does not look up in an evaluation; write a full flake reference, or lock it with nix flake lock"
-            ));
+            )));
         }
         let found = self.registry().iter().find(|(from, _)| {
             from.get("id").and_then(Value::as_str) == Some(id)
@@ -423,9 +522,10 @@ impl<'a> Locker<'a> {
                     .all(|k| from.get(*k).is_none_or(|v| original.get(*k) == Some(v)))
         });
         let Some((from, to)) = found else {
-            return Err(format!(
+            // iets may not read every registry that Nix reads
+            return Err(LockError::Unsupported(format!(
                 "cannot find flake 'flake:{id}' in the flake registries"
-            ));
+            )));
         };
         let mut to = to.clone();
         for k in ["ref", "rev"] {
@@ -445,7 +545,7 @@ impl<'a> Locker<'a> {
         original: &Json,
         path: &[String],
         parent_dir: Option<&Path>,
-    ) -> Result<(Json, PathBuf, Option<Value>), String> {
+    ) -> Result<(Json, PathBuf, Option<Value>), LockError> {
         let shown = path.join("/");
         let ty = original.get("type").and_then(Value::as_str).unwrap_or("");
         let resolved = if ty == "indirect" {
@@ -464,7 +564,8 @@ impl<'a> Locker<'a> {
             _ => None,
         };
         let pos = Pos::NONE;
-        let err = |e: Box<EvalError>| format!("cannot lock input '{shown}': {}", e.msg);
+        let err =
+            |e: Box<EvalError>| LockError::from(e).under(&format!("cannot lock input '{shown}'"));
         let ty = get(&attrs, "type").unwrap_or_default();
         let mut parent = None;
         let (mut locked, tree): (Json, PathBuf) = match ty.as_str() {
@@ -537,9 +638,9 @@ impl<'a> Locker<'a> {
                     Some(local) => {
                         let root = PathBuf::from(local);
                         if want_rev.is_none() && want_ref.is_none() && remote::git_dirty(&root) {
-                            return Err(format!(
+                            return Err(LockError::Unsupported(format!(
                                 "cannot lock input '{shown}': the Git tree '{local}' is dirty"
-                            ));
+                            )));
                         }
                         let rev = match &want_rev {
                             Some(r) => r.clone(),
@@ -627,9 +728,9 @@ impl<'a> Locker<'a> {
                 }
             }
             other => {
-                return Err(format!(
+                return Err(LockError::Unsupported(format!(
                     "cannot lock input '{shown}': iets cannot lock a '{other}' input"
-                ));
+                )));
             }
         };
         if let Some(d) = dir {
@@ -643,7 +744,7 @@ impl<'a> Locker<'a> {
         &mut self,
         flake_nix: &Path,
         at: &Path_,
-    ) -> Result<BTreeMap<String, Decl>, String> {
+    ) -> Result<BTreeMap<String, Decl>, LockError> {
         let at = at.clone();
         let p = flake_nix.as_os_str().as_encoded_bytes().to_vec();
         let ev = self.ev();
@@ -683,11 +784,10 @@ impl<'a> Locker<'a> {
             Ok::<_, Box<EvalError>>(out)
         })();
         r.map_err(|e| {
-            format!(
-                "cannot read the inputs of '{}': {}",
-                flake_nix.display(),
-                e.msg
-            )
+            LockError::from(e).under(&format!(
+                "cannot read the inputs of '{}'",
+                flake_nix.display()
+            ))
         })
     }
 }
@@ -1055,6 +1155,38 @@ mod tests {
         let (text, fetched) = l.lock(decls()).unwrap();
         assert!(!fetched);
         assert_eq!(text, LOCK);
+    }
+
+    #[test]
+    fn a_lock_entry_that_fixes_no_tree_is_refused_as_nix_refuses_it() {
+        let o = Options {
+            unlocked_paths: false,
+            ..opts()
+        };
+        let e = Locker::new(EvalConfig::new(), &o, Some(LOCK.as_bytes())).err();
+        assert!(
+            matches!(&e, Some(LockError::Failed(m)) if m.starts_with("Lock file contains unlocked input")),
+            "{e:?}"
+        );
+        let hashed = LOCK.replace(
+            "\"path\": \"/src/b\",\n        \"type\": \"path\"\n      },\n      \"original\"",
+            "\"narHash\": \"sha256-CCCC\",\n        \"path\": \"/src/b\",\n        \"type\": \"path\"\n      },\n      \"original\"",
+        );
+        assert_ne!(hashed, LOCK);
+        assert!(Locker::new(EvalConfig::new(), &o, Some(hashed.as_bytes())).is_ok());
+    }
+
+    #[test]
+    fn a_relative_path_is_not_an_unlocked_input() {
+        let lock = |locked: &str| {
+            format!(
+                r#"{{"nodes":{{"c":{{"locked":{locked},"original":{locked},"parent":[]}},"root":{{"inputs":{{"c":"c"}}}}}},"root":"root","version":7}}"#
+            )
+        };
+        let relative = lock(r#"{"path":"./c","type":"path"}"#);
+        assert_eq!(unlocked_input(relative.as_bytes()), None);
+        let absolute = lock(r#"{"path":"/c","type":"path"}"#);
+        assert_eq!(unlocked_input(absolute.as_bytes()).as_deref(), Some("c"));
     }
 
     #[test]

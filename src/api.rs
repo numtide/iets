@@ -278,14 +278,17 @@ pub fn evaluate(ev: &mut Evaluator, a: EvalArgs) -> Result<Word, Box<Error>> {
 /// Flakes already loaded, so installables of one flake load it once. The
 /// source is part of the match: `path:.` and a git-tracked `.` are two trees.
 #[derive(Default)]
-pub struct Loaded(Vec<(flake::FlakeRef, Word)>);
+pub struct Loaded(Vec<(flake::FlakeRef, FlakeLock, Word)>);
 
 impl Loaded {
-    fn get(&self, fr: &flake::FlakeRef) -> Option<Word> {
+    /// The lock flags are part of the match: a load that kept its lock in
+    /// memory has not written it, and one that wrote it would refuse it now.
+    fn get(&self, fr: &flake::FlakeRef, flags: FlakeLock) -> Option<Word> {
         let same = |o: &flake::FlakeRef| {
             o.dir == fr.dir && o.source == fr.source && o.lock == fr.lock && o.probed == fr.probed
         };
-        self.0.iter().find(|(o, _)| same(o)).map(|(_, w)| *w)
+        let mut found = self.0.iter().filter(|(o, f, _)| same(o) && *f == flags);
+        found.next().map(|(_, _, w)| *w)
     }
 }
 
@@ -367,11 +370,11 @@ fn input_and_args(
                 no_update: a.no_update_lock_file,
                 no_write: a.no_write_lock_file,
             };
-            let whole = match loaded.get(&fr) {
+            let whole = match loaded.get(&fr, ev.flake_lock) {
                 Some(w) => w,
                 None => {
                     let w = eval_flake_value(ev, &fr)?;
-                    loaded.0.push((fr.clone(), w));
+                    loaded.0.push((fr.clone(), ev.flake_lock, w));
                     w
                 }
             };
@@ -638,11 +641,35 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::SourceRef;
 
     fn configured_session() -> Arc<Session> {
         let s = Session::new();
         s.nix_conf.set(config::Config::empty()).unwrap();
         s
+    }
+
+    #[test]
+    fn a_loaded_flake_is_reused_only_under_the_same_lock_flags() {
+        let fr = flake::FlakeRef {
+            dir: "/f".into(),
+            source: SourceRef::Path("/f".into()),
+            attr: Vec::new(),
+            probed: false,
+            lock: None,
+        };
+        let kept = FlakeLock {
+            no_update: false,
+            no_write: true,
+        };
+        let loaded = Loaded(vec![(fr.clone(), kept, Word::NULL)]);
+        assert!(loaded.get(&fr, kept).is_some());
+        assert!(loaded.get(&fr, FlakeLock::default()).is_none());
+        let refused = FlakeLock {
+            no_update: true,
+            no_write: false,
+        };
+        assert!(loaded.get(&fr, refused).is_none());
     }
 
     #[test]

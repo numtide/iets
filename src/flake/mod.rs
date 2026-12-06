@@ -54,6 +54,15 @@ impl FlakeRef {
             _ => false,
         }
     }
+
+    /// `dir` holds the `flake.nix` and `flake.lock` of the tree: a
+    /// directory or a working tree, not a revision or a fetched tree.
+    pub fn in_place(&self) -> bool {
+        matches!(
+            self.source,
+            SourceRef::Path(_) | SourceRef::Tracked { .. } | SourceRef::Submodules { .. }
+        )
+    }
 }
 
 /// A command-line input that names a flake rather than a `.nix` file: it
@@ -519,6 +528,9 @@ fn write_lock(fr: &FlakeRef, lock: &[u8]) {
 /// What it names is on this machine and on the network now, so the run is
 /// not cached.
 fn relock(ev: &mut Evaluator, fr: &FlakeRef, old: &[u8]) -> result::Result<Vec<u8>, String> {
+    if !fr.in_place() {
+        return Err("iets locks a flake only in a directory or a working tree".into());
+    }
     ev.trace().mark_uncacheable();
     let opts = locker::Options {
         update: locker::Update::Nothing,
@@ -527,9 +539,11 @@ fn relock(ev: &mut Evaluator, fr: &FlakeRef, old: &[u8]) -> result::Result<Vec<u
         registry: false,
     };
     let cfg = EvalConfig::new().pure(false);
-    let locker = locker::Locker::new(cfg, &opts, Some(old))?;
-    let (text, _) = locker.lock_flake(&fr.dir, Vec::new())?;
-    Ok(text.into_bytes())
+    let locked =
+        locker::Locker::new(cfg, &opts, Some(old)).and_then(|l| l.lock_flake(&fr.dir, Vec::new()));
+    locked
+        .map(|(text, _)| text.into_bytes())
+        .map_err(|e| e.to_string())
 }
 
 /// flake-primops.cc:prim_getFlake on a local path, parsed by

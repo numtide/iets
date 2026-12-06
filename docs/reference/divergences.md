@@ -602,7 +602,9 @@ Three details differ:
   incomplete, run nix flake lock`. Nix says that the flake requires lock
   file changes.
 - A lock that cannot be written, as in a read-only directory, gives a
-  warning, and the evaluation goes on with the lock in memory.
+  warning, and the evaluation goes on with the lock in memory. So does a
+  new lock that `git add --intent-to-add` cannot add. Nix stops with an
+  error in both cases, and so does `nix flake lock` under iets.
 
 iets finds a stale lock by a comparison with the root's `flake.nix` only:
 the `url` and `follows` of each input, and those it sets for its inputs'

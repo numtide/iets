@@ -381,9 +381,12 @@ Flags: `--override-input INPUT REF`, `--update-input INPUT`,
 or `warning: updating lock file`, without the list of changes that Nix
 prints after it. A flake without inputs gets no file, as in Nix.
 
-Falls back on: a flake reference that is not local, more than one flake,
-and any other flag. An input that the locker cannot lock is an error here:
-a Git working tree with changes, or a name that only a registry knows.
+Falls back on: a flake reference that is not local, a `git+file:`
+reference with a `rev`, more than one flake, an input that the locker
+cannot lock (such as a Git working tree with changes, or a name that the
+registries iets reads do not have), and any other flag. Other errors,
+such as a NAR hash mismatch or a lock entry without a hash, are iets's
+own, with exit status 1.
 
 #### `nix flake prefetch-inputs [FLAKEREF]`
 

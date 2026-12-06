@@ -62,14 +62,21 @@ prints.
 - `flake.lock` must be complete: every node reachable from the root has a
   `narHash` or is a relative `path:` input, and every declared input has a
   lock entry. The declared inputs are the names in `inputs` and the
-  arguments of `outputs`, in both cases excluding `self`. If not, you get
-  `flake.lock missing or incomplete, run nix flake lock`.
+  arguments of `outputs`, in both cases excluding `self`. If not, iets
+  computes the lock, evaluates with it and writes it to `flake.lock`, as
+  Nix does. In a Git working tree it also makes the new file known to
+  Git (`git add --intent-to-add`), unless Git ignores it.
+  `--no-write-lock-file` keeps the lock in memory. With
+  `--no-update-lock-file` you get
+  `flake.lock missing or incomplete, run nix flake lock`. A lock with an
+  input that is not fixed, such as a Git working tree with changes, is
+  never written.
   `--reference-lock-file PATH` reads the root flake's lock from `PATH`
   instead, under the same rules, and `PATH` must exist.
 - `flake.lock` must still be what `flake.nix` asks for: each input's `url`
   and `follows`, and those that `flake.nix` sets for its inputs' inputs
-  (`inputs.b.inputs.c.follows`). A stale lock gives the same error, where
-  Nix would lock again (`docs/reference/divergences.md`). An input with
+  (`inputs.b.inputs.c.follows`). A stale lock is computed again in the
+  same way. An input with
   both a `url` and a `follows` is an error, as in Nix.
 - A flake that declares no inputs needs no `flake.lock`, as in Nix.
 - `--strict`, `--json` and `--raw` work as they do with a file. `--raw`

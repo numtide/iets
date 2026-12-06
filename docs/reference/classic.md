@@ -368,6 +368,22 @@ at content.
 Falls back on: `--json`, `nix formatter build`, `nix formatter run`, a
 working directory with no `flake.nix`, and any other flag.
 
+#### `nix flake lock [FLAKEREF]`, `nix flake update [INPUT...]`
+
+Both write the `flake.lock` that Nix 2.36.0 writes, byte for byte, for a
+flake on this machine. `lock` adds what is missing and keeps each entry
+that still matches `flake.nix`. `update` locks the named inputs again, or
+all of them without a name.
+
+Flags: `--override-input INPUT REF`, `--update-input INPUT`,
+`--output-lock-file PATH`, `--no-write-lock-file`, `--flake REF` (for
+`update`), and the global flags. iets prints `warning: creating lock file`
+or `warning: updating lock file`, without the list of changes that Nix
+prints after it. A flake without inputs gets no file, as in Nix.
+
+Falls back on: a flake reference that is not local, more than one flake,
+and any other flag.
+
 #### `nix flake prefetch-inputs [FLAKEREF]`
 
 Default `.`, with the global flags. It fetches every locked input that the
@@ -397,7 +413,8 @@ local, and any other flag.
 - an installable that is not a derivation, under `nix build` or
   `nix derivation show`;
 - `--arg`/`--argstr` with a flake (Nix refuses that);
-- every `nix flake …` command except `prefetch-inputs`;
+- every `nix flake …` command except `lock`, `update` and
+  `prefetch-inputs`;
 - `nix run`, `nix shell`, `nix profile`, `nix store`, `nix copy`,
   `nix repl`, `nix log`, `nix why-depends`, and every other subcommand;
 - any flag not listed in this page.

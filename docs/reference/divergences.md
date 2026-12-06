@@ -589,11 +589,25 @@ tracing-cache key (`docs/reference/classic.md`).
 
 ## A stale `flake.lock`
 
-Nix computes the lock again and refuses one it would have to change
-(`--no-update-lock-file`). iets compares the lock with the root's
-`flake.nix` only: the `url` and `follows` of each input, and those it sets
-for its inputs' inputs (`docs/reference/flakes.md`). It accepts a stale
-lock that only a full lock computation finds:
+Nix computes the lock on each evaluation. It writes a lock that changed,
+or refuses it with `--no-update-lock-file`. iets computes the lock only
+when the file is missing or stale, and then writes it as Nix does. The
+reason for the "only" is speed: a lock that is up to date costs one read.
+
+Three details differ:
+
+- The warning is `creating lock file "PATH"` or `updating lock file
+  "PATH"`, without the list of changes that Nix prints after it.
+- With `--no-update-lock-file` the error is `flake.lock missing or
+  incomplete, run nix flake lock`. Nix says that the flake requires lock
+  file changes.
+- A lock that cannot be written, as in a read-only directory, gives a
+  warning, and the evaluation goes on with the lock in memory.
+
+iets finds a stale lock by a comparison with the root's `flake.nix` only:
+the `url` and `follows` of each input, and those it sets for its inputs'
+inputs (`docs/reference/flakes.md`). So it accepts a stale lock that only
+a full lock computation finds:
 
 - a `follows` that an input's own `flake.nix` no longer declares;
 - a lock entry for an input `flake.nix` no longer declares;

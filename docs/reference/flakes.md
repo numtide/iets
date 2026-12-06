@@ -69,10 +69,12 @@ prints.
   `--no-write-lock-file` keeps the lock in memory. With
   `--no-update-lock-file` you get
   `flake.lock missing or incomplete, run nix flake lock`. A lock with an
-  input that is not fixed is never written. The locker does not lock
-  every input that Nix locks: an input that is a Git working tree with
-  changes, and an input that only a registry names, give the same error.
-  Classic mode then falls back to Nix.
+  input that is not fixed is never written. A relative `path:` input is
+  part of its parent's tree, so it does not stop the write. The locker
+  does not lock every input that Nix locks: an input that is a Git
+  working tree with changes, an input that only a registry names, and a
+  root flake at a `rev` give the same error. Classic mode then falls
+  back to Nix.
   `--reference-lock-file PATH` reads the root flake's lock from `PATH`
   instead, under the same rules, and `PATH` must exist.
 - `flake.lock` must still be what `flake.nix` asks for: each input's `url`

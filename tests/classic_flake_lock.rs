@@ -30,9 +30,20 @@ struct T<'a> {
     farm: Farm<'a>,
     c: Checks,
     top: String,
+    /// iets may hand the command to Nix.
+    fallback: bool,
 }
 
-impl T<'_> {
+impl<'a> T<'a> {
+    fn new(s: &'a Store, top: &str) -> T<'a> {
+        T {
+            farm: Farm::new(s),
+            c: Checks::default(),
+            top: top.to_string(),
+            fallback: false,
+        }
+    }
+
     fn lock_path(&self) -> String {
         format!("{}/flake.lock", self.top)
     }
@@ -42,11 +53,24 @@ impl T<'_> {
             true => self.farm.ours("nix"),
             false => self.farm.real("nix"),
         };
-        c.env("IETS_NIX_FALLBACK", "never")
-            .args(args)
-            .current_dir(&self.top)
-            .output()
-            .unwrap()
+        if !self.fallback {
+            c.env("IETS_NIX_FALLBACK", "never");
+        }
+        c.args(args).current_dir(&self.top).output().unwrap()
+    }
+
+    /// iets refuses `args` and leaves no lock behind: with the fallback,
+    /// Nix does the work.
+    fn refused(&mut self, label: &str, args: &[&str]) {
+        let _ = fs::remove_file(self.lock_path());
+        let o = self.run(true, args);
+        self.c.check(
+            label,
+            !o.status.success()
+                && stderr(&o).contains("iets: falling back to nix")
+                && !Path::new(&self.lock_path()).exists(),
+            stderr(&o),
+        );
     }
 
     /// Each side runs `args` on the same starting lock, `before`; the locks
@@ -77,14 +101,28 @@ impl T<'_> {
     }
 }
 
-#[test]
-fn flake_lock_and_update_write_the_lock_of_nix() {
-    let Some(s) = Store::start_with(&[]) else {
-        return;
-    };
+fn store() -> Option<Store> {
+    let s = Store::start_with(&[])?;
     let conf = s.dir().join("xdg/iets");
     fs::create_dir_all(&conf).unwrap();
     fs::write(conf.join("iets.toml"), "pure = false\n").unwrap();
+    Some(s)
+}
+
+const EVAL: [&str; 6] = [
+    "eval",
+    "--raw",
+    "--impure",
+    "--option",
+    "eval-cache",
+    "false",
+];
+
+#[test]
+fn flake_lock_and_update_write_the_lock_of_nix() {
+    let Some(s) = store() else {
+        return;
+    };
     let w = |rel: &str| format!("{}/{rel}", s.dir().display());
 
     let lib = w("lib");
@@ -122,11 +160,7 @@ fn flake_lock_and_update_write_the_lock_of_nix() {
             mid = w("mid"),
         ),
     );
-    let mut t = T {
-        farm: Farm::new(&s),
-        c: Checks::default(),
-        top: top.clone(),
-    };
+    let mut t = T::new(&s, &top);
 
     let first = t.same_lock("a new lock", None, &["flake", "lock"]);
     t.same_lock(
@@ -165,14 +199,7 @@ fn flake_lock_and_update_write_the_lock_of_nix() {
 
     // flake.cc:lockFlake: an evaluation writes the lock it had to compute
     let r = format!("path:{top}#v");
-    let eval = [
-        "eval",
-        "--raw",
-        "--impure",
-        "--option",
-        "eval-cache",
-        "false",
-    ];
+    let eval = EVAL;
     let written = t.same_lock(
         "an evaluation writes a new lock",
         None,
@@ -234,5 +261,138 @@ fn flake_lock_and_update_write_the_lock_of_nix() {
         "a new lock in a git working tree",
         !seen[0].0.is_empty() && seen[0].0 == seen[1].0 && seen[0].1 == seen[1].1,
         format!("nix: {:?}\niets: {:?}", seen[0], seen[1]),
+    );
+}
+
+/// A flake with one input, `a`, a flake at `dir/a` whose `v` is `value`.
+fn leaf(dir: &str, name: &str, value: &str) -> String {
+    let at = format!("{dir}/{name}");
+    write(
+        Path::new(&format!("{at}/flake.nix")),
+        &format!("{{ outputs = {{ self }}: {{ v = \"{value}\"; }}; }}\n"),
+    );
+    at
+}
+
+#[test]
+fn the_lock_file_and_the_fallback_are_those_of_nix() {
+    let Some(s) = store() else {
+        return;
+    };
+    let w = |rel: &str| format!("{}/{rel}", s.dir().display());
+    let root = s.dir().display().to_string();
+    let (a, b) = (leaf(&root, "a", "a"), leaf(&root, "b", "b"));
+    let uses_a =
+        format!("{{ inputs.a.url = \"path:{a}\"; outputs = {{ self, a }}: {{ v = a.v; }}; }}\n");
+    let top = w("top");
+    let mut t = T::new(&s, &top);
+
+    // git.cc:putFile: `git add` that fails fails the command
+    repo(Path::new(&top), &uses_a);
+    let index_lock = format!("{top}/.git/index.lock");
+    fs::write(&index_lock, "").unwrap();
+    t.same_lock("a failed git add", None, &["flake", "lock"]);
+    fs::remove_file(&index_lock).unwrap();
+
+    // lockfile.cc:LockedNode: a lock entry that fixes no tree. A lock
+    // that Git does not track is not in the tree of a working tree.
+    t.top = w("plain");
+    write(Path::new(&format!("{}/flake.nix", t.top)), &uses_a);
+    let loose = format!(
+        r#"{{
+  "nodes": {{
+    "a": {{
+      "locked": {{
+        "path": "{a}",
+        "type": "path"
+      }},
+      "original": {{
+        "path": "{a}",
+        "type": "path"
+      }}
+    }},
+    "root": {{
+      "inputs": {{
+        "a": "a"
+      }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}
+"#
+    );
+    t.same_lock(
+        "a lock entry without a hash",
+        Some(&loose),
+        &["flake", "lock"],
+    );
+
+    // lockfile.cc:isUnlocked: a relative path is part of its parent's tree
+    let rel = w("rel");
+    leaf(&rel, "child", "child");
+    write(
+        Path::new(&format!("{rel}/flake.nix")),
+        "{ inputs.child.url = \"path:./child\"; outputs = { self, child }: { v = child.v; }; }\n",
+    );
+    t.top = rel.clone();
+    let r = format!("path:{rel}#v");
+    let written = t.same_lock(
+        "an evaluation writes a lock with a relative input",
+        None,
+        &[&EVAL[..], &[&r]].concat(),
+    );
+    t.c.check(
+        "the lock with a relative input",
+        written.contains("\"parent\": []"),
+        &written,
+    );
+
+    // flake.cc:lockFlake reads a pinned revision, not the working tree
+    let pinned = w("pinned");
+    let decl = |input: &str| {
+        format!("{{ inputs.x.url = \"path:{input}\"; outputs = {{ self, x }}: {{ v = x.v; }}; }}\n")
+    };
+    repo(Path::new(&pinned), &decl(&a));
+    let rev = stdout(&git(Path::new(&pinned), &["rev-parse", "HEAD"]));
+    write(Path::new(&format!("{pinned}/flake.nix")), &decl(&b));
+    git(Path::new(&pinned), &["add", "-A"]);
+    git_commit(Path::new(&pinned), "second", "2024-02-03T04:05:06Z");
+    t.top = pinned.clone();
+    let at_rev = format!("git+file://{pinned}?rev={}", rev.trim());
+    let lock_args = ["flake", "lock", at_rev.as_str()];
+    let r = format!("{at_rev}#v");
+    let eval_args = [&EVAL[..], &[&r]].concat();
+    t.refused("lock a pinned revision", &lock_args);
+    t.refused("evaluate a pinned revision", &eval_args);
+    t.fallback = true;
+    let locked = t.same_lock("lock a pinned revision with Nix", None, &lock_args);
+    t.c.check("the lock of the revision", locked.contains(&a), &locked);
+    let _ = fs::remove_file(t.lock_path());
+    git(Path::new(&pinned), &["reset", "-q"]);
+    let (real, ours) = (t.run(false, &eval_args), t.run(true, &eval_args));
+    t.c.check(
+        "evaluate a pinned revision with Nix",
+        real.status.success() && stdout(&real) == "a" && stdout(&ours) == "a",
+        format!("nix: {}\niets: {}", stderr(&real), stderr(&ours)),
+    );
+
+    // a Git working tree with changes is an input iets does not lock
+    let dirty = w("dirty");
+    repo(Path::new(&dirty), "{ outputs = { self }: { v = 1; }; }\n");
+    fs::write(format!("{dirty}/more"), "more\n").unwrap();
+    git(Path::new(&dirty), &["add", "-A"]);
+    t.top = w("uses-dirty");
+    write(
+        Path::new(&format!("{}/flake.nix", t.top)),
+        &format!("{{ inputs.d.url = \"git+file://{dirty}\"; outputs = {{ self, d }}: {{ }}; }}\n"),
+    );
+    t.fallback = false;
+    t.refused("update with a dirty input", &["flake", "update"]);
+    t.fallback = true;
+    t.same_lock(
+        "update with a dirty input with Nix",
+        None,
+        &["flake", "update"],
     );
 }

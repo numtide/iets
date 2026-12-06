@@ -17,7 +17,7 @@ use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::log;
@@ -50,9 +50,9 @@ type Asked = (Vec<String>, String, String);
 
 static ANSWERS: Mutex<Option<HashMap<Asked, Option<Login>>>> = Mutex::new(None);
 
-/// Held while a helper runs, so that two threads that want the same host
-/// start one helper and not two.
-static ASKING: Mutex<()> = Mutex::new(());
+/// One lock for each question, held while its helpers run: two threads
+/// that want the same host start one helper, and no other host waits.
+static ASKING: Mutex<Option<HashMap<Asked, Arc<Mutex<()>>>>> = Mutex::new(None);
 
 /// A password is asked for again this long before it expires, so that a
 /// request that starts now does not arrive with a dead token.
@@ -84,7 +84,12 @@ pub fn login(protocol: &str, host: &str) -> Option<Login> {
     if let Some(known) = known().filter(fresh) {
         return known;
     }
-    let _asking = ASKING.lock().unwrap();
+    let asking = {
+        let mut asking = ASKING.lock().unwrap();
+        let of_key = asking.get_or_insert_default().entry(key.clone());
+        of_key.or_default().clone()
+    };
+    let _asking = asking.lock().unwrap();
     let old = known();
     if let Some(known) = old.clone().filter(fresh) {
         return known;
@@ -97,12 +102,13 @@ pub fn login(protocol: &str, host: &str) -> Option<Login> {
             break;
         }
     }
-    // a renewal that gives nothing keeps the password that is still good
+    // a renewal that gives nothing keeps the password while it is good, and
+    // the old entry stays, so the next lookup asks again
     let alive = |l: &Login| l.expiry.is_some_and(|at| at > now());
     if answer.is_none()
-        && let Some(old) = old.flatten().filter(alive)
+        && let Some(old) = old.flatten()
     {
-        return Some(old);
+        return Some(old).filter(alive);
     }
     let mut answers = ANSWERS.lock().unwrap();
     answers.get_or_insert_default().insert(key, answer.clone());
@@ -283,7 +289,8 @@ fn answer(text: &str, now: u64) -> Option<Login> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
 
     use super::*;
     use crate::env::Env;
@@ -485,6 +492,65 @@ mod tests {
         let password = || login("https", "renew.example").map(|l| l.password);
         assert_eq!(password().as_deref(), Some("first"));
         assert_eq!(password().as_deref(), Some("first"));
+    }
+
+    /// A host that had a login is asked again after a renewal that gave
+    /// nothing, also when the old password is dead.
+    #[test]
+    fn a_host_that_had_a_login_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let once = dir.path().join("once");
+        let helper = format!(
+            "!f() {{ test -e {once} && echo password=back; touch {once}; }}; f",
+            once = once.display()
+        );
+        let session = with_helper(&helper);
+        let _entered = session.enter();
+        let dead = Login {
+            user: String::new(),
+            password: "dead".into(),
+            ready: None,
+            expiry: Some(1),
+        };
+        let key = (
+            vec![helper],
+            "https".to_string(),
+            "back.example".to_string(),
+        );
+        let mut answers = ANSWERS.lock().unwrap();
+        answers.get_or_insert_default().insert(key, Some(dead));
+        drop(answers);
+        let password = || login("https", "back.example").map(|l| l.password);
+        assert_eq!(password(), None);
+        assert_eq!(password().as_deref(), Some("back"));
+    }
+
+    /// A helper that is slow for one host does not hold up another host.
+    #[test]
+    fn a_slow_helper_blocks_only_its_own_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, seen) = (dir.path().join("started"), dir.path().join("seen"));
+        let helper = format!(
+            "!f() {{ if grep -qx host=slow.example; then touch {started}; i=0; \
+             while test $i -lt 50 && ! test -e {seen}; do sleep 0.1; i=$((i+1)); done; \
+             test -e {seen} && echo password=ok; else touch {seen}; fi; }}; f",
+            started = started.display(),
+            seen = seen.display()
+        );
+        let session = with_helper(&helper);
+        let slow = thread::spawn({
+            let session = session.clone();
+            move || {
+                let _entered = session.enter();
+                login("https", "slow.example").map(|l| l.password)
+            }
+        });
+        while !started.exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _entered = session.enter();
+        assert_eq!(login("https", "fast.example"), None);
+        assert_eq!(slow.join().unwrap().as_deref(), Some("ok"));
     }
 
     #[test]

@@ -290,6 +290,14 @@ The rules:
   want it at the same time. With `password_expiry_utc` in the
   answer, it asks again 60 seconds before that time, so a helper can hand
   out short-lived tokens for a long build.
+- A host for which the chain has no login is not asked again in the same
+  process. A host that had a login is: when the renewal gives nothing, the
+  old password stays in use until it expires, and each later request asks
+  the chain again.
+- A GitLab `access-tokens` entry that is not `PAT:` or `OAuth2:` gives a
+  header with a name of its own. A request of such an input also gets
+  the `Authorization` header of the helper, when the helper has a login for
+  the host.
 - A request keeps the header it started with. A download that waits to
   try again, and a `grpc://` call that is open for a long time, do not ask
   the helper again in between. `token-file` has the same limit.

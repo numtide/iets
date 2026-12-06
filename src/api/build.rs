@@ -3,7 +3,7 @@
 //! and the build are one object, and a root's output path is one lookup
 //! (docs/explanation/plumbing-and-porcelain.md).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
@@ -144,6 +144,48 @@ pub(crate) fn register(ev: &Evaluator, transport: &Transport, options: &Options)
         ..Style::detect()
     };
     Dispatch::open(transport, options, plan, Provenance::off(), style)?.upload_only(&roots)
+}
+
+/// Registers in the store of `transport` the sources among `paths` that this
+/// evaluation made, each after the sources its `toFile` text references. A
+/// path the evaluation does not know is left alone: a store has it already,
+/// or nothing does.
+pub(crate) fn register_sources(
+    ev: &Evaluator,
+    paths: &[StorePath],
+    transport: &Transport,
+    options: &Options,
+) -> Result<()> {
+    let origins = ev.known.origins();
+    let fetched = ev.known.all_fetched();
+    let mut sources: Vec<StorePath> = Vec::new();
+    let mut seen: HashSet<StorePath> = HashSet::new();
+    let mut stack: Vec<(StorePath, bool)> = paths.iter().map(|p| (p.clone(), false)).collect();
+    while let Some((p, done)) = stack.pop() {
+        if done {
+            sources.push(p);
+        } else if (origins.contains_key(&p) || fetched.contains_key(&p)) && seen.insert(p.clone()) {
+            let refs = origins.get(&p).and_then(|o| o.text_refs().cloned());
+            stack.push((p, true));
+            stack.extend(refs.into_iter().flatten().map(|r| (r, false)));
+        }
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let plan = Plan {
+        origins: (sources.iter())
+            .filter_map(|p| Some((p.clone(), origins.get(p)?.clone())))
+            .collect(),
+        sources: sources.clone(),
+        fetched,
+        ..Plan::default()
+    };
+    let style = Style {
+        quiet: true,
+        ..Style::detect()
+    };
+    Dispatch::open(transport, options, plan, Provenance::off(), style)?.upload_only(&sources)
 }
 
 /// [`plan()`] over a derivation table the caller holds: a cache hit, a rewritten

@@ -1,5 +1,5 @@
-//! nix-shell, nix develop and nix fmt in classic mode, against the
-//! real Nix, on the fake stdenv of `tests/e2e/pkgs/shell.nix`.
+//! nix-shell, nix develop, nix fmt and nix run in classic mode, against
+//! the real Nix, on the fake stdenv of `tests/e2e/pkgs/shell.nix`.
 #![cfg(unix)]
 
 mod e2e;
@@ -8,12 +8,13 @@ mod hermetic;
 #[cfg(target_os = "linux")]
 use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use e2e::classic::{Both, Checks, Farm, env_lines, link, show};
+use e2e::classic::{Both, Checks, Farm, env_lines, first_error, link, show};
 use e2e::{Store, ok, resolved, stderr, stdout};
 
 /// Both sides start this bash: nix-shell would evaluate `<nixpkgs>` for one.
@@ -442,5 +443,258 @@ fn nix_fmt() {
             && stderr(&nofmt.real).contains(&want)
             && !stderr(&nofmt.ours).contains("falling back"),
         show(&nofmt),
+    );
+}
+
+const RUN_FLAKE: &str = r#"{
+  outputs = { self }:
+    let
+      inherit (import ./config.nix) mkDerivation system shell;
+      prog = name: bin: code: mkDerivation {
+        inherit name;
+        buildCommand = ''
+          mkdir -p $out/bin
+          printf '#!%s\necho "%s:$0"\nfor a in "$@"; do echo "arg:$a"; done\nexit %s\n' \
+            ${shell} ${bin} ${toString code} > $out/bin/${bin}
+          chmod +x $out/bin/${bin}
+        '';
+      };
+      p = self.packages.${system};
+    in {
+      packages.${system} = {
+        default = prog "run-default-1.0" "run-default" 0;
+        main = prog "run-main-1.0" "other" 0 // { meta.mainProgram = "other"; };
+        pn = prog "zzz-1.0" "run-pn" 0 // { pname = "run-pn"; };
+        fail = prog "run-fail-2" "run-fail" 7;
+        both = prog "run-both" "run-both" 0;
+        none = prog "run-none" "elsewhere" 0;
+        env = mkDerivation {
+          name = "run-env";
+          buildCommand = ''
+            mkdir -p $out/bin
+            printf '#!%s\necho "A=''${A-unset} KEEP=''${KEEP-unset} HOME=''${HOME-unset}"\n' \
+              ${shell} > $out/bin/run-env
+            chmod +x $out/bin/run-env
+          '';
+        };
+      };
+      apps.${system} = {
+        hello = { type = "app"; program = "${p.default}/bin/run-default"; };
+        both = { type = "app"; program = "${p.main}/bin/other"; };
+        script = { type = "app"; program = toString ./script.sh; };
+        copied = { type = "app"; program = "${./script.sh}"; };
+        outside = { type = "app"; program = "/bin/sh"; };
+        drv = p.default;
+        untyped = { program = "${p.default}/bin/run-default"; };
+        noprogram = { type = "app"; };
+      };
+    };
+}
+"#;
+
+/// An app, a package by `meta.mainProgram`, by `pname` and by its name, the
+/// arguments, the exit status and the environment flags, as Nix runs them.
+#[test]
+fn nix_run() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let mut c = Checks::default();
+    let dir = s.dir().join("runflake");
+    fs::create_dir(&dir).unwrap();
+    for n in ["config.nix", "env.nix"] {
+        fs::copy(s.pkgs().join(n), dir.join(n)).unwrap();
+    }
+    s.write("runflake/flake.nix", RUN_FLAKE);
+    s.write(
+        "runflake/flake.lock",
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+    );
+    let script = s.write("runflake/script.sh", "#!@SHELL@\necho \"script:$1\"\n");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    s.write(
+        "runflake/tools.nix",
+        r#"let inherit (import ./config.nix) mkDerivation shell; in {
+  tool = mkDerivation {
+    name = "run-file-3";
+    buildCommand = ''
+      mkdir -p $out/bin
+      printf '#!%s\necho "file:$1"\n' ${shell} > $out/bin/run-file
+      chmod +x $out/bin/run-file
+    '';
+  };
+}
+"#,
+    );
+    let cache = s.dir().join("runcache");
+    let both = |a: &[&str]| {
+        f.both_with("nix", a, |c| {
+            c.env("IETS_CACHE_DIR", &cache)
+                .env("KEEP", "yes")
+                .current_dir(&dir);
+        })
+    };
+    let mut ran = |label: &str, a: &[&str], code: i32, want: &str| {
+        let b = both(a);
+        c.same(label, &b);
+        c.check(
+            &format!("{label}: the program ran"),
+            b.ours.status.code() == Some(code)
+                && stdout(&b.ours).contains(want)
+                && !stderr(&b.ours).contains("falling back"),
+            show(&b),
+        );
+    };
+    ran("nix run", &["run"], 0, "run-default:");
+    ran("nix run .#main", &["run", ".#main"], 0, "other:");
+    ran("nix run .#pn", &["run", ".#pn"], 0, "run-pn:");
+    ran("nix run: an app", &["run", ".#hello"], 0, "run-default:");
+    ran(
+        "nix run: apps before packages",
+        &["run", ".#both"],
+        0,
+        "other:",
+    );
+    ran(
+        "nix run: arguments",
+        &["run", ".#hello", "a", "--", "b c", "--flag", "--"],
+        0,
+        "arg:a\narg:b c\narg:--flag\narg:--",
+    );
+    ran(
+        "nix run: the installable after --",
+        &["run", "--", ".#hello", "--version"],
+        0,
+        "arg:--version",
+    );
+    ran(
+        "nix run: the exit status",
+        &["run", ".#fail"],
+        7,
+        "run-fail:",
+    );
+    ran(
+        "nix run: a program in the flake's tree",
+        &["run", ".#script", "x"],
+        0,
+        "script:x",
+    );
+    ran(
+        "nix run: a program that is a copied file",
+        &["run", ".#copied", "y"],
+        0,
+        "script:y",
+    );
+    ran(
+        "nix run --file",
+        &["run", "-f", "./tools.nix", "tool", "--", "z"],
+        0,
+        "file:z",
+    );
+    let home = format!("HOME={}", s.dir().display());
+    ran(
+        "nix run --set-env-var --unset-env-var",
+        &["run", "-s", "A", "1", "-u", "HOME", ".#env"],
+        0,
+        "A=1 KEEP=yes HOME=unset",
+    );
+    ran(
+        "nix run --ignore-env --keep-env-var",
+        &["run", "-i", "-k", "KEEP", ".#env"],
+        0,
+        "A=unset KEEP=yes HOME=unset",
+    );
+    ran("nix run: the environment", &["run", ".#env"], 0, &home);
+
+    // an entry starts the program again without the daemon
+    let hit = f
+        .ours("nix")
+        .env("IETS_CACHE_DIR", &cache)
+        .env("NIX_DAEMON_SOCKET_PATH", s.dir().join("no-socket"))
+        .current_dir(&dir)
+        .args(["run", ".#hello", "again"])
+        .output()
+        .unwrap();
+    c.check(
+        "nix run: a cache hit needs no daemon",
+        hit.status.success() && stdout(&hit).contains("arg:again"),
+        stderr(&hit),
+    );
+
+    let system = e2e::system();
+    for (what, want) in [
+        (
+            ".#nope",
+            format!(
+                "does not provide attribute 'apps.{system}.nope', 'packages.{system}.nope', \
+                 'legacyPackages.{system}.nope' or 'nope'"
+            ),
+        ),
+        (
+            ".#drv",
+            format!("error: attribute 'apps.{system}.drv' should have type 'app'"),
+        ),
+        (
+            ".#untyped",
+            format!("error: attribute 'apps.{system}.untyped.type' does not exist"),
+        ),
+        (
+            ".#noprogram",
+            format!("error: attribute 'apps.{system}.noprogram.program' does not exist"),
+        ),
+        (
+            ".#outside",
+            "error: app program '/bin/sh' is not in the Nix store".to_string(),
+        ),
+        (
+            ".#none",
+            "/bin/run-none': No such file or directory".to_string(),
+        ),
+    ] {
+        let b = both(&["run", what]);
+        c.same(&format!("nix run {what}"), &b);
+        let (ours, real) = (first_error(&stderr(&b.ours)), first_error(&stderr(&b.real)));
+        c.check(
+            &format!("nix run {what}: the error of Nix"),
+            ours.contains(&want)
+                && real.contains(&want)
+                && b.ours.status.code() == Some(1)
+                && !stderr(&b.ours).contains("falling back"),
+            show(&b),
+        );
+    }
+
+    // the native command is the same one
+    let native = |a: &[&str]| {
+        s.iets()
+            .env("IETS_CACHE_DIR", &cache)
+            .current_dir(&dir)
+            .arg("run")
+            .args(a)
+            .output()
+            .unwrap()
+    };
+    let o = native(&[".#hello", "--", "--help"]);
+    c.check(
+        "iets run passes what follows -- to the program",
+        o.status.success() && stdout(&o).contains("arg:--help"),
+        stderr(&o),
+    );
+    let o = native(&[".#fail"]);
+    c.check(
+        "iets run exits with the status of the program",
+        o.status.code() == Some(7),
+        stderr(&o),
+    );
+    let o = native(&[".#nope"]);
+    c.check(
+        "iets run names the missing attribute",
+        o.status.code() == Some(1) && stderr(&o).contains(&format!("'apps.{system}.nope'")),
+        stderr(&o),
+    );
+    let o = native(&[".#hello", "--version"]);
+    c.check(
+        "iets run refuses a flag it does not have",
+        o.status.code() == Some(2) && stderr(&o).contains("'--version' is not implemented"),
+        stderr(&o),
     );
 }

@@ -7,8 +7,9 @@ use std::str::from_utf8;
 
 use crate::api::build::Root;
 use crate::builtins::strings::parse_drv_name_bytes;
+use crate::cachefs;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
-use crate::runtime::{self, AttrsObj, Cell, Ctx, Word};
+use crate::runtime::{self, AttrsObj, Cell, Ctx, Value, Word};
 use crate::store::path::StorePath;
 
 use super::{Input, abs_path, auto_args, cwd, flake, flake_ref};
@@ -23,6 +24,8 @@ pub enum Prefixes {
     DevShell,
     /// `nix search`: the package sets, not one package.
     PackageSet,
+    /// `nix run`: an app first, then a package (run.cc).
+    App,
 }
 
 impl Prefixes {
@@ -31,6 +34,7 @@ impl Prefixes {
             "package" => Some(Prefixes::Package),
             "dev-shell" => Some(Prefixes::DevShell),
             "package-set" => Some(Prefixes::PackageSet),
+            "app" => Some(Prefixes::App),
             _ => None,
         }
     }
@@ -72,11 +76,19 @@ pub fn attr_paths(p: Prefixes, fragment: &str, system: &str) -> Vec<String> {
                 format!("packages.{system}"),
                 format!("legacyPackages.{system}"),
             ],
+            Prefixes::App => vec![
+                format!("apps.{system}.default"),
+                format!("defaultApp.{system}"),
+                format!("packages.{system}.default"),
+                format!("defaultPackage.{system}"),
+            ],
         };
     }
     let mut v = Vec::new();
-    if p == Prefixes::DevShell {
-        v.push(format!("devShells.{system}.{fragment}"));
+    match p {
+        Prefixes::DevShell => v.push(format!("devShells.{system}.{fragment}")),
+        Prefixes::App => v.push(format!("apps.{system}.{fragment}")),
+        Prefixes::Package | Prefixes::PackageSet => {}
     }
     v.push(format!("packages.{system}.{fragment}"));
     v.push(format!("legacyPackages.{system}.{fragment}"));
@@ -174,8 +186,10 @@ fn complete_fragment(
     let system = ev.current_system();
     let mut prefixes = Vec::new();
     if lead.is_empty() {
-        if p == Prefixes::DevShell {
-            prefixes.push(format!("devShells.{system}."));
+        match p {
+            Prefixes::DevShell => prefixes.push(format!("devShells.{system}.")),
+            Prefixes::App => prefixes.push(format!("apps.{system}.")),
+            Prefixes::Package | Prefixes::PackageSet => {}
         }
         prefixes.push(format!("packages.{system}."));
         prefixes.push(format!("legacyPackages.{system}."));
@@ -646,6 +660,131 @@ pub fn to_app(ev: &mut Evaluator, v: Word, attr_path: &str) -> EvalResult<App> {
     })
 }
 
+/// What `nix run` runs: the program, and what its string context names,
+/// which is realised first.
+pub struct Program {
+    /// The derivation outputs to build.
+    pub roots: Vec<Root>,
+    /// The store paths that are not outputs: a copied file, a flake's tree.
+    /// `build::register_sources` puts them in the store.
+    pub sources: Vec<StorePath>,
+    pub program: String,
+}
+
+/// app.cc:InstallableValue::toApp. `path` is the attribute path the value was
+/// found at: under `apps` or `defaultApp` it must be an app, anywhere else a
+/// derivation. The errors are those of eval-cache.cc's `getAttr` and
+/// `getStringWithContext`. An app whose `program` has every output of a
+/// `.drv` in its context is left to Nix.
+pub fn to_program(ev: &mut Evaluator, v: Word, path: &[String]) -> EvalResult<Program> {
+    let at = path.join(".");
+    let sub = |name: &str| match at.is_empty() {
+        true => name.to_string(),
+        false => format!("{at}.{name}"),
+    };
+    let missing = |name: &str| {
+        Error::boxed(
+            ErrorKind::MissingAttr,
+            format!("attribute '{}' does not exist", sub(name)),
+            Pos::NONE,
+        )
+    };
+    let not_a_string = |name: &str, w: Word| {
+        Error::boxed(
+            ErrorKind::Type,
+            format!(
+                "'{}' is not a string but {}",
+                sub(name),
+                w.value_type().name()
+            ),
+            Pos::NONE,
+        )
+    };
+    let v = ev.force(v)?;
+    let Some(a) = v.as_attrs().and_then(|a| a.get(ev.s.type_)) else {
+        return Err(missing("type"));
+    };
+    let t = ev.force(a.cell.get())?;
+    let Some(ty) = t.as_string() else {
+        return Err(not_a_string("type", t));
+    };
+    let expected: &[u8] = match path.first().map(String::as_str) {
+        Some("apps" | "defaultApp") => b"app",
+        _ => b"derivation",
+    };
+    if ty.bytes != expected {
+        return Err(Error::boxed(
+            ErrorKind::Eval,
+            format!(
+                "attribute '{at}' should have type '{}'",
+                String::from_utf8_lossy(expected)
+            ),
+            Pos::NONE,
+        ));
+    }
+    if expected == b"derivation" {
+        let app = to_app(ev, v, &at)?;
+        return Ok(Program {
+            roots: vec![Root {
+                drv: app.drv,
+                output: app.output,
+            }],
+            sources: Vec::new(),
+            program: app.program,
+        });
+    }
+    let program_sym = ev.sym(b"program");
+    let Some(p) = v.as_attrs().and_then(|a| a.get(program_sym)) else {
+        return Err(missing("program"));
+    };
+    let p = ev.force(p.cell.get())?;
+    let (bytes, ctx): (&[u8], &[Ctx]) = match p.view() {
+        Value::String(s) => (s.bytes, s.ctx),
+        Value::Path(p) => (p.path, &[]),
+        _ => return Err(not_a_string("program", p)),
+    };
+    let unsupported = |what: &str| {
+        Error::boxed(
+            ErrorKind::Unsupported,
+            format!("the program of the app '{at}' has {what} in its string context"),
+            Pos::NONE,
+        )
+    };
+    let program = String::from_utf8_lossy(bytes).into_owned();
+    let (mut roots, mut sources) = (Vec::new(), Vec::new());
+    for c in ctx {
+        match c {
+            Ctx::Built { drv, output } => {
+                let (layers, root) = runtime::split_built(drv);
+                if !layers.is_empty() {
+                    return Err(unsupported("the output of a dynamic derivation"));
+                }
+                roots.push(Root {
+                    drv: parse_drv(root)?,
+                    output: String::from_utf8_lossy(output).into_owned(),
+                });
+            }
+            Ctx::DrvDeep(_) => return Err(unsupported("every output of a derivation")),
+            Ctx::Opaque(p) => sources.push(parse_drv(p)?),
+            Ctx::Impure(_) => {}
+        }
+    }
+    // eval-cache.cc:getStringWithContext gives a path the context of the
+    // tree it is in; `toString ./x` in a flake has none and Nix runs it too,
+    // because its flake trees are in the store. Here a tree is in memory.
+    if roots.is_empty()
+        && sources.is_empty()
+        && let Some(held) = cachefs::output_of_program(&program)
+    {
+        sources.push(parse_drv(held.as_bytes())?);
+    }
+    Ok(Program {
+        roots,
+        sources,
+        program,
+    })
+}
+
 fn drv_pname(s: &str) -> &str {
     let (pname, _) = parse_drv_name_bytes(s.as_bytes());
     &s[..pname.len()]
@@ -848,7 +987,30 @@ mod tests {
             attr_paths(Prefixes::PackageSet, "sub", "s"),
             ["packages.s.sub", "legacyPackages.s.sub", "sub"]
         );
-        for p in [Prefixes::Package, Prefixes::DevShell, Prefixes::PackageSet] {
+        assert_eq!(
+            attr_paths(Prefixes::App, "", "s"),
+            [
+                "apps.s.default",
+                "defaultApp.s",
+                "packages.s.default",
+                "defaultPackage.s"
+            ]
+        );
+        assert_eq!(
+            attr_paths(Prefixes::App, "hello", "s"),
+            [
+                "apps.s.hello",
+                "packages.s.hello",
+                "legacyPackages.s.hello",
+                "hello"
+            ]
+        );
+        for p in [
+            Prefixes::Package,
+            Prefixes::DevShell,
+            Prefixes::PackageSet,
+            Prefixes::App,
+        ] {
             assert_eq!(attr_paths(p, ".a.b", "s"), ["a.b"]);
         }
         assert_eq!(

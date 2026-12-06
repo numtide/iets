@@ -158,6 +158,10 @@ pub fn complete(words: &[String]) -> (Candidates, u8) {
         _ => {}
     }
 
+    // what follows `--` is the program's, and the shell knows files
+    if cmd == "run" && rest.iter().any(|w| w == "--") {
+        return (vec![], DEFAULT);
+    }
     let table = help::flag_table(cmd);
     if let Some((f, n)) = pending(&table, before) {
         if matches!(f.name, "-A" | "--attr") {
@@ -223,6 +227,7 @@ fn fragment_prefixes(cmd: &str) -> Option<Prefixes> {
         "build" | "eval" => Some(Prefixes::Package),
         "print-dev-env" => Some(Prefixes::DevShell),
         "search" => Some(Prefixes::PackageSet),
+        "run" => Some(Prefixes::App),
         _ => None,
     }
 }
@@ -304,6 +309,13 @@ mod tests {
         assert_eq!(run(&["eval", ""]), (vec![], DEFAULT));
         assert_eq!(run(&["nix-build", ""]), (vec![], DEFAULT));
         assert_eq!(run(&["bogus", ""]), (vec![], NO_FILES));
+    }
+
+    #[test]
+    fn run_completes_its_flags_and_leaves_the_programs_alone() {
+        assert_eq!(run(&["run", "--ignore"]).0, ["--ignore-env"]);
+        assert_eq!(run(&["run", "-s", "NAME", ""]), (vec![], NO_FILES));
+        assert_eq!(run(&["run", ".#a", "--", "--he"]), (vec![], DEFAULT));
     }
 
     #[test]

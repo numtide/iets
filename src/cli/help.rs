@@ -13,6 +13,7 @@ A Nix evaluator, and a client that builds what it evaluates.
 commands:
   eval           evaluate an expression or a file and print the value
   build          evaluate to derivations, one or a set of them, and build them
+  run            build an app or a package and run it, like 'nix run'
   search         find packages by regex, like 'nix search'
   diff           print what differs between two derivations
   eval-jobs      print a jobset's derivations as JSON lines (nix-eval-jobs)
@@ -98,6 +99,28 @@ derivations is built whole, each member to its own verdict: 'iets build
   -o, --out-link PATH   bring the outputs into the local store and link
                         them at PATH, PATH-1, ... (GC roots)
   --source SP=LOCAL     with DRV: the local tree of the input source SP
+";
+
+const RUN: &str = "\
+usage: iets run [FLAGS] [INSTALLABLE] [-- ARGS...]
+
+Build the app or the package that INSTALLABLE names (default: .), and run
+its program with ARGS, like 'nix run' ('iets help commands'). INSTALLABLE
+is a flake reference, or an attribute path with --file or --expr. Put --
+before an argument of the program that starts with a dash.
+
+  -i, --ignore-env      clear the environment, except for --keep-env-var
+  -k, --keep-env-var NAME  keep the variable NAME with --ignore-env
+  -s, --set-env-var NAME VALUE  set the variable NAME to VALUE
+  -u, --unset-env-var NAME  remove the variable NAME
+  -L, --print-build-logs  show the logs of the builds
+  -f, --file FILE, --expr EXPR  take the program from a file or an expression
+  --arg N EXPR, --argstr N STR  call a top-level function with N = EXPR/\"STR\"
+  -I, --include P=PATH  make <P> resolve to PATH
+  --impure, --pure-eval  turn pure evaluation off or on
+  --option NAME VALUE   set a Nix setting
+  --log-format F        internal-json: stderr as Nix JSON records
+  --show-trace          put the trace in the JSON error records too
 ";
 
 const SEARCH: &str = "\
@@ -248,7 +271,7 @@ prints one 'CANDIDATE<TAB>DESCRIPTION' per line and then ':N', where N
 says what the shell adds: 0 files too, 4 nothing.
 ";
 
-pub const COMMANDS: &str = "eval build search diff eval-jobs print-dev-env prefetch plumbing lint parse \
+pub const COMMANDS: &str = "eval build run search diff eval-jobs print-dev-env prefetch plumbing lint parse \
      cache completion";
 
 /// The native command being parsed, "iets" before the command word; unset
@@ -266,6 +289,7 @@ fn parts(cmd: Option<&str>) -> Option<[&'static str; 2]> {
     Some(match cmd? {
         "eval" => [EVAL, INPUT],
         "build" => [BUILD, INPUT],
+        "run" => [RUN, ""],
         "search" => [SEARCH, ""],
         "diff" => [DIFF, ""],
         "eval-jobs" => [EVAL_JOBS, ""],

@@ -1,7 +1,7 @@
 //! `nix` (src/nix): the subcommands iets implements — `eval`, `build`,
-//! `derivation show`, `print-dev-env`, `develop`, `search`, `fmt` and `flake
-//! prefetch-inputs` — with the same exec fallback as the rest of classic mode
-//! for everything else.
+//! `derivation show`, `print-dev-env`, `develop`, `search`, `fmt`, `run` and
+//! `flake prefetch-inputs` — with the same exec fallback as the rest of
+//! classic mode for everything else.
 //! See `docs/reference/classic.md`.
 
 use std::iter;
@@ -11,7 +11,7 @@ use std::thread;
 
 use super::{
     Argv, Common, building, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt,
-    local, lookup_file_arg, settings, shell_settings, store_given,
+    local, lookup_file_arg, run, settings, shell_settings, store_given,
 };
 use crate::api::build::{self, Dispatch, Root};
 use crate::api::{self, flake, installable};
@@ -91,6 +91,7 @@ pub fn main(argv: &[String]) -> i32 {
         "print-dev-env" => dev_env_main(argv, &rest),
         "develop" => develop::main(argv, &rest),
         "fmt" => fmt::main(argv, &rest),
+        "run" => run::main(argv, &rest),
         "search" => search::classic_main(argv, &rest),
         "derivation" if rest.get(k).is_some_and(|s| s == "show") => {
             rest.remove(k);
@@ -194,6 +195,11 @@ impl Nix {
         let mut a = Argv { all: argv, i: 0 };
         while a.i < argv.len() {
             let s = argv[a.i].clone();
+            // args.cc:Args::parse: what follows the first `--` is positional
+            if s == "--" {
+                self.installables.extend_from_slice(&argv[a.i + 1..]);
+                break;
+            }
             if !own(self, &mut a, &s)? {
                 match s.as_str() {
                     "--expr" => self.expr = Some(a.value(&s)?),
@@ -470,17 +476,55 @@ fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
 /// The value one installable names: an attribute of the `--expr`/`--file`
 /// value, or a flake output attribute.
 pub(super) fn resolve(ev: &mut Evaluator, n: &Nix, what: &str, cwd: &[u8]) -> EvalResult<Word> {
+    Ok(find(ev, n, what, cwd, installable::Prefixes::Package)?.value)
+}
+
+/// `nix run`: the program of the one installable, and the closure to upload.
+/// installable-value.cc:getCursors auto-calls an `--expr`/`--file` value;
+/// a flake output is taken as it is. The sources the program is in go to the
+/// local store here, where it runs: only the evaluator has them.
+pub(super) fn program(
+    ev: &mut Evaluator,
+    n: &Nix,
+    options: &Options,
+) -> error::Result<(installable::Program, Box<Plan>)> {
+    let cwd = cwd();
+    let what = n.installables.first().map_or(".", String::as_str);
+    let mut found = find(ev, n, what, &cwd, installable::Prefixes::App)?;
+    if n.expr.is_some() || n.file.is_some() {
+        let args = auto_args(ev, &n.c.flags.args, &cwd)?;
+        found.value = ev.auto_call(found.value, args)?;
+    }
+    let p = installable::to_program(ev, found.value, &found.path)?;
+    build::register_sources(ev, &p.sources, &local(), options)?;
+    let plan = build::plan(ev, &Root::paths(&p.roots))?;
+    Ok((p, Box::new(plan)))
+}
+
+/// [`resolve`] with the attribute path the value was found at, which is
+/// empty for an `--expr`/`--file` value (its cursor is a root of its own).
+fn find(
+    ev: &mut Evaluator,
+    n: &Nix,
+    what: &str,
+    cwd: &[u8],
+    prefixes: installable::Prefixes,
+) -> EvalResult<installable::Found> {
     let args = auto_args(ev, &n.c.flags.args, cwd)?;
+    let rootless = |value| installable::Found {
+        value,
+        path: Vec::new(),
+    };
     // installable-attr-path.cc:parse: `.` is the whole value.
     let attr = if what == "." { "" } else { what };
     if let Some(e) = &n.expr {
         let root = ev.eval_string(e, cwd)?;
-        return installable::find_along_attr_path(ev, root, attr, args);
+        return installable::find_along_attr_path(ev, root, attr, args).map(rootless);
     }
     if let Some(f) = &n.file {
         let p = lookup_file_arg(ev, f, cwd)?;
         let root = ev.eval_file(&p, Pos::NONE)?;
-        return installable::find_along_attr_path(ev, root, attr, args);
+        return installable::find_along_attr_path(ev, root, attr, args).map(rootless);
     }
     if what.contains('^') || ev.is_store_path_text(what.as_bytes()) {
         return Err(Error::boxed(
@@ -497,11 +541,11 @@ pub(super) fn resolve(ev: &mut Evaluator, n: &Nix, what: &str, cwd: &[u8]) -> Ev
         ev,
         outputs,
         loc,
-        installable::Prefixes::Package,
+        prefixes,
         fragment,
         installable::Want::First,
     )?;
-    Ok(found.remove(0).value)
+    Ok(found.remove(0))
 }
 
 /// The targets as a cache entry's roots, one per installable. The outputs

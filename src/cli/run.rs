@@ -152,9 +152,14 @@ fn command(argv: Vec<String>, classic: Option<String>) -> i32 {
         help::unknown_command(cmd)
     };
     help::set_command(name);
+    // what follows `--` belongs to the program `iets run` starts
+    let own = match rest.iter().position(|a| a == "--") {
+        Some(i) if name == "run" => &rest[..i],
+        _ => &rest[..],
+    };
     // these read flags in order, so `--help` may be a flag's value
     if !matches!(name, "eval" | "diff" | "eval-jobs")
-        && rest.iter().any(|a| a == "--help" || a == "-h")
+        && own.iter().any(|a| a == "--help" || a == "-h")
     {
         help::help(Some(name))
     }
@@ -177,6 +182,7 @@ fn command(argv: Vec<String>, classic: Option<String>) -> i32 {
         },
         _ => on_big_stack(move || match name {
             "build" => cli::build::cmd_build(&rest),
+            "run" => cli::classic::run::cmd_run(&rest),
             "diff" => cli::diff::cmd_diff(&rest),
             "eval-jobs" => cli::jobs::cmd_eval_jobs(&rest),
             "print-dev-env" => cli::devenv::cmd_print_dev_env(&rest),

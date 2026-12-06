@@ -120,7 +120,11 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
         Outcome::Ok(r) => r,
     };
     let Resolved { app, plan } = r;
-    match realise(&app, *plan, &transport, &options) {
+    let roots = [Root {
+        drv: app.drv.clone(),
+        output: app.output.clone(),
+    }];
+    match realise(&roots, *plan, &transport, &options, true) {
         Ok(0) => {
             keep(link.as_deref(), &app.out_path);
             exec(&app.program, &f.args, &fr.dir)
@@ -201,29 +205,29 @@ fn resolve(ev: &mut Evaluator, fr: &FlakeRef, attr: &str) -> error::Result<Resol
     })
 }
 
-/// Builds the formatter and brings its closure to the local store, because the
-/// formatter runs here whatever the builder is (docs/reference/classic.md).
-/// `keep` roots what this leaves behind.
-fn realise(
-    app: &installable::App,
+/// Builds `roots` and brings their closures to the local store, because the
+/// program runs here whatever the builder is (docs/reference/classic.md).
+/// The exit code is that of the build; nothing roots what this leaves behind.
+pub(super) fn realise(
+    roots: &[Root],
     plan: Plan,
     transport: &Transport,
     options: &Options,
+    quiet: bool,
 ) -> error::Result<i32> {
-    let roots = vec![Root {
-        drv: app.drv.clone(),
-        output: app.output.clone(),
-    }];
     let style = Style {
-        quiet: true,
+        quiet,
         ..Style::detect()
     };
     let mut d = Dispatch::open(transport, options, plan, Provenance::off(), style)?;
-    d.realise(&roots, &|p| p.name().to_string())?;
+    let built = d.realise(roots, &|p| p.name().to_string())?;
     if d.d.exit != 0 {
         return Ok(1);
     }
-    d.d.out_links(&[(app.out_path.clone(), None)])?;
+    let here: Vec<_> = (built.paths(roots)?.into_iter())
+        .map(|p| (p, None))
+        .collect();
+    d.d.out_links(&here)?;
     Ok(0)
 }
 

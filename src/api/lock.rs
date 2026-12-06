@@ -87,8 +87,8 @@ pub fn lock_flake(
         .map_err(|_| "the locker panicked".to_string())?
 }
 
-/// [`locker::write`]: the lock goes to `target` when it differs from what
-/// is there.
+/// Writes the lock to `target` when it differs from what is there, and
+/// says whether it wrote.
 pub fn write(target: &Path, lock: &[u8], in_git: bool) -> io::Result<bool> {
     locker::write(target, lock, in_git)
 }

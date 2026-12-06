@@ -447,8 +447,10 @@ fn load_flake_tree(
                 && !(top && ev.flake_lock.no_update)
                 && e.kind == ErrorKind::Unsupported =>
         {
+            // still unsupported: the locker does not lock every input Nix
+            // locks, and classic mode then falls back
             let bytes = relock(ev, fr, &lock_bytes).map_err(|why| {
-                EvalError::boxed(ErrorKind::Eval, format!("{} ({why})", e.msg), pos)
+                EvalError::boxed(ErrorKind::Unsupported, format!("{} ({why})", e.msg), pos)
             })?;
             // the evaluation goes on with the tree it has: in the run that
             // writes the lock, the `self` of Nix is the tree without it

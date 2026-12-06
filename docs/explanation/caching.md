@@ -76,9 +76,9 @@ anything. A name replaced by a symbolic link, a FIFO or a huge sparse file is a 
 **Nothing in an entry names a program.** An observation of a working tree
 holds which query of which SCM was asked, and the validator builds the
 command line from its own table, so an entry cannot start a program of its
-own choosing. `nix fmt` is the one command that runs what an entry
-remembered, and it runs it only when the entry names a file inside a store
-path of the store directory.
+own choosing. `nix fmt` and `nix run` are the commands that run what an
+entry remembered, and they run it only when the entry names a file inside
+a store path of the store directory.
 
 **Nothing in an entry is plain text that doesn't have to be.** An environment
 variable is stored as a hash keyed with the cache's own secret. Directories
@@ -286,7 +286,7 @@ that produced a different byte count from its reported size.
 An entry is one file in a directory named by the key: a header with a
 checksum, then parts. `readset` holds the observations. `result` holds what a
 hit replays: the stdout bytes for `eval`, the root derivation paths for
-`build`, a store path or two for `nix develop` and `nix fmt`. A `build` entry
+`build`, a store path or two for `nix develop`, `nix fmt` and `nix run`. A `build` entry
 adds `drvs` and `sources`, so a hit can still upload the closure, and
 `warnings` holds the lint warnings a hit replays. An `eval` with multiple
 `-A` selections also records each stdout write boundary, including empty

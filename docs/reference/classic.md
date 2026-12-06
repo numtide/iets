@@ -32,6 +32,9 @@ Some things stay local whatever `builder` says:
   not the local daemon, iets copies the outputs' closure back to your local
   store before it makes `result`. So the link names a path your machine
   has, and the link is a GC root.
+- `nix run` builds on the builder too, and the program runs on your
+  machine. iets copies the closure of the program back first, and makes no
+  link.
 - `nix-shell`, `nix develop` and `nix print-dev-env` ignore `builder`. The
   shell runs on your machine, so the local daemon builds or substitutes its
   inputs. `--store` still wins.
@@ -313,7 +316,7 @@ This is `iets print-dev-env` (`docs/reference/commands.md`).
 Flags: `-c`/`--command CMD ARGS...` (it takes every argument after it, like
 Nix), `-i`/`--ignore-env`/`--ignore-environment`,
 `-k`/`--keep`/`--keep-env-var NAME`, `-u`/`--unset`/`--unset-env-var NAME`,
-and the global flags.
+`-s`/`--set-env-var NAME VALUE`, and the global flags.
 
 The environment is the one `nix print-dev-env` prints, so the shell's
 `-env` derivation is built through the daemon. Then iets adds what Nix adds:
@@ -326,9 +329,10 @@ also links it in its roots store, so the shell survives a garbage
 collection between two runs. `shell-gc-root = false` turns this off
 (`docs/explanation/caching.md`).
 
-`--ignore-env` clears the environment except the `--keep` names, and
-`--unset` removes names. `NIX_GCROOT` and `SHELL` are set after that, so
-they always survive.
+`--ignore-env` clears the environment except the `--keep` names,
+`--set-env-var` sets a variable, and `--unset` removes names, in that order
+(`src/libcmd/command.cc`, `MixEnvironment::setEnviron`). `NIX_GCROOT` and
+`SHELL` are set after that, so they always survive.
 
 The attribute paths it tries are those of `iets print-dev-env`
 (`docs/reference/commands.md`).
@@ -368,6 +372,69 @@ at content.
 Falls back on: `--json`, `nix formatter build`, `nix formatter run`, a
 working directory with no `flake.nix`, and any other flag.
 
+#### `nix run [INSTALLABLE] [ARG...]`
+
+Default `.`. It builds the app or the package that the installable names,
+and then becomes its program (`src/nix/run.cc`). `iets run` is the same
+command (`docs/reference/commands.md`).
+
+Flags: `-i`/`--ignore-env`/`--ignore-environment`,
+`-k`/`--keep`/`--keep-env-var NAME`, `-s`/`--set-env-var NAME VALUE`,
+`-u`/`--unset`/`--unset-env-var NAME`, `-L`/`--print-build-logs`,
+`-f`/`--file`, `--expr`, and the global flags. In `nix run`, `-k` is
+`--keep-env-var` and not `--keep-going`, as in Nix.
+
+The first argument that is not a flag is the installable. The others go to
+the program. The first `--` ends the flags of `nix`: put it before an
+argument of the program that starts with a dash. The installable can come
+after it (`nix run -- .#app --version`), as in Nix (`src/nix/run.md`).
+
+For a flake, iets tries these attribute paths, in order (`src/nix/run.cc`,
+`getDefaultFlakeAttrPaths` and `getDefaultFlakeAttrPathPrefixes`):
+
+| fragment | candidates, in order |
+|---|---|
+| none | `apps.<system>.default`, `defaultApp.<system>`, `packages.<system>.default`, `defaultPackage.<system>` |
+| `.foo` | `foo` |
+| `foo` | `apps.<system>.foo`, `packages.<system>.foo`, `legacyPackages.<system>.foo`, `foo` |
+
+What it runs depends on where it found the value (`src/nix/app.cc`,
+`InstallableValue::toApp`):
+
+- Under `apps` or `defaultApp`, the value must have `type = "app"`. The
+  program is its `program` string. iets builds every derivation output in
+  the string context of `program` first. It copies a file or a flake tree
+  that the context names to the local store.
+- Anywhere else, and with `-f` or `--expr`, the value must be a derivation.
+  The program is `<outPath>/bin/<main>`. `main` is `meta.mainProgram`, else
+  `pname`, else `name` without its version. iets builds the output that
+  `outputName` names.
+
+The program must be in the store, or you get Nix's
+`app program '…' is not in the Nix store`. `argv[0]` is the path of the
+program. The exit status is that of the program, because iets becomes it.
+A build failure and an evaluation error give exit code 1, and so does a
+program that cannot start (`unable to execute '…'`).
+
+The environment flags do what they do in Nix (`src/libcmd/command.cc`,
+`MixEnvironment`): `--ignore-env` clears the environment except the
+`--keep-env-var` names, then `--set-env-var` sets variables, then
+`--unset-env-var` removes them.
+
+Nothing roots what `nix run` builds, as in Nix.
+
+Falls back on:
+
+- an app whose `program` has a whole derivation in its string context
+  (`builtins.addDrvOutputDependencies`), or the output of a dynamic
+  derivation;
+- `--store` with a store that is not the local daemon. Nix refuses to run a
+  program from such a store;
+- a combination of the environment flags that Nix refuses, such as
+  `--keep-env-var` without `--ignore-env`. Nix prints the usage error;
+- a flake reference that is not local, such as `nixpkgs#hello`;
+- any other flag, and `--help` and `--version` before the `--`.
+
 #### `nix flake prefetch-inputs [FLAKEREF]`
 
 Default `.`, with the global flags. It fetches every locked input that the
@@ -398,8 +465,8 @@ local, and any other flag.
   `nix derivation show`;
 - `--arg`/`--argstr` with a flake (Nix refuses that);
 - every `nix flake …` command except `prefetch-inputs`;
-- `nix run`, `nix shell`, `nix profile`, `nix store`, `nix copy`,
-  `nix repl`, `nix log`, `nix why-depends`, and every other subcommand;
+- `nix shell`, `nix profile`, `nix store`, `nix copy`, `nix repl`,
+  `nix log`, `nix why-depends`, and every other subcommand;
 - any flag not listed in this page.
 
 `nix store prefetch-file` and `nix-prefetch-url` always fall back. Both add
@@ -424,6 +491,7 @@ hit skips the evaluation and nothing else:
 | `nix print-dev-env` | the script, the `-env` output path and the files the script names | checks that they exist |
 | `nix search` | the index of the package set; the regexes are not in the key | the matching and the printing |
 | `nix fmt` | the formatter's output path and program | keeps the root, runs the formatter; a program that is gone is a miss |
+| `nix run` | the path of the program; its arguments and the environment flags are not in the key | runs the program; a miss when the store path that holds it is gone |
 
 The key is made of the subcommand, the installables (a flake by its text
 and resolved directory, never by content), `--expr` or `--file`, the
@@ -586,6 +654,14 @@ these:
   build `bashInteractive`, it takes the bash it was built with. iets is
   built with no bash, and to add one makes the closure of iets larger.
 - `nix develop` sets no profile, so `--profile` falls back.
+- A second `nix run` with nothing changed does not ask the daemon. It runs
+  the program when the store path that holds it is still there. Nix asks
+  the daemon to build the string context each time. So iets does not see a
+  path of the context that a garbage collection removed, when the program
+  itself is not in that path.
+- `nix run` reports a build on stderr as iets reports it, and shows the log
+  lines only with `-L`. Nix prints `this derivation will be built:` and
+  `building '<drv>'...`. stdout and the exit code are the same.
 - `nix-shell --pure` keeps the lower-case proxy variables (`http_proxy` …)
   and drops the upper-case ones, as Nix does through a bug.
 - `nix-shell` takes `NIX_BUILD_CORES` from the `cores` setting, else from

@@ -762,7 +762,7 @@ valid store path to Nix, with the name `n-`. iets refuses it with
 ## The tracing cache in classic mode
 
 `nix eval`, `nix build`, `nix derivation show`, `nix develop`,
-`nix print-dev-env`, `nix search`, `nix fmt` and `nix-build` answer from
+`nix print-dev-env`, `nix search`, `nix fmt`, `nix run` and `nix-build` answer from
 iets's tracing cache (`docs/explanation/caching.md`,
 `docs/reference/classic.md`). Nix's
 own evaluation cache for flakes is keyed on the locked fingerprint and is

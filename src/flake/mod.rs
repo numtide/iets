@@ -7,9 +7,10 @@
 //! docs/reference/flakes.md.
 
 pub mod flakeref;
+pub(crate) mod locker;
 
 use std::path::{Component, Path, PathBuf};
-use std::{io, mem};
+use std::{io, mem, result};
 
 use crate::builtins::fetch::{self, fetch_tree};
 use crate::builtins::fetch_git;
@@ -17,13 +18,13 @@ use crate::builtins::store_hooks::{self, locate};
 use crate::compile;
 use crate::compile::ir::ParamIr;
 use crate::error::{Error, Result};
-use crate::eval::{Error as EvalError, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::eval::{Error as EvalError, ErrorKind, EvalConfig, EvalResult, Evaluator, Pos, bail};
 use crate::ignored;
 use crate::runtime::{AttrsObj, Value, Word};
 use crate::source::lock::Declared;
 use crate::source::{self, AttrVal, SourceRef, lock};
 use crate::trace::Kind;
-use crate::{argv, sys, treestore};
+use crate::{argv, log, sys, treestore};
 
 pub const CALL_FLAKE: &str = include_str!("call-flake.nix");
 pub const LOCK_ERROR: &str = "flake.lock missing or incomplete, run nix flake lock";
@@ -42,6 +43,17 @@ pub struct FlakeRef {
     pub probed: bool,
     /// `--reference-lock-file PATH`, read in place of `dir/flake.lock`.
     pub lock: Option<PathBuf>,
+}
+
+impl FlakeRef {
+    /// The flake is in a Git working tree.
+    pub fn in_git(&self) -> bool {
+        match &self.source {
+            SourceRef::Tracked { scm, .. } => scm.name() == "git",
+            SourceRef::Submodules { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 /// A command-line input that names a flake rather than a `.nix` file: it
@@ -416,11 +428,38 @@ fn load_flake_tree(
             return Err(EvalError::boxed(ErrorKind::Unsupported, msg, pos));
         }
     };
-    let lock = lock::check(&lock_bytes).map_err(|why| {
-        let mut e = EvalError::boxed(ErrorKind::Unsupported, format!("{LOCK_ERROR} ({why})"), pos);
-        e.hint = why.to_report().hint;
-        e
-    })?;
+    let check = |ev: &mut Evaluator, bytes: &[u8]| {
+        let lock = lock::check(bytes).map_err(|why| {
+            let mut e =
+                EvalError::boxed(ErrorKind::Unsupported, format!("{LOCK_ERROR} ({why})"), pos);
+            e.hint = why.to_report().hint;
+            e
+        })?;
+        check_declared_inputs(ev, attrs, inputs, &lock, pos)?;
+        Ok::<_, Box<EvalError>>(lock)
+    };
+    // flake.cc:lockFlake: a lock that does not hold what `flake.nix`
+    // declares is computed again, in memory
+    let (lock_bytes, lock) = match check(ev, &lock_bytes) {
+        Ok(lock) => (lock_bytes, lock),
+        Err(e)
+            if fr.lock.is_none()
+                && !(top && ev.flake_lock.no_update)
+                && e.kind == ErrorKind::Unsupported =>
+        {
+            let bytes = relock(ev, fr, &lock_bytes).map_err(|why| {
+                EvalError::boxed(ErrorKind::Eval, format!("{} ({why})", e.msg), pos)
+            })?;
+            // the evaluation goes on with the tree it has: in the run that
+            // writes the lock, the `self` of Nix is the tree without it
+            if top && !ev.flake_lock.no_write {
+                write_lock(fr, &bytes);
+            }
+            let lock = check(ev, &bytes)?;
+            (bytes, lock)
+        }
+        Err(e) => return Err(e),
+    };
     for (hash, name) in lock.nar_hash_names() {
         ev.input_names.insert(hash.to_string(), name.to_string());
     }
@@ -430,7 +469,6 @@ fn load_flake_tree(
     if top {
         ev.known.mark_root(&root.path);
     }
-    check_declared_inputs(ev, attrs, inputs, &lock, pos)?;
     if top && attrs.get(ev.sym(b"nixConfig")).is_some() {
         ignored::nix_config_seen();
     }
@@ -453,6 +491,43 @@ fn load_flake_tree(
     let fetch_sym = ev.sym(b"fetchTree");
     let fetch_tree = ev.arena.mk_primop("fetchTree", 1, fetch_tree, fetch_sym);
     ev.apply(call_flake, &[lock_str, overrides, fetch_tree], pos)
+}
+
+/// Writes the lock an evaluation computed. A lock with an unlocked input
+/// stays in memory, as in flake.cc. So does one that cannot be written,
+/// with a warning: the evaluation needs no file.
+fn write_lock(fr: &FlakeRef, lock: &[u8]) {
+    let shown = fr.dir.display();
+    if let Some(input) = locker::unlocked_input(lock) {
+        log::line(&format!(
+            "warning: not writing lock file of flake '{shown}' because it has an unlocked input ('{input}')"
+        ));
+        return;
+    }
+    let target = fr.dir.join("flake.lock");
+    if let Err(e) = locker::write(&target, lock, fr.in_git()) {
+        log::line(&format!(
+            "warning: cannot write '{}': {e}; the lock stays in memory",
+            target.display()
+        ));
+    }
+}
+
+/// The lock of the flake in `fr.dir`, computed from `old` without a write.
+/// What it names is on this machine and on the network now, so the run is
+/// not cached.
+fn relock(ev: &mut Evaluator, fr: &FlakeRef, old: &[u8]) -> result::Result<Vec<u8>, String> {
+    ev.trace().mark_uncacheable();
+    let opts = locker::Options {
+        update: locker::Update::Nothing,
+        unlocked_paths: false,
+        base: fr.dir.clone(),
+        registry: false,
+    };
+    let cfg = EvalConfig::new().pure(false);
+    let locker = locker::Locker::new(cfg, &opts, Some(old))?;
+    let (text, _) = locker.lock_flake(&fr.dir, Vec::new())?;
+    Ok(text.into_bytes())
 }
 
 /// flake-primops.cc:prim_getFlake on a local path, parsed by
@@ -1028,29 +1103,36 @@ fn declared_ref(ev: &mut Evaluator, url: Word, require_tree: bool) -> EvalResult
         return Ok(Declared::Unknown);
     };
     let url = String::from_utf8_lossy(s.bytes).into_owned();
-    let mut p = match flakeref::parse_with_tree(&url, require_tree) {
-        Ok(p) => p,
+    Ok(match original_of(&url, require_tree) {
+        Ok(original) => Declared::Ref(url, original),
         // Nix refuses the url before it reads the lock
         Err(e @ Error::Flake(_)) => return Err(eval_error(e, Pos::NONE)),
-        Err(_) => return Ok(Declared::Unknown),
-    };
+        Err(_) => Declared::Unknown,
+    })
+}
+
+/// The `original` a lock records for the flake reference `url`.
+pub(crate) fn original_of(
+    url: &str,
+    require_tree: bool,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut p = flakeref::parse_with_tree(url, require_tree)?;
     if !p.dir.is_empty() {
         p.input
             .insert("dir".into(), AttrVal::Str(mem::take(&mut p.dir)));
     }
-    let original = p
-        .input
+    Ok(p.input
         .into_iter()
-        .map(|(k, v)| {
-            let v = match v {
-                AttrVal::Str(s) => serde_json::Value::String(s),
-                AttrVal::Bool(b) => serde_json::Value::Bool(b),
-                AttrVal::Int(n) => serde_json::Value::from(n),
-            };
-            (k, v)
-        })
-        .collect();
-    Ok(Declared::Ref(url, original))
+        .map(|(k, v)| (k, attr_json(v)))
+        .collect())
+}
+
+pub(crate) fn attr_json(v: AttrVal) -> serde_json::Value {
+    match v {
+        AttrVal::Str(s) => serde_json::Value::String(s),
+        AttrVal::Bool(b) => serde_json::Value::Bool(b),
+        AttrVal::Int(n) => serde_json::Value::from(n),
+    }
 }
 
 #[cfg(test)]

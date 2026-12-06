@@ -10,6 +10,7 @@ pub mod drvshow;
 pub mod fetch;
 pub mod flake;
 pub mod installable;
+pub mod lock;
 pub mod render;
 pub mod run;
 
@@ -22,7 +23,7 @@ pub mod watch;
 
 use crate::compile::cache::IrCache;
 use crate::env::Env;
-use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, Pos, search_path};
+use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, FlakeLock, Pos, search_path};
 use crate::flake::{eval_flake_value, parse_flake_ref, select_output};
 use crate::lint::{self, Level, Scope};
 use crate::provenance::{describe_pos, rewrite_msg};
@@ -78,6 +79,10 @@ pub struct EvalArgs {
     /// `--reference-lock-file PATH`: the root flake's lock file, in place of
     /// its own `flake.lock`. It must be complete all the same.
     pub reference_lock_file: Option<String>,
+    /// `--no-update-lock-file`: refuse a lock that must change.
+    pub no_update_lock_file: bool,
+    /// `--no-write-lock-file`: a lock that must change stays in memory.
+    pub no_write_lock_file: bool,
     /// Build what an import from derivation needs. Off in a library.
     pub builds: bool,
     /// `--builder`: where an import from derivation builds.
@@ -111,6 +116,8 @@ impl Default for EvalArgs {
             flake_whole: false,
             pure: None,
             reference_lock_file: None,
+            no_update_lock_file: false,
+            no_write_lock_file: false,
             builds: false,
             builder: None,
             env: Session::current().env.clone(),
@@ -356,6 +363,10 @@ fn input_and_args(
                 .reference_lock_file
                 .as_deref()
                 .map(|p| abs_pathbuf(p, &cwd));
+            ev.flake_lock = FlakeLock {
+                no_update: a.no_update_lock_file,
+                no_write: a.no_write_lock_file,
+            };
             let whole = match loaded.get(&fr) {
                 Some(w) => w,
                 None => {
@@ -536,6 +547,12 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     // run read another file under the same command
     if let Some(p) = &a.reference_lock_file {
         k.field("reference-lock-file", &abs_path(p, &cwd));
+    }
+    if a.no_update_lock_file {
+        k.field("no-update-lock-file", b"1");
+    }
+    if a.no_write_lock_file {
+        k.field("no-write-lock-file", b"1");
     }
     let mut needs_cwd = false;
     match a.input.as_ref()? {

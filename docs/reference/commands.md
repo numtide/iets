@@ -303,7 +303,10 @@ derivation, and the program is `<outPath>/bin/NAME`. `NAME` is
 
 **The arguments.** The first argument that is not a flag is the
 installable, and the others go to the program. The first `--` ends the
-flags of iets, so `--help` after it goes to the program.
+flags of iets. When the installable comes before the `--`, each argument
+after it goes to the program: `iets run .#hello -- --help`. When no
+installable comes before it, the first argument after it is the
+installable: `iets run -- --help` takes `--help` as a flake reference.
 
 - stdout and stderr are those of the program. A build reports on stderr
   first.
@@ -312,14 +315,21 @@ flags of iets, so `--help` after it goes to the program.
   usage error; 3 on something iets leaves to Nix, such as a flake reference
   that is not local.
 
-The builds go to the `builder` setting, else to nix.conf's `store`, and
-`--store URL` wins. The program runs on this machine, so iets copies its
-closure to the local store first. Nothing roots it, as in Nix.
+The builds go to the `builder` setting, else to nix.conf's `store`. For a
+remote build, set `builder` (`--iets-option builder URL` for one run). The
+program runs on this machine, so iets copies its closure to the local store
+first. Nothing roots it, as in Nix. `--store URL` with a store that is not
+the local daemon stops the command before the build, with exit code 3: Nix
+refuses to run a program from such a store (`src/nix/run.cc`,
+`execProgramInStore`).
 
-A second run with nothing changed evaluates nothing and builds nothing: the
-tracing cache holds the path of the program, and iets runs it when the
-store path that holds it is still there. `--iets-option cache false` turns
-that off.
+A second run with nothing changed evaluates nothing and builds nothing. The
+tracing cache holds the path of the program and the paths of the outputs
+that its string context names, not the output or the exit status of the
+program. iets runs the program again when each of those paths is still
+there. A content-addressed output has no path before the build, so such a
+program is evaluated and built on each run. `--iets-option cache false`
+turns the cache off.
 
 ## `search`
 

@@ -769,7 +769,9 @@ own evaluation cache for flakes is keyed on the locked fingerprint and is
 off for a dirty tree, `-f` and `--expr`; iets's is keyed on the command and
 validated by what the run read. stdout and the exit code of a hit are those
 of the run that wrote the entry, which `tests/classic_cache.rs`
-compares with Nix 2.36.0.
+compares with Nix 2.36.0. `nix run`, `nix fmt` and `nix develop` are the
+exception: their entry holds store paths, and a hit starts the program
+again, so stdout and the exit code are those of that new run.
 
 On stderr:
 

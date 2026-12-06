@@ -268,7 +268,8 @@ fn flake_lock_and_update_write_the_lock_of_nix() {
     );
 }
 
-/// A flake with one input, `a`, a flake at `dir/a` whose `v` is `value`.
+/// A flake without inputs at `dir/name`, whose `v` is `value`. Gives its
+/// directory.
 fn leaf(dir: &str, name: &str, value: &str) -> String {
     let at = format!("{dir}/{name}");
     write(

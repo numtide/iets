@@ -592,7 +592,7 @@ pub fn line(text: &str) {
     evaluation_message(text);
 }
 
-/// Trace, warn, and dirty-tree messages are intentionally silent on cache hits.
+/// A line that a cache hit may drop, so it does not block the cache write.
 pub(crate) fn evaluation_message(text: &str) {
     cur().log.errln(&on_stderr(&format(text)));
 }

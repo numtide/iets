@@ -396,3 +396,155 @@ fn the_lock_file_and_the_fallback_are_those_of_nix() {
         &["flake", "update"],
     );
 }
+
+/// flake.cc:computeLocks, case by case.
+#[test]
+fn the_lock_graph_is_that_of_nix() {
+    let Some(s) = store() else {
+        return;
+    };
+    let w = |rel: &str| format!("{}/{rel}", s.dir().display());
+    let root = s.dir().display().to_string();
+    let other = leaf(&root, "other", "other");
+    let mut t = T::new(&s, &w("lib"));
+    let flake = |dir: &str, text: &str| write(Path::new(&format!("{dir}/flake.nix")), text);
+
+    // an update of all inputs keeps the pins of an input's own lock
+    let lib = w("lib");
+    repo(Path::new(&lib), "{ outputs = { self }: { v = 1; }; }\n");
+    let mid = w("mid");
+    flake(
+        &mid,
+        &format!(
+            "{{ inputs.lib.url = \"git+file://{lib}\"; outputs = {{ self, lib }}: {{ }}; }}\n"
+        ),
+    );
+    t.top = mid.clone();
+    t.run(false, &["flake", "lock"]);
+    fs::write(format!("{lib}/more"), "more\n").unwrap();
+    git(Path::new(&lib), &["add", "-A"]);
+    git_commit(Path::new(&lib), "second", "2024-02-03T04:05:06Z");
+    t.top = w("top");
+    flake(
+        &t.top,
+        &format!("{{ inputs.mid.url = \"path:{mid}\"; outputs = {{ self, mid }}: {{ }}; }}\n"),
+    );
+    let all = t.same_lock("update all without a lock", None, &["flake", "update"]);
+    t.c.check(
+        "the pin of mid's lock",
+        all.contains("\"revCount\": 1"),
+        &all,
+    );
+
+    // --override-input replaces a `follows`
+    flake(
+        &t.top,
+        &format!(
+            "{{ inputs.b.url = \"path:{other}\"; inputs.a.follows = \"b\"; outputs = {{ self, a, b }}: {{ }}; }}\n"
+        ),
+    );
+    let flag = format!("path:{}", leaf(&root, "x", "x"));
+    t.same_lock(
+        "override a follows",
+        None,
+        &["flake", "lock", "--override-input", "a", &flag],
+    );
+
+    // the command line names the `original` of an input without a url;
+    // a formal of `outputs` is `flake:NAME`
+    flake(
+        &t.top,
+        "{ inputs.foo.flake = false; outputs = { self, foo, bar }: { }; }\n",
+    );
+    let args = [
+        "--override-input",
+        "foo",
+        &flag,
+        "--override-input",
+        "bar",
+        &flag,
+    ];
+    t.same_lock(
+        "override inputs without a url",
+        None,
+        &[&["flake", "lock"][..], &args].concat(),
+    );
+
+    // a flake's override of an input's input: its relative path is read
+    // from that flake, and the input's own declaration says `flake`
+    let deep = w("deep");
+    leaf(&deep, "c", "c");
+    flake(
+        &deep,
+        &format!(
+            "{{ inputs.c.url = \"path:./c\"; inputs.o.url = \"path:{other}\"; outputs = {{ self, c, o }}: {{ }}; }}\n"
+        ),
+    );
+    leaf(&t.top, "c2", "c2");
+    flake(
+        &t.top,
+        &format!(
+            "{{\n  inputs.deep.url = \"path:{deep}\";\n  inputs.deep.inputs.c.url = \"path:./c2\";\n  inputs.deep.inputs.o = {{ url = \"path:{other}\"; flake = false; }};\n  outputs = {{ self, deep }}: {{ }};\n}}\n"
+        ),
+    );
+    t.same_lock("override an input's input", None, &["flake", "lock"]);
+
+    // an input's own lock names a relative input from its own root, so
+    // Nix locks that input again
+    let rel = w("rel");
+    leaf(&rel, "c", "c");
+    flake(
+        &rel,
+        "{ inputs.c.url = \"path:./c\"; outputs = { self, c }: { v = c.v; }; }\n",
+    );
+    let top = t.top.clone();
+    t.top = rel.clone();
+    t.run(false, &["flake", "lock"]);
+    t.top = top;
+    flake(
+        &t.top,
+        &format!("{{ inputs.rel.url = \"path:{rel}\"; outputs = {{ self, rel }}: {{ }}; }}\n"),
+    );
+    t.same_lock(
+        "an input's lock with a relative input",
+        None,
+        &["flake", "lock"],
+    );
+
+    // a relative input is read from the flake's own directory
+    let sub = w("sub");
+    leaf(&format!("{sub}/pkg"), "child", "child");
+    flake(
+        &format!("{sub}/pkg"),
+        "{ inputs.child.url = \"path:./child\"; outputs = { self, child }: { }; }\n",
+    );
+    flake(
+        &t.top,
+        &format!("{{ inputs.p.url = \"path:{sub}?dir=pkg\"; outputs = {{ self, p }}: {{ }}; }}\n"),
+    );
+    t.same_lock("a relative input under dir", None, &["flake", "lock"]);
+
+    // flake.cc: a flake that is its own input
+    flake(
+        &t.top,
+        "{ inputs.me = { type = \"path\"; path = \".\"; }; outputs = { self, me }: { }; }\n",
+    );
+    t.same_lock("a circular import", None, &["flake", "lock"]);
+    let o = t.run(true, &["flake", "lock"]);
+    t.c.check(
+        "the circular import is named",
+        stderr(&o).contains("found circular import of flake 'path:.'"),
+        stderr(&o),
+    );
+
+    // `inputs.self` sets attributes of the flake's own tree
+    let own = w("own");
+    repo(
+        Path::new(&own),
+        &format!(
+            "{{ inputs.self.submodules = true; inputs.o.url = \"path:{other}\"; outputs = {{ self, o }}: {{ }}; }}\n"
+        ),
+    );
+    t.top = own.clone();
+    t.same_lock("inputs.self", None, &["flake", "lock"]);
+}

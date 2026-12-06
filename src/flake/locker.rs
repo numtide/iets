@@ -245,8 +245,8 @@ impl OldLock {
     }
 }
 
-/// A node of an old lock: the project's own (`lock` 0), or the `flake.lock`
-/// of an input that was fetched, whose `follows` are relative to `prefix`.
+/// A node of an old lock: the project's own, or the `flake.lock` of an
+/// input that was fetched, whose `follows` are relative to `prefix`.
 #[derive(Clone)]
 struct OldRef {
     lock: usize,
@@ -254,14 +254,25 @@ struct OldRef {
     prefix: Path_,
 }
 
+/// What a flake sets for an input of its inputs (`inputs.a.inputs.b`).
+/// `at` is the input path of that flake and `dir` its directory: a
+/// relative path is read from there, and `at` is its `parent`.
+struct Override {
+    want: Want,
+    at: Path_,
+    dir: Option<PathBuf>,
+}
+
 pub struct Locker<'a> {
     opts: &'a Options,
     locks: Vec<OldLock>,
     nodes: Vec<Node>,
-    overrides: BTreeMap<Path_, Decl>,
+    overrides: BTreeMap<Path_, Override>,
     /// `--override-input`: what is fetched in place of an input. The lock
     /// keeps the `original` that `flake.nix` declares.
     cli: BTreeMap<Path_, Json>,
+    /// The references of the flakes being locked, from the root down.
+    parents: Vec<Json>,
     cfg: EvalConfig,
     ev: Option<Evaluator>,
     registry: Option<Vec<(Json, Json)>>,
@@ -285,6 +296,7 @@ impl<'a> Locker<'a> {
             nodes: Vec::new(),
             overrides: BTreeMap::new(),
             cli: BTreeMap::new(),
+            parents: Vec::new(),
             cfg,
             ev: None,
             registry: None,
@@ -306,12 +318,16 @@ impl<'a> Locker<'a> {
             parent: None,
             inputs: BTreeMap::new(),
         });
-        let old_root = self.locks.first().map(|o| OldRef {
+        // flake.cc:lockFlake: an update of all inputs recreates the lock,
+        // but the inputs still come with their own locks
+        let recreate = matches!(self.opts.update, Update::All);
+        let old_root = self.locks.first().filter(|_| !recreate).map(|o| OldRef {
             lock: 0,
             key: o.root.clone(),
             prefix: Vec::new(),
         });
-        self.compute(0, inputs, Vec::new(), old_root, None)?;
+        let base = Some(self.opts.base.clone());
+        self.compute(0, inputs, Vec::new(), old_root, base)?;
         let fetched = self.fetched;
         Ok((render(&self.nodes), fetched))
     }
@@ -329,28 +345,38 @@ impl<'a> Locker<'a> {
         self.lock(decls)
     }
 
-    /// An update concerns the project's own lock: the inputs of an input
-    /// fetched again still come from that input's `flake.lock`.
-    fn must_update(&self, path: &[String], old: &OldRef) -> bool {
-        old.lock == 0
-            && match &self.opts.update {
-                Update::Nothing => false,
-                Update::All => true,
-                Update::Only(ps) => ps.iter().any(|p| p == path),
-            }
+    /// flake.cc: an input named for an update is not kept from any old
+    /// lock, its parent's or its own.
+    fn must_update(&self, path: &[String]) -> bool {
+        matches!(&self.opts.update, Update::Only(ps) if ps.iter().any(|p| p == path))
     }
 
-    fn add_overrides(&mut self, at: &Path_, nested: &BTreeMap<String, Decl>) {
+    /// flake.cc:addOverrides of `nested`, the inputs that the flake at `at`,
+    /// in `dir`, sets for its input `path`. The first one set stays.
+    fn add_overrides(
+        &mut self,
+        path: &Path_,
+        nested: &BTreeMap<String, Decl>,
+        at: &Path_,
+        dir: Option<&Path>,
+    ) {
         for (k, d) in nested {
-            let mut p = at.clone();
+            let mut p = path.clone();
             p.push(k.clone());
-            self.overrides.entry(p.clone()).or_insert_with(|| d.clone());
-            self.add_overrides(&p, &d.inputs);
+            if !matches!(d.want, Want::None) {
+                self.overrides.entry(p.clone()).or_insert_with(|| Override {
+                    want: d.want.clone(),
+                    at: at.clone(),
+                    dir: dir.map(Path::to_path_buf),
+                });
+            }
+            self.add_overrides(&p, &d.inputs, at, dir);
         }
     }
 
     /// `node`'s inputs from `decls`. `old` is the node's entry in the old
-    /// lock, `dir` where its tree is, for relative paths.
+    /// lock, `dir` the directory of its flake, for relative paths: `None`
+    /// for a node kept from an old lock, which has no tree here.
     fn compute(
         &mut self,
         node: usize,
@@ -362,29 +388,34 @@ impl<'a> Locker<'a> {
         for (name, d) in &decls {
             let mut p = prefix.clone();
             p.push(name.clone());
-            self.add_overrides(&p, &d.inputs);
+            self.add_overrides(&p, &d.inputs, &prefix, dir.as_deref());
         }
         for (name, decl) in decls {
             let mut path = prefix.clone();
             path.push(name.clone());
-            let (want, flake) = match self.overrides.get(&path) {
-                Some(o) if !matches!(o.want, Want::None) => (o.want.clone(), o.flake),
-                _ => (decl.want, decl.flake),
+            let forced = self.cli.get(&path).cloned();
+            // flake.cc:computeLocks: an override, the command line's first,
+            // stands for the declaration, which keeps its `flake`
+            let (want, at, base) = match (&forced, self.overrides.get(&path)) {
+                (Some(r), _) => (Want::Ref(r.clone()), None, Some(self.opts.base.clone())),
+                (None, Some(o)) => (o.want.clone(), Some(o.at.clone()), o.dir.clone()),
+                (None, None) => (decl.want.clone(), Some(prefix.clone()), dir.clone()),
             };
-            let original = match want {
+            let flake = decl.flake;
+            let target = match want {
                 Want::Follows(p) => {
                     self.nodes[node].inputs.insert(name, Edge::Follows(p));
                     continue;
                 }
                 Want::Ref(o) => o,
-                Want::None => {
-                    let mut o = Json::new();
-                    o.insert("id".into(), name.clone().into());
-                    o.insert("type".into(), "indirect".into());
-                    o
-                }
+                Want::None => indirect(&name),
             };
-            let old_child = old.as_ref().and_then(|r| {
+            let original = match (&forced, decl.want) {
+                (Some(_), Want::Ref(o)) => o,
+                _ => target.clone(),
+            };
+            let parent = at.filter(|_| is_relative(&target));
+            let old_child = old.as_ref().filter(|_| forced.is_none()).and_then(|r| {
                 let o = &self.locks[r.lock];
                 let key = o
                     .node(&r.key)?
@@ -394,18 +425,25 @@ impl<'a> Locker<'a> {
                     .to_string();
                 let child = o.node(&key)?;
                 let same = child.get("original").and_then(Value::as_object).map(normal)
-                    == Some(normal(&original));
+                    == Some(normal(&target));
                 let same_flake =
                     child.get("flake").and_then(Value::as_bool).unwrap_or(true) == flake;
-                (same && same_flake && child.get("locked").is_some()).then(|| OldRef {
-                    lock: r.lock,
-                    key,
-                    prefix: r.prefix.clone(),
+                // as the old lock has it: an input's own lock names a parent
+                // from its own root, so Nix locks that input again
+                let old_parent = child.get("parent").and_then(Value::as_array).map(|a| {
+                    let names = a.iter().filter_map(Value::as_str);
+                    names.map(str::to_owned).collect::<Path_>()
+                });
+                let same_parent = old_parent == parent;
+                (same && same_flake && same_parent && child.get("locked").is_some()).then(|| {
+                    OldRef {
+                        lock: r.lock,
+                        key,
+                        prefix: r.prefix.clone(),
+                    }
                 })
             });
-            let forced = self.cli.get(&path).cloned();
-            let old_child = old_child.filter(|_| forced.is_none());
-            if let Some(r) = old_child.filter(|r| !self.must_update(&path, r)) {
+            if let Some(r) = old_child.filter(|_| !self.must_update(&path)) {
                 let o = &self.locks[r.lock];
                 let child = o.node(&r.key).expect("checked above");
                 let mut sub = BTreeMap::new();
@@ -464,13 +502,18 @@ impl<'a> Locker<'a> {
                 self.compute(idx, sub, path, Some(r), None)?;
                 continue;
             }
-            let target = forced.as_ref().unwrap_or(&original);
-            let (locked, tree, parent) = self.fetch(target, &path, dir.as_deref())?;
+            let (locked, tree) = self.fetch(&target, &path, base.as_deref())?;
             self.fetched = true;
+            let subdir = locked.get("dir").and_then(Value::as_str).unwrap_or("");
+            let flake_dir = tree.join(subdir);
+            if flake && self.parents.contains(&target) {
+                return Err(LockError::Failed(format!(
+                    "found circular import of flake '{}'",
+                    ref_string(&target)
+                )));
+            }
             let mut deps = None;
             let sub = if flake {
-                let subdir = locked.get("dir").and_then(Value::as_str).unwrap_or("");
-                let flake_dir = tree.join(subdir);
                 if let Some(bytes) = read_tree_file(&flake_dir.join("flake.lock")) {
                     let l = OldLock::parse(&bytes, self.opts.unlocked_paths)?;
                     deps = Some(OldRef {
@@ -489,11 +532,13 @@ impl<'a> Locker<'a> {
                 original,
                 locked,
                 flake,
-                parent,
+                parent: parent.map(|p| p.into_iter().map(Value::from).collect()),
                 inputs: BTreeMap::new(),
             });
             self.nodes[node].inputs.insert(name, Edge::Node(idx));
-            self.compute(idx, sub, path, deps, Some(tree))?;
+            self.parents.push(target);
+            self.compute(idx, sub, path, deps, Some(flake_dir))?;
+            self.parents.pop();
         }
         Ok(())
     }
@@ -538,14 +583,14 @@ impl<'a> Locker<'a> {
         Ok(to)
     }
 
-    /// The `locked` of `original`, the directory its tree is readable at,
-    /// and the `parent` of a relative path.
+    /// The `locked` of `original` and the directory its tree is readable
+    /// at. `base` is the directory a relative path is read from.
     fn fetch(
         &mut self,
         original: &Json,
         path: &[String],
-        parent_dir: Option<&Path>,
-    ) -> Result<(Json, PathBuf, Option<Value>), LockError> {
+        base: Option<&Path>,
+    ) -> Result<(Json, PathBuf), LockError> {
         let shown = path.join("/");
         let ty = original.get("type").and_then(Value::as_str).unwrap_or("");
         let resolved = if ty == "indirect" {
@@ -567,7 +612,6 @@ impl<'a> Locker<'a> {
         let err =
             |e: Box<EvalError>| LockError::from(e).under(&format!("cannot lock input '{shown}'"));
         let ty = get(&attrs, "type").unwrap_or_default();
-        let mut parent = None;
         let (mut locked, tree): (Json, PathBuf) = match ty.as_str() {
             "github" | "gitlab" | "sourcehut" => {
                 if get(&attrs, "rev").is_none() {
@@ -686,27 +730,18 @@ impl<'a> Locker<'a> {
             "path" => {
                 let p = get(&attrs, "path")
                     .ok_or_else(|| format!("cannot lock input '{shown}': no 'path'"))?;
-                let relative = !p.starts_with('/');
-                let at = if relative {
-                    match parent_dir {
-                        Some(d) => d.join(&p),
-                        None => self.opts.base.join(&p),
-                    }
-                } else {
-                    PathBuf::from(&p)
-                };
-                if relative {
-                    parent = Some(Value::Array(
-                        path[..path.len() - 1]
-                            .iter()
-                            .map(|s| s.clone().into())
-                            .collect(),
-                    ));
+                let at = PathBuf::from(&p);
+                if is_relative(&resolved) {
+                    let Some(base) = base else {
+                        return Err(LockError::Unsupported(format!(
+                            "cannot lock input '{shown}': it is relative to an input that iets kept from the old lock without its tree"
+                        )));
+                    };
                     let l = attrs
                         .iter()
                         .map(|(k, v)| (k.clone(), attr_value(v)))
                         .collect();
-                    (l, at)
+                    (l, base.join(&p))
                 } else if self.opts.unlocked_paths {
                     let l = attrs
                         .iter()
@@ -736,7 +771,7 @@ impl<'a> Locker<'a> {
         if let Some(d) = dir {
             locked.insert("dir".into(), d);
         }
-        Ok((locked, tree, parent))
+        Ok((locked, tree))
     }
 
     /// The inputs `flake.nix` declares, its `outputs` formals included.
@@ -759,7 +794,7 @@ impl<'a> Locker<'a> {
                     pos,
                     "while evaluating the 'inputs' of flake.nix",
                 )?;
-                out = decls_of(ev, a, &at)?;
+                out = decls_of(ev, a, &at, true)?;
             }
             if let Some(o) = attrs.get(ev.sym(b"outputs")) {
                 let o = ev.force(o.cell.get())?;
@@ -769,12 +804,15 @@ impl<'a> Locker<'a> {
                     for f in formals.iter() {
                         let name = String::from_utf8_lossy(ev.interner.name(f.sym)).into_owned();
                         if name != "self" && !out.contains_key(&name) {
+                            // flake.cc:readFlake: a formal is a reference, `flake:NAME`
+                            let want = Want::Ref(indirect(&name));
+                            let inputs = BTreeMap::new();
                             out.insert(
                                 name,
                                 Decl {
-                                    want: Want::None,
+                                    want,
                                     flake: true,
-                                    inputs: BTreeMap::new(),
+                                    inputs,
                                 },
                             );
                         }
@@ -792,15 +830,28 @@ impl<'a> Locker<'a> {
     }
 }
 
+/// flake.cc:parseFlakeInputs. `top`: the `inputs` of `flake.nix`, where
+/// `self` sets attributes of the flake's own tree and is no input.
 fn decls_of(
     ev: &mut Evaluator,
     a: &'static AttrsObj,
     base: &Path_,
+    top: bool,
 ) -> EvalResult<BTreeMap<String, Decl>> {
     let pos = Pos::NONE;
     let mut out = BTreeMap::new();
     for i in a.iter() {
         let name = String::from_utf8_lossy(ev.interner.name(i.sym)).into_owned();
+        if name == "self" {
+            if top {
+                continue;
+            }
+            return Err(EvalError::boxed(
+                ErrorKind::Eval,
+                "'self' input attribute not allowed",
+                pos,
+            ));
+        }
         let d = ev.force_attrs(i.cell.get(), pos, "while evaluating a flake input")?;
         out.insert(name, decl_of(ev, d, base)?);
     }
@@ -840,7 +891,7 @@ fn decl_of(ev: &mut Evaluator, d: &'static AttrsObj, base: &Path_) -> EvalResult
             }
             "inputs" => {
                 let a = ev.force_attrs(v, pos, "while evaluating the 'inputs' of a flake input")?;
-                inputs = decls_of(ev, a, base)?;
+                inputs = decls_of(ev, a, base, false)?;
             }
             _ => {
                 let jv = match ev.force(v)?.view() {
@@ -876,6 +927,23 @@ fn decl_of(ev: &mut Evaluator, d: &'static AttrsObj, base: &Path_) -> EvalResult
         flake,
         inputs,
     })
+}
+
+/// The `original` of an input named `name` and nothing else: `flake:NAME`.
+fn indirect(name: &str) -> Json {
+    let mut o = Json::new();
+    o.insert("id".into(), name.into());
+    o.insert("type".into(), "indirect".into());
+    o
+}
+
+/// A reference as flakeref.cc:to_string writes it, for messages.
+fn ref_string(r: &Json) -> String {
+    let attrs: Attrs = r
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), json_attr(v)?)))
+        .collect();
+    flakeref::attrs_to_string(attrs).unwrap_or_else(|_| Value::Object(r.clone()).to_string())
 }
 
 fn json_attr(v: &Value) -> Option<AttrVal> {

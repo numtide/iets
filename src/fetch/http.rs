@@ -14,6 +14,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::config;
+#[cfg(test)]
+use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::log::{ACT_FILE_TRANSFER, Activity, LVL_TALKATIVE, RES_PROGRESS};
 use crate::remote::worker;
@@ -22,6 +24,7 @@ use crate::sys;
 
 #[cfg_attr(target_os = "wasi", path = "http/client_none.rs")]
 mod client;
+mod netrc;
 
 pub use client::Kept;
 
@@ -250,7 +253,9 @@ fn request(
     sink: &mut dyn Write,
 ) -> Result<(u64, Option<String>)> {
     offline(url)?;
-    client::fetch(url, headers, body, limits, |queued, codings| {
+    let mut headers = headers.to_vec();
+    headers.extend(netrc::authorization(url, &headers));
+    client::fetch(url, &headers, body, limits, |queued, codings| {
         read(url, queued, limits, decompress, codings, sink)
     })
 }
@@ -719,6 +724,24 @@ mod tests {
             );
         }
         assert!(!seen_other.recv().unwrap().contains("authorization"));
+    }
+
+    /// A `netrc-file` entry for the host never goes over plain HTTP.
+    #[test]
+    fn a_netrc_entry_is_not_sent_in_the_clear() {
+        let dir = tempdir().unwrap();
+        let netrc = dir.path().join("netrc");
+        fs::write(&netrc, "machine 127.0.0.1 login oauth2 password s3cret\n").unwrap();
+        let session = Session::with_env(
+            Env::isolated().with([("NIX_CONFIG", format!("netrc-file = {}", netrc.display()))]),
+        );
+        let _entered = session.enter();
+        let (port, seen) = serve(1, |_, c| respond(c, "200 OK", "", b"hello"));
+        let mut out = Vec::new();
+        let url = format!("http://127.0.0.1:{port}/");
+        get_decompressed(&url, &[], limits(), &mut out).unwrap();
+        assert_eq!(out, b"hello");
+        assert!(!seen.recv().unwrap().contains("authorization"));
     }
 
     /// A download against a server that sends `sent` and then holds the

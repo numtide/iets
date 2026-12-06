@@ -252,8 +252,8 @@ One value is not Git's: `git` asks `git credential fill`, which runs the
 helpers of your Git configuration.
 
 A pattern is `scheme://host[:port]` and matches as in Git: the scheme and
-the port are equal, and the host is equal or the pattern has `*` for one
-label of it. `https://*.example.com` matches `a.example.com`, and not
+the port are equal, and each label of the host is equal to that of the
+pattern, where `*` stands for any one label. `https://*.example.com` matches `a.example.com`, and not
 `a.b.example.com` or `example.com`. A pattern with a path matches nothing,
 because iets asks for a host.
 
@@ -286,9 +286,13 @@ The rules:
   builder, and the answer never follows a redirect to another host.
 - Git may not prompt (`GIT_TERMINAL_PROMPT=0`). A host the helper does not
   know gets no credentials.
-- A process asks the chain once for each host. With `password_expiry_utc` in the
+- A process asks the chain once for each host, also when several threads
+  want it at the same time. With `password_expiry_utc` in the
   answer, it asks again 60 seconds before that time, so a helper can hand
   out short-lived tokens for a long build.
+- A request keeps the header it started with. A download that waits to
+  try again, and a `grpc://` call that is open for a long time, do not ask
+  the helper again in between. `token-file` has the same limit.
 - A `git` fetch runs Git, which uses your Git helpers with or without this
   setting.
 - A download that the Nix daemon makes, such as a substitution during a

@@ -50,6 +50,10 @@ type Asked = (Vec<String>, String, String);
 
 static ANSWERS: Mutex<Option<HashMap<Asked, Option<Login>>>> = Mutex::new(None);
 
+/// Held while a helper runs, so that two threads that want the same host
+/// start one helper and not two.
+static ASKING: Mutex<()> = Mutex::new(());
+
 /// A password is asked for again this long before it expires, so that a
 /// request that starts now does not arrive with a dead token.
 const MARGIN: u64 = 60;
@@ -73,13 +77,16 @@ pub fn login(protocol: &str, host: &str) -> Option<Login> {
         let expiry = l.as_ref().and_then(|l| l.expiry);
         expiry.is_none_or(|at| at > now() + MARGIN)
     };
-    let known = ANSWERS
-        .lock()
-        .unwrap()
-        .get_or_insert_default()
-        .get(&key)
-        .cloned();
-    if let Some(known) = known.filter(fresh) {
+    let known = || {
+        let mut answers = ANSWERS.lock().unwrap();
+        answers.get_or_insert_default().get(&key).cloned()
+    };
+    if let Some(known) = known().filter(fresh) {
+        return known;
+    }
+    let _asking = ASKING.lock().unwrap();
+    let old = known();
+    if let Some(known) = old.clone().filter(fresh) {
         return known;
     }
     let mut answer = None;
@@ -90,18 +97,27 @@ pub fn login(protocol: &str, host: &str) -> Option<Login> {
             break;
         }
     }
+    // a renewal that gives nothing keeps the password that is still good
+    let alive = |l: &Login| l.expiry.is_some_and(|at| at > now());
+    if answer.is_none()
+        && let Some(old) = old.flatten().filter(alive)
+    {
+        return Some(old);
+    }
     let mut answers = ANSWERS.lock().unwrap();
     answers.get_or_insert_default().insert(key, answer.clone());
     answer
 }
 
+/// The headers that carry a credential of the caller's own. `Private-token`
+/// is what an `access-tokens` entry gives a GitLab request.
+const OWN: [&str; 2] = ["authorization", "private-token"];
+
 /// The `Authorization` header the helper gives `url`: none when the caller
-/// sent one, or the URL is not `https` or carries its own user.
+/// sent a credential, or the URL is not `https` or carries its own user.
 pub(crate) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(String, String)> {
-    if headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-    {
+    let own = |name: &String| OWN.iter().any(|h| name.eq_ignore_ascii_case(h));
+    if headers.iter().any(|(name, _)| own(name)) {
         return None;
     }
     let login = login("https", host(url)?)?;
@@ -166,9 +182,9 @@ fn chain(s: &Settings, protocol: &str, host: &str) -> Vec<String> {
 }
 
 /// Git's rule for `credential.<url>` (git-config(1), `http.<url>.*`): the
-/// scheme and the port are equal, and the host is equal or the pattern has
-/// `*` for one label of it. A pattern with a path matches nothing: iets
-/// asks for a host.
+/// scheme and the port are equal, and each label of the host is equal to
+/// that of the pattern, where `*` stands for any one label. A pattern with
+/// a path matches nothing: iets asks for a host.
 fn matches(pattern: &str, protocol: &str, host: &str) -> bool {
     let Some((scheme, rest)) = pattern.split_once("://") else {
         return false;
@@ -184,14 +200,12 @@ fn matches(pattern: &str, protocol: &str, host: &str) -> bool {
     };
     let (want, want_port) = port(rest.strip_suffix('/').unwrap_or(rest));
     let (have, have_port) = port(host);
-    let one_label = || {
-        let (label, parent) = have.split_once('.')?;
-        Some(!label.is_empty() && want.strip_prefix("*.")? == parent)
-    };
+    let labels = || want.split('.').zip(have.split('.'));
     scheme == protocol
         && !want.contains('/')
         && want_port == have_port
-        && (want == have || one_label() == Some(true))
+        && want.split('.').count() == have.split('.').count()
+        && labels().all(|(w, h)| w == h || (w == "*" && !h.is_empty()))
 }
 
 /// What one helper says, and whether it said `quit`: then no other helper
@@ -344,6 +358,8 @@ mod tests {
         assert_eq!(authorization("http://one.example/a", &[]), None);
         let mine = [("authorization".to_string(), "token mine".to_string())];
         assert_eq!(authorization("https://one.example/a", &mine), None);
+        let gitlab = [("Private-token".to_string(), "mine".to_string())];
+        assert_eq!(authorization("https://one.example/a", &gitlab), None);
     }
 
     /// A `grpc://` builder asks with its own protocol, and a password that
@@ -379,6 +395,17 @@ mod tests {
             "a.b.example.com"
         ));
         assert!(!matches("https://*.example.com", "https", "example.com"));
+        assert!(matches(
+            "https://git.*.example.com",
+            "https",
+            "git.team.example.com"
+        ));
+        assert!(!matches(
+            "https://git.*.example.com",
+            "https",
+            "git.example.com"
+        ));
+        assert!(!matches("https://*.example.com", "https", ".example.com"));
         assert!(!matches("https://github.com", "https", "api.github.com"));
         assert!(!matches("https://github.com", "grpc", "github.com"));
         assert!(!matches("https://github.com:8443", "https", "github.com"));
@@ -440,6 +467,24 @@ mod tests {
         };
         assert_eq!(password(&[none, one, two]).as_deref(), Some("one"));
         assert_eq!(password(&[quit, one]), None);
+    }
+
+    /// A helper that fails at the renewal does not take away the password
+    /// that is still good.
+    #[test]
+    fn a_failed_renewal_keeps_the_live_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let once = dir.path().join("once");
+        let helper = format!(
+            "!f() {{ test -e {once} && exit 0; touch {once}; echo password=first; \
+             echo password_expiry_utc=$(($(date +%s) + 30)); }}; f",
+            once = once.display()
+        );
+        let session = with_helper(&helper);
+        let _entered = session.enter();
+        let password = || login("https", "renew.example").map(|l| l.password);
+        assert_eq!(password().as_deref(), Some("first"));
+        assert_eq!(password().as_deref(), Some("first"));
     }
 
     #[test]

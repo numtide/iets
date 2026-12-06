@@ -509,7 +509,9 @@ Nix sends the credentials of `access-tokens` and `netrc-file` only. iets
 can also ask a Git credential helper, when `credential-helper` or
 `credential-helpers` is set in `iets.toml` (`docs/reference/settings.md`). The reason is that a private
 repository, a private binary cache or a builder then needs no token in a
-file: the helper that Git already uses gives it. The setting is off by
+file: the helper that Git already uses gives it. This holds for the
+downloads that iets makes. A substitution that the Nix daemon makes
+during a build uses the daemon's own credentials. The setting is off by
 default, so a request without it sends what Nix sends.
 
 ## Import from derivation

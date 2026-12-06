@@ -115,15 +115,13 @@ pub fn login(protocol: &str, host: &str) -> Option<Login> {
     answer
 }
 
-/// The headers that carry a credential of the caller's own. `Private-token`
-/// is what an `access-tokens` entry gives a GitLab request.
-const OWN: [&str; 2] = ["authorization", "private-token"];
-
 /// The `Authorization` header the helper gives `url`: none when the caller
-/// sent a credential, or the URL is not `https` or carries its own user.
+/// sent one, or the URL is not `https` or carries its own user.
 pub(crate) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(String, String)> {
-    let own = |name: &String| OWN.iter().any(|h| name.eq_ignore_ascii_case(h));
-    if headers.iter().any(|(name, _)| own(name)) {
+    if headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    {
         return None;
     }
     let login = login("https", host(url)?)?;
@@ -365,8 +363,6 @@ mod tests {
         assert_eq!(authorization("http://one.example/a", &[]), None);
         let mine = [("authorization".to_string(), "token mine".to_string())];
         assert_eq!(authorization("https://one.example/a", &mine), None);
-        let gitlab = [("Private-token".to_string(), "mine".to_string())];
-        assert_eq!(authorization("https://one.example/a", &gitlab), None);
     }
 
     /// A `grpc://` builder asks with its own protocol, and a password that
@@ -545,7 +541,7 @@ mod tests {
                 login("https", "slow.example").map(|l| l.password)
             }
         });
-        while !started.exists() {
+        while !started.exists() && !slow.is_finished() {
             thread::sleep(Duration::from_millis(10));
         }
         let _entered = session.enter();

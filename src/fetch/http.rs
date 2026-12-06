@@ -200,7 +200,21 @@ pub fn get(
     decompress: bool,
     sink: &mut dyn Write,
 ) -> Result<u64> {
-    request(url, headers, None, limits, decompress, sink).map(|(n, _)| n)
+    request(url, headers, Helper::Ask, None, limits, decompress, sink).map(|(n, _)| n)
+}
+
+/// [`get`] for a `github`, `gitlab` or `sourcehut` input, and the immutable
+/// URL as [`get_or_read_linked`] gives it. The forge chose the credential in
+/// `headers`, from `access-tokens` or from `credential-helper`, so the helper
+/// is not asked again for the URL.
+pub fn get_from_forge(
+    url: &str,
+    headers: &[(String, String)],
+    limits: Limits,
+    decompress: bool,
+    sink: &mut dyn Write,
+) -> Result<(u64, Option<String>)> {
+    request(url, headers, Helper::Skip, None, limits, decompress, sink)
 }
 
 /// [`get`] of a URL the user named, which may be a `file:` URL that libcurl
@@ -226,7 +240,7 @@ pub fn get_or_read_linked(
     sink: &mut dyn Write,
 ) -> Result<(u64, Option<String>)> {
     let Some(path) = local_path(url) else {
-        return request(url, headers, None, limits, decompress, sink);
+        return request(url, headers, Helper::Ask, None, limits, decompress, sink);
     };
     offline(url)?;
     let file = File::open(sys::path_from_internal(path.as_bytes()))
@@ -242,24 +256,43 @@ pub fn post(
     limits: Limits,
     sink: &mut dyn Write,
 ) -> Result<u64> {
-    request(url, headers, Some(body), limits, false, sink).map(|(n, _)| n)
+    request(url, headers, Helper::Ask, Some(body), limits, false, sink).map(|(n, _)| n)
+}
+
+/// Whether a request may get the login of `credential-helper` for its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Helper {
+    Ask,
+    /// The caller chose the credential: see [`get_from_forge`].
+    Skip,
 }
 
 fn request(
     url: &str,
     headers: &[(String, String)],
+    helper: Helper,
     body: Option<Vec<u8>>,
     limits: Limits,
     decompress: bool,
     sink: &mut dyn Write,
 ) -> Result<(u64, Option<String>)> {
     offline(url)?;
-    let mut headers = headers.to_vec();
-    let login = credential::authorization(url, &headers);
-    headers.extend(login.or_else(|| netrc::authorization(url, &headers)));
+    let headers = with_login(url, headers, helper);
     client::fetch(url, &headers, body, limits, |queued, codings| {
         read(url, queued, limits, decompress, codings, sink)
     })
+}
+
+/// `headers` and, when they hold no `Authorization`, the login of the helper
+/// or else that of `netrc-file`.
+fn with_login(url: &str, headers: &[(String, String)], helper: Helper) -> Vec<(String, String)> {
+    let mut headers = headers.to_vec();
+    let login = match helper {
+        Helper::Ask => credential::authorization(url, &headers),
+        Helper::Skip => None,
+    };
+    headers.extend(login.or_else(|| netrc::authorization(url, &headers)));
+    headers
 }
 
 /// A reader that adds what it reads to a counter: the compressed side, for the
@@ -528,6 +561,8 @@ pub fn decompress(bytes: Vec<u8>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Settings;
+    use crate::store::hash;
     use tempfile::tempdir;
 
     use std::fs;
@@ -744,6 +779,24 @@ mod tests {
         get_decompressed(&url, &[], limits(), &mut out).unwrap();
         assert_eq!(out, b"hello");
         assert!(!seen.recv().unwrap().contains("authorization"));
+    }
+
+    /// A forge request carries the credential the forge chose, whatever the
+    /// name of its header, and no login of the helper on top.
+    #[test]
+    fn a_forge_request_gets_no_login_of_the_helper() {
+        let session = Session::with_env(Env::isolated());
+        session.use_settings(Settings {
+            credential_helper: vec!["!f() { echo password=p; }; f".into()],
+            ..Settings::default()
+        });
+        let _entered = session.enter();
+        let url = "https://forge.example/api/v4/projects/o%2Fr/repository/archive.tar.gz";
+        let key = [("X-Key".to_string(), "T".to_string())];
+        assert_eq!(with_login(url, &key, Helper::Skip), key);
+        let basic = format!("Basic {}", hash::base64_encode(b":p"));
+        let other = with_login(url, &key, Helper::Ask);
+        assert_eq!(other.last(), Some(&("Authorization".to_string(), basic)));
     }
 
     /// A download against a server that sends `sent` and then holds the

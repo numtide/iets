@@ -1,6 +1,6 @@
 [package]
 name = "iets"
-version = "0.4.0"
+version = "0.4.1"
 license = "LGPL-2.1-or-later"
 edition = "2024"
 description = "A fast re-implementation of the Nix client: evaluator, fetchers and build front end"

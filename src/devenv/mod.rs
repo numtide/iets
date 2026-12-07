@@ -559,17 +559,13 @@ impl CachedResult {
 mod tests {
     use super::*;
     use crate::store::drv::load_derivation_from_store;
+    use crate::store::drv::tests::fixture_file;
     #[cfg(unix)]
     use crate::store::nar::tests::{Tree, tree};
     use rstest::rstest;
 
     fn fixture(name: &str) -> String {
-        fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/drv")
-                .join(name),
-        )
-        .unwrap()
+        String::from_utf8(fixture_file(name).to_vec()).unwrap()
     }
 
     /// A function body takes only paths bash reads as one literal word,

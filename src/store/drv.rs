@@ -1253,29 +1253,44 @@ pub fn finalize_with_inputs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::io::Read;
+    use std::path::Path;
+    use std::sync::OnceLock;
 
-    fn fixture_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drv")
+    /// Copies of /nix/store/*.drv produced by Nix 2.36.0, by base name. Compressed, because
+    /// nixpkgs cannot fetch a source tree that contains store paths of its own stdenv.
+    pub(crate) fn fixture_files() -> &'static BTreeMap<String, Vec<u8>> {
+        static FILES: OnceLock<BTreeMap<String, Vec<u8>>> = OnceLock::new();
+        FILES.get_or_init(|| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drv.tar.zst");
+            let mut archive =
+                tar::Archive::new(zstd::Decoder::new(fs::File::open(path).unwrap()).unwrap());
+            let mut files = BTreeMap::new();
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let name = entry.path().unwrap().to_str().unwrap().to_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                files.insert(name, bytes);
+            }
+            files
+        })
     }
 
-    /// Copies of /nix/store/*.drv produced by Nix 2.36.0 (`cp /nix/store/<name> tests/fixtures/drv/`).
+    pub(crate) fn fixture_file(name: &str) -> &'static [u8] {
+        fixture_files()
+            .get(name)
+            .unwrap_or_else(|| panic!("no fixture {name}"))
+    }
+
     /// The file name is the store path, so `drv_path()` is checked against it.
     fn fixtures() -> Vec<(StorePath, Vec<u8>)> {
-        let mut v: Vec<(StorePath, Vec<u8>)> = fs::read_dir(fixture_dir())
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                let base = e.file_name().into_string().unwrap();
-                (
-                    StorePath::from_base_name(&base).unwrap(),
-                    fs::read(e.path()).unwrap(),
-                )
-            })
+        let v: Vec<(StorePath, Vec<u8>)> = fixture_files()
+            .iter()
+            .map(|(base, bytes)| (StorePath::from_base_name(base).unwrap(), bytes.clone()))
             .collect();
-        v.sort();
         assert!(
             v.len() >= 30,
             "expected at least 30 fixtures, got {}",
@@ -1285,10 +1300,8 @@ mod tests {
     }
 
     fn fixture_loader(drv_path: &StorePath) -> Result<Derivation, DrvError> {
-        let local = fixture_dir().join(drv_path.base_name());
-        if local.exists() {
-            let text = fs::read(local).unwrap();
-            return Derivation::parse(&text, Derivation::name_from_path(drv_path)?);
+        if let Some(text) = fixture_files().get(drv_path.base_name()) {
+            return Derivation::parse(text, Derivation::name_from_path(drv_path)?);
         }
         load_derivation_from_store(drv_path)
     }
@@ -1322,14 +1335,14 @@ mod tests {
         }
     }
 
-    /// The whole input closure of `drv` is vendored under tests/fixtures/drv.
+    /// The whole input closure of `drv` is among the fixtures.
     fn closure_in_fixtures(drv: &Derivation) -> bool {
         drv.input_drvs.keys().all(|p| {
-            let Ok(text) = fs::read(fixture_dir().join(p.base_name())) else {
+            let Some(text) = fixture_files().get(p.base_name()) else {
                 return false;
             };
             Derivation::name_from_path(p)
-                .and_then(|n| Derivation::parse(&text, n))
+                .and_then(|n| Derivation::parse(text, n))
                 .is_ok_and(|d| closure_in_fixtures(&d))
         })
     }
@@ -1378,7 +1391,7 @@ mod tests {
     fn fixtures_output_paths_recompute_from_store() {
         let n = recompute_fixtures(|drv| {
             drv.input_drvs.keys().all(|p| {
-                Path::new(&p.to_string()).exists() || fixture_dir().join(p.base_name()).exists()
+                Path::new(&p.to_string()).exists() || fixture_files().contains_key(p.base_name())
             })
         });
         assert!(n >= 20, "recomputed only {n} derivations");
@@ -1488,8 +1501,7 @@ mod tests {
             drv.env_str("dev"),
             Some("/nix/store/nx6zsacidiymqhs3yji2j0i0srcnnvkc-ia-dev")
         );
-        let expected =
-            fs::read(fixture_dir().join("73as87hfqgllqymcyhn1bi8iman2wwqx-ia.drv")).unwrap();
+        let expected = fixture_file("73as87hfqgllqymcyhn1bi8iman2wwqx-ia.drv");
         assert_eq!(drv.unparse().unwrap(), expected);
     }
 
@@ -1523,8 +1535,7 @@ mod tests {
             drv.drv_path().unwrap().to_string(),
             "/nix/store/sqjiq38d04j09g4dws6a9d644618zf21-fr.drv"
         );
-        let expected =
-            fs::read(fixture_dir().join("sqjiq38d04j09g4dws6a9d644618zf21-fr.drv")).unwrap();
+        let expected = fixture_file("sqjiq38d04j09g4dws6a9d644618zf21-fr.drv");
         assert_eq!(drv.unparse().unwrap(), expected);
     }
 
@@ -1627,8 +1638,8 @@ mod tests {
 
     #[test]
     fn masked_unparse_blanks_output_paths_and_env() {
-        let text = fs::read(fixture_dir().join("73as87hfqgllqymcyhn1bi8iman2wwqx-ia.drv")).unwrap();
-        let drv = Derivation::parse(&text, "ia").unwrap();
+        let text = fixture_file("73as87hfqgllqymcyhn1bi8iman2wwqx-ia.drv");
+        let drv = Derivation::parse(text, "ia").unwrap();
         let masked = String::from_utf8(drv.unparse_with(true, None).unwrap()).unwrap();
         assert!(masked.starts_with("Derive([(\"dev\",\"\",\"\",\"\"),(\"out\",\"\",\"\",\"\")],"));
         assert!(masked.contains("(\"dev\",\"\")"));

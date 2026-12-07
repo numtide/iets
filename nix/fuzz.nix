@@ -80,7 +80,9 @@ let
       meta.license = lib.licenses.lgpl21Plus;
     });
   # the libFuzzer binaries, built as cargo-fuzz 0.13 builds them (cargo fuzz
-  # build -v), in one cargo call for every target and on cached deps
+  # build -v), in one cargo call for every target and on cached deps. Without
+  # its -Ccodegen-units=1: one unit compiles iets on a single core, which takes
+  # most of the build, and the fuzzers run only some 6 % faster for it
   fuzzerArgs = {
     pname = "iets-fuzzers";
     version = "0.0.0";
@@ -99,7 +101,6 @@ let
       "--cfg fuzzing"
       "-Cllvm-args=-simplifycfg-branch-fold-threshold=0"
       "-Cllvm-args=-sanitizer-coverage-stack-depth"
-      "-Ccodegen-units=1"
     ];
   };
   fuzzerBuild = what: ''

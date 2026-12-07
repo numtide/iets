@@ -3,6 +3,21 @@ name = "iets"
 version = "0.4.0"
 license = "LGPL-2.1-or-later"
 edition = "2024"
+description = "A fast re-implementation of the Nix client: evaluator, fetchers and build front end"
+repository = "https://github.com/numtide/iets"
+readme = "README.md"
+keywords = ["nix", "nixos", "evaluator"]
+categories = ["command-line-utilities", "development-tools"]
+# docs/reference is embedded in the binary (src/cli/docs.rs); the tests need
+# fixtures that would make the crate several times larger.
+include = [
+    "/src",
+    "/proto",
+    "/build.rs",
+    "/docs/reference",
+    "/README.md",
+    "/COPYING",
+]
 [[bin]]
 name = "iets"
 path = "src/main.rs"

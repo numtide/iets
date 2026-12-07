@@ -60,6 +60,7 @@ const GC_INTERVAL: Duration = Duration::from_secs(DAY);
 const TMP_TTL: Duration = Duration::from_secs(DAY);
 const LOCK_TIMEOUT: Duration = Duration::from_millis(50);
 const LOCK_POLL: Duration = Duration::from_millis(2);
+const DELETE_PENDING_TIMEOUT: Duration = Duration::from_secs(1);
 
 const VERSION: &str = "version";
 const LOCK: &str = "lock";
@@ -574,6 +575,25 @@ fn open_lock(path: &Path) -> io::Result<fs::File> {
     .open(path)
 }
 
+/// `open_lock` for a lock that a sweep removes: on Windows the open is
+/// "Access is denied" until the waiters have closed the removed file.
+fn open_swept_lock(path: &Path) -> io::Result<fs::File> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match open_lock(path) {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == io::ErrorKind::PermissionDenied
+                    && waited < DELETE_PENDING_TIMEOUT =>
+            {
+                thread::sleep(LOCK_POLL);
+                waited += LOCK_POLL;
+            }
+            r => return r,
+        }
+    }
+}
+
 /// [`write_lock`] with the two failures apart: `Err` when the lock file
 /// cannot be opened at all, which is a store this run cannot write, and
 /// `Ok(None)` when a sibling held the lock past `LOCK_TIMEOUT`, which is a
@@ -613,7 +633,7 @@ pub fn wait_lock(path: &Path, on_wait: impl FnOnce()) -> Option<WriteLock> {
 pub fn try_wait_lock(path: &Path, on_wait: impl FnOnce()) -> io::Result<WriteLock> {
     let mut on_wait = Some(on_wait);
     loop {
-        let f = open_lock(path)?;
+        let f = open_swept_lock(path)?;
         if !sysfs::try_lock(&f) {
             if let Some(w) = on_wait.take() {
                 w();
@@ -871,11 +891,15 @@ mod tests {
     use crate::sys::fs::symlink;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use crate::fetch::spool;
     use crate::store::hash::{HashAlgo, hash_bytes};
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
 
     fn back_date(path: &Path, secs: u64) {
         sysfs::set_times(path, (now_secs() - secs) as i64, true).expect("utimensat");
@@ -1165,6 +1189,33 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         sweeper.join().unwrap();
         assert!(!failed, "a lock holder shared the clone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wait_lock_outlasts_a_pending_delete() {
+        let d = tempdir().unwrap();
+        let lock = d.path().join("clone.lock");
+        let waiter = open_lock(&lock).unwrap();
+        // pending deletion while `waiter` is open
+        drop(
+            fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&lock)
+                .unwrap(),
+        );
+        assert_eq!(
+            open_lock(&lock).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "the delete is pending"
+        );
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(waiter);
+        });
+        try_wait_lock(&lock, || {}).unwrap();
+        t.join().unwrap();
     }
 
     #[test]

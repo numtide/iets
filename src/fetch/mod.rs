@@ -4,6 +4,7 @@
 //! input (`crate::source`) and `iets prefetch`
 //! (docs/explanation/plumbing-and-porcelain.md).
 
+pub mod credential;
 pub mod git;
 pub mod http;
 pub mod lfs;

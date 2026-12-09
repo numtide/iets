@@ -16,9 +16,10 @@ use std::time::Duration;
 use std::{result, slice};
 
 use super::scm::{Commit, Entry};
-use super::{AttrVal, Attrs, Tree, parse_nar_hash, refs, revs, str_attr, to_url};
+use super::{AttrVal, Attrs, Tree, attrs_to_json, parse_nar_hash, refs, revs, str_attr, to_url};
 use crate::builtins::{fetch_git, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::fetch::credential;
 use crate::fetch::http::{self, Limits};
 use crate::fetch::spool;
 use crate::flake::flakeref;
@@ -101,7 +102,8 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
                     ev.trace().mark_uncacheable();
                     log::evaluation_message(&format!("iets: fetching input '{name}'"));
                     let (_, hash, date, _) =
-                        fetch_unnamed(ev, &url, &headers, &tag, "source").map_err(fail)?;
+                        fetch_unnamed(ev, &url, headers.as_deref(), &tag, "source")
+                            .map_err(fail)?;
                     if let Some(dir) = &dir {
                         revs::put(dir, &url, &hash, date);
                     }
@@ -131,7 +133,7 @@ fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<T
     fetchable(&url, pos)?;
     log::evaluation_message(&format!("iets: fetching input '{name}'"));
     let (_, hash, date, link) =
-        fetch_unnamed(ev, &url, &headers, &url_tag(&url), "source").map_err(fail)?;
+        fetch_unnamed(ev, &url, headers.as_deref(), &url_tag(&url), "source").map_err(fail)?;
     let immutable = link
         .map(|l| immutable_input(&l))
         .transpose()
@@ -215,7 +217,7 @@ pub fn fetch_tarball_unhashed(
     ev.trace().mark_uncacheable();
     fetchable(url, pos)?;
     let shown = http::shown(url);
-    fetch_unnamed(ev, url, &[], &url_tag(url), name)
+    fetch_unnamed(ev, url, None, &url_tag(url), name)
         .map(|(sp, ..)| sp)
         .map_err(|e| {
             Error::boxed(
@@ -229,19 +231,22 @@ pub fn fetch_tarball_unhashed(
 /// Downloads the archive at `url` into the input store as the tree `name`.
 /// Returns its store path, its NAR hash, the newest member time, and the
 /// immutable URL the server named, if any. `tag` names the temporary
-/// directory.
+/// directory. `forge` holds the headers of a forge input ([`tarball_url`]).
 fn fetch_unnamed(
     ev: &mut Evaluator,
     url: &str,
-    headers: &[(String, String)],
+    forge: Option<&[(String, String)]>,
     tag: &str,
     name: &str,
 ) -> result::Result<(StorePath, Hash, u64, Option<String>), String> {
     let staged = treestore::stage(tag).ok_or("no cache directory to hold it")?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| e.to_string())?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| e.to_string())?;
-    let (_, link) = http::get_or_read_linked(url, headers, limits, true, &mut spool)
-        .map_err(|e| e.to_string())?;
+    let (_, link) = match forge {
+        Some(headers) => http::get_from_forge(url, headers, limits, true, &mut spool),
+        None => http::get_or_read_linked(url, &[], limits, true, &mut spool),
+    }
+    .map_err(|e| e.to_string())?;
     let (tree, last_modified) =
         spool::Tree::index_dated(spool, limits.max_size).map_err(|e| e.to_string())?;
     let (sp, hash) = store_tree(ev, name, tree)?;
@@ -673,7 +678,7 @@ pub fn fetch_file(
         .ok_or_else(|| cannot("iets has no cache directory to hold it".into()))?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| cannot(e.to_string()))?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| cannot(e.to_string()))?;
-    download(ev, url, local, &[], limits, false, &mut spool).map_err(cannot)?;
+    download(ev, url, local, None, limits, false, &mut spool).map_err(cannot)?;
     let tree = spool::Tree::file(spool).map_err(|e| cannot(e.to_string()))?;
     let expected = match expected {
         Some(expected) => expected,
@@ -723,18 +728,23 @@ fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>
 }
 
 /// [`http::get_or_read`], or the read of the [`local_file`] the URL names.
+/// `forge` holds the headers of a forge input ([`tarball_url`]).
 fn download(
     ev: &Evaluator,
     url: &str,
     local: Option<SrcPath>,
-    headers: &[(String, String)],
+    forge: Option<&[(String, String)]>,
     limits: Limits,
     decompress: bool,
     sink: &mut dyn Write,
 ) -> result::Result<u64, String> {
-    let Some(at) = local else {
-        return http::get_or_read(url, headers, limits, decompress, sink)
+    if let Some(headers) = forge {
+        return http::get_from_forge(url, headers, limits, decompress, sink)
+            .map(|(n, _)| n)
             .map_err(|e| e.to_string());
+    }
+    let Some(at) = local else {
+        return http::get_or_read(url, &[], limits, decompress, sink).map_err(|e| e.to_string());
     };
     let bytes = at.read(ev, false).map_err(|(_, e)| {
         let path = http::local_path(url).unwrap_or_default();
@@ -825,6 +835,12 @@ fn access_token(cfg: &config::Config, host: &str, host_and_path: &str) -> Option
     best.map(|(_, v)| v).or(for_host)
 }
 
+/// github.cc's `hostRegex`: `[a-zA-Z0-9.-]*`.
+fn is_forge_host(host: &str) -> bool {
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
 /// The `Authorization`-style header each forge wants for its token
 /// (github.cc:accessHeaderFromToken, one override per scheme).
 fn access_header(ty: &str, token: &str) -> (String, String) {
@@ -840,11 +856,26 @@ fn access_header(ty: &str, token: &str) -> (String, String) {
     }
 }
 
+/// The header for a token that came from `credential-helper`. It has no
+/// `PAT:` or `OAuth2:` prefix to say what it is; a GitLab instance takes
+/// both kinds as a bearer token.
+fn helper_header(ty: &str, login: &credential::Login) -> (String, String) {
+    let value = login.header(|token| match ty {
+        "github" => format!("token {token}"),
+        _ => format!("Bearer {token}"),
+    });
+    ("Authorization".into(), value)
+}
+
+/// The headers a forge chose for its requests: from `access-tokens`, else
+/// from `credential-helper`.
+type Headers = Vec<(String, String)>;
+
 struct Forge<'a> {
     host: &'a str,
     owner: &'a str,
     repo: &'a str,
-    headers: Vec<(String, String)>,
+    headers: Headers,
 }
 
 fn forge<'a>(cfg: &config::Config, attrs: &'a Attrs) -> result::Result<Forge<'a>, String> {
@@ -857,9 +888,18 @@ fn forge<'a>(cfg: &config::Config, attrs: &'a Attrs) -> result::Result<Forge<'a>
         _ => "github.com",
     };
     let host = str_attr(attrs, "host").unwrap_or(default_host);
+    // github.cc:inputFromAttrs; the parser takes any host (divergences.md),
+    // so only this check keeps a user, a port or a line break out of the
+    // helper's question and the URL's authority
+    if !is_forge_host(host) {
+        let attrs = attrs_to_json(attrs);
+        return Err(format!("input {attrs} contains an invalid instance host"));
+    }
     let headers = access_token(cfg, host, &format!("{host}/{owner}/{repo}"))
-        .map(|t| vec![access_header(ty, &t)])
-        .unwrap_or_default();
+        .map(|t| access_header(ty, &t))
+        .or_else(|| credential::login("https", host).map(|l| helper_header(ty, &l)))
+        .into_iter()
+        .collect();
     Ok(Forge {
         host,
         owner,
@@ -930,7 +970,8 @@ pub fn resolve_ref(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<St
         return Ok(rev);
     }
     let mut body = Vec::new();
-    http::get(&url, &headers, limits, false, &mut body).map_err(|e| fail(e.to_string()))?;
+    http::get_from_forge(&url, &headers, limits, false, &mut body)
+        .map_err(|e| fail(e.to_string()))?;
     let ty = str_attr(attrs, "type").unwrap_or("");
     let rev = rev_in(ty, &body).ok_or_else(|| fail("the forge named no commit".into()))?;
     if let Some(dir) = &dir {
@@ -941,14 +982,15 @@ pub fn resolve_ref(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<St
 
 /// github.cc:getDownloadUrl and tarball.cc: the URL and headers Nix downloads a
 /// locked archive input from. The `rev` is the 40 hex digits the lock holds.
+/// The headers are `None` for a `tarball` input: only a forge chooses them.
 fn tarball_url(
     cfg: &config::Config,
     attrs: &Attrs,
-) -> result::Result<(String, Vec<(String, String)>), String> {
+) -> result::Result<(String, Option<Headers>), String> {
     let ty = str_attr(attrs, "type").unwrap_or("");
     if ty == "tarball" {
         let url = str_attr(attrs, "url").ok_or("the lock has no 'url'")?;
-        return Ok((url.to_string(), Vec::new()));
+        return Ok((url.to_string(), None));
     }
     let Forge {
         host,
@@ -972,7 +1014,7 @@ fn tarball_url(
         }
         _ => format!("https://api.{host}/repos/{owner}/{repo}/tarball/{rev}"),
     };
-    Ok((url, headers))
+    Ok((url, Some(headers)))
 }
 
 /// Downloads a file or archive into the input store and checks its NAR
@@ -989,7 +1031,7 @@ fn fetch_locked_download(
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
     let request = if plain_file {
         str_attr(attrs, "url")
-            .map(|url| (url.to_string(), Vec::new()))
+            .map(|url| (url.to_string(), None))
             .ok_or_else(|| "the lock has no 'url'".to_string())
     } else {
         tarball_url(nix_conf(ev.session()), attrs)
@@ -1018,8 +1060,16 @@ fn fetch_locked_download(
     let limits = Limits::new(nix_conf(ev.session()))
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
     let local = local_file(ev, &url, pos)?;
-    download(ev, &url, local, &headers, limits, !plain_file, &mut spool)
-        .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
+    download(
+        ev,
+        &url,
+        local,
+        headers.as_deref(),
+        limits,
+        !plain_file,
+        &mut spool,
+    )
+    .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
     let tree = if plain_file {
         spool::Tree::file(spool)
             .map_err(|e| fail(format!("iets: cannot read input '{name}': {e}")))?
@@ -1108,6 +1158,7 @@ mod tests {
     use super::*;
     use crate::env::Env;
     use crate::eval::EvalConfig;
+    use crate::settings::Settings;
     use crate::sys;
     use rstest::rstest;
     use tempfile::tempdir;
@@ -1147,13 +1198,13 @@ mod tests {
         let internal = sys::path_to_internal(&archive);
         let url = format!("file://{}", String::from_utf8(internal).unwrap());
 
-        let (_, hash, ..) = fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap();
+        let (_, hash, ..) = fetch_unnamed(&mut ev, &url, None, "r", "source").unwrap();
         let sp = treestore::store_path("source", &hash).unwrap();
         let entry = treestore::get(sp.base_name()).expect("the tree is stored");
         assert_eq!(entry.nar_hash(), hash);
         assert_eq!(entry.read(b"f").unwrap(), b"x");
         assert_eq!(
-            fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap().1,
+            fetch_unnamed(&mut ev, &url, None, "r", "source").unwrap().1,
             hash
         );
     }
@@ -1229,7 +1280,7 @@ mod tests {
             tarball_url(&none, &gh).unwrap(),
             (
                 format!("https://github.com/numtide/flake-utils/archive/{REV}.tar.gz"),
-                vec![]
+                Some(vec![])
             )
         );
         // A token moves github.com to the API endpoint (github.cc:getDownloadUrl).
@@ -1237,7 +1288,7 @@ mod tests {
             tarball_url(&conf("access-tokens = github.com=T"), &gh).unwrap(),
             (
                 format!("https://api.github.com/repos/numtide/flake-utils/tarball/{REV}"),
-                vec![("Authorization".into(), "token T".into())]
+                Some(vec![("Authorization".into(), "token T".into())])
             )
         );
         let mut ghe = gh.clone();
@@ -1259,14 +1310,20 @@ mod tests {
                 format!(
                     "https://gitlab.com/api/v4/projects/o%2Fr/repository/archive.tar.gz?sha={REV}"
                 ),
-                vec![("Private-token".into(), "T".into())]
+                Some(vec![("Private-token".into(), "T".into())])
             )
         );
         assert_eq!(
             tarball_url(&conf("access-tokens = gitlab.com=OAuth2:T"), &gl)
                 .unwrap()
                 .1,
-            vec![("Authorization".into(), "Bearer T".into())]
+            Some(vec![("Authorization".into(), "Bearer T".into())])
+        );
+        assert_eq!(
+            tarball_url(&conf("access-tokens = gitlab.com=X-Key:T"), &gl)
+                .unwrap()
+                .1,
+            Some(vec![("X-Key".into(), "T".into())])
         );
 
         let sh = attrs(&[
@@ -1279,14 +1336,14 @@ mod tests {
             tarball_url(&conf("access-tokens = git.sr.ht=T"), &sh).unwrap(),
             (
                 format!("https://git.sr.ht/~o/r/archive/{REV}.tar.gz"),
-                vec![("Authorization".into(), "Bearer T".into())]
+                Some(vec![("Authorization".into(), "Bearer T".into())])
             )
         );
 
         let tb = attrs(&[("type", "tarball"), ("url", "https://x.example/a.tar.xz")]);
         assert_eq!(
             tarball_url(&none, &tb).unwrap(),
-            ("https://x.example/a.tar.xz".to_string(), vec![])
+            ("https://x.example/a.tar.xz".to_string(), None)
         );
 
         assert!(tarball_url(&none, &attrs(&[("type", "github")])).is_err());
@@ -1325,6 +1382,50 @@ mod tests {
         let gh = attrs(&[("type", "github"), ("owner", "o"), ("repo", "r")]);
         let (_, headers) = ref_url(&conf("access-tokens = github.com=T"), &gh).unwrap();
         assert_eq!(headers, [("Authorization".into(), "token T".into())]);
+    }
+
+    /// github.cc:inputFromAttrs: a `host` outside `[a-zA-Z0-9.-]*` is an
+    /// error before the helper is asked and before the URL is made.
+    #[test]
+    fn a_forge_host_outside_the_pattern_of_nix_is_an_error() {
+        let dir = tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let session = Session::with_env(Env::isolated());
+        session.use_settings(Settings {
+            credential_helper: vec![format!(
+                "!f() {{ touch {}; echo password=p; }}; f",
+                asked.display()
+            )],
+            ..Default::default()
+        });
+        let _entered = session.enter();
+        let none = conf("");
+        let input = |ty: &str, host: &str| {
+            attrs(&[("type", ty), ("owner", "o"), ("repo", "r"), ("host", host)])
+        };
+        for host in [
+            "github.com\n\nq@attacker.example",
+            "u@ghe.example",
+            "ghe.example:8443",
+            "ghe.example/x",
+            "ghe.example?x",
+            "ghe.example#x",
+            "ghe.example\r",
+            "ghe\0.example",
+        ] {
+            for ty in ["github", "gitlab", "sourcehut"] {
+                let mut locked = input(ty, host);
+                locked.insert("rev".into(), AttrVal::Str(REV.into()));
+                let e = tarball_url(&none, &locked).unwrap_err();
+                assert!(e.ends_with("contains an invalid instance host"), "{e}");
+            }
+            let e = ref_url(&none, &input("github", host)).unwrap_err();
+            assert!(e.ends_with("contains an invalid instance host"), "{e}");
+        }
+        assert!(!asked.exists());
+        let (_, headers) = ref_url(&none, &input("github", "git-1.Corp.example")).unwrap();
+        assert_eq!(headers, [("Authorization".into(), "token p".into())]);
+        assert!(asked.exists());
     }
 
     #[test]

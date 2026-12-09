@@ -24,6 +24,8 @@ const KEYS: &[&str] = &[
     "builder",
     "cache",
     "cache-dir",
+    "credential-helper",
+    "credential-helpers",
     "fetch-max-size",
     "fiber-stack-mb",
     "fix-hashes",
@@ -138,6 +140,13 @@ pub struct Settings {
     pub progress: bool,
     /// `fetch-max-size`: the most bytes one download may decompress to.
     pub fetch_max_size: u64,
+    /// `credential-helper`: the programs that give the login of a host
+    /// (docs/reference/settings.md), as Git's `credential.helper`.
+    pub credential_helper: Vec<String>,
+    /// `credential-helpers`: more of them for the URLs a pattern matches,
+    /// as Git's `credential.<url>.helper`. Sorted by pattern: a TOML table
+    /// keeps no file order.
+    pub credential_helpers: Vec<(String, Vec<String>)>,
     /// `fix-hashes`: what `iets build` does with a wrong fixed-output hash
     /// (docs/reference/settings.md).
     pub fix_hashes: FixHashes,
@@ -392,10 +401,34 @@ impl Settings {
             offline: env.set("IETS_OFFLINE"),
             progress: env.flag("IETS_PROGRESS", None, true)?,
             fetch_max_size: c.int("fetch-max-size")?.unwrap_or(16 << 30),
+            credential_helper: c
+                .get(
+                    "credential-helper",
+                    "a string or a list of strings",
+                    helpers,
+                )?
+                .unwrap_or_default(),
+            credential_helpers: c
+                .get("credential-helpers", "a table of helpers by URL", |v| {
+                    let by_url = v.as_table()?.iter();
+                    by_url
+                        .map(|(k, v)| Some((k.clone(), helpers(v)?)))
+                        .collect()
+                })?
+                .unwrap_or_default(),
             fix_hashes: fix_hashes.unwrap_or(FixHashes::Ask),
             complete_ms: env.num("IETS_COMPLETE_MS")?.unwrap_or(5000),
             options: Vec::new(),
         })
+    }
+}
+
+/// One helper, or a list of them.
+fn helpers(v: &Value) -> Option<Vec<String>> {
+    match v {
+        Value::String(s) => Some(vec![s.clone()]),
+        Value::Array(a) => a.iter().map(|h| Some(h.as_str()?.to_string())).collect(),
+        _ => None,
     }
 }
 
@@ -498,6 +531,11 @@ impl Conf {
         if !KEYS.contains(&name) {
             return Err(Error::Config(format!(
                 "unknown iets setting '{name}' in {at}"
+            )));
+        }
+        if name.starts_with("credential-helper") && !file {
+            return Err(Error::Config(format!(
+                "iets setting '{name}' is for the settings file only, not {at}"
             )));
         }
         let mut at = at.to_string();
@@ -804,6 +842,35 @@ mod tests {
         assert!(!Settings::load_from(&f, &[], &NO_ENV).unwrap().pure);
         let s = Settings::load_from(&f, &opts(&[("pure", "true")]), &NO_ENV).unwrap();
         assert!(s.pure, "--iets-option wins over the file");
+    }
+
+    /// The helper is a program that gets asked for passwords, so only the
+    /// user's file names it.
+    #[test]
+    fn the_credential_helper_is_for_the_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("iets.toml");
+        let text = "credential-helper = \"git\"\n[credential-helpers]\n\
+                    \"https://z.example\" = [\"\", \"z\"]\n\"https://a.example\" = \"a\"\n";
+        fs::write(&f, text).unwrap();
+        let s = Settings::load_from(&f, &[], &NO_ENV).unwrap();
+        assert_eq!(s.credential_helper, ["git"]);
+        let scoped = |url: &str, helpers: &[&str]| {
+            let helpers = helpers.iter().map(|h| h.to_string()).collect::<Vec<_>>();
+            (url.to_string(), helpers)
+        };
+        let want = [
+            scoped("https://a.example", &["a"]),
+            scoped("https://z.example", &["", "z"]),
+        ];
+        assert_eq!(s.credential_helpers, want);
+        let none = dir.path().join("none.toml");
+        let flag = opts(&[("credential-helper", "git")]);
+        let e = Settings::load_from(&none, &flag, &NO_ENV).err().unwrap();
+        assert!(
+            e.to_string().contains("is for the settings file only"),
+            "{e}"
+        );
     }
 
     #[test]

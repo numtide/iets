@@ -157,8 +157,7 @@ pub fn locate(override_dir: Option<&str>) -> Option<PathBuf> {
 /// opening them cost. The session owns it (`crate::session`).
 #[derive(Default)]
 pub struct Store {
-    root: OnceLock<Option<PathBuf>>,
-    packs: OnceLock<Option<Arc<pack::Packs>>>,
+    layers: OnceLock<Arc<Layers>>,
     /// Trees opened, by store path base name. An entry is
     /// content-addressed, so one open serves every read of it; a stored
     /// `None` records a name the store does not hold, so a miss is asked
@@ -172,28 +171,76 @@ fn session() -> Arc<Session> {
     Session::current()
 }
 
+/// One directory of the store, and the packs in it, opened on first use.
+struct Layer {
+    root: PathBuf,
+    packs: OnceLock<Arc<pack::Packs>>,
+    /// What it holds is taken as it is (`cachefs::Layered::trusts`).
+    trusted: bool,
+}
+
+impl Layer {
+    fn new(layered: &cachefs::Layered, root: &Path) -> Layer {
+        Layer {
+            root: root.to_path_buf(),
+            packs: OnceLock::new(),
+            trusted: layered.trusts(root),
+        }
+    }
+
+    fn packs(&self) -> Arc<pack::Packs> {
+        let dir = self.root.join(pack::PACKS);
+        let open = || Arc::new(pack::Packs::open_as(&dir, self.trusted));
+        self.packs.get_or_init(open).clone()
+    }
+}
+
+/// The store's directories (`cachefs::Layered`): the primary, then the
+/// read-only base.
+#[derive(Default)]
+struct Layers {
+    primary: Option<Layer>,
+    base: Option<Layer>,
+    /// The run may write the primary: it is not read-only.
+    writable: bool,
+}
+
+impl Layers {
+    /// Whether this run may write the primary: prepared so, and not read-only
+    /// since, as an evaluation configured after the store opened can make it.
+    fn may_write(&self) -> bool {
+        self.writable && !cachefs::is_read_only()
+    }
+
+    /// The primary, when this run may write it.
+    fn writable(&self) -> Option<&Layer> {
+        self.primary.as_ref().filter(|_| self.may_write())
+    }
+
+    /// The layers to read, primary first, each with whether this run may
+    /// touch or wipe what it finds there.
+    fn each(&self) -> impl Iterator<Item = (&Layer, bool)> {
+        let primary = self.primary.iter().map(|l| (l, self.may_write()));
+        primary.chain(self.base.iter().map(|l| (l, false)))
+    }
+}
+
 /// The store this run uses, prepared on first use.
+fn layers() -> Arc<Layers> {
+    let open = || {
+        let l = cachefs::Layered::open("inputs", cachefs::Shape::StoreEntries, None, false);
+        Arc::new(l.map_or_else(Layers::default, |l| Layers {
+            primary: l.primary().map(|r| Layer::new(&l, r)),
+            base: l.base().map(|r| Layer::new(&l, r)),
+            writable: l.writable_root().is_some(),
+        }))
+    };
+    session().trees.layers.get_or_init(open).clone()
+}
+
+/// The primary directory of the store this run uses, prepared on first use.
 pub fn root() -> Option<PathBuf> {
-    session()
-        .trees
-        .root
-        .get_or_init(|| {
-            let root = locate(None)?;
-            cachefs::prepare(&root, cachefs::Shape::StoreEntries, false).then_some(root)
-        })
-        .clone()
-}
-
-fn dir_of(name: &str) -> Option<PathBuf> {
-    Some(root()?.join(name))
-}
-
-fn packs() -> Option<Arc<pack::Packs>> {
-    session()
-        .trees
-        .packs
-        .get_or_init(|| Some(Arc::new(pack::Packs::open(&root()?.join(pack::PACKS)))))
-        .clone()
+    Some(layers().primary.as_ref()?.root.clone())
 }
 
 /// What opening the trees of this run cost, for `--timings`: reading each
@@ -211,8 +258,8 @@ pub fn report_timings() {
 }
 
 /// A readable but invalid entry is `Ok(None)`.
-fn read_entry(path: &Path) -> io::Result<Option<(Node, Hash, u64)>> {
-    let Some((f, _)) = cachefs::try_open_entry(path)? else {
+fn read_entry(path: &Path, trusted: bool) -> io::Result<Option<(Node, Hash, u64)>> {
+    let Some((f, _)) = cachefs::try_open_entry(path, trusted)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
@@ -220,13 +267,35 @@ fn read_entry(path: &Path) -> io::Result<Option<(Node, Hash, u64)>> {
     Ok(spool::decode_index(&bytes))
 }
 
-/// The entry `name` of the store at `root`. One whose index does not decode is
-/// wiped: the next evaluation fetches it again.
-fn open(root: &Path, packs: Arc<pack::Packs>, name: &str) -> Option<StoredTree> {
+/// Whether `packs` hold every object `tree` names, listed again once when
+/// they do not, for a pack a sibling has written since.
+fn complete(tree: &Node, packs: &pack::Packs) -> bool {
+    let mut ids = Vec::new();
+    spool::object_ids(tree, &mut ids);
+    let all = |set: &pack::PackSet| ids.iter().all(|id| set.find(id).is_some());
+    all(&packs.snapshot()) || all(&packs.refresh())
+}
+
+/// The entry `name` of the store at `root`, a layer `trusted` or not. In a
+/// store this run writes, one whose index does not decode is wiped: the next
+/// evaluation fetches it again. In one it does not, an entry must hold every
+/// object its index names: a base copied in part, or a pack skipped as
+/// another user's, is a miss the next layer or a fetch fills, not a hit
+/// whose reads fail.
+fn open(
+    root: &Path,
+    packs: Arc<pack::Packs>,
+    name: &str,
+    writable: bool,
+    trusted: bool,
+) -> Option<StoredTree> {
     let path = root.join(name);
-    match read_entry(&path).ok()? {
+    match read_entry(&path, trusted).ok()? {
+        Some((tree, _, _)) if !writable && !complete(&tree, &packs) => None,
         Some((tree, nar_hash, nar_size)) => {
-            cachefs::touch(&path);
+            if writable {
+                cachefs::touch(&path);
+            }
             Some(StoredTree::new(
                 Tree::stored(tree, packs),
                 nar_hash,
@@ -234,7 +303,7 @@ fn open(root: &Path, packs: Arc<pack::Packs>, name: &str) -> Option<StoredTree> 
             ))
         }
         None => {
-            if path.exists() {
+            if writable && path.exists() {
                 let _ = fs::remove_file(&path);
             }
             None
@@ -249,9 +318,9 @@ pub fn get(name: &str) -> Option<Arc<StoredTree>> {
         return hit.clone();
     }
     let t0 = Instant::now();
-    let found = root()
-        .zip(packs())
-        .and_then(|(root, packs)| open(&root, packs, name))
+    let layers = layers();
+    let found = (layers.each())
+        .find_map(|(l, writable)| open(&l.root, l.packs(), name, writable, l.trusted))
         .map(Arc::new);
     if found.is_some() {
         s.trees.entries.fetch_add(1, Relaxed);
@@ -274,18 +343,23 @@ pub fn has(name: &[u8], version: u8) -> bool {
     if version != spool::INDEX_VERSION {
         return false;
     }
-    let Some(path) = str::from_utf8(name).ok().and_then(dir_of) else {
+    let Ok(name) = str::from_utf8(name) else {
         return false;
     };
-    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+    if StorePath::from_base_name(name).is_err() {
         return false;
     }
-    // a tracing-cache hit reads nothing out of the entry, so this is the only
-    // thing that keeps the TTL sweep from removing an input that is in use.
-    // `touch` compares the mtime first, so a hit inside the interval writes
-    // nothing (docs/explanation/caching.md)
-    cachefs::touch(&path);
-    true
+    layers().each().any(|(l, writable)| {
+        let path = l.root.join(name);
+        let found = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+        if found && writable {
+            // a tracing-cache hit reads nothing out of the entry, so this is
+            // the only thing that keeps the TTL sweep from removing an input
+            // that is in use (docs/explanation/caching.md)
+            cachefs::touch(&path);
+        }
+        found
+    })
 }
 
 /// A place to download into, under the store root. The staged directory is
@@ -308,11 +382,20 @@ impl Drop for Staged {
     }
 }
 
+/// Why [`stage`] gave nothing, for a message that names the input: a
+/// read-only cache stores no download, and iets stages one nowhere else.
+pub fn unstaged() -> &'static str {
+    match cachefs::is_read_only() {
+        true => "it is not in the cache, and --cache-read-only keeps iets from storing it",
+        false => "iets has no cache directory to hold it",
+    }
+}
+
 pub fn stage(name: &str) -> Option<Staged> {
     let dir = tempfile::Builder::new()
         .prefix(&format!(".{name}."))
         .suffix(".tmp")
-        .tempdir_in(root()?)
+        .tempdir_in(&layers().writable()?.root)
         .ok()?
         .keep();
     Some(Staged { dir })
@@ -323,13 +406,33 @@ pub fn stage(name: &str) -> Option<Staged> {
 /// stored (`reopen`). The lock file is named like a temporary, so the sweep
 /// removes it once it is a day old and unused.
 pub fn fetch_lock(name: &str, on_wait: impl FnOnce()) -> Option<cachefs::WriteLock> {
-    cachefs::wait_lock(&root()?.join(format!(".{name}.fetching.tmp")), on_wait)
+    let lock = layers()
+        .writable()?
+        .root
+        .join(format!(".{name}.fetching.tmp"));
+    cachefs::wait_lock(&lock, on_wait)
 }
 
-/// [`get`], past a miss this process recorded earlier.
+/// [`get`], past a miss this process recorded earlier. A tree opened or
+/// [`hold`]en since stays: a held one is in no layer to open again.
 pub fn reopen(name: &str) -> Option<Arc<StoredTree>> {
-    session().trees.opened.lock().unwrap().remove(name);
+    let s = session();
+    {
+        let mut opened = s.trees.opened.lock().unwrap();
+        if matches!(opened.get(name), Some(None)) {
+            opened.remove(name);
+        }
+    }
     get(name)
+}
+
+/// `tree`, hashing to `nar_hash`, as the entry `name` for the rest of this
+/// run, kept in no layer: what a read-only cache serves of a tree it does not
+/// hold but this run read already, such as a commit out of a cached clone.
+pub fn hold(name: &str, tree: Tree, nar_hash: Hash, nar_size: u64) -> Arc<StoredTree> {
+    let held = Arc::new(StoredTree::new(tree, nar_hash, nar_size));
+    (session().trees.opened.lock().unwrap()).insert(name.to_string(), Some(held.clone()));
+    held
 }
 
 /// Why a tree was not stored. A mismatch carries the hash the content really
@@ -356,11 +459,11 @@ pub fn put(
     staged: Staged,
     tree: Tree,
 ) -> result::Result<Arc<StoredTree>, Rejected> {
-    let root = root().ok_or(Rejected::Unstorable)?;
-    let packs = packs().ok_or(Rejected::Unstorable)?;
-    let (name, stored) = store(&root, packs, name, method, expect, tree)?;
+    let layers = layers();
+    let layer = layers.writable().ok_or(Rejected::Unstorable)?;
+    let (name, stored) = store(&layer.root, layer.packs(), name, method, expect, tree)?;
     drop(staged);
-    cachefs::maybe_sweep(&root, cachefs::Shape::StoreEntries, false);
+    cachefs::maybe_sweep(&layer.root, cachefs::Shape::StoreEntries, false);
     let stored = Arc::new(stored);
     session()
         .trees
@@ -576,7 +679,7 @@ pub fn collect(root: &Path, dry_run: bool) -> pack::Collected {
             Ok(_) => continue,
             Err(e) => return skip(&path, e),
         }
-        match read_entry(&path) {
+        match read_entry(&path, true) {
             Ok(Some((tree, _, _))) => spool::object_ids(&tree, &mut live),
             Ok(None) if !dry_run => {
                 let _ = fs::remove_file(&path);
@@ -697,7 +800,7 @@ mod tests {
 
     fn read(root: &Path, name: &str, file: &str) -> io::Result<Vec<u8>> {
         let packs = Arc::new(pack::Packs::open(&root.join(pack::PACKS)));
-        open(root, packs, name)
+        open(root, packs, name, true, true)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
             .read(file.as_bytes())
     }
@@ -708,6 +811,56 @@ mod tests {
             .iter()
             .map(|p| p.ids().count())
             .sum()
+    }
+
+    /// An entry in a layer the run does not write must be whole: one whose
+    /// packs lack an object it names, as in a base copied in part, is a miss.
+    #[test]
+    fn an_entry_missing_an_object_is_no_whole_hit() {
+        let root = tempdir().unwrap();
+        let name = put_in(root.path(), &[("a", &[b'a'; 5000])]);
+        let packs = || Arc::new(pack::Packs::open(&root.path().join(pack::PACKS)));
+        assert!(open(root.path(), packs(), &name, false, true).is_some());
+        for p in fs::read_dir(root.path().join(pack::PACKS))
+            .unwrap()
+            .flatten()
+        {
+            fs::remove_file(p.path()).unwrap();
+        }
+        assert!(open(root.path(), packs(), &name, true, true).is_some());
+        assert!(open(root.path(), packs(), &name, false, true).is_none());
+    }
+
+    /// A tree held for the run stays when a fetch asks the store again after
+    /// a miss: it is in no layer to be found there.
+    #[test]
+    fn a_held_tree_outlives_a_reopen() {
+        let dir = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let _ = session.settings();
+        session.set_cache_dir(dir.path().to_str().unwrap());
+        let (tree, hash) = tree_of(&[("a", b"alpha")]);
+        let name = store_path("held", &hash).unwrap().base_name().to_string();
+        assert!(get(&name).is_none());
+        hold(&name, tree, hash, 0);
+        assert!(reopen(&name).is_some());
+    }
+
+    /// A read-only switch made once the store is open still keeps the run
+    /// from staging or locking in it.
+    #[test]
+    fn read_only_after_the_store_opened_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let _ = session.settings();
+        session.set_cache_dir(dir.path().to_str().unwrap());
+        assert!(root().is_some());
+        assert!(stage("x").is_some());
+        session.set_cache_read_only();
+        assert!(stage("x").is_none());
+        assert!(fetch_lock("x", || {}).is_none());
     }
 
     #[test]
@@ -757,7 +910,7 @@ mod tests {
         let a = put_in(root.path(), &[("shared", b"shared bytes"), ("big", &big)]);
         let b = put_in(root.path(), &[("shared", b"shared bytes"), ("small", b"y")]);
         let packs = Arc::new(pack::Packs::open(&root.path().join(pack::PACKS)));
-        let early = open(root.path(), packs, &a).unwrap();
+        let early = open(root.path(), packs, &a, true, true).unwrap();
 
         fs::remove_file(root.path().join(&a)).unwrap();
         let c = collect(root.path(), false);

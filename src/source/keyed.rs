@@ -1,9 +1,10 @@
 //! Small cache files named by the sha256 of their key. `revs`, `refs` and
-//! `valid_paths` each keep one directory of them.
+//! `valid_paths` each keep one directory of them, in the primary cache and,
+//! read-only, in the base (`--cache-base-dir`).
 
 use std::fs::{File, Metadata};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cachefs;
 use crate::store::hash::base16_encode_into;
@@ -20,9 +21,51 @@ pub fn name(key: &Digest32) -> String {
     s
 }
 
-/// The whole file, or `None` when it is missing or longer than `limit`.
-pub fn read(dir: &Path, name: &str, limit: u64) -> Option<(File, Metadata, Vec<u8>)> {
-    let (f, md) = cachefs::open_entry(&dir.join(name)).file()?;
+/// A directory a lookup reads.
+pub struct Layer {
+    pub dir: PathBuf,
+    /// read as [`cachefs::open_layer_entry`] takes it
+    pub trusted: bool,
+    /// this run writes and touches it
+    pub writable: bool,
+}
+
+/// The layers a lookup in the primary `dir` reads: `dir`, then the base's
+/// `sub`. A `dir` that is the base's is read once, as the base. Under
+/// `--cache-read-only` the primary is read as it stands, so an entry there
+/// that another user owns or can write is skipped.
+pub fn layers(dir: Option<&Path>, sub: &str) -> Vec<Layer> {
+    let base = cachefs::base_root().map(|b| b.join(sub));
+    let writable = !cachefs::is_read_only();
+    let primary = dir.filter(|d| !base.as_deref().is_some_and(|b| cachefs::same_dir(d, b)));
+    let primary = primary.map(|d| Layer {
+        dir: d.to_path_buf(),
+        trusted: writable,
+        writable,
+    });
+    let base = base.map(|dir| Layer {
+        dir,
+        trusted: true,
+        writable: false,
+    });
+    primary.into_iter().chain(base).collect()
+}
+
+/// Whether `dir` is in the base, however spelled.
+fn in_base(dir: &Path) -> bool {
+    let parent = dir.parent();
+    cachefs::base_root().is_some_and(|b| parent.is_some_and(|p| cachefs::same_dir(p, &b)))
+}
+
+/// The whole file, or `None` when it is missing or longer than `limit`, in
+/// a layer `trusted` or not.
+pub fn read(
+    dir: &Path,
+    name: &str,
+    limit: u64,
+    trusted: bool,
+) -> Option<(File, Metadata, Vec<u8>)> {
+    let (f, md) = cachefs::open_layer_entry(&dir.join(name), trusted).file()?;
     if md.len() > limit {
         return None;
     }
@@ -31,8 +74,12 @@ pub fn read(dir: &Path, name: &str, limit: u64) -> Option<(File, Metadata, Vec<u
     (bytes.len() as u64 == md.len()).then_some((f, md, bytes))
 }
 
-/// Write errors are ignored: a missing file is a cache miss.
+/// Write errors are ignored: a missing file is a cache miss. A read-only
+/// cache keeps nothing, and the base is never written.
 pub fn write(dir: &Path, name: &str, chunks: &[&[u8]]) {
+    if cachefs::is_read_only() || in_base(dir) {
+        return;
+    }
     if cachefs::create_dir(dir).is_ok() {
         let _ = cachefs::write_atomic(dir, name, chunks);
     }

@@ -17,6 +17,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(not(target_os = "wasi"))]
+use crate::builtins::wasm::WasmRuntime;
 use crate::env::Env;
 use crate::events::Events;
 use crate::ignored::Ignored;
@@ -45,6 +47,11 @@ pub struct Session {
     settings: OnceLock<Settings>,
     /// `--cache-dir`, which comes after the settings are read.
     cache_dir: OnceLock<PathBuf>,
+    /// `--cache-base-dir`, read-only fallback cache root; the last one given
+    /// wins, as `EvalArgs` keeps it.
+    cache_base_dir: Mutex<Option<PathBuf>>,
+    /// `--cache-read-only`: never write, touch, or sweep cache stores.
+    cache_read_only: AtomicBool,
     /// What this run was asked for and does not do (`crate::ignored`).
     pub ignored: Ignored,
     /// The local tree store this run reads fetched trees from
@@ -65,6 +72,9 @@ pub struct Session {
     /// Released when the last of the session, its evaluators and its
     /// worker threads lets go (docs/reference/library.md).
     pub heap: Arc<Heap>,
+    /// Shared Wasmtime engine, host linker, and compiled module caches.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) wasm: WasmRuntime,
 }
 
 thread_local! {
@@ -143,6 +153,32 @@ impl Session {
 
     pub fn cache_dir(&self) -> Option<&PathBuf> {
         self.cache_dir.get()
+    }
+
+    /// Sets this session's read-only base cache directory; a later call
+    /// replaces it. A no-op on the fallback session, which every thread shares.
+    pub fn set_cache_base_dir(&self, dir: &str) {
+        if !ptr::eq(self, &*fallback()) {
+            *self.cache_base_dir.lock().unwrap() = Some(PathBuf::from(dir));
+        }
+    }
+
+    /// `--cache-base-dir`, if given; `cachefs::base_root` adds the settings.
+    pub fn cache_base_dir(&self) -> Option<PathBuf> {
+        self.cache_base_dir.lock().unwrap().clone()
+    }
+
+    /// Marks this session's cache stores read-only. A no-op on the fallback
+    /// session, which every thread shares.
+    pub fn set_cache_read_only(&self) {
+        if !ptr::eq(self, &*fallback()) {
+            self.cache_read_only.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// `--cache-read-only`; `cachefs::is_read_only` adds the settings.
+    pub fn cache_read_only(&self) -> bool {
+        self.cache_read_only.load(Ordering::Relaxed)
     }
 
     /// Settings made elsewhere, for a run whose file did not load.
@@ -225,6 +261,7 @@ mod tests {
             input: Some(Input::Expr(expr.into())),
             no_ir_cache: true,
             no_tracing_cache: true,
+            no_wasm_cache: true,
             workers: 1,
             ..EvalArgs::new()
         };
@@ -280,6 +317,7 @@ mod tests {
                 input: Some(Input::Expr(EXPR.into())),
                 no_ir_cache: true,
                 no_tracing_cache: true,
+                no_wasm_cache: true,
                 ..EvalArgs::new()
             };
             let w = api::evaluate(ev, a).expect("evaluates");

@@ -192,7 +192,7 @@ fn throw(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     bail!(ErrorKind::Throw, pos, "{}", String::from_utf8_lossy(&s))
 }
 
-fn say(ev: &mut Evaluator, line: String) {
+pub(crate) fn say(ev: &mut Evaluator, line: String) {
     // parallel: helpers journal, the demand path prints
     if !parallel::journal(ev) {
         ev.lints.flush();

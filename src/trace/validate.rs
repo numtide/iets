@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{fs, thread};
 
 use super::{
-    Digest32, DirBuf, Kind, Obs, UNTRUSTED_MTIME, cmd_hash, dir_hash, env_hash, hash_to_digest,
-    link_target, mtime_ns, run_query, stable_before, stamped_file_obs, stat_metadata,
-    tree_fingerprint_with, tree_rehash_with,
+    Digest32, DirBuf, Kind, Obs, UNTRUSTED_MTIME, canon_target, cmd_hash, dir_hash, env_hash_with,
+    hash_to_digest, link_target, mtime_ns, run_query, stable_before, stamped_file_obs,
+    stat_metadata, tree_fingerprint_with, tree_rehash_with,
 };
 #[cfg(test)]
 use super::{dir_listing_hash, read_dir_kinds};
@@ -140,7 +140,13 @@ fn membership(paths: Option<&[Vec<u8>]>) -> impl FnMut(&Path) -> bool + '_ {
     }
 }
 
-fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64) -> Outcome {
+fn check(
+    o: &Obs,
+    env_key: &[u8; 32],
+    rehashed: &AtomicUsize,
+    dirs: &mut DirBuf,
+    stable_before: i64,
+) -> Outcome {
     match o {
         Obs::File {
             path,
@@ -259,10 +265,7 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
             })
         }
         Obs::Canon { path, target } => {
-            let now = sys::fs::canonicalize(&sys::native_path(path))
-                .ok()
-                .map(|p| p.as_os_str().as_bytes().to_vec());
-            if now == *target {
+            if canon_target(path) == *target {
                 Outcome::Same
             } else {
                 Outcome::Changed(format!("{} resolves to a different path", lossy(path)))
@@ -270,7 +273,7 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
         }
         Obs::ReadLink { .. } => Outcome::Same, // checked before following any path below
         Obs::Env { name, value } => {
-            let now = env_hash(name);
+            let now = env_hash_with(env_key, name);
             let what = match (&now, value) {
                 _ if now == *value => return Outcome::Same,
                 (Some(_), None) => "is now set",
@@ -287,13 +290,12 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
                 lossy(dir)
             )),
         },
-        Obs::RevMapping { key, size, hash } => {
-            match revs::dir(None).and_then(|d| revs::matching(&d, key, *size, hash)) {
-                Some((_, md)) if cachefs::touch_due(md.modified().ok()) => Outcome::Touch,
-                Some(_) => Outcome::Same,
-                None => Outcome::Changed("archive revision mapping changed".into()),
-            }
-        }
+        // in the layer the record was read from, the base's too
+        Obs::RevMapping { key, size, hash } => match revs::matching_layer(key, *size, hash) {
+            Some((_, md, true)) if cachefs::touch_due(md.modified().ok()) => Outcome::Touch,
+            Some(_) => Outcome::Same,
+            None => Outcome::Changed("archive revision mapping changed".into()),
+        },
         // One `stat` per entry, no bytes: the name is the content address, so an
         // entry that is still there still holds what the run read.
         Obs::Input { entry, version } => {
@@ -334,12 +336,23 @@ fn validate_links(obs: &[Obs]) -> Result<(), Mismatch> {
 /// failure: every index below it was already handed out, and a thread finishes
 /// the check it started, so the lowest failing index is among the ones seen.
 pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
-    validate_with_cutoff(obs, threads, stable_before())
+    validate_with(obs, threads, cachefs::env_key())
+}
+
+/// [`validate`] for an entry whose `Env` observations were hashed under
+/// `env_key`, the key of the store it was read from.
+pub fn validate_with(
+    obs: &mut [Obs],
+    threads: usize,
+    env_key: &[u8; 32],
+) -> Result<Report, Mismatch> {
+    validate_with_cutoff(obs, threads, env_key, stable_before())
 }
 
 fn validate_with_cutoff(
     obs: &mut [Obs],
     threads: usize,
+    env_key: &[u8; 32],
     stable_before: i64,
 ) -> Result<Report, Mismatch> {
     validate_links(obs)?;
@@ -350,39 +363,46 @@ fn validate_with_cutoff(
     let touches = Mutex::new(Vec::new());
     let refreshes: Mutex<Vec<(usize, Obs)>> = Mutex::new(Vec::new());
     let threads = threads.clamp(1, obs.len().max(1));
-    thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(session::bind(|| {
-                let mut mine = Vec::new();
-                let mut dirs = DirBuf::default();
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
+    let seen: &[Obs] = obs;
+    let work = || {
+        let mut mine = Vec::new();
+        let mut dirs = DirBuf::default();
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= seen.len() {
+                break;
+            }
+            match check(&seen[i], env_key, &rehashed, &mut dirs, stable_before) {
+                Outcome::Same => {}
+                Outcome::Touch => touches.lock().unwrap().push(i),
+                Outcome::Refresh(o) => mine.push((i, o)),
+                Outcome::Changed(why) => {
+                    let why = scm::changed(&seen[i]).unwrap_or(why);
+                    failed.store(true, Ordering::Relaxed);
+                    let mut lowest = first.lock().unwrap();
+                    if lowest.as_ref().is_none_or(|(j, _)| i < *j) {
+                        *lowest = Some((i, why));
                     }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= obs.len() {
-                        break;
-                    }
-                    match check(&obs[i], &rehashed, &mut dirs, stable_before) {
-                        Outcome::Same => {}
-                        Outcome::Touch => touches.lock().unwrap().push(i),
-                        Outcome::Refresh(o) => mine.push((i, o)),
-                        Outcome::Changed(why) => {
-                            let why = scm::changed(&obs[i]).unwrap_or(why);
-                            failed.store(true, Ordering::Relaxed);
-                            let mut lowest = first.lock().unwrap();
-                            if lowest.as_ref().is_none_or(|(j, _)| i < *j) {
-                                *lowest = Some((i, why));
-                            }
-                            drop(lowest);
-                            break;
-                        }
-                    }
+                    drop(lowest);
+                    break;
                 }
-                refreshes.lock().unwrap().extend(mine);
-            }));
+            }
         }
-    });
+        refreshes.lock().unwrap().extend(mine);
+    };
+    // one thread is the caller's: a memo hit checks a handful of entries
+    if threads == 1 {
+        work();
+    } else {
+        thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(session::bind(work));
+            }
+        });
+    }
     if failed.load(Ordering::Relaxed) {
         let why = first.into_inner().unwrap().map(|(_, w)| w);
         return Err(Mismatch(why.unwrap_or_default()));
@@ -391,8 +411,7 @@ fn validate_with_cutoff(
     // mapping open across validation can exhaust the process descriptor limit.
     for i in touches.into_inner().unwrap() {
         if let Obs::RevMapping { key, size, hash } = &obs[i]
-            && let Some(dir) = revs::dir(None)
-            && let Some((file, md)) = revs::matching(&dir, key, *size, hash)
+            && let Some((file, md, true)) = revs::matching_layer(key, *size, hash)
         {
             cachefs::touch_open(&file, md.modified().ok());
         }
@@ -515,7 +534,7 @@ mod tests {
         fs::write(&f, b"1").unwrap();
         trace.read_file(&f).unwrap();
         let mut obs = trace.take();
-        let r = validate_with_cutoff(&mut obs, 2, cutoff).unwrap();
+        let r = validate_with_cutoff(&mut obs, 2, cachefs::env_key(), cutoff).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (1, 0));
 
         let ahead = SystemTime::now() + Duration::from_secs(60);
@@ -540,7 +559,7 @@ mod tests {
         let mut obs = vec![file_obs(&p, &m, sha256(b"1"))];
         // A later validation rehashes the previously untrusted observation
         // and promotes it only after both timestamps are old.
-        let r = validate_with_cutoff(&mut obs, 2, i64::MAX).unwrap();
+        let r = validate_with_cutoff(&mut obs, 2, cachefs::env_key(), i64::MAX).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (1, 1));
         let r = validate(&mut obs, 2).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (0, 0));
@@ -548,7 +567,7 @@ mod tests {
         // same content, new mtime: rehash once, refresh
         let later = SystemTime::now() - Duration::from_secs(30);
         open_rw(&f).set_modified(later).unwrap();
-        let r = validate_with_cutoff(&mut obs, 2, i64::MAX).unwrap();
+        let r = validate_with_cutoff(&mut obs, 2, cachefs::env_key(), i64::MAX).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (1, 1));
         let r = validate(&mut obs, 2).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (0, 0));

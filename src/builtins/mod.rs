@@ -16,6 +16,7 @@ pub mod paths;
 pub mod store_hooks;
 pub mod strings;
 pub mod text;
+pub mod wasm;
 
 use crate::eval::{Evaluator, Pos};
 use crate::runtime::{PrimFn, Word};
@@ -66,6 +67,7 @@ pub fn install(ev: &mut Evaluator) {
     context::register(&mut r);
     text::register(&mut r);
     derivation::register(&mut r);
+    wasm::register(&mut r);
 
     r.constant("true", Word::TRUE);
     r.constant("false", Word::FALSE);

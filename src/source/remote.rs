@@ -104,7 +104,7 @@ pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
 }
 
 /// [`locked`] for an input whose URI was checked already.
-fn locked_unchecked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+pub(crate) fn locked_unchecked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     let Some(nar_hash) = str_attr(attrs, "narHash") else {
         if is_forge_type(attrs) && str_attr(attrs, "rev").is_some_and(flakeref::is_rev) {
             return by_rev(ev, attrs, pos);

@@ -608,7 +608,8 @@ fn forge_flake(ev: &mut Evaluator, p: flakeref::Parsed, s: &str, pos: Pos) -> Ev
         attrs.remove("ref");
         attrs.insert("rev".into(), AttrVal::Str(rev));
     }
-    let root = source::tree(ev, &SourceRef::Locked(attrs.clone()), pos)?;
+    // `get_flake` checked the reference before the branch became a commit.
+    let root = source::locked_unchecked(ev, &attrs, pos)?;
     fetched_flake(ev, attrs, root, p.dir)
 }
 

@@ -73,7 +73,7 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         check_locked(&args, &fixed, pos)?;
     }
     let shown = input_string(&args, &fixed).unwrap_or(url.clone());
-    ev.check_uri(&shown, pos)?;
+    source::check_uri(ev, &shown, pos)?;
     let mut tree = tree(ev, &args, &fixed, &shown, pos)?;
     // fetchTree.cc:emitTreeAttrs with `emptyRevFallback`
     tree.attrs

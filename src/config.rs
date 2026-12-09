@@ -611,9 +611,10 @@ impl Config {
         (replaces, self.list("nix-path"))
     }
 
-    /// `restrict-eval`, default `false` (eval-settings.cc).
-    pub fn restrict_eval(&self) -> Result<bool> {
-        Ok(self.bool("restrict-eval")?.unwrap_or(false))
+    /// `restrict-eval`, default `false` (eval-settings.cc). `set` rejects a
+    /// value that is not a Boolean; if one is here anyway, it counts as `true`.
+    pub fn restrict_eval(&self) -> bool {
+        !matches!(self.bool("restrict-eval"), Ok(None | Some(false)))
     }
 
     /// `allowed-uris` (whitespace-separated URI prefixes for restricted mode).

@@ -31,8 +31,8 @@ pub(crate) use local::{commit_tree, path_tree, tracked_source, workdir};
 pub use lock::Lock;
 pub use remote::LazyStore;
 pub(crate) use remote::{
-    check_input_uri, ensure_readable, fetch_file, fetch_tarball_unhashed, local_daemon, nix_conf,
-    resolve_ref, store_commit, valid_in_store,
+    check_input_uri, check_uri, ensure_readable, fetch_file, fetch_tarball_unhashed, local_daemon,
+    nix_conf, resolve_ref, store_commit, valid_in_store,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

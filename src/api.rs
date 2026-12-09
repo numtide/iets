@@ -136,12 +136,9 @@ impl EvalArgs {
         let session = base.configured_session().clone();
         let base = match session.nix_conf.get() {
             Some(conf) => base
-                .restrict_eval(
-                    (conf.restrict_eval())
-                        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), Pos::NONE))?,
-                )
+                .restrict_eval(conf.restrict_eval())
                 .allowed_uris(conf.allowed_uris()),
-            None => base,
+            _ => base,
         };
         let ir_cache = {
             let _entered = base.configured_session().enter();
@@ -552,8 +549,8 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
         for uri in cfg.configured_allowed_uris() {
             k.field("allowed-uri", uri.as_bytes());
         }
-        // a retargeted link moves what the evaluation may read
-        for root in cfg.restricted_roots() {
+        // the roots have symlinks resolved, so a retargeted link changes them
+        for root in cfg.allowed_roots() {
             k.field("restricted-root", &root);
         }
     }

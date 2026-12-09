@@ -33,20 +33,59 @@ use crate::store::source::{SourceOrigin, SrcPath};
 use crate::treestore::{self, Rejected, StoredTree};
 use crate::{config, trace};
 
-/// `allowed-uris` for an input: its URL as Nix writes it, a Git path as a
-/// `file:` URL (url.cc:fixGitURL).
+/// Checks an input against `allowed-uris`, in the URL form Nix prints for
+/// it. A local Git path becomes a `file:` URL (url.cc:fixGitURL).
 pub(crate) fn check_input_uri(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
     if !ev.restrict_eval() {
         return Ok(());
     }
+    check_uri(ev, &input_uri(attrs), pos)
+}
+
+fn input_uri(attrs: &Attrs) -> String {
     let mut input = attrs.clone();
     if str_attr(attrs, "type") == Some("git")
         && let Some(fixed) = str_attr(attrs, "url").and_then(|u| flakeref::fix_git_url(u).ok())
     {
         input.insert("url".into(), AttrVal::Str(fixed));
     }
-    let uri = flakeref::attrs_to_string(input).unwrap_or_else(|_| to_url(attrs));
-    ev.check_uri(&uri, pos)
+    flakeref::attrs_to_string(input).unwrap_or_else(|_| to_url(attrs))
+}
+
+/// eval.cc:isAllowedURI. `uri` matches an entry when it equals it, continues
+/// it at a `/`, or the entry is only a scheme (`https:`).
+fn is_allowed_uri(uri: &str, allowed_uris: &[String]) -> bool {
+    allowed_uris.iter().any(|prefix| {
+        uri == prefix
+            || (!prefix.is_empty()
+                && uri.len() > prefix.len()
+                && uri.starts_with(prefix.as_str())
+                && (prefix.ends_with('/')
+                    || uri.as_bytes()[prefix.len()] == b'/'
+                    || prefix.strip_suffix(':').is_some_and(flakeref::is_scheme)))
+    })
+}
+
+/// eval.cc:EvalState::checkURI. Under `restrict-eval`, `allowed-uris` must
+/// permit `uri`, or `uri` must be a local path the evaluation may read.
+pub(crate) fn check_uri(ev: &Evaluator, uri: &str, pos: Pos) -> EvalResult<()> {
+    if !ev.restrict_eval() || is_allowed_uri(uri, ev.allowed_uris()) {
+        return Ok(());
+    }
+    let plain = uri.strip_prefix("git+").unwrap_or(uri);
+    // the fetcher resolves a relative `file:` path against its working
+    // directory, so it cannot be checked against the allowed roots
+    let local = (plain.starts_with('/').then(|| plain.to_owned()))
+        .or_else(|| http::local_path(plain))
+        .filter(|p| p.starts_with('/'));
+    if let Some(path) = local {
+        return store_hooks::local_source(ev, path.as_bytes(), pos).map(drop);
+    }
+    bail!(
+        ErrorKind::Eval,
+        pos,
+        "access to URI '{uri}' is forbidden in restricted mode"
+    )
 }
 
 /// A locked input's tree, named by the lock's `narHash` and readable at that
@@ -230,10 +269,7 @@ pub fn fetch_tarball_unhashed(
     name: &str,
     pos: Pos,
 ) -> EvalResult<StorePath> {
-    let local = local_file(ev, url, pos)?;
-    if local.is_none() {
-        ev.check_uri(url, pos)?;
-    }
+    let local = check_fetch_url(ev, url, pos)?;
     ev.trace().mark_uncacheable();
     fetchable(url, pos)?;
     let shown = http::shown(url);
@@ -663,10 +699,7 @@ pub fn fetch_file(
 ) -> EvalResult<StorePath> {
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
     // before any cache answers, so that what is allowed does not depend on one
-    let local = local_file(ev, url, pos)?;
-    if local.is_none() {
-        ev.check_uri(url, pos)?;
-    }
+    let local = check_fetch_url(ev, url, pos)?;
     let shown = http::shown(url);
     let waiting = || {
         log::evaluation_message(&format!(
@@ -737,12 +770,11 @@ pub fn fetch_file(
     Ok(sp)
 }
 
-/// The file a `file:` URL names, when a pure evaluation fetches it. Such a
-/// fetch is a read: the allow list judges the path, and the bytes come
-/// through the accessor a `readFile` uses, which follows no link out of what
-/// the evaluation may read (docs/explanation/pure-eval-and-local-sources.md).
-/// `None` for any other URL and in impure evaluation, where
-/// [`http::get_or_read`] reads the file as libcurl does.
+/// The file a `file:` URL names, when a confined evaluation fetches it. The
+/// path must pass the allow list, and the bytes are read like `readFile`
+/// reads them, so no link leads out
+/// (docs/explanation/pure-eval-and-local-sources.md). `None` when the
+/// fetcher reads the URL itself: any other URL, and an unconfined evaluation.
 fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
     if !ev.confined() {
         return Ok(None);
@@ -752,6 +784,16 @@ fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>
     };
     let (_, at) = store_hooks::local_source(ev, path.as_bytes(), pos)?;
     Ok(Some(at))
+}
+
+/// Checks a URL that an expression fetches. Returns its [`local_file`], if
+/// any. Under `restrict-eval` any other URL needs `allowed-uris`.
+fn check_fetch_url(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
+    let local = local_file(ev, url, pos)?;
+    if local.is_none() {
+        check_uri(ev, url, pos)?;
+    }
+    Ok(local)
 }
 
 /// [`http::get_or_read`], or the read of the [`local_file`] the URL names.
@@ -1479,5 +1521,26 @@ mod tests {
             valid_kind(&d.path().join("tree"), Recursive, &tree, no_store),
             None
         );
+    }
+
+    #[rstest]
+    #[case::no_prefix(&[], "https://example.org/a", false)]
+    #[case::empty_prefix(&[""], "https://example.org/a", false)]
+    #[case::equal(&["https://example.org/a"], "https://example.org/a", true)]
+    #[case::below(&["https://example.org"], "https://example.org/a/b", true)]
+    #[case::below_slash(&["https://example.org/"], "https://example.org/a/b", true)]
+    #[case::not_at_a_slash(&["https://github.co"], "https://github.com/a/b", false)]
+    #[case::scheme(&["https:"], "https://example.org/a", true)]
+    #[case::flake_scheme(&["github:"], "github:NixOS/nixpkgs", true)]
+    #[case::compound_scheme(&["git+https:"], "git+https://example.org/repo", true)]
+    #[case::bad_scheme(&["1bad:"], "1bad:opaque", false)]
+    #[case::port_is_no_scheme(&["https://example.org:"], "https://example.org:8443/a", false)]
+    fn is_allowed_uri_follows_nix_prefix_rules(
+        #[case] prefixes: &[&str],
+        #[case] uri: &str,
+        #[case] allowed: bool,
+    ) {
+        let list: Vec<String> = prefixes.iter().map(|s| s.to_string()).collect();
+        assert_eq!(is_allowed_uri(uri, &list), allowed);
     }
 }

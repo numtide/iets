@@ -98,9 +98,9 @@ pub fn resolve(ev: &Evaluator, path: &[u8]) -> SrcPath {
     locate(ev, path).unwrap_or_else(|| SrcPath::fs(sys::path_from_internal(path), None))
 }
 
-/// Whether a pure evaluation may read `path` (eval.cc: rootFS is the store
-/// behind an allow list): under a store path this evaluation added or a fetch
-/// found on disk, or inside this run's project. Always true when impure.
+/// Whether a confined evaluation may read `path` (eval.cc: rootFS is the
+/// store behind an allow list): under a store path this evaluation added or a
+/// fetch found on disk, or inside an allowed root. Always true when unconfined.
 /// The project is an allow list, not a copy: a path keeps naming the checkout,
 /// so positions name the file the user edits. Only a path that reaches a
 /// derivation depends on where the checkout is, and `impure-path-in-drv`
@@ -108,7 +108,7 @@ pub fn resolve(ev: &Evaluator, path: &[u8]) -> SrcPath {
 pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
     !ev.confined()
         || ev.known.under(path).is_some()
-        || ev.in_local_root(path)
+        || ev.in_allowed_root(path)
         || allow_closures(ev, path)
 }
 
@@ -140,7 +140,7 @@ fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
     ev.known.under(path).is_some()
 }
 
-/// [`allowed`] for the path a read of `path` reaches: a path in the project
+/// [`allowed`] for the path a read of `path` reaches: a path in a root
 /// by its text is followed through its links and `..` unless the kernel shows
 /// it stays there. `at` is where [`located`] put it.
 pub fn admits(
@@ -153,10 +153,10 @@ pub fn admits(
     if !allowed(ev, path) {
         return Ok(false);
     }
-    if at.is_some() || !ev.confined() || !ev.in_local_root(path) {
+    if at.is_some() || !ev.confined() || !ev.in_allowed_root(path) {
         return Ok(true);
     }
-    let beneath = ev.in_project(path) && ev.beneath_project(path, mode == Follow::Full);
+    let beneath = ev.beneath_root(path, mode == Follow::Full);
     if beneath && !ev.trace().is_on() {
         return Ok(true);
     }
@@ -283,7 +283,7 @@ pub fn located(
     let at = locate(ev, &path);
     let walk = match &at {
         Some(at) => matches!(at.src, Src::Fs { .. }),
-        None => ev.confined() && (ev.in_local_root(&path) || ev.known.under(&path).is_some()),
+        None => ev.confined() && (ev.in_allowed_root(&path) || ev.known.under(&path).is_some()),
     };
     if !walk {
         return Ok((path, at));
@@ -355,7 +355,7 @@ pub fn local_dir(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathBuf> {
     let (res, at) = local_source(ev, path, pos)?;
     let on_disk = matches!(at.src, Src::Fs { .. }) && !at.hidden();
     match at.local() {
-        Some(dir) if on_disk && (ev.in_local_root(&res) || in_root_copy(ev, &res)) => Ok(dir),
+        Some(dir) if on_disk && (ev.in_allowed_root(&res) || in_root_copy(ev, &res)) => Ok(dir),
         _ => Err(forbidden(ev, path, pos)),
     }
 }
@@ -370,11 +370,17 @@ fn in_root_copy(ev: &Evaluator, path: &[u8]) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
 }
 
+/// The name of the mode that refused a read, for error messages.
+/// `restrict-eval` wins because `--impure` does not turn it off.
+pub(crate) fn mode_name(ev: &Evaluator) -> &'static str {
+    match ev.restrict_eval() {
+        true => "restricted mode",
+        false => "pure evaluation mode (use '--impure' to override)",
+    }
+}
+
 fn forbidden(ev: &Evaluator, path: &[u8], pos: Pos) -> Box<Error> {
-    let mode = match ev.pure() {
-        true => "pure evaluation mode (use '--impure' to override)",
-        false => "restricted mode",
-    };
+    let mode = mode_name(ev);
     let path = String::from_utf8_lossy(path);
     Error::boxed(
         ErrorKind::Eval,

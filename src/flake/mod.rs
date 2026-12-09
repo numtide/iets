@@ -474,6 +474,12 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         let msg = format!("builtins.getFlake on '{s}' {why} is not supported");
         EvalError::boxed(ErrorKind::Unsupported, msg, pos)
     };
+    // Nix fetches a flake without `checkURI`. iets checks, so that a
+    // restricted evaluation contacts no host `allowed-uris` does not permit.
+    // A `path` flake is checked as a path where it is read.
+    if source::str_attr(&p.input, "type") != Some("path") {
+        source::check_input_uri(ev, &p.input, pos)?;
+    }
     if let Some(scm) = source::str_attr(&p.input, "type").and_then(source::scm::named) {
         if ev.pure() && !p.input.contains_key("rev") {
             return Err(unsupported(

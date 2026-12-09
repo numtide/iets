@@ -553,7 +553,7 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
         }
         // the roots have symlinks resolved, so a retargeted link changes them
         for root in cfg.allowed_roots() {
-            k.field("restricted-root", &root);
+            k.field("restricted-root", root);
         }
     }
     let mut needs_cwd = false;

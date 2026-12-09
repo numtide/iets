@@ -352,6 +352,13 @@ pub fn local_dir(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathBuf> {
     if !ev.confined() {
         return Ok(os(path));
     }
+    // The tool opens `path` itself, and the kernel resolves `link/..` through
+    // the link, unlike the check below. Refuse a path where the two differ.
+    let lexical = canon_path(path);
+    let real = |p: &[u8]| sys::fs::canonicalize(&os(p)).ok();
+    if lexical != path && real(path) != real(&lexical) {
+        return Err(forbidden(ev, path, pos));
+    }
     let (res, at) = local_source(ev, path, pos)?;
     let on_disk = matches!(at.src, Src::Fs { .. }) && !at.hidden();
     match at.local() {

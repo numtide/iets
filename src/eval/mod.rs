@@ -609,6 +609,9 @@ pub struct EvalConfig {
     restrict_eval: bool,
     allowed_uris: Vec<String>,
     project_root: Option<Vec<u8>>,
+    /// [`EvalConfig::allowed_roots`], computed once so that the tracing-cache
+    /// key and the evaluator agree. The setters it depends on clear it.
+    allowed_roots: OnceLock<Vec<Vec<u8>>>,
     session: Arc<Session>,
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     lints: lint::Config,
@@ -633,6 +636,7 @@ impl Default for EvalConfig {
             restrict_eval: false,
             allowed_uris: Vec::new(),
             project_root: None,
+            allowed_roots: OnceLock::new(),
             session: Session::current(),
             search_path: Vec::new(),
             lints: Default::default(),
@@ -676,6 +680,7 @@ impl EvalConfig {
     /// `pure-eval` (docs/reference/settings.md).
     pub fn pure(mut self, pure: bool) -> EvalConfig {
         self.pure = pure;
+        self.allowed_roots.take();
         self
     }
 
@@ -687,6 +692,7 @@ impl EvalConfig {
 
     pub fn restrict_eval(mut self, restrict: bool) -> EvalConfig {
         self.restrict_eval = restrict;
+        self.allowed_roots.take();
         self
     }
 
@@ -709,7 +715,12 @@ impl EvalConfig {
     /// `restrict-eval`: the local `-I` / `NIX_PATH` entries, as written and
     /// with symlinks resolved. With both: none, because `pure-eval` clears
     /// the search path.
-    pub(crate) fn allowed_roots(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn allowed_roots(&self) -> &[Vec<u8>] {
+        self.allowed_roots
+            .get_or_init(|| self.compute_allowed_roots())
+    }
+
+    fn compute_allowed_roots(&self) -> Vec<Vec<u8>> {
         let mut roots = Vec::new();
         match (self.pure, self.restrict_eval) {
             (true, false) => roots.extend(self.project_root.clone()),
@@ -743,6 +754,7 @@ impl EvalConfig {
     /// slash, as `crate::project::find` returns it.
     pub fn project_root(mut self, root: Option<Vec<u8>>) -> EvalConfig {
         self.project_root = root;
+        self.allowed_roots.take();
         self
     }
 
@@ -756,6 +768,7 @@ impl EvalConfig {
     /// `(prefix, path)` entries, `-I` first then `NIX_PATH`.
     pub fn search_path(mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> EvalConfig {
         self.search_path = entries;
+        self.allowed_roots.take();
         self
     }
 
@@ -904,9 +917,9 @@ impl EvalConfig {
             path: interner.intern(b"path"),
             prefix: interner.intern(b"prefix"),
         };
-        let roots = (self.allowed_roots().into_iter())
+        let roots = (self.allowed_roots().iter())
             .map(|path| Root {
-                path,
+                path: path.clone(),
                 dir: OnceLock::new(),
             })
             .collect();
@@ -1456,7 +1469,12 @@ impl Evaluator {
                     String::from_utf8_lossy(path)
                 );
             }
-            store_hooks::open(self, path, pos)?;
+            // the allowed roots are normalized, so `/a/./b` would not match
+            let path = match path.starts_with(b"/") {
+                true => compile::canon_path(path),
+                false => path.clone(),
+            };
+            store_hooks::open(self, &path, pos)?;
             let mut candidate = path.clone();
             if !suffix.is_empty() {
                 candidate.push(b'/');

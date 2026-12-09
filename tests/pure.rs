@@ -861,6 +861,18 @@ fn restrict_eval_confines_paths_and_uris(bin: Iets) {
         .output()
         .unwrap();
     assert!(!o.status.success(), "{}", stdout(&o));
+    // git opens a repository itself, so the same `link/..` is refused there
+    fs::create_dir_all(outside.join("repo/.git")).unwrap();
+    let url = format!("file://{}/out/../repo", allowed.display());
+    let repo = format!(r#"builtins.fetchGit "{url}""#);
+    forbidden(&eval(&["--impure", "-I", &at("allowed"), "-E", &repo]));
+    // a search path entry that is not normalized still works
+    let dotted = format!("x={}", at("./allowed"));
+    let lookup = "builtins.readFile <x/ok.txt>";
+    prints(
+        &eval(&["--impure", "-I", &dotted, "--raw", "-E", lookup]),
+        "hello",
+    );
     // retargeting a symlinked search path entry invalidates the cache
     let (a, b, root) = (dir.path().join("a"), dir.path().join("b"), at("root"));
     fs::create_dir_all(&a).unwrap();
@@ -916,6 +928,11 @@ fn restrict_eval_confines_paths_and_uris(bin: Iets) {
     "git+file:",
     false
 )]
+#[case::fetch_tree_tarball(
+    r#"(builtins.fetchTree { type = "tarball"; url = "file://@DIR@/f"; }).outPath"#,
+    "file://@DIR@/f",
+    true
+)]
 fn allowed_uris_permits_a_local_url(
     bin: Iets,
     #[case] expr: &str,
@@ -924,7 +941,13 @@ fn allowed_uris_permits_a_local_url(
 ) {
     let dir = tempdir().unwrap();
     let path = resolved(dir.path()).display().to_string();
-    fs::write(dir.path().join("f"), "x").unwrap();
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(1);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "d/f", &b"x"[..]).unwrap();
+    fs::write(dir.path().join("f"), tar.into_inner().unwrap()).unwrap();
     let expr = expr.replace("@DIR@", &path);
     let eval = |uris: &str| {
         (bin.cmd())
@@ -981,7 +1004,10 @@ fn relative_file_urls_are_refused_when_confined(bin: Iets, #[values(true, false)
 #[case::fetch_git(r#"builtins.fetchGit "https://example.invalid/r""#)]
 #[case::fetch_tree_git(r#"builtins.fetchTree "git+https://example.invalid/r""#)]
 #[case::fetch_tree_tarball(r#"builtins.fetchTree "https://example.invalid/a.tar.gz""#)]
-#[case::get_flake(r#"builtins.getFlake "github:o/r/1111111111111111111111111111111111111111""#)]
+#[case::get_flake_git(
+    r#"builtins.getFlake "git+https://example.invalid/r?rev=1111111111111111111111111111111111111111""#
+)]
+#[case::get_flake_forge(r#"builtins.getFlake "github:o/r""#)]
 #[case::fetch_closure(
     r#"builtins.fetchClosure { fromStore = "https://example.invalid"; fromPath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x"; inputAddressed = true; }"#
 )]

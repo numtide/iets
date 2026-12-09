@@ -100,6 +100,11 @@ pub(crate) fn check_uri(ev: &Evaluator, uri: &str, pos: Pos) -> EvalResult<()> {
 /// prefetch-inputs` are the callers, and they must agree on the name.
 pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     check_input_uri(ev, attrs, pos)?;
+    locked_unchecked(ev, attrs, pos)
+}
+
+/// [`locked`] for an input whose URI was checked already.
+fn locked_unchecked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     let Some(nar_hash) = str_attr(attrs, "narHash") else {
         if is_forge_type(attrs) && str_attr(attrs, "rev").is_some_and(flakeref::is_rev) {
             return by_rev(ev, attrs, pos);
@@ -243,7 +248,8 @@ fn named(
             .entry("lastModified".into())
             .or_insert(AttrVal::Int(at));
     }
-    locked(ev, &attrs, pos)
+    // the added `narHash` would no longer match an exact `allowed-uris` entry
+    locked_unchecked(ev, &attrs, pos)
 }
 
 /// An unhashed fetch of a URL that only Nix can fetch is unsupported, so

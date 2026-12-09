@@ -1570,6 +1570,9 @@ impl Evaluator {
             );
         }
         if !w.thunk_unforced(st) {
+            if let Some(index) = st.failed_index() {
+                return Err(self.session.failed_thunks.rethrow(index));
+            }
             if st == Word::SPECULATED_FX {
                 state.set(Word::EMPTY);
                 parallel::force::release(self, state);
@@ -1595,10 +1598,19 @@ impl Evaluator {
                 state.set(done);
                 Ok(v)
             }
-            Err(e) => {
-                state.set(st);
+            Err(mut e) => {
+                state.set(self.failed_thunk_state(st, &mut e));
                 Err(e)
             }
+        }
+    }
+
+    #[cold]
+    pub(crate) fn failed_thunk_state(&self, payload: Word, err: &mut Error) -> Word {
+        if err.memoizable_on_demand() {
+            Word::failed(self.session.failed_thunks.record(err))
+        } else {
+            payload
         }
     }
 

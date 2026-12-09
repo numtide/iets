@@ -207,6 +207,20 @@ pub fn bail_requested(ev: &Evaluator) -> bool {
     slot_ref(ev).cancel.load(Ordering::Relaxed)
 }
 
+/// A helper drops the value it forces when that value needs the demand
+/// path: a failure, an effect, a build, or the end of its stack. Back at a task's
+/// own loop, with none of its thunks open, the task may go on to its next
+/// cell. False when the scheduler cancelled the fiber.
+pub fn resume_task(ev: &mut Evaluator) -> bool {
+    debug_assert_eq!(ev.par.frames, 0);
+    if ev.par.is_main || slot_ref(ev).cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    ev.par.pending = false;
+    ev.par.cancelled = false;
+    true
+}
+
 /// Parallel `Evaluator::force_thunk`: claim, evaluate, publish. A thunk
 /// another fiber already forced is answered here and not in the claim
 /// protocol, the way the sequential path answers it. A helper leaves the
@@ -218,12 +232,23 @@ pub fn force_thunk(ev: &mut Evaluator, w: Word) -> EvalResult<Word> {
     // Acquire pairs with the publish that released the value cell.
     let st = cell.get();
     if !st.is_blackhole() && !w.thunk_unforced(st) {
-        if w.thunk_speculated(st) {
-            read_speculated(ev, cell, st);
-        }
-        return Ok(w.thunk_value());
+        return read_published(ev, w, cell, st);
     }
     claim_and_run(ev, w, cell)
+}
+
+#[inline]
+fn read_published(ev: &mut Evaluator, w: Word, cell: &Cell, st: Word) -> EvalResult<Word> {
+    if w.thunk_speculated(st) {
+        read_speculated(ev, cell, st);
+    } else if let Some(index) = st.failed_index() {
+        if ev.par.is_main {
+            return Err(ev.session().failed_thunks.rethrow(index));
+        }
+        ev.par.cancelled = true;
+        return Err(cancelled());
+    }
+    Ok(w.thunk_value())
 }
 
 /// A fiber reads a value a helper computed. The demand path takes it: the
@@ -263,12 +288,7 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
         }
         match thunk::try_claim(cell, me, |st| w.thunk_unforced(st)) {
             Claim::Won(p) => break p,
-            Claim::Value(st) => {
-                if w.thunk_speculated(st) {
-                    read_speculated(ev, cell, st);
-                }
-                return Ok(w.thunk_value());
-            }
+            Claim::Value(st) => return read_published(ev, w, cell, st),
             Claim::Mine => {
                 return Err(Error::boxed(
                     ErrorKind::InfiniteRecursion,
@@ -335,16 +355,26 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 Ok(v)
             }
         }
-        Err(e) => {
+        Err(mut e) => {
             if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
                 slot_ref(ev).runtime().note_failed(key);
+                // The first demand supplies the exception's caller frames.
+                // A helper must leave that demand for main, even when a
+                // caller such as tryEval can catch this error.
+                if e.memoizable_on_demand() {
+                    ev.par.cancelled = true;
+                    e = cancelled();
+                }
             }
-            // a `tryEval` above may catch the error and keep its value: the
-            // thunk that forced this one carries what it did
             if ev.par.cancelled || e.kind == ErrorKind::Cancelled || ev.par.frames == 0 {
                 ev.par.fx.0.truncate(mark);
             }
-            thunk::publish(unsafe { slot_mut(ev) }, cell, payload);
+            let state = if ev.par.is_main && !ev.par.cancelled {
+                ev.failed_thunk_state(payload, &mut e)
+            } else {
+                payload
+            };
+            thunk::publish(unsafe { slot_mut(ev) }, cell, state);
             Err(e)
         }
     }
@@ -517,7 +547,9 @@ pub(crate) fn release(ev: &mut Evaluator, cell: &Cell) {
 
 pub enum CellState {
     Ready(Word),
+    /// The caller must force the cell, which can rethrow a saved failure.
     Unclaimed,
+    /// An ahead walk skips a claimed cell or a saved failure.
     Busy,
 }
 
@@ -540,6 +572,13 @@ pub fn take_cell(ev: &mut Evaluator, c: &Cell) -> CellState {
     if w.thunk_unforced(s) {
         return CellState::Unclaimed;
     }
+    if s.failed_index().is_some() {
+        return if ev.par.is_main {
+            CellState::Unclaimed
+        } else {
+            CellState::Busy
+        };
+    }
     let v = w.thunk_value();
     if w.thunk_speculated(s) {
         read_speculated(ev, st, s);
@@ -551,19 +590,9 @@ pub fn take_cell(ev: &mut Evaluator, c: &Cell) -> CellState {
 }
 
 #[inline]
-fn cell_state(cell: &Cell) -> CellState {
+fn can_start(cell: &Cell) -> bool {
     let w = cell.get();
-    if !w.is_thunk() {
-        return CellState::Ready(w);
-    }
-    let st = w.thunk_state_cell().get();
-    if st.is_blackhole() {
-        CellState::Busy
-    } else if w.thunk_unforced(st) {
-        CellState::Unclaimed
-    } else {
-        CellState::Ready(w.thunk_value())
-    }
+    w.is_thunk() && w.thunk_unforced(w.thunk_state_cell().get())
 }
 
 /// Submit `n` cells of `obj` as range tasks on the urgent lane.
@@ -606,8 +635,7 @@ pub fn fanout_range(ev: &Evaluator, kind: u8, obj: Word, lo: usize, hi: usize, b
     let mut start = lo as u32;
     while start < n {
         let len = batch.min(n - start);
-        let worth = (start..start + len)
-            .any(|i| matches!(cell_state(cell(i as usize)), CellState::Unclaimed));
+        let worth = (start..start + len).any(|i| can_start(cell(i as usize)));
         if worth {
             // a certain fiber, and a consumer that forces every cell
             let certain = ev.par.certain
@@ -1248,6 +1276,37 @@ mod tests {
         let mut ev = Evaluator::new();
         assert!(coerce_walk(&mut ev, Word::TRUE, 64, false));
         assert!(!coerce_walk(&mut ev, Word::TRUE, 65, false));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn a_saved_failure_is_terminal_for_demand_and_lookahead() {
+        parallel::try_run(2, Evaluator::new(), |ev| {
+            let list = ev
+                .eval_string(r#"[ (throw "saved") (builtins.length [ 0 ]) ]"#, b"/")
+                .unwrap()
+                .as_list()
+                .unwrap();
+            let cells = list.cells();
+            assert_eq!(ev.force_cell(&cells[0]).unwrap_err().msg, "saved");
+            let state = cells[0].get().thunk_state_cell();
+            let saved = state.get();
+            assert!(saved.failed_index().is_some());
+            assert!(!can_start(&cells[0]));
+            ahead(ev, 0..2, |i| &cells[i], None);
+            let sibling = cells[1].get();
+            assert!(sibling.thunk_speculated(sibling.thunk_state_cell().get()));
+
+            assert_eq!(ev.force_cell(&cells[0]).unwrap_err().msg, "saved");
+            ev.par.is_main = false;
+            assert_eq!(
+                ev.force_cell(&cells[0]).unwrap_err().kind,
+                ErrorKind::Cancelled
+            );
+            assert!(ev.par.cancelled);
+            assert_eq!(state.get(), saved);
+        })
+        .unwrap();
     }
 
     #[test]

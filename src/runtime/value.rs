@@ -355,8 +355,8 @@ unsafe impl Obj for PrimOpAppObj {}
 /// Every layout has one `state` cell and one `code` word
 /// (docs/explanation/evaluation.md). `state` holds the payload while
 /// unforced (never EMPTY, never a BLACKHOLE), a BLACKHOLE during the
-/// force, and EMPTY after it. `code` holds the IR or the function until
-/// the force, and the forced value after it.
+/// force, then either EMPTY for a value or a failed-exception index.
+/// `code` holds the IR or function until a value replaces it.
 #[repr(C)]
 pub struct ThunkObj {
     /// `&Ir`, then the value.
@@ -979,11 +979,10 @@ impl Word {
         }
     }
 
-    /// True when `state` (read from `thunk_state_cell`) still holds the
-    /// payload: the thunk was not forced and is not being forced.
+    /// True only while the state contains a payload that can be claimed.
     #[inline]
     pub(crate) fn thunk_unforced(self, state: Word) -> bool {
-        state.bits() & !FORCED_BITS != 0 && !state.is_blackhole()
+        state.bits() & !FORCED_BITS != 0 && !state.is_blackhole() && state.failed_index().is_none()
     }
 
     /// True when the forced state came from a helper fiber and the demand

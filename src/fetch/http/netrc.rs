@@ -14,6 +14,7 @@
 
 use std::fs;
 
+use super::Url;
 use crate::config;
 use crate::session::Session;
 use crate::source::nix_conf;
@@ -36,22 +37,15 @@ pub(super) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(
         None => config::conf_dir().join("netrc"),
     };
     let text = fs::read_to_string(file).ok()?;
-    let (login, password) = lookup(&text, host)?;
+    let (login, password) = lookup(&text, &host)?;
     let basic = hash::base64_encode(format!("{login}:{password}").as_bytes());
     Some(("Authorization".into(), format!("Basic {basic}")))
 }
 
 /// The host of an `https` URL that names no user.
-fn host(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    if authority.contains('@') {
-        return None;
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => Some(host),
-        _ => Some(authority),
-    }
+fn host(url: &str) -> Option<String> {
+    let u = Url::parse(url).ok()?;
+    (u.scheme() == "https" && !u.has_credentials()).then(|| u.host().to_string())
 }
 
 /// The login and password of the first entry in `text` that applies to
@@ -197,7 +191,7 @@ default login anonymous password guest
 
     #[test]
     fn only_an_https_url_without_a_user_takes_from_the_netrc() {
-        let github = Some("github.com");
+        let github = Some("github.com".to_string());
         assert_eq!(host("https://github.com/o/r.git/info/lfs"), github);
         assert_eq!(host("https://github.com:443/x?y"), github);
         assert_eq!(host("http://github.com/o/r"), None);

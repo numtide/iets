@@ -44,6 +44,9 @@ zstd = "0.14"
 lz4_flex = { version = "0.14", default-features = false, features = ["frame", "safe-encode", "safe-decode"] }
 # ed25519 for binary cache signatures (src/store/narinfo.rs)
 ring = "0.17"
+# The URL parser (src/fetch/http/url.rs).
+url = "2"
+percent-encoding = "2"
 # The archive formats of the flake-input fetcher (src/fetch/unpack.rs).
 tar = { version = "0.4", default-features = false }
 flate2 = "1"

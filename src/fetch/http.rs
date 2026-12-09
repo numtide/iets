@@ -25,8 +25,10 @@ use crate::sys;
 #[cfg_attr(target_os = "wasi", path = "http/client_none.rs")]
 mod client;
 mod netrc;
+mod url;
 
 pub use client::Kept;
+pub use url::Url;
 
 /// The zip-bomb guard: past `RATIO_AFTER` bytes out, a stream that gives more
 /// than `MAX_RATIO` bytes out per byte in is refused. The narHash is checked
@@ -64,22 +66,14 @@ impl Limits {
     }
 }
 
-/// A URL as a message may show it: the password of a `user:password@host`
-/// authority is never printed, here or anywhere else.
+/// A URL as a message may show it: as written, unless it has a userinfo,
+/// which is never printed, here or anywhere else.
 pub fn shown(url: &str) -> String {
-    let Some((head, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..end]
-        .rsplit_once('@')
-        .and_then(|(u, _)| u.split_once(':'))
-    {
-        Some((user, pass)) => format!(
-            "{head}://{user}:***@{}",
-            &rest[user.len() + pass.len() + 2..]
-        ),
-        None => url.to_string(),
+    match Url::parse(url) {
+        Ok(u) if u.has_credentials() => u.to_string(),
+        Ok(_) => url.to_string(),
+        // no URL, but what precedes an `@` may still be a secret
+        Err(_) => url.rsplit_once('@').map_or(url, |(_, rest)| rest).into(),
     }
 }
 
@@ -952,7 +946,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!e.contains("s3cret"), "{e}");
-        assert!(e.contains("user:***@"), "{e}");
+        assert!(e.contains(&format!("'http://127.0.0.1:{port}/x'")), "{e}");
+        assert_eq!(shown("https://u:s3cret@x.example:port/"), "x.example:port/");
         assert_eq!(shown("https://x.example/a?u=1"), "https://x.example/a?u=1");
     }
 

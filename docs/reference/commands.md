@@ -97,7 +97,7 @@ section lists.
 | `--lint-scope root\|all` | report sites in the lint roots only, or everywhere |
 | `--lint-absolute-path-literals MODE`, `--lint-short-path-literals MODE`, `--lint-url-literals MODE` | Nix's three lint settings |
 | `--readonly-mode` | `eval` builds no import from derivation, so it writes to no store: an import whose output is not in the store is an error, as in Nix; one `ignored-flag` warning on a command that writes to the store |
-| `--experimental-features F`, `--extra-experimental-features F` | ignored, as every feature is always on |
+| `--experimental-features F`, `--extra-experimental-features F` | the features that iets has are always on; one `ignored-setting` warning for each other feature (`docs/reference/classic.md`) |
 
 `-E` and a `FILE` together are the usage error
 `-E and FILE cannot be combined`. Otherwise the last input wins. In

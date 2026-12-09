@@ -91,6 +91,21 @@ fn the_settings_are_those_of_nix() {
         let ours = iets::config::flag(&format!("--{name}")).map(|(_, v)| u64::from(v.is_none()));
         assert_eq!(ours, f["arity"].as_u64(), "--{name}");
     }
+
+    // a feature of a newer Nix needs a place in one of the two lists
+    let xp = nix(&["__dump-xp-features"]);
+    let mut theirs: Vec<&str> = xp.as_object().unwrap().keys().map(String::as_str).collect();
+    theirs.sort();
+    let (on, left) = (
+        iets::config::EXPERIMENTAL_FEATURES,
+        iets::config::EXPERIMENTAL_FEATURES_LEFT_TO_NIX,
+    );
+    let mut ours: Vec<&str> = on.iter().chain(left).copied().collect();
+    ours.sort();
+    assert_eq!(
+        ours, theirs,
+        "the experimental features are not those of nix"
+    );
 }
 
 #[test]
@@ -295,6 +310,29 @@ fn fallbacks() {
         stderr(&o),
     );
 
+    // `impure-derivations` is accepted because iets falls back where it
+    // meets `__impure`, so the real nix answers with or without the feature
+    let impure =
+        r#"(derivation { name = "x"; system = "x"; builder = "x"; __impure = true; }).drvPath"#;
+    for xp in ["nix-command", "ca-derivations impure-derivations"] {
+        let line = [
+            "--option",
+            "experimental-features",
+            xp,
+            "--eval",
+            "-E",
+            impure,
+        ];
+        let b = f.both("nix-instantiate", &line);
+        c.check(
+            &format!("__impure with '{xp}' is left to the real nix"),
+            b.ours.stdout == b.real.stdout
+                && b.ours.status.code() == b.real.status.code()
+                && stderr(&b.ours).contains("impure derivations are not supported"),
+            show(&b),
+        );
+    }
+
     // priced with IETS_NIX_FALLBACK=never, so the real run never happens
     let script = s.write(
         "script.sh",
@@ -352,6 +390,32 @@ fn fallbacks() {
             "nix",
             &["flake", "metadata", "."],
             "falling back to nix: subcommand 'flake'",
+        ),
+        (
+            "nix",
+            &[
+                "--extra-experimental-features",
+                "git-hashing",
+                "print-dev-env",
+            ],
+            "the experimental feature 'git-hashing' is not implemented",
+        ),
+        (
+            "nix",
+            &["eval", "--expr", "1", "--experimental-features", "no-such"],
+            "the experimental feature 'no-such' is not implemented",
+        ),
+        (
+            "nix-instantiate",
+            &[
+                "--option",
+                "extra-experimental-features",
+                "parse-toml-timestamps",
+                "--eval",
+                "-E",
+                "1",
+            ],
+            "the experimental feature 'parse-toml-timestamps' is not implemented",
         ),
     ] {
         let why = f.reason(name, args);

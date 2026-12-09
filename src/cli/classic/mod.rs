@@ -240,8 +240,8 @@ fn settings_with(c: &Common, use_builder: bool) -> Result<(Config, Transport, Op
     // a nix.conf Nix itself refuses is no reason to hand it to Nix: it stops
     // at the same value with the same text (config-impl.hh:151)
     let cfg = Config::read(&c.flags.overrides).unwrap_or_else(|e| exit(e.report()));
-    if let Some(name) = cfg.left_to_nix() {
-        return Err(format!("the setting '{name}' is not implemented"));
+    if let Some(why) = cfg.left_to_nix() {
+        return Err(why);
     }
     cfg.announce();
     let url = if use_builder {
@@ -408,7 +408,7 @@ mod tests {
             Ok(true)
         );
         assert_eq!(
-            flag(&["--experimental-features", "parse-toml-timestamps"]),
+            flag(&["--experimental-features", "ca-derivations"]),
             Ok(true)
         );
         let all = vec!["-v".to_string()];

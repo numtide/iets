@@ -206,8 +206,9 @@ Flags: `--json`, `--raw`, `--expr E`, `-f`/`--file FILE`, `--impure`,
 
 - `nix` evaluates purely unless you say otherwise, and `-f` is impure
   (`docs/explanation/evaluation.md`).
-- Every experimental feature is on, so `builtins` always has `fetchTree`,
-  `fetchClosure` and `outputOf`.
+- The experimental features that iets has are always on, so `builtins`
+  always has `fetchTree`, `fetchClosure` and `outputOf` (see
+  **Experimental features**).
 - `--accept-flake-config` has no effect. It gives one warning when the
   flake on the command line has a `nixConfig`, as iets never applies one
   (`docs/reference/divergences.md`).
@@ -524,7 +525,8 @@ A name falls back in these cases:
 1. **A flag, subcommand or setting iets does not handle,** seen before any
    work starts. A setting counts when it is a Nix client setting that iets
    has nothing for, with a value that is not Nix's default
-   (`docs/reference/settings.md`, class 4). So does
+   (`docs/reference/settings.md`, class 4). So does an experimental
+   feature that iets does not have (**Experimental features**), and
    `nix-instantiate --store` with a store other than the local daemon,
    or writable evaluation with a nonlocal configured store.
 2. **An evaluation that calls something iets does not support:**
@@ -541,6 +543,7 @@ A name falls back in these cases:
      and local SCM sources outside the native allow list also fall back.
    - a flake reference iets does not parse (`hg+…`, an IP-literal host; `docs/reference/divergences.md`);
    - `getContext` on the output of a dynamic derivation;
+   - a derivation with `__impure = true`;
    - import from derivation (`import`, `scopedImport`, `readFile`,
      `readDir`, `pathExists`, `readFileType` or `hashFile` on a derivation
      output that is not in the store), where iets cannot build it:
@@ -598,6 +601,28 @@ command-line order.
 `store = auto`, empty, or `daemon` means the daemon socket. iets handles
 `unix://PATH`, `ssh-ng://HOST` and `grpc://HOST:PORT[?…]`. Any other store
 falls back.
+
+### Experimental features
+
+`--experimental-features F`, `--extra-experimental-features F`,
+`--option experimental-features F` and `--option extra-experimental-features F`
+set the `experimental-features` setting, as nix.conf and `NIX_CONFIG` do.
+The full list decides, whatever set it. iets always runs with the features
+it has. When the list names one of the others, the command falls back.
+
+| Feature | Classic mode |
+|:---|:---|
+| `blake3-hashes`, `ca-derivations`, `dynamic-derivations`, `fetch-closure`, `fetch-tree`, `flakes`, `nix-command`, `pipe-operators`, `verified-fetches` | runs; iets always has them (`docs/reference/divergences.md`) |
+| `auto-allocate-uids`, `cgroups`, `configurable-impure-env`, `external-builders`, `recursive-nix` | runs; they act in the builder, and a Nix client gives the daemon none of its features (`remote-store.cc:155`, `daemon.cc:287`) |
+| `local-overlay-store`, `mounted-ssh-store`, `read-only-local-store` | runs; the store URLs that need them fall back |
+| `impure-derivations` | runs; a derivation with `__impure = true` falls back where the evaluation meets it |
+| `git-hashing` | falls back: iets has no `outputHashMode = "git"` and reads no `fixed:git:` content address (`primops.cc:1581`, `content-address.cc:18`) |
+| `parse-toml-timestamps` | falls back: in iets a `fromTOML` datetime is an error when it is used; Nix gives an attribute set (`fromTOML.cc:135`) |
+| a name that Nix 2.36.0 does not have | falls back: Nix 2.36.0 ignores it with a warning (`configuration.cc:448`), and a newer real nix can have it |
+
+The file and line numbers are those of the Nix 2.36.0 source. iets's own
+commands do not fall back: they give one `ignored-setting` warning for
+each feature that falls back here.
 
 ## Known divergences
 

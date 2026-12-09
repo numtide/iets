@@ -428,8 +428,10 @@ fn process_attr(
     }
     if sym == s.impure {
         if ev.force_bool(w, pos, "")? {
+            // classic mode accepts `impure-derivations` because of this
+            // fallback (`config::EXPERIMENTAL_FEATURES`)
             bail!(
-                ErrorKind::Eval,
+                ErrorKind::Unsupported,
                 pos,
                 "impure derivations are not supported (experimental feature)"
             );

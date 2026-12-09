@@ -22,6 +22,8 @@ pub use error::{Error, ErrorKind, EvalResult, Pos};
 use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};
 use crate::builtins::derivation::DrvState;
+#[cfg(not(target_os = "wasi"))]
+use crate::builtins::wasm::{WasmMemo, WasmStats};
 use crate::builtins::{self, store_hooks};
 use crate::compile::cache::{self, IrCache};
 use crate::compile::ir::{
@@ -383,6 +385,9 @@ pub struct Evaluator {
     pub drv: DrvState,
     /// Import-from-derivation builds.
     pub realise: Realiser,
+    /// Per-evaluator pure-call memoization table and counters for `builtins.wasm`.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) wasm_memo: Arc<WasmMemo>,
     pub par: parallel::Ctx,
     /// This fiber's shadow stack for the sampled profile.
     prof: Stack,
@@ -616,6 +621,8 @@ pub struct EvalConfig {
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
+    #[cfg(not(target_os = "wasi"))]
+    wasm_disk_cache: bool,
     keep_aterm: bool,
     drv_source: bool,
     keep_site: bool,
@@ -641,6 +648,8 @@ impl Default for EvalConfig {
             search_path: Vec::new(),
             lints: Default::default(),
             ir_cache: None,
+            #[cfg(not(target_os = "wasi"))]
+            wasm_disk_cache: true,
             keep_aterm: true,
             drv_source: false,
             keep_site: true,
@@ -824,6 +833,13 @@ impl EvalConfig {
         self
     }
 
+    /// Persistent on-disk pure-call memoization for `builtins.wasm`.
+    #[cfg(not(target_os = "wasi"))]
+    pub fn wasm_disk_cache(mut self, enabled: bool) -> EvalConfig {
+        self.wasm_disk_cache = enabled;
+        self
+    }
+
     /// Keep the ATerm text of every derivation for instantiation, the
     /// cache, `--dump-drvs` and `build`. Off for runs that only print
     /// paths: 331 MB on the outpaths chunk (docs/explanation/evaluation.md).
@@ -975,6 +991,8 @@ impl EvalConfig {
                 self.drv_source,
             ),
             realise: Realiser::new(self.builds, self.builder, self.builder_options),
+            #[cfg(not(target_os = "wasi"))]
+            wasm_memo: Arc::new(WasmMemo::new(self.wasm_disk_cache)),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {
@@ -3781,6 +3799,12 @@ impl Evaluator {
 }
 
 impl Evaluator {
+    /// Call counts and memoization counters for `builtins.wasm`.
+    #[cfg(not(target_os = "wasi"))]
+    pub fn wasm_stats(&self) -> WasmStats {
+        self.wasm_memo.stats()
+    }
+
     /// Thunks, calls, derivations and compile time of the whole run: this
     /// fiber's own counters plus every fiber that folded into the totals.
     /// Read it, not the fields, to report a number. Without `IETS_STATS`
@@ -3947,6 +3971,20 @@ impl Evaluator {
             self.import_cache.len(),
             crate::builtins::text::regex_cache_len()
         );
+        #[cfg(not(target_os = "wasi"))]
+        {
+            let w = self.wasm_stats();
+            if w.calls > 0 {
+                errln!(
+                    "wasm: calls={} hits={} (disk={}) misses={} time={:.1}ms",
+                    w.calls,
+                    w.cache_hits,
+                    w.disk_hits,
+                    w.cache_misses,
+                    w.exec_ns as f64 / 1_000_000.0
+                );
+            }
+        }
         // SAFETY: a null argument prints to stderr.
         #[cfg(not(target_os = "wasi"))]
         unsafe {

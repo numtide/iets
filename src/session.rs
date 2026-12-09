@@ -17,6 +17,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(not(target_os = "wasi"))]
+use crate::builtins::wasm::WasmRuntime;
 use crate::env::Env;
 use crate::events::Events;
 use crate::ignored::Ignored;
@@ -65,6 +67,9 @@ pub struct Session {
     /// Released when the last of the session, its evaluators and its
     /// worker threads lets go (docs/reference/library.md).
     pub heap: Arc<Heap>,
+    /// Shared Wasmtime engine, host linker, and compiled module caches.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) wasm: WasmRuntime,
 }
 
 thread_local! {
@@ -225,6 +230,7 @@ mod tests {
             input: Some(Input::Expr(expr.into())),
             no_ir_cache: true,
             no_tracing_cache: true,
+            no_wasm_cache: true,
             workers: 1,
             ..EvalArgs::new()
         };
@@ -280,6 +286,7 @@ mod tests {
                 input: Some(Input::Expr(EXPR.into())),
                 no_ir_cache: true,
                 no_tracing_cache: true,
+                no_wasm_cache: true,
                 ..EvalArgs::new()
             };
             let w = api::evaluate(ev, a).expect("evaluates");

@@ -1452,6 +1452,7 @@ impl Evaluator {
         name: &[u8],
         pos: Pos,
     ) -> EvalResult<Vec<u8>> {
+        self.demand_during_dump()?;
         for (prefix, path) in entries {
             // search-path.cc:Prefix::suffixIfPotentialMatch: the whole prefix
             // must match, so a prefix may hold a slash

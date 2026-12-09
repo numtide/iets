@@ -18,6 +18,9 @@ use crate::lint::Finding;
 use crate::runtime::{AttrsObj, Cell, Kind, ListObj, Value, Word};
 use crate::syntax::symbol::FxHashSet;
 
+#[cfg(all(test, unix))]
+mod dump_tests;
+
 pub const MIN_FANOUT: usize = 4;
 pub const BATCH: u32 = 16;
 
@@ -434,6 +437,16 @@ fn resume(ev: &mut Evaluator) -> bool {
     ev.par.pending = false;
     ev.par.cancelled = false;
     true
+}
+
+/// Retry a helper on demand before observing or publishing order-dependent state.
+#[inline]
+pub(crate) fn require_demand(ev: &mut Evaluator) -> EvalResult<()> {
+    if journal(ev) {
+        Err(cancelled())
+    } else {
+        Ok(())
+    }
 }
 
 pub(crate) type Deferred = Box<dyn FnOnce(&mut Evaluator) + Send>;

@@ -49,6 +49,13 @@ impl References {
             Entry::Vacant(e) => (e.insert(Arc::default()).clone(), true),
         }
     }
+
+    /// Answer for `path` as if the store had.
+    #[cfg(test)]
+    pub(crate) fn answer(&self, path: &StorePath, refs: BTreeSet<StorePath>) {
+        let (slot, _) = self.slot(&path.to_full_string());
+        assert!(slot.answer.set(refs).is_ok(), "answered twice");
+    }
 }
 
 /// The references the local store holds for `path`, empty when it cannot

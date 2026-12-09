@@ -432,11 +432,13 @@ fn validate_with_cutoff(
 mod tests {
     use super::super::{Filtered, Trace, file_obs, sha256, tree_fingerprint, tree_rehash};
     use super::*;
+    use crate::store::path::StorePath;
     use crate::sys::fs::file_id;
     #[cfg(unix)]
     use crate::sys::fs::symlink;
     use tempfile::tempdir;
 
+    use std::collections::BTreeSet;
     use std::time::{self, Duration, SystemTime};
 
     #[cfg(unix)]
@@ -723,6 +725,23 @@ mod tests {
                 format!("{} is gone", lossy(b"/nonexistent/iets-validate-3"))
             );
         }
+    }
+
+    /// The store answers, but with other references than the run recorded.
+    #[test]
+    fn changed_store_references_miss() {
+        let session = Session::new();
+        let _entered = session.enter();
+        let path = StorePath::from_base_name("00000000000000000000000000000000-input").unwrap();
+        let dep = StorePath::from_base_name("11111111111111111111111111111111-dep").unwrap();
+        let refs = BTreeSet::from([dep]);
+        session.references.answer(&path, refs.clone());
+        let obs = |refs: BTreeSet<StorePath>| Obs::StoreReferences {
+            path: path.clone(),
+            hash: references_digest(&refs),
+        };
+        validate(&mut [obs(refs)], 1).unwrap();
+        assert!(validate(&mut [obs(BTreeSet::new())], 1).is_err());
     }
 }
 

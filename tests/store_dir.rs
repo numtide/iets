@@ -3,8 +3,12 @@
 
 mod hermetic;
 
+#[cfg(unix)]
+use hermetic::ok;
 use hermetic::{Iets, bin, stderr, stdout};
 use rstest::rstest;
+#[cfg(unix)]
+use std::{fs, os::unix::fs::symlink, path::PathBuf, process::Command};
 
 #[rstest]
 fn store_dir_follows_nix_store_dir(bin: Iets) {
@@ -45,4 +49,89 @@ fn daemon_socket_follows_nix_state_dir(bin: Iets) {
             "{args:?}: {err}"
         );
     }
+}
+
+/// The paths go into Nix expressions as path literals, which a Windows path
+/// is not.
+#[cfg(unix)]
+#[rstest]
+fn valid_paths_file_skips_rehashing_mounted_store_paths(bin: Iets) {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, seed) = (dir.path().join("store"), dir.path().join("seed"));
+    fs::create_dir_all(&seed).unwrap();
+    fs::write(seed.join("value.nix"), "1\n").unwrap();
+    // no daemon (`bin` points it nowhere) and no network
+    let eval = || {
+        let mut c = bin.cmd();
+        c.env("NIX_STORE_DIR", &store)
+            .env("IETS_OFFLINE", "1")
+            .arg("eval");
+        c
+    };
+    // `seed`'s store path under `store`, holding other bytes: without a
+    // daemon, iets hashes it and refuses it unless the manifest lists it
+    let path = format!(
+        r#"builtins.path {{ path = {}; name = "source"; }}"#,
+        seed.display()
+    );
+    let probe = ok(eval().args(["--impure", "--no-cache", "--raw", "--expr", &path]));
+    let mounted = PathBuf::from(stdout(&probe));
+    assert!(mounted.starts_with(&store), "{}", mounted.display());
+    fs::create_dir_all(&mounted).unwrap();
+    fs::write(mounted.join("value.nix"), "42\n").unwrap();
+    let sri = iets::store::nar::nar_hash(&seed).unwrap().to_sri();
+    let expr = format!(
+        r#"import ((builtins.fetchTree {{ type = "tarball"; url = "https://example.invalid/src.tar.gz"; narHash = "{sri}"; }}) + "/value.nix")"#
+    );
+    let manifest = dir.path().join("valid-paths.txt");
+    fs::write(&manifest, format!("# mounted\n{}\n", mounted.display())).unwrap();
+    let cache = dir.path().join("cache");
+    let fails = |c: &mut Command| !c.output().unwrap().status.success();
+
+    assert!(fails(eval().args(["--no-cache", "--expr", &expr])));
+    let o =
+        ok(eval()
+            .env("IETS_VALID_PATHS_FILE", &manifest)
+            .args(["--no-cache", "--expr", &expr]));
+    assert_eq!(stdout(&o), "42");
+    // the classic commands read the setting too
+    let classic = dir.path().join("nix-instantiate");
+    symlink(env!("CARGO_BIN_EXE_iets"), &classic).unwrap();
+    let o = ok(bin
+        .cmd_as(&classic)
+        .env("NIX_STORE_DIR", &store)
+        .env("IETS_OFFLINE", "1")
+        .env("IETS_VALID_PATHS_FILE", &manifest)
+        .args(["--eval", "--expr", &expr]));
+    assert_eq!(stdout(&o).trim(), "42");
+    // the manifest keys the tracing cache: no hit without it
+    let o = ok(eval()
+        .arg("--cache-dir")
+        .arg(&cache)
+        .arg("--valid-paths-file")
+        .arg(&manifest)
+        .args(["--expr", &expr]));
+    assert_eq!(stdout(&o), "42");
+    assert!(fails(
+        eval()
+            .arg("--cache-dir")
+            .arg(&cache)
+            .args(["--expr", &expr])
+    ));
+    // a listed path still has to be on disk
+    fs::remove_dir_all(&mounted).unwrap();
+    assert!(fails(
+        eval()
+            .args(["--no-cache", "--valid-paths-file"])
+            .arg(&manifest)
+            .args(["--expr", &expr])
+    ));
+    fs::write(&manifest, "/not/in/store\n").unwrap();
+    let o = eval()
+        .args(["--no-cache", "--valid-paths-file"])
+        .arg(&manifest)
+        .args(["--expr", "1"])
+        .output()
+        .unwrap();
+    assert!(stderr(&o).contains("line 1"), "{}", stderr(&o));
 }

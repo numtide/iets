@@ -32,7 +32,7 @@ use crate::store::path::{StorePath, store_dir};
 use crate::sys::{self, OsStringExt};
 use crate::trace::key::{Key, has_relative_path};
 use crate::trace::run::Cache;
-use crate::{argv, compile, config, error, log, parallel, project};
+use crate::{argv, compile, config, error, log, parallel, project, source};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -69,6 +69,7 @@ pub struct EvalArgs {
     /// `--no-ir-cache` or `IETS_CACHE=0`: compile every import from source.
     pub no_ir_cache: bool,
     pub cache_dir: Option<String>,
+    pub valid_paths_file: Option<String>,
     /// `eval-jobs --flake DIR` with no fragment: the whole `callFlake` result,
     /// not its `outputs`.
     pub flake_whole: bool,
@@ -108,6 +109,7 @@ impl Default for EvalArgs {
             no_tracing_cache: !cache,
             no_ir_cache: !cache,
             cache_dir: None,
+            valid_paths_file: None,
             flake_whole: false,
             pure: None,
             reference_lock_file: None,
@@ -140,6 +142,7 @@ impl EvalArgs {
         let c = (base.ir_cache(ir_cache).search_path(includes))
             .builds(self.builds)
             .builder(self.builder.clone());
+        let c = with_valid_paths(c, self.valid_paths_file.as_deref())?;
         let Some(dir) = &self.dump_drvs else {
             return Ok(c);
         };
@@ -518,6 +521,23 @@ pub fn setup_cache_more(
     Cache::open(a.cache_dir.as_deref(), key, a.timings)
 }
 
+/// `c` trusting the store paths `--valid-paths-file` lists, or else the
+/// `valid-paths-file` setting.
+pub(crate) fn with_valid_paths(
+    c: EvalConfig,
+    flag: Option<&str>,
+) -> Result<EvalConfig, Box<Error>> {
+    let file = flag
+        .map(|p| PathBuf::from(argv::os(p)))
+        .or_else(|| c.configured_session().settings().valid_paths_file.clone());
+    let Some(file) = file else {
+        return Ok(c);
+    };
+    let paths =
+        source::load_valid_paths(&file).map_err(|e| Error::boxed(ErrorKind::Io, e, Pos::NONE))?;
+    Ok(c.valid_paths(paths))
+}
+
 fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) -> Option<Key> {
     // A manually constructed session may defer reading nix.conf until a
     // builtin needs it. Looking for a cache entry must preserve that choice.
@@ -531,6 +551,11 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
             Some(root) => k.field("project-root", root),
             None => k.field("no-project-root", b""),
         }
+    }
+    let mut valid: Vec<&String> = cfg.configured_valid_paths().iter().collect();
+    valid.sort_unstable();
+    for p in valid {
+        k.field("valid-path", p.as_bytes());
     }
     // the read set holds the file this names, but not the fact that another
     // run read another file under the same command

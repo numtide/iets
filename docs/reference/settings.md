@@ -45,6 +45,7 @@ prints cover every worker.
 | `IETS_PROFILE_HZ` | | number | 99 | Samples a second the tick thread asks for. |
 | `IETS_CACHE` | `cache` | Boolean | on | The tracing cache and the IR cache. Same as `--no-cache`. |
 | `IETS_CACHE_DIR` | `cache-dir` | path | `$XDG_CACHE_HOME/iets` | Cache root. The stores live in its `trace/`, `ir/` and `inputs/` subdirectories, so the directory you name is never itself a removal target. A store subdirectory that already exists, holds something, and is not iets's is refused with an error, not wiped. `--cache-dir DIR` overrides it. |
+| `IETS_VALID_PATHS_FILE` | `valid-paths-file` | path | unset | Newline-delimited list of store paths trusted without verification (blank lines and `#` comments ignored). When a listed path exists on disk, evaluation accepts it without querying a Nix daemon or hashing its tree. `--valid-paths-file FILE` overrides it. |
 | `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE` | | path | unset | CA bundle for the fetcher and `grpc://`. The first one set wins, even when empty, as in Nix. An unreadable file, or one with no certificate, is an error. Unset: the platform store, else the Mozilla roots compiled into iets. |
 | `IETS_IR_STATS` | | set = on | off | Report IR-cache activity on stderr. `load` reads a cached file, `store` publishes an entry, and `compile` means this compilation did not publish an entry. |
 | `IETS_IR_MIN` | | usize (bytes) | 1024 | Sources smaller than this compile faster than their cache entry loads, so they are not cached. |
@@ -177,6 +178,7 @@ may set it. It is not a warning, because a repository that tries to set
 | `pure` | `false` gives the evaluation of a clone `getEnv`, a read of any absolute path and a fetch with no hash: read a private key, then post it as the path of a URL |
 | `fix-hashes` | `always` rewrites source files and accepts whatever hash the network served, with no question asked |
 | `cache-dir` | point the caches at a directory it ships, so a planted entry answers for an evaluation; or write the caches anywhere |
+| `valid-paths-file` | treat unverified directories in the store as valid without hashing them |
 | `source-map` | make errors, provenance and lint roots name local directories outside the clone |
 | `fetch-max-size` | lift the cap that stops a decompression bomb |
 | `nix-fallback` | `auto` or `always` brings back the real nix on a machine whose admin turned it off |

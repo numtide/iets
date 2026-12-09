@@ -33,6 +33,7 @@ const KEYS: &[&str] = &[
     "pure",
     "shell-gc-root",
     "source-map",
+    "valid-paths-file",
     "workers",
 ];
 
@@ -104,6 +105,8 @@ pub struct Settings {
     pub cache: bool,
     /// `cache-dir`, `IETS_CACHE_DIR`: cache root, below `--cache-dir`.
     pub cache_dir: Option<PathBuf>,
+    /// `valid-paths-file`, `IETS_VALID_PATHS_FILE`.
+    pub valid_paths_file: Option<PathBuf>,
     /// `IETS_IR_STATS`: one line per compiled file on stderr.
     pub ir_stats: bool,
     /// `IETS_IR_MIN`: sources below this size are not cached.
@@ -381,6 +384,9 @@ impl Settings {
             profile_hz: env.num("IETS_PROFILE_HZ")?.unwrap_or(99),
             cache: env.flag("IETS_CACHE", c.bool("cache")?, true)?,
             cache_dir: env.dir("IETS_CACHE_DIR").or(c.str("cache-dir")?),
+            valid_paths_file: env
+                .dir("IETS_VALID_PATHS_FILE")
+                .or(c.str("valid-paths-file")?),
             ir_stats: env.set("IETS_IR_STATS"),
             ir_min: env.num("IETS_IR_MIN")?.unwrap_or(1024),
             provenance: env.flag("IETS_PROVENANCE", c.bool("provenance")?, true)?,

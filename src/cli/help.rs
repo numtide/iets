@@ -65,6 +65,7 @@ Evaluate an expression, a file or a locked flake and print the value.
   --json                print the value as JSON
   --raw                 print a string as it is, without quotes or newline
   --dump-drvs DIR       write the ATerm of each derivation to DIR
+  --valid-paths-file F  trust store paths listed in F without verification
   --builder URL         where an import from derivation builds: daemon,
                         unix:///path, ssh-ng://[user@]host or
                         grpc://host:port (default: the builder setting)

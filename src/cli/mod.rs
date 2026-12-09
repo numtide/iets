@@ -163,6 +163,7 @@ fn parse_eval_args_with(
                 set_input(&mut a, Input::Expr(e));
             }
             "--dump-drvs" => a.dump_drvs = Some(next()),
+            "--valid-paths-file" => a.valid_paths_file = Some(next()),
             // the other commands parse it themselves
             "--builder" if help::command() == Some("eval") => a.builder = Some(next()),
             "--reference-lock-file" => a.reference_lock_file = Some(next()),

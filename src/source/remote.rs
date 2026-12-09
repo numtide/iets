@@ -31,7 +31,7 @@ use crate::store::nar;
 use crate::store::path::{IngestionMethod, StorePath};
 use crate::store::source::{SourceOrigin, SrcPath};
 use crate::treestore::{self, Rejected, StoredTree};
-use crate::{config, trace};
+use crate::{config, error, trace};
 
 /// A locked input's tree, named by the lock's `narHash` and readable at that
 /// store path when this returns. The `fetchTree` builtin and `nix flake
@@ -282,6 +282,17 @@ impl Clone for LazyStore {
 }
 
 impl LazyStore {
+    /// `valid` taken as registered, as if the daemon had said so.
+    pub fn with_valid_paths(valid: HashSet<String>) -> LazyStore {
+        LazyStore {
+            validity: Arc::new(Mutex::new(Validity {
+                valid,
+                ..Validity::default()
+            })),
+            ..LazyStore::default()
+        }
+    }
+
     fn get(&mut self, session: &Session) -> Option<&mut Connection> {
         if !self.tried {
             self.tried = true;
@@ -347,12 +358,42 @@ pub(crate) fn local_daemon(session: &Session) -> Option<Connection> {
     }
 }
 
+/// Parses a newline-delimited manifest of store paths trusted without
+/// verification (`--valid-paths-file` / `IETS_VALID_PATHS_FILE`). Blank lines
+/// and `#` comments are ignored; every other line must be a valid store path
+/// under the active store directory.
+pub(crate) fn load_valid_paths(path: &Path) -> result::Result<HashSet<String>, String> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "cannot read valid-paths file '{}': {}",
+            path.display(),
+            error::io_text(&e)
+        )
+    })?;
+    let mut paths = HashSet::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let sp = StorePath::parse(line).map_err(|e| {
+            format!(
+                "invalid store path in '{}' line {}: '{line}' ({e})",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        paths.insert(sp.to_full_string());
+    }
+    Ok(paths)
+}
+
 /// store-api.cc:isValidPath for a store path whose content `method` and `hash`
 /// name. A file or directory there may be what an interrupted build or copy
-/// left, which the store never registered. The local daemon answers; without
-/// one the bytes must hash to `hash`. Only a valid path's kind is recorded:
-/// it cannot change while the path stays valid, and the garbage collector
-/// removes what it invalidates.
+/// left, which the store never registered. The local daemon answers, or
+/// `--valid-paths-file`; without either the bytes must hash to `hash`. Only a
+/// valid path's kind is recorded: it cannot change while the path stays valid,
+/// and the garbage collector removes what it invalidates.
 pub fn valid_in_store(
     ev: &mut Evaluator,
     sp: &StorePath,
@@ -1445,5 +1486,26 @@ mod tests {
             valid_kind(&d.path().join("tree"), Recursive, &tree, no_store),
             None
         );
+    }
+
+    #[test]
+    fn load_valid_paths_parses_comments_and_rejects_bad_entries() {
+        let d = tempdir().unwrap();
+        let sp_a = StorePath::from_base_name("00000000000000000000000000000000-alpha").unwrap();
+        let sp_b = StorePath::from_base_name("11111111111111111111111111111111-beta").unwrap();
+        let file = d.path().join("valid-paths.txt");
+        fs::write(&file, format!("\n  # comment\n  {}  \n\n{}\n", sp_a, sp_b)).unwrap();
+        let loaded = load_valid_paths(&file).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&sp_a.to_full_string()));
+        assert!(loaded.contains(&sp_b.to_full_string()));
+
+        let bad = d.path().join("bad.txt");
+        fs::write(&bad, format!("{sp_a}\nnot-a-store-path\n")).unwrap();
+        let err = load_valid_paths(&bad).unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+
+        let missing = d.path().join("missing.txt");
+        assert!(load_valid_paths(&missing).is_err());
     }
 }

@@ -21,7 +21,7 @@ use crate::remote::worker::{Options, Transport, default_socket};
 use crate::runtime::Word;
 use crate::session::Session;
 use crate::settings::{NixFallback, builders};
-use crate::{api, argv, ignored, lint, log, nixbin};
+use crate::{api, argv, error, ignored, lint, log, nixbin};
 
 /// The command names iets answers to when it is installed as classic Nix.
 pub const NAMES: &[&str] = &[
@@ -229,13 +229,14 @@ pub fn eval_config_with(c: &Common, cfg: &Config, cache: &EvalArgs) -> EvalConfi
         _ => cwd,
     };
     // the root alone feeds the provenance fallback
-    EvalConfig::new()
+    let ec = EvalConfig::new()
         .system(&cfg.system())
         .pure(pure)
         .search_path(full_includes(&c.flags.includes))
         .ir_cache(cache.ir_cache())
         .lints(lint::Config::off())
-        .lint_root(&entry)
+        .lint_root(&entry);
+    api::with_valid_paths(ec, None).unwrap_or_else(|e| exit(error::Error::Eval(e).report()))
 }
 
 /// `ec` that builds imports on `transport` with the command's own `options`.

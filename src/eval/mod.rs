@@ -9,7 +9,7 @@ mod tests;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::ptr;
 use std::str::from_utf8;
@@ -616,6 +616,7 @@ pub struct EvalConfig {
     drv_source: bool,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
+    valid_paths: Arc<HashSet<String>>,
     trace: bool,
     trace_store: Option<store::Store>,
     builds: bool,
@@ -638,6 +639,7 @@ impl Default for EvalConfig {
             drv_source: false,
             keep_site: true,
             dump_dir: None,
+            valid_paths: Arc::default(),
             trace: false,
             trace_store: None,
             builds: false,
@@ -790,6 +792,16 @@ impl EvalConfig {
         self
     }
 
+    /// `--valid-paths-file`.
+    pub fn valid_paths(mut self, paths: HashSet<String>) -> EvalConfig {
+        self.valid_paths = Arc::new(paths);
+        self
+    }
+
+    pub(crate) fn configured_valid_paths(&self) -> &HashSet<String> {
+        &self.valid_paths
+    }
+
     /// Record the read set, for the tracing cache.
     pub fn trace(mut self, on: bool) -> EvalConfig {
         self.trace = on;
@@ -911,7 +923,7 @@ impl EvalConfig {
                 Default::default()
             },
             ir_cache: self.ir_cache,
-            store: Default::default(),
+            store: LazyStore::with_valid_paths(Arc::unwrap_or_clone(self.valid_paths)),
             nix_eq: false,
             pure: self.pure,
             project_root: self.project_root,

@@ -487,7 +487,8 @@ pub(crate) fn valid_expected(
         ev.trace().record_stat(full.as_bytes(), true, &metadata);
         return false;
     }
-    let valid = registered(ev, &full).unwrap_or_else(|| hashes_to(path, method, hash));
+    let valid =
+        registered(ev, &full).unwrap_or_else(|| hashes_once(path, method, hash, valid_paths::dir));
     if ev.trace().is_on() {
         ev.trace().record(trace::Obs::FixedOutput {
             entry: sp.base_name().as_bytes().to_vec(),
@@ -519,7 +520,7 @@ pub(crate) fn recheck_fixed_output(
     } else {
         IngestionMethod::Flat
     };
-    Some(registered.unwrap_or_else(|| hashes_to(path, method, hash)))
+    Some(registered.unwrap_or_else(|| hashes_once(path, method, hash, valid_paths::dir)))
 }
 
 /// The kind of `path` when it holds a valid store path. `registered` is the
@@ -536,24 +537,30 @@ fn valid_kind(
     if kind == trace::Kind::Missing {
         return None;
     }
-    let valid = match registered() {
-        Some(v) => v,
-        None => {
-            // not followed: the hash of a symlink covers the link, not its target
-            let cache = cache_dir().zip(fs::symlink_metadata(path).ok());
-            let cached = cache
-                .as_ref()
-                .is_some_and(|(dir, md)| valid_paths::contains(dir, path, md, method, hash));
-            cached || {
-                let ok = hashes_to(path, method, hash);
-                if let (true, Some((dir, md))) = (ok, &cache) {
-                    valid_paths::insert(dir, path, md, method, hash);
-                }
-                ok
-            }
-        }
-    };
+    let valid = registered().unwrap_or_else(|| hashes_once(path, method, hash, cache_dir));
     valid.then_some(kind)
+}
+
+/// [`hashes_to`], skipped while the cache in `cache_dir` has `path` as
+/// checked and unchanged.
+fn hashes_once(
+    path: &Path,
+    method: IngestionMethod,
+    hash: &Hash,
+    cache_dir: impl FnOnce() -> Option<PathBuf>,
+) -> bool {
+    // not followed: the hash of a symlink covers the link, not its target
+    let cache = cache_dir().zip(fs::symlink_metadata(path).ok());
+    let cached = cache
+        .as_ref()
+        .is_some_and(|(dir, md)| valid_paths::contains(dir, path, md, method, hash));
+    cached || {
+        let ok = hashes_to(path, method, hash);
+        if let (true, Some((dir, md))) = (ok, &cache) {
+            valid_paths::insert(dir, path, md, method, hash);
+        }
+        ok
+    }
 }
 
 fn hashes_to(path: &Path, method: IngestionMethod, hash: &Hash) -> bool {

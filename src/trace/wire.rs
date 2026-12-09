@@ -482,45 +482,57 @@ pub fn encode_sources(sources: &HashMap<StorePath, SourceOrigin>) -> Vec<u8> {
     e.u64(items.len() as u64);
     for (p, o) in items {
         e.bytes(p.base_name().as_bytes());
-        match &o.at.src {
-            Src::Fs { root, accepted } => {
-                e.u8(0);
-                e.bytes(root.as_os_str().as_encoded_bytes());
-                accepted_set(&mut e, accepted);
-            }
-            Src::Spool { name, accepted } => {
-                e.u8(1);
-                e.bytes(name.as_bytes());
-                accepted_set(&mut e, accepted);
-            }
-            Src::Mem(contents) => {
-                e.u8(2);
-                e.bytes(contents);
-            }
-        }
-        e.bytes(&o.at.rel);
-        match &o.kind {
-            SourceKind::Source => e.u8(0),
-            SourceKind::Text { references } => {
-                e.u8(1);
-                e.store_paths(references);
-            }
-            SourceKind::Flat { hash } => {
-                e.u8(2);
-                e.bytes(hash.algo.name().as_bytes());
-                e.bytes(hash.bytes());
-            }
-        }
-        match &o.nar {
-            None => e.u8(0),
-            Some((hash, size)) => {
-                e.u8(1);
-                e.bytes(hash.bytes());
-                e.u64(*size);
-            }
-        }
+        put_origin(&mut e, o);
     }
     e.0
+}
+
+/// One origin as [`encode_sources`] writes it: every field, so two origins
+/// encode alike only when they are the same.
+pub fn encode_origin(o: &SourceOrigin) -> Vec<u8> {
+    let mut e = Enc::new();
+    put_origin(&mut e, o);
+    e.0
+}
+
+fn put_origin(e: &mut Enc, o: &SourceOrigin) {
+    match &o.at.src {
+        Src::Fs { root, accepted } => {
+            e.u8(0);
+            e.bytes(root.as_os_str().as_encoded_bytes());
+            accepted_set(e, accepted);
+        }
+        Src::Spool { name, accepted } => {
+            e.u8(1);
+            e.bytes(name.as_bytes());
+            accepted_set(e, accepted);
+        }
+        Src::Mem(contents) => {
+            e.u8(2);
+            e.bytes(contents);
+        }
+    }
+    e.bytes(&o.at.rel);
+    match &o.kind {
+        SourceKind::Source => e.u8(0),
+        SourceKind::Text { references } => {
+            e.u8(1);
+            e.store_paths(references);
+        }
+        SourceKind::Flat { hash } => {
+            e.u8(2);
+            e.bytes(hash.algo.name().as_bytes());
+            e.bytes(hash.bytes());
+        }
+    }
+    match &o.nar {
+        None => e.u8(0),
+        Some((hash, size)) => {
+            e.u8(1);
+            e.bytes(hash.bytes());
+            e.u64(*size);
+        }
+    }
 }
 
 fn path_buf(b: &[u8]) -> PathBuf {

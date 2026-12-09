@@ -7,9 +7,11 @@
 pub mod cache;
 pub mod collector;
 pub mod constituents;
+pub mod dump;
 pub mod emit;
 pub mod instantiate;
 pub mod line;
+pub mod trace_handoff;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;

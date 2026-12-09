@@ -1394,7 +1394,7 @@ mod tests {
         session.use_settings(Settings {
             credential_helper: vec![format!(
                 "!f() {{ touch {}; echo password=p; }}; f",
-                asked.display()
+                sys::shell_word(&asked)
             )],
             ..Default::default()
         });

@@ -407,7 +407,7 @@ mod tests {
             "!f() {{ grep -qx protocol=grpc || exit 0; echo x >> {count}; \
              echo password=t$(wc -l < {count} | tr -d ' '); \
              echo password_expiry_utc=$(($(date +%s) + 30)); }}; f",
-            count = count.display()
+            count = sys::shell_word(&count)
         );
         let session = with_helper(&helper);
         let _entered = session.enter();
@@ -424,7 +424,8 @@ mod tests {
     fn a_line_break_or_a_nul_asks_no_helper() {
         let dir = tempfile::tempdir().unwrap();
         let asked = dir.path().join("asked");
-        let helper = format!("!f() {{ touch {}; echo password=p; }}; f", asked.display());
+        let asked_word = sys::shell_word(&asked);
+        let helper = format!("!f() {{ touch {asked_word}; echo password=p; }}; f");
         let session = with_helper(&helper);
         let _entered = session.enter();
         for host in [
@@ -536,7 +537,7 @@ mod tests {
         let helper = format!(
             "!f() {{ test -e {once} && exit 0; touch {once}; echo password=first; \
              echo password_expiry_utc=$(($(date +%s) + 30)); }}; f",
-            once = once.display()
+            once = sys::shell_word(&once)
         );
         let session = with_helper(&helper);
         let _entered = session.enter();
@@ -553,7 +554,7 @@ mod tests {
         let once = dir.path().join("once");
         let helper = format!(
             "!f() {{ test -e {once} && echo password=back; touch {once}; }}; f",
-            once = once.display()
+            once = sys::shell_word(&once)
         );
         let session = with_helper(&helper);
         let _entered = session.enter();
@@ -585,8 +586,8 @@ mod tests {
             "!f() {{ if grep -qx host=slow.example; then touch {started}; i=0; \
              while test $i -lt 50 && ! test -e {seen}; do sleep 0.1; i=$((i+1)); done; \
              test -e {seen} && echo password=ok; else touch {seen}; fi; }}; f",
-            started = started.display(),
-            seen = seen.display()
+            started = sys::shell_word(&started),
+            seen = sys::shell_word(&seen)
         );
         let session = with_helper(&helper);
         let slow = thread::spawn({
@@ -616,7 +617,7 @@ mod tests {
                 true => format!(
                     "echo password=t$(wc -l < {} | tr -d ' '); \
                      echo password_expiry_utc=$(($(date +%s) + 30))",
-                    count.display()
+                    sys::shell_word(&count)
                 ),
                 false => "true".into(),
             };
@@ -624,8 +625,8 @@ mod tests {
                 "!f() {{ echo x >> {count}; i=0; \
                  while test $i -lt 100 && ! test -e {go}; do sleep 0.1; i=$((i+1)); done; \
                  {answer}; }}; f",
-                count = count.display(),
-                go = go.display()
+                count = sys::shell_word(&count),
+                go = sys::shell_word(&go)
             );
             let session = with_helper(&helper);
             let host = "share.example";

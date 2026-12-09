@@ -10,13 +10,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{result, slice};
 
 use super::scm::{Commit, Entry};
-use super::{AttrVal, Attrs, Tree, keyed, parse_nar_hash, refs, revs, str_attr, to_url};
+use super::{
+    AttrVal, Attrs, Tree, keyed, parse_nar_hash, refs, revs, str_attr, to_url, valid_paths,
+};
 use crate::builtins::{fetch_git, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::fetch::http::{self, Limits};
@@ -455,7 +457,7 @@ pub fn valid_in_store(
             .unwrap_or_else(PoisonError::into_inner)
             .registered(ev.session(), &full, locked)
     };
-    match valid_kind(Path::new(&full), method, hash, registered) {
+    match valid_kind(Path::new(&full), method, hash, registered, valid_paths::dir) {
         Some(kind) => {
             ev.trace().stat(full.as_bytes(), true, kind);
             true
@@ -465,12 +467,14 @@ pub fn valid_in_store(
 }
 
 /// The kind of `path` when it holds a valid store path. `registered` is the
-/// store's answer, `None` when there is no store to ask.
+/// store's answer, `None` when there is no store to ask. In that case the
+/// content is hashed, unless the cache in `cache_dir` has the path.
 fn valid_kind(
     path: &Path,
     method: IngestionMethod,
     hash: &Hash,
     registered: impl FnOnce() -> Option<bool>,
+    cache_dir: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<trace::Kind> {
     let kind = trace::stat_kind(path, true);
     if kind == trace::Kind::Missing {
@@ -478,7 +482,20 @@ fn valid_kind(
     }
     let valid = match registered() {
         Some(v) => v,
-        None => hashes_to(path, method, hash),
+        None => {
+            // not followed: the hash of a symlink covers the link, not its target
+            let cache = cache_dir().zip(fs::symlink_metadata(path).ok());
+            let cached = cache
+                .as_ref()
+                .is_some_and(|(dir, md)| valid_paths::contains(dir, path, md, method, hash));
+            cached || {
+                let ok = hashes_to(path, method, hash);
+                if let (true, Some((dir, md))) = (ok, &cache) {
+                    valid_paths::insert(dir, path, md, method, hash);
+                }
+                ok
+            }
+        }
     };
     valid.then_some(kind)
 }
@@ -1206,6 +1223,8 @@ mod tests {
     use crate::env::Env;
     use crate::eval::EvalConfig;
     use crate::sys;
+    #[cfg(unix)]
+    use crate::sys::fs::symlink;
     use rstest::rstest;
     use tempfile::tempdir;
 
@@ -1508,42 +1527,89 @@ mod tests {
         let no_store = || None;
 
         assert_eq!(
-            valid_kind(&d.path().join("file"), Flat, &flat, no_store),
+            valid_kind(&d.path().join("file"), Flat, &flat, no_store, || None),
             Some(Regular)
         );
         assert_eq!(
-            valid_kind(&d.path().join("tree"), Recursive, &tree, no_store),
+            valid_kind(&d.path().join("tree"), Recursive, &tree, no_store, || None),
             Some(Directory)
         );
         assert_eq!(
-            valid_kind(&d.path().join("tree"), Flat, &flat, no_store),
+            valid_kind(&d.path().join("tree"), Flat, &flat, no_store, || None),
             None
         );
         assert_eq!(
-            valid_kind(&d.path().join("file"), Recursive, &tree, no_store),
+            valid_kind(&d.path().join("file"), Recursive, &tree, no_store, || None),
             None
         );
         assert_eq!(
-            valid_kind(&d.path().join("file"), Flat, &flat, || Some(false)),
+            valid_kind(&d.path().join("file"), Flat, &flat, || Some(false), || None),
             None
         );
         assert_eq!(
-            valid_kind(&d.path().join("file"), Flat, &tree, || Some(true)),
+            valid_kind(&d.path().join("file"), Flat, &tree, || Some(true), || None),
             Some(Regular)
         );
         let asked = || -> Option<bool> { panic!("a missing path needs no store") };
-        assert_eq!(valid_kind(&d.path().join("gone"), Flat, &flat, asked), None);
+        assert_eq!(
+            valid_kind(&d.path().join("gone"), Flat, &flat, asked, || None),
+            None
+        );
 
         fs::write(d.path().join("file"), b"half").unwrap();
         fs::write(d.path().join("tree/f"), b"half").unwrap();
         assert_eq!(
-            valid_kind(&d.path().join("file"), Flat, &flat, no_store),
+            valid_kind(&d.path().join("file"), Flat, &flat, no_store, || None),
             None
         );
         assert_eq!(
-            valid_kind(&d.path().join("tree"), Recursive, &tree, no_store),
+            valid_kind(&d.path().join("tree"), Recursive, &tree, no_store, || None),
             None
         );
+    }
+
+    #[test]
+    fn a_checked_path_is_not_hashed_again() {
+        let d = tempdir().unwrap();
+        let tree = d.path().join("tree");
+        let cache = d.path().join("valid-paths");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("f"), b"hi\n").unwrap();
+        let hash = nar::nar_hash(&tree).unwrap();
+        let other = nar::nar_hash(d.path()).unwrap();
+        let valid = |hash| valid_kind(&tree, Recursive, hash, || None, || Some(cache.clone()));
+
+        assert_eq!(valid(&other), None);
+        assert_eq!(valid(&hash), Some(Directory));
+        // not hashed again, so the changed file is not detected
+        fs::write(tree.join("f"), b"changed").unwrap();
+        assert_eq!(valid(&hash), Some(Directory));
+        assert_eq!(valid(&other), None);
+
+        // a new directory at the same path is hashed; the placeholder keeps
+        // it from getting the old inode number
+        fs::remove_dir_all(&tree).unwrap();
+        fs::create_dir(d.path().join("placeholder")).unwrap();
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("f"), b"half").unwrap();
+        assert_eq!(valid(&hash), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_root_symlink_is_hashed_again() {
+        let d = tempdir().unwrap();
+        let link = d.path().join("link");
+        let cache = d.path().join("valid-paths");
+        fs::create_dir(d.path().join("a")).unwrap();
+        symlink("a", &link).unwrap();
+        let hash = nar::nar_hash(&link).unwrap();
+        let valid = || valid_kind(&link, Recursive, &hash, || None, || Some(cache.clone()));
+
+        assert_eq!(valid(), Some(Directory));
+        fs::remove_file(&link).unwrap();
+        symlink("./a", &link).unwrap();
+        assert_eq!(valid(), None);
     }
 
     #[rstest]

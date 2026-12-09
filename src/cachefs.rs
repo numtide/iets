@@ -878,6 +878,7 @@ pub fn stores(cache_dir: Option<&str>) -> Vec<(PathBuf, Shape)> {
         v.push((r.join("lfs"), Shape::Objects));
         v.push((r.join("refs"), Shape::Objects));
         v.push((r.join("revs"), Shape::Objects));
+        v.push((r.join("valid-paths"), Shape::Objects));
     }
     v
 }

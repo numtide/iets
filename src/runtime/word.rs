@@ -148,6 +148,19 @@ impl Word {
         if b { Word::TRUE } else { Word::FALSE }
     }
 
+    /// Packed-map states use bit 1 only for unpublished function results.
+    /// Lambda (101) and primop (000) become 111 and 010. Neither can be a
+    /// null payload, a blackhole, a forced marker, or a demanded function.
+    #[inline]
+    pub(super) fn with_map_spec_bit(self) -> Word {
+        Word(self.0 | 2)
+    }
+
+    #[inline]
+    pub(super) fn without_map_spec_bit(self) -> Word {
+        Word(self.0 & !2)
+    }
+
     /// Immediate integer. Caller checks the range with `fits_imm`.
     #[inline]
     pub(crate) fn imm_int(v: i64) -> Word {

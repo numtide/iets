@@ -54,8 +54,6 @@ const NARROW: &str = "\
     narinfo-cache-negative-ttl narinfo-cache-positive-ttl start-id tarball-ttl";
 
 const NO_DEBUGGER: &str = "iets has no debugger";
-const NO_RESTRICTED_MODE: &str =
-    "iets has no restricted mode, so every path and URI stays readable";
 const NO_LINT_SETTINGS: &str = "iets does not read it; 'iets eval' has the '--lint' flags";
 
 /// The settings that act in the Nix client and that iets has nothing for:
@@ -80,7 +78,6 @@ const UNIMPLEMENTED: &[(&str, &str, &str)] = &[
         "false",
         "iets has no builtins.exec and no builtins.importNative",
     ),
-    ("allowed-uris", "", NO_RESTRICTED_MODE),
     ("debugger-on-trace", "false", NO_DEBUGGER),
     ("debugger-on-warn", "false", NO_DEBUGGER),
     (
@@ -113,7 +110,6 @@ const UNIMPLEMENTED: &[(&str, &str, &str)] = &[
         "iets prints the last 200 lines of a failed build",
     ),
     ("plugin-files", "", "iets loads no plugins"),
-    ("restrict-eval", "false", NO_RESTRICTED_MODE),
     (
         "trace-function-calls",
         "false",
@@ -145,6 +141,7 @@ const CLIENT: &[&str] = &[
     "tarball-ttl",
     "allow-dirty-locks",
     "allow-import-from-derivation",
+    "allowed-uris",
     "bash-prompt",
     "bash-prompt-prefix",
     "bash-prompt-suffix",
@@ -161,6 +158,7 @@ const CLIENT: &[&str] = &[
     "nix-shell-shebang-arguments-relative-to-script",
     "preallocate-contents",
     "pure-eval",
+    "restrict-eval",
     "show-trace",
     "trace-import-from-derivation",
     "use-case-hack",
@@ -613,6 +611,17 @@ impl Config {
         (replaces, self.list("nix-path"))
     }
 
+    /// `restrict-eval`, default `false` (eval-settings.cc). `set` rejects a
+    /// value that is not a Boolean; if one is here anyway, it counts as `true`.
+    pub fn restrict_eval(&self) -> bool {
+        !matches!(self.bool("restrict-eval"), Ok(None | Some(false)))
+    }
+
+    /// `allowed-uris` (whitespace-separated URI prefixes for restricted mode).
+    pub fn allowed_uris(&self) -> Vec<String> {
+        self.list("allowed-uris")
+    }
+
     /// `store`, default `auto` (globals.cc:storeUri).
     pub fn store(&self) -> String {
         self.str("store").unwrap_or("auto").to_string()
@@ -955,9 +964,11 @@ mod tests {
     #[test]
     fn a_classic_name_leaves_an_unimplemented_setting_to_nix() {
         let c = |text: &str| from_str(text, "t").unwrap().left_to_nix();
-        assert_eq!(c("restrict-eval = true\n"), Some("restrict-eval"));
+        assert_eq!(c("abort-on-warn = true\n"), Some("abort-on-warn"));
         assert_eq!(c("max-call-depth = 5\n"), Some("max-call-depth"));
-        assert_eq!(c("restrict-eval = false\nmax-call-depth = 10000\n"), None);
+        assert_eq!(c("restrict-eval = true\n"), None);
+        assert_eq!(c("allowed-uris = https://example.org\n"), None);
+        assert_eq!(c("abort-on-warn = false\nmax-call-depth = 10000\n"), None);
         assert_eq!(c("accept-flake-config = true\nlog-lines = 5\n"), None);
         assert_eq!(c("sandbox = false\neval-cache = false\n"), None);
     }

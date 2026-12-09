@@ -538,7 +538,7 @@ these:
   Nix prints nothing: `-v`/`--verbose`, `--eval-store auto` and `log-lines`, and
   `--accept-flake-config` and `accept-flake-config = true` when the flake
   has a `nixConfig`. Any other client setting
-  that iets has nothing for (`restrict-eval`, `eval-system`, …) falls back.
+  that iets has nothing for (`abort-on-warn`, `eval-system`, …) falls back.
   stdout and the exit code stay Nix's. `docs/reference/divergences.md`,
   **Flags and settings with no effect**, has the table and says what iets
   does with a flake's `nixConfig`: nothing.

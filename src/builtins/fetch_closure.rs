@@ -13,7 +13,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::fetch::http::{self, Limits};
 use crate::runtime::{Value, Word};
 use crate::session::Session;
-use crate::source::nix_conf;
+use crate::source::{self, nix_conf};
 use crate::store::narinfo::{Fetched, NarInfo};
 use crate::store::path::StorePath;
 use crate::trace;
@@ -87,6 +87,7 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
             "'fetchClosure' only supports http:// and https:// stores"
         );
     }
+    source::check_uri(ev, &from_store, pos)?;
     if from_store.contains('?') {
         bail!(
             ErrorKind::Eval,

@@ -98,15 +98,18 @@ pub fn resolve(ev: &Evaluator, path: &[u8]) -> SrcPath {
     locate(ev, path).unwrap_or_else(|| SrcPath::fs(sys::path_from_internal(path), None))
 }
 
-/// Whether a pure evaluation may read `path` (eval.cc: rootFS is the store
-/// behind an allow list): under a store path this evaluation added or a fetch
-/// found on disk, or inside this run's project. Always true when impure.
+/// Whether a confined evaluation may read `path` (eval.cc: rootFS is the
+/// store behind an allow list): under a store path this evaluation added or a
+/// fetch found on disk, or inside an allowed root. Always true when unconfined.
 /// The project is an allow list, not a copy: a path keeps naming the checkout,
 /// so positions name the file the user edits. Only a path that reaches a
 /// derivation depends on where the checkout is, and `impure-path-in-drv`
 /// reports it (docs/explanation/flakes-and-sources.md).
 pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
-    !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path) || allow_closures(ev, path)
+    !ev.confined()
+        || ev.known.under(path).is_some()
+        || ev.in_allowed_root(path)
+        || allow_closures(ev, path)
 }
 
 /// primops.cc:realiseContext's `allowClosure`, done lazily: most imports
@@ -137,7 +140,7 @@ fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
     ev.known.under(path).is_some()
 }
 
-/// [`allowed`] for the path a read of `path` reaches: a path in the project
+/// [`allowed`] for the path a read of `path` reaches: a path in a root
 /// by its text is followed through its links and `..` unless the kernel shows
 /// it stays there. `at` is where [`located`] put it.
 pub fn admits(
@@ -150,10 +153,10 @@ pub fn admits(
     if !allowed(ev, path) {
         return Ok(false);
     }
-    if at.is_some() || !ev.pure() || !ev.in_project(path) {
+    if at.is_some() || !ev.confined() || !ev.in_allowed_root(path) {
         return Ok(true);
     }
-    let beneath = ev.beneath_project(path, mode == Follow::Full);
+    let beneath = ev.beneath_root(path, mode == Follow::Full);
     if beneath && !ev.trace().is_on() {
         return Ok(true);
     }
@@ -219,7 +222,7 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
         // the links above the last component are resolved already
         let target = match locate_in(ev, &res) {
             Some((at, _)) => at.read_link(),
-            None if ev.pure() => ev.trace().read_link(&res).map_err(|e| {
+            None if ev.confined() => ev.trace().read_link(&res).map_err(|e| {
                 Error::boxed(
                     ErrorKind::Io,
                     format!(
@@ -280,7 +283,7 @@ pub fn located(
     let at = locate(ev, &path);
     let walk = match &at {
         Some(at) => matches!(at.src, Src::Fs { .. }),
-        None => ev.pure() && (ev.in_project(&path) || ev.known.under(&path).is_some()),
+        None => ev.confined() && (ev.in_allowed_root(&path) || ev.known.under(&path).is_some()),
     };
     if !walk {
         return Ok((path, at));
@@ -298,7 +301,7 @@ pub fn located(
 /// In a pure evaluation the place the links `mode` names lead to must be one
 /// the evaluation may read.
 pub fn confine(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> EvalResult<()> {
-    if !ev.pure() {
+    if !ev.confined() {
         return Ok(());
     }
     let (res, at) = located(ev, path.to_vec(), mode, pos)?;
@@ -332,7 +335,7 @@ fn in_root_tree(ev: &Evaluator, path: &[u8]) -> Option<Vec<u8>> {
 /// ends. The path it ends at, and what holds its bytes
 /// (docs/explanation/pure-eval-and-local-sources.md).
 pub fn local_source(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<(Vec<u8>, SrcPath)> {
-    if !ev.pure() {
+    if !ev.confined() {
         return Ok((path.to_vec(), fs_path(path)));
     }
     let path = canon_path(path);
@@ -346,14 +349,21 @@ pub fn local_source(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<(Vec<u8
 /// repository. No copy can stand for it, so it must be a directory on disk
 /// that the root tree or the project holds.
 pub fn local_dir(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathBuf> {
-    if !ev.pure() {
+    if !ev.confined() {
         return Ok(os(path));
+    }
+    // The tool opens `path` itself, and the kernel resolves `link/..` through
+    // the link, unlike the check below. Refuse a path where the two differ.
+    let lexical = canon_path(path);
+    let real = |p: &[u8]| sys::fs::canonicalize(&os(p)).ok();
+    if lexical != path && real(path) != real(&lexical) {
+        return Err(forbidden(ev, path, pos));
     }
     let (res, at) = local_source(ev, path, pos)?;
     let on_disk = matches!(at.src, Src::Fs { .. }) && !at.hidden();
     match at.local() {
-        Some(dir) if on_disk && (ev.in_project(&res) || in_root_copy(ev, &res)) => Ok(dir),
-        _ => Err(forbidden(path, pos)),
+        Some(dir) if on_disk && (ev.in_allowed_root(&res) || in_root_copy(ev, &res)) => Ok(dir),
+        _ => Err(forbidden(ev, path, pos)),
     }
 }
 
@@ -367,13 +377,21 @@ fn in_root_copy(ev: &Evaluator, path: &[u8]) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
 }
 
-fn forbidden(path: &[u8], pos: Pos) -> Box<Error> {
+/// The name of the mode that refused a read, for error messages.
+/// `restrict-eval` wins because `--impure` does not turn it off.
+pub(crate) fn mode_name(ev: &Evaluator) -> &'static str {
+    match ev.restrict_eval() {
+        true => "restricted mode",
+        false => "pure evaluation mode (use '--impure' to override)",
+    }
+}
+
+fn forbidden(ev: &Evaluator, path: &[u8], pos: Pos) -> Box<Error> {
+    let mode = mode_name(ev);
+    let path = String::from_utf8_lossy(path);
     Error::boxed(
         ErrorKind::Eval,
-        format!(
-            "access to absolute path '{}' is forbidden in pure evaluation mode (use '--impure' to override)",
-            String::from_utf8_lossy(path)
-        ),
+        format!("access to absolute path '{path}' is forbidden in {mode}"),
         pos,
     )
 }
@@ -403,7 +421,7 @@ pub fn check(
         }
         return Ok(at);
     }
-    Err(forbidden(path, pos))
+    Err(forbidden(ev, path, pos))
 }
 
 /// [`check`] of `path` located afresh.

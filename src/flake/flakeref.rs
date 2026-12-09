@@ -105,7 +105,7 @@ fn split_scheme(s: &str) -> (Option<&str>, &str) {
     s.split_once('+').map_or((None, s), |(a, t)| (Some(a), t))
 }
 
-fn is_scheme(s: &str) -> bool {
+pub(crate) fn is_scheme(s: &str) -> bool {
     let ok = |c: u8| c.is_ascii_alphanumeric() || b"+-.".contains(&c);
     s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.bytes().all(ok)
 }

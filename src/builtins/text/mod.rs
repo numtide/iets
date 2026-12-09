@@ -628,7 +628,7 @@ fn get_env(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         "while evaluating the first argument passed to builtins.getEnv",
     )?;
     purity::get_env(ev, name, pos)?;
-    if ev.pure() {
+    if ev.confined() {
         return Ok(ev.mk_string(b""));
     }
     let os = <std::ffi::OsStr as crate::sys::OsStrExt>::from_bytes(name);

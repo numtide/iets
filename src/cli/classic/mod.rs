@@ -232,6 +232,8 @@ pub fn eval_config_with(c: &Common, cfg: &Config, cache: &EvalArgs) -> EvalConfi
     EvalConfig::new()
         .system(&cfg.system())
         .pure(pure)
+        .restrict_eval(cfg.restrict_eval())
+        .allowed_uris(cfg.allowed_uris())
         .search_path(full_includes(&c.flags.includes))
         .ir_cache(cache.ir_cache())
         .lints(lint::Config::off())

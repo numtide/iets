@@ -33,10 +33,78 @@ use crate::store::source::{SourceOrigin, SrcPath};
 use crate::treestore::{self, Rejected, StoredTree};
 use crate::{config, trace};
 
+/// Checks an input against `allowed-uris`, in the URL form Nix prints for
+/// it. A local Git path becomes a `file:` URL (url.cc:fixGitURL).
+pub(crate) fn check_input_uri(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
+    if !ev.restrict_eval() {
+        return Ok(());
+    }
+    check_uri(ev, &input_uri(attrs), pos)
+}
+
+fn input_uri(attrs: &Attrs) -> String {
+    let mut input = attrs.clone();
+    if str_attr(attrs, "type") == Some("git")
+        && let Some(fixed) = str_attr(attrs, "url").and_then(|u| flakeref::fix_git_url(u).ok())
+    {
+        input.insert("url".into(), AttrVal::Str(fixed));
+    }
+    flakeref::attrs_to_string(input).unwrap_or_else(|_| to_url(attrs))
+}
+
+/// Whether `allowed-uris` permits `uri`, so that no path check is needed.
+/// Nix checks the list before the path (eval.cc:EvalState::checkURI). Never
+/// true in a pure evaluation, which always checks the path.
+pub(crate) fn allowed_uris_permits(ev: &Evaluator, uri: &str) -> bool {
+    ev.restrict_eval() && !ev.pure() && is_allowed_uri(uri, ev.allowed_uris())
+}
+
+/// eval.cc:isAllowedURI. `uri` matches an entry when it equals it, continues
+/// it at a `/`, or the entry is only a scheme (`https:`).
+fn is_allowed_uri(uri: &str, allowed_uris: &[String]) -> bool {
+    allowed_uris.iter().any(|prefix| {
+        uri == prefix
+            || (!prefix.is_empty()
+                && uri.len() > prefix.len()
+                && uri.starts_with(prefix.as_str())
+                && (prefix.ends_with('/')
+                    || uri.as_bytes()[prefix.len()] == b'/'
+                    || prefix.strip_suffix(':').is_some_and(flakeref::is_scheme)))
+    })
+}
+
+/// eval.cc:EvalState::checkURI. Under `restrict-eval`, `allowed-uris` must
+/// permit `uri`, or `uri` must be a local path the evaluation may read.
+pub(crate) fn check_uri(ev: &Evaluator, uri: &str, pos: Pos) -> EvalResult<()> {
+    if !ev.restrict_eval() || is_allowed_uri(uri, ev.allowed_uris()) {
+        return Ok(());
+    }
+    let plain = uri.strip_prefix("git+").unwrap_or(uri);
+    // the fetcher resolves a relative `file:` path against its working
+    // directory, so it cannot be checked against the allowed roots
+    let local = (plain.starts_with('/').then(|| plain.to_owned()))
+        .or_else(|| http::local_path(plain))
+        .filter(|p| p.starts_with('/'));
+    if let Some(path) = local {
+        return store_hooks::local_source(ev, path.as_bytes(), pos).map(drop);
+    }
+    bail!(
+        ErrorKind::Eval,
+        pos,
+        "access to URI '{uri}' is forbidden in restricted mode"
+    )
+}
+
 /// A locked input's tree, named by the lock's `narHash` and readable at that
 /// store path when this returns. The `fetchTree` builtin and `nix flake
 /// prefetch-inputs` are the callers, and they must agree on the name.
 pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    check_input_uri(ev, attrs, pos)?;
+    locked_unchecked(ev, attrs, pos)
+}
+
+/// [`locked`] for an input whose URI was checked already.
+fn locked_unchecked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     let Some(nar_hash) = str_attr(attrs, "narHash") else {
         if is_forge_type(attrs) && str_attr(attrs, "rev").is_some_and(flakeref::is_rev) {
             return by_rev(ev, attrs, pos);
@@ -101,7 +169,7 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
                     ev.trace().mark_uncacheable();
                     log::evaluation_message(&format!("iets: fetching input '{name}'"));
                     let (_, hash, date, _) =
-                        fetch_unnamed(ev, &url, &headers, &tag, "source").map_err(fail)?;
+                        fetch_unnamed(ev, &url, None, &headers, &tag, "source").map_err(fail)?;
                     if let Some(dir) = &dir {
                         revs::put(dir, &url, &hash, date);
                     }
@@ -129,9 +197,10 @@ fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<T
     ev.trace().mark_uncacheable();
     let (url, headers) = tarball_url(nix_conf(ev.session()), attrs).map_err(fail)?;
     fetchable(&url, pos)?;
+    let local = local_file(ev, &url, pos)?;
     log::evaluation_message(&format!("iets: fetching input '{name}'"));
     let (_, hash, date, link) =
-        fetch_unnamed(ev, &url, &headers, &url_tag(&url), "source").map_err(fail)?;
+        fetch_unnamed(ev, &url, local, &headers, &url_tag(&url), "source").map_err(fail)?;
     let immutable = link
         .map(|l| immutable_input(&l))
         .transpose()
@@ -179,7 +248,8 @@ fn named(
             .entry("lastModified".into())
             .or_insert(AttrVal::Int(at));
     }
-    locked(ev, &attrs, pos)
+    // the added `narHash` would no longer match an exact `allowed-uris` entry
+    locked_unchecked(ev, &attrs, pos)
 }
 
 /// An unhashed fetch of a URL that only Nix can fetch is unsupported, so
@@ -212,10 +282,11 @@ pub fn fetch_tarball_unhashed(
     name: &str,
     pos: Pos,
 ) -> EvalResult<StorePath> {
+    let local = check_fetch_url(ev, url, pos)?;
     ev.trace().mark_uncacheable();
     fetchable(url, pos)?;
     let shown = http::shown(url);
-    fetch_unnamed(ev, url, &[], &url_tag(url), name)
+    fetch_unnamed(ev, url, local, &[], &url_tag(url), name)
         .map(|(sp, ..)| sp)
         .map_err(|e| {
             Error::boxed(
@@ -226,13 +297,14 @@ pub fn fetch_tarball_unhashed(
         })
 }
 
-/// Downloads the archive at `url` into the input store as the tree `name`.
-/// Returns its store path, its NAR hash, the newest member time, and the
-/// immutable URL the server named, if any. `tag` names the temporary
-/// directory.
+/// Downloads the archive at `url` (or reads the [`local_file`] it names)
+/// into the input store as the tree `name`. Returns its store path, its NAR
+/// hash, the newest member time, and the immutable URL the server named, if
+/// any. `tag` names the temporary directory.
 fn fetch_unnamed(
     ev: &mut Evaluator,
     url: &str,
+    local: Option<SrcPath>,
     headers: &[(String, String)],
     tag: &str,
     name: &str,
@@ -240,8 +312,14 @@ fn fetch_unnamed(
     let staged = treestore::stage(tag).ok_or("no cache directory to hold it")?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| e.to_string())?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| e.to_string())?;
-    let (_, link) = http::get_or_read_linked(url, headers, limits, true, &mut spool)
-        .map_err(|e| e.to_string())?;
+    let link = match local {
+        Some(at) => download(ev, url, Some(at), headers, limits, true, &mut spool).map(|_| None)?,
+        None => {
+            (http::get_or_read_linked(url, headers, limits, true, &mut spool))
+                .map_err(|e| e.to_string())?
+                .1
+        }
+    };
     let (tree, last_modified) =
         spool::Tree::index_dated(spool, limits.max_size).map_err(|e| e.to_string())?;
     let (sp, hash) = store_tree(ev, name, tree)?;
@@ -634,7 +712,7 @@ pub fn fetch_file(
 ) -> EvalResult<StorePath> {
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
     // before any cache answers, so that what is allowed does not depend on one
-    let local = local_file(ev, url, pos)?;
+    let local = check_fetch_url(ev, url, pos)?;
     let shown = http::shown(url);
     let waiting = || {
         log::evaluation_message(&format!(
@@ -705,21 +783,40 @@ pub fn fetch_file(
     Ok(sp)
 }
 
-/// The file a `file:` URL names, when a pure evaluation fetches it. Such a
-/// fetch is a read: the allow list judges the path, and the bytes come
-/// through the accessor a `readFile` uses, which follows no link out of what
-/// the evaluation may read (docs/explanation/pure-eval-and-local-sources.md).
-/// `None` for any other URL and in impure evaluation, where
-/// [`http::get_or_read`] reads the file as libcurl does.
+/// The file a `file:` URL names, when a confined evaluation fetches it. The
+/// path must pass the allow list, and the bytes are read like `readFile`
+/// reads them, so no link leads out
+/// (docs/explanation/pure-eval-and-local-sources.md). `None` when the
+/// fetcher reads the URL itself: any other URL, an unconfined evaluation,
+/// and a URL that `allowed-uris` permits.
 fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
-    if !ev.pure() {
+    if !ev.confined() || allowed_uris_permits(ev, url) {
         return Ok(None);
     }
     let Some(path) = http::local_path(url) else {
         return Ok(None);
     };
+    // the fetcher would resolve it against the working directory, not `/`
+    if !path.starts_with('/') {
+        bail!(
+            ErrorKind::Eval,
+            pos,
+            "access to URI '{url}' is forbidden in {}",
+            store_hooks::mode_name(ev)
+        );
+    }
     let (_, at) = store_hooks::local_source(ev, path.as_bytes(), pos)?;
     Ok(Some(at))
+}
+
+/// Checks a URL that an expression fetches. Returns its [`local_file`], if
+/// any. Under `restrict-eval` any other URL needs `allowed-uris`.
+fn check_fetch_url(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
+    let local = local_file(ev, url, pos)?;
+    if local.is_none() {
+        check_uri(ev, url, pos)?;
+    }
+    Ok(local)
 }
 
 /// [`http::get_or_read`], or the read of the [`local_file`] the URL names.
@@ -747,7 +844,7 @@ fn download(
 /// passes the allow list before a cache or a fetcher answers for it: the file
 /// of a `file:` URL, the repository of a `git` input.
 fn check_local(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
-    if !ev.pure() {
+    if !ev.confined() || allowed_uris_permits(ev, &input_uri(attrs)) {
         return Ok(());
     }
     let Some(url) = str_attr(attrs, "url") else {
@@ -1147,13 +1244,15 @@ mod tests {
         let internal = sys::path_to_internal(&archive);
         let url = format!("file://{}", String::from_utf8(internal).unwrap());
 
-        let (_, hash, ..) = fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap();
+        let (_, hash, ..) = fetch_unnamed(&mut ev, &url, None, &[], "r", "source").unwrap();
         let sp = treestore::store_path("source", &hash).unwrap();
         let entry = treestore::get(sp.base_name()).expect("the tree is stored");
         assert_eq!(entry.nar_hash(), hash);
         assert_eq!(entry.read(b"f").unwrap(), b"x");
         assert_eq!(
-            fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap().1,
+            fetch_unnamed(&mut ev, &url, None, &[], "r", "source")
+                .unwrap()
+                .1,
             hash
         );
     }
@@ -1445,5 +1544,26 @@ mod tests {
             valid_kind(&d.path().join("tree"), Recursive, &tree, no_store),
             None
         );
+    }
+
+    #[rstest]
+    #[case::no_prefix(&[], "https://example.org/a", false)]
+    #[case::empty_prefix(&[""], "https://example.org/a", false)]
+    #[case::equal(&["https://example.org/a"], "https://example.org/a", true)]
+    #[case::below(&["https://example.org"], "https://example.org/a/b", true)]
+    #[case::below_slash(&["https://example.org/"], "https://example.org/a/b", true)]
+    #[case::not_at_a_slash(&["https://github.co"], "https://github.com/a/b", false)]
+    #[case::scheme(&["https:"], "https://example.org/a", true)]
+    #[case::flake_scheme(&["github:"], "github:NixOS/nixpkgs", true)]
+    #[case::compound_scheme(&["git+https:"], "git+https://example.org/repo", true)]
+    #[case::bad_scheme(&["1bad:"], "1bad:opaque", false)]
+    #[case::port_is_no_scheme(&["https://example.org:"], "https://example.org:8443/a", false)]
+    fn is_allowed_uri_follows_nix_prefix_rules(
+        #[case] prefixes: &[&str],
+        #[case] uri: &str,
+        #[case] allowed: bool,
+    ) {
+        let list: Vec<String> = prefixes.iter().map(|s| s.to_string()).collect();
+        assert_eq!(is_allowed_uri(uri, &list), allowed);
     }
 }

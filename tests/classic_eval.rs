@@ -1395,14 +1395,21 @@ fn ignored_flags_and_settings() {
     let read = format!("builtins.readFile {}", local.display());
     let re = ["--eval", "-E", &read, "--option", "restrict-eval", "true"];
     c.same(
-        "restrict-eval is left to the real nix",
+        "restrict-eval forbids reading absolute paths like real nix",
         &f.both("nix-instantiate", &re),
     );
     let why = f.reason("nix-instantiate", &re);
     c.check(
-        "restrict-eval falls back",
-        why.contains("the setting 'restrict-eval' is not implemented"),
+        "restrict-eval runs natively without falling back",
+        !why.contains("falling back"),
         &why,
+    );
+    let aow = ["--eval", "-E", "1", "--option", "abort-on-warn", "true"];
+    let why_aow = f.reason("nix-instantiate", &aow);
+    c.check(
+        "unimplemented client setting still falls back",
+        why_aow.contains("the setting 'abort-on-warn' is not implemented"),
+        &why_aow,
     );
     let ns = s
         .iets()

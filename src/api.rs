@@ -199,6 +199,16 @@ pub fn parse_include(s: &str) -> (Vec<u8>, Vec<u8>) {
     (argv::bytes(prefix), path)
 }
 
+/// `lookupFileArg`: `<name>` goes through the search path, anything else is a
+/// path relative to the working directory.
+pub fn lookup_file_arg(ev: &mut Evaluator, f: &str, cwd: &[u8]) -> eval::EvalResult<Vec<u8>> {
+    if f.len() > 2 && f.starts_with('<') && f.ends_with('>') {
+        let entries = ev.search_path().to_vec();
+        return ev.find_file(&entries, &f.as_bytes()[1..f.len() - 1], Pos::NONE);
+    }
+    Ok(abs_path(f, cwd))
+}
+
 fn home() -> Option<Vec<u8>> {
     env::var_os("HOME").map(|h| sys::from_native(&h.into_vec()).into_owned())
 }
@@ -352,7 +362,10 @@ fn input_and_args(
 
     let v = match &a.input {
         Some(Input::Expr(e)) => ev.eval_string(e, &cwd)?,
-        Some(Input::File(f)) => ev.eval_file(&abs_path(f, &cwd), Pos::NONE)?,
+        Some(Input::File(f)) => {
+            let p = lookup_file_arg(ev, f, &cwd)?;
+            ev.eval_file(&p, Pos::NONE)?
+        }
         Some(Input::Flake(f)) => {
             let mut fr = flake_ref(f, &cwd).map_err(|m| {
                 let kind = match m {

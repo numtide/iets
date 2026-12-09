@@ -675,6 +675,26 @@ fn winning_files_and_expressions_report_errors_in_name_order(bin: Iets, #[case] 
     }
 }
 
+/// nix-eval-jobs's worker.cc resolves the operand with lookupFileArg, and
+/// Hydra names a file jobset's expression as `<input/path>`.
+#[rstest]
+#[case::walk("0")]
+#[case::collector("4096")]
+fn a_lookup_path_operand_goes_through_the_search_path(bin: Iets, #[case] memory: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("default.nix"),
+        r#"{ job = derivation { name = "job"; system = "x"; builder = ":"; }; }"#,
+    )
+    .unwrap();
+    let out = ok(ci(&bin)
+        .args(["--max-memory-size", memory, "--impure", "-I"])
+        .arg(format!("src={}", dir.path().display()))
+        .arg("<src/default.nix>"));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["name"], "job");
+}
+
 #[rstest]
 fn worker_keeps_flag_shaped_include_operand(bin: Iets) {
     let system = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/evaljobs/system.txt");

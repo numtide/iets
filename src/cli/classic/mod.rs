@@ -10,6 +10,7 @@ pub mod instantiate;
 pub mod nix;
 pub mod shell;
 
+pub use crate::api::lookup_file_arg;
 use crate::session::exit;
 use crate::sys::process;
 use std::process::Command;
@@ -253,16 +254,6 @@ pub(super) fn check_file(file: Option<&str>) -> Result<(), String> {
         return Err("reading the expression from stdin is not implemented".into());
     }
     Ok(())
-}
-
-/// `lookupFileArg`: `<name>` goes through the search path, anything else is a
-/// path relative to the working directory.
-pub fn lookup_file_arg(ev: &mut Evaluator, f: &str, cwd: &[u8]) -> EvalResult<Vec<u8>> {
-    if f.len() > 2 && f.starts_with('<') && f.ends_with('>') {
-        let entries = ev.search_path().to_vec();
-        return ev.find_file(&entries, &f.as_bytes()[1..f.len() - 1], Pos::NONE);
-    }
-    Ok(abs_path(f, cwd))
 }
 
 /// One of the positional arguments, evaluated: an expression under `-E`,

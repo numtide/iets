@@ -207,6 +207,20 @@ pub fn bail_requested(ev: &Evaluator) -> bool {
     slot_ref(ev).cancel.load(Ordering::Relaxed)
 }
 
+/// A helper drops the value it forces when that value needs the demand
+/// path: a failure, an effect, a build, or the end of its stack. Back at a task's
+/// own loop, with none of its thunks open, the task may go on to its next
+/// cell. False when the scheduler cancelled the fiber.
+pub fn resume_task(ev: &mut Evaluator) -> bool {
+    debug_assert_eq!(ev.par.frames, 0);
+    if ev.par.is_main || slot_ref(ev).cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    ev.par.pending = false;
+    ev.par.cancelled = false;
+    true
+}
+
 /// Parallel `Evaluator::force_thunk`: claim, evaluate, publish. A thunk
 /// another fiber already forced is answered here and not in the claim
 /// protocol, the way the sequential path answers it. A helper leaves the

@@ -414,6 +414,10 @@ an input-store entry, these files are not verified: anyone who can write
 the cache directory can change which tree a revision maps to. Nix's fetcher
 cache is the same.
 
+`valid-paths/` holds one file per path in `/nix/store` that iets hashed
+without a daemon. The path is not hashed again while its inode, timestamps
+and size are unchanged.
+
 `refs/` holds the commit that a forge named for an unlocked `getFlake`
 reference, one file per API URL. The age of the file is the age of the
 answer, and iets asks again after `tarball-ttl`.

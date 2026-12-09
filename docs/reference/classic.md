@@ -368,6 +368,39 @@ at content.
 Falls back on: `--json`, `nix formatter build`, `nix formatter run`, a
 working directory with no `flake.nix`, and any other flag.
 
+#### `nix flake lock [FLAKEREF]`, `nix flake update [INPUT...]`
+
+Both write the `flake.lock` that Nix 2.36.0 writes, byte for byte, for a
+flake on this machine. `lock` adds what is missing and keeps each entry
+that still matches `flake.nix`. `update` locks the named inputs again, or
+all of them without a name.
+
+Flags: `--override-input INPUT REF`, `--update-input INPUT`,
+`--output-lock-file PATH`, `--no-write-lock-file`, `--flake REF` (for
+`update`), and the global flags. iets prints `warning: creating lock file`
+or `warning: updating lock file`, without the list of changes that Nix
+prints after it. A flake without inputs gets no file, as in Nix.
+
+An input is fetched as an evaluation fetches it. A Git input keeps its
+options in the lock (`exportIgnore`, `submodules`, `lfs`, `shallow`,
+`name`), and they select its tree. A remote Git repository goes into
+the clone cache of `builtins.fetchGit`, over the same Git transports,
+and is asked again whatever `tarball-ttl` says, as in Nix. A tarball
+whose server names an immutable URL (`docs/reference/flakes.md`) is
+locked to that URL. A `narHash` in `flake.nix` must match the tree.
+
+Falls back on: a flake reference that is not local, a `git+file:`
+reference with a `rev`, more than one flake, an input that the locker
+cannot lock (such as a Git working tree with changes, or a Git option
+that iets does not read), and any other flag. Other errors, such as a
+NAR hash mismatch, a lock entry without a hash, or a name that no
+registry has, are iets's own, with exit status 1.
+
+As in Nix, a name of an input is looked up in the registry that
+`flake-registry` names only. A flake of `--override-input` is also looked
+up in the user registry and in `$NIX_CONF_DIR/registry.json`.
+`--override-flake`, and an entry that names another name, fall back.
+
 #### `nix flake prefetch-inputs [FLAKEREF]`
 
 Default `.`, with the global flags. It fetches every locked input that the
@@ -397,7 +430,8 @@ local, and any other flag.
 - an installable that is not a derivation, under `nix build` or
   `nix derivation show`;
 - `--arg`/`--argstr` with a flake (Nix refuses that);
-- every `nix flake …` command except `prefetch-inputs`;
+- every `nix flake …` command except `lock`, `update` and
+  `prefetch-inputs`;
 - `nix run`, `nix shell`, `nix profile`, `nix store`, `nix copy`,
   `nix repl`, `nix log`, `nix why-depends`, and every other subcommand;
 - any flag not listed in this page.

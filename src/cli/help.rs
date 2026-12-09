@@ -165,6 +165,8 @@ Walk a jobset and print one JSON line per derivation, like nix-eval-jobs
   --eval-store URL      the daemon that gets the .drv files (default daemon)
   --gc-roots-dir DIR    add a GC root for each job in DIR
   --reference-lock-file PATH  read PATH instead of the flake's flake.lock
+  --no-update-lock-file       fail when flake.lock must change
+  --no-write-lock-file        keep a lock that must change in memory
   --check-cache-status  add whether each job is built or substitutable
   --constituents        resolve Hydra aggregate constituents
   --apply EXPR          add the result of EXPR applied to each job

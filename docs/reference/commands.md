@@ -622,7 +622,7 @@ lines have no `stats`.
 | `--max-jobs N` | identical | It limits the builds of an import from derivation. `0` refuses them. |
 | `--provenance` | iets only | Adds a `pos` key to each job: the `file:line:col` of the derivation, mapped back to your local tree (`docs/explanation/provenance.md`). nix-eval-jobs 2.35 has no such key, so the flag is off by default. |
 | `--reference-lock-file PATH` | supported, no merging | The root flake's lock is read from `PATH` instead of `DIR/flake.lock`. Nix locks the flake again, starting from `PATH`; iets takes `PATH` as the lock, so it must be complete for the inputs `flake.nix` declares. Nothing is written either way. |
-| `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |
+| `--override-input`, `--override-flake` | error | Not taken by an evaluation. `nix flake lock --override-input` writes a lock with the override (`docs/reference/classic.md`). |
 | `--repair` | error | iets never repairs store paths. |
 
 - stdout: one JSON line per job or error.

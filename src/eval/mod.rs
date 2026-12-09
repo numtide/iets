@@ -372,6 +372,9 @@ pub struct Evaluator {
     /// Locked `narHash` -> flake input name, from the lock file, for messages
     /// about an input that must be fetched.
     pub input_names: SharedMap<String, String>,
+    /// What the command line said about the lock of the flake it names.
+    /// The fiber that loads that flake sets it first; no other reads it.
+    pub(crate) flake_lock: FlakeLock,
     /// Project marker path -> present, for `lint::purity`: every path a
     /// derivation holds walks its ancestors, which repeat across derivations.
     pub project_markers: SharedMap<Vec<u8>, bool>,
@@ -594,6 +597,15 @@ macro_rules! node {
             unsafe { hint::unreachable_unchecked() }
         };
     };
+}
+
+/// The lock flags of a command (flake.cc:LockFlags).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlakeLock {
+    /// `--no-update-lock-file`: a lock that must change is an error.
+    pub no_update: bool,
+    /// `--no-write-lock-file`: a lock that must change stays in memory.
+    pub no_write: bool,
 }
 
 /// Everything fixed before evaluation starts. A field set after `try_run` clones
@@ -892,6 +904,7 @@ impl EvalConfig {
             src_to_store: Default::default(),
             known: Default::default(),
             input_names: Default::default(),
+            flake_lock: FlakeLock::default(),
             project_markers: Default::default(),
             lint_enabled: self.lints.enabled_anywhere(),
             lint_config: self.lints,

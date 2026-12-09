@@ -927,7 +927,10 @@ fn a_git_working_tree() {
     });
 
     fs::remove_file(repo.join("flake.lock")).unwrap();
-    let err = stderr(&f.iets_eval(&[], &["--raw", "--no-tracing-cache", &drv]));
+    let err = stderr(&f.iets_eval(
+        &[],
+        &["--raw", "--no-tracing-cache", "--no-update-lock-file", &drv],
+    ));
     f.verdict(
         err.contains("flake.lock missing or incomplete, run nix flake lock"),
         || format!("missing flake.lock: {err}"),
@@ -1855,7 +1858,12 @@ fn without_a_lock() {
     );
     let de = f.iets_eval(
         &[],
-        &["--raw", "--no-tracing-cache", &format!("path:{dl}#v")],
+        &[
+            "--raw",
+            "--no-tracing-cache",
+            "--no-update-lock-file",
+            &format!("path:{dl}#v"),
+        ],
     );
     f.verdict(
         !de.status.success()

@@ -166,6 +166,8 @@ fn parse_eval_args_with(
             // the other commands parse it themselves
             "--builder" if help::command() == Some("eval") => a.builder = Some(next()),
             "--reference-lock-file" => a.reference_lock_file = Some(next()),
+            "--no-update-lock-file" => a.no_update_lock_file = true,
+            "--no-write-lock-file" => a.no_write_lock_file = true,
             "--lint" => a.lints.push(parse_lint_flag(&next())),
             "--lint-root" => a.lint_roots.push(next()),
             "--lint-scope" => a.lint_scope = Some(parse_lint_scope(&next())),

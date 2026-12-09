@@ -15,7 +15,7 @@
 mod local;
 pub mod lock;
 pub(crate) mod refs;
-mod remote;
+pub(crate) mod remote;
 pub(crate) mod revs;
 pub mod scm;
 

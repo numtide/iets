@@ -10,6 +10,7 @@ pub mod drvshow;
 pub mod fetch;
 pub mod flake;
 pub mod installable;
+pub mod lock;
 pub mod render;
 pub mod run;
 
@@ -22,7 +23,7 @@ pub mod watch;
 
 use crate::compile::cache::IrCache;
 use crate::env::Env;
-use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, Pos, search_path};
+use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, FlakeLock, Pos, search_path};
 use crate::flake::{eval_flake_value, parse_flake_ref, select_output};
 use crate::lint::{self, Level, Scope};
 use crate::provenance::{describe_pos, rewrite_msg};
@@ -78,6 +79,10 @@ pub struct EvalArgs {
     /// `--reference-lock-file PATH`: the root flake's lock file, in place of
     /// its own `flake.lock`. It must be complete all the same.
     pub reference_lock_file: Option<String>,
+    /// `--no-update-lock-file`: refuse a lock that must change.
+    pub no_update_lock_file: bool,
+    /// `--no-write-lock-file`: a lock that must change stays in memory.
+    pub no_write_lock_file: bool,
     /// Build what an import from derivation needs. Off in a library.
     pub builds: bool,
     /// `--builder`: where an import from derivation builds.
@@ -111,6 +116,8 @@ impl Default for EvalArgs {
             flake_whole: false,
             pure: None,
             reference_lock_file: None,
+            no_update_lock_file: false,
+            no_write_lock_file: false,
             builds: false,
             builder: None,
             env: Session::current().env.clone(),
@@ -271,14 +278,17 @@ pub fn evaluate(ev: &mut Evaluator, a: EvalArgs) -> Result<Word, Box<Error>> {
 /// Flakes already loaded, so installables of one flake load it once. The
 /// source is part of the match: `path:.` and a git-tracked `.` are two trees.
 #[derive(Default)]
-pub struct Loaded(Vec<(flake::FlakeRef, Word)>);
+pub struct Loaded(Vec<(flake::FlakeRef, FlakeLock, Word)>);
 
 impl Loaded {
-    fn get(&self, fr: &flake::FlakeRef) -> Option<Word> {
+    /// The lock flags are part of the match: a load that kept its lock in
+    /// memory has not written it, and one that wrote it would refuse it now.
+    fn get(&self, fr: &flake::FlakeRef, flags: FlakeLock) -> Option<Word> {
         let same = |o: &flake::FlakeRef| {
             o.dir == fr.dir && o.source == fr.source && o.lock == fr.lock && o.probed == fr.probed
         };
-        self.0.iter().find(|(o, _)| same(o)).map(|(_, w)| *w)
+        let mut found = self.0.iter().filter(|(o, f, _)| same(o) && *f == flags);
+        found.next().map(|(_, _, w)| *w)
     }
 }
 
@@ -356,11 +366,15 @@ fn input_and_args(
                 .reference_lock_file
                 .as_deref()
                 .map(|p| abs_pathbuf(p, &cwd));
-            let whole = match loaded.get(&fr) {
+            ev.flake_lock = FlakeLock {
+                no_update: a.no_update_lock_file,
+                no_write: a.no_write_lock_file,
+            };
+            let whole = match loaded.get(&fr, ev.flake_lock) {
                 Some(w) => w,
                 None => {
                     let w = eval_flake_value(ev, &fr)?;
-                    loaded.0.push((fr.clone(), w));
+                    loaded.0.push((fr.clone(), ev.flake_lock, w));
                     w
                 }
             };
@@ -537,6 +551,12 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     if let Some(p) = &a.reference_lock_file {
         k.field("reference-lock-file", &abs_path(p, &cwd));
     }
+    if a.no_update_lock_file {
+        k.field("no-update-lock-file", b"1");
+    }
+    if a.no_write_lock_file {
+        k.field("no-write-lock-file", b"1");
+    }
     let mut needs_cwd = false;
     match a.input.as_ref()? {
         Input::Expr(e) => {
@@ -621,11 +641,35 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::SourceRef;
 
     fn configured_session() -> Arc<Session> {
         let s = Session::new();
         s.nix_conf.set(config::Config::empty()).unwrap();
         s
+    }
+
+    #[test]
+    fn a_loaded_flake_is_reused_only_under_the_same_lock_flags() {
+        let fr = flake::FlakeRef {
+            dir: "/f".into(),
+            source: SourceRef::Path("/f".into()),
+            attr: Vec::new(),
+            probed: false,
+            lock: None,
+        };
+        let kept = FlakeLock {
+            no_update: false,
+            no_write: true,
+        };
+        let loaded = Loaded(vec![(fr.clone(), kept, Word::NULL)]);
+        assert!(loaded.get(&fr, kept).is_some());
+        assert!(loaded.get(&fr, FlakeLock::default()).is_none());
+        let refused = FlakeLock {
+            no_update: true,
+            no_write: false,
+        };
+        assert!(loaded.get(&fr, refused).is_none());
     }
 
     #[test]

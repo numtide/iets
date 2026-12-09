@@ -11,7 +11,7 @@ use crate::store::hash::{Hash, HashAlgo, base64_decode, base64_encode, hash_byte
 use crate::store::nar::{dump_string, flat_hash};
 use crate::store::narinfo::Fetched;
 use crate::store::path::{StorePath, check_name, store_dir};
-use crate::store::source::{SourceKind, Src};
+use crate::store::source::{SourceKind, Src, SrcPath};
 
 pub fn write_u64(w: &mut dyn Write, n: u64) -> io::Result<()> {
     w.write_all(&n.to_le_bytes())
@@ -353,6 +353,34 @@ impl<W: Write> Write for Counting<W> {
     }
 }
 
+/// The content address and references a source path registers with, as every
+/// upload of it declares them.
+pub fn source_ca<'a>(
+    at: &SrcPath,
+    kind: &'a SourceKind,
+    nar_hash: &Hash,
+) -> io::Result<(String, &'a BTreeSet<StorePath>)> {
+    static NO_REFERENCES: BTreeSet<StorePath> = BTreeSet::new();
+    Ok(match kind {
+        SourceKind::Source => (
+            format!("fixed:r:sha256:{}", nar_hash.to_nix32()),
+            &NO_REFERENCES,
+        ),
+        SourceKind::Flat { hash } => (
+            format!("fixed:{}:{}", hash.algo.name(), hash.to_nix32()),
+            &NO_REFERENCES,
+        ),
+        SourceKind::Text { references } => {
+            let flat = match (&at.src, at.local()) {
+                (Src::Mem(contents), _) => hash_bytes(HashAlgo::Sha256, contents),
+                (_, Some(path)) => flat_hash(&path, HashAlgo::Sha256)?,
+                _ => return Err(io::Error::other("a text path cannot come from a NAR")),
+            };
+            (format!("text:sha256:{}", flat.to_nix32()), references)
+        }
+    })
+}
+
 /// One `ValidPathInfo` (worker-protocol.cc, the 1.16 layout `addMultipleToStore` fixes) and
 /// the NAR after it. Registration time 0 and no signatures: the daemon recomputes the content
 /// address and accepts the path on that alone.
@@ -366,25 +394,7 @@ pub fn write_object(w: &mut dyn Write, o: &Object) -> io::Result<()> {
             nar_size,
             ..
         } => {
-            let no_references = BTreeSet::new();
-            let (ca, references) = match kind {
-                SourceKind::Source => (
-                    format!("fixed:r:sha256:{}", nar_hash.to_nix32()),
-                    &no_references,
-                ),
-                SourceKind::Flat { hash } => (
-                    format!("fixed:{}:{}", hash.algo.name(), hash.to_nix32()),
-                    &no_references,
-                ),
-                SourceKind::Text { references } => {
-                    let flat = match (&at.src, at.local()) {
-                        (Src::Mem(contents), _) => hash_bytes(HashAlgo::Sha256, contents),
-                        (_, Some(path)) => flat_hash(&path, HashAlgo::Sha256)?,
-                        _ => return Err(io::Error::other("a text path cannot come from a NAR")),
-                    };
-                    (format!("text:sha256:{}", flat.to_nix32()), references)
-                }
-            };
+            let (ca, references) = source_ca(at, kind, nar_hash)?;
             write_info(
                 w,
                 Info {

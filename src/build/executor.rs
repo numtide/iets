@@ -15,6 +15,7 @@
 //! `builder`).
 
 use crate::error::{Error, Result};
+use crate::remote::external::{external_scheme, helper_binary_name, redact_uri};
 use crate::remote::worker::Transport;
 use crate::settings::BuilderSpec;
 
@@ -96,7 +97,12 @@ impl Places {
                 } else {
                     format!(", features {}", p.spec.features.join(", "))
                 };
-                format!("  {}: {systems}{features}", p.spec.url)
+                // a helper's URI may hold a credential
+                let url = match &p.transport {
+                    Transport::External(cfg) => cfg.redacted_url(),
+                    _ => p.spec.url.clone(),
+                };
+                format!("  {url}: {systems}{features}")
             })
             .collect();
         Error::Usage(format!(
@@ -107,6 +113,13 @@ impl Places {
 }
 
 fn unsupported(url: &str) -> String {
+    if let Some(scheme) = external_scheme(url) {
+        let helper = helper_binary_name(scheme);
+        return format!(
+            "unsupported builder '{}': expected daemon, unix:///path, ssh-ng://[user@]host, grpc://host:port, or an '{helper}' helper in PATH",
+            redact_uri(url)
+        );
+    }
     format!(
         "unsupported builder '{url}': expected daemon, unix:///path, ssh-ng://[user@]host or grpc://host:port"
     )
@@ -114,7 +127,10 @@ fn unsupported(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::remote::external::ExternalConfig;
 
     fn spec(url: &str, systems: &[&str], features: &[&str]) -> BuilderSpec {
         BuilderSpec {
@@ -185,12 +201,45 @@ mod tests {
         );
     }
 
+    /// A refusal names a helper's URI without what may be a credential.
+    #[test]
+    fn a_refusal_redacts_a_helper_uri() {
+        let url = "custom://bld?token=secret";
+        let cfg = ExternalConfig {
+            url: url.into(),
+            scheme: "custom".into(),
+            helper: PathBuf::new(),
+            system: "aarch64-linux".into(),
+        };
+        let p = Places(vec![Place {
+            spec: spec(url, &["aarch64-linux"], &[]),
+            transport: Transport::External(Box::new(cfg)),
+        }]);
+        let e = p.refused("x86_64-linux", &[]).to_string();
+        assert!(
+            e.contains("  custom://bld: aarch64-linux") && !e.contains("secret"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn an_unsupported_url_says_what_is_expected() {
         let e = Places::parse(&[BuilderSpec::bare("s3://bucket")], "x86_64-linux")
             .unwrap_err()
             .to_string();
         assert!(e.contains("unsupported builder 's3://bucket'"), "{e}");
+    }
+
+    /// A URI whose helper is missing is named without what may be a
+    /// credential.
+    #[test]
+    fn a_missing_helper_redacts_its_uri() {
+        let spec = BuilderSpec::bare("s3://bucket?token=secret");
+        let e = Places::parse(&[spec], "x86_64-linux")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unsupported builder 's3://bucket'"), "{e}");
+        assert!(e.contains("'iets-store-s3") && !e.contains("secret"), "{e}");
     }
 
     #[test]

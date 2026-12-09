@@ -1,19 +1,17 @@
 //! Checks a recorded read set against the world, on a few threads. Any
-//! mismatch is a miss. Stat-only checks come first; a file whose stat
-//! changed is rehashed and accepted when its content did not.
+//! mismatch is a miss. Recheck file and tree contents before using their results.
 
 use crate::sys::{self, OsStrExt};
 use std::collections::HashSet;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{fs, thread};
 
 use super::{
-    Digest32, DirBuf, Kind, Obs, UNTRUSTED_MTIME, cmd_hash, dir_hash, env_hash, hash_to_digest,
-    link_target, mtime_ns, run_query, stable_before, stamped_file_obs, stat_metadata,
-    tree_fingerprint_with, tree_rehash_with,
+    Digest32, DirBuf, Kind, Obs, cmd_hash, dir_hash, env_hash, hash_to_digest, link_target,
+    run_query, stamped_file_obs, stat_metadata, tree_rehash_with,
 };
 #[cfg(test)]
 use super::{dir_listing_hash, read_dir_kinds};
@@ -25,7 +23,7 @@ use crate::{session, treestore};
 #[derive(Debug, Default)]
 pub struct Report {
     pub entries: usize,
-    /// Files and trees rehashed after their metadata or filtered directory listing changed.
+    /// Files and trees whose contents were rehashed during validation.
     pub rehashed: usize,
     /// Entries whose stat fields were refreshed; the read set should be rewritten.
     pub refreshed: usize,
@@ -85,11 +83,11 @@ fn open_for_rehash(path: &Path, follow: bool) -> io::Result<fs::File> {
 /// be replaced between the initial stat and open.
 fn rehash_file(
     path: &[u8],
-    mut file: &fs::File,
+    file: &fs::File,
     size: u64,
     expected: Digest32,
     follow: bool,
-    stable_before: i64,
+    sized: bool,
 ) -> io::Result<Option<Obs>> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() != size {
@@ -97,7 +95,9 @@ fn rehash_file(
     }
     let stamp = sys::fs::opened_stamp(file, &meta)?;
     let mut h = Hasher::new(HashAlgo::Sha256);
-    if io::copy(&mut file, &mut h)? != size || hash_to_digest(&h.finish()) != expected {
+    // A stream must also end at the recorded size. One extra byte proves a miss.
+    let mut input = file.take(if sized { size } else { size.saturating_add(1) });
+    if io::copy(&mut input, &mut h)? != size || hash_to_digest(&h.finish()) != expected {
         return Ok(None);
     }
     Ok(Some(stamped_file_obs(
@@ -106,7 +106,7 @@ fn rehash_file(
         expected,
         Some(stamp),
         follow,
-        stable_before,
+        sized,
     )))
 }
 
@@ -140,17 +140,15 @@ fn membership(paths: Option<&[Vec<u8>]>) -> impl FnMut(&Path) -> bool + '_ {
     }
 }
 
-fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64) -> Outcome {
+fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf) -> Outcome {
     match o {
         Obs::File {
             path,
             follow,
             size,
-            mtime_ns: mt,
-            ctime_ns: ct,
-            dev,
-            ino,
+            sized,
             hash,
+            ..
         } => {
             let at = sys::native_path(path);
             if !follow && !cfg!(unix) {
@@ -176,15 +174,9 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
             if m.len() != *size {
                 return Outcome::Changed(format!("{} changed", lossy(path)));
             }
-            if *mt != UNTRUSTED_MTIME
-                && mtime_ns(&m) == *mt
-                && sys::fs::followed_stamp(&at, &m).ok() == Some(((*dev, *ino), *ct))
-            {
-                return Outcome::Same;
-            }
             rehashed.fetch_add(1, Ordering::Relaxed);
             match open_for_rehash(&at, *follow)
-                .and_then(|f| rehash_file(path, &f, *size, *hash, *follow, stable_before))
+                .and_then(|f| rehash_file(path, &f, *size, *hash, *follow, *sized))
             {
                 Ok(Some(current)) if current == *o => Outcome::Same,
                 Ok(Some(current)) => Outcome::Refresh(current),
@@ -229,13 +221,6 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
             let mut accept = membership(filtered.as_ref().map(|f| f.accepted.as_slice()));
             let root_p = sys::native_path(root);
             let expected_seen = filtered.as_ref().and_then(|f| f.seen_hash);
-            match tree_fingerprint_with(&root_p, &mut accept, expected_seen.is_some()) {
-                Ok((sh, seen)) if sh == *stat_hash && expected_seen.is_none_or(|s| s == seen) => {
-                    return Outcome::Same;
-                }
-                Ok(_) => {}
-                Err(e) => return unreadable(root, &e),
-            }
             rehashed.fetch_add(1, Ordering::Relaxed);
             let (nar, seen, sh, now) = match tree_rehash_with(&root_p, &mut accept) {
                 Ok(t) => t,
@@ -249,6 +234,9 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
                     "source tree {} has another modification time",
                     lossy(root)
                 ));
+            }
+            if sh == *stat_hash {
+                return Outcome::Same;
             }
             Outcome::Refresh(Obs::Tree {
                 root: root.clone(),
@@ -334,14 +322,6 @@ fn validate_links(obs: &[Obs]) -> Result<(), Mismatch> {
 /// failure: every index below it was already handed out, and a thread finishes
 /// the check it started, so the lowest failing index is among the ones seen.
 pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
-    validate_with_cutoff(obs, threads, stable_before())
-}
-
-fn validate_with_cutoff(
-    obs: &mut [Obs],
-    threads: usize,
-    stable_before: i64,
-) -> Result<Report, Mismatch> {
     validate_links(obs)?;
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -363,7 +343,7 @@ fn validate_with_cutoff(
                     if i >= obs.len() {
                         break;
                     }
-                    match check(&obs[i], &rehashed, &mut dirs, stable_before) {
+                    match check(&obs[i], &rehashed, &mut dirs) {
                         Outcome::Same => {}
                         Outcome::Touch => touches.lock().unwrap().push(i),
                         Outcome::Refresh(o) => mine.push((i, o)),
@@ -413,9 +393,9 @@ fn validate_with_cutoff(
 mod tests {
     use super::super::{Filtered, Trace, file_obs, sha256, tree_fingerprint, tree_rehash};
     use super::*;
-    use crate::sys::fs::file_id;
     #[cfg(unix)]
     use crate::sys::fs::symlink;
+    use crate::sys::fs::{file_id, mtime_ns};
     use tempfile::tempdir;
 
     use std::time::{self, Duration, SystemTime};
@@ -500,6 +480,16 @@ mod tests {
         symlink(proc, &path).unwrap();
         assert!(validate(&mut obs, 1).is_err());
 
+        let m = fs::metadata(&path).unwrap();
+        let prefix = &bytes[..m.len() as usize];
+        let native = path.as_os_str().as_bytes();
+        let opened = fs::File::open(&path).unwrap();
+        let sized_read = trace.read_with(native, &opened, &m, true, |_| Ok(prefix.to_vec()));
+        assert_eq!(sized_read.unwrap(), prefix);
+        assert!(validate(&mut trace.take(), 1).is_ok());
+        trace.file(native, &m, prefix);
+        assert!(validate(&mut trace.take(), 1).is_err());
+
         assert_eq!(trace.read_file(&path).unwrap(), bytes);
         assert!(!trace.is_cacheable());
     }
@@ -509,13 +499,12 @@ mod tests {
     #[test]
     fn a_file_written_just_now_is_rehashed() {
         let trace = Trace::enabled();
-        let cutoff = stable_before();
         let d = tempdir().unwrap();
         let f = d.path().join("a.nix");
         fs::write(&f, b"1").unwrap();
         trace.read_file(&f).unwrap();
         let mut obs = trace.take();
-        let r = validate_with_cutoff(&mut obs, 2, cutoff).unwrap();
+        let r = validate(&mut obs, 2).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (1, 0));
 
         let ahead = SystemTime::now() + Duration::from_secs(60);
@@ -538,20 +527,19 @@ mod tests {
         let m = fs::metadata(&f).unwrap();
         let p = f.as_os_str().as_bytes().to_vec();
         let mut obs = vec![file_obs(&p, &m, sha256(b"1"))];
-        // A later validation rehashes the previously untrusted observation
-        // and promotes it only after both timestamps are old.
-        let r = validate_with_cutoff(&mut obs, 2, i64::MAX).unwrap();
+        // The first validation adds the stamp of the opened file.
+        let r = validate(&mut obs, 2).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (1, 1));
         let r = validate(&mut obs, 2).unwrap();
-        assert_eq!((r.rehashed, r.refreshed), (0, 0));
+        assert_eq!((r.rehashed, r.refreshed), (1, 0));
 
-        // same content, new mtime: rehash once, refresh
+        // The new metadata refreshes the record once.
         let later = SystemTime::now() - Duration::from_secs(30);
         open_rw(&f).set_modified(later).unwrap();
-        let r = validate_with_cutoff(&mut obs, 2, i64::MAX).unwrap();
+        let r = validate(&mut obs, 2).unwrap();
         assert_eq!((r.rehashed, r.refreshed), (1, 1));
         let r = validate(&mut obs, 2).unwrap();
-        assert_eq!((r.rehashed, r.refreshed), (0, 0));
+        assert_eq!((r.rehashed, r.refreshed), (1, 0));
 
         fs::write(&f, b"2").unwrap();
         assert!(validate(&mut obs, 2).is_err());
@@ -572,7 +560,7 @@ mod tests {
         let supplied = file_obs(path, &p.metadata().unwrap(), sha256(b"A"));
         assert!(validate(&mut [supplied], 1).is_err());
 
-        let refreshed = rehash_file(path, &opened, 1, sha256(b"A"), true, i64::MAX)
+        let refreshed = rehash_file(path, &opened, 1, sha256(b"A"), true, false)
             .unwrap()
             .unwrap();
         assert!(validate(&mut [refreshed], 1).is_err());
@@ -609,6 +597,34 @@ mod tests {
         assert!(validate(&mut obs, 2).is_err());
     }
 
+    #[test]
+    fn matching_metadata_can_no_longer_hide_a_changed_file_or_tree() {
+        let d = tempdir().unwrap();
+        let f = d.path().join("input");
+        fs::write(&f, b"old").unwrap();
+        let (old_nar, _, _, _) = tree_rehash(d.path(), None).unwrap();
+        fs::write(&f, b"new").unwrap();
+        open_rw(&f)
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let mut file = file_obs(
+            f.as_os_str().as_bytes(),
+            &fs::metadata(&f).unwrap(),
+            sha256(b"old"),
+        );
+        assert!(validate(std::slice::from_mut(&mut file), 1).is_err());
+
+        let (_, _, stat_hash, _) = tree_rehash(d.path(), None).unwrap();
+        let mut tree = Obs::Tree {
+            root: d.path().as_os_str().as_bytes().to_vec(),
+            nar_hash: old_nar,
+            stat_hash,
+            filtered: None,
+            newest: None,
+        };
+        assert!(validate(std::slice::from_mut(&mut tree), 1).is_err());
+    }
+
     /// The evaluator records the resolved path from `sys::fs::canonicalize`.
     /// The validator must resolve to the same form, which on Windows has no
     /// `\\?\` prefix.
@@ -626,7 +642,7 @@ mod tests {
     }
 
     /// `cp -p` over a file of the same length keeps the size, the mtime and
-    /// the inode, and only `ctime` says the bytes are new.
+    /// the inode. Checking the bytes catches a rewrite within one ctime tick.
     #[test]
     fn a_copy_in_place_that_keeps_the_stat_still_misses() {
         let d = tempdir().unwrap();

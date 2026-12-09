@@ -216,13 +216,12 @@ iets eval --impure --timings --cache-dir ~/iets-tour/cache \
 ```
 
 ```
-cache: hit, 1218 entries validated, 0 rehashed, load 0.000s, validate 0.005s
+cache: hit, 1218 entries validated, … rehashed, load …, validate …
 {"drv":"/nix/store/2bkip97lh6y3dws9inyhjssyayh9vfhq-hello-2.12.3.drv","name":"hello-2.12.3"}
 ```
 
-There's no `eval:` line, because nothing was evaluated. iets checked those
-1,218 entries in a few milliseconds, saw that nothing had changed, and
-handed back the saved answer.
+The `cache: hit` line reports how many observed files and trees iets
+rehashed. Their contents still match, so iets can print the saved answer.
 
 Now touch the file and run it a third time. The modification time changes
 but the contents don't:
@@ -234,13 +233,13 @@ iets eval --impure --timings --cache-dir ~/iets-tour/cache \
 ```
 
 ```
-cache: hit, 1218 entries validated, 1 rehashed, load 0.002s, validate 0.012s
+cache: hit, 1218 entries validated, … rehashed, load …, validate …
 {"drv":"/nix/store/2bkip97lh6y3dws9inyhjssyayh9vfhq-hello-2.12.3.drv","name":"hello-2.12.3"}
 ```
 
-`1 rehashed` means iets noticed the new modification time and hashed
-`hello.nix` again. The contents were the same, so it was still a hit. Change
-the contents and the next run misses.
+The new modification time updates the record for `hello.nix`. Its contents
+still match, so the cache hits again. Change the contents and the next run
+misses.
 
 ## Classic mode
 

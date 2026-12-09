@@ -675,8 +675,7 @@ fn winning_files_and_expressions_report_errors_in_name_order(bin: Iets, #[case] 
     }
 }
 
-/// nix-eval-jobs's worker.cc resolves the operand with lookupFileArg, and
-/// Hydra names a file jobset's expression as `<input/path>`.
+/// Hydra passes a file jobset as `<input/path>`.
 #[rstest]
 #[case::walk("0")]
 #[case::collector("4096")]

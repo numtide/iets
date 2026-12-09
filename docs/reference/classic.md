@@ -188,7 +188,8 @@ Every subcommand takes the global flags: `--impure`, `--pure-eval`,
 `--experimental-features` and `--extra-experimental-features`, `--option`,
 `-I`/`--include`, `--arg`/`--argstr`, `--store`, `--flake-registry`,
 `--eval-store`, `-j`/`--max-jobs`, `--cores`, `-k`/`--keep-going`,
-`-K`/`--keep-failed`, `--quiet` and `-v`/`--verbose`.
+`-K`/`--keep-failed`, `--quiet` and `-v`/`--verbose`. A global flag can
+come before or after the subcommand.
 
 #### `nix eval [INSTALLABLE]`
 
@@ -309,7 +310,9 @@ does any other flag.
 
 #### `nix print-dev-env [FLAKEREF[#attr]] [--json]`
 
-This is `iets print-dev-env` (`docs/reference/commands.md`).
+This is `iets print-dev-env` (`docs/reference/commands.md`) on the classic
+settings. Flags: `--json` and the global flags. `--expr`, `--file`,
+`--arg`/`--argstr`, a second installable and any other flag fall back.
 
 #### `nix develop [INSTALLABLE]`
 

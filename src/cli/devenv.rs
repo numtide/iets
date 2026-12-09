@@ -291,6 +291,29 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
             .report();
         }
     }
+    print_dev_env(run, a, d, t0)
+}
+
+/// `nix print-dev-env` in classic mode: `iets print-dev-env` on `base`, the
+/// configuration of the classic settings, with their store and options.
+pub fn classic_print_dev_env(
+    base: EvalConfig,
+    a: EvalArgs,
+    transport: Transport,
+    options: worker::Options,
+) -> i32 {
+    let t0 = Instant::now();
+    let run = Run::on(base).workers(a.workers).cached(&a, "print-dev-env");
+    let d = DevEnvArgs {
+        transport,
+        options,
+        gc_root: GcRoot::None,
+    };
+    print_dev_env(run, a, d, t0)
+}
+
+/// The environment from the cache entry when it holds, else from a full run.
+fn print_dev_env(run: Run, a: EvalArgs, d: DevEnvArgs, t0: Instant) -> i32 {
     if let Some(code) = run.hit(|c| {
         let bytes = c.part(Part::Result)?;
         let hit = CachedResult::decode(&bytes)?;

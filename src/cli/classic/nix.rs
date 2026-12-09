@@ -454,24 +454,52 @@ fn prefetch_inputs_main(argv: &[String], rest: &[String]) -> i32 {
     i32::from(failed.into_inner())
 }
 
+fn parse_dev_env(argv: &[String]) -> Result<Nix, String> {
+    let mut n = Nix::default();
+    n.parse(argv, |n, _, s| {
+        if s != "--json" {
+            return Ok(false);
+        }
+        n.json = true;
+        Ok(true)
+    })?;
+    if n.expr.is_some() || n.file.is_some() {
+        return Err("'nix print-dev-env' with '--expr' or '--file' is not implemented".into());
+    }
+    if n.installables.len() > 1 {
+        return Err("'nix print-dev-env' takes one installable".into());
+    }
+    n.check_args_with_flake()?;
+    Ok(n)
+}
+
+/// `nix print-dev-env`: `iets print-dev-env` on the classic settings. The
+/// environment runs here, so it takes `store` and not `builder`, as `nix
+/// develop` does.
 fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
-    let mut pass: Vec<String> = Vec::new();
-    let mut flakes = 0;
-    for s in rest {
-        if s.starts_with('-') && s != "--json" {
-            fallback(NAME, argv, &format!("'{s}' is not implemented"));
-        }
-        if !s.starts_with('-') {
-            flakes += 1;
-        }
-        pass.push(s.clone());
+    let mut n = match parse_dev_env(rest) {
+        Ok(n) => n,
+        Err(reason) => fallback(NAME, argv, &reason),
+    };
+    let (cfg, transport, options) = match nix_settings(&mut n.c, false, false) {
+        Ok(t) => t,
+        Err(reason) => fallback(NAME, argv, &reason),
+    };
+    if matches!(transport, Transport::Grpc(_)) {
+        fallback(
+            NAME,
+            argv,
+            "print-dev-env needs a Nix daemon; grpc:// only builds",
+        );
     }
-    if flakes > 1 {
-        fallback(NAME, argv, "'nix print-dev-env' takes one installable");
-    }
-    // no flag reached here, so main.cc's default stands
-    pass.push("--pure-eval".into());
-    devenv::cmd_print_dev_env(&pass)
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
+    let mut a = cli::parse_eval_args(&[]);
+    a.includes = n.c.flags.includes.clone();
+    a.pure = n.c.flags.pure;
+    a.json = n.json;
+    let installable = n.installables.pop().unwrap_or_else(|| ".".into());
+    a.input = Some(Input::Flake(installable));
+    devenv::classic_print_dev_env(ec, a, transport, options)
 }
 
 /// The value one installable names: an attribute of the `--expr`/`--file`
@@ -697,6 +725,45 @@ mod tests {
         assert!(parse_eval(&args(&["--verbose", "--expr", "1"])).is_ok());
         assert!(parse_build(&args(&["--quiet", ".#a"])).unwrap().c.quiet);
         assert_eq!(find_sub(&args(&["--verbose", "build", ".#a"])), Ok(1));
+    }
+
+    #[test]
+    fn print_dev_env_takes_the_global_flags() {
+        let xp = |name: &str| (name.to_string(), "nix-command flakes".to_string());
+        let before = args(&[
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "print-dev-env",
+        ]);
+        assert_eq!(find_sub(&before), Ok(2));
+        let n = parse_dev_env(&before[..2]).unwrap();
+        assert!(n.installables.is_empty());
+        assert_eq!(n.c.flags.overrides, [xp("extra-experimental-features")]);
+        let after = args(&[
+            ".#a",
+            "--experimental-features",
+            "nix-command flakes",
+            "--json",
+        ]);
+        let n = parse_dev_env(&after).unwrap();
+        assert_eq!(n.installables, [".#a"]);
+        assert!(n.json);
+        assert_eq!(n.c.flags.overrides, [xp("experimental-features")]);
+        let option = args(&[
+            "--option",
+            "extra-experimental-features",
+            "nix-command flakes",
+        ]);
+        let n = parse_dev_env(&option).unwrap();
+        assert_eq!(n.c.flags.overrides, [xp("extra-experimental-features")]);
+        for line in [
+            &["--expr", "1"][..],
+            &["-f", "a.nix"],
+            &[".#a", ".#b"],
+            &["--profile", "p"],
+        ] {
+            assert!(parse_dev_env(&args(line)).is_err(), "{line:?}");
+        }
     }
 
     #[test]

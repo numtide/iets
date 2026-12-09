@@ -212,6 +212,30 @@ fn out_links_and_roots() {
         a.stdout == b.stdout && a.status.code() == b.status.code() && a.status.success(),
         stderr(&a),
     );
+    let xp = "nix-command flakes";
+    for line in [
+        &["--extra-experimental-features", xp, "print-dev-env", &shell][..],
+        &["print-dev-env", &shell, "--experimental-features", xp],
+        &[
+            "print-dev-env",
+            "--option",
+            "extra-experimental-features",
+            xp,
+            &shell,
+        ],
+    ] {
+        let o = f
+            .ours("nix")
+            .env("IETS_NIX_FALLBACK", "never")
+            .args(line)
+            .output()
+            .unwrap();
+        c.check(
+            &format!("nix {} stays in iets", line.join(" ")),
+            o.stdout == a.stdout && o.status.success() && stderr(&o).is_empty(),
+            stderr(&o),
+        );
+    }
     let moved = s.dir().join("moved-env-root");
     fs::rename(s.dir().join("env-root"), &moved).unwrap();
     let target = link(&moved);

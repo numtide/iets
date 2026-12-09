@@ -228,10 +228,13 @@ pub fn eval_config_with(c: &Common, cfg: &Config, cache: &EvalArgs) -> EvalConfi
         (false, Some(f)) => eval::dir_of(&abs_path(f, &cwd)).to_vec(),
         _ => cwd,
     };
+    let restrict = cfg.restrict_eval().unwrap_or(true);
     // the root alone feeds the provenance fallback
     EvalConfig::new()
         .system(&cfg.system())
         .pure(pure)
+        .restrict_eval(restrict)
+        .allowed_uris(cfg.allowed_uris())
         .search_path(full_includes(&c.flags.includes))
         .ir_cache(cache.ir_cache())
         .lints(lint::Config::off())

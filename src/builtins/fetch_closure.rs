@@ -87,6 +87,7 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
             "'fetchClosure' only supports http:// and https:// stores"
         );
     }
+    ev.check_uri(&from_store, pos)?;
     if from_store.contains('?') {
         bail!(
             ErrorKind::Eval,

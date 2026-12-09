@@ -73,6 +73,7 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         check_locked(&args, &fixed, pos)?;
     }
     let shown = input_string(&args, &fixed).unwrap_or(url.clone());
+    ev.check_uri(&shown, pos)?;
     let mut tree = tree(ev, &args, &fixed, &shown, pos)?;
     // fetchTree.cc:emitTreeAttrs with `emptyRevFallback`
     tree.attrs
@@ -388,7 +389,7 @@ pub(crate) fn from_commit(
     let r = submodules.then_some(r#ref.as_str());
     // a pure evaluation reads a local repository only where `local_dir`
     // allows, which a submodule's URL would get around
-    let local_ok = fetch::git::is_local(url) && !ev.pure();
+    let local_ok = fetch::git::is_local(url) && !ev.confined();
     let lfs = bool_attr(args, "lfs").unwrap_or(false);
     let tree = source::commit_tree(ev, git, &repo, &rev, name, export, r, local_ok, lfs, pos)?;
     let Some(mut tree) = tree else {

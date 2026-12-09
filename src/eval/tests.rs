@@ -2,7 +2,7 @@ use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::fs;
 
-use super::{ErrorKind, EvalConfig, Evaluator, Pos};
+use super::{ErrorKind, EvalConfig, Evaluator, Pos, is_allowed_uri};
 use hegel::generators as gs;
 use rstest::rstest;
 
@@ -1044,4 +1044,25 @@ fn remove_attrs_keeps_members_but_returns_new_bindings(#[case] names: &str) {
         r#"let a = {{ x = throw "demand"; }}; in (builtins.tryEval (a == removeAttrs a {names})).success"#
     );
     assert_eq!(eval_str(&comparison), "false");
+}
+
+#[rstest]
+#[case::no_prefix(&[], "https://example.org/a", false)]
+#[case::empty_prefix(&[""], "https://example.org/a", false)]
+#[case::equal(&["https://example.org/a"], "https://example.org/a", true)]
+#[case::below(&["https://example.org"], "https://example.org/a/b", true)]
+#[case::below_slash(&["https://example.org/"], "https://example.org/a/b", true)]
+#[case::not_at_a_slash(&["https://github.co"], "https://github.com/a/b", false)]
+#[case::scheme(&["https:"], "https://example.org/a", true)]
+#[case::flake_scheme(&["github:"], "github:NixOS/nixpkgs", true)]
+#[case::compound_scheme(&["git+https:"], "git+https://example.org/repo", true)]
+#[case::bad_scheme(&["1bad:"], "1bad:opaque", false)]
+#[case::port_is_no_scheme(&["https://example.org:"], "https://example.org:8443/a", false)]
+fn is_allowed_uri_follows_nix_prefix_rules(
+    #[case] prefixes: &[&str],
+    #[case] uri: &str,
+    #[case] allowed: bool,
+) {
+    let list: Vec<String> = prefixes.iter().map(|s| s.to_string()).collect();
+    assert_eq!(is_allowed_uri(uri, &list), allowed);
 }

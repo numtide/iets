@@ -746,3 +746,173 @@ fn a_pure_cache_hit_follows_only_the_components_its_reader_followed(bin: Iets) {
     assert_eq!(first.stdout, warm.stdout);
     assert!(stderr(&warm).contains("cache: hit"), "{}", stderr(&warm));
 }
+
+/// The paths go into Nix expressions as path literals, which a Windows path
+/// is not.
+#[cfg(unix)]
+#[rstest]
+fn restrict_eval_confines_paths_and_uris(bin: Iets) {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel).display().to_string();
+    let allowed = dir.path().join("allowed");
+    fs::create_dir_all(&allowed).unwrap();
+    fs::write(allowed.join("ok.txt"), "hello\n").unwrap();
+    fs::write(dir.path().join("secret.txt"), "top-secret\n").unwrap();
+    let eval = |args: &[&str]| {
+        let mut c = bin.cmd();
+        c.env("IETS_OFFLINE", "1")
+            .env("IETS_RESTRICT_TEST_VAR", "secret-val")
+            .args(["eval", "--no-cache", "--option", "restrict-eval", "true"])
+            .args(args);
+        c.output().unwrap()
+    };
+    let forbidden = |o: &Output| {
+        assert!(!o.status.success());
+        assert!(
+            stderr(o).contains("is forbidden in restricted mode"),
+            "{}",
+            stderr(o)
+        );
+    };
+    let says = |o: &Output, text: &str| {
+        assert!(o.status.success(), "{}", stderr(o));
+        assert_eq!(stdout(o), text);
+    };
+    let read = |p: &str| format!("builtins.readFile {p}");
+
+    // only below the search path, and getEnv is empty, impure or not
+    forbidden(&eval(&["--impure", "-E", &read(&at("secret.txt"))]));
+    let ok_txt = read(&at("allowed/ok.txt"));
+    says(
+        &eval(&["--impure", "-I", &at("allowed"), "--raw", "-E", &ok_txt]),
+        "hello",
+    );
+    let env = r#"builtins.getEnv "IETS_RESTRICT_TEST_VAR""#;
+    says(&eval(&["--impure", "--raw", "-E", env]), "");
+    // a link out of the search path is not followed; a linked root is
+    symlink(dir.path().join("secret.txt"), allowed.join("escape.txt")).unwrap();
+    let escape = read(&at("allowed/escape.txt"));
+    forbidden(&eval(&["--impure", "-I", &at("allowed"), "-E", &escape]));
+    symlink(&allowed, dir.path().join("link")).unwrap();
+    let via_link = read(&at("link/ok.txt"));
+    says(
+        &eval(&["--impure", "-I", &at("link"), "--raw", "-E", &via_link]),
+        "hello",
+    );
+    // a prefix covers a URI only at a `/`; an allowed one gets to the
+    // (offline) download
+    let fetch = |url: &str, uris: &str| {
+        let sha = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let expr = format!(r#"builtins.fetchurl {{ url = "{url}"; sha256 = "{sha}"; }}"#);
+        eval(&["--option", "allowed-uris", uris, "-E", &expr])
+    };
+    let o = fetch(
+        "https://github.com/a/b",
+        "https://mirror.example/nix https://github.co",
+    );
+    forbidden(&o);
+    assert!(
+        stderr(&o).contains("access to URI 'https://github.com/a/b'"),
+        "{}",
+        stderr(&o)
+    );
+    let o = fetch(
+        "https://mirror.example/nix/a.tar.gz",
+        "https://mirror.example/nix",
+    );
+    assert!(
+        !o.status.success() && !stderr(&o).contains("forbidden"),
+        "{}",
+        stderr(&o)
+    );
+    // a Git input is judged by its URL as Nix writes it: `git+`, its
+    // attributes, and a path as a `file:` URL
+    let rev = "1".repeat(40);
+    let git =
+        format!(r#"builtins.fetchGit {{ url = "https://example.invalid/r"; rev = "{rev}"; }}"#);
+    let o = eval(&[
+        "--impure",
+        "--option",
+        "allowed-uris",
+        "git+https:",
+        "-E",
+        &git,
+    ]);
+    assert!(
+        !o.status.success() && !stderr(&o).contains("forbidden"),
+        "{}",
+        stderr(&o)
+    );
+    let tree = format!(
+        r#"builtins.fetchTree {{ type = "git"; url = "{}"; }}"#,
+        at("allowed")
+    );
+    let o = eval(&["--impure", "-I", &at("allowed"), "-E", &tree]);
+    assert!(
+        !o.status.success() && !stderr(&o).contains("forbidden"),
+        "{}",
+        stderr(&o)
+    );
+    // an archive is read where it was checked, not through a link and `..`
+    // out of the search path
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(6);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "d/f", &b"secret"[..]).unwrap();
+    fs::write(outside.join("a.tar"), tar.into_inner().unwrap()).unwrap();
+    symlink(outside.join("sub"), allowed.join("out")).unwrap();
+    let url = format!("file://{}/out/../a.tar", allowed.display());
+    let tarball = format!(r#"builtins.readFile (builtins.fetchTarball "{url}" + "/f")"#);
+    // a `file:` URL needs no network
+    let o = (bin.cmd())
+        .args(["eval", "--no-cache", "--option", "restrict-eval", "true"])
+        .args(["--impure", "-I", &at("allowed"), "-E", &tarball])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", stdout(&o));
+    // a cached result does not outlive the target of a root's link
+    let (a, b, root) = (dir.path().join("a"), dir.path().join("b"), at("root"));
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    fs::write(a.join("f"), "in-a").unwrap();
+    symlink(&a, &root).unwrap();
+    let cache = at("cache");
+    let in_a = read(&at("a/f"));
+    let cached = || {
+        let mut c = bin.cmd();
+        c.env("IETS_OFFLINE", "1")
+            .args([
+                "eval",
+                "--cache-dir",
+                &cache,
+                "--option",
+                "restrict-eval",
+                "true",
+            ])
+            .args(["--impure", "-I", &root, "--raw", "-E", &in_a]);
+        c.output().unwrap()
+    };
+    says(&cached(), "in-a");
+    fs::remove_file(&root).unwrap();
+    symlink(&b, &root).unwrap();
+    forbidden(&cached());
+    // a flake reads its own tree
+    let flake = dir.path().join("flake");
+    fs::create_dir_all(&flake).unwrap();
+    fs::write(flake.join("data.txt"), "from-flake").unwrap();
+    fs::write(
+        flake.join("flake.nix"),
+        r#"{ outputs = { self }: { val = builtins.readFile ./data.txt; }; }"#,
+    )
+    .unwrap();
+    let lock = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+    fs::write(flake.join("flake.lock"), lock).unwrap();
+    says(
+        &eval(&["--raw", &format!("path:{}#val", flake.display())]),
+        "from-flake",
+    );
+}

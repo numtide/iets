@@ -382,7 +382,7 @@ only timeout and max-silent-time; its URL has 'max-builds'`.
 Nix's default, from any file or from `--option`. Then `nix-instantiate`,
 `nix-build`, `nix-shell` and the `nix` subcommands fall back to the real
 nix, which applies it (`iets: falling back to nix-build: the setting
-'restrict-eval' is not implemented`). Two settings give a warning instead
+'abort-on-warn' is not implemented`). Two settings give a warning instead
 of a fallback: `accept-flake-config`, because a flake seldom has a
 `nixConfig`, and `log-lines`, which changes no result. The commands that
 cannot fall back, iets's own and `nix-eval-jobs`, give one warning per
@@ -391,12 +391,11 @@ top-level flake with a `nixConfig`: without one, Nix does nothing with it
 either.
 
 ```
-warning: setting 'restrict-eval' is ignored: iets has no restricted mode, so every path and URI stays readable
+warning: setting 'abort-on-warn' is ignored: builtins.warn never stops an evaluation
 ```
 
 | Setting | Nix's default | The reason in the warning |
 |:---|:---|:---|
-| `restrict-eval`, `allowed-uris` | `false`, empty | iets has no restricted mode, so every path and URI stays readable |
 | `eval-system` | empty | iets does not read it; `builtins.currentSystem` is `system`, or the system iets was built for |
 | `max-call-depth` | 10000 | the call depth limit is fixed at 10000 |
 | `accept-flake-config` | `false` | iets never applies a flake's `nixConfig` (`docs/reference/divergences.md`) |
@@ -497,9 +496,7 @@ Classic mode falls back to the real nix on these, so the answer is Nix's:
 - an unlocked `git` input: Nix names it with query parameters
   (`?shallow=1`) that iets does not reproduce;
 - `getFlake` on a `path` reference that may be locked, one with a `rev` or a
-  `narHash`;
-- `restrict-eval`, which is a separate setting. It has no effect, and gives
-  one `ignored-setting` warning (**How each setting is handled**, class 4).
+  `narHash`.
 
 ### Caches
 

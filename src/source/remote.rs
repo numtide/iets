@@ -33,10 +33,27 @@ use crate::store::source::{SourceOrigin, SrcPath};
 use crate::treestore::{self, Rejected, StoredTree};
 use crate::{config, trace};
 
+/// `allowed-uris` for an input: its URL as Nix writes it, a Git path as a
+/// `file:` URL (url.cc:fixGitURL).
+pub(crate) fn check_input_uri(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
+    if !ev.restrict_eval() {
+        return Ok(());
+    }
+    let mut input = attrs.clone();
+    if str_attr(attrs, "type") == Some("git")
+        && let Some(fixed) = str_attr(attrs, "url").and_then(|u| flakeref::fix_git_url(u).ok())
+    {
+        input.insert("url".into(), AttrVal::Str(fixed));
+    }
+    let uri = flakeref::attrs_to_string(input).unwrap_or_else(|_| to_url(attrs));
+    ev.check_uri(&uri, pos)
+}
+
 /// A locked input's tree, named by the lock's `narHash` and readable at that
 /// store path when this returns. The `fetchTree` builtin and `nix flake
 /// prefetch-inputs` are the callers, and they must agree on the name.
 pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    check_input_uri(ev, attrs, pos)?;
     let Some(nar_hash) = str_attr(attrs, "narHash") else {
         if is_forge_type(attrs) && str_attr(attrs, "rev").is_some_and(flakeref::is_rev) {
             return by_rev(ev, attrs, pos);
@@ -101,7 +118,7 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
                     ev.trace().mark_uncacheable();
                     log::evaluation_message(&format!("iets: fetching input '{name}'"));
                     let (_, hash, date, _) =
-                        fetch_unnamed(ev, &url, &headers, &tag, "source").map_err(fail)?;
+                        fetch_unnamed(ev, &url, None, &headers, &tag, "source").map_err(fail)?;
                     if let Some(dir) = &dir {
                         revs::put(dir, &url, &hash, date);
                     }
@@ -129,9 +146,10 @@ fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<T
     ev.trace().mark_uncacheable();
     let (url, headers) = tarball_url(nix_conf(ev.session()), attrs).map_err(fail)?;
     fetchable(&url, pos)?;
+    let local = local_file(ev, &url, pos)?;
     log::evaluation_message(&format!("iets: fetching input '{name}'"));
     let (_, hash, date, link) =
-        fetch_unnamed(ev, &url, &headers, &url_tag(&url), "source").map_err(fail)?;
+        fetch_unnamed(ev, &url, local, &headers, &url_tag(&url), "source").map_err(fail)?;
     let immutable = link
         .map(|l| immutable_input(&l))
         .transpose()
@@ -212,10 +230,14 @@ pub fn fetch_tarball_unhashed(
     name: &str,
     pos: Pos,
 ) -> EvalResult<StorePath> {
+    let local = local_file(ev, url, pos)?;
+    if local.is_none() {
+        ev.check_uri(url, pos)?;
+    }
     ev.trace().mark_uncacheable();
     fetchable(url, pos)?;
     let shown = http::shown(url);
-    fetch_unnamed(ev, url, &[], &url_tag(url), name)
+    fetch_unnamed(ev, url, local, &[], &url_tag(url), name)
         .map(|(sp, ..)| sp)
         .map_err(|e| {
             Error::boxed(
@@ -226,13 +248,14 @@ pub fn fetch_tarball_unhashed(
         })
 }
 
-/// Downloads the archive at `url` into the input store as the tree `name`.
-/// Returns its store path, its NAR hash, the newest member time, and the
-/// immutable URL the server named, if any. `tag` names the temporary
-/// directory.
+/// Downloads the archive at `url` (or reads the [`local_file`] it names)
+/// into the input store as the tree `name`. Returns its store path, its NAR
+/// hash, the newest member time, and the immutable URL the server named, if
+/// any. `tag` names the temporary directory.
 fn fetch_unnamed(
     ev: &mut Evaluator,
     url: &str,
+    local: Option<SrcPath>,
     headers: &[(String, String)],
     tag: &str,
     name: &str,
@@ -240,8 +263,14 @@ fn fetch_unnamed(
     let staged = treestore::stage(tag).ok_or("no cache directory to hold it")?;
     let mut spool = spool::Spool::create_in(staged.dir()).map_err(|e| e.to_string())?;
     let limits = Limits::new(nix_conf(ev.session())).map_err(|e| e.to_string())?;
-    let (_, link) = http::get_or_read_linked(url, headers, limits, true, &mut spool)
-        .map_err(|e| e.to_string())?;
+    let link = match local {
+        Some(at) => download(ev, url, Some(at), headers, limits, true, &mut spool).map(|_| None)?,
+        None => {
+            (http::get_or_read_linked(url, headers, limits, true, &mut spool))
+                .map_err(|e| e.to_string())?
+                .1
+        }
+    };
     let (tree, last_modified) =
         spool::Tree::index_dated(spool, limits.max_size).map_err(|e| e.to_string())?;
     let (sp, hash) = store_tree(ev, name, tree)?;
@@ -635,6 +664,9 @@ pub fn fetch_file(
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
     // before any cache answers, so that what is allowed does not depend on one
     let local = local_file(ev, url, pos)?;
+    if local.is_none() {
+        ev.check_uri(url, pos)?;
+    }
     let shown = http::shown(url);
     let waiting = || {
         log::evaluation_message(&format!(
@@ -712,7 +744,7 @@ pub fn fetch_file(
 /// `None` for any other URL and in impure evaluation, where
 /// [`http::get_or_read`] reads the file as libcurl does.
 fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
-    if !ev.pure() {
+    if !ev.confined() {
         return Ok(None);
     }
     let Some(path) = http::local_path(url) else {
@@ -747,7 +779,7 @@ fn download(
 /// passes the allow list before a cache or a fetcher answers for it: the file
 /// of a `file:` URL, the repository of a `git` input.
 fn check_local(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
-    if !ev.pure() {
+    if !ev.confined() {
         return Ok(());
     }
     let Some(url) = str_attr(attrs, "url") else {
@@ -1147,13 +1179,15 @@ mod tests {
         let internal = sys::path_to_internal(&archive);
         let url = format!("file://{}", String::from_utf8(internal).unwrap());
 
-        let (_, hash, ..) = fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap();
+        let (_, hash, ..) = fetch_unnamed(&mut ev, &url, None, &[], "r", "source").unwrap();
         let sp = treestore::store_path("source", &hash).unwrap();
         let entry = treestore::get(sp.base_name()).expect("the tree is stored");
         assert_eq!(entry.nar_hash(), hash);
         assert_eq!(entry.read(b"f").unwrap(), b"x");
         assert_eq!(
-            fetch_unnamed(&mut ev, &url, &[], "r", "source").unwrap().1,
+            fetch_unnamed(&mut ev, &url, None, &[], "r", "source")
+                .unwrap()
+                .1,
             hash
         );
     }

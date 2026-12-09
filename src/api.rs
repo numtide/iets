@@ -133,6 +133,16 @@ impl EvalArgs {
         }
         let includes = includes_in(base.configured_session(), &self.includes);
         let base = base.lints(lint_config(self)?);
+        let session = base.configured_session().clone();
+        let base = match session.nix_conf.get() {
+            Some(conf) => base
+                .restrict_eval(
+                    (conf.restrict_eval())
+                        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), Pos::NONE))?,
+                )
+                .allowed_uris(conf.allowed_uris()),
+            None => base,
+        };
         let ir_cache = {
             let _entered = base.configured_session().enter();
             self.ir_cache()
@@ -536,6 +546,16 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     // run read another file under the same command
     if let Some(p) = &a.reference_lock_file {
         k.field("reference-lock-file", &abs_path(p, &cwd));
+    }
+    if cfg.is_restrict_eval() {
+        k.field("restrict-eval", b"1");
+        for uri in cfg.configured_allowed_uris() {
+            k.field("allowed-uri", uri.as_bytes());
+        }
+        // a retargeted link moves what the evaluation may read
+        for root in cfg.restricted_roots() {
+            k.field("restricted-root", &root);
+        }
     }
     let mut needs_cwd = false;
     match a.input.as_ref()? {

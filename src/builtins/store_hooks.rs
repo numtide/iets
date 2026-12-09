@@ -106,7 +106,10 @@ pub fn resolve(ev: &Evaluator, path: &[u8]) -> SrcPath {
 /// derivation depends on where the checkout is, and `impure-path-in-drv`
 /// reports it (docs/explanation/flakes-and-sources.md).
 pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
-    !ev.pure() || ev.known.under(path).is_some() || ev.in_project(path) || allow_closures(ev, path)
+    !ev.confined()
+        || ev.known.under(path).is_some()
+        || ev.in_local_root(path)
+        || allow_closures(ev, path)
 }
 
 /// primops.cc:realiseContext's `allowClosure`, done lazily: most imports
@@ -150,10 +153,10 @@ pub fn admits(
     if !allowed(ev, path) {
         return Ok(false);
     }
-    if at.is_some() || !ev.pure() || !ev.in_project(path) {
+    if at.is_some() || !ev.confined() || !ev.in_local_root(path) {
         return Ok(true);
     }
-    let beneath = ev.beneath_project(path, mode == Follow::Full);
+    let beneath = ev.in_project(path) && ev.beneath_project(path, mode == Follow::Full);
     if beneath && !ev.trace().is_on() {
         return Ok(true);
     }
@@ -219,7 +222,7 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
         // the links above the last component are resolved already
         let target = match locate_in(ev, &res) {
             Some((at, _)) => at.read_link(),
-            None if ev.pure() => ev.trace().read_link(&res).map_err(|e| {
+            None if ev.confined() => ev.trace().read_link(&res).map_err(|e| {
                 Error::boxed(
                     ErrorKind::Io,
                     format!(
@@ -280,7 +283,7 @@ pub fn located(
     let at = locate(ev, &path);
     let walk = match &at {
         Some(at) => matches!(at.src, Src::Fs { .. }),
-        None => ev.pure() && (ev.in_project(&path) || ev.known.under(&path).is_some()),
+        None => ev.confined() && (ev.in_local_root(&path) || ev.known.under(&path).is_some()),
     };
     if !walk {
         return Ok((path, at));
@@ -298,7 +301,7 @@ pub fn located(
 /// In a pure evaluation the place the links `mode` names lead to must be one
 /// the evaluation may read.
 pub fn confine(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> EvalResult<()> {
-    if !ev.pure() {
+    if !ev.confined() {
         return Ok(());
     }
     let (res, at) = located(ev, path.to_vec(), mode, pos)?;
@@ -332,7 +335,7 @@ fn in_root_tree(ev: &Evaluator, path: &[u8]) -> Option<Vec<u8>> {
 /// ends. The path it ends at, and what holds its bytes
 /// (docs/explanation/pure-eval-and-local-sources.md).
 pub fn local_source(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<(Vec<u8>, SrcPath)> {
-    if !ev.pure() {
+    if !ev.confined() {
         return Ok((path.to_vec(), fs_path(path)));
     }
     let path = canon_path(path);
@@ -346,14 +349,14 @@ pub fn local_source(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<(Vec<u8
 /// repository. No copy can stand for it, so it must be a directory on disk
 /// that the root tree or the project holds.
 pub fn local_dir(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathBuf> {
-    if !ev.pure() {
+    if !ev.confined() {
         return Ok(os(path));
     }
     let (res, at) = local_source(ev, path, pos)?;
     let on_disk = matches!(at.src, Src::Fs { .. }) && !at.hidden();
     match at.local() {
-        Some(dir) if on_disk && (ev.in_project(&res) || in_root_copy(ev, &res)) => Ok(dir),
-        _ => Err(forbidden(path, pos)),
+        Some(dir) if on_disk && (ev.in_local_root(&res) || in_root_copy(ev, &res)) => Ok(dir),
+        _ => Err(forbidden(ev, path, pos)),
     }
 }
 
@@ -367,13 +370,15 @@ fn in_root_copy(ev: &Evaluator, path: &[u8]) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
 }
 
-fn forbidden(path: &[u8], pos: Pos) -> Box<Error> {
+fn forbidden(ev: &Evaluator, path: &[u8], pos: Pos) -> Box<Error> {
+    let mode = match ev.pure() {
+        true => "pure evaluation mode (use '--impure' to override)",
+        false => "restricted mode",
+    };
+    let path = String::from_utf8_lossy(path);
     Error::boxed(
         ErrorKind::Eval,
-        format!(
-            "access to absolute path '{}' is forbidden in pure evaluation mode (use '--impure' to override)",
-            String::from_utf8_lossy(path)
-        ),
+        format!("access to absolute path '{path}' is forbidden in {mode}"),
         pos,
     )
 }
@@ -403,7 +408,7 @@ pub fn check(
         }
         return Ok(at);
     }
-    Err(forbidden(path, pos))
+    Err(forbidden(ev, path, pos))
 }
 
 /// [`check`] of `path` located afresh.

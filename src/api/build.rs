@@ -3,19 +3,22 @@
 //! and the build are one object, and a root's output path is one lookup
 //! (docs/explanation/plumbing-and-porcelain.md).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::{fs, io};
+use std::sync::{Arc, Mutex};
+use std::{fs, io, slice};
 
+use crate::build::backend::Worker;
 use crate::build::executor::Places;
-use crate::build::upload::PlanUpload;
+use crate::build::upload::{PlanUpload, Uploader};
 use crate::build::{Dispatcher, Outcome, Target};
 use crate::builtins::derivation::DrvInfo;
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::eval::Evaluator;
+use crate::eval::{EnsurePath, Evaluator};
+use crate::log;
 use crate::provenance::Provenance;
+use crate::remote::event::Event;
 use crate::remote::plan;
 use crate::remote::worker::Missing;
 use crate::settings;
@@ -104,6 +107,92 @@ pub fn plan(ev: &Evaluator, roots: &[StorePath]) -> Result<Plan> {
             fetched: &fetched,
         },
     )
+}
+
+/// The writable classic evaluator must ensure each appendContext key before
+/// forcing its value. Keep the configured daemon connection for this run.
+pub(crate) fn ensure_context_path(transport: Transport, options: Options) -> EnsurePath {
+    let worker = Mutex::new(None);
+    Arc::new(move |ev, path| {
+        let mut log = |event| {
+            if let Event::Log(line) = event {
+                log::line(&String::from_utf8_lossy(&line.line));
+            }
+        };
+        let mut worker = worker.lock().unwrap();
+        if worker.is_none() {
+            let mut w = Worker::open(&transport, &options, &mut log)?;
+            w.announce_upload = false;
+            *worker = Some(w);
+        }
+        let w = worker.as_mut().unwrap();
+        // A key this evaluation just produced is staged until the command
+        // prints. Register only that object's closure before querying it.
+        let full = path.to_full_string();
+        let staged = ev
+            .known
+            .lock()
+            .get(path)
+            .is_some_and(|k| k.origin.is_some() || k.fetched.is_some())
+            || ev
+                .drv
+                .drvs
+                .lock()
+                .get(path)
+                .is_some_and(|d| d.aterm.is_some());
+        if staged {
+            if !w
+                .conn
+                .query_valid_paths(slice::from_ref(&full), &mut log)?
+                .is_empty()
+            {
+                // The query keeps the valid path rooted on this connection.
+                return Ok(());
+            }
+            let plan = staged_closure(ev, path);
+            let mut upload = PlanUpload::new(&plan, &locate_store);
+            let roots = slice::from_ref(path);
+            upload.roots_answered(roots, &HashSet::new());
+            upload.upload(w, roots, &mut log)?;
+        }
+        w.conn.ensure_path(&full, &mut log)
+    })
+}
+
+/// Snapshot only the staged dependencies reachable from this missing key.
+fn staged_closure(ev: &Evaluator, root: &StorePath) -> Plan {
+    let mut plan = Plan::default();
+    let mut seen = HashSet::new();
+    let mut todo = vec![root.clone()];
+    while let Some(path) = todo.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Some(info) = ev.drv.drvs.get(&path)
+            && let Some(text) = info.aterm
+        {
+            todo.extend(info.references.iter().cloned());
+            plan.drvs
+                .push(plan::Object::drv(path, text, info.references));
+            continue;
+        }
+        let Some(known) = ev.known.get(&path) else {
+            continue;
+        };
+        if let Some(fetched) = known.fetched {
+            todo.extend(fetched.info.references.iter().cloned());
+            plan.fetched.insert(path.clone(), fetched);
+        } else if let Some(origin) = known.origin {
+            if let Some(refs) = origin.text_refs() {
+                todo.extend(refs.iter().cloned());
+            }
+            plan.origins.insert(path.clone(), origin);
+        } else {
+            continue;
+        }
+        plan.sources.push(path);
+    }
+    plan
 }
 
 /// Registers evaluated objects in the local store, where existing references are valid.

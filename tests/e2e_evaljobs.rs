@@ -13,6 +13,7 @@ use hermetic::{Iets, bin};
 use rstest::rstest;
 
 use iets::store::hash::{HashAlgo, hash_bytes};
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -892,4 +893,122 @@ fn worker_requests_only_admitted_children_at_the_chunk_depth(bin: Iets) {
         let response: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
         assert_eq!(response["attrs"], serde_json::json!(names));
     }
+}
+
+#[rstest]
+fn dump_drvs_and_sources_work_in_single_and_worker_modes(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    fs::write(work.path().join("hello.txt"), "hello world\n").unwrap();
+    fs::create_dir_all(work.path().join("pkg")).unwrap();
+    fs::write(work.path().join("pkg/keep.txt"), "keep\n").unwrap();
+    fs::write(work.path().join("pkg/drop.txt"), "drop\n").unwrap();
+    let expr = r#"
+let
+  base = derivation {
+    name = "base";
+    system = "x86_64-linux";
+    builder = "/bin/sh";
+    src = "${./hello.txt}";
+  };
+  filtered = builtins.path {
+    path = ./pkg;
+    name = "filtered-pkg";
+    filter = path: _type: builtins.baseNameOf path != "drop.txt";
+  };
+  note = builtins.toFile "note.txt" "uses ${./hello.txt}";
+in {
+  app = derivation {
+    name = "app";
+    system = "x86_64-linux";
+    builder = "/bin/sh";
+    inherit base filtered note;
+  };
+}
+"#;
+    fs::write(work.path().join("jobs.nix"), expr).unwrap();
+
+    let run = |name: &str, max_mem: &str| {
+        let drvs = work.path().join(format!("drvs-{name}"));
+        let sources = work.path().join(format!("sources-{name}.json"));
+        let mut c = bin.cmd();
+        c.current_dir(work.path())
+            .args([
+                "eval-jobs",
+                "--no-instantiate",
+                "--workers",
+                "2",
+                "--max-memory-size",
+                max_mem,
+                "--dump-drvs",
+            ])
+            .arg(&drvs)
+            .arg("--dump-sources")
+            .arg(&sources)
+            .arg("jobs.nix");
+        let out = ok(&mut c);
+        let jobs: Vec<Value> = str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["attr"], "app");
+        assert!(jobs[0]["error"].is_null(), "job errored: {}", jobs[0]);
+        let drvs: BTreeMap<String, String> = fs::read_dir(&drvs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    fs::read_to_string(&p).unwrap(),
+                )
+            })
+            .collect();
+        (drvs, fs::read(&sources).unwrap())
+    };
+
+    let single = run("single", "0");
+    assert_eq!(single, run("worker", "4096"));
+    let (drvs, manifest) = single;
+    // app.drv and its dependency base.drv, as ATerms
+    let mut names: Vec<&str> = drvs.keys().map(|n| n.split_once('-').unwrap().1).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["app.drv", "base.drv"]);
+    assert!(drvs.values().all(|t| t.starts_with("Derive(")), "{drvs:?}");
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    let has = |want: &dyn Fn(&Value) -> bool| manifest.as_object().unwrap().values().any(want);
+    let fs_source = |v: &Value| v["kind"] == "source" && v["origin"]["type"] == "fs";
+    let keep = work.path().join("pkg/keep.txt").display().to_string();
+    assert!(
+        has(&|v| fs_source(v) && v["origin"]["accepted"].is_null()),
+        "missing plain fs source in {manifest}"
+    );
+    assert!(
+        has(&|v| fs_source(v) && v["origin"]["accepted"] == serde_json::json!([keep])),
+        "missing filtered fs source in {manifest}"
+    );
+    assert!(
+        has(&|v| v["kind"] == "text"
+            && v["origin"]["type"] == "mem"
+            && !v["references"].as_array().unwrap().is_empty()),
+        "missing toFile text source in {manifest}"
+    );
+}
+
+#[rstest]
+fn dump_drvs_and_sources_handle_empty_jobsets(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    let drvs = work.path().join("empty-drvs");
+    let sources = work.path().join("empty-sources.json");
+    let mut c = bin.cmd();
+    c.current_dir(work.path())
+        .args(["eval-jobs", "--no-instantiate", "--dump-drvs"])
+        .arg(&drvs)
+        .arg("--dump-sources")
+        .arg(&sources)
+        .args(["--expr", "{}"]);
+    ok(&mut c);
+    assert!(drvs.is_dir());
+    assert_eq!(fs::read_dir(&drvs).unwrap().count(), 0);
+    assert_eq!(fs::read_to_string(&sources).unwrap().trim(), "{}");
 }

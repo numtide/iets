@@ -16,7 +16,7 @@ use std::time::Duration;
 use std::{result, slice};
 
 use super::scm::{Commit, Entry};
-use super::{AttrVal, Attrs, Tree, parse_nar_hash, refs, revs, str_attr, to_url};
+use super::{AttrVal, Attrs, Tree, keyed, parse_nar_hash, refs, revs, str_attr, to_url};
 use crate::builtins::{fetch_git, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::fetch::http::{self, Limits};
@@ -156,7 +156,7 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     let (hash, last_modified) = match known(&dir) {
         Some(known) => known,
         None => {
-            let tag = format!("rev-{}", revs::file_name(&url));
+            let tag = format!("rev-{}", keyed::file_name(&url));
             let _fetching = treestore::fetch_lock(&tag, || {
                 log::evaluation_message(&format!(
                     "iets: waiting for another process to fetch input '{name}'"
@@ -271,7 +271,7 @@ fn fetchable(url: &str, pos: Pos) -> EvalResult<()> {
 
 /// The temporary directory of a download whose store path is not known yet.
 fn url_tag(url: &str) -> String {
-    format!("url-{}", revs::file_name(url))
+    format!("url-{}", keyed::file_name(url))
 }
 
 /// `builtins.fetchTarball` without a `sha256`, in an impure evaluation: the

@@ -436,6 +436,16 @@ fn resume(ev: &mut Evaluator) -> bool {
     true
 }
 
+/// Retry a helper on demand before observing or publishing order-dependent state.
+#[inline]
+pub(crate) fn require_demand(ev: &mut Evaluator) -> EvalResult<()> {
+    if journal(ev) {
+        Err(cancelled())
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) type Deferred = Box<dyn FnOnce(&mut Evaluator) + Send>;
 
 /// One step of a thunk's effects, in the order its evaluation made it. A
@@ -1251,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn an_error_context_cannot_cache_a_transient_store_miss() {
+    fn a_helper_cannot_cache_a_transient_store_miss() {
         let tmp = tempfile::tempdir().unwrap();
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let producer = format!(r#"builtins.toFile "context-probe" "{name}""#);
@@ -1263,8 +1273,10 @@ mod tests {
             .bytes;
         let path = String::from_utf8_lossy(path);
         let expr = format!(
-            r#"[ ({producer})
-            (builtins.tryEval (builtins.addErrorContext (throw "missing") (builtins.readFile "{path}"))).success ]"#
+            r#"let p = "{path}"; in [ ({producer})
+            (builtins.tryEval (builtins.addErrorContext (throw "missing") (builtins.readFile p))).success
+            (builtins.pathExists p)
+            (toString (builtins.findFile [ {{ prefix = "x"; path = p; }} {{ prefix = "x"; path = "/"; }} ] "x") == p) ]"#
         );
         let ev = eval::EvalConfig::new().pure(false).build();
         let valid = parallel::try_run(2, ev, move |ev| {
@@ -1274,12 +1286,14 @@ mod tests {
                 .as_list()
                 .unwrap()
                 .cells();
-            ahead(ev, 1..2, |i| &cells[i], None);
+            for i in 1..cells.len() {
+                ahead(ev, i..i + 1, |j| &cells[j], None);
+            }
             ev.force_cell(&cells[0]).unwrap();
-            ev.force_cell(&cells[1]).unwrap() == Word::TRUE
+            [1, 2, 3].map(|i| ev.force_cell(&cells[i]).unwrap() == Word::TRUE)
         })
         .unwrap();
-        assert!(valid);
+        assert_eq!(valid, [true; 3]);
     }
 
     #[test]

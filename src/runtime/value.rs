@@ -388,7 +388,8 @@ pub struct ThunkApp2Obj {
 /// One per `mapAttrs` call. Entry `i` of `out` starts as the map word
 /// `(desc, i)`: a thunk with no object of its own. Its `code` word is the
 /// cell of that entry (the map word, then the value). Its state is
-/// `states[i]` (NULL, BLACKHOLE, EMPTY). A force applies `f` to the name
+/// `states[i]`: the map word before evaluation, BLACKHOLE while claimed,
+/// a pure helper’s value until demand, then EMPTY. A force applies `f` to the name
 /// and to entry `i` of `src`. Attr cells never hold a BLACKHOLE, so
 /// readers of `attr.cell` need no special case.
 #[repr(C)]
@@ -983,26 +984,41 @@ impl Word {
     /// payload: the thunk was not forced and is not being forced.
     #[inline]
     pub(crate) fn thunk_unforced(self, state: Word) -> bool {
-        state.bits() & !FORCED_BITS != 0 && !state.is_blackhole()
+        if self.tag() == TAG_THUNK_MAP {
+            state == self
+        } else {
+            state.bits() & !FORCED_BITS != 0 && !state.is_blackhole()
+        }
     }
 
     /// True when the forced state came from a helper fiber and the demand
     /// path has not asked for this thunk yet.
     #[inline]
     pub(crate) fn thunk_speculated(self, state: Word) -> bool {
-        state == Word::SPECULATED || state == Word::SPECULATED_FX
+        if self.tag() == TAG_THUNK_MAP {
+            state != Word::EMPTY && state != self && !state.is_blackhole()
+        } else {
+            state == Word::SPECULATED || state == Word::SPECULATED_FX
+        }
     }
 
-    /// The forced value once the state is EMPTY.
+    /// A pure helper keeps a map result in its state until demand makes it visible.
     #[inline]
-    pub(crate) fn thunk_value(self) -> Word {
-        self.thunk_code_cell().get()
+    pub(crate) fn thunk_value(self, state: Word) -> Word {
+        if state != Word::EMPTY && self.tag() == TAG_THUNK_MAP {
+            state
+        } else {
+            self.thunk_code_cell().get()
+        }
     }
 
     /// Store the forced value; returns the state word to publish. A helper
     /// publishes `SPECULATED` so its work stays invisible until demanded.
     #[inline]
     pub(crate) fn thunk_finish(self, v: Word, demanded: bool) -> Word {
+        if self.tag() == TAG_THUNK_MAP && !demanded {
+            return v;
+        }
         self.thunk_code_cell().set(v);
         if demanded {
             Word::EMPTY
@@ -1571,15 +1587,12 @@ impl Arena {
                 src,
                 out: out_ref,
             });
-            let states = desc.add(1) as *mut Cell;
-            for i in 0..n {
-                states.add(i).write(Cell::new(Word::NULL));
-            }
         }
         for (i, a) in src.attrs_raw().iter().enumerate() {
             // SAFETY: exclusive access to the fresh set during the fill.
             unsafe {
                 let w = Word::thunk_map_from_ref(&*desc, i);
+                (desc.add(1) as *mut Cell).add(i).write(Cell::new(w));
                 (*out).init(i, a.sym, Pos::NONE, w);
                 #[cfg(feature = "stats2")]
                 self.stats.census.note_thunk_created(w.bits());
@@ -1939,7 +1952,7 @@ mod alloc_tests {
         let done = t.thunk_finish(Word::imm_int(7), false);
         assert!(!t.thunk_unforced(done));
         assert!(t.thunk_speculated(done));
-        assert_eq!(t.thunk_value().imm_int_value(), 7);
+        assert_eq!(t.thunk_value(done).imm_int_value(), 7);
         let done = t.thunk_finish(Word::imm_int(7), true);
         assert!(!t.thunk_unforced(done));
         assert!(!t.thunk_speculated(done));

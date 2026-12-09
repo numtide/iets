@@ -93,6 +93,16 @@ impl Run {
     /// The cache entry `f` accepts, when this run has one and it validated.
     /// `f` returning `None` is a miss, so the run goes on.
     pub fn hit<T>(&self, f: impl FnOnce(&Cache) -> Option<T>) -> Option<T> {
+        let c = self.replayable()?;
+        let _entered = self.cfg.configured_session().enter();
+        // Arbitrary decision code may run native Nix and then reject. Only
+        // use pack evidence the session had already acquired independently.
+        c.validated(true, || Some(()))?;
+        c.replay_nix_config();
+        f(c)
+    }
+
+    fn replayable(&self) -> Option<&Cache> {
         let c = self.cache.as_ref()?;
         // A hit must respect the same configured reservation limit as a fresh run.
         // On rejection, go through the runtime's usual error path.
@@ -105,31 +115,47 @@ impl Run {
             }
             parallel::fiber::check_reservation(self.workers, size).ok()?;
         }
-        let _entered = self.cfg.configured_session().enter();
-        if !c.lookup_before_eval() {
-            return None;
-        }
-        c.replay_nix_config();
-        f(c)
+        Some(c)
     }
 
     /// The result bytes of the entry this run validated: what the command
     /// wrote with `Cache::write` last time, when the read set still holds.
     pub fn hit_result(&self) -> Option<Vec<u8>> {
-        self.hit(|c| c.part(Part::Result))
+        self.hit_data(|c| c.part(Part::Result))
+    }
+
+    /// Internal readers can accept a hit by inspecting its data. Perform
+    /// externally visible actions only after the pack view is committed.
+    pub(crate) fn hit_data<'a, T>(
+        &'a self,
+        load: impl FnOnce(&'a Cache) -> Option<T>,
+    ) -> Option<T> {
+        let c = self.replayable()?;
+        let _entered = self.cfg.configured_session().enter();
+        let data = c.validated(false, || load(c))?;
+        c.replay_nix_config();
+        Some(data)
+    }
+
+    pub(crate) fn replay_warnings(&self) {
+        if let Some(c) = &self.cache {
+            let _entered = self.cfg.configured_session().enter();
+            c.replay_warnings();
+        }
     }
 
     /// A `build` entry this run validated: the roots `Cache::write_build`
     /// stored and the upload plan its tables make. A plan that cannot be made
     /// is a miss, so the evaluation reports it.
     pub fn hit_plan(&self) -> Option<(Roots, Plan)> {
-        self.hit(|c| {
+        let hit = self.hit_data(|c| {
             let t = c.read_build()?;
             let paths: Vec<StorePath> = t.roots.iter().map(|(p, _)| p.clone()).collect();
             let plan = build::plan_with(&paths, t.inputs()).ok()?;
-            c.replay_warnings();
             Some((t.roots, plan))
-        })
+        })?;
+        self.replay_warnings();
+        Some(hit)
     }
 
     /// `f` as the main fiber of `workers` evaluator threads, with the trace

@@ -11,7 +11,8 @@ use crate::{config, print, treestore};
 
 pub fn run_eval(a: EvalArgs) -> i32 {
     let mut run = run_for(&a).cached(&a, "eval");
-    if run.hit(|c| replay(c, a.attrs.len())).is_some() {
+    if let Some(emit) = run.hit_data(|c| replay(c, a.attrs.len())) {
+        emit();
         run.cfg.prefetch_search_path();
         return 0;
     }
@@ -35,7 +36,7 @@ pub fn run_eval(a: EvalArgs) -> i32 {
     0
 }
 
-fn replay(c: &Cache, selections: usize) -> Option<()> {
+fn replay(c: &Cache, selections: usize) -> Option<impl FnOnce() + '_> {
     let mut rest = c.part_bytes(Part::Result)?;
     let sizes = if selections > 1 {
         c.part_bytes(Part::OutputSizes)?
@@ -52,14 +53,15 @@ fn replay(c: &Cache, selections: usize) -> Option<()> {
     lengths
         .clone()
         .try_fold(rest.len() as u64, u64::checked_sub)?;
-    c.replay_warnings();
-    for len in lengths {
-        let (value, next) = rest.split_at(len as usize);
-        render::bytes(value);
-        rest = next;
-    }
-    render::bytes(rest);
-    Some(())
+    Some(move || {
+        c.replay_warnings();
+        for len in lengths {
+            let (value, next) = rest.split_at(len as usize);
+            render::bytes(value);
+            rest = next;
+        }
+        render::bytes(rest);
+    })
 }
 
 fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u8>, Vec<u8>), i32> {

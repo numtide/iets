@@ -272,6 +272,13 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             e.u64(*size);
             e.digest(hash);
         }
+        Obs::InputObject { id, encoded } => {
+            e.u8(if encoded.is_some() { 12 } else { 10 });
+            e.digest(id);
+            if let Some(encoded) = encoded {
+                e.digest(encoded);
+            }
+        }
     }
 }
 
@@ -354,6 +361,10 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
             key: d.digest()?,
             size: d.u64()?,
             hash: d.digest()?,
+        },
+        tag @ (10 | 12) => Obs::InputObject {
+            id: d.digest()?,
+            encoded: (tag == 12).then(|| d.digest()).transpose()?,
         },
         _ => return Err(()),
     })
@@ -826,7 +837,7 @@ mod tests {
     }
 
     fn obs(tc: &TestCase) -> Obs {
-        match tc.draw(gs::integers::<u8>().max_value(8)) {
+        match tc.draw(gs::integers::<u8>().max_value(9)) {
             0 => Obs::File {
                 follow: tc.draw(gs::booleans()),
                 path: bytes(tc),
@@ -873,10 +884,14 @@ mod tests {
                 entry: bytes(tc),
                 version: tc.draw(gs::integers()),
             },
-            _ => Obs::RevMapping {
+            8 => Obs::RevMapping {
                 key: digest(tc),
                 size: tc.draw(gs::integers::<u64>()),
                 hash: digest(tc),
+            },
+            _ => Obs::InputObject {
+                id: digest(tc),
+                encoded: opt(tc, digest),
             },
         }
     }

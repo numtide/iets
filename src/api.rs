@@ -199,6 +199,21 @@ pub fn parse_include(s: &str) -> (Vec<u8>, Vec<u8>) {
     (argv::bytes(prefix), path)
 }
 
+/// The decoded name of a `<name>` file operand.
+fn lookup_name(f: &str) -> Option<Vec<u8>> {
+    let name = f.strip_prefix('<')?.strip_suffix('>')?;
+    (!name.is_empty()).then(|| argv::bytes(name))
+}
+
+/// `lookupFileArg`: `<name>` is looked up in the search path.
+pub fn lookup_file_arg(ev: &mut Evaluator, f: &str, cwd: &[u8]) -> eval::EvalResult<Vec<u8>> {
+    if let Some(name) = lookup_name(f) {
+        let entries = ev.search_path().to_vec();
+        return ev.find_file(&entries, &name, Pos::NONE);
+    }
+    Ok(abs_path(f, cwd))
+}
+
 fn home() -> Option<Vec<u8>> {
     env::var_os("HOME").map(|h| sys::from_native(&h.into_vec()).into_owned())
 }
@@ -234,11 +249,13 @@ pub fn report(ev: &Evaluator, e: &Error) -> i32 {
 }
 
 /// The directory the `iets.toml` walk starts from: the entry file's
-/// directory, the flake directory, or cwd for an expression.
+/// directory, the flake directory, or cwd for an expression or `<name>`.
 pub fn entry_dir(a: &EvalArgs) -> PathBuf {
     let cwd = cwd();
     let bytes = match &a.input {
-        Some(Input::File(f)) => eval::dir_of(&abs_path(f, &cwd)).to_vec(),
+        Some(Input::File(f)) if lookup_name(f).is_none() => {
+            eval::dir_of(&abs_path(f, &cwd)).to_vec()
+        }
         Some(Input::Flake(f)) => match flake_ref(f, &cwd) {
             Ok(fr) => return fr.dir,
             Err(_) => cwd,
@@ -352,7 +369,10 @@ fn input_and_args(
 
     let v = match &a.input {
         Some(Input::Expr(e)) => ev.eval_string(e, &cwd)?,
-        Some(Input::File(f)) => ev.eval_file(&abs_path(f, &cwd), Pos::NONE)?,
+        Some(Input::File(f)) => {
+            let p = lookup_file_arg(ev, f, &cwd)?;
+            ev.eval_file(&p, Pos::NONE)?
+        }
         Some(Input::Flake(f)) => {
             let mut fr = flake_ref(f, &cwd).map_err(|m| {
                 let kind = match m {
@@ -656,6 +676,23 @@ mod tests {
         args.no_ir_cache = true;
         let cfg = args.config(EvalConfig::new().session(owner)).unwrap();
         assert_eq!(cfg.configured_search_path(), &[parse_include("x=/owner")]);
+    }
+
+    #[test]
+    fn entry_dir_of_a_lookup_operand_is_the_working_directory() {
+        let mut a = EvalArgs::new();
+        a.input = Some(Input::File("<src/default.nix>".into()));
+        assert_eq!(entry_dir(&a), sys::path_from_internal(&cwd()));
+        a.input = Some(Input::File("/dir/default.nix".into()));
+        assert_eq!(entry_dir(&a), sys::path_from_internal(b"/dir"));
+    }
+
+    #[test]
+    fn a_lookup_name_keeps_bytes_that_are_not_utf8() {
+        let operand = argv::encode_bytes(b"<src/\xff.nix>");
+        assert_eq!(lookup_name(&operand).unwrap(), b"src/\xff.nix");
+        assert_eq!(lookup_name("<>"), None);
+        assert_eq!(lookup_name("src/default.nix"), None);
     }
 
     #[test]

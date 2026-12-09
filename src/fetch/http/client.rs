@@ -166,56 +166,6 @@ fn redirect(first: &Url, from: &Url, to: &Url) -> result::Result<bool, &'static 
     Ok(first.scheme() == to.scheme() && first.host() == to.host() && first.port() == to.port())
 }
 
-/// Whether `location` starts with a scheme, and so is absolute. What comes
-/// before `://` must be a scheme (RFC 3986): a `://` in a query is not one.
-fn has_scheme(location: &str) -> bool {
-    let Some((s, _)) = location.split_once("://") else {
-        return false;
-    };
-    s.starts_with(|c: char| c.is_ascii_alphabetic())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-}
-
-/// `.` and `..` segments removed, as a URL path has them removed
-/// (RFC 3986:5.2.4). A `..` at the top removes nothing.
-fn normalise(path: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            s => out.push(s),
-        }
-    }
-    let slash = path.ends_with(['/', '.']) && !out.is_empty();
-    format!("/{}{}", out.join("/"), if slash { "/" } else { "" })
-}
-
-/// `Location` against the URL it came from: absolute, host-relative or
-/// path-relative (libcurl resolves all three).
-fn resolve(base: &str, location: &str) -> String {
-    if has_scheme(location) {
-        return location.to_string();
-    }
-    let (scheme, rest) = base.split_once("://").unwrap_or(("https", base));
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let joined = if location.starts_with('/') {
-        location.to_string()
-    } else {
-        let path = &rest[authority.len()..];
-        let path = path.split(['?', '#']).next().unwrap_or(path);
-        format!(
-            "{}/{location}",
-            path.rsplit_once('/').map_or("", |(d, _)| d)
-        )
-    };
-    let (path, tail) = joined.split_at(joined.find(['?', '#']).unwrap_or(joined.len()));
-    format!("{scheme}://{authority}{}{tail}", normalise(path))
-}
-
 /// Process-wide on purpose: it is immutable, costly to build, and holds no
 /// run state, so two sessions may share it.
 fn tls() -> Result<Arc<rustls::ClientConfig>> {
@@ -517,7 +467,11 @@ async fn stream(
                 let Some(to) = res.headers().get("location").and_then(|v| v.to_str().ok()) else {
                     return Err(bad(&current, &format!("HTTP {status} with no Location")));
                 };
-                let next = resolve(&current, to);
+                let next = remote(&current)?
+                    .join(to)
+                    .map_err(|why| bad(to, &why))?
+                    .for_request()
+                    .to_string();
                 // RFC 9110: only 307 and 308 repeat the method
                 if !matches!(status, 307 | 308) {
                     body = None;
@@ -756,6 +710,14 @@ mod tests {
 
     #[test]
     fn redirects_resolve() {
+        let resolve = |base: &str, to: &str| {
+            remote(base)
+                .unwrap()
+                .join(to)
+                .unwrap()
+                .for_request()
+                .to_string()
+        };
         assert_eq!(
             resolve(
                 "https://api.github.com/repos/a/b/tarball/c",
@@ -783,6 +745,15 @@ mod tests {
         assert_eq!(
             resolve("https://x.example/a/b", "./d/"),
             "https://x.example/a/d/"
+        );
+        // a query-only or host-relative target (RFC 3986 section 5.2.2)
+        assert_eq!(
+            resolve("https://x.example/a/b?q=1", "?download=1"),
+            "https://x.example/a/b?download=1"
+        );
+        assert_eq!(
+            resolve("https://x.example/a/b", "//y.example/c"),
+            "https://y.example/c"
         );
     }
 

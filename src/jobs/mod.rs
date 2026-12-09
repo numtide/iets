@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod collector;
 pub mod constituents;
+pub mod dump;
 pub mod emit;
 pub mod instantiate;
 pub mod line;

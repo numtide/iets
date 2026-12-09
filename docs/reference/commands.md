@@ -605,6 +605,8 @@ lines have no `stats`.
 | `--force-recurse`, `--meta`, `--show-input-drvs` | identical | |
 | instantiation (the default) | identical result | Every job's `.drv` is in the store before its line is printed. See **Instantiation** below. |
 | `--no-instantiate` | identical | `system` from the `system` attribute (`unknown` without one), no `requiredSystemFeatures`, no `inputDrvs`, no roots. Refused with `--show-input-drvs`, `--check-cache-status` or `--constituents`, with the same message. |
+| `--dump-drvs DIR` | iets only | Write each created derivation's ATerm to `DIR/<drv basename>`. Works with `--no-instantiate` without a Nix daemon. |
+| `--dump-sources FILE` | iets only | Write a JSON manifest of evaluated input source origins (`SourceOrigin` records for local paths, input-store entries, and `builtins.toFile` texts) to `FILE`. |
 | `--eval-store URL` | supported | `daemon`, `unix:///path`, `ssh-ng://host`. Cache status and constituents read the `.drv`s back from `/nix/store`, so they need the local daemon, as nix-eval-jobs needs a local store. |
 | `--gc-roots-dir DIR` | identical | A `DIR/<drv basename>` link, registered as a GC root, for every job and every rewritten aggregate. Skipped when the link exists. Nothing with `--no-instantiate`. iets creates `DIR`; nix-eval-jobs gives an error per job when it is missing. |
 | `--check-cache-status` | identical | `isCached`, `cacheStatus`, `neededBuilds`, `neededSubstitutes`. See **Cache status** below. |

@@ -52,6 +52,13 @@ fn input_uri(attrs: &Attrs) -> String {
     flakeref::attrs_to_string(input).unwrap_or_else(|_| to_url(attrs))
 }
 
+/// Whether `allowed-uris` permits `uri`, so that no path check is needed.
+/// Nix checks the list before the path (eval.cc:EvalState::checkURI). Never
+/// true in a pure evaluation, which always checks the path.
+pub(crate) fn allowed_uris_permits(ev: &Evaluator, uri: &str) -> bool {
+    ev.restrict_eval() && !ev.pure() && is_allowed_uri(uri, ev.allowed_uris())
+}
+
 /// eval.cc:isAllowedURI. `uri` matches an entry when it equals it, continues
 /// it at a `/`, or the entry is only a scheme (`https:`).
 fn is_allowed_uri(uri: &str, allowed_uris: &[String]) -> bool {
@@ -774,14 +781,24 @@ pub fn fetch_file(
 /// path must pass the allow list, and the bytes are read like `readFile`
 /// reads them, so no link leads out
 /// (docs/explanation/pure-eval-and-local-sources.md). `None` when the
-/// fetcher reads the URL itself: any other URL, and an unconfined evaluation.
+/// fetcher reads the URL itself: any other URL, an unconfined evaluation,
+/// and a URL that `allowed-uris` permits.
 fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
-    if !ev.confined() {
+    if !ev.confined() || allowed_uris_permits(ev, url) {
         return Ok(None);
     }
     let Some(path) = http::local_path(url) else {
         return Ok(None);
     };
+    // the fetcher would resolve it against the working directory, not `/`
+    if !path.starts_with('/') {
+        bail!(
+            ErrorKind::Eval,
+            pos,
+            "access to URI '{url}' is forbidden in {}",
+            store_hooks::mode_name(ev)
+        );
+    }
     let (_, at) = store_hooks::local_source(ev, path.as_bytes(), pos)?;
     Ok(Some(at))
 }
@@ -821,7 +838,7 @@ fn download(
 /// passes the allow list before a cache or a fetcher answers for it: the file
 /// of a `file:` URL, the repository of a `git` input.
 fn check_local(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
-    if !ev.confined() {
+    if !ev.confined() || allowed_uris_permits(ev, &input_uri(attrs)) {
         return Ok(());
     }
     let Some(url) = str_attr(attrs, "url") else {

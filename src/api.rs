@@ -134,8 +134,10 @@ impl EvalArgs {
         let includes = includes_in(base.configured_session(), &self.includes);
         let base = base.lints(lint_config(self)?);
         let session = base.configured_session().clone();
+        // nix.conf can turn `restrict-eval` on, but not off when the caller
+        // already set it on `base`
         let base = match session.nix_conf.get() {
-            Some(conf) => base
+            Some(conf) if !base.is_restrict_eval() => base
                 .restrict_eval(conf.restrict_eval())
                 .allowed_uris(conf.allowed_uris()),
             _ => base,
@@ -669,6 +671,26 @@ mod tests {
             cache_key(&a, "eval", &cfg, &[]).unwrap().finish()
         };
         assert_ne!(key("true"), key("false"));
+    }
+
+    #[test]
+    fn nix_conf_cannot_turn_off_restrict_eval_set_by_the_caller() {
+        let restricted = |caller: bool, conf: Option<&str>| {
+            let session = Session::new();
+            let mut c = config::Config::empty();
+            if let Some(v) = conf {
+                c.set("restrict-eval", v);
+            }
+            session.nix_conf.set(c).unwrap();
+            let mut args = EvalArgs::new();
+            args.no_ir_cache = true;
+            let base = EvalConfig::new().session(session).restrict_eval(caller);
+            args.config(base).unwrap().is_restrict_eval()
+        };
+        assert!(restricted(true, None));
+        assert!(restricted(true, Some("false")));
+        assert!(restricted(false, Some("true")));
+        assert!(!restricted(false, None));
     }
 
     #[test]

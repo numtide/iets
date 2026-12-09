@@ -4,7 +4,7 @@
 //! files. Any other fetch reads a commit (git.cc:getAccessorFromCommit), of
 //! a local repository where it is, else of a clone (`crate::fetch::git`).
 
-use crate::sys::OsStrExt;
+use crate::sys::{self, OsStrExt};
 use std::path::Path;
 
 use super::fetch::{emit_tree_attrs, input_attrs};
@@ -119,7 +119,10 @@ pub(crate) fn tree(
 ) -> EvalResult<Tree> {
     let root = local_git_path(url)
         .filter(|p| p.starts_with('/'))
-        .map(|p| store_hooks::local_dir(ev, p.as_bytes(), pos))
+        .map(|p| match source::allowed_uris_permits(ev, shown) {
+            true => Ok(sys::path_from_internal(p.as_bytes())),
+            false => store_hooks::local_dir(ev, p.as_bytes(), pos),
+        })
         .transpose()?;
     if bool_attr(args, "submodules") == Some(true) && bool_attr(args, "exportIgnore") == Some(true)
     {

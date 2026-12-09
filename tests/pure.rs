@@ -904,6 +904,72 @@ fn restrict_eval_confines_paths_and_uris(bin: Iets) {
     );
 }
 
+/// Nix checks `allowed-uris` before the path, so a local URL that the list
+/// permits needs no `-I` entry. The Git cases get past the check and fail in
+/// the fetcher, because the directory is not a repository.
+#[cfg(unix)]
+#[rstest]
+#[case::fetchurl(r#"builtins.fetchurl "file://@DIR@/f""#, "file://@DIR@", true)]
+#[case::fetch_git(r#"builtins.fetchGit "file://@DIR@""#, "git+file:", false)]
+#[case::fetch_tree_git(
+    r#"builtins.fetchTree { type = "git"; url = "file://@DIR@"; }"#,
+    "git+file:",
+    false
+)]
+fn allowed_uris_permits_a_local_url(
+    bin: Iets,
+    #[case] expr: &str,
+    #[case] uris: &str,
+    #[case] succeeds: bool,
+) {
+    let dir = tempdir().unwrap();
+    let path = resolved(dir.path()).display().to_string();
+    fs::write(dir.path().join("f"), "x").unwrap();
+    let expr = expr.replace("@DIR@", &path);
+    let eval = |uris: &str| {
+        (bin.cmd())
+            .args(["eval", "--no-cache", "--impure"])
+            .args(["--option", "restrict-eval", "true"])
+            .args(["--option", "allowed-uris", uris, "-E", &expr])
+            .output()
+            .unwrap()
+    };
+    let o = eval(&uris.replace("@DIR@", &path));
+    assert_eq!(o.status.success(), succeeds, "{}", stderr(&o));
+    assert!(!stderr(&o).contains("forbidden"), "{}", stderr(&o));
+    let o = eval("https://example.invalid");
+    assert!(
+        stderr(&o).contains("is forbidden in restricted mode"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+/// The fetcher resolves a relative `file:` path against the working
+/// directory. It must not be read as the same path below `/`.
+#[cfg(unix)]
+#[rstest]
+fn relative_file_urls_are_refused_when_confined(bin: Iets, #[values(true, false)] restrict: bool) {
+    let dir = tempdir().unwrap();
+    let root = resolved(dir.path());
+    fs::write(root.join("iets.toml"), "").unwrap();
+    fs::write(root.join("f"), "x").unwrap();
+    let abs = root.display().to_string();
+    let sha = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let expr = format!(
+        r#"builtins.fetchurl {{ url = "file:{}/f"; sha256 = "{sha}"; }}"#,
+        &abs[1..]
+    );
+    let mut c = bin.cmd();
+    c.current_dir(&root).args(["eval", "--no-cache"]);
+    if restrict {
+        c.args(["--impure", "--option", "restrict-eval", "true", "-I", &abs]);
+    }
+    let o = c.args(["-E", &expr]).output().unwrap();
+    assert!(!o.status.success(), "{}", stdout(&o));
+    assert!(stderr(&o).contains("is forbidden in"), "{}", stderr(&o));
+}
+
 /// One case per place that checks `allowed-uris`. Nothing is allowed, so
 /// each must fail before it uses a cache or the network.
 #[rstest]

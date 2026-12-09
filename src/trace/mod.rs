@@ -159,6 +159,13 @@ pub enum Obs {
         entry: Vec<u8>,
         version: u8,
     },
+    /// Whether the physical fixed output was valid under the evaluation store.
+    FixedOutput {
+        entry: Vec<u8>,
+        recursive: bool,
+        hash: Hash,
+        valid: bool,
+    },
     /// The checked archive-revision record that supplied a NAR hash and date.
     RevMapping {
         key: Digest32,
@@ -178,7 +185,7 @@ impl Obs {
             Self::Tree { root, .. } => root,
             Self::Env { name, .. } => name,
             Self::Cmd { dir, .. } => dir,
-            Self::Input { entry, .. } => entry,
+            Self::Input { entry, .. } | Self::FixedOutput { entry, .. } => entry,
             Self::RevMapping { key, .. } => key,
         }
     }

@@ -266,6 +266,18 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             e.bytes(entry);
             e.u8(*version);
         }
+        Obs::FixedOutput {
+            entry,
+            recursive,
+            hash,
+            valid,
+        } => {
+            e.u8(14);
+            e.bytes(entry);
+            e.bytes(hash.algo.name().as_bytes());
+            e.bytes(hash.bytes());
+            e.u8(u8::from(*recursive) | (u8::from(*valid) << 1));
+        }
         Obs::RevMapping { key, size, hash } => {
             e.u8(9);
             e.digest(key);
@@ -350,6 +362,21 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
             entry: d.vec()?,
             version: d.u8()?,
         },
+        14 => {
+            let entry = d.vec()?;
+            let algo = HashAlgo::parse(str::from_utf8(d.bytes()?).map_err(|_| ())?).ok_or(())?;
+            let hash = Hash::from_bytes(algo, d.bytes()?).map_err(|_| ())?;
+            let flags = d.u8()?;
+            if flags > 3 {
+                return Err(());
+            }
+            Obs::FixedOutput {
+                entry,
+                recursive: flags & 1 != 0,
+                hash,
+                valid: flags & 2 != 0,
+            }
+        }
         9 => Obs::RevMapping {
             key: d.digest()?,
             size: d.u64()?,
@@ -826,7 +853,7 @@ mod tests {
     }
 
     fn obs(tc: &TestCase) -> Obs {
-        match tc.draw(gs::integers::<u8>().max_value(8)) {
+        match tc.draw(gs::integers::<u8>().max_value(9)) {
             0 => Obs::File {
                 follow: tc.draw(gs::booleans()),
                 path: bytes(tc),
@@ -872,6 +899,12 @@ mod tests {
             7 => Obs::Input {
                 entry: bytes(tc),
                 version: tc.draw(gs::integers()),
+            },
+            9 => Obs::FixedOutput {
+                entry: bytes(tc),
+                recursive: tc.draw(gs::booleans()),
+                hash: Hash::from_bytes(HashAlgo::Sha256, &digest(tc)).unwrap(),
+                valid: tc.draw(gs::booleans()),
             },
             _ => Obs::RevMapping {
                 key: digest(tc),

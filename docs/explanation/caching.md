@@ -166,7 +166,7 @@ Every primop that looks at the world records one observation.
 | a file's size, mtime, ctime, device, inode and sha256 | `import`, `readFile`, `hashFile`, every `.drv` read | check the target metadata. A different size invalidates the entry. Other metadata changes trigger a rehash |
 | a revision mapping's key, size and sha256 | a forge input fetched by `rev` alone | reread the record that selected both `narHash` and `lastModified`. A successful hit renews its GC timestamp |
 | a directory listing's hash | `readDir` | re-list and rehash |
-| a path's kind | `pathExists`, `readFileType`, the `default.nix` probe, every search-path candidate, every marker the SCM detection probed above a flake directory, a fetched store path that the store has as valid | re-stat |
+| a path's kind | `pathExists`, `readFileType`, the `default.nix` probe, every search-path candidate, every marker the SCM detection probed above a flake directory, an absent expected output of `builtins.path`, a fetched store path that the store has as valid | re-stat |
 | a copied tree's NAR hash and stat hash | `./path` coerced to a string, `builtins.path`, `filterSource`, a flake's working tree, a `path:` input | recompute the stat hash with `lstat` only; on a mismatch re-dump the NAR with the recorded filter and compare. A `path:` input also records its newest mtime, which the evaluation sees as `lastModified`, and the same bytes with another date are a change |
 | a host path component followed during pure evaluation | the project path resolver | check the link text, including the absence of a link, before validating file contents |
 | a resolved symlink | `storePath`, `builtins.path` and `filterSource` when canonicalizing changed the path | canonicalize again |
@@ -183,6 +183,10 @@ An in-place copy can preserve an old mtime while two writes share one ctime.
 The cache trusts file metadata when both timestamps were already over two
 seconds old at the start of the trace or validation that hashed the bytes.
 An earlier observation needs a fresh content check before it can use this shortcut.
+
+When the expected fixed output of `builtins.path` exists, it checks its
+registration with the local daemon or hashes its contents once, as kept in
+`valid-paths/`. The cache repeats that decision before reusing the result, including when an existing output failed the check.
 
 On Linux, a later write through an already dirty shared memory mapping can
 change file contents without changing the size, mtime or ctime. A tracing

@@ -163,8 +163,8 @@ impl<'e> Value<'e> {
         };
         ctx.iter().map(|c| match *c {
             Ctx::Opaque(p) => ContextElem::Opaque(p),
-            Ctx::DrvDeep(p) => ContextElem::DrvDeep(p),
-            Ctx::Built { drv, output } => ContextElem::Built { drv, output },
+            Ctx::DrvDeep(p, _) => ContextElem::DrvDeep(p),
+            Ctx::Built { drv, output, .. } => ContextElem::Built { drv, output },
             Ctx::Impure(m) => ContextElem::Impure(m.bytes()),
         })
     }

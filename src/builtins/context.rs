@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::str;
 
 use super::Registry;
+use super::derivation::Made;
 use crate::eval::{ErrorKind, EvalResult, Evaluator, Pos, bail};
-use crate::runtime::{Ctx, Word, ctx_to_arena, split_built};
+use crate::runtime::{Ctx, Word, ctx_to_arena, dedup_ctx, split_built};
 use crate::store::path::StorePath;
 
 pub fn register(r: &mut Registry) {
@@ -33,10 +34,10 @@ fn get_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> 
     for c in s.ctx {
         match c {
             Ctx::Opaque(p) => infos.entry(p).or_default().path = true,
-            Ctx::DrvDeep(d) => infos.entry(d).or_default().all_outputs = true,
+            Ctx::DrvDeep(d, _) => infos.entry(d).or_default().all_outputs = true,
             // primops/context.cc resolves the derived path first, which builds
             // the producer; an evaluation does not build
-            Ctx::Built { drv, output } if !split_built(drv).0.is_empty() => {
+            Ctx::Built { drv, output, .. } if !split_built(drv).0.is_empty() => {
                 bail!(
                     ErrorKind::Unsupported,
                     pos,
@@ -44,7 +45,7 @@ fn get_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> 
                     String::from_utf8_lossy(output)
                 )
             }
-            Ctx::Built { drv, output } => infos.entry(drv).or_default().outputs.push(output),
+            Ctx::Built { drv, output, .. } => infos.entry(drv).or_default().outputs.push(output),
             Ctx::Impure(_) => {}
         }
     }
@@ -134,7 +135,7 @@ fn append_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
                     String::from_utf8_lossy(name)
                 );
             }
-            ctx.push(Ctx::DrvDeep(name));
+            ctx.push(Ctx::DrvDeep(name, Made::default()));
         }
         if let Some(oa) = v.get(s_outputs) {
             let l = ev.force_list(
@@ -156,7 +157,11 @@ fn append_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
                     oa.pos,
                     "while evaluating an output name within a string context",
                 )?;
-                ctx.push(Ctx::Built { drv: name, output });
+                ctx.push(Ctx::Built {
+                    drv: name,
+                    output,
+                    made: Made::default(),
+                });
             }
         }
     }
@@ -177,7 +182,7 @@ fn add_drv_output_dependencies(ev: &mut Evaluator, args: &[Word], pos: Pos) -> E
     )?;
     ctx.retain(Ctx::is_store);
     ctx.sort();
-    ctx.dedup();
+    dedup_ctx(&mut ctx);
     if ctx.len() != 1 {
         bail!(
             ErrorKind::Eval,
@@ -197,7 +202,7 @@ fn add_drv_output_dependencies(ev: &mut Evaluator, args: &[Word], pos: Pos) -> E
                     String::from_utf8_lossy(p)
                 );
             }
-            Ctx::DrvDeep(p)
+            Ctx::DrvDeep(p, Made::default())
         }
         Ctx::Built { output, .. } => bail!(
             ErrorKind::Eval,
@@ -205,7 +210,7 @@ fn add_drv_output_dependencies(ev: &mut Evaluator, args: &[Word], pos: Pos) -> E
             "`addDrvOutputDependencies` can only act on derivations, not on a derivation output such as '{}'",
             String::from_utf8_lossy(output)
         ),
-        d @ Ctx::DrvDeep(_) => d,
+        d @ Ctx::DrvDeep(..) => d,
         Ctx::Impure(_) => unreachable!("impure markers were dropped above"),
     };
     let bytes = ev.arena.alloc_bytes(&s);

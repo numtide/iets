@@ -403,7 +403,7 @@ pub fn drv_roots(
         let mut found = false;
         for c in s.ctx {
             match c {
-                Ctx::Built { drv, output } => {
+                Ctx::Built { drv, output, .. } => {
                     let (layers, root) = runtime::split_built(drv);
                     if !layers.is_empty() {
                         return Err(bad(
@@ -415,7 +415,7 @@ pub fn drv_roots(
                     roots.push((parse_drv(root)?, Some(out)));
                     found = true;
                 }
-                Ctx::DrvDeep(drv) => {
+                Ctx::DrvDeep(drv, _) => {
                     roots.push((parse_drv(drv)?, None));
                     found = true;
                 }

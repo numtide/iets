@@ -833,7 +833,8 @@ impl EvalConfig {
     }
 
     /// Without `keep_aterm`: keep what each derivation was made of, so an
-    /// import from derivation can render the ATerms it uploads
+    /// import from derivation can render the ATerms it uploads, and a read
+    /// of a `.drv` the run made the one it reads
     /// (`builtins::derivation::materialize`).
     pub fn keep_drv_source(mut self, keep: bool) -> EvalConfig {
         self.drv_source = keep;
@@ -1485,6 +1486,7 @@ impl Evaluator {
             if kind != trace::Kind::Missing {
                 return Ok(cp);
             }
+            store_hooks::require_demand_on_miss(self, &cp)?;
         }
         if let Some(rest) = name.strip_prefix(b"nix/".as_slice())
             && builtins::corepkgs(rest).is_some()

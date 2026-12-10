@@ -18,7 +18,7 @@ use super::{
 #[cfg(test)]
 use super::{dir_listing_hash, read_dir_kinds};
 use crate::cachefs;
-use crate::source::{revs, scm};
+use crate::source::{self, Validity, revs, scm};
 use crate::store::hash::{HashAlgo, Hasher};
 use crate::{session, treestore};
 
@@ -140,7 +140,13 @@ fn membership(paths: Option<&[Vec<u8>]>) -> impl FnMut(&Path) -> bool + '_ {
     }
 }
 
-fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64) -> Outcome {
+fn check(
+    o: &Obs,
+    rehashed: &AtomicUsize,
+    dirs: &mut DirBuf,
+    stable_before: i64,
+    store: &Mutex<Validity>,
+) -> Outcome {
     match o {
         Obs::File {
             path,
@@ -287,6 +293,18 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
                 lossy(dir)
             )),
         },
+        Obs::FixedOutput {
+            entry,
+            recursive,
+            hash,
+            valid,
+        } => {
+            if source::recheck_fixed_output(store, entry, *recursive, hash) == Some(*valid) {
+                Outcome::Same
+            } else {
+                Outcome::Changed(format!("fixed output {} changed validity", lossy(entry)))
+            }
+        }
         Obs::RevMapping { key, size, hash } => {
             match revs::dir(None).and_then(|d| revs::matching(&d, key, *size, hash)) {
                 Some((_, md)) if cachefs::touch_due(md.modified().ok()) => Outcome::Touch,
@@ -343,6 +361,7 @@ fn validate_with_cutoff(
     stable_before: i64,
 ) -> Result<Report, Mismatch> {
     validate_links(obs)?;
+    let store = Mutex::new(Validity::default());
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let rehashed = AtomicUsize::new(0);
@@ -363,7 +382,7 @@ fn validate_with_cutoff(
                     if i >= obs.len() {
                         break;
                     }
-                    match check(&obs[i], &rehashed, &mut dirs, stable_before) {
+                    match check(&obs[i], &rehashed, &mut dirs, stable_before, &store) {
                         Outcome::Same => {}
                         Outcome::Touch => touches.lock().unwrap().push(i),
                         Outcome::Refresh(o) => mine.push((i, o)),

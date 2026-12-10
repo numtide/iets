@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::cli::{self, EvalArgs, render, report, run_for};
 use crate::eval::{Evaluator, Pos};
+use crate::trace::fine;
 use crate::trace::run::Cache;
 use crate::trace::store::Part;
 use crate::{print, treestore};
@@ -75,8 +76,8 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: Option<Cache>) -> i32 
     if ev.session().settings().stats >= 1 {
         ev.print_stats();
     }
-    if crate::trace::fine::on() {
-        crate::trace::fine::dump(ev, last);
+    if fine::on() {
+        fine::dump(ev, last);
     }
     if let Err(e) = r {
         return report(ev, &e);

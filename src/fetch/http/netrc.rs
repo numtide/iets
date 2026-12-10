@@ -23,7 +23,7 @@ use crate::store::hash;
 /// The `Authorization` header the netrc gives `url`: none when the caller
 /// sent one, the URL is not `https` or carries its own `user:password`, or
 /// no entry matches.
-pub(super) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(String, String)> {
+pub(crate) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(String, String)> {
     if headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))

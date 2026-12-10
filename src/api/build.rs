@@ -163,6 +163,7 @@ pub fn drv_info(path: &StorePath, text: Vec<u8>) -> Result<DrvInfo> {
         outputs: drv.outputs.into_keys().collect(),
         references,
         aterm: Some(Arc::new(text)),
+        drv: None,
         pos: None,
         attr: None,
         source: None,

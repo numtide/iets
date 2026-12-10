@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 /// The layers a porcelain command may not name. `crate::api` is the way in.
 const LAYERS: &[&str] = &[
     "eval", "store", "build", "remote", "flake", "jobs", "devenv", "trace", "compile", "parallel",
+    "proto",
 ];
 
 /// Files under `src/cli` that still name a layer below `crate::api`, with the

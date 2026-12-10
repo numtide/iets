@@ -570,6 +570,7 @@ fn dev_env_build(ev: &mut Evaluator, a: EvalArgs, d: &DevEnvArgs) -> Result<DevE
                 outputs: env_drv.outputs.keys().cloned().collect(),
                 references,
                 aterm: Some(Arc::new(text)),
+                drv: None,
                 pos: None,
                 attr: None,
                 source: None,

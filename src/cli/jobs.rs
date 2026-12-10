@@ -1,5 +1,9 @@
 //! `iets eval-jobs`: flags, the three process roles, and the summary.
 
+use crate::api::proto::{
+    OutputFormat, ProtoSinkTarget, end_jobs_proto_run, eval_options_fingerprint, new_run_id,
+    parse_run_id, run_id_arg, run_jobs_proto, run_jobs_proto_worker, validate_submit_endpoint,
+};
 use crate::api::{ArgKind, auto_args_with, last_auto_args};
 use crate::session::exit;
 
@@ -9,7 +13,9 @@ use crate::config::Config;
 use crate::error::{self, Error as CrateError};
 use crate::eval::{Error, ErrorKind, Evaluator, Pos};
 use crate::jobs::cache::Resolver;
-use crate::jobs::collector::{MSG_NIX_CONFIG, Out, Sink, run_collector, run_worker, write_out};
+use crate::jobs::collector::{
+    MSG_NIX_CONFIG, Out, Sink, peak_rss_mb, run_collector, run_worker, write_out,
+};
 use crate::jobs::emit::Emitter;
 use crate::jobs::instantiate::{self, Instantiator, Store};
 use crate::jobs::{self, Line, Opts};
@@ -43,6 +49,8 @@ struct JobsArgs {
     /// `--max-memory-size MB`: worker processes restarted above it;
     /// `0` is one process with no ceiling.
     max_memory: u64,
+    /// True when the caller explicitly passed `--max-memory-size`.
+    max_memory_set: bool,
     /// File and stdin bindings, indexed by their position among all auto arguments.
     sources: BTreeMap<usize, Source>,
     worker: bool,
@@ -52,17 +60,39 @@ struct JobsArgs {
     /// Its own flag, not `EvalArgs::pure`: nix-eval-jobs.cc lets it beat `--flake`.
     impure: bool,
     quiet: bool,
+    /// `--format json|proto|proto-json` (defaults to `json`).
+    format: OutputFormat,
+    /// `--submit URL`: negotiate and stream instantiated derivations to a ConnectRPC
+    /// `iets.eval.v1.EvalSubmissionService` server.
+    submit: Option<String>,
+    /// A `--submit` worker's run, which its collector ends
+    /// (`StreamHeader.run_id`).
+    run_id: Option<Vec<u8>>,
 }
 
 enum Source {
-    File(String),
-    Stdin { flag: usize, contents: String },
+    /// `--arg-from-file NAME PATH`, the flag at `flag` of the arguments.
+    /// `captured` is what a `--submit` collector read once for its whole
+    /// run, which its workers get instead of the file.
+    File {
+        flag: usize,
+        path: String,
+        captured: Option<Vec<u8>>,
+    },
+    Stdin {
+        flag: usize,
+        contents: String,
+    },
 }
 
 impl Source {
     fn read(&self) -> error::Result<Vec<u8>> {
         match self {
-            Self::File(path) => fs::read(argv::os(path))
+            Self::File {
+                captured: Some(bytes),
+                ..
+            } => Ok(bytes.clone()),
+            Self::File { path, .. } => fs::read(argv::os(path))
                 .map_err(|e| CrateError::io(format!("cannot read '{path}'"), e)),
             Self::Stdin { .. } => read_stdin(),
         }
@@ -85,8 +115,21 @@ fn job_arg_order(args: &[(String, ArgKind)]) -> Vec<usize> {
 }
 
 impl JobsArgs {
+    fn proto_mode(&self) -> bool {
+        self.format != OutputFormat::Json || self.submit.is_some()
+    }
+
     fn collector(&self) -> bool {
-        !self.worker && self.max_memory > 0 && !cfg!(target_os = "wasi")
+        if self.worker || cfg!(target_os = "wasi") || self.max_memory == 0 {
+            return false;
+        }
+        if self.proto_mode() {
+            // Proto mode defaults to single-process multi-threaded evaluation
+            // (one shared arena, one stream). Explicit `--max-memory-size N`
+            // paired with `--submit` opts into worker-process restarts.
+            return self.submit.is_some() && self.max_memory_set;
+        }
+        true
     }
 }
 
@@ -102,6 +145,7 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             chunk: 0,
             chunk_depth: 2,
             provenance: false,
+            proto_only: false,
         },
         check_cache_status: false,
         gc_roots_dir: None,
@@ -109,12 +153,16 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         apply: None,
         select: None,
         max_memory: DEFAULT_MAX_MEMORY_MB,
+        max_memory_set: false,
         sources: BTreeMap::new(),
         worker: false,
         flake: false,
         max_jobs: None,
         impure: false,
         quiet: false,
+        format: OutputFormat::Json,
+        submit: None,
+        run_id: None,
     };
     let unsupported = |flag: &str, why: &str| -> ! {
         exit(
@@ -140,7 +188,10 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             "--chunks" => j.opts.chunks = (num(next()) as u32).max(1),
             "--chunk" => j.opts.chunk = num(next()) as u32,
             "--chunk-depth" => j.opts.chunk_depth = num(next()) as u32,
-            "--max-memory-size" => j.max_memory = num(next()),
+            "--max-memory-size" => {
+                j.max_memory = num(next());
+                j.max_memory_set = true;
+            }
             "--apply" => j.apply = Some(next()),
             "--select" => j.select = Some(next()),
             "--gc-roots-dir" => {
@@ -164,6 +215,20 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             // The collector shields forwarded operands from global option parsing.
             "--" if flag == 1 && argv.first().is_some_and(|arg| arg == "--worker") => {}
             "--quiet" => j.quiet = true,
+            "--format" => {
+                let raw = next();
+                j.format = OutputFormat::parse(&raw).unwrap_or_else(|| {
+                    arg_error(format!(
+                        "unknown --format '{raw}': expected json, proto, or proto-json"
+                    ))
+                });
+            }
+            "--submit" => j.submit = Some(next()),
+            // what a `--submit` collector passes its workers
+            "--iets-jobs-run-id" if j.worker => {
+                let arg = next();
+                j.run_id = Some(parse_run_id(&arg).unwrap_or_else(|e| arg_error(e.to_string())));
+            }
             "--verbose" | "--debug" => ignored::flag(s, ignored::ONE_LOG_LEVEL),
             "--override-input" | "--override-flake" => unsupported(
                 s,
@@ -173,7 +238,11 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             "--arg-from-file" | "--arg-from-stdin" => {
                 let name = next();
                 let source = if s == "--arg-from-file" {
-                    Source::File(next())
+                    Source::File {
+                        flag,
+                        path: next(),
+                        captured: None,
+                    }
                 } else {
                     Source::Stdin {
                         flag,
@@ -192,16 +261,25 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
     }
     Config::load_native(&overrides).unwrap_or_else(|e| exit(e.report()));
     // Only the collector owns the original stdin. Its restarted workers
-    // get the captured value and open their own file operands.
-    if j.collector()
-        && j.sources
-            .values()
-            .any(|src| matches!(src, Source::Stdin { .. }))
-    {
+    // get the captured value and open their own file operands, except under
+    // `--submit`: there every worker's stream is part of one run, whose
+    // fingerprint says what the files held, so a file is read once here
+    // too. A binding a later one shadows is not read.
+    let capture_files = j.collector() && j.proto_mode();
+    if j.collector() {
         for i in job_arg_order(&a.args) {
-            if let Some(Source::Stdin { contents, .. }) = j.sources.get_mut(&i) {
-                let bytes = read_stdin().unwrap_or_else(|e| exit(e.report()));
-                *contents = argv::encode_bytes(&bytes);
+            match j.sources.get_mut(&i) {
+                Some(Source::Stdin { contents, .. }) => {
+                    let bytes = read_stdin().unwrap_or_else(|e| exit(e.report()));
+                    *contents = argv::encode_bytes(&bytes);
+                }
+                Some(src @ Source::File { .. }) if capture_files => {
+                    let bytes = src.read().unwrap_or_else(|e| exit(e.report()));
+                    if let Source::File { captured, .. } = src {
+                        *captured = Some(bytes);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -210,36 +288,104 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
 
 /// A worker process's arguments: `argv` with each parsed `--arg-from-stdin`
 /// replaced by the `--argstr` the main process read for it. A worker's
-/// stdin is the collector's pipe, so it cannot read the value itself.
-fn worker_argv(argv: &[String], j: &mut JobsArgs) -> Vec<String> {
+/// stdin is the collector's pipe, so it cannot read the value itself. A
+/// `--submit` collector does the same for each `--arg-from-file`, so every
+/// worker of the run binds the bytes its fingerprint says.
+fn worker_argv(argv: &[String], j: &mut JobsArgs, own: &[String]) -> Vec<String> {
     // `--iets-option` left `argv` before this command saw it, and a worker
     // reads its own settings, so the triples go back on here
     let mut out: Vec<String> = Session::current().settings().option_argv();
     // The collector already extracted every global option. Its captured stdin
     // can contain exactly "--iets-option", which must reach the worker as data.
     out.push("--".to_string());
+    // the collector's own flags for its workers, before the user's arguments
+    out.extend_from_slice(own);
     let mut start = 0;
     for source in j.sources.values_mut() {
-        let Source::Stdin { flag, contents } = source else {
-            continue;
+        // the flag, its name, and a file's path give way to the value
+        let (flag, value, end) = match source {
+            Source::Stdin { flag, contents } => (*flag, mem::take(contents), *flag + 2),
+            Source::File {
+                flag,
+                captured: Some(bytes),
+                ..
+            } => (*flag, argv::encode_bytes(bytes), *flag + 3),
+            Source::File { .. } => continue,
         };
-        let flag = *flag;
         out.extend_from_slice(&argv[start..flag]);
-        out.extend([
-            "--argstr".to_string(),
-            argv[flag + 1].clone(),
-            mem::take(contents),
-        ]);
-        start = flag + 2;
+        out.extend(["--argstr".to_string(), argv[flag + 1].clone(), value]);
+        start = end;
     }
     out.extend_from_slice(&argv[start..]);
     out
 }
 
 /// nix-eval-jobs.cc:validateIncompatibleFlags.
-fn check_jobs_args(j: &JobsArgs) -> error::Result<Transport> {
+fn check_jobs_args(j: &JobsArgs) -> error::Result<Option<Transport>> {
     if j.opts.chunk >= j.opts.chunks {
         return Err(CrateError::Usage("--chunk must be below --chunks".into()));
+    }
+    if j.proto_mode() {
+        if cfg!(target_os = "wasi") {
+            return Err(CrateError::Usage(
+                "proto output (--format proto or proto-json, and --submit) is not supported on this platform"
+                    .into(),
+            ));
+        }
+        if j.submit.is_some() && j.format != OutputFormat::Json {
+            return Err(CrateError::Usage(
+                "--submit cannot be combined with --format proto or --format proto-json".into(),
+            ));
+        }
+        if j.submit.is_none() && j.max_memory_set && j.max_memory > 0 {
+            return Err(CrateError::Usage(
+                "--max-memory-size > 0 cannot be combined with --format proto or --format proto-json (stdout uses a single handle table); pass --max-memory-size 0 or use --submit"
+                    .into(),
+            ));
+        }
+        // a worker streams to the server itself; stdout has one handle table
+        if j.worker && j.submit.is_none() {
+            return Err(CrateError::Usage(
+                "--worker with --format proto or proto-json needs --submit".into(),
+            ));
+        }
+        // workers are only for restarting at the limit, and the peak RSS
+        // they restart by is read from /proc
+        if j.submit.is_some() && j.max_memory_set && j.max_memory > 0 && peak_rss_mb() == 0 {
+            return Err(CrateError::Usage(
+                "--max-memory-size > 0 with --submit restarts workers by their peak RSS, which this platform does not report; pass --max-memory-size 0"
+                    .into(),
+            ));
+        }
+        if let Some(url) = &j.submit {
+            validate_submit_endpoint(url)?;
+        }
+        let mut bad = Vec::new();
+        if j.check_cache_status {
+            bad.push("--check-cache-status");
+        }
+        if j.gc_roots_dir.is_some() {
+            bad.push("--gc-roots-dir");
+        }
+        if j.opts.constituents {
+            bad.push("--constituents");
+        }
+        if j.opts.no_instantiate {
+            bad.push("--no-instantiate");
+        }
+        if j.opts.show_input_drvs {
+            bad.push("--show-input-drvs");
+        }
+        if j.apply.is_some() {
+            bad.push("--apply");
+        }
+        if !bad.is_empty() {
+            return Err(CrateError::Usage(format!(
+                "proto mode (--format proto or proto-json, or --submit) is incompatible with: {}",
+                bad.join(", ")
+            )));
+        }
+        return Ok(None);
     }
     if j.opts.no_instantiate {
         let mut bad = Vec::new();
@@ -259,7 +405,7 @@ fn check_jobs_args(j: &JobsArgs) -> error::Result<Transport> {
             )));
         }
     }
-    Transport::parse(&j.eval_store).ok_or_else(|| {
+    Transport::parse(&j.eval_store).map(Some).ok_or_else(|| {
         CrateError::Usage(format!(
             "--eval-store '{}': eval-jobs needs a Nix daemon: daemon, unix:///path or ssh-ng://host",
             j.eval_store
@@ -308,10 +454,65 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     // nothing itself, and a worker is one evaluator thread with no cache. WASI
     // cannot start a worker, so it is always one process.
     if j.collector() {
-        let argv = worker_argv(argv, &mut j);
+        if j.proto_mode() {
+            // every worker's stream and the run's end carry the fingerprint a
+            // single process would, and the id that makes them one run
+            let fingerprint = match collector_fingerprint(&a, &j) {
+                Ok(f) => f,
+                Err(e) => return e.report(),
+            };
+            let run_id = match new_run_id() {
+                Ok(id) => id,
+                Err(e) => return e.report(),
+            };
+            let own = ["--iets-jobs-run-id".into(), run_id_arg(&run_id)];
+            let argv = worker_argv(argv, &mut j, &own);
+            return jobs_proto_collector(&argv, a.workers, &j, fingerprint, run_id, t0);
+        }
+        let argv = worker_argv(argv, &mut j, &[]);
+        let transport = transport.expect("non-proto mode requires a daemon transport");
         return jobs_collector(&argv, a.workers, &j, &transport, t0);
     }
     let mut run = run_for(&a);
+    if j.proto_mode() {
+        j.opts.proto_only = true;
+        // the typed payload is dropped once streamed; what it was made of
+        // stays to render it again for a later read of the `.drv`
+        run.cfg = run
+            .cfg
+            .keep_aterm(false)
+            .keep_drv(true)
+            .keep_drv_source(true)
+            .keep_site(j.opts.provenance)
+            .builds(false);
+        let mut read: Vec<(usize, Vec<u8>)> = Vec::new();
+        for idx in job_arg_order(&a.args) {
+            if let Some(src) = j.sources.get(&idx) {
+                match src.read() {
+                    Ok(bytes) => read.push((idx, bytes)),
+                    Err(e) => return e.report(),
+                }
+            }
+        }
+        // Store pre-read contents back into `a.args` with lossless argv byte
+        // encoding so `jobs_root` does not re-read stdin or files and non-UTF-8
+        // bytes survive intact. The fingerprint then sees each as the
+        // `--argstr` it binds, which is what a collector passes its workers
+        // for `--arg-from-stdin`.
+        for (idx, bytes) in read {
+            if let Some(arg) = a.args.get_mut(idx) {
+                arg.1 = ArgKind::Str(argv::encode_bytes(&bytes));
+            }
+        }
+        j.sources.clear();
+        let fingerprint = eval_options_fingerprint(&a, &run.cfg, j.opts, j.select.as_deref());
+        if j.worker {
+            let run = run.workers(1);
+            return cli::run_parallel(run, move |ev, _| jobs_worker_proto(ev, a, &j, fingerprint));
+        }
+        return cli::run_parallel(run, move |ev, _| jobs_proto(ev, a, &j, fingerprint, t0));
+    }
+    let transport = transport.expect("non-proto mode requires a daemon transport");
     run.cfg = run.cfg.keep_aterm(!j.opts.no_instantiate);
     run.cfg = run.cfg.keep_site(j.opts.provenance);
     // imports build on the eval store. `--no-instantiate` is read-only, where
@@ -460,6 +661,168 @@ fn jobs_finish(
     }
     jobs_summary(j, em.stats, inst, t0);
     if em.fatal { 1 } else { 0 }
+}
+
+/// Proto mode (`--format proto|proto-json` or `--submit URL`): delegates to
+/// `crate::api::proto::run_jobs_proto` and formats the CLI status line.
+fn jobs_proto(
+    ev: &mut Evaluator,
+    a: EvalArgs,
+    j: &JobsArgs,
+    fingerprint: Vec<u8>,
+    t0: Instant,
+) -> i32 {
+    let root = match jobs_root(ev, a, j) {
+        Ok(r) => r,
+        Err(e) => return report(ev, &e),
+    };
+    let sink = match &j.submit {
+        Some(url) => ProtoSinkTarget::Submit(url),
+        None => ProtoSinkTarget::Stdout(j.format),
+    };
+    let summary = match run_jobs_proto(ev, root, sink, fingerprint, j.opts.provenance) {
+        Ok(s) => s,
+        Err(e) => return e.report(),
+    };
+    // a reader that left early: on Unix the default SIGPIPE every command
+    // keeps (`sys::tty::restore_sigpipe`) ends the process quietly before
+    // this, so this is where Windows, which has no SIGPIPE, gets the same
+    if summary.broken_pipe {
+        return 0;
+    }
+    if !j.quiet && help::command().is_some() {
+        if summary.pruned_nodes > 0 {
+            render::status(&format!(
+                "eval-jobs {}: {} targets, {} build nodes ({} pruned), {} sources, {} errors, {:.3}s",
+                summary.kind,
+                summary.targets,
+                summary.build_nodes,
+                summary.pruned_nodes,
+                summary.source_nodes,
+                summary.errors,
+                t0.elapsed().as_secs_f64()
+            ));
+        } else {
+            render::status(&format!(
+                "eval-jobs {}: {} targets, {} build nodes, {} sources, {} errors, {:.3}s",
+                summary.kind,
+                summary.targets,
+                summary.build_nodes,
+                summary.source_nodes,
+                summary.errors,
+                t0.elapsed().as_secs_f64()
+            ));
+        }
+    }
+    if summary.saw_fatal { 1 } else { 0 }
+}
+
+/// Worker process for `--submit URL --max-memory-size N`: streams assigned
+/// jobs and errors over its own `Submit` RPC and exits on restart or EOF.
+fn jobs_worker_proto(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs, fingerprint: Vec<u8>) -> i32 {
+    let out: Out = Arc::new(Mutex::new(Box::new(io::stdout())));
+    let root = match jobs_root(ev, a, j) {
+        Ok(r) => r,
+        Err(e) => return worker_error(&out, jobs::error_report(ev, &e)),
+    };
+    if ignored::nix_config_was_seen() {
+        write_out(&out, MSG_NIX_CONFIG.as_bytes());
+    }
+    let endpoint = j
+        .submit
+        .as_deref()
+        .expect("proto worker requires --submit URL");
+    match run_jobs_proto_worker(
+        ev,
+        root,
+        endpoint,
+        fingerprint,
+        j.run_id.clone(),
+        j.opts.provenance,
+        j.max_memory,
+        &out,
+    ) {
+        Ok(()) => 0,
+        Err(e) => worker_error(&out, e.to_report()),
+    }
+}
+
+/// The fingerprint a `--submit` collector's workers compute: each file or
+/// stdin binding as the string it reads, as [`cmd_eval_jobs`] puts it into
+/// the arguments before hashing.
+fn collector_fingerprint(a: &EvalArgs, j: &JobsArgs) -> error::Result<Vec<u8>> {
+    let mut a = a.clone();
+    for idx in job_arg_order(&a.args) {
+        let value = match j.sources.get(&idx) {
+            Some(Source::Stdin { contents, .. }) => contents.clone(),
+            Some(src @ Source::File { .. }) => argv::encode_bytes(&src.read()?),
+            None => continue,
+        };
+        if let Some(arg) = a.args.get_mut(idx) {
+            arg.1 = ArgKind::Str(value);
+        }
+    }
+    let cfg = run_for(&a).cfg;
+    Ok(eval_options_fingerprint(
+        &a,
+        &cfg,
+        j.opts,
+        j.select.as_deref(),
+    ))
+}
+
+/// Collector coordinator for `--submit URL --max-memory-size N`: drives worker
+/// processes that submit directly to `--submit URL`, recycling workers whose
+/// peak RSS crosses `--max-memory-size`. Each worker's stream is one part of
+/// the run `run_id`; once they all closed, one more stream ends the run and
+/// says whether it is complete.
+fn jobs_proto_collector(
+    argv: &[String],
+    workers: usize,
+    j: &JobsArgs,
+    fingerprint: Vec<u8>,
+    run_id: Vec<u8>,
+    t0: Instant,
+) -> i32 {
+    let stats = Arc::new(Mutex::new((0u64, false)));
+    let st = stats.clone();
+    let sink: Sink = Arc::new(Mutex::new(Box::new(move |line: Line| {
+        if let Line::Error(err) = line {
+            let mut g = st.lock().unwrap();
+            g.0 += 1;
+            if err.fatal {
+                g.1 = true;
+            }
+        }
+    })));
+    let collected = run_collector(argv, workers, sink);
+    let (lines, saw_fatal) = *stats.lock().unwrap();
+    // the error lines, and the targets a worker's stream could not send
+    let errors = lines + collected.as_ref().map_or(0, |n| *n);
+    let endpoint = j.submit.as_deref().expect("a proto collector submits");
+    let ended = end_jobs_proto_run(
+        endpoint,
+        fingerprint,
+        run_id,
+        collected.is_ok() && !saw_fatal,
+    );
+    if let Err(e) = collected {
+        if let Err(f) = ended {
+            f.report();
+        }
+        return e.report();
+    }
+    if let Err(e) = ended {
+        return e.report();
+    }
+    if !j.quiet && help::command().is_some() {
+        let spawned = Session::current().jobs.spawned.load(Ordering::Relaxed);
+        render::status(&format!(
+            "eval-jobs submit: {spawned} worker processes spawned, {errors} errors, {:.3}s",
+            t0.elapsed().as_secs_f64()
+        ));
+    }
+    if saw_fatal { 1 } else { 0 }
 }
 
 /// One process: the walk on the main fiber, instantiation and cache
@@ -647,7 +1010,8 @@ fn jobs_collector(
             None => em.lock().unwrap().emit(line),
         })))
     };
-    let collected = run_collector(argv, workers, sink);
+    // a JSON worker has no stream to count errors in
+    let collected = run_collector(argv, workers, sink).map(|_| ());
     let resolved = resolver_thread.map_or(Ok(()), |(abort, handle)| {
         if collected.is_err() {
             abort.store(true, Ordering::Relaxed);

@@ -82,6 +82,7 @@ fn rewrite(
     let new_root = drv.drv_path_for(&aterm)?;
     let info = DrvInfo {
         aterm: Some(Arc::new(aterm)),
+        drv: None,
         ..info
     };
     drvs.insert(new_root.clone(), info);
@@ -165,6 +166,7 @@ mod tests {
             outputs: BTreeSet::from(["out".to_string()]),
             references: BTreeSet::new(),
             aterm: Some(Arc::new(aterm)),
+            drv: None,
             pos: None,
             attr: None,
             source: None,

@@ -1,16 +1,20 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 
-use super::{ErrorKind, EvalConfig, Evaluator, Pos};
+use super::{ErrorKind, EvalConfig, Evaluator, Known, Pos};
 use hegel::generators as gs;
 use rstest::rstest;
 
 use crate::api::value::Eval;
 use crate::compile::Compiler;
 use crate::lint::{Config, Level};
+use crate::parallel::shared::SharedMap;
 use crate::parallel::try_run;
 use crate::runtime::Value;
+use crate::store::hash::{HashAlgo, hash_bytes};
 use crate::store::json::normalise_structured_attrs;
+use crate::store::path::StorePath;
+use crate::store::source::{SourceOrigin, SrcPath};
 use crate::syntax::{self, ast::FileId};
 use crate::{print, sys};
 
@@ -1088,4 +1092,35 @@ fn read_through_a_flat_local_copy_obeys_the_lint_level() {
         "{}",
         err.msg
     );
+}
+
+/// A lock node name or an origin given to a path the table already holds
+/// changes no length, and still changes what a source map is made of. The
+/// revision is this table's own, so no other evaluator can move it.
+#[test]
+fn naming_a_known_path_moves_its_revision() {
+    let known: SharedMap<StorePath, Known> = Default::default();
+    let p = StorePath::parse("/nix/store/7g5giqf764p3y3zv7a8rqsy9sqqq5kw4-root").unwrap();
+    known.add_on_disk(p.clone());
+    let before = known.revision();
+    known.name_flake(&p, "root".into());
+    assert_ne!(known.revision(), before);
+    let (_, origins, inputs) = known.map_parts();
+    assert!(origins.is_empty());
+    assert_eq!(inputs, [(p, "root".to_string())]);
+}
+
+/// An inline text maps no store path to a local one, so a source map built
+/// before it stays current; a local tree does not.
+#[test]
+fn only_a_local_origin_moves_the_revision() {
+    let known: SharedMap<StorePath, Known> = Default::default();
+    let before = known.revision();
+    let note = StorePath::parse("/nix/store/7g5giqf764p3y3zv7a8rqsy9sqqq5kw4-note").unwrap();
+    known.add(note, SourceOrigin::text(b"hi".to_vec(), BTreeSet::new()));
+    assert_eq!(known.revision(), before);
+    let tree = StorePath::parse("/nix/store/8g5giqf764p3y3zv7a8rqsy9sqqq5kw4-src").unwrap();
+    let nar = hash_bytes(HashAlgo::Sha256, b"");
+    known.add(tree, SourceOrigin::tree(SrcPath::fs("/src", None), nar, 0));
+    assert_ne!(known.revision(), before);
 }

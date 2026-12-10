@@ -198,6 +198,15 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
     for sp in opaque {
         realise_opaque(ev, sp, pos).map_err(realising)?;
     }
+    // a `.drv` a proto stream sent reads as it did before, with no context
+    // to realise it either
+    if let Some((base, _)) = split_store_path(&p)
+        && base.ends_with(b".drv")
+        && let Ok(sp) = from_utf8(base).map(StorePath::from_base_name)
+        && let Ok(sp) = sp
+    {
+        derivation::restore_streamed(ev, &sp, pos).map_err(realising)?;
+    }
     realise_closure(ev, &p, pos)?;
     Ok(p)
 }
@@ -1259,6 +1268,12 @@ fn to_file(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
                 ctx_internal(other)
             ),
         }
+    }
+    // a proto stream sends a `.drv` this file names as its text, which it
+    // keeps from now on: the derivation may be streamed, and its typed
+    // payload dropped, before the file is
+    for r in refs.iter().filter(|r| r.is_derivation()) {
+        derivation::keep_drv_text(ev, r, pos)?;
     }
     let h = hash_bytes(HashAlgo::Sha256, contents.bytes);
     let sp = make_text_path(utf8(name, pos)?, &h, &refs)

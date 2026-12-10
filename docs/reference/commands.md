@@ -612,7 +612,7 @@ lines have no `stats`.
 | `--apply EXPR` | identical | `extraValue`. A result that is not an attrset is the job's error. |
 | `--select EXPR` | identical | Applied to the top level after it is called. A result that is not an attrset is fatal. |
 | `--workers N` | different meaning | Worker processes (default: the cores, at most 4; nix-eval-jobs: 1), or fibers of one process with `--max-memory-size 0`. |
-| `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. |
+| `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. With `--format proto` or `proto-json`, and with `--submit` unless it is given, there are no worker processes (see those flags). |
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
@@ -621,11 +621,15 @@ lines have no `stats`.
 | `--log-format F` | accepted | `internal-json`: stderr is Nix's `@nix {...}` records, with a `code` and a `hint` on each error. `raw`, `raw-with-logs`, `bar`, `bar-with-logs`: plain lines. |
 | `--max-jobs N` | identical | It limits the builds of an import from derivation. `0` refuses them. |
 | `--provenance` | iets only | Adds a `pos` key to each job: the `file:line:col` of the derivation, mapped back to your local tree (`docs/explanation/provenance.md`). nix-eval-jobs 2.35 has no such key, so the flag is off by default. |
+| `--format FMT` | iets only | Selects the output format: `json` (default nix-eval-jobs NDJSON), `proto` (base-128 varint length-delimited `iets.eval.v1.EvalEvent` protobuf messages), or `proto-json` (lossless Proto3 NDJSON of the same schema). Without `--submit`, `json` keeps everything else this section describes, worker processes and the daemon included. `proto` and `proto-json` run in one process without a Nix daemon (they ignore `--eval-store`, and refuse import from derivation and an explicit `--max-memory-size` above 0) and stream deduplicated `SourceNode`, `BuildNode`, and `TargetBinding` frames bottom-up. They are incompatible with `--check-cache-status`, `--gc-roots-dir`, `--constituents`, `--no-instantiate`, `--show-input-drvs`, `--apply`, and `--submit`. |
+| `--submit URL` | iets only | Opens a zstd-compressed bidirectional ConnectRPC `iets.eval.v1.EvalSubmissionService/Submit` stream to `URL` (`http://`, `https://`, or `unix://`). Authenticates via `?token-file=PATH` (bearer token, `https://` and `unix://` only), URL userinfo, or `netrc-file` (`https://` only). Offers candidate derivation digests in top-down waves (`OfferNodes` and `RequestNodes`) and streams only uncached `SourceNode` and `BuildNode` payloads bottom-up. Defaults to one multi-threaded process without a Nix daemon; passing `--max-memory-size N` (`N > 0`) opts into collector-managed worker processes that restart above `N` MB and deduplicate against the server, and is refused where the peak RSS cannot be read (it comes from `/proc`). Cannot be combined with `--format proto` or `--format proto-json`, and is incompatible with the same flags. |
 | `--reference-lock-file PATH` | supported, no merging | The root flake's lock is read from `PATH` instead of `DIR/flake.lock`. Nix locks the flake again, starting from `PATH`; iets takes `PATH` as the lock, so it must be complete for the inputs `flake.nix` declares. Nothing is written either way. |
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |
 | `--repair` | error | iets never repairs store paths. |
 
-- stdout: one JSON line per job or error.
+- stdout: with `--format json`, the default, one JSON line per job or
+  error; with `--format proto` or `proto-json`, the `EvalEvent` frames;
+  with `--submit`, nothing, as the frames go to the endpoint.
 - stderr: the summary line, unless `--quiet`.
 - Exit: 0 when only jobs fail (their errors are in the job lines); 1 on a
   fatal error, such as a stack overflow.
@@ -718,10 +722,17 @@ iets cannot free what a process has evaluated, so the only way to limit
 memory is to start a new process. `--max-memory-size MB` is 4096 by
 default, as in nix-eval-jobs.
 
-The main process runs `--workers` worker processes and shares the
-attribute paths among them. When a worker's peak memory goes above the
-limit, it registers its open batch and exits, and a new worker takes its
-place. A worker that dies is reported as nix-eval-jobs reports it.
+With `--format json` and no `--submit`, the main process runs `--workers` worker processes
+and shares the attribute paths among them. When a worker's peak memory goes
+above the limit, it registers its open batch and exits, and a new worker
+takes its place. A worker that dies is reported as nix-eval-jobs reports it.
+
+`--format proto` and `proto-json` always run in one process. `--submit`
+does too, unless `--max-memory-size` is given above 0: then each worker
+submits the attributes it is given as its own stream, one part of the run
+(`StreamHeader.run_id`, `EvalSummary.run_part`), and once every worker is
+done the main process sends one more stream that ends the run and says
+whether it is complete.
 
 Cache status and constituents run in the main process, from the lines.
 `--max-memory-size 0` is one process with no limit, which cannot finish a

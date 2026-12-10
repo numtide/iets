@@ -102,7 +102,7 @@ pub fn find_store_prefix(text: &str) -> Option<(usize, usize)> {
         .min()
 }
 
-const STORE_PATH_HASH_BYTES: usize = 20;
+pub const STORE_PATH_HASH_BYTES: usize = 20;
 
 /// Mirrors path.hh:StorePath::HashLen (base32 characters).
 pub const HASH_PART_LEN: usize = 32;
@@ -193,18 +193,35 @@ pub fn check_name(name: &str) -> Result<(), StorePathError> {
 impl StorePath {
     /// Mirrors path.cc:StorePath::StorePath(const Hash &, std::string_view name).
     pub fn new(hash: &Hash, name: &str) -> Result<StorePath, StorePathError> {
+        Self::from_digest(hash.bytes(), name)
+    }
+
+    /// Builds a validated `StorePath` from a raw 20-byte store-path digest and name.
+    pub fn from_digest(digest: &[u8], name: &str) -> Result<StorePath, StorePathError> {
         check_name(name)?;
-        if hash.bytes().len() != STORE_PATH_HASH_BYTES {
+        if digest.len() != STORE_PATH_HASH_BYTES {
             return Err(StorePathError(format!(
                 "store path hash must be {STORE_PATH_HASH_BYTES} bytes, got {}",
-                hash.bytes().len()
+                digest.len()
             )));
         }
         let mut base_name = String::with_capacity(HASH_PART_LEN + 1 + name.len());
-        hash::nix32_encode_into(&mut base_name, hash.bytes());
+        hash::nix32_encode_into(&mut base_name, digest);
         base_name.push('-');
         base_name.push_str(name);
         Ok(StorePath { base_name })
+    }
+
+    /// Decodes the 32-character nix32 hash prefix into its raw 20-byte digest.
+    pub fn digest(&self) -> Result<[u8; STORE_PATH_HASH_BYTES], StorePathError> {
+        let mut out = [0u8; STORE_PATH_HASH_BYTES];
+        hash::nix32_decode_into(self.hash_part(), &mut out).map_err(|e| {
+            StorePathError(format!(
+                "invalid store path hash '{}': {e}",
+                self.hash_part()
+            ))
+        })?;
+        Ok(out)
     }
 
     /// Mirrors path.cc:StorePath::StorePath(std::string_view baseName): `<hash>-<name>`.

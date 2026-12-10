@@ -91,7 +91,7 @@ fn append_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
     let s_all = ev.sym(b"allOutputs");
     let s_outputs = ev.sym(b"outputs");
     let mut ctx: Vec<Ctx> = orig.ctx.to_vec();
-    for a in attrs.iter() {
+    for a in ev.demand_order(attrs)? {
         let name = ev.interner.name(a.sym);
         let sp = str::from_utf8(name)
             .ok()

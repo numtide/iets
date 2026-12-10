@@ -397,15 +397,22 @@ pub struct MapDesc {
     /// Flat, same syms as `out`.
     pub src: &'static AttrsObj,
     pub out: &'static AttrsObj,
-    // followed by `out.len()` state cells
+    // followed by `out.len()` state cells, then as many held cells: a
+    // helper's value with parked effects, kept out of the attr cell, which a
+    // read takes without the state that replays them
 }
 
 impl MapDesc {
     #[inline]
     pub(crate) fn state(&self, i: usize) -> &'static Cell {
-        debug_assert!(i < self.out.len());
+        debug_assert!(i < 2 * self.out.len());
         // SAFETY: `mk_map_attrs` placed one cell per entry after the header.
         unsafe { &*((self as *const MapDesc).add(1) as *const Cell).add(i) }
+    }
+
+    #[inline]
+    pub(crate) fn held(&self, i: usize) -> &'static Cell {
+        self.state(self.out.len() + i)
     }
 }
 
@@ -617,6 +624,17 @@ impl AttrsObj {
                 .ok()
                 .map(|i| &attrs[i])
         }
+    }
+
+    /// The largest symbol, of a union's leaves without merging them.
+    pub(crate) fn max_sym(&self) -> Option<Sym> {
+        if self.kind == Kind::Attrs {
+            return self.attrs_raw().last().map(|a| a.sym);
+        }
+        if let Some(flat) = self.flattened() {
+            return flat.max_sym();
+        }
+        self.leaf_sets().iter().filter_map(|l| l.max_sym()).max()
     }
 
     /// The entries in sym order, merging a union's leaves on the fly.
@@ -993,10 +1011,17 @@ impl Word {
         state == Word::SPECULATED || state == Word::SPECULATED_FX
     }
 
-    /// The forced value once the state is EMPTY.
+    /// The forced value once the state is EMPTY or speculated. A map
+    /// entry's attr cell still holds its own word while a helper holds the
+    /// value back.
     #[inline]
     pub(crate) fn thunk_value(self) -> Word {
-        self.thunk_code_cell().get()
+        let v = self.thunk_code_cell().get();
+        if v == self {
+            let (d, i) = self.map_desc();
+            return d.held(i).get();
+        }
+        v
     }
 
     /// Store the forced value; returns the state word to publish. A helper
@@ -1009,6 +1034,21 @@ impl Word {
         } else {
             Word::SPECULATED
         }
+    }
+
+    /// Store a helper's value whose effects are parked; returns the state
+    /// word to publish. The value of a map entry goes beside its state,
+    /// so that only a read through the state, which replays the effects,
+    /// finds it.
+    #[inline]
+    pub(crate) fn thunk_hold(self, v: Word) -> Word {
+        if self.tag() == TAG_THUNK_MAP {
+            let (d, i) = self.map_desc();
+            d.held(i).set(v);
+        } else {
+            self.thunk_code_cell().set(v);
+        }
+        Word::SPECULATED_FX
     }
 
     /// Descriptor and entry index of a map word.
@@ -1558,13 +1598,14 @@ impl Arena {
         debug_assert!(!src.is_union() && src.len() <= Word::MAP_MAX_IDX + 1);
         let n = src.len();
         let out: *mut AttrsObj = self.alloc_attrs_as(n, Stat::AttrsMap);
-        let size = size_of::<MapDesc>() + n * size_of::<Cell>();
+        let size = size_of::<MapDesc>() + 2 * n * size_of::<Cell>();
         self.stats.note(Stat::ThunkMap, size);
         // SAFETY: `out` is a fresh arena set that lives forever; the
         // descriptor only reads it after the fill below.
         let out_ref: &'static AttrsObj = unsafe { &*out };
         let desc = self.alloc_raw(size, 8) as *mut MapDesc;
-        // SAFETY: fresh allocation sized for the header plus n state cells.
+        // SAFETY: fresh allocation sized for the header plus n state and
+        // n held cells.
         unsafe {
             desc.write(MapDesc {
                 f,
@@ -1574,6 +1615,7 @@ impl Arena {
             let states = desc.add(1) as *mut Cell;
             for i in 0..n {
                 states.add(i).write(Cell::new(Word::NULL));
+                states.add(n + i).write(Cell::new(Word::EMPTY));
             }
         }
         for (i, a) in src.attrs_raw().iter().enumerate() {

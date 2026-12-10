@@ -297,7 +297,9 @@ impl Evaluator {
                 if x.len() != y.len() {
                     return Ok(false);
                 }
-                for (ax, ay) in x.iter().zip(y.iter()) {
+                let xs = self.demand_order(x)?;
+                let ys = self.demand_order(y)?;
+                for (ax, ay) in xs.zip(ys) {
                     if ax.sym != ay.sym || !self.eq_cells(&ax.cell, &ay.cell, pos)? {
                         return Ok(false);
                     }

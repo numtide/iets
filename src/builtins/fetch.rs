@@ -81,7 +81,7 @@ pub(super) fn input_attrs(
     pos: Pos,
 ) -> EvalResult<Attrs> {
     let mut out = Attrs::new();
-    for attr in a.iter() {
+    for attr in ev.demand_order(a)? {
         let name = String::from_utf8_lossy(ev.interner.name(attr.sym)).into_owned();
         if name == "__final" {
             continue;
@@ -376,7 +376,7 @@ fn fetch_args(ev: &mut Evaluator, arg: Word, who: &str, pos: Pos) -> EvalResult<
             attrs: false,
         });
     };
-    for attr in a.iter() {
+    for attr in ev.demand_order(a)? {
         let n = String::from_utf8_lossy(ev.interner.name(attr.sym)).into_owned();
         let what = match n.as_str() {
             "url" => "while evaluating the url we should fetch",

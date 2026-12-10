@@ -15,6 +15,7 @@ use std::ptr;
 use std::str::from_utf8;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use std::vec::IntoIter;
 use std::{fs, io, mem};
 
 pub use error::{Error, ErrorKind, EvalResult, Pos};
@@ -32,15 +33,17 @@ use crate::events::{self, Field, Group};
 use crate::lint::allow::Allows;
 use crate::lint::coerce::{or_non_attrs, read_through_copy};
 use crate::lint::{self, Diag, Lints, purity};
+use crate::parallel::interner::PROVISIONAL;
 use crate::parallel::shared::{ArenaUse, Counts, Files, SharedMap, SymWords, Totals};
 use crate::profile::{self, Stack};
 use crate::remote::worker::{Options, Transport};
 use crate::runtime::arena::{self, STAT_NAMES, Stat};
 #[cfg(feature = "stats2")]
 use crate::runtime::census;
+use crate::runtime::value::AttrIter;
 use crate::runtime::{
-    Arena, AttrsObj, Cell, Ctx, EnvObj, Kind, ListObj, MAX_LEAVES, StringObj, ThunkObj, UNION_MIN,
-    Value, ValueType, Word, ctx_to_arena, leaf_count,
+    Arena, Attr, AttrsObj, Cell, Ctx, EnvObj, Kind, ListObj, MAX_LEAVES, StringObj, ThunkObj,
+    UNION_MIN, Value, ValueType, Word, ctx_to_arena, leaf_count,
 };
 use crate::session::Session;
 use crate::source::LazyStore;
@@ -316,6 +319,23 @@ pub struct WellKnown {
     pub version: Sym,
     pub path: Sym,
     pub prefix: Sym,
+}
+
+/// [`Evaluator::demand_order`].
+pub(crate) enum DemandOrder {
+    Syms(AttrIter),
+    Ranked(IntoIter<&'static Attr>),
+}
+
+impl Iterator for DemandOrder {
+    type Item = &'static Attr;
+
+    fn next(&mut self) -> Option<&'static Attr> {
+        match self {
+            DemandOrder::Syms(i) => i.next(),
+            DemandOrder::Ranked(i) => i.next(),
+        }
+    }
 }
 
 /// Clone gives a fiber its own evaluator: shared tables by handle, a
@@ -1789,6 +1809,32 @@ impl Evaluator {
         }
     }
 
+    /// The entries of `a` by the rank of their names (`Interner::rank`), the
+    /// order of a sequential run; `None` when that is symbol order. The
+    /// demand path ranks a name it meets here; a helper cannot and gives up.
+    pub(crate) fn ranked_attrs(&mut self, a: &AttrsObj) -> EvalResult<Option<Vec<&'static Attr>>> {
+        if a.max_sym().is_none_or(|s| s.0 < PROVISIONAL) {
+            return Ok(None);
+        }
+        let mut v: Vec<&'static Attr> = a.iter().collect();
+        for e in &v {
+            if self.interner.rank(e.sym).is_none() {
+                parallel::force::cancel_for_order(self)?;
+                self.interner.publish(e.sym);
+            }
+        }
+        v.sort_by_key(|e| self.interner.order_key(e.sym));
+        Ok(Some(v))
+    }
+
+    /// `ranked_attrs` as an iterator over every entry.
+    pub(crate) fn demand_order(&mut self, a: &AttrsObj) -> EvalResult<DemandOrder> {
+        Ok(match self.ranked_attrs(a)? {
+            Some(v) => DemandOrder::Ranked(v.into_iter()),
+            None => DemandOrder::Syms(a.iter()),
+        })
+    }
+
     /// Recursively force lists and attrs (`--strict`).
     pub fn force_deep(&mut self, w: Word) -> EvalResult<Word> {
         if self.par.on {
@@ -1806,7 +1852,7 @@ impl Evaluator {
                 if !seen.insert(w.bits()) {
                     return Ok(());
                 }
-                for attr in a.iter() {
+                for attr in self.demand_order(a)? {
                     // the frame is for an error anywhere below the attribute,
                     // as in Nix's `forceValueDeep` and the parallel walk
                     self.force_cell(&attr.cell)
@@ -1923,7 +1969,7 @@ impl Evaluator {
         Ok(self.force_string_obj_no_ctx(w, pos, ctx)?.bytes)
     }
 
-    fn force_string_obj_no_ctx(
+    pub(crate) fn force_string_obj_no_ctx(
         &mut self,
         w: Word,
         pos: Pos,
@@ -2013,12 +2059,16 @@ impl Evaluator {
     /// `removeAttrs` call, are hashed once.
     pub fn force_sym(&mut self, w: Word, pos: Pos, ctx: &str) -> EvalResult<Sym> {
         let s = self.force_string_obj_no_ctx(w, pos, ctx)?;
+        Ok(self.string_sym(s))
+    }
+
+    pub(crate) fn string_sym(&mut self, s: &StringObj) -> Sym {
         if let Some(sym) = s.cached_sym() {
-            return Ok(sym);
+            return self.interner.meet(sym);
         }
         let sym = self.interner.intern(s.bytes);
         s.cache_sym(sym);
-        Ok(sym)
+        sym
     }
 
     /// The string value of a symbol's name. attrNames and mapAttrs hand
@@ -2404,12 +2454,19 @@ impl Evaluator {
                                 slots[i].set(w);
                             }
                             None => {
+                                // the first missing one by rank, as in a sequential run
+                                let missing = formals
+                                    .iter()
+                                    .filter(|f| f.default.is_none() && attrs.get(f.sym).is_none())
+                                    .map(|f| f.sym)
+                                    .min_by_key(|&s| self.interner.order_key(s))
+                                    .unwrap_or(f.sym);
                                 let mut e = Error::new(
                                     ErrorKind::Type,
                                     format!(
                                         "function '{}' called without required argument '{}'",
                                         self.lambda_name(lam),
-                                        self.interner.name_str(f.sym)
+                                        self.interner.name_str(missing)
                                     ),
                                     lam.pos,
                                 );
@@ -2421,7 +2478,7 @@ impl Evaluator {
                     i += 1;
                 }
                 if !*ellipsis && used != attrs.len() {
-                    for a in attrs.iter() {
+                    for a in self.demand_order(attrs)? {
                         if formals.binary_search_by(|f| f.sym.cmp(&a.sym)).is_err() {
                             let mut e = Error::new(
                                 ErrorKind::Type,

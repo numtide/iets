@@ -1130,7 +1130,7 @@ fn path(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     let mut filter: Option<Word> = None;
     let mut method = IngestionMethod::Recursive;
     let mut expected: Option<Hash> = None;
-    for attr in a.iter() {
+    for attr in ev.demand_order(a)? {
         let v = attr.cell.get();
         match ev.interner.name(attr.sym) {
             b"path" => {

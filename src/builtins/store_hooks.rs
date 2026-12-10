@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use std::sync::Arc;
 
+use super::derivation::{Made, seen};
 use crate::compile::canon_path;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
@@ -76,13 +77,17 @@ fn locate_in(ev: &Evaluator, path: &[u8]) -> Option<(SrcPath, bool)> {
     let sp = StorePath::from_base_name(base).ok()?;
     let (at, copied) = match ev.known.at(&sp) {
         Some(at) => at,
-        None if base.ends_with(".drv") => (
-            SrcPath {
-                src: Src::Mem(ev.drv.aterm(&sp)?),
+        None if base.ends_with(".drv") => {
+            let text = ev.drv.aterm(&sp)?;
+            if !seen(ev, &sp, Made::default()) {
+                return None;
+            }
+            let at = SrcPath {
+                src: Src::Mem(text),
                 rel: Vec::new(),
-            },
-            false,
-        ),
+            };
+            (at, false)
+        }
         None => return None,
     };
     // a vanished entry falls back to the store, which a build has usually filled by then

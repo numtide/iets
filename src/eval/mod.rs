@@ -1503,7 +1503,12 @@ impl Evaluator {
                 }
             }
             let target = store_hooks::resolve_search_links(self, &base, pos)?;
-            let at = store_hooks::open(self, &target, pos)?;
+            // A file the tree's filter hides is absent from the copy Nix reads.
+            let located = store_hooks::locate(self, &target);
+            if located.as_ref().is_some_and(SrcPath::hidden) {
+                continue;
+            }
+            let at = store_hooks::check(self, located, &target, store_hooks::Follow::Full, pos)?;
             match at.stat(self, true) {
                 Ok(_) => return Ok(target),
                 Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}

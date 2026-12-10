@@ -131,8 +131,10 @@ else handles a derivation with no ATerm, which is also the state of a
 derivation read from `/nix/store`. It was 331 MB of heap on outpaths, and
 dropping it took peak RSS from 7,680 MB to 7,219 MB.
 
-`iets eval` also keeps it while `allow-import-from-derivation` is on, the
-default, because an import sends it to the builder.
+Uncached `iets eval` keeps each derivation's attributes instead, also with
+`allow-import-from-derivation` off, and renders the text again when an
+import sends it to the builder or the program reads a `.drv` it made by its
+path.
 
 ## Memory
 

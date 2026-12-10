@@ -496,6 +496,30 @@ fn eval_json_forces_without_strict(bin: Iets) {
     assert_eq!(stdout(&o), r#"{"a":[2]}"#);
 }
 
+/// Uncached eval reads a `.drv` it made by its path alone, after `args`.
+fn reads_its_own_drv(bin: &Iets, args: &[&str]) {
+    let expr = r#"let
+      d = derivation { name = "read-own-drv"; system = "x86_64-linux"; builder = "/bin/sh";
+                       nonce = builtins.getEnv "HOME"; };
+      p = builtins.unsafeDiscardStringContext d.drvPath;
+    in [ (builtins.pathExists p) (builtins.substring 0 7 (builtins.readFile p)) ]"#;
+    let head = ["eval", "--no-cache", "--impure", "--json"];
+    let o = run(bin, &[&head[..], args, &["-E", expr]].concat());
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), r#"[true,"Derive("]"#);
+}
+
+#[rstest]
+fn uncached_eval_can_read_its_own_drv(bin: Iets) {
+    reads_its_own_drv(&bin, &[]);
+}
+
+/// Nothing is built then, so only the attributes kept for a read render it.
+#[rstest]
+fn uncached_eval_reads_its_own_drv_with_ifd_off(bin: Iets) {
+    reads_its_own_drv(&bin, &["--option", "allow-import-from-derivation", "false"]);
+}
+
 /// Nix's currentSystem is the host's unless `system` says otherwise.
 #[rstest]
 fn current_system_is_the_hosts(bin: Iets) {

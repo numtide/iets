@@ -8,11 +8,14 @@ pub mod drvshow;
 pub mod fmt;
 pub mod instantiate;
 pub mod nix;
+pub mod run;
 pub mod shell;
 
 pub use crate::api::lookup_file_arg;
 use crate::session::exit;
 use crate::sys::process;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::process::Command;
 
 use crate::cli::{EvalArgs, EvalFlags, abs_path, eval_flag, full_includes, jobs};
@@ -101,6 +104,79 @@ impl Argv<'_> {
         config::check_value(setting, &v)
             .map(|()| v.clone())
             .map_err(|e| e.to_string())
+    }
+}
+
+/// command.cc:MixEnvironment: the flags of `nix develop` and `nix run` that
+/// change the environment of the program they start.
+#[derive(Default)]
+pub struct MixEnvironment {
+    ignore: bool,
+    keep: Vec<String>,
+    set: Vec<(String, String)>,
+    unset: Vec<String>,
+}
+
+impl MixEnvironment {
+    /// `Ok(true)`: consumed. `Ok(false)`: not one of ours. `Err`: a usage
+    /// error, in Nix's words.
+    pub fn flag(&mut self, a: &mut Argv, s: &str) -> Result<bool, String> {
+        match s {
+            "-i" | "--ignore-env" | "--ignore-environment" => self.ignore = true,
+            "-k" | "--keep" | "--keep-env-var" => self.keep.push(a.value(s)?),
+            "-u" | "--unset" | "--unset-env-var" => {
+                let name = a.value(s)?;
+                if self.set.iter().any(|(n, _)| *n == name) {
+                    return Err(format!(
+                        "Cannot unset environment variable '{name}' that is set with '--set-env-var'"
+                    ));
+                }
+                self.unset.push(name);
+            }
+            "-s" | "--set-env-var" => {
+                let name = a.value(s)?;
+                let value = a.value(s)?;
+                if self.unset.contains(&name) {
+                    return Err(format!(
+                        "Cannot set environment variable '{name}' that is unset with '--unset-env-var'"
+                    ));
+                }
+                if self.set.iter().any(|(n, _)| *n == name) {
+                    return Err(format!(
+                        "Duplicate definition of environment variable '{name}' with '--set-env-var' is ambiguous"
+                    ));
+                }
+                self.set.push((name, value));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The checks `setEnviron` makes before it changes anything.
+    pub fn check(&self) -> Result<(), String> {
+        if self.ignore && !self.unset.is_empty() {
+            return Err("--unset-env-var does not make sense with --ignore-env".into());
+        }
+        if !self.ignore && !self.keep.is_empty() {
+            return Err("--keep-env-var does not make sense without --ignore-env".into());
+        }
+        Ok(())
+    }
+
+    /// `setEnviron` on `env`: `--ignore-env` first, then the variables that
+    /// are set, then those that are unset.
+    pub fn apply(&self, mut env: BTreeMap<OsString, OsString>) -> BTreeMap<OsString, OsString> {
+        if self.ignore {
+            env.retain(|k, _| self.keep.iter().any(|n| OsStr::new(n) == k));
+        }
+        for (n, v) in &self.set {
+            env.insert(n.into(), v.into());
+        }
+        for n in &self.unset {
+            env.remove(OsStr::new(n));
+        }
+        env
     }
 }
 

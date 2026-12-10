@@ -54,8 +54,8 @@ Print {\"attrPaths\", \"roots\"}: the attribute paths that were tried, and
 one object per derivation root with \"drv\", \"output\" and \"attr\".
 
   --prefixes WHICH      the attribute paths a flake fragment is tried at:
-                        package (the default), dev-shell, package-set, or
-                        none for the fragment itself
+                        package (the default), dev-shell, package-set, app,
+                        or none for the fragment itself
   --want first|all      stop at the first path that is there, or take all
   --walk HOW            how a value becomes roots: context (the default, the
                         derivations its string context and drvPath name),
@@ -150,7 +150,7 @@ fn resolve(argv: &[String]) -> i32 {
                 "none" => None,
                 _ => Some(Prefixes::parse(&v).unwrap_or_else(|| {
                     arg_error(format!(
-                        "--prefixes wants none, package, dev-shell or package-set, got '{v}'"
+                        "--prefixes wants none, package, dev-shell, package-set or app, got '{v}'"
                     ))
                 })),
             };

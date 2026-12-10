@@ -120,12 +120,16 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
         Outcome::Ok(r) => r,
     };
     let Resolved { app, plan } = r;
-    match realise(&app, *plan, &transport, &options) {
-        Ok(0) => {
+    let roots = [Root {
+        drv: app.drv.clone(),
+        output: app.output.clone(),
+    }];
+    match realise(&roots, *plan, &transport, &options, true) {
+        Ok(Some(_)) => {
             keep(link.as_deref(), &app.out_path);
             exec(&app.program, &f.args, &fr.dir)
         }
-        Ok(code) => code,
+        Ok(None) => 1,
         Err(e) => e.report(),
     }
 }
@@ -201,30 +205,30 @@ fn resolve(ev: &mut Evaluator, fr: &FlakeRef, attr: &str) -> error::Result<Resol
     })
 }
 
-/// Builds the formatter and brings its closure to the local store, because the
-/// formatter runs here whatever the builder is (docs/reference/classic.md).
-/// `keep` roots what this leaves behind.
-fn realise(
-    app: &installable::App,
+/// Builds `roots` and brings their closures to the local store, because the
+/// program runs here whatever the builder is (docs/reference/classic.md).
+/// The answer is one output path per root, or `None` for a build that failed
+/// and reported itself. Nothing roots what this leaves behind.
+pub(super) fn realise(
+    roots: &[Root],
     plan: Plan,
     transport: &Transport,
     options: &Options,
-) -> error::Result<i32> {
-    let roots = vec![Root {
-        drv: app.drv.clone(),
-        output: app.output.clone(),
-    }];
+    quiet: bool,
+) -> error::Result<Option<Vec<String>>> {
     let style = Style {
-        quiet: true,
+        quiet,
         ..Style::detect()
     };
     let mut d = Dispatch::open(transport, options, plan, Provenance::off(), style)?;
-    d.realise(&roots, &|p| p.name().to_string())?;
+    let built = d.realise(roots, &|p| p.name().to_string())?;
     if d.d.exit != 0 {
-        return Ok(1);
+        return Ok(None);
     }
-    d.d.out_links(&[(app.out_path.clone(), None)])?;
-    Ok(0)
+    let paths = built.paths(roots)?;
+    let here: Vec<_> = paths.iter().map(|p| (p.clone(), None)).collect();
+    d.d.out_links(&here)?;
+    Ok(Some(paths))
 }
 
 /// formatter.cc: the program with the user's arguments after it, `PRJ_ROOT`

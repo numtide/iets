@@ -1058,7 +1058,7 @@ fn unknown_derivation(parent: &Hash, output: &str) -> Hash {
     hash_bytes(HashAlgo::Sha256, clear.as_bytes())
 }
 
-fn downstream_placeholder(drv_path: &StorePath, drv_name: &str, output: &str) -> String {
+pub(crate) fn downstream_placeholder(drv_path: &StorePath, drv_name: &str, output: &str) -> String {
     render_placeholder(&unknown_ca_output(drv_path, drv_name, output))
 }
 

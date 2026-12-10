@@ -16,6 +16,7 @@ use crate::eval::{self, Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::jobs;
 use crate::lint::Finding;
 use crate::runtime::{AttrsObj, Cell, Kind, ListObj, Value, Word};
+use crate::store::path::StorePath;
 use crate::syntax::symbol::FxHashSet;
 
 pub const MIN_FANOUT: usize = 4;
@@ -381,6 +382,7 @@ fn park(ev: &mut Evaluator, key: u64, mark: usize) {
             }
             Effect::Lint(finding) => Effect::Lint(finding),
             Effect::Read(child) => Effect::Read(child),
+            Effect::Made(p) => Effect::Made(p),
         })
         .collect();
     ev.session()
@@ -450,11 +452,22 @@ pub(crate) type Deferred = Box<dyn FnOnce(&mut Evaluator) + Send>;
 
 /// One step of a thunk's effects, in the order its evaluation made it. A
 /// `Read` is the value of another speculated thunk with effects: those run
-/// there, unless an earlier demand already ran them.
+/// there, unless an earlier demand already ran them. `Made` is a `.drv` the
+/// thunk made, which becomes the program's (`made`).
 enum Effect<F> {
     Run(F),
     Lint(Box<Finding>),
     Read(u64),
+    Made(StorePath),
+}
+
+/// A helper made `.drv` `p` speculatively. It becomes the program's when the
+/// demand path takes the value of the thunk this fiber is forcing. Outside
+/// a thunk it stays speculative until the demand path makes it too.
+pub(crate) fn made(ev: &mut Evaluator, p: StorePath) {
+    if ev.par.frames != 0 {
+        ev.par.fx.0.push(Effect::Made(p));
+    }
 }
 
 /// The effects of the thunks a helper is forcing (`Ctx::fx`). A clone is a
@@ -518,6 +531,7 @@ pub(crate) fn release(ev: &mut Evaluator, cell: &Cell) {
                     stack.push((k, fx.into_iter().enumerate()));
                 }
             }
+            Some((_, Effect::Made(p))) => ev.drv.taken(&p),
             None => {
                 stack.pop();
             }
@@ -1083,6 +1097,8 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     use std::{fs, sync::Arc};
 
+    use std::str;
+
     use super::*;
     #[cfg(not(target_os = "wasi"))]
     use crate::eval::EvalConfig;
@@ -1294,6 +1310,157 @@ mod tests {
         })
         .unwrap();
         assert_eq!(valid, [true; 3]);
+    }
+
+    #[test]
+    fn generated_drv_visibility_follows_demand_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        let producer = format!(
+            r#"(derivation {{ name = "visibility"; builder = "/bin/sh";
+                     system = "x86_64-linux"; nonce = "{name}"; }}).drvPath"#
+        );
+        let mut other = Evaluator::new();
+        let value = other.eval_string(&producer, b"/").unwrap();
+        let path = other
+            .force_string(value, Pos::NONE, "drvPath")
+            .unwrap()
+            .bytes;
+        let path = str::from_utf8(path).unwrap();
+        for producer_first in [false, true] {
+            let expr = format!(
+                r#"let consume = context: (derivation {{ name = "consumer"; system = "x86_64-linux";
+                    builder = "/bin/sh"; input = builtins.appendContext "a" {{ "{path}" = context; }};
+                }}).drvPath; probe = x: (builtins.tryEval (builtins.addErrorContext (throw "missing") x)).success;
+                in [ ({producer}) (builtins.pathExists "{path}") (probe (consume {{ allOutputs = true; }}))
+                     (probe (consume {{ outputs = [ "out" ]; }}))
+                     (probe (builtins.readFile (builtins.storePath "{path}"))) ]"#
+            );
+            // as uncached `iets eval`: the text is dropped and rendered again
+            let ev = eval::EvalConfig::new()
+                .pure(false)
+                .keep_aterm(false)
+                .keep_drv_source(true)
+                .build();
+            let observed = parallel::try_run(2, ev, move |ev| {
+                let list = ev.eval_string(&expr, b"/").unwrap();
+                let cells = list.as_list().unwrap().cells();
+                if producer_first {
+                    for i in 1..cells.len() {
+                        ahead(ev, i..i + 1, |i| &cells[i], None);
+                    }
+                    ev.force_cell(&cells[0]).unwrap();
+                } else {
+                    // the probes, as helpers, read nothing of the producer
+                    for i in 0..cells.len() {
+                        ahead(ev, i..i + 1, |i| &cells[i], None);
+                    }
+                }
+                cells[1..]
+                    .iter()
+                    .map(|cell| ev.force_cell(cell).unwrap() == Word::TRUE)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+            assert_eq!(observed, [producer_first; 4]);
+        }
+        // a read by path alone in the producer's helper does not see it: the
+        // demand path takes the probe as it is
+        let expr = format!(
+            r#"let probe = builtins.pathExists "{path}"; in [ probe (builtins.seq ({producer}) probe) ]"#
+        );
+        let ev = eval::EvalConfig::new()
+            .keep_aterm(false)
+            .keep_drv_source(true)
+            .build();
+        let first = parallel::try_run(2, ev, move |ev| {
+            let list = ev.eval_string(&expr, b"/").unwrap();
+            let cells = list.as_list().unwrap().cells();
+            ahead(ev, 1..2, |i| &cells[i], None);
+            ev.force_cell(&cells[0]).unwrap() == Word::TRUE
+        })
+        .unwrap();
+        assert!(!first);
+    }
+
+    #[test]
+    fn an_import_does_not_build_a_speculative_drv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        let producer = format!(
+            r#"derivation {{ name = "speculative-import"; builder = "/bin/sh";
+                 system = "x86_64-linux"; nonce = "{name}"; }}"#
+        );
+        let mut other = Evaluator::new();
+        let mut path = |attr: &str| {
+            let value = other
+                .eval_string(&format!("({producer}).{attr}"), b"/")
+                .unwrap();
+            let s = other.force_string(value, Pos::NONE, "path").unwrap();
+            str::from_utf8(s.bytes).unwrap().to_owned()
+        };
+        let (drv, out) = (path("drvPath"), path("outPath"));
+        let expr = format!(
+            r#"[ ({producer}).drvPath
+                 (import (builtins.appendContext "{out}" {{ "{drv}" = {{ outputs = [ "out" ]; }}; }})) ]"#
+        );
+        // the text is kept: only `load_drv` keeps the import from it
+        let ev = eval::EvalConfig::new().build();
+        let msg = parallel::try_run(2, ev, move |ev| {
+            let list = ev.eval_string(&expr, b"/").unwrap();
+            let cells = list.as_list().unwrap().cells();
+            ahead(ev, 0..1, |i| &cells[i], None);
+            match ev.force_cell(&cells[1]) {
+                Ok(_) => String::from("the import succeeded"),
+                Err(e) => e.msg,
+            }
+        })
+        .unwrap();
+        // the demand path has not made it: the store is asked, which lacks it
+        assert!(msg.contains("cannot read derivation"), "{msg}");
+    }
+
+    /// The demand path takes a derivation a helper made: the input the
+    /// helper made for it is the program's too, as a closure of the root
+    /// assumes. Read by its path alone, it is there.
+    #[test]
+    fn taking_a_derivation_makes_its_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        let drvs = format!(
+            r#"let e = derivation {{ name = "input"; builder = "/bin/sh";
+                     system = "x86_64-linux"; nonce = "{name}"; }};
+                in derivation {{ name = "root"; builder = "/bin/sh";
+                     system = "x86_64-linux"; dep = e; }}"#
+        );
+        let mut other = Evaluator::new();
+        let mut path = |attr: &str| {
+            let value = other
+                .eval_string(&format!("({drvs}).{attr}"), b"/")
+                .unwrap();
+            let s = other.force_string(value, Pos::NONE, "path").unwrap();
+            str::from_utf8(s.bytes).unwrap().to_owned()
+        };
+        let (input, root) = (path("dep.drvPath"), path("drvPath"));
+        let expr = format!(
+            r#"[ ({drvs}).drvPath (builtins.pathExists "{input}")
+                 (builtins.isString (derivation {{ name = "consumer"; builder = "/bin/sh";
+                   system = "x86_64-linux";
+                   input = builtins.appendContext "a" {{ "{root}" = {{ allOutputs = true; }}; }};
+                 }}).drvPath) ]"#
+        );
+        let observed = parallel::try_run(2, eval::EvalConfig::new().build(), move |ev| {
+            let list = ev.eval_string(&expr, b"/").unwrap();
+            let cells = list.as_list().unwrap().cells();
+            ahead(ev, 0..1, |i| &cells[i], None);
+            ev.force_cell(&cells[0]).unwrap();
+            cells[1..]
+                .iter()
+                .map(|cell| ev.force_cell(cell).unwrap() == Word::TRUE)
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+        assert_eq!(observed, [true; 2]);
     }
 
     #[test]

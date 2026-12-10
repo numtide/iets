@@ -136,6 +136,12 @@ Uncached `iets eval` keeps each derivation's attributes instead, also with
 import sends it to the builder or the program reads a `.drv` it made by its
 path.
 
+A derivation a helper made speculatively counts as not made until the
+demand path takes the value it was made for, so no read sees it sooner than
+the sequential run would. Before that, a helper sees it only through the
+`drvPath` and output strings `derivationStrict` returned: holding one means
+it already read that value.
+
 ## Memory
 
 There is one bump arena per worker and nothing is ever freed. Every object

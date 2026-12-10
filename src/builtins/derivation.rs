@@ -9,7 +9,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::{mem, str};
+use std::{cmp, hash, mem, str};
 
 use indexmap::{IndexMap, map::Entry};
 
@@ -20,7 +20,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel::shared::SharedMap;
 use crate::print::{json_escape_str, lexicographic_order, print_json};
-use crate::runtime::{AttrsObj, Ctx, Word, split_built};
+use crate::runtime::{AttrsObj, Ctx, Word, dedup_ctx, split_built};
 use crate::store::drv::{
     Derivation, DerivationOutput, DrvError, DrvHashCache, InputNode, finalize_with_inputs,
     hash_derivation_modulo, hash_derivation_modulo_with, load_derivation_from_store,
@@ -116,11 +116,19 @@ pub struct DrvState {
     keep_source: bool,
     syms: Option<DrvSyms>,
     imported_drv_fn: Option<Word>,
+    /// The derivations helpers made speculatively whose value the demand path
+    /// has not taken yet (`seen`).
+    speculative: SharedMap<StorePath, ()>,
 }
 
 impl DrvState {
     pub(crate) fn aterm(&self, path: &StorePath) -> Option<Arc<Vec<u8>>> {
         self.drvs.lock().get(path)?.aterm.clone()
+    }
+
+    /// The demand path took the value `p` was made for (`force::made`).
+    pub(crate) fn taken(&self, p: &StorePath) {
+        self.speculative.lock().remove(p);
     }
 
     /// Read this evaluator's ATerm when retained, otherwise use the caller's store reader.
@@ -151,10 +159,17 @@ impl DrvState {
 
     /// Refresh generated metadata while keeping any site already named by the walk,
     /// and a text an import rendered: another fiber can make the derivation again.
-    fn record_created(&self, path: StorePath, mut info: DrvInfo) {
-        self.drvs
-            .lock()
-            .entry(path)
+    /// A helper's derivation stays speculative until demanded, unless it was
+    /// already the program's.
+    fn record_created(&self, path: StorePath, mut info: DrvInfo, speculative: bool) {
+        let mut drvs = self.drvs.lock();
+        let mut tagged = self.speculative.lock();
+        if !speculative {
+            tagged.remove(&path);
+        } else if !drvs.contains_key(&path) || tagged.contains_key(&path) {
+            tagged.insert(path.clone(), ());
+        }
+        drvs.entry(path)
             .and_modify(|old| {
                 if old.attr.is_some() {
                     info.attr = old.attr.take();
@@ -184,8 +199,75 @@ impl DrvState {
             keep_source,
             syms: None,
             imported_drv_fn: None,
+            speculative: Default::default(),
         }
     }
+}
+
+/// Whether `derivation_strict` gave a `Ctx::DrvDeep` or `Ctx::Built`. Only
+/// this module makes one that did, so a value holding it read the value of
+/// the thunk that made the `.drv` (`seen`). Equal to any other, so contexts
+/// compare, sort and print as before; `Arena::intern_ctx` keys on it.
+/// ```compile_fail,E0423
+/// let made = iets::builtins::derivation::Made(true);
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Made(bool);
+
+impl Made {
+    /// Whether both say the same, which `==` does not ask.
+    pub(crate) fn same(self, other: Made) -> bool {
+        self.0 == other.0
+    }
+
+    /// For two equal elements merged into one: it holds what either held.
+    pub(crate) fn or(self, other: Made) -> Made {
+        Made(self.0 || other.0)
+    }
+}
+
+impl PartialEq for Made {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Made {}
+
+impl PartialOrd for Made {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Made {
+    fn cmp(&self, _: &Self) -> cmp::Ordering {
+        cmp::Ordering::Equal
+    }
+}
+
+impl hash::Hash for Made {
+    fn hash<H: hash::Hasher>(&self, _: &mut H) {}
+}
+
+/// Whether the fiber `ev` runs may see `p`, an entry of `DrvState::drvs`, as
+/// made, named by an element that says `made`. A `.drv` a helper made
+/// speculatively is the program's once the demand path takes the value it was
+/// made for (`force::release`). Before, only `made` shows it: its holder read
+/// that value, so the demand path replays the making before it gets the holder.
+/// Asked after the entry is read: `record_created` tags it in the same lock.
+pub(crate) fn seen(ev: &Evaluator, p: &StorePath, made: Made) -> bool {
+    made.0 || !ev.par.on || !ev.drv.speculative.lock().contains_key(p)
+}
+
+/// Before this fiber loads or realises `.drv` `p`: whether it may use what
+/// this evaluation made of it. When not, it treats `p` as not made yet and
+/// asks the store, which gives a helper the demand path's answer or an error
+/// no `tryEval` keeps (`addErrorContext` retries a helper that would turn
+/// one into a throw).
+pub(crate) fn usable(ev: &Evaluator, p: &StorePath, made: Made) -> bool {
+    let known = ev.drv.drvs.lock().contains_key(p);
+    known && seen(ev, p, made)
 }
 
 #[derive(Clone, Copy)]
@@ -248,17 +330,18 @@ fn parse_store_path(p: &[u8], pos: Pos) -> EvalResult<StorePath> {
 /// With other fibers about, the hashes of `drv`'s inputs, copied out of
 /// the shared cache under its lock so the hashing runs without it: one lock
 /// held across the hashing serialized every helper making a derivation.
-/// `None` in a sequential run, which hashes under the lock.
-fn input_hashes(ev: &Evaluator, drv: &Derivation) -> Option<(DrvHashCache, usize)> {
+/// `None` in a sequential run, which hashes under the lock. A `hidden` input
+/// is left to the store, as one not made yet (`usable`).
+fn input_hashes(
+    ev: &Evaluator,
+    drv: &Derivation,
+    hidden: &[StorePath],
+) -> Option<(DrvHashCache, usize)> {
     if !ev.par.on {
         return None;
     }
-    let local = ev
-        .drv
-        .hash_cache
-        .lock()
-        .unwrap()
-        .subset(drv.input_drvs.keys());
+    let inputs = drv.input_drvs.keys().filter(|p| !hidden.contains(p));
+    let local = ev.drv.hash_cache.lock().unwrap().subset(inputs);
     let known = local.len();
     Some((local, known))
 }
@@ -722,22 +805,29 @@ fn derivation_strict_internal(
     }
 
     context.sort();
-    context.dedup();
+    dedup_ctx(&mut context);
     // one bulk build of the set instead of an insert per path
     let mut srcs = Vec::new();
+    // the inputs this fiber may not see made yet, left to the store
+    let mut hidden = Vec::new();
     for c in &context {
         match c {
             Ctx::Impure(_) => {}
             Ctx::Opaque(p) => srcs.push(parse_store_path(p, pos)?),
-            Ctx::Built { drv: d, output } => {
+            Ctx::Built {
+                drv: d,
+                output,
+                made,
+            } => {
                 // derived-path-map.hh:DerivedPathMap::ensureSlot: one child per
                 // layer, from the `.drv` at the bottom outwards, and the output
                 // is taken of the node the last layer reaches
                 let (layers, root) = split_built(d);
-                let mut node = drv
-                    .input_drvs
-                    .entry(parse_store_path(root, pos)?)
-                    .or_default();
+                let root = parse_store_path(root, pos)?;
+                if !seen(ev, &root, *made) {
+                    hidden.push(root.clone());
+                }
+                let mut node = drv.input_drvs.entry(root).or_default();
                 for name in layers.iter().rev() {
                     node = node
                         .children
@@ -746,9 +836,12 @@ fn derivation_strict_internal(
                 }
                 node.outputs.insert(utf8(output, pos)?.to_owned());
             }
-            Ctx::DrvDeep(d) => {
+            Ctx::DrvDeep(d, made) => {
                 let d = parse_store_path(d, pos)?;
-                for (j, outputs) in drv_closure(ev, d, pos)? {
+                if !seen(ev, &d, *made) {
+                    hidden.push(d.clone());
+                }
+                for (j, outputs) in drv_closure(ev, d, pos, *made)? {
                     if let Some(outputs) = outputs {
                         drv.input_drvs.insert(j.clone(), InputNode::of(outputs));
                     }
@@ -860,7 +953,7 @@ fn derivation_strict_internal(
             drv.env_set(o, Vec::new());
             drv.outputs.insert(o.clone(), DerivationOutput::Deferred);
         }
-        modulo = match input_hashes(ev, &drv) {
+        modulo = match input_hashes(ev, &drv, &hidden) {
             None => finalize_with_inputs(
                 &mut drv,
                 &mut ev.drv.hash_cache.lock().unwrap(),
@@ -908,7 +1001,7 @@ fn derivation_strict_internal(
         None if drv.is_fixed() => {
             hash_derivation_modulo(&drv, false, &mut DrvHashCache::default(), &mut loader)
         }
-        None => match input_hashes(ev, &drv) {
+        None => match input_hashes(ev, &drv, &hidden) {
             None => hash_derivation_modulo(
                 &drv,
                 false,
@@ -923,11 +1016,6 @@ fn derivation_strict_internal(
         },
     }
     .map_err(|e| drv_err(e, pos))?;
-    ev.drv
-        .hash_cache
-        .lock()
-        .unwrap()
-        .insert(drv_path.clone(), h);
     ev.drv.nr_derivations += 1;
 
     // not held back like a warning: the value this derivation is part of
@@ -968,6 +1056,7 @@ fn derivation_strict_internal(
     } else {
         None
     };
+    let speculative = !ev.par.is_main;
     let source = (keeps_source && !produces_drv).then(|| {
         Arc::new(Source {
             attrs,
@@ -986,9 +1075,20 @@ fn derivation_strict_internal(
             attr: None,
             source,
         },
+        speculative,
     );
+    // after the entry, so a fiber that finds the hash finds the tag too
+    ev.drv
+        .hash_cache
+        .lock()
+        .unwrap()
+        .insert(drv_path.clone(), h);
+    if speculative {
+        parallel::force::made(ev, drv_path.clone());
+    }
 
-    let (dp, drv_path_bytes) = drv_path_string(ev, drv_path.to_full_string().as_bytes());
+    let made = Made(true);
+    let (dp, drv_bytes) = drv_path_string(ev, drv_path.to_full_string().as_bytes(), made);
     if ev.drv.keep_site {
         ev.session().jobs.record_drv_site(dp, site);
     }
@@ -998,16 +1098,16 @@ fn derivation_strict_internal(
         entries.push((
             ev.sym(name.as_bytes()),
             Pos::NONE,
-            output_string(ev, &drv_path, drv_path_bytes, drv_name, name, out, pos)?,
+            output_string(ev, &drv_path, (drv_bytes, made), drv_name, name, out, pos)?,
         ));
     }
     ev.mk_attrs(&mut entries, pos)
 }
 
 /// Intern the path once for the string and the contexts we construct.
-fn drv_path_string(ev: &mut Evaluator, path: &[u8]) -> (Word, &'static [u8]) {
+fn drv_path_string(ev: &mut Evaluator, path: &[u8], made: Made) -> (Word, &'static [u8]) {
     let bytes = ev.arena.intern_bytes(path).bytes;
-    let ctx = ev.arena.intern_ctx(&[Ctx::DrvDeep(bytes)]);
+    let ctx = ev.arena.intern_ctx(&[Ctx::DrvDeep(bytes, made)]);
     (ev.arena.mk_string_static(bytes, ctx), bytes)
 }
 
@@ -1017,7 +1117,7 @@ fn drv_path_string(ev: &mut Evaluator, path: &[u8]) -> (Word, &'static [u8]) {
 fn output_string(
     ev: &mut Evaluator,
     drv_path: &StorePath,
-    drv_path_bytes: &'static [u8],
+    (drv, made): (&'static [u8], Made),
     drv_name: &str,
     output: &str,
     out: &DerivationOutput,
@@ -1028,13 +1128,9 @@ fn output_string(
         None => downstream_placeholder(drv_path, drv_name, output),
     };
     let output = ev.arena.alloc_bytes(output.as_bytes());
-    Ok(ev.arena.mk_string_ctx(
-        s.as_bytes(),
-        &[Ctx::Built {
-            drv: drv_path_bytes,
-            output,
-        }],
-    ))
+    Ok(ev
+        .arena
+        .mk_string_ctx(s.as_bytes(), &[Ctx::Built { drv, output, made }]))
 }
 
 /// Mirrors downstream-placeholder.cc:DownstreamPlaceholder::unknownCaOutput.
@@ -1129,9 +1225,10 @@ fn output_of(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         ));
     };
     // the derivation the result's output comes from, as a `Ctx::Built.drv`
+    let made = elem.made();
     let (drv, expected) = match elem {
         Ctx::Opaque(p) => (*p, String::from_utf8_lossy(p).into_owned()),
-        Ctx::DrvDeep(_) => {
+        Ctx::DrvDeep(..) => {
             return Err(Error::boxed(
                 ErrorKind::Eval,
                 format!(
@@ -1140,7 +1237,7 @@ fn output_of(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
                 pos,
             ));
         }
-        Ctx::Built { drv, output } => {
+        Ctx::Built { drv, output, .. } => {
             let (layers, root) = split_built(drv);
             let root = parse_store_path(root, pos)?;
             let out = utf8(output, pos)?;
@@ -1168,7 +1265,7 @@ fn output_of(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     let output = ev.arena.alloc_bytes(name.as_bytes());
     Ok(ev
         .arena
-        .mk_string_ctx(rendered.as_bytes(), &[Ctx::Built { drv, output }]))
+        .mk_string_ctx(rendered.as_bytes(), &[Ctx::Built { drv, output, made }]))
 }
 
 /// `load_derivation_from_store` plus a `File` observation of the `.drv`.
@@ -1212,6 +1309,15 @@ pub fn materialize(ev: &mut Evaluator, root: &StorePath, pos: Pos) -> EvalResult
     Ok(())
 }
 
+/// Before a read of `.drv` path `p` by its path alone: the text of one this
+/// evaluation made may have been left to be rendered on demand.
+pub fn materialize_read(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<()> {
+    if !usable(ev, p, Made::default()) {
+        return Ok(());
+    }
+    materialize(ev, p, pos)
+}
+
 /// Gives `p` the ATerm its attrs render to, which must be its own.
 fn render_again(ev: &mut Evaluator, p: &StorePath, source: &Source, pos: Pos) -> EvalResult<()> {
     let name = Derivation::name_from_path(p).map_err(|e| drv_err(e, pos))?;
@@ -1228,16 +1334,26 @@ fn render_again(ev: &mut Evaluator, p: &StorePath, source: &Source, pos: Pos) ->
     Ok(())
 }
 
-/// The derivation as this evaluation wrote it, else from the store.
+/// The derivation as this evaluation wrote it when this fiber has `seen`
+/// it, else from the store.
 pub fn load_drv(ev: &Evaluator, p: &StorePath) -> Result<Derivation, DrvError> {
-    ev.drv
-        .read_derivation(p, |p| load_drv_traced(ev.trace(), p))
+    load_made(ev, p, Made::default())
+}
+
+/// `load_drv` of a `.drv` named by an element that says `made`.
+pub(crate) fn load_made(ev: &Evaluator, p: &StorePath, made: Made) -> Result<Derivation, DrvError> {
+    match ev.drv.aterm(p) {
+        Some(text) if seen(ev, p, made) => Derivation::parse(&text, Derivation::name_from_path(p)?),
+        _ => load_drv_traced(ev.trace(), p),
+    }
 }
 
 /// Output names and `.drv` references of `p`: from this evaluation's table,
-/// else parsed from `/nix/store`.
-fn drv_info(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<DrvInfo> {
-    if let Some(i) = ev.drv.drvs.get(p) {
+/// else parsed from `/nix/store`, named by an element that says `made`.
+fn drv_info(ev: &mut Evaluator, p: &StorePath, pos: Pos, made: Made) -> EvalResult<DrvInfo> {
+    if usable(ev, p, made)
+        && let Some(i) = ev.drv.drvs.get(p)
+    {
         return Ok(i);
     }
     let drv = load_drv_traced(ev.trace(), p).map_err(|e| drv_err(e, pos))?;
@@ -1263,16 +1379,19 @@ fn drv_closure(
     ev: &mut Evaluator,
     start: StorePath,
     pos: Pos,
+    made: Made,
 ) -> EvalResult<IndexMap<StorePath, Option<BTreeSet<String>>, FxBuild>> {
     let mut closure = IndexMap::default();
     let mut todo = vec![start];
     while let Some(p) = todo.pop() {
+        // what `start` reaches is made with it, or on disk with it
+        let made = Made(made.0 || !closure.is_empty());
         let Entry::Vacant(slot) = closure.entry(p) else {
             continue;
         };
         let p = slot.key();
         let outputs = if p.is_derivation() {
-            let info = drv_info(ev, p, pos)?;
+            let info = drv_info(ev, p, pos, made)?;
             todo.extend(info.references);
             Some(info.outputs)
         } else {
@@ -1315,14 +1434,16 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
         return Ok(None);
     }
     let drv = load_drv(ev, &sp).map_err(|e| drv_err(e, pos))?;
-    let (dp, path_bytes) = drv_path_string(ev, path);
+    // read, not made here: it gives no `Made`
+    let named = Made::default();
+    let (dp, path_bytes) = drv_path_string(ev, path, named);
     let mut entries = Vec::with_capacity(3 + drv.outputs.len());
     entries.push((ev.s.drv_path, Pos::NONE, dp));
     let name = ev.mk_string(drv.env_get("name").unwrap_or(b""));
     entries.push((ev.s.name, Pos::NONE, name));
     let mut names = Vec::with_capacity(drv.outputs.len());
     for (name, out) in &drv.outputs {
-        let w = output_string(ev, &sp, path_bytes, &drv.name, name, out, pos)?;
+        let w = output_string(ev, &sp, (path_bytes, named), &drv.name, name, out, pos)?;
         entries.push((ev.sym(name.as_bytes()), Pos::NONE, w));
         names.push(ev.mk_string(name.as_bytes()));
     }
@@ -1368,6 +1489,8 @@ in
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+
     use super::*;
 
     /// The reference values come from nix 2.35pre, `--extra-experimental-features
@@ -1411,10 +1534,10 @@ mod tests {
             attr: None,
             source: None,
         };
-        state.record_created(p.clone(), info(None));
+        state.record_created(p.clone(), info(None), false);
         assert_eq!(state.aterm(&p), None);
-        state.record_created(p.clone(), info(Some(b"Derive(...)")));
-        state.record_created(p.clone(), info(None));
+        state.record_created(p.clone(), info(Some(b"Derive(...)")), false);
+        state.record_created(p.clone(), info(None), false);
         assert_eq!(
             state.aterm(&p).as_deref().map(Vec::as_slice),
             Some(&b"Derive(...)"[..])
@@ -1430,5 +1553,42 @@ mod tests {
             downstream_placeholder(&p, "p.drv", "out"),
             hash_placeholder("out")
         );
+    }
+
+    /// Contexts equal but for `Made` are not shared: a forged element would
+    /// get the interned one of a made `.drv`, or the made one would lose it.
+    /// Each is shared with itself still.
+    #[test]
+    fn interning_keeps_made_apart_from_named() {
+        let d: &'static [u8] = b"/nix/store/y86qixskwxs9z8i9gbd9x06h3q0hy1ji-p.drv";
+        let ctx = |made| {
+            let made = Made(made);
+            let built = Ctx::Built {
+                drv: d,
+                output: b"out",
+                made,
+            };
+            [Ctx::DrvDeep(d, made), built]
+        };
+        for first in [true, false] {
+            let mut ev = Evaluator::new();
+            let one = ev.arena.intern_ctx(&ctx(first));
+            let two = ev.arena.intern_ctx(&ctx(!first));
+            assert!(two.iter().all(|c| c.made().same(Made(!first))));
+            assert!(!ptr::eq(one, two));
+            assert!(ptr::eq(two, ev.arena.intern_ctx(&ctx(!first))));
+        }
+    }
+
+    /// Merging equal elements keeps a `Made` either had.
+    #[test]
+    fn dedup_keeps_made() {
+        let d: &'static [u8] = b"/nix/store/y86qixskwxs9z8i9gbd9x06h3q0hy1ji-p.drv";
+        for first in [true, false] {
+            let mut v = vec![Ctx::DrvDeep(d, Made(first)), Ctx::DrvDeep(d, Made(!first))];
+            dedup_ctx(&mut v);
+            assert_eq!(v.len(), 1);
+            assert!(v[0].made().same(Made(true)));
+        }
     }
 }

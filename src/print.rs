@@ -376,8 +376,8 @@ fn show_short(ev: &Evaluator, w: Word, out: &mut String, depth: usize) {
 pub fn ctx_display(c: &Ctx) -> String {
     match c {
         Ctx::Opaque(p) => String::from_utf8_lossy(p).into_owned(),
-        Ctx::DrvDeep(d) => format!("={}", String::from_utf8_lossy(d)),
-        Ctx::Built { drv, output } => {
+        Ctx::DrvDeep(d, _) => format!("={}", String::from_utf8_lossy(d)),
+        Ctx::Built { drv, output, .. } => {
             format!(
                 "!{}!{}",
                 String::from_utf8_lossy(output),

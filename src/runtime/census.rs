@@ -268,11 +268,11 @@ impl Census {
                     key.push(1);
                     key.extend_from_slice(p);
                 }
-                Ctx::DrvDeep(p) => {
+                Ctx::DrvDeep(p, _) => {
                     key.push(2);
                     key.extend_from_slice(p);
                 }
-                Ctx::Built { drv, output } => {
+                Ctx::Built { drv, output, .. } => {
                     key.push(3);
                     key.extend_from_slice(drv);
                     key.push(0);

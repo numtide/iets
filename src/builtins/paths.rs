@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::{fs, io};
 
 use super::Registry;
-use super::derivation::{self, load_drv};
+use super::derivation::{self, Made};
 use super::store_hooks::{self, At, Follow};
 use super::{fetch, fetch_closure, fetch_git};
 use crate::build::outputs;
@@ -178,8 +178,8 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
     for c in &ctx {
         match c {
             Ctx::Impure(_) => {}
-            Ctx::Opaque(sp) | Ctx::DrvDeep(sp) => opaque.push(*sp),
-            Ctx::Built { drv, output } => built.push((*drv, *output)),
+            Ctx::Opaque(sp) | Ctx::DrvDeep(sp, _) => opaque.push(*sp),
+            Ctx::Built { drv, output, made } => built.push((*drv, *output, *made)),
         }
     }
     let realising = |mut e: Box<Error>| {
@@ -202,7 +202,7 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
     if let Some((Ok(d), _)) = to_store_path(&p)
         && d.is_derivation()
     {
-        derivation::materialize(ev, &d, pos)?;
+        derivation::materialize_read(ev, &d, pos)?;
     }
     realise_closure(ev, &p, pos)?;
     Ok(p)
@@ -227,7 +227,7 @@ fn realise_opaque(ev: &mut Evaluator, sp: &[u8], pos: Pos) -> EvalResult<()> {
     let Ok(Ok(d)) = from_utf8(sp).map(StorePath::parse) else {
         bail!(ErrorKind::Eval, pos, "path '{}' is not valid", lossy(sp));
     };
-    if !ev.drv.drvs.lock().contains_key(&d) {
+    if !derivation::usable(ev, &d, Made::default()) {
         bail!(ErrorKind::Eval, pos, "path '{}' is not valid", lossy(sp));
     }
     // its text may have been left to be rendered on demand
@@ -382,9 +382,10 @@ fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
 /// primops.cc:realiseContext: builds the outputs in a path's context, in one
 /// request. Only the demand path waits. A certain helper posts the builds
 /// and gives up its cell (`parallel::await_build`).
-fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> EvalResult<()> {
+fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8], Made)], pos: Pos) -> EvalResult<()> {
     let (allow, trace) = config::import_from_derivation(ev.session());
-    let shown = |(drv, output): &(&[u8], &[u8])| format!("{}^{}", lossy(drv), lossy(output));
+    let shown =
+        |(drv, output, _): &(&[u8], &[u8], Made)| format!("{}^{}", lossy(drv), lossy(output));
     if !allow || (trace && !ev.realise.builds()) {
         // a command that does not build leaves both settings to the real nix
         let kind = match ev.realise.builds() {
@@ -402,14 +403,16 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
         bail!(kind, pos, "{}", setting.replace("{}", &shown(&built[0])));
     }
     // the upload and `static_output` read the ATerms of the closure
-    for (drv, _) in built {
-        if let Ok(Ok(d)) = from_utf8(drv).map(StorePath::parse) {
+    for (drv, _, made) in built {
+        if let Ok(Ok(d)) = from_utf8(drv).map(StorePath::parse)
+            && derivation::usable(ev, &d, *made)
+        {
             derivation::materialize(ev, &d, pos)?;
         }
     }
     let mut wanted = Vec::with_capacity(built.len());
     for b in built {
-        match static_output(ev, b.0, b.1) {
+        match static_output(ev, b) {
             Some(Ok(w)) => wanted.push(w),
             Some(Err(e)) => bail!(
                 ErrorKind::Unsupported,
@@ -519,15 +522,14 @@ fn add_realised(ev: &Evaluator, out: StorePath) {
 /// build. `Err` when the derivation cannot be read.
 fn static_output(
     ev: &Evaluator,
-    drv: &[u8],
-    output: &[u8],
+    &(drv, output, made): &(&[u8], &[u8], Made),
 ) -> Option<Result<(StorePath, StorePath), DrvError>> {
     let drv = from_utf8(drv).ok()?;
     if drv.contains('!') {
         return None;
     }
     let path = StorePath::parse(drv).ok()?;
-    let parsed = match load_drv(ev, &path) {
+    let parsed = match derivation::load_made(ev, &path, made) {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
@@ -1214,9 +1216,9 @@ fn ctx_internal(c: &Ctx) -> String {
     let base = |p: &[u8]| lossy(base_name(p)).into_owned();
     match c {
         Ctx::Opaque(p) => base(p),
-        Ctx::DrvDeep(d) => format!("={}", base(d)),
+        Ctx::DrvDeep(d, _) => format!("={}", base(d)),
         // value/context.cc: one `<output>!` per layer, then the `.drv`'s name
-        Ctx::Built { drv, output } => {
+        Ctx::Built { drv, output, .. } => {
             let (layers, root) = runtime::split_built(drv);
             let mut s = format!("!{}!", lossy(output));
             for l in layers {

@@ -370,7 +370,7 @@ fn unsafe_discard_output_dependency(
     let ctx: Vec<Ctx> = ctx0
         .iter()
         .map(|c| match c {
-            Ctx::DrvDeep(d) => Ctx::Opaque(d),
+            Ctx::DrvDeep(d, _) => Ctx::Opaque(d),
             other => *other,
         })
         .collect();

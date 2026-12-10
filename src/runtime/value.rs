@@ -9,10 +9,12 @@ use super::word::{
     Cell, FORCED_BITS, Obj, TAG_IMM, TAG_INT, TAG_LAMBDA, TAG_THUNK, TAG_THUNK_APP, TAG_THUNK_APP2,
     TAG_THUNK_MAP, Word,
 };
+use crate::builtins::derivation::Made;
 use crate::compile::ir::{Ir, LambdaIr};
 use crate::eval::{self, Evaluator, Pos};
 use crate::store::path::strip_store_dir;
 use crate::syntax::symbol::{self, Sym};
+use std::hash::BuildHasher;
 #[cfg(feature = "stats2")]
 use std::sync::atomic::{AtomicPtr, AtomicU8};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -98,13 +100,15 @@ pub struct FloatObj {
 }
 
 /// String context element. Ordered so contexts can be kept as sorted,
-/// deduplicated slices and merged linearly.
+/// deduplicated slices and merged linearly. `==` ignores `Made`: elements
+/// that differ only in it are merged (`dedup_ctx`), print the same and sort
+/// together; only `Arena::intern_ctx` tells them apart.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Ctx {
     /// A store path referenced as-is.
     Opaque(&'static [u8]),
     /// `=drv`: the whole derivation closure.
-    DrvDeep(&'static [u8]),
+    DrvDeep(&'static [u8], Made),
     /// `!out!drv`: one output of a derivation. `drv` is the derivation that
     /// output comes from, written as value/context.cc writes it: the `.drv`
     /// path, or one `<output>!` per layer of dynamic derivation above it, so
@@ -113,6 +117,7 @@ pub enum Ctx {
     Built {
         drv: &'static [u8],
         output: &'static [u8],
+        made: Made,
     },
     /// A mark Nix does not have. Invisible to `getContext` and
     /// `hasContext`, never in an ATerm; the lints on derivation attributes
@@ -180,6 +185,14 @@ impl Ctx {
     #[inline]
     pub(crate) fn is_store(&self) -> bool {
         !matches!(self, Ctx::Impure(_))
+    }
+
+    /// Whether `derivation_strict` gave this element.
+    pub(crate) fn made(&self) -> Made {
+        match self {
+            Ctx::DrvDeep(_, made) | Ctx::Built { made, .. } => *made,
+            Ctx::Opaque(_) | Ctx::Impure(_) => Made::default(),
+        }
     }
 }
 
@@ -1208,12 +1221,17 @@ impl Arena {
         if ctx.is_empty() {
             return &[];
         }
-        if let Some(&c) = self.ctxs.get(ctx) {
+        // keyed on `Made` too, which `==` and the hash ignore
+        let hash = |c: &[Ctx]| symbol::FxBuild::default().hash_one(c);
+        let same = |c: &&'static [Ctx]| {
+            *c == ctx && c.iter().zip(ctx).all(|(a, b)| a.made().same(b.made()))
+        };
+        if let Some(&c) = self.ctxs.find(hash(ctx), same) {
             return c;
         }
         self.stats.note(Stat::Ctx, size_of_val(ctx));
         let c: &'static [Ctx] = self.alloc_slice(ctx);
-        self.ctxs.insert(c);
+        self.ctxs.insert_unique(hash(c), c, |c| hash(c));
         c
     }
 
@@ -1628,8 +1646,22 @@ pub(crate) fn ctx_to_arena(arena: &mut Arena, mut v: Vec<Ctx>) -> &'static [Ctx]
         return &[];
     }
     v.sort();
-    v.dedup();
+    dedup_ctx(&mut v);
     arena.intern_ctx(&v)
+}
+
+/// `dedup` of a sorted context that keeps the `Made` of any element it merges.
+pub(crate) fn dedup_ctx(v: &mut Vec<Ctx>) {
+    v.dedup_by(|later, kept| {
+        if later != kept {
+            return false;
+        }
+        let made = kept.made().or(later.made());
+        if let Ctx::DrvDeep(_, m) | Ctx::Built { made: m, .. } = kept {
+            *m = made;
+        }
+        true
+    });
 }
 
 impl AttrsObj {

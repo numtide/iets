@@ -320,6 +320,35 @@ fn find_file_resolves_relative_entries_and_clamps_the_suffix(work: Work) {
 }
 
 #[rstest]
+fn search_path_skips_a_file_git_does_not_track(work: Work) {
+    let repo = work.s("first");
+    work.write("first/kept", "kept");
+    work.write("first/member", "untracked");
+    let fallback = work.write("fallback/member", "same");
+    for args in [["init", "-q"], ["add", "kept"]] {
+        let o = Command::new("git")
+            .args(["-C", repo.as_str()])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+    }
+    // Nix reads the tracked copy, which has no `member`, so the next entry wins.
+    let expr = format!(
+        r#"toString (builtins.findFile [
+          {{ prefix = "p"; path = (builtins.fetchTree {{ type = "git"; url = "file://{repo}"; }}).outPath; }}
+          {{ prefix = "p"; path = "{}"; }}
+        ] "p/member")"#,
+        work.s("fallback")
+    );
+    let r = work.eval(&["--raw", "-E", &expr]);
+    let want = fs::canonicalize(fallback).unwrap().display().to_string();
+    assert_eq!((r.rc, r.out), (0, want));
+}
+
+#[rstest]
 fn explicit_arguments_apply_to_each_final_selection(work: Work) {
     let root = ["--arg", "x", "7", "-E", "{x}: x"];
     let empty = ["--arg", "x", "7", "-E", "{x}: x", "-A", ""];

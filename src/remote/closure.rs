@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,7 +12,7 @@ use std::thread;
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::error::{Error, Result};
-use crate::fetch::http::{self, Limits};
+use crate::fetch::http::{self, Limits, Url};
 use crate::remote::plan::Object;
 use crate::session::{self, Session};
 use crate::source::nix_conf;
@@ -236,6 +236,22 @@ pub fn send<C>(
     }
 }
 
+/// The NAR that `reference`, the narinfo's `URL`, names under `store`. Only
+/// a local cache may name a local file.
+fn get_nar(store: &Url, reference: &str, limits: Limits, sink: &mut dyn Write) -> Result<u64> {
+    let url = store.join_below(reference).map_err(|why| {
+        Error::Store(format!(
+            "cannot resolve the NAR URL '{}': {why}",
+            http::shown(reference)
+        ))
+    })?;
+    if store.scheme() == "file" {
+        http::get_or_read(url.for_request(), &[], limits, false, sink)
+    } else {
+        http::get(url.for_request(), &[], limits, false, sink)
+    }
+}
+
 /// `f`'s NAR as the cache sends it, decompressed, into `use_`.
 fn streamed(
     f: &Fetched,
@@ -244,11 +260,10 @@ fn streamed(
 ) -> Result<u64> {
     let decode_error = |e| Error::io("cannot decode the fetched NAR", e);
     let method = http::Compression::nar_method(&f.info.compression).map_err(decode_error)?;
-    let url = f.store.below(&f.info.url);
     let (mut r, mut w) = io::pipe().map_err(|e| Error::io("cannot create a pipe", e))?;
     thread::scope(|scope| {
         let got = scope.spawn(session::bind(move || {
-            http::get_or_read(&url, &[], limits, false, &mut w)
+            get_nar(&f.store, &f.info.url, limits, &mut w)
         }));
         let used = method
             .reader(Box::new(&mut r))
@@ -336,9 +351,61 @@ fn download(paths: &[Arc<Fetched>]) -> Result<Vec<TempPath>> {
 }
 
 fn one(f: &Fetched, limits: Limits) -> Result<TempPath> {
-    let url = f.store.below(&f.info.url);
     let mut file =
         NamedTempFile::new().map_err(|e| Error::io("cannot create a temporary file", e))?;
-    http::get_or_read(&url, &[], limits, false, file.as_file_mut())?;
+    get_nar(&f.store, &f.info.url, limits, file.as_file_mut())?;
     Ok(file.into_temp_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    const LIMITS: Limits = Limits {
+        connect: None,
+        stall: None,
+        max_size: 100,
+    };
+
+    #[test]
+    fn an_absolute_nar_url_sends_its_resolved_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut headers = BufReader::new(&socket).lines().map_while(|line| line.ok());
+            let request = headers.next().unwrap();
+            for _ in headers.take_while(|line| !line.is_empty()) {}
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnar")
+                .unwrap();
+            request
+        });
+        let store = Url::parse("http://cache.example").unwrap();
+        let reference = format!("http://{addr}/archive/../payload.nar?key=value#unused");
+        let mut body = Vec::new();
+        get_nar(&store, &reference, LIMITS, &mut body).unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            "GET /payload.nar?key=value HTTP/1.1"
+        );
+        assert_eq!(body, b"nar");
+    }
+
+    /// A Windows path is not a `file:` URL path.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_local_cache_can_name_a_local_nar() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"nar bytes").unwrap();
+        let url = format!("file:{}", file.path().display());
+        let mut bytes = Vec::new();
+        let local = Url::parse("file:///cache").unwrap();
+        get_nar(&local, &url, LIMITS, &mut bytes).unwrap();
+        assert_eq!(bytes, b"nar bytes");
+        let remote = Url::parse("https://cache.example").unwrap();
+        assert!(get_nar(&remote, &url, LIMITS, &mut bytes).is_err());
+    }
 }

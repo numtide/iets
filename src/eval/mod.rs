@@ -1819,7 +1819,7 @@ impl Evaluator {
         let mut v: Vec<&'static Attr> = a.iter().collect();
         for e in &v {
             if self.interner.rank(e.sym).is_none() {
-                parallel::force::cancel_for_order(self)?;
+                parallel::force::cancel_for_order(self, e.sym)?;
                 self.interner.publish(e.sym);
             }
         }

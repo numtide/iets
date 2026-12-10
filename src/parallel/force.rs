@@ -134,6 +134,7 @@ pub unsafe fn init_ctx(ev: &mut Evaluator, slot: *mut Slot) {
         certain: s.is_main,
         pending: false,
         awaited: Vec::new(),
+        order_bail: None,
     };
     ev.interner.helper = !s.is_main;
     ev.call_depth = 0;
@@ -259,9 +260,15 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
         // starting again: the demand path evaluates it and reports. The
         // check is inside the loop so a waiter that the failure woke stops
         // instead of claiming the reset thunk.
-        if !ev.par.is_main && sched::any_failed() && slot_ref(ev).runtime().is_failed(key) {
-            ev.par.cancelled = true;
-            return Err(cancelled());
+        if !ev.par.is_main && sched::any_failed() {
+            let ranked = |name| ev.interner.rank(name).is_some();
+            if let Some(why) = slot_ref(ev).runtime().failed(key, ranked) {
+                if !ev.par.cancelled {
+                    ev.par.order_bail = why;
+                }
+                ev.par.cancelled = true;
+                return Err(cancelled());
+            }
         }
         match thunk::try_claim(cell, me, |st| w.thunk_unforced(st)) {
             Claim::Won(p) => break p,
@@ -341,7 +348,12 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 // A cell given up for a pending build is forced again once
                 // the build is done, so it is not marked.
                 let retried = ev.par.pending;
-                if e.kind != ErrorKind::Cancelled
+                if e.kind == ErrorKind::Cancelled
+                    && let Some(name) = ev.par.order_bail
+                {
+                    // it would bail again until the demand path ranks `name`
+                    rt.note_order_failed(key, name);
+                } else if e.kind != ErrorKind::Cancelled
                     || (rt.effect_bails.load(Ordering::Relaxed) != 0 && !retried)
                 {
                     rt.note_failed(key);
@@ -453,15 +465,19 @@ fn resume(ev: &mut Evaluator) -> bool {
     }
     ev.par.pending = false;
     ev.par.cancelled = false;
+    ev.par.order_bail = None;
     true
 }
 
-/// Retry a helper on demand before it depends on an order only the demand
-/// path knows yet. It runs no effect, so unlike `journal` it does not count:
-/// a later helper run can get further.
+/// Retry a helper on demand before it depends on the rank of `name`, which
+/// only the demand path knows yet. It runs no effect, so unlike `journal` it
+/// does not count: helpers skip the thunks it cancels until `name` is ranked.
 #[inline]
-pub(crate) fn cancel_for_order(ev: &mut Evaluator) -> EvalResult<()> {
+pub(crate) fn cancel_for_order(ev: &mut Evaluator, name: Sym) -> EvalResult<()> {
     if ev.par.on && !ev.par.is_main {
+        if !ev.par.cancelled {
+            ev.par.order_bail = Some(name);
+        }
         ev.par.cancelled = true;
         Err(cancelled())
     } else {
@@ -997,6 +1013,7 @@ fn ahead(
     let frames = mem::replace(&mut ev.par.frames, 0);
     let cancelled = ev.par.cancelled;
     let pending = ev.par.pending;
+    let order_bail = ev.par.order_bail.take();
     let mut seen = FxHashSet::default();
     for i in range {
         let go = range_step(ev, cell(i), true, &mut seen);
@@ -1021,6 +1038,7 @@ fn ahead(
     ev.par.frames = frames;
     ev.par.cancelled = cancelled;
     ev.par.pending = pending;
+    ev.par.order_bail = order_bail;
 }
 
 fn run_task(ev: &mut Evaluator, t: Task) {
@@ -1441,8 +1459,9 @@ mod tests {
         let seen = parallel::try_run(2, Evaluator::new(), |ev| {
             let rt = slot_ref(ev).runtime();
             let is_main = mem::replace(&mut ev.par.is_main, false);
-            let order = cancel_for_order(ev).is_err();
+            let order = cancel_for_order(ev, Sym(0)).is_err();
             ev.par.cancelled = false;
+            ev.par.order_bail = None;
             let after_order = rt.effect_bails.load(Ordering::Relaxed);
             let effect = journal(ev);
             ev.par.cancelled = false;
@@ -1621,5 +1640,31 @@ mod tests {
             assert!(set.get(sym).is_some());
         })
         .unwrap();
+    }
+
+    /// A thunk a helper gave up for an unranked name is left to the demand
+    /// path until the name is ranked, and helpers run it again after.
+    #[test]
+    fn a_name_ranked_later_lets_helpers_run_what_waited_for_it() {
+        let (marked, ran) = parallel::try_run(2, Evaluator::new(), |ev| {
+            let expr = r#"let
+                f = _: builtins.listToAttrs [ { name = "zz977" + "33301"; value = 1; } ];
+              in [ (f 0 == f 1) ]"#;
+            let list = ev.eval_string(expr, b"/").unwrap();
+            let list = ev.force(list).unwrap();
+            let cell = &list.as_list().unwrap().cells()[0];
+            let key = cell.get().thunk_state_cell() as *const Cell as u64;
+            ahead(ev, 0..1, |_| cell, None);
+            let rt = slot_ref(ev).runtime();
+            let ranked = |name| ev.interner.rank(name).is_some();
+            let marked = rt.failed(key, ranked).is_some_and(|why| why.is_some());
+            ev.sym(b"zz97733301");
+            ahead(ev, 0..1, |_| cell, None);
+            (marked, matches!(cell_state(cell), CellState::Ready(_)))
+        })
+        .unwrap();
+        // asserted here: a panic on the fiber aborts the test binary
+        assert!(marked, "the order bail left no mark");
+        assert!(ran, "the helper did not run it once the name was ranked");
     }
 }

@@ -16,6 +16,7 @@ use std::{ptr, thread};
 use crate::build::realise::Want;
 use crate::eval::Evaluator;
 use crate::session::Session;
+use crate::syntax::symbol::Sym;
 
 pub use force::{
     await_build, defer, fanout_attrs_coerce, fanout_attrs_json, fanout_list, fanout_list_coerce,
@@ -51,6 +52,8 @@ pub struct Ctx {
     /// The builds this task gave cells up for: it runs again when they
     /// are built (`Realiser::retry`).
     pub awaited: Vec<Want>,
+    /// The unranked name this helper cancelled for, if that came first.
+    pub order_bail: Option<Sym>,
 }
 
 impl Default for Ctx {
@@ -68,6 +71,7 @@ impl Default for Ctx {
             certain: true,
             pending: false,
             awaited: Vec::new(),
+            order_bail: None,
         }
     }
 }

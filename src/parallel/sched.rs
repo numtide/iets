@@ -16,6 +16,7 @@ use super::interner;
 use super::thunk::WaiterTable;
 use crate::runtime::{Arena, Word};
 use crate::session::{self, Session};
+use crate::syntax::symbol::{FxHashMap, Sym};
 use crate::sys;
 
 pub const READY_CAP: usize = 4096;
@@ -27,12 +28,16 @@ const WARM_STACK: usize = 64 << 10;
 /// Direct-mapped table of the thunks that failed last. A miss costs one
 /// load, so a failure that falls out of it only loses the saving.
 const FAILED_SLOTS: usize = 4096;
+/// Shards of the names order bails wait for.
+const ORDER_SHARDS: usize = 64;
+/// One shard: thunk key to the name its order bail waits for.
+type OrderNames = Mutex<FxHashMap<u64, Sym>>;
 /// True once any thunk failed. A run that fails nothing — nearly every
 /// run — never reads the table, and the force path never chases its slot
 /// to the runtime to reach it.
 static ANY_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `Runtime::is_failed` can answer anything but false.
+/// Whether `Runtime::failed` can answer anything but false.
 #[inline]
 pub fn any_failed() -> bool {
     ANY_FAILED.load(Ordering::Relaxed)
@@ -207,6 +212,9 @@ pub struct Runtime {
     /// so this table only stops the speculation: every cell of a fan-out
     /// would otherwise start the same failing computation again.
     failed: OnceLock<Box<[AtomicU64]>>,
+    /// The name each thunk an order bail gave up waits for. Its mark lapses
+    /// once the name is ranked: until then the thunk would bail again.
+    order_failed: OnceLock<Box<[OrderNames]>>,
     pub deadlocks: AtomicUsize,
     pub stat_steals: AtomicUsize,
     pub stat_parks: AtomicUsize,
@@ -267,6 +275,7 @@ impl Runtime {
             tune: Tuning::read(n),
             waiters: WaiterTable::new(),
             failed: OnceLock::new(),
+            order_failed: OnceLock::new(),
             deadlocks: AtomicUsize::new(0),
             stat_steals: AtomicUsize::new(0),
             stat_parks: AtomicUsize::new(0),
@@ -812,21 +821,53 @@ impl Runtime {
         }
     }
 
-    #[inline]
-    pub fn note_failed(&self, key: u64) {
+    /// Marks run while their thunk is claimed, so one key's marks never
+    /// race; the slot is stored after the name it pairs with.
+    fn mark(&self, key: u64) {
         let slots = self.failed.get_or_init(|| {
             ANY_FAILED.store(true, Ordering::Relaxed);
             (0..FAILED_SLOTS).map(|_| AtomicU64::new(0)).collect()
         });
-        slots[(key >> 4) as usize % FAILED_SLOTS].store(key, Ordering::Relaxed);
+        slots[(key >> 4) as usize % FAILED_SLOTS].store(key, Ordering::Release);
     }
 
-    /// True while `key` is one of the thunks that failed last.
+    fn order_shard(&self, key: u64) -> Option<&OrderNames> {
+        let shards = self.order_failed.get()?;
+        Some(&shards[(key >> 4) as usize % ORDER_SHARDS])
+    }
+
     #[inline]
-    pub fn is_failed(&self, key: u64) -> bool {
-        self.failed.get().is_some_and(|slots| {
-            slots[(key >> 4) as usize % FAILED_SLOTS].load(Ordering::Relaxed) == key
-        })
+    pub fn note_failed(&self, key: u64) {
+        if let Some(names) = self.order_shard(key) {
+            names.lock().unwrap().remove(&key);
+        }
+        self.mark(key);
+    }
+
+    /// `key` gave up on an order bail for `name`.
+    pub fn note_order_failed(&self, key: u64, name: Sym) {
+        self.order_failed
+            .get_or_init(|| (0..ORDER_SHARDS).map(|_| Mutex::default()).collect());
+        let names = self.order_shard(key).unwrap();
+        names.lock().unwrap().insert(key, name);
+        self.mark(key);
+    }
+
+    /// `Some` while `key` is one of the thunks that failed last, with the
+    /// name its order bail waits for; that mark lapses once `ranked` holds.
+    #[inline]
+    pub fn failed(&self, key: u64, ranked: impl FnOnce(Sym) -> bool) -> Option<Option<Sym>> {
+        let slots = self.failed.get()?;
+        if slots[(key >> 4) as usize % FAILED_SLOTS].load(Ordering::Acquire) != key {
+            return None;
+        }
+        let Some(names) = self.order_shard(key) else {
+            return Some(None);
+        };
+        match names.lock().unwrap().get(&key) {
+            Some(&name) if ranked(name) => None,
+            why => Some(why.copied()),
+        }
     }
 
     pub fn stats_fibers(&self) -> usize {

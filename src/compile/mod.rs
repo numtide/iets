@@ -1032,14 +1032,19 @@ impl<'a> Compiler<'a> {
             ..
         } = m;
         statics.sort_by_key(|s| s.0);
+        // The slots are in symbol order; the values compile in rank order, as
+        // in a sequential run, which decides the first error and warning.
+        let order = self.interner.rank_order(statics.iter().map(|s| s.0));
         // `inherit x` values resolve in the enclosing scope, so compile them
         // before pushing the new frame.
         let at = base.unwrap_or(0);
         let mut names = FxHashMap::with_capacity_and_hasher(statics.len(), Default::default());
-        let mut outer_vals = Vec::new();
-        for (i, (sym, def, bpos)) in statics.iter().enumerate() {
+        for (i, (sym, _, _)) in statics.iter().enumerate() {
             names.insert(*sym, at + i as u32);
-            if let Def::Inherit = def {
+        }
+        let mut outer_vals = Vec::new();
+        for &i in &order {
+            if let (sym, Def::Inherit, bpos) = &statics[i] {
                 outer_vals.push(self.var_ir(*sym, *bpos)?);
             }
         }
@@ -1049,8 +1054,10 @@ impl<'a> Compiler<'a> {
             shares: base.is_some(),
         });
         let nbinds = statics.len();
-        let mut binds = Vec::with_capacity(nbinds);
-        for (sym, def, bpos) in statics {
+        let mut statics: Vec<_> = statics.into_iter().map(Some).collect();
+        let mut binds: Vec<Option<BindIr>> = vec![None; nbinds];
+        for &i in &order {
+            let (sym, def, bpos) = statics[i].take().expect("each binding once");
             let (value, scope) = match def {
                 Def::Expr(e) => (self.value_expr(e, Some(sym))?, BindScope::Own),
                 Def::Nested(n) => {
@@ -1069,13 +1076,17 @@ impl<'a> Compiler<'a> {
                     (self.inherit_from(subject, sym, bpos), BindScope::Own)
                 }
             };
-            binds.push(BindIr {
+            binds[i] = Some(BindIr {
                 sym,
                 value,
                 pos: bpos,
                 scope,
             });
         }
+        let binds: Vec<BindIr> = binds
+            .into_iter()
+            .map(|b| b.expect("every binding"))
+            .collect();
         let mut from = Vec::with_capacity(from_exprs.len());
         for e in from_exprs {
             from.push(self.expr(e)?);
@@ -1199,18 +1210,21 @@ impl<'a> Compiler<'a> {
                     names: m,
                     shares: base.is_some(),
                 });
-                let mut firs = Vec::with_capacity(sorted.len());
-                for f in &sorted {
-                    let default = match f.default {
-                        Some(d) => Some(self.expr(d)?),
-                        None => None,
-                    };
-                    firs.push(FormalIr {
+                let mut defaults = vec![None; sorted.len()];
+                for i in self.interner.rank_order(sorted.iter().map(|f| f.name)) {
+                    if let Some(d) = sorted[i].default {
+                        defaults[i] = Some(self.expr(d)?);
+                    }
+                }
+                let firs: Vec<FormalIr> = sorted
+                    .iter()
+                    .zip(defaults)
+                    .map(|(f, default)| FormalIr {
                         sym: f.name,
                         default,
                         pos: Pos(self.base + f.span.start),
-                    });
-                }
+                    })
+                    .collect();
                 let body = self.lambda_body(body, idx)?;
                 self.scopes.pop();
                 let closed = !self.lambdas.pop().unwrap().1.get();

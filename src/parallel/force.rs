@@ -16,7 +16,7 @@ use crate::eval::{self, Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::jobs;
 use crate::lint::Finding;
 use crate::runtime::{AttrsObj, Cell, Kind, ListObj, Value, Word};
-use crate::syntax::symbol::FxHashSet;
+use crate::syntax::symbol::{FxHashSet, Sym};
 
 pub const MIN_FANOUT: usize = 4;
 pub const BATCH: u32 = 16;
@@ -134,7 +134,9 @@ pub unsafe fn init_ctx(ev: &mut Evaluator, slot: *mut Slot) {
         certain: s.is_main,
         pending: false,
         awaited: Vec::new(),
+        order_bail: None,
     };
+    ev.interner.helper = !s.is_main;
     ev.call_depth = 0;
 }
 
@@ -239,6 +241,7 @@ fn read_speculated(ev: &mut Evaluator, cell: &Cell, st: Word) {
             release(ev, cell);
         }
     } else if st == Word::SPECULATED_FX && ev.par.frames != 0 {
+        note_names(ev);
         ev.par.fx.0.push(Effect::Read(cell as *const Cell as u64));
     }
 }
@@ -257,9 +260,15 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
         // starting again: the demand path evaluates it and reports. The
         // check is inside the loop so a waiter that the failure woke stops
         // instead of claiming the reset thunk.
-        if !ev.par.is_main && sched::any_failed() && slot_ref(ev).runtime().is_failed(key) {
-            ev.par.cancelled = true;
-            return Err(cancelled());
+        if !ev.par.is_main && sched::any_failed() {
+            let ranked = |name| ev.interner.rank(name).is_some();
+            if let Some(why) = slot_ref(ev).runtime().failed(key, ranked) {
+                if !ev.par.cancelled {
+                    ev.par.order_bail = why;
+                }
+                ev.par.cancelled = true;
+                return Err(cancelled());
+            }
         }
         match thunk::try_claim(cell, me, |st| w.thunk_unforced(st)) {
             Claim::Won(p) => break p,
@@ -303,9 +312,12 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
     }
     // a helper's effects from here on are this thunk's, in their order
     let spec = !ev.par.is_main;
+    note_names(ev);
     let mark = ev.par.fx.0.len();
     ev.par.frames += spec as u32;
     let r = ev.run_thunk(w, payload);
+    note_names(ev);
+    prune_ranked(ev, mark);
     ev.par.frames -= spec as u32;
     match r {
         Ok(v) => {
@@ -315,29 +327,37 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 ev.par.fx.0.truncate(mark);
                 thunk::publish(unsafe { slot_mut(ev) }, cell, payload);
                 Err(cancelled())
-            } else if ev.par.fx.0.len() > mark && w.thunk_kind() == Kind::ThunkMap {
-                // the value of a `mapAttrs` entry goes into the set's own
-                // cell, where a read takes it without its effects: the
-                // entry stays unforced, and the thunk that forced it
-                // carries them
-                if ev.par.frames == 0 {
-                    ev.par.fx.0.truncate(mark);
-                }
-                thunk::publish(unsafe { slot_mut(ev) }, cell, payload);
-                Ok(v)
             } else {
-                let mut done = w.thunk_finish(v, ev.par.is_main);
-                if ev.par.fx.0.len() > mark {
+                // a value with parked effects is found only through the
+                // state, whose read replays them
+                let done = if ev.par.fx.0.len() > mark {
                     park(ev, key, mark);
-                    done = Word::SPECULATED_FX;
-                }
+                    w.thunk_hold(v)
+                } else {
+                    w.thunk_finish(v, ev.par.is_main)
+                };
                 thunk::publish(unsafe { slot_mut(ev) }, cell, done);
                 Ok(v)
             }
         }
         Err(e) => {
-            if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
-                slot_ref(ev).runtime().note_failed(key);
+            if !ev.par.is_main {
+                let rt = slot_ref(ev).runtime();
+                // After a helper hits an effect, repeated cancellations can
+                // revisit entire dependency chains before the main fiber does.
+                // A cell given up for a pending build is forced again once
+                // the build is done, so it is not marked.
+                let retried = ev.par.pending;
+                if e.kind == ErrorKind::Cancelled
+                    && let Some(name) = ev.par.order_bail
+                {
+                    // it would bail again until the demand path ranks `name`
+                    rt.note_order_failed(key, name);
+                } else if e.kind != ErrorKind::Cancelled
+                    || (rt.effect_bails.load(Ordering::Relaxed) != 0 && !retried)
+                {
+                    rt.note_failed(key);
+                }
             }
             // a `tryEval` above may catch the error and keep its value: the
             // thunk that forced this one carries what it did
@@ -356,12 +376,28 @@ type Steps = Vec<Effect<()>>;
 
 /// Lint data and child keys follow a thunk across runs. A callback step
 /// names its place in the producing runtime's table.
-#[derive(Default)]
-pub(crate) struct Pending(Mutex<HashMap<u64, Steps>>);
+pub(crate) struct Pending(Box<[Mutex<HashMap<u64, Steps>>]>);
+
+/// Shards of `Pending`: every helper thunk with effects parks here.
+const PENDING_SHARDS: usize = 64;
+
+impl Default for Pending {
+    fn default() -> Pending {
+        Pending((0..PENDING_SHARDS).map(|_| Mutex::default()).collect())
+    }
+}
 
 impl Pending {
+    fn shard(&self, key: u64) -> &Mutex<HashMap<u64, Steps>> {
+        &self.0[(key >> 4) as usize % PENDING_SHARDS]
+    }
+
     fn take(&self, key: u64) -> Option<Steps> {
-        self.0.lock().unwrap().remove(&key)
+        self.shard(key).lock().unwrap().remove(&key)
+    }
+
+    fn insert(&self, key: u64, steps: Steps) {
+        self.shard(key).lock().unwrap().insert(key, steps);
     }
 }
 
@@ -381,14 +417,10 @@ fn park(ev: &mut Evaluator, key: u64, mark: usize) {
             }
             Effect::Lint(finding) => Effect::Lint(finding),
             Effect::Read(child) => Effect::Read(child),
+            Effect::Publish(sym) => Effect::Publish(sym),
         })
         .collect();
-    ev.session()
-        .pending_effects
-        .0
-        .lock()
-        .unwrap()
-        .insert(key, steps);
+    ev.session().pending_effects.insert(key, steps);
     if ev.par.frames != 0 {
         ev.par.fx.0.push(Effect::Read(key));
     }
@@ -433,7 +465,24 @@ fn resume(ev: &mut Evaluator) -> bool {
     }
     ev.par.pending = false;
     ev.par.cancelled = false;
+    ev.par.order_bail = None;
     true
+}
+
+/// Retry a helper on demand before it depends on the rank of `name`, which
+/// only the demand path knows yet. It runs no effect, so unlike `journal` it
+/// does not count: helpers skip the thunks it cancels until `name` is ranked.
+#[inline]
+pub(crate) fn cancel_for_order(ev: &mut Evaluator, name: Sym) -> EvalResult<()> {
+    if ev.par.on && !ev.par.is_main {
+        if !ev.par.cancelled {
+            ev.par.order_bail = Some(name);
+        }
+        ev.par.cancelled = true;
+        Err(cancelled())
+    } else {
+        Ok(())
+    }
 }
 
 pub(crate) type Deferred = Box<dyn FnOnce(&mut Evaluator) + Send>;
@@ -445,6 +494,8 @@ enum Effect<F> {
     Run(F),
     Lint(Box<Finding>),
     Read(u64),
+    /// A name the helper interned before the demand path ranked it.
+    Publish(Sym),
 }
 
 /// The effects of the thunks a helper is forcing (`Ctx::fx`). A clone is a
@@ -467,6 +518,7 @@ pub fn defer(ev: &mut Evaluator, f: impl FnOnce(&mut Evaluator) + Send + 'static
         f(ev);
         return;
     }
+    note_names(ev);
     ev.par.fx.0.push(Effect::Run(Box::new(f)));
 }
 
@@ -476,6 +528,38 @@ pub(crate) fn defer_finding(ev: &mut Evaluator, finding: Finding) {
     } else {
         ev.par.fx.0.push(Effect::Lint(Box::new(finding)));
     }
+}
+
+/// Parks the names this helper interned since the last effect, so that the
+/// demand path publishes them where it takes the thunk. Outside a thunk
+/// they are dropped: the demand path publishes such a name where it meets it.
+#[inline]
+fn note_names(ev: &mut Evaluator) {
+    if ev.interner.fresh.is_empty() {
+        return;
+    }
+    if ev.par.frames == 0 {
+        ev.interner.fresh.clear();
+        return;
+    }
+    let fresh = ev.interner.fresh.drain(..).map(Effect::Publish);
+    ev.par.fx.0.extend(fresh);
+}
+
+/// Drops the Publish steps since `mark` whose name is ranked by now, and
+/// repeats: their replay changes nothing. A thunk left with no step parks
+/// nothing and is not `SPECULATED_FX`, so neither is the thunk reading it.
+fn prune_ranked(ev: &mut Evaluator, mark: usize) {
+    if ev.par.fx.0.len() <= mark {
+        return;
+    }
+    let tail = ev.par.fx.0.split_off(mark);
+    let interner = &ev.interner;
+    let mut seen = FxHashSet::default();
+    ev.par.fx.0.extend(tail.into_iter().filter(|e| match e {
+        Effect::Publish(sym) => interner.rank(*sym).is_none() && seen.insert(*sym),
+        _ => true,
+    }));
 }
 
 /// The demand path took the value of the thunk at `key`: its effects, and
@@ -502,6 +586,9 @@ pub(crate) fn release(ev: &mut Evaluator, cell: &Cell) {
             }
             Some((_, Effect::Lint(finding))) => {
                 ev.lints.record(*finding);
+            }
+            Some((_, Effect::Publish(sym))) => {
+                ev.interner.publish(sym);
             }
             Some((_, Effect::Read(k))) => {
                 if let Some(fx) = ev.session().pending_effects.take(k) {
@@ -790,20 +877,28 @@ fn deep_inner(
                 fanout(ev, T_ATTRS_DEEP, Word::from_ref(a), a.len());
             }
             let attrs = a.attrs();
+            // a helper's walk only forces, in any order
+            let ranked = if demand { ev.ranked_attrs(a)? } else { None };
+            let at = |i: usize| ranked.as_ref().map_or(&attrs[i], |r| r[i]);
+            // a range task counts the entries in symbol order, as `attrs` does
+            let slot = |i: usize| match ranked {
+                Some(_) => attrs.binary_search_by_key(&at(i).sym, |e| e.sym).unwrap(),
+                None => i,
+            };
             walk(
                 ev,
                 attrs.len(),
                 seen,
                 demand,
-                (T_ATTRS_DEEP, Word::from_ref(a)),
-                |i| &attrs[i].cell,
+                (T_ATTRS_DEEP, Word::from_ref(a), &slot),
+                |i| &at(i).cell,
                 |ev, i, e| {
                     let mut e = e;
                     e.add_trace(
-                        attrs[i].pos,
+                        at(i).pos,
                         format!(
                             "while evaluating the attribute '{}'",
-                            ev.interner.name_str(attrs[i].sym)
+                            ev.interner.name_str(at(i).sym)
                         ),
                     );
                     e
@@ -823,7 +918,7 @@ fn deep_inner(
                 cells.len(),
                 seen,
                 demand,
-                (T_LIST_DEEP, w),
+                (T_LIST_DEEP, w, &|i| i),
                 |i| &cells[i],
                 |_, i, mut e| {
                     e.add_list_trace(Pos::NONE, i);
@@ -846,8 +941,9 @@ fn walk(
     n: usize,
     seen: &mut FxHashSet<u64>,
     demand: bool,
-    // the kind and object of the range tasks over these cells
-    of: (u8, Word),
+    // the kind and object of the range tasks over these cells, and the
+    // place of the walk's `i`th cell in that object
+    of: Of<'_>,
     cell: impl Fn(usize) -> &'static Cell,
     decorate: impl Fn(&mut Evaluator, usize, Box<Error>) -> Box<Error>,
 ) -> EvalResult<()> {
@@ -899,6 +995,9 @@ fn walk(
     Ok(())
 }
 
+/// A range task's kind and object, and where the walk's `i`th cell is in it.
+type Of<'a> = (u8, Word, &'a dyn Fn(usize) -> usize);
+
 /// The cells `range` as a range task does them, while the walk would
 /// otherwise wait on a busy cell before them. The effects of what this
 /// forces park on its thunks, outside the thunk this fiber is forcing, if
@@ -907,24 +1006,26 @@ fn ahead(
     ev: &mut Evaluator,
     range: Range<usize>,
     cell: impl Fn(usize) -> &'static Cell,
-    of: Option<(u8, Word)>,
+    of: Option<Of<'_>>,
 ) {
     let is_main = mem::replace(&mut ev.par.is_main, false);
+    let helper = mem::replace(&mut ev.interner.helper, true);
     let frames = mem::replace(&mut ev.par.frames, 0);
     let cancelled = ev.par.cancelled;
     let pending = ev.par.pending;
+    let order_bail = ev.par.order_bail.take();
     let mut seen = FxHashSet::default();
     for i in range {
         let go = range_step(ev, cell(i), true, &mut seen);
         match of {
-            Some((kind, obj)) if ev.par.certain => {
+            Some((kind, obj, slot)) if ev.par.certain => {
                 let t = Task {
                     kind: kind | CERTAIN,
                     obj,
                     start: 0,
                     len: 0,
                 };
-                again(ev, t, i);
+                again(ev, t, slot(i));
             }
             _ => ev.par.awaited.clear(),
         }
@@ -933,9 +1034,11 @@ fn ahead(
         }
     }
     ev.par.is_main = is_main;
+    ev.interner.helper = helper;
     ev.par.frames = frames;
     ev.par.cancelled = cancelled;
     ev.par.pending = pending;
+    ev.par.order_bail = order_bail;
 }
 
 fn run_task(ev: &mut Evaluator, t: Task) {
@@ -1075,14 +1178,58 @@ mod tests {
 
     use super::*;
     #[cfg(not(target_os = "wasi"))]
+    use crate::build::realise::Want;
+    #[cfg(not(target_os = "wasi"))]
     use crate::eval::EvalConfig;
     #[cfg(not(target_os = "wasi"))]
     use crate::lint::{Config, Scope};
     use crate::parallel;
-    #[cfg(not(target_os = "wasi"))]
     use crate::session::Session;
+    use crate::store::path::StorePath;
     #[cfg(not(target_os = "wasi"))]
     use crate::sys;
+    #[cfg(not(target_os = "wasi"))]
+    use crate::{runtime::Ctx, sys::path_to_internal};
+
+    /// A set whose rank order differs from its symbol order: the walk on
+    /// the demand path waits on its first entry by rank, does the next one
+    /// ahead, and a build that one gave up for forces that entry again.
+    #[test]
+    fn a_retry_after_a_build_forces_the_cell_the_walk_gave_up() {
+        let (seen, wanted) = parallel::try_run(2, Evaluator::new(), |ev| {
+            ev.interner.helper = true;
+            let early = ev.sym(b"zz97733402");
+            ev.interner.helper = false;
+            ev.interner.fresh.clear();
+            ev.interner.publish(early);
+            let wanted = ev.sym(b"zz97733401");
+            let expr = "{ zz97733401 = 2; zz97733402 = builtins.length [ ]; }";
+            let set = ev.eval_string(expr, b"/").unwrap();
+            let set = ev.force(set).unwrap();
+            let a = set.as_attrs().unwrap();
+            // the walk finds the first entry by rank busy
+            let first = a.get(early).unwrap().cell.get();
+            let state = first.thunk_state_cell();
+            let claim = thunk::try_claim(state, ev.par.id, |st| first.thunk_unforced(st));
+            let Claim::Won(payload) = claim else {
+                panic!("not a thunk")
+            };
+            let path = StorePath::from_base_name("00000000000000000000000000000000-x").unwrap();
+            ev.par.awaited.push(Want::Copy(path));
+            let mut seen = FxHashSet::default();
+            assert!(deep_inner(ev, set, &mut seen, true).is_err());
+            thunk::publish(unsafe { slot_mut(ev) }, state, payload);
+            let tasks = ev.realise.retried();
+            let seen: Vec<Sym> = tasks
+                .iter()
+                .map(|t| a.attrs()[t.start as usize].sym)
+                .collect();
+            (seen, wanted)
+        })
+        .unwrap();
+        // asserted here: a panic on the fiber aborts the test binary
+        assert_eq!(seen, [wanted], "the retry forces another cell");
+    }
 
     #[cfg(not(target_os = "wasi"))]
     fn lint_evaluator(session: Arc<Session>) -> Evaluator {
@@ -1303,5 +1450,221 @@ mod tests {
         })
         .unwrap()
         .unwrap_or_else(|panic| resume_unwind(panic));
+    }
+
+    /// Only an effect bail counts toward the failure memo; an order bail
+    /// gives up the task and leaves the count alone.
+    #[test]
+    fn order_bails_do_not_count_as_effects() {
+        let seen = parallel::try_run(2, Evaluator::new(), |ev| {
+            let rt = slot_ref(ev).runtime();
+            let is_main = mem::replace(&mut ev.par.is_main, false);
+            let order = cancel_for_order(ev, Sym(0)).is_err();
+            ev.par.cancelled = false;
+            ev.par.order_bail = None;
+            let after_order = rt.effect_bails.load(Ordering::Relaxed);
+            let effect = journal(ev);
+            ev.par.cancelled = false;
+            let after_effect = rt.effect_bails.load(Ordering::Relaxed);
+            ev.par.is_main = is_main;
+            (order, after_order, effect, after_effect)
+        })
+        .unwrap();
+        assert_eq!(seen, (true, 0, true, 1));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn dynamic_names_are_interned_in_demand_order() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("97732101"), b"").unwrap();
+        fs::write(dir.path().join("producer.nix"), br#"{ "97732101" = 0; }"#).unwrap();
+        for producer in [
+            "import ./producer.nix",
+            r#"builtins.derivationStrict { name = "p"; system = "test"; builder = "/test"; outputs = ["97732101"]; }"#,
+            "builtins.groupBy toString [ 97732101 97732102 ]",
+            r#"builtins.fromJSON ''{"97732101":0,"97732102":0}''"#,
+            r#"{ "${toString 97732101}"=0; "${toString 97732102}"=0; }"#,
+            r#"builtins.fromTOML ''"97732101"=0''"#,
+            r#"builtins.unsafeGetAttrPos "97732101" {}"#,
+            "builtins.readDir ./.",
+        ] {
+            let expr = r#"
+              let compare = n: builtins.listToAttrs [
+                { name = "97732102"; value = n; }
+                { name = "97732101"; value = throw "compared the other field"; }
+              ];
+              in [ (PRODUCER) (builtins.tryEval (compare 0 == compare 1)).success ]
+            "#
+            .replace("PRODUCER", producer);
+            for demand in [false, true] {
+                let expr = expr.clone();
+                let base = path_to_internal(dir.path());
+                let ev = EvalConfig::new().pure(false).build();
+                let success = parallel::try_run(2, ev, move |ev| {
+                    let list = ev.eval_string(&expr, &base).unwrap();
+                    let cells = list.as_list().unwrap().cells();
+                    ahead(ev, 0..1, |i| &cells[i], None);
+                    if demand {
+                        ev.force_cell(&cells[0]).unwrap();
+                    }
+                    ev.force_cell(&cells[1]).unwrap() == Word::TRUE
+                })
+                .unwrap();
+                assert_eq!(success, !demand, "producer={producer}, demand={demand}");
+            }
+        }
+    }
+
+    /// A helper interns zz97732101 first. Of two bad names, a sequential
+    /// run reports zz97732101 when the demand path took the helper's value
+    /// and aa97732102 when it did not.
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn first_errors_follow_demand_order() {
+        const SET: &str = r#"(builtins.listToAttrs [
+          { name = "aa97732102"; value = 0; } { name = "zz97732101"; value = 0; } ])"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+        for (case, source, error) in [
+            (
+                "let-binding",
+                "let aa97732102 = aa97732102x; zz97732101 = zz97732101x; in 0",
+                "undefined variable",
+            ),
+            (
+                "formal-default",
+                "{ aa97732102 ? aa97732102x, zz97732101 ? zz97732101x }: 0",
+                "undefined variable",
+            ),
+            (
+                "duplicate-formal",
+                "{ aa97732102, zz97732101, aa97732102, zz97732101 }: 0",
+                "duplicate formal",
+            ),
+            (
+                "missing-argument",
+                "({ aa97732102, zz97732101 }: 0) { }",
+                "without required argument",
+            ),
+            ("unexpected-argument", "({ }: 0) SET", "unexpected argument"),
+            (
+                "append-context",
+                r#"builtins.appendContext "" SET"#,
+                "is not a store path",
+            ),
+            (
+                "deep-seq",
+                "builtins.deepSeq (builtins.mapAttrs (n: _: throw n) SET) 0",
+                "97732",
+            ),
+        ] {
+            fs::write(dir.path().join("file.nix"), source.replace("SET", SET)).unwrap();
+            let expr = r#"[ (builtins.unsafeGetAttrPos "zz97732101" {}) (import ./file.nix) ]"#;
+            for demand in [false, true] {
+                let base = path_to_internal(dir.path());
+                let ev = EvalConfig::new().pure(false).build();
+                let msg = parallel::try_run(2, ev, move |ev| {
+                    let list = ev.eval_string(expr, &base).unwrap();
+                    let cells = list.as_list().unwrap().cells();
+                    ahead(ev, 0..1, |i| &cells[i], None);
+                    if demand {
+                        ev.force_cell(&cells[0]).unwrap();
+                    }
+                    ev.force_cell(&cells[1]).err().map(|e| e.msg)
+                })
+                .unwrap()
+                .unwrap_or_default();
+                let (first, other) = if demand {
+                    ("zz97732101", "aa97732102")
+                } else {
+                    ("aa97732102", "zz97732101")
+                };
+                let named = msg.contains(error) && msg.contains(first) && !msg.contains(other);
+                if !named {
+                    failures.push(format!("case={case}, demand={demand}: {msg}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A helper's `mapAttrs` entry with effects keeps its value: the demand
+    /// path takes that value, not a run of its own, and the effects with it.
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn a_map_entry_a_helper_ran_is_reused_with_its_effects() {
+        let (reused, ranked, before) = parallel::try_run(2, Evaluator::new(), |ev| {
+            // the entry itself interns the name, so the effect is the entry's
+            let expr = r#"builtins.mapAttrs
+              (_: _: builtins.seq (builtins.unsafeGetAttrPos "zz97732199" { }) [ 1 ])
+              { a = 1; }"#;
+            let set = ev.eval_string(expr, b"/").unwrap();
+            let set = ev.force(set).unwrap().as_attrs().unwrap();
+            let cell = &set.attrs()[0].cell;
+            let entry = cell.get();
+            for _ in 0..100 {
+                ahead(ev, 0..1, |_| cell, None);
+            }
+            let held = entry.thunk_value();
+            let reused = ev.force_cell(cell).unwrap() == held;
+            let name = ev.interner.get(b"zz97732199");
+            let rank = name.and_then(|n| ev.interner.rank(n));
+            let later = ev.sym(b"aa97732198");
+            (reused, rank.is_some(), rank < ev.interner.rank(later))
+        })
+        .unwrap();
+        // asserted here: a panic on the fiber aborts the test binary
+        assert!(reused, "the entry ran again");
+        assert!(ranked, "the effect was not replayed");
+        assert!(before, "the name ranked after a later one");
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn get_context_interns_store_paths_when_demanded() {
+        const PATH: &[u8] = b"/nix/store/00000000000000000000000000000000-context-name";
+        parallel::try_run(2, Evaluator::new(), |ev| {
+            ev.sym(b"allOutputs");
+            ev.sym(b"outputs");
+            let op = ev.eval_string("builtins.getContext", b"/").unwrap();
+            let value = ev.arena.mk_string_ctx(b"x", &[Ctx::Opaque(PATH)]);
+            let call = ev.arena.mk_thunk_app(op, value);
+            let list = ev.mk_list(&[call]);
+            let cell = &list.as_list().unwrap().cells()[0];
+            ahead(ev, 0..1, |_| cell, None);
+            let sym = ev.interner.get(PATH).unwrap();
+            assert_eq!(ev.interner.rank(sym), None);
+            let set = ev.force_cell(cell).unwrap().as_attrs().unwrap();
+            assert!(ev.interner.rank(sym).is_some());
+            assert!(set.get(sym).is_some());
+        })
+        .unwrap();
+    }
+
+    /// A thunk a helper gave up for an unranked name is left to the demand
+    /// path until the name is ranked, and helpers run it again after.
+    #[test]
+    fn a_name_ranked_later_lets_helpers_run_what_waited_for_it() {
+        let (marked, ran) = parallel::try_run(2, Evaluator::new(), |ev| {
+            let expr = r#"let
+                f = _: builtins.listToAttrs [ { name = "zz977" + "33301"; value = 1; } ];
+              in [ (f 0 == f 1) ]"#;
+            let list = ev.eval_string(expr, b"/").unwrap();
+            let list = ev.force(list).unwrap();
+            let cell = &list.as_list().unwrap().cells()[0];
+            let key = cell.get().thunk_state_cell() as *const Cell as u64;
+            ahead(ev, 0..1, |_| cell, None);
+            let rt = slot_ref(ev).runtime();
+            let ranked = |name| ev.interner.rank(name).is_some();
+            let marked = rt.failed(key, ranked).is_some_and(|why| why.is_some());
+            ev.sym(b"zz97733301");
+            ahead(ev, 0..1, |_| cell, None);
+            (marked, matches!(cell_state(cell), CellState::Ready(_)))
+        })
+        .unwrap();
+        // asserted here: a panic on the fiber aborts the test binary
+        assert!(marked, "the order bail left no mark");
+        assert!(ran, "the helper did not run it once the name was ranked");
     }
 }

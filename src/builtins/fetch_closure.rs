@@ -31,7 +31,7 @@ pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
     let mut to_path = false;
     let mut from_store = None;
     let mut input_addressed = false;
-    for attr in attrs.iter() {
+    for attr in ev.demand_order(attrs)? {
         let name = String::from_utf8_lossy(ev.interner.name(attr.sym)).into_owned();
         let hint =
             format!("while evaluating the attribute '{name}' passed to builtins.fetchClosure");

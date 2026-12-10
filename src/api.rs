@@ -10,6 +10,7 @@ pub mod drvshow;
 pub mod fetch;
 pub mod flake;
 pub mod installable;
+pub mod proto;
 pub mod render;
 pub mod run;
 
@@ -551,6 +552,18 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     // A manually constructed session may defer reading nix.conf until a
     // builtin needs it. Looking for a cache entry must preserve that choice.
     let conf = cfg.configured_session().nix_conf.get()?;
+    options_key(a, subcommand, cfg, more, conf)
+}
+
+/// The fields of [`cache_key`], with `conf` the nix.conf the session read.
+/// `None` when there is no input, or its flake reference does not parse.
+pub(crate) fn options_key(
+    a: &EvalArgs,
+    subcommand: &str,
+    cfg: &EvalConfig,
+    more: &[String],
+    conf: &config::Config,
+) -> Option<Key> {
     let cwd = cwd();
     let mut k = Key::new(subcommand);
     if cfg.is_pure() {

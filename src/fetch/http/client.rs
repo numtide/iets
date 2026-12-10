@@ -224,7 +224,15 @@ fn tls() -> Result<Arc<rustls::ClientConfig>> {
         return Ok(cfg.clone());
     }
     let roots = rustls::RootCertStore::from_iter(roots::roots()?.iter().cloned());
-    let mut cfg = rustls::ClientConfig::builder()
+    // The provider `ClientConfig::builder()` picks when ring is the only one
+    // compiled in, named because the proto client brings in aws-lc-rs too.
+    // rustls 0.23.48 deprecates it for lacking post-quantum key exchange,
+    // which fetching never had.
+    #[allow(deprecated)]
+    let ring = rustls::crypto::ring::default_provider();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(ring))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];

@@ -30,6 +30,12 @@ mod url;
 pub use client::Kept;
 pub use url::Url;
 
+/// Returns the `Authorization` header configured in `netrc-file` for `url`, if
+/// any (HTTPS-only, omitted when `url` already embeds userinfo).
+pub(crate) fn netrc_authorization(url: &str) -> Option<(String, String)> {
+    netrc::authorization(url, &[])
+}
+
 /// The zip-bomb guard: past `RATIO_AFTER` bytes out, a stream that gives more
 /// than `MAX_RATIO` bytes out per byte in is refused. The narHash is checked
 /// only at the end, so it bounds nothing on the way.

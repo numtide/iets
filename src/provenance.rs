@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 
-use crate::eval::{Evaluator, Pos};
+use crate::eval::{Evaluator, Known, Pos};
+use crate::parallel::shared::{Files, SharedMap};
 use crate::session::Session;
 use crate::store::path::{StorePath, drv_name, is_name_byte, store_dir};
 use crate::store::source::SourceOrigin;
@@ -18,6 +19,28 @@ pub fn enabled() -> bool {
 
 /// How many times a mapping may point at another mapped tree.
 const MAX_HOPS: usize = 8;
+
+/// `path` mapped by `entry`, then mapped again from where it lands, up to
+/// [`MAX_HOPS`] more times: a tree copied from a tree that is itself in the
+/// store (`./.` inside a flake already in the store) lands on the local
+/// directory, not on the store path in between. Each hop maps the longest
+/// prefix of the whole path so far, so a built map and a live one of the
+/// same entries give the same answer.
+fn chase(path: &[u8], entry: impl Fn(&[u8]) -> Option<(usize, Vec<u8>)>) -> Option<Vec<u8>> {
+    let (len, mut local) = entry(path)?;
+    local.extend_from_slice(&path[len..]);
+    for _ in 0..MAX_HOPS {
+        let Some((at, mut next)) = entry(&local) else {
+            break;
+        };
+        next.extend_from_slice(&local[at..]);
+        if next == local {
+            break;
+        }
+        local = next;
+    }
+    Some(local)
+}
 
 /// A pseudo-file (`«derivation-internal»`, `«arg»`) rather than a real path.
 fn is_pseudo(path: &[u8]) -> bool {
@@ -36,6 +59,10 @@ pub struct SourceMap {
     /// Sorted by prefix, descending: the longest match of any prefix of a
     /// path is the first entry that matches.
     entries: Vec<Entry>,
+    /// The position of each prefix in `entries`, once `sort` has run: a
+    /// path is looked up at its own few boundaries instead of against every
+    /// entry, which [`chase`] does once per hop.
+    index: HashMap<Vec<u8>, usize>,
     /// Locked input trees by lock node name, for positions only: the name
     /// is not a path, so text rewrites never use it.
     inputs: Vec<Entry>,
@@ -53,29 +80,24 @@ impl SourceMap {
         });
     }
 
-    /// Orders the entries for matching and resolves the chains: a tree
-    /// copied from a tree that is itself in the store (`./.` inside a flake
-    /// already in the store) must land on the local directory, not on the
-    /// store path in between.
+    /// Orders the entries for matching, the first of equal prefixes kept.
+    /// Their chains are followed as a path is located (`chase`).
     pub fn sort(&mut self) {
         self.entries.sort_by(|a, b| b.prefix.cmp(&a.prefix));
         self.entries.dedup_by(|a, b| a.prefix == b.prefix);
-        for _ in 0..MAX_HOPS {
-            let mut changed = false;
-            let resolved: Vec<Option<Vec<u8>>> =
-                self.entries.iter().map(|e| self.locate(&e.local)).collect();
-            for (e, r) in self.entries.iter_mut().zip(resolved) {
-                if let Some(r) = r
-                    && r != e.local
-                {
-                    e.local = r;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
+        self.index = (self.entries.iter().enumerate())
+            .map(|(i, e)| (e.prefix.clone(), i))
+            .collect();
+    }
+
+    /// `pairs` as a map ordered for matching.
+    fn of<'b>(pairs: impl IntoIterator<Item = (&'b [u8], &'b [u8])>) -> SourceMap {
+        let mut m = SourceMap::default();
+        for (prefix, local) in pairs {
+            m.insert(prefix, local);
         }
+        m.sort();
+        m
     }
 
     fn mapped(entries: &[Entry], path: &[u8]) -> Option<Vec<u8>> {
@@ -92,7 +114,22 @@ impl SourceMap {
     /// The local path `path` came from, with the tail below the mapped
     /// prefix kept.
     pub fn locate(&self, path: &[u8]) -> Option<Vec<u8>> {
-        Self::mapped(&self.entries, path)
+        chase(path, |p| {
+            self.entry(p).map(|(len, local)| (len, local.to_vec()))
+        })
+    }
+
+    /// The entry [`Self::locate`] maps `path` by: the length of its prefix,
+    /// and the local path that prefix stands for.
+    fn entry(&self, path: &[u8]) -> Option<(usize, &[u8])> {
+        // the prefixes `mapped` accepts end where `path` does, before a `/`,
+        // or with one; the longest is the one sorted first
+        let e = (1..=path.len())
+            .rev()
+            .filter(|&end| end == path.len() || path[end] == b'/' || path[end - 1] == b'/')
+            .find_map(|end| self.index.get(&path[..end]))
+            .map(|&i| &self.entries[i])?;
+        Some((e.prefix.len(), &e.local))
     }
 
     /// `<input>/<tail>` for a file inside a locked input no local
@@ -167,6 +204,85 @@ impl SourceMap {
     }
 }
 
+/// Store paths back to local paths, for [`resolve_pos`].
+pub trait Locate {
+    /// [`SourceMap::locate`].
+    fn locate(&self, path: &[u8]) -> Option<Vec<u8>>;
+    /// [`SourceMap::label`].
+    fn label(&self, path: &[u8]) -> Option<Vec<u8>>;
+}
+
+impl Locate for SourceMap {
+    fn locate(&self, path: &[u8]) -> Option<Vec<u8>> {
+        SourceMap::locate(self, path)
+    }
+
+    fn label(&self, path: &[u8]) -> Option<Vec<u8>> {
+        SourceMap::label(self, path)
+    }
+}
+
+/// The [`SourceMap`] of a live `known` table, looked up for each path
+/// instead of built: a stream that maps positions while trees keep being
+/// copied would otherwise build the whole map again after each new copy. It
+/// answers as [`SourceMap::from_eval`] would at that moment.
+pub struct LiveSourceMap<'a> {
+    known: &'a SharedMap<StorePath, Known>,
+    /// The `source-map` setting alone ([`LiveSourceMap::settings`]), which
+    /// does not change during a run. Each hop weighs the copies against it
+    /// ([`LiveSourceMap::entry`]).
+    settings: &'a SourceMap,
+}
+
+impl<'a> LiveSourceMap<'a> {
+    pub fn new(known: &'a SharedMap<StorePath, Known>, settings: &'a SourceMap) -> Self {
+        LiveSourceMap { known, settings }
+    }
+
+    /// The `source-map` setting of `session` as a map, for
+    /// [`LiveSourceMap::new`].
+    pub fn settings(session: &Session) -> SourceMap {
+        let settings = session.settings();
+        SourceMap::of(
+            (settings.source_map.iter()).map(|(store, local)| (store.as_bytes(), local.as_bytes())),
+        )
+    }
+
+    /// The longest mapped prefix of `path` and the local path it stands for:
+    /// the store path `path` is under, when the table copied it from a local
+    /// tree, or a `source-map` entry. On equal prefixes the copy wins, as
+    /// [`SourceMap::sort`] keeps the first, and the copies go in first.
+    fn entry(&self, path: &[u8]) -> Option<(usize, Vec<u8>)> {
+        let copy = self.known.under(path).and_then(|(len, k)| {
+            let local = k.origin?.at.local()?;
+            Some((len, local.as_os_str().as_encoded_bytes().to_vec()))
+        });
+        let set = (self.settings.entry(path)).map(|(len, local)| (len, local.to_vec()));
+        match (copy, set) {
+            (Some(c), Some(s)) if s.0 > c.0 => Some(s),
+            (Some(c), _) => Some(c),
+            (None, s) => s,
+        }
+    }
+}
+
+impl Locate for LiveSourceMap<'_> {
+    fn locate(&self, path: &[u8]) -> Option<Vec<u8>> {
+        chase(path, |p| self.entry(p))
+    }
+
+    fn label(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let (len, k) = self.known.under(path)?;
+        // a lock node name stands for a tree no local directory does
+        if k.origin.as_ref().and_then(|o| o.at.local()).is_some() {
+            return None;
+        }
+        let mut out = k.flake?.into_bytes();
+        out.extend_from_slice(&path[len..]);
+        Some(out)
+    }
+}
+
 /// The map for the commands that cannot build one at a known point: the
 /// eval-jobs walk and `report`, which both run while the evaluation is live.
 /// Built on first use, so a tree copied later is not in it.
@@ -182,20 +298,28 @@ pub fn describe_pos(ev: &Evaluator, pos: Pos) -> Option<String> {
     describe_pos_with(ev, lazy_map(ev), pos)
 }
 
-pub fn describe_pos_with(ev: &Evaluator, map: &SourceMap, pos: Pos) -> Option<String> {
-    let (f, off) = ev.file_of(pos)?;
+/// Structured `(file, line, column)` for `pos`, rewriting store paths back to
+/// local paths through `map` (`None` with provenance off) and filtering
+/// pseudo-files.
+pub fn resolve_pos(
+    files: &Files,
+    map: Option<&impl Locate>,
+    pos: Pos,
+) -> Option<(String, u32, u32)> {
+    let (f, off) = files.file_of(pos)?;
     if is_pseudo(&f.path) {
         return None;
     }
     let (l, c) = f.line_col(off);
-    let path = if enabled() {
-        map.locate(&f.path)
-            .or_else(|| map.label(&f.path))
-            .unwrap_or_else(|| f.path.clone())
-    } else {
-        f.path.clone()
-    };
-    Some(format!("{}:{l}:{c}", String::from_utf8_lossy(&path)))
+    let path = map
+        .and_then(|map| map.locate(&f.path).or_else(|| map.label(&f.path)))
+        .unwrap_or_else(|| f.path.clone());
+    Some((String::from_utf8_lossy(&path).into_owned(), l, c))
+}
+
+pub fn describe_pos_with(ev: &Evaluator, map: &SourceMap, pos: Pos) -> Option<String> {
+    let (file, l, c) = resolve_pos(&ev.files, enabled().then_some(map), pos)?;
+    Some(format!("{file}:{l}:{c}"))
 }
 
 /// Store paths in `s` replaced by local paths, for an error message printed
@@ -357,6 +481,9 @@ impl Provenance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::hash::{HashAlgo, hash_bytes};
+    use crate::store::source::SrcPath;
+    use std::path::PathBuf;
 
     fn map() -> SourceMap {
         let mut m = SourceMap::default();
@@ -546,6 +673,133 @@ mod tests {
             p.failed("/nix/store/dddd-unit-x.service.drv", "")
                 .unwrap()
                 .ends_with("defined at nixpkgs/pkgs/stdenv/generic/make-derivation.nix:651:11")
+        );
+    }
+
+    /// A copy of a store tree that `source-map` maps too wins at every hop,
+    /// in a live map as in a built one: `A` is set to `B`, and `B` is both
+    /// copied from `/checkout` and set to `/configured`. A chain of settings
+    /// alone still resolves.
+    #[test]
+    fn a_live_map_weighs_copies_at_every_hop() {
+        let nar = hash_bytes(HashAlgo::Sha256, b"");
+        let sp = |s: &str| StorePath::parse(&format!("/nix/store/{s}")).unwrap();
+        let a = sp("1g5giqf764p3y3zv7a8rqsy9sqqq5kw4-a").to_string();
+        let b = sp("2g5giqf764p3y3zv7a8rqsy9sqqq5kw4-b");
+        let known: SharedMap<StorePath, Known> = Default::default();
+        known.add(
+            b.clone(),
+            SourceOrigin::tree(SrcPath::fs(PathBuf::from("/checkout"), None), nar, 0),
+        );
+        let b = b.to_string();
+        let chain = [
+            (a.as_bytes(), b.as_bytes()),
+            (b.as_bytes(), &b"/configured"[..]),
+        ];
+        let settings = SourceMap::of(chain);
+        let live = LiveSourceMap::new(&known, &settings);
+        // the copies go in first, then the setting, as `from_sources` does
+        let mut built = SourceMap::default();
+        built.insert(b.as_bytes(), b"/checkout");
+        for (prefix, local) in chain {
+            built.insert(prefix, local);
+        }
+        built.sort();
+        for path in [format!("{a}/file.nix"), format!("{b}/file.nix")] {
+            let path = path.as_bytes();
+            assert_eq!(Locate::locate(&live, path), built.locate(path), "{path:?}");
+        }
+        assert_eq!(
+            Locate::locate(&live, format!("{a}/file.nix").as_bytes()).unwrap(),
+            b"/checkout/file.nix"
+        );
+        let none: SharedMap<StorePath, Known> = Default::default();
+        let only = LiveSourceMap::new(&none, &settings);
+        assert_eq!(
+            Locate::locate(&only, format!("{a}/file.nix").as_bytes()).unwrap(),
+            b"/configured/file.nix"
+        );
+    }
+
+    /// A built map and a live one follow a chain alike: hop by hop, each by
+    /// the longest prefix of the whole path so far, so a deeper prefix met
+    /// on the way wins, and with the same number of hops.
+    #[test]
+    fn a_built_map_and_a_live_one_follow_chains_alike() {
+        let none: SharedMap<StorePath, Known> = Default::default();
+        let agree = |pairs: &[(&str, &str)], path: &str| {
+            let pairs: Vec<(&[u8], &[u8])> = (pairs.iter())
+                .map(|(p, l)| (p.as_bytes(), l.as_bytes()))
+                .collect();
+            let settings = SourceMap::of(pairs.iter().copied());
+            let live = Locate::locate(&LiveSourceMap::new(&none, &settings), path.as_bytes());
+            let mut built = SourceMap::default();
+            for (prefix, local) in &pairs {
+                built.insert(prefix, local);
+            }
+            built.sort();
+            assert_eq!(built.locate(path.as_bytes()), live, "{path}");
+            String::from_utf8(live.unwrap()).unwrap()
+        };
+        let overlap = [
+            ("/a", "/x"),
+            ("/x", "/b/sub"),
+            ("/b", "/c"),
+            ("/c", "/d"),
+            ("/c/sub", "/special"),
+        ];
+        assert_eq!(agree(&overlap, "/a/file.nix"), "/special/file.nix");
+        let chain: Vec<(String, String)> = (0..10)
+            .map(|i| (format!("/d{i}"), format!("/d{}", i + 1)))
+            .collect();
+        let chain: Vec<(&str, &str)> = (chain.iter())
+            .map(|(p, l)| (p.as_str(), l.as_str()))
+            .collect();
+        // the first mapping and MAX_HOPS more, however long the chain
+        assert_eq!(agree(&chain, "/d0/file.nix"), "/d9/file.nix");
+        assert_eq!(agree(&chain[..9], "/d0/file.nix"), "/d9/file.nix");
+    }
+
+    /// A live map gives what a map built from the same table gives: a copy,
+    /// a copy of a store tree resolved to the local one, a locked input by
+    /// its name, and nothing for a path the table does not hold.
+    #[test]
+    fn a_live_map_answers_as_the_built_one() {
+        let nar = hash_bytes(HashAlgo::Sha256, b"");
+        let sp = |s: &str| StorePath::parse(&format!("/nix/store/{s}")).unwrap();
+        let repo = sp("7g5giqf764p3y3zv7a8rqsy9sqqq5kw4-source");
+        let copy = sp("8g5giqf764p3y3zv7a8rqsy9sqqq5kw4-sub");
+        let input = sp("9g5giqf764p3y3zv7a8rqsy9sqqq5kw4-source");
+        let known: SharedMap<StorePath, Known> = Default::default();
+        let tree = |at: String| SourceOrigin::tree(SrcPath::fs(at, None), nar, 0);
+        known.add(repo.clone(), tree("/home/u/repo".into()));
+        known.add(copy.clone(), tree(format!("{repo}/sub")));
+        known.add_on_disk(input.clone());
+        known.name_flake(&input, "nixpkgs".into());
+
+        let mut built = SourceMap::from_sources(&known.origins());
+        for (p, name) in known.inputs() {
+            built.inputs.push(Entry {
+                prefix: p.to_string().into_bytes(),
+                local: name.into_bytes(),
+            });
+        }
+        let settings = LiveSourceMap::settings(&Session::current());
+        let live = LiveSourceMap::new(&known, &settings);
+        for path in [
+            format!("{repo}/default.nix"),
+            format!("{repo}"),
+            format!("{copy}/x.nix"),
+            format!("{input}/lib/default.nix"),
+            "/nix/store/0g5giqf764p3y3zv7a8rqsy9sqqq5kw4-other/x.nix".to_string(),
+        ] {
+            let path = path.as_bytes();
+            assert_eq!(Locate::locate(&live, path), built.locate(path), "{path:?}");
+            assert_eq!(Locate::label(&live, path), built.label(path), "{path:?}");
+        }
+        assert_eq!(
+            Locate::locate(&live, format!("{copy}/x.nix").as_bytes()).unwrap(),
+            b"/home/u/repo/sub/x.nix"
         );
     }
 }

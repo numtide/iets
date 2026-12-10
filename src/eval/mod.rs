@@ -466,6 +466,11 @@ impl SharedMap<StorePath, Known> {
         self.lock().get(p)?.origin.clone()
     }
 
+    /// Whether `p` has a recorded evaluation-time source origin, without cloning it.
+    pub fn has_origin(&self, p: &StorePath) -> bool {
+        self.lock().get(p).is_some_and(|k| k.origin.is_some())
+    }
+
     /// Where a read under `p` goes instead of the store. The flag is true for
     /// a copied output.
     pub fn at(&self, p: &StorePath) -> Option<(SrcPath, bool)> {
@@ -617,6 +622,7 @@ pub struct EvalConfig {
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
     keep_aterm: bool,
+    keep_drv: bool,
     drv_source: bool,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
@@ -642,6 +648,7 @@ impl Default for EvalConfig {
             lints: Default::default(),
             ir_cache: None,
             keep_aterm: true,
+            keep_drv: false,
             drv_source: false,
             keep_site: true,
             dump_dir: None,
@@ -785,6 +792,11 @@ impl EvalConfig {
         &self.lints
     }
 
+    /// Whether an import from derivation may build ([`EvalConfig::builds`]).
+    pub(crate) fn configured_builds(&self) -> bool {
+        self.builds
+    }
+
     pub fn lint_root(mut self, dir: &[u8]) -> EvalConfig {
         self.lints.add_root(dir);
         self
@@ -829,6 +841,13 @@ impl EvalConfig {
     /// paths: 331 MB on the outpaths chunk (docs/explanation/evaluation.md).
     pub fn keep_aterm(mut self, keep: bool) -> EvalConfig {
         self.keep_aterm = keep;
+        self
+    }
+
+    /// Keep the typed `Derivation` struct directly in `DrvInfo` (used by proto
+    /// mode with `keep_aterm(false)` to skip ATerm allocation and re-parsing).
+    pub fn keep_drv(mut self, keep: bool) -> EvalConfig {
+        self.keep_drv = keep;
         self
     }
 
@@ -970,6 +989,7 @@ impl EvalConfig {
             lints: Default::default(),
             drv: DrvState::new(
                 self.keep_aterm,
+                self.keep_drv,
                 self.keep_site,
                 self.dump_dir,
                 self.drv_source,

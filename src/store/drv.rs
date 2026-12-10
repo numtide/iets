@@ -9,7 +9,7 @@ use crate::syntax::symbol::FxHashMap;
 use super::hash::{
     Hash, HashAlgo, HashError, HashFormat, base16_encode_into, base16_encode_into_bytes, hash_bytes,
 };
-use super::json::{check_structured_attrs, document_of};
+use super::json::{check_structured_attrs, members as json_members};
 use super::path::{
     DRV_EXTENSION, IngestionMethod, StorePath, StorePathError, make_fixed_output_path,
     make_output_path, make_text_path_sorted, output_path_name, store_dir,
@@ -122,6 +122,15 @@ impl DrvHash {
             s
         });
         DrvHash { hashes, kind, hex }
+    }
+
+    /// The shared digest when this derivation is non-deferred and every output
+    /// shares one hash.
+    pub fn uniform_hash(&self) -> Option<&Hash> {
+        if self.kind != DrvHashKind::Regular || self.hex.is_none() {
+            return None;
+        }
+        self.hashes.values().next()
     }
 }
 
@@ -543,6 +552,27 @@ impl Derivation {
         }
     }
 
+    /// Effective `requiredSystemFeatures`, including `"ca-derivations"` for
+    /// derivations with floating content-addressed or deferred outputs
+    /// (derivation-options.cc:getRequiredSystemFeatures).
+    pub fn required_system_features(&self) -> BTreeSet<String> {
+        let mut set = self.declared_system_features();
+        if self.needs_ca_derivations_feature() {
+            set.insert("ca-derivations".into());
+        }
+        set
+    }
+
+    /// True when any output is floating content-addressed or deferred.
+    pub fn needs_ca_derivations_feature(&self) -> bool {
+        !self.outputs.values().all(|o| {
+            matches!(
+                o,
+                DerivationOutput::InputAddressed(_) | DerivationOutput::Fixed { .. }
+            )
+        })
+    }
+
     /// Mirrors derivations.cc:DerivationType::isFixed: every output is fixed.
     pub fn is_fixed(&self) -> bool {
         !self.outputs.is_empty()
@@ -725,16 +755,22 @@ impl Derivation {
                 .map(str::to_owned)
                 .collect();
         };
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(document_of(json))
-            && let Some(features) = v.get("requiredSystemFeatures").and_then(|v| v.as_array())
-        {
-            features
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        } else {
-            BTreeSet::new()
+        let mut out = BTreeSet::new();
+        for (_, raw) in json_members(json.as_bytes(), |k| {
+            (k == "requiredSystemFeatures").then_some("requiredSystemFeatures")
+        }) {
+            if let Ok(serde_json::Value::Array(features)) =
+                serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                out.clear();
+                for item in features {
+                    if let Some(s) = item.as_str() {
+                        out.insert(s.to_owned());
+                    }
+                }
+            }
         }
+        out
     }
 
     /// Inserts or replaces `key` in the sorted env.

@@ -14,6 +14,7 @@ pub mod line;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::iter;
+use std::ops::ControlFlow;
 use std::str;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, OnceLock};
@@ -25,7 +26,7 @@ use crate::parallel::force::{
 use crate::print::{json_escape, lexicographic_order, print_json};
 use crate::runtime::{self, Attr, AttrsObj, Ctx, Value, Word};
 use crate::session::Session;
-use crate::store::drv::{Derivation, DerivationOutput, load_derivation_from_store};
+use crate::store::drv::{Derivation, load_derivation_from_store};
 use crate::store::path::{StorePath, store_dir};
 use crate::syntax::symbol::{FxHashMap, Sym};
 use crate::{log, provenance};
@@ -53,6 +54,10 @@ pub struct Opts {
     /// derivation. nix-eval-jobs 2.35 has no such key, so this is off by
     /// default and the output stays flag-identical (docs/explanation/provenance.md).
     pub provenance: bool,
+    /// Proto streaming mode (`--format proto|proto-json` or `--submit`):
+    /// only extract `drv_path`, `attr_path`, and optional `meta`, skipping
+    /// nix-eval-jobs JSON formatting and redundant ATerm parsing.
+    pub proto_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +171,22 @@ pub fn configure(ev: &mut Evaluator, opts: Opts, auto_args: Word, apply: Option<
 /// Walk `root` and hand every job or error line to `sink`, in
 /// lexicographic depth-first order. Invalid UTF-8 in a job path aborts the walk.
 pub fn run(ev: &mut Evaluator, root: Word, sink: &mut dyn FnMut(Line)) -> EvalResult<()> {
-    walk(ev, root, &mut Vec::new(), FNV_BASIS, sink)
+    run_until(ev, root, &mut |line| {
+        sink(line);
+        ControlFlow::Continue(())
+    })
+}
+
+/// Like [`run`], but stops walking immediately when `sink` returns
+/// `ControlFlow::Break(())` (for example on a broken stdout pipe or a failed
+/// remote submission stream).
+pub fn run_until(
+    ev: &mut Evaluator,
+    root: Word,
+    sink: &mut dyn FnMut(Line) -> ControlFlow<()>,
+) -> EvalResult<()> {
+    let _ = walk(ev, root, &mut Vec::new(), FNV_BASIS, sink)?;
+    Ok(())
 }
 
 fn validate_names(ev: &Evaluator, attrs: &[Attr]) -> EvalResult<()> {
@@ -193,15 +213,15 @@ fn walk(
     w: Word,
     path: &mut Vec<String>,
     hash: u64,
-    sink: &mut dyn FnMut(Line),
-) -> EvalResult<()> {
+    sink: &mut dyn FnMut(Line) -> ControlFlow<()>,
+) -> EvalResult<ControlFlow<()>> {
     let depth = path.len() as u32;
     let opts = ev.session().jobs.config().opts;
     if depth == opts.chunk_depth && !opts.admit(hash, depth, false) {
-        return Ok(());
+        return Ok(ControlFlow::Continue(()));
     }
     match node(ev, w, path, hash) {
-        Ok(Node::Job(job)) => sink(Line::Job(job)),
+        Ok(Node::Job(job)) => return Ok(sink(Line::Job(job))),
         Ok(Node::Recurse(attrs)) => {
             validate_names(ev, attrs.attrs())?;
             ev.session().jobs.remember_set(attrs, hash, depth);
@@ -223,7 +243,9 @@ fn walk(
                     path.push(name);
                     let result = walk(ev, attr.cell.get(), path, h, sink);
                     path.pop();
-                    result?;
+                    if result?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
                 }
             }
         }
@@ -231,9 +253,9 @@ fn walk(
         // An attr that fails above the chunk depth is a unit of its own,
         // like a derivation there, so one chunk reports it.
         Err(_) if !opts.admit(hash, depth, true) => {}
-        Err(e) => sink(Line::Error(error_line(ev, path, &e))),
+        Err(e) => return Ok(sink(Line::Error(error_line(ev, path, &e)))),
     }
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 /// The error line for `path`, also printed to stderr as nix-eval-jobs does.
@@ -581,17 +603,7 @@ fn meta_json(ev: &mut Evaluator, a: &'static AttrsObj, out: &mut Vec<u8>) -> Eva
 
 /// derivation-options.cc:getRequiredSystemFeatures.
 fn required_system_features(drv: &Derivation) -> BTreeSet<String> {
-    let mut set = drv.declared_system_features();
-    let known = drv.outputs.values().all(|o| {
-        matches!(
-            o,
-            DerivationOutput::InputAddressed(_) | DerivationOutput::Fixed { .. }
-        )
-    });
-    if !known {
-        set.insert("ca-derivations".into());
-    }
-    set
+    drv.required_system_features()
 }
 
 /// worker.cc:extractConstituents: the `.drv`s in the string context of
@@ -751,6 +763,23 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
             ));
         }
     };
+    if cfg.opts.proto_only {
+        if cfg.opts.meta {
+            let mut m = Vec::new();
+            meta_json(ev, a, &mut m)?;
+            extra.insert("meta".into(), m);
+        }
+        return Ok(Job {
+            attr: String::new(),
+            attr_path: path.to_vec(),
+            drv_path,
+            outputs: BTreeMap::new(),
+            constituents,
+            named_constituents: None,
+            glob_constituents: false,
+            extra,
+        });
+    }
     // drv.cc:queryOutputs: an output path the evaluation cannot know yet is
     // a `null`, not an error, so a failure to resolve them is retried with
     // the names alone. nix-eval-jobs makes that retry conditional on
@@ -963,6 +992,7 @@ mod tests {
     use super::*;
     use crate::eval::EvalConfig;
     use crate::lint::{Config, Level, Scope};
+    use crate::store::drv::DerivationOutput;
     use crate::sys::path_to_internal;
     use std::fs;
 

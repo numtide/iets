@@ -2,6 +2,7 @@
 //! handshake. Evaluator-agnostic: the `Driver` supplies the per-fiber
 //! payload and runs tasks.
 
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, OnceLock};
@@ -18,7 +19,6 @@ use crate::runtime::{Arena, Word};
 use crate::session::{self, Session};
 use crate::sys;
 
-pub const READY_CAP: usize = 4096;
 pub const TASK_CAP: usize = 4096;
 const PREWARM: usize = 4;
 /// Pool fibers beyond this many are trimmed when the worker parks.
@@ -41,9 +41,7 @@ pub fn any_failed() -> bool {
 /// Cells one range task may cover, from the packed `Task`.
 const LEN_MAX: u32 = u16::MAX as u32;
 
-/// The three scheduler tunables, read once on the starting thread. A
-/// fiber migrates between threads, so the scheduler reads no thread-local
-/// (ARCHITECTURE.md, "Changing the evaluator").
+/// Scheduler tunables, read once on the starting thread.
 struct Tuning {
     /// Scans of 64 polls an idle searcher makes before it parks (~2 ms). A
     /// shorter spin (64 scans) saved no user time once searchers were capped,
@@ -121,44 +119,62 @@ pub trait Driver: Sync {
     /// Frees a payload `new_user` made, at teardown. Its fiber never runs
     /// again, but may be parked in the middle of a task.
     fn drop_user(&self, _user: *mut ()) {}
-    /// Run `slot.task`. Called on the fiber's own stack.
+    /// Opt in when a parked task can resume with `slot.cancel` set,
+    /// release its claims and return without parking again.
+    fn finish_cancelled(&self) -> bool {
+        false
+    }
+    /// Run `slot.task` on the fiber stack. Waiting for another fiber on
+    /// this runtime must park the slot so its worker can run the peer.
     fn run_task(&self, rt: &Runtime, slot: &mut Slot);
     /// Called on the worker's stack right before switching into `slot`
-    /// and right after it switched out (arena swap).
-    fn on_switch(&self, slot: &mut Slot, worker: &mut Worker);
+    /// and right after it switched out (arena swap). Use the supplied
+    /// worker here. The slot's own worker pointer is live on its fiber stack.
+    fn on_switch(&self, _slot: &mut Slot, _worker: &mut Worker) {}
 }
 
 pub type MainEntry = Box<dyn FnOnce(&mut Slot)>;
 
 pub struct Slot {
-    pub fiber: Fiber,
-    /// Claimer id: nonzero, unique per slot, stable across migration.
+    pub(super) fiber: Fiber,
+    /// Nonzero claimer id, unique per slot.
     pub id: u32,
+    /// Only this worker may run the slot, including after a wake from another worker.
+    owner: usize,
     pub cancel: AtomicBool,
-    pub is_main: bool,
+    is_main: bool,
     pub user: *mut (),
     pub task: Task,
     main_entry: Option<MainEntry>,
     /// Worker currently running this fiber. Valid while RUNNING.
-    pub worker: *mut Worker,
-    pub rt: *const Runtime,
+    worker: *mut Worker,
+    rt: *const Runtime,
     /// Stack pages beyond the warm top were returned to the OS.
     trimmed: bool,
 }
 
 pub struct Worker {
-    pub idx: usize,
+    idx: usize,
     pub arena: Arena,
     /// The interner cache this worker lends the fiber it runs.
     pub icache: interner::Cache,
+    helpers: Vec<*mut Slot>,
     pool: Vec<*mut Slot>,
     spinning: bool,
     rng: u64,
     pub parks: u64,
 }
 
+#[derive(Default)]
+struct Ready {
+    main: Option<*mut Slot>,
+    helpers: Vec<*mut Slot>,
+}
+
 struct Lanes {
-    ready: Deque,
+    ready: Mutex<Ready>,
+    has_ready: AtomicBool,
+    sleeping: AtomicBool,
     urgent: Deque,
 }
 
@@ -168,12 +184,8 @@ struct Padded<T>(T);
 pub struct Runtime {
     pub n: usize,
     lanes: Vec<Lanes>,
-    overflow: Mutex<Vec<*mut Slot>>,
-    overflow_len: Padded<AtomicUsize>,
-    /// Summaries of queued work so idle workers poll two words instead of
-    /// touching every lane's deque lines.
+    /// Summary of stealable work across all lanes.
     pending_tasks: Padded<AtomicUsize>,
-    pending_ready: Padded<AtomicUsize>,
     /// Per-worker running flag, busy time and task count.
     wstat: Vec<WorkerStat>,
     /// Idle workers searching for work. A push wakes a sleeper only when
@@ -181,9 +193,9 @@ pub struct Runtime {
     /// it wakes one more sleeper if work remains (one wake per handoff,
     /// never one per push).
     spinners: Padded<AtomicUsize>,
-    sleepers: Padded<AtomicUsize>,
-    /// Counts the times a worker has left `park`.
-    departures: Padded<AtomicUsize>,
+    /// Low word counts sleepers. The high word changes each time one leaves,
+    /// so a worker that wakes and parks again invalidates an idle snapshot.
+    sleepers: Padded<AtomicU64>,
     /// Wake a sleeper for every queued task. For drivers whose fibers
     /// busy-wait on a queued peer instead of parking (tests).
     eager_wakes: AtomicBool,
@@ -208,6 +220,7 @@ pub struct Runtime {
     /// would otherwise start the same failing computation again.
     failed: [AtomicU64; FAILED_SLOTS],
     pub deadlocks: AtomicUsize,
+    /// Ready-fiber steals reported by IETS_PAR_STATS. This remains zero with pinned fibers.
     pub stat_steals: AtomicUsize,
     pub stat_parks: AtomicUsize,
     pub stat_main_parks: AtomicUsize,
@@ -224,7 +237,6 @@ pub struct Runtime {
 // slot fields other than atomics are touched only by its current owner).
 unsafe impl Sync for Runtime {}
 unsafe impl Send for Runtime {}
-unsafe impl Send for Worker {}
 
 impl Runtime {
     /// Create the runtime and spawn workers `1..n`. The caller's thread is
@@ -241,18 +253,16 @@ impl Runtime {
             n,
             lanes: (0..n)
                 .map(|_| Lanes {
-                    ready: Deque::new(READY_CAP),
+                    ready: Mutex::new(Ready::default()),
+                    has_ready: AtomicBool::new(false),
+                    sleeping: AtomicBool::new(false),
                     urgent: Deque::new(TASK_CAP),
                 })
                 .collect(),
-            overflow: Mutex::new(Vec::new()),
-            overflow_len: Padded(AtomicUsize::new(0)),
             pending_tasks: Padded(AtomicUsize::new(0)),
-            pending_ready: Padded(AtomicUsize::new(0)),
             wstat: (0..n).map(|_| WorkerStat::default()).collect(),
             spinners: Padded(AtomicUsize::new(0)),
-            sleepers: Padded(AtomicUsize::new(0)),
-            departures: Padded(AtomicUsize::new(0)),
+            sleepers: Padded(AtomicU64::new(0)),
             eager_wakes: AtomicBool::new(false),
             epoch: Padded(AtomicU32::new(0)),
             shutdown: AtomicBool::new(false),
@@ -305,7 +315,7 @@ impl Runtime {
         fiber::install_overflow_handler();
         let mut w = Worker::new(0);
         // the demand path keeps the stack it has at one worker
-        let slot = match self.new_slot(fiber::MAIN_STACK, || user) {
+        let slot = match self.new_slot(0, true, fiber::MAIN_STACK, || user) {
             Ok(s) => s,
             Err(e) => {
                 self.driver.drop_user(user);
@@ -314,7 +324,6 @@ impl Runtime {
         };
         // SAFETY: fresh slot, owned by this thread.
         unsafe {
-            (*slot).is_main = true;
             (*slot).main_entry = Some(entry);
             (*slot).fiber.reset(slot_entry, slot as *mut ());
         }
@@ -363,6 +372,9 @@ impl Runtime {
         let scans = self.tune.spin;
         loop {
             if done() {
+                if self.driver.finish_cancelled() {
+                    self.finish_parked(w);
+                }
                 return;
             }
             if let Some(s) = self.take_ready(w) {
@@ -381,7 +393,7 @@ impl Runtime {
             if idle < scans && self.may_spin(w) {
                 // Poll the two summary words until something appears.
                 for _ in 0..64 {
-                    if self.has_work() {
+                    if self.has_work(w) {
                         break;
                     }
                     hint::spin_loop();
@@ -391,6 +403,25 @@ impl Runtime {
             self.stop_spinning(w);
             idle = 0;
             self.park(w, &done);
+        }
+    }
+
+    fn finish_parked(&self, w: &mut Worker) {
+        // A late wake can still be publishing a ready entry. Visit each of
+        // this worker's parked slots once, independently of its ready queue.
+        for i in 0..w.helpers.len() {
+            let s = w.helpers[i];
+            // SAFETY: only this worker resumes its slots, and teardown
+            // keeps them allocated until all workers have returned.
+            unsafe {
+                if matches!(
+                    (*s).fiber.state.load(Ordering::Acquire),
+                    fiber::SUSPENDED | fiber::RUNNABLE
+                ) {
+                    (*s).cancel.store(true, Ordering::Release);
+                    self.run_slot(w, s);
+                }
+            }
         }
     }
 
@@ -438,19 +469,23 @@ impl Runtime {
             w.spinning = false;
             if self.spinners.0.fetch_sub(1, Ordering::SeqCst) == 1
                 && self.worth_a_wake()
-                && self.sleepers.0.load(Ordering::SeqCst) > 0
+                && self.sleepers.0.load(Ordering::SeqCst) as u32 > 0
             {
                 self.wake_one();
             }
         }
     }
 
-    fn new_helper_slot(&self) -> Result<*mut Slot, fiber::StackError> {
-        self.new_slot(self.stack_size, || self.driver.new_user(self))
+    fn new_helper_slot(&self, w: &mut Worker) -> Result<*mut Slot, fiber::StackError> {
+        let slot = self.new_slot(w.idx, false, self.stack_size, || self.driver.new_user(self))?;
+        w.helpers.push(slot);
+        Ok(slot)
     }
 
     fn new_slot(
         &self,
+        owner: usize,
+        is_main: bool,
         stack: usize,
         user: impl FnOnce() -> *mut (),
     ) -> Result<*mut Slot, fiber::StackError> {
@@ -458,8 +493,9 @@ impl Runtime {
         let slot = Box::into_raw(Box::new(Slot {
             fiber: Fiber::new(stack, slot_entry, ptr::null_mut())?,
             id,
+            owner,
             cancel: AtomicBool::new(false),
-            is_main: false,
+            is_main,
             user: user(),
             task: Task {
                 kind: 0,
@@ -486,7 +522,7 @@ impl Runtime {
 
     fn prewarm(&self, w: &mut Worker) {
         for _ in 0..PREWARM {
-            match self.new_helper_slot() {
+            match self.new_helper_slot(w) {
                 Ok(s) => w.pool.push(s),
                 Err(e) => return self.report_no_stack(&e),
             }
@@ -500,7 +536,7 @@ impl Runtime {
                 if self.stack_failed.load(Ordering::Relaxed) {
                     return;
                 }
-                match self.new_helper_slot() {
+                match self.new_helper_slot(w) {
                     Ok(s) => s,
                     Err(e) => return self.report_no_stack(&e),
                 }
@@ -516,32 +552,32 @@ impl Runtime {
         self.run_slot(w, slot);
     }
 
-    /// Resume `slot` on this worker. Requires ownership: the slot is NEW,
-    /// or this thread took its single ready entry.
+    /// Resume this worker's new or ready slot, or its canceled slot at shutdown.
     fn run_slot(&self, w: &mut Worker, slot: *mut Slot) {
         // SAFETY: ownership per the wake handshake (docs/explanation/evaluation.md).
         unsafe {
             let s = &mut *slot;
+            debug_assert_eq!(s.owner, w.idx);
             s.fiber.state.store(fiber::RUNNING, Ordering::Relaxed);
-            s.worker = w;
             self.driver.on_switch(s, w);
             let t0 = Instant::now();
             let st = &self.wstat[w.idx];
             st.running.store(1, Ordering::Relaxed);
+            s.worker = w;
             s.fiber.resume();
+            s.worker = ptr::null_mut();
             st.running.store(0, Ordering::Relaxed);
             st.busy_ns
                 .fetch_add(t0.elapsed().as_nanos() as usize, Ordering::Relaxed);
             self.driver.on_switch(s, w);
             match s.fiber.state.load(Ordering::Acquire) {
                 fiber::FINISHED => {
-                    s.worker = ptr::null_mut();
                     w.pool.push(slot);
                 }
                 // A waker may already have moved PARKING to WOKEN.
                 fiber::PARKING | fiber::WOKEN => {
                     if s.fiber.state.swap(fiber::SUSPENDED, Ordering::AcqRel) == fiber::WOKEN {
-                        self.push_ready(w, slot);
+                        self.wake(w, slot);
                     }
                 }
                 st => panic!("fiber switched out in state {st}"),
@@ -554,9 +590,10 @@ impl Runtime {
     ///
     /// # Safety
     /// `slot` must point at a live slot (slots live until the teardown).
-    pub unsafe fn wake(&self, w: &mut Worker, slot: *mut Slot) {
-        // SAFETY: per the contract; only the atomic state is touched.
-        let st = unsafe { &(*slot).fiber.state };
+    pub unsafe fn wake(&self, w: &Worker, slot: *mut Slot) {
+        // SAFETY: identity is fixed before publication and the slot lives through teardown.
+        let (st, owner, is_main) =
+            unsafe { (&(*slot).fiber.state, (*slot).owner, (*slot).is_main) };
         loop {
             match st.load(Ordering::Acquire) {
                 fiber::SUSPENDED => {
@@ -569,7 +606,7 @@ impl Runtime {
                         )
                         .is_ok()
                     {
-                        self.push_ready(w, slot);
+                        self.push_ready(w, owner, slot, is_main);
                         return;
                     }
                 }
@@ -591,50 +628,35 @@ impl Runtime {
         }
     }
 
-    fn push_ready(&self, w: &mut Worker, slot: *mut Slot) {
-        self.pending_ready.0.fetch_add(1, Ordering::SeqCst);
-        if !self.lanes[w.idx].ready.push(slot as u64, 0) {
-            let mut overflow = self.overflow.lock().unwrap();
-            overflow.push(slot);
-            self.overflow_len.0.fetch_add(1, Ordering::Release);
+    fn push_ready(&self, w: &Worker, owner: usize, slot: *mut Slot, is_main: bool) {
+        let lane = &self.lanes[owner];
+        let mut ready = lane.ready.lock().unwrap();
+        if is_main {
+            debug_assert!(ready.main.is_none());
+            ready.main = Some(slot);
+        } else {
+            ready.helpers.push(slot);
         }
-        self.notify();
+        lane.has_ready.store(true, Ordering::SeqCst);
+        drop(ready);
+        // Paired with sleeping.store then has_ready.load in park. Either
+        // the owner sees the work or we see it preparing to sleep.
+        if owner != w.idx && lane.sleeping.load(Ordering::SeqCst) {
+            self.epoch.0.fetch_add(1, Ordering::Release);
+            sys::futex_wake_mask(&self.epoch.0, worker_mask(owner));
+        }
     }
 
-    fn take_ready(&self, w: &mut Worker) -> Option<*mut Slot> {
-        if self.pending_ready.0.load(Ordering::Acquire) == 0 {
+    fn take_ready(&self, w: &Worker) -> Option<*mut Slot> {
+        let lane = &self.lanes[w.idx];
+        if !lane.has_ready.load(Ordering::Acquire) {
             return None;
         }
-        let got = self.take_ready_scan(w);
-        if got.is_some() {
-            self.pending_ready.0.fetch_sub(1, Ordering::SeqCst);
-        }
-        got
-    }
-
-    fn take_ready_scan(&self, w: &mut Worker) -> Option<*mut Slot> {
-        if let Some((a, _)) = self.lanes[w.idx].ready.pop() {
-            return Some(a as *mut Slot);
-        }
-        if self.overflow_len.0.load(Ordering::Acquire) > 0 {
-            let mut o = self.overflow.lock().unwrap();
-            if let Some(s) = o.pop() {
-                self.overflow_len.0.fetch_sub(1, Ordering::Release);
-                return Some(s);
-            }
-        }
-        let start = w.next_victim();
-        for k in 0..self.n {
-            let v = (start + k) % self.n;
-            if v == w.idx {
-                continue;
-            }
-            if let Some((a, _)) = self.lanes[v].ready.steal() {
-                self.stat_steals.fetch_add(1, Ordering::Relaxed);
-                return Some(a as *mut Slot);
-            }
-        }
-        None
+        let mut ready = lane.ready.lock().unwrap();
+        let slot = ready.main.take().or_else(|| ready.helpers.pop());
+        lane.has_ready
+            .store(!ready.helpers.is_empty(), Ordering::Release);
+        slot
     }
 
     /// Owner push from the worker currently running the caller.
@@ -685,8 +707,8 @@ impl Runtime {
     }
 
     #[inline]
-    fn has_work(&self) -> bool {
-        self.pending_ready.0.load(Ordering::Acquire) > 0
+    fn has_work(&self, w: &Worker) -> bool {
+        self.lanes[w.idx].has_ready.load(Ordering::SeqCst)
             || (!self.main_done.load(Ordering::Relaxed)
                 && self.pending_tasks.0.load(Ordering::Acquire) > 0)
     }
@@ -695,7 +717,7 @@ impl Runtime {
     /// searcher is awake to find it; the searcher hands off (`found_work`).
     fn notify(&self) {
         fence(Ordering::SeqCst);
-        if self.sleepers.0.load(Ordering::Relaxed) > 0
+        if self.sleepers.0.load(Ordering::Relaxed) as u32 > 0
             && self.spinners.0.load(Ordering::Relaxed) == 0
             && self.worth_a_wake()
         {
@@ -703,14 +725,11 @@ impl Runtime {
         }
     }
 
-    /// A runnable fiber always is. Queued tasks are when the queue is
+    /// Wake another task searcher when the queue is
     /// deeper than `handoff` per awake worker, or when the caller
     /// is the only worker awake (its own fiber may run for a long time).
     #[inline]
     fn worth_a_wake(&self) -> bool {
-        if self.pending_ready.0.load(Ordering::Acquire) > 0 {
-            return true;
-        }
         if self.main_done.load(Ordering::Relaxed) {
             return false;
         }
@@ -721,7 +740,7 @@ impl Runtime {
         if self.eager_wakes.load(Ordering::Relaxed) {
             return true;
         }
-        let awake = self.n - self.sleepers.0.load(Ordering::Relaxed);
+        let awake = self.n - self.sleepers.0.load(Ordering::Relaxed) as u32 as usize;
         awake <= 1 || tasks > self.tune.handoff * awake
     }
 
@@ -740,37 +759,36 @@ impl Runtime {
         sys::futex_wake(&self.epoch.0, i32::MAX as u32);
     }
 
+    fn all_idle(&self, snapshot: u64) -> bool {
+        self.pending_tasks.0.load(Ordering::Acquire) == 0
+            && !self
+                .lanes
+                .iter()
+                .any(|lane| lane.has_ready.load(Ordering::Acquire))
+            && self.sleepers.0.load(Ordering::SeqCst) == snapshot
+            && !self.main_done.load(Ordering::Acquire)
+    }
+
     fn park(&self, w: &mut Worker, done: &impl Fn() -> bool) {
         w.parks += 1;
         self.stat_parks.fetch_add(1, Ordering::Relaxed);
         self.trim_pool(w);
-        self.sleepers.0.fetch_add(1, Ordering::SeqCst);
+        let lane = &self.lanes[w.idx];
+        lane.sleeping.store(true, Ordering::SeqCst);
+        let snapshot = self.sleepers.0.fetch_add(1, Ordering::SeqCst) + 1;
         let e = self.epoch.0.load(Ordering::Acquire);
-        if !done() && !self.has_work() {
-            if self.all_idle() {
-                // Everyone is asleep and main is not finished: every fiber is
-                // parked on another parked fiber. Break the cycle.
-                self.resolve_deadlock(w);
+        if !done() && !self.has_work(w) {
+            if snapshot as u32 as usize == self.n && self.all_idle(snapshot) {
+                self.resolve_deadlock(w, snapshot);
             } else {
-                sys::futex_wait(&self.epoch.0, e);
+                sys::futex_wait_mask(&self.epoch.0, e, worker_mask(w.idx));
             }
         }
-        // in this order: see `all_idle`
-        self.sleepers.0.fetch_sub(1, Ordering::SeqCst);
-        self.departures.0.fetch_add(1, Ordering::SeqCst);
+        lane.sleeping.store(false, Ordering::SeqCst);
+        self.sleepers.0.fetch_add(u32::MAX as u64, Ordering::SeqCst);
     }
 
-    /// Every worker is in `park` and nothing is queued. A worker that left
-    /// to take work moved `departures` first.
-    fn all_idle(&self) -> bool {
-        let left = self.departures.0.load(Ordering::SeqCst);
-        self.sleepers.0.load(Ordering::SeqCst) == self.n
-            && !self.has_work()
-            && !self.main_done.load(Ordering::Acquire)
-            && self.departures.0.load(Ordering::SeqCst) == left
-    }
-
-    fn resolve_deadlock(&self, w: &mut Worker) {
+    fn resolve_deadlock(&self, w: &mut Worker, snapshot: u64) {
         // before the wake-ups: a woken fiber can finish main first
         self.deadlocks.fetch_add(1, Ordering::Relaxed);
         let all = self.all.lock().unwrap();
@@ -787,10 +805,7 @@ impl Runtime {
             woken += 1;
         }
         drop(all);
-        if woken == 0 {
-            if !self.all_idle() {
-                return;
-            }
+        if woken == 0 && self.all_idle(snapshot) {
             errln!("iets: internal error: all workers idle with the main fiber parked");
             process::abort();
         }
@@ -870,7 +885,7 @@ impl Runtime {
                     (busy - last_busy) as f64 / 20e6,
                     tasks - last_tasks,
                     self.pending_tasks.0.load(Ordering::Relaxed),
-                    self.sleepers.0.load(Ordering::Relaxed),
+                    self.sleepers.0.load(Ordering::Relaxed) as u32,
                     pos,
                 );
                 last_busy = busy;
@@ -895,6 +910,8 @@ impl Handle {
     /// Runs the main fiber, then the teardown: when this returns, every
     /// helper thread has exited and the runtime, its fibers and their
     /// payloads are freed.
+    /// While waiting for queued work, park the calling fiber. Blocking the
+    /// worker thread also blocks every fiber that must resume there.
     pub fn run_main(self, user: *mut (), entry: MainEntry) -> Result<(), fiber::StackError> {
         let rt = self.0;
         let r = rt.run_main(user, entry);
@@ -928,8 +945,18 @@ unsafe fn slot_entry(p: *mut ()) {
 }
 
 impl Slot {
-    /// Park the current fiber. The caller has already stored PARKING (or a
-    /// waker may have moved it to WOKEN). Returns when resumed.
+    /// Whether this is the demand fiber.
+    pub fn is_main(&self) -> bool {
+        self.is_main
+    }
+
+    /// Mark this running fiber as parking before publishing it to a waker.
+    pub fn prepare_park(&mut self) {
+        self.fiber.state.store(fiber::PARKING, Ordering::Release);
+    }
+
+    /// Park the current fiber after `prepare_park`. Returns when resumed,
+    /// including when a wake arrived before the switch.
     ///
     /// # Safety
     /// Must be called on this slot's own fiber stack.
@@ -944,10 +971,9 @@ impl Slot {
 
     /// The worker currently running this fiber.
     #[inline]
-    pub fn worker(&mut self) -> &mut Worker {
-        // SAFETY: valid while the fiber runs; set by `run_slot`. Exclusive
-        // through `&mut self`: the fiber is the worker's only running code.
-        unsafe { &mut *self.worker }
+    pub fn worker(&self) -> &Worker {
+        // SAFETY: run_slot sets the pointer only while its worker runs the fiber.
+        unsafe { self.worker.as_ref() }.expect("slot is not running")
     }
 
     #[inline]
@@ -957,12 +983,22 @@ impl Slot {
     }
 }
 
+// Workers sharing a bit may receive a spurious wake, including above 32 workers.
+fn worker_mask(idx: usize) -> NonZeroU32 {
+    NonZeroU32::new(1u32.rotate_left(idx as u32)).unwrap()
+}
+
 impl Worker {
+    pub fn index(&self) -> usize {
+        self.idx
+    }
+
     fn new(idx: usize) -> Worker {
         Worker {
             idx,
             arena: Arena::new(),
             icache: interner::empty_cache(),
+            helpers: Vec::new(),
             pool: Vec::new(),
             spinning: false,
             rng: 0x9E37_79B9_7F4A_7C15 ^ (idx as u64 + 1),
@@ -1060,17 +1096,22 @@ mod tests {
                     c.done.fetch_add(1, Ordering::Release);
                 }
                 PARK => {
-                    slot.fiber.state.store(fiber::PARKING, Ordering::Release);
+                    let owner = slot.worker().idx;
+                    slot.prepare_park();
                     c.parked.store(slot, Ordering::Release);
                     unsafe { slot.park() };
+                    assert_eq!(slot.worker().idx, owner);
                     assert!(!slot.cancel.load(Ordering::Relaxed));
                     c.sum.fetch_add(1000, Ordering::Relaxed);
                     c.done.fetch_add(1, Ordering::Release);
                 }
                 WAKE => loop {
                     let p = c.parked.load(Ordering::Acquire);
-                    if !p.is_null() {
-                        // SAFETY: `p` is a leaked slot.
+                    // SAFETY: a published slot lives until the workers have finished.
+                    if !p.is_null()
+                        && unsafe { (*p).fiber.state.load(Ordering::Acquire) } == fiber::SUSPENDED
+                    {
+                        // SAFETY: the suspended slot belongs to this runtime.
                         unsafe { rt.wake(slot.worker(), p) };
                         c.done.fetch_add(1, Ordering::Release);
                         return;
@@ -1080,7 +1121,6 @@ mod tests {
                 _ => unreachable!(),
             }
         }
-        fn on_switch(&self, _slot: &mut Slot, _w: &mut Worker) {}
     }
 
     impl TestDriver {
@@ -1112,29 +1152,23 @@ mod tests {
     #[test]
     fn rejecting_a_full_urgent_lane_leaves_no_pending_task() {
         let rt = Runtime::start(1, Box::new(TestDriver(counter())), 1 << 20).unwrap();
-        rt.run_main(
-            ptr::null_mut(),
-            Box::new(|slot| {
-                let rt = slot.runtime();
-                let w = slot.worker();
-                let task = Task {
-                    kind: ADD,
-                    obj: Word::EMPTY,
-                    start: 0,
-                    len: 1,
-                };
-                for _ in 0..TASK_CAP {
-                    assert!(rt.submit_urgent(w, task));
-                }
-                assert!(!rt.submit_urgent(w, task));
-                assert_eq!(rt.pending_tasks.0.load(Ordering::Relaxed), TASK_CAP);
-                for _ in 0..TASK_CAP {
-                    assert_eq!(rt.take_task(w), Some(task));
-                }
-                assert_eq!(rt.pending_tasks.0.load(Ordering::Relaxed), 0);
-            }),
-        )
-        .unwrap();
+        let mut w = Worker::new(0);
+        let task = Task {
+            kind: ADD,
+            obj: Word::EMPTY,
+            start: 0,
+            len: 1,
+        };
+        for _ in 0..TASK_CAP {
+            assert!(rt.submit_urgent(&w, task));
+        }
+        assert!(!rt.submit_urgent(&w, task));
+        assert_eq!(rt.pending_tasks.0.load(Ordering::Relaxed), TASK_CAP);
+        for _ in 0..TASK_CAP {
+            assert_eq!(rt.take_task(&mut w), Some(task));
+        }
+        assert_eq!(rt.pending_tasks.0.load(Ordering::Relaxed), 0);
+        rt.run_main(ptr::null_mut(), Box::new(|_| {})).unwrap();
     }
 
     #[test]
@@ -1200,6 +1234,88 @@ mod tests {
     }
 
     #[test]
+    fn wake_between_registration_and_switch_resumes_on_the_owner() {
+        let rt = Runtime::start(1, Box::new(TestDriver(counter())), 1 << 20).unwrap();
+        rt.run_main(
+            ptr::null_mut(),
+            Box::new(|slot| {
+                slot.prepare_park();
+                let main = slot as *mut Slot;
+                // SAFETY: main is this live fiber, registered to park on worker zero.
+                unsafe { slot.runtime().wake(slot.worker(), main) };
+                assert_eq!(slot.fiber.state.load(Ordering::Acquire), fiber::WOKEN);
+                unsafe { slot.park() };
+                assert_eq!(slot.worker().index(), 0);
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_owner_takes_a_ready_demand_fiber_before_its_helpers() {
+        let rt = Runtime::start(1, Box::new(TestDriver(counter())), 1 << 20).unwrap();
+        rt.run_main(
+            ptr::null_mut(),
+            Box::new(|slot| {
+                let rt = slot.runtime();
+                let main = slot as *mut Slot;
+                let helper = rt.new_slot(0, false, rt.stack_size, ptr::null_mut).unwrap();
+                let w = slot.worker();
+                rt.push_ready(w, 0, main, true);
+                rt.push_ready(w, 0, helper, false);
+                assert_eq!(rt.take_ready(w), Some(main));
+                assert_eq!(rt.take_ready(w), Some(helper));
+                assert_eq!(rt.take_ready(w), None);
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn worker_zero_finishes_its_parked_helper_after_main_returns() {
+        struct FinishOnZero(&'static Counter);
+        impl Driver for FinishOnZero {
+            fn new_user(&self, _: &Runtime) -> *mut () {
+                ptr::null_mut()
+            }
+            fn finish_cancelled(&self) -> bool {
+                true
+            }
+            fn run_task(&self, rt: &Runtime, slot: &mut Slot) {
+                let main = self.0.parked.load(Ordering::Acquire);
+                // SAFETY: main published its slot before parking on this worker.
+                unsafe { rt.wake(slot.worker(), main) };
+                slot.prepare_park();
+                unsafe { slot.park() };
+                assert_eq!(slot.worker().index(), 0);
+                assert!(slot.cancel.load(Ordering::Acquire));
+                self.0.done.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        let c = counter();
+        let rt = Runtime::start(1, Box::new(FinishOnZero(c)), 1 << 20).unwrap();
+        rt.run_main(
+            ptr::null_mut(),
+            Box::new(move |slot| {
+                let task = Task {
+                    kind: PARK,
+                    obj: Word::EMPTY,
+                    start: 0,
+                    len: 1,
+                };
+                assert!(slot.runtime().submit_urgent(slot.worker(), task));
+                slot.prepare_park();
+                c.parked.store(slot, Ordering::Release);
+                unsafe { slot.park() };
+                assert_eq!(c.done.load(Ordering::Acquire), 0);
+            }),
+        )
+        .unwrap();
+        assert_eq!(c.done.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn main_parks_and_is_woken_by_helper() {
         let c = counter();
         let rt = Runtime::start(2, Box::new(TestDriver(c)), 1 << 20).expect("runtime");
@@ -1215,9 +1331,14 @@ mod tests {
                     len: 0,
                 };
                 assert!(rt.submit_urgent(slot.worker(), wake));
-                slot.fiber.state.store(fiber::PARKING, Ordering::Release);
+                // The helper must claim the wake task before worker zero can drain it.
+                while rt.pending_tasks.0.load(Ordering::Acquire) != 0 {
+                    thread::yield_now();
+                }
+                slot.prepare_park();
                 c.parked.store(slot, Ordering::Release);
                 unsafe { slot.park() };
+                assert_eq!(slot.worker().idx, 0);
                 c.sum.fetch_add(7, Ordering::Relaxed);
                 wait_done(c, 1);
             }),

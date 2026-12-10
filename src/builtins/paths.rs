@@ -198,6 +198,12 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
     for sp in opaque {
         realise_opaque(ev, sp, pos).map_err(realising)?;
     }
+    // a `.drv` named without its context is read from memory too
+    if let Some((Ok(d), _)) = to_store_path(&p)
+        && d.is_derivation()
+    {
+        derivation::materialize(ev, &d, pos)?;
+    }
     realise_closure(ev, &p, pos)?;
     Ok(p)
 }

@@ -38,6 +38,12 @@ pub const MAX_SYMS: usize = 1 << 30;
 #[cfg(target_pointer_width = "32")]
 pub const MAX_SYMS: usize = 1 << 22;
 
+/// The first id a helper hands out. Attribute equality and `deepSeq` visit
+/// names in the order the demand path interned them, as the sequential run
+/// does. A helper's new name sorts after every demand-path id until the
+/// demand path takes the helper's work and publishes it with a rank.
+pub(crate) const PROVISIONAL: u32 = (MAX_SYMS / 2) as u32;
+
 /// Hash for the shard and for the per-handle cache, which read the high
 /// bits FxHash fills well. No mix here: it would run on every intern, and
 /// only the shared table needs the low bits.
@@ -56,7 +62,11 @@ struct Inner {
     /// `prefixes[id]`: [`prefix`] of the name, stored with it, so sorting
     /// by name compares integers in one dense table.
     prefixes: *mut AtomicU64,
+    /// `ranks[id]` of a provisional id once published, else 0.
+    ranks: *mut AtomicU64,
     next: AtomicU32,
+    next_provisional: AtomicU32,
+    published: AtomicU32,
     /// The session memory the names live in: a `Sym`'s name outlives this
     /// table and lives as long as the session's values.
     heap: Arc<Heap>,
@@ -66,6 +76,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         unmap_per_sym(self.names);
         unmap_per_sym(self.prefixes);
+        unmap_per_sym(self.ranks);
     }
 }
 
@@ -97,6 +108,11 @@ pub struct Interner {
     /// Per handle while compiling a cacheable file. A name already present
     /// in this process may be new in a process that loads the entry.
     pub(crate) file_symbols: Option<Box<FileSymbols>>,
+    /// Set on a helper fiber's handle: a new name gets a provisional id.
+    pub(crate) helper: bool,
+    /// The provisional names this helper used that the demand path has not
+    /// published yet, in order, for `parallel::force` to park.
+    pub(crate) fresh: Vec<Sym>,
 }
 
 /// A clone has a cache of its own, unless the handle it clones has none.
@@ -110,6 +126,8 @@ impl Clone for Interner {
                 empty_cache()
             },
             file_symbols: None,
+            helper: false,
+            fresh: Vec::new(),
         }
     }
 }
@@ -170,11 +188,16 @@ impl Interner {
                 shards: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
                 names,
                 prefixes: per_sym(),
+                ranks: per_sym(),
                 next: AtomicU32::new(0),
+                next_provisional: AtomicU32::new(PROVISIONAL),
+                published: AtomicU32::new(0),
                 heap,
             }),
             cache: empty_cache(),
             file_symbols: None,
+            helper: false,
+            fresh: Vec::new(),
         }
     }
 
@@ -197,6 +220,7 @@ impl Interner {
 
     pub fn intern(&mut self, name: &[u8]) -> Sym {
         let sym = self.intern_cached(name);
+        let sym = self.meet(sym);
         if let Some(file) = &mut self.file_symbols {
             file.insert(sym);
         }
@@ -232,11 +256,16 @@ impl Interner {
         };
         let entry = self.shared.heap.alloc_name(name);
         let leaked = *entry;
-        let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
-        if (id as usize) >= MAX_SYMS {
+        let (next, end) = if self.helper {
+            (&self.shared.next_provisional, MAX_SYMS as u32)
+        } else {
+            (&self.shared.next, PROVISIONAL)
+        };
+        let id = next.fetch_add(1, Ordering::Relaxed);
+        if id >= end {
             // no way back from here: the id is already handed out, and the
             // caller's signature cannot fail
-            errln!("error: too many symbols (more than {MAX_SYMS})");
+            errln!("error: too many symbols (more than {PROVISIONAL})");
             process::exit(1);
         }
         // SAFETY: id < MAX_SYMS indexes the mappings. The prefix is stored
@@ -249,6 +278,76 @@ impl Interner {
         slot.insert((leaked, Sym(id)));
         (leaked, Sym(id))
     }
+
+    /// Every symbol a handle hands out passes here, from the table or from
+    /// a cache outside it, such as a string's cached symbol.
+    #[inline]
+    pub(crate) fn meet(&mut self, sym: Sym) -> Sym {
+        if sym.0 >= PROVISIONAL {
+            self.provisional(sym);
+        }
+        sym
+    }
+
+    /// The demand path publishes a provisional name where it meets it; a
+    /// helper notes it for the thunk it is forcing.
+    #[cold]
+    fn provisional(&mut self, sym: Sym) {
+        if self.rank(sym).is_some() {
+            return;
+        }
+        if !self.helper {
+            self.publish(sym);
+        } else if self.fresh.last() != Some(&sym) {
+            self.fresh.push(sym);
+        }
+    }
+
+    /// Where `s` sorts among the names the demand path has met: a
+    /// demand-path id by itself, a provisional one after the ids that existed
+    /// when it was published. `None` for a name only helpers have used.
+    #[inline]
+    pub fn rank(&self, s: Sym) -> Option<u64> {
+        if s.0 < PROVISIONAL {
+            return Some((s.0 as u64 + 1) << 32);
+        }
+        // SAFETY: s < MAX_SYMS indexes the mapping.
+        let r = unsafe { (*self.shared.ranks.add(s.0 as usize)).load(Ordering::Acquire) };
+        (r != 0).then_some(r)
+    }
+
+    /// The sort key of every order the demand path observes. A name only a
+    /// helper has interned sorts last, after every ranked one, as a name a
+    /// sequential run has not met yet would get the next id.
+    pub(crate) fn order_key(&self, s: Sym) -> u64 {
+        self.rank(s).unwrap_or(u64::MAX)
+    }
+
+    /// Indices of `syms` by `order_key`.
+    pub(crate) fn rank_order(&self, syms: impl Iterator<Item = Sym>) -> Vec<usize> {
+        let ranks: Vec<u64> = syms.map(|s| self.order_key(s)).collect();
+        let mut order: Vec<usize> = (0..ranks.len()).collect();
+        order.sort_by_key(|&i| ranks[i]);
+        order
+    }
+
+    /// Ranks provisional `s` here, unless it already has a rank. Only the
+    /// demand path publishes.
+    pub(crate) fn publish(&self, s: Sym) {
+        if s.0 < PROVISIONAL {
+            return;
+        }
+        let ids = self.shared.next.load(Ordering::Relaxed) as u64;
+        let n = self.shared.published.fetch_add(1, Ordering::Relaxed) as u64;
+        // SAFETY: as in `rank`.
+        let _ = unsafe { &*self.shared.ranks.add(s.0 as usize) }.compare_exchange(
+            0,
+            (ids << 32) | (n + 1),
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
     /// A lookup that does not intern: a name no source mentioned has no
     /// symbol (`api::value`).
     pub fn get(&self, name: &[u8]) -> Option<Sym> {

@@ -396,6 +396,18 @@ impl Realiser {
         None
     }
 
+    /// The tasks waiting for builds.
+    #[cfg(test)]
+    pub(crate) fn retried(&self) -> Vec<Task> {
+        self.0
+            .shared
+            .lock()
+            .retries
+            .iter()
+            .map(|(_, t)| t.0)
+            .collect()
+    }
+
     pub fn known(&self, want: &Want) -> Option<Verdict> {
         self.0.shared.lock().drvs.get(want)?.clone()
     }

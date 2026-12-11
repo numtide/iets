@@ -171,6 +171,13 @@ Walk a jobset and print one JSON line per derivation, like nix-eval-jobs
   --select EXPR         walk EXPR applied to the root instead
   --chunks M, --chunk N  evaluate part N (0 to M-1) of M parts of the tree
   --chunk-depth D       split the tree at depth D (default 2)
+  --format FMT          output format: json (default), proto, or proto-json;
+                        proto and proto-json run one process and refuse a
+                        --max-memory-size above 0
+  --submit URL          negotiate and stream instantiated derivations to a
+                        ConnectRPC iets.eval.v1.EvalSubmissionService endpoint;
+                        one process, or workers that restart above an explicit
+                        --max-memory-size MB where the peak RSS can be read
   --quiet               no summary line on stderr
   --log-format F, --show-trace  as for 'iets eval'
 ";

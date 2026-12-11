@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 
-use crate::eval::{Evaluator, Pos};
+use crate::eval::{Evaluator, Known, Pos};
+use crate::parallel::shared::{Files, SharedMap};
 use crate::session::Session;
 use crate::store::path::{StorePath, drv_name, is_name_byte, store_dir};
 use crate::store::source::SourceOrigin;
@@ -36,6 +37,10 @@ pub struct SourceMap {
     /// Sorted by prefix, descending: the longest match of any prefix of a
     /// path is the first entry that matches.
     entries: Vec<Entry>,
+    /// The position of each prefix in `entries`, once `sort` has run: a
+    /// path is looked up at its own few boundaries instead of against every
+    /// entry, which `sort` does once per entry.
+    index: HashMap<Vec<u8>, usize>,
     /// Locked input trees by lock node name, for positions only: the name
     /// is not a path, so text rewrites never use it.
     inputs: Vec<Entry>,
@@ -60,6 +65,9 @@ impl SourceMap {
     pub fn sort(&mut self) {
         self.entries.sort_by(|a, b| b.prefix.cmp(&a.prefix));
         self.entries.dedup_by(|a, b| a.prefix == b.prefix);
+        self.index = (self.entries.iter().enumerate())
+            .map(|(i, e)| (e.prefix.clone(), i))
+            .collect();
         for _ in 0..MAX_HOPS {
             let mut changed = false;
             let resolved: Vec<Option<Vec<u8>>> =
@@ -92,7 +100,16 @@ impl SourceMap {
     /// The local path `path` came from, with the tail below the mapped
     /// prefix kept.
     pub fn locate(&self, path: &[u8]) -> Option<Vec<u8>> {
-        Self::mapped(&self.entries, path)
+        // the prefixes `mapped` accepts end where `path` does, before a `/`,
+        // or with one; the longest is the one sorted first
+        let e = (1..=path.len())
+            .rev()
+            .filter(|&end| end == path.len() || path[end] == b'/' || path[end - 1] == b'/')
+            .find_map(|end| self.index.get(&path[..end]))
+            .map(|&i| &self.entries[i])?;
+        let mut out = e.local.clone();
+        out.extend_from_slice(&path[e.prefix.len()..]);
+        Some(out)
     }
 
     /// `<input>/<tail>` for a file inside a locked input no local
@@ -137,8 +154,23 @@ impl SourceMap {
 
     /// The trees this evaluation copied, plus the `source-map` setting.
     pub fn from_eval(ev: &Evaluator) -> SourceMap {
-        let mut m = SourceMap::from_sources(&ev.known.origins());
-        for (p, name) in ev.known.inputs() {
+        Self::from_known(&ev.known)
+    }
+
+    /// Builds a `SourceMap` directly from a live `known` table so callers can
+    /// refresh it after lazily copied trees appear during traversal.
+    pub fn from_known(known: &SharedMap<StorePath, Known>) -> SourceMap {
+        let (_, origins, inputs) = known.map_parts();
+        SourceMap::from_parts(&origins, inputs)
+    }
+
+    /// [`SourceMap::from_known`] of what [`SharedMap::map_parts`] read.
+    pub fn from_parts(
+        origins: &HashMap<StorePath, SourceOrigin>,
+        inputs: Vec<(StorePath, String)>,
+    ) -> SourceMap {
+        let mut m = SourceMap::from_sources(origins);
+        for (p, name) in inputs {
             m.inputs.push(Entry {
                 prefix: p.to_string().into_bytes(),
                 local: name.into_bytes(),
@@ -182,8 +214,10 @@ pub fn describe_pos(ev: &Evaluator, pos: Pos) -> Option<String> {
     describe_pos_with(ev, lazy_map(ev), pos)
 }
 
-pub fn describe_pos_with(ev: &Evaluator, map: &SourceMap, pos: Pos) -> Option<String> {
-    let (f, off) = ev.file_of(pos)?;
+/// Structured `(file, line, column)` for `pos`, rewriting store paths back to
+/// local paths through `map` and filtering pseudo-files.
+pub fn resolve_pos(files: &Files, map: &SourceMap, pos: Pos) -> Option<(String, u32, u32)> {
+    let (f, off) = files.file_of(pos)?;
     if is_pseudo(&f.path) {
         return None;
     }
@@ -195,7 +229,12 @@ pub fn describe_pos_with(ev: &Evaluator, map: &SourceMap, pos: Pos) -> Option<St
     } else {
         f.path.clone()
     };
-    Some(format!("{}:{l}:{c}", String::from_utf8_lossy(&path)))
+    Some((String::from_utf8_lossy(&path).into_owned(), l, c))
+}
+
+pub fn describe_pos_with(ev: &Evaluator, map: &SourceMap, pos: Pos) -> Option<String> {
+    let (file, l, c) = resolve_pos(&ev.files, map, pos)?;
+    Some(format!("{file}:{l}:{c}"))
 }
 
 /// Store paths in `s` replaced by local paths, for an error message printed

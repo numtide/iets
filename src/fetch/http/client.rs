@@ -224,9 +224,13 @@ fn tls() -> Result<Arc<rustls::ClientConfig>> {
         return Ok(cfg.clone());
     }
     let roots = rustls::RootCertStore::from_iter(roots::roots()?.iter().cloned());
-    let mut cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring supports default TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TLS.get_or_init(|| Arc::new(cfg)).clone())
 }

@@ -11,7 +11,9 @@
 //! them once their batch is registered); `restart` last when it leaves.
 //! `nix-config`, before the first `next`, when the root flake has a
 //! `nixConfig`: a worker is hushed, so the collector gives the warnings
-//! that wait for one.
+//! that wait for one. `submit-errors N`, from a `--submit` worker before it
+//! leaves: the targets its stream reported as errors that no error line
+//! told the collector of (a root that could not be lowered).
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -23,13 +25,14 @@ use std::path::Path;
 #[cfg(not(unix))]
 use std::process::ChildStdin as WorkerInput;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::str::from_utf8;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use std::{env, fs, thread};
 
 use super::instantiate::Instantiator;
-use super::line::{Line, json_str, json_str_list, split_object, stats_json};
+use super::line::{ErrorLine, Job, Line, json_str, json_str_list, split_object, stats_json};
 use super::{
     FNV_BASIS, Node, attr_join, error_line, find_along_attr_path, fnv_step, node, validate_names,
 };
@@ -49,6 +52,7 @@ pub const MSG_OK: &str = "ok";
 pub const MSG_EXIT: &str = "exit";
 pub const MSG_DO: &str = "do ";
 pub const MSG_NIX_CONFIG: &str = "nix-config";
+pub const MSG_SUBMIT_ERRORS: &str = "submit-errors ";
 
 pub type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -79,6 +83,42 @@ fn read_peak_rss_mb(status: &mut String) -> u64 {
         .map_or(0, |kb| kb / 1024)
 }
 
+/// Callback sink for [`run_worker_with`] so both standard JSON instantiation
+/// and `--submit` proto submission share the collector worker loop.
+pub trait WorkerSink {
+    fn on_job(&mut self, job: Job) -> Result<()>;
+    fn on_error(&mut self, _err: &ErrorLine) -> Result<()> {
+        Ok(())
+    }
+    /// The walk stopped on `err` before it was done: what it had not reached
+    /// yet is missing, and `finish` comes next.
+    fn on_abort(&mut self, _err: &Error) {}
+    fn finish(self) -> Result<()>;
+}
+
+struct JsonWorkerSink<'a> {
+    inst: Option<Instantiator>,
+    out: &'a Out,
+}
+
+impl WorkerSink for JsonWorkerSink<'_> {
+    fn on_job(&mut self, job: Job) -> Result<()> {
+        let line = Line::Job(job);
+        match &self.inst {
+            Some(i) => i.push(line),
+            None => write_out(self.out, &line.render()),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        if let Some(inst) = self.inst {
+            inst.finish()?;
+        }
+        Ok(())
+    }
+}
+
 /// The worker side (worker.cc:worker): serve `do` requests from stdin until
 /// `exit` or the memory limit.
 pub fn run_worker(
@@ -88,28 +128,67 @@ pub fn run_worker(
     max_memory_mb: u64,
     out: &Out,
 ) -> Result<()> {
-    let restart = serve_commands(ev, root, inst.as_ref(), max_memory_mb, out);
-    if let Some(inst) = inst
-        && let Err(e) = inst.finish()
-    {
-        if restart.is_ok() {
+    run_worker_with(ev, root, max_memory_mb, out, JsonWorkerSink { inst, out })
+}
+
+/// Like [`run_worker`], routing evaluated jobs and errors through a custom
+/// [`WorkerSink`] (used by `--submit --max-memory-size` workers).
+pub fn run_worker_with<S: WorkerSink>(
+    ev: &mut Evaluator,
+    root: Word,
+    max_memory_mb: u64,
+    out: &Out,
+    mut sink: S,
+) -> Result<()> {
+    let stop = serve_commands(ev, root, max_memory_mb, out, &mut sink);
+    if let Err(e) = &stop {
+        sink.on_abort(e);
+    }
+    let finished = sink.finish();
+    let stop = match stop {
+        Ok(stop) => stop,
+        Err(e) => {
+            if let Err(f) = finished {
+                f.report();
+            }
             return Err(e);
         }
-        e.report();
-    }
-    if restart? {
-        write_out(out, MSG_RESTART.as_bytes());
+    };
+    match stop {
+        Stop::Done => finished?,
+        Stop::Restart => {
+            finished?;
+            write_out(out, MSG_RESTART.as_bytes());
+        }
+        // the collector stops reading at this line, so what the sink still
+        // had to send went before it; the line says why the run failed
+        Stop::Fatal(line) => {
+            if let Err(f) = finished {
+                f.report();
+            }
+            write_out(out, &line);
+        }
     }
     Ok(())
 }
 
-fn serve_commands(
+/// Why [`serve_commands`] returned.
+enum Stop {
+    /// The collector sent `exit` or closed the pipe.
+    Done,
+    /// The peak RSS crossed `--max-memory-size`.
+    Restart,
+    /// An attribute failed fatally; its error line is the last response.
+    Fatal(Vec<u8>),
+}
+
+fn serve_commands<S: WorkerSink>(
     ev: &mut Evaluator,
     root: Word,
-    inst: Option<&Instantiator>,
     max_memory_mb: u64,
     out: &Out,
-) -> Result<bool> {
+    sink: &mut S,
+) -> Result<Stop> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let mut status = String::new();
@@ -146,11 +225,7 @@ fn serve_commands(
             match r {
                 Ok(Node::Job(mut job)) => {
                     job.extra.insert("stats".into(), stats);
-                    let line = Line::Job(job);
-                    match inst {
-                        Some(i) => i.push(line),
-                        None => write_out(out, &line.render()),
-                    }
+                    sink.on_job(job)?;
                     MSG_OK.into()
                 }
                 Ok(Node::Recurse(attrs)) => {
@@ -184,16 +259,21 @@ fn serve_commands(
                 Err(e) => {
                     let mut line = error_line(ev, &path, &e);
                     line.stats = Some(stats);
+                    sink.on_error(&line)?;
+                    if line.fatal {
+                        return Ok(Stop::Fatal(line.render()));
+                    }
                     line.render()
                 }
             }
         };
         write_out(out, &response);
-        if read_peak_rss_mb(&mut status) > max_memory_mb {
-            return Ok(true);
+        // 0 is no limit, as it is for the command that starts workers
+        if max_memory_mb > 0 && read_peak_rss_mb(&mut status) > max_memory_mb {
+            return Ok(Stop::Restart);
         }
     }
-    Ok(false)
+    Ok(Stop::Done)
 }
 
 pub type Sink = Arc<Mutex<Box<dyn FnMut(Line) + Send>>>;
@@ -202,6 +282,8 @@ struct State {
     todo: Vec<VecDeque<Vec<String>>>,
     active: usize,
     failed: Option<String>,
+    /// What the workers' `submit-errors` lines added up to.
+    submit_errors: u64,
 }
 
 type Shared = (Mutex<State>, Condvar);
@@ -322,11 +404,14 @@ impl Proc {
     }
 
     /// The next control line; job lines on the way go to `sink`.
-    fn read_control(&mut self, sink: &Sink, what: &str) -> Result<Control> {
+    fn read_control(&mut self, sink: &Sink, shared: &Shared, what: &str) -> Result<Control> {
         let mut buf = Vec::new();
         loop {
             if !read_line(&mut self.from, &mut buf)? {
                 return Err(Self::exit_error(what, self.child.0.wait()));
+            }
+            if count_submit_errors(&buf, shared)? {
+                continue;
             }
             match buf.as_slice() {
                 b"next" => return Ok(Control::Next),
@@ -371,10 +456,13 @@ impl Proc {
     }
 
     /// Reads the job lines a leaving worker still prints, then reaps it.
-    fn drain(mut self, sink: &Sink) -> Result<()> {
+    fn drain(mut self, sink: &Sink, shared: &Shared) -> Result<()> {
         drop(self.to);
         let mut buf = Vec::new();
         while read_line(&mut self.from, &mut buf)? {
+            if count_submit_errors(&buf, shared)? {
+                continue;
+            }
             if buf.first() == Some(&b'{') {
                 let fields = split_object(&buf)?;
                 if let [(key, raw)] = fields.as_slice()
@@ -395,6 +483,24 @@ impl Proc {
             Err(Self::exit_error("retiring worker process", status))
         }
     }
+}
+
+/// Adds a `submit-errors N` line to the run's count; false for any other line.
+fn count_submit_errors(line: &[u8], shared: &Shared) -> Result<bool> {
+    let Some(n) = line.strip_prefix(MSG_SUBMIT_ERRORS.as_bytes()) else {
+        return Ok(false);
+    };
+    let n: u64 = from_utf8(n)
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| {
+            Error::Protocol(format!(
+                "worker error: bad line '{}'",
+                String::from_utf8_lossy(line)
+            ))
+        })?;
+    shared.0.lock().unwrap().submit_errors += n;
+    Ok(true)
 }
 
 /// The next line without its newline; false at the end of the stream.
@@ -438,12 +544,12 @@ fn collector(shared: &Shared, worker: usize, args: &[String], sink: &Sink) -> Re
             if let Some(mut p) = proc.take() {
                 // A worker whose pending status is `restart` is leaving on its own.
                 if !matches!(
-                    p.read_control(sink, "checking worker process")?,
+                    p.read_control(sink, shared, "checking worker process")?,
                     Control::Restart
                 ) {
                     p.send(MSG_EXIT)?;
                 }
-                p.drain(sink)?;
+                p.drain(sink, shared)?;
             }
             return Ok(());
         };
@@ -452,11 +558,11 @@ fn collector(shared: &Shared, worker: usize, args: &[String], sink: &Sink) -> Re
                 Some(ref mut p) => p,
                 None => proc.insert(Proc::spawn(args)?),
             };
-            match p.read_control(sink, "checking worker process")? {
+            match p.read_control(sink, shared, "checking worker process")? {
                 Control::Next => break,
                 Control::Restart => {
                     if let Some(old) = proc.take() {
-                        old.drain(sink)?;
+                        old.drain(sink, shared)?;
                     }
                 }
                 _ => {
@@ -475,7 +581,7 @@ fn collector(shared: &Shared, worker: usize, args: &[String], sink: &Sink) -> Re
             String::from_utf8_lossy(&json_str_list(path.iter()))
         ))?;
         let what = format!("reading result for attrPath '{joined}'");
-        let new_attrs: Vec<Vec<String>> = match p.read_control(sink, &what)? {
+        let new_attrs: Vec<Vec<String>> = match p.read_control(sink, shared, &what)? {
             Control::Ok => Vec::new(),
             Control::Attrs(names) => names
                 .into_iter()
@@ -513,8 +619,9 @@ fn collector(shared: &Shared, worker: usize, args: &[String], sink: &Sink) -> Re
 
 /// nix-eval-jobs.cc:main's collector threads: `workers` of them, each with
 /// its own worker process, until the tree is walked. Every line reaches
-/// `sink` in completion order.
-pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<()> {
+/// `sink` in completion order. The result is what the workers' `--submit`
+/// streams reported as errors beyond their error lines.
+pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<u64> {
     let workers = workers.max(1);
     let mut todo = vec![VecDeque::new(); workers];
     todo[0].push_back(Vec::new());
@@ -523,6 +630,7 @@ pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<()> 
             todo,
             active: 0,
             failed: None,
+            submit_errors: 0,
         }),
         Condvar::new(),
     );
@@ -543,7 +651,7 @@ pub fn run_collector(args: &[String], workers: usize, sink: Sink) -> Result<()> 
     let st = shared.0.lock().unwrap();
     match &st.failed {
         Some(e) => Err(Error::Protocol(e.clone())),
-        None => Ok(()),
+        None => Ok(st.submit_errors),
     }
 }
 
@@ -579,8 +687,36 @@ mod tests {
         command.args(["-c", r#"printf '%s\n' '{"error":"flush failed"}'; exit 1"#]);
         let worker = Proc::piped(&mut command).unwrap();
         let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
-        let err = worker.drain(&sink).unwrap_err();
+        let err = worker.drain(&sink, &shared()).unwrap_err();
         assert!(err.to_string().contains("worker error: flush failed"));
+    }
+
+    fn shared() -> Shared {
+        let st = State {
+            todo: Vec::new(),
+            active: 0,
+            failed: None,
+            submit_errors: 0,
+        };
+        (Mutex::new(st), Condvar::new())
+    }
+
+    /// A `--submit` worker's target errors reach the run's count once,
+    /// whether it says so before `restart` or while it is drained.
+    #[test]
+    fn a_leaving_worker_adds_its_submit_errors() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'submit-errors 2\\nrestart\\nsubmit-errors 1\\n'",
+        ]);
+        let mut worker = Proc::piped(&mut command).unwrap();
+        let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
+        let shared = shared();
+        let control = worker.read_control(&sink, &shared, "testing").unwrap();
+        assert!(matches!(control, Control::Restart));
+        worker.drain(&sink, &shared).unwrap();
+        assert_eq!(shared.0.lock().unwrap().submit_errors, 3);
     }
 
     #[test]
@@ -589,7 +725,7 @@ mod tests {
             Proc::piped(Command::new("sh").args(["-c", "exec 1>&-; read -r reply; exit 23"]))
                 .unwrap();
         let sink: Sink = Arc::new(Mutex::new(Box::new(|_| panic!("unexpected job"))));
-        let err = worker.drain(&sink).unwrap_err();
+        let err = worker.drain(&sink, &shared()).unwrap_err();
         assert!(err.to_string().contains("evaluation worker exited with 23"));
     }
 }

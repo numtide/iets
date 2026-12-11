@@ -57,6 +57,9 @@ brotli-decompressor = "6"
 
 # WASI preview 1 has no sockets or threads, and mimalloc has no use without them.
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
+buffa = { version = "0.9", features = ["json", "fast-utf8"] }
+connectrpc = { version = "0.9", default-features = false, features = ["client", "client-tls", "json", "zstd"] }
+serde = { version = "1", features = ["derive"] }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "channel", "transport", "tls-ring"] }
 tonic-prost = "0.14"
 prost = "0.14"
@@ -94,6 +97,7 @@ windows-sys = { version = "0.101", features = [
 stats2 = []
 
 [build-dependencies]
+connectrpc-build = "0.9"
 sha2 = "0.11"
 tonic-prost-build = "0.14"
 protox = "0.10"
@@ -110,9 +114,11 @@ inherits = "release"
 [dev-dependencies]
 rstest = { version = "0.28.0", default-features = false }
 
-# hegeltest's engine does not build for WASI
+# hegeltest's engine and ConnectRPC's HTTP server do not build for WASI.
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 hegeltest = "0.54.2"
+connectrpc = { version = "0.9", default-features = false, features = ["server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["service"] }
 
 [lints.rust]
 # cargo fuzz builds with `--cfg fuzzing` (src/sys/mod.rs, `elapsed`)

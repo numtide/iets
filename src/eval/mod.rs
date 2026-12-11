@@ -461,9 +461,54 @@ pub struct Known {
     pub pulled: Option<Arc<Pulled>>,
 }
 
+/// The origin is a local path, so a [`crate::provenance::SourceMap`] maps
+/// the store path to it, and a lock node name of the same path is not one of
+/// its inputs. An inline text or an input store entry changes neither: an
+/// evaluation that makes a `toFile` per job leaves the map as it was.
+fn maps_locally(o: Option<&SourceOrigin>) -> bool {
+    o.is_some_and(|o| o.at.local().is_some())
+}
+
 impl SharedMap<StorePath, Known> {
+    /// Where the origins and lock node names of this table are, which a
+    /// [`crate::provenance::SourceMap`] is made of: it moves, under the
+    /// table's lock, whenever the table records one that can change that
+    /// map (an origin that is a local path, or a lock node name); see
+    /// [`SharedMap::map_parts`].
+    pub fn revision(&self) -> u64 {
+        let _t = self.lock();
+        self.changes()
+    }
+
+    /// [`SharedMap::origins`] and [`SharedMap::inputs`] read under one lock,
+    /// with the [`SharedMap::revision`] they are at.
+    #[allow(clippy::type_complexity)]
+    pub fn map_parts(
+        &self,
+    ) -> (
+        u64,
+        HashMap<StorePath, SourceOrigin>,
+        Vec<(StorePath, String)>,
+    ) {
+        let t = self.lock();
+        let rev = self.changes();
+        let origins = (t.iter())
+            .filter_map(|(p, k)| k.origin.clone().map(|v| (p.clone(), v)))
+            .collect();
+        let inputs = (t.iter())
+            .filter(|(_, k)| k.origin.as_ref().and_then(|o| o.at.local()).is_none())
+            .filter_map(|(p, k)| k.flake.clone().map(|v| (p.clone(), v)))
+            .collect();
+        (rev, origins, inputs)
+    }
+
     pub fn origin(&self, p: &StorePath) -> Option<SourceOrigin> {
         self.lock().get(p)?.origin.clone()
+    }
+
+    /// Whether `p` has a recorded evaluation-time source origin, without cloning it.
+    pub fn has_origin(&self, p: &StorePath) -> bool {
+        self.lock().get(p).is_some_and(|k| k.origin.is_some())
     }
 
     /// Where a read under `p` goes instead of the store. The flag is true for
@@ -488,7 +533,13 @@ impl SharedMap<StorePath, Known> {
     }
 
     pub fn add(&self, p: StorePath, o: SourceOrigin) {
-        self.lock().entry(p).or_default().origin = Some(o);
+        let mut t = self.lock();
+        let k = t.entry(p).or_default();
+        let maps = maps_locally(k.origin.as_ref()) || maps_locally(Some(&o));
+        k.origin = Some(o);
+        if maps {
+            self.changed();
+        }
     }
 
     /// A path that is simply on disk: pure evaluation may read it.
@@ -513,8 +564,12 @@ impl SharedMap<StorePath, Known> {
     pub fn add_copy(&self, p: StorePath, o: SourceOrigin) {
         let mut t = self.lock();
         let k = t.entry(p).or_default();
+        let maps = maps_locally(k.origin.as_ref()) || maps_locally(Some(&o));
         k.origin = Some(o);
         k.copy = true;
+        if maps {
+            self.changed();
+        }
     }
 
     /// The length of the `/nix/store/<base>` prefix of `path` and what the
@@ -529,6 +584,7 @@ impl SharedMap<StorePath, Known> {
     pub fn name_flake(&self, p: &StorePath, name: String) {
         if let Some(k) = self.lock().get_mut(p) {
             k.flake.get_or_insert(name);
+            self.changed();
         }
     }
 
@@ -617,6 +673,7 @@ pub struct EvalConfig {
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
     keep_aterm: bool,
+    keep_drv: bool,
     drv_source: bool,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
@@ -642,6 +699,7 @@ impl Default for EvalConfig {
             lints: Default::default(),
             ir_cache: None,
             keep_aterm: true,
+            keep_drv: false,
             drv_source: false,
             keep_site: true,
             dump_dir: None,
@@ -832,6 +890,13 @@ impl EvalConfig {
         self
     }
 
+    /// Keep the typed `Derivation` struct directly in `DrvInfo` (used by proto
+    /// mode with `keep_aterm(false)` to skip ATerm allocation and re-parsing).
+    pub fn keep_drv(mut self, keep: bool) -> EvalConfig {
+        self.keep_drv = keep;
+        self
+    }
+
     /// Without `keep_aterm`: keep what each derivation was made of, so an
     /// import from derivation can render the ATerms it uploads
     /// (`builtins::derivation::materialize`).
@@ -970,6 +1035,7 @@ impl EvalConfig {
             lints: Default::default(),
             drv: DrvState::new(
                 self.keep_aterm,
+                self.keep_drv,
                 self.keep_site,
                 self.dump_dir,
                 self.drv_source,

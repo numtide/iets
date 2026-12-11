@@ -491,6 +491,24 @@ pub fn get_drvs_at(
     seen: &mut HashSet<(String, String)>,
     attr: &str,
 ) -> EvalResult<()> {
+    let mut named = Vec::new();
+    let walked = get_drvs_named(ev, v, args, &mut named, seen, attr);
+    // what the walk found before an error is in `seen` too
+    out.extend(named.into_iter().map(|(root, _)| root));
+    walked
+}
+
+/// [`get_drvs_at`] with the attribute path each root was reached at. One
+/// derivation can be reached at several paths, one per output: the record
+/// of the derivation keeps only the first.
+pub fn get_drvs_named(
+    ev: &mut Evaluator,
+    v: Word,
+    args: Word,
+    out: &mut Vec<(Root, String)>,
+    seen: &mut HashSet<(String, String)>,
+    attr: &str,
+) -> EvalResult<()> {
     let v = ev.auto_call(v, args)?;
     if one_derivation(ev, v, out, seen, attr)? {
         return Ok(());
@@ -525,14 +543,14 @@ pub fn get_drvs_at(
                 r.pos,
                 "while evaluating the attribute `recurseForDerivations`",
             )? {
-                get_drvs_at(ev, child, args, out, seen, &sub)?;
+                get_drvs_named(ev, child, args, out, seen, &sub)?;
             }
         }
         return Ok(());
     }
     if let Some(l) = v.as_list() {
         for c in l.cells() {
-            get_drvs_at(ev, c.get(), args, out, seen, attr)?;
+            get_drvs_named(ev, c.get(), args, out, seen, attr)?;
         }
         return Ok(());
     }
@@ -557,7 +575,7 @@ fn join_attr(prefix: &str, name: &[u8]) -> String {
 fn one_derivation(
     ev: &mut Evaluator,
     v: Word,
-    out: &mut Vec<Root>,
+    out: &mut Vec<(Root, String)>,
     seen: &mut HashSet<(String, String)>,
     attr: &str,
 ) -> EvalResult<bool> {
@@ -578,7 +596,7 @@ fn one_derivation(
     }
     ev.drv.set_attr(&drv, attr);
     if seen.insert((drv.to_string(), output.clone())) {
-        out.push(Root { drv, output });
+        out.push((Root { drv, output }, attr.to_string()));
     }
     Ok(true)
 }
@@ -802,6 +820,25 @@ mod tests {
         assert_eq!(info.attr.as_deref(), Some("a"));
         let (file, offset) = ev.file_of(info.pos.unwrap()).unwrap();
         assert_eq!(file.line_col(offset).0, 2);
+    }
+
+    /// A root found before the walk fails is kept with the `seen` entry that
+    /// stops a later walk from adding it again.
+    #[test]
+    fn a_failed_walk_keeps_the_roots_it_found() {
+        let mut ev = Evaluator::new();
+        let src = br#"let d = derivation { name = "d"; system = "test"; builder = "/bin/test"; };
+          in [ [ d (throw "bad") ] [ d ] ]"#;
+        let ir = ev.compile_source(b"/partial.nix", src, b"/", None).unwrap();
+        let both = ev.eval(ev.root_env, ir).unwrap();
+        let both = ev.force(both).unwrap().as_list().unwrap().cells();
+        let (failing, good) = (both[0].get(), both[1].get());
+        let args = ev.empty_attrs();
+        let (mut out, mut seen) = (Vec::new(), HashSet::new());
+        assert!(get_drvs(&mut ev, failing, args, &mut out, &mut seen).is_err());
+        assert_eq!(out.len(), 1);
+        get_drvs(&mut ev, good, args, &mut out, &mut seen).unwrap();
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

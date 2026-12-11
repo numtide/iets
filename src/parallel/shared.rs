@@ -23,17 +23,36 @@ use crate::syntax::symbol::{FxHashMap, Sym};
 
 use super::interner;
 
-pub struct SharedMap<K, V>(Arc<Mutex<FxHashMap<K, V>>>);
+/// The map, and a count of the changes its owner marks with
+/// [`SharedMap::changed`] (what a structure built from the map is made of),
+/// so such a structure can tell it is stale. Clones share both.
+pub struct SharedMap<K, V>(Arc<Mutex<FxHashMap<K, V>>>, Arc<AtomicU64>);
 
 impl<K, V> Clone for SharedMap<K, V> {
     fn clone(&self) -> Self {
-        SharedMap(self.0.clone())
+        SharedMap(self.0.clone(), self.1.clone())
     }
 }
 
 impl<K, V> Default for SharedMap<K, V> {
     fn default() -> Self {
-        SharedMap(Arc::new(Mutex::new(FxHashMap::default())))
+        SharedMap(
+            Arc::new(Mutex::new(FxHashMap::default())),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+}
+
+impl<K, V> SharedMap<K, V> {
+    /// Counts one change; call it with the map's lock held, so a reader that
+    /// holds the lock sees the count and the entries agree.
+    pub fn changed(&self) {
+        self.1.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The changes counted so far.
+    pub fn changes(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
     }
 }
 

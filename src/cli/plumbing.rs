@@ -7,7 +7,12 @@ use std::path::PathBuf;
 
 use crate::api::build::Dispatch;
 use crate::api::fetch::{drv_hash, url_hash};
+use crate::api::flake;
 use crate::api::installable::{self, Prefixes, Want, drv_roots};
+use crate::api::proto::{
+    OutputFormat, ProtoSinkTarget, ResolvedTarget, resolve_options_fingerprint, run_resolved_proto,
+    validate_submit_endpoint,
+};
 use crate::api::render::{Fetched, Missing, Outcomes, Report};
 use crate::api::{self, build as apibuild};
 use crate::argv;
@@ -66,6 +71,9 @@ one object per derivation root with \"drv\", \"output\" and \"attr\".
                         made to DIR, and report DIR as \"drvDir\", so an op
                         downstream can plan or build a closure that is not
                         in /nix/store
+  --format FMT          output format: json (default), proto, or proto-json
+  --submit URL          negotiate and stream the resolved build DAG to a
+                        ConnectRPC iets.eval.v1.EvalSubmissionService endpoint
   --no-drvs             report the attribute paths only
 
 usage: iets plumbing plan [--drvs DIR] [--roots -] DRV...
@@ -133,6 +141,38 @@ struct Opts {
     want: Want,
     walk: Walk,
     drvs: bool,
+    format: OutputFormat,
+    submit: Option<String>,
+}
+
+impl Opts {
+    fn is_proto_mode(&self) -> bool {
+        self.format != OutputFormat::Json || self.submit.is_some()
+    }
+
+    fn prefixes_name(&self) -> &'static str {
+        match self.prefixes {
+            None => "none",
+            Some(Prefixes::Package) => "package",
+            Some(Prefixes::DevShell) => "dev-shell",
+            Some(Prefixes::PackageSet) => "package-set",
+        }
+    }
+
+    fn want_name(&self) -> &'static str {
+        match self.want {
+            Want::First => "first",
+            Want::All => "all",
+        }
+    }
+
+    fn walk_name(&self) -> &'static str {
+        match self.walk {
+            Walk::Context => "context",
+            Walk::GetDrvs => "get-drvs",
+            Walk::ToInstall => "to-install",
+        }
+    }
 }
 
 fn resolve(argv: &[String]) -> i32 {
@@ -141,6 +181,8 @@ fn resolve(argv: &[String]) -> i32 {
         want: Want::First,
         walk: Walk::Context,
         drvs: true,
+        format: OutputFormat::Json,
+        submit: None,
     };
     let mut rest: Vec<String> = Vec::new();
     each_arg(argv, |s, next| match s {
@@ -175,14 +217,63 @@ fn resolve(argv: &[String]) -> i32 {
             };
         }
         "--no-drvs" => o.drvs = false,
+        "--format" => {
+            let v = next();
+            o.format = OutputFormat::parse(&v).unwrap_or_else(|| {
+                arg_error(format!(
+                    "--format wants json, proto or proto-json, got '{v}'"
+                ))
+            });
+        }
+        "--submit" => o.submit = Some(next()),
         s => rest.push(s.to_string()),
     });
+    if o.submit.is_some() && o.format != OutputFormat::Json {
+        arg_error("--submit and --format proto/proto-json are mutually exclusive");
+    }
     let a = parse_eval_args(&rest);
     if a.input.is_none() {
         arg_error("nothing to resolve: give -E EXPR, FILE or FLAKEREF[#FRAGMENT]")
     }
-    cli::run_parallel(run_for(&a), move |ev, _| match run(ev, a, o) {
-        Ok(()) => 0,
+    if o.is_proto_mode() {
+        if cfg!(target_os = "wasi") {
+            arg_error(
+                "proto output (--format proto or proto-json, and --submit) is not supported on this platform",
+            );
+        }
+        if !o.drvs {
+            arg_error("--no-drvs cannot be combined with --format proto/proto-json or --submit");
+        }
+        if a.dump_drvs.is_some() {
+            arg_error("--dump-drvs cannot be combined with --format proto/proto-json or --submit");
+        }
+        if let Some(ref endpoint) = o.submit
+            && let Err(e) = validate_submit_endpoint(endpoint)
+        {
+            return e.report();
+        }
+    }
+    let mut run_plan = run_for(&a);
+    let fingerprint = if o.is_proto_mode() {
+        // the typed payload is dropped once streamed; what it was made of
+        // stays to render it again for a later read of the `.drv`
+        run_plan.cfg = run_plan
+            .cfg
+            .keep_aterm(false)
+            .keep_drv(true)
+            .keep_drv_source(true);
+        Some(resolve_options_fingerprint(
+            &a,
+            &run_plan.cfg,
+            o.prefixes_name(),
+            o.want_name(),
+            o.walk_name(),
+        ))
+    } else {
+        None
+    };
+    cli::run_parallel(run_plan, move |ev, _| match run(ev, a, o, fingerprint) {
+        Ok(code) => code,
         Err(e) => report(ev, &e),
     })
 }
@@ -193,7 +284,29 @@ fn root_json(drv: &StorePath, output: Option<String>, attr: Option<String>) -> s
     serde_json::json!({ "drv": drv.to_string(), "output": output, "attr": attr })
 }
 
-fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
+/// `flakeref#.frag` for `flakeref#frag`: the fragment as the path from the
+/// outputs, not tried below `packages.<system>.` first. Only for a fragment
+/// whose decoded path does not start with `.` already (`#%2Efrag` does).
+fn exact_fragment(f: &str) -> String {
+    match f.split_once('#') {
+        Some((loc, frag)) if !frag.is_empty() => format!("{loc}#.{frag}"),
+        _ => f.to_string(),
+    }
+}
+
+fn parse_attr_components(attr: Option<&str>) -> Vec<String> {
+    match attr {
+        None | Some("") => Vec::new(),
+        Some(s) => flake::parse_attr_path(s).unwrap_or_else(|_| vec![s.to_owned()]),
+    }
+}
+
+fn run(
+    ev: &mut Evaluator,
+    a: EvalArgs,
+    o: Opts,
+    fingerprint: Option<Vec<u8>>,
+) -> Result<i32, Box<Error>> {
     let dump = a.dump_drvs.clone();
     let what = match &a.input {
         Some(Input::Flake(f) | Input::File(f)) => f.clone(),
@@ -210,9 +323,37 @@ fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
     };
     let attr = a.attr.clone();
     let mut paths: Vec<String> = Vec::new();
-    let mut found: Vec<(Option<String>, Word)> = Vec::new();
+    let mut found: Vec<(Option<String>, Vec<String>, Word)> = Vec::new();
     match flake {
-        None => found.push((attr, evaluate(ev, a)?)),
+        None => {
+            // without prefixes a fragment is the attribute path itself, and
+            // `-A` selects below it. The decoded fragment says both the
+            // components and whether it is already the path from the outputs
+            // (a leading empty component, `#.frag` or `#%2Efrag`).
+            let decoded = match &a.input {
+                Some(Input::Flake(f)) => api::flake_ref(f, &api::cwd())
+                    .map(|fr| fr.attr)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let exact = decoded.first().is_some_and(String::is_empty);
+            let mut comps = match decoded.split_first() {
+                Some((_, rest)) if exact => rest.to_vec(),
+                _ => decoded,
+            };
+            comps.extend(parse_attr_components(attr.as_deref()));
+            // `evaluate` tries `packages.<system>.` first; a fragment that
+            // starts with `.` is the path from the outputs alone, which is
+            // the one `none` names and the binding records
+            let a = match a.input {
+                Some(Input::Flake(f)) if !exact => EvalArgs {
+                    input: Some(Input::Flake(exact_fragment(&f))),
+                    ..a
+                },
+                _ => a,
+            };
+            found.push((attr, comps, evaluate(ev, a)?));
+        }
         Some((loc, frag, p)) => {
             paths = installable::attr_paths(p, &frag, ev.current_system());
             let outputs = evaluate(
@@ -224,13 +365,16 @@ fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
                 },
             )?;
             for f in installable::from_outputs(ev, outputs, &loc, p, &frag, o.want)? {
-                found.push((Some(f.path.join(".")), f.value));
+                let display = f.path.join(".");
+                found.push((Some(display), f.path, f.value));
             }
         }
     }
+    let proto_mode = o.is_proto_mode();
     let mut roots = Vec::new();
+    let mut targets = Vec::new();
     let mut seen = HashSet::new();
-    for (attr, v) in found {
+    for (attr, attr_comps, v) in found {
         if !o.drvs {
             break;
         }
@@ -239,30 +383,102 @@ fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
                 let mut rs = Vec::new();
                 drv_roots(ev, v, &mut rs)?;
                 for (drv, output) in rs {
-                    roots.push(root_json(&drv, output, attr.clone()));
+                    if proto_mode {
+                        targets.push(ResolvedTarget {
+                            attr_path: attr_comps.clone(),
+                            drv_path: drv,
+                            outputs: output.into_iter().collect(),
+                        });
+                    } else {
+                        roots.push(root_json(&drv, output, attr.clone()));
+                    }
                 }
             }
             Walk::GetDrvs => {
                 let mut rs = Vec::new();
                 let start = attr.clone().unwrap_or_default();
-                installable::get_drvs_at(ev, v, args, &mut rs, &mut seen, &start)?;
-                for r in rs {
-                    // the walk records the path it reached each derivation by
-                    let at = {
-                        let drvs = ev.drv.drvs.lock();
-                        drvs.get(&r.drv).and_then(|i| i.attr.clone())
+                installable::get_drvs_named(ev, v, args, &mut rs, &mut seen, &start)?;
+                for (r, reached) in rs {
+                    // the path the walk reached this output at: one
+                    // derivation can be reached at another for another output
+                    let at = Some(reached)
+                        .filter(|p| !p.is_empty())
+                        .or_else(|| attr.clone());
+                    if proto_mode {
+                        // the walk joins plain names onto the prefix it
+                        // started at, whose own components may hold a dot
+                        let below = match (at.as_deref(), start.as_str()) {
+                            (Some(at), "") => Some(at),
+                            (Some(at), start) => at.strip_prefix(start).and_then(|r| {
+                                if r.is_empty() {
+                                    Some(r)
+                                } else {
+                                    r.strip_prefix('.')
+                                }
+                            }),
+                            // no -A and no name of its own: the value itself
+                            (None, _) => Some(""),
+                        };
+                        let attr_path = match below {
+                            Some(rest) => {
+                                let mut p = attr_comps.clone();
+                                p.extend(parse_attr_components(Some(rest)));
+                                p
+                            }
+                            None => parse_attr_components(at.as_deref()),
+                        };
+                        targets.push(ResolvedTarget {
+                            attr_path,
+                            drv_path: r.drv,
+                            outputs: vec![r.output],
+                        });
+                    } else {
+                        roots.push(root_json(&r.drv, Some(r.output), at));
                     }
-                    .or_else(|| attr.clone());
-                    roots.push(root_json(&r.drv, Some(r.output), at));
                 }
             }
             Walk::ToInstall => {
                 let i = installable::to_install(ev, v, &what, is_flake)?;
-                for out in i.outputs {
-                    roots.push(root_json(&i.drv, Some(out), attr.clone()));
+                if proto_mode {
+                    // an empty `meta.outputsToInstall` installs nothing; an
+                    // empty `outputs` on the wire would ask for all of them
+                    if !i.outputs.is_empty() {
+                        targets.push(ResolvedTarget {
+                            attr_path: attr_comps.clone(),
+                            drv_path: i.drv,
+                            outputs: i.outputs,
+                        });
+                    }
+                } else {
+                    for out in i.outputs {
+                        roots.push(root_json(&i.drv, Some(out), attr.clone()));
+                    }
                 }
             }
         }
+    }
+    if proto_mode {
+        let sink_target = match o.submit.as_deref() {
+            Some(url) => ProtoSinkTarget::Submit(url),
+            None => ProtoSinkTarget::Stdout(o.format),
+        };
+        let summary = match run_resolved_proto(
+            ev,
+            targets,
+            sink_target,
+            fingerprint.unwrap_or_default(),
+            true,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Ok(e.report()),
+        };
+        // a root that could not be streamed is an error of `resolve`, which
+        // was asked for exactly these roots
+        return Ok(if summary.saw_fatal || summary.errors > 0 {
+            1
+        } else {
+            0
+        });
     }
     let mut v = serde_json::json!({ "attrPaths": paths, "roots": roots });
     if let Some(dir) = dump {
@@ -275,7 +491,7 @@ fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
         }
     }
     render::bytes(&render::json(&v, false));
-    Ok(())
+    Ok(0)
 }
 
 /// What an op works on: the roots, and the directory their derivations were

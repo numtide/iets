@@ -34,9 +34,12 @@ impl Key {
         self.field(tag, &[u8::from(on)]);
     }
 
+    pub fn finish_bytes(self) -> [u8; 32] {
+        self.h.finalize().into()
+    }
+
     pub fn finish(self) -> String {
-        self.h
-            .finalize()
+        self.finish_bytes()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()

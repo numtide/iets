@@ -250,6 +250,30 @@ fn nix_instantiate() {
                 "let x = builtins.length []; in builtins.seq x [x]",
             ],
         ),
+        // the value that `-A` selects is forced, also without `--strict`
+        (
+            "--eval --json -A of a thunk",
+            &[
+                "--eval",
+                "--json",
+                "-E",
+                "{ a = \"x\" + \"y\"; }",
+                "-A",
+                "a",
+            ],
+        ),
+        // a nested thunk is an error without `--strict`
+        (
+            "--eval --json -A of a set with a thunk",
+            &[
+                "--eval",
+                "--json",
+                "-E",
+                "{ a = { b = \"x\" + \"y\"; }; }",
+                "-A",
+                "a",
+            ],
+        ),
         ("--eval --raw", &["--eval", "--raw", "-E", "\"x\" + \"y\""]),
         // a path value is copied to the store first
         ("--eval --raw a path", &["--eval", "--raw", "-E", rawp]),

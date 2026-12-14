@@ -286,7 +286,8 @@ that produced a different byte count from its reported size.
 An entry is one file in a directory named by the key: a header with a
 checksum, then parts. `readset` holds the observations. `result` holds what a
 hit replays: the stdout bytes for `eval`, the root derivation paths for
-`build`, a store path or two for `nix develop`, `nix fmt` and `nix run`. A `build` entry
+`build`, store paths for `nix develop` and `nix fmt`, and the program path
+and its string context's sources and outputs for `nix run`. A `build` entry
 adds `drvs` and `sources`, so a hit can still upload the closure, and
 `warnings` holds the lint warnings a hit replays. An `eval` with multiple
 `-A` selections also records each stdout write boundary, including empty

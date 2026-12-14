@@ -495,7 +495,7 @@ hit skips the evaluation and nothing else:
 | `nix print-dev-env` | the script, the `-env` output path and the files the script names | checks that they exist |
 | `nix search` | the index of the package set; the regexes are not in the key | the matching and the printing |
 | `nix fmt` | the formatter's output path and program | keeps the root, runs the formatter; a program that is gone is a miss |
-| `nix run` | the path of the program and of each output its string context names; the arguments and the environment flags are not in the key. No entry when an output is content-addressed | runs the program again; a miss when one of those store paths is not there |
+| `nix run` | the program path and each source and output in its string context. The key excludes program arguments and environment flags. No entry when an output is content-addressed | runs the program again if all those store paths still exist |
 
 The key is made of the subcommand, the installables (a flake by its text
 and resolved directory, never by content), `--expr` or `--file`, the
@@ -659,8 +659,8 @@ these:
   built with no bash, and to add one makes the closure of iets larger.
 - `nix develop` sets no profile, so `--profile` falls back.
 - A second `nix run` with nothing changed does not ask the daemon. It runs
-  the program when the store path that holds it, and each output that its
-  string context names, is still on disk. Nix asks the daemon to build the
+  the program when its store path and all the sources and outputs in its
+  string context are still on disk. Nix asks the daemon to build the
   string context each time. A path that is on disk but that the daemon does
   not hold as valid passes this check.
 - `nix run` reports a build on stderr as iets reports it, and shows the log

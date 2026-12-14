@@ -91,13 +91,13 @@ fn run(mut r: Run, classic: Option<&[String]>) -> i32 {
     let m = Arc::clone(&r);
     let eval_options = options.clone();
     let (app, plan) = match cli::run_reported(run, move |ev, cache| {
-        let (app, plan, outputs) = nix::program(ev, &m.n, &eval_options)?;
+        let (app, plan, paths) = nix::program(ev, &m.n, &eval_options)?;
         // a content-addressed output has no path yet, so nothing can say
         // on a hit that the build still stands
-        if let (Some(c), Some(outputs)) = (cache, outputs)
+        if let (Some(c), Some(paths)) = (cache, paths)
             && let Some(entry) = (Remembered {
                 program: app.program.clone(),
-                outputs,
+                paths,
             })
             .encode()
         {
@@ -121,19 +121,21 @@ fn run(mut r: Run, classic: Option<&[String]>) -> i32 {
     exec(&app.resolved(&built), &r)
 }
 
-/// What a run remembers: the program, and the output path of every
-/// derivation output its string context names. One per line.
+/// The program and each source or output in its string context, one per line.
 struct Remembered {
     program: String,
-    outputs: Vec<String>,
+    paths: Vec<String>,
 }
 
 impl Remembered {
     fn decode(bytes: &[u8]) -> Option<Remembered> {
-        let mut lines = str::from_utf8(bytes).ok()?.lines().map(str::to_string);
+        let mut lines = str::from_utf8(bytes)
+            .ok()?
+            .split_terminator('\n')
+            .map(str::to_string);
         Some(Remembered {
             program: lines.next()?,
-            outputs: lines.collect(),
+            paths: lines.collect(),
         })
     }
 
@@ -143,22 +145,22 @@ impl Remembered {
             return None;
         }
         let mut text = format!("{}\n", self.program);
-        for o in &self.outputs {
-            text.push_str(o);
+        for path in &self.paths {
+            text.push_str(path);
             text.push('\n');
         }
         Some(text.into_bytes())
     }
 
     /// A cache hit is usable while the store path that holds the program and
-    /// every output of the context are still there: nothing roots them, a
+    /// every path in its context are still there: nothing roots them, a
     /// collection may have taken one, and a build that failed left none.
     /// The entry may only ever name paths of the store directory
     /// (`cachefs::program_of_output`).
     fn usable(&self) -> bool {
         let there =
             |p: &str| cachefs::output_of_program(p).is_some_and(|out| Path::new(&out).exists());
-        there(&self.program) && self.outputs.iter().all(|o| there(o))
+        there(&self.program) && self.paths.iter().all(|p| there(p))
     }
 }
 
@@ -204,15 +206,19 @@ mod tests {
         let r = parse(&args(&["--", "--help"])).unwrap();
         assert_eq!(r.n.installables, ["--help"]);
         assert!(r.args.is_empty());
-        let entry = Remembered {
-            program: "/nix/store/p/bin/x".into(),
-            outputs: vec!["/nix/store/p".into(), "/nix/store/q".into()],
-        };
-        let back = Remembered::decode(&entry.encode().unwrap()).unwrap();
-        assert_eq!((back.program, back.outputs), (entry.program, entry.outputs));
         let r = parse(&args(&[])).unwrap();
         assert_eq!(r.n.installables, ["."]);
         assert!(r.args.is_empty());
+    }
+
+    #[test]
+    fn cached_program_and_context_round_trip() {
+        let entry = Remembered {
+            program: "/nix/store/p/bin/x\r".into(),
+            paths: vec!["/nix/store/p".into(), "/nix/store/q".into()],
+        };
+        let back = Remembered::decode(&entry.encode().unwrap()).unwrap();
+        assert_eq!((back.program, back.paths), (entry.program, entry.paths));
     }
 
     #[test]

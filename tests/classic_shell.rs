@@ -720,10 +720,14 @@ const RUN_CONTEXT_FLAKE: &str = r#"{
       broken = mkDerivation { name = "run-broken"; buildCommand = "exit 1"; };
       also = s: drv: builtins.appendContext s (builtins.getContext "${drv}");
     in {
-      packages.${system}.ca = ca;
+      packages.${system}.caPackage = ca;
       apps.${system} = {
         ca = { type = "app"; program = "${ca}/bin/run-ca"; };
         mixed = { type = "app"; program = also (toString ./script.sh) plain; };
+        asset = {
+          type = "app";
+          program = also "${plain}/bin/run-plain" (builtins.toFile "run-asset" "data");
+        };
         partial = { type = "app"; program = also "${plain}/bin/run-plain" broken; };
       };
     };
@@ -757,19 +761,33 @@ fn nix_run_context() {
         })
     };
 
-    // before the real Nix runs: it copies the tree of the flake to the store
-    let o = f
-        .ours("nix")
-        .env("IETS_CACHE_DIR", &cache)
-        .current_dir(&dir)
-        .args(["run", ".#mixed", "m"])
-        .output()
-        .unwrap();
+    // Run before Nix copies the flake tree into the store.
+    let run = |app: &str| {
+        ok(f.ours("nix")
+            .env("IETS_CACHE_DIR", &cache)
+            .current_dir(&dir)
+            .args(["run", app, "m"]))
+    };
+    let o = run(".#mixed");
     c.check(
         "nix run: a program in the flake's tree with a build in its context",
         o.status.success() && stdout(&o) == "script:m",
         stderr(&o),
     );
+
+    // Collect just the extra output or source, leaving the executable in place.
+    run(".#asset");
+    for (app, suffix) in [(".#mixed", "-run-plain"), (".#asset", "-run-asset")] {
+        let name = e2e::ls(&s.store_dir())
+            .into_iter()
+            .find(|n| n.ends_with(suffix))
+            .expect("registered the extra store path");
+        let path = s.store_dir().join(name);
+        s.nix_store(&["--delete", path.to_str().unwrap()]);
+        assert!(!path.exists());
+        run(app);
+        assert!(path.exists(), "{app} lost {suffix} on a cache hit");
+    }
 
     for n in 1..=2 {
         let b = both(&["run", ".#partial"]);
@@ -781,12 +799,8 @@ fn nix_run_context() {
         );
     }
 
-    for (what, label) in [(".#ca", "package"), (".#apps", "app")] {
-        let what = match label {
-            "app" => format!(".#apps.{}.ca", e2e::system()),
-            _ => what.to_string(),
-        };
-        let b = both(&["run", &what, "x"]);
+    for (what, label) in [(".#caPackage", "package"), (".#ca", "app")] {
+        let b = both(&["run", what, "x"]);
         c.same(&format!("nix run: a content-addressed {label}"), &b);
         c.check(
             &format!("nix run: a content-addressed {label} runs"),

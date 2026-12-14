@@ -323,11 +323,12 @@ the local daemon stops the command before the build, with exit code 3: Nix
 refuses to run a program from such a store (`src/nix/run.cc`,
 `execProgramInStore`).
 
-A second run with nothing changed evaluates nothing and builds nothing. The
-tracing cache holds the path of the program and the paths of the outputs
-that its string context names, not the output or the exit status of the
-program. iets runs the program again when each of those paths is still
-there. A content-addressed output has no path before the build, so such a
+The tracing cache records the program path and every source and derivation
+output in its string context. If those paths are still in the store and the
+inputs are unchanged, iets skips evaluation and the build. It runs the
+program again with the current arguments and environment. If any path is
+missing, iets evaluates again and restores the missing inputs.
+A content-addressed output has no path before the build, so such a
 program is evaluated and built on each run. `--iets-option cache false`
 turns the cache off.
 

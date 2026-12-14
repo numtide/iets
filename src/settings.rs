@@ -195,16 +195,29 @@ pub type Taken = (Vec<String>, Vec<(String, String)>);
 /// `argv` without its `--iets-option name value` triples, and the pairs
 /// themselves for [`Settings::load`]. Call it before any setting is read.
 pub fn take_options(argv: &[String]) -> Result<Taken> {
+    take_options_with(argv, |_| 0)
+}
+
+/// Skip the values of a command's flags, even when a value looks like
+/// `--iets-option` or `--`. The caller knows the arity at each flag index.
+pub(crate) fn take_options_with(
+    argv: &[String],
+    mut arity: impl FnMut(usize) -> usize,
+) -> Result<Taken> {
     let mut rest = Vec::with_capacity(argv.len());
     let mut opts = Vec::new();
     let mut i = 0;
     // `--` ends this command's flags: what follows belongs to whatever the
     // command runs, and that may be a second iets with options of its own
-    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
     while i < argv.len() {
-        if argv[i] != FLAG || i >= end {
-            rest.push(argv[i].clone());
-            i += 1;
+        if argv[i] == "--" {
+            rest.extend_from_slice(&argv[i..]);
+            break;
+        }
+        if argv[i] != FLAG {
+            let end = (i + 1 + arity(i)).min(argv.len());
+            rest.extend_from_slice(&argv[i..end]);
+            i = end;
             continue;
         }
         let (Some(name), Some(value)) = (argv.get(i + 1), argv.get(i + 2)) else {

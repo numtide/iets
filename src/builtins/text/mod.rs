@@ -19,7 +19,8 @@ use crate::builtins::store_hooks::{self, Follow};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{coerce, purity};
 use crate::log;
-use crate::runtime::{Ctx, ListObj, StringObj, Value, Word, ctx_to_arena};
+use crate::runtime::value::ScalarKey;
+use crate::runtime::{Ctx, ListObj, StringObj, Word, ctx_to_arena};
 use crate::store::hash::{Hash, HashAlgo, HashFormat, hash_bytes};
 use crate::syntax::symbol::FxHashMap;
 
@@ -554,16 +555,9 @@ fn generic_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wo
 /// like Nix's std::map<Value*, CompareValues>. Integers, strings and paths,
 /// what keys nearly always are, go in a hash set. Any other key moves every
 /// key to a list ordered by `<`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum ClosureKey {
-    Int(i64),
-    String(&'static [u8]),
-    Path(&'static [u8]),
-}
-
 #[derive(Default)]
 struct ClosureKeys {
-    hashed: FxHashMap<ClosureKey, Word>,
+    hashed: FxHashMap<ScalarKey, Word>,
     /// A key of the kind the hashed ones are, for the error `<` gives a key
     /// of another kind.
     first: Option<Word>,
@@ -571,18 +565,9 @@ struct ClosureKeys {
 }
 
 impl ClosureKeys {
-    fn hash_key(w: Word) -> Option<ClosureKey> {
-        Some(match w.view() {
-            Value::Int(n) => ClosureKey::Int(n),
-            Value::String(s) => ClosureKey::String(s.bytes),
-            Value::Path(p) => ClosureKey::Path(p.path),
-            _ => return None,
-        })
-    }
-
     fn insert(&mut self, ev: &mut Evaluator, kv: Word) -> EvalResult<bool> {
         if self.ordered.is_none() {
-            match Self::hash_key(kv) {
+            match kv.scalar_key() {
                 Some(k) => match self.first {
                     Some(w) if w.value_type() != kv.value_type() => {
                         // raises the error Nix's comparison raises
@@ -616,7 +601,7 @@ impl ClosureKeys {
     fn order(&mut self) {
         let mut words: Vec<Word> = self.hashed.drain().map(|(_, w)| w).collect();
         // The hash table contains only one of the three totally ordered kinds.
-        words.sort_unstable_by_key(|&w| Self::hash_key(w).expect("hashed key"));
+        words.sort_unstable_by_key(|&w| w.scalar_key().expect("hashed key"));
         self.ordered = Some(words);
     }
 }
@@ -628,7 +613,7 @@ fn get_env(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         "while evaluating the first argument passed to builtins.getEnv",
     )?;
     purity::get_env(ev, name, pos)?;
-    if ev.pure() {
+    if ev.confined() {
         return Ok(ev.mk_string(b""));
     }
     let os = <std::ffi::OsStr as crate::sys::OsStrExt>::from_bytes(name);

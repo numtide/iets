@@ -192,6 +192,15 @@ names them.
   in the section "Bytes that are not UTF-8 in a derivation". Real
   files in `drv/` of nix-conformance hit it.
   (`drv-string-not-utf8`)
+- **Bytes that are not UTF-8 after a NUL in `__json`:** the JSON parser
+  of Nix stops at the first NUL byte, so Nix does not read the bytes after
+  it. iets keeps the whole value, with the bytes after the NUL, as text.
+  That text must be UTF-8. iets then stops with `cannot process __json
+  attribute: it is not UTF-8`, and Nix reads the file. This occurs only
+  if the text before the NUL is a complete JSON object; for `[]` or
+  `{"a":`, Nix also stops. Before the NUL, such bytes are no divergence:
+  iets and Nix both stop with the same JSON parse error.
+  (`drv-json-not-utf8`)
 - **A `blake3` hash:** Nix needs the experimental feature
   `blake3-hashes`; in iets every feature is on (see "Experimental-feature
   builtins"). (`drv-blake3-without-feature`)
@@ -675,8 +684,8 @@ A native command evaluates purely by default, where `nix-instantiate`,
 the working tree the entry file is in, else the nearest `flake.nix`
 directory, else the outermost `iets.toml` one, else the entry's own
 directory (`docs/explanation/flakes-and-sources.md`). Nix has no such root.
-The nearest thing it has is `restrict-eval` with `allowed-uris`, which iets does
-not implement.
+Both Nix and iets support `restrict-eval` with `allowed-uris`, which confines
+reads to `-I` search paths and allowed store paths instead.
 
 These differences follow, and `nix` needs `--impure` to be compared against
 any of them:
@@ -773,14 +782,16 @@ valid store path to Nix, with the name `n-`. iets refuses it with
 ## The tracing cache in classic mode
 
 `nix eval`, `nix build`, `nix derivation show`, `nix develop`,
-`nix print-dev-env`, `nix search`, `nix fmt` and `nix-build` answer from
+`nix print-dev-env`, `nix search`, `nix fmt`, `nix run` and `nix-build` answer from
 iets's tracing cache (`docs/explanation/caching.md`,
 `docs/reference/classic.md`). Nix's
 own evaluation cache for flakes is keyed on the locked fingerprint and is
 off for a dirty tree, `-f` and `--expr`; iets's is keyed on the command and
 validated by what the run read. stdout and the exit code of a hit are those
 of the run that wrote the entry, which `tests/classic_cache.rs`
-compares with Nix 2.36.0.
+compares with Nix 2.36.0. `nix run`, `nix fmt` and `nix develop` are the
+exception: their entry holds store paths, and a hit starts the program
+again, so stdout and the exit code are those of that new run.
 
 On stderr:
 

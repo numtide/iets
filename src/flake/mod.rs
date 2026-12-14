@@ -474,6 +474,12 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         let msg = format!("builtins.getFlake on '{s}' {why} is not supported");
         EvalError::boxed(ErrorKind::Unsupported, msg, pos)
     };
+    // Nix fetches a flake without `checkURI`. iets checks, so that a
+    // restricted evaluation contacts no host `allowed-uris` does not permit.
+    // A `path` flake is checked as a path where it is read.
+    if source::str_attr(&p.input, "type") != Some("path") {
+        source::check_input_uri(ev, &p.input, pos)?;
+    }
     if let Some(scm) = source::str_attr(&p.input, "type").and_then(source::scm::named) {
         if ev.pure() && !p.input.contains_key("rev") {
             return Err(unsupported(
@@ -602,7 +608,8 @@ fn forge_flake(ev: &mut Evaluator, p: flakeref::Parsed, s: &str, pos: Pos) -> Ev
         attrs.remove("ref");
         attrs.insert("rev".into(), AttrVal::Str(rev));
     }
-    let root = source::tree(ev, &SourceRef::Locked(attrs.clone()), pos)?;
+    // `get_flake` checked the reference before the branch became a commit.
+    let root = source::locked_unchecked(ev, &attrs, pos)?;
     fetched_flake(ev, attrs, root, p.dir)
 }
 

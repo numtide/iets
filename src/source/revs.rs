@@ -6,48 +6,21 @@
 //! change which tree a revision maps to. Nix's fetcher cache is the same.
 
 use std::fs::{File, Metadata};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::parse_nar_hash;
+use super::{keyed, parse_nar_hash};
 use crate::cachefs;
-use crate::store::hash::{Hash, base16_encode_into};
+use crate::store::hash::Hash;
 use crate::trace::{Digest32, Obs, Trace, sha256};
 
 pub fn dir(cache_dir: Option<&str>) -> Option<PathBuf> {
     Some(cachefs::root(cache_dir)?.join("revs"))
 }
 
-/// The file name for `key`.
-pub fn file_name(key: &str) -> String {
-    name(&sha256(key.as_bytes()))
-}
-
-fn name(key: &Digest32) -> String {
-    let mut s = String::with_capacity(64);
-    base16_encode_into(&mut s, key);
-    s
-}
-
-fn read(dir: &Path, key: &Digest32, size: Option<u64>) -> Option<(File, Metadata, Vec<u8>)> {
-    let (f, md) = cachefs::open_entry(&dir.join(name(key))).file()?;
-    if size.is_some_and(|n| md.len() != n) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    (&f).take(md.len() + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 == md.len()).then_some((f, md, bytes))
-}
-
 pub fn get(dir: &Path, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
     let id = sha256(key.as_bytes());
-    let (f, md, bytes) = read(dir, &id, None)?;
-    let n = bytes.len().checked_sub(cachefs::SUM)?;
-    if bytes[n..] != cachefs::checksum(key, &[&bytes[..n]]) {
-        return None;
-    }
-    let text = str::from_utf8(&bytes[..n]).ok()?;
-    let (hash, last_modified) = text.split_once(' ')?;
+    let (f, md, bytes) = keyed::read(dir, &keyed::name(&id), cachefs::MAX_ENTRY)?;
+    let (hash, last_modified) = keyed::checked(key, &bytes)?.split_once(' ')?;
     let found = (parse_nar_hash(hash).ok()?, last_modified.parse().ok()?);
     if trace.is_on() {
         trace.record(Obs::RevMapping {
@@ -67,17 +40,13 @@ pub fn matching(
     size: u64,
     hash: &Digest32,
 ) -> Option<(File, Metadata)> {
-    let (f, md, bytes) = read(dir, key, Some(size))?;
-    (sha256(&bytes) == *hash).then_some((f, md))
+    let (f, md, bytes) = keyed::read(dir, &keyed::name(key), size)?;
+    (md.len() == size && sha256(&bytes) == *hash).then_some((f, md))
 }
 
 /// Errors are ignored: a missing entry only means another download.
 pub fn put(dir: &Path, key: &str, hash: &Hash, last_modified: u64) {
-    let text = format!("{} {last_modified}", hash.to_sri());
-    let sum = cachefs::checksum(key, &[text.as_bytes()]);
-    if cachefs::create_dir(dir).is_ok() {
-        let _ = cachefs::write_atomic(dir, &file_name(key), &[text.as_bytes(), &sum]);
-    }
+    keyed::write_checked(dir, key, &format!("{} {last_modified}", hash.to_sri()));
 }
 
 #[cfg(test)]
@@ -111,7 +80,7 @@ mod tests {
     fn a_damaged_entry_is_a_miss() {
         let d = tempdir().unwrap();
         put(d.path(), "k", &parse_nar_hash(HASH).unwrap(), 7);
-        let path = d.path().join(file_name("k"));
+        let path = d.path().join(keyed::file_name("k"));
         let mut bytes = fs::read(&path).unwrap();
         bytes[0] ^= 1;
         fs::write(&path, bytes).unwrap();
@@ -144,7 +113,7 @@ mod tests {
         let other = hash_bytes(HashAlgo::Sha256, b"other");
         put(d.path(), key, &other, 7);
         assert!(!valid());
-        let path = d.path().join(file_name(key));
+        let path = d.path().join(keyed::file_name(key));
         put(d.path(), key, &first, 7);
         assert!(valid());
         let mut corrupt = fs::read(&path).unwrap();
@@ -173,7 +142,7 @@ mod tests {
             Some(obs.clone())
         );
 
-        let path = dir.join(file_name(key));
+        let path = dir.join(keyed::file_name(key));
         let old = SystemTime::UNIX_EPOCH;
         let age = || {
             File::options()

@@ -400,14 +400,13 @@ pub struct Evaluator {
     pub nix_eq: bool,
     /// `pure-eval` (docs/reference/settings.md).
     pure: bool,
-    /// The project this run's sources belong to (`crate::project`). A pure
-    /// evaluation reads below it as well as below the store paths it allowed,
-    /// so a checkout with no flake evaluates purely. `None` under a classic
-    /// name, which answers like nix
-    /// (docs/explanation/flakes-and-sources.md).
-    project_root: Option<Vec<u8>>,
-    project_dir: Arc<OnceLock<Option<fs::File>>>,
-    /// Paths [`Evaluator::beneath_project`] proved, true when with the last
+    /// `restrict-eval` (eval.cc:EvalState::checkSourcePath / checkURI).
+    restrict_eval: bool,
+    /// `allowed-uris` prefixes enforced when `restrict_eval` is true.
+    allowed_uris: Arc<[String]>,
+    /// `EvalConfig::allowed_roots`.
+    roots: Arc<[Root]>,
+    /// Paths [`Evaluator::beneath_root`] proved, true when with the last
     /// link followed.
     beneath: SharedMap<Vec<u8>, bool>,
     /// The session this evaluator was made in: its settings and its log.
@@ -607,7 +606,12 @@ macro_rules! node {
 pub struct EvalConfig {
     system: &'static str,
     pure: bool,
+    restrict_eval: bool,
+    allowed_uris: Vec<String>,
     project_root: Option<Vec<u8>>,
+    /// [`EvalConfig::allowed_roots`], computed once so that the tracing-cache
+    /// key and the evaluator agree. The setters it depends on clear it.
+    allowed_roots: OnceLock<Vec<Vec<u8>>>,
     session: Arc<Session>,
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     lints: lint::Config,
@@ -629,7 +633,10 @@ impl Default for EvalConfig {
         EvalConfig {
             system: config::DEFAULT_SYSTEM,
             pure: false,
+            restrict_eval: false,
+            allowed_uris: Vec::new(),
             project_root: None,
+            allowed_roots: OnceLock::new(),
             session: Session::current(),
             search_path: Vec::new(),
             lints: Default::default(),
@@ -673,6 +680,7 @@ impl EvalConfig {
     /// `pure-eval` (docs/reference/settings.md).
     pub fn pure(mut self, pure: bool) -> EvalConfig {
         self.pure = pure;
+        self.allowed_roots.take();
         self
     }
 
@@ -680,6 +688,61 @@ impl EvalConfig {
     /// it, because the flag of a frontend is not the whole answer.
     pub fn is_pure(&self) -> bool {
         self.pure
+    }
+
+    pub fn restrict_eval(mut self, restrict: bool) -> EvalConfig {
+        self.restrict_eval = restrict;
+        self.allowed_roots.take();
+        self
+    }
+
+    pub fn is_restrict_eval(&self) -> bool {
+        self.restrict_eval
+    }
+
+    pub fn allowed_uris(mut self, uris: Vec<String>) -> EvalConfig {
+        self.allowed_uris = uris;
+        self
+    }
+
+    pub fn configured_allowed_uris(&self) -> &[String] {
+        &self.allowed_uris
+    }
+
+    /// The directories a confined evaluation may read, besides store paths.
+    /// Under `pure-eval`: the project root, so a checkout without a flake
+    /// evaluates (docs/explanation/flakes-and-sources.md). Under
+    /// `restrict-eval`: the local `-I` / `NIX_PATH` entries, as written and
+    /// with symlinks resolved. With both: none, because `pure-eval` clears
+    /// the search path.
+    pub(crate) fn allowed_roots(&self) -> &[Vec<u8>] {
+        self.allowed_roots
+            .get_or_init(|| self.compute_allowed_roots())
+    }
+
+    fn compute_allowed_roots(&self) -> Vec<Vec<u8>> {
+        let mut roots = Vec::new();
+        match (self.pure, self.restrict_eval) {
+            (true, false) => roots.extend(self.project_root.clone()),
+            (false, true) => {
+                for (_, p) in &self.search_path {
+                    if search_path::is_url(p) || !p.starts_with(b"/") {
+                        continue;
+                    }
+                    let lexical = compile::canon_path(p);
+                    let real = sys::fs::canonicalize(&sys::path_from_internal(&lexical))
+                        .map(|r| sys::path_to_internal(&r));
+                    roots.push(lexical);
+                    if let Ok(real) = real
+                        && !roots.contains(&real)
+                    {
+                        roots.push(real);
+                    }
+                }
+            }
+            _ => {}
+        }
+        roots
     }
 
     pub fn configured_project_root(&self) -> Option<&[u8]> {
@@ -691,6 +754,7 @@ impl EvalConfig {
     /// slash, as `crate::project::find` returns it.
     pub fn project_root(mut self, root: Option<Vec<u8>>) -> EvalConfig {
         self.project_root = root;
+        self.allowed_roots.take();
         self
     }
 
@@ -704,6 +768,7 @@ impl EvalConfig {
     /// `(prefix, path)` entries, `-I` first then `NIX_PATH`.
     pub fn search_path(mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> EvalConfig {
         self.search_path = entries;
+        self.allowed_roots.take();
         self
     }
 
@@ -852,6 +917,17 @@ impl EvalConfig {
             path: interner.intern(b"path"),
             prefix: interner.intern(b"prefix"),
         };
+        let roots = (self.allowed_roots().iter())
+            .map(|path| Root {
+                path: path.clone(),
+                dir: OnceLock::new(),
+            })
+            .collect();
+        let search_path = if self.pure {
+            Vec::new()
+        } else {
+            self.search_path
+        };
         let mut ev = Evaluator {
             arena,
             interner,
@@ -865,11 +941,7 @@ impl EvalConfig {
             import_cache: Default::default(),
             import_by_given: Default::default(),
             // a pure evaluation keeps the empty one (eval.cc:EvalState)
-            search_path: if self.pure {
-                Vec::new()
-            } else {
-                self.search_path
-            },
+            search_path,
             call_depth: 0,
             to_string_calls: 0,
             call_limit: if self.session.profile.on() {
@@ -914,8 +986,9 @@ impl EvalConfig {
             store: Default::default(),
             nix_eq: false,
             pure: self.pure,
-            project_root: self.project_root,
-            project_dir: Default::default(),
+            restrict_eval: self.restrict_eval,
+            allowed_uris: self.allowed_uris.into(),
+            roots,
             beneath: Default::default(),
             session: self.session,
         };
@@ -929,6 +1002,20 @@ impl EvalConfig {
     }
 }
 
+/// A directory a confined evaluation may read. [`Evaluator::beneath_root`]
+/// opens `dir` on first use.
+struct Root {
+    path: Vec<u8>,
+    dir: OnceLock<Option<fs::File>>,
+}
+
+/// Whether `path` is `root` or below it. A root of "/" holds every
+/// absolute path.
+fn under(path: &[u8], root: &[u8]) -> bool {
+    let root: &[u8] = root.strip_suffix(b"/").unwrap_or(root);
+    path.starts_with(root) && (path.len() == root.len() || path[root.len()] == b'/')
+}
+
 impl Evaluator {
     pub fn new() -> Evaluator {
         EvalConfig::new().build()
@@ -939,31 +1026,46 @@ impl Evaluator {
         self.pure
     }
 
-    /// Whether `path` is this run's project root or lies below it. A pure
-    /// evaluation reads there (`builtins::store_hooks::allowed`).
-    pub fn in_project(&self, path: &[u8]) -> bool {
-        let Some(root) = &self.project_root else {
-            return false;
-        };
-        // a root of "/" becomes "", so that every absolute path is below it
-        let root: &[u8] = root.strip_suffix(b"/").unwrap_or(root);
-        path.starts_with(root) && (path.len() == root.len() || path[root.len()] == b'/')
+    #[inline]
+    pub fn restrict_eval(&self) -> bool {
+        self.restrict_eval
     }
 
-    /// Whether the kernel shows that `path`, in the project by its text,
-    /// resolves inside it too (`sys::beneath`).
-    pub fn beneath_project(&self, path: &[u8], follow: bool) -> bool {
-        let Some(root) = &self.project_root else {
+    /// True when filesystem reads must stay within an allow list (`pure-eval`
+    /// or `restrict-eval`).
+    #[inline]
+    pub fn confined(&self) -> bool {
+        self.pure || self.restrict_eval
+    }
+
+    #[inline]
+    pub fn allowed_uris(&self) -> &[String] {
+        &self.allowed_uris
+    }
+
+    fn root_of(&self, path: &[u8]) -> Option<&Root> {
+        self.roots.iter().find(|root| under(path, &root.path))
+    }
+
+    /// Whether `path` is an allowed root or below one
+    /// (`EvalConfig::allowed_roots`).
+    pub fn in_allowed_root(&self, path: &[u8]) -> bool {
+        self.root_of(path).is_some()
+    }
+
+    /// Whether the kernel shows that `path`, in a root by its text, resolves
+    /// inside it too (`sys::beneath`).
+    pub fn beneath_root(&self, path: &[u8], follow: bool) -> bool {
+        let Some(root) = self.root_of(path) else {
             return false;
         };
         if self.beneath.get(path).is_some_and(|full| full || !follow) {
             return true;
         }
-        let dir = self
-            .project_dir
-            .get_or_init(|| fs::File::open(sys::path_from_internal(root)).ok());
-        let root: &[u8] = root.strip_suffix(b"/").unwrap_or(root);
-        let rel = &path[root.len()..];
+        let dir =
+            (root.dir).get_or_init(|| fs::File::open(sys::path_from_internal(&root.path)).ok());
+        let at: &[u8] = root.path.strip_suffix(b"/").unwrap_or(&root.path);
+        let rel = &path[at.len()..];
         let rel = rel.strip_prefix(b"/").unwrap_or(rel);
         let found = dir
             .as_ref()
@@ -1367,7 +1469,12 @@ impl Evaluator {
                     String::from_utf8_lossy(path)
                 );
             }
-            store_hooks::open(self, path, pos)?;
+            // the allowed roots are normalized, so `/a/./b` would not match
+            let path = match path.starts_with(b"/") {
+                true => compile::canon_path(path),
+                false => path.clone(),
+            };
+            store_hooks::open(self, &path, pos)?;
             let mut candidate = path.clone();
             if !suffix.is_empty() {
                 candidate.push(b'/');

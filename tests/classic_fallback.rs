@@ -303,6 +303,26 @@ fn fallbacks() {
     for (name, args, want) in [
         ("nix", &["fmt", "--json"][..], "'--json' is not implemented"),
         (
+            "nix",
+            &["run", "--debugger", ".#a"],
+            "'--debugger' is not implemented",
+        ),
+        (
+            "nix",
+            &["run", ".#a", "--version"],
+            "'--version' is not implemented",
+        ),
+        (
+            "nix",
+            &["run", "-k", "HOME", ".#a"],
+            "--keep-env-var does not make sense without --ignore-env",
+        ),
+        (
+            "nix",
+            &["run", "--store", "unix:///elsewhere", ".#a"],
+            "'--store' names a store that is not the local one",
+        ),
+        (
             "nix-shell",
             &["-p", "hello", "--run", "true"],
             "'-p' is not implemented",

@@ -4,11 +4,10 @@
 //!
 //! Like `revs`, entries are not verified.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::revs;
+use super::keyed;
 use crate::cachefs;
 use crate::flake::flakeref;
 
@@ -18,26 +17,17 @@ pub fn dir(cache_dir: Option<&str>) -> Option<PathBuf> {
 
 /// The file's age is the answer's age, so a read never touches it.
 pub fn get(dir: &Path, url: &str, ttl: Duration) -> Option<String> {
-    let (f, md) = cachefs::open_entry(&dir.join(revs::file_name(url))).file()?;
+    let (_, md, bytes) = keyed::read(dir, &keyed::file_name(url), 64)?;
     if md.modified().ok()?.elapsed().ok()? >= ttl {
         return None;
     }
-    let mut bytes = Vec::new();
-    (&f).take(64).read_to_end(&mut bytes).ok()?;
-    let n = bytes.len().checked_sub(cachefs::SUM)?;
-    if bytes[n..] != cachefs::checksum(url, &[&bytes[..n]]) {
-        return None;
-    }
-    let rev = str::from_utf8(&bytes[..n]).ok()?;
+    let rev = keyed::checked(url, &bytes)?;
     flakeref::is_rev(rev).then(|| rev.to_string())
 }
 
 /// Errors are ignored: a missing entry only means another request.
 pub fn put(dir: &Path, url: &str, rev: &str) {
-    let sum = cachefs::checksum(url, &[rev.as_bytes()]);
-    if cachefs::create_dir(dir).is_ok() {
-        let _ = cachefs::write_atomic(dir, &revs::file_name(url), &[rev.as_bytes(), &sum]);
-    }
+    keyed::write_checked(dir, url, rev);
 }
 
 #[cfg(test)]

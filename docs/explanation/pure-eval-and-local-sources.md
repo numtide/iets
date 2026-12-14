@@ -61,8 +61,9 @@ Nix knows that a local fetch is a read. Under `restrict-eval`,
 `EvalState::checkURI` (eval.cc) sends an absolute path and a `file:` URL
 through the same allow list as `readFile`, and `fetch` and `fetchTree` call
 it (primops/fetchTree.cc). Nix asks the question only in the mode that
-confines, and `pure-eval` is not that mode. iets has no `restrict-eval`, and
-its pure evaluation claims the confinement, so the check is part of it.
+confines, and `pure-eval` is not that mode. iets checks local fetches in
+both `pure-eval` (against allowed store paths and the project root) and
+`restrict-eval` (against allowed store paths, `-I` roots, and `allowed-uris`).
 
 ## The rule
 

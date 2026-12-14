@@ -12,12 +12,14 @@
 //! address the input store keys its entries by, so nothing may compute a
 //! store path for a tree another way.
 
+mod keyed;
 mod local;
 pub mod lock;
 pub(crate) mod refs;
 mod remote;
 pub(crate) mod revs;
 pub mod scm;
+mod valid_paths;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -31,8 +33,9 @@ pub(crate) use local::{commit_tree, path_tree, tracked_source, workdir};
 pub use lock::Lock;
 pub use remote::LazyStore;
 pub(crate) use remote::{
-    ensure_readable, fetch_file, fetch_tarball_unhashed, local_daemon, nix_conf, resolve_ref,
-    store_commit, valid_in_store,
+    allowed_uris_permits, check_input_uri, check_uri, ensure_readable, fetch_file,
+    fetch_tarball_unhashed, local_daemon, locked_unchecked, nix_conf, resolve_ref, store_commit,
+    valid_in_store,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

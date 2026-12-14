@@ -244,7 +244,7 @@ fn streamed(
 ) -> Result<u64> {
     let decode_error = |e| Error::io("cannot decode the fetched NAR", e);
     let method = http::Compression::nar_method(&f.info.compression).map_err(decode_error)?;
-    let url = format!("{}/{}", f.store, f.info.url);
+    let url = f.store.below(&f.info.url);
     let (mut r, mut w) = io::pipe().map_err(|e| Error::io("cannot create a pipe", e))?;
     thread::scope(|scope| {
         let got = scope.spawn(session::bind(move || {
@@ -336,7 +336,7 @@ fn download(paths: &[Arc<Fetched>]) -> Result<Vec<TempPath>> {
 }
 
 fn one(f: &Fetched, limits: Limits) -> Result<TempPath> {
-    let url = format!("{}/{}", f.store, f.info.url);
+    let url = f.store.below(&f.info.url);
     let mut file =
         NamedTempFile::new().map_err(|e| Error::io("cannot create a temporary file", e))?;
     http::get_or_read(&url, &[], limits, false, file.as_file_mut())?;

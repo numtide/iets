@@ -209,6 +209,9 @@ fn print_value(ev: &mut Evaluator, v: Word, i: &Inst, out: &mut Vec<u8>) -> Resu
             out.extend_from_slice(&s);
         }
         Output::Json => {
+            // nix-instantiate.cc forces the selected value, also without
+            // `--strict`: only a nested thunk is an error
+            let v = ev.force(v)?;
             let mut ctx = Vec::new();
             print::print_json(ev, v, out, &mut ctx, i.strict, Pos::NONE)?;
             out.push(b'\n');

@@ -46,7 +46,7 @@ pub struct EvalArgs {
     pub json: bool,
     pub raw: bool,
     pub includes: Vec<(Vec<u8>, Vec<u8>)>,
-    pub args: Vec<(String, ArgKind)>,
+    pub args: Vec<(Vec<u8>, ArgKind)>,
     pub input: Option<Input>,
     /// Installables before `input`. Only `iets build` uses them.
     pub more: Vec<Input>,
@@ -133,6 +133,15 @@ impl EvalArgs {
         }
         let includes = includes_in(base.configured_session(), &self.includes);
         let base = base.lints(lint_config(self)?);
+        let session = base.configured_session().clone();
+        // nix.conf can turn `restrict-eval` on, but not off when the caller
+        // already set it on `base`
+        let base = match session.nix_conf.get() {
+            Some(conf) if !base.is_restrict_eval() => base
+                .restrict_eval(conf.restrict_eval())
+                .allowed_uris(conf.allowed_uris()),
+            _ => base,
+        };
         let ir_cache = {
             let _entered = base.configured_session().enter();
             self.ir_cache()
@@ -190,6 +199,21 @@ pub fn parse_include(s: &str) -> (Vec<u8>, Vec<u8>) {
     (argv::bytes(prefix), path)
 }
 
+/// The decoded name of a `<name>` file operand.
+fn lookup_name(f: &str) -> Option<Vec<u8>> {
+    let name = f.strip_prefix('<')?.strip_suffix('>')?;
+    (!name.is_empty()).then(|| argv::bytes(name))
+}
+
+/// `lookupFileArg`: `<name>` is looked up in the search path.
+pub fn lookup_file_arg(ev: &mut Evaluator, f: &str, cwd: &[u8]) -> eval::EvalResult<Vec<u8>> {
+    if let Some(name) = lookup_name(f) {
+        let entries = ev.search_path().to_vec();
+        return ev.find_file(&entries, &name, Pos::NONE);
+    }
+    Ok(abs_path(f, cwd))
+}
+
 fn home() -> Option<Vec<u8>> {
     env::var_os("HOME").map(|h| sys::from_native(&h.into_vec()).into_owned())
 }
@@ -225,11 +249,13 @@ pub fn report(ev: &Evaluator, e: &Error) -> i32 {
 }
 
 /// The directory the `iets.toml` walk starts from: the entry file's
-/// directory, the flake directory, or cwd for an expression.
+/// directory, the flake directory, or cwd for an expression or `<name>`.
 pub fn entry_dir(a: &EvalArgs) -> PathBuf {
     let cwd = cwd();
     let bytes = match &a.input {
-        Some(Input::File(f)) => eval::dir_of(&abs_path(f, &cwd)).to_vec(),
+        Some(Input::File(f)) if lookup_name(f).is_none() => {
+            eval::dir_of(&abs_path(f, &cwd)).to_vec()
+        }
         Some(Input::Flake(f)) => match flake_ref(f, &cwd) {
             Ok(fr) => return fr.dir,
             Err(_) => cwd,
@@ -343,7 +369,10 @@ fn input_and_args(
 
     let v = match &a.input {
         Some(Input::Expr(e)) => ev.eval_string(e, &cwd)?,
-        Some(Input::File(f)) => ev.eval_file(&abs_path(f, &cwd), Pos::NONE)?,
+        Some(Input::File(f)) => {
+            let p = lookup_file_arg(ev, f, &cwd)?;
+            ev.eval_file(&p, Pos::NONE)?
+        }
         Some(Input::Flake(f)) => {
             let mut fr = flake_ref(f, &cwd).map_err(|m| {
                 let kind = match m {
@@ -383,20 +412,20 @@ fn input_and_args(
 }
 
 /// Like Nix's autoArgs.insert_or_assign, only the last binding of each name survives.
-pub(crate) fn last_auto_args(args: &[(String, ArgKind)]) -> Vec<usize> {
+pub(crate) fn last_auto_args<N: AsRef<[u8]>>(args: &[(N, ArgKind)]) -> Vec<usize> {
     let mut seen = HashSet::new();
     let mut last: Vec<_> = (0..args.len())
         .rev()
-        .filter(|&i| seen.insert(&args[i].0))
+        .filter(|&i| seen.insert(args[i].0.as_ref()))
         .collect();
     last.reverse();
     last
 }
 
 /// The `--arg`/`--argstr` attrset (`nix-instantiate`'s autoArgs).
-pub fn auto_args(
+pub fn auto_args<N: AsRef<[u8]>>(
     ev: &mut Evaluator,
-    args: &[(String, ArgKind)],
+    args: &[(N, ArgKind)],
     cwd: &[u8],
 ) -> Result<Word, Box<Error>> {
     auto_args_with(ev, args, cwd, last_auto_args(args), |_| Ok(None))
@@ -404,9 +433,9 @@ pub fn auto_args(
 
 /// Evaluate selected arguments in order. An eval-jobs source supplies its
 /// bytes when its turn arrives, just as an expression is parsed at its turn.
-pub(crate) fn auto_args_with(
+pub(crate) fn auto_args_with<N: AsRef<[u8]>>(
     ev: &mut Evaluator,
-    args: &[(String, ArgKind)],
+    args: &[(N, ArgKind)],
     cwd: &[u8],
     order: Vec<usize>,
     mut source: impl FnMut(usize) -> eval::EvalResult<Option<Vec<u8>>>,
@@ -423,7 +452,7 @@ pub(crate) fn auto_args_with(
             }
             (None, ArgKind::Str(s)) => ev.mk_string(&argv::bytes(s)),
         };
-        let sym = ev.sym(name.as_bytes());
+        let sym = ev.sym(name.as_ref());
         entries.push((sym, Pos::NONE, w));
     }
     ev.mk_attrs(&mut entries, Pos::NONE)
@@ -537,6 +566,16 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     if let Some(p) = &a.reference_lock_file {
         k.field("reference-lock-file", &abs_path(p, &cwd));
     }
+    if cfg.is_restrict_eval() {
+        k.field("restrict-eval", b"1");
+        for uri in cfg.configured_allowed_uris() {
+            k.field("allowed-uri", uri.as_bytes());
+        }
+        // the roots have symlinks resolved, so a retargeted link changes them
+        for root in cfg.allowed_roots() {
+            k.field("restricted-root", root);
+        }
+    }
     let mut needs_cwd = false;
     match a.input.as_ref()? {
         Input::Expr(e) => {
@@ -570,12 +609,12 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     for (name, kind) in &a.args {
         match kind {
             ArgKind::Expr(e) => {
-                k.field("arg", name.as_bytes());
+                k.field("arg", name);
                 k.field("val", e.as_bytes());
                 needs_cwd = needs_cwd || has_relative_path(e);
             }
             ArgKind::Str(s) => {
-                k.field("argstr", name.as_bytes());
+                k.field("argstr", name);
                 k.field("val", s.as_bytes());
             }
         }
@@ -640,6 +679,23 @@ mod tests {
     }
 
     #[test]
+    fn entry_dir_of_a_lookup_operand_is_the_working_directory() {
+        let mut a = EvalArgs::new();
+        a.input = Some(Input::File("<src/default.nix>".into()));
+        assert_eq!(entry_dir(&a), sys::path_from_internal(&cwd()));
+        a.input = Some(Input::File("/dir/default.nix".into()));
+        assert_eq!(entry_dir(&a), sys::path_from_internal(b"/dir"));
+    }
+
+    #[test]
+    fn a_lookup_name_keeps_bytes_that_are_not_utf8() {
+        let operand = argv::encode_bytes(b"<src/\xff.nix>");
+        assert_eq!(lookup_name(&operand).unwrap(), b"src/\xff.nix");
+        assert_eq!(lookup_name("<>"), None);
+        assert_eq!(lookup_name("src/default.nix"), None);
+    }
+
+    #[test]
     fn the_cache_key_uses_the_configured_ifd_policy() {
         let mut a = EvalArgs::new();
         a.input = Some(Input::Expr("1".into()));
@@ -652,6 +708,26 @@ mod tests {
             cache_key(&a, "eval", &cfg, &[]).unwrap().finish()
         };
         assert_ne!(key("true"), key("false"));
+    }
+
+    #[test]
+    fn nix_conf_cannot_turn_off_restrict_eval_set_by_the_caller() {
+        let restricted = |caller: bool, conf: Option<&str>| {
+            let session = Session::new();
+            let mut c = config::Config::empty();
+            if let Some(v) = conf {
+                c.set("restrict-eval", v);
+            }
+            session.nix_conf.set(c).unwrap();
+            let mut args = EvalArgs::new();
+            args.no_ir_cache = true;
+            let base = EvalConfig::new().session(session).restrict_eval(caller);
+            args.config(base).unwrap().is_restrict_eval()
+        };
+        assert!(restricted(true, None));
+        assert!(restricted(true, Some("false")));
+        assert!(restricted(false, Some("true")));
+        assert!(!restricted(false, None));
     }
 
     #[test]

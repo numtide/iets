@@ -221,6 +221,14 @@ pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
         check_locked(&attrs, pos)?;
     }
     let ty = str_attr(&attrs, "type").unwrap_or("").to_string();
+    if ty == "git" && !attrs.contains_key("narHash") {
+        // fetchTree.cc defaults `shallow` to true for an attribute set
+        // before it calls `checkURI`
+        if !from_url {
+            attrs.entry("shallow".into()).or_insert(AttrVal::Bool(true));
+        }
+        source::check_input_uri(ev, &attrs, pos)?;
+    }
     let tree = match ty.as_str() {
         "path" => {
             let Some(path) = str_attr(&attrs, "path") else {
@@ -320,6 +328,7 @@ pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> Eva
         let sp = source::fetch_tarball_unhashed(ev, &url, &name, pos)?;
         return Ok(paths::store_path_string(ev, &sp));
     }
+    source::check_uri(ev, &url, pos)?;
     let Some(hash) = sha256
         .filter(|h| !h.is_empty())
         .and_then(|h| Hash::parse_any(&h, Some(HashAlgo::Sha256)).ok())

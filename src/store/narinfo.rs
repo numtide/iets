@@ -6,6 +6,7 @@ use std::fmt;
 
 use ring::signature::{ED25519, UnparsedPublicKey};
 
+use crate::fetch::http::Url;
 use crate::store::hash::{Hash, HashAlgo, HashFormat, base64_decode};
 use crate::store::path::{IngestionMethod, StorePath, make_fixed_output_path_self, store_dir};
 
@@ -28,7 +29,7 @@ pub struct NarInfo {
 /// A path `builtins.fetchClosure` checked, and the cache that has its NAR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetched {
-    pub store: String,
+    pub store: Url,
     pub info: NarInfo,
 }
 

@@ -293,10 +293,10 @@ fn nix_instantiate() {
                 "--strict",
                 "--json",
                 "--argstr",
-                "who",
+                "\u{10ffff}",
                 "world",
                 "-E",
-                "{ who }: { inherit who; }",
+                "args@{...}: args.\"\u{10ffff}\"",
             ],
         ),
     ];
@@ -429,6 +429,100 @@ in { a = d "classic-e2e-two-a"; b = d "classic-e2e-two-b"; }
             real: parse(f.real("nix-instantiate")),
         },
     );
+}
+
+/// A selection forces the result, but only --strict forces its contents.
+#[test]
+fn nix_instantiate_json_selection() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let mut c = Checks::default();
+    let mut eval = |label: &str, expr: &str, flags: &[&str]| {
+        let b = f.both_with(
+            "nix-instantiate",
+            &["--eval", "--json", "-E", expr],
+            |cmd| {
+                cmd.env("IETS_NIX_FALLBACK", "never").args(flags);
+            },
+        );
+        c.same(label, &b);
+        b.ours
+    };
+
+    let a = &["-A", "a"];
+    eval("selected thunk", r#"{ a = "x" + "y"; }"#, a);
+    eval(
+        "quoted attribute and list index",
+        r#"{ a."b.c" = [ ("x" + "y") (throw "unused") ]; }"#,
+        &["-A", r#"a."b.c".0"#],
+    );
+    let nested = r#"{ a = { b = "x" + "y"; }; }"#;
+    let lazy = eval("nested thunk", nested, a);
+    assert!(
+        stderr(&lazy).contains("cannot convert a thunk to JSON"),
+        "{}",
+        stderr(&lazy)
+    );
+    eval("strict set", nested, &["--strict", "-A", "a"]);
+    eval("selected leaf", nested, &["-A", "a.b"]);
+
+    let pkg = format!("{{ a = import {}/default.nix; }}", drvs(&s));
+    eval("selected derivation", &pkg, a);
+    eval("computed outPath", r#"{ outPath = "x" + "y"; }"#, &[]);
+    let path = r#"{ a = { outPath = { b = "x" + "y"; }; }; }"#;
+    eval("lazy contents of outPath", path, a);
+    eval("strict contents of outPath", path, &["--strict", "-A", "a"]);
+    eval(
+        "__toString takes precedence over outPath",
+        r#"{ a = { __toString = _: "ok"; outPath = throw "unused"; }; }"#,
+        a,
+    );
+
+    // Both earlier results survive the failure, but the shared thunk runs once.
+    let repeated = r#"{
+      good = builtins.trace "once" ("x" + "y");
+      bad = { outPath = throw "forced path"; };
+    }"#;
+    let out = eval(
+        "repeated selections",
+        repeated,
+        &["-A", "good", "-A", "good", "-A", "bad"],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.stdout, b"\"xy\"\n\"xy\"\n");
+    assert_eq!(err.matches("trace: once").count(), 1, "{err}");
+    assert!(err.contains("error: forced path"), "{err}");
+}
+
+#[test]
+fn nix_instantiate_module_json() {
+    let Ok(np) = env::var("IETS_TEST_NIXPKGS") else {
+        return;
+    };
+    let s = store!();
+    let f = Farm::new(&s);
+    // The config.result selection that exposed this in nixpkgs lib/tests/modules.sh.
+    let expr = "import ./default.nix { modules = [ ./shorthand-meta.nix ]; }";
+    let args = [
+        "--eval-only",
+        "--show-trace",
+        "--read-write-mode",
+        "--json",
+        "-E",
+        expr,
+        "-A",
+        "config.result",
+    ];
+    let b = f.both_with("nix-instantiate", &args, |cmd| {
+        cmd.env("IETS_NIX_FALLBACK", "never")
+            .current_dir(format!("{np}/lib/tests/modules"));
+    });
+    assert!(
+        b.real.status.success() && b.ours.status.success(),
+        "{}",
+        show(&b)
+    );
+    assert_eq!(b.ours.stdout, b.real.stdout);
 }
 
 #[test]
@@ -1395,14 +1489,21 @@ fn ignored_flags_and_settings() {
     let read = format!("builtins.readFile {}", local.display());
     let re = ["--eval", "-E", &read, "--option", "restrict-eval", "true"];
     c.same(
-        "restrict-eval is left to the real nix",
+        "restrict-eval forbids reading absolute paths like real nix",
         &f.both("nix-instantiate", &re),
     );
     let why = f.reason("nix-instantiate", &re);
     c.check(
-        "restrict-eval falls back",
-        why.contains("the setting 'restrict-eval' is not implemented"),
+        "restrict-eval runs natively without falling back",
+        !why.contains("falling back"),
         &why,
+    );
+    let aow = ["--eval", "-E", "1", "--option", "abort-on-warn", "true"];
+    let why_aow = f.reason("nix-instantiate", &aow);
+    c.check(
+        "unimplemented client setting still falls back",
+        why_aow.contains("the setting 'abort-on-warn' is not implemented"),
+        &why_aow,
     );
     let ns = s
         .iets()

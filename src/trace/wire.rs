@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::{Digest32, Filtered, Kind, Obs, Query};
 use crate::builtins::derivation::DrvInfo;
+use crate::fetch::http::Url;
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::narinfo::{Fetched, NarInfo};
 use crate::store::path::StorePath;
@@ -456,7 +457,7 @@ pub fn encode_fetched(fetched: &HashMap<StorePath, Arc<Fetched>>) -> Vec<u8> {
     items.sort_by(|a, b| a.info.path.cmp(&b.info.path));
     e.u64(items.len() as u64);
     for f in items {
-        e.bytes(f.store.as_bytes());
+        e.bytes(f.store.for_disk().as_bytes());
         e.bytes(f.info.to_text().as_bytes());
     }
     e.0
@@ -470,6 +471,7 @@ pub fn decode_fetched(b: &[u8]) -> Option<HashMap<StorePath, Arc<Fetched>>> {
         let store = String::from_utf8(d.vec().ok()?).ok()?;
         let text = String::from_utf8(d.vec().ok()?).ok()?;
         let info = NarInfo::parse(&text, &store).ok()?;
+        let store = Url::parse(&store).ok()?;
         m.insert(info.path.clone(), Arc::new(Fetched { store, info }));
     }
     d.done().then_some(m)
@@ -650,6 +652,21 @@ mod tests {
         assert!(decode_readset(&overflow).is_none());
         let mut d = Dec::new(&[7, 0x80, 0x80, 0x40]).unwrap();
         assert!(d.count().is_err());
+    }
+
+    #[test]
+    fn a_fetched_store_is_written_without_its_credentials() {
+        let text = "StorePath: /nix/store/00000000000000000000000000000000-x\nURL: nar/x.nar\n\
+                    NarHash: sha256:0000000000000000000000000000000000000000000000000000\n\
+                    NarSize: 8\nReferences: \n";
+        let info = NarInfo::parse(text, "x").unwrap();
+        let store = Url::parse("https://user:s3cret@cache.example/sub").unwrap();
+        let fetched = [(info.path.clone(), Arc::new(Fetched { store, info }))].into();
+        let bytes = encode_fetched(&fetched);
+        assert!(!String::from_utf8_lossy(&bytes).contains("s3cret"));
+        let read = decode_fetched(&bytes).unwrap();
+        let store = &read.values().next().unwrap().store;
+        assert_eq!(store.for_request(), "https://cache.example/sub");
     }
 
     #[test]

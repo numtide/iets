@@ -30,7 +30,7 @@ use crate::log::{self, Activity};
 use crate::parallel::fiber::StackError;
 use crate::runtime::Word;
 use crate::session::{self, Session};
-use crate::{config, error, ignored};
+use crate::{argv, config, error, ignored};
 
 pub use crate::api::run::{Outcome, Run};
 pub use crate::api::{
@@ -43,7 +43,7 @@ use crate::trace::run::Cache;
 #[derive(Default)]
 pub struct EvalFlags {
     pub includes: Vec<(Vec<u8>, Vec<u8>)>,
-    pub args: Vec<(String, ArgKind)>,
+    pub args: Vec<(Vec<u8>, ArgKind)>,
     /// `-A` in order: classic commands select each one, the others the last.
     pub attrs: Vec<String>,
     /// `--option NAME VALUE` but `pure-eval`, and the settings a command's
@@ -71,8 +71,12 @@ pub fn eval_flag(
             f.includes.push(parse_include(&s[2..]))
         }
         "-A" | "--attr" => f.attrs.push(next()?),
-        "--arg" => f.args.push((next()?, ArgKind::Expr(next()?))),
-        "--argstr" => f.args.push((next()?, ArgKind::Str(next()?))),
+        "--arg" => f
+            .args
+            .push((argv::into_bytes(next()?), ArgKind::Expr(next()?))),
+        "--argstr" => f
+            .args
+            .push((argv::into_bytes(next()?), ArgKind::Str(next()?))),
         "--option" => {
             let (name, v) = (next()?, next()?);
             if name == "pure-eval" {

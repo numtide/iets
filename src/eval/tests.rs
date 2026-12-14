@@ -1,18 +1,18 @@
 use std::collections::HashSet;
-#[cfg(target_os = "linux")]
 use std::fs;
 
 use super::{ErrorKind, EvalConfig, Evaluator, Pos};
 use hegel::generators as gs;
 use rstest::rstest;
 
+use crate::api::value::Eval;
 use crate::compile::Compiler;
 use crate::lint::{Config, Level};
 use crate::parallel::try_run;
-use crate::print;
 use crate::runtime::Value;
 use crate::store::json::normalise_structured_attrs;
 use crate::syntax::{self, ast::FileId};
+use crate::{print, sys};
 
 fn eval_with(mut ev: Evaluator, src: &str) -> Result<String, String> {
     let v = ev
@@ -261,6 +261,36 @@ fn equality() {
         "true"
     );
     assert_eq!(eval_str("\"a\" < \"b\" && [ 1 2 ] < [ 1 3 ]"), "true");
+}
+
+#[rstest]
+#[case(1)]
+#[case(4)]
+fn repeated_elem_preserves_lazy_comparisons(#[case] workers: usize) {
+    let src = r#"
+        let
+          inherit (builtins) all elem genList tryEval;
+          xs = genList (i: i) 128;
+          partial = xs ++ [ 128.0 (throw "stop") 129 ];
+          names = genList (i: "key-${toString i}") 128;
+          other = genList (_: "missing") 128;
+          misses = list: all (i: !(elem (i + 128) list)) xs;
+        in
+        assert !(elem (throw "unused") []);
+        assert all (i: elem i partial) xs;
+        assert elem 128 partial;
+        assert !(tryEval (elem 129 partial)).success;
+        assert elem 100 partial;
+        assert misses xs;
+        assert elem 127.0 xs && elem 0 xs;
+        assert misses names && elem "key-127" names;
+        assert misses other && elem "missing" other && !(elem "key-127" other);
+        assert !(elem "missing" names);
+        true
+    "#;
+    try_run(workers, Evaluator::new(), |ev| ev.eval_string(src, b"/"))
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -1044,4 +1074,48 @@ fn remove_attrs_keeps_members_but_returns_new_bindings(#[case] names: &str) {
         r#"let a = {{ x = throw "demand"; }}; in (builtins.tryEval (a == removeAttrs a {names})).success"#
     );
     assert_eq!(eval_str(&comparison), "false");
+}
+
+#[test]
+fn flat_path_keeps_the_bytes_it_addressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    let contents = b"the original bytes";
+    fs::write(&file, contents).unwrap();
+    let mut ev = Evaluator::new();
+    let mut api = Eval::new(&mut ev);
+    let values = api.eval_expr(
+        r#"let p = builtins.path { path = ./file; recursive = false; };
+               copy = recursive: builtins.path { path = p; inherit recursive; name = "copy"; };
+           in [ p (builtins.readFile p) (builtins.readFile (copy false)) (builtins.readFile (copy true)) ]"#,
+        &sys::path_to_internal(dir.path()),
+    ).unwrap();
+    api.force(values.list_get(0).unwrap()).unwrap();
+    fs::remove_file(file).unwrap();
+    for i in 1..4 {
+        assert_eq!(
+            api.force(values.list_get(i).unwrap()).unwrap().as_bytes(),
+            Some(contents.as_slice())
+        );
+    }
+}
+
+#[test]
+fn read_through_a_flat_local_copy_obeys_the_lint_level() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("file"), b"hello").unwrap();
+    let mut lints = Config::default();
+    lints.set("read-through-copy", Level::Error).unwrap();
+    let mut ev = EvalConfig::new().lints(lints).build();
+    let err = ev
+        .eval_string(
+            "builtins.readFile (builtins.path { path = ./file; recursive = false; })",
+            &sys::path_to_internal(dir.path()),
+        )
+        .unwrap_err();
+    assert!(
+        err.msg.contains("read through the store copy"),
+        "{}",
+        err.msg
+    );
 }

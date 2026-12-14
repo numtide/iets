@@ -746,3 +746,283 @@ fn a_pure_cache_hit_follows_only_the_components_its_reader_followed(bin: Iets) {
     assert_eq!(first.stdout, warm.stdout);
     assert!(stderr(&warm).contains("cache: hit"), "{}", stderr(&warm));
 }
+
+/// Unix only: the paths are used as Nix path literals, which a Windows path
+/// cannot be.
+#[cfg(unix)]
+#[rstest]
+fn restrict_eval_confines_paths_and_uris(bin: Iets) {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel).display().to_string();
+    let allowed = dir.path().join("allowed");
+    fs::create_dir_all(&allowed).unwrap();
+    fs::write(allowed.join("ok.txt"), "hello\n").unwrap();
+    fs::write(dir.path().join("secret.txt"), "top-secret\n").unwrap();
+    let eval = |args: &[&str]| {
+        let mut c = bin.cmd();
+        c.env("IETS_OFFLINE", "1")
+            .env("IETS_RESTRICT_TEST_VAR", "secret-val")
+            .args(["eval", "--no-cache", "--option", "restrict-eval", "true"])
+            .args(args);
+        c.output().unwrap()
+    };
+    let forbidden = |o: &Output| {
+        assert!(!o.status.success());
+        assert!(
+            stderr(o).contains("is forbidden in restricted mode"),
+            "{}",
+            stderr(o)
+        );
+    };
+    let prints = |o: &Output, text: &str| {
+        assert!(o.status.success(), "{}", stderr(o));
+        assert_eq!(stdout(o), text);
+    };
+    let read = |p: &str| format!("builtins.readFile {p}");
+
+    // reads work only below the search path, and getEnv returns "" even
+    // with --impure
+    forbidden(&eval(&["--impure", "-E", &read(&at("secret.txt"))]));
+    let ok_txt = read(&at("allowed/ok.txt"));
+    prints(
+        &eval(&["--impure", "-I", &at("allowed"), "--raw", "-E", &ok_txt]),
+        "hello",
+    );
+    let env = r#"builtins.getEnv "IETS_RESTRICT_TEST_VAR""#;
+    prints(&eval(&["--impure", "--raw", "-E", env]), "");
+    // a symlink that leaves the search path is refused; a search path entry
+    // that is itself a symlink works
+    symlink(dir.path().join("secret.txt"), allowed.join("escape.txt")).unwrap();
+    let escape = read(&at("allowed/escape.txt"));
+    forbidden(&eval(&["--impure", "-I", &at("allowed"), "-E", &escape]));
+    symlink(&allowed, dir.path().join("link")).unwrap();
+    let via_link = read(&at("link/ok.txt"));
+    prints(
+        &eval(&["--impure", "-I", &at("link"), "--raw", "-E", &via_link]),
+        "hello",
+    );
+    // an allowed URL passes the check and then fails at the offline download
+    let sha = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let url = "https://mirror.example/nix/a.tar.gz";
+    let expr = format!(r#"builtins.fetchurl {{ url = "{url}"; sha256 = "{sha}"; }}"#);
+    let uris = "https://mirror.example/nix";
+    let o = eval(&["--option", "allowed-uris", uris, "-E", &expr]);
+    assert!(
+        !o.status.success() && !stderr(&o).contains("forbidden"),
+        "{}",
+        stderr(&o)
+    );
+    // a Git input is checked in the URL form Nix prints: with `git+`, its
+    // attributes, and a local path as a `file:` URL
+    let rev = "1".repeat(40);
+    let git =
+        format!(r#"builtins.fetchGit {{ url = "https://example.invalid/r"; rev = "{rev}"; }}"#);
+    let o = eval(&[
+        "--impure",
+        "--option",
+        "allowed-uris",
+        "git+https:",
+        "-E",
+        &git,
+    ]);
+    assert!(
+        !o.status.success() && !stderr(&o).contains("forbidden"),
+        "{}",
+        stderr(&o)
+    );
+    let tree = format!(
+        r#"builtins.fetchTree {{ type = "git"; url = "{}"; }}"#,
+        at("allowed")
+    );
+    let o = eval(&["--impure", "-I", &at("allowed"), "-E", &tree]);
+    assert!(
+        !o.status.success() && !stderr(&o).contains("forbidden"),
+        "{}",
+        stderr(&o)
+    );
+    // the archive is read from the path that was checked, so `link/..`
+    // cannot lead out of the search path
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(6);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "d/f", &b"secret"[..]).unwrap();
+    fs::write(outside.join("a.tar"), tar.into_inner().unwrap()).unwrap();
+    symlink(outside.join("sub"), allowed.join("out")).unwrap();
+    let url = format!("file://{}/out/../a.tar", allowed.display());
+    let tarball = format!(r#"builtins.readFile (builtins.fetchTarball "{url}" + "/f")"#);
+    // a `file:` URL needs no network
+    let o = (bin.cmd())
+        .args(["eval", "--no-cache", "--option", "restrict-eval", "true"])
+        .args(["--impure", "-I", &at("allowed"), "-E", &tarball])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", stdout(&o));
+    // git opens a repository itself, so the same `link/..` is refused there
+    fs::create_dir_all(outside.join("repo/.git")).unwrap();
+    let url = format!("file://{}/out/../repo", allowed.display());
+    let repo = format!(r#"builtins.fetchGit "{url}""#);
+    forbidden(&eval(&["--impure", "-I", &at("allowed"), "-E", &repo]));
+    // a search path entry that is not normalized still works
+    let dotted = format!("x={}", at("./allowed"));
+    let lookup = "builtins.readFile <x/ok.txt>";
+    prints(
+        &eval(&["--impure", "-I", &dotted, "--raw", "-E", lookup]),
+        "hello",
+    );
+    // retargeting a symlinked search path entry invalidates the cache
+    let (a, b, root) = (dir.path().join("a"), dir.path().join("b"), at("root"));
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    fs::write(a.join("f"), "in-a").unwrap();
+    symlink(&a, &root).unwrap();
+    let cache = at("cache");
+    let in_a = read(&at("a/f"));
+    let cached = || {
+        let mut c = bin.cmd();
+        c.env("IETS_OFFLINE", "1")
+            .args([
+                "eval",
+                "--cache-dir",
+                &cache,
+                "--option",
+                "restrict-eval",
+                "true",
+            ])
+            .args(["--impure", "-I", &root, "--raw", "-E", &in_a]);
+        c.output().unwrap()
+    };
+    prints(&cached(), "in-a");
+    fs::remove_file(&root).unwrap();
+    symlink(&b, &root).unwrap();
+    forbidden(&cached());
+    // a flake can still read its own files
+    let flake = dir.path().join("flake");
+    fs::create_dir_all(&flake).unwrap();
+    fs::write(flake.join("data.txt"), "from-flake").unwrap();
+    fs::write(
+        flake.join("flake.nix"),
+        r#"{ outputs = { self }: { val = builtins.readFile ./data.txt; }; }"#,
+    )
+    .unwrap();
+    let lock = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+    fs::write(flake.join("flake.lock"), lock).unwrap();
+    prints(
+        &eval(&["--raw", &format!("path:{}#val", flake.display())]),
+        "from-flake",
+    );
+}
+
+/// Nix checks `allowed-uris` before the path, so a local URL that the list
+/// permits needs no `-I` entry. The Git cases get past the check and fail in
+/// the fetcher, because the directory is not a repository.
+#[cfg(unix)]
+#[rstest]
+#[case::fetchurl(r#"builtins.fetchurl "file://@DIR@/f""#, "file://@DIR@", true)]
+#[case::fetch_git(r#"builtins.fetchGit "file://@DIR@""#, "git+file:", false)]
+#[case::fetch_tree_git(
+    r#"builtins.fetchTree { type = "git"; url = "file://@DIR@"; }"#,
+    "git+file:",
+    false
+)]
+#[case::fetch_tree_tarball(
+    r#"(builtins.fetchTree { type = "tarball"; url = "file://@DIR@/f"; }).outPath"#,
+    "file://@DIR@/f",
+    true
+)]
+fn allowed_uris_permits_a_local_url(
+    bin: Iets,
+    #[case] expr: &str,
+    #[case] uris: &str,
+    #[case] succeeds: bool,
+) {
+    let dir = tempdir().unwrap();
+    let path = resolved(dir.path()).display().to_string();
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(1);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "d/f", &b"x"[..]).unwrap();
+    fs::write(dir.path().join("f"), tar.into_inner().unwrap()).unwrap();
+    let expr = expr.replace("@DIR@", &path);
+    let eval = |uris: &str| {
+        (bin.cmd())
+            .args(["eval", "--no-cache", "--impure"])
+            .args(["--option", "restrict-eval", "true"])
+            .args(["--option", "allowed-uris", uris, "-E", &expr])
+            .output()
+            .unwrap()
+    };
+    let o = eval(&uris.replace("@DIR@", &path));
+    assert_eq!(o.status.success(), succeeds, "{}", stderr(&o));
+    assert!(!stderr(&o).contains("forbidden"), "{}", stderr(&o));
+    let o = eval("https://example.invalid");
+    assert!(
+        stderr(&o).contains("is forbidden in restricted mode"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+/// The fetcher resolves a relative `file:` path against the working
+/// directory. It must not be read as the same path below `/`.
+#[cfg(unix)]
+#[rstest]
+fn relative_file_urls_are_refused_when_confined(bin: Iets, #[values(true, false)] restrict: bool) {
+    let dir = tempdir().unwrap();
+    let root = resolved(dir.path());
+    fs::write(root.join("iets.toml"), "").unwrap();
+    fs::write(root.join("f"), "x").unwrap();
+    let abs = root.display().to_string();
+    let sha = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let expr = format!(
+        r#"builtins.fetchurl {{ url = "file:{}/f"; sha256 = "{sha}"; }}"#,
+        &abs[1..]
+    );
+    let mut c = bin.cmd();
+    c.current_dir(&root).args(["eval", "--no-cache"]);
+    if restrict {
+        c.args(["--impure", "--option", "restrict-eval", "true", "-I", &abs]);
+    }
+    let o = c.args(["-E", &expr]).output().unwrap();
+    assert!(!o.status.success(), "{}", stdout(&o));
+    assert!(stderr(&o).contains("is forbidden in"), "{}", stderr(&o));
+}
+
+/// One case per place that checks `allowed-uris`. Nothing is allowed, so
+/// each must fail before it uses a cache or the network.
+#[rstest]
+#[case::fetchurl(r#"builtins.fetchurl "https://example.invalid/f""#)]
+#[case::fetch_tarball(r#"builtins.fetchTarball "https://example.invalid/a.tar.gz""#)]
+#[case::fetch_tarball_hashed(
+    r#"builtins.fetchTarball { url = "https://example.invalid/a.tar.gz"; sha256 = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }"#
+)]
+#[case::fetch_git(r#"builtins.fetchGit "https://example.invalid/r""#)]
+#[case::fetch_tree_git(r#"builtins.fetchTree "git+https://example.invalid/r""#)]
+#[case::fetch_tree_tarball(r#"builtins.fetchTree "https://example.invalid/a.tar.gz""#)]
+#[case::get_flake_git(
+    r#"builtins.getFlake "git+https://example.invalid/r?rev=1111111111111111111111111111111111111111""#
+)]
+#[case::get_flake_forge(r#"builtins.getFlake "github:o/r""#)]
+#[case::fetch_closure(
+    r#"builtins.fetchClosure { fromStore = "https://example.invalid"; fromPath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x"; inputAddressed = true; }"#
+)]
+fn every_fetcher_checks_allowed_uris(bin: Iets, #[case] expr: &str) {
+    let o = (bin.cmd())
+        .env("IETS_OFFLINE", "1")
+        .args(["eval", "--no-cache", "--impure"])
+        .args(["--option", "restrict-eval", "true", "-E", expr])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", stdout(&o));
+    assert!(stderr(&o).contains("access to URI '"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("is forbidden in restricted mode"),
+        "{}",
+        stderr(&o)
+    );
+}

@@ -151,12 +151,12 @@ pub unsafe fn unmap(p: *mut u8, len: usize) {
     let _ = unsafe { munmap(p.cast(), len) };
 }
 
-/// Makes the low `len` bytes of a mapping fault when touched.
+/// Makes the low `len` bytes of a mapping fault when touched, or says why not.
 ///
 /// # Safety
 /// The range is inside a mapping of the caller's and nothing needs it.
-pub unsafe fn fence(p: *mut u8, len: usize) {
-    let _ = unsafe { rustix::mm::mprotect(p.cast(), len, MprotectFlags::empty()) };
+pub unsafe fn fence(p: *mut u8, len: usize) -> io::Result<()> {
+    unsafe { rustix::mm::mprotect(p.cast(), len, MprotectFlags::empty()) }.map_err(io::Error::from)
 }
 
 /// Replaces the range with address space that faults and costs nothing.

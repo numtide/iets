@@ -304,7 +304,8 @@ fails nothing never reads the table.
 
 The demand fiber has the stack of the process main thread
 (`fiber::MAIN_STACK`), so a program that works at one worker is not a
-crash at four. A helper's stack is smaller, and the force path and the
+crash at four. Both stacks are reserved, not committed, so a machine with
+less memory than that still runs iets. A helper's stack is smaller, and the force path and the
 deep walk stop a fiber that comes within `fiber::MARGIN` of its guard
 page. A helper drops its task in silence and the demand path computes the
 value, so the demand fiber reports what Nix reports. A guard page can still

@@ -3,7 +3,7 @@
 //! `iets` command line is one frontend on top of this; docs/reference/library.md
 //! lists the whole surface.
 
-pub use crate::parallel::fiber::MAIN_STACK;
+pub use crate::parallel::fiber::{MAIN_STACK, run_on_main_stack};
 
 pub mod build;
 pub mod drvshow;

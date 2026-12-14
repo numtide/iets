@@ -7,10 +7,15 @@
 //! switch as an ordinary call, so caller-saved registers are already dead.
 
 use std::fmt::{self, Display, Formatter};
+#[cfg(target_os = "linux")]
+use std::mem::{self, MaybeUninit};
+#[cfg(target_os = "linux")]
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::{error, io, ptr};
+use std::{error, io, ptr, thread};
 
 use crate::runtime::heap;
+use crate::session;
 use crate::sys::context;
 use crate::sys::fault::{self, Fault};
 use crate::sys::{self, vm};
@@ -54,6 +59,8 @@ pub enum Why {
     /// More than `MAX_RESERVE`, before anything was mapped.
     OverLimit,
     Mmap(io::Error),
+    /// The guard page could not be made inaccessible.
+    Guard(io::Error),
 }
 
 impl Display for StackError {
@@ -70,6 +77,7 @@ impl Display for StackError {
                 MAX_RESERVE >> 20
             ),
             Why::Mmap(e) => write!(f, "{e}"),
+            Why::Guard(e) => write!(f, "guard page: {e}"),
         }
     }
 }
@@ -161,6 +169,115 @@ pub fn install_overflow_handler() {
     install_fault_handler();
 }
 
+/// Runs `f` with the caller's session on a new thread with `MAIN_STACK` of
+/// stack; returns what it returned or what it panicked with. On Linux the
+/// stack is a fiber `Stack`, reserved lazily: a `std::thread` stack is
+/// committed in full, which the default overcommit heuristic refuses where
+/// RAM and swap are smaller.
+pub fn run_on_main_stack<T, F>(f: F) -> io::Result<thread::Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    spawn_and_join(session::bind(f))
+}
+
+/// What the thread on a fiber `Stack` takes, and where it leaves the result.
+#[cfg(target_os = "linux")]
+struct Start<F, T> {
+    f: Option<F>,
+    out: Option<thread::Result<T>>,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn start_main<F: FnOnce() -> T, T>(arg: *mut libc::c_void) -> *mut libc::c_void {
+    // SAFETY: the `Start` that `spawn_and_join` gave the thread; nothing else
+    // touches it before the join.
+    let start = unsafe { &mut *arg.cast::<Start<F, T>>() };
+    install_overflow_handler();
+    if let Some(f) = start.f.take() {
+        start.out = Some(panic::catch_unwind(AssertUnwindSafe(f)));
+    }
+    ptr::null_mut()
+}
+
+#[cfg(target_os = "linux")]
+fn pthread_result(code: libc::c_int) -> io::Result<()> {
+    match code {
+        0 => Ok(()),
+        e => Err(io::Error::from_raw_os_error(e)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_and_join<T, F>(f: F) -> io::Result<thread::Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let stack = Stack::new(MAIN_STACK).map_err(io::Error::other)?;
+    let start = Box::into_raw(Box::new(Start {
+        f: Some(f),
+        out: None,
+    }));
+    let mut attr = MaybeUninit::<libc::pthread_attr_t>::uninit();
+    let mut tid = MaybeUninit::<libc::pthread_t>::uninit();
+    // SAFETY: the thread gets the stack above the guard page and `start`; both
+    // stay until it is joined. The attributes go once the thread exists.
+    let created = unsafe {
+        let mut created = pthread_result(libc::pthread_attr_init(attr.as_mut_ptr()));
+        if created.is_ok() {
+            created = pthread_result(libc::pthread_attr_setstack(
+                attr.as_mut_ptr(),
+                stack.base.add(guard()).cast(),
+                stack.size - guard(),
+            ))
+            .and_then(|()| {
+                pthread_result(libc::pthread_create(
+                    tid.as_mut_ptr(),
+                    attr.as_ptr(),
+                    start_main::<F, T>,
+                    start.cast(),
+                ))
+            });
+            libc::pthread_attr_destroy(attr.as_mut_ptr());
+        }
+        created
+    };
+    if let Err(e) = created {
+        // SAFETY: no thread was made, so nothing else has the pointer.
+        drop(unsafe { Box::from_raw(start) });
+        return Err(e);
+    }
+    // SAFETY: `tid` is the thread just made.
+    if let Err(e) =
+        pthread_result(unsafe { libc::pthread_join(tid.assume_init(), ptr::null_mut()) })
+    {
+        // The thread may still run: its stack and `start` stay for good.
+        mem::forget(stack);
+        return Err(e);
+    }
+    drop(stack);
+    // SAFETY: the thread is joined, so this is the pointer's last user.
+    let start = unsafe { Box::from_raw(start) };
+    start
+        .out
+        .ok_or_else(|| io::Error::other("the thread exited without running"))
+}
+
+/// Elsewhere a thread's stack is only reserved, so `std::thread` does.
+#[cfg(not(target_os = "linux"))]
+fn spawn_and_join<T, F>(f: F) -> io::Result<thread::Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    Ok(thread::Builder::new()
+        .stack_size(MAIN_STACK)
+        .spawn(f)?
+        .join())
+}
+
 /// Fiber lifecycle. Transitions are documented in docs/explanation/evaluation.md.
 pub const NEW: u8 = 0;
 pub const RUNNING: u8 = 1;
@@ -183,7 +300,14 @@ impl Stack {
             why: Why::Mmap(e),
         })?;
         // SAFETY: the page is the bottom of the mapping just made.
-        unsafe { vm::fence(base, guard()) };
+        if let Err(e) = unsafe { vm::fence(base, guard()) } {
+            // SAFETY: the mapping just made, which nothing uses.
+            unsafe { vm::unmap(base, size) };
+            return Err(StackError {
+                bytes: size,
+                why: Why::Guard(e),
+            });
+        }
         register_guard(base as usize);
         Ok(Stack { base, size })
     }
@@ -316,6 +440,10 @@ pub fn sp() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Session;
+    #[cfg(target_os = "linux")]
+    use std::fs;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::{hint, slice, thread};
 
@@ -466,5 +594,86 @@ mod tests {
         }
         let s = Stack::new(1 << 20).expect("stack");
         assert!(is_guard(s.base as usize));
+    }
+
+    #[test]
+    fn main_stack_thread_returns_its_value_or_its_panic() {
+        assert_eq!(run_on_main_stack(|| 42).unwrap().unwrap(), 42);
+        let panicked = run_on_main_stack(|| -> () { panic!("from the thread") })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(*panicked.downcast::<&str>().unwrap(), "from the thread");
+    }
+
+    #[test]
+    fn main_stack_thread_keeps_the_session() {
+        let session = Session::new();
+        let _entered = session.enter();
+        let inside = run_on_main_stack(Session::current).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&inside, &session));
+    }
+
+    /// The page above address 0, where Linux never maps anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guard_that_cannot_be_fenced_is_an_error() {
+        let page = vm::page_size();
+        // SAFETY: nothing is mapped there, so nothing changes.
+        assert!(unsafe { vm::fence(page as *mut u8, page) }.is_err());
+    }
+
+    /// 256 MiB of frames, 32 times the default of a main thread.
+    #[test]
+    fn main_stack_thread_has_room() {
+        fn deep(n: usize) -> usize {
+            let frame = hint::black_box([n as u8; 4096]);
+            if n == 0 {
+                0
+            } else {
+                deep(n - 1) + usize::from(frame[0])
+            }
+        }
+        let depth = (256 << 20) / 4096;
+        assert!(run_on_main_stack(move || deep(depth)).unwrap().unwrap() > 0);
+    }
+
+    /// The thread runs on a mapping the kernel reserved no memory for (`nr`
+    /// in smaps), as a fiber does. Strict overcommit reserves every mapping,
+    /// and kernels without `CONFIG_PROC_PAGE_MONITOR` have no smaps.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main_stack_is_not_reserved() {
+        let strict = fs::read_to_string("/proc/sys/vm/overcommit_memory")
+            .is_ok_and(|mode| mode.trim() == "2");
+        if strict || fs::read_to_string("/proc/self/smaps").is_err() {
+            eprintln!("skipped: strict overcommit, or no /proc/self/smaps");
+            return;
+        }
+        fn vm_flags(addr: usize) -> Option<String> {
+            let smaps = fs::read_to_string("/proc/self/smaps").ok()?;
+            let mut inside = false;
+            for line in smaps.lines() {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    if inside {
+                        return Some(flags.trim().to_string());
+                    }
+                } else if let Some((range, _)) = line.split_once(' ')
+                    && let Some((lo, hi)) = range.split_once('-')
+                    && let (Ok(lo), Ok(hi)) =
+                        (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+                {
+                    inside = (lo..hi).contains(&addr);
+                }
+            }
+            None
+        }
+        let flags = run_on_main_stack(|| {
+            let local = hint::black_box(0u8);
+            vm_flags(&raw const local as usize)
+        })
+        .unwrap()
+        .unwrap()
+        .expect("the stack is in smaps");
+        assert!(flags.split(' ').any(|f| f == "nr"), "VmFlags: {flags}");
     }
 }

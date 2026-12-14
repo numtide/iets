@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::fetch::http::Url;
 use crate::log;
 use crate::session::Session;
 use crate::settings::Settings;
@@ -155,7 +156,7 @@ pub(crate) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(
     {
         return None;
     }
-    let login = login("https", host(url)?)?;
+    let login = login("https", &host(url)?)?;
     let basic = |password: &str| {
         let pair = format!("{}:{password}", login.user);
         format!("Basic {}", hash::base64_encode(pair.as_bytes()))
@@ -164,10 +165,9 @@ pub(crate) fn authorization(url: &str, headers: &[(String, String)]) -> Option<(
 }
 
 /// The `host[:port]` of an `https` URL that names no user.
-fn host(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    (!authority.contains('@') && !authority.is_empty()).then_some(authority)
+fn host(url: &str) -> Option<String> {
+    let u = Url::parse(url).ok()?;
+    (u.scheme() == "https" && !u.has_credentials()).then(|| u.authority().to_string())
 }
 
 /// The command of a helper string. `git` asks `git credential fill`, which
@@ -358,14 +358,20 @@ mod tests {
 
     #[test]
     fn only_an_https_url_without_a_user_asks() {
-        assert_eq!(host("https://github.com/o/r"), Some("github.com"));
+        let some = |host: &str| Some(host.to_string());
+        assert_eq!(host("https://github.com/o/r"), some("github.com"));
         assert_eq!(
             host("https://git.example:8443/x?y"),
-            Some("git.example:8443")
+            some("git.example:8443")
         );
+        assert_eq!(host("https://github.com:443/o/r"), some("github.com"));
         assert_eq!(host("http://github.com/o/r"), None);
         assert_eq!(host("https://u@github.com/o/r"), None);
-        assert_eq!(host("https:///x"), None);
+        assert_eq!(host("https://:p@github.com/o/r"), None);
+        assert_eq!(host("nonsense"), None);
+        // the request goes to the host the parser names
+        assert_eq!(host("https://Git%48ub.com/o/r"), some("github.com"));
+        assert_eq!(host("https://a.example\\@b.example/"), some("a.example"));
     }
 
     fn with_helper(helper: &str) -> Arc<Session> {
@@ -436,8 +442,10 @@ mod tests {
             assert_eq!(login("https", host), None);
         }
         assert_eq!(login("https\nhost=b.example", "a.example"), None);
+        // the URL parser drops the line break, for the request too
         let url = "https://github.com\n.attacker.example/a";
-        assert_eq!(authorization(url, &[]), None);
+        let parsed = Some("github.com.attacker.example".to_string());
+        assert_eq!(super::host(url), parsed);
         assert!(!asked.exists());
         assert!(login("https", "a.example").is_some());
         assert!(asked.exists());

@@ -478,3 +478,22 @@ pub struct Interned {
     pub word: Word,
     pub hash: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Word;
+    use crate::eval::Evaluator;
+
+    #[test]
+    fn shared_first_element_skips_the_index() {
+        let mut ev = Evaluator::new();
+        let src = r#"
+            let
+              s = "shared";
+              xs = builtins.genList (_: s) 64;
+            in builtins.deepSeq xs (builtins.all (_: builtins.elem s xs) xs)
+        "#;
+        assert_eq!(ev.eval_string(src, b"/").unwrap(), Word::TRUE);
+        assert!(ev.arena.elem_index.is_none());
+    }
+}

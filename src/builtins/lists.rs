@@ -83,6 +83,11 @@ fn elem(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     if l.len >= 64
         && let Some(key) = x.scalar_key()
     {
+        // A shared first element can match without hashing a large string.
+        // Since x is a forced scalar, a thunk cannot match by identity.
+        if l.cells()[0].get() == x {
+            return Ok(Word::TRUE);
+        }
         let (found, prefix) = ev.arena.probe_list(l, key);
         if found || prefix == l.len as usize {
             return Ok(Word::from_bool(found));

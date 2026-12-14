@@ -163,14 +163,17 @@ fn help_as_an_option_value_does_not_request_help(
 }
 
 #[rstest]
-fn native_commands_warn_once_and_continue_for_ignored_features(bin: Iets) {
+fn native_commands_warn_once_and_continue_for_ignored_features(
+    bin: Iets,
+    #[values("", "experimental-features = git-hashing")] conf: &str,
+) {
     for args in [
         &["search", "--expr", "{}", "--json", "^"][..],
         &["run", "--expr", r#"throw "reached run""#],
     ] {
         let o = bin
             .cmd()
-            .env("NIX_CONFIG", "experimental-features = git-hashing")
+            .env("NIX_CONFIG", conf)
             .args(args)
             .args(["--extra-experimental-features", "git-hashing"])
             .output()

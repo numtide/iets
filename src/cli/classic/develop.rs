@@ -55,6 +55,9 @@ fn parse(argv: &[String]) -> Result<Develop, String> {
         a.i += 1;
     }
     d.env.check()?;
+    if let Some(what) = &d.installable {
+        nix::check_flake_installable(what)?;
+    }
     Ok(d)
 }
 

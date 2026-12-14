@@ -140,6 +140,36 @@ fn impure_fallback_keeps_each_selected_value_once() {
 }
 
 #[test]
+fn dev_shells_delegate_store_installables() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let drv = stdout(&ok(f
+        .real("nix-instantiate")
+        .arg(s.pkgs().join("shell.nix"))));
+    for sub in ["print-dev-env", "develop"] {
+        for (what, reason) in [
+            (drv.as_str(), "is a store path"),
+            (".#shell^out", "selects outputs"),
+        ] {
+            let why = f.reason(
+                "nix",
+                &[
+                    "--option",
+                    "experimental-features",
+                    "nix-command flakes",
+                    sub,
+                    what,
+                ],
+            );
+            assert!(
+                why.contains(&format!("the installable '{what}' {reason}")),
+                "{sub}: {why}"
+            );
+        }
+    }
+}
+
+#[test]
 fn dev_shells_use_the_overridden_features_and_fall_back_on_demand() {
     let s = store!();
     let f = Farm::new(&s);

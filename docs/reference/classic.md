@@ -495,8 +495,8 @@ hit skips the evaluation and nothing else:
 | `nix build` | each installable's derivation and outputs, every derivation and every source | the upload, the build, the out-links, the `--no-link` roots, `--print-out-paths` |
 | `nix-build` | each root's derivation and output, every derivation and every source; every `-A` is in the key, in order | the upload, the build, the links, the `--no-out-link` roots, the printing |
 | `nix derivation show` | the stdout bytes; `-r` and the indentation are in the key | nothing |
-| `nix develop` | the `-env` output path and the shell's builder | reads the environment out of the output, keeps the root, runs bash; an output that is gone is a miss |
-| `nix print-dev-env` | the script, the `-env` output path and the files the script names | checks that they exist |
+| `nix develop` | the `-env` output path and the shell's builder | reads the environment, checks the output with the selected daemon, keeps the root and runs bash |
+| `nix print-dev-env` | the script, the `-env` output path and the files the script names | checks the output with the selected daemon and the script's files locally |
 | `nix search` | the index of the package set; the regexes are not in the key | the matching and the printing |
 | `nix fmt` | the formatter's output path and program | keeps the root, runs the formatter; a program that is gone is a miss |
 | `nix run` | the program path and each source and output in its string context. The key excludes program arguments and environment flags. No entry when an output is content-addressed | runs the program again if all those store paths still exist |

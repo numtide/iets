@@ -5,6 +5,7 @@
 //! See `docs/reference/classic.md`.
 
 use std::iter;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,7 +25,7 @@ use crate::provenance::Provenance;
 use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
 use crate::runtime::Word;
-use crate::store::path::StorePath;
+use crate::store::path::{StorePath, store_dir};
 use crate::{config, error, ignored, print, session};
 
 const NAME: &str = "nix";
@@ -470,7 +471,22 @@ fn parse_dev_env(argv: &[String]) -> Result<Nix, String> {
         return Err("'nix print-dev-env' takes one installable".into());
     }
     n.check_args_with_flake()?;
+    if let Some(what) = n.installables.first() {
+        check_flake_installable(what)?;
+    }
     Ok(n)
+}
+
+/// Store paths and output selections need Nix's installable parser. An
+/// explicit `path:` reference can still name a flake inside the store.
+pub(super) fn check_flake_installable(what: &str) -> Result<(), String> {
+    if what.contains('^') {
+        return Err(format!("the installable '{what}' selects outputs"));
+    }
+    if Path::new(what).starts_with(store_dir()) {
+        return Err(format!("the installable '{what}' is a store path"));
+    }
+    Ok(())
 }
 
 /// `nix print-dev-env`: `iets print-dev-env` on the classic settings. The
@@ -568,13 +584,8 @@ fn find(
         let root = ev.eval_file(&p, Pos::NONE)?;
         return installable::find_along_attr_path(ev, root, attr, args).map(rootless);
     }
-    if what.contains('^') || ev.is_store_path_text(what.as_bytes()) {
-        return Err(Error::boxed(
-            ErrorKind::Unsupported,
-            format!("the installable '{what}' is a store path"),
-            Pos::NONE,
-        ));
-    }
+    check_flake_installable(what)
+        .map_err(|why| Error::boxed(ErrorKind::Unsupported, why, Pos::NONE))?;
     let (loc, fragment) = what.split_once('#').unwrap_or((what, ""));
     let fr = cli::flake_ref(loc, cwd)
         .map_err(|e| Error::boxed(ErrorKind::Unsupported, e.to_string(), Pos::NONE))?;
@@ -765,9 +776,13 @@ mod tests {
             &["-f", "a.nix"],
             &[".#a", ".#b"],
             &["--profile", "p"],
+            &[".#shell^out"],
         ] {
             assert!(parse_dev_env(&args(line)).is_err(), "{line:?}");
         }
+        let source = format!("{}/abc-source", store_dir());
+        assert!(parse_dev_env(&args(&[&source])).is_err());
+        assert!(parse_dev_env(&args(&[&format!("path:{source}")])).is_ok());
     }
 
     #[test]

@@ -342,7 +342,15 @@ fn print_cached_env(
     run.hit(|c| {
         let bytes = c.part(Part::Result)?;
         let hit = CachedResult::decode(&bytes)?;
-        match dev_env_hit(d, &hit) {
+        let files_present = (!matches!(d.transport, Transport::Unix(_))
+            || Path::new(&hit.out_path).exists())
+            && hit.files.iter().all(|f| f.exists());
+        let valid = if files_present {
+            dev_env_hit(d, &hit.out_path)
+        } else {
+            Ok(false)
+        };
+        match valid {
             Ok(true) => {
                 c.replay_warnings();
                 render::bytes_lossy(&hit.bytes);
@@ -362,22 +370,18 @@ fn print_cached_env(
     })
 }
 
-/// A cache hit is usable when the env output (and the files the script names) still exist;
-/// a requested GC root must also be registered with the daemon.
-fn dev_env_hit(d: &DevEnvArgs, hit: &CachedResult) -> error::Result<bool> {
-    let present = match &d.transport {
-        Transport::Unix(_) => Path::new(&hit.out_path).exists(),
-        Transport::Ssh { .. } | Transport::Grpc(_) => {
-            let mut conn = Connection::open(&d.transport, &mut |_| {})?;
-            !conn
-                .query_valid_paths(slice::from_ref(&hit.out_path), &mut |_| {})?
-                .is_empty()
-        }
-    };
-    if !present || !hit.files.iter().all(|f| f.exists()) {
+/// The cache key is shared between stores. Even a local file can belong
+/// to a different daemon, so check the output before reusing it.
+fn dev_env_hit(d: &DevEnvArgs, out_path: &String) -> error::Result<bool> {
+    let mut conn = Connection::open(&d.transport, &mut |_| {})?;
+    if conn
+        .query_valid_paths(slice::from_ref(out_path), &mut |_| {})?
+        .is_empty()
+    {
         return Ok(false);
     }
-    d.gc_root.register(&d.transport, &hit.out_path, None)?;
+    d.gc_root
+        .register(&d.transport, out_path, Some(&mut conn))?;
     Ok(true)
 }
 
@@ -453,15 +457,18 @@ pub fn dev_env(
     if matches!(d.transport, crate::remote::worker::Transport::Unix(_)) {
         run = run.cached(&a, "develop");
     }
-    if let Some(env) = run.hit(|c| {
+    if let Some(result) = run.hit(|c| {
         let env = remembered_env(&c.part(Part::Result)?)?;
-        c.replay_warnings();
-        Some(env)
+        match dev_env_hit(&d, &env.out_path) {
+            Ok(true) => {
+                c.replay_warnings();
+                Some(Outcome::Ok(env))
+            }
+            Ok(false) => None,
+            Err(e) => Some(Outcome::Failed(e.report())),
+        }
     }) {
-        return match d.gc_root.register(&d.transport, &env.out_path, None) {
-            Ok(()) => Outcome::Ok(env),
-            Err(e) => Outcome::Failed(e.report()),
-        };
+        return result;
     }
     cli::run_reported(run, move |ev, cache| {
         let env = dev_env_build(ev, a, &d)?;

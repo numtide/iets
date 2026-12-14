@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
 
 use crate::cachefs;
@@ -99,6 +98,8 @@ pub enum Obs {
         /// False when the final component was independently observed as regular.
         follow: bool,
         size: u64,
+        /// The evaluator read exactly the size reported by metadata.
+        sized: bool,
         mtime_ns: i64,
         /// A copy can preserve the mtime. Writes in the same filesystem
         /// timestamp tick can also share this kernel-supplied change time.
@@ -365,8 +366,6 @@ fn next_readset() -> u64 {
 }
 
 struct Inner {
-    /// Sampled before the reads whose bytes this trace records.
-    stable_before: i64,
     obs: Mutex<Vec<Obs>>,
     readset: AtomicU64,
     uncacheable: AtomicBool,
@@ -387,7 +386,6 @@ impl Trace {
 
     pub fn enabled_in(store: Option<store::Store>) -> Trace {
         Trace(Some(Arc::new(Inner {
-            stable_before: stable_before(),
             obs: Mutex::new(Vec::new()),
             readset: AtomicU64::new(next_readset()),
             uncacheable: AtomicBool::new(false),
@@ -495,7 +493,7 @@ impl Trace {
 
     /// Record bytes provided by a caller that has already read the file.
     pub fn file(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8]) {
-        self.record_bytes(path, meta, bytes, None);
+        self.record_bytes(path, meta, bytes, None, false);
     }
 
     fn record_bytes(
@@ -504,8 +502,11 @@ impl Trace {
         meta: &fs::Metadata,
         bytes: &[u8],
         stamp: Option<((u64, u64), i64)>,
+        sized: bool,
     ) {
-        let Some(inner) = &self.0 else { return };
+        if !self.is_on() {
+            return;
+        }
         // Streams such as procfs can change without updating their size or times.
         if bytes.len() as u64 != meta.len() {
             self.mark_uncacheable();
@@ -516,17 +517,19 @@ impl Trace {
                 sha256(bytes),
                 stamp,
                 true,
-                inner.stable_before,
+                sized,
             ));
         }
     }
 
     /// Take the stamp before the read, from the descriptor that supplies the bytes.
+    /// `sized`: `read` stops at the size the metadata reports.
     pub(crate) fn read_with(
         &self,
         path: &[u8],
         file: &fs::File,
         meta: &fs::Metadata,
+        sized: bool,
         read: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
         if !self.is_on() {
@@ -534,7 +537,7 @@ impl Trace {
         }
         let stamp = sys::fs::opened_stamp(file, meta).ok();
         let bytes = read(file)?;
-        self.record_bytes(path, meta, &bytes, stamp);
+        self.record_bytes(path, meta, &bytes, stamp, sized);
         Ok(bytes)
     }
 
@@ -544,7 +547,7 @@ impl Trace {
         file: &fs::File,
         meta: &fs::Metadata,
     ) -> io::Result<Vec<u8>> {
-        self.read_with(path.as_os_str().as_bytes(), file, meta, |mut f| {
+        self.read_with(path.as_os_str().as_bytes(), file, meta, false, |mut f| {
             let mut bytes = Vec::new();
             f.read_to_end(&mut bytes)?;
             Ok(bytes)
@@ -748,23 +751,9 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
     if is_executable(st) { 0o100 } else { 0 }
 }
 
-/// Filesystems may timestamp distinct writes within two seconds identically.
-const RACY_NS: i64 = 2_000_000_000;
-
-/// A recorded mtime that requires validation by content.
-const UNTRUSTED_MTIME: i64 = i64::MIN;
-
-fn stable_before() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_nanos()).ok())
-        .map_or(i64::MIN, |now| now.saturating_sub(RACY_NS))
-}
-
 /// A caller-supplied digest must be verified before trusting the pathname.
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
-    stamped_file_obs(path, meta, hash, None, true, i64::MIN)
+    stamped_file_obs(path, meta, hash, None, true, false)
 }
 
 fn stamped_file_obs(
@@ -773,18 +762,15 @@ fn stamped_file_obs(
     hash: Digest32,
     stamp: Option<((u64, u64), i64)>,
     follow: bool,
-    stable_before: i64,
+    sized: bool,
 ) -> Obs {
     let ((dev, ino), ctime) = stamp.unwrap_or_default();
-    let mtime = mtime_ns(meta);
-    // A writer can restore mtime. A recent ctime can still match another
-    // write in the same tick, even if a slow read has since finished.
-    let trusted = ctime != 0 && mtime.max(ctime) < stable_before;
     Obs::File {
         path: path.to_vec(),
         follow,
         size: meta.len(),
-        mtime_ns: if trusted { mtime } else { UNTRUSTED_MTIME },
+        sized,
+        mtime_ns: mtime_ns(meta),
         ctime_ns: ctime,
         dev,
         ino,

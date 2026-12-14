@@ -487,7 +487,10 @@ fn print_json_inner(
                 return json_escape(out, &s);
             }
             if let Some(o) = a.get(ev.s.out_path) {
-                return print_json(ev, o.cell.get(), out, ctx, strict, o.pos);
+                // Nix's peelToStringOutPath forces outPath even in non-strict
+                // mode. Its contents still follow the caller's strictness.
+                let path = ev.force(o.cell.get())?;
+                return print_json(ev, path, out, ctx, strict, o.pos);
             }
             if strict {
                 parallel::fanout_attrs_json(ev, a); // parallel

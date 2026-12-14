@@ -231,6 +231,7 @@ fn nix_instantiate() {
     let rawp = s.dir().join("raw/p.txt");
     let rawp = rawp.to_str().unwrap();
     let outpath = format!("({{ outPath = {rawp}; }}).outPath");
+    let package = format!("{{ pkg = import {d}/default.nix; }}");
     let evals: &[(&str, &[&str])] = &[
         (
             "non-string derivation tag",
@@ -241,6 +242,23 @@ fn nix_instantiate() {
             &["--eval", "--strict", "--json", "-E", "{ a = 1; }"],
         ),
         ("--eval", &["--eval", "-E", "{ a = 1; b = [ 1 2 ]; }"]),
+        (
+            "--eval --json -A of a derivation",
+            &["--eval", "--json", "-E", &package, "-A", "pkg"],
+        ),
+        (
+            "--eval --json forces a computed outPath",
+            &["--eval", "--json", "-E", r#"{ outPath = "x" + "y"; }"#],
+        ),
+        (
+            "--eval --json leaves attributes inside outPath lazy",
+            &[
+                "--eval",
+                "--json",
+                "-E",
+                r#"{ outPath = { b = "x" + "y"; }; }"#,
+            ],
+        ),
         (
             "--eval --json of a demanded alias",
             &[

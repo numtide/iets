@@ -121,6 +121,29 @@ fn cached_dev_env_checks_the_selected_store() {
             !o.status.success() && o.stdout.is_empty() && stderr(&o).contains("missing.sock"),
             stderr(&o),
         );
+        if name == "native" {
+            let mut cmd = command(false);
+            cmd.args(["--option", "store", &missing])
+                .args(["--option", "keep-outputs", "true"]);
+            let o = cmd.output().unwrap();
+            let err = stderr(&o);
+            c.check(
+                "print-dev-env uses --option store and warns only about unapplied settings",
+                !o.status.success()
+                    && o.stdout.is_empty()
+                    && err.contains("missing.sock")
+                    && !err.contains("setting 'store' is ignored")
+                    && err.contains("setting 'keep-outputs' is ignored"),
+                err,
+            );
+            let overridden = ok(cmd.args(["--builder", "daemon"]));
+            c.check(
+                "--builder overrides --option store",
+                overridden.stdout == warm.stdout
+                    && stderr(&overridden).contains("setting 'store' is ignored"),
+                stderr(&overridden),
+            );
+        }
     }
 }
 

@@ -516,12 +516,18 @@ impl Config {
         on
     }
 
-    /// `load` for iets's own commands but `iets build`, which send a daemon no
-    /// kay
-    /// settings.
+    /// `load` for native commands that apply no store settings.
     pub fn load_native(overrides: &[(String, String)]) -> Result<Config> {
+        Self::load_native_with(overrides, &[])
+    }
+
+    /// A native command may use a setting locally without sending it to the daemon.
+    pub(crate) fn load_native_with(
+        overrides: &[(String, String)],
+        applied: &[&str],
+    ) -> Result<Config> {
         let why = "this command sends a daemon no settings; classic mode does";
-        note_unsent(overrides, &[], why);
+        note_unsent(overrides, applied, why);
         Config::load(overrides)
     }
 

@@ -9,8 +9,8 @@ use crate::build::upload::{PlanUpload, Uploader};
 use crate::builtins::derivation::{DrvInfo, load_drv, load_drv_traced};
 use crate::cli::help::{arg_error, each_arg};
 use crate::cli::{
-    self, EvalArgs, Input, Outcome, Run, abs_path, cwd, evaluate, parse_eval_args, render, report,
-    run_for,
+    self, EvalArgs, Input, Outcome, Run, abs_path, cwd, evaluate, parse_eval_args_with_overrides,
+    render, report, run_for,
 };
 use crate::devenv::{self, BuildEnvironment, CachedResult};
 use crate::error::{self, Error as CrateError};
@@ -25,7 +25,7 @@ use crate::store::source::SourceOrigin;
 use crate::sys::{OsStrExt, tmp};
 use crate::trace::run::Cache;
 use crate::trace::store::Part;
-use crate::{cachefs, log, source};
+use crate::{cachefs, config, log};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -241,11 +241,16 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
             }
         }
     });
-    let mut a = parse_eval_args(&rest);
+    let (mut a, overrides) = parse_eval_args_with_overrides(&rest);
     a.input = Some(Input::Flake(flake.unwrap_or_else(|| ".".into())));
-    // the environment runs here, so its inputs belong in the local store:
-    // the `builder` setting does not apply
-    let url = url.unwrap_or_else(|| source::nix_conf(&Session::current()).store());
+    // The environment runs here. Unless --builder names a daemon, use
+    // the configured store, independently of the builder setting.
+    let applied: &[&str] = if url.is_none() { &["store"] } else { &[] };
+    let cfg = match config::Config::load_native_with(&overrides, applied) {
+        Ok(cfg) => cfg,
+        Err(e) => return e.report(),
+    };
+    let url = url.unwrap_or_else(|| cfg.store());
     // imports build there too
     a.builder = Some(url.clone());
     let Some(transport) = Transport::parse(&url) else {

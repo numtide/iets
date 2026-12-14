@@ -830,7 +830,8 @@ prints, byte for byte.
 
 | Flag | Effect |
 |---|---|
-| `--builder URL` | the Nix daemon: `daemon` (default), `unix:///path`, `ssh-ng://[user@]host` |
+| `--builder URL` | selects `daemon` (default), `unix:///path` or `ssh-ng://[user@]host` and takes precedence over `--option store` |
+| `--option k v` | `store` selects the daemon. Other store settings the command cannot apply give an `ignored-setting` warning |
 | `--gc-root PATH` | link `PATH` to the environment's store path and register it as an indirect GC root |
 | `--json` | print what `nix print-dev-env --json` prints |
 | `--entry-to FILE` | write the path of this run's cache entry to FILE (described after this table) |

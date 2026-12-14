@@ -192,6 +192,15 @@ names them.
   in the section "Bytes that are not UTF-8 in a derivation". Real
   files in `drv/` of nix-conformance hit it.
   (`drv-string-not-utf8`)
+- **Bytes that are not UTF-8 after a NUL in `__json`:** the JSON parser
+  of Nix stops at the first NUL byte, so Nix does not read the bytes after
+  it. iets keeps the whole value, with the bytes after the NUL, as text.
+  That text must be UTF-8. iets then stops with `cannot process __json
+  attribute: it is not UTF-8`, and Nix reads the file. This occurs only
+  if the text before the NUL is a complete JSON object; for `[]` or
+  `{"a":`, Nix also stops. Before the NUL, such bytes are no divergence:
+  iets and Nix both stop with the same JSON parse error.
+  (`drv-json-not-utf8`)
 - **A `blake3` hash:** Nix needs the experimental feature
   `blake3-hashes`; in iets every feature is on (see "Experimental-feature
   builtins"). (`drv-blake3-without-feature`)

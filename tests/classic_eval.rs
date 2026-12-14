@@ -231,7 +231,6 @@ fn nix_instantiate() {
     let rawp = s.dir().join("raw/p.txt");
     let rawp = rawp.to_str().unwrap();
     let outpath = format!("({{ outPath = {rawp}; }}).outPath");
-    let package = format!("{{ pkg = import {d}/default.nix; }}");
     let evals: &[(&str, &[&str])] = &[
         (
             "non-string derivation tag",
@@ -243,53 +242,12 @@ fn nix_instantiate() {
         ),
         ("--eval", &["--eval", "-E", "{ a = 1; b = [ 1 2 ]; }"]),
         (
-            "--eval --json -A of a derivation",
-            &["--eval", "--json", "-E", &package, "-A", "pkg"],
-        ),
-        (
-            "--eval --json forces a computed outPath",
-            &["--eval", "--json", "-E", r#"{ outPath = "x" + "y"; }"#],
-        ),
-        (
-            "--eval --json leaves attributes inside outPath lazy",
-            &[
-                "--eval",
-                "--json",
-                "-E",
-                r#"{ outPath = { b = "x" + "y"; }; }"#,
-            ],
-        ),
-        (
             "--eval --json of a demanded alias",
             &[
                 "--eval",
                 "--json",
                 "-E",
                 "let x = builtins.length []; in builtins.seq x [x]",
-            ],
-        ),
-        // the value that `-A` selects is forced, also without `--strict`
-        (
-            "--eval --json -A of a thunk",
-            &[
-                "--eval",
-                "--json",
-                "-E",
-                "{ a = \"x\" + \"y\"; }",
-                "-A",
-                "a",
-            ],
-        ),
-        // a nested thunk is an error without `--strict`
-        (
-            "--eval --json -A of a set with a thunk",
-            &[
-                "--eval",
-                "--json",
-                "-E",
-                "{ a = { b = \"x\" + \"y\"; }; }",
-                "-A",
-                "a",
             ],
         ),
         ("--eval --raw", &["--eval", "--raw", "-E", "\"x\" + \"y\""]),
@@ -471,6 +429,100 @@ in { a = d "classic-e2e-two-a"; b = d "classic-e2e-two-b"; }
             real: parse(f.real("nix-instantiate")),
         },
     );
+}
+
+/// A selection forces the result, but only --strict forces its contents.
+#[test]
+fn nix_instantiate_json_selection() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let mut c = Checks::default();
+    let mut eval = |label: &str, expr: &str, flags: &[&str]| {
+        let b = f.both_with(
+            "nix-instantiate",
+            &["--eval", "--json", "-E", expr],
+            |cmd| {
+                cmd.env("IETS_NIX_FALLBACK", "never").args(flags);
+            },
+        );
+        c.same(label, &b);
+        b.ours
+    };
+
+    let a = &["-A", "a"];
+    eval("selected thunk", r#"{ a = "x" + "y"; }"#, a);
+    eval(
+        "quoted attribute and list index",
+        r#"{ a."b.c" = [ ("x" + "y") (throw "unused") ]; }"#,
+        &["-A", r#"a."b.c".0"#],
+    );
+    let nested = r#"{ a = { b = "x" + "y"; }; }"#;
+    let lazy = eval("nested thunk", nested, a);
+    assert!(
+        stderr(&lazy).contains("cannot convert a thunk to JSON"),
+        "{}",
+        stderr(&lazy)
+    );
+    eval("strict set", nested, &["--strict", "-A", "a"]);
+    eval("selected leaf", nested, &["-A", "a.b"]);
+
+    let pkg = format!("{{ a = import {}/default.nix; }}", drvs(&s));
+    eval("selected derivation", &pkg, a);
+    eval("computed outPath", r#"{ outPath = "x" + "y"; }"#, &[]);
+    let path = r#"{ a = { outPath = { b = "x" + "y"; }; }; }"#;
+    eval("lazy contents of outPath", path, a);
+    eval("strict contents of outPath", path, &["--strict", "-A", "a"]);
+    eval(
+        "__toString takes precedence over outPath",
+        r#"{ a = { __toString = _: "ok"; outPath = throw "unused"; }; }"#,
+        a,
+    );
+
+    // Both earlier results survive the failure, but the shared thunk runs once.
+    let repeated = r#"{
+      good = builtins.trace "once" ("x" + "y");
+      bad = { outPath = throw "forced path"; };
+    }"#;
+    let out = eval(
+        "repeated selections",
+        repeated,
+        &["-A", "good", "-A", "good", "-A", "bad"],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.stdout, b"\"xy\"\n\"xy\"\n");
+    assert_eq!(err.matches("trace: once").count(), 1, "{err}");
+    assert!(err.contains("error: forced path"), "{err}");
+}
+
+#[test]
+fn nix_instantiate_module_json() {
+    let Ok(np) = env::var("IETS_TEST_NIXPKGS") else {
+        return;
+    };
+    let s = store!();
+    let f = Farm::new(&s);
+    // The config.result selection that exposed this in nixpkgs lib/tests/modules.sh.
+    let expr = "import ./default.nix { modules = [ ./shorthand-meta.nix ]; }";
+    let args = [
+        "--eval-only",
+        "--show-trace",
+        "--read-write-mode",
+        "--json",
+        "-E",
+        expr,
+        "-A",
+        "config.result",
+    ];
+    let b = f.both_with("nix-instantiate", &args, |cmd| {
+        cmd.env("IETS_NIX_FALLBACK", "never")
+            .current_dir(format!("{np}/lib/tests/modules"));
+    });
+    assert!(
+        b.real.status.success() && b.ours.status.success(),
+        "{}",
+        show(&b)
+    );
+    assert_eq!(b.ours.stdout, b.real.stdout);
 }
 
 #[test]

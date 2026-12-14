@@ -248,6 +248,8 @@ credential-helper = "git"            # for every URL: ask `git credential fill`
 
 A helper string follows Git's rules: `!` starts a shell snippet, an
 absolute path is used as written, and a name `x` is `git credential-x`.
+A path is absolute when it starts with `/`. On Windows, a path that starts
+with `\` or a drive (`C:/tools/helper.exe`) is absolute too.
 One value is not Git's: `git` asks `git credential fill`, which runs the
 helpers of your Git configuration.
 

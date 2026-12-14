@@ -184,7 +184,7 @@ fn command(helper: &str) -> Command {
     } else {
         let line = match helper.strip_prefix('!') {
             Some(snippet) => format!("{snippet} get"),
-            None if helper.starts_with('/') => format!("{helper} get"),
+            None if is_absolute_path(helper) => format!("{helper} get"),
             None => format!("git credential-{helper} get"),
         };
         c = Command::new(sys::program(OsStr::new("sh")));
@@ -194,6 +194,18 @@ fn command(helper: &str) -> Command {
     // then git may not use the terminal: no prompt in the middle of a run
     c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_ASKPASS", "");
     c
+}
+
+/// Git's `is_absolute_path` (git-compat-util.h, compat/win32/path-utils.h):
+/// a leading `/`, and on Windows also a leading `\` or a drive (`C:`).
+fn is_absolute_path(helper: &str) -> bool {
+    let b = helper.as_bytes();
+    let drive = || b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    match b.first() {
+        Some(b'/') => true,
+        Some(b'\\') => cfg!(windows),
+        _ => cfg!(windows) && drive(),
+    }
 }
 
 /// The helpers to ask for `protocol://host`, in order: those for every URL,
@@ -372,6 +384,31 @@ mod tests {
         // the request goes to the host the parser names
         assert_eq!(host("https://Git%48ub.com/o/r"), some("github.com"));
         assert_eq!(host("https://a.example\\@b.example/"), some("a.example"));
+    }
+
+    #[test]
+    fn a_helper_string_follows_the_rules_of_git() {
+        let line = |helper: &str| {
+            let c = command(helper);
+            c.get_args().last().unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!(line("git"), "fill");
+        assert_eq!(line("!f() { :; }; f"), "f() { :; }; f get");
+        assert_eq!(line("/opt/bin/helper"), "/opt/bin/helper get");
+        assert_eq!(line("store"), "git credential-store get");
+        assert_eq!(line("c"), "git credential-c get");
+        let windows_only = [
+            ("C:/tools/helper.exe", "C:/tools/helper.exe get"),
+            ("c:\\tools\\helper.exe", "c:\\tools\\helper.exe get"),
+            ("\\tools\\helper.exe", "\\tools\\helper.exe get"),
+        ];
+        for (helper, direct) in windows_only {
+            let want = match cfg!(windows) {
+                true => direct.to_string(),
+                false => format!("git credential-{helper} get"),
+            };
+            assert_eq!(line(helper), want);
+        }
     }
 
     fn with_helper(helper: &str) -> Arc<Session> {

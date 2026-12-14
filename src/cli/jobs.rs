@@ -1,5 +1,6 @@
 //! `iets eval-jobs`: flags, the three process roles, and the summary.
 
+use crate::api::build::ensure_context_path;
 use crate::api::{ArgKind, auto_args_with, last_auto_args};
 use crate::session::exit;
 
@@ -330,7 +331,10 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     };
     run.cfg = (run.cfg.builds(!j.opts.no_instantiate))
         .builder_transport(transport.clone())
-        .builder_options(Some(options));
+        .builder_options(Some(options.clone()));
+    if !j.opts.no_instantiate {
+        run.cfg.ensure_context_path = Some(ensure_context_path(transport.clone(), options));
+    }
     if j.worker {
         let run = run.workers(1);
         return cli::run_parallel(run, move |ev, _| jobs_worker(ev, a, &j, &transport));

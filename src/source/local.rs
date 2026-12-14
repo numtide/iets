@@ -55,6 +55,7 @@ pub fn path_tree(
     expect: Option<&Hash>,
     pos: Pos,
 ) -> EvalResult<Result<(Hash, i64), Hash>> {
+    ev.require_writable_store_demand()?;
     let io = |e: io::Error| {
         Error::boxed(
             ErrorKind::Io,
@@ -369,6 +370,7 @@ pub fn workdir(
     submodules: bool,
     pos: Pos,
 ) -> EvalResult<(Tree, bool)> {
+    ev.require_writable_store_demand()?;
     let io = |e: String| Error::boxed(ErrorKind::Io, e, pos);
     let mut at = scm.snapshot(ev.trace(), root).map_err(io)?;
     if submodules {

@@ -263,6 +263,36 @@ fn equality() {
     assert_eq!(eval_str("\"a\" < \"b\" && [ 1 2 ] < [ 1 3 ]"), "true");
 }
 
+#[rstest]
+#[case(1)]
+#[case(4)]
+fn repeated_elem_preserves_lazy_comparisons(#[case] workers: usize) {
+    let src = r#"
+        let
+          inherit (builtins) all elem genList tryEval;
+          xs = genList (i: i) 128;
+          partial = xs ++ [ 128.0 (throw "stop") 129 ];
+          names = genList (i: "key-${toString i}") 128;
+          other = genList (_: "missing") 128;
+          misses = list: all (i: !(elem (i + 128) list)) xs;
+        in
+        assert !(elem (throw "unused") []);
+        assert all (i: elem i partial) xs;
+        assert elem 128 partial;
+        assert !(tryEval (elem 129 partial)).success;
+        assert elem 100 partial;
+        assert misses xs;
+        assert elem 127.0 xs && elem 0 xs;
+        assert misses names && elem "key-127" names;
+        assert misses other && elem "missing" other && !(elem "key-127" other);
+        assert !(elem "missing" names);
+        true
+    "#;
+    try_run(workers, Evaluator::new(), |ev| ev.eval_string(src, b"/"))
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn short_sysfs_reads_fail_for_import_read_file_and_hash_file() {

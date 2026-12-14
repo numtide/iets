@@ -73,9 +73,24 @@ fn elem(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         pos,
         "while evaluating the second argument passed to builtins.elem",
     )?;
-    parallel::fanout_list(ev, l);
-    for c in l.cells() {
-        let x = ev.force(args[0])?;
+    if l.len == 0 {
+        return Ok(Word::FALSE);
+    }
+    let x = ev.force(args[0])?;
+    // Both the comparison loop and parallel fan-out scan the list. A
+    // complete index answers before either walk, as in lib.intersectLists.
+    let mut start = 0;
+    if l.len >= 64
+        && let Some(key) = x.scalar_key()
+    {
+        let (found, prefix) = ev.arena.probe_list(l, key);
+        if found || prefix == l.len as usize {
+            return Ok(Word::from_bool(found));
+        }
+        start = prefix;
+    }
+    parallel::force::fanout_list_from(ev, l, start);
+    for c in &l.cells()[start..] {
         let v = c.get();
         let fv = ev.force_cell(c)?;
         if ev.eq_values(args[0], x, v, fv, pos)? {

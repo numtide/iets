@@ -3,17 +3,19 @@
 //! `Heap` of the session drops. Thus it is sound for cells to share any
 //! part of the graph with no further check.
 
+use hashbrown::HashTable;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::{process, ptr, slice};
 
 #[cfg(feature = "stats2")]
 use super::census::Census;
 use super::heap::Heap;
-use super::value::{Ctx, ListObj};
+use super::value::{Ctx, ListObj, ScalarKey};
 use super::word::Word;
 use crate::parallel::shared::ArenaUse;
 use crate::session::Session;
-use crate::syntax::symbol::{FxHashMap, FxHashSet};
+use crate::syntax::symbol::{FxBuild, FxHashMap, FxHashSet};
 use crate::sys::{self, vm};
 
 const CHUNK: usize = 32 << 20;
@@ -54,6 +56,18 @@ pub struct Arena {
     /// to an object without entries, so every empty one can be this one.
     pub(crate) empty_list: Option<&'static ListObj>,
     pub(crate) empty_attrs: Option<Word>,
+    /// One list per worker. The arena moves with the worker on a fiber switch.
+    elem_index: Option<Box<ListIndex>>,
+}
+
+#[derive(Default)]
+struct ListIndex {
+    list: Option<Word>,
+    scans: u8,
+    prefix: u32,
+    /// Store a four-byte cell index per distinct key. The list already
+    /// owns the value and keeps it alive for the lifetime of the arena.
+    slots: HashTable<u32>,
 }
 
 /// Position of the bump pointer, to give back the last allocation.
@@ -104,7 +118,67 @@ impl Arena {
             heap,
             empty_list: None,
             empty_attrs: None,
+            elem_index: None,
         }
+    }
+
+    /// On a repeated `elem` query, return a hit or the prefix the caller
+    /// can skip. Only the demand path unboxes a thunk in a list cell, so
+    /// every indexed value is final and its effects have already run.
+    pub(crate) fn probe_list(&mut self, list: &'static ListObj, key: ScalarKey) -> (bool, usize) {
+        let index = self.elem_index.get_or_insert_with(Default::default);
+        let id = Word::from_ref(list);
+        if index.list != Some(id) {
+            **index = ListIndex {
+                list: Some(id),
+                ..Default::default()
+            };
+        }
+        let cells = list.cells();
+        let scalars = |start: usize| {
+            cells[start..].iter().map_while(|cell| {
+                let w = cell.get();
+                if w.is_thunk() { None } else { w.scalar_key() }
+            })
+        };
+        // Building the table costs several scans. Compare the ready prefix
+        // directly for occasional queries and folds that grow a new list.
+        if index.scans < 8 {
+            index.scans += 1;
+            let mut end = 0;
+            for k in scalars(0) {
+                end += 1;
+                if k == key {
+                    return (true, end);
+                }
+            }
+            return (false, end);
+        }
+        let at = |i: u32| {
+            cells[i as usize]
+                .get()
+                .scalar_key()
+                .expect("indexed scalar")
+        };
+        let hash = FxBuild::default();
+        if index
+            .slots
+            .find(hash.hash_one(key), |&i| at(i) == key)
+            .is_some()
+        {
+            return (true, index.prefix as usize);
+        }
+        for k in scalars(index.prefix as usize) {
+            index
+                .slots
+                .entry(hash.hash_one(k), |&i| at(i) == k, |&i| hash.hash_one(at(i)))
+                .or_insert(index.prefix);
+            index.prefix += 1;
+            if k == key {
+                return (true, index.prefix as usize);
+            }
+        }
+        (false, index.prefix as usize)
     }
 
     /// Whether a fold would carry anything. The placeholder arena never

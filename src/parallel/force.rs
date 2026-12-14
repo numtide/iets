@@ -661,8 +661,21 @@ pub fn wake_helpers(ev: &Evaluator) {
 /// Fan out a list a strict builtin is about to walk (elements to WHNF).
 #[inline]
 pub fn fanout_list(ev: &Evaluator, l: &'static ListObj) {
+    fanout_list_from(ev, l, 0);
+}
+
+/// A membership test can skip a prefix that has already been indexed.
+#[inline]
+pub(crate) fn fanout_list_from(ev: &Evaluator, l: &'static ListObj, start: usize) {
     if ev.par.on && fanout_mask(ev) & 4 != 0 {
-        fanout(ev, T_LIST_WHNF, Word::from_ref(l), l.len as usize);
+        fanout_range(
+            ev,
+            T_LIST_WHNF,
+            Word::from_ref(l),
+            start,
+            l.len as usize,
+            BATCH,
+        );
     }
 }
 

@@ -3,6 +3,7 @@
 pub mod coerce;
 pub mod error;
 pub mod search_path;
+mod stats;
 
 #[cfg(test)]
 mod tests;
@@ -35,7 +36,7 @@ use crate::lint::{self, Diag, Lints, purity};
 use crate::parallel::shared::{ArenaUse, Counts, Files, SharedMap, SymWords, Totals};
 use crate::profile::{self, Stack};
 use crate::remote::worker::{Options, Transport};
-use crate::runtime::arena::{self, STAT_NAMES, Stat};
+use crate::runtime::arena::{self, Stat};
 #[cfg(feature = "stats2")]
 use crate::runtime::census;
 use crate::runtime::{
@@ -3888,81 +3889,5 @@ impl Evaluator {
         self.nr_store_adds = 0;
         self.drv.nr_derivations = 0;
         self.t_compile = Duration::ZERO;
-    }
-
-    /// `IETS_STATS=1`: allocation and phase counters on stderr. The arena
-    /// figures are the run's, summed over every worker's arena; a fiber
-    /// running elsewhere right now has not folded its last task yet.
-    pub fn print_stats(&mut self) {
-        let a = self.arena_use();
-        let c = self.counts();
-        errln!(
-            "files={} thunks={} calls={} drvs={} store_adds={} arena_bytes={} arena_mapped={} rss_kb={} compile={:?} ir_size={}",
-            self.files.len(),
-            c.thunks,
-            c.calls,
-            c.derivations,
-            c.store_adds,
-            a.bytes,
-            a.mapped,
-            std::fs::read_to_string("/proc/self/statm")
-                .ok()
-                .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-                .map_or(0, |pages| pages * (sys::vm::page_size() as u64 / 1024)),
-            c.compile,
-            size_of::<Ir>()
-        );
-        for (i, name) in STAT_NAMES.iter().enumerate() {
-            errln!(
-                "{name:>12} count={:>9} bytes={:>11} ({:.1} MiB)",
-                a.counts[i],
-                a.kind_bytes[i],
-                a.kind_bytes[i] as f64 / (1 << 20) as f64
-            );
-        }
-        let mut line_table = 0usize;
-        let mut file_paths = 0usize;
-        for i in 0..self.files.len() {
-            let f = &self.files[i];
-            line_table += f.line_starts.capacity() * 4;
-            file_paths += f.path.capacity();
-        }
-        let mut sym_bytes = 0usize;
-        for i in 0..self.interner.len() {
-            sym_bytes += self.interner.name(Sym(i as u32)).len();
-        }
-        let (drvs, aterm_bytes) = {
-            let drvs = self.drv.drvs.lock();
-            let bytes: usize = drvs
-                .values()
-                .filter_map(|d| d.aterm.as_ref())
-                .map(|a| a.len())
-                .sum();
-            (drvs.len(), bytes)
-        };
-        errln!(
-            "non-arena: line_tables={line_table} file_paths={file_paths} symbols={} (name bytes {sym_bytes}, map entries ~{}) import_cache={} drvs={drvs} (aterm bytes {aterm_bytes}) regex_cache={}",
-            self.interner.len(),
-            self.interner.len() * 32,
-            self.import_cache.len(),
-            crate::builtins::text::regex_cache_len()
-        );
-        // SAFETY: a null argument prints to stderr.
-        #[cfg(not(target_os = "wasi"))]
-        unsafe {
-            libmimalloc_sys::mi_stats_print(ptr::null_mut())
-        };
-        if self.session.settings().stats >= 2 {
-            #[cfg(feature = "stats2")]
-            {
-                // the census is about duplicates inside one arena, so unlike
-                // the totals above it stays this worker's own
-                let mut out = String::new();
-                self.arena.stats.census.report(&mut out);
-                self.session.log.err(out.as_bytes());
-            }
-            #[cfg(not(feature = "stats2"))]
-            errln!("census: build with --features stats2");
-        }
     }
 }

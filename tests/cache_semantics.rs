@@ -6,14 +6,21 @@
 mod hermetic;
 
 use hermetic::{Iets, stderr, stdout};
+use iets::store::{hash::HashAlgo, nar};
+use iets::trace::{
+    Obs, Trace, file_obs, hash_to_digest, sha256, tree_fingerprint, tree_rehash, validate::validate,
+};
 use rstest::{fixture, rstest};
 
-use std::os::unix::fs::symlink;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
-use std::{fs, io};
 
 use tempfile::TempDir;
 
@@ -29,6 +36,68 @@ struct Run {
 struct Work {
     dir: TempDir,
     bin: Iets,
+}
+
+/// The old reader retains a readable descriptor. Capture its observation only
+/// after chmod so the subsequent reader sees exactly the recorded metadata.
+#[test]
+fn matching_metadata_requires_read_access_only_to_observed_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("value");
+    fs::write(&path, b"observed").unwrap();
+    touch(1_000_000_000, &[path.to_str().unwrap()]);
+    let mut old = fs::File::open(&path).unwrap();
+    let (nar, ..) = tree_rehash(root, None).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let trace = Trace::enabled();
+    let mut fp = trace.fp(root).unwrap();
+    let (empty, _) = nar::nar_hash_filtered(root, HashAlgo::Sha256, &mut |p, t| {
+        fp.entry(p, t, false);
+        false
+    })
+    .unwrap();
+    trace.tree(
+        root,
+        hash_to_digest(&empty),
+        Some(&HashSet::new()),
+        Some(fp),
+    );
+    let mut excluded = trace.take();
+    assert!(matches!(excluded.as_slice(), [Obs::Tree { .. }]));
+    assert_eq!(validate(&mut excluded, 1).unwrap().rehashed, 0);
+
+    let Err(denied) = fs::File::open(&path) else {
+        return; // Privileged readers can still open this file.
+    };
+    assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+    let mut bytes = Vec::new();
+    old.read_to_end(&mut bytes).unwrap();
+    let m = old.metadata().unwrap();
+    let mut file = file_obs(path.as_os_str().as_bytes(), &m, sha256(&bytes));
+    // The recorded reader could open these exact stamps. Exercise the fast path.
+    let Obs::File {
+        mtime_ns,
+        ctime_ns,
+        dev,
+        ino,
+        ..
+    } = &mut file
+    else {
+        unreachable!()
+    };
+    *mtime_ns = iets::sys::fs::mtime_ns(&m);
+    ((*dev, *ino), *ctime_ns) = iets::sys::fs::opened_stamp(&old, &m).unwrap();
+    assert!(validate(std::slice::from_mut(&mut file), 1).is_err());
+    let mut tree = [Obs::Tree {
+        root: root.as_os_str().as_bytes().to_vec(),
+        nar_hash: nar,
+        stat_hash: tree_fingerprint(root, None).unwrap().0,
+        filtered: None,
+        newest: None,
+    }];
+    assert!(validate(&mut tree, 1).is_err());
 }
 
 #[fixture]

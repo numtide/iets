@@ -22,6 +22,7 @@ iets COMMAND [ARGS...]
 |:---|:---|
 | `eval` | evaluate an expression, a file or a flake and print the value |
 | `build` | evaluate to derivations, one or a set of them, and build them |
+| `run` | build an app or a package and run its program |
 | `search` | print the packages that match every regular expression |
 | `diff` | print what differs between two derivations |
 | `prefetch` | print the hash of a URL or of a fixed-output derivation |
@@ -62,7 +63,7 @@ and exit 0.
 ### The shared evaluation flags
 
 `iets eval`, `iets build`, `iets prefetch` and every `iets plumbing` op
-that evaluates take these flags. `iets diff`, `iets search`,
+that evaluates take these flags. `iets diff`, `iets run`, `iets search`,
 `iets eval-jobs` and `iets print-dev-env` take the subset that their own
 section lists.
 
@@ -254,6 +255,87 @@ root, so no roots-store link is kept.
 The `fix-hashes` setting rewrites the hash of a fixed-output build that
 failed on it (`docs/reference/settings.md`). Where builds go and how the
 closure travels is in `docs/how-to/build-remotely.md`.
+
+## `run`
+
+```
+iets run [FLAGS] [INSTALLABLE] [-- ARGS...]
+```
+
+Build the app or the package that `INSTALLABLE` names, and run its program
+with `ARGS`. This is `nix run` of Nix 2.36 (`src/nix/run.cc`), with the same
+command line, and classic mode runs the same code for `nix run`
+(`docs/reference/classic.md`).
+
+```sh
+iets run                              # the default app or package of .
+iets run .#hello -- --version         # an argument for the program
+iets run -f ./default.nix hello       # an attribute of a file
+iets run -i -s LANG C .#hello         # a clean environment with LANG=C
+```
+
+| Flag | Effect |
+|:---|:---|
+| `-i`, `--ignore-env` | clear the environment, except for the `--keep-env-var` names |
+| `-k NAME`, `--keep-env-var NAME` | keep the variable `NAME` with `--ignore-env` |
+| `-s NAME VALUE`, `--set-env-var NAME VALUE` | set the variable `NAME` to `VALUE` |
+| `-u NAME`, `--unset-env-var NAME` | remove the variable `NAME` |
+| `-L`, `--print-build-logs` | show the log lines of the builds |
+| `-f FILE`, `--file FILE` | take the program from a file; `INSTALLABLE` is an attribute path |
+| `--expr EXPR` | take the program from an expression; `INSTALLABLE` is an attribute path |
+| `--arg N EXPR`, `--argstr N STR` | call a top-level function of the file or expression |
+| `-I P=PATH`, `--impure`, `--pure-eval`, `--option N V`, `--store URL` | as for `nix run` |
+
+**The installable.** The default is `.`. A flake reference must be local
+and locked, as for `iets build`. Without a fragment, iets tries
+`apps.<system>.default`, `defaultApp.<system>`, `packages.<system>.default`
+and `defaultPackage.<system>`, in that order. With `#name`, it tries
+`apps.<system>.name`, `packages.<system>.name`,
+`legacyPackages.<system>.name` and `name`. With `-f` or `--expr`,
+`INSTALLABLE` is an attribute path, and `.` is the whole value.
+
+**The program.** A value found under `apps` or `defaultApp` must be an app:
+`{ type = "app"; program = "/nix/store/…"; }`. iets builds the derivation
+outputs in the string context of `program`. Every other value must be a
+derivation, and the program is `<outPath>/bin/NAME`. `NAME` is
+`meta.mainProgram`, else `pname`, else `name` without its version
+(`src/nix/app.cc`). The program must be in the store.
+
+**The arguments.** The first positional argument is the installable. The
+others go to the program. Flags consume their values even when they start
+with a dash, so `iets run -s MODE --help .#hello` sets `MODE` to `--help`.
+A standalone `--` ends option parsing. To pass `--help` to the program,
+name the installable first, as in `iets run .#hello -- --help`. With
+`iets run -- --help`, the first positional argument is `--help`, so iets
+takes it as a flake reference.
+
+- stdout and stderr are those of the program. A build reports on stderr
+  first.
+- Exit: the status of the program, because iets becomes it. 1 on an
+  evaluation error, a build failure or a program that cannot start; 2 on a
+  usage error; 3 on something iets leaves to Nix, such as a flake reference
+  that is not local.
+
+By default, iets builds on the configured `builder` and falls back to
+nix.conf's `store` when no builder is set. For a remote build, set
+`builder` (`--iets-option builder URL` for one run). The program runs on
+this machine, so iets copies its closure to the local store first.
+Nothing roots it, as in Nix.
+
+An explicit `--store URL` or `--option store URL` overrides both settings.
+For example, `iets run --store daemon .#hello` builds on the local daemon
+even when `builder` points to a remote machine. If the explicit store is
+not the local daemon, iets exits with code 3 before building. Nix refuses
+to run a program from such a store (`src/nix/run.cc`, `execProgramInStore`).
+
+The tracing cache records the program path and every source and derivation
+output in its string context. If those paths are still in the store and the
+inputs are unchanged, iets skips evaluation and the build. It runs the
+program again with the current arguments and environment. If any path is
+missing, iets evaluates again and restores the missing inputs.
+A content-addressed output has no path before the build, so such a
+program is evaluated and built on each run. `--iets-option cache false`
+turns the cache off.
 
 ## `search`
 

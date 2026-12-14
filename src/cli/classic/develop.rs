@@ -5,12 +5,12 @@
 use crate::sys::{process, tmp};
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{Argv, Common, building, eval_config, fallback, nix};
+use super::{Argv, Common, MixEnvironment, building, eval_config, fallback, nix};
 use crate::cli::devenv::{self, DevEnv};
 use crate::cli::{self, Input, parse_eval_args};
 use crate::devenv::{escape_shell_arg_always as esc, make_rc_script};
@@ -24,9 +24,7 @@ struct Develop {
     installable: Option<String>,
     /// `-c`/`--command`: the command and its arguments, `exec`'d by the rc script.
     command: Vec<String>,
-    ignore_env: bool,
-    keep: Vec<String>,
-    unset: Vec<String>,
+    env: MixEnvironment,
 }
 
 fn parse(argv: &[String]) -> Result<Develop, String> {
@@ -43,17 +41,8 @@ fn parse(argv: &[String]) -> Result<Develop, String> {
                 }
                 a.i = argv.len();
             }
-            "-i" | "--ignore-env" | "--ignore-environment" => d.ignore_env = true,
-            "-k" | "--keep" | "--keep-env-var" => {
-                let v = a.value(&s)?;
-                d.keep.push(v);
-            }
-            "-u" | "--unset" | "--unset-env-var" => {
-                let v = a.value(&s)?;
-                d.unset.push(v);
-            }
             _ => {
-                if !nix::global_flag(&mut d.c, &mut a, &s)? {
+                if !d.env.flag(&mut a, &s)? && !nix::global_flag(&mut d.c, &mut a, &s)? {
                     if s.starts_with('-') {
                         return Err(format!("'{s}' is not implemented"));
                     }
@@ -65,12 +54,7 @@ fn parse(argv: &[String]) -> Result<Develop, String> {
         }
         a.i += 1;
     }
-    if d.ignore_env && !d.unset.is_empty() {
-        return Err("--unset-env-var does not make sense with --ignore-env".into());
-    }
-    if !d.ignore_env && !d.keep.is_empty() {
-        return Err("--keep-env-var does not make sense without --ignore-env".into());
-    }
+    d.env.check()?;
     Ok(d)
 }
 
@@ -180,13 +164,7 @@ fn private_dir() -> error::Result<PathBuf> {
 
 /// command.cc:MixEnvironment::setEnviron, then develop.cc's `NIX_GCROOT` and `SHELL`.
 fn environment(d: &Develop, gc_root: &str, shell: &str) -> BTreeMap<OsString, OsString> {
-    let mut env: BTreeMap<OsString, OsString> = env::vars_os().collect();
-    if d.ignore_env {
-        env.retain(|k, _| d.keep.iter().any(|n| OsStr::new(n) == k));
-    }
-    for n in &d.unset {
-        env.remove(OsStr::new(n));
-    }
+    let mut env = d.env.apply(env::vars_os().collect());
     env.insert("NIX_GCROOT".into(), gc_root.into());
     env.insert("SHELL".into(), shell.into());
     env

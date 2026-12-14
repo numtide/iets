@@ -30,7 +30,7 @@ use std::{fs, io, thread};
 use crate::compile::cache::IrCache;
 use crate::session::Session;
 use crate::store::hash::is_nix32_char;
-use crate::store::path::StorePath;
+use crate::store::path::{StorePath, store_dir};
 use crate::sys;
 use crate::trace::{self, store};
 use crate::treestore::{self, pack};
@@ -140,8 +140,8 @@ pub fn root_link(override_dir: Option<&str>, parts: &[&[u8]]) -> Option<PathBuf>
 /// inside `out_path`, and `out_path` a path of the store directory. A cache
 /// directory is writable by whoever runs iets, so an entry that named a
 /// program freely would be a way to start one; what the store holds under
-/// that name is the daemon's to say. `nix fmt` is the one command that runs
-/// what an entry remembered.
+/// that name is the daemon's to say. `nix fmt` and `nix run` are the commands
+/// that run what an entry remembered.
 pub fn program_of_output(out_path: &str, program: &str) -> bool {
     let Ok(out) = StorePath::parse(out_path) else {
         return false;
@@ -149,6 +149,16 @@ pub fn program_of_output(out_path: &str, program: &str) -> bool {
     let program = Path::new(program);
     program.starts_with(out.to_full_string())
         && !program.components().any(|c| c == Component::ParentDir)
+}
+
+/// The store path that holds `program`, for a program that names its own
+/// place (an app's `program`); `None` when [`program_of_output`] would refuse
+/// it under every store path.
+pub fn output_of_program(program: &str) -> Option<String> {
+    let rest = program.strip_prefix(store_dir())?.strip_prefix('/')?;
+    let base = rest.split('/').next()?;
+    let out = format!("{}/{base}", store_dir());
+    program_of_output(&out, program).then_some(out)
 }
 
 /// How a store names its entries under its root.

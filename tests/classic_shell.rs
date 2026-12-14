@@ -554,21 +554,27 @@ fn nix_run_git_and_builder() {
     e2e::git(&dir, &["init", "-q"]);
     e2e::git(&dir, &["add", "."]);
     e2e::git_commit(&dir, "init", "1700000000 +0000");
-    let run = |app: &str| {
+    let run = |args: &[&str]| {
         stdout(&ok(s
             .iets()
             .env("IETS_CONFIG", format!("builder = \"{}\"", b.url()))
             .current_dir(&dir)
-            .args(["run", app])))
+            .arg("run")
+            .args(args)))
     };
-    let program = run(".#hello");
+    let program = run(&[".#hello"]);
     let path = program.strip_prefix("run-default:").unwrap();
     let out = path.strip_suffix("/bin/run-default").unwrap();
     assert!(b.real(out).join("bin/run-default").is_file());
     assert!(Path::new(path).is_file());
-    assert_eq!(run(".#script"), "script:");
+    let local = run(&["--store", "daemon", ".#pn"]);
+    let path = local.strip_prefix("run-pn:").unwrap();
+    let out = path.strip_suffix("/bin/run-pn").unwrap();
+    assert!(Path::new(path).is_file());
+    assert!(!b.real(out).exists());
+    assert_eq!(run(&[".#script"]), "script:");
     s.write("runflake/script.sh", "#!@SHELL@\necho changed\n");
-    assert_eq!(run(".#script"), "changed");
+    assert_eq!(run(&[".#script"]), "changed");
 }
 
 /// An app, a package by `meta.mainProgram`, by `pname` and by its name, the

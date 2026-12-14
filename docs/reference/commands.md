@@ -316,13 +316,17 @@ takes it as a flake reference.
   usage error; 3 on something iets leaves to Nix, such as a flake reference
   that is not local.
 
-The builds go to the `builder` setting, else to nix.conf's `store`. For a
-remote build, set `builder` (`--iets-option builder URL` for one run). The
-program runs on this machine, so iets copies its closure to the local store
-first. Nothing roots it, as in Nix. `--store URL` with a store that is not
-the local daemon stops the command before the build, with exit code 3: Nix
-refuses to run a program from such a store (`src/nix/run.cc`,
-`execProgramInStore`).
+By default, iets builds on the configured `builder` and falls back to
+nix.conf's `store` when no builder is set. For a remote build, set
+`builder` (`--iets-option builder URL` for one run). The program runs on
+this machine, so iets copies its closure to the local store first.
+Nothing roots it, as in Nix.
+
+An explicit `--store URL` or `--option store URL` overrides both settings.
+For example, `iets run --store daemon .#hello` builds on the local daemon
+even when `builder` points to a remote machine. If the explicit store is
+not the local daemon, iets exits with code 3 before building. Nix refuses
+to run a program from such a store (`src/nix/run.cc`, `execProgramInStore`).
 
 The tracing cache records the program path and every source and derivation
 output in its string context. If those paths are still in the store and the

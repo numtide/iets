@@ -46,7 +46,7 @@ pub struct EvalArgs {
     pub json: bool,
     pub raw: bool,
     pub includes: Vec<(Vec<u8>, Vec<u8>)>,
-    pub args: Vec<(String, ArgKind)>,
+    pub args: Vec<(Vec<u8>, ArgKind)>,
     pub input: Option<Input>,
     /// Installables before `input`. Only `iets build` uses them.
     pub more: Vec<Input>,
@@ -412,20 +412,20 @@ fn input_and_args(
 }
 
 /// Like Nix's autoArgs.insert_or_assign, only the last binding of each name survives.
-pub(crate) fn last_auto_args(args: &[(String, ArgKind)]) -> Vec<usize> {
+pub(crate) fn last_auto_args<N: AsRef<[u8]>>(args: &[(N, ArgKind)]) -> Vec<usize> {
     let mut seen = HashSet::new();
     let mut last: Vec<_> = (0..args.len())
         .rev()
-        .filter(|&i| seen.insert(&args[i].0))
+        .filter(|&i| seen.insert(args[i].0.as_ref()))
         .collect();
     last.reverse();
     last
 }
 
 /// The `--arg`/`--argstr` attrset (`nix-instantiate`'s autoArgs).
-pub fn auto_args(
+pub fn auto_args<N: AsRef<[u8]>>(
     ev: &mut Evaluator,
-    args: &[(String, ArgKind)],
+    args: &[(N, ArgKind)],
     cwd: &[u8],
 ) -> Result<Word, Box<Error>> {
     auto_args_with(ev, args, cwd, last_auto_args(args), |_| Ok(None))
@@ -433,9 +433,9 @@ pub fn auto_args(
 
 /// Evaluate selected arguments in order. An eval-jobs source supplies its
 /// bytes when its turn arrives, just as an expression is parsed at its turn.
-pub(crate) fn auto_args_with(
+pub(crate) fn auto_args_with<N: AsRef<[u8]>>(
     ev: &mut Evaluator,
-    args: &[(String, ArgKind)],
+    args: &[(N, ArgKind)],
     cwd: &[u8],
     order: Vec<usize>,
     mut source: impl FnMut(usize) -> eval::EvalResult<Option<Vec<u8>>>,
@@ -452,7 +452,7 @@ pub(crate) fn auto_args_with(
             }
             (None, ArgKind::Str(s)) => ev.mk_string(&argv::bytes(s)),
         };
-        let sym = ev.sym(name.as_bytes());
+        let sym = ev.sym(name.as_ref());
         entries.push((sym, Pos::NONE, w));
     }
     ev.mk_attrs(&mut entries, Pos::NONE)
@@ -609,12 +609,12 @@ fn cache_key(a: &EvalArgs, subcommand: &str, cfg: &EvalConfig, more: &[String]) 
     for (name, kind) in &a.args {
         match kind {
             ArgKind::Expr(e) => {
-                k.field("arg", name.as_bytes());
+                k.field("arg", name);
                 k.field("val", e.as_bytes());
                 needs_cwd = needs_cwd || has_relative_path(e);
             }
             ArgKind::Str(s) => {
-                k.field("argstr", name.as_bytes());
+                k.field("argstr", name);
                 k.field("val", s.as_bytes());
             }
         }

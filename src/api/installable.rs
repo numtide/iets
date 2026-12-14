@@ -13,7 +13,7 @@ use crate::runtime::{self, AttrsObj, Cell, Ctx, Value, Word};
 use crate::store::path::StorePath;
 use crate::{argv, cachefs};
 
-use super::{Input, auto_args, cwd, flake, flake_ref, lookup_file_arg};
+use super::{Input, cwd, flake, flake_ref, lookup_file_arg};
 
 /// Which `getActualAttrPaths` table a fragment is tried against
 /// (installable-flake.cc, with each command's own defaults and prefixes).
@@ -169,7 +169,7 @@ pub fn complete_in_input(ev: &mut Evaluator, input: &Input, prefix: &str) -> Opt
         }
         Input::Flake(_) => return None,
     };
-    let args = auto_args(ev, &[], &cwd).ok()?;
+    let args = ev.empty_attrs();
     Some(complete_attr_path(ev, root, args, prefix))
 }
 

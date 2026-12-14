@@ -1,6 +1,6 @@
 //! `iets eval-jobs`: flags, the three process roles, and the summary.
 
-use crate::api::{ArgKind, auto_args_with, last_auto_args};
+use crate::api::{ArgKind, abs_pathbuf, auto_args_with, last_auto_args};
 use crate::session::exit;
 
 use crate::cli::help::{self, arg_error};
@@ -10,12 +10,14 @@ use crate::error::{self, Error as CrateError};
 use crate::eval::{Error, ErrorKind, Evaluator, Pos};
 use crate::jobs::cache::Resolver;
 use crate::jobs::collector::{MSG_NIX_CONFIG, Out, Sink, run_collector, run_worker, write_out};
+use crate::jobs::dump;
 use crate::jobs::emit::Emitter;
 use crate::jobs::instantiate::{self, Instantiator, Store};
 use crate::jobs::{self, Line, Opts};
 use crate::remote::worker::{self, Connection, Transport};
 use crate::runtime::Word;
 use crate::session::{self, Session};
+use crate::sys::tmp;
 use crate::{argv, config, ignored, log};
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Read};
@@ -45,6 +47,9 @@ struct JobsArgs {
     max_memory: u64,
     /// File and stdin bindings, indexed by their position among all auto arguments.
     sources: BTreeMap<usize, Source>,
+    dump_sources: Option<PathBuf>,
+    /// Internal handoff directory where workers write `SourceOrigin` tables.
+    sources_dir: Option<PathBuf>,
     worker: bool,
     flake: bool,
     /// `--max-jobs`: caps the builds of imports.
@@ -110,6 +115,8 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         select: None,
         max_memory: DEFAULT_MAX_MEMORY_MB,
         sources: BTreeMap::new(),
+        dump_sources: None,
+        sources_dir: None,
         worker: false,
         flake: false,
         max_jobs: None,
@@ -149,6 +156,10 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
                 j.gc_roots_dir = Some(PathBuf::from(
                     <std::ffi::OsStr as crate::sys::OsStrExt>::from_bytes(&abs_path(&d, &cwd)),
                 ));
+            }
+            "--dump-sources" => j.dump_sources = Some(abs_pathbuf(&next(), &cwd())),
+            "--iets-jobs-sources-dir" if j.worker => {
+                j.sources_dir = Some(PathBuf::from(argv::os(&next())));
             }
             "--eval-store" => j.eval_store = next(),
             "--max-jobs" | "-j" => {
@@ -218,6 +229,10 @@ fn worker_argv(argv: &[String], j: &mut JobsArgs) -> Vec<String> {
     // The collector already extracted every global option. Its captured stdin
     // can contain exactly "--iets-option", which must reach the worker as data.
     out.push("--".to_string());
+    if let Some(dir) = &j.sources_dir {
+        out.push("--iets-jobs-sources-dir".to_string());
+        out.push(argv::encode(dir.as_os_str().to_owned()));
+    }
     let mut start = 0;
     for source in j.sources.values_mut() {
         let Source::Stdin { flag, contents } = source else {
@@ -308,6 +323,15 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     // nothing itself, and a worker is one evaluator thread with no cache. WASI
     // cannot start a worker, so it is always one process.
     if j.collector() {
+        // where the workers leave their source tables, removed with it
+        let handoff = (j.dump_sources.as_ref())
+            .map(|_| tmp::private_tempdir("iets-sources-"))
+            .transpose();
+        let handoff = match handoff {
+            Ok(d) => d,
+            Err(e) => return CrateError::io("creating the worker handoff directory", e).report(),
+        };
+        j.sources_dir = handoff.as_ref().map(|d| d.path().to_path_buf());
         let argv = worker_argv(argv, &mut j);
         return jobs_collector(&argv, a.workers, &j, &transport, t0);
     }
@@ -431,6 +455,11 @@ fn jobs_summary(j: &JobsArgs, stats: jobs::Stats, inst: Option<instantiate::Stat
     render::status(&s);
 }
 
+fn can_dump_sources(emitter: &Mutex<Emitter>) -> bool {
+    let em = emitter.lock().unwrap();
+    !em.closed && !em.fatal && em.failed.is_none()
+}
+
 /// The tail every role shares: the emitter's `finish` when a connection is
 /// there for it, the summary line, and the exit code.
 fn jobs_finish(
@@ -532,6 +561,12 @@ fn jobs_single(
         inst_stats = Some(store.stats);
         conn = Some(store.into_connection());
     }
+    if let Some(path) = &j.dump_sources
+        && can_dump_sources(&emitter)
+        && let Err(e) = dump::write_sources_manifest(path, &ev.known.origins())
+    {
+        return e.report();
+    }
     jobs_finish(&emitter, j, conn.as_mut(), inst_stats, t0)
 }
 
@@ -583,7 +618,11 @@ fn jobs_worker(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs, transport: &Transp
             Err(e) => return worker_error(&out, e.to_report()),
         }
     };
-    match run_worker(ev, root, inst, j.max_memory, &out) {
+    let ran = run_worker(ev, root, inst, j.max_memory, &out).and_then(|()| match &j.sources_dir {
+        Some(dir) => dump::write_worker_sources(dir, &ev.known.origins()),
+        None => Ok(()),
+    });
+    match ran {
         Ok(()) => 0,
         Err(e) => worker_error(&out, e.to_report()),
     }
@@ -664,6 +703,16 @@ fn jobs_collector(
         match Connection::open(transport, &mut |_| {}) {
             Ok(c) => conn = Some(c),
             Err(e) => return e.report(),
+        }
+    }
+    if let (Some(path), Some(dir)) = (&j.dump_sources, &j.sources_dir)
+        && can_dump_sources(&emitter)
+    {
+        let spawned = Session::current().jobs.spawned.load(Ordering::Relaxed);
+        let written = dump::merge_worker_sources(dir, spawned)
+            .and_then(|merged| dump::write_sources_manifest(path, &merged));
+        if let Err(e) = written {
+            return e.report();
         }
     }
     jobs_finish(&emitter, j, conn.as_mut(), None, t0)

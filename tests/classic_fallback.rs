@@ -148,6 +148,12 @@ fn classic_commands_delegate_store_installables() {
         .arg(s.pkgs().join("shell.nix"))));
     symlink(&drv, s.dir().join("shell.drv")).unwrap();
     symlink("shell.drv", s.dir().join("shell:link")).unwrap();
+    // Both spellings resolve to the derivation on disk. Only `path:` is a URL scheme.
+    for name in [".shell:dir", "path:."] {
+        let dir = s.dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        symlink(&drv, dir.join("shell.drv")).unwrap();
+    }
     let args = |sub, what| {
         [
             "--option",
@@ -162,6 +168,7 @@ fn classic_commands_delegate_store_installables() {
             (drv.as_str(), "is a store path"),
             ("./shell.drv", "is a store path"),
             ("./shell:link", "is a store path"),
+            (".shell:dir/shell.drv", "is a store path"),
             (".#shell^out", "selects outputs"),
         ] {
             let why = f.reason("nix", &args(sub, what));
@@ -171,9 +178,11 @@ fn classic_commands_delegate_store_installables() {
             );
         }
     }
-    let b = f.both("nix", &args("print-dev-env", "./shell.drv"));
-    assert!(b.real.status.success(), "{}", stderr(&b.real));
-    Checks::default().same("print-dev-env on a link to a store derivation", &b);
+    for link in ["./shell.drv", ".shell:dir/shell.drv"] {
+        let b = f.both("nix", &args("print-dev-env", link));
+        assert!(b.real.status.success(), "{link}: {}", stderr(&b.real));
+        Checks::default().same(link, &b);
+    }
     let why = f.reason("nix", &args("print-dev-env", "path:./shell.drv"));
     assert!(
         why.contains("not a flake") && !why.contains("falling back"),

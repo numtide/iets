@@ -486,8 +486,7 @@ pub(super) fn check_flake_installable(what: &str) -> Result<(), String> {
     let path = PathBuf::from(argv::os(what));
     // A bare path can be a link to a store object. Leave flake URLs,
     // queries and fragments to the flake parser.
-    let scheme = what.split_once(':').is_some_and(|(s, _)| !s.contains('/'));
-    let bare = !what.contains(['#', '?']) && (path.is_absolute() || !scheme);
+    let bare = !what.contains(['#', '?']) && (path.is_absolute() || !flake::has_scheme(what));
     if path.starts_with(store_dir())
         || (bare && sys::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(store_dir())))
     {

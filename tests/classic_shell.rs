@@ -492,13 +492,7 @@ const RUN_FLAKE: &str = r#"{
 }
 "#;
 
-/// An app, a package by `meta.mainProgram`, by `pname` and by its name, the
-/// arguments, the exit status and the environment flags, as Nix runs them.
-#[test]
-fn nix_run() {
-    let s = store!();
-    let f = Farm::new(&s);
-    let mut c = Checks::default();
+fn run_flake(s: &Store) -> PathBuf {
     let dir = s.dir().join("runflake");
     fs::create_dir(&dir).unwrap();
     for n in ["config.nix", "env.nix"] {
@@ -525,6 +519,45 @@ fn nix_run() {
 }
 "#,
     );
+    dir
+}
+
+/// A separate builder gets the derivation. The program and a script
+/// from the Git working tree both run in the local store.
+#[cfg(target_os = "linux")]
+#[test]
+fn nix_run_git_and_builder() {
+    let s = store!();
+    let b = s.builder("b", &[]);
+    let dir = run_flake(&s);
+    e2e::git(&dir, &["init", "-q"]);
+    e2e::git(&dir, &["add", "."]);
+    e2e::git_commit(&dir, "init", "1700000000 +0000");
+    let run = |app: &str| {
+        stdout(&ok(s
+            .iets()
+            .env("IETS_CONFIG", format!("builder = \"{}\"", b.url()))
+            .current_dir(&dir)
+            .args(["run", app])))
+    };
+    let program = run(".#hello");
+    let path = program.strip_prefix("run-default:").unwrap();
+    let out = path.strip_suffix("/bin/run-default").unwrap();
+    assert!(b.real(out).join("bin/run-default").is_file());
+    assert!(Path::new(path).is_file());
+    assert_eq!(run(".#script"), "script:");
+    s.write("runflake/script.sh", "#!@SHELL@\necho changed\n");
+    assert_eq!(run(".#script"), "changed");
+}
+
+/// An app, a package by `meta.mainProgram`, by `pname` and by its name, the
+/// arguments, the exit status and the environment flags, as Nix runs them.
+#[test]
+fn nix_run() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let mut c = Checks::default();
+    let dir = run_flake(&s);
     let cache = s.dir().join("runcache");
     let both = |a: &[&str]| {
         f.both_with("nix", a, |c| {

@@ -163,6 +163,35 @@ fn help_as_an_option_value_does_not_request_help(
 }
 
 #[rstest]
+fn native_commands_warn_once_and_continue_for_ignored_features(bin: Iets) {
+    for args in [
+        &["search", "--expr", "{}", "--json", "^"][..],
+        &["run", "--expr", r#"throw "reached run""#],
+    ] {
+        let o = bin
+            .cmd()
+            .env("NIX_CONFIG", "experimental-features = git-hashing")
+            .args(args)
+            .args(["--extra-experimental-features", "git-hashing"])
+            .output()
+            .unwrap();
+        let err = stderr(&o);
+        assert_eq!(
+            err.matches("experimental feature 'git-hashing' is ignored")
+                .count(),
+            1,
+            "{err}"
+        );
+        if args[0] == "search" {
+            assert!(o.status.success(), "{err}");
+            assert_eq!(stdout(&o).trim(), "{}");
+        } else {
+            assert!(err.contains("reached run"), "{err}");
+        }
+    }
+}
+
+#[rstest]
 fn run_shares_arguments_between_selection_and_the_final_call(bin: Iets) {
     let expr = "{x}: builtins.seq x { a = {x}: builtins.seq x (throw \"selected\"); }";
     let out = run(

@@ -240,7 +240,11 @@ fn settings_with(c: &Common, use_builder: bool) -> Result<(Config, Transport, Op
     // a nix.conf Nix itself refuses is no reason to hand it to Nix: it stops
     // at the same value with the same text (config-impl.hh:151)
     let cfg = Config::read(&c.flags.overrides).unwrap_or_else(|e| exit(e.report()));
-    if let Some(why) = cfg.left_to_nix() {
+    // Native `iets search` and `iets run` share this path. They warn about
+    // ignored settings in announce() and keep going.
+    if log::classic()
+        && let Some(why) = cfg.left_to_nix()
+    {
         return Err(why);
     }
     cfg.announce();

@@ -109,6 +109,105 @@ fn the_settings_are_those_of_nix() {
 }
 
 #[test]
+fn impure_fallback_keeps_each_selected_value_once() {
+    // In read-write mode the daemon also has to accept the impure .drv.
+    let s = store!((
+        "extra-experimental-features",
+        "ca-derivations impure-derivations"
+    ));
+    let f = Farm::new(&s);
+    let expr = r#"{ a = 42; b = (derivation {
+        name = "x"; system = "x"; builder = "x"; __impure = true;
+    }).drvPath; }"#;
+    let mut c = Checks::default();
+    for mode in ["--readonly-mode", "--read-write-mode"] {
+        let b = f.both(
+            "nix-instantiate",
+            &["--eval", mode, "-E", expr, "-A", "a", "-A", "b"],
+        );
+        assert!(
+            stderr(&b.ours).contains("falling back to nix-instantiate: impure derivations"),
+            "{mode}: {}",
+            stderr(&b.ours)
+        );
+        assert!(
+            b.real.status.success() && b.real.stdout.starts_with(b"42\n"),
+            "{mode}: {}",
+            stderr(&b.real)
+        );
+        c.same(mode, &b);
+    }
+}
+
+#[test]
+fn dev_shells_use_the_overridden_features_and_fall_back_on_demand() {
+    let s = store!();
+    let f = Farm::new(&s);
+    s.write(
+        "shell/flake.nix",
+        r#"{ outputs = { self }: {
+          devShells.@SYSTEM@.default = derivation {
+            name = "impure"; system = "@SYSTEM@"; builder = "@SHELL@"; __impure = true;
+          };
+          devShells.@SYSTEM@.broken = throw "broken shell";
+        }; }"#,
+    );
+    let shell = format!("path:{}/shell", s.dir().display());
+    let xp = "nix-command flakes ca-derivations impure-derivations";
+    let conf = "experimental-features = git-hashing";
+    let mut c = Checks::default();
+    for sub in ["develop", "print-dev-env"] {
+        let run = |input: &str| {
+            f.ours("nix")
+                .env("NIX_CONFIG", conf)
+                .env("IETS_NIX_FALLBACK", "never")
+                .args(["--experimental-features", xp, sub, input])
+                .output()
+                .unwrap()
+        };
+        let err = stderr(&run(&shell));
+        c.check(
+            &format!("{sub} falls back on __impure"),
+            err.contains("falling back to nix: impure derivations"),
+            &err,
+        );
+        c.check(
+            &format!("{sub} respects the replacement feature list"),
+            !err.contains("git-hashing"),
+            &err,
+        );
+        let err = stderr(&run(&format!("{shell}#broken")));
+        c.check(
+            &format!("{sub} reports ordinary failures directly"),
+            err.contains("broken shell") && !err.contains("falling back"),
+            &err,
+        );
+    }
+    let native = s
+        .iets()
+        .env("NIX_CONFIG", conf)
+        .args([
+            "print-dev-env",
+            "--option",
+            "experimental-features",
+            xp,
+            &shell,
+        ])
+        .output()
+        .unwrap();
+    let err = stderr(&native);
+    c.check(
+        "native print-dev-env keeps the evaluation trace and feature override",
+        !native.status.success()
+            && err.contains("impure derivations")
+            && err.contains("flake.nix")
+            && !err.contains("git-hashing")
+            && !err.contains("falling back"),
+        &err,
+    );
+}
+
+#[test]
 fn fallbacks() {
     let s = store!();
     let f = Farm::new(&s);

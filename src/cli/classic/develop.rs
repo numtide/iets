@@ -12,7 +12,7 @@ use std::process::Command;
 
 use super::{Argv, Common, MixEnvironment, building, eval_config, fallback, nix};
 use crate::cli::devenv::{self, DevEnv};
-use crate::cli::{self, Input, parse_eval_args};
+use crate::cli::{self, EvalArgs, Input, Outcome};
 use crate::devenv::{escape_shell_arg_always as esc, make_rc_script};
 use crate::{config, error};
 
@@ -69,15 +69,16 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
         Err(reason) => fallback(NAME, argv, &reason),
     };
     let ec = building(eval_config(&d.c, &cfg), &transport, &options);
-    let mut a = parse_eval_args(&[]);
+    let mut a = EvalArgs::new();
     a.includes = d.c.flags.includes.clone();
     a.pure = d.c.flags.pure;
     let installable = d.installable.clone().unwrap_or_else(|| ".".into());
     let root = devenv::flake_shell_root(&installable, &transport);
     a.input = Some(Input::Flake(installable));
     let env = match devenv::dev_env(ec, a, transport, options, root) {
-        Ok(e) => e,
-        Err(code) => return code,
+        Outcome::Ok(e) => e,
+        Outcome::Failed(code) => return code,
+        Outcome::Unsupported(reason) => fallback(NAME, argv, &reason),
     };
     match run(&d, &cfg, &env) {
         Ok(()) => unreachable!("exec replaces the process"),

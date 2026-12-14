@@ -493,13 +493,17 @@ fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
         );
     }
     let ec = building(eval_config(&n.c, &cfg), &transport, &options);
-    let mut a = cli::parse_eval_args(&[]);
+    let mut a = EvalArgs::new();
     a.includes = n.c.flags.includes.clone();
     a.pure = n.c.flags.pure;
     a.json = n.json;
     let installable = n.installables.pop().unwrap_or_else(|| ".".into());
     a.input = Some(Input::Flake(installable));
-    devenv::classic_print_dev_env(ec, a, transport, options)
+    match devenv::classic_print_dev_env(ec, a, transport, options) {
+        Outcome::Ok(()) => 0,
+        Outcome::Failed(code) => code,
+        Outcome::Unsupported(reason) => fallback(NAME, argv, &reason),
+    }
 }
 
 /// The value one installable names: an attribute of the `--expr`/`--file`

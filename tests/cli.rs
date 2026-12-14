@@ -145,6 +145,26 @@ fn help_and_version_go_to_stdout(bin: Iets) {
 }
 
 #[rstest]
+fn run_shares_arguments_between_selection_and_the_final_call(bin: Iets) {
+    let expr = "{x}: builtins.seq x { a = {x}: builtins.seq x (throw \"selected\"); }";
+    let out = run(
+        &bin,
+        &[
+            "run",
+            "--arg",
+            "x",
+            "builtins.trace \"forced\" 1",
+            "--expr",
+            expr,
+            "a",
+        ],
+    );
+    let err = stderr(&out);
+    assert!(err.contains("error: selected"), "{err}");
+    assert_eq!(err.matches("trace: forced").count(), 1, "{err}");
+}
+
+#[rstest]
 #[case::unsupported(
     "import (derivation { name = \"d\"; system = \"x\"; builder = \"b\"; })",
     3

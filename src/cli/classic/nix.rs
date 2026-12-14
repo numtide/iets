@@ -476,7 +476,8 @@ fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
 /// The value one installable names: an attribute of the `--expr`/`--file`
 /// value, or a flake output attribute.
 pub(super) fn resolve(ev: &mut Evaluator, n: &Nix, what: &str, cwd: &[u8]) -> EvalResult<Word> {
-    Ok(find(ev, n, what, cwd, installable::Prefixes::Package)?.value)
+    let args = auto_args(ev, &n.c.flags.args, cwd)?;
+    Ok(find(ev, n, what, cwd, args, installable::Prefixes::Package)?.value)
 }
 
 /// `nix run`: the program of the one installable, and the closure to upload.
@@ -491,9 +492,10 @@ pub(super) fn program(
 ) -> error::Result<(installable::Program, Box<Plan>, Option<Vec<String>>)> {
     let cwd = cwd();
     let what = n.installables.first().map_or(".", String::as_str);
-    let mut found = find(ev, n, what, &cwd, installable::Prefixes::App)?;
+    // Attribute selection and the final call share the same --arg thunks.
+    let args = auto_args(ev, &n.c.flags.args, &cwd)?;
+    let mut found = find(ev, n, what, &cwd, args, installable::Prefixes::App)?;
     if n.expr.is_some() || n.file.is_some() {
-        let args = auto_args(ev, &n.c.flags.args, &cwd)?;
         found.value = ev.auto_call(found.value, args)?;
     }
     let p = installable::to_program(ev, found.value, &found.path)?;
@@ -515,9 +517,9 @@ fn find(
     n: &Nix,
     what: &str,
     cwd: &[u8],
+    args: Word,
     prefixes: installable::Prefixes,
 ) -> EvalResult<installable::Found> {
-    let args = auto_args(ev, &n.c.flags.args, cwd)?;
     let rootless = |value| installable::Found {
         value,
         path: Vec::new(),

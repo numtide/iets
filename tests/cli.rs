@@ -125,6 +125,9 @@ fn help_and_version_go_to_stdout(bin: Iets) {
         &["help", "eval"],
         &["eval", "--help"],
         &["build", "-h"],
+        &["run", "--help"],
+        &["run", "-s", "MODE", "--", "-h"],
+        &["search", "--impure", "--help"],
         &["cache", "gc", "--help"],
         &["lint", "--help"],
         &["version"],
@@ -145,6 +148,21 @@ fn help_and_version_go_to_stdout(bin: Iets) {
 }
 
 #[rstest]
+#[case(&["run", "--argstr", "x", "-h", "--expr", "{x}: throw x"], "error: -h")]
+#[case(&["build", "--no-build", "--argstr", "x", "--help", "-E", "{x}: throw x"], "error: --help")]
+#[case(&["search", "--exclude", "-h", "--expr", "throw \"searched\"", "^"], "error: searched")]
+#[case(&["cache", "gc", "--ttl", "--help"], "--ttl wants a number of days, got '--help'")]
+fn help_as_an_option_value_does_not_request_help(
+    bin: Iets,
+    #[case] args: &[&str],
+    #[case] want: &str,
+) {
+    let out = run(&bin, args);
+    assert!(!out.status.success(), "{args:?}: {}", stdout(&out));
+    assert!(stderr(&out).contains(want), "{args:?}: {}", stderr(&out));
+}
+
+#[rstest]
 fn run_shares_arguments_between_selection_and_the_final_call(bin: Iets) {
     let expr = "{x}: builtins.seq x { a = {x}: builtins.seq x (throw \"selected\"); }";
     let out = run(
@@ -162,6 +180,34 @@ fn run_shares_arguments_between_selection_and_the_final_call(bin: Iets) {
     let err = stderr(&out);
     assert!(err.contains("error: selected"), "{err}");
     assert_eq!(err.matches("trace: forced").count(), 1, "{err}");
+}
+
+#[rstest]
+fn program_flags_do_not_change_run_diagnostics(bin: Iets) {
+    for args in [
+        &[
+            "run",
+            "--expr",
+            "{}",
+            ".",
+            "--",
+            "--log-format",
+            "internal-json",
+        ][..],
+        &[
+            "run",
+            "--expr",
+            "{}",
+            "-s",
+            "MODE",
+            "--log-format",
+            "internal-json",
+        ],
+    ] {
+        let out = run(&bin, args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).starts_with("error: "), "{}", stderr(&out));
+    }
 }
 
 #[rstest]

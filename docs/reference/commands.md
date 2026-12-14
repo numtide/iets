@@ -301,12 +301,13 @@ derivation, and the program is `<outPath>/bin/NAME`. `NAME` is
 `meta.mainProgram`, else `pname`, else `name` without its version
 (`src/nix/app.cc`). The program must be in the store.
 
-**The arguments.** The first argument that is not a flag is the
-installable, and the others go to the program. The first `--` ends the
-flags of iets. When the installable comes before the `--`, each argument
-after it goes to the program: `iets run .#hello -- --help`. When no
-installable comes before it, the first argument after it is the
-installable: `iets run -- --help` takes `--help` as a flake reference.
+**The arguments.** The first positional argument is the installable. The
+others go to the program. Flags consume their values even when they start
+with a dash, so `iets run -s MODE --help .#hello` sets `MODE` to `--help`.
+A standalone `--` ends option parsing. To pass `--help` to the program,
+name the installable first, as in `iets run .#hello -- --help`. With
+`iets run -- --help`, the first positional argument is `--help`, so iets
+takes it as a flake reference.
 
 - stdout and stderr are those of the program. A build reports on stderr
   first.

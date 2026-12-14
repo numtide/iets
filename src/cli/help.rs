@@ -470,6 +470,10 @@ pub fn arg_error(msg: impl AsRef<str>) -> ! {
 }
 
 pub fn unknown_flag(flag: &str) -> ! {
+    // Commands without eval_flag reach here after consuming option values.
+    if matches!(flag, "-h" | "--help") && command().is_some() {
+        help(command())
+    }
     let maybe = command().and_then(|c| suggest(flag, flags(c)));
     fail(&format!("unknown flag '{flag}'"), maybe)
 }

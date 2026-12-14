@@ -14,7 +14,7 @@ pub mod shell;
 use crate::session::exit;
 use crate::sys::process;
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::process::Command;
 
 use crate::cli::{EvalArgs, EvalFlags, abs_path, eval_flag, full_includes, jobs};
@@ -111,7 +111,7 @@ impl Argv<'_> {
 #[derive(Default)]
 pub struct MixEnvironment {
     ignore: bool,
-    keep: Vec<String>,
+    keep: Vec<OsString>,
     set: Vec<(String, String)>,
     unset: Vec<String>,
 }
@@ -122,7 +122,7 @@ impl MixEnvironment {
     pub fn flag(&mut self, a: &mut Argv, s: &str) -> Result<bool, String> {
         match s {
             "-i" | "--ignore-env" | "--ignore-environment" => self.ignore = true,
-            "-k" | "--keep" | "--keep-env-var" => self.keep.push(a.value(s)?),
+            "-k" | "--keep" | "--keep-env-var" => self.keep.push(argv::os(&a.value(s)?)),
             "-u" | "--unset" | "--unset-env-var" => {
                 let name = a.value(s)?;
                 if self.set.iter().any(|(n, _)| *n == name) {
@@ -167,13 +167,13 @@ impl MixEnvironment {
     /// are set, then those that are unset.
     pub fn apply(&self, mut env: BTreeMap<OsString, OsString>) -> BTreeMap<OsString, OsString> {
         if self.ignore {
-            env.retain(|k, _| self.keep.iter().any(|n| OsStr::new(n) == k));
+            env.retain(|k, _| self.keep.contains(k));
         }
         for (n, v) in &self.set {
-            env.insert(n.into(), v.into());
+            env.insert(argv::os(n), argv::os(v));
         }
         for n in &self.unset {
-            env.remove(OsStr::new(n));
+            env.remove(&argv::os(n));
         }
         env
     }

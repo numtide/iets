@@ -384,8 +384,8 @@ Flags: `-i`/`--ignore-env`/`--ignore-environment`,
 `-f`/`--file`, `--expr`, and the global flags. In `nix run`, `-k` is
 `--keep-env-var` and not `--keep-going`, as in Nix.
 
-The first argument that is not a flag is the installable. The others go to
-the program. The first `--` ends the flags of `nix`: put it before an
+The first positional argument is the installable. The others go to
+the program. A standalone `--` ends option parsing. Put it before an
 argument of the program that starts with a dash. The installable can come
 after it (`nix run -- .#app --version`), as in Nix (`src/nix/run.md`).
 

@@ -7,7 +7,9 @@ mod hermetic;
 
 #[cfg(target_os = "linux")]
 use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
@@ -280,6 +282,25 @@ fn nix_develop() {
     c.same(
         "nix develop -c bash -c 'echo $name'",
         &f.both("nix", &["develop", &r, "-c", bash, "-c", "echo $name"]),
+    );
+    c.same(
+        "nix develop preserves a literal --iets-option in the environment and command",
+        &f.both(
+            "nix",
+            &[
+                "develop",
+                &r,
+                "-s",
+                "MODE",
+                "--iets-option",
+                "-c",
+                bash,
+                "-c",
+                r#"echo "$MODE $1""#,
+                "bash",
+                "--iets-option",
+            ],
+        ),
     );
     same_env(
         &mut c,
@@ -637,6 +658,21 @@ fn nix_run() {
         "A=unset KEEP=yes HOME=unset",
     );
     ran("nix run: the environment", &["run", ".#env"], 0, &home);
+    ran(
+        "nix run with a global flag and a literal option name",
+        &[
+            "--option",
+            "pure-eval",
+            "false",
+            "run",
+            "-s",
+            "A",
+            "--iets-option",
+            ".#env",
+        ],
+        0,
+        "A=--iets-option ",
+    );
 
     // an entry starts the program again without the daemon
     let hit = f
@@ -711,6 +747,34 @@ fn nix_run() {
         "iets run passes what follows -- to the program",
         o.status.success() && stdout(&o).contains("arg:--help"),
         stderr(&o),
+    );
+    let o = native(&["-s", "A", "--", "--iets-option", "workers", "1", ".#env"]);
+    c.check(
+        "iets run still accepts settings after a literal --",
+        o.status.success() && stdout(&o).contains("A=-- "),
+        stderr(&o),
+    );
+    for value in ["--help", "-h", "--iets-option", "--log-format", "--"] {
+        let o = native(&["-s", "A", value, ".#env"]);
+        c.check(
+            &format!("iets run treats {value} as the value of -s"),
+            o.status.success() && stdout(&o).contains(&format!("A={value} ")),
+            format!("{} {}", stdout(&o), stderr(&o)),
+        );
+    }
+    let o = s
+        .iets()
+        .env("IETS_CACHE_DIR", &cache)
+        .current_dir(&dir)
+        .args(["run", "-s", "A"])
+        .arg(OsStr::from_bytes(b"\xff"))
+        .arg(".#env")
+        .output()
+        .unwrap();
+    c.check(
+        "iets run preserves non-UTF-8 environment values",
+        o.status.success() && o.stdout.starts_with(b"A=\xff "),
+        format!("{:?} {}", o.stdout, stderr(&o)),
     );
     let o = native(&[".#fail"]);
     c.check(

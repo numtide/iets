@@ -53,7 +53,7 @@ const GLOBALS: &[(&str, usize)] = &[
     ("-k", 0),
 ];
 
-fn global_arity(s: &str) -> Option<usize> {
+pub(crate) fn global_arity(s: &str) -> Option<usize> {
     let listed = GLOBALS.iter().find(|(f, _)| *f == s).map(|(_, n)| *n);
     listed.or_else(|| config::flag(s).map(|(_, v)| usize::from(v.is_none())))
 }
@@ -124,7 +124,8 @@ fn find_sub(argv: &[String]) -> Result<usize, String> {
 
 /// `Ok(true)`: consumed. `Ok(false)`: not one of ours. `Err`: fall back.
 pub fn global_flag(c: &mut Common, a: &mut Argv, s: &str) -> Result<bool, String> {
-    if global_arity(s).is_none() {
+    // eval_flag handles help in native mode and leaves it to Nix in classic mode.
+    if !matches!(s, "-h" | "--help") && global_arity(s).is_none() {
         return Ok(false);
     }
     match s {

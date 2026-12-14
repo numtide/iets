@@ -832,7 +832,26 @@ pub enum Value {
     PrimOpApp(&'static PrimOpAppObj),
 }
 
+/// Values whose Nix comparisons reduce to comparing the payload. In
+/// particular string context does not participate. Comparisons involving
+/// floats (including an integer against a float) need the evaluator.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum ScalarKey {
+    Int(i64),
+    String(&'static [u8]),
+    Path(&'static [u8]),
+}
+
 impl Word {
+    pub(crate) fn scalar_key(self) -> Option<ScalarKey> {
+        Some(match self.view() {
+            Value::Int(n) => ScalarKey::Int(n),
+            Value::String(s) => ScalarKey::String(s.bytes),
+            Value::Path(p) => ScalarKey::Path(p.path),
+            _ => return None,
+        })
+    }
+
     /// Classify a forced word. Panics on thunks and EMPTY: callers force first.
     #[inline]
     pub(crate) fn view(self) -> Value {

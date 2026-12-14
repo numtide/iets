@@ -159,6 +159,18 @@ mod ab {
                 "eval-jobs --impure --no-instantiate --no-cache --force-recurse --workers 4 -I nixpkgs={np} --arg nixpkgs {rs} {np}/nixos/release-small.nix",
             ),
             (
+                "nixpkgs/intersect-lists-w1",
+                true,
+                Cache::Cold,
+                "eval --impure --strict --no-cache --workers 1 -I nixpkgs={np} {wl}/nixpkgs-intersect-lists.nix",
+            ),
+            (
+                "nixpkgs/intersect-lists-w4",
+                true,
+                Cache::Cold,
+                "eval --impure --strict --no-cache --workers 4 -I nixpkgs={np} {wl}/nixpkgs-intersect-lists.nix",
+            ),
+            (
                 "nixpkgs/outpaths-slice-w1",
                 false,
                 Cache::Cold,

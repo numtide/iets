@@ -121,7 +121,8 @@ fn run(mut r: Run, classic: Option<&[String]>) -> i32 {
     exec(&app.resolved(&built), &r)
 }
 
-/// The program and each source or output in its string context, one per line.
+/// The program and each source or output in its string context. A filename
+/// can contain newlines, so only NUL separates paths.
 struct Remembered {
     program: String,
     paths: Vec<String>,
@@ -131,7 +132,7 @@ impl Remembered {
     fn decode(bytes: &[u8]) -> Option<Remembered> {
         let mut lines = str::from_utf8(bytes)
             .ok()?
-            .split_terminator('\n')
+            .split_terminator('\0')
             .map(str::to_string);
         Some(Remembered {
             program: lines.next()?,
@@ -139,15 +140,15 @@ impl Remembered {
         })
     }
 
-    /// `None` for a program that does not fit on a line.
+    /// Never cache a name that the OS would reject at an embedded NUL.
     fn encode(&self) -> Option<Vec<u8>> {
-        if self.program.contains('\n') {
+        if self.program.contains('\0') {
             return None;
         }
-        let mut text = format!("{}\n", self.program);
+        let mut text = format!("{}\0", self.program);
         for path in &self.paths {
             text.push_str(path);
-            text.push('\n');
+            text.push('\0');
         }
         Some(text.into_bytes())
     }
@@ -170,17 +171,20 @@ impl Remembered {
 fn exec(program: &str, r: &Run) -> i32 {
     if cachefs::output_of_program(program).is_none() {
         log::line(&format!(
-            "error: app program '{program}' is not in the Nix store"
+            "error: app program '{}' is not in the Nix store",
+            argv::text(program)
         ));
         return 1;
     }
-    let mut cmd = Command::new(program);
+    let path = argv::os(program);
+    let mut cmd = Command::new(&path);
     cmd.args(r.args.iter().map(|a| argv::os(a)))
         .env_clear()
         .envs(r.env.apply(env::vars_os().collect()));
-    let e = process::exec(&mut cmd, program);
+    let e = process::exec(&mut cmd, path);
     log::line(&format!(
-        "error: unable to execute '{program}': {}",
+        "error: unable to execute '{}': {}",
+        argv::text(program),
         error::io_text(&e)
     ));
     1
@@ -214,11 +218,16 @@ mod tests {
     #[test]
     fn cached_program_and_context_round_trip() {
         let entry = Remembered {
-            program: "/nix/store/p/bin/x\r".into(),
+            program: "/nix/store/p/bin/x\ny\r".into(),
             paths: vec!["/nix/store/p".into(), "/nix/store/q".into()],
         };
         let back = Remembered::decode(&entry.encode().unwrap()).unwrap();
         assert_eq!((back.program, back.paths), (entry.program, entry.paths));
+        let bad = Remembered {
+            program: "/nix/store/p/bin/x\0y".into(),
+            paths: vec![],
+        };
+        assert!(bad.encode().is_none());
     }
 
     #[test]

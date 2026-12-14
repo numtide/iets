@@ -577,6 +577,64 @@ fn nix_run_git_and_builder() {
     assert_eq!(run(&[".#script"]), "changed");
 }
 
+/// Bash reports its argv[0]. The name must reach both exec and argv[0]
+/// unchanged, including when the cache supplies it without a daemon.
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_program_names() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let dir = run_flake(&s);
+    fs::write(dir.join("suffix"), b"run-\n\xff").unwrap();
+    s.write(
+        "runflake/flake.nix",
+        r#"{
+      outputs = { self }:
+        let
+          inherit (import ./config.nix) mkDerivation system shell;
+          suffix = builtins.readFile ./suffix;
+          pkg = mkDerivation {
+            name = "raw-name";
+            buildCommand = ''
+              mkdir -p "$out/bin"
+              ln -s ${shell} "$out/bin/$(printf 'run-\n\377')"
+            '';
+          };
+          main = pkg // { meta.mainProgram = suffix; };
+        in {
+          apps.${system}.app = { type = "app"; program = "${pkg}/bin/${suffix}"; };
+          packages.${system} = { inherit main; pn = pkg // { pname = suffix; }; };
+          formatter.${system} = main;
+        };
+    }"#,
+    );
+    for args in [
+        &["run", ".#app"][..],
+        &["run", ".#main"],
+        &["run", ".#pn"],
+        &["fmt"],
+    ] {
+        for cached in [false, true] {
+            let mut cmd = f.ours("nix");
+            cmd.env("IETS_CACHE_DIR", s.dir().join("bytecache"))
+                .env("IETS_NIX_FALLBACK", "never")
+                .current_dir(&dir)
+                .args(args)
+                .args(["--", "-c", r#"printf '%s' "$0""#]);
+            if cached {
+                cmd.env("NIX_DAEMON_SOCKET_PATH", s.dir().join("no-socket"));
+            }
+            let o = cmd.output().unwrap();
+            assert!(
+                o.status.success() && o.stdout.ends_with(b"/bin/run-\n\xff"),
+                "{args:?} cached={cached}: {:?} {}",
+                o.stdout,
+                stderr(&o)
+            );
+        }
+    }
+}
+
 /// An app, a package by `meta.mainProgram`, by `pname` and by its name, the
 /// arguments, the exit status and the environment flags, as Nix runs them.
 #[test]

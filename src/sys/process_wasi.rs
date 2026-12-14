@@ -1,10 +1,11 @@
 //! WASI has no child processes, so nothing replaces this one and no child ends.
 
+use std::ffi::OsStr;
 use std::io;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
-pub fn exec(_cmd: &mut Command, _arg0: &str) -> io::Error {
+pub fn exec(_cmd: &mut Command, _arg0: impl AsRef<OsStr>) -> io::Error {
     io::ErrorKind::Unsupported.into()
 }
 

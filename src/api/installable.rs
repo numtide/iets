@@ -8,10 +8,10 @@ use std::str::from_utf8;
 use crate::api::build::Root;
 use crate::builtins::derivation::downstream_placeholder;
 use crate::builtins::strings::parse_drv_name_bytes;
-use crate::cachefs;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::runtime::{self, AttrsObj, Cell, Ctx, Value, Word};
 use crate::store::path::StorePath;
+use crate::{argv, cachefs};
 
 use super::{Input, abs_path, auto_args, cwd, flake, flake_ref};
 
@@ -607,12 +607,19 @@ fn is_attr_path_component(name: &[u8]) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'+'))
 }
 
+/// Use the same lossless byte encoding as command-line paths so placeholder
+/// substitution and the tracing cache can keep working with strings.
+fn program_part(ev: &mut Evaluator, w: Word, ctx: &str) -> EvalResult<String> {
+    let s = ev.force_string(w, Pos::NONE, ctx)?;
+    Ok(argv::encode_bytes(s.bytes))
+}
+
 /// The program a flake output names, and the derivation output that holds it.
 pub struct App {
     pub drv: StorePath,
     pub output: String,
     pub out_path: String,
-    /// `<out_path>/bin/<mainProgram>`.
+    /// `<out_path>/bin/<mainProgram>`, decoded with `argv::os` at execution.
     pub program: String,
 }
 
@@ -645,11 +652,11 @@ pub fn to_app(ev: &mut Evaluator, v: Word, attr_path: &str) -> EvalResult<App> {
     let drv = drv_of(ev, attrs)?;
     let output = output_name(ev, attrs, &drv)?;
     let out_path = match attrs.get(ev.s.out_path) {
-        Some(a) => forced_string(ev, a.cell.get(), "while evaluating 'outPath'")?,
+        Some(a) => program_part(ev, a.cell.get(), "while evaluating 'outPath'")?,
         None => return Err(missing("outPath")),
     };
     let name = match attrs.get(ev.s.name) {
-        Some(a) => forced_string(ev, a.cell.get(), "while evaluating 'name'")?,
+        Some(a) => program_part(ev, a.cell.get(), "while evaluating 'name'")?,
         None => return Err(missing("name")),
     };
     let main = main_program(ev, attrs)?.unwrap_or_else(|| drv_pname(&name).to_string());
@@ -669,6 +676,7 @@ pub struct Program {
     /// The store paths that are not outputs: a copied file, a flake's tree.
     /// `build::register_sources` puts them in the store.
     pub sources: Vec<StorePath>,
+    /// The executable path in `argv`'s lossless encoding.
     pub program: String,
 }
 
@@ -767,7 +775,7 @@ pub fn to_program(ev: &mut Evaluator, v: Word, path: &[String]) -> EvalResult<Pr
             Pos::NONE,
         )
     };
-    let program = String::from_utf8_lossy(bytes).into_owned();
+    let program = argv::encode_bytes(bytes);
     let (mut roots, mut sources) = (Vec::new(), Vec::new());
     for c in ctx {
         match c {
@@ -815,7 +823,7 @@ fn main_program(ev: &mut Evaluator, attrs: &'static AttrsObj) -> EvalResult<Opti
         if let Some(ma) = meta.as_attrs()
             && let Some(mp) = ma.get(main_sym)
         {
-            return Ok(Some(forced_string(
+            return Ok(Some(program_part(
                 ev,
                 mp.cell.get(),
                 "while evaluating 'meta.mainProgram'",
@@ -824,7 +832,7 @@ fn main_program(ev: &mut Evaluator, attrs: &'static AttrsObj) -> EvalResult<Opti
     }
     let pname_sym = ev.sym(b"pname");
     match attrs.get(pname_sym) {
-        Some(p) => Ok(Some(forced_string(
+        Some(p) => Ok(Some(program_part(
             ev,
             p.cell.get(),
             "while evaluating 'pname'",

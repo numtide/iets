@@ -27,8 +27,7 @@ struct Fmt {
     args: Vec<String>,
 }
 
-/// What a run remembers: the output that holds the formatter and the program
-/// inside it. Neither can hold a newline.
+/// The store path and the formatter inside it, separated by NUL as in run.
 struct Built {
     out_path: String,
     program: String,
@@ -37,17 +36,17 @@ struct Built {
 impl Built {
     fn decode(bytes: &[u8]) -> Option<Built> {
         let text = str::from_utf8(bytes).ok()?;
-        let mut lines = text.lines();
+        let (out_path, program) = text.split_once('\0')?;
         Some(Built {
-            out_path: lines.next()?.to_string(),
-            program: lines.next()?.to_string(),
+            out_path: out_path.to_string(),
+            program: program.to_string(),
         })
     }
 }
 
 /// What the run remembers, for [`Built::decode`] next time.
 fn remembered(app: &installable::App) -> Vec<u8> {
-    format!("{}\n{}\n", app.out_path, app.program).into_bytes()
+    format!("{}\0{}", app.out_path, app.program).into_bytes()
 }
 
 /// args.cc:Args::parse: the first `--` is consumed and everything after it is
@@ -148,7 +147,8 @@ fn out_link(dir: &Path, attr: &str) -> Option<PathBuf> {
 /// the store directory: a planted entry can then point `nix fmt` at no file of
 /// its choosing. What the store holds under that name is the daemon's to say.
 fn usable(hit: &Built) -> bool {
-    cachefs::program_of_output(&hit.out_path, &hit.program) && Path::new(&hit.program).exists()
+    cachefs::program_of_output(&hit.out_path, &hit.program)
+        && Path::new(&argv::os(&hit.program)).exists()
 }
 
 /// Links `out_path` in the roots store and registers the link with the local
@@ -234,10 +234,14 @@ pub(super) fn realise(
 /// formatter.cc: the program with the user's arguments after it, `PRJ_ROOT`
 /// set to the flake directory, and this process replaced by it.
 fn exec(program: &str, args: &[String], flake_dir: &Path) -> i32 {
-    let mut cmd = Command::new(program);
+    let path = argv::os(program);
+    let mut cmd = Command::new(&path);
     cmd.args(args.iter().map(|a| argv::os(a)))
         .env("PRJ_ROOT", flake_dir);
-    let e = process::exec(&mut cmd, program);
-    log::line(&format!("error: unable to execute '{program}': {e}"));
+    let e = process::exec(&mut cmd, path);
+    log::line(&format!(
+        "error: unable to execute '{}': {e}",
+        argv::text(program)
+    ));
     1
 }

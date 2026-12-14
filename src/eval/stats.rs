@@ -1,9 +1,15 @@
 use std::collections::BTreeMap;
+#[cfg(not(target_os = "wasi"))]
+use std::ffi::CStr;
+use std::fs;
+#[cfg(not(target_os = "wasi"))]
+use std::ptr;
 use std::time::Duration;
 
 use serde::{Serialize, Serializer};
 
 use super::Evaluator;
+use crate::builtins::text;
 use crate::compile::ir::Ir;
 use crate::runtime::arena::STAT_NAMES;
 use crate::settings::StatsFormat;
@@ -54,7 +60,7 @@ impl Stats {
         let a = ev.arena_use();
         let c = ev.counts();
         let files = ev.files.len();
-        let rss_kb = std::fs::read_to_string("/proc/self/statm")
+        let rss_kb = fs::read_to_string("/proc/self/statm")
             .ok()
             .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
             .map_or(0, |pages| pages * (sys::vm::page_size() as u64 / 1024));
@@ -109,7 +115,7 @@ impl Stats {
                 import_cache: ev.import_cache.len(),
                 drvs,
                 aterm_bytes,
-                regex_cache: crate::builtins::text::regex_cache_len(),
+                regex_cache: text::regex_cache_len(),
             },
             mimalloc: None,
             census: None,
@@ -166,7 +172,7 @@ impl Evaluator {
                 // SAFETY: a null argument prints to stderr.
                 #[cfg(not(target_os = "wasi"))]
                 unsafe {
-                    libmimalloc_sys::mi_stats_print(std::ptr::null_mut())
+                    libmimalloc_sys::mi_stats_print(ptr::null_mut())
                 };
                 if settings.stats >= 2 {
                     self.session.log.err(self.census_report().as_bytes());
@@ -207,11 +213,11 @@ fn duration_seconds<S: Serializer>(duration: &Duration, serializer: S) -> Result
 fn mimalloc_stats() -> Option<serde_json::Value> {
     // SAFETY: passing null gives us an owned C string which we free later
     unsafe {
-        let buf = libmimalloc_sys::mi_stats_get_json(0, std::ptr::null_mut());
+        let buf = libmimalloc_sys::mi_stats_get_json(0, ptr::null_mut());
         if buf.is_null() {
             return None;
         }
-        let stats = serde_json::from_slice(std::ffi::CStr::from_ptr(buf).to_bytes()).ok();
+        let stats = serde_json::from_slice(CStr::from_ptr(buf).to_bytes()).ok();
         libmimalloc_sys::mi_free(buf.cast());
         stats
     }

@@ -466,8 +466,8 @@ local, and any other flag.
 - `nix eval --apply`, `--write-to`, or more than one installable;
 - `nix build --rebuild`, `--dry-run` or `--json`;
 - `nix derivation show --stdin`;
-- an installable that is a store path (`/nix/store/…`, or with an
-  `^outputs` suffix);
+- a store path (`/nix/store/…`), a link to one, or an installable with an
+  `^outputs` suffix. An explicit `path:` reference still names a flake.
 - a flake reference that is not local, such as `nixpkgs#hello`;
 - an installable that is not a derivation, under `nix build` or
   `nix derivation show`;

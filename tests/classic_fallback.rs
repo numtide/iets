@@ -140,33 +140,45 @@ fn impure_fallback_keeps_each_selected_value_once() {
 }
 
 #[test]
-fn dev_shells_delegate_store_installables() {
+fn classic_commands_delegate_store_installables() {
     let s = store!();
     let f = Farm::new(&s);
     let drv = stdout(&ok(f
         .real("nix-instantiate")
         .arg(s.pkgs().join("shell.nix"))));
-    for sub in ["print-dev-env", "develop"] {
+    symlink(&drv, s.dir().join("shell.drv")).unwrap();
+    symlink("shell.drv", s.dir().join("shell:link")).unwrap();
+    let args = |sub, what| {
+        [
+            "--option",
+            "experimental-features",
+            "nix-command flakes",
+            sub,
+            what,
+        ]
+    };
+    for sub in ["print-dev-env", "develop", "eval", "build"] {
         for (what, reason) in [
             (drv.as_str(), "is a store path"),
+            ("./shell.drv", "is a store path"),
+            ("./shell:link", "is a store path"),
             (".#shell^out", "selects outputs"),
         ] {
-            let why = f.reason(
-                "nix",
-                &[
-                    "--option",
-                    "experimental-features",
-                    "nix-command flakes",
-                    sub,
-                    what,
-                ],
-            );
+            let why = f.reason("nix", &args(sub, what));
             assert!(
                 why.contains(&format!("the installable '{what}' {reason}")),
                 "{sub}: {why}"
             );
         }
     }
+    let b = f.both("nix", &args("print-dev-env", "./shell.drv"));
+    assert!(b.real.status.success(), "{}", stderr(&b.real));
+    Checks::default().same("print-dev-env on a link to a store derivation", &b);
+    let why = f.reason("nix", &args("print-dev-env", "path:./shell.drv"));
+    assert!(
+        why.contains("not a flake") && !why.contains("falling back"),
+        "{why}"
+    );
 }
 
 #[test]

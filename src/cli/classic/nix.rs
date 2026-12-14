@@ -5,7 +5,7 @@
 //! See `docs/reference/classic.md`.
 
 use std::iter;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -26,7 +26,7 @@ use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
 use crate::runtime::Word;
 use crate::store::path::{StorePath, store_dir};
-use crate::{config, error, ignored, print, session};
+use crate::{argv, config, error, ignored, print, session, sys};
 
 const NAME: &str = "nix";
 /// filetransfer.hh: the default of `http-connections`.
@@ -483,7 +483,14 @@ pub(super) fn check_flake_installable(what: &str) -> Result<(), String> {
     if what.contains('^') {
         return Err(format!("the installable '{what}' selects outputs"));
     }
-    if Path::new(what).starts_with(store_dir()) {
+    let path = PathBuf::from(argv::os(what));
+    // A bare path can be a link to a store object. Leave flake URLs,
+    // queries and fragments to the flake parser.
+    let scheme = what.split_once(':').is_some_and(|(s, _)| !s.contains('/'));
+    let bare = !what.contains(['#', '?']) && (path.is_absolute() || !scheme);
+    if path.starts_with(store_dir())
+        || (bare && sys::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(store_dir())))
+    {
         return Err(format!("the installable '{what}' is a store path"));
     }
     Ok(())

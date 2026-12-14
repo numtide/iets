@@ -73,8 +73,9 @@ prints.
   part of its parent's tree, so it does not stop the write. The locker
   does not lock every input that Nix locks: an input that is a Git
   working tree with changes, an input that only a registry names, and a
-  root flake at a `rev` give the same error. Classic mode then falls
-  back to Nix.
+  root flake at a `rev` give the same error. So does `restrict-eval`:
+  the locker reads and fetches outside the allow lists, so iets computes
+  no lock in restricted mode. Classic mode then falls back to Nix.
   `--reference-lock-file PATH` reads the root flake's lock from `PATH`
   instead, under the same rules, and `PATH` must exist.
 - `flake.lock` must still be what `flake.nix` asks for: each input's `url`

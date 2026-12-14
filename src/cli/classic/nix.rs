@@ -554,9 +554,13 @@ fn flake_lock_main(argv: &[String], rest: &[String], update: bool) -> i32 {
             "iets locks a flake only in a directory or a working tree",
         );
     }
-    let system = config::Config::load(&c.flags.overrides)
-        .unwrap_or_else(|e| fallback(NAME, argv, &e.to_string()))
-        .system();
+    let conf = config::Config::load(&c.flags.overrides)
+        .unwrap_or_else(|e| fallback(NAME, argv, &e.to_string()));
+    // the locker reads and fetches outside the allow lists
+    if conf.restrict_eval() {
+        fallback(NAME, argv, "iets computes no lock in restricted mode");
+    }
+    let system = conf.system();
     let which = match (update, names.is_empty()) {
         (true, true) => api::lock::Update::All,
         (_, false) => api::lock::Update::Only(names),

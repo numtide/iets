@@ -398,9 +398,9 @@ whose server names an immutable URL (`docs/reference/flakes.md`) is
 locked to that URL. A `narHash` in `flake.nix` must match the tree.
 
 Falls back on: a flake reference that is not local, a `git+file:`
-reference with a `rev`, more than one flake, an input that the locker
-cannot lock (such as a Git working tree with changes, or a Git option
-that iets does not read), and any other flag. Other errors, such as a
+reference with a `rev`, more than one flake, `restrict-eval`, an input
+that the locker cannot lock (such as a Git working tree with changes, or
+a Git option that iets does not read), and any other flag. Other errors, such as a
 NAR hash mismatch, a lock entry without a hash, or a name that no
 registry has, are iets's own, with exit status 1.
 

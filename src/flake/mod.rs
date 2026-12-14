@@ -531,6 +531,10 @@ fn relock(ev: &mut Evaluator, fr: &FlakeRef, old: &[u8]) -> result::Result<Vec<u
     if !fr.in_place() {
         return Err("iets locks a flake only in a directory or a working tree".into());
     }
+    // the locker reads and fetches outside the allow lists
+    if ev.restrict_eval() {
+        return Err("iets computes no lock in restricted mode".into());
+    }
     ev.trace().mark_uncacheable();
     let opts = locker::Options {
         update: locker::Update::Nothing,

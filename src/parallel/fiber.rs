@@ -8,7 +8,7 @@
 
 use std::fmt::{self, Display, Formatter};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::{error, io, ptr};
+use std::{error, io, ptr, thread};
 
 use crate::runtime::heap;
 use crate::sys::context;
@@ -159,6 +159,100 @@ fn classify(addr: usize) -> Option<Fault> {
 pub fn install_overflow_handler() {
     fault::alt_stack();
     install_fault_handler();
+}
+
+/// Runs `f` on a new thread with a stack of `MAIN_STACK`, and returns what it
+/// returned or what it panicked with.
+///
+/// On Unix the stack is a fiber `Stack`: reserved lazily like every fiber
+/// stack, with a guard page the fault handler knows. A `std::thread` maps its
+/// whole stack up front, which Linux's default overcommit heuristic refuses
+/// when `MAIN_STACK` is more than RAM and swap together, so no command could
+/// run on a machine that small. Windows only reserves a thread's stack, so
+/// `std::thread` does there.
+#[cfg(unix)]
+pub fn run_on_main_stack<T, F>(f: F) -> io::Result<thread::Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    use std::mem::{self, MaybeUninit};
+    use std::panic::{self, AssertUnwindSafe};
+
+    struct Start<F, T> {
+        f: Option<F>,
+        out: Option<thread::Result<T>>,
+    }
+
+    extern "C" fn main<F: FnOnce() -> T, T>(arg: *mut libc::c_void) -> *mut libc::c_void {
+        // SAFETY: the `Start` below, which outlives the thread; nothing else
+        // touches it until the join.
+        let start = unsafe { &mut *arg.cast::<Start<F, T>>() };
+        install_overflow_handler();
+        if let Some(f) = start.f.take() {
+            start.out = Some(panic::catch_unwind(AssertUnwindSafe(f)));
+        }
+        ptr::null_mut()
+    }
+
+    fn check(code: libc::c_int) -> io::Result<()> {
+        match code {
+            0 => Ok(()),
+            e => Err(io::Error::from_raw_os_error(e)),
+        }
+    }
+
+    let stack = Stack::new(MAIN_STACK).map_err(io::Error::other)?;
+    let mut start = Start {
+        f: Some(f),
+        out: None,
+    };
+    let mut attr = MaybeUninit::<libc::pthread_attr_t>::uninit();
+    let mut tid = MaybeUninit::<libc::pthread_t>::uninit();
+    // SAFETY: the thread gets the stack above the guard page, which stays
+    // mapped until it has been joined, and a pointer to `start`, which lives
+    // as long. The attributes are destroyed once the thread is created.
+    unsafe {
+        check(libc::pthread_attr_init(attr.as_mut_ptr()))?;
+        let created = check(libc::pthread_attr_setstack(
+            attr.as_mut_ptr(),
+            stack.base.add(guard()).cast(),
+            stack.size - guard(),
+        ))
+        .and_then(|()| {
+            check(libc::pthread_create(
+                tid.as_mut_ptr(),
+                attr.as_ptr(),
+                main::<F, T>,
+                (&raw mut start).cast(),
+            ))
+        });
+        libc::pthread_attr_destroy(attr.as_mut_ptr());
+        created?;
+        if let Err(e) = check(libc::pthread_join(tid.assume_init(), ptr::null_mut())) {
+            // The thread may still run on the stack: never unmap it.
+            mem::forget(stack);
+            return Err(e);
+        }
+    }
+    drop(stack);
+    start
+        .out
+        .ok_or_else(|| io::Error::other("the thread exited without running"))
+}
+
+/// See the Unix version; Windows reserves a thread's stack without
+/// committing it.
+#[cfg(not(unix))]
+pub fn run_on_main_stack<T, F>(f: F) -> io::Result<thread::Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    Ok(thread::Builder::new()
+        .stack_size(MAIN_STACK)
+        .spawn(f)?
+        .join())
 }
 
 /// Fiber lifecycle. Transitions are documented in docs/explanation/evaluation.md.
@@ -466,5 +560,62 @@ mod tests {
         }
         let s = Stack::new(1 << 20).expect("stack");
         assert!(is_guard(s.base as usize));
+    }
+
+    #[test]
+    fn main_stack_thread_returns_its_value_or_its_panic() {
+        assert_eq!(run_on_main_stack(|| 42).unwrap().unwrap(), 42);
+        let panicked = run_on_main_stack(|| -> () { panic!("from the thread") })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(*panicked.downcast::<&str>().unwrap(), "from the thread");
+    }
+
+    /// 256 MiB of frames, 32 times the default of a main thread.
+    #[test]
+    fn main_stack_thread_has_room() {
+        fn deep(n: usize) -> usize {
+            let frame = hint::black_box([n as u8; 4096]);
+            if n == 0 {
+                0
+            } else {
+                deep(n - 1) + usize::from(frame[0])
+            }
+        }
+        let depth = (256 << 20) / 4096;
+        assert!(run_on_main_stack(move || deep(depth)).unwrap().unwrap() > 0);
+    }
+
+    /// The thread runs on a mapping the kernel reserved no memory for (`nr`
+    /// in smaps), as a fiber does, not on a fully accounted one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main_stack_is_not_reserved() {
+        fn vm_flags(addr: usize) -> Option<String> {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+            let mut inside = false;
+            for line in smaps.lines() {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    if inside {
+                        return Some(flags.trim().to_string());
+                    }
+                } else if let Some((range, _)) = line.split_once(' ')
+                    && let Some((lo, hi)) = range.split_once('-')
+                    && let (Ok(lo), Ok(hi)) =
+                        (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+                {
+                    inside = (lo..hi).contains(&addr);
+                }
+            }
+            None
+        }
+        let flags = run_on_main_stack(|| {
+            let local = hint::black_box(0u8);
+            vm_flags(&raw const local as usize)
+        })
+        .unwrap()
+        .unwrap()
+        .expect("the stack is in smaps");
+        assert!(flags.split(' ').any(|f| f == "nr"), "VmFlags: {flags}");
     }
 }

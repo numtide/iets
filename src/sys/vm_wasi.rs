@@ -73,7 +73,9 @@ pub unsafe fn unmap(_p: *mut u8, _len: usize) {}
 
 /// # Safety
 /// No demand on the caller here: this changes nothing.
-pub unsafe fn fence(_p: *mut u8, _len: usize) {}
+pub unsafe fn fence(_p: *mut u8, _len: usize) -> io::Result<()> {
+    Ok(())
+}
 
 /// Always `false`: a page cannot be taken away.
 ///

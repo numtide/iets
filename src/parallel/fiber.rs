@@ -54,6 +54,8 @@ pub enum Why {
     /// More than `MAX_RESERVE`, before anything was mapped.
     OverLimit,
     Mmap(io::Error),
+    /// The guard page could not be made inaccessible.
+    Guard(io::Error),
 }
 
 impl Display for StackError {
@@ -70,6 +72,7 @@ impl Display for StackError {
                 MAX_RESERVE >> 20
             ),
             Why::Mmap(e) => write!(f, "{e}"),
+            Why::Guard(e) => write!(f, "guard page: {e}"),
         }
     }
 }
@@ -277,7 +280,14 @@ impl Stack {
             why: Why::Mmap(e),
         })?;
         // SAFETY: the page is the bottom of the mapping just made.
-        unsafe { vm::fence(base, guard()) };
+        if let Err(e) = unsafe { vm::fence(base, guard()) } {
+            // SAFETY: the mapping just made, which nothing uses.
+            unsafe { vm::unmap(base, size) };
+            return Err(StackError {
+                bytes: size,
+                why: Why::Guard(e),
+            });
+        }
         register_guard(base as usize);
         Ok(Stack { base, size })
     }
@@ -569,6 +579,15 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(*panicked.downcast::<&str>().unwrap(), "from the thread");
+    }
+
+    /// The page above address 0, where Linux never maps anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guard_that_cannot_be_fenced_is_an_error() {
+        let page = vm::page_size();
+        // SAFETY: nothing is mapped there, so nothing changes.
+        assert!(unsafe { vm::fence(page as *mut u8, page) }.is_err());
     }
 
     /// 256 MiB of frames, 32 times the default of a main thread.

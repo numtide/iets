@@ -15,12 +15,12 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{result, thread};
+use std::{result, slice, thread};
 
 use http_body_util::BodyExt;
 use tokio::sync::oneshot;
 
-use super::{Limits, MAX_FILTERS, Url, bad, get_or_read, local_path, read, shown};
+use super::{Limits, MAX_FILTERS, Transfer, Url, bad, get_or_read, local_path, read, shown};
 use crate::error::{Error, Result};
 use crate::fetch::{http::netrc, roots};
 use crate::log;
@@ -365,22 +365,23 @@ pub(super) fn fetch(
     headers: &[(String, String)],
     body: Option<Vec<u8>>,
     limits: Limits,
+    tarball: bool,
     read: impl FnOnce(Box<dyn Read>, &[String]) -> Result<u64>,
-) -> Result<(u64, Option<String>)> {
+) -> Result<(u64, Transfer)> {
     let (tx, rx) = tokio::sync::mpsc::channel(QUEUE);
     let (head, codings) = oneshot::channel();
     let (cancel, cancelled) = oneshot::channel::<()>();
     let target = url.to_string();
     let sent = headers.to_vec();
-    let download = thread::spawn(move || -> Result<Option<String>> {
+    let download = thread::spawn(move || -> Result<Transfer> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| Error::io("cannot start a tokio runtime", e))?;
         rt.block_on(async {
             tokio::select! {
-                result = stream(&target, &sent, body, limits, head, tx) => result,
-                _ = cancelled => Ok(None),
+                result = stream(&target, &sent, body, limits, head, tx, tarball) => result,
+                _ = cancelled => Ok(Transfer::default()),
             }
         })
     });
@@ -402,9 +403,14 @@ pub(super) fn fetch(
     if let Ok(Err(e)) = got {
         return Err(e);
     }
-    let immutable = sent?;
-    let n = got.map_err(|_| bad(url, "missing HTTP response headers"))??;
-    Ok((n, immutable))
+    let transfer = sent?;
+    if transfer.unchanged {
+        return Ok((0, transfer));
+    }
+    Ok((
+        got.map_err(|_| bad(url, "missing HTTP response headers"))??,
+        transfer,
+    ))
 }
 
 /// The reading half of the queue: hyper's frames, one after the other.
@@ -447,7 +453,8 @@ fn immutable_link(headers: &hyper::HeaderMap) -> Option<String> {
 }
 
 /// Follows redirects and pushes the frames of the 200 into `tx`. Returns the
-/// [`immutable_link`] of the last response that had one, a redirect included.
+/// [`immutable_link`] of the last response that had one, a redirect included,
+/// and for a `tarball` transfer the URLs it visited and the ETag.
 async fn stream(
     url: &str,
     headers: &[(String, String)],
@@ -455,21 +462,51 @@ async fn stream(
     limits: Limits,
     head: oneshot::Sender<Vec<String>>,
     tx: tokio::sync::mpsc::Sender<result::Result<Vec<u8>, String>>,
-) -> Result<Option<String>> {
+    tarball: bool,
+) -> Result<Transfer> {
     let first = remote(url)?;
+    let condition = headers.iter().find(|(name, _)| name == "If-None-Match");
     let mut sent = headers.to_vec();
     sent.extend(first.basic());
     let headers = &sent[..];
     let mut current = first.for_request().to_string();
     let mut credentials = true;
+    let mut transfer = Transfer::default();
     let (mut redirects, mut attempt) = (0usize, 0u32);
-    let mut immutable = None;
     loop {
-        let creds = if credentials { headers } else { &[] };
+        let creds = if credentials {
+            headers
+        } else {
+            condition.map(slice::from_ref).unwrap_or_default()
+        };
         let (mut res, driver) = once(&current, creds, body.as_deref(), limits).await?;
         let status = res.status().as_u16();
         if matches!(status, 200 | 301 | 302 | 303 | 307 | 308) {
-            immutable = immutable_link(res.headers()).or(immutable);
+            transfer.immutable = immutable_link(res.headers()).or(transfer.immutable.take());
+        }
+        if tarball && matches!(status, 200 | 301 | 302 | 303 | 304 | 307 | 308) {
+            // The caller keys its record by the URL as written, not as parsed.
+            let visited = if redirects == 0 {
+                url
+            } else {
+                current.as_str()
+            };
+            transfer.urls.push(visited.to_string());
+            if status == 200 || status == 304 {
+                transfer.etag = res
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                if let Some((_, expected)) = condition
+                    && (status == 304 || transfer.etag.as_ref() == Some(expected))
+                {
+                    transfer.unchanged = true;
+                    driver.abort();
+                    return Ok(transfer);
+                }
+            }
         }
         match status {
             200 => {
@@ -506,7 +543,7 @@ async fn stream(
                     let _ = tx.send(Err(e.to_string())).await;
                 }
                 driver.abort();
-                return sent.map(|()| immutable);
+                return sent.map(|()| transfer);
             }
             301 | 302 | 303 | 307 | 308 => {
                 driver.abort();

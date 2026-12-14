@@ -18,7 +18,7 @@ use super::{
 #[cfg(test)]
 use super::{dir_listing_hash, read_dir_kinds};
 use crate::cachefs;
-use crate::source::{revs, scm};
+use crate::source::{revs, scm, tarball_matches};
 use crate::store::hash::{HashAlgo, Hasher};
 use crate::{session, treestore};
 
@@ -287,6 +287,13 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
                 lossy(dir)
             )),
         },
+        Obs::Tarball { key, size, hash } => {
+            if tarball_matches(key, *size, hash) {
+                Outcome::Same
+            } else {
+                Outcome::Changed("HTTP tarball metadata expired or changed".into())
+            }
+        }
         Obs::RevMapping { key, size, hash } => {
             match revs::dir(None).and_then(|d| revs::matching(&d, key, *size, hash)) {
                 Some((_, md)) if cachefs::touch_due(md.modified().ok()) => Outcome::Touch,

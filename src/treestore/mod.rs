@@ -356,6 +356,26 @@ pub fn put(
     staged: Staged,
     tree: Tree,
 ) -> result::Result<Arc<StoredTree>, Rejected> {
+    put_input(name, method, Some(expect), staged, tree)
+}
+
+/// Store an archive under the SHA-256 of the NAR actually received. The public
+/// tarball fetcher checks its caller's pin after recording the URL's new tree.
+pub(crate) fn put_archive(
+    name: &str,
+    staged: Staged,
+    tree: Tree,
+) -> result::Result<Arc<StoredTree>, Rejected> {
+    put_input(name, IngestionMethod::Recursive, None, staged, tree)
+}
+
+fn put_input(
+    name: &str,
+    method: IngestionMethod,
+    expect: Option<&Hash>,
+    staged: Staged,
+    tree: Tree,
+) -> result::Result<Arc<StoredTree>, Rejected> {
     let root = root().ok_or(Rejected::Unstorable)?;
     let packs = packs().ok_or(Rejected::Unstorable)?;
     let (name, stored) = store(&root, packs, name, method, expect, tree)?;
@@ -470,13 +490,14 @@ fn store(
     packs: Arc<pack::Packs>,
     name: &str,
     method: IngestionMethod,
-    expect: &Hash,
+    expect: Option<&Hash>,
     tree: Tree,
 ) -> result::Result<(String, StoredTree), Rejected> {
     // the index and an upload carry a sha256 NAR hash, whatever algorithm
     // names a flat file
+    let algo = expect.map_or(HashAlgo::Sha256, |h| h.algo);
     let nar_algo = match method {
-        IngestionMethod::Recursive => expect.algo,
+        IngestionMethod::Recursive => algo,
         IngestionMethod::Flat => HashAlgo::Sha256,
         IngestionMethod::Text => return Err(Rejected::Unstorable),
     };
@@ -487,7 +508,7 @@ fn store(
         let nar = s.spawn(|| -> io::Result<(u64, Hash, Option<Hash>)> {
             let mut h = Hasher::new(nar_algo);
             let flat = match method {
-                IngestionMethod::Flat => Some(tree.dump_file(&mut h, expect.algo)?),
+                IngestionMethod::Flat => Some(tree.dump_file(&mut h, algo)?),
                 _ => {
                     tree.dump(&mut h)?;
                     None
@@ -500,7 +521,7 @@ fn store(
     });
     let (nar_size, nar_hash, flat) = nar.map_err(Rejected::Io)?;
     let got = flat.unwrap_or(nar_hash);
-    if got != *expect {
+    if expect.is_some_and(|expected| got != *expected) {
         return Err(Rejected::Mismatch(got));
     }
     let (ids, elsewhere) = objects.map_err(Rejected::Io)?;
@@ -688,7 +709,7 @@ mod tests {
             packs,
             "source",
             IngestionMethod::Recursive,
-            &hash,
+            Some(&hash),
             tree,
         )
         .unwrap()
@@ -726,7 +747,7 @@ mod tests {
                 packs,
                 "source",
                 IngestionMethod::Recursive,
-                &other,
+                Some(&other),
                 tree
             ),
             Err(Rejected::Mismatch(_))
@@ -790,7 +811,7 @@ mod tests {
             stale,
             "source",
             IngestionMethod::Recursive,
-            &hash,
+            Some(&hash),
             tree,
         )
         .unwrap();
@@ -851,7 +872,7 @@ mod tests {
             packs.clone(),
             "hello.txt",
             IngestionMethod::Flat,
-            &hash,
+            Some(&hash),
             tree,
         )
         .unwrap();
@@ -868,7 +889,7 @@ mod tests {
             packs,
             "hello.txt",
             IngestionMethod::Flat,
-            &hash,
+            Some(&hash),
             other,
         ) {
             Err(Rejected::Mismatch(got)) => {

@@ -244,6 +244,16 @@ NAR of that single file against the lock. `fetchTree` returns the recursive
 store path, so the lock's `narHash` names it before download. This differs
 from `builtins.fetchurl`, whose store path uses the flat hash of the bytes.
 
+A direct `builtins.fetchTree` of a hash-pinned HTTP tarball also returns
+metadata. The NAR hash identifies the tree's contents. Its revision,
+revision count and timestamp can come from the server's immutable
+`Link` header. Two URLs can therefore serve the same tree with different
+metadata. The input store shares the tree between them. The fetcher
+keeps the HTTP metadata separately by URL for `tarball-ttl`, including
+URLs followed through redirects. Replaying a command checks that the URL
+record still matches and is fresh. Revalidation does not renew the deadline.
+A command that needs a network transfer skips its tracing cache write.
+
 ## Remote root flakes
 
 The command line parses `github:NixOS/nixpkgs/<rev>#hello` and refuses it.

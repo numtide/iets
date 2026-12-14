@@ -22,6 +22,7 @@ use crate::trace;
 const JOBS: usize = 8;
 
 pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    ev.demand_during_dump()?;
     let attrs = ev.force_attrs(
         args[0],
         pos,

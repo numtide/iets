@@ -166,6 +166,7 @@ pub fn coerce_to_path(
 /// one this evaluation made. The result is the path as Nix names it;
 /// `store_hooks::locate` gives the file to read.
 pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>> {
+    ev.demand_during_dump()?;
     let mut ctx = Vec::new();
     let p = coerce_to_path(
         ev,
@@ -769,6 +770,7 @@ pub(super) fn to_store_path(p: &[u8]) -> Option<(Result<StorePath, ()>, &[u8])> 
 }
 
 fn store_path(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    ev.demand_during_dump()?;
     if ev.pure() {
         bail!(
             ErrorKind::Eval,
@@ -906,6 +908,7 @@ fn add_path_inner(
     expected: Option<Hash>,
     in_store: Option<StorePath>,
 ) -> EvalResult<StorePath> {
+    ev.demand_during_dump()?;
     let name = utf8(name, pos)?;
     let refs = references(ev, in_store);
     coerce::store_path_recopy(ev, path, pos)?;

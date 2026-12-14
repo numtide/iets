@@ -118,6 +118,17 @@ pub struct DrvState {
     imported_drv_fn: Option<Word>,
 }
 
+impl Evaluator {
+    /// Dumps can be observed through directory listings, symlinks and copies.
+    /// Keep writers and filesystem observations in demand order in this mode.
+    pub(crate) fn demand_during_dump(&mut self) -> EvalResult<()> {
+        if self.drv.dump_dir.is_some() {
+            parallel::force::require_demand(self)?;
+        }
+        Ok(())
+    }
+}
+
 impl DrvState {
     pub(crate) fn aterm(&self, path: &StorePath) -> Option<Arc<Vec<u8>>> {
         self.drvs.lock().get(path)?.aterm.clone()
@@ -277,6 +288,7 @@ fn derivation_strict(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         pos,
         "while evaluating the argument passed to builtins.derivationStrict",
     )?;
+    ev.demand_during_dump()?;
     parallel::fanout_attrs_coerce(ev, attrs);
     let Some(name_attr) = attrs.get(ev.s.name) else {
         let mut e = Error::new(
@@ -930,10 +942,6 @@ fn derivation_strict_internal(
         .insert(drv_path.clone(), h);
     ev.drv.nr_derivations += 1;
 
-    // not held back like a warning: the value this derivation is part of
-    // escapes into its cell whether or not the demand path takes the thunk
-    // the helper was forcing, so a dump parked on that thunk is dropped
-    // while the drvPath that names it is returned
     if let Some(dir) = &ev.drv.dump_dir {
         let file = dir.join(drv_path.base_name());
         tmp::replace(&file, |f| f.write_all(&text)).map_err(|e| {

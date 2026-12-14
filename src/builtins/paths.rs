@@ -1220,6 +1220,7 @@ fn ctx_internal(c: &Ctx) -> String {
 }
 
 fn to_file(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    ev.require_writable_store_demand()?;
     let name = ev.force_string_no_ctx(
         args[0],
         pos,

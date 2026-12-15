@@ -22,6 +22,7 @@ use crate::log::{self, Activity};
 use crate::remote::closure;
 use crate::remote::copy::{self, Copying};
 use crate::remote::event::Event;
+use crate::remote::external;
 use crate::remote::grpc;
 use crate::remote::plan::{self, Object, Plan};
 use crate::remote::worker::wire::{self, write_object};
@@ -216,10 +217,11 @@ pub fn open(
     options: &Options,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Box<dyn Backend>> {
-    if let Transport::Grpc(cfg) = transport {
-        return grpc::open(cfg, options);
+    match transport {
+        Transport::Grpc(cfg) => grpc::open(cfg, options),
+        Transport::External(cfg) => external::open(cfg, options),
+        _ => Ok(Box::new(Worker::open(transport, options, on_event)?)),
     }
-    Ok(Box::new(Worker::open(transport, options, on_event)?))
 }
 
 /// What either backend did, in the shape `--timings` prints.

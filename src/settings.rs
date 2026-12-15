@@ -87,6 +87,8 @@ pub struct Settings {
     pub par_stats: u8,
     /// `IETS_STATS`: 1 the evaluator counters, 2 adds the memory census.
     pub stats: u8,
+    /// `IETS_STATS_FORMAT`: `json` writes the object in JSON, `plain` writes space-separated `key=value` field.
+    pub stats_format: StatsFormat,
     /// `IETS_EVENTS`: the event groups this run watches, as a bit per
     /// `events::Group`. 0 watches none, which is the normal case.
     pub events: u32,
@@ -147,6 +149,12 @@ pub struct Settings {
     /// command that starts a second iets passes them on: they left the argv
     /// in [`take_options`], so they are nowhere else.
     pub options: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsFormat {
+    Json,
+    Plain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +328,15 @@ impl Settings {
                 ));
             }
         }
+        let stats_format = match env.str("IETS_STATS_FORMAT").as_deref() {
+            Some("json") => StatsFormat::Json,
+            Some("plain") | None => StatsFormat::Plain,
+            Some(w) => {
+                return Err(Error::Config(format!(
+                    "IETS_STATS_FORMAT: '{w}' is not `json` or 'plain'"
+                )));
+            }
+        };
         let profile = match env.str("IETS_PROFILE").as_deref() {
             None => None,
             Some(w) => match Mode::parse(w) {
@@ -382,6 +399,7 @@ impl Settings {
             fanout: env.num("IETS_FANOUT")?.unwrap_or(7),
             par_stats: env.level("IETS_PAR_STATS"),
             stats: env.level("IETS_STATS"),
+            stats_format,
             events: match env.str("IETS_EVENTS") {
                 Some(names) => {
                     Group::mask(&names).map_err(|e| Error::Config(format!("IETS_EVENTS: {e}")))?

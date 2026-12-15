@@ -195,7 +195,7 @@ fn parse_eval_args_with(
                 }
             }
             "--extra-experimental-features" | "--experimental-features" => {
-                next();
+                f.overrides.push((s[2..].to_string(), next()))
             }
             // the settings they alias, as classic mode's `-j` and `--cores`.
             // Read here, in order, so the value of `--argstr` is not one

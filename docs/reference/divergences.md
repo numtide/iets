@@ -421,7 +421,9 @@ iets stops; Nix has no limit of its own.
 
 ## Experimental-feature builtins
 
-iets has every experimental feature, and the setting is ignored. Nix leaves
+iets always runs with the experimental features it has, and the setting
+does not turn one off. `docs/reference/classic.md` (**Experimental
+features**) lists the features iets does not have. Nix leaves
 `fetchTree` out of `builtins` unless `fetch-tree` or `flakes` is on,
 `fetchClosure` unless `fetch-closure` is, and `outputOf` unless
 `dynamic-derivations` is. In iets `builtins ? fetchTree` is always true, so
@@ -840,7 +842,7 @@ Class 1 covers these flags:
 | `--indirect`, `--add-drv-link` | Nix does nothing with them either (`nix-build.cc`: "obsolete"; `nix-instantiate.cc`: an empty statement). |
 | `--no-gc-warning` on `nix-build`, `nix-shell` | Only `nix-instantiate` prints that warning. `nix-instantiate` implements the flag. |
 | `--no-location` | It changes `--xml` output only, and `--xml` falls back. |
-| `--experimental-features`, `--extra-experimental-features` | Every feature is always on (see "Experimental-feature builtins"). |
+| `--experimental-features`, `--extra-experimental-features` | The features that iets has are always on (see "Experimental-feature builtins"). A feature that iets does not have falls back in classic mode, and gives an `ignored-setting` warning in iets's own commands (`docs/reference/classic.md`). |
 | `--show-trace`, `--log-format bar` | iets always prints the full trace, and renders builds its own way; `docs/reference/classic.md` lists both. |
 
 These flags are not ignored:

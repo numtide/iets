@@ -188,7 +188,8 @@ Every subcommand takes the global flags: `--impure`, `--pure-eval`,
 `--experimental-features` and `--extra-experimental-features`, `--option`,
 `-I`/`--include`, `--arg`/`--argstr`, `--store`, `--flake-registry`,
 `--eval-store`, `-j`/`--max-jobs`, `--cores`, `-k`/`--keep-going`,
-`-K`/`--keep-failed`, `--quiet` and `-v`/`--verbose`.
+`-K`/`--keep-failed`, `--quiet` and `-v`/`--verbose`. A global flag can
+come before or after the subcommand.
 
 #### `nix eval [INSTALLABLE]`
 
@@ -205,8 +206,9 @@ Flags: `--json`, `--raw`, `--expr E`, `-f`/`--file FILE`, `--impure`,
 
 - `nix` evaluates purely unless you say otherwise, and `-f` is impure
   (`docs/explanation/evaluation.md`).
-- Every experimental feature is on, so `builtins` always has `fetchTree`,
-  `fetchClosure` and `outputOf`.
+- The experimental features that iets has are always on, so `builtins`
+  always has `fetchTree`, `fetchClosure` and `outputOf` (see
+  **Experimental features**).
 - `--accept-flake-config` has no effect. It gives one warning when the
   flake on the command line has a `nixConfig`, as iets never applies one
   (`docs/reference/divergences.md`).
@@ -309,7 +311,9 @@ does any other flag.
 
 #### `nix print-dev-env [FLAKEREF[#attr]] [--json]`
 
-This is `iets print-dev-env` (`docs/reference/commands.md`).
+This is `iets print-dev-env` (`docs/reference/commands.md`) on the classic
+settings. Flags: `--json` and the global flags. `--expr`, `--file`,
+`--arg`/`--argstr`, a second installable and any other flag fall back.
 
 #### `nix develop [INSTALLABLE]`
 
@@ -462,8 +466,10 @@ local, and any other flag.
 - `nix eval --apply`, `--write-to`, or more than one installable;
 - `nix build --rebuild`, `--dry-run` or `--json`;
 - `nix derivation show --stdin`;
-- an installable that is a store path (`/nix/store/…`, or with an
-  `^outputs` suffix);
+- a store path (`/nix/store/…`), a link to one (`./result`), or an
+  installable with an `^outputs` suffix. Use `./nixpkgs` for a local link
+  named `nixpkgs`. The ID `nixpkgs` still refers to the flake registry.
+  An explicit `path:` reference still names a flake.
 - a flake reference that is not local, such as `nixpkgs#hello`;
 - an installable that is not a derivation, under `nix build` or
   `nix derivation show`;
@@ -491,8 +497,8 @@ hit skips the evaluation and nothing else:
 | `nix build` | each installable's derivation and outputs, every derivation and every source | the upload, the build, the out-links, the `--no-link` roots, `--print-out-paths` |
 | `nix-build` | each root's derivation and output, every derivation and every source; every `-A` is in the key, in order | the upload, the build, the links, the `--no-out-link` roots, the printing |
 | `nix derivation show` | the stdout bytes; `-r` and the indentation are in the key | nothing |
-| `nix develop` | the `-env` output path and the shell's builder | reads the environment out of the output, keeps the root, runs bash; an output that is gone is a miss |
-| `nix print-dev-env` | the script, the `-env` output path and the files the script names | checks that they exist |
+| `nix develop` | the `-env` output path and the shell's builder | reads the environment, checks the output with the selected daemon, keeps the root and runs bash |
+| `nix print-dev-env` | the script, the `-env` output path and the files the script names | checks the output with the selected daemon and the script's files locally |
 | `nix search` | the index of the package set; the regexes are not in the key | the matching and the printing |
 | `nix fmt` | the formatter's output path and program | keeps the root, runs the formatter; a program that is gone is a miss |
 | `nix run` | the program path and each source and output in its string context. The key excludes program arguments and environment flags. No entry when an output is content-addressed | runs the program again if all those store paths still exist |
@@ -521,7 +527,8 @@ A name falls back in these cases:
 1. **A flag, subcommand or setting iets does not handle,** seen before any
    work starts. A setting counts when it is a Nix client setting that iets
    has nothing for, with a value that is not Nix's default
-   (`docs/reference/settings.md`, class 4). So does
+   (`docs/reference/settings.md`, class 4). So does an experimental
+   feature that iets does not have (**Experimental features**), and
    `nix-instantiate --store` with a store other than the local daemon,
    or writable evaluation with a nonlocal configured store.
 2. **An evaluation that calls something iets does not support:**
@@ -538,6 +545,7 @@ A name falls back in these cases:
      and local SCM sources outside the native allow list also fall back.
    - a flake reference iets does not parse (`hg+…`, an IP-literal host; `docs/reference/divergences.md`);
    - `getContext` on the output of a dynamic derivation;
+   - a derivation with `__impure = true`;
    - import from derivation (`import`, `scopedImport`, `readFile`,
      `readDir`, `pathExists`, `readFileType` or `hashFile` on a derivation
      output that is not in the store), where iets cannot build it:
@@ -595,6 +603,28 @@ command-line order.
 `store = auto`, empty, or `daemon` means the daemon socket. iets handles
 `unix://PATH`, `ssh-ng://HOST` and `grpc://HOST:PORT[?…]`. Any other store
 falls back.
+
+### Experimental features
+
+`--experimental-features F`, `--extra-experimental-features F`,
+`--option experimental-features F` and `--option extra-experimental-features F`
+set the `experimental-features` setting, as nix.conf and `NIX_CONFIG` do.
+The full list decides, whatever set it. iets always runs with the features
+it has. When the list names one of the others, the command falls back.
+
+| Feature | Classic mode |
+|:---|:---|
+| `blake3-hashes`, `ca-derivations`, `dynamic-derivations`, `fetch-closure`, `fetch-tree`, `flakes`, `nix-command`, `pipe-operators`, `verified-fetches` | runs; iets always has them (`docs/reference/divergences.md`) |
+| `auto-allocate-uids`, `cgroups`, `configurable-impure-env`, `external-builders`, `recursive-nix` | runs; they act in the builder, and a Nix client gives the daemon none of its features (`remote-store.cc:155`, `daemon.cc:287`) |
+| `local-overlay-store`, `mounted-ssh-store`, `read-only-local-store` | runs; the store URLs that need them fall back |
+| `impure-derivations` | runs; a derivation with `__impure = true` falls back where the evaluation meets it |
+| `git-hashing` | falls back: iets has no `outputHashMode = "git"` and reads no `fixed:git:` content address (`primops.cc:1581`, `content-address.cc:18`) |
+| `parse-toml-timestamps` | falls back: in iets a `fromTOML` datetime is an error when it is used; Nix gives an attribute set (`fromTOML.cc:135`) |
+| a name that Nix 2.36.0 does not have | falls back: Nix 2.36.0 ignores it with a warning (`configuration.cc:448`), and a newer real nix can have it |
+
+The file and line numbers are those of the Nix 2.36.0 source. iets's own
+commands do not fall back: they give one `ignored-setting` warning for
+each feature that falls back here.
 
 ## Known divergences
 

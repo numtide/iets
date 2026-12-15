@@ -11,6 +11,7 @@ use crate::source::{self, AttrVal, Attrs, Lock, SourceRef, lock};
 use crate::sys;
 
 pub use crate::flake::FlakeRef;
+pub(crate) use crate::flake::flakeref::has_scheme;
 pub use crate::source::Tree;
 
 #[doc(inline)]

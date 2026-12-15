@@ -76,6 +76,78 @@ fn fixture(s: &Store) -> (String, PathBuf) {
 }
 
 #[test]
+fn cached_dev_env_checks_the_selected_store() {
+    let s = store!();
+    let f = Farm::new(&s);
+    s.write(
+        "pkgs/flake.nix",
+        r#"{ outputs = { self }: {
+        devShells.@SYSTEM@.default = builtins.trace "EVALUATED" (import ./shell.nix);
+    }; }"#,
+    );
+    let shell = format!("path:{}", s.pkgs().display());
+    let missing = format!("unix://{}/missing.sock", s.dir().display());
+    let mut c = Checks::default();
+    for (name, sub) in [
+        ("classic", "print-dev-env"),
+        ("native", "print-dev-env"),
+        ("develop", "develop"),
+    ] {
+        let command = |override_store: bool| {
+            let native = name == "native";
+            let mut cmd = if native { s.iets() } else { f.ours("nix") };
+            cmd.env("IETS_CACHE_DIR", s.dir().join(name))
+                .env("IETS_NIX_FALLBACK", "never")
+                .args([sub, &shell]);
+            if override_store {
+                if native {
+                    cmd.args(["--builder", &missing]);
+                } else {
+                    cmd.args(["--option", "store", &missing]);
+                }
+            }
+            if sub == "develop" {
+                cmd.args(["-c", "true"]);
+            }
+            cmd
+        };
+        let cold = ok(&mut command(false));
+        let warm = ok(&mut command(false));
+        assert!(ran(&cold) && !ran(&warm), "{name}: {}", stderr(&warm));
+        assert_eq!(cold.stdout, warm.stdout);
+        let o = command(true).output().unwrap();
+        c.check(
+            &format!("{name} rejects an unreachable store on a hit"),
+            !o.status.success() && o.stdout.is_empty() && stderr(&o).contains("missing.sock"),
+            stderr(&o),
+        );
+        if name == "native" {
+            let mut cmd = command(false);
+            cmd.args(["--option", "store", &missing])
+                .args(["--option", "keep-outputs", "true"]);
+            let o = cmd.output().unwrap();
+            let err = stderr(&o);
+            c.check(
+                "print-dev-env uses --option store and warns only about unapplied settings",
+                !o.status.success()
+                    && o.stdout.is_empty()
+                    && err.contains("missing.sock")
+                    && !err.contains("setting 'store' is ignored")
+                    && err.contains("setting 'keep-outputs' is ignored"),
+                err,
+            );
+            let overridden = ok(cmd.args(["--builder", "daemon"]));
+            c.check(
+                "--builder overrides --option store",
+                overridden.stdout == warm.stdout
+                    && stderr(&overridden).contains("setting 'store' is ignored"),
+                stderr(&overridden),
+            );
+        }
+    }
+}
+
+#[test]
 fn the_tracing_cache() {
     let s = store!();
     let f = Farm::new(&s);

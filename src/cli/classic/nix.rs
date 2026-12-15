@@ -5,6 +5,7 @@
 //! See `docs/reference/classic.md`.
 
 use std::iter;
+use std::path::{PathBuf, is_separator};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,8 +25,8 @@ use crate::provenance::Provenance;
 use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
 use crate::runtime::Word;
-use crate::store::path::StorePath;
-use crate::{config, error, ignored, print, session};
+use crate::store::path::{StorePath, store_dir};
+use crate::{argv, config, error, ignored, print, session, sys};
 
 const NAME: &str = "nix";
 /// filetransfer.hh: the default of `http-connections`.
@@ -454,24 +455,80 @@ fn prefetch_inputs_main(argv: &[String], rest: &[String]) -> i32 {
     i32::from(failed.into_inner())
 }
 
+fn parse_dev_env(argv: &[String]) -> Result<Nix, String> {
+    let mut n = Nix::default();
+    n.parse(argv, |n, _, s| {
+        if s != "--json" {
+            return Ok(false);
+        }
+        n.json = true;
+        Ok(true)
+    })?;
+    if n.expr.is_some() || n.file.is_some() {
+        return Err("'nix print-dev-env' with '--expr' or '--file' is not implemented".into());
+    }
+    if n.installables.len() > 1 {
+        return Err("'nix print-dev-env' takes one installable".into());
+    }
+    n.check_args_with_flake()?;
+    if let Some(what) = n.installables.first() {
+        check_flake_installable(what)?;
+    }
+    Ok(n)
+}
+
+/// Store paths and output selections need Nix's installable parser. An
+/// explicit `path:` reference can still name a flake inside the store.
+pub(super) fn check_flake_installable(what: &str) -> Result<(), String> {
+    if what.contains('^') {
+        return Err(format!("the installable '{what}' selects outputs"));
+    }
+    // Nix only tries a store path for an installable with a slash.
+    // A local link named `nixpkgs` must not shadow the registry ID.
+    if !what.contains(is_separator) {
+        return Ok(());
+    }
+    let path = PathBuf::from(argv::os(what));
+    let bare = !what.contains(['#', '?']) && (path.is_absolute() || !flake::has_scheme(what));
+    if path.starts_with(store_dir())
+        || (bare && sys::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(store_dir())))
+    {
+        return Err(format!("the installable '{what}' is a store path"));
+    }
+    Ok(())
+}
+
+/// `nix print-dev-env`: `iets print-dev-env` on the classic settings. The
+/// environment runs here, so it takes `store` and not `builder`, as `nix
+/// develop` does.
 fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
-    let mut pass: Vec<String> = Vec::new();
-    let mut flakes = 0;
-    for s in rest {
-        if s.starts_with('-') && s != "--json" {
-            fallback(NAME, argv, &format!("'{s}' is not implemented"));
-        }
-        if !s.starts_with('-') {
-            flakes += 1;
-        }
-        pass.push(s.clone());
+    let mut n = match parse_dev_env(rest) {
+        Ok(n) => n,
+        Err(reason) => fallback(NAME, argv, &reason),
+    };
+    let (cfg, transport, options) = match nix_settings(&mut n.c, false, false) {
+        Ok(t) => t,
+        Err(reason) => fallback(NAME, argv, &reason),
+    };
+    if matches!(transport, Transport::Grpc(_)) {
+        fallback(
+            NAME,
+            argv,
+            "print-dev-env needs a Nix daemon; grpc:// only builds",
+        );
     }
-    if flakes > 1 {
-        fallback(NAME, argv, "'nix print-dev-env' takes one installable");
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
+    let mut a = EvalArgs::new();
+    a.includes = n.c.flags.includes.clone();
+    a.pure = n.c.flags.pure;
+    a.json = n.json;
+    let installable = n.installables.pop().unwrap_or_else(|| ".".into());
+    a.input = Some(Input::Flake(installable));
+    match devenv::classic_print_dev_env(ec, a, transport, options) {
+        Outcome::Ok(()) => 0,
+        Outcome::Failed(code) => code,
+        Outcome::Unsupported(reason) => fallback(NAME, argv, &reason),
     }
-    // no flag reached here, so main.cc's default stands
-    pass.push("--pure-eval".into());
-    devenv::cmd_print_dev_env(&pass)
 }
 
 /// The value one installable names: an attribute of the `--expr`/`--file`
@@ -536,13 +593,8 @@ fn find(
         let root = ev.eval_file(&p, Pos::NONE)?;
         return installable::find_along_attr_path(ev, root, attr, args).map(rootless);
     }
-    if what.contains('^') || ev.is_store_path_text(what.as_bytes()) {
-        return Err(Error::boxed(
-            ErrorKind::Unsupported,
-            format!("the installable '{what}' is a store path"),
-            Pos::NONE,
-        ));
-    }
+    check_flake_installable(what)
+        .map_err(|why| Error::boxed(ErrorKind::Unsupported, why, Pos::NONE))?;
     let (loc, fragment) = what.split_once('#').unwrap_or((what, ""));
     let fr = cli::flake_ref(loc, cwd)
         .map_err(|e| Error::boxed(ErrorKind::Unsupported, e.to_string(), Pos::NONE))?;
@@ -697,6 +749,49 @@ mod tests {
         assert!(parse_eval(&args(&["--verbose", "--expr", "1"])).is_ok());
         assert!(parse_build(&args(&["--quiet", ".#a"])).unwrap().c.quiet);
         assert_eq!(find_sub(&args(&["--verbose", "build", ".#a"])), Ok(1));
+    }
+
+    #[test]
+    fn print_dev_env_takes_the_global_flags() {
+        let xp = |name: &str| (name.to_string(), "nix-command flakes".to_string());
+        let before = args(&[
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "print-dev-env",
+        ]);
+        assert_eq!(find_sub(&before), Ok(2));
+        let n = parse_dev_env(&before[..2]).unwrap();
+        assert!(n.installables.is_empty());
+        assert_eq!(n.c.flags.overrides, [xp("extra-experimental-features")]);
+        let after = args(&[
+            ".#a",
+            "--experimental-features",
+            "nix-command flakes",
+            "--json",
+        ]);
+        let n = parse_dev_env(&after).unwrap();
+        assert_eq!(n.installables, [".#a"]);
+        assert!(n.json);
+        assert_eq!(n.c.flags.overrides, [xp("experimental-features")]);
+        let option = args(&[
+            "--option",
+            "extra-experimental-features",
+            "nix-command flakes",
+        ]);
+        let n = parse_dev_env(&option).unwrap();
+        assert_eq!(n.c.flags.overrides, [xp("extra-experimental-features")]);
+        for line in [
+            &["--expr", "1"][..],
+            &["-f", "a.nix"],
+            &[".#a", ".#b"],
+            &["--profile", "p"],
+            &[".#shell^out"],
+        ] {
+            assert!(parse_dev_env(&args(line)).is_err(), "{line:?}");
+        }
+        let source = format!("{}/abc-source", store_dir());
+        assert!(parse_dev_env(&args(&[&source])).is_err());
+        assert!(parse_dev_env(&args(&[&format!("path:{source}")])).is_ok());
     }
 
     #[test]

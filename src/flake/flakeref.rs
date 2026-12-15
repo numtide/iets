@@ -110,6 +110,11 @@ pub(crate) fn is_scheme(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.bytes().all(ok)
 }
 
+/// Whether the reference starts with a valid URL scheme and a colon.
+pub(crate) fn has_scheme(s: &str) -> bool {
+    s.split_once(':').is_some_and(|(sc, _)| is_scheme(sc))
+}
+
 fn listed(list: &str, k: &str) -> bool {
     list.split(' ').any(|x| x == k)
 }
@@ -428,7 +433,7 @@ pub fn parse(s: &str) -> R<Parsed> {
 pub(super) fn parse_with_tree(s: &str, require_tree: bool) -> R<Parsed> {
     let (loc, frag) = s.split_once('#').unwrap_or((s, ""));
     let id = !loc.starts_with("flake:") && is_indirect(loc);
-    let bare = !id && !s.split_once(':').is_some_and(|(sc, _)| is_scheme(sc));
+    let bare = !id && !has_scheme(s);
     let (input, dir, fragment) = if id {
         let path: Vec<&str> = loc.split('/').filter(|s| !s.is_empty()).collect();
         (indirect(&path, loc)?, String::new(), decode(frag)?)

@@ -97,7 +97,7 @@ section lists.
 | `--lint-scope root\|all` | report sites in the lint roots only, or everywhere |
 | `--lint-absolute-path-literals MODE`, `--lint-short-path-literals MODE`, `--lint-url-literals MODE` | Nix's three lint settings |
 | `--readonly-mode` | `eval` builds no import from derivation, so it writes to no store: an import whose output is not in the store is an error, as in Nix; one `ignored-flag` warning on a command that writes to the store |
-| `--experimental-features F`, `--extra-experimental-features F` | ignored, as every feature is always on |
+| `--experimental-features F`, `--extra-experimental-features F` | the features that iets has are always on; one `ignored-setting` warning for each other feature (`docs/reference/classic.md`) |
 
 `-E` and a `FILE` together are the usage error
 `-E and FILE cannot be combined`. Otherwise the last input wins. In
@@ -830,7 +830,8 @@ prints, byte for byte.
 
 | Flag | Effect |
 |---|---|
-| `--builder URL` | the Nix daemon: `daemon` (default), `unix:///path`, `ssh-ng://[user@]host` |
+| `--builder URL` | selects `daemon` (default), `unix:///path` or `ssh-ng://[user@]host` and takes precedence over `--option store` |
+| `--option k v` | `store` selects the daemon. Other store settings the command cannot apply give an `ignored-setting` warning |
 | `--gc-root PATH` | link `PATH` to the environment's store path and register it as an indirect GC root |
 | `--json` | print what `nix print-dev-env --json` prints |
 | `--entry-to FILE` | write the path of this run's cache entry to FILE (described after this table) |

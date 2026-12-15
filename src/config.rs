@@ -132,6 +132,41 @@ const UNIMPLEMENTED: &[(&str, &str, &str)] = &[
 /// seldom has a `nixConfig`, and `log-lines` changes no result.
 const WARN_ONLY: &[&str] = &["accept-flake-config", "log-lines"];
 
+/// The experimental features of Nix 2.36.0 that classic mode runs with.
+/// iets always has the first nine (docs/reference/divergences.md). The next
+/// eight act only in a builder or in a store that iets does not open: a Nix
+/// client gives the daemon none of its features (remote-store.cc:155,
+/// daemon.cc:287), and the store URLs of the last three fall back
+/// (`transport_of`). `__impure = true` is an unsupported error, which classic
+/// mode hands to the real nix.
+pub const EXPERIMENTAL_FEATURES: &[&str] = &[
+    "blake3-hashes",
+    "ca-derivations",
+    "dynamic-derivations",
+    "fetch-closure",
+    "fetch-tree",
+    "flakes",
+    "nix-command",
+    "pipe-operators",
+    "verified-fetches",
+    "auto-allocate-uids",
+    "cgroups",
+    "configurable-impure-env",
+    "external-builders",
+    "recursive-nix",
+    "local-overlay-store",
+    "mounted-ssh-store",
+    "read-only-local-store",
+    "impure-derivations",
+];
+
+/// The other experimental features of Nix 2.36.0. Each changes a result in
+/// a way iets does not follow: `outputHashMode = "git"` and `fixed:git:`
+/// (primops.cc:1581, content-address.cc:18), and `fromTOML` datetimes
+/// (fromTOML.cc:135). With one on, or with a name Nix 2.36.0 does not have,
+/// classic mode falls back (`Config::left_to_nix`).
+pub const EXPERIMENTAL_FEATURES_LEFT_TO_NIX: &[&str] = &["git-hashing", "parse-toml-timestamps"];
+
 /// The other settings that act in the Nix client. iets applies them, or
 /// they hold by construction; docs/reference/settings.md says which and why.
 /// A known setting outside this list and `UNIMPLEMENTED` acts in the store,
@@ -430,14 +465,19 @@ impl Config {
         ignored::flush();
     }
 
-    /// The first `UNIMPLEMENTED` setting with a value of its own that is a
-    /// reason for classic mode to fall back: the real nix applies it.
-    pub fn left_to_nix(&self) -> Option<&'static str> {
+    /// Why classic mode falls back, if it does: an experimental feature that
+    /// is on and not in `EXPERIMENTAL_FEATURES`, or the first `UNIMPLEMENTED`
+    /// setting with a value of its own. The real nix applies either one.
+    pub fn left_to_nix(&self) -> Option<String> {
+        if let Some(f) = self.features_not_followed().first() {
+            return Some(format!("the experimental feature '{f}' is not implemented"));
+        }
         let set = |(name, default, _): &&(&'static str, &str, &str)| {
             let differs = |v: &str| !same_value(v, default);
             !WARN_ONLY.contains(name) && self.str(name).is_some_and(differs)
         };
-        UNIMPLEMENTED.iter().find(set).map(|(name, _, _)| *name)
+        let (name, _, _) = UNIMPLEMENTED.iter().find(set)?;
+        Some(format!("the setting '{name}' is not implemented"))
     }
 
     /// One note for each setting that has no effect: Nix's own text for a
@@ -458,14 +498,36 @@ impl Config {
                 }
             }
         }
+        for f in self.features_not_followed() {
+            let raw = format!("experimental feature '{f}' is ignored: iets does not implement it");
+            ignored::note(
+                "ignored-setting",
+                &format!("experimental-features {f}"),
+                raw,
+            );
+        }
     }
 
-    /// `load` for iets's own commands but `iets build`, which send a daemon no
-    /// kay
-    /// settings.
+    /// The experimental features that are on and not in
+    /// `EXPERIMENTAL_FEATURES`.
+    fn features_not_followed(&self) -> Vec<String> {
+        let mut on = self.list("experimental-features");
+        on.retain(|f| !EXPERIMENTAL_FEATURES.contains(&f.as_str()));
+        on
+    }
+
+    /// `load` for native commands that apply no store settings.
     pub fn load_native(overrides: &[(String, String)]) -> Result<Config> {
+        Self::load_native_with(overrides, &[])
+    }
+
+    /// A native command may use a setting locally without sending it to the daemon.
+    pub(crate) fn load_native_with(
+        overrides: &[(String, String)],
+        applied: &[&str],
+    ) -> Result<Config> {
         let why = "this command sends a daemon no settings; classic mode does";
-        note_unsent(overrides, &[], why);
+        note_unsent(overrides, applied, why);
         Config::load(overrides)
     }
 
@@ -964,13 +1026,56 @@ mod tests {
     #[test]
     fn a_classic_name_leaves_an_unimplemented_setting_to_nix() {
         let c = |text: &str| from_str(text, "t").unwrap().left_to_nix();
-        assert_eq!(c("abort-on-warn = true\n"), Some("abort-on-warn"));
-        assert_eq!(c("max-call-depth = 5\n"), Some("max-call-depth"));
+        let setting = |n: &str| Some(format!("the setting '{n}' is not implemented"));
+        assert_eq!(c("abort-on-warn = true\n"), setting("abort-on-warn"));
+        assert_eq!(c("max-call-depth = 5\n"), setting("max-call-depth"));
         assert_eq!(c("restrict-eval = true\n"), None);
         assert_eq!(c("allowed-uris = https://example.org\n"), None);
         assert_eq!(c("abort-on-warn = false\nmax-call-depth = 10000\n"), None);
         assert_eq!(c("accept-flake-config = true\nlog-lines = 5\n"), None);
         assert_eq!(c("sandbox = false\neval-cache = false\n"), None);
+    }
+
+    #[test]
+    fn an_experimental_feature_iets_does_not_follow_is_left_to_nix() {
+        let c = |text: &str| from_str(text, "t").unwrap().left_to_nix();
+        let feature = |f: &str| Some(format!("the experimental feature '{f}' is not implemented"));
+        let all = EXPERIMENTAL_FEATURES.join(" ");
+        assert_eq!(c(&format!("experimental-features = {all}\n")), None);
+        for f in EXPERIMENTAL_FEATURES_LEFT_TO_NIX
+            .iter()
+            .chain(&["no-such-feature"])
+        {
+            let text =
+                format!("experimental-features = nix-command\nextra-experimental-features = {f}\n");
+            assert_eq!(c(&text), feature(f), "{f}");
+        }
+        // a later `experimental-features` replaces the list
+        let text = "experimental-features = git-hashing\nexperimental-features = flakes\n";
+        assert_eq!(c(text), None);
+        assert!(
+            EXPERIMENTAL_FEATURES
+                .iter()
+                .all(|f| !EXPERIMENTAL_FEATURES_LEFT_TO_NIX.contains(f))
+        );
+    }
+
+    #[test]
+    fn a_native_command_notes_a_feature_it_does_not_follow() {
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let set = [(
+            "extra-experimental-features".to_string(),
+            "flakes git-hashing".to_string(),
+        )];
+        Config::load_native(&set).unwrap();
+        let ignored = ignored::noted("ignored-setting");
+        assert!(
+            ignored
+                .iter()
+                .any(|n| n == "experimental-features git-hashing")
+        );
+        assert!(!ignored.iter().any(|n| n == "experimental-features flakes"));
     }
 
     #[test]

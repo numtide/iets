@@ -217,7 +217,7 @@ fn mimalloc_stats() -> Option<serde_json::Value> {
         if buf.is_null() {
             return None;
         }
-        let stats = serde_json::from_slice(CStr::from_ptr(buf).to_bytes()).ok();
+        let stats = serde_json::from_slice(CStr::from_ptr(buf.cast()).to_bytes()).ok();
         libmimalloc_sys::mi_free(buf.cast());
         stats
     }

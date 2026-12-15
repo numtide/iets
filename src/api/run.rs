@@ -8,11 +8,12 @@ use crate::parallel;
 use crate::parallel::fiber::StackError;
 use crate::session::Session;
 use crate::store::path::StorePath;
+use crate::trace::key::Key;
 use crate::trace::run::Cache;
 use crate::trace::store::Part;
 
 use super::build::{self, Plan};
-use super::{EvalArgs, project_root, report, setup_cache, setup_cache_more};
+use super::{EvalArgs, project_root, report, setup_cache, setup_cache_more, setup_cache_with};
 use crate::error::{self, Error};
 
 /// What one run produced: what the caller asked for, an error that was
@@ -82,6 +83,20 @@ impl Run {
     /// (`api::setup_cache_more`).
     pub fn cached_more(mut self, a: &EvalArgs, subcommand: &str, more: &[String]) -> Run {
         self.cache = setup_cache_more(a, subcommand, &self.cfg, more);
+        self
+    }
+
+    /// [`Run::cached`] with a subcommand's own fields in the key, and a
+    /// cache under `--dump-drvs` when it `replays_dumps`
+    /// (`api::setup_cache_with`).
+    pub fn cached_with(
+        mut self,
+        a: &EvalArgs,
+        subcommand: &str,
+        replays_dumps: bool,
+        extra: impl FnOnce(&mut Key) -> bool,
+    ) -> Run {
+        self.cache = setup_cache_with(a, subcommand, &self.cfg, &[], replays_dumps, extra);
         self
     }
 

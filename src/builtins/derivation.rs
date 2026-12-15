@@ -49,8 +49,13 @@ pub fn register(r: &mut Registry) {
 pub struct DrvInfo {
     pub outputs: BTreeSet<String>,
     pub references: BTreeSet<StorePath>,
-    /// The ATerm this evaluation produced; `None` when the drv was read from `/nix/store`.
+    /// The ATerm this evaluation produced; `None` when the drv was read from `/nix/store`
+    /// or when `keep_drv` retained the typed [`Derivation`] without persisting ATerm bytes.
     pub aterm: Option<Arc<Vec<u8>>>,
+    /// The typed [`Derivation`] retained directly when `keep_drv` is enabled
+    /// (proto mode), avoiding ATerm allocation and re-parsing. Cleared once
+    /// emitted or pruned when `aterm` or `source` can give it back.
+    pub drv: Option<Arc<Derivation>>,
     /// Where the derivation was defined. `derivation` is a wrapper around
     /// `derivationStrict`, so for every normal call the position of the
     /// primop call is inside `«derivation-internal»`. The position of the
@@ -111,9 +116,16 @@ pub struct DrvState {
     dump_dir: Option<PathBuf>,
     pub nr_derivations: u64,
     keep_aterm: bool,
+    keep_drv: bool,
     keep_site: bool,
     /// Without `keep_aterm`: keep a [`Source`] instead.
     keep_source: bool,
+    /// The derivations whose text, and the text of every `.drv` it names,
+    /// is kept ([`keep_drv_text`]), so a chain is walked once.
+    text_kept: SharedMap<StorePath, ()>,
+    /// The `.drv` paths whose text was asked for before this evaluation made
+    /// them (a context from `builtins.appendContext`): kept when they are.
+    text_wanted: SharedMap<StorePath, ()>,
     syms: Option<DrvSyms>,
     imported_drv_fn: Option<Word>,
 }
@@ -131,18 +143,127 @@ impl Evaluator {
 
 impl DrvState {
     pub(crate) fn aterm(&self, path: &StorePath) -> Option<Arc<Vec<u8>>> {
-        self.drvs.lock().get(path)?.aterm.clone()
+        let drv = {
+            let g = self.drvs.lock();
+            let info = g.get(path)?;
+            if let Some(a) = &info.aterm {
+                return Some(a.clone());
+            }
+            info.drv.clone()?
+        };
+        drv.unparse().ok().map(Arc::new)
     }
 
-    /// Read this evaluator's ATerm when retained, otherwise use the caller's store reader.
+    /// Read this evaluator's derivation directly when retained (`keep_drv`),
+    /// parsing retained ATerm or falling back to the caller's store reader.
     pub(crate) fn read_derivation(
         &self,
         path: &StorePath,
         from_store: impl FnOnce(&StorePath) -> Result<Derivation, DrvError>,
     ) -> Result<Derivation, DrvError> {
-        match self.aterm(path) {
+        let (drv, aterm) = {
+            let g = self.drvs.lock();
+            match g.get(path) {
+                Some(i) => (i.drv.clone(), i.aterm.clone()),
+                None => (None, None),
+            }
+        };
+        if let Some(d) = drv {
+            return Ok((*d).clone());
+        }
+        match aterm {
             Some(text) => Derivation::parse(&text, Derivation::name_from_path(path)?),
             None => from_store(path),
+        }
+    }
+
+    /// Like [`Self::read_derivation`], returning a shared `Arc<Derivation>` so
+    /// proto lowering avoids cloning or re-parsing derivations retained via `keep_drv`.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn read_derivation_arc(
+        &self,
+        path: &StorePath,
+        from_store: impl FnOnce(&StorePath) -> Result<Derivation, DrvError>,
+    ) -> Result<Arc<Derivation>, DrvError> {
+        let (drv, aterm) = {
+            let g = self.drvs.lock();
+            match g.get(path) {
+                Some(i) => (i.drv.clone(), i.aterm.clone()),
+                None => (None, None),
+            }
+        };
+        if let Some(d) = drv {
+            return Ok(d);
+        }
+        match aterm {
+            Some(text) => Ok(Arc::new(Derivation::parse(
+                &text,
+                Derivation::name_from_path(path)?,
+            )?)),
+            None => Ok(Arc::new(from_store(path)?)),
+        }
+    }
+
+    /// Like [`Self::read_derivation_arc`], additionally evicting `info.drv` in
+    /// the same lock acquisition when `aterm` or `source` can regenerate the
+    /// `.drv` text later, so `Arc::try_unwrap` succeeds without cloning or a
+    /// second lock.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn take_derivation_arc(
+        &self,
+        path: &StorePath,
+        from_store: impl FnOnce(&StorePath) -> Result<Derivation, DrvError>,
+    ) -> Result<Arc<Derivation>, DrvError> {
+        let (drv, aterm) = {
+            let mut g = self.drvs.lock();
+            match g.get_mut(path) {
+                Some(i) => {
+                    let d = if i.aterm.is_some() || i.source.is_some() {
+                        i.drv.take()
+                    } else {
+                        i.drv.clone()
+                    };
+                    (d, i.aterm.clone())
+                }
+                None => (None, None),
+            }
+        };
+        if let Some(d) = drv {
+            return Ok(d);
+        }
+        match aterm {
+            Some(text) => Ok(Arc::new(Derivation::parse(
+                &text,
+                Derivation::name_from_path(path)?,
+            )?)),
+            None => Ok(Arc::new(from_store(path)?)),
+        }
+    }
+
+    /// Puts back the typed payload a proto stream took
+    /// ([`Self::take_derivation_arc`]) for a node it did not emit, as its
+    /// target failed first, unless the table holds one again.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn give_back_drv(&self, path: &StorePath, drv: Arc<Derivation>) {
+        if let Some(info) = self.drvs.lock().get_mut(path)
+            && info.drv.is_none()
+        {
+            info.drv = Some(drv);
+        }
+    }
+
+    /// Drops the typed `drv` of `path` once proto emission has emitted or
+    /// pruned the node, keeping `outputs`, `references`, `pos`, `attr`, and
+    /// `hash_cache` for later derivations. A later read of the `.drv`
+    /// (`readFile`, a context, an inline source) still needs its text, so the
+    /// payload only goes when a kept `aterm` holds it or its `source` renders
+    /// it again ([`materialize`]); the text itself is never dropped.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn evict_drv_payload(&self, path: &StorePath) {
+        if let Some(info) = self.drvs.lock().get_mut(path)
+            && (info.aterm.is_some() || info.source.is_some())
+        {
+            info.drv = None;
         }
     }
 
@@ -174,13 +295,17 @@ impl DrvState {
                 if info.aterm.is_none() {
                     info.aterm = old.aterm.take();
                 }
+                if info.drv.is_none() {
+                    info.drv = old.drv.take();
+                }
             })
             .insert_entry(info);
     }
 
-    /// The four settings of `eval::EvalConfig`.
+    /// The settings of `eval::EvalConfig`.
     pub(crate) fn new(
         keep_aterm: bool,
+        keep_drv: bool,
         keep_site: bool,
         dump_dir: Option<PathBuf>,
         keep_source: bool,
@@ -191,8 +316,11 @@ impl DrvState {
             dump_dir,
             nr_derivations: 0,
             keep_aterm,
+            keep_drv,
             keep_site,
             keep_source,
+            text_kept: Default::default(),
+            text_wanted: Default::default(),
             syms: None,
             imported_drv_fn: None,
         }
@@ -955,10 +1083,34 @@ fn derivation_strict_internal(
         })?;
     }
 
-    // the inputs are not read after hashing
-    let references = (mem::take(&mut drv.input_srcs).into_iter())
-        .chain(mem::take(&mut drv.input_drvs).into_keys())
-        .collect();
+    // A proto stream sends a `.drv` this derivation takes as a source
+    // (`unsafeDiscardOutputDependency`) as its text, and may have dropped
+    // its typed payload already, or drop it before this one is sent.
+    if ev.drv.keep_drv {
+        let drv_srcs: Vec<StorePath> = (drv.input_srcs.iter())
+            .filter(|p| p.is_derivation())
+            .cloned()
+            .collect();
+        for src in &drv_srcs {
+            keep_drv_text(ev, src, pos)?;
+        }
+    }
+
+    // the inputs are not read after hashing unless `keep_drv` retains the typed struct
+    let (references, held_drv) = if ev.drv.keep_drv {
+        let refs = drv
+            .input_srcs
+            .iter()
+            .chain(drv.input_drvs.keys())
+            .cloned()
+            .collect();
+        (refs, Ok(Arc::new(drv)))
+    } else {
+        let refs = (mem::take(&mut drv.input_srcs).into_iter())
+            .chain(mem::take(&mut drv.input_drvs).into_keys())
+            .collect();
+        (refs, Err(drv))
+    };
     // stdenv.mkDerivation computes `name` in make-derivation.nix but passes
     // the package's own `pname` through, as nixpkgs' meta.position does. A
     // name-only builder (runCommand) loses the caller's `name` binding the
@@ -992,19 +1144,25 @@ fn derivation_strict_internal(
             outputs,
             references,
             aterm: (ev.drv.keep_aterm || produces_drv).then(|| Arc::new(text)),
+            drv: held_drv.as_ref().ok().cloned(),
             pos: site,
             attr: None,
             source,
         },
     );
+    keep_wanted_text(ev, &drv_path, pos)?;
 
     let (dp, drv_path_bytes) = drv_path_string(ev, drv_path.to_full_string().as_bytes());
     if ev.drv.keep_site {
         ev.session().jobs.record_drv_site(dp, site);
     }
-    let mut entries = Vec::with_capacity(1 + drv.outputs.len());
+    let drv_ref = match &held_drv {
+        Ok(arc) => arc.as_ref(),
+        Err(d) => d,
+    };
+    let mut entries = Vec::with_capacity(1 + drv_ref.outputs.len());
     entries.push((ev.s.drv_path, Pos::NONE, dp));
-    for (name, out) in &drv.outputs {
+    for (name, out) in &drv_ref.outputs {
         entries.push((
             ev.sym(name.as_bytes()),
             Pos::NONE,
@@ -1086,6 +1244,7 @@ fn render_built(
     let drv_name = Derivation::name_from_path(root).map_err(|e| drv_err(e, pos))?;
     let Some((innermost, above)) = layers.split_last() else {
         // the derivation is a real `.drv`, so the output may have a path
+        restore_streamed(ev, root, pos)?;
         let drv = load_drv(ev, root).map_err(|e| drv_err(e, pos))?;
         let Some(out) = drv.outputs.get(output) else {
             return Err(Error::boxed(
@@ -1214,12 +1373,124 @@ pub fn materialize(ev: &mut Evaluator, root: &StorePath, pos: Pos) -> EvalResult
                 .filter(|r| r.is_derivation())
                 .cloned(),
         );
-        let (None, Some(source)) = (&info.aterm, &info.source) else {
+        // a retained typed derivation renders its own text
+        let (None, None, Some(source)) = (&info.aterm, &info.drv, &info.source) else {
             continue;
         };
         ev.muted(|ev| render_again(ev, &p, source, pos))?;
     }
     Ok(())
+}
+
+/// Keeps the ATerm of `p`, a derivation this evaluation made, and of every
+/// derivation its text names, from now on: a proto stream sends the `.drv`
+/// a derivation takes as a source together with the `.drv` files it names,
+/// each as its text. The text comes from a retained typed payload, or from
+/// the attrs again when that was dropped. A derivation read from the store
+/// has its text there. A no-op outside a proto stream (`keep_drv`).
+pub(crate) fn keep_drv_text(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<()> {
+    if !ev.drv.keep_drv {
+        return Ok(());
+    }
+    let mut todo = vec![p.clone()];
+    let mut seen = HashSet::new();
+    let mut pending = false;
+    while let Some(p) = todo.pop() {
+        // a path whose closure was kept before is not walked again: its own
+        // text alone says nothing of the texts it names
+        if ev.drv.text_kept.get(&p).is_some() || !seen.insert(p.clone()) {
+            continue;
+        }
+        let source = {
+            let mut drvs = ev.drv.drvs.lock();
+            let Some(info) = drvs.get_mut(&p) else {
+                // not made yet: a store `.drv` has its text on disk, and one
+                // this evaluation makes later is kept then
+                // ([`keep_wanted_text`]); until then no closure through it
+                // is complete
+                ev.drv.text_wanted.insert(p, ());
+                pending = true;
+                continue;
+            };
+            todo.extend(
+                info.references
+                    .iter()
+                    .filter(|r| r.is_derivation())
+                    .cloned(),
+            );
+            if text_from_typed(info, pos)? {
+                continue;
+            }
+            let Some(source) = info.source.clone() else {
+                continue;
+            };
+            source
+        };
+        ev.muted(|ev| render_again(ev, &p, &source, pos))?;
+        // rendering again keeps the typed payload in proto mode, which is
+        // dropped once streamed; the text is what has to stay
+        if let Some(info) = ev.drv.drvs.lock().get_mut(&p) {
+            text_from_typed(info, pos)?;
+        }
+    }
+    // every path walked has its text, and so do the ones it names
+    if !pending {
+        for p in seen {
+            ev.drv.text_kept.insert(p, ());
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the text of `p`, just made, when a file named it before
+/// ([`keep_drv_text`]): before a proto stream can drop its typed payload.
+fn keep_wanted_text(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<()> {
+    if !ev.drv.keep_drv || ev.drv.text_wanted.lock().remove(p).is_none() {
+        return Ok(());
+    }
+    keep_drv_text(ev, p, pos)
+}
+
+/// Gives a `.drv` this evaluation made a kept text before a read of its path
+/// (`readFile`, `pathExists`, `outputOf`, an import, a copy), so the read
+/// sees what it saw before the derivation was streamed. A typed payload alone
+/// is not enough: a `--submit` worker can drop it between this call and the
+/// read. One already dropped is rendered again from what it was made of. A
+/// no-op for any other path, and outside a proto stream (`keep_drv`).
+pub(crate) fn restore_streamed(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<()> {
+    if !ev.drv.keep_drv {
+        return Ok(());
+    }
+    let source = {
+        let mut drvs = ev.drv.drvs.lock();
+        let Some(info) = drvs.get_mut(p) else {
+            return Ok(());
+        };
+        if text_from_typed(info, pos)? {
+            return Ok(());
+        }
+        match &info.source {
+            Some(source) => source.clone(),
+            None => return Ok(()),
+        }
+    };
+    ev.muted(|ev| render_again(ev, p, &source, pos))?;
+    // rendering again keeps the typed payload in proto mode; the text is what
+    // the read needs
+    if let Some(info) = ev.drv.drvs.lock().get_mut(p) {
+        text_from_typed(info, pos)?;
+    }
+    Ok(())
+}
+
+/// Gives `info` the text of its typed derivation; true when it has a text.
+fn text_from_typed(info: &mut DrvInfo, pos: Pos) -> EvalResult<bool> {
+    if info.aterm.is_none()
+        && let Some(d) = &info.drv
+    {
+        info.aterm = Some(Arc::new(d.unparse().map_err(|e| drv_err(e, pos))?));
+    }
+    Ok(info.aterm.is_some())
 }
 
 /// Gives `p` the ATerm its attrs render to, which must be its own.
@@ -1258,6 +1529,7 @@ fn drv_info(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<DrvInfo> 
         outputs: drv.outputs.keys().cloned().collect(),
         references,
         aterm: None,
+        drv: None,
         pos: None,
         attr: None,
         source: None,
@@ -1321,6 +1593,7 @@ pub fn import_derivation(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResul
     let Ok(sp) = sp else {
         return Ok(None);
     };
+    restore_streamed(ev, &sp, pos)?;
     if store_hooks::stat(ev, path, true) != trace::Kind::Regular {
         return Ok(None);
     }
@@ -1411,12 +1684,13 @@ mod tests {
 
     #[test]
     fn a_derivation_made_again_keeps_its_rendered_text() {
-        let state = DrvState::new(false, false, None, true);
+        let state = DrvState::new(false, false, false, None, true);
         let p = StorePath::parse("/nix/store/y86qixskwxs9z8i9gbd9x06h3q0hy1ji-p.drv").unwrap();
         let info = |aterm: Option<&[u8]>| DrvInfo {
             outputs: BTreeSet::new(),
             references: BTreeSet::new(),
             aterm: aterm.map(|a| Arc::new(a.to_vec())),
+            drv: None,
             pos: None,
             attr: None,
             source: None,

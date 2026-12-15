@@ -381,6 +381,44 @@ pub fn nix32_encode_into(s: &mut String, bytes: &[u8]) {
     }
 }
 
+/// Decodes a fixed-length nix32 string directly into `out` without heap allocation.
+pub fn nix32_decode_into(s: &str, out: &mut [u8]) -> Result<(), HashError> {
+    let bytes = s.as_bytes();
+    out.fill(0);
+    for n in 0..bytes.len() {
+        let c = bytes[bytes.len() - n - 1];
+        let digit = NIX32_DIGITS[c as usize];
+        if digit == 0xff {
+            return Err(HashError(format!(
+                "invalid character in Nix32 (Nix's Base32 variation) string: '{}'",
+                c as char
+            )));
+        }
+        let b = n * 5;
+        let i = b / 8;
+        let j = b % 8;
+        if i >= out.len() {
+            if digit != 0 {
+                return Err(HashError(
+                    "nix32 string overflows target digest length".into(),
+                ));
+            }
+            continue;
+        }
+        out[i] |= digit << j;
+        let carry = digit.checked_shr((8 - j) as u32).unwrap_or(0);
+        if carry != 0 {
+            if i + 1 >= out.len() {
+                return Err(HashError(
+                    "nix32 string overflows target digest length".into(),
+                ));
+            }
+            out[i + 1] |= carry;
+        }
+    }
+    Ok(())
+}
+
 /// Mirrors base-nix-32.cc:BaseNix32::decode.
 pub fn nix32_decode(s: &str) -> Result<Vec<u8>, HashError> {
     let bytes = s.as_bytes();

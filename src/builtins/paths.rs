@@ -199,8 +199,41 @@ pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>
     for sp in opaque {
         realise_opaque(ev, sp, pos).map_err(realising)?;
     }
+    // a `.drv` a proto stream sent reads as it did before, with no context
+    // to realise it either
+    restore_streamed_drv(ev, &p, pos).map_err(realising)?;
     realise_closure(ev, &p, pos)?;
     Ok(p)
+}
+
+/// [`store_hooks::located`], with a `.drv` the links lead to restored as
+/// one named directly is ([`realise_path`]): a link in a copied tree to a
+/// `.drv` a proto stream sent reads as it did before.
+pub(crate) fn located(
+    ev: &mut Evaluator,
+    path: Vec<u8>,
+    mode: Follow,
+    pos: Pos,
+) -> EvalResult<(Vec<u8>, Option<SrcPath>)> {
+    let (path, at) = store_hooks::located(ev, path, mode, pos)?;
+    if at.is_some() || !path.ends_with(b".drv") {
+        return Ok((path, at));
+    }
+    restore_streamed_drv(ev, &path, pos)?;
+    let at = store_hooks::locate(ev, &path);
+    Ok((path, at))
+}
+
+/// [`derivation::restore_streamed`] for the `.drv` that `path` is under, if
+/// it names one.
+fn restore_streamed_drv(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalResult<()> {
+    if let Some((base, _)) = split_store_path(path)
+        && base.ends_with(b".drv")
+        && let Ok(Ok(sp)) = from_utf8(base).map(StorePath::from_base_name)
+    {
+        derivation::restore_streamed(ev, &sp, pos)?;
+    }
+    Ok(())
 }
 
 /// An opaque store path or `.drv` of a context: there, copied from the
@@ -547,10 +580,10 @@ fn realise_existing(
 ) -> EvalResult<(SrcPath, Vec<u8>, Vec<u8>)> {
     let p = realise_path(ev, w, pos)?;
     let (p, at) = match follow {
-        Some(m) => store_hooks::located(ev, p, m, pos)?,
+        Some(m) => located(ev, p, m, pos)?,
         None => match store_hooks::locate(ev, &p) {
             // the kernel would follow a link above the entry out of the project
-            None => store_hooks::located(ev, p, Follow::Ancestors, pos)?,
+            None => located(ev, p, Follow::Ancestors, pos)?,
             at => (p, at),
         },
     };
@@ -726,7 +759,7 @@ fn path_exists(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> 
     } else {
         Follow::Ancestors
     };
-    let (p, at) = store_hooks::located(ev, p, follow, pos)?;
+    let (p, at) = located(ev, p, follow, pos)?;
     if !store_hooks::admits(ev, at.as_ref(), &p, follow, pos)? {
         return Ok(Word::FALSE);
     }
@@ -924,15 +957,17 @@ fn add_path_inner(
         ev.known.lock().entry(sp.clone()).or_default();
         return Ok(sp.clone());
     }
+    // a `.drv` a proto stream sent copies as it did before it was streamed
+    restore_streamed_drv(ev, path, pos)?;
     // primops.cc:addPath dumps `path.resolveSymlinks()`, so the copy is of
     // what the links point at and a dangling one is an error.
-    let (target, located) = store_hooks::located(ev, path.to_vec(), Follow::Full, pos)?;
+    let (target, at) = located(ev, path.to_vec(), Follow::Full, pos)?;
     let path = &target[..];
-    let virtual_tree = located.is_some();
+    let virtual_tree = at.is_some();
     // A path under a tree this evaluation copied reads the local tree, with
     // that tree's filter applied before this call's `filter`, or the input's
     // spool; the filter function still sees the store path Nix would show it.
-    let at = store_hooks::check(ev, located, path, Follow::Full, pos)?;
+    let at = store_hooks::check(ev, at, path, Follow::Full, pos)?;
     let missing = |p: &[u8]| io_error(errno::not_found(), "getting status of", p, pos);
     let at = if virtual_tree {
         at
@@ -1262,6 +1297,12 @@ fn to_file(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
                 ctx_internal(other)
             ),
         }
+    }
+    // a proto stream sends a `.drv` this file names as its text, which it
+    // keeps from now on: the derivation may be streamed, and its typed
+    // payload dropped, before the file is
+    for r in refs.iter().filter(|r| r.is_derivation()) {
+        derivation::keep_drv_text(ev, r, pos)?;
     }
     let h = hash_bytes(HashAlgo::Sha256, contents.bytes);
     let sp = make_text_path(utf8(name, pos)?, &h, &refs)

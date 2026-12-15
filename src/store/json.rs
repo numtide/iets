@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::str;
 
+use memchr::{memchr, memchr2};
+
 use crate::json_string::{escape_error, unicode_escape};
 use crate::print::{json_escape_str, json_float};
 
@@ -50,6 +52,169 @@ pub fn members(
     (map.iter())
         .filter_map(|(key, id)| Some((pick(key)?, p.write(*id))))
         .collect()
+}
+
+/// Scans top-level members of a `__json` object without building an AST for
+/// unpicked keys, returning borrowed value slices in last-wins order.
+///
+/// Matches `nlohmann::json`'s BOM stripping, NUL truncation, duplicate-key
+/// last-wins semantics, and arbitrary nesting depth without recursion. Returns
+/// an empty `Vec` if `text` is not a well-formed top-level JSON object.
+pub fn top_level_members<'a>(
+    mut text: &'a [u8],
+    pick: impl Fn(&str) -> Option<&'static str>,
+) -> Vec<(&'static str, &'a [u8])> {
+    if let Some(rest) = text.strip_prefix(b"\xef\xbb\xbf") {
+        text = rest;
+    }
+    if let Some(nul) = memchr(0, text) {
+        text = &text[..nul];
+    }
+
+    let mut i = 0usize;
+    skip_json_ws(text, &mut i);
+    if text.get(i) != Some(&b'{') {
+        return Vec::new();
+    }
+    i += 1;
+
+    let mut out: Vec<(&'static str, &'a [u8])> = Vec::new();
+    skip_json_ws(text, &mut i);
+    if text.get(i) == Some(&b'}') {
+        i += 1;
+        skip_json_ws(text, &mut i);
+        return if i == text.len() { out } else { Vec::new() };
+    }
+
+    loop {
+        skip_json_ws(text, &mut i);
+        let kstart = i;
+        if !skip_json_string(text, &mut i) {
+            return Vec::new();
+        }
+        let kend = i;
+
+        let raw_key = &text[kstart + 1..kend - 1];
+        let matched = if memchr(b'\\', raw_key).is_none() {
+            let Ok(k) = str::from_utf8(raw_key) else {
+                return Vec::new();
+            };
+            pick(k)
+        } else {
+            let Ok(k) = serde_json::from_slice::<String>(&text[kstart..kend]) else {
+                return Vec::new();
+            };
+            pick(&k)
+        };
+
+        skip_json_ws(text, &mut i);
+        if text.get(i) != Some(&b':') {
+            return Vec::new();
+        }
+        i += 1;
+
+        skip_json_ws(text, &mut i);
+        let vstart = i;
+        if !skip_json_value(text, &mut i) {
+            return Vec::new();
+        }
+        let vend = i;
+
+        if let Some(name) = matched {
+            let slice = &text[vstart..vend];
+            if let Some((_, existing)) = out.iter_mut().find(|(k, _)| *k == name) {
+                *existing = slice;
+            } else {
+                out.push((name, slice));
+            }
+        }
+
+        skip_json_ws(text, &mut i);
+        match text.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => {
+                i += 1;
+                skip_json_ws(text, &mut i);
+                return if i == text.len() { out } else { Vec::new() };
+            }
+            _ => return Vec::new(),
+        }
+    }
+}
+
+fn skip_json_ws(s: &[u8], i: &mut usize) {
+    while let Some(&b) = s.get(*i) {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn skip_json_string(s: &[u8], i: &mut usize) -> bool {
+    if s.get(*i) != Some(&b'"') {
+        return false;
+    }
+    *i += 1;
+    while *i < s.len() {
+        let Some(off) = memchr2(b'"', b'\\', &s[*i..]) else {
+            return false;
+        };
+        let b = s[*i + off];
+        *i += off + 1;
+        if b == b'"' {
+            return true;
+        }
+        if *i >= s.len() {
+            return false;
+        }
+        *i += 1;
+    }
+    false
+}
+
+fn skip_json_value(s: &[u8], i: &mut usize) -> bool {
+    let Some(&first) = s.get(*i) else {
+        return false;
+    };
+    match first {
+        b'"' => skip_json_string(s, i),
+        b'{' | b'[' => {
+            let mut depth = 1usize;
+            *i += 1;
+            while *i < s.len() && depth > 0 {
+                match s[*i] {
+                    b'"' => {
+                        if !skip_json_string(s, i) {
+                            return false;
+                        }
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        *i += 1;
+                    }
+                    _ => *i += 1,
+                }
+            }
+            depth == 0
+        }
+        b',' | b'}' | b']' => false,
+        _ => {
+            let start = *i;
+            while let Some(&b) = s.get(*i) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                    break;
+                }
+                *i += 1;
+            }
+            *i > start
+        }
+    }
 }
 
 /// The part of a kept `__json` text that is the JSON document. nlohmann
@@ -435,7 +600,10 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_structured_attrs, document_of, members, normalise_structured_attrs as norm};
+    use super::{
+        check_structured_attrs, document_of, members, normalise_structured_attrs as norm,
+        top_level_members,
+    };
 
     /// What the `drv-oracle` of nix-conformance (Nix 2.36.0) wrote for
     /// each `__json` text.
@@ -527,5 +695,41 @@ mod tests {
         let depth = 8192;
         let text = format!("{{\"a\":{}{}}}", "[".repeat(depth), "]".repeat(depth));
         assert_eq!(norm(text.as_bytes()).as_deref(), Ok(text.as_str()));
+    }
+
+    #[test]
+    fn top_level_members_matches_nlohmann_edge_cases() {
+        let pick = |key: &str| match key {
+            "a" => Some("a"),
+            "passAsFile" => Some("passAsFile"),
+            _ => None,
+        };
+
+        // Deep nesting, BOM, trailing NUL, escaped keys, and last-wins duplicates.
+        let deep = format!(
+            "\u{feff}{{\"a\":1,\"skip\":{}0{},\"\\u0070assAsFile\":[\"x\"],\"a\":2}}\0trailing",
+            "[".repeat(8192),
+            "]".repeat(8192)
+        );
+        assert_eq!(
+            top_level_members(deep.as_bytes(), pick),
+            vec![("a", &b"2"[..]), ("passAsFile", &b"[\"x\"]"[..])]
+        );
+
+        // Non-object roots, trailing garbage, embedded NUL in string, and unclosed structures.
+        for bad in [
+            &b"[1]"[..],
+            &b"null"[..],
+            &b"{}"[..],
+            &b"{\"a\":1} garbage"[..],
+            &b"{\"a\":\"x\0y\"}"[..],
+            &b"{\"a\":1,\"b\":[1,2"[..],
+            &b"{\"a\":}"[..],
+        ] {
+            assert!(
+                top_level_members(bad, pick).is_empty(),
+                "expected empty for {bad:?}"
+            );
+        }
     }
 }

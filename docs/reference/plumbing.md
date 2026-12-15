@@ -82,7 +82,8 @@ An installable becomes derivation roots.
 iets plumbing resolve [EVAL FLAGS]
        [--prefixes package|dev-shell|package-set|app|none]
        [--want first|all] [--walk context|get-drvs|to-install]
-       [--dump-drvs DIR] [--no-drvs]
+       [--dump-drvs DIR] [--format json|proto|proto-json] [--submit URL]
+       [--no-drvs]
 ```
 
 | Flag | Effect |
@@ -91,6 +92,8 @@ iets plumbing resolve [EVAL FLAGS]
 | `--want first\|all` | stop at the first path that is there, or take every one |
 | `--walk HOW` | how the value that was found becomes roots |
 | `--dump-drvs DIR` | write the ATerm of every derivation this evaluation made to `DIR`, and report `DIR` as `drvDir` |
+| `--format FMT` | output format: `json` (default), `proto` (length-delimited `iets.eval.v1.EvalEvent`), or `proto-json` (NDJSON); `proto` and `proto-json` refuse `--submit`, `--dump-drvs` and `--no-drvs` |
+| `--submit URL` | negotiate and stream instantiated derivations to a ConnectRPC `iets.eval.v1.EvalSubmissionService` endpoint (forwarding `TRACEPARENT` when set to a valid header value); refuses `--format proto` or `proto-json`, `--dump-drvs` and `--no-drvs` |
 | `--no-drvs` | report the attribute paths only, and stop after the value |
 
 `--prefixes package` is the default: `#hello` is tried at
@@ -112,7 +115,8 @@ itself.
 derivation whole, and goes deeper only where `recurseForDerivations = true`
 is set. It always walks a list.
 
-**Output.**
+**Output** with `--format json`, the default, which is what `--roots -`
+reads:
 
 ```json
 {"attrPaths":["packages.x86_64-linux.hello"],
@@ -125,11 +129,23 @@ is set. It always walks a list.
 | `roots` | one object per derivation root |
 | `roots[].drv` | the derivation path |
 | `roots[].output` | the output name, or `null` when the value named the derivation and not one output |
-| `roots[].attr` | the attribute path the walk reached the derivation by, or `null` |
+| `roots[].attr` | the attribute path the walk reached that output by, or `null` |
 | `drvDir` | with `--dump-drvs DIR` only: `DIR` |
 | `drvDirEncoded` | when absent or false, read `drvDir` literally. When true (a non-UTF-8 directory), U+10FF80 through U+10FFFF encode bytes 0x80 through 0xff. A literal character in that range is encoded one UTF-8 byte at a time. |
 
-Exit: 0; 1 on an evaluation error; 2 on a usage error.
+`--format proto` and `proto-json` print `iets.eval.v1.EvalEvent` records
+instead, which `--roots -` cannot read. A `TargetBinding` is one
+derivation at one attribute path, with the outputs it selected in
+`outputs`: `--walk to-install` that selects `dev` and `out` of one
+derivation gives two JSON roots but one binding, so the number of
+bindings is not the number of JSON roots.
+`--submit` sends them to the endpoint and prints nothing.
+
+Exit: 0; 1 on an evaluation error, and with `--format proto`, `proto-json`
+or `--submit` when a root could not be lowered (its `TargetError` is in the
+stream); 2 on a usage error. A `--submit` that cannot connect, or whose
+stream fails, also exits 1 with the error on stderr: that leaves no stream
+or an incomplete one, with no `TargetError` for it.
 
 ## `plan`
 

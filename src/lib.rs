@@ -35,6 +35,8 @@ pub mod print;
 pub mod profile;
 pub mod progress;
 pub mod project;
+#[cfg_attr(target_os = "wasi", path = "proto_none.rs")]
+pub mod proto;
 pub mod provenance;
 pub mod remote;
 pub mod runtime;

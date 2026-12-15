@@ -368,16 +368,21 @@ pub fn hash_source(at: &SrcPath) -> io::Result<(Hash, u64)> {
 /// One derivation of a walk: its ATerm and what it references.
 pub type Node = (StorePath, Arc<Vec<u8>>, BTreeSet<StorePath>);
 
-/// A drv's ATerm and references: this evaluation's (`drv`), else
-/// `/nix/store`'s. The flag is true for the second.
+/// A drv's ATerm and references: this evaluation's (`drv`), its kept text
+/// or the typed derivation it rendered, else `/nix/store`'s. The flag is true
+/// for the last.
 pub fn load_drv(
     p: &StorePath,
     drv: &dyn Fn(&StorePath) -> Option<DrvInfo>,
 ) -> Result<(Arc<Vec<u8>>, BTreeSet<StorePath>, bool)> {
-    if let Some(info) = drv(p)
-        && let Some(aterm) = info.aterm
-    {
-        return Ok((aterm, info.references, false));
+    if let Some(info) = drv(p) {
+        if let Some(aterm) = info.aterm {
+            return Ok((aterm, info.references, false));
+        }
+        // proto mode keeps the typed derivation, not its text
+        if let Some(d) = info.drv {
+            return Ok((Arc::new(d.unparse()?), info.references, false));
+        }
     }
     let full = format!("{}/{}", store_dir(), p.base_name());
     let text =
@@ -534,6 +539,31 @@ mod tests {
     use crate::store::nar::tests::{Tree, tree};
     use crate::store::nar::{nar_hash, nar_size};
     use rstest::rstest;
+
+    /// A derivation proto mode kept only in typed form is uploaded from it,
+    /// never read from a store that does not hold it.
+    #[test]
+    fn a_typed_only_derivation_loads_without_the_store() {
+        let out = sp("typed");
+        let path = sp("typed.drv");
+        let text = format!(
+            "Derive([(\"out\",\"{out}\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{out}\")])"
+        );
+        let drv = Derivation::parse(text.as_bytes(), "typed").unwrap();
+        let info = DrvInfo {
+            outputs: ["out".to_string()].into(),
+            references: BTreeSet::new(),
+            aterm: None,
+            drv: Some(Arc::new(drv)),
+            pos: None,
+            attr: None,
+            source: None,
+        };
+        let (aterm, refs, stored) = load_drv(&path, &|_| Some(info.clone())).unwrap();
+        assert_eq!(aterm.as_slice(), text.as_bytes());
+        assert!(refs.is_empty());
+        assert!(!stored);
+    }
 
     #[rstest]
     fn hash_source_matches_nar_hash(tree: Tree) {

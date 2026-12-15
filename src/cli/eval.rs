@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
+use crate::api::build::{self as apibuild, Options};
+use crate::cli::classic::local;
 use crate::cli::{self, EvalArgs, render, report, run_for};
 use crate::eval::{Error, ErrorKind, Evaluator, Pos};
 use crate::trace::run::Cache;
@@ -10,22 +12,26 @@ use crate::trace::store::Part;
 use crate::{config, print, treestore};
 
 pub fn run_eval(a: EvalArgs) -> i32 {
-    let mut run = run_for(&a).cached(&a, "eval");
+    let mut run = run_for(&a);
+    let read_write = a.read_write && a.builds;
+    if !read_write {
+        run = run.cached(&a, "eval");
+    }
     if run.hit(|c| replay(c, a.attrs.len())).is_some() {
         run.cfg.prefetch_search_path();
         return 0;
     }
-    // only the cache and --dump-drvs read the ATerm text after evaluation.
+    // only the cache, --dump-drvs, and --read-write-mode read the ATerm text after evaluation.
     // An import from derivation renders the ones it uploads again
     let ifd = config::import_from_derivation(run.cfg.configured_session()).0;
-    let keep = run.cache.is_some() || a.dump_drvs.is_some();
+    let keep = read_write || run.cache.is_some() || a.dump_drvs.is_some();
     run.cfg = (run.cfg.keep_aterm(keep))
         .keep_drv_source(ifd && !keep)
         .keep_site(false);
     let before = run.cfg.configured_session().log.diagnostic_lines();
     match cli::run_parallel(run, move |ev, cache| {
         let finish = cache.map(|c| c.finish_eval(ev, before));
-        let out = eval_and_print(ev, a, finish.is_some())?;
+        let out = eval_and_print(ev, a, finish.is_some(), read_write)?;
         Ok((finish, out))
     }) {
         Ok((Some(write), (out, sizes))) => write(&out, &sizes),
@@ -62,7 +68,12 @@ fn replay(c: &Cache, selections: usize) -> Option<()> {
     Some(())
 }
 
-fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u8>, Vec<u8>), i32> {
+fn eval_and_print(
+    ev: &mut Evaluator,
+    a: EvalArgs,
+    cache: bool,
+    read_write: bool,
+) -> Result<(Vec<u8>, Vec<u8>), i32> {
     let strict = a.strict;
     let json = a.json;
     let raw = a.raw;
@@ -70,6 +81,7 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u
     let timings = a.timings;
     let evaluating = cli::evaluating(&a);
     let mut out: Vec<u8> = Vec::new();
+    let mut complete = 0;
     let mut sizes = Vec::new();
     let mut boundaries = a.attrs.len().saturating_sub(1);
     let r = cli::evaluate_each(ev, &a, |ev, v| {
@@ -103,6 +115,10 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u
         if !raw {
             out.push(b'\n');
         }
+        if read_write {
+            complete = out.len();
+            return Ok(());
+        }
         // each value goes out as it is made, as in nix-instantiate --eval
         render::try_bytes(&out[start..])
             .map_err(|e| Error::boxed(ErrorKind::Io, e.to_string(), Pos::NONE))?;
@@ -118,9 +134,16 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u
     if ev.session().settings().stats >= 1 {
         ev.print_stats();
     }
-    if let Err(e) = r {
-        return Err(report(ev, &e));
-    }
+    let written = if read_write {
+        apibuild::register(ev, &local(), &Options::default())
+            .and_then(|()| render::try_bytes(&out[..complete]))
+    } else {
+        Ok(())
+    };
+    let r = r.map_err(|e| report(ev, &e));
+    let written = written.map_err(|e| e.report());
+    r?;
+    written?;
     if timings {
         eprintln!("eval: {:.3}s", t0.elapsed().as_secs_f64());
         treestore::report_timings();

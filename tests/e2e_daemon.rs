@@ -213,6 +213,61 @@ fn a_closure_cold_and_warm() {
     );
 }
 
+#[test]
+fn read_write_mode_eval_registers_without_building() {
+    let s = store!();
+    let case = e2e::make_case(&s, "eval", "rw");
+    let drv = stdout(&ok(s.iets().args([
+        "eval",
+        "--read-write-mode",
+        "--raw",
+        "-A",
+        "drvPath",
+        &case,
+    ])));
+    assert!(drv.ends_with("-rw.drv"), "{drv}");
+    let src = s.nix_store(&["-q", "--references", &drv]);
+    ok(s.nix("nix-store").args(["--check-validity", &drv, &src]));
+    let out = s.nix_store(&["-q", "--outputs", &drv]);
+    assert!(!Path::new(&out).exists(), "{out}");
+}
+
+#[test]
+fn read_write_mode_keeps_completed_selections_on_error() {
+    let s = store!();
+    e2e::make_case(&s, "eval", "first");
+    let file = s.write(
+        "eval/values.nix",
+        r#"{
+  first = (import ./case.nix).drvPath;
+  last = [ 1 (throw "later evaluation failed") ];
+}"#,
+    );
+    let out = s
+        .iets()
+        .args([
+            "eval",
+            "--read-write-mode",
+            "--json",
+            "-A",
+            "first",
+            "-A",
+            "last",
+        ])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("later evaluation failed"),
+        "{}",
+        stderr(&out)
+    );
+    let drv: String = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(drv.ends_with("-first.drv"), "{drv}");
+    ok(s.nix("nix-store").args(["--check-validity", &drv]));
+}
+
 /// An input-addressed output as an input source (`builtins.storePath`).
 #[cfg(target_os = "linux")]
 #[test]

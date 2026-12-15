@@ -160,6 +160,7 @@ fn parse_eval_args_with(
             "--strict" => a.strict = true,
             "--json" => a.json = true,
             "--raw" => a.raw = true,
+            "--read-write-mode" if help::command() == Some("eval") => a.read_write = true,
             _ if cache_flag(&mut a, s, &mut *next) => {}
             "--timings" => a.timings = true,
             "-E" | "--expr" => {

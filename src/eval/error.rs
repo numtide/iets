@@ -1,4 +1,5 @@
-use crate::compile::ir::AttrElemIr;
+use crate::compile::ir::{AttrElemIr, LambdaIr};
+use crate::runtime::AttrsObj;
 use crate::store::hash::Hash;
 use crate::syntax::symbol::Sym;
 use std::fmt;
@@ -156,6 +157,47 @@ impl fmt::Debug for Frame {
     }
 }
 
+/// What an error's report may say beyond its message, as the facts at hand
+/// where it was raised: pointers into the session heap, read when the
+/// error reaches a user (`eval::report`) and never before.
+pub enum Detail {
+    None,
+    /// `name` was looked up in `attrs`.
+    MissingAttr {
+        attrs: &'static AttrsObj,
+        name: Sym,
+    },
+    /// `lam` was called with the argument `name` it does not take.
+    UnexpectedArg {
+        lam: &'static LambdaIr,
+        name: Sym,
+    },
+    /// `name` is not among the visible `names`.
+    Names {
+        names: Box<[Sym]>,
+        name: Sym,
+    },
+}
+
+impl fmt::Debug for Detail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Detail::None => f.write_str("None"),
+            Detail::MissingAttr { attrs, name } => (f.debug_struct("MissingAttr"))
+                .field("attrs", &attrs.len())
+                .field("name", name)
+                .finish(),
+            Detail::UnexpectedArg { name, .. } => {
+                f.debug_struct("UnexpectedArg").field("name", name).finish()
+            }
+            Detail::Names { names, name } => (f.debug_struct("Names"))
+                .field("names", &names.len())
+                .field("name", name)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Error {
     pub kind: ErrorKind,
@@ -166,6 +208,7 @@ pub struct Error {
     /// The fix, when it is certain; the text shows it only for a usage or
     /// unsupported error (docs/reference/errors.md).
     pub hint: Option<String>,
+    detail: Detail,
 }
 
 impl Error {
@@ -176,7 +219,19 @@ impl Error {
             pos,
             trace: Vec::new(),
             hint: None,
+            detail: Detail::None,
         }
+    }
+
+    /// `self` with what its report may explain.
+    #[cold]
+    pub(crate) fn with_detail(mut self: Box<Self>, d: Detail) -> Box<Self> {
+        self.detail = d;
+        self
+    }
+
+    pub(crate) fn detail(&self) -> &Detail {
+        &self.detail
     }
 
     #[cold]

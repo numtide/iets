@@ -1,13 +1,14 @@
 //! An error's frames turned into text, once it reaches a user. The unwind
 //! records facts (`Frame`); this is where they become lines.
 
-use super::{Error, ErrorKind, Evaluator, FileInfo, Frame, Pos};
-use crate::compile::ir::AttrElemIr;
+use super::{Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, Pos};
+use crate::compile::ir::{AttrElemIr, ParamIr};
 use crate::log::{self, TraceLine};
 use crate::provenance;
 use crate::store::source::Src;
+use crate::suggest;
 use crate::syntax::ast::{Expr, Span};
-use crate::syntax::symbol::{FxHashMap, FxHashSet};
+use crate::syntax::symbol::{FxHashMap, FxHashSet, Sym};
 use crate::sys;
 use std::rc::Rc;
 use std::{env, ptr};
@@ -285,8 +286,30 @@ impl Evaluator {
             excerpt,
             site,
             sources,
+            suggestions: self.suggestions(e),
             ..log::Report::new(e.kind.code(), msg)
         }
+    }
+
+    /// The names closest to the one the error is about, at most 3: a
+    /// guess, never a hint.
+    fn suggestions(&self, e: &Error) -> Vec<String> {
+        let name = |s: &Sym| self.interner.name_str(*s);
+        let (word, names): (Sym, Vec<&str>) = match e.detail() {
+            Detail::None => return Vec::new(),
+            Detail::MissingAttr { attrs, name: w } => {
+                (*w, attrs.iter().map(|a| name(&a.sym)).collect())
+            }
+            Detail::UnexpectedArg { lam, name: w } => match &lam.param {
+                ParamIr::Formals { formals, .. } => {
+                    (*w, formals.iter().map(|f| name(&f.sym)).collect())
+                }
+                ParamIr::Ident => return Vec::new(),
+            },
+            Detail::Names { names, name: w } => (*w, names.iter().map(name).collect()),
+        };
+        let found = suggest::closest(name(&word), names, 3);
+        found.into_iter().map(str::to_string).collect()
     }
 
     /// The legend line of a tree: where it was fetched from, and whether

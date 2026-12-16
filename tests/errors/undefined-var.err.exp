@@ -2,7 +2,7 @@ error: undefined variable 'valeu'
 
   at ./errors/undefined-var.nix:1:19
      1 │ let value = 1; in valeu
-       │                   ^^^^^
+       │                   ^^^^^ did you mean 'value'?
 
   trace, innermost first
    1 while calling the 'importRaw' builtin

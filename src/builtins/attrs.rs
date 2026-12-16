@@ -63,12 +63,7 @@ fn get_attr(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     match a.get(sym) {
         Some(attr) if sym == ev.s.rev_count => purity::count_read(ev, &attr.cell, pos),
         Some(attr) => ev.force_cell(&attr.cell),
-        None => bail!(
-            ErrorKind::MissingAttr,
-            pos,
-            "attribute '{}' missing",
-            String::from_utf8_lossy(ev.interner.name(sym))
-        ),
+        None => Err(ev.missing_attr(a, sym, pos)),
     }
 }
 

@@ -677,8 +677,9 @@ pub struct Excerpt {
 }
 
 impl Excerpt {
-    /// Each line after its number, and the mark under the marked line.
-    fn write(&self, s: &mut String) {
+    /// Each line after its number, and the mark under the marked line,
+    /// followed by `after` when there is one.
+    fn write(&self, s: &mut String, after: Option<&str>) {
         let (at, col, len) = self.mark;
         for (i, l) in self.lines.iter().enumerate() {
             let n = self.first_line as usize + i;
@@ -692,6 +693,9 @@ impl Excerpt {
                     .map(|c| if c == '\t' { '\t' } else { ' ' })
                     .collect();
                 let _ = write!(s, "\n       │ {pad}{}", "^".repeat(len.max(1)));
+                if let Some(a) = after {
+                    let _ = write!(s, " {a}");
+                }
             }
         }
     }
@@ -779,6 +783,9 @@ pub struct Report {
     pub sources: Vec<SourceLine>,
     /// The trees of the frames left out of `trace`.
     pub hidden_in: Vec<String>,
+    /// The names closest to the one the error is about: a guess, so never
+    /// a `hint`.
+    pub suggestions: Vec<String>,
 }
 
 impl Report {
@@ -797,7 +804,19 @@ impl Report {
             evaluated: None,
             sources: Vec::new(),
             hidden_in: Vec::new(),
+            suggestions: Vec::new(),
         }
+    }
+
+    /// `did you mean 'a', 'b' or 'c'?`
+    fn did_you_mean(&self) -> Option<String> {
+        let q: Vec<String> = self.suggestions.iter().map(|n| format!("'{n}'")).collect();
+        let names = match &q[..] {
+            [] => return None,
+            [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => q.concat(),
+        };
+        Some(format!("did you mean {names}?"))
     }
 
     /// The text Nix-style commands print, without the last newline
@@ -816,8 +835,14 @@ impl Report {
         if let Some(e) = self.evaluated.as_ref().filter(|_| all) {
             let _ = write!(s, "\n  evaluated as {e}");
         }
-        if let Some(x) = &self.excerpt {
-            x.write(&mut s);
+        let guess = self.did_you_mean();
+        match &self.excerpt {
+            Some(x) => x.write(&mut s, guess.as_deref()),
+            None => {
+                if let Some(g) = &guess {
+                    let _ = write!(s, "\n  {g}");
+                }
+            }
         }
         if !self.trace.is_empty() {
             s.push_str("\n\n  trace, innermost first");
@@ -847,7 +872,7 @@ impl Report {
                     let _ = write!(s, "\n       evaluated as {e}");
                 }
                 if let Some(x) = &t.excerpt {
-                    x.write(&mut s);
+                    x.write(&mut s, None);
                 }
             }
             if self.hidden > 0 {
@@ -953,6 +978,9 @@ impl Report {
                 Value::Object(f)
             });
             o.insert("sources".into(), t.collect());
+        }
+        if !self.suggestions.is_empty() {
+            o.insert("suggestions".into(), self.suggestions.clone().into());
         }
         v
     }

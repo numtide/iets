@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, mem};
 
-pub use error::{Error, ErrorKind, EvalResult, Frame, Pos};
+pub use error::{Detail, Error, ErrorKind, EvalResult, Frame, Pos};
 
 use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};
@@ -2459,7 +2459,8 @@ impl Evaluator {
                                 lam.pos,
                             );
                             e.push(Frame::CallSite { site: pos });
-                            return Err(Box::new(e));
+                            let d = Detail::UnexpectedArg { lam, name: a.sym };
+                            return Err(Box::new(e).with_detail(d));
                         }
                     }
                 }
@@ -3057,12 +3058,7 @@ impl Evaluator {
                     let attrs = self.force_attrs(v, pos, "while selecting an attribute")?;
                     match attrs.get(name) {
                         Some(a) => a,
-                        None => bail!(
-                            ErrorKind::MissingAttr,
-                            pos,
-                            "attribute '{}' missing",
-                            self.interner.name_str(name)
-                        ),
+                        None => return Err(self.missing_attr(attrs, name, pos)),
                     }
                 }
             };
@@ -3092,9 +3088,8 @@ impl Evaluator {
         while let Some(name) = next {
             let Some(a) = v.as_attrs().and_then(|a| a.get(name)) else {
                 let Some(d) = s.default else {
-                    self.force_attrs(v, s.pos, "while selecting an attribute")?;
-                    let name = self.interner.name_str(name);
-                    bail!(ErrorKind::MissingAttr, s.pos, "attribute '{name}' missing");
+                    let attrs = self.force_attrs(v, s.pos, "while selecting an attribute")?;
+                    return Err(self.missing_attr(attrs, name, s.pos));
                 };
                 if v.as_attrs().is_none() {
                     or_non_attrs(self, v, s.pos)?;
@@ -3136,17 +3131,22 @@ impl Evaluator {
                 let attrs = self.force_attrs(v, pos, "while selecting an attribute")?;
                 match attrs.get(sym) {
                     Some(a) => a,
-                    None => bail!(
-                        ErrorKind::MissingAttr,
-                        pos,
-                        "attribute '{}' missing",
-                        self.interner.name_str(sym)
-                    ),
+                    None => return Err(self.missing_attr(attrs, sym, pos)),
                 }
             }
         };
         self.force_cell(&attr.cell)
             .map_err(|e| self.frame(e, Frame::Attr { pos: attr.pos, sym }))
+    }
+
+    /// `attribute 'NAME' missing`, with the set it was looked up in.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn missing_attr(&self, attrs: &'static AttrsObj, name: Sym, pos: Pos) -> Box<Error> {
+        let text = String::from_utf8_lossy(self.interner.name(name));
+        let msg = format!("attribute '{text}' missing");
+        Error::boxed(ErrorKind::MissingAttr, msg, pos)
+            .with_detail(Detail::MissingAttr { attrs, name })
     }
 
     /// Whether a `tryEval` this fiber is inside will catch `e`: then

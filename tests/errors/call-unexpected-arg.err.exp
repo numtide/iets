@@ -2,7 +2,7 @@ error: function 'anonymous lambda' called with unexpected argument 'alhpa'
 
   at ./errors/call-unexpected-arg.nix:1:2
      1 │ ({ alpha }: alpha) { alpha = 1; alhpa = 2; }
-       │  ^
+       │  ^ did you mean 'alpha'?
 
   trace, innermost first
    1 from call site

@@ -947,8 +947,8 @@ once. A long trace keeps the frames nearest the error, the contexts the
 program added, the frames in the project and the command's input. Nix
 cuts a long trace by count. Both print the source lines at the position.
 iets marks the whole node a missing attribute, an undefined variable or a
-failed `assert` is about, where Nix marks one character. For a missing
-attribute Nix suggests the closest name, and iets does not:
+failed `assert` is about, where Nix marks one character. Both suggest the
+closest names, in other words:
 
 ```
 $ nix-instantiate --eval -E '{abc=1;}.abd'
@@ -963,7 +963,7 @@ error: attribute 'abd' missing
 
   at «string»:1:1
      1 │ {abc=1;}.abd
-       │ ^^^^^^^^^^^^
+       │ ^^^^^^^^^^^^ did you mean 'abc'?
 ```
 
 The trace can differ from Nix's in number, order and wording. stdout and
@@ -987,7 +987,8 @@ things differ from Nix 2.36:
   Nix reports without a position and with the position in its trace,
   such as `throw`, has the position here.
 - **`code` and `hint`** are extra keys, and so are `start` and `end`, the
-  bytes the mark of an evaluation error covers; Nix has none of them.
+  bytes the mark of an evaluation error covers, `evaluated`, `sources` and
+  `suggestions`; Nix has none of them.
 - **A failed build's record** has the position of the derivation; Nix's
   has none.
 - **eval-jobs** puts out a record for each failed job; nix-eval-jobs

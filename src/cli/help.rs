@@ -4,6 +4,7 @@
 use crate::cli::{classic, docs, plumbing, prefetch, render};
 use crate::log;
 use crate::session::{Session, exit};
+use crate::suggest::suggest;
 
 pub const OVERVIEW: &str = "\
 usage: iets COMMAND [ARGS...]
@@ -408,32 +409,6 @@ pub fn command_summaries() -> Vec<(&'static str, &'static str)> {
         .filter_map(|l| l.trim_start().split_once("  "))
         .map(|(n, a)| (n, a.trim()))
         .collect()
-}
-
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut diag = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let sub = diag + usize::from(ca != *cb);
-            diag = row[j + 1];
-            row[j + 1] = sub.min(row[j] + 1).min(diag + 1);
-        }
-    }
-    row[b.len()]
-}
-
-/// The closest candidate, when it is close enough to be a typo: a third of
-/// the candidate, or two edits once the candidate is long enough for two to
-/// be a slip rather than another word ('buidl' for 'build').
-pub fn suggest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let close = candidates.into_iter().map(|c| (distance(word, c), c));
-    close
-        .filter(|(d, c)| d * 3 <= c.len() || (*d <= 2 && c.len() >= 5))
-        .min_by_key(|(d, _)| *d)
-        .map(|(_, c)| c)
 }
 
 /// Every word `iets WORD` takes: the native commands, the classic mode commands it

@@ -695,27 +695,32 @@ impl SrcPath {
         let notdir = || (STAT, errno::not_a_directory());
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
-                let rd = fs::read_dir(os(&p)).map_err(|e| ("opening directory", e))?;
-                let mut out = Vec::new();
-                let mut listing = Vec::new();
+                let dir = os(&p);
+                let rd = fs::read_dir(&dir).map_err(|e| ("opening directory", e))?;
+                let trace = ev.trace();
+                let visible = |name: &OsStr| filter.is_none_or(|a| a.contains(&dir.join(name)));
+                let mut entries = Vec::new();
                 for e in rd {
                     let e = e.map_err(|e| ("reading directory", e))?;
                     let t = FileType::of(e.file_type().map_err(|e| (STAT, e))?);
-                    let name = e.file_name().into_vec();
-                    if ev.trace().is_on() {
-                        listing.push((name.clone(), trace::nar_kind(t)));
-                    }
-                    if filter.is_none_or(|accepted| accepted.contains(&e.path())) {
-                        out.push((name, t));
+                    let name = e.file_name();
+                    if trace.is_on() || visible(&name) {
+                        entries.push((name, t));
                     }
                 }
-                if ev.trace().is_on() {
-                    ev.trace().record(Obs::Dir {
-                        path: p,
-                        hash: trace::dir_listing_hash(&mut listing),
+                if trace.is_on() {
+                    let hash = trace::hash_dir_entries(&mut entries, |(name, t)| {
+                        (name.as_encoded_bytes(), trace::nar_kind(*t))
                     });
+                    if filter.is_some() {
+                        entries.retain(|(name, _)| visible(name));
+                    }
+                    trace.record(Obs::Dir { path: p, hash });
                 }
-                Ok(out)
+                Ok(entries
+                    .into_iter()
+                    .map(|(name, t)| (name.into_vec(), t))
+                    .collect())
             }
             At::Spool(tree, name) => {
                 let entries = tree.list(&self.rel).map_err(|e| (STAT, e))?;

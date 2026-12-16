@@ -237,6 +237,18 @@ fn allow_comments_silence_the_lines_they_cover() {
         &["--lint", "url-literal=error"],
     );
     assert!(r.rc == 0 && r.out.trim() == "18", "rc={} {}", r.rc, r.err);
+    // a string's site is where it opens, not where a variable in it is
+    let r = run(
+        "allow/interpolated.nix",
+        false,
+        &["--lint", "path-copy=error"],
+    );
+    assert!(
+        r.rc == 0 && !r.err.contains("path-copy"),
+        "rc={} {}",
+        r.rc,
+        r.err
+    );
     let r = run(
         "allow/directive.nix",
         false,

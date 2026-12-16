@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use std::{fs, slice};
 
-const MAGIC: &[u8; 8] = b"IETS_IR4";
+const MAGIC: &[u8; 8] = b"IETS_IR5";
 
 /// Byte tags of an entry. The values are the format: changing one changes
 /// `MAGIC`.
@@ -557,10 +557,11 @@ impl Ser {
                 self.tag(IrTag::Const);
                 self.word(*w);
             }
-            Ir::Local { depth, idx } => {
+            Ir::Local { depth, idx, pos } => {
                 self.tag(IrTag::Local);
                 put_u32(&mut self.out, *depth);
                 put_u32(&mut self.out, *idx);
+                self.pos(*pos);
             }
             Ir::WithVar { sym, withs, pos } => {
                 self.tag(IrTag::WithVar);
@@ -1230,6 +1231,7 @@ impl<'a> De<'a, '_> {
             IrTag::Local => {
                 let depth = self.u32();
                 let idx = self.u32();
+                let pos = self.pos();
                 // the slot this names is read without a bounds check at
                 // evaluation time, so the frame it lands in decides it here
                 let slot = match self.frame_of(depth) {
@@ -1241,7 +1243,7 @@ impl<'a> De<'a, '_> {
                     None => None,
                 };
                 match slot {
-                    Some(idx) => Ir::Local { depth, idx },
+                    Some(idx) => Ir::Local { depth, idx, pos },
                     None => {
                         self.ok = false;
                         Ir::Const(Word::NULL)

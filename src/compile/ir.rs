@@ -13,9 +13,11 @@ pub enum Ir {
     /// Literal, or pre-resolved builtin.
     Const(Word),
     /// Lexically bound variable: walk `depth` envs up, take slot `idx`.
+    /// `pos` is where the variable, or the name an `inherit` takes, is.
     Local {
         depth: u32,
         idx: u32,
+        pos: Pos,
     },
     /// Variable lookup, with the global table as its fallback. A lazy global
     /// has an empty scope list. `withs` lists, innermost first, the depth of

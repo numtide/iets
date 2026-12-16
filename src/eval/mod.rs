@@ -1688,7 +1688,7 @@ impl Evaluator {
     /// Position of a claimed or unforced thunk, for the recursion error.
     pub fn thunk_pos(&self, w: Word) -> Pos {
         match w.thunk_kind() {
-            Kind::Thunk => ir_pos(w.as_thunk().ir()),
+            Kind::Thunk => error_pos(w.as_thunk().ir()),
             _ => Pos::NONE,
         }
     }
@@ -1719,7 +1719,7 @@ impl Evaluator {
     pub fn maybe_thunk(&mut self, env: &'static EnvObj, ir: IrRef) -> Word {
         match ir {
             Ir::Const(w) => *w,
-            Ir::Local { depth, idx } => {
+            Ir::Local { depth, idx, .. } => {
                 let w = env.local_slot(*depth, *idx).get();
                 // a slot of the env under construction (`let x = x;`): thunk it
                 // so forcing reports infinite recursion instead of reading EMPTY
@@ -1818,7 +1818,7 @@ impl Evaluator {
     fn peek(env: &'static EnvObj, ir: IrRef) -> Option<Word> {
         match ir {
             Ir::Const(w) => Some(*w),
-            Ir::Local { depth, idx } => Some(env.try_local_slot(*depth, *idx)?.get()),
+            Ir::Local { depth, idx, .. } => Some(env.try_local_slot(*depth, *idx)?.get()),
             _ => None,
         }
     }
@@ -2512,7 +2512,7 @@ impl Evaluator {
     fn eval_fast(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         match ir {
             Ir::Const(w) => return Ok(*w),
-            Ir::Local { depth, idx } => {
+            Ir::Local { depth, idx, .. } => {
                 let w = env.local_slot(*depth, *idx).get();
                 if !w.is_thunk() {
                     return Ok(w);
@@ -2574,7 +2574,7 @@ impl Evaluator {
 
     #[inline(never)]
     fn eval_k_local(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::Local { depth, idx } = ir);
+        node!(Ir::Local { depth, idx, .. } = ir);
         self.force_cell(env.local_slot(*depth, *idx))
     }
 
@@ -2777,8 +2777,8 @@ impl Evaluator {
             _ => false,
         };
         if empty
-            && matches!(cond, Ir::Local { depth, idx: 0 } if *depth == u32::from(inner.base == 0))
-            && matches!(then, Ir::Local { depth: 0, idx } if *idx == inner.base)
+            && matches!(cond, Ir::Local { depth, idx: 0, .. } if *depth == u32::from(inner.base == 0))
+            && matches!(then, Ir::Local { depth: 0, idx, .. } if *idx == inner.base)
         {
             self.conditional_set = Some((outer, *else_));
             Some(*else_)
@@ -3046,7 +3046,7 @@ impl Evaluator {
         match elem {
             AttrElemIr::Static(s) => Ok(*s),
             AttrElemIr::Dynamic(e) => {
-                let pos = ir_pos(e);
+                let pos = error_pos(e);
                 let v = self.eval(env, e)?;
                 self.force_sym(v, pos, "while evaluating an attribute name")
             }
@@ -3443,14 +3443,18 @@ impl Evaluator {
         };
         for part in rest {
             let v = self.eval(env, part)?;
-            let ppos = ir_pos(part);
-            let ppos = if ppos.is_none() { pos } else { ppos };
+            // only an error names where the part is: a sum that succeeds
+            // never looks
+            let ppos = || match error_pos(part) {
+                p if p.is_none() => pos,
+                p => p,
+            };
             match (float, v.view()) {
                 (false, Value::Int(i)) => match n.checked_add(i) {
                     Some(x) => n = x,
                     None => bail!(
                         ErrorKind::Eval,
-                        ppos,
+                        ppos(),
                         "integer overflow in adding {} + {}",
                         n,
                         i
@@ -3464,13 +3468,13 @@ impl Evaluator {
                 (true, Value::Float(f)) => nf += f,
                 (false, _) => bail!(
                     ErrorKind::Eval,
-                    ppos,
+                    ppos(),
                     "cannot add {} to an integer",
                     v.value_type().name()
                 ),
                 (true, _) => bail!(
                     ErrorKind::Eval,
-                    ppos,
+                    ppos(),
                     "cannot add {} to a float",
                     v.value_type().name()
                 ),
@@ -3780,7 +3784,9 @@ fn concat(env: &'static EnvObj, parts: &'static [IrRef], failed: u16) -> Detail 
     Detail::Concat { env, parts, failed }
 }
 
-/// Best-effort position of an IR node, for error messages.
+/// Best-effort position of an IR node. A variable has none here: the lints
+/// of a string's coercion are sited where the string starts, the line an
+/// `# iets: allow` covers. `error_pos` gives a variable its own.
 pub fn ir_pos(ir: &Ir) -> Pos {
     match ir {
         Ir::WithVar { pos, .. }
@@ -3812,6 +3818,16 @@ pub fn ir_pos(ir: &Ir) -> Pos {
         Ir::Select(s) | Ir::SelectCount(s) => s.pos,
         Ir::Let(l) => ir_pos(l.body),
         Ir::Const(_) | Ir::Local { .. } | Ir::HasAttr { .. } | Ir::List(_) => Pos::NONE,
+    }
+}
+
+/// The position an error raised at `ir` names: `ir_pos`, and a variable's
+/// own.
+pub fn error_pos(ir: &Ir) -> Pos {
+    match ir {
+        Ir::Local { pos, .. } => *pos,
+        Ir::Let(l) => error_pos(l.body),
+        ir => ir_pos(ir),
     }
 }
 

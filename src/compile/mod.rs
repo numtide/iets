@@ -314,7 +314,7 @@ impl<'a> Compiler<'a> {
                 Scope::Lexical { names, shares } => {
                     if let Some(&idx) = names.get(&sym) {
                         self.note_capture(n - 1 - d);
-                        return Ok(self.alloc(Ir::Local { depth, idx }));
+                        return Ok(self.alloc(Ir::Local { depth, idx, pos }));
                     }
                     if !shares {
                         depth += 1;
@@ -953,6 +953,7 @@ impl<'a> Compiler<'a> {
                     let subject = self.alloc(Ir::Local {
                         depth: 0,
                         idx: fi as u32,
+                        pos: bpos,
                     });
                     (self.inherit_from(subject, sym, bpos), BindScope::From)
                 }
@@ -1076,6 +1077,7 @@ impl<'a> Compiler<'a> {
                     let subject = self.alloc(Ir::Local {
                         depth: 0,
                         idx: at + (nbinds + fi) as u32,
+                        pos: bpos,
                     });
                     (self.inherit_from(subject, sym, bpos), BindScope::Own)
                 }

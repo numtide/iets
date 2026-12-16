@@ -20,7 +20,8 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, MAX_CALL_DEPTH, Pos};
 use crate::parallel::force::{
-    CellState, T_JOB, bail_requested, fanout_range, stack_exhausted, stack_low, take_cell,
+    CellState, T_JOB, bail_requested, fanout_range, resume_task, stack_exhausted, stack_low,
+    take_cell,
 };
 use crate::print::{json_escape, lexicographic_order, print_json};
 use crate::runtime::{self, Attr, AttrsObj, Ctx, Value, Word};
@@ -885,14 +886,19 @@ fn prefetch_child(
         CellState::Ready(v) => v,
         CellState::Unclaimed => match ev.force_cell(&attr.cell) {
             Ok(v) => v,
-            Err(e) if e.kind == ErrorKind::Cancelled => return Err(()),
+            Err(e) if e.kind == ErrorKind::Cancelled => return stop_unless_resumed(ev),
             Err(_) => return Ok(()),
         },
     };
     match prefetch_value(ev, v, h, d) {
-        Err(e) if e.kind == ErrorKind::Cancelled => Err(()),
+        Err(e) if e.kind == ErrorKind::Cancelled => stop_unless_resumed(ev),
         _ => Ok(()),
     }
+}
+
+/// A helper leaves a failing child to the demand path; its siblings go on.
+fn stop_unless_resumed(ev: &mut Evaluator) -> Result<(), ()> {
+    if resume_task(ev) { Ok(()) } else { Err(()) }
 }
 
 fn prefetch_value(ev: &mut Evaluator, v: Word, hash: u64, depth: u32) -> EvalResult<()> {
@@ -963,6 +969,7 @@ mod tests {
     use super::*;
     use crate::eval::EvalConfig;
     use crate::lint::{Config, Level, Scope};
+    use crate::parallel;
     use crate::sys::path_to_internal;
     use std::fs;
 
@@ -1077,6 +1084,27 @@ mod tests {
             assert_eq!(matches!(demanded, Node::Job(_)), src == job || src == named);
             assert_eq!(ev.lints.records().len(), before + warnings, "{src}");
         }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn a_failing_job_does_not_stop_the_prefetch_of_its_siblings() {
+        parallel::try_run(2, Evaluator::new(), |ev| {
+            let args = ev.empty_attrs();
+            configure(ev, Opts::default(), args, None);
+            let src = r#"{ pfFails = throw "saved"; pfAfter = builtins.length [ 0 ]; }"#;
+            let set = ev.eval_string(src, b"/").unwrap().as_attrs().unwrap();
+            let set = ev.arena.flat(set);
+            let attrs = set.attrs();
+            assert_eq!(ev.interner.name(attrs[0].sym), b"pfFails");
+            ev.par.is_main = false;
+            prefetch_range(ev, set, 0, 2);
+            ev.par.is_main = true;
+            assert!(!ev.par.cancelled);
+            let after = attrs[1].cell.get();
+            assert!(after.thunk_speculated(after.thunk_state_cell().get()));
+        })
+        .unwrap();
     }
 
     #[test]

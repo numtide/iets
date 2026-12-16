@@ -96,7 +96,8 @@ attribute, is never a hint: it is in `suggestions`.
 
 An evaluation error prints its message, its position with the source
 lines there, and its trace: the frames the error left on its way out,
-innermost first.
+innermost first. `docs/explanation/errors.md` says why it is built this
+way, and what it costs.
 
 ```text
 $ iets eval default.nix

@@ -74,6 +74,9 @@ rustls-native-certs = "0.8"
 webpki-roots = "1"
 mimalloc = "0.1"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
+# WebAssembly runtime for builtins.wasm in src/builtins/wasm/.
+wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "cache", "std", "pooling-allocator"] }
+minicbor = { version = "2", default-features = false, features = ["alloc", "half"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
@@ -113,6 +116,7 @@ rstest = { version = "0.28.0", default-features = false }
 # hegeltest's engine does not build for WASI
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 hegeltest = "0.54.2"
+wat = "1"
 
 [lints.rust]
 # cargo fuzz builds with `--cfg fuzzing` (src/sys/mod.rs, `elapsed`)

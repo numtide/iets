@@ -43,7 +43,7 @@ prints cover every worker.
 | `IETS_PROFILE` | | `eval` or `alloc` | | Collects a sampled flame graph of the evaluation: `eval` weighs a sample by the time it stood for, `alloc` by the arena bytes since the sample before it. Any other word is an error. A profile is read per fiber, so it pins the run to one worker and refuses an explicit `--workers` or `workers` that is not 1 (`docs/reference/profile.md`). |
 | `IETS_PROFILE_TO` | | path | `-` | Where the folded lines go. `-` is stderr, any other path is written. It acts only with `IETS_PROFILE`. |
 | `IETS_PROFILE_HZ` | | number | 99 | Samples a second the tick thread asks for. |
-| `IETS_CACHE` | `cache` | Boolean | on | The tracing cache and the IR cache. Same as `--no-cache`. |
+| `IETS_CACHE` | `cache` | Boolean | on | The tracing cache, the IR cache and the `builtins.wasm` memo on disk. Same as `--no-cache`. |
 | `IETS_CACHE_DIR` | `cache-dir` | path | `$XDG_CACHE_HOME/iets` | Cache root. The stores live in its `trace/`, `ir/` and `inputs/` subdirectories, so the directory you name is never itself a removal target. A store subdirectory that already exists, holds something, and is not iets's is refused with an error, not wiped. `--cache-dir DIR` overrides it. |
 | `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE` | | path | unset | CA bundle for the fetcher and `grpc://`. The first one set wins, even when empty, as in Nix. An unreadable file, or one with no certificate, is an error. Unset: the platform store, else the Mozilla roots compiled into iets. |
 | `IETS_IR_STATS` | | set = on | off | Report IR-cache activity on stderr. `load` reads a cached file, `store` publishes an entry, and `compile` means this compilation did not publish an entry. |

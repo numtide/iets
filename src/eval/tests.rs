@@ -209,6 +209,9 @@ fn scoping() {
     assert_eq!(eval_str("with { x = 2; }; with { x = 3; }; x"), "3");
     assert_eq!(eval_str("with { map = 1; }; map"), "<PRIMOP>");
     assert_eq!(eval_str("with { true = 1; }; true"), "true");
+    // `builtins.wasm` alone, as `with ocamlPackages; [ wasm ]` in nixpkgs needs
+    assert_eq!(eval_str("with { wasm = 1; }; wasm"), "1");
+    assert_eq!(eval_str("builtins ? wasm"), "true");
     assert_eq!(
         eval_str("let f = { a, b ? a + 1, ... } @ args: a + b + args.c; in f { a = 1; c = 10; }"),
         "13"

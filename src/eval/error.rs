@@ -109,6 +109,11 @@ pub enum Frame {
         pos: Pos,
         index: u32,
     },
+    /// The command's own input: `'FILE'`, `the expression`, with its
+    /// `-A` path. The outermost frame of a command's error.
+    Entry {
+        what: Box<str>,
+    },
 }
 
 // a frame is pushed once per unwound call: keep it within half a cache line
@@ -146,6 +151,7 @@ impl fmt::Debug for Frame {
                 .field("pos", pos)
                 .field("index", index)
                 .finish(),
+            Frame::Entry { what } => f.debug_struct("Entry").field("what", what).finish(),
         }
     }
 }

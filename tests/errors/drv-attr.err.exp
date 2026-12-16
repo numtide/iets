@@ -11,3 +11,4 @@ error: cannot coerce a set to a string: { }
    4 while evaluating the attribute 'drvPath'
        at «derivation-internal»:50:7
    5 while calling the 'importRaw' builtin
+   6 while evaluating 'errors/drv-attr.nix'

@@ -10,3 +10,4 @@ error: stack overflow; max-call-depth exceeded
        at ./errors/overflow.nix:1:26
        defined at ./errors/overflow.nix:1:9
    3 while calling the 'importRaw' builtin
+   4 while evaluating 'errors/overflow.nix'

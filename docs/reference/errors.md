@@ -106,6 +106,7 @@ error: attribute 'abd' missing
    2 while calling 'f'
        at ./default.nix:5:1
        defined at ./lib.nix:1:5
+   3 while evaluating './default.nix'
 ```
 
 - The first line is `error: MESSAGE`, and each position follows `at `, as
@@ -117,6 +118,18 @@ error: attribute 'abd' missing
   indented to the message.
 - A block of up to 8 frames that repeats is shown once, followed by
   `(previous N frames repeated K more times)`.
+- The last frame names what the command evaluated: `'FILE'` or `the
+  expression`, and its `-A` path. A trace with nothing else is left out.
+
+A trace of more than 12 lines, a repeated block counted once, is cut. It
+keeps the 3 frames nearest the error, every context the program added
+(`builtins.addErrorContext`, a builtin's own context), every frame with a
+position in the project, and the last frame, and ends with
+`N frames not shown; --show-trace shows them`. A file is in the project
+when it lies in a lint root (`docs/reference/lints.md`, "Scope") or below
+the project root above the entry's directory
+(`docs/reference/settings.md`, "The project file"). With `--show-trace`,
+or the setting `show-trace = true`, the text shows every frame.
 
 Every other error keeps Nix's layout: `error: MESSAGE`, then
 `       at FILE:LINE:COL` when it has a position.
@@ -179,7 +192,7 @@ The record at the top of this page is one.
 | `start`, `end` | the place in the file as byte offsets from 0; `end` is the offset after the last byte (iets only, only when known) |
 | `replacement` | the text that replaces the bytes `start` to `end - 1` (iets only, only when the record has an edit) |
 | `sid` | the session: one id for every record of one run (iets only) |
-| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`), or `repeat` for the line that counts the repeats of the frames before it; `in_project` says a position of the frame is in the project; `defined` is where a called lambda is |
+| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, or `entry` for what the command evaluated), or `repeat` for the line that counts the repeats of the frames before it; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is |
 
 A lint warning is a level-1 record with code `lint`. Its `raw_msg` starts
 with `[NAME]`. A failed build is a record with code `build-failed` or

@@ -644,9 +644,11 @@ these:
   stdout and the exit code stay Nix's. `docs/reference/divergences.md`,
   **Flags and settings with no effect**, has the table and says what iets
   does with a flake's `nixConfig`: nothing.
-- `--show-trace` only adds the trace to the `--log-format internal-json`
-  error records (`docs/reference/errors.md`). iets always prints the full
-  trace it has.
+- Without `--show-trace`, the text of an error with a long trace shows the
+  frames nearest the error, the contexts the program added, the frames in
+  the project and the command's input. With it, the text shows every frame,
+  and the `--log-format internal-json` error records carry the trace
+  (`docs/reference/errors.md`). Nix cuts a long trace by count.
 - `--no-out-link` (`nix build --no-link`) makes no symlink, but iets keeps a
   GC root in its roots store. `build-gc-root = false` gives you Nix's
   behavior (`docs/reference/divergences.md`, "GC roots the shells and the

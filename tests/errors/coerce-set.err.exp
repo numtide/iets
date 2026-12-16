@@ -5,3 +5,4 @@ error: cannot coerce a set to a string: { a = 1; }
    1 while evaluating a path segment
        at ./errors/coerce-set.nix:1:5
    2 while calling the 'importRaw' builtin
+   3 while evaluating 'errors/coerce-set.nix'

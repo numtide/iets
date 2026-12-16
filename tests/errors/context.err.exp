@@ -67,4 +67,5 @@ error: kaboom
   32 while calling 'countDown'
        at ./errors/context.nix:9:1
        defined at ./errors/context.nix:3:5
-  33 while calling the 'importRaw' builtin
+  33 while evaluating 'errors/context.nix'
+  1 frame not shown; --show-trace shows it

@@ -3,3 +3,4 @@ error: assertion failed
 
   trace, innermost first
    1 while calling the 'importRaw' builtin
+   2 while evaluating 'errors/assert-eq.nix'

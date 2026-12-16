@@ -10,13 +10,17 @@ fn lint_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lint")
 }
 
+/// The fixture's file as the command is given it: a native path, which
+/// an error's entry frame repeats as given.
+fn input(name: &str) -> String {
+    lint_dir().join(format!("{name}.nix")).display().to_string()
+}
+
 /// The fixture's own `--lint` and `--impure` flags, then `extra`.
 fn args(name: &str, extra: Option<(&str, Level)>) -> EvalArgs {
     let dir = lint_dir();
     let mut a = EvalArgs::new();
-    a.input = Some(Input::File(
-        dir.join(format!("{name}.nix")).display().to_string(),
-    ));
+    a.input = Some(Input::File(input(name)));
     a.strict = true;
     a.no_tracing_cache = true;
     a.no_ir_cache = true;
@@ -67,7 +71,14 @@ fn check(name: &str) -> Option<String> {
     }
     let exp = fs::read_to_string(dir.join(format!("{name}.warn.exp"))).unwrap_or_default();
     let pwd = String::from_utf8_lossy(&sys::path_to_internal(&dir)).into_owned();
-    let exp = exp.replace("/pwd/lint", &pwd);
+    // an entry frame names the input as given, native on Windows; every
+    // other position is in the evaluator's form
+    let exp = exp
+        .replace(
+            &format!("while evaluating '/pwd/lint/{name}.nix'"),
+            &format!("while evaluating '{}'", input(name)),
+        )
+        .replace("/pwd/lint", &pwd);
     if warn.trim_end() != exp.trim_end() {
         return Some(format!("stderr differs from {name}.warn.exp:\n{warn}"));
     }

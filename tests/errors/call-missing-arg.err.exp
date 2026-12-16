@@ -5,3 +5,4 @@ error: function 'anonymous lambda' called without required argument 'b'
    1 from call site
        at ./errors/call-missing-arg.nix:1:2
    2 while calling the 'importRaw' builtin
+   3 while evaluating 'errors/call-missing-arg.nix'

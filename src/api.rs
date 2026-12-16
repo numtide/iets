@@ -22,7 +22,7 @@ pub mod watch;
 
 use crate::compile::cache::IrCache;
 use crate::env::Env;
-use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, Pos, search_path};
+use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, Frame, Pos, search_path};
 use crate::flake::{eval_flake_value, parse_flake_ref, select_output};
 use crate::lint::{self, Level, Scope};
 use crate::provenance::{describe_pos, rewrite_msg};
@@ -314,8 +314,9 @@ pub fn evaluate_with(
     a: EvalArgs,
     loaded: &mut Loaded,
 ) -> Result<Word, Box<Error>> {
-    let (root, args) = input_and_args(ev, &a, loaded)?;
-    select(ev, root, a.attr.as_deref(), args, !a.args.is_empty())
+    input_and_args(ev, &a, loaded)
+        .and_then(|(root, args)| select(ev, root, a.attr.as_deref(), args, !a.args.is_empty()))
+        .map_err(|e| entered(e, &a))
 }
 
 /// Visit each selected value in order, applying explicit auto arguments to
@@ -325,23 +326,50 @@ pub fn evaluate_each(
     a: &EvalArgs,
     mut each: impl FnMut(&mut Evaluator, Word) -> Result<(), Box<Error>>,
 ) -> Result<(), Box<Error>> {
-    let (root, args) = input_and_args(ev, a, &mut Loaded::default())?;
-    let mut emit = |path: &str| {
-        let v = installable::find_along_attr_path(ev, root, path, args)?;
-        let v = if a.args.is_empty() {
-            v
-        } else {
-            ev.auto_call(v, args)?
+    let mut all = || {
+        let (root, args) = input_and_args(ev, a, &mut Loaded::default())?;
+        let mut emit = |path: &str| {
+            let v = installable::find_along_attr_path(ev, root, path, args)?;
+            let v = if a.args.is_empty() {
+                v
+            } else {
+                ev.auto_call(v, args)?
+            };
+            each(ev, v)
         };
-        each(ev, v)
+        if a.attrs.is_empty() {
+            return emit(a.attr.as_deref().unwrap_or(""));
+        }
+        for attr in &a.attrs {
+            emit(attr)?;
+        }
+        Ok(())
     };
-    if a.attrs.is_empty() {
-        return emit(a.attr.as_deref().unwrap_or(""));
+    all().map_err(|e| entered(e, a))
+}
+
+/// What a command evaluates, as its activity and the last frame of its
+/// error name it: `'FILE'` or `the expression`, then ` -A ATTR`.
+pub fn describe_input(a: &EvalArgs) -> String {
+    let what = match &a.input {
+        Some(Input::Flake(f) | Input::File(f)) => format!("'{f}'"),
+        Some(Input::Expr(_)) => "the expression".into(),
+        None => String::new(),
+    };
+    match &a.attr {
+        Some(p) => format!("{what} -A {p}"),
+        None => what,
     }
-    for attr in &a.attrs {
-        emit(attr)?;
+}
+
+/// `e` with the command's input as its outermost frame.
+#[cold]
+fn entered(mut e: Box<Error>, a: &EvalArgs) -> Box<Error> {
+    if a.input.is_some() {
+        let what = describe_input(a).into_boxed_str();
+        e.push(Frame::Entry { what });
     }
-    Ok(())
+    e
 }
 
 fn select(

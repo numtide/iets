@@ -291,10 +291,14 @@ pub fn json() -> bool {
     cur().log.json.load(Ordering::Relaxed)
 }
 
-/// `--show-trace`: the text always has the trace; a record carries it only
-/// then, as in Nix.
+/// `--show-trace`: the text shows every frame of the trace, and a record
+/// carries the trace only then, as in Nix.
 pub fn set_show_trace() {
     cur().log.show_trace.store(true, Ordering::Relaxed);
+}
+
+pub fn show_trace() -> bool {
+    cur().log.show_trace.load(Ordering::Relaxed)
 }
 
 /// This process answers to one of Nix's names (`cli::classic::dispatch`).
@@ -670,8 +674,8 @@ pub struct TraceLine {
     /// Where the lambda of a call is.
     pub defined: Option<String>,
     /// What the frame was doing: `context`, `call`, `call-site`, `builtin`,
-    /// `attr` or `list`; or `repeat`, a marker that the frames before it
-    /// repeat.
+    /// `attr`, `list` or `entry` (the command's input); or `repeat`, a
+    /// marker that the frames before it repeat.
     pub kind: &'static str,
     /// One of its positions is in the project the command evaluated.
     pub in_project: bool,
@@ -713,6 +717,8 @@ pub struct Report {
     /// The working directory, for an evaluation error: its text names a
     /// file below it as `./rest`. `None` keeps Nix's layout.
     pub cwd: Option<String>,
+    /// Frames left out of `trace`, which `--show-trace` shows.
+    pub hidden: usize,
 }
 
 impl Report {
@@ -726,6 +732,7 @@ impl Report {
             hint: None,
             site: None,
             cwd: None,
+            hidden: 0,
         }
     }
 
@@ -761,6 +768,13 @@ impl Report {
                 }
                 if let Some(d) = &t.defined {
                     let _ = write!(s, "\n       defined at {}", short(d));
+                }
+            }
+            match self.hidden {
+                0 => {}
+                1 => s.push_str("\n  1 frame not shown; --show-trace shows it"),
+                n => {
+                    let _ = write!(s, "\n  {n} frames not shown; --show-trace shows them");
                 }
             }
         }

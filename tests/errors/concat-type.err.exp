@@ -6,3 +6,4 @@ error: cannot coerce an integer to a string: 1
        at ./errors/concat-type.nix:1:41
    2 while evaluating the attribute 'open'
        at ./errors/concat-type.nix:1:34
+   3 while evaluating 'errors/concat-type.nix'

@@ -4,12 +4,19 @@
 use super::{Error, Evaluator, Frame, Pos};
 use crate::compile::ir::AttrElemIr;
 use crate::log::{self, TraceLine};
+use crate::syntax::symbol::FxHashMap;
 use crate::sys;
 use std::{env, ptr};
 
 /// The longest block of frames a repeat may span: a recursion through a
 /// few functions repeats its frames in blocks of a few.
 const MAX_PERIOD: usize = 8;
+
+/// A trace of at most this many lines, repeats counted once, is shown whole.
+const SHORT_TRACE: usize = 12;
+
+/// The frames nearest the error, which a longer trace always shows.
+const NEAREST: usize = 3;
 
 /// One line of a trace whose repeats are shown once.
 enum Step<'a> {
@@ -33,20 +40,48 @@ impl Evaluator {
         rewrite: &dyn Fn(&str) -> String,
     ) -> log::Report {
         let at = |p: Pos| (!p.is_none()).then(|| at(p));
-        let trace = collapse(&e.trace)
-            .into_iter()
+        let steps = collapse(&e.trace);
+        let project = self.project_dir();
+        let mut memo = FxHashMap::default();
+        let mut in_project = |p: Pos| match self.file_of(p) {
+            Some((f, _)) => *(memo.entry(f.base))
+                .or_insert_with(|| self.in_project(&f.path, project.as_deref())),
+            None => false,
+        };
+        let mine: Vec<bool> = (steps.iter())
             .map(|s| match s {
-                Step::Frame(f) => self.trace_line(f, &at, rewrite),
-                Step::Repeat { period, times } => {
-                    TraceLine::new("repeat", repeated(period, times), None)
-                }
+                Step::Frame(f) => positions(f).into_iter().any(&mut in_project),
+                Step::Repeat { .. } => false,
             })
             .collect();
+        let show = shown(&steps, &mine, log::show_trace());
+        let mut hidden = 0;
+        let mut trace = Vec::with_capacity(steps.len());
+        for ((s, mine), show) in steps.iter().zip(mine).zip(show) {
+            match (s, show) {
+                (Step::Frame(_), false) => hidden += 1,
+                (Step::Repeat { period, times }, false) => hidden += period * times,
+                (Step::Frame(f), true) => trace.push(TraceLine {
+                    in_project: mine,
+                    ..self.trace_line(f, &at, rewrite)
+                }),
+                (Step::Repeat { period, times }, true) => {
+                    trace.push(TraceLine::new("repeat", repeated(*period, *times), None))
+                }
+            }
+        }
+        // the command's own input alone says nothing the command line did not
+        if let [t] = &trace[..]
+            && t.kind == "entry"
+        {
+            trace.clear();
+        }
         log::Report {
             pos: at(e.pos),
             trace,
             hint: e.hint.clone(),
             cwd: cwd(),
+            hidden,
             ..log::Report::new(e.kind.code(), msg)
         }
     }
@@ -95,6 +130,9 @@ impl Evaluator {
                 format!("while evaluating list element at index {index}"),
                 at(*pos),
             ),
+            Frame::Entry { what } => {
+                TraceLine::new("entry", format!("while evaluating {what}"), None)
+            }
         }
     }
 
@@ -174,8 +212,46 @@ fn same(a: &Frame, b: &Frame) -> bool {
         (Frame::ListIndex { pos, index }, Frame::ListIndex { pos: p, index: i }) => {
             pos == p && index == i
         }
+        (Frame::Entry { what }, Frame::Entry { what: w }) => what == w,
         _ => false,
     }
+}
+
+/// Where a frame is: a call is where it was made and where its lambda is.
+fn positions(f: &Frame) -> [Pos; 2] {
+    match f {
+        Frame::Call { lam, site, .. } => [*site, *lam],
+        Frame::Text { pos, .. }
+        | Frame::Attr { pos, .. }
+        | Frame::AttrPath { pos, .. }
+        | Frame::ListIndex { pos, .. } => [*pos, Pos::NONE],
+        Frame::CallSite { site } | Frame::Builtin { site, .. } => [*site, Pos::NONE],
+        Frame::Entry { .. } => [Pos::NONE; 2],
+    }
+}
+
+/// Which steps a report shows. A short trace, or any with `all`, shows every
+/// one. A longer trace shows the contexts a program gave, the command's
+/// input, the `NEAREST` frames, the frames in the project (`mine`), and
+/// the repeat counts of shown frames.
+fn shown(steps: &[Step], mine: &[bool], all: bool) -> Vec<bool> {
+    if all || steps.len() <= SHORT_TRACE {
+        return vec![true; steps.len()];
+    }
+    let mut show = Vec::with_capacity(steps.len());
+    let mut frames = 0;
+    for (i, s) in steps.iter().enumerate() {
+        let keep = match s {
+            Step::Frame(f) => {
+                frames += 1;
+                let context = matches!(f, Frame::Text { .. } | Frame::Entry { .. });
+                context || frames <= NEAREST || mine[i]
+            }
+            Step::Repeat { period, .. } => show[i - period..].iter().any(|s| *s),
+        };
+        show.push(keep);
+    }
+    show
 }
 
 fn repeated(period: usize, times: usize) -> String {

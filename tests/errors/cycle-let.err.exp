@@ -2,3 +2,4 @@ error: infinite recursion encountered
 
   trace, innermost first
    1 while calling the 'importRaw' builtin
+   2 while evaluating 'errors/cycle-let.nix'

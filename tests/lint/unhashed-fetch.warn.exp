@@ -7,3 +7,4 @@ error: unable to download 'file:///var/empty/x.tar.gz': no cache directory to ho
    1 while calling the 'fetchTarball' builtin
        at ./tests/lint/unhashed-fetch.nix:1:1
    2 while calling the 'importRaw' builtin
+   3 while evaluating '/pwd/lint/unhashed-fetch.nix'

@@ -3,3 +3,4 @@ error: attribute 'opensshh' missing
 
   trace, innermost first
    1 while calling the 'importRaw' builtin
+   2 while evaluating 'errors/missing-attr-path.nix'

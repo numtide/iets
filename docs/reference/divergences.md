@@ -843,7 +843,7 @@ Class 1 covers these flags:
 | `--no-gc-warning` on `nix-build`, `nix-shell` | Only `nix-instantiate` prints that warning. `nix-instantiate` implements the flag. |
 | `--no-location` | It changes `--xml` output only, and `--xml` falls back. |
 | `--experimental-features`, `--extra-experimental-features` | The features that iets has are always on (see "Experimental-feature builtins"). A feature that iets does not have falls back in classic mode, and gives an `ignored-setting` warning in iets's own commands (`docs/reference/classic.md`). |
-| `--show-trace`, `--log-format bar` | iets always prints the full trace, and renders builds its own way; `docs/reference/classic.md` lists both. |
+| `--log-format bar` | iets renders builds its own way; `docs/reference/classic.md` lists it. |
 
 These flags are not ignored:
 
@@ -939,9 +939,15 @@ follow Nix: `nix build` and `nix-build` always bring the outputs back
 
 ## Error text on stderr
 
-iets's error messages usually give Nix's first line and a position, but less
-around them. Nix prints the source lines at the position with a caret, and
-for a missing attribute it suggests the closest name. iets prints neither:
+iets's error text has Nix's first line, `error: MESSAGE`, and puts each
+position after `at `, but lays out the rest its own way
+(`docs/reference/errors.md`). A file below the working directory is
+`./PATH`, the trace is numbered, and a repeating block of frames is shown
+once. A long trace keeps the frames nearest the error, the contexts the
+program added, the frames in the project and the command's input. Nix
+cuts a long trace by count. Nix prints the source lines at the position
+with a caret, and for a missing attribute it suggests the closest name.
+iets prints neither:
 
 ```
 $ nix-instantiate --eval -E '{abc=1;}.abd'
@@ -953,11 +959,11 @@ error: attribute 'abd' missing
 
 $ iets eval -E '{abc=1;}.abd'
 error: attribute 'abd' missing
-       at «string»:1:1
+  at «string»:1:1
 ```
 
-The trace lines (`… while calling …`) can differ in number, order and wording.
-stdout and the exit code are the same.
+The trace can differ from Nix's in number, order and wording. stdout and
+the exit code are the same.
 
 ## Errors, exit codes and `--log-format internal-json`
 

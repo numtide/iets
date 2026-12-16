@@ -1004,6 +1004,29 @@ impl Evaluator {
         }
     }
 
+    /// The project the command evaluated: the root `project::find` gives
+    /// at or above the first lint root, the entry's directory.
+    pub fn project_dir(&self) -> Option<Vec<u8>> {
+        let first = self.lint_config().roots.first()?;
+        let root = project::find(&sys::path_from_internal(first))?;
+        Some(sys::path_to_internal(&root))
+    }
+
+    /// Whether the file `path` is the user's: under a lint root through the
+    /// store copies (`Where::Root`), or below `project`, the command's
+    /// `project_dir`.
+    pub fn in_project(&self, path: &[u8], project: Option<&[u8]>) -> bool {
+        if self.where_of_path(path) == Where::Root {
+            return true;
+        }
+        match project {
+            Some(dir) if !path.starts_with("\u{ab}".as_bytes()) => {
+                under(&self.local_path(path, |_| {}), dir)
+            }
+            _ => false,
+        }
+    }
+
     /// The lint configuration the file `path` is compiled under.
     pub fn config_for_file(&self, path: &[u8]) -> Config {
         self.lint_config().for_where(self.compile_where(path))

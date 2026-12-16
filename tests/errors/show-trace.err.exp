@@ -38,3 +38,4 @@ error: bottom
        at ./errors/show-trace.nix:1:2
        defined at /errlib/deep.nix:10:8
   13 while calling the 'importRaw' builtin
+  14 while evaluating 'errors/show-trace.nix'

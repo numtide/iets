@@ -51,7 +51,7 @@ common:
   --no-cache            do not use either of them
   --cache-dir DIR       keep the three cache stores in DIR
   --log-format F        internal-json: stderr as Nix JSON records
-  --show-trace          put the trace in the JSON error records too
+  --show-trace          the whole trace, in the text and the JSON records
 
 see: 'iets help commands' for every flag, 'iets help errors'
   for the codes and the records.
@@ -120,7 +120,7 @@ before an argument of the program that starts with a dash.
   --impure, --pure-eval  turn pure evaluation off or on
   --option NAME VALUE   set a Nix setting
   --log-format F        internal-json: stderr as Nix JSON records
-  --show-trace          put the trace in the JSON error records too
+  --show-trace          the whole trace, in the text and the JSON records
 ";
 
 const SEARCH: &str = "\
@@ -144,7 +144,7 @@ REGEX ('iets help commands'). INSTALLABLE is a flake reference, a path or
   --no-cache            do not use either of them
   --cache-dir DIR       keep the index in DIR
   --log-format F        internal-json: stderr as Nix JSON records
-  --show-trace          put the trace in the JSON error records too
+  --show-trace          the whole trace, in the text and the JSON records
 ";
 
 const DIFF: &str = "\

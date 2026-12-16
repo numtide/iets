@@ -4,7 +4,9 @@
 //! instead of comparing.
 //!
 //! `-I errlib=DIR` names a directory outside the repository holding
-//! `deep.nix`, so its frames are not the user's.
+//! `deep.nix`, so its frames are not the user's. Its trace is long: a
+//! recursion, whose frames repeat, under a chain of calls, whose frames
+//! do not.
 
 mod hermetic;
 
@@ -14,7 +16,19 @@ use rstest::rstest;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-const DEEP: &str = r#"let go = n: if n == 0 then throw "bottom" else { v = go (n - 1); }.v; in go"#;
+const DEEP: &str = r#"let
+  go = n: if n == 0 then throw "bottom" else { v = go (n - 1); }.v;
+  f1 = n: go n;
+  f2 = n: f1 n;
+  f3 = n: f2 n;
+  f4 = n: f3 n;
+  f5 = n: f4 n;
+  f6 = n: f5 n;
+  f7 = n: f6 n;
+  f8 = n: f7 n;
+in
+f8
+"#;
 
 fn tests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")

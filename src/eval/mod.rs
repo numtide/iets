@@ -471,6 +471,9 @@ pub struct Known {
     /// A realised output read from the outputs cache. Not an origin: the
     /// builder has it, so no upload ships it.
     pub pulled: Option<Arc<Pulled>>,
+    /// The reference the tree was fetched from (`source::shown_ref`), for
+    /// the sources an error names.
+    pub from: Option<Arc<str>>,
 }
 
 impl SharedMap<StorePath, Known> {
@@ -535,6 +538,15 @@ impl SharedMap<StorePath, Known> {
         let (base, rest) = split_store_path(path)?;
         let sp = StorePath::from_base_name(from_utf8(base).ok()?).ok()?;
         Some((path.len() - rest.len(), self.get(&sp)?))
+    }
+
+    /// Records where `p` was fetched from, when its entry has no record
+    /// yet. It adds no entry: an entry makes a path readable under
+    /// pure-eval.
+    pub fn set_from(&self, p: &StorePath, from: String) {
+        if let Some(k) = self.lock().get_mut(p) {
+            k.from.get_or_insert_with(|| from.into());
+        }
     }
 
     /// The root is named before any input is fetched and keeps its name.

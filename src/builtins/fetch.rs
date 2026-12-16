@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::builtins::{fetch_git, paths, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::fetch::http;
 use crate::flake::{self, flakeref};
 use crate::lint::purity::{self, tree_level};
 use crate::lint::{Level, LintId};
@@ -327,6 +328,7 @@ pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> Eva
     }
     if sha256.is_none() {
         let sp = source::fetch_tarball_unhashed(ev, &url, &name, pos)?;
+        ev.known.set_from(&sp, http::shown(&url));
         return Ok(paths::store_path_string(ev, &sp));
     }
     source::check_uri(ev, &url, pos)?;
@@ -451,6 +453,7 @@ pub fn fetchurl_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResu
         None => None,
     };
     let sp = source::fetch_file(ev, &a.url, &name, expected, pos)?;
+    ev.known.set_from(&sp, http::shown(&a.url));
     Ok(paths::store_path_string(ev, &sp))
 }
 

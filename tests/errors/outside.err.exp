@@ -1,6 +1,6 @@
 error: bottom
 
-  at /errlib/deep.nix:2:26
+  at <errlib>/deep.nix:2:26
      1 │ let
      2 │   go = n: if n == 0 then throw "bottom" else { v = go (n - 1); }.v;
        │                          ^
@@ -8,17 +8,20 @@ error: bottom
 
   trace, innermost first
    1 while calling the 'throw' builtin
-       at /errlib/deep.nix:2:26
+       at <errlib>/deep.nix:2:26
    2 while calling 'go'
-       at /errlib/deep.nix:2:52
-       defined at /errlib/deep.nix:2:8
+       at <errlib>/deep.nix:2:52
+       defined at <errlib>/deep.nix:2:8
    3 while evaluating the attribute 'v'
-       at /errlib/deep.nix:2:48
+       at <errlib>/deep.nix:2:48
      (previous 2 frames repeated 29 more times)
    4 while calling 'f8'
        at ./errors/outside.nix:1:2
-       defined at /errlib/deep.nix:10:8
+       defined at <errlib>/deep.nix:10:8
      1 │ (import <errlib/deep.nix>) 30
        │  ^
    5 while evaluating 'errors/outside.nix'
-  9 frames not shown; --show-trace shows them
+  9 frames not shown (<errlib>); --show-trace shows them
+
+  sources
+    <errlib>  evaluated as /errlib

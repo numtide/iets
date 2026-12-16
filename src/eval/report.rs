@@ -4,11 +4,40 @@
 use super::{Error, ErrorKind, Evaluator, FileInfo, Frame, Pos};
 use crate::compile::ir::AttrElemIr;
 use crate::log::{self, TraceLine};
+use crate::provenance;
+use crate::store::source::Src;
 use crate::syntax::ast::{Expr, Span};
 use crate::syntax::symbol::{FxHashMap, FxHashSet};
 use crate::sys;
 use std::rc::Rc;
 use std::{env, ptr};
+
+/// The trees a report's positions name by another path than the one the
+/// evaluator read: each name the text gives, with the tree read, once, in
+/// the order they come.
+#[derive(Default)]
+struct Trees(Vec<(String, String)>);
+
+impl Trees {
+    /// The tree of a position the text names `shown`, and the evaluator
+    /// read as `read`: what they differ in before their longest common
+    /// tail that starts at a `/`.
+    fn add(&mut self, shown: &str, read: &str) {
+        let tail = (shown.bytes().rev())
+            .zip(read.bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let from = shown.len() - tail;
+        let Some(slash) = shown.as_bytes()[from..].iter().position(|b| *b == b'/') else {
+            return;
+        };
+        let tail = shown.len() - from - slash;
+        let (label, tree) = (&shown[..shown.len() - tail], &read[..read.len() - tail]);
+        if !self.0.iter().any(|(l, _)| l == label) {
+            self.0.push((label.to_string(), tree.to_string()));
+        }
+    }
+}
 
 /// The longest block of frames a repeat may span: a recursion through a
 /// few functions repeats its frames in blocks of a few.
@@ -161,6 +190,13 @@ impl Evaluator {
         rich: bool,
     ) -> log::Report {
         let at = |p: Pos| (!p.is_none()).then(|| at(p));
+        // a position by the path the evaluator read, when the text names
+        // the file by another one
+        let evaluated = |p: Pos| {
+            let shown = at(p)?;
+            let read = self.describe_pos(p);
+            (read != shown).then_some((shown, read))
+        };
         let all = log::show_trace();
         let mut cx = Cx::new(self);
         let steps = collapse(&e.trace);
@@ -175,11 +211,22 @@ impl Evaluator {
         let shown_at = rich
             .then(|| cx.excerpt(e.pos, true, self.error_span(e)))
             .flatten();
+        let read = evaluated(e.pos);
+        let mut trees = Trees::default();
+        if let Some((shown, r)) = &read {
+            trees.add(shown, r);
+        }
         let mut hidden = 0;
+        let mut hidden_in = Trees::default();
         let mut trace = Vec::with_capacity(steps.len());
         for ((s, mine), show) in steps.iter().zip(mine).zip(show) {
             match (s, show) {
-                (Step::Frame(_), false) => hidden += 1,
+                (Step::Frame(f), false) => {
+                    hidden += 1;
+                    for (shown, read) in positions(f).into_iter().filter_map(evaluated) {
+                        hidden_in.add(&shown, &read);
+                    }
+                }
                 (Step::Repeat { period, times }, false) => hidden += period * times,
                 (Step::Frame(f), true) => {
                     let p = primary(f);
@@ -187,9 +234,17 @@ impl Evaluator {
                         .then(|| cx.excerpt(p, false, None))
                         .flatten()
                         .map(|(x, _)| x);
+                    let mut read = None;
+                    for q in positions(f) {
+                        if let Some((shown, r)) = evaluated(q) {
+                            trees.add(&shown, &r);
+                            read = read.or((q == p).then_some(r));
+                        }
+                    }
                     trace.push(TraceLine {
                         in_project: mine,
                         excerpt,
+                        evaluated: read,
                         ..self.trace_line(f, &at, rewrite)
                     })
                 }
@@ -215,15 +270,38 @@ impl Evaluator {
             }
             None => (None, None),
         };
+        let sources = match rich && provenance::enabled() {
+            true => trees.0.into_iter().map(|t| self.source_line(t)).collect(),
+            false => Vec::new(),
+        };
         log::Report {
             pos: at(e.pos),
+            evaluated: read.map(|(_, r)| r),
             trace,
             hint: e.hint.clone(),
             cwd: cwd(),
             hidden,
+            hidden_in: hidden_in.0.into_iter().map(|(label, _)| label).collect(),
             excerpt,
             site,
+            sources,
             ..log::Report::new(e.kind.code(), msg)
+        }
+    }
+
+    /// The legend line of a tree: where it was fetched from, and whether
+    /// the input store holds it.
+    fn source_line(&self, (label, evaluated): (String, String)) -> log::SourceLine {
+        let known = self.known.under(evaluated.as_bytes()).map(|(_, k)| k);
+        let held = known
+            .as_ref()
+            .and_then(|k| k.origin.as_ref())
+            .is_some_and(|o| matches!(o.at.src, Src::Spool { .. }));
+        log::SourceLine {
+            remote: known.and_then(|k| k.from).map(|r| r.to_string()),
+            label,
+            evaluated,
+            held,
         }
     }
 

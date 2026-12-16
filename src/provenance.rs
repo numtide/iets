@@ -136,6 +136,8 @@ impl SourceMap {
     }
 
     /// The trees this evaluation copied, plus the `source-map` setting.
+    /// A locked input is labeled with its lock node name, and the tree of a
+    /// search path entry `PREFIX=PATH` with `<PREFIX>`; the input wins.
     pub fn from_eval(ev: &Evaluator) -> SourceMap {
         let mut m = SourceMap::from_sources(&ev.known.origins());
         for (p, name) in ev.known.inputs() {
@@ -143,6 +145,17 @@ impl SourceMap {
                 prefix: p.to_string().into_bytes(),
                 local: name.into_bytes(),
             });
+        }
+        for (prefix, path) in ev.search_path() {
+            if !prefix.is_empty() && path.starts_with(b"/") {
+                let mut label = b"<".to_vec();
+                label.extend_from_slice(prefix);
+                label.push(b'>');
+                m.inputs.push(Entry {
+                    prefix: path.clone(),
+                    local: label,
+                });
+            }
         }
         m
     }

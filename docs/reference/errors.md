@@ -145,11 +145,28 @@ A trace of more than 12 lines, a repeated block counted once, is cut. It
 keeps the 3 frames nearest the error, every context the program added
 (`builtins.addErrorContext`, a builtin's own context), every frame with a
 position in the project, and the last frame, and ends with
-`N frames not shown; --show-trace shows them`. A file is in the project
-when it lies in a lint root (`docs/reference/lints.md`, "Scope") or below
-the project root above the entry's directory
-(`docs/reference/settings.md`, "The project file"). With `--show-trace`,
-or the setting `show-trace = true`, the text shows every frame.
+`N frames not shown (TREES); --show-trace shows them`, where `TREES`
+names the trees of the frames left out (the first two, then `and K more`).
+A file is in the project when it lies in a lint root
+(`docs/reference/lints.md`, "Scope") or below the project root above the
+entry's directory (`docs/reference/settings.md`, "The project file").
+With `--show-trace`, or the setting `show-trace = true`, the text shows
+every frame.
+
+A position names the file you would edit: the local file a store copy
+stands for, `NAME/PATH` in a locked input, `<PREFIX>/PATH` in the tree of
+a search path entry (`docs/explanation/provenance.md`). When that is not
+the path the evaluator read, a `sources` section ends the text with one
+line for each such tree: its name, the reference it was fetched from, the
+tree the evaluator read, and `held in the input store` when its files are
+in iets's input store rather than in `/nix/store`. With `--show-trace`,
+each such position is followed by `evaluated as PATH:LINE:COL`.
+
+```text
+  sources
+    nixpkgs  github:NixOS/nixpkgs/f13cc2263db2091fb4650f8029eb334455cbde33, evaluated as /nix/store/5nkhmqz763hkvibmrjbwfapcvva1zmcx-source
+    .        evaluated as /nix/store/khdx3v5dg54vclsbmhy18kcmyv9a578q-source
+```
 
 Every other error keeps Nix's layout: `error: MESSAGE`, then
 `       at FILE:LINE:COL` when it has a position.
@@ -206,13 +223,15 @@ The record at the top of this page is one.
 | `msg` | the whole text iets prints without `--log-format` |
 | `raw_msg` | the message alone |
 | `line`, `column` | where the error is, or `null` |
-| `file` | `FILE:LINE:COL`, as Nix fills it, or `null` |
+| `file` | `FILE:LINE:COL`, as Nix fills it, or `null`; it names the file as the text does, not shortened to `./PATH` (see "The text of an evaluation error") |
+| `evaluated` | `file` by the path the evaluator read, when that is another one (iets only) |
 | `code` | the error code (iets only) |
 | `hint` | what to do about it (iets only, only when known) |
 | `start`, `end` | the place in the file as byte offsets from 0; `end` is the offset after the last byte. For an evaluation error, the bytes its mark covers (iets only, only when known) |
 | `replacement` | the text that replaces the bytes `start` to `end - 1` (iets only, only when the record has an edit) |
 | `sid` | the session: one id for every record of one run (iets only) |
-| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, or `entry` for what the command evaluated), or `repeat` for the line that counts the repeats of the frames before it; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is |
+| `sources` | `[{label, evaluated, remote, held}]`: the trees the text's `sources` lines name, `remote` only when known and `held` only when true (iets only) |
+| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined, evaluated}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, or `entry` for what the command evaluated), or `repeat` for the line that counts the repeats of the frames before it; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is; `evaluated` is as for the record |
 
 A lint warning is a level-1 record with code `lint`. Its `raw_msg` starts
 with `[NAME]`. A failed build is a record with code `build-failed` or

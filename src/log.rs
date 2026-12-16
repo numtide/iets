@@ -713,6 +713,8 @@ pub struct TraceLine {
     pub in_project: bool,
     /// The source line at `pos`.
     pub excerpt: Option<Excerpt>,
+    /// `pos` by the path the evaluator read, when that is another one.
+    pub evaluated: Option<String>,
 }
 
 impl TraceLine {
@@ -724,6 +726,7 @@ impl TraceLine {
             kind,
             in_project: false,
             excerpt: None,
+            evaluated: None,
         }
     }
 
@@ -731,6 +734,19 @@ impl TraceLine {
     pub fn is_marker(&self) -> bool {
         self.kind == "repeat"
     }
+}
+
+/// One tree an error's positions name, under the name the text gives it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceLine {
+    /// The directory, input or search path entry the positions name.
+    pub label: String,
+    /// The tree the evaluator read for it.
+    pub evaluated: String,
+    /// The reference it was fetched from.
+    pub remote: Option<String>,
+    /// Its files are in the input store, not on disk.
+    pub held: bool,
 }
 
 /// One error (or, at level 1, warning) for stderr.
@@ -756,6 +772,13 @@ pub struct Report {
     pub hidden: usize,
     /// The source lines at `pos`.
     pub excerpt: Option<Excerpt>,
+    /// `pos` by the path the evaluator read, when that is another one.
+    pub evaluated: Option<String>,
+    /// The trees the positions name, when a position names its file by
+    /// another path than the one the evaluator read.
+    pub sources: Vec<SourceLine>,
+    /// The trees of the frames left out of `trace`.
+    pub hidden_in: Vec<String>,
 }
 
 impl Report {
@@ -771,6 +794,9 @@ impl Report {
             cwd: None,
             hidden: 0,
             excerpt: None,
+            evaluated: None,
+            sources: Vec::new(),
+            hidden_in: Vec::new(),
         }
     }
 
@@ -778,6 +804,7 @@ impl Report {
     /// (docs/reference/errors.md).
     pub fn text(&self) -> String {
         let short = |p: &str| shorten(p, self.cwd.as_deref());
+        let all = show_trace();
         let mut s = format!("error: {}", self.raw);
         if self.excerpt.is_some() {
             s.push('\n');
@@ -785,6 +812,9 @@ impl Report {
         if let Some(p) = &self.pos {
             let indent = if self.cwd.is_some() { "  " } else { "       " };
             let _ = write!(s, "\n{indent}at {}", short(p));
+        }
+        if let Some(e) = self.evaluated.as_ref().filter(|_| all) {
+            let _ = write!(s, "\n  evaluated as {e}");
         }
         if let Some(x) = &self.excerpt {
             x.write(&mut s);
@@ -813,16 +843,46 @@ impl Report {
                 if let Some(d) = &t.defined {
                     let _ = write!(s, "\n       defined at {}", short(d));
                 }
+                if let Some(e) = t.evaluated.as_ref().filter(|_| all) {
+                    let _ = write!(s, "\n       evaluated as {e}");
+                }
                 if let Some(x) = &t.excerpt {
                     x.write(&mut s);
                 }
             }
-            match self.hidden {
-                0 => {}
-                1 => s.push_str("\n  1 frame not shown; --show-trace shows it"),
-                n => {
-                    let _ = write!(s, "\n  {n} frames not shown; --show-trace shows them");
+            if self.hidden > 0 {
+                let (frames, them) = match self.hidden {
+                    1 => ("frame", "it"),
+                    _ => ("frames", "them"),
+                };
+                let _ = write!(s, "\n  {} {frames} not shown", self.hidden);
+                match &self.hidden_in[..] {
+                    [] => {}
+                    [a] => {
+                        let _ = write!(s, " ({})", short(a));
+                    }
+                    [a, b] => {
+                        let _ = write!(s, " ({}, {})", short(a), short(b));
+                    }
+                    [a, b, rest @ ..] => {
+                        let k = rest.len();
+                        let _ = write!(s, " ({}, {} and {k} more)", short(a), short(b));
+                    }
                 }
+                let _ = write!(s, "; --show-trace shows {them}");
+            }
+        }
+        if !self.sources.is_empty() {
+            s.push_str("\n\n  sources");
+            let labels: Vec<String> = self.sources.iter().map(|t| short(&t.label)).collect();
+            let w = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            for (t, l) in self.sources.iter().zip(&labels) {
+                let mut parts: Vec<String> = t.remote.iter().cloned().collect();
+                parts.push(format!("evaluated as {}", t.evaluated));
+                if t.held {
+                    parts.push("held in the input store".into());
+                }
+                let _ = write!(s, "\n    {l:<w$}  {}", parts.join(", "));
             }
         }
         if let Some(h) = self
@@ -850,6 +910,9 @@ impl Report {
         // ("while evaluating the attribute"), and the error has none
         let no_pos = classic() && self.code == "missing-attr";
         o.extend(pos_fields(self.pos.as_deref().filter(|_| !no_pos)));
+        if let Some(e) = self.evaluated.as_ref().filter(|_| !no_pos) {
+            o.insert("evaluated".into(), e.as_str().into());
+        }
         if let Some(h) = &self.hint {
             o.insert("hint".into(), h.as_str().into());
         }
@@ -860,7 +923,7 @@ impl Report {
                 o.insert("replacement".into(), r.as_str().into());
             }
         }
-        if cur().log.show_trace.load(Ordering::Relaxed) && !self.trace.is_empty() {
+        if show_trace() && !self.trace.is_empty() {
             let t = self.trace.iter().map(|t| {
                 let mut f = serde_json::Map::from_iter(pos_fields(t.pos.as_deref()));
                 f.insert("raw_msg".into(), t.msg.as_str().into());
@@ -869,9 +932,27 @@ impl Report {
                 if let Some(d) = &t.defined {
                     f.insert("defined".into(), d.as_str().into());
                 }
+                if let Some(e) = &t.evaluated {
+                    f.insert("evaluated".into(), e.as_str().into());
+                }
                 Value::Object(f)
             });
             o.insert("trace".into(), t.collect());
+        }
+        if !self.sources.is_empty() {
+            let t = self.sources.iter().map(|t| {
+                let mut f = serde_json::Map::new();
+                f.insert("label".into(), t.label.as_str().into());
+                f.insert("evaluated".into(), t.evaluated.as_str().into());
+                if let Some(r) = &t.remote {
+                    f.insert("remote".into(), r.as_str().into());
+                }
+                if t.held {
+                    f.insert("held".into(), true.into());
+                }
+                Value::Object(f)
+            });
+            o.insert("sources".into(), t.collect());
         }
         v
     }

@@ -640,3 +640,36 @@ fn a_large_query_does_not_stall() {
     let valid = rx.recv_timeout(Duration::from_secs(60)).expect("stalled");
     assert!(valid.is_empty());
 }
+
+#[test]
+fn cached_flat_fetch_rechecks_daemon_registration() {
+    let Some(s) = Store::start_with(&[]) else {
+        return;
+    };
+    let src = s.write("payload", "payload");
+    let path = s.nix_store(&["--add-fixed", "sha256", src.to_str().unwrap()]);
+    let hash =
+        iets::store::hash::hash_bytes(iets::store::hash::HashAlgo::Sha256, b"payload").to_sri();
+    let url = s.dir().join("unavailable");
+    let expr = format!(
+        r#"builtins.fetchurl {{ url = "file://{}"; name = "payload"; sha256 = "{hash}"; }}"#,
+        url.display()
+    );
+    let eval = || {
+        s.iets()
+            .args(["eval", "--impure", "--raw", "--timings", "--expr", &expr])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(stdout(&eval()), path);
+    assert!(stderr(&eval()).contains("cache: hit"));
+    ok(s.nix("nix-store").args(["--delete", &path]));
+    fs::copy(src, &path).unwrap();
+    let unregistered = eval();
+    assert!(!unregistered.status.success());
+    assert!(
+        stderr(&unregistered).contains("unable to download"),
+        "{}",
+        stderr(&unregistered)
+    );
+}

@@ -129,6 +129,10 @@ error: attribute 'abd' missing
 - For a missing attribute, an undefined variable or an argument a function
   does not take, the text gives the closest names there, at most 3, after
   the mark: `did you mean 'a', 'b' or 'c'?`.
+- A failed `assert` whose condition compares two values (`==`, `!=`, `<`,
+  `<=`, `>`, `>=`) gives the value of each side that is not a literal and
+  that the comparison evaluated, on lines like `note: 'a' is 1`, after the
+  mark. `eval-jobs` gives none.
 - A frame with its position in the project shows that line, and with
   `--show-trace` every frame with a position does. A line the text
   already showed is not shown again.
@@ -244,6 +248,7 @@ The record at the top of this page is one.
 | `replacement` | the text that replaces the bytes `start` to `end - 1` (iets only, only when the record has an edit) |
 | `sid` | the session: one id for every record of one run (iets only) |
 | `sources` | `[{label, evaluated, remote, held}]`: the trees the text's `sources` lines name, `remote` only when known and `held` only when true (iets only) |
+| `notes` | `[{raw_msg, line, column, file}]`: the text's `note:` lines, with where the value was defined when that is known (iets only, only when there are some) |
 | `suggestions` | the names the text's `did you mean` line gives, closest first (iets only, only when there are some) |
 | `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined, evaluated}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, or `entry` for what the command evaluated), or a line about the frames before it: `repeat` counts their repeats, `cycle` says they form the cycle of an infinite recursion; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is; `evaluated` is as for the record |
 

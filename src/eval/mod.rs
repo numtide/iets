@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, mem};
 
-pub use error::{Detail, Error, ErrorKind, EvalResult, Frame, Pos};
+pub use error::{Detail, Error, ErrorKind, EvalResult, Frame, HeapEnv, Pos};
 
 use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};
@@ -2807,7 +2807,9 @@ impl Evaluator {
     fn eval_k_assert(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::Assert { cond, body, pos } = ir);
         if !self.eval_bool(env, cond, *pos, "in the condition of the assert statement")? {
-            bail!(ErrorKind::Assert, *pos, "assertion failed");
+            let e = Error::boxed(ErrorKind::Assert, "assertion failed", *pos);
+            let env = HeapEnv(env);
+            return Err(e.with_detail(Detail::Assert { env, cond }));
         }
         self.eval(env, body)
     }

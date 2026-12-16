@@ -777,6 +777,14 @@ pub struct SourceLine {
     pub held: bool,
 }
 
+/// What an error's report adds about the values it is about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub msg: String,
+    /// Where the value was defined, `file:line:col`.
+    pub pos: Option<String>,
+}
+
 /// One error (or, at level 1, warning) for stderr.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
@@ -810,6 +818,7 @@ pub struct Report {
     /// The names closest to the one the error is about: a guess, so never
     /// a `hint`.
     pub suggestions: Vec<String>,
+    pub notes: Vec<Note>,
 }
 
 impl Report {
@@ -829,6 +838,7 @@ impl Report {
             sources: Vec::new(),
             hidden_in: Vec::new(),
             suggestions: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -874,6 +884,12 @@ impl Report {
                 if let Some(g) = &guess {
                     let _ = write!(s, "\n  {g}");
                 }
+            }
+        }
+        for n in &self.notes {
+            let _ = write!(s, "\n  note: {}", n.msg);
+            if let Some(at) = &n.pos {
+                let _ = write!(s, ", defined at {}", short(at));
             }
         }
         if !self.trace.is_empty() {
@@ -1015,6 +1031,14 @@ impl Report {
         }
         if !self.suggestions.is_empty() {
             o.insert("suggestions".into(), self.suggestions.clone().into());
+        }
+        if !self.notes.is_empty() {
+            let t = self.notes.iter().map(|n| {
+                let mut f = serde_json::Map::from_iter(pos_fields(n.pos.as_deref()));
+                f.insert("raw_msg".into(), n.msg.as_str().into());
+                Value::Object(f)
+            });
+            o.insert("notes".into(), t.collect());
         }
         v
     }

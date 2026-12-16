@@ -2,14 +2,14 @@
 //! records facts (`Frame`); this is where they become lines.
 
 use super::{Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, Pos};
-use crate::compile::ir::{AttrElemIr, ParamIr};
+use crate::compile::ir::{AttrElemIr, Ir, IrRef, ParamIr};
 use crate::log::{self, TraceLine};
-use crate::provenance;
+use crate::runtime::{EnvObj, Word};
 use crate::store::source::Src;
-use crate::suggest;
-use crate::syntax::ast::{Expr, Span};
+use crate::syntax::ast::{BinOp, Expr, ExprId, Span};
 use crate::syntax::symbol::{FxHashMap, FxHashSet, Sym};
 use crate::sys;
+use crate::{print, provenance, suggest};
 use std::rc::Rc;
 use std::{env, ptr};
 
@@ -298,6 +298,10 @@ impl Evaluator {
             site,
             sources,
             suggestions: self.suggestions(e),
+            notes: match rich {
+                true => self.notes(e),
+                false => Vec::new(),
+            },
             ..log::Report::new(e.kind.code(), msg)
         }
     }
@@ -307,7 +311,7 @@ impl Evaluator {
     fn suggestions(&self, e: &Error) -> Vec<String> {
         let name = |s: &Sym| self.interner.name_str(*s);
         let (word, names): (Sym, Vec<&str>) = match e.detail() {
-            Detail::None | Detail::Cycle { .. } => return Vec::new(),
+            Detail::None | Detail::Cycle { .. } | Detail::Assert { .. } => return Vec::new(),
             Detail::MissingAttr { attrs, name: w } => {
                 (*w, attrs.iter().map(|a| name(&a.sym)).collect())
             }
@@ -349,16 +353,70 @@ impl Evaluator {
             ErrorKind::Assert => |x| matches!(x, Expr::Assert { .. }),
             _ => return None,
         };
-        let read = || match &f.text {
-            Some(t) => Some(t.to_vec()),
-            None => self.read_source(&f.path, e.pos).ok(),
-        };
-        let (_, ast) = f.parsed(read)?;
+        let (_, ast) = f.parsed(|| self.source_of(f, e.pos))?;
         let (id, span) = ast.node_at(off, kind)?;
         match ast.expr(id) {
             Expr::Assert { cond, .. } => Some(ast.span(*cond)),
             _ => Some(span),
         }
+    }
+
+    /// The source of the file `f`, for parsing it again.
+    fn source_of(&self, f: &FileInfo, pos: Pos) -> Option<Vec<u8>> {
+        match &f.text {
+            Some(t) => Some(t.to_vec()),
+            None => self.read_source(&f.path, pos).ok(),
+        }
+    }
+
+    /// What the report can say about the values an error is about.
+    fn notes(&self, e: &Error) -> Vec<log::Note> {
+        match e.detail() {
+            Detail::Assert { env, cond } => self.assert_notes(e, env.0, cond).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The value of each operand of a failed comparison in an `assert`,
+    /// when the operand is not a literal and already has one.
+    fn assert_notes(&self, e: &Error, env: &'static EnvObj, cond: IrRef) -> Option<Vec<log::Note>> {
+        let (f, off) = self.file_of(e.pos)?;
+        let (src, ast) = f.parsed(|| self.source_of(f, e.pos))?;
+        let (id, _) = ast.node_at(off, |x| matches!(x, Expr::Assert { .. }))?;
+        let Expr::Assert { cond: c, .. } = ast.expr(id) else {
+            return None;
+        };
+        let Expr::Binary { op, lhs, rhs } = ast.expr(*c) else {
+            return None;
+        };
+        // the compiler turns `a > b` into `b < a`, and `a <= b` into `b >= a`
+        let (l, r) = match (op, cond) {
+            (BinOp::Eq, Ir::Eq(l, r, _))
+            | (BinOp::Ne, Ir::Ne(l, r, _))
+            | (BinOp::Lt, Ir::Lt(l, r, _))
+            | (BinOp::Ge, Ir::Ge(l, r, _)) => (l, r),
+            (BinOp::Gt, Ir::Lt(r, l, _)) | (BinOp::Le, Ir::Ge(r, l, _)) => (l, r),
+            _ => return None,
+        };
+        let note = |x: ExprId, ir: IrRef| {
+            if matches!(ir, Ir::Const(_)) {
+                return None;
+            }
+            let w = forced(Evaluator::peek(env, ir)?)?;
+            let span = ast.span(x);
+            let text = String::from_utf8_lossy(src.get(span.start as usize..span.end as usize)?);
+            let value = print::show_value_short(self, w);
+            Some(log::Note {
+                msg: format!("'{}' is {value}", clip(&text)),
+                pos: None,
+            })
+        };
+        Some(
+            [note(*lhs, *l), note(*rhs, *r)]
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
     }
 
     fn trace_line(
@@ -509,6 +567,24 @@ fn positions(f: &Frame) -> [Pos; 2] {
         | Frame::ListIndex { pos, .. } => [*pos, Pos::NONE],
         Frame::CallSite { site } | Frame::Builtin { site, .. } => [*site, Pos::NONE],
         Frame::Entry { .. } | Frame::CycleEnd => [Pos::NONE; 2],
+    }
+}
+
+/// `w` when it holds a value already: the report reads values and never
+/// forces one.
+fn forced(w: Word) -> Option<Word> {
+    if !w.is_thunk() {
+        return (w != Word::EMPTY).then_some(w);
+    }
+    let st = w.thunk_state_cell().get();
+    (!st.is_blackhole() && !w.thunk_unforced(st)).then(|| w.thunk_value())
+}
+
+/// The text of an operand as a note quotes it: at most 60 characters.
+fn clip(text: &str) -> String {
+    match text.chars().nth(60) {
+        None => text.to_string(),
+        Some(_) => text.chars().take(60).chain(['…']).collect(),
     }
 }
 

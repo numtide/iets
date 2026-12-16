@@ -1,5 +1,5 @@
-use crate::compile::ir::{AttrElemIr, LambdaIr};
-use crate::runtime::AttrsObj;
+use crate::compile::ir::{AttrElemIr, IrRef, LambdaIr};
+use crate::runtime::{AttrsObj, EnvObj};
 use crate::store::hash::Hash;
 use crate::syntax::symbol::Sym;
 use std::fmt;
@@ -161,6 +161,18 @@ impl fmt::Debug for Frame {
     }
 }
 
+/// An environment of the session heap, kept by an error for its report.
+#[derive(Clone, Copy)]
+pub struct HeapEnv(pub &'static EnvObj);
+
+// SAFETY: the session heap is shared by every worker and outlives the
+// error, since nothing in it is freed while the session lives, and the
+// report reads the environment only after the evaluation that raised the
+// error has ended. Like every `Word` the library hands out, it is read on
+// whichever thread renders it.
+unsafe impl Send for HeapEnv {}
+unsafe impl Sync for HeapEnv {}
+
 /// What an error's report may say beyond its message, as the facts at hand
 /// where it was raised: pointers into the session heap, read when the
 /// error reaches a user (`eval::report`) and never before.
@@ -186,6 +198,11 @@ pub enum Detail {
     Cycle {
         thunk: u64,
     },
+    /// The condition `cond`, evaluated in `env`, of a failed `assert`.
+    Assert {
+        env: HeapEnv,
+        cond: IrRef,
+    },
 }
 
 impl fmt::Debug for Detail {
@@ -204,6 +221,7 @@ impl fmt::Debug for Detail {
                 .field("name", name)
                 .finish(),
             Detail::Cycle { thunk } => f.debug_struct("Cycle").field("thunk", thunk).finish(),
+            Detail::Assert { .. } => f.write_str("Assert"),
         }
     }
 }

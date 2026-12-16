@@ -333,7 +333,8 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 Ok(v)
             }
         }
-        Err(mut e) => {
+        Err(e) => {
+            let mut e = ev.thunk_frame(e, w);
             e.close_cycle(key);
             if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
                 slot_ref(ev).runtime().note_failed(key);

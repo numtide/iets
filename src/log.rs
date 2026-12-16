@@ -733,7 +733,7 @@ pub struct TraceLine {
     /// Where the lambda of a call is.
     pub defined: Option<String>,
     /// What the frame was doing: `context`, `call`, `call-site`, `builtin`,
-    /// `attr`, `list` or `entry` (the command's input); or a marker about
+    /// `attr`, `list`, `thunk` or `entry` (the command's input); or a marker about
     /// the frames before it: `repeat` (they repeat), `cycle` (they form
     /// the cycle of an infinite recursion).
     pub kind: &'static str,

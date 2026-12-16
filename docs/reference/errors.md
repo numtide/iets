@@ -170,7 +170,9 @@ A file is in the project when it lies in a lint root
 (`docs/reference/lints.md`, "Scope") or below the project root above the
 entry's directory (`docs/reference/settings.md`, "The project file").
 With `--show-trace`, or the setting `show-trace = true`, the text shows
-every frame.
+every frame, and a frame for each lazy value it was forcing, `while
+evaluating this expression` where the value's expression is, unless the
+error or a frame next to it is at that position.
 
 A position names the file you would edit: the local file a store copy
 stands for, `NAME/PATH` in a locked input, `<PREFIX>/PATH` in the tree of
@@ -257,7 +259,7 @@ The record at the top of this page is one.
 | `sources` | `[{label, evaluated, remote, held}]`: the trees the text's `sources` lines name, `remote` only when known and `held` only when true (iets only) |
 | `notes` | `[{raw_msg, line, column, file}]`: the text's `note:` lines, with where the value was defined when that is known (iets only, only when there are some) |
 | `suggestions` | the names the text's `did you mean` line gives, closest first (iets only, only when there are some) |
-| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined, evaluated}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, or `entry` for what the command evaluated), or a line about the frames before it: `repeat` counts their repeats, `cycle` says they form the cycle of an infinite recursion; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is; `evaluated` is as for the record |
+| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined, evaluated}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, `thunk` for a lazy value, or `entry` for what the command evaluated), or a line about the frames before it: `repeat` counts their repeats, `cycle` says they form the cycle of an infinite recursion; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is; `evaluated` is as for the record |
 
 A lint warning is a level-1 record with code `lint`. Its `raw_msg` starts
 with `[NAME]`. A failed build is a record with code `build-failed` or

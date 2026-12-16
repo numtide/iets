@@ -1618,8 +1618,9 @@ impl Evaluator {
                 state.set(done);
                 Ok(v)
             }
-            Err(mut e) => {
+            Err(e) => {
                 state.set(st);
+                let mut e = self.thunk_frame(e, w);
                 e.close_cycle(state as *const _ as u64);
                 Err(e)
             }
@@ -1690,6 +1691,26 @@ impl Evaluator {
             Kind::Thunk => ir_pos(w.as_thunk().ir()),
             _ => Pos::NONE,
         }
+    }
+
+    /// `e` leaving the force of the thunk `w`, with the frame of where `w`
+    /// is, unless it will be caught; only `--show-trace` shows it.
+    #[inline]
+    pub(crate) fn thunk_frame(&self, e: Box<Error>, w: Word) -> Box<Error> {
+        match self.caught(&e) {
+            true => e,
+            false => self.push_thunk_frame(e, w),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_thunk_frame(&self, mut e: Box<Error>, w: Word) -> Box<Error> {
+        let pos = self.thunk_pos(w);
+        if !pos.is_none() {
+            e.push(Frame::Thunk { pos });
+        }
+        e
     }
 
     /// Wrap `ir` for lazy evaluation in `env`, sharing existing values and

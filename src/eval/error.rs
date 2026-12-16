@@ -118,6 +118,10 @@ pub enum Frame {
     /// The frames before it are the ones between the two forces of the
     /// thunk an infinite recursion found blackholed.
     CycleEnd,
+    /// A lazy value, where its expression is, being forced.
+    Thunk {
+        pos: Pos,
+    },
 }
 
 // a frame is pushed once per unwound call: keep it within half a cache line
@@ -157,6 +161,7 @@ impl fmt::Debug for Frame {
                 .finish(),
             Frame::Entry { what } => f.debug_struct("Entry").field("what", what).finish(),
             Frame::CycleEnd => f.write_str("CycleEnd"),
+            Frame::Thunk { pos } => f.debug_struct("Thunk").field("pos", pos).finish(),
         }
     }
 }

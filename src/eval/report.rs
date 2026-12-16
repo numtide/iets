@@ -202,7 +202,8 @@ impl Evaluator {
         };
         let all = log::show_trace();
         let mut cx = Cx::new(self);
-        let steps = collapse(&e.trace);
+        let frames = kept(e, all);
+        let steps = collapse(&frames);
         let mine: Vec<bool> = (steps.iter())
             .map(|s| match s {
                 Step::Frame(f) => positions(f).into_iter().any(|p| cx.in_project(p)),
@@ -544,6 +545,9 @@ impl Evaluator {
                 TraceLine::new("entry", format!("while evaluating {what}"), None)
             }
             Frame::CycleEnd => unreachable!("collapse makes the end of a cycle a step"),
+            Frame::Thunk { pos } => {
+                TraceLine::new("thunk", "while evaluating this expression", at(*pos))
+            }
         }
     }
 
@@ -568,10 +572,28 @@ fn cwd() -> Option<String> {
     Some(String::from_utf8_lossy(&sys::path_to_internal(&d)).into_owned())
 }
 
+/// The frames a report shows: a lazy value's only with `--show-trace`,
+/// and then not one at the error's position or at that of another kind
+/// of frame next to it, which says where it is already.
+fn kept(e: &Error, all: bool) -> Vec<&Frame> {
+    let t = &e.trace;
+    let said = |j: Option<usize>, pos: Pos| match j.and_then(|j| t.get(j)) {
+        Some(Frame::Thunk { .. }) | None => false,
+        Some(f) => positions(f).contains(&pos),
+    };
+    let keep = |(i, f): &(usize, &Frame)| match f {
+        Frame::Thunk { pos } => {
+            all && *pos != e.pos && !said(i.checked_sub(1), *pos) && !said(Some(i + 1), *pos)
+        }
+        _ => true,
+    };
+    t.iter().enumerate().filter(keep).map(|(_, f)| f).collect()
+}
+
 /// `frames`, innermost first, with each run of a repeating block shown
 /// once and then counted: the first block from the innermost frame on, of
 /// the fewest frames, wins.
-fn collapse(frames: &[Frame]) -> Vec<Step<'_>> {
+fn collapse<'a>(frames: &[&'a Frame]) -> Vec<Step<'a>> {
     let mut out = Vec::with_capacity(frames.len());
     let mut i = 0;
     while i < frames.len() {
@@ -581,7 +603,7 @@ fn collapse(frames: &[Frame]) -> Vec<Step<'_>> {
             continue;
         }
         let Some(p) = (1..=MAX_PERIOD).find(|&p| repeats(frames, i, p, 1)) else {
-            out.push(Step::Frame(&frames[i]));
+            out.push(Step::Frame(frames[i]));
             i += 1;
             continue;
         };
@@ -589,7 +611,7 @@ fn collapse(frames: &[Frame]) -> Vec<Step<'_>> {
         while repeats(frames, i, p, k + 1) {
             k += 1;
         }
-        out.extend(frames[i..i + p].iter().map(Step::Frame));
+        out.extend(frames[i..i + p].iter().copied().map(Step::Frame));
         out.push(Step::Repeat {
             period: p,
             times: k,
@@ -600,9 +622,9 @@ fn collapse(frames: &[Frame]) -> Vec<Step<'_>> {
 }
 
 /// Whether the `p` frames from `i` come again as the `k`th block after them.
-fn repeats(frames: &[Frame], i: usize, p: usize, k: usize) -> bool {
+fn repeats(frames: &[&Frame], i: usize, p: usize, k: usize) -> bool {
     let at = i + k * p;
-    at + p <= frames.len() && (0..p).all(|j| same(&frames[i + j], &frames[at + j]))
+    at + p <= frames.len() && (0..p).all(|j| same(frames[i + j], frames[at + j]))
 }
 
 /// Two frames that would print alike: the same kind with the same facts.
@@ -630,6 +652,7 @@ fn same(a: &Frame, b: &Frame) -> bool {
         }
         (Frame::Entry { what }, Frame::Entry { what: w }) => what == w,
         (Frame::CycleEnd, Frame::CycleEnd) => true,
+        (Frame::Thunk { pos }, Frame::Thunk { pos: p }) => pos == p,
         _ => false,
     }
 }
@@ -641,7 +664,8 @@ fn positions(f: &Frame) -> [Pos; 2] {
         Frame::Text { pos, .. }
         | Frame::Attr { pos, .. }
         | Frame::AttrPath { pos, .. }
-        | Frame::ListIndex { pos, .. } => [*pos, Pos::NONE],
+        | Frame::ListIndex { pos, .. }
+        | Frame::Thunk { pos } => [*pos, Pos::NONE],
         Frame::CallSite { site } | Frame::Builtin { site, .. } => [*site, Pos::NONE],
         Frame::Entry { .. } | Frame::CycleEnd => [Pos::NONE; 2],
     }

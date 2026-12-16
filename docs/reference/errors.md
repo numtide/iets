@@ -138,6 +138,8 @@ error: attribute 'abd' missing
   indented to the message.
 - A block of up to 8 frames that repeats is shown once, followed by
   `(previous N frames repeated K more times)`.
+- An infinite recursion marks the frames between the two forces of the
+  value that needed itself with `(the N frames above form the cycle)`.
 - The last frame names what the command evaluated: `'FILE'` or `the
   expression`, and its `-A` path. A trace with nothing else is left out.
 
@@ -149,7 +151,8 @@ it would read a file for each failing job.
 A trace of more than 12 lines, a repeated block counted once, is cut. It
 keeps the 3 frames nearest the error, every context the program added
 (`builtins.addErrorContext`, a builtin's own context), every frame with a
-position in the project, and the last frame, and ends with
+position in the project, the frames of a cycle, and the last frame, and
+ends with
 `N frames not shown (TREES); --show-trace shows them`, where `TREES`
 names the trees of the frames left out (the first two, then `and K more`).
 A file is in the project when it lies in a lint root
@@ -242,7 +245,7 @@ The record at the top of this page is one.
 | `sid` | the session: one id for every record of one run (iets only) |
 | `sources` | `[{label, evaluated, remote, held}]`: the trees the text's `sources` lines name, `remote` only when known and `held` only when true (iets only) |
 | `suggestions` | the names the text's `did you mean` line gives, closest first (iets only, only when there are some) |
-| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined, evaluated}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, or `entry` for what the command evaluated), or `repeat` for the line that counts the repeats of the frames before it; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is; `evaluated` is as for the record |
+| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined, evaluated}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, or `entry` for what the command evaluated), or a line about the frames before it: `repeat` counts their repeats, `cycle` says they form the cycle of an infinite recursion; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is; `evaluated` is as for the record |
 
 A lint warning is a level-1 record with code `lint`. Its `raw_msg` starts
 with `[NAME]`. A failed build is a record with code `build-failed` or

@@ -9,6 +9,7 @@ error: infinite recursion encountered
        at ./errors/cycle-attrs.nix:1:24
    2 while evaluating the attribute 'v'
        at ./errors/cycle-attrs.nix:1:46
+     (the 2 frames above form the cycle)
    3 while evaluating the attribute 'x.v'
        at ./errors/cycle-attrs.nix:1:24
    4 while calling the 'importRaw' builtin

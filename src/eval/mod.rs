@@ -1589,11 +1589,8 @@ impl Evaluator {
         let state = w.thunk_state_cell();
         let st = state.get();
         if st.is_blackhole() {
-            bail!(
-                ErrorKind::InfiniteRecursion,
-                self.thunk_pos(w),
-                "infinite recursion encountered"
-            );
+            let cell = state as *const _ as u64;
+            return Err(Error::recursion(self.thunk_pos(w), cell));
         }
         if !w.thunk_unforced(st) {
             if st == Word::SPECULATED_FX {
@@ -1621,8 +1618,9 @@ impl Evaluator {
                 state.set(done);
                 Ok(v)
             }
-            Err(e) => {
+            Err(mut e) => {
                 state.set(st);
+                e.close_cycle(state as *const _ as u64);
                 Err(e)
             }
         }

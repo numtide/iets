@@ -273,13 +273,7 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 }
                 return Ok(w.thunk_value());
             }
-            Claim::Mine => {
-                return Err(Error::boxed(
-                    ErrorKind::InfiniteRecursion,
-                    "infinite recursion encountered",
-                    ev.thunk_pos(w),
-                ));
-            }
+            Claim::Mine => return Err(Error::recursion(ev.thunk_pos(w), key)),
             Claim::Busy(cur) => {
                 if thunk::wait(unsafe { slot_mut(ev) }, cell, cur).is_err() {
                     ev.par.cancelled = true;
@@ -339,7 +333,8 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 Ok(v)
             }
         }
-        Err(e) => {
+        Err(mut e) => {
+            e.close_cycle(key);
             if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
                 slot_ref(ev).runtime().note_failed(key);
             }

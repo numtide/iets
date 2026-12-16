@@ -733,8 +733,9 @@ pub struct TraceLine {
     /// Where the lambda of a call is.
     pub defined: Option<String>,
     /// What the frame was doing: `context`, `call`, `call-site`, `builtin`,
-    /// `attr`, `list` or `entry` (the command's input); or `repeat`, a
-    /// marker that the frames before it repeat.
+    /// `attr`, `list` or `entry` (the command's input); or a marker about
+    /// the frames before it: `repeat` (they repeat), `cycle` (they form
+    /// the cycle of an infinite recursion).
     pub kind: &'static str,
     /// One of its positions is in the project the command evaluated.
     pub in_project: bool,
@@ -759,7 +760,7 @@ impl TraceLine {
 
     /// A line about the frames before it, without a number of its own.
     pub fn is_marker(&self) -> bool {
-        self.kind == "repeat"
+        matches!(self.kind, "repeat" | "cycle")
     }
 }
 

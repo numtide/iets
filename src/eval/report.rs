@@ -63,6 +63,8 @@ enum Step<'a> {
         period: usize,
         times: usize,
     },
+    /// The frames before it form the cycle of an infinite recursion.
+    Cycle,
 }
 
 /// What one report reads, once each: whether a file is in the project, and
@@ -204,7 +206,7 @@ impl Evaluator {
         let mine: Vec<bool> = (steps.iter())
             .map(|s| match s {
                 Step::Frame(f) => positions(f).into_iter().any(|p| cx.in_project(p)),
-                Step::Repeat { .. } => false,
+                Step::Repeat { .. } | Step::Cycle => false,
             })
             .collect();
         let show = shown(&steps, &mine, all);
@@ -252,6 +254,15 @@ impl Evaluator {
                 (Step::Repeat { period, times }, true) => {
                     trace.push(TraceLine::new("repeat", repeated(*period, *times), None))
                 }
+                (Step::Cycle, _) => {
+                    let n = trace.iter().filter(|t| !t.is_marker()).count();
+                    let msg = match n {
+                        0 => continue,
+                        1 => "(the frame above forms the cycle)".to_string(),
+                        n => format!("(the {n} frames above form the cycle)"),
+                    };
+                    trace.push(TraceLine::new("cycle", msg, None))
+                }
             }
         }
         // the command's own input alone says nothing the command line did not
@@ -296,7 +307,7 @@ impl Evaluator {
     fn suggestions(&self, e: &Error) -> Vec<String> {
         let name = |s: &Sym| self.interner.name_str(*s);
         let (word, names): (Sym, Vec<&str>) = match e.detail() {
-            Detail::None => return Vec::new(),
+            Detail::None | Detail::Cycle { .. } => return Vec::new(),
             Detail::MissingAttr { attrs, name: w } => {
                 (*w, attrs.iter().map(|a| name(&a.sym)).collect())
             }
@@ -397,6 +408,7 @@ impl Evaluator {
             Frame::Entry { what } => {
                 TraceLine::new("entry", format!("while evaluating {what}"), None)
             }
+            Frame::CycleEnd => unreachable!("collapse makes the end of a cycle a step"),
         }
     }
 
@@ -428,6 +440,11 @@ fn collapse(frames: &[Frame]) -> Vec<Step<'_>> {
     let mut out = Vec::with_capacity(frames.len());
     let mut i = 0;
     while i < frames.len() {
+        if let Frame::CycleEnd = frames[i] {
+            out.push(Step::Cycle);
+            i += 1;
+            continue;
+        }
         let Some(p) = (1..=MAX_PERIOD).find(|&p| repeats(frames, i, p, 1)) else {
             out.push(Step::Frame(&frames[i]));
             i += 1;
@@ -477,6 +494,7 @@ fn same(a: &Frame, b: &Frame) -> bool {
             pos == p && index == i
         }
         (Frame::Entry { what }, Frame::Entry { what: w }) => what == w,
+        (Frame::CycleEnd, Frame::CycleEnd) => true,
         _ => false,
     }
 }
@@ -490,7 +508,7 @@ fn positions(f: &Frame) -> [Pos; 2] {
         | Frame::AttrPath { pos, .. }
         | Frame::ListIndex { pos, .. } => [*pos, Pos::NONE],
         Frame::CallSite { site } | Frame::Builtin { site, .. } => [*site, Pos::NONE],
-        Frame::Entry { .. } => [Pos::NONE; 2],
+        Frame::Entry { .. } | Frame::CycleEnd => [Pos::NONE; 2],
     }
 }
 
@@ -538,6 +556,11 @@ fn shown(steps: &[Step], mine: &[bool], all: bool) -> Vec<bool> {
     if all || steps.len() <= SHORT_TRACE {
         return vec![true; steps.len()];
     }
+    // the frames of a cycle, which come before its end
+    let cycle = steps
+        .iter()
+        .position(|s| matches!(s, Step::Cycle))
+        .unwrap_or(0);
     let mut show = Vec::with_capacity(steps.len());
     let mut frames = 0;
     for (i, s) in steps.iter().enumerate() {
@@ -545,9 +568,10 @@ fn shown(steps: &[Step], mine: &[bool], all: bool) -> Vec<bool> {
             Step::Frame(f) => {
                 frames += 1;
                 let context = matches!(f, Frame::Text { .. } | Frame::Entry { .. });
-                context || frames <= NEAREST || mine[i]
+                context || frames <= NEAREST || mine[i] || i < cycle
             }
             Step::Repeat { period, .. } => show[i - period..].iter().any(|s| *s),
+            Step::Cycle => true,
         };
         show.push(keep);
     }

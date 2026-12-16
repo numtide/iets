@@ -115,6 +115,9 @@ pub enum Frame {
     Entry {
         what: Box<str>,
     },
+    /// The frames before it are the ones between the two forces of the
+    /// thunk an infinite recursion found blackholed.
+    CycleEnd,
 }
 
 // a frame is pushed once per unwound call: keep it within half a cache line
@@ -153,6 +156,7 @@ impl fmt::Debug for Frame {
                 .field("index", index)
                 .finish(),
             Frame::Entry { what } => f.debug_struct("Entry").field("what", what).finish(),
+            Frame::CycleEnd => f.write_str("CycleEnd"),
         }
     }
 }
@@ -177,6 +181,11 @@ pub enum Detail {
         names: Box<[Sym]>,
         name: Sym,
     },
+    /// An infinite recursion forced the thunk whose state cell is at
+    /// `thunk` while it was already being forced.
+    Cycle {
+        thunk: u64,
+    },
 }
 
 impl fmt::Debug for Detail {
@@ -194,6 +203,7 @@ impl fmt::Debug for Detail {
                 .field("names", &names.len())
                 .field("name", name)
                 .finish(),
+            Detail::Cycle { thunk } => f.debug_struct("Cycle").field("thunk", thunk).finish(),
         }
     }
 }
@@ -254,6 +264,32 @@ impl Error {
             "stack overflow; max-call-depth exceeded",
             pos,
         )
+    }
+
+    /// `infinite recursion encountered` at `pos`, forcing the thunk whose
+    /// state cell is at `thunk` again.
+    #[cold]
+    #[inline(never)]
+    pub fn recursion(pos: Pos, thunk: u64) -> Box<Error> {
+        let e = Error::boxed(
+            ErrorKind::InfiniteRecursion,
+            "infinite recursion encountered",
+            pos,
+        );
+        e.with_detail(Detail::Cycle { thunk })
+    }
+
+    /// The error leaves the first force of the thunk at `cell`: when that
+    /// thunk is the one its recursion found, the frames so far are the
+    /// cycle.
+    #[inline]
+    pub(crate) fn close_cycle(&mut self, cell: u64) {
+        if let Detail::Cycle { thunk } = self.detail
+            && thunk == cell
+        {
+            self.push(Frame::CycleEnd);
+            self.detail = Detail::None;
+        }
     }
 
     /// A tree that hashes to `got`, not to what the call or the lock named;

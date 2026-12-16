@@ -172,6 +172,11 @@ each such position is followed by `evaluated as PATH:LINE:COL`.
     .        evaluated as /nix/store/khdx3v5dg54vclsbmhy18kcmyv9a578q-source
 ```
 
+On a terminal, unless `NO_COLOR` is set, `error:` and the mark are bold
+red, the frame numbers bold, and the line numbers, the `evaluated as`
+lines, the repeat counts, the frames-not-shown line and the `sources`
+section faint. The record's `msg` has no colour.
+
 Every other error keeps Nix's layout: `error: MESSAGE`, then
 `       at FILE:LINE:COL` when it has a position.
 

@@ -610,6 +610,11 @@ pub fn interactive() -> bool {
     stderr_is_tty() && env::var("TERM").is_ok_and(|t| t != "dumb")
 }
 
+/// Colour goes to a terminal that wants it.
+pub fn color() -> bool {
+    interactive() && env::var_os("NO_COLOR").is_none() && !json()
+}
+
 /// logging.cc:SimpleLogger::log filters every line it writes; an
 /// internal-json record keeps the bytes it was given.
 pub fn on_stderr(text: &str) -> String {
@@ -676,14 +681,31 @@ pub struct Excerpt {
     pub mark: (usize, usize, usize),
 }
 
+/// ANSI styles for an error's text, or none.
+#[derive(Clone, Copy)]
+struct Paint(bool);
+
+impl Paint {
+    const ERROR: &str = "\x1b[1;31m";
+    const STRONG: &str = "\x1b[1m";
+    const FAINT: &str = "\x1b[2m";
+
+    fn on(self, style: &str, s: &str) -> String {
+        match self.0 {
+            true => format!("{style}{s}\x1b[0m"),
+            false => s.to_string(),
+        }
+    }
+}
+
 impl Excerpt {
     /// Each line after its number, and the mark under the marked line,
     /// followed by `after` when there is one.
-    fn write(&self, s: &mut String, after: Option<&str>) {
+    fn write(&self, s: &mut String, after: Option<&str>, p: Paint) {
         let (at, col, len) = self.mark;
         for (i, l) in self.lines.iter().enumerate() {
             let n = self.first_line as usize + i;
-            let _ = write!(s, "\n{n:>6} │");
+            let _ = write!(s, "\n{}", p.on(Paint::FAINT, &format!("{n:>6} │")));
             if !l.is_empty() {
                 let _ = write!(s, " {l}");
             }
@@ -692,7 +714,8 @@ impl Excerpt {
                 let pad: String = (l.chars().take(col))
                     .map(|c| if c == '\t' { '\t' } else { ' ' })
                     .collect();
-                let _ = write!(s, "\n       │ {pad}{}", "^".repeat(len.max(1)));
+                let mark = p.on(Paint::ERROR, &"^".repeat(len.max(1)));
+                let _ = write!(s, "\n{} {pad}{mark}", p.on(Paint::FAINT, "       │"));
                 if let Some(a) = after {
                     let _ = write!(s, " {a}");
                 }
@@ -822,22 +845,30 @@ impl Report {
     /// The text Nix-style commands print, without the last newline
     /// (docs/reference/errors.md).
     pub fn text(&self) -> String {
+        self.render(Paint(false))
+    }
+
+    fn render(&self, p: Paint) -> String {
         let short = |p: &str| shorten(p, self.cwd.as_deref());
         let all = show_trace();
-        let mut s = format!("error: {}", self.raw);
+        let mut s = format!("{} {}", p.on(Paint::ERROR, "error:"), self.raw);
         if self.excerpt.is_some() {
             s.push('\n');
         }
-        if let Some(p) = &self.pos {
+        if let Some(at) = &self.pos {
             let indent = if self.cwd.is_some() { "  " } else { "       " };
-            let _ = write!(s, "\n{indent}at {}", short(p));
+            let _ = write!(s, "\n{indent}at {}", short(at));
         }
         if let Some(e) = self.evaluated.as_ref().filter(|_| all) {
-            let _ = write!(s, "\n  evaluated as {e}");
+            let _ = write!(
+                s,
+                "\n  {}",
+                p.on(Paint::FAINT, &format!("evaluated as {e}"))
+            );
         }
         let guess = self.did_you_mean();
         match &self.excerpt {
-            Some(x) => x.write(&mut s, guess.as_deref()),
+            Some(x) => x.write(&mut s, guess.as_deref(), p),
             None => {
                 if let Some(g) = &guess {
                     let _ = write!(s, "\n  {g}");
@@ -849,11 +880,11 @@ impl Report {
             let mut n = 0;
             for t in &self.trace {
                 if t.is_marker() {
-                    let _ = write!(s, "\n     {}", t.msg);
+                    let _ = write!(s, "\n     {}", p.on(Paint::FAINT, &t.msg));
                     continue;
                 }
                 n += 1;
-                let _ = write!(s, "\n{n:>4} ");
+                let _ = write!(s, "\n{} ", p.on(Paint::STRONG, &format!("{n:>4}")));
                 for (i, l) in t.msg.lines().enumerate() {
                     match i {
                         0 => s.push_str(l),
@@ -862,53 +893,37 @@ impl Report {
                         }
                     }
                 }
-                if let Some(p) = &t.pos {
-                    let _ = write!(s, "\n       at {}", short(p));
+                if let Some(at) = &t.pos {
+                    let _ = write!(s, "\n       at {}", short(at));
                 }
                 if let Some(d) = &t.defined {
                     let _ = write!(s, "\n       defined at {}", short(d));
                 }
                 if let Some(e) = t.evaluated.as_ref().filter(|_| all) {
-                    let _ = write!(s, "\n       evaluated as {e}");
+                    let e = format!("evaluated as {e}");
+                    let _ = write!(s, "\n       {}", p.on(Paint::FAINT, &e));
                 }
                 if let Some(x) = &t.excerpt {
-                    x.write(&mut s, None);
+                    x.write(&mut s, None, p);
                 }
             }
             if self.hidden > 0 {
-                let (frames, them) = match self.hidden {
-                    1 => ("frame", "it"),
-                    _ => ("frames", "them"),
-                };
-                let _ = write!(s, "\n  {} {frames} not shown", self.hidden);
-                match &self.hidden_in[..] {
-                    [] => {}
-                    [a] => {
-                        let _ = write!(s, " ({})", short(a));
-                    }
-                    [a, b] => {
-                        let _ = write!(s, " ({}, {})", short(a), short(b));
-                    }
-                    [a, b, rest @ ..] => {
-                        let k = rest.len();
-                        let _ = write!(s, " ({}, {} and {k} more)", short(a), short(b));
-                    }
-                }
-                let _ = write!(s, "; --show-trace shows {them}");
+                let _ = write!(s, "\n  {}", p.on(Paint::FAINT, &self.not_shown(&short)));
             }
         }
         if !self.sources.is_empty() {
-            s.push_str("\n\n  sources");
+            let mut t = String::from("sources");
             let labels: Vec<String> = self.sources.iter().map(|t| short(&t.label)).collect();
             let w = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-            for (t, l) in self.sources.iter().zip(&labels) {
-                let mut parts: Vec<String> = t.remote.iter().cloned().collect();
-                parts.push(format!("evaluated as {}", t.evaluated));
-                if t.held {
+            for (src, l) in self.sources.iter().zip(&labels) {
+                let mut parts: Vec<String> = src.remote.iter().cloned().collect();
+                parts.push(format!("evaluated as {}", src.evaluated));
+                if src.held {
                     parts.push("held in the input store".into());
                 }
-                let _ = write!(s, "\n    {l:<w$}  {}", parts.join(", "));
+                let _ = write!(t, "\n    {l:<w$}  {}", parts.join(", "));
             }
+            let _ = write!(s, "\n\n  {}", p.on(Paint::FAINT, &t));
         }
         if let Some(h) = self
             .hint
@@ -919,6 +934,24 @@ impl Report {
             s.push_str(h);
         }
         s
+    }
+
+    /// `N frames not shown (TREES); --show-trace shows them`
+    fn not_shown(&self, short: &dyn Fn(&str) -> String) -> String {
+        let (frames, them) = match self.hidden {
+            1 => ("frame", "it"),
+            _ => ("frames", "them"),
+        };
+        let trees = match &self.hidden_in[..] {
+            [] => String::new(),
+            [a] => format!(" ({})", short(a)),
+            [a, b] => format!(" ({}, {})", short(a), short(b)),
+            [a, b, rest @ ..] => format!(" ({}, {} and {} more)", short(a), short(b), rest.len()),
+        };
+        format!(
+            "{} {frames} not shown{trees}; --show-trace shows {them}",
+            self.hidden
+        )
     }
 
     /// logging.cc:JSONLogger::logEI; `text` is the `msg` field.
@@ -986,10 +1019,15 @@ impl Report {
     }
 
     /// Prints the report and returns the exit code. Classic mode always
-    /// uses 1, as Nix does.
+    /// uses 1, as Nix does. A terminal that wants colour gets it; the
+    /// record's `msg` stays plain.
     pub fn emit(&self) -> i32 {
         let text = self.text();
-        out(&self.record(&text), Some(&text));
+        let painted = color().then(|| self.render(Paint(true)));
+        out(
+            &self.record(&text),
+            Some(painted.as_deref().unwrap_or(&text)),
+        );
         match self.code {
             _ if help::command().is_none() => 1,
             "usage" => 2,

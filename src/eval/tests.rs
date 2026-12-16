@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 
-use super::{ErrorKind, EvalConfig, Evaluator, Pos};
+use super::{ErrorKind, EvalConfig, Evaluator, Frame, Pos};
 use hegel::generators as gs;
 use rstest::rstest;
 
@@ -55,16 +55,12 @@ fn deep_force_traces_list_indices(#[case] workers: usize) {
     let indices: Vec<_> = error
         .trace
         .iter()
-        .filter(|(_, m)| m.starts_with("while evaluating list element"))
-        .map(|(pos, m)| (*pos, m.as_str()))
+        .filter_map(|f| match f {
+            Frame::ListIndex { pos, index } => Some((*pos, *index)),
+            _ => None,
+        })
         .collect();
-    assert_eq!(
-        indices,
-        [
-            (Pos::NONE, "while evaluating list element at index 0"),
-            (Pos::NONE, "while evaluating list element at index 1")
-        ]
-    );
+    assert_eq!(indices, [(Pos::NONE, 0), (Pos::NONE, 1)]);
 }
 
 #[rstest]

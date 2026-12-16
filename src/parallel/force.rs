@@ -823,15 +823,11 @@ fn deep_inner(
                 demand,
                 (T_ATTRS_DEEP, Word::from_ref(a)),
                 |i| &attrs[i].cell,
-                |ev, i, e| {
-                    let mut e = e;
-                    e.add_trace(
-                        attrs[i].pos,
-                        format!(
-                            "while evaluating the attribute '{}'",
-                            ev.interner.name_str(attrs[i].sym)
-                        ),
-                    );
+                |_, i, mut e| {
+                    e.push(eval::Frame::Attr {
+                        pos: attrs[i].pos,
+                        sym: attrs[i].sym,
+                    });
                     e
                 },
             )

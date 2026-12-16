@@ -2,6 +2,7 @@
 
 pub mod coerce;
 pub mod error;
+pub mod report;
 pub mod search_path;
 
 #[cfg(test)]
@@ -17,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, mem};
 
-pub use error::{Error, ErrorKind, EvalResult, Pos};
+pub use error::{Error, ErrorKind, EvalResult, Frame, Pos};
 
 use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};
@@ -1813,13 +1814,10 @@ impl Evaluator {
                     self.force_cell(&attr.cell)
                         .and_then(|v| self.deeper(Pos::NONE, |ev| ev.force_deep_inner(v, seen)))
                         .map_err(|mut e| {
-                            e.add_trace(
-                                attr.pos,
-                                format!(
-                                    "while evaluating the attribute '{}'",
-                                    self.interner.name_str(attr.sym)
-                                ),
-                            );
+                            e.push(Frame::Attr {
+                                pos: attr.pos,
+                                sym: attr.sym,
+                            });
                             e
                         })?;
                 }
@@ -2221,13 +2219,11 @@ impl Evaluator {
                             continue;
                         }
                         cur = self.eval(env2, last.body).map_err(|mut e| {
-                            e.add_trace(
-                                last.pos,
-                                format!("while calling {}", self.lambda_desc(last)),
-                            );
-                            if !pos.is_none() {
-                                e.add_trace(pos, "from call site");
-                            }
+                            e.push(Frame::Call {
+                                lam: last.pos,
+                                name: last.name,
+                                site: pos,
+                            });
                             e
                         })?;
                         if PROF {
@@ -2247,7 +2243,10 @@ impl Evaluator {
                         0
                     };
                     cur = (op.f)(self, &args[..arity], pos).map_err(|mut e| {
-                        e.add_trace(pos, format!("while calling the '{}' builtin", op.name));
+                        e.push(Frame::Builtin {
+                            name: op.name,
+                            site: pos,
+                        });
                         e
                     })?;
                     if PROF {
@@ -2273,7 +2272,10 @@ impl Evaluator {
                         0
                     };
                     cur = (op.f)(self, &all[..arity], pos).map_err(|mut e| {
-                        e.add_trace(pos, format!("while calling the '{}' builtin", op.name));
+                        e.push(Frame::Builtin {
+                            name: op.name,
+                            site: pos,
+                        });
                         e
                     })?;
                     if PROF {
@@ -2383,7 +2385,7 @@ impl Evaluator {
                     )
                     .map_err(|mut e| {
                         if !pos.is_none() {
-                            e.add_trace(pos, "from call site");
+                            e.push(Frame::CallSite { site: pos });
                         }
                         e
                     })?;
@@ -2414,7 +2416,7 @@ impl Evaluator {
                                     ),
                                     lam.pos,
                                 );
-                                e.add_trace(pos, "from call site");
+                                e.push(Frame::CallSite { site: pos });
                                 return Err(Box::new(e));
                             }
                         },
@@ -2433,7 +2435,7 @@ impl Evaluator {
                                 ),
                                 lam.pos,
                             );
-                            e.add_trace(pos, "from call site");
+                            e.push(Frame::CallSite { site: pos });
                             return Err(Box::new(e));
                         }
                     }
@@ -2446,13 +2448,6 @@ impl Evaluator {
     fn lambda_name(&self, lam: &LambdaIr) -> String {
         match lam.name {
             Some(n) => self.interner.name_str(n).to_string(),
-            None => "anonymous lambda".to_string(),
-        }
-    }
-
-    fn lambda_desc(&self, lam: &LambdaIr) -> String {
-        match lam.name {
-            Some(n) => format!("'{}'", self.interner.name_str(n)),
             None => "anonymous lambda".to_string(),
         }
     }
@@ -3017,7 +3012,7 @@ impl Evaluator {
         &mut self,
         env: &'static EnvObj,
         subject: IrRef,
-        path: &[AttrElemIr],
+        path: &'static [AttrElemIr],
         default: Option<IrRef>,
         pos: Pos,
     ) -> EvalResult<Word> {
@@ -3051,16 +3046,9 @@ impl Evaluator {
             // Nix evaluates the next name before forcing the selected value,
             // but only after this lookup succeeds (a default can stop here).
             next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
-            v = self.force_cell(&attr.cell).map_err(|mut e| {
-                e.add_trace(
-                    attr.pos,
-                    format!(
-                        "while evaluating the attribute '{}'",
-                        self.show_attr_path(env, path)
-                    ),
-                );
-                e
-            })?;
+            v = self
+                .force_cell(&attr.cell)
+                .map_err(|e| self.attr_path_frame(e, env, attr.pos, path))?;
         }
         Ok(v)
     }
@@ -3070,7 +3058,11 @@ impl Evaluator {
     /// `eval_select`, cost 0.16 % of the instructions on nixos-server.
     #[cold]
     #[inline(never)]
-    fn eval_select_count(&mut self, env: &'static EnvObj, s: &SelectIr) -> EvalResult<Word> {
+    fn eval_select_count(
+        &mut self,
+        env: &'static EnvObj,
+        s: &'static SelectIr,
+    ) -> EvalResult<Word> {
         let mut v = self.eval(env, s.subject)?;
         let mut elems = s.path.iter();
         let mut next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
@@ -3092,11 +3084,7 @@ impl Evaluator {
                 true => purity::count_read(self, &a.cell, s.pos),
                 false => self.force_cell(&a.cell),
             };
-            v = read.map_err(|mut e| {
-                let path = self.show_attr_path(env, s.path);
-                e.add_trace(a.pos, format!("while evaluating the attribute '{path}'"));
-                e
-            })?;
+            v = read.map_err(|e| self.attr_path_frame(e, env, a.pos, s.path))?;
         }
         Ok(v)
     }
@@ -3135,15 +3123,30 @@ impl Evaluator {
             }
         };
         self.force_cell(&attr.cell).map_err(|mut e| {
-            e.add_trace(
-                attr.pos,
-                format!(
-                    "while evaluating the attribute '{}'",
-                    self.interner.name_str(sym)
-                ),
-            );
+            e.push(Frame::Attr { pos: attr.pos, sym });
             e
         })
+    }
+
+    /// The frame of a selection through `path` whose attribute, defined at
+    /// `pos`, failed. A dynamic name is shown as it is now, which needs
+    /// evaluation, so it is rendered here; that is rare.
+    #[cold]
+    #[inline(never)]
+    fn attr_path_frame(
+        &mut self,
+        mut e: Box<Error>,
+        env: &'static EnvObj,
+        pos: Pos,
+        path: &'static [AttrElemIr],
+    ) -> Box<Error> {
+        if path.iter().all(|e| matches!(e, AttrElemIr::Static(_))) {
+            e.push(Frame::AttrPath { pos, path });
+        } else {
+            let path = self.show_attr_path(env, path);
+            e.add_trace(pos, format!("while evaluating the attribute '{path}'"));
+        }
+        e
     }
 
     fn show_attr_path(&mut self, env: &'static EnvObj, path: &[AttrElemIr]) -> String {

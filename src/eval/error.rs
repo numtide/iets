@@ -1,4 +1,6 @@
+use crate::compile::ir::AttrElemIr;
 use crate::store::hash::Hash;
+use crate::syntax::symbol::Sym;
 use std::fmt;
 
 /// Byte offset into the concatenation of all loaded sources; the evaluator
@@ -67,12 +69,94 @@ impl ErrorKind {
     }
 }
 
+/// One step of the unwind, as the facts the frame had. Formatted by
+/// `eval::report` when the error reaches a user, never before: most errors
+/// are caught by `tryEval` or thrown away by a parallel helper, so a frame
+/// costs a push and no text. The pointers are into the session heap, which
+/// outlives the error (`api::report_of` renders it).
+pub enum Frame {
+    /// `add_trace`: a context a builtin or `addErrorContext` gave.
+    Text {
+        pos: Pos,
+        msg: Box<str>,
+    },
+    /// A lambda's body failed: the lambda, its name, the call site.
+    Call {
+        lam: Pos,
+        name: Option<Sym>,
+        site: Pos,
+    },
+    /// A call failed while binding its arguments.
+    CallSite {
+        site: Pos,
+    },
+    Builtin {
+        name: &'static str,
+        site: Pos,
+    },
+    /// The attribute `sym`, defined at `pos`, was forced.
+    Attr {
+        pos: Pos,
+        sym: Sym,
+    },
+    /// The same, selected through a path of static names.
+    AttrPath {
+        pos: Pos,
+        path: &'static [AttrElemIr],
+    },
+    /// An element of a list, forced where `pos` is, when that is known.
+    ListIndex {
+        pos: Pos,
+        index: u32,
+    },
+}
+
+// a frame is pushed once per unwound call: keep it within half a cache line
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Frame>() <= 32);
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Frame::Text { pos, msg } => f
+                .debug_struct("Text")
+                .field("pos", pos)
+                .field("msg", msg)
+                .finish(),
+            Frame::Call { lam, name, site } => (f.debug_struct("Call"))
+                .field("lam", lam)
+                .field("name", name)
+                .field("site", site)
+                .finish(),
+            Frame::CallSite { site } => f.debug_struct("CallSite").field("site", site).finish(),
+            Frame::Builtin { name, site } => (f.debug_struct("Builtin"))
+                .field("name", name)
+                .field("site", site)
+                .finish(),
+            Frame::Attr { pos, sym } => f
+                .debug_struct("Attr")
+                .field("pos", pos)
+                .field("sym", sym)
+                .finish(),
+            Frame::AttrPath { pos, path } => (f.debug_struct("AttrPath"))
+                .field("pos", pos)
+                .field("len", &path.len())
+                .finish(),
+            Frame::ListIndex { pos, index } => (f.debug_struct("ListIndex"))
+                .field("pos", pos)
+                .field("index", index)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Error {
     pub kind: ErrorKind,
     pub msg: String,
     pub pos: Pos,
-    pub trace: Vec<(Pos, String)>,
+    /// Innermost first: what each frame the error left was doing.
+    pub trace: Vec<Frame>,
     /// The fix, when it is certain; the text shows it only for a usage or
     /// unsupported error (docs/reference/errors.md).
     pub hint: Option<String>,
@@ -121,14 +205,21 @@ impl Error {
     }
 
     pub fn add_trace(&mut self, pos: Pos, msg: impl Into<String>) {
-        self.trace.push((pos, msg.into()));
+        let msg = msg.into().into_boxed_str();
+        self.push(Frame::Text { pos, msg });
+    }
+
+    /// One more frame, on the way out. Out of line, so the unwinding
+    /// closures of the hot paths keep only their arguments.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn push(&mut self, f: Frame) {
+        self.trace.push(f);
     }
 
     pub(crate) fn add_list_trace(&mut self, pos: Pos, index: usize) {
-        self.add_trace(
-            pos,
-            format!("while evaluating list element at index {index}"),
-        );
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        self.push(Frame::ListIndex { pos, index });
     }
 
     /// Errors that `tryEval` turns into `{ success = false; }`.

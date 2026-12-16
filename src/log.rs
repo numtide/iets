@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 
 use crate::cli::help;
 use crate::display::{Display, Size, Term, Tty, visible_width};
-use crate::eval::{Error, Pos};
 use crate::progress::{Board, Mode};
 use crate::session::Session;
 use crate::sys;
@@ -689,23 +688,6 @@ impl Report {
             trace: Vec::new(),
             hint: None,
             site: None,
-        }
-    }
-
-    /// An evaluation error; `at` names a position, `msg` is the message
-    /// and `rewrite` maps a trace message as the caller maps `msg`.
-    pub fn eval(
-        e: &Error,
-        msg: &str,
-        at: &dyn Fn(Pos) -> String,
-        rewrite: &dyn Fn(&str) -> String,
-    ) -> Report {
-        let at = |p: Pos| (!p.is_none()).then(|| at(p));
-        Report {
-            pos: at(e.pos),
-            trace: e.trace.iter().map(|(p, m)| (rewrite(m), at(*p))).collect(),
-            hint: e.hint.clone(),
-            ..Report::new(e.kind.code(), msg)
         }
     }
 

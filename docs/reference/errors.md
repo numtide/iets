@@ -136,8 +136,9 @@ error: attribute 'abd' missing
 - Selecting from a value that is not a set gives a note on that value,
   and joining strings with `+` or an interpolation gives one on each
   operand up to the one that is not a string. A note is given for a
-  value that selects static names from a variable, once each attribute
-  on the way has a value, and says where the last one was defined:
+  variable that has a value, with where it was bound, and for a value
+  that selects static names from a variable, once each attribute on the
+  way has a value, with where the last one was defined:
   `note: 'cfg.port' is a string: "80", defined at ./cfg.nix:1:13`.
 - `eval-jobs` gives no notes.
 - A frame with its position in the project shows that line, and with

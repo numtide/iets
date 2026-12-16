@@ -443,8 +443,8 @@ impl Evaluator {
     /// `'cfg.port' is a string: "80"`, with where `port` was defined, for
     /// the value `ir.path` when it selects static names from a variable
     /// and each attribute on the way already has a value. With no `path`,
-    /// `ir` must be such a selection; with one, `at` is the selection's
-    /// position.
+    /// `ir` must be such a selection or a variable; with one, `at` is the
+    /// selection's position.
     fn operand_note(
         &self,
         env: &'static EnvObj,
@@ -462,6 +462,7 @@ impl Evaluator {
         let (subject, names, pos) = match (ir, path) {
             (Ir::Select1 { subject, sym, .. }, []) => (*subject, vec![*sym], ir_pos(ir)),
             (Ir::Select(s) | Ir::SelectCount(s), []) => (s.subject, statics(s.path)?, ir_pos(ir)),
+            (Ir::Local { pos, .. }, []) => return self.local_note(env, ir, *pos),
             (_, []) => return None,
             (_, path) => (ir, statics(path)?, at),
         };
@@ -495,6 +496,22 @@ impl Evaluator {
         let what = v.value_type().name();
         let value = print::show_value_short(self, v);
         Some((format!("'{}' is {what}: {value}", clip(&source)), defined))
+    }
+
+    /// `'x' is a string: "80"`, with where `x` was bound, for a variable
+    /// at `pos` whose slot already holds a value.
+    fn local_note(&self, env: &'static EnvObj, ir: IrRef, pos: Pos) -> Option<(String, Pos)> {
+        let v = forced(Evaluator::peek(env, ir)?)?;
+        let (f, off) = self.file_of(pos)?;
+        let (src, ast) = f.parsed(|| self.source_of(f, pos))?;
+        let (id, span) = ast.node_at(off, |x| matches!(x, Expr::Var(_)))?;
+        let name = String::from_utf8_lossy(src.get(span.start as usize..span.end as usize)?);
+        let defined = ast
+            .binder_of(id)
+            .map_or(Pos::NONE, |b| Pos(f.base + b.start));
+        let what = v.value_type().name();
+        let value = print::show_value_short(self, v);
+        Some((format!("'{name}' is {what}: {value}"), defined))
     }
 
     fn trace_line(

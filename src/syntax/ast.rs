@@ -142,6 +142,130 @@ impl Ast {
         let (i, (_, s)) = here.min_by_key(|(_, (_, s))| s.end)?;
         Some((ExprId(i as u32), *s))
     }
+
+    /// Where the variable `var` is bound: the binding of the innermost
+    /// `let` or `rec` set around it that binds its name, or the parameter
+    /// of a function. Only the start of the span is exact: it is where the
+    /// binding or the parameter's name starts. A `with` never shadows a
+    /// name bound so, so it is passed over; `None` means nothing in the
+    /// file binds the name.
+    pub fn binder_of(&self, var: ExprId) -> Option<Span> {
+        let Expr::Var(name) = *self.expr(var) else {
+            return None;
+        };
+        let at = self.span(var);
+        let mut scope: Vec<(Sym, Span)> = Vec::new();
+        let mut id = self.root;
+        while id != var {
+            self.bound(id, &mut scope);
+            let within = |c: &ExprId| {
+                let s = self.span(*c);
+                s.start <= at.start && at.end <= s.end
+            };
+            id = self.children(id).into_iter().find(within)?;
+        }
+        let (_, s) = scope.iter().rev().find(|(n, _)| *n == name)?;
+        Some(*s)
+    }
+
+    /// The names `id` binds for every node below it.
+    fn bound(&self, id: ExprId, scope: &mut Vec<(Sym, Span)>) {
+        let start = |s: Span| Span {
+            start: s.start,
+            end: s.start,
+        };
+        match *self.expr(id) {
+            Expr::Let { binds, .. } | Expr::Attrs { rec: true, binds } => {
+                for b in self.binds(binds) {
+                    match b.kind {
+                        BindKind::Value { path, .. } => {
+                            if let Some(AttrElem::Static(s)) = self.elems(path).first() {
+                                scope.push((*s, start(b.span)));
+                            }
+                        }
+                        BindKind::Inherit { names, .. } => scope.extend(self.names(names)),
+                    }
+                }
+            }
+            Expr::Lambda { param, .. } => {
+                let here = start(self.span(id));
+                match param {
+                    Param::Ident(s) => scope.push((s, here)),
+                    Param::Formals { bind, formals, .. } => {
+                        scope.extend(bind.map(|s| (s, here)));
+                        scope.extend(self.formals(formals).iter().map(|f| (f.name, f.span)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The nodes directly below `id`.
+    fn children(&self, id: ExprId) -> Vec<ExprId> {
+        let mut out = Vec::new();
+        let path = |out: &mut Vec<ExprId>, r: Range| {
+            out.extend(self.elems(r).iter().filter_map(|e| match e {
+                AttrElem::Dynamic(d) => Some(*d),
+                AttrElem::Static(_) => None,
+            }))
+        };
+        let parts = |out: &mut Vec<ExprId>, r: Range| {
+            out.extend(self.parts(r).iter().filter_map(|p| match p {
+                StrPart::Interp(e) => Some(*e),
+                StrPart::Lit(_) => None,
+            }))
+        };
+        match *self.expr(id) {
+            Expr::Int(_) | Expr::Float(_) | Expr::Var(_) => {}
+            Expr::Str(r) => parts(&mut out, r),
+            Expr::Path(p) => parts(&mut out, p.parts),
+            Expr::Select {
+                subject,
+                path: p,
+                default,
+            } => {
+                out.push(subject);
+                path(&mut out, p);
+                out.extend(default);
+            }
+            Expr::HasAttr { subject, path: p } => {
+                out.push(subject);
+                path(&mut out, p);
+            }
+            Expr::Attrs { binds, .. } | Expr::Let { binds, .. } => {
+                for b in self.binds(binds) {
+                    match b.kind {
+                        BindKind::Value { path: p, value } => {
+                            path(&mut out, p);
+                            out.push(value);
+                        }
+                        BindKind::Inherit { from, .. } => out.extend(from),
+                    }
+                }
+                if let Expr::Let { body, .. } = *self.expr(id) {
+                    out.push(body);
+                }
+            }
+            Expr::List(r) => out.extend(self.ids(r)),
+            Expr::Lambda { param, body } => {
+                if let Param::Formals { formals, .. } = param {
+                    out.extend(self.formals(formals).iter().filter_map(|f| f.default));
+                }
+                out.push(body);
+            }
+            Expr::Apply { func, args } => {
+                out.push(func);
+                out.extend(self.ids(args));
+            }
+            Expr::With { scope, body } => out.extend([scope, body]),
+            Expr::If { cond, then, else_ } => out.extend([cond, then, else_]),
+            Expr::Assert { cond, body } => out.extend([cond, body]),
+            Expr::Unary { expr, .. } => out.push(expr),
+            Expr::Binary { lhs, rhs, .. } => out.extend([lhs, rhs]),
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

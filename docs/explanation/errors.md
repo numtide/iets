@@ -3,9 +3,11 @@
 You get an error and want to know where it is, what led to it and which
 file to open. iets shows the source line with the node marked, the frames
 that led there with the ones in your project first, the closest names to a
-missing one, and which tree each file came from. A run that fails nothing
-pays nothing for any of it. This page explains where that work goes, what an
-error can't know, and how a change to the error text is checked.
+missing one, the values a failed `assert` or operator was about, the
+frames of an infinite recursion's cycle, and which tree each file came
+from. A run that fails nothing pays nothing for any of it. This page
+explains where that work goes, what an error can't know, and how a change
+to the error text is checked.
 `docs/reference/errors.md` has the text and the record themselves.
 
 ## Where the work goes
@@ -111,14 +113,24 @@ workload:
 | Frames as facts | 241,738,298 | −64 % |
 | No frames under `tryEval` | 227,857,599 | −66 % |
 | The full report: source lines, trees, suggestions | 228,576,358 | −66 % |
+| Notes, cycles and lazy values in the full trace | 236,460,801 | −65 % |
+| A position on every variable | 236,461,056 | −65 % |
 
-At each step every other workload stayed within 0.5 % of the start, and
-most fell: `calls` by 1.3 %, `hello` by 0.1 %. The report costs nothing
-while evaluating, because it runs only when an error reaches the command.
-In `bench-ab`, run once for frames as facts and once for the report, no
+At each step every other workload stayed within 0.5 % of the commit
+before, and against the start most fell: `calls` by 1.3 %, `hello` by
+0.3 %. The report costs nothing while evaluating, because it runs only
+when an error reaches the command. Notes, cycles and lazy values cost the
+`errors` workload 3.5 %: each thunk an error leaves now checks whether the
+error will be caught and whether it is the thunk a recursion found. In
+`bench-ab`, run for frames as facts, the report and the notes, no
 scenario's wall-time interval started above +2 %, and peak memory rose by
 at most 0.9 %. Until the report changed the text, the outputs matched.
 After, only the `error` field of failing `eval-jobs` lines differed.
+
+A position on every variable makes the IR cache of nixos-server 7.5 %
+larger, 24.4 MiB against 22.7 MiB (`bench/cache-growth.nu`), and costs the
+`bench-ab` scenarios that load it 0.5 % more instructions. Their wall-time
+intervals started below +2 %.
 
 ## What an error can't say
 
@@ -128,7 +140,8 @@ where it does.
 - **A forced value has no origin.** A thunk knows its expression only until
   it is forced, strings are shared by content and small integers are
   immediates. iets can say where a value came from only when it is an
-  attribute selection, whose attribute has a position.
+  attribute selection, whose attribute has a position, or a variable,
+  whose binding has one.
 - **The trace says who forced a value, not who built it.** Evaluation is
   lazy: the call that passed a wrong argument has usually returned before
   the argument is forced, and an environment doesn't record its call site.
@@ -151,7 +164,7 @@ where it does.
 - **Tail calls limit context.** A frame for each `if` or operator would put
   an error handler on calls that end in a tail call, which costs stack and
   instructions on every run. Frames exist only where an error branch already
-  did: calls, builtins, attribute forces.
+  did: calls, builtins, attribute and thunk forces.
 - **Eager work is paid for every caught error.** A suggestion or a value
   rendered where the error is raised would run thousands of times in a
   nixpkgs walk. A type error still renders its value there, and isn't
@@ -166,6 +179,7 @@ where it does.
 - **`eval-jobs` output changes with the text.** The `error` field of a
   failing job holds the text, and tools that read nix-eval-jobs output see
   the new layout.
-- **An error is shown while its session lives.** Frames point into the
-  session heap, like any value the library returns, so a report is made
-  before the session ends and owns its strings.
+- **An error is shown while its session lives.** Frames, and the values a
+  note reads, point into the session heap, like any value the library
+  returns, so a report is made before the session ends and owns its
+  strings.

@@ -16,7 +16,7 @@ use indexmap::{IndexMap, map::Entry};
 use crate::sys::tmp;
 
 use super::{Registry, drv_options, store_hooks};
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Frame, Pos, bail};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel::shared::SharedMap;
 use crate::print::{json_escape_str, lexicographic_order, print_json};
@@ -318,18 +318,13 @@ fn derivation_strict(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
         })?;
     let drv_name = utf8(drv_name, pos)?;
     let s = syms(ev);
-    derivation_strict_internal(ev, drv_name, attrs, pos, name_attr.pos, &s, None).map_err(
-        |mut e| {
-            e.add_trace(
-            Pos::NONE,
-            format!(
-                "while evaluating derivation '{drv_name}'\n  whose name attribute is located at {}",
-                ev.describe_pos(name_attr.pos)
-            ),
-        );
-            e
-        },
-    )
+    derivation_strict_internal(ev, drv_name, attrs, pos, name_attr.pos, &s, None).map_err(|e| {
+        let f = Frame::Derivation {
+            name: drv_name,
+            pos: name_attr.pos,
+        };
+        ev.frame(e, f)
+    })
 }
 
 struct Builder<'a> {

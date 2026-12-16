@@ -122,6 +122,12 @@ pub enum Frame {
     Thunk {
         pos: Pos,
     },
+    /// The derivation `name` was being made; `pos` is where its `name`
+    /// attribute is, the position iets names a derivation by.
+    Derivation {
+        name: &'static str,
+        pos: Pos,
+    },
 }
 
 // a frame is pushed once per unwound call: keep it within half a cache line
@@ -162,6 +168,10 @@ impl fmt::Debug for Frame {
             Frame::Entry { what } => f.debug_struct("Entry").field("what", what).finish(),
             Frame::CycleEnd => f.write_str("CycleEnd"),
             Frame::Thunk { pos } => f.debug_struct("Thunk").field("pos", pos).finish(),
+            Frame::Derivation { name, pos } => (f.debug_struct("Derivation"))
+                .field("name", name)
+                .field("pos", pos)
+                .finish(),
         }
     }
 }

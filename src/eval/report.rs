@@ -565,6 +565,11 @@ impl Evaluator {
             Frame::Thunk { pos } => {
                 TraceLine::new("thunk", "while evaluating this expression", at(*pos))
             }
+            Frame::Derivation { name, pos } => TraceLine::new(
+                "derivation",
+                format!("while evaluating derivation '{name}'"),
+                at(*pos),
+            ),
         }
     }
 
@@ -670,6 +675,9 @@ fn same(a: &Frame, b: &Frame) -> bool {
         (Frame::Entry { what }, Frame::Entry { what: w }) => what == w,
         (Frame::CycleEnd, Frame::CycleEnd) => true,
         (Frame::Thunk { pos }, Frame::Thunk { pos: p }) => pos == p,
+        (Frame::Derivation { name, pos }, Frame::Derivation { name: n, pos: p }) => {
+            name == n && pos == p
+        }
         _ => false,
     }
 }
@@ -682,7 +690,8 @@ fn positions(f: &Frame) -> [Pos; 2] {
         | Frame::Attr { pos, .. }
         | Frame::AttrPath { pos, .. }
         | Frame::ListIndex { pos, .. }
-        | Frame::Thunk { pos } => [*pos, Pos::NONE],
+        | Frame::Thunk { pos }
+        | Frame::Derivation { pos, .. } => [*pos, Pos::NONE],
         Frame::CallSite { site } | Frame::Builtin { site, .. } => [*site, Pos::NONE],
         Frame::Entry { .. } | Frame::CycleEnd => [Pos::NONE; 2],
     }
@@ -761,7 +770,11 @@ fn shown(steps: &[Step], mine: &[bool], all: bool) -> Vec<bool> {
         let keep = match s {
             Step::Frame(f) => {
                 frames += 1;
-                let context = matches!(f, Frame::Text { .. } | Frame::Entry { .. });
+                // what the program was doing, which no other frame says
+                let context = matches!(
+                    f,
+                    Frame::Text { .. } | Frame::Entry { .. } | Frame::Derivation { .. }
+                );
                 context || frames <= NEAREST || mine[i] || i < cycle
             }
             Step::Repeat { period, .. } => show[i - period..].iter().any(|s| *s),

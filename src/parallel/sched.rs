@@ -26,7 +26,7 @@ const TRIM_ABOVE: usize = 16;
 const WARM_STACK: usize = 64 << 10;
 /// Direct-mapped table of the thunks that failed last. A miss costs one
 /// load, so a failure that falls out of it only loses the saving.
-const FAILED_SLOTS: usize = 256;
+const FAILED_SLOTS: usize = 4096;
 /// True once any thunk failed. A run that fails nothing — nearly every
 /// run — never reads the table, and the force path never chases its slot
 /// to the runtime to reach it.
@@ -206,7 +206,7 @@ pub struct Runtime {
     /// not memoised (Nix evaluates a failed thunk again at every force),
     /// so this table only stops the speculation: every cell of a fan-out
     /// would otherwise start the same failing computation again.
-    failed: [AtomicU64; FAILED_SLOTS],
+    failed: OnceLock<Box<[AtomicU64]>>,
     pub deadlocks: AtomicUsize,
     pub stat_steals: AtomicUsize,
     pub stat_parks: AtomicUsize,
@@ -266,7 +266,7 @@ impl Runtime {
             stack_size,
             tune: Tuning::read(n),
             waiters: WaiterTable::new(),
-            failed: [const { AtomicU64::new(0) }; FAILED_SLOTS],
+            failed: OnceLock::new(),
             deadlocks: AtomicUsize::new(0),
             stat_steals: AtomicUsize::new(0),
             stat_parks: AtomicUsize::new(0),
@@ -814,14 +814,19 @@ impl Runtime {
 
     #[inline]
     pub fn note_failed(&self, key: u64) {
-        ANY_FAILED.store(true, Ordering::Relaxed);
-        self.failed[(key >> 4) as usize % FAILED_SLOTS].store(key, Ordering::Relaxed);
+        let slots = self.failed.get_or_init(|| {
+            ANY_FAILED.store(true, Ordering::Relaxed);
+            (0..FAILED_SLOTS).map(|_| AtomicU64::new(0)).collect()
+        });
+        slots[(key >> 4) as usize % FAILED_SLOTS].store(key, Ordering::Relaxed);
     }
 
     /// True while `key` is one of the thunks that failed last.
     #[inline]
     pub fn is_failed(&self, key: u64) -> bool {
-        self.failed[(key >> 4) as usize % FAILED_SLOTS].load(Ordering::Relaxed) == key
+        self.failed.get().is_some_and(|slots| {
+            slots[(key >> 4) as usize % FAILED_SLOTS].load(Ordering::Relaxed) == key
+        })
     }
 
     pub fn stats_fibers(&self) -> usize {

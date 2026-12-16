@@ -1429,7 +1429,11 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
                     i += 1;
                 }
                 let chunk = String::from_utf8_lossy(&b[start..i]);
-                col += chunk.chars().count();
+                // a tab stop is counted from the start of its own line
+                col = match chunk.rfind('\n') {
+                    Some(n) => chunk[n + 1..].chars().count(),
+                    None => col + chunk.chars().count(),
+                };
                 out.push_str(&chunk);
             }
         }
@@ -1821,6 +1825,8 @@ mod tests {
         assert_eq!(filter_ansi("a\x1b]8;;http://x\x1b\\b", false), "ab");
         assert_eq!(filter_ansi("a\rb\x07", false), "ab");
         assert_eq!(filter_ansi("a\tb", false), "a       b");
+        // a tab stop counts from the start of its own line
+        assert_eq!(filter_ansi("abc\n\tb", false), "abc\n        b");
     }
 
     #[test]

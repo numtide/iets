@@ -1,0 +1,12 @@
+error: attribute 'c' missing
+
+  at ./errors/tab.nix:2:6
+     1 │ {
+     2 │        a =     { b = 1; }.c;
+       │                ^^^^^^^^^^^^
+     3 │ }
+
+  trace, innermost first
+   1 while evaluating the attribute 'a'
+       at ./errors/tab.nix:2:2
+   2 while evaluating 'errors/tab.nix'

@@ -8,6 +8,7 @@
 //! functions here act on the one this thread entered.
 
 use crate::sys::net::UnixStream;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -660,6 +661,33 @@ pub struct Site {
     pub replacement: Option<String>,
 }
 
+/// One line of an error's trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceLine {
+    pub msg: String,
+    /// `file:line:col`, as `Report::pos`.
+    pub pos: Option<String>,
+    /// Where the lambda of a call is.
+    pub defined: Option<String>,
+    /// What the frame was doing: `context`, `call`, `call-site`, `builtin`,
+    /// `attr` or `list`.
+    pub kind: &'static str,
+    /// One of its positions is in the project the command evaluated.
+    pub in_project: bool,
+}
+
+impl TraceLine {
+    pub fn new(kind: &'static str, msg: impl Into<String>, pos: Option<String>) -> TraceLine {
+        TraceLine {
+            msg: msg.into(),
+            pos,
+            defined: None,
+            kind,
+            in_project: false,
+        }
+    }
+}
+
 /// One error (or, at level 1, warning) for stderr.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
@@ -670,12 +698,15 @@ pub struct Report {
     pub raw: String,
     /// `file:line:col`, as Nix prints a position.
     pub pos: Option<String>,
-    /// Innermost first, each with its position.
-    pub trace: Vec<(String, Option<String>)>,
+    /// Innermost first.
+    pub trace: Vec<TraceLine>,
     /// What to do about it. The text shows it for a usage or unsupported error only.
     pub hint: Option<String>,
     /// Where it is in the file as bytes, and the edit, when they are known.
     pub site: Option<Site>,
+    /// The working directory, for an evaluation error: its text names a
+    /// file below it as `./rest`. `None` keeps Nix's layout.
+    pub cwd: Option<String>,
 }
 
 impl Report {
@@ -688,19 +719,37 @@ impl Report {
             trace: Vec::new(),
             hint: None,
             site: None,
+            cwd: None,
         }
     }
 
-    /// The text Nix-style commands print, without the last newline.
+    /// The text Nix-style commands print, without the last newline
+    /// (docs/reference/errors.md).
     pub fn text(&self) -> String {
+        let short = |p: &str| shorten(p, self.cwd.as_deref());
         let mut s = format!("error: {}", self.raw);
         if let Some(p) = &self.pos {
-            s.push_str(&format!("\n       at {p}"));
+            let indent = if self.cwd.is_some() { "  " } else { "       " };
+            let _ = write!(s, "\n{indent}at {}", short(p));
         }
-        for (m, p) in &self.trace {
-            match p {
-                Some(p) => s.push_str(&format!("\n       … {m} at {p}")),
-                None => s.push_str(&format!("\n       … {m}")),
+        if !self.trace.is_empty() {
+            s.push_str("\n\n  trace, innermost first");
+            for (n, t) in self.trace.iter().enumerate() {
+                let _ = write!(s, "\n{:>4} ", n + 1);
+                for (i, l) in t.msg.lines().enumerate() {
+                    match i {
+                        0 => s.push_str(l),
+                        _ => {
+                            let _ = write!(s, "\n     {}", l.trim_start());
+                        }
+                    }
+                }
+                if let Some(p) = &t.pos {
+                    let _ = write!(s, "\n       at {}", short(p));
+                }
+                if let Some(d) = &t.defined {
+                    let _ = write!(s, "\n       defined at {}", short(d));
+                }
             }
         }
         if let Some(h) = self
@@ -739,9 +788,14 @@ impl Report {
             }
         }
         if cur().log.show_trace.load(Ordering::Relaxed) && !self.trace.is_empty() {
-            let t = self.trace.iter().map(|(m, p)| {
-                let mut f = serde_json::Map::from_iter(pos_fields(p.as_deref()));
-                f.insert("raw_msg".into(), m.as_str().into());
+            let t = self.trace.iter().map(|t| {
+                let mut f = serde_json::Map::from_iter(pos_fields(t.pos.as_deref()));
+                f.insert("raw_msg".into(), t.msg.as_str().into());
+                f.insert("kind".into(), t.kind.into());
+                f.insert("in_project".into(), t.in_project.into());
+                if let Some(d) = &t.defined {
+                    f.insert("defined".into(), d.as_str().into());
+                }
                 Value::Object(f)
             });
             o.insert("trace".into(), t.collect());
@@ -775,6 +829,18 @@ fn pos_fields(pos: Option<&str>) -> [(String, Value); 3] {
         ("column".into(), lc.map(|l| l.1).into()),
         ("file".into(), pos.into()),
     ]
+}
+
+/// `pos` with the working directory `cwd` as `.`: `./rest` below it.
+pub fn shorten(pos: &str, cwd: Option<&str>) -> String {
+    let rest = cwd
+        .filter(|c| *c != "/")
+        .and_then(|c| pos.strip_prefix(c))
+        .filter(|r| r.is_empty() || r.starts_with('/'));
+    match rest {
+        Some(r) => format!(".{r}"),
+        None => pos.to_string(),
+    }
 }
 
 /// build-result.cc:failingExitStatus of one failed build, from its
@@ -1331,22 +1397,27 @@ mod tests {
     fn record_is_nix_log_ei_plus_code_and_hint() {
         let r = Report {
             pos: Some("/a/b.nix:3:7".into()),
-            trace: vec![("while calling 'f'".into(), Some("«string»:1:9".into()))],
+            trace: vec![TraceLine::new(
+                "call",
+                "while calling 'f'",
+                Some("«string»:1:9".into()),
+            )],
             hint: Some("did you mean 'abc'?".into()),
+            cwd: Some("/a".into()),
             ..Report::new("missing-attr", "attribute 'abd' missing")
         };
         let text = r.text();
         assert_eq!(
             text,
-            "error: attribute 'abd' missing\n       at /a/b.nix:3:7\n       … while calling 'f' at «string»:1:9"
+            "error: attribute 'abd' missing\n  at ./b.nix:3:7\n\n  trace, innermost first\n   1 while calling 'f'\n       at «string»:1:9"
         );
-        let want = r#"{"action":"msg","code":"missing-attr","column":7,"file":"/a/b.nix:3:7","hint":"did you mean 'abc'?","level":0,"line":3,"msg":"error: attribute 'abd' missing\n       at /a/b.nix:3:7\n       … while calling 'f' at «string»:1:9","raw_msg":"attribute 'abd' missing"}"#;
+        let want = r#"{"action":"msg","code":"missing-attr","column":7,"file":"/a/b.nix:3:7","hint":"did you mean 'abc'?","level":0,"line":3,"msg":"error: attribute 'abd' missing\n  at ./b.nix:3:7\n\n  trace, innermost first\n   1 while calling 'f'\n       at «string»:1:9","raw_msg":"attribute 'abd' missing"}"#;
         assert_eq!(r.record(&text).to_string(), want);
         let s = Session::new();
         let _entered = s.enter();
         s.log.show_trace.store(true, Ordering::Relaxed);
         let v = r.record(&text);
-        let t = r#"[{"column":9,"file":"«string»:1:9","line":1,"raw_msg":"while calling 'f'"}]"#;
+        let t = r#"[{"column":9,"file":"«string»:1:9","in_project":false,"kind":"call","line":1,"raw_msg":"while calling 'f'"}]"#;
         assert_eq!(v["trace"].to_string(), t);
     }
 

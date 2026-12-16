@@ -1,3 +1,5 @@
 error: attribute 'abd' missing
-       at /pwd/errors/missing-attr.nix:1:1
-       … while calling the 'importRaw' builtin
+  at ./errors/missing-attr.nix:1:1
+
+  trace, innermost first
+   1 while calling the 'importRaw' builtin

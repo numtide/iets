@@ -1,3 +1,5 @@
 error: assertion failed
-       at /pwd/errors/assert-eq.nix:1:22
-       … while calling the 'importRaw' builtin
+  at ./errors/assert-eq.nix:1:22
+
+  trace, innermost first
+   1 while calling the 'importRaw' builtin

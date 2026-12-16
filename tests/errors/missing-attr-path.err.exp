@@ -1,3 +1,5 @@
 error: attribute 'opensshh' missing
-       at /pwd/errors/missing-attr-path.nix:1:51
-       … while calling the 'importRaw' builtin
+  at ./errors/missing-attr-path.nix:1:51
+
+  trace, innermost first
+   1 while calling the 'importRaw' builtin

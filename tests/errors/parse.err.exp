@@ -1,3 +1,5 @@
 error: syntax error, unexpected ';'
-       at /pwd/errors/parse.nix:1:14
-       … while calling the 'importRaw' builtin
+  at ./errors/parse.nix:1:14
+
+  trace, innermost first
+   1 while calling the 'importRaw' builtin

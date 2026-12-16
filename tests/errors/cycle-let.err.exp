@@ -1,2 +1,4 @@
 error: infinite recursion encountered
-       … while calling the 'importRaw' builtin
+
+  trace, innermost first
+   1 while calling the 'importRaw' builtin

@@ -3,7 +3,9 @@
 
 use super::{Error, Evaluator, Frame, Pos};
 use crate::compile::ir::AttrElemIr;
-use crate::log;
+use crate::log::{self, TraceLine};
+use crate::sys;
+use std::env;
 
 impl Evaluator {
     /// The report of `e`, with `msg` as its message. `at` names a position
@@ -17,49 +19,64 @@ impl Evaluator {
         rewrite: &dyn Fn(&str) -> String,
     ) -> log::Report {
         let at = |p: Pos| (!p.is_none()).then(|| at(p));
-        let mut trace = Vec::with_capacity(e.trace.len());
-        for f in &e.trace {
-            match f {
-                Frame::Text { pos, msg } => trace.push((rewrite(msg), at(*pos))),
-                Frame::Call { lam, name, site } => {
-                    let what = match name {
-                        Some(n) => format!("while calling '{}'", self.interner.name_str(*n)),
-                        None => "while calling anonymous lambda".to_string(),
-                    };
-                    trace.push((what, at(*lam)));
-                    if !site.is_none() {
-                        trace.push(("from call site".to_string(), at(*site)));
-                    }
-                }
-                Frame::CallSite { site } => trace.push(("from call site".to_string(), at(*site))),
-                Frame::Builtin { name, site } => {
-                    trace.push((format!("while calling the '{name}' builtin"), at(*site)))
-                }
-                Frame::Attr { pos, sym } => {
-                    let m = format!(
-                        "while evaluating the attribute '{}'",
-                        self.interner.name_str(*sym)
-                    );
-                    trace.push((rewrite(&m), at(*pos)));
-                }
-                Frame::AttrPath { pos, path } => {
-                    let m = format!(
-                        "while evaluating the attribute '{}'",
-                        self.static_path(path)
-                    );
-                    trace.push((rewrite(&m), at(*pos)));
-                }
-                Frame::ListIndex { pos, index } => trace.push((
-                    format!("while evaluating list element at index {index}"),
-                    at(*pos),
-                )),
-            }
-        }
+        let trace = e
+            .trace
+            .iter()
+            .map(|f| self.trace_line(f, &at, rewrite))
+            .collect();
         log::Report {
             pos: at(e.pos),
             trace,
             hint: e.hint.clone(),
+            cwd: cwd(),
             ..log::Report::new(e.kind.code(), msg)
+        }
+    }
+
+    fn trace_line(
+        &self,
+        f: &Frame,
+        at: &dyn Fn(Pos) -> Option<String>,
+        rewrite: &dyn Fn(&str) -> String,
+    ) -> TraceLine {
+        match f {
+            Frame::Text { pos, msg } => TraceLine::new("context", rewrite(msg), at(*pos)),
+            Frame::Call { lam, name, site } => {
+                let msg = match name {
+                    Some(n) => format!("while calling '{}'", self.interner.name_str(*n)),
+                    None => "while calling anonymous lambda".to_string(),
+                };
+                match site.is_none() {
+                    true => TraceLine::new("call", msg, at(*lam)),
+                    false => TraceLine {
+                        defined: at(*lam),
+                        ..TraceLine::new("call", msg, at(*site))
+                    },
+                }
+            }
+            Frame::CallSite { site } => TraceLine::new("call-site", "from call site", at(*site)),
+            Frame::Builtin { name, site } => TraceLine::new(
+                "builtin",
+                format!("while calling the '{name}' builtin"),
+                at(*site),
+            ),
+            Frame::Attr { pos, sym } => {
+                let name = self.interner.name_str(*sym);
+                let msg = format!("while evaluating the attribute '{name}'");
+                TraceLine::new("attr", rewrite(&msg), at(*pos))
+            }
+            Frame::AttrPath { pos, path } => {
+                let msg = format!(
+                    "while evaluating the attribute '{}'",
+                    self.static_path(path)
+                );
+                TraceLine::new("attr", rewrite(&msg), at(*pos))
+            }
+            Frame::ListIndex { pos, index } => TraceLine::new(
+                "list",
+                format!("while evaluating list element at index {index}"),
+                at(*pos),
+            ),
         }
     }
 
@@ -76,4 +93,10 @@ impl Evaluator {
         }
         out
     }
+}
+
+/// The working directory as positions name files.
+fn cwd() -> Option<String> {
+    let d = env::current_dir().ok()?;
+    Some(String::from_utf8_lossy(&sys::path_to_internal(&d)).into_owned())
 }

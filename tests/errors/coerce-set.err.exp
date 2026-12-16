@@ -1,4 +1,7 @@
 error: cannot coerce a set to a string: { a = 1; }
-       at /pwd/errors/coerce-set.nix:1:5
-       … while evaluating a path segment at /pwd/errors/coerce-set.nix:1:5
-       … while calling the 'importRaw' builtin
+  at ./errors/coerce-set.nix:1:5
+
+  trace, innermost first
+   1 while evaluating a path segment
+       at ./errors/coerce-set.nix:1:5
+   2 while calling the 'importRaw' builtin

@@ -1,112 +1,184 @@
 error: bottom
+  at /errlib/deep.nix:2:26
+
+  trace, innermost first
+   1 while calling the 'throw' builtin
        at /errlib/deep.nix:2:26
-       … while calling the 'throw' builtin at /errlib/deep.nix:2:26
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:2:52
-       … while evaluating the attribute 'v' at /errlib/deep.nix:2:48
-       … while calling 'go' at /errlib/deep.nix:2:8
-       … from call site at /errlib/deep.nix:3:11
-       … while calling 'f1' at /errlib/deep.nix:3:8
-       … from call site at /errlib/deep.nix:4:11
-       … while calling 'f2' at /errlib/deep.nix:4:8
-       … from call site at /errlib/deep.nix:5:11
-       … while calling 'f3' at /errlib/deep.nix:5:8
-       … from call site at /errlib/deep.nix:6:11
-       … while calling 'f4' at /errlib/deep.nix:6:8
-       … from call site at /errlib/deep.nix:7:11
-       … while calling 'f5' at /errlib/deep.nix:7:8
-       … from call site at /errlib/deep.nix:8:11
-       … while calling 'f6' at /errlib/deep.nix:8:8
-       … from call site at /errlib/deep.nix:9:11
-       … while calling 'f7' at /errlib/deep.nix:9:8
-       … from call site at /errlib/deep.nix:10:11
-       … while calling 'f8' at /errlib/deep.nix:10:8
-       … from call site at /pwd/errors/outside.nix:1:2
-       … while calling the 'importRaw' builtin
+   2 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+   3 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+   4 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+   5 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+   6 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+   7 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+   8 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+   9 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  10 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  11 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  12 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  13 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  14 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  15 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  16 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  17 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  18 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  19 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  20 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  21 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  22 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  23 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  24 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  25 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  26 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  27 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  28 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  29 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  30 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  31 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  32 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  33 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  34 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  35 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  36 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  37 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  38 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  39 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  40 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  41 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  42 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  43 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  44 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  45 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  46 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  47 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  48 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  49 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  50 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  51 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  52 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  53 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  54 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  55 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  56 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  57 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  58 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  59 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  60 while calling 'go'
+       at /errlib/deep.nix:2:52
+       defined at /errlib/deep.nix:2:8
+  61 while evaluating the attribute 'v'
+       at /errlib/deep.nix:2:48
+  62 while calling 'go'
+       at /errlib/deep.nix:3:11
+       defined at /errlib/deep.nix:2:8
+  63 while calling 'f1'
+       at /errlib/deep.nix:4:11
+       defined at /errlib/deep.nix:3:8
+  64 while calling 'f2'
+       at /errlib/deep.nix:5:11
+       defined at /errlib/deep.nix:4:8
+  65 while calling 'f3'
+       at /errlib/deep.nix:6:11
+       defined at /errlib/deep.nix:5:8
+  66 while calling 'f4'
+       at /errlib/deep.nix:7:11
+       defined at /errlib/deep.nix:6:8
+  67 while calling 'f5'
+       at /errlib/deep.nix:8:11
+       defined at /errlib/deep.nix:7:8
+  68 while calling 'f6'
+       at /errlib/deep.nix:9:11
+       defined at /errlib/deep.nix:8:8
+  69 while calling 'f7'
+       at /errlib/deep.nix:10:11
+       defined at /errlib/deep.nix:9:8
+  70 while calling 'f8'
+       at ./errors/outside.nix:1:2
+       defined at /errlib/deep.nix:10:8
+  71 while calling the 'importRaw' builtin

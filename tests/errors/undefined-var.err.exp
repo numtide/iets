@@ -1,3 +1,5 @@
 error: undefined variable 'valeu'
-       at /pwd/errors/undefined-var.nix:1:19
-       … while calling the 'importRaw' builtin
+  at ./errors/undefined-var.nix:1:19
+
+  trace, innermost first
+   1 while calling the 'importRaw' builtin

@@ -11,7 +11,7 @@ around it:
 
 ```json
 {"action":"msg","code":"missing-attr","column":12,"file":"«string»:1:12",
- "level":0,"line":1,"msg":"error: attribute 'b' missing\n       at «string»:1:12",
+ "level":0,"line":1,"msg":"error: attribute 'b' missing\n  at «string»:1:12",
  "raw_msg":"attribute 'b' missing","sid":"019e037b-f603-7443-8071-cfd8585ec8c6"}
 ```
 
@@ -91,6 +91,34 @@ The text on stderr shows the hint only for a usage error and an
 `unsupported` error. For every other error, the hint is only in the
 record's `hint` field.
 
+## The text of an evaluation error
+
+An evaluation error prints its message, its position and its trace: the
+frames the error left on its way out, innermost first.
+
+```text
+error: attribute 'abd' missing
+  at ./default.nix:3:7
+
+  trace, innermost first
+   1 while evaluating the attribute 'x'
+       at ./default.nix:2:3
+   2 while calling 'f'
+       at ./default.nix:5:1
+       defined at ./lib.nix:1:5
+```
+
+- The first line is `error: MESSAGE`, and each position follows `at `, as
+  in Nix's text.
+- A file below the working directory is named `./PATH`.
+- A call names where it was made and, after `defined at`, where the
+  lambda is.
+- A frame's message that runs over several lines has its further lines
+  indented to the message.
+
+Every other error keeps Nix's layout: `error: MESSAGE`, then
+`       at FILE:LINE:COL` when it has a position.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -149,7 +177,7 @@ The record at the top of this page is one.
 | `start`, `end` | the place in the file as byte offsets from 0; `end` is the offset after the last byte (iets only, only when known) |
 | `replacement` | the text that replaces the bytes `start` to `end - 1` (iets only, only when the record has an edit) |
 | `sid` | the session: one id for every record of one run (iets only) |
-| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file}]`, innermost first |
+| `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`); `in_project` says a position of the frame is in the project; `defined` is where a called lambda is |
 
 A lint warning is a level-1 record with code `lint`. Its `raw_msg` starts
 with `[NAME]`. A failed build is a record with code `build-failed` or

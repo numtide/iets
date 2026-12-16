@@ -20,6 +20,37 @@ use e2e::{Store, ok, stderr, stdout};
 use iets::remote::worker::{Connection, Transport};
 use serde_json::Value;
 
+#[test]
+fn cached_fixed_path_rechecks_daemon_registration() {
+    let Some(s) = Store::start_with(&[]) else {
+        return;
+    };
+    s.write("resource/payload", "payload");
+    let src = s.dir().join("resource");
+    let path = s.nix_store(&[
+        "--add-fixed",
+        "--recursive",
+        "sha256",
+        src.to_str().unwrap(),
+    ]);
+    let hash = iets::store::nar::nar_hash(&src).unwrap().to_sri();
+    let expr = format!(
+        r#"(builtins.tryEval (builtins.path {{ path = ./resource; name = "resource"; sha256 = "{hash}"; filter = _: _: throw "reject"; }})).success"#
+    );
+    let eval = || {
+        ok(s.iets()
+            .args(["eval", "--impure", "--timings", "--expr", &expr]))
+    };
+    assert_eq!(stdout(&eval()), "true");
+    assert!(stderr(&eval()).contains("cache: hit"));
+    ok(s.nix("nix-store").args(["--delete", &path]));
+    fs::create_dir(&path).unwrap();
+    fs::copy(src.join("payload"), Path::new(&path).join("payload")).unwrap();
+    let unregistered = eval();
+    assert_eq!(stdout(&unregistered), "false");
+    assert!(!stderr(&unregistered).contains("cache: hit"));
+}
+
 /// The shared case, with an executable and a symlink in the tree too.
 fn make_case(s: &Store, dir: &str, name: &str) -> String {
     let d = s.dir().join(dir);

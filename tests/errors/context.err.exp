@@ -1,0 +1,46 @@
+error: kaboom
+       at /pwd/errors/context.nix:5:7
+       … while calling the 'throw' builtin at /pwd/errors/context.nix:5:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 1
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 2
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 3
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 4
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 5
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 6
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 7
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 8
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 9
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:7:80
+       … while counting down; n = 10
+       … while calling the '__addErrorContext' builtin at /pwd/errors/context.nix:7:7
+       … while calling 'countDown' at /pwd/errors/context.nix:3:5
+       … from call site at /pwd/errors/context.nix:9:1
+       … while calling the 'importRaw' builtin

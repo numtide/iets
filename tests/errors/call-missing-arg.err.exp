@@ -1,0 +1,4 @@
+error: function 'anonymous lambda' called without required argument 'b'
+       at /pwd/errors/call-missing-arg.nix:1:2
+       … from call site at /pwd/errors/call-missing-arg.nix:1:2
+       … while calling the 'importRaw' builtin

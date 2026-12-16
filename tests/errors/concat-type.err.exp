@@ -1,0 +1,4 @@
+error: cannot coerce an integer to a string: 1
+       at /pwd/errors/concat-type.nix:1:41
+       … while evaluating a path segment at /pwd/errors/concat-type.nix:1:41
+       … while evaluating the attribute 'open' at /pwd/errors/concat-type.nix:1:34

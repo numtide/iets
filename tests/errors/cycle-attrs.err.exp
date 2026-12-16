@@ -1,0 +1,6 @@
+error: infinite recursion encountered
+       at /pwd/errors/cycle-attrs.nix:1:28
+       … while evaluating the attribute 'v' at /pwd/errors/cycle-attrs.nix:1:24
+       … while evaluating the attribute 'v' at /pwd/errors/cycle-attrs.nix:1:46
+       … while evaluating the attribute 'x.v' at /pwd/errors/cycle-attrs.nix:1:24
+       … while calling the 'importRaw' builtin

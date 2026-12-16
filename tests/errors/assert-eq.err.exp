@@ -1,0 +1,3 @@
+error: assertion failed
+       at /pwd/errors/assert-eq.nix:1:22
+       … while calling the 'importRaw' builtin

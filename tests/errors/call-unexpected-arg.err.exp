@@ -1,0 +1,4 @@
+error: function 'anonymous lambda' called with unexpected argument 'alhpa'
+       at /pwd/errors/call-unexpected-arg.nix:1:2
+       … from call site at /pwd/errors/call-unexpected-arg.nix:1:2
+       … while calling the 'importRaw' builtin

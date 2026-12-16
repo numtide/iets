@@ -24,21 +24,21 @@ memory memo stays on. Nothing turns off the input store, because a run
 needs the input's bytes.
 `--cache-dir DIR` moves everything iets keeps there. `--cache-read-only` reads
 the tracing runs, compiled IR, fetched inputs and revisions, forge references,
-Git clones, Git LFS objects, build outputs and checked store paths without
-writing, touching, locking, sweeping or changing permissions. A commit already
-in a clone is read from it, its refs however old, as `IETS_OFFLINE` reads
-them; an input, commit or LFS object that is in no layer fails to fetch, since
-iets stages a download nowhere but the cache, and a build output in no layer
-fails to copy from the builder. Because it cannot make the `--cache-dir` it
-reads private, it refuses one that is another user's, that others can write
-to, or that others can open and holds a directory they can write to, and reads
-one that others can only read, skipping an entry in it they could write. On
-Windows, where iets does not read a directory's ACL to tell who may write it,
-a read-only `--cache-dir` is refused; a shared read-only cache goes in
-`--cache-base-dir` there. A WASI guest sees no other users, so there a
-read-only `--cache-dir` is read as the host grants it: preopen one that no one
-else can write.
-`--cache-base-dir DIR` adds a trusted read-only fallback layer for those nine
+Git clones, Git LFS objects, build outputs, checked store paths and
+`builtins.wasm` results without writing, touching, locking, sweeping or
+changing permissions. A commit already in a clone is read from it, its refs
+however old, as `IETS_OFFLINE` reads them; an input, commit or LFS object that
+is in no layer fails to fetch, since iets stages a download nowhere but the
+cache, and a build output in no layer fails to copy from the builder. Because
+it cannot make the `--cache-dir` it reads private, it refuses one that is
+another user's, that others can write to, or that others can open and holds a
+directory they can write to, and reads one that others can only read, skipping
+an entry in it they could write. On Windows, where iets does not read a
+directory's ACL to tell who may write it, a read-only `--cache-dir` is
+refused; a shared read-only cache goes in `--cache-base-dir` there. A WASI
+guest sees no other users, so there a read-only `--cache-dir` is read as the
+host grants it: preopen one that no one else can write.
+`--cache-base-dir DIR` adds a trusted read-only fallback layer for those ten
 stores, taken as given: reads check `--cache-dir` first, then
 `--cache-base-dir`; writes, fetches and refreshed stat entries go only to
 `--cache-dir`, and a commit in a base clone is read there without a fetch.

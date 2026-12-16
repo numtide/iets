@@ -5,10 +5,11 @@
 //! filesystem query records `trace::Obs` entries, every call is keyed by a
 //! digest of `(module_hash, function, arg_cbor, root_paths)`.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fs;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -125,40 +126,59 @@ impl MemoEntry {
     }
 }
 
+/// An entry's payload, and whether it is in a layer this run may write:
+/// `--cache-base-dir`, and everything under `--cache-read-only`, is never
+/// written, touched, or discarded.
+struct DiskRead {
+    bytes: Vec<u8>,
+    writable: bool,
+}
+
+/// `<cache-dir>/wasm-memo` over an optional `<cache-base-dir>/wasm-memo`
+/// (`cachefs::Layered`).
 struct DiskStore {
-    root: PathBuf,
+    layered: cachefs::Layered,
     swept: AtomicBool,
 }
 
 impl DiskStore {
-    fn open(session: &Session) -> Option<Self> {
+    fn open(session: &Arc<Session>) -> Option<Self> {
         if !session.settings().cache {
             return None;
         }
-        let root = cachefs::session_root(session)?.join("wasm-memo");
-        if !cachefs::prepare(&root, Shape::ShardedFiles, false) {
-            return None;
-        }
+        // Use the session's roots and read-only switch whichever thread opens
+        // the store first.
+        let _entered = session.enter();
+        let layered = cachefs::Layered::open("wasm-memo", Shape::ShardedFiles, None, false)?;
         Some(Self {
-            root,
+            layered,
             swept: AtomicBool::new(false),
         })
     }
 
-    fn entry_path(&self, key_hex: &str) -> PathBuf {
-        self.root.join(&key_hex[..2]).join(&key_hex[2..])
+    /// Valid entries at `key_hex` across layers, primary first. A corrupted
+    /// entry is discarded only where this run may write.
+    fn read_layers<'a>(&'a self, key_hex: &'a str) -> impl Iterator<Item = DiskRead> + 'a {
+        self.layered.layers().filter_map(move |(dir, writable)| {
+            let path = entry_in(dir, key_hex);
+            let (file, md) = cachefs::open_layer_entry(&path, self.layered.trusts(dir)).file()?;
+            let Ok(Some(bytes)) = Self::read_checked(key_hex, &file, md.len()) else {
+                drop(file);
+                if writable {
+                    self.discard_rejected(key_hex, None);
+                }
+                return None;
+            };
+            if writable {
+                cachefs::touch_open(&file, md.modified().ok());
+            }
+            Some(DiskRead { bytes, writable })
+        })
     }
 
-    fn read(&self, key_hex: &str) -> Option<Vec<u8>> {
-        let path = self.entry_path(key_hex);
-        let (file, md) = cachefs::open_entry(&path).file()?;
-        let Ok(Some(bytes)) = Self::read_checked(key_hex, &file, md.len()) else {
-            drop(file);
-            self.discard_rejected(key_hex, None);
-            return None;
-        };
-        cachefs::touch_open(&file, md.modified().ok());
-        Some(bytes)
+    #[cfg(test)]
+    fn read(&self, key_hex: &str) -> Option<DiskRead> {
+        self.read_layers(key_hex).next()
     }
 
     fn read_checked(key_hex: &str, mut file: &fs::File, len: u64) -> io::Result<Option<Vec<u8>>> {
@@ -174,49 +194,101 @@ impl DiskStore {
         Ok(Some(bytes))
     }
 
-    fn write(&self, key_hex: &str, bytes: &[u8]) {
-        self.update(key_hex, |_| Some(bytes.to_vec()));
+    /// Whether this run writes the store: not under `--cache-read-only`, nor
+    /// with only `--cache-base-dir` usable.
+    fn writable(&self) -> bool {
+        self.layered.writable_root().is_some()
     }
 
-    fn update(&self, key_hex: &str, f: impl FnOnce(Option<Vec<u8>>) -> Option<Vec<u8>>) {
-        let path = self.entry_path(key_hex);
+    fn write_with<'a>(&self, key_hex: &str, payload: impl FnOnce() -> Option<Cow<'a, [u8]>>) {
+        let Some(root) = self.layered.writable_root() else {
+            return;
+        };
+        let path = entry_in(root, key_hex);
         let Some(dir) = path.parent() else {
             return;
         };
         let _ = cachefs::create_dir(dir);
-        if let Some(_lock) = cachefs::write_lock(&self.root) {
-            let current = cachefs::open_entry(&path)
-                .file()
-                .and_then(|(file, md)| Self::read_checked(key_hex, &file, md.len()).ok().flatten());
-            if let Some(bytes) = f(current) {
-                let sum = cachefs::checksum(key_hex, &[&bytes]);
-                let _ = cachefs::write_atomic(dir, &key_hex[2..], &[&bytes, &sum]);
-            }
+        if let Some(_lock) = cachefs::write_lock(root)
+            && let Some(bytes) = payload()
+        {
+            let sum = cachefs::checksum(key_hex, &[&bytes]);
+            let _ = cachefs::write_atomic(dir, &key_hex[2..], &[&bytes, &sum]);
         }
         if !self.swept.swap(true, Ordering::Relaxed) {
-            cachefs::maybe_sweep(&self.root, Shape::ShardedFiles, false);
+            cachefs::maybe_sweep(root, Shape::ShardedFiles, false);
         }
     }
 
-    fn refresh(&self, key_hex: &str, was: &[Obs], now: &[Obs], seen: Option<&[u8]>) {
-        self.update(key_hex, |current| {
+    fn write(&self, key_hex: &str, bytes: &[u8]) {
+        self.write_with(key_hex, || Some(Cow::Borrowed(bytes)));
+    }
+
+    /// What a write at `key_hex` builds on: the primary's entry, else `below`
+    /// when the caller holds the base's payload already, else the base's.
+    fn current<'a>(&self, key_hex: &str, below: Option<&'a [u8]>) -> Option<Cow<'a, [u8]>> {
+        let read = |dir: &Path| {
+            let (file, md) = cachefs::open_entry(&entry_in(dir, key_hex)).file()?;
+            Self::read_checked(key_hex, &file, md.len()).ok().flatten()
+        };
+        let primary = self.layered.writable_root().and_then(read);
+        primary
+            .map(Cow::Owned)
+            .or_else(|| below.map(Cow::Borrowed))
+            .or_else(|| self.layered.base().and_then(read).map(Cow::Owned))
+    }
+
+    fn update(
+        &self,
+        key_hex: &str,
+        below: Option<&[u8]>,
+        f: impl FnOnce(Option<Cow<'_, [u8]>>) -> Option<Vec<u8>>,
+    ) {
+        self.write_with(key_hex, || f(self.current(key_hex, below)).map(Cow::Owned));
+    }
+
+    /// Discards `read` on decode failure only when it came from a writable layer.
+    fn reject(&self, key_hex: &str, read: &DiskRead) {
+        if read.writable {
+            self.discard_rejected(key_hex, Some(&read.bytes));
+        }
+    }
+
+    fn refresh(
+        &self,
+        key_hex: &str,
+        was: &[Obs],
+        now: &[Obs],
+        seen: Option<(&DiskRead, &[String], &MemoOutcome)>,
+        stale: Option<&[u8]>,
+    ) {
+        let below = seen
+            .filter(|(read, _, _)| !read.writable)
+            .map(|(read, _, _)| read.bytes.as_slice());
+        self.update(key_hex, below, |current| {
             let current = current?;
-            let (reads, warnings, outcome) = decode_disk(&current)?;
-            if seen.is_some_and(|raw| raw != current.as_slice()) && reads != was {
-                return None;
+            if let Some((read, warnings, outcome)) = seen
+                && (read.bytes == *current || stale == Some(&*current))
+            {
+                encode_disk(now, warnings, outcome).ok()
+            } else {
+                let (reads, warnings, outcome) = decode_disk(&current)?;
+                if reads != was {
+                    return None;
+                }
+                encode_disk(now, &warnings, &outcome).ok()
             }
-            if reads != was {
-                return None;
-            }
-            encode_disk(now, &warnings, &outcome).ok()
         });
     }
 
     fn discard_rejected(&self, key_hex: &str, rejected: Option<&[u8]>) {
-        let Some(_lock) = cachefs::write_lock(&self.root) else {
+        let Some(root) = self.layered.writable_root() else {
             return;
         };
-        let path = self.entry_path(key_hex);
+        let Some(_lock) = cachefs::write_lock(root) else {
+            return;
+        };
+        let path = entry_in(root, key_hex);
         let Some((file, md)) = cachefs::open_entry(&path).file() else {
             return;
         };
@@ -228,6 +300,12 @@ impl DiskStore {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+/// Where the entry `key_hex` lives in store directory `dir`, sharded by its
+/// first two characters.
+fn entry_in(dir: &Path, key_hex: &str) -> PathBuf {
+    dir.join(&key_hex[..2]).join(&key_hex[2..])
 }
 
 /// Per-evaluator pure-call memo table and statistics for `builtins.wasm`.
@@ -266,7 +344,7 @@ impl WasmMemo {
         }
     }
 
-    fn disk(&self, session: &Session) -> Option<&DiskStore> {
+    fn disk(&self, session: &Arc<Session>) -> Option<&DiskStore> {
         if !self.disk_enabled {
             return None;
         }
@@ -289,7 +367,7 @@ impl WasmMemo {
                 replay_obs(ev, &reads);
                 if refreshed && reads != entry.reads {
                     if let Some(disk) = self.disk(ev.session()) {
-                        disk.refresh(hex(key).as_ref(), &entry.reads, &reads, None);
+                        disk.refresh(hex(key).as_ref(), &entry.reads, &reads, None, None);
                     }
                     let word = entry.cached_word.get().copied();
                     let mut table = self.entries.write().unwrap();
@@ -318,36 +396,42 @@ impl WasmMemo {
         };
         let key_hex = hex(key);
         let key_hex = key_hex.as_ref();
-        let Some(raw) = disk.read(key_hex) else {
-            return Ok(None);
-        };
-        let Some((was, warnings, outcome)) = decode_disk(&raw) else {
-            disk.discard_rejected(key_hex, Some(&raw));
-            return Ok(None);
-        };
-        let mut reads = was.clone();
-        let Some(refreshed) = check_obs(ev, &mut reads) else {
-            return Ok(None);
-        };
-        let changed = refreshed && reads != was;
-        let entry = Arc::new(MemoEntry::from_live(reads, warnings, outcome, None));
-        let Some(resolved) = entry.resolve(ev, roots, pos) else {
-            disk.discard_rejected(key_hex, Some(&raw));
-            return Ok(None);
-        };
-        replay_obs(ev, &entry.reads);
-        if changed {
-            disk.refresh(key_hex, &was, &entry.reads, Some(&raw));
+        // Check primary then base so a stale primary entry never hides a valid base entry.
+        let mut stale = None;
+        for read in disk.read_layers(key_hex) {
+            let Some((was, warnings, outcome)) = decode_disk(&read.bytes) else {
+                disk.reject(key_hex, &read);
+                continue;
+            };
+            let mut reads = was.clone();
+            let Some(refreshed) = check_obs(ev, &mut reads) else {
+                if read.writable {
+                    stale = Some(read.bytes);
+                }
+                continue;
+            };
+            let changed = refreshed && reads != was;
+            let entry = Arc::new(MemoEntry::from_live(reads, warnings, outcome, None));
+            let Some(resolved) = entry.resolve(ev, roots, pos) else {
+                disk.reject(key_hex, &read);
+                continue;
+            };
+            replay_obs(ev, &entry.reads);
+            if changed {
+                let seen = Some((&read, entry.warnings.as_slice(), &entry.outcome));
+                disk.refresh(key_hex, &was, &entry.reads, seen, stale.as_deref());
+            }
+            let hit_warnings = entry.warnings.clone();
+            self.entries.write().unwrap().insert(*key, entry);
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.disk_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(LookupHit {
+                outcome: resolved,
+                warnings: hit_warnings,
+                from_disk: true,
+            }));
         }
-        let hit_warnings = entry.warnings.clone();
-        self.entries.write().unwrap().insert(*key, entry);
-        self.cache_hits.fetch_add(1, Ordering::Relaxed);
-        self.disk_hits.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(LookupHit {
-            outcome: resolved,
-            warnings: hit_warnings,
-            from_disk: true,
-        }))
+        Ok(None)
     }
 
     pub(crate) fn store(
@@ -368,6 +452,7 @@ impl WasmMemo {
             return;
         };
         if let Some(disk) = self.disk(ev.session())
+            && disk.writable()
             && let Ok(encoded) = encode_disk(&reads, &warnings, &outcome)
         {
             disk.write(hex(&key).as_ref(), &encoded);
@@ -492,5 +577,32 @@ mod tests {
         let (_, w2, o2) = decode_disk(&raw_throw).expect("decode throw");
         assert_eq!(w2, warnings);
         assert!(matches!(o2, MemoOutcome::Throw(m) if m == "bad"));
+    }
+
+    #[test]
+    fn discard_rejected_keeps_replacement_and_deletes_matching_bad_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wasm-memo");
+        assert!(cachefs::prepare(&root, Shape::ShardedFiles, false));
+        let make = || DiskStore {
+            layered: cachefs::Layered::writable(root.clone()),
+            swept: AtomicBool::new(true),
+        };
+        let (writer, reader) = (make(), make());
+        let key = "ab".repeat(32);
+
+        writer.write(&key, b"undecodable");
+        let rejected = reader.read(&key).unwrap().bytes;
+        writer.write(&key, b"replacement");
+        reader.discard_rejected(&key, Some(&rejected));
+        reader.discard_rejected(&key, None);
+        assert_eq!(
+            reader.read(&key).map(|r| r.bytes).as_deref(),
+            Some(&b"replacement"[..])
+        );
+
+        writer.write(&key, &rejected);
+        reader.discard_rejected(&key, Some(&rejected));
+        assert!(!entry_in(&root, &key).exists());
     }
 }

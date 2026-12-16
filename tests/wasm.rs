@@ -11,8 +11,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use iets::builtins::wasm::WasmStats;
+use iets::env::Env;
 use iets::eval::{ErrorKind, EvalConfig, Evaluator};
 use iets::print::print_ambiguous;
 use iets::session::Session;
@@ -767,4 +769,219 @@ fn output_path_joining_and_parallel_evaluation_work_cleanly() {
         String::from_utf8_lossy(&out.stdout).trim(),
         r#"[ "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" ]"#
     );
+}
+
+fn set_mtime(path: &Path, secs: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// Entries under `<cache>/wasm-memo`, sorted by relative path.
+fn memo_entries(cache: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let memo = cache.join("wasm-memo");
+    let mut out = Vec::new();
+    for shard in fs::read_dir(&memo).into_iter().flatten().flatten() {
+        if !shard.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        for entry in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                out.push((path.strip_prefix(&memo).unwrap().to_path_buf(), bytes));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn eval_cached(
+    expr: &str,
+    cache: &Path,
+    base: Option<&Path>,
+    read_only: bool,
+) -> (String, WasmStats) {
+    let session = Session::with_env(Env::isolated());
+    session.set_cache_dir(cache.to_str().unwrap());
+    if let Some(base) = base {
+        session.set_cache_base_dir(base.to_str().unwrap());
+    }
+    if read_only {
+        session.set_cache_read_only();
+    }
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().session(session).build();
+    let got = eval_text(&mut ev, expr).expect("eval ok");
+    (got, ev.wasm_stats())
+}
+
+const READ_SHORT_FILE_WAT: &str = r#"(module
+  (import "nix_eval_v1" "fs_read" (func $read (param i32 i32 i32 i32 i32) (result i64)))
+  (import "nix_eval_v1" "output_ok" (func $out (param i32 i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "val.txt")
+  (func (export "read_val") (param i32)
+    (local $n i32)
+    ;; Read val.txt (<= 23 bytes) into offset 65 and prefix CBOR tstr header 0x60 | n at 64.
+    (local.set $n
+      (i32.wrap_i64
+        (call $read (i32.const 1) (i32.const 0) (i32.const 7) (i32.const 65) (i32.const 23))))
+    (if (i32.lt_s (local.get $n) (i32.const 0)) (then unreachable))
+    (i32.store8 (i32.const 64) (i32.or (i32.const 0x60) (local.get $n)))
+    (call $out (i32.const 64) (i32.add (local.get $n) (i32.const 1)))))"#;
+
+/// `wasm-memo` reads `--cache-base-dir` on a miss and never writes it: a
+/// read-only run writes nowhere, and a writable one puts the refreshed entry
+/// in `--cache-dir` only.
+#[test]
+fn wasm_memo_respects_cache_read_only_and_base_dir() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path().join("base");
+    let overlay = tmp.path().join("overlay");
+    let root = tmp.path().join("proj");
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("val.txt");
+    fs::write(&data, b"from-base-wasm").unwrap();
+    set_mtime(&data, 1_600_000_000);
+    let mod_path = write_wasm(tmp.path(), "reader.wasm", READ_SHORT_FILE_WAT);
+    let expr = format!(
+        r#"builtins.wasm {{ path = {}; function = "read_val"; }} {}"#,
+        nix_path(&mod_path),
+        nix_path(&root),
+    );
+    let run = |cache: &Path, base: Option<&Path>, read_only: bool| {
+        eval_cached(&expr, cache, base, read_only)
+    };
+
+    // Seed base with an entry old enough that a touch on read would show.
+    assert_eq!(run(&base, None, false).0, "\"from-base-wasm\"");
+    let base_before = memo_entries(&base);
+    assert_eq!(base_before.len(), 1);
+    let seeded = base.join("wasm-memo").join(&base_before[0].0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    set_mtime(&seeded, now.as_secs() - 3 * 86_400);
+    let mtime = || fs::metadata(&seeded).unwrap().modified().unwrap();
+    let seeded_at = mtime();
+
+    // Changed stat: read-only run hits base and writes neither wasm-memo nor wasmtime.
+    set_mtime(&data, 1_650_000_000);
+    let (out, stats) = run(&overlay, Some(&base), true);
+    assert_eq!((out.as_str(), stats.disk_hits), ("\"from-base-wasm\"", 1));
+    assert!(!overlay.join("wasm-memo").exists());
+    assert!(!overlay.join("wasmtime").exists());
+    assert_eq!(memo_entries(&base), base_before);
+    assert_eq!(mtime(), seeded_at);
+
+    // Writable run puts the refreshed entry in overlay only and leaves base untouched.
+    let (out, stats) = run(&overlay, Some(&base), false);
+    assert_eq!((out.as_str(), stats.disk_hits), ("\"from-base-wasm\"", 1));
+    let overlay_entries = memo_entries(&overlay);
+    assert_eq!(overlay_entries.len(), 1);
+    assert_eq!(overlay_entries[0].0, base_before[0].0);
+    assert_ne!(overlay_entries[0].1, base_before[0].1);
+    assert_eq!(memo_entries(&base), base_before);
+    assert_eq!(mtime(), seeded_at);
+
+    // Read-only over primary alone hits without touching mtime.
+    let entry = overlay.join("wasm-memo").join(&overlay_entries[0].0);
+    set_mtime(&entry, now.as_secs() - 3 * 86_400);
+    let entry_at = fs::metadata(&entry).unwrap().modified().unwrap();
+    let (out, stats) = run(&overlay, None, true);
+    let hits = if cfg!(windows) { 0 } else { 1 };
+    assert_eq!(
+        (out.as_str(), stats.disk_hits),
+        ("\"from-base-wasm\"", hits)
+    );
+    assert_eq!(memo_entries(&overlay), overlay_entries);
+    assert_eq!(fs::metadata(&entry).unwrap().modified().unwrap(), entry_at);
+}
+
+/// The `cache-read-only` setting (`IETS_CACHE_READ_ONLY=1`) keeps compiled
+/// Wasmtime modules in memory only.
+#[test]
+fn the_read_only_setting_keeps_compiled_modules_in_memory() {
+    let tmp = TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let mod_path = write_wasm(
+        tmp.path(),
+        "id.wasm",
+        r#"(module
+          (import "nix_eval_v1" "input_read" (func $in (param i32 i32 i32) (result i32)))
+          (import "nix_eval_v1" "output_ok" (func $out (param i32 i32)))
+          (memory (export "memory") 1)
+          (func (export "id") (param $len i32)
+            (drop (call $in (i32.const 0) (i32.const 0) (local.get $len)))
+            (call $out (i32.const 0) (local.get $len))))"#,
+    );
+    let session = Session::with_env(Env::isolated().with([("IETS_CACHE_READ_ONLY", "1")]));
+    let entered = session.enter();
+    let _ = session.settings();
+    drop(entered);
+    session.set_cache_dir(cache.to_str().unwrap());
+    let _entered = session.enter();
+    let mut ev = EvalConfig::new().session(session).build();
+    let expr = format!(
+        r#"builtins.wasm {{ path = {}; function = "id"; }} 1"#,
+        nix_path(&mod_path),
+    );
+    assert_eq!(eval_text(&mut ev, &expr).unwrap(), "1");
+    assert!(!cache.join("wasmtime").exists());
+}
+
+/// A `--cache-dir` that is also `--cache-base-dir` is the base, which
+/// nothing writes: Wasmtime's disk cache stays out of it in a writable run.
+#[test]
+fn wasmtime_does_not_cache_into_a_cache_dir_that_is_the_base() {
+    let tmp = TempDir::new().unwrap();
+    let shared = tmp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let mod_path = write_wasm(tmp.path(), "code.wasm", READ_CODE_WAT);
+    let expr = format!(
+        r#"builtins.wasm {{ path = {}; function = "code"; }} {}"#,
+        nix_path(&mod_path),
+        nix_path(tmp.path()),
+    );
+    let (got, _) = eval_cached(&expr, &shared, Some(&shared), false);
+    assert_eq!(got, "-1");
+    assert!(!shared.join("wasmtime").exists());
+}
+
+/// A stale entry in `--cache-dir` does not hide a matching entry in
+/// `--cache-base-dir`, and a hash-refreshed hit replaces the stale primary entry.
+#[test]
+fn a_stale_primary_entry_does_not_hide_the_base() {
+    let tmp = TempDir::new().unwrap();
+    let (base, primary) = (tmp.path().join("base"), tmp.path().join("primary"));
+    let root = tmp.path().join("proj");
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("val.txt");
+    let mod_path = write_wasm(tmp.path(), "reader.wasm", READ_SHORT_FILE_WAT);
+    let expr = format!(
+        r#"builtins.wasm {{ path = {}; function = "read_val"; }} {}"#,
+        nix_path(&mod_path),
+        nix_path(&root),
+    );
+
+    // Primary learns old bytes; base learns new bytes.
+    fs::write(&data, b"old").unwrap();
+    assert_eq!(eval_cached(&expr, &primary, None, false).0, r#""old""#);
+    fs::write(&data, b"new-bytes").unwrap();
+    set_mtime(&data, 1_600_000_000);
+    assert_eq!(eval_cached(&expr, &base, None, false).0, r#""new-bytes""#);
+
+    // Changed stat triggers a hash-refreshed hit on base and updates primary.
+    set_mtime(&data, 1_650_000_000);
+    let (out, stats) = eval_cached(&expr, &primary, Some(&base), false);
+    assert_eq!(out, r#""new-bytes""#);
+    assert_eq!((stats.disk_hits, stats.cache_misses), (1, 0));
+
+    // Primary alone now serves the refreshed entry.
+    let (out, stats) = eval_cached(&expr, &primary, None, false);
+    assert_eq!(out, r#""new-bytes""#);
+    assert_eq!((stats.disk_hits, stats.cache_misses), (1, 0));
 }

@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::str::from_utf8;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
@@ -97,6 +97,11 @@ pub(crate) struct WasmRuntime {
     path_modules: RwLock<FifoCache<Vec<u8>, CachedPathModule>>,
     on_demand: OnceLock<Result<(Engine, Linker<HostState>), String>>,
     on_demand_modules: RwLock<FifoCache<[u8; 32], InstancePre<HostState>>>,
+    /// Whether an engine above writes Wasmtime's disk cache.
+    disk_cache: AtomicBool,
+    /// The engine compiles use once the session may no longer write that
+    /// cache: it turned read-only after an engine was built.
+    uncached: OnceLock<Result<(Engine, Linker<HostState>), String>>,
 }
 
 impl Default for WasmRuntime {
@@ -107,6 +112,8 @@ impl Default for WasmRuntime {
             path_modules: RwLock::new(FifoCache::new(MAX_CACHED_MODULES)),
             on_demand: OnceLock::new(),
             on_demand_modules: RwLock::new(FifoCache::new(MAX_CACHED_MODULES)),
+            disk_cache: AtomicBool::new(false),
+            uncached: OnceLock::new(),
         }
     }
 }
@@ -117,10 +124,7 @@ impl WasmRuntime {
         session: &Session,
         pos: Pos,
     ) -> EvalResult<&(Engine, Linker<HostState>)> {
-        self.engine_and_linker
-            .get_or_init(|| make_engine_and_linker(session, true))
-            .as_ref()
-            .map_err(|msg| Error::boxed(ErrorKind::Eval, msg.clone(), pos))
+        self.engine_in(&self.engine_and_linker, session, true, pos)
     }
 
     fn on_demand_engine(
@@ -128,8 +132,33 @@ impl WasmRuntime {
         session: &Session,
         pos: Pos,
     ) -> EvalResult<&(Engine, Linker<HostState>)> {
-        self.on_demand
-            .get_or_init(|| make_engine_and_linker(session, false))
+        self.engine_in(&self.on_demand, session, false, pos)
+    }
+
+    /// The engine in `slot` for a compile, built on first use. An engine
+    /// cannot drop its disk cache, so once `session` may no longer write it
+    /// (`--cache-read-only` set later), compiles use one without it.
+    fn engine_in<'a>(
+        &'a self,
+        slot: &'a OnceLock<Result<(Engine, Linker<HostState>), String>>,
+        session: &Session,
+        pooled: bool,
+        pos: Pos,
+    ) -> EvalResult<&'a (Engine, Linker<HostState>)> {
+        let build = |pooled| {
+            let (built, cached) = make_engine_and_linker(session, pooled);
+            if cached {
+                self.disk_cache.store(true, Ordering::Relaxed);
+            }
+            built
+        };
+        let divert =
+            self.disk_cache.load(Ordering::Relaxed) && wasmtime_cache_dir(session).is_none();
+        let built = match divert {
+            true => self.uncached.get_or_init(|| build(false)),
+            false => slot.get_or_init(|| build(pooled)),
+        };
+        built
             .as_ref()
             .map_err(|msg| Error::boxed(ErrorKind::Eval, msg.clone(), pos))
     }
@@ -316,7 +345,26 @@ fn compile_module(
     })
 }
 
-fn configure_base_engine(session: &Session) -> Config {
+/// Where Wasmtime's disk cache, which writes whenever it reads, may go for
+/// `session`: nowhere in a read-only run, by the flag or by the setting, nor
+/// under a root that is also the base, which nothing writes.
+fn wasmtime_cache_dir(session: &Session) -> Option<PathBuf> {
+    let settings = session.settings();
+    if !settings.cache || session.cache_read_only() || settings.cache_read_only {
+        return None;
+    }
+    let root = cachefs::session_root(session)?;
+    let dir = root.join("wasmtime");
+    let base = (session.cache_base_dir()).or_else(|| settings.cache_base_dir.clone());
+    // the roots, then the stores, as `cachefs::Layered::open` compares them
+    let shared = base.is_some_and(|b| {
+        cachefs::same_dir(&root, &b) || cachefs::same_dir(&dir, &b.join("wasmtime"))
+    });
+    (!shared).then_some(dir)
+}
+
+/// The engine's configuration, and whether it writes Wasmtime's disk cache.
+fn configure_base_engine(session: &Session) -> (Config, bool) {
     let mut config = Config::new();
     // Threads stay compiled out because Wasmtime's `threads` feature is off.
     config.cranelift_nan_canonicalization(true);
@@ -325,25 +373,34 @@ fn configure_base_engine(session: &Session) -> Config {
     config.memory_init_cow(true);
     config.consume_fuel(true);
 
-    if session.settings().cache
-        && let Some(root) = cachefs::session_root(session)
-        && let dir = root.join("wasmtime")
+    let mut cached = false;
+    if let Some(dir) = wasmtime_cache_dir(session)
         && cachefs::create_dir(&dir).is_ok()
     {
         let mut cache_cfg = CacheConfig::new();
         cache_cfg.with_directory(dir);
         if let Ok(cache) = Cache::new(cache_cfg) {
             config.cache(Some(cache));
+            cached = true;
         }
     }
-    config
+    (config, cached)
 }
 
+/// The engine and its linker, and whether the engine writes Wasmtime's disk
+/// cache (when it was configured to, whether it was built or not).
 fn make_engine_and_linker(
     session: &Session,
     pooled: bool,
+) -> (Result<(Engine, Linker<HostState>), String>, bool) {
+    let (base, cached) = configure_base_engine(session);
+    (build_engine_and_linker(&base, pooled), cached)
+}
+
+fn build_engine_and_linker(
+    base: &Config,
+    pooled: bool,
 ) -> Result<(Engine, Linker<HostState>), String> {
-    let base = configure_base_engine(session);
     let pooled_engine = pooled.then(|| {
         let mut pooled_config = base.clone();
         let mut pool = PoolingAllocationConfig::new();
@@ -360,7 +417,7 @@ fn make_engine_and_linker(
 
     let engine = match pooled_engine {
         Some(Ok(engine)) => engine,
-        _ => Engine::new(&base).map_err(|e| format!("failed to initialize Wasm engine: {e}"))?,
+        _ => Engine::new(base).map_err(|e| format!("failed to initialize Wasm engine: {e}"))?,
     };
 
     let mut linker = Linker::new(&engine);
@@ -1627,9 +1684,28 @@ fn host_fs_read_dir(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::env::Env;
     use crate::sys::path_to_internal;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    /// An engine keeps the disk cache it was built with, so a session that
+    /// turns read-only after compiles on another engine.
+    #[test]
+    fn a_session_turned_read_only_compiles_without_the_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::with_env(Env::isolated());
+        session.set_cache_dir(dir.path().to_str().unwrap());
+        let _entered = session.enter();
+        let runtime = WasmRuntime::default();
+        let (writable, _) = runtime.engine_and_linker(&session, Pos::NONE).unwrap();
+        assert!(dir.path().join("wasmtime").is_dir());
+        session.set_cache_read_only();
+        let (read_only, _) = runtime.engine_and_linker(&session, Pos::NONE).unwrap();
+        assert!(!Engine::same(writable, read_only));
+        let (on_demand, _) = runtime.on_demand_engine(&session, Pos::NONE).unwrap();
+        assert!(Engine::same(read_only, on_demand));
+    }
 
     #[test]
     fn a_canon_observation_needs_the_walk_and_the_kernel_to_agree() {

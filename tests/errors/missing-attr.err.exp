@@ -1,5 +1,8 @@
 error: attribute 'abd' missing
+
   at ./errors/missing-attr.nix:1:1
+     1 │ { abc = 1; }.abd
+       │ ^^^^^^^^^^^^^^^^
 
   trace, innermost first
    1 while calling the 'importRaw' builtin

@@ -945,9 +945,10 @@ position after `at `, but lays out the rest its own way
 `./PATH`, the trace is numbered, and a repeating block of frames is shown
 once. A long trace keeps the frames nearest the error, the contexts the
 program added, the frames in the project and the command's input. Nix
-cuts a long trace by count. Nix prints the source lines at the position
-with a caret, and for a missing attribute it suggests the closest name.
-iets prints neither:
+cuts a long trace by count. Both print the source lines at the position.
+iets marks the whole node a missing attribute, an undefined variable or a
+failed `assert` is about, where Nix marks one character. For a missing
+attribute Nix suggests the closest name, and iets does not:
 
 ```
 $ nix-instantiate --eval -E '{abc=1;}.abd'
@@ -959,7 +960,10 @@ error: attribute 'abd' missing
 
 $ iets eval -E '{abc=1;}.abd'
 error: attribute 'abd' missing
+
   at «string»:1:1
+     1 │ {abc=1;}.abd
+       │ ^^^^^^^^^^^^
 ```
 
 The trace can differ from Nix's in number, order and wording. stdout and
@@ -977,12 +981,13 @@ things differ from Nix 2.36:
 - **Usage errors** exit 2. Nix exits 1, and so does
   classic mode.
 - **Unsupported features** exit 3. Classic mode falls back to Nix.
-- **`msg`** holds iets's plain text: no ANSI colors, no source
-  excerpt. `raw_msg`, `line`, `column` and `file` are the fields to
+- **`msg`** holds iets's plain text, source lines included, without ANSI
+  colors. `raw_msg`, `line`, `column` and `file` are the fields to
   compare; they differ from Nix where the text differs. An error that
   Nix reports without a position and with the position in its trace,
   such as `throw`, has the position here.
-- **`code` and `hint`** are extra keys; Nix has neither.
+- **`code` and `hint`** are extra keys, and so are `start` and `end`, the
+  bytes the mark of an evaluation error covers; Nix has none of them.
 - **A failed build's record** has the position of the derivation; Nix's
   has none.
 - **eval-jobs** puts out a record for each failed job; nix-eval-jobs

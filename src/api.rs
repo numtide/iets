@@ -236,7 +236,7 @@ pub fn report_of(ev: &Evaluator, e: &Error) -> log::Report {
     };
     // input fetch errors open with "iets: " (source/remote.rs); after "error: " that only doubles
     let msg = msg.strip_prefix("iets: ").unwrap_or(&msg);
-    let mut r = ev.explain(e, msg, &at, &|m| rewrite_msg(ev, m));
+    let mut r = ev.explain(e, msg, &at, &|m| rewrite_msg(ev, m), true);
     if e.kind == ErrorKind::Lint {
         r.site = ev.lint_site_of_error(e);
     }

@@ -1,5 +1,8 @@
 error: attribute 'a' missing
+
   at ./errors/try-uncaught.nix:1:28
+     1 │ builtins.tryEval ({ f = x: x.a; }.f { })
+       │                            ^^^
 
   trace, innermost first
    1 while calling 'f'

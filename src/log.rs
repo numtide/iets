@@ -665,6 +665,38 @@ pub struct Site {
     pub replacement: Option<String>,
 }
 
+/// Source lines around a position, as an error's text shows them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Excerpt {
+    /// The number of the first of `lines`, from 1.
+    pub first_line: u32,
+    pub lines: Vec<String>,
+    /// The marked line, as an index into `lines`, then the mark's column
+    /// and length in characters.
+    pub mark: (usize, usize, usize),
+}
+
+impl Excerpt {
+    /// Each line after its number, and the mark under the marked line.
+    fn write(&self, s: &mut String) {
+        let (at, col, len) = self.mark;
+        for (i, l) in self.lines.iter().enumerate() {
+            let n = self.first_line as usize + i;
+            let _ = write!(s, "\n{n:>6} │");
+            if !l.is_empty() {
+                let _ = write!(s, " {l}");
+            }
+            if i == at {
+                // a tab stays a tab, so the mark lines up under it
+                let pad: String = (l.chars().take(col))
+                    .map(|c| if c == '\t' { '\t' } else { ' ' })
+                    .collect();
+                let _ = write!(s, "\n       │ {pad}{}", "^".repeat(len.max(1)));
+            }
+        }
+    }
+}
+
 /// One line of an error's trace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraceLine {
@@ -679,6 +711,8 @@ pub struct TraceLine {
     pub kind: &'static str,
     /// One of its positions is in the project the command evaluated.
     pub in_project: bool,
+    /// The source line at `pos`.
+    pub excerpt: Option<Excerpt>,
 }
 
 impl TraceLine {
@@ -689,6 +723,7 @@ impl TraceLine {
             defined: None,
             kind,
             in_project: false,
+            excerpt: None,
         }
     }
 
@@ -719,6 +754,8 @@ pub struct Report {
     pub cwd: Option<String>,
     /// Frames left out of `trace`, which `--show-trace` shows.
     pub hidden: usize,
+    /// The source lines at `pos`.
+    pub excerpt: Option<Excerpt>,
 }
 
 impl Report {
@@ -733,6 +770,7 @@ impl Report {
             site: None,
             cwd: None,
             hidden: 0,
+            excerpt: None,
         }
     }
 
@@ -741,9 +779,15 @@ impl Report {
     pub fn text(&self) -> String {
         let short = |p: &str| shorten(p, self.cwd.as_deref());
         let mut s = format!("error: {}", self.raw);
+        if self.excerpt.is_some() {
+            s.push('\n');
+        }
         if let Some(p) = &self.pos {
             let indent = if self.cwd.is_some() { "  " } else { "       " };
             let _ = write!(s, "\n{indent}at {}", short(p));
+        }
+        if let Some(x) = &self.excerpt {
+            x.write(&mut s);
         }
         if !self.trace.is_empty() {
             s.push_str("\n\n  trace, innermost first");
@@ -768,6 +812,9 @@ impl Report {
                 }
                 if let Some(d) = &t.defined {
                     let _ = write!(s, "\n       defined at {}", short(d));
+                }
+                if let Some(x) = &t.excerpt {
+                    x.write(&mut s);
                 }
             }
             match self.hidden {

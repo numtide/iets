@@ -5,17 +5,17 @@ This page has the error codes, the exit codes, the
 `--log-format internal-json` records, the activity records and the
 `json-log-path` setting.
 
-This is a missing attribute as a program sees it with
-`--log-format internal-json`, without the evaluation activity records
-around it:
+This is the missing attribute of `iets eval -E '{ a = 1; }.b'` as a
+program sees it with `--log-format internal-json`, without the evaluation
+activity records around it:
 
 ```json
-{"action":"msg","code":"missing-attr","column":12,"file":"«string»:1:12",
- "level":0,"line":1,"msg":"error: attribute 'b' missing\n  at «string»:1:12",
- "raw_msg":"attribute 'b' missing","sid":"019e037b-f603-7443-8071-cfd8585ec8c6"}
+{"action":"msg","code":"missing-attr","column":1,"end":12,"file":"«string»:1:1",
+ "level":0,"line":1,"msg":"error: attribute 'b' missing\n\n  at «string»:1:1\n     1 │ { a = 1; }.b\n       │ ^^^^^^^^^^^^",
+ "raw_msg":"attribute 'b' missing","sid":"019e037b-f603-7443-8071-cfd8585ec8c6","start":0}
 ```
 
-Without the flag, you get Nix's plain text on stderr. Either way, iets sets
+Without the flag, you get the plain text on stderr. Either way, iets sets
 the exit code. Programs read the record and the exit code, and agents read
 the `hint` when there is one. A library host chooses its own sink, or none,
 on its `Session` (`docs/reference/library.md`).
@@ -93,25 +93,40 @@ record's `hint` field.
 
 ## The text of an evaluation error
 
-An evaluation error prints its message, its position and its trace: the
-frames the error left on its way out, innermost first.
+An evaluation error prints its message, its position with the source
+lines there, and its trace: the frames the error left on its way out,
+innermost first.
 
 ```text
+$ iets eval default.nix
 error: attribute 'abd' missing
-  at ./default.nix:3:7
+
+  at ./default.nix:5:7
+     4 │ f {
+     5 │   y = { abc = 1; }.abd;
+       │       ^^^^^^^^^^^^^^^^
+     6 │ }
 
   trace, innermost first
-   1 while evaluating the attribute 'x'
-       at ./default.nix:2:3
-   2 while calling 'f'
-       at ./default.nix:5:1
-       defined at ./lib.nix:1:5
-   3 while evaluating './default.nix'
+   1 while evaluating the attribute 'y'
+       at ./default.nix:5:3
+   2 while calling anonymous lambda
+       at ./default.nix:4:1
+       defined at ./lib.nix:1:1
+   3 while calling the 'importRaw' builtin
+   4 while evaluating 'default.nix'
 ```
 
 - The first line is `error: MESSAGE`, and each position follows `at `, as
   in Nix's text.
 - A file below the working directory is named `./PATH`.
+- The error's position shows its line and the lines around it. The mark
+  covers the whole selection of a missing attribute, the variable of an
+  undefined one and the condition of a failed `assert`; elsewhere it marks
+  one character.
+- A frame with its position in the project shows that line, and with
+  `--show-trace` every frame with a position does. A line the text
+  already showed is not shown again.
 - A call names where it was made and, after `defined at`, where the
   lambda is.
 - A frame's message that runs over several lines has its further lines
@@ -120,6 +135,11 @@ error: attribute 'abd' missing
   `(previous N frames repeated K more times)`.
 - The last frame names what the command evaluated: `'FILE'` or `the
   expression`, and its `-A` path. A trace with nothing else is left out.
+
+Source lines are read when the error is reported, so a file that changed
+since the evaluation read it shows none. A line over 200 characters is
+cut, around the mark when it has one. `eval-jobs` shows no source lines:
+it would read a file for each failing job.
 
 A trace of more than 12 lines, a repeated block counted once, is cut. It
 keeps the 3 frames nearest the error, every context the program added
@@ -189,7 +209,7 @@ The record at the top of this page is one.
 | `file` | `FILE:LINE:COL`, as Nix fills it, or `null` |
 | `code` | the error code (iets only) |
 | `hint` | what to do about it (iets only, only when known) |
-| `start`, `end` | the place in the file as byte offsets from 0; `end` is the offset after the last byte (iets only, only when known) |
+| `start`, `end` | the place in the file as byte offsets from 0; `end` is the offset after the last byte. For an evaluation error, the bytes its mark covers (iets only, only when known) |
 | `replacement` | the text that replaces the bytes `start` to `end - 1` (iets only, only when the record has an edit) |
 | `sid` | the session: one id for every record of one run (iets only) |
 | `trace` | with `--show-trace` only: `[{raw_msg, line, column, file, kind, in_project, defined}]`, innermost first; `kind` is what the frame did (`context`, `call`, `call-site`, `builtin`, `attr`, `list`, or `entry` for what the command evaluated), or `repeat` for the line that counts the repeats of the frames before it; `in_project` says a position of the frame is in the project (see "The text of an evaluation error"); `defined` is where a called lambda is |

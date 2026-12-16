@@ -132,6 +132,16 @@ impl Ast {
             _ => None,
         }
     }
+
+    /// The smallest node of `kind` that starts at byte `off`. Nodes share a
+    /// start when one is the first operand of the next (`a`, `a.b`,
+    /// `a.b c`), so the kind says which one is meant.
+    pub fn node_at(&self, off: u32, kind: impl Fn(&Expr) -> bool) -> Option<(ExprId, Span)> {
+        let nodes = self.exprs.iter().zip(&self.spans).enumerate();
+        let here = nodes.filter(|(_, (e, s))| s.start == off && kind(e));
+        let (i, (_, s)) = here.min_by_key(|(_, (_, s))| s.end)?;
+        Some((ExprId(i as u32), *s))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

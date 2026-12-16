@@ -1,11 +1,13 @@
 //! An error's frames turned into text, once it reaches a user. The unwind
 //! records facts (`Frame`); this is where they become lines.
 
-use super::{Error, Evaluator, Frame, Pos};
+use super::{Error, ErrorKind, Evaluator, FileInfo, Frame, Pos};
 use crate::compile::ir::AttrElemIr;
 use crate::log::{self, TraceLine};
-use crate::syntax::symbol::FxHashMap;
+use crate::syntax::ast::{Expr, Span};
+use crate::syntax::symbol::{FxHashMap, FxHashSet};
 use crate::sys;
+use std::rc::Rc;
 use std::{env, ptr};
 
 /// The longest block of frames a repeat may span: a recursion through a
@@ -18,6 +20,11 @@ const SHORT_TRACE: usize = 12;
 /// The frames nearest the error, which a longer trace always shows.
 const NEAREST: usize = 3;
 
+/// The characters of a source line the text shows; a marked line shows
+/// them from `LEAD` before the mark.
+const WIDTH: usize = 200;
+const LEAD: usize = 80;
+
 /// One line of a trace whose repeats are shown once.
 enum Step<'a> {
     Frame(&'a Frame),
@@ -28,43 +35,164 @@ enum Step<'a> {
     },
 }
 
+/// What one report reads, once each: whether a file is in the project, and
+/// the sources of the files it shows.
+struct Cx<'a> {
+    ev: &'a Evaluator,
+    project: Option<Vec<u8>>,
+    mine: FxHashMap<u32, bool>,
+    sources: FxHashMap<u32, Option<Rc<[u8]>>>,
+    /// The file lines the report shows, by file base and line index.
+    printed: FxHashSet<(u32, usize)>,
+}
+
+impl<'a> Cx<'a> {
+    fn new(ev: &'a Evaluator) -> Cx<'a> {
+        Cx {
+            ev,
+            project: ev.project_dir(),
+            mine: FxHashMap::default(),
+            sources: FxHashMap::default(),
+            printed: FxHashSet::default(),
+        }
+    }
+
+    fn in_project(&mut self, p: Pos) -> bool {
+        let ev = self.ev;
+        let Some((f, _)) = ev.file_of(p) else {
+            return false;
+        };
+        let project = self.project.as_deref();
+        *(self.mine.entry(f.base)).or_insert_with(|| ev.in_project(&f.path, project))
+    }
+
+    /// The source of `f`, read once. `None` when it cannot be read, or has
+    /// changed since it was compiled: its lines would not be the ones the
+    /// positions count.
+    fn source(&mut self, f: &FileInfo, pos: Pos) -> Option<Rc<[u8]>> {
+        let ev = self.ev;
+        let read = || {
+            let src: Rc<[u8]> = match &f.text {
+                Some(t) => Rc::from(&**t),
+                None => ev.read_source(&f.path, pos).ok()?.into(),
+            };
+            (FileInfo::line_table(&src) == f.line_starts).then_some(src)
+        };
+        self.sources.entry(f.base).or_insert_with(read).clone()
+    }
+
+    /// The lines at `pos`, with the mark over `span` or over the character
+    /// at `pos`, and the bytes the mark covers. With `context`, the lines
+    /// around the marked one too; without, `None` when the report already
+    /// shows that line.
+    fn excerpt(
+        &mut self,
+        pos: Pos,
+        context: bool,
+        span: Option<Span>,
+    ) -> Option<(log::Excerpt, Span)> {
+        let ev = self.ev;
+        let (f, off) = ev.file_of(pos)?;
+        let src = self.source(f, pos)?;
+        let starts = &f.line_starts;
+        let Span { start, end } = span.unwrap_or(Span {
+            start: off,
+            end: off + 1,
+        });
+        let line = starts.partition_point(|s| *s <= start).saturating_sub(1);
+        if !context && self.printed.contains(&(f.base, line)) {
+            return None;
+        }
+        let text = |i: usize| -> &[u8] {
+            let from = starts[i] as usize;
+            let to = starts.get(i + 1).map_or(src.len(), |s| *s as usize);
+            let l = src.get(from..to).unwrap_or_default();
+            let l = l.strip_suffix(b"\n").unwrap_or(l);
+            l.strip_suffix(b"\r").unwrap_or(l)
+        };
+        let first = if context {
+            line.saturating_sub(1)
+        } else {
+            line
+        };
+        // the line after the last newline is empty and not worth a row
+        let last = match context && line + 1 < starts.len() {
+            true if (starts[line + 1] as usize) < src.len() => line + 1,
+            _ => line,
+        };
+        let marked = text(line);
+        let col = (start - starts[line]) as usize;
+        let to = (end.saturating_sub(starts[line]) as usize).clamp(col, marked.len());
+        let chars = |b: &[u8]| String::from_utf8_lossy(b).chars().count();
+        let mut mark = (line - first, chars(&marked[..col]), chars(&marked[col..to]));
+        let mut lines = Vec::with_capacity(last - first + 1);
+        for i in first..=last {
+            self.printed.insert((f.base, i));
+            let l = String::from_utf8_lossy(text(i)).into_owned();
+            lines.push(match i == line {
+                true => cut_around(l, &mut mark.1, &mut mark.2),
+                false => cut(l),
+            });
+        }
+        let x = log::Excerpt {
+            first_line: first as u32 + 1,
+            lines,
+            mark,
+        };
+        let span = Span {
+            start,
+            end: starts[line] + to as u32,
+        };
+        Some((x, span))
+    }
+}
+
 impl Evaluator {
     /// The report of `e`, with `msg` as its message. `at` names a position
     /// and `rewrite` maps a message from the trace as the caller mapped
-    /// `msg`.
+    /// `msg`. A `rich` report reads the files it names, for their source
+    /// lines.
     pub fn explain(
         &self,
         e: &Error,
         msg: &str,
         at: &dyn Fn(Pos) -> String,
         rewrite: &dyn Fn(&str) -> String,
+        rich: bool,
     ) -> log::Report {
         let at = |p: Pos| (!p.is_none()).then(|| at(p));
+        let all = log::show_trace();
+        let mut cx = Cx::new(self);
         let steps = collapse(&e.trace);
-        let project = self.project_dir();
-        let mut memo = FxHashMap::default();
-        let mut in_project = |p: Pos| match self.file_of(p) {
-            Some((f, _)) => *(memo.entry(f.base))
-                .or_insert_with(|| self.in_project(&f.path, project.as_deref())),
-            None => false,
-        };
         let mine: Vec<bool> = (steps.iter())
             .map(|s| match s {
-                Step::Frame(f) => positions(f).into_iter().any(&mut in_project),
+                Step::Frame(f) => positions(f).into_iter().any(|p| cx.in_project(p)),
                 Step::Repeat { .. } => false,
             })
             .collect();
-        let show = shown(&steps, &mine, log::show_trace());
+        let show = shown(&steps, &mine, all);
+        // first, so a frame on the same line leaves its line out
+        let shown_at = rich
+            .then(|| cx.excerpt(e.pos, true, self.error_span(e)))
+            .flatten();
         let mut hidden = 0;
         let mut trace = Vec::with_capacity(steps.len());
         for ((s, mine), show) in steps.iter().zip(mine).zip(show) {
             match (s, show) {
                 (Step::Frame(_), false) => hidden += 1,
                 (Step::Repeat { period, times }, false) => hidden += period * times,
-                (Step::Frame(f), true) => trace.push(TraceLine {
-                    in_project: mine,
-                    ..self.trace_line(f, &at, rewrite)
-                }),
+                (Step::Frame(f), true) => {
+                    let p = primary(f);
+                    let excerpt = (rich && (all || cx.in_project(p)))
+                        .then(|| cx.excerpt(p, false, None))
+                        .flatten()
+                        .map(|(x, _)| x);
+                    trace.push(TraceLine {
+                        in_project: mine,
+                        excerpt,
+                        ..self.trace_line(f, &at, rewrite)
+                    })
+                }
                 (Step::Repeat { period, times }, true) => {
                     trace.push(TraceLine::new("repeat", repeated(*period, *times), None))
                 }
@@ -76,13 +204,48 @@ impl Evaluator {
         {
             trace.clear();
         }
+        let (excerpt, site) = match shown_at {
+            Some((x, span)) => {
+                let site = log::Site {
+                    start: span.start.into(),
+                    end: span.end.into(),
+                    replacement: None,
+                };
+                (Some(x), Some(site))
+            }
+            None => (None, None),
+        };
         log::Report {
             pos: at(e.pos),
             trace,
             hint: e.hint.clone(),
             cwd: cwd(),
             hidden,
+            excerpt,
+            site,
             ..log::Report::new(e.kind.code(), msg)
+        }
+    }
+
+    /// What the error's mark covers: the node its kind is about, found in
+    /// the file parsed again. `None` marks one character.
+    fn error_span(&self, e: &Error) -> Option<Span> {
+        let (f, off) = self.file_of(e.pos)?;
+        let kind: fn(&Expr) -> bool = match e.kind {
+            ErrorKind::MissingAttr => |x| matches!(x, Expr::Select { .. }),
+            ErrorKind::UndefinedVar => |x| matches!(x, Expr::Var(_)),
+            ErrorKind::Assert => |x| matches!(x, Expr::Assert { .. }),
+            _ => return None,
+        };
+        let read = || match &f.text {
+            Some(t) => Some(t.to_vec()),
+            None => self.read_source(&f.path, e.pos).ok(),
+        };
+        let (_, ast) = f.parsed(read)?;
+        let (id, span) = ast.node_at(off, kind)?;
+        match ast.expr(id) {
+            Expr::Assert { cond, .. } => Some(ast.span(*cond)),
+            _ => Some(span),
         }
     }
 
@@ -228,6 +391,42 @@ fn positions(f: &Frame) -> [Pos; 2] {
         Frame::CallSite { site } | Frame::Builtin { site, .. } => [*site, Pos::NONE],
         Frame::Entry { .. } => [Pos::NONE; 2],
     }
+}
+
+/// The position a frame prints after `at`.
+fn primary(f: &Frame) -> Pos {
+    let [p, q] = positions(f);
+    if p.is_none() { q } else { p }
+}
+
+/// A line of at most `WIDTH` characters, with `…` where it was cut.
+fn cut(line: String) -> String {
+    match line.chars().nth(WIDTH) {
+        None => line,
+        Some(_) => line.chars().take(WIDTH).chain(['…']).collect(),
+    }
+}
+
+/// The marked line, cut to `WIDTH` characters that start `LEAD` before the
+/// mark at `col`, `len` long; both are moved to the cut line.
+fn cut_around(line: String, col: &mut usize, len: &mut usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= WIDTH {
+        return line;
+    }
+    let from = col.saturating_sub(LEAD).min(chars.len() - WIDTH);
+    let to = from + WIDTH;
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[from..to]);
+    if to < chars.len() {
+        out.push('…');
+    }
+    *len = (*len).min(to.saturating_sub(*col));
+    *col = *col - from + usize::from(from > 0);
+    out
 }
 
 /// Which steps a report shows. A short trace, or any with `all`, shows every

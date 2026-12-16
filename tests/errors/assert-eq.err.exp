@@ -1,5 +1,8 @@
 error: assertion failed
+
   at ./errors/assert-eq.nix:1:22
+     1 │ let a = 1; b = 2; in assert a == b; 3
+       │                             ^^^^^^
 
   trace, innermost first
    1 while calling the 'importRaw' builtin

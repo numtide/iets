@@ -282,9 +282,16 @@ fn is_plain_identifier(s: &str) -> bool {
         && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'-'))
 }
 
-/// `api::report`'s report without the provenance rewrite.
+/// `api::report`'s report without the provenance rewrite, and without the
+/// source lines, which would read a file for each failing job.
 pub fn error_report(ev: &Evaluator, e: &Error) -> log::Report {
-    ev.explain(e, &e.msg, &|p| ev.describe_pos(p), &|m| m.to_string())
+    ev.explain(
+        e,
+        &e.msg,
+        &|p| ev.describe_pos(p),
+        &|m| m.to_string(),
+        false,
+    )
 }
 
 pub const FNV_BASIS: u64 = 0xcbf29ce484222325;

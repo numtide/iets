@@ -1,5 +1,8 @@
 error: cannot coerce a set to a string: { }
+
   at ./errors/drv-attr.nix:1:52
+     1 │ (derivation { name = "x"; system = "x86_64-linux"; builder = { }; }).drvPath
+       │                                                    ^
 
   trace, innermost first
    1 while evaluating attribute 'builder' of derivation 'x'

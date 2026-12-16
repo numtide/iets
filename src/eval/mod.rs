@@ -83,20 +83,28 @@ pub struct FileInfo {
     /// The source and its tree, read and parsed again for the first finding
     /// in the file (`lint::site`).
     parsed: OnceLock<Option<(Vec<u8>, Ast)>>,
+    /// The source of a text that is not a file (`-E`, `--arg`, the
+    /// embedded corepkgs), all small, for an error's source lines.
+    pub(crate) text: Option<Box<[u8]>>,
 }
 
 impl FileInfo {
     pub(crate) fn new(path: Vec<u8>, src: &[u8], base: u32) -> FileInfo {
-        let line_starts = newline_starts(src).unwrap_or_else(|| syntax::line_starts(src));
         FileInfo {
             #[cfg(feature = "stats2")]
             census_id: census::next_file_id(),
             path,
             base,
-            line_starts,
+            line_starts: FileInfo::line_table(src),
             allows: OnceLock::new(),
             parsed: OnceLock::new(),
+            text: None,
         }
+    }
+
+    /// The offset of each line's first byte in `src`.
+    pub fn line_table(src: &[u8]) -> Vec<u32> {
+        newline_starts(src).unwrap_or_else(|| syntax::line_starts(src))
     }
 
     /// Every compile of one path sees the same source, so a second set

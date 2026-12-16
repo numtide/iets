@@ -1,5 +1,8 @@
 error: function 'anonymous lambda' called without required argument 'b'
+
   at ./errors/call-missing-arg.nix:1:2
+     1 │ ({ a, b }: a) { a = 1; }
+       │  ^
 
   trace, innermost first
    1 from call site

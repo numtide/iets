@@ -194,10 +194,11 @@ impl Files {
     }
 
     /// Register a text that `path` only names (`«string»`, `«arg»`): two
-    /// texts may share a name.
+    /// texts may share a name. The text stays, for an error's source lines.
     pub fn add_text(&self, path: &[u8], src: &[u8]) -> FileId {
         let span = source_span(src.len());
-        let info = FileInfo::new(path.to_vec(), src, 0);
+        let mut info = FileInfo::new(path.to_vec(), src, 0);
+        info.text = Some(src.into());
         self.0.push(&mut self.0.adder.lock().unwrap(), info, span)
     }
 

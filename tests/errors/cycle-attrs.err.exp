@@ -1,5 +1,8 @@
 error: infinite recursion encountered
+
   at ./errors/cycle-attrs.nix:1:28
+     1 │ let pkgs = rec { x = { v = y.v + 1; }; y = { v = x.v; }; }; in pkgs.x.v
+       │                            ^
 
   trace, innermost first
    1 while evaluating the attribute 'v'

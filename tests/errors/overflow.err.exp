@@ -1,5 +1,8 @@
 error: stack overflow; max-call-depth exceeded
+
   at ./errors/overflow.nix:1:12
+     1 │ let f = x: f (x + 1); in f 0
+       │            ^
 
   trace, innermost first
    1 while calling 'f'

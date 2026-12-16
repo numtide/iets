@@ -1,5 +1,10 @@
 error: bottom
+
   at /errlib/deep.nix:2:26
+     1 │ let
+     2 │   go = n: if n == 0 then throw "bottom" else { v = go (n - 1); }.v;
+       │                          ^
+     3 │   f1 = n: go n;
 
   trace, innermost first
    1 while calling the 'throw' builtin
@@ -13,5 +18,7 @@ error: bottom
    4 while calling 'f8'
        at ./errors/outside.nix:1:2
        defined at /errlib/deep.nix:10:8
+     1 │ (import <errlib/deep.nix>) 30
+       │  ^
    5 while evaluating 'errors/outside.nix'
   9 frames not shown; --show-trace shows them

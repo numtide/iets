@@ -788,7 +788,10 @@ fn json_lambda_errors_point_to_the_definition(bin: Iets) {
             .unwrap();
         let err = stderr(&o);
         assert_eq!(o.status.code(), Some(1), "{err}");
-        let location = err.lines().nth(1).unwrap_or_default();
+        let location = err
+            .lines()
+            .find(|l| l.starts_with("  at "))
+            .unwrap_or_default();
         assert!(location.ends_with("function.nix:2:3"), "{err}");
     }
 }

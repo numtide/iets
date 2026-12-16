@@ -1,7 +1,10 @@
 warning: [unhashed-fetch] `fetchTarball` is called without a hash, narHash or rev: the result is not reproducible
   at /pwd/lint/unhashed-fetch.nix:1:1
 error: unable to download 'file:///var/empty/x.tar.gz': no cache directory to hold it
+
   at ./tests/lint/unhashed-fetch.nix:1:1
+     1 │ builtins.fetchTarball "file:///var/empty/x.tar.gz"
+       │ ^
 
   trace, innermost first
    1 while calling the 'fetchTarball' builtin

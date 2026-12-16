@@ -1,5 +1,8 @@
 error: cannot coerce an integer to a string: 1
+
   at ./errors/concat-type.nix:1:41
+     1 │ let cfg = { port = "80"; }; in { open = cfg.port + 1; }
+       │                                         ^
 
   trace, innermost first
    1 while evaluating a path segment

@@ -66,6 +66,9 @@ rustls-native-certs = "0.8"
 # the CA roots when the machine has none (src/fetch/roots.rs)
 webpki-roots = "1"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
+# WebAssembly runtime and CBOR codec for builtins.wasm (src/builtins/wasm/).
+wasmtime = { version = "52", default-features = false, features = ["runtime", "cranelift", "cache", "std", "pooling-allocator"] }
+minicbor = { version = "2", default-features = false, features = ["alloc", "half"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [

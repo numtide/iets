@@ -4,9 +4,11 @@
 //! what it prints.
 
 use crate::{iets_bin, root, tmp_dir};
+use iets_sys::path_to_internal;
 use rstest::fixture;
 use std::env;
 use std::ffi::OsStr;
+use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
@@ -97,4 +99,13 @@ pub fn stdout(o: &Output) -> String {
 
 pub fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// `p` as a Nix path expression: a path literal cannot hold the colon of a
+/// drive, so this goes through the evaluator's `/C:/...` form on Windows.
+pub fn nix_path(p: &Path) -> String {
+    let internal = String::from_utf8(path_to_internal(p)).expect("utf-8 path");
+    // `${` in a temporary directory's name is text, not interpolation
+    let quoted = serde_json::to_string(&internal).expect("json escape");
+    format!("(/. + {})", quoted.replace("${", "\\${"))
 }

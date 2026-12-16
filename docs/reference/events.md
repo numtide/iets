@@ -33,13 +33,13 @@ instructions, and each line is one `write`.
 A cold group is cheap, and `all` turns on every cold group. A warm group
 fires often, so `all` leaves it out and you must name it.
 
-Only `store` writes events (`store-add`). The other groups are accepted
-names that write nothing:
+`store` writes `store-add` events and `wasm` writes `wasm-call` events. The
+other groups are accepted names that write nothing:
 
 | Class | Groups |
 |:---|:---|
 | cold | `syntax`, `ir`, `import`, `store`, `fetch`, `flake`, `cache`, `build`, `lint`, `error` |
-| warm | `drv`, `io` |
+| warm | `drv`, `io`, `wasm` |
 
 A name that is not a group is an error. Otherwise a typo would watch
 nothing and look like a quiet run:

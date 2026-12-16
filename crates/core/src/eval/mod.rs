@@ -23,6 +23,8 @@ pub use error::{Error, ErrorKind, EvalResult, Pos};
 use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};
 use crate::builtins::derivation::DrvState;
+#[cfg(not(target_os = "wasi"))]
+use crate::builtins::wasm::{WasmMemo, WasmStats};
 use crate::builtins::{self, store_hooks};
 use crate::compile::cache::{self, IrCache};
 use crate::compile::ir::{
@@ -384,6 +386,9 @@ pub struct Evaluator {
     pub drv: DrvState,
     /// Import-from-derivation builds.
     pub realise: Realiser,
+    /// Per-evaluator pure-call memoization table and counters for `builtins.wasm`.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) wasm_memo: Arc<WasmMemo>,
     pub par: parallel::Ctx,
     /// This fiber's shadow stack for the sampled profile.
     prof: Stack,
@@ -617,6 +622,8 @@ pub struct EvalConfig {
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
+    #[cfg(not(target_os = "wasi"))]
+    wasm_disk_cache: bool,
     keep_aterm: bool,
     keep_drv: bool,
     drv_source: bool,
@@ -643,6 +650,8 @@ impl Default for EvalConfig {
             search_path: Vec::new(),
             lints: Default::default(),
             ir_cache: None,
+            #[cfg(not(target_os = "wasi"))]
+            wasm_disk_cache: false,
             keep_aterm: true,
             keep_drv: false,
             drv_source: false,
@@ -827,6 +836,18 @@ impl EvalConfig {
         self
     }
 
+    /// Persistent on-disk caching for `builtins.wasm` (memo and compiled
+    /// modules). A no-op on WASI builds.
+    pub fn wasm_disk_cache(mut self, enabled: bool) -> EvalConfig {
+        #[cfg(not(target_os = "wasi"))]
+        {
+            self.wasm_disk_cache = enabled;
+        }
+        #[cfg(target_os = "wasi")]
+        let _ = (&mut self, enabled);
+        self
+    }
+
     /// Keep the ATerm text of every derivation for instantiation, the
     /// cache, `--dump-drvs` and `build`. Off for runs that only print
     /// paths: 331 MB on the outpaths chunk (docs/explanation/evaluation.md).
@@ -986,6 +1007,8 @@ impl EvalConfig {
             )
             .with_keep_drv(self.keep_drv),
             realise: Realiser::new(self.builds, self.builder, self.builder_options),
+            #[cfg(not(target_os = "wasi"))]
+            wasm_memo: Arc::new(WasmMemo::new(self.wasm_disk_cache)),
             par: Default::default(),
             prof: Default::default(),
             trace: if self.trace {
@@ -1022,9 +1045,11 @@ struct Root {
 
 /// Whether `path` is `root` or below it. A root of "/" holds every
 /// absolute path.
-fn under(path: &[u8], root: &[u8]) -> bool {
+pub(crate) fn under(path: &[u8], root: &[u8]) -> bool {
     let root: &[u8] = root.strip_suffix(b"/").unwrap_or(root);
-    path.starts_with(root) && (path.len() == root.len() || path[root.len()] == b'/')
+    !path.is_empty()
+        && path.starts_with(root)
+        && (path.len() == root.len() || path[root.len()] == b'/')
 }
 
 impl Evaluator {
@@ -1066,6 +1091,14 @@ impl Evaluator {
     /// (`EvalConfig::allowed_roots`).
     pub fn in_allowed_root(&self, path: &[u8]) -> bool {
         self.root_of(path).is_some()
+    }
+
+    /// The allowed root that `path` is in, as the start of `path`.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn allowed_root_of<'a>(&self, path: &'a [u8]) -> Option<&'a [u8]> {
+        let root = &self.root_of(path)?.path;
+        let len = root.strip_suffix(b"/").unwrap_or(root).len();
+        Some(&path[..len.max(1)])
     }
 
     /// Whether an allowed root or a store path of this evaluation lies at or
@@ -3827,6 +3860,12 @@ impl Evaluator {
 }
 
 impl Evaluator {
+    /// Call counts and memoization counters for `builtins.wasm`.
+    #[cfg(not(target_os = "wasi"))]
+    pub fn wasm_stats(&self) -> WasmStats {
+        self.wasm_memo.stats()
+    }
+
     /// Thunks, calls, derivations and compile time of the whole run: this
     /// fiber's own counters plus every fiber that folded into the totals.
     /// Read it, not the fields, to report a number. Without `IETS_STATS`

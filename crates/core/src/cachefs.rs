@@ -96,7 +96,13 @@ pub fn root(override_dir: Option<&str>) -> Option<PathBuf> {
     if let Some(d) = override_dir {
         return Some(PathBuf::from(d));
     }
-    let session = Session::current();
+    session_root(&Session::current())
+}
+
+/// [`root`] with no override, from the settings and environment of
+/// `session` rather than this thread's: an evaluator's session need not be
+/// the one entered.
+pub fn session_root(session: &Session) -> Option<PathBuf> {
     if let Some(d) = session.cache_dir() {
         return Some(d.clone());
     }
@@ -295,6 +301,60 @@ pub fn checksum(key: &str, parts: &[&[u8]]) -> [u8; SUM] {
     out
 }
 
+/// Reads an entry of at most `max_bytes` and strips its trailing [`checksum`],
+/// returning `Ok(None)` when the file is oversized, truncated, or corrupted.
+pub(crate) fn read_checked(
+    key: &str,
+    file: &fs::File,
+    len: u64,
+    max_bytes: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    if len > max_bytes {
+        return Ok(None);
+    }
+    let Some(cap) = usize::try_from(len).ok().and_then(|n| n.checked_add(1)) else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(cap);
+    let mut limited = io::Read::take(file, max_bytes.saturating_add(1));
+    io::Read::read_to_end(&mut limited, &mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Ok(None);
+    }
+    let Some(n) = bytes.len().checked_sub(SUM) else {
+        return Ok(None);
+    };
+    if bytes[n..] != checksum(key, &[&bytes[..n]]) {
+        return Ok(None);
+    }
+    bytes.truncate(n);
+    Ok(Some(bytes))
+}
+
+/// Rechecks `path` under `root`'s writer lock and removes it if corrupt or
+/// still equal to `rejected`, preserving any valid replacement.
+pub(crate) fn discard_rejected(
+    root: &Path,
+    path: &Path,
+    key: &str,
+    max_bytes: u64,
+    rejected: Option<&[u8]>,
+) {
+    let Some(_lock) = write_lock(root) else {
+        return;
+    };
+    let Some((file, md)) = open_entry(path).file() else {
+        return;
+    };
+    let Ok(current) = read_checked(key, &file, md.len(), max_bytes) else {
+        return;
+    };
+    drop(file);
+    if current.is_none() || current.as_deref() == rejected {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// What the name of an entry holds, as [`open_entry`] found it.
 pub enum Found {
     /// A regular file of a length an entry can have, open for reading.
@@ -389,18 +449,49 @@ fn unversioned(root: &Path, shape: Shape) -> Owner {
     state
 }
 
-fn owner(root: &Path, shape: Shape) -> Owner {
-    match fs::symlink_metadata(root) {
-        Err(_) => return Owner::Ready,
-        Ok(m) if m.is_symlink() => return Owner::Untrusted("is a symbolic link"),
-        Ok(m) if !sysfs::owned_by_me(&m) => return Owner::Untrusted("belongs to another user"),
-        Ok(_) => {}
+/// Makes the existing directory `root` private to this user, or says why
+/// iets must not use it: whoever else could write it may have planted what
+/// is there.
+fn claim(root: &Path, m: &fs::Metadata) -> Result<(), &'static str> {
+    if m.is_symlink() {
+        return Err("is a symbolic link");
     }
-    // before anything in it is read or wiped: whoever else could write it
-    // may have planted what is there
+    if !sysfs::owned_by_me(m) {
+        return Err("belongs to another user");
+    }
     tighten(root);
     if !fs::symlink_metadata(root).is_ok_and(|m| sysfs::private_to_me(&m)) {
-        return Owner::Untrusted("is open to other users");
+        return Err("is open to other users");
+    }
+    Ok(())
+}
+
+fn report_untrusted(root: &Path, why: &str) {
+    errln!(
+        "error: the cache {} {why}, so iets will not use it",
+        root.display()
+    );
+}
+
+/// Creates `root` for a cache whose format is not iets's, and says whether
+/// only this user can write it.
+#[must_use]
+pub(crate) fn private_dir(root: &Path) -> bool {
+    let Ok(m) = create_dir(root).and_then(|()| fs::symlink_metadata(root)) else {
+        return false;
+    };
+    claim(root, &m)
+        .inspect_err(|why| report_untrusted(root, why))
+        .is_ok()
+}
+
+fn owner(root: &Path, shape: Shape) -> Owner {
+    let Ok(m) = fs::symlink_metadata(root) else {
+        return Owner::Ready;
+    };
+    // before anything in it is read or wiped
+    if let Err(why) = claim(root, &m) {
+        return Owner::Untrusted(why);
     }
     let version = root.join(VERSION);
     let v = match fs::read(&version) {
@@ -493,10 +584,7 @@ pub fn prepare(root: &Path, shape: Shape, timings: bool) -> bool {
             return false;
         }
         Owner::Untrusted(why) => {
-            errln!(
-                "error: the cache {} {why}, so iets will not use it",
-                root.display()
-            );
+            report_untrusted(root, why);
             return false;
         }
     }
@@ -889,6 +977,8 @@ pub fn stores(cache_dir: Option<&str>) -> Vec<(PathBuf, Shape)> {
         v.push((r.join("refs"), Shape::Objects));
         v.push((r.join("revs"), Shape::Objects));
         v.push((r.join("valid-paths"), Shape::Objects));
+        #[cfg(not(target_os = "wasi"))]
+        v.push((r.join("wasm-memo"), Shape::ShardedFiles));
     }
     v
 }

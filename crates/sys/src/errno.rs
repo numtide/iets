@@ -23,3 +23,7 @@ pub fn is_directory(e: &io::Error) -> bool {
 pub fn is_not_directory(e: &io::Error) -> bool {
     e.kind() == ErrorKind::NotADirectory
 }
+
+pub fn is_loop(e: &io::Error) -> bool {
+    Errno::from_io_error(e) == Some(Errno::LOOP)
+}

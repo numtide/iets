@@ -40,6 +40,7 @@ pub struct Fault {
 }
 
 pub mod bytescan;
+pub mod confined;
 pub mod context;
 #[cfg_attr(windows, path = "errno_windows.rs")]
 pub mod errno;
@@ -70,6 +71,9 @@ pub mod tty;
 pub mod vm;
 pub mod winpath;
 
+pub use confined::{Beneath, EntryKind};
+#[cfg(any(unix, windows))]
+pub use confined::{ReadBase, RootDir};
 pub use ffi::native_path;
 pub use ffi::{
     OsStrExt, OsStringExt, anchor_len, from_native, path_from_internal, path_to_internal,

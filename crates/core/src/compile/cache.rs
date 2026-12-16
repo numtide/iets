@@ -30,7 +30,6 @@ use crate::runtime::{self, Kind, Word};
 use crate::session::Session;
 use crate::syntax::symbol::{FileSymbols, FxHashMap, Sym};
 use crate::trace::key::BUILD_ID;
-use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use std::{fs, slice};
@@ -225,7 +224,7 @@ impl IrCache {
     /// entry that fails it is poisoned like one that does not decode.
     pub fn read(&self, key: &str) -> Option<Vec<u8>> {
         let (f, md) = cachefs::open_entry(&self.entry(key)).file()?;
-        let Ok(Some(bytes)) = Self::read_checked(key, &f, md.len()) else {
+        let Ok(Some(bytes)) = cachefs::read_checked(key, &f, md.len(), cachefs::MAX_ENTRY) else {
             drop(f);
             self.discard_rejected(key, None);
             return None;
@@ -233,19 +232,6 @@ impl IrCache {
         cachefs::touch_open(&f, md.modified().ok());
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(bytes)
-    }
-
-    fn read_checked(key: &str, mut file: &fs::File, len: u64) -> io::Result<Option<Vec<u8>>> {
-        let mut bytes = Vec::with_capacity(len as usize + 1);
-        file.read_to_end(&mut bytes)?;
-        let Some(n) = bytes.len().checked_sub(cachefs::SUM) else {
-            return Ok(None);
-        };
-        if bytes[n..] != cachefs::checksum(key, &[&bytes[..n]]) {
-            return Ok(None);
-        }
-        bytes.truncate(n);
-        Ok(Some(bytes))
     }
 
     /// How many entries this run read, the `ir-cache load` lines of
@@ -283,20 +269,13 @@ impl IrCache {
     /// Recheck under the writer lock. Preserve any valid replacement whose
     /// bytes differ from the payload that failed to decode.
     pub(crate) fn discard_rejected(&self, key: &str, rejected: Option<&[u8]>) {
-        let Some(_lock) = cachefs::write_lock(&self.root) else {
-            return;
-        };
-        let path = self.entry(key);
-        let Some((file, md)) = cachefs::open_entry(&path).file() else {
-            return;
-        };
-        let Ok(current) = Self::read_checked(key, &file, md.len()) else {
-            return;
-        };
-        drop(file);
-        if current.is_none() || current.as_deref() == rejected {
-            let _ = fs::remove_file(path);
-        }
+        cachefs::discard_rejected(
+            &self.root,
+            &self.entry(key),
+            key,
+            cachefs::MAX_ENTRY,
+            rejected,
+        );
     }
 
     /// Remove the entry currently at this key.

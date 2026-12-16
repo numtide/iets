@@ -29,7 +29,7 @@ use std::mem;
 use std::os::fd::AsRawFd;
 
 use crate::sys::errno;
-use crate::sys::{self, OsStrExt, OsStringExt};
+use crate::sys::{self, Beneath, EntryKind, OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use std::sync::Arc;
@@ -112,6 +112,17 @@ pub fn allowed(ev: &Evaluator, path: &[u8]) -> bool {
         || ev.known.under(path).is_some()
         || ev.in_allowed_root(path)
         || allow_closures(ev, path)
+}
+
+/// What makes [`allowed`] grant a confined evaluation `path`: the store path
+/// or the allowed root that `path` is in, as the start of `path`.
+/// [`resolve_links`] resolves every link from there on.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) fn grant<'a>(ev: &Evaluator, path: &'a [u8]) -> Option<&'a [u8]> {
+    match ev.known.under(path) {
+        Some((len, _)) => Some(&path[..len]),
+        None => ev.allowed_root_of(path),
+    }
 }
 
 /// primops.cc:realiseContext's `allowClosure`, done lazily: most imports
@@ -282,11 +293,7 @@ pub fn located(
     pos: Pos,
 ) -> EvalResult<(Vec<u8>, Option<SrcPath>)> {
     let at = locate(ev, &path);
-    let walk = match &at {
-        Some(at) => matches!(at.src, Src::Fs { .. }),
-        None => ev.confined(),
-    };
-    if !walk {
+    if !needs_link_walk(ev, at.as_ref()) {
         return Ok((path, at));
     }
     let res = resolve_links(ev, &path, mode, pos)?;
@@ -295,6 +302,28 @@ pub fn located(
     }
     let at = locate(ev, &res);
     Ok((res, at))
+}
+
+/// [`located`] for a caller that already ran [`resolve_links`] on `path` to
+/// obtain `resolved`, avoiding a second symlink walk.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) fn locate_resolved(
+    ev: &Evaluator,
+    path: &[u8],
+    resolved: &[u8],
+) -> (Vec<u8>, Option<SrcPath>) {
+    let at = locate(ev, path);
+    if !needs_link_walk(ev, at.as_ref()) || resolved == path {
+        return (path.to_vec(), at);
+    }
+    (resolved.to_vec(), locate(ev, resolved))
+}
+
+fn needs_link_walk(ev: &Evaluator, at: Option<&SrcPath>) -> bool {
+    match at {
+        Some(at) => matches!(at.src, Src::Fs { .. }),
+        None => ev.confined(),
+    }
 }
 
 /// `path` as a path under the root tree, when it is at or below the local
@@ -498,6 +527,78 @@ pub enum At<'a> {
 /// A failed read: the verb Nix names the failed step with, and the error.
 pub type Failed = (&'static str, io::Error);
 
+/// A regular file on disk as one open saw it: its path, its metadata, the
+/// stamp `sys::fs::opened_stamp` took from the descriptor, and the trust
+/// cutoff taken before the open.
+pub(crate) struct DiskFile {
+    pub path: Vec<u8>,
+    pub meta: fs::Metadata,
+    pub stamp: Option<((u64, u64), i64)>,
+    pub stable_before: i64,
+    pub hash: Option<trace::Digest32>,
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl DiskFile {
+    /// Builds a traced file observation when `bytes` matches the opened size,
+    /// reusing the digest if tracing already hashed the file.
+    pub(crate) fn file_obs(&self, bytes: &[u8]) -> Option<Obs> {
+        (self.meta.is_file() && bytes.len() as u64 == self.meta.len()).then(|| {
+            let hash = self.hash.unwrap_or_else(|| trace::sha256(bytes));
+            self.obs(hash)
+        })
+    }
+
+    /// Reads and traces an already-opened regular disk file from
+    /// [`SrcPath::open_disk_file`].
+    pub(crate) fn read_opened(
+        mut self,
+        ev: &Evaluator,
+        file: &fs::File,
+    ) -> Result<(Vec<u8>, Self), Failed> {
+        let len = self.meta.len();
+        let (bytes, hash) = ev
+            .trace()
+            .read_with_stamp(&self.path, file, &self.meta, Some(self.stamp), |f| {
+                read_disk(f, len, true)
+            })
+            .map_err(|e| read_failure(e, file, &self.path))?;
+        self.hash = hash;
+        Ok((bytes, self))
+    }
+
+    /// The observation of this file with bytes that hashed to `hash`.
+    pub(crate) fn obs(&self, hash: trace::Digest32) -> Obs {
+        let path = sys::from_native(&self.path);
+        trace::opened_file_obs(&path, &self.meta, hash, self.stamp, self.stable_before)
+    }
+}
+
+/// Result of [`SrcPath::read_file_into_capped`].
+#[cfg(not(target_os = "wasi"))]
+pub(crate) enum ReadInto {
+    /// Bytes were written directly into the caller's `dst[..len]`.
+    Inline(usize, Option<DiskFile>),
+    /// File exceeded `dst.len()`; `dst` is untouched and bytes are returned.
+    Staged(Vec<u8>, Option<DiskFile>),
+}
+
+/// File bytes, and the file on disk they came from (`None` for a tree member
+/// or bytes in memory).
+pub(crate) type ReadWithMeta = (Vec<u8>, Option<DiskFile>);
+
+fn entry_file_type(k: EntryKind) -> FileType {
+    match k {
+        EntryKind::Regular => FileType::Regular,
+        EntryKind::Directory => FileType::Directory,
+        EntryKind::Symlink => FileType::Symlink,
+        EntryKind::Other => FileType::Unknown,
+    }
+}
+
+/// Directory entries returned by [`SrcPath::read_dir`].
+pub(crate) type DirEntries = Vec<(Vec<u8>, FileType)>;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     FileBuiltin,
@@ -510,6 +611,54 @@ const READ: &str = "reading file";
 
 fn os(p: &[u8]) -> PathBuf {
     sys::path_from_internal(p)
+}
+
+fn open_disk_for_read(
+    p: &[u8],
+    regular_only: bool,
+    beneath: Option<&Beneath>,
+) -> Result<(fs::File, fs::Metadata), Failed> {
+    let f = match beneath {
+        Some(b) => b.open_regular(),
+        None if regular_only => {
+            let path = os(p);
+            // Reject devices before opening them. A replacement may have a different type.
+            if !fs::metadata(&path).map_err(|e| (STAT, e))?.is_file() {
+                return Err((STAT, errno::is_a_directory()));
+            }
+            sys::fs::open_nonblocking(&path)
+        }
+        None => fs::File::open(os(p)),
+    }
+    .map_err(|e| (READ, e))?;
+    let meta = f.metadata().map_err(|e| (STAT, e))?;
+    if regular_only && !meta.is_file() {
+        return Err((STAT, errno::is_a_directory()));
+    }
+    Ok((f, meta))
+}
+
+fn read_spool(
+    ev: &Evaluator,
+    tree: &Arc<StoredTree>,
+    name: &str,
+    rel: &[u8],
+    max_bytes: Option<usize>,
+) -> Result<Option<Vec<u8>>, Failed> {
+    // the member's size is in the index: one over the cap is not copied out
+    if max_bytes.is_some_and(|cap| tree.file_size(rel).is_some_and(|n| n > cap as u64)) {
+        treestore::record(ev, tree, name);
+        return Ok(None);
+    }
+    match tree.read(rel) {
+        // the type of the member is what the stat would have said
+        Err(e) if e.kind() == io::ErrorKind::NotFound || errno::is_directory(&e) => Err((STAT, e)),
+        Ok(b) => {
+            treestore::record(ev, tree, name);
+            Ok(Some(b))
+        }
+        Err(e) => Err((READ, e)),
+    }
 }
 
 fn read_disk(file: impl Read, size: u64, sized: bool) -> io::Result<Vec<u8>> {
@@ -619,18 +768,45 @@ impl SrcPath {
 
     /// `stat`, or `lstat` unless `follow`, recorded in the read set.
     pub fn stat(&self, ev: &Evaluator, follow: bool) -> io::Result<Kind> {
-        match self.at().ok_or_else(missing)? {
+        self.stat_with_obs(ev, follow, false, None).0
+    }
+
+    /// With `beneath`, the stat on disk goes there and nowhere a link leads.
+    pub(crate) fn stat_with_obs(
+        &self,
+        ev: &Evaluator,
+        follow: bool,
+        want_obs: bool,
+        beneath: Option<&Beneath>,
+    ) -> (io::Result<Kind>, Option<Obs>) {
+        let Some(at) = self.at() else {
+            return (Err(missing()), None);
+        };
+        match at {
             At::Disk(p) => {
-                let r = trace::stat_metadata(&os(&p), follow);
-                let kind = ev.trace().record_stat(&p, follow, &r);
-                r.map(|_| kind)
+                let r = match beneath {
+                    Some(b) => b.stat(follow).map(|k| trace::nar_kind(entry_file_type(k))),
+                    None => trace::stat_metadata(&os(&p), follow)
+                        .map(|m| Kind::of_file_type(&m.file_type())),
+                };
+                let observed = Kind::observed_kind(r.as_ref().copied());
+                let kind = ev.trace().record_kind(&p, follow, observed);
+                let obs = want_obs.then(|| Obs::Stat {
+                    path: sys::from_native(&p).into_owned(),
+                    follow,
+                    kind,
+                });
+                (r.map(|_| kind), obs)
             }
             At::Spool(tree, name) => {
                 treestore::record(ev, &tree, name);
-                let kind = tree.stat(&self.rel, follow).ok_or_else(missing)?;
-                Ok(trace::nar_kind(kind))
+                let res = tree
+                    .stat(&self.rel, follow)
+                    .map(trace::nar_kind)
+                    .ok_or_else(missing);
+                (res, None)
             }
-            At::Mem(_) => Ok(Kind::Regular),
+            At::Mem(_) => (Ok(Kind::Regular), None),
         }
     }
 
@@ -660,46 +836,161 @@ impl SrcPath {
         )
     }
 
+    /// Opens a regular file on disk once for its stamp, returning the open
+    /// handle alongside [`DiskFile`] so a cache miss reads without reopening.
+    /// A FIFO or a device is never opened, as `readFile` opens none.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn open_disk_file(&self) -> Option<(fs::File, DiskFile)> {
+        match self.at()? {
+            At::Disk(p) => {
+                let path = os(&p);
+                if !fs::metadata(&path).ok()?.is_file() {
+                    return None;
+                }
+                let stable_before = trace::stable_before();
+                let f = sys::fs::open_nonblocking(&path).ok()?;
+                let meta = f.metadata().ok()?;
+                let stamp = sys::fs::opened_stamp(&f, &meta).ok();
+                meta.is_file().then_some((
+                    f,
+                    DiskFile {
+                        path: p,
+                        meta,
+                        stamp,
+                        stable_before,
+                        hash: None,
+                    },
+                ))
+            }
+            At::Spool(_, _) | At::Mem(_) => None,
+        }
+    }
+
+    /// `read(ev, true)`, with the path and metadata of the file the bytes
+    /// came from when it is on disk. One open serves both, so they describe
+    /// the same file even if a link on the path changes meanwhile.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn read_file_with_meta(&self, ev: &Evaluator) -> Result<ReadWithMeta, Failed> {
+        self.read_with_meta(ev, ReadMode::FileBuiltin, true)
+    }
+
+    /// Reads a regular file with metadata in one open directly into `dst` when
+    /// it fits, avoiding an intermediate `Vec` and copy. Returns `Ok(None)`
+    /// without reading when the file exceeds `max_bytes`. With `beneath`, the
+    /// open on disk goes there and nowhere a link leads.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn read_file_into_capped(
+        &self,
+        ev: &Evaluator,
+        dst: &mut [u8],
+        max_bytes: usize,
+        want_meta: bool,
+        beneath: Option<&Beneath>,
+    ) -> Result<Option<ReadInto>, Failed> {
+        match self.at().ok_or((STAT, enoent()))? {
+            At::Disk(p) => {
+                let stable_before = if want_meta { trace::stable_before() } else { 0 };
+                let (f, meta) = open_disk_for_read(&p, true, beneath)?;
+                if meta.len() > max_bytes as u64 {
+                    return Ok(None);
+                }
+                let len = meta.len() as usize;
+                let need_stamp = want_meta || ev.trace().is_on();
+                let stamp = need_stamp.then(|| sys::fs::opened_stamp(&f, &meta).ok());
+                if len <= dst.len() {
+                    (&f).read_exact(&mut dst[..len])
+                        .map_err(|e| read_failure(e, &f, &p))?;
+                    let hash = ev
+                        .trace()
+                        .record_bytes(&p, &meta, &dst[..len], stamp.flatten());
+                    let disk = want_meta.then(|| DiskFile {
+                        path: p,
+                        meta,
+                        stamp: stamp.flatten(),
+                        stable_before,
+                        hash,
+                    });
+                    return Ok(Some(ReadInto::Inline(len, disk)));
+                }
+                let (bytes, hash) = (ev.trace())
+                    .read_with_stamp(&p, &f, &meta, stamp, |f| read_disk(f, meta.len(), true))
+                    .map_err(|e| read_failure(e, &f, &p))?;
+                let disk = want_meta.then(|| DiskFile {
+                    path: p,
+                    meta,
+                    stamp: stamp.flatten(),
+                    stable_before,
+                    hash,
+                });
+                Ok(Some(ReadInto::Staged(bytes, disk)))
+            }
+            At::Mem(b) => {
+                if b.len() > max_bytes {
+                    return Ok(None);
+                }
+                if b.len() <= dst.len() {
+                    dst[..b.len()].copy_from_slice(b);
+                    Ok(Some(ReadInto::Inline(b.len(), None)))
+                } else {
+                    Ok(Some(ReadInto::Staged(b.to_vec(), None)))
+                }
+            }
+            At::Spool(tree, name) => {
+                let Some(bytes) = read_spool(ev, &tree, name, &self.rel, Some(max_bytes))? else {
+                    return Ok(None);
+                };
+                if bytes.len() <= dst.len() {
+                    dst[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(Some(ReadInto::Inline(bytes.len(), None)))
+                } else {
+                    Ok(Some(ReadInto::Staged(bytes, None)))
+                }
+            }
+        }
+    }
+
     pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Vec<u8>, Failed> {
         self.read_with(ev, ReadMode::Import)
     }
 
     fn read_with(&self, ev: &Evaluator, mode: ReadMode) -> Result<Vec<u8>, Failed> {
+        self.read_with_meta(ev, mode, false).map(|(bytes, _)| bytes)
+    }
+
+    fn read_with_meta(
+        &self,
+        ev: &Evaluator,
+        mode: ReadMode,
+        want_meta: bool,
+    ) -> Result<ReadWithMeta, Failed> {
         let sized = mode == ReadMode::FileBuiltin;
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
-                let path = os(&p);
-                let f = if sized {
-                    // Reject devices before opening them. A replacement may have a different type.
-                    if !fs::metadata(&path).map_err(|e| (STAT, e))?.is_file() {
-                        return Err((STAT, errno::is_a_directory()));
-                    }
-                    sys::fs::open_nonblocking(&path)
-                } else {
-                    fs::File::open(&path)
-                }
-                .map_err(|e| (READ, e))?;
-                let meta = f.metadata().map_err(|e| (STAT, e))?;
-                if sized && !meta.is_file() {
-                    return Err((STAT, errno::is_a_directory()));
-                }
+                // before the open: a write in the tick of the stamp stays untrusted
+                let stable_before = if want_meta { trace::stable_before() } else { 0 };
+                let (f, meta) = open_disk_for_read(&p, sized, None)?;
                 // Imports can also read streams, including completion's FIFO.
                 let sized = sized || mode == ReadMode::Import && meta.is_file();
-                ev.trace()
-                    .read_with(&p, &f, &meta, |f| read_disk(f, meta.len(), sized))
-                    .map_err(|e| read_failure(e, &f, &p))
+                // the stamp is the trace's: from the descriptor, before the read
+                let stamp = want_meta.then(|| sys::fs::opened_stamp(&f, &meta).ok());
+                let (bytes, hash) = (ev.trace())
+                    .read_with_stamp(&p, &f, &meta, stamp, |f| read_disk(f, meta.len(), sized))
+                    .map_err(|e| read_failure(e, &f, &p))?;
+                let disk = stamp.map(|stamp| DiskFile {
+                    path: p,
+                    meta,
+                    stamp,
+                    stable_before,
+                    hash,
+                });
+                Ok((bytes, disk))
             }
-            At::Spool(tree, name) => match tree.read(&self.rel) {
-                // the type of the member is what the stat would have said
-                Err(e) if e.kind() == io::ErrorKind::NotFound || errno::is_directory(&e) => {
-                    Err((STAT, e))
-                }
-                r => {
-                    treestore::record(ev, &tree, name);
-                    r.map_err(|e| (READ, e))
-                }
-            },
-            At::Mem(b) => Ok(b.to_vec()),
+            At::Spool(tree, name) => {
+                let bytes = read_spool(ev, &tree, name, &self.rel, None)?
+                    .expect("uncapped spool read cannot exceed limit");
+                Ok((bytes, None))
+            }
+            At::Mem(b) => Ok((b.to_vec(), None)),
         }
     }
 
@@ -708,43 +999,112 @@ impl SrcPath {
     /// (untracked files of a git tree); the `Dir` observation keeps the full
     /// listing, the one validation can re-read.
     pub fn read_dir(&self, ev: &Evaluator) -> Result<Vec<(Vec<u8>, FileType)>, Failed> {
+        match self.read_dir_with_obs(ev, false, None, None)? {
+            Some((entries, _)) => Ok(entries),
+            None => unreachable!("an unbounded listing cannot exceed a limit"),
+        }
+    }
+
+    /// [`Self::read_dir`], with the `Dir` observation when `want_obs`. With
+    /// `budget = Some((max_bytes, entry_overhead))`, returns `Ok(None)` once
+    /// kept entries exceed `max_bytes`, counting `name.len() + entry_overhead`
+    /// per entry. A directory on disk is not read past that point and records
+    /// nothing. With `beneath`, the listing on disk is of that directory.
+    pub(crate) fn read_dir_with_obs(
+        &self,
+        ev: &Evaluator,
+        want_obs: bool,
+        budget: Option<(usize, usize)>,
+        beneath: Option<&Beneath>,
+    ) -> Result<Option<(DirEntries, Option<Obs>)>, Failed> {
         let filter = self.filter();
         let notdir = || (STAT, errno::not_a_directory());
+        let mut used = 0usize;
+        let mut over = |name: &[u8]| {
+            let Some((cap, overhead)) = budget else {
+                return false;
+            };
+            used = used.saturating_add(name.len().saturating_add(overhead));
+            used > cap
+        };
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
-                let rd = fs::read_dir(os(&p)).map_err(|e| ("opening directory", e))?;
+                let dir = os(&p);
+                let opening = |e| ("opening directory", e);
                 let mut out = Vec::new();
                 let mut listing = Vec::new();
-                for e in rd {
-                    let e = e.map_err(|e| ("reading directory", e))?;
-                    let t = FileType::of(e.file_type().map_err(|e| (STAT, e))?);
-                    let name = e.file_name().into_vec();
-                    if ev.trace().is_on() {
+                let record_obs = want_obs || ev.trace().is_on();
+                let mut push = |name: Vec<u8>, t: FileType| -> bool {
+                    if record_obs {
                         listing.push((name.clone(), trace::nar_kind(t)));
                     }
-                    if filter.is_none_or(|accepted| accepted.contains(&e.path())) {
+                    let path = || dir.join(OsStr::from_bytes(&name));
+                    if filter.is_none_or(|accepted| accepted.contains(&path())) {
+                        if over(&name) {
+                            return false;
+                        }
                         out.push((name, t));
                     }
+                    true
+                };
+                match beneath {
+                    Some(b) => {
+                        for e in b.read_dir().map_err(opening)? {
+                            let (name, t) = e.map_err(|e| ("reading directory", e))?;
+                            if !push(name, entry_file_type(t)) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    None => {
+                        for e in fs::read_dir(&dir).map_err(opening)? {
+                            let e = e.map_err(|e| ("reading directory", e))?;
+                            let t = FileType::of(e.file_type().map_err(|e| (STAT, e))?);
+                            if !push(e.file_name().into_vec(), t) {
+                                return Ok(None);
+                            }
+                        }
+                    }
                 }
-                if ev.trace().is_on() {
-                    ev.trace().record(Obs::Dir {
+                let obs = if record_obs {
+                    let o = Obs::Dir {
                         path: p,
                         hash: trace::dir_listing_hash(&mut listing),
-                    });
-                }
-                Ok(out)
+                    };
+                    match (ev.trace().is_on(), want_obs) {
+                        (true, true) => {
+                            ev.trace().record(o.clone());
+                            Some(o)
+                        }
+                        (true, false) => {
+                            ev.trace().record(o);
+                            None
+                        }
+                        (false, true) => Some(o),
+                        (false, false) => None,
+                    }
+                } else {
+                    None
+                };
+                Ok(Some((out, obs)))
             }
             At::Spool(tree, name) => {
                 let entries = tree.list(&self.rel).map_err(|e| (STAT, e))?;
                 treestore::record(ev, &tree, name);
-                let Some(accepted) = filter else {
-                    return Ok(entries);
+                let out: DirEntries = match filter {
+                    None => entries,
+                    Some(accepted) => {
+                        let here = self.in_spool();
+                        entries
+                            .into_iter()
+                            .filter(|(n, _)| accepted.contains(&here.join(OsStr::from_bytes(n))))
+                            .collect()
+                    }
                 };
-                let here = self.in_spool();
-                Ok(entries
-                    .into_iter()
-                    .filter(|(n, _)| accepted.contains(&here.join(OsStr::from_bytes(n))))
-                    .collect())
+                if out.iter().any(|(n, _)| over(n)) {
+                    return Ok(None);
+                }
+                Ok(Some((out, None)))
             }
             At::Mem(_) => Err(notdir()),
         }
@@ -914,6 +1274,30 @@ mod tests {
     use crate::eval::EvalConfig;
     use crate::store::hash::Hash;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn a_capped_listing_stops_before_it_records_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["aa", "bb", "cc"] {
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let ev = EvalConfig::new().trace(true).build();
+        let source = SrcPath::fs(dir.path(), None);
+        // each entry counts its name and two bytes
+        assert!(
+            source
+                .read_dir_with_obs(&ev, true, Some((11, 2)), None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(ev.trace().take(), vec![]);
+        let (entries, obs) = source
+            .read_dir_with_obs(&ev, true, Some((12, 2)), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(obs, Some(Obs::Dir { .. })));
+    }
 
     #[test]
     fn filtered_directory_observes_the_full_listing() {

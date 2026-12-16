@@ -50,11 +50,12 @@ pub enum Group {
     Build,
     Lint,
     Error,
+    Wasm,
 }
 
 impl Group {
     /// Every group, in the order `iets help events` lists them.
-    pub const ALL: [Group; 12] = [
+    pub const ALL: [Group; 13] = [
         Group::Syntax,
         Group::Ir,
         Group::Import,
@@ -67,6 +68,7 @@ impl Group {
         Group::Build,
         Group::Lint,
         Group::Error,
+        Group::Wasm,
     ];
 
     pub fn name(self) -> &'static str {
@@ -83,12 +85,13 @@ impl Group {
             Group::Build => "build",
             Group::Lint => "lint",
             Group::Error => "error",
+            Group::Wasm => "wasm",
         }
     }
 
     /// A group whose rate makes it worth naming: `all` leaves it out.
     pub fn warm(self) -> bool {
-        matches!(self, Group::Drv | Group::Io)
+        matches!(self, Group::Drv | Group::Io | Group::Wasm)
     }
 
     fn bit(self) -> u32 {

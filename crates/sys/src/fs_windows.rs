@@ -209,7 +209,7 @@ fn ticks_to_ns(ticks: u64) -> i64 {
 }
 
 /// Opens the file itself, or the link, with no access beyond its attributes.
-fn open_for_attributes(path: &Path, flags: u32) -> io::Result<File> {
+pub(crate) fn open_for_attributes(path: &Path, flags: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)

@@ -451,6 +451,11 @@ not a valid store path` for each such attribute.
 output is an error. Nix resolves the derived path first, which means
 building the producer, and evaluation does not build.
 
+## `builtins.wasm`
+
+iets has [`builtins.wasm`](wasm.md) and Nix 2.36.0 does not, so
+`builtins ? wasm` is true here and false in Nix.
+
 ## Network fetchers
 
 `builtins.fetchurl`, `builtins.fetchGit` and `builtins.fetchClosure` work,

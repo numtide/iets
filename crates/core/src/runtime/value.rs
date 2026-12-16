@@ -446,7 +446,7 @@ impl ListObj {
 }
 
 impl AttrsObj {
-    fn flat_bytes(entries: usize) -> usize {
+    pub(crate) fn flat_bytes(entries: usize) -> usize {
         size_of::<Self>() + entries * size_of::<Attr>()
     }
 

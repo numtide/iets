@@ -670,7 +670,8 @@ pub struct TraceLine {
     /// Where the lambda of a call is.
     pub defined: Option<String>,
     /// What the frame was doing: `context`, `call`, `call-site`, `builtin`,
-    /// `attr` or `list`.
+    /// `attr` or `list`; or `repeat`, a marker that the frames before it
+    /// repeat.
     pub kind: &'static str,
     /// One of its positions is in the project the command evaluated.
     pub in_project: bool,
@@ -685,6 +686,11 @@ impl TraceLine {
             kind,
             in_project: false,
         }
+    }
+
+    /// A line about the frames before it, without a number of its own.
+    pub fn is_marker(&self) -> bool {
+        self.kind == "repeat"
     }
 }
 
@@ -734,8 +740,14 @@ impl Report {
         }
         if !self.trace.is_empty() {
             s.push_str("\n\n  trace, innermost first");
-            for (n, t) in self.trace.iter().enumerate() {
-                let _ = write!(s, "\n{:>4} ", n + 1);
+            let mut n = 0;
+            for t in &self.trace {
+                if t.is_marker() {
+                    let _ = write!(s, "\n     {}", t.msg);
+                    continue;
+                }
+                n += 1;
+                let _ = write!(s, "\n{n:>4} ");
                 for (i, l) in t.msg.lines().enumerate() {
                     match i {
                         0 => s.push_str(l),

@@ -132,7 +132,14 @@ error: attribute 'abd' missing
 - A failed `assert` whose condition compares two values (`==`, `!=`, `<`,
   `<=`, `>`, `>=`) gives the value of each side that is not a literal and
   that the comparison evaluated, on lines like `note: 'a' is 1`, after the
-  mark. `eval-jobs` gives none.
+  mark.
+- Selecting from a value that is not a set gives a note on that value,
+  and joining strings with `+` or an interpolation gives one on each
+  operand up to the one that is not a string. A note is given for a
+  value that selects static names from a variable, once each attribute
+  on the way has a value, and says where the last one was defined:
+  `note: 'cfg.port' is a string: "80", defined at ./cfg.nix:1:13`.
+- `eval-jobs` gives no notes.
 - A frame with its position in the project shows that line, and with
   `--show-trace` every frame with a position does. A line the text
   already showed is not shown again.

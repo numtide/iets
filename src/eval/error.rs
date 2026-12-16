@@ -203,6 +203,20 @@ pub enum Detail {
         env: HeapEnv,
         cond: IrRef,
     },
+    /// The operands `parts`, evaluated in `env`, of a `+` or an
+    /// interpolation whose operand at `failed` is not a string.
+    Concat {
+        env: HeapEnv,
+        parts: &'static [IrRef],
+        failed: u16,
+    },
+    /// The value `subject.path`, evaluated in `env`, of a selection, which
+    /// is not a set; `path` is empty when it is the subject's own.
+    Operand {
+        env: HeapEnv,
+        subject: IrRef,
+        path: &'static [AttrElemIr],
+    },
 }
 
 impl fmt::Debug for Detail {
@@ -222,6 +236,11 @@ impl fmt::Debug for Detail {
                 .finish(),
             Detail::Cycle { thunk } => f.debug_struct("Cycle").field("thunk", thunk).finish(),
             Detail::Assert { .. } => f.write_str("Assert"),
+            Detail::Concat { parts, failed, .. } => (f.debug_struct("Concat"))
+                .field("parts", &parts.len())
+                .field("failed", failed)
+                .finish(),
+            Detail::Operand { .. } => f.write_str("Operand"),
         }
     }
 }
@@ -256,6 +275,18 @@ impl Error {
     pub(crate) fn with_detail(mut self: Box<Self>, d: Detail) -> Box<Self> {
         self.detail = d;
         self
+    }
+
+    /// `self` with `d`, when it is the type error raised at `at` itself,
+    /// not one raised while forcing the value there.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn explained(self: Box<Self>, at: Pos, d: Detail) -> Box<Self> {
+        match self.kind == ErrorKind::Type && self.pos == at && matches!(self.detail, Detail::None)
+        {
+            true => self.with_detail(d),
+            false => self,
+        }
     }
 
     pub(crate) fn detail(&self) -> &Detail {

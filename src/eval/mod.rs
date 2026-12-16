@@ -3055,7 +3055,12 @@ impl Evaluator {
                     }
                 },
                 None => {
-                    let attrs = self.force_attrs(v, pos, "while selecting an attribute")?;
+                    let attrs = self
+                        .force_attrs(v, pos, "while selecting an attribute")
+                        .map_err(|e| {
+                            let done = &path[..path.len() - 1 - elems.len()];
+                            e.explained(pos, operand(env, subject, done))
+                        })?;
                     match attrs.get(name) {
                         Some(a) => a,
                         None => return Err(self.missing_attr(attrs, name, pos)),
@@ -3088,7 +3093,12 @@ impl Evaluator {
         while let Some(name) = next {
             let Some(a) = v.as_attrs().and_then(|a| a.get(name)) else {
                 let Some(d) = s.default else {
-                    let attrs = self.force_attrs(v, s.pos, "while selecting an attribute")?;
+                    let attrs = self
+                        .force_attrs(v, s.pos, "while selecting an attribute")
+                        .map_err(|e| {
+                            let done = &s.path[..s.path.len() - 1 - elems.len()];
+                            e.explained(s.pos, operand(env, s.subject, done))
+                        })?;
                     return Err(self.missing_attr(attrs, name, s.pos));
                 };
                 if v.as_attrs().is_none() {
@@ -3128,7 +3138,9 @@ impl Evaluator {
                 }
             },
             None => {
-                let attrs = self.force_attrs(v, pos, "while selecting an attribute")?;
+                let attrs = self
+                    .force_attrs(v, pos, "while selecting an attribute")
+                    .map_err(|e| e.explained(pos, operand(env, subject, &[])))?;
                 match attrs.get(sym) {
                     Some(a) => a,
                     None => return Err(self.missing_attr(attrs, sym, pos)),
@@ -3380,7 +3392,7 @@ impl Evaluator {
         &mut self,
         env: &'static EnvObj,
         force_string: bool,
-        parts: &[IrRef],
+        parts: &'static [IrRef],
         pos: Pos,
     ) -> EvalResult<Word> {
         // `+` of numbers is most of the calls: no string buffers for them
@@ -3456,7 +3468,7 @@ impl Evaluator {
         &mut self,
         env: &'static EnvObj,
         force_string: bool,
-        parts: &[IrRef],
+        parts: &'static [IrRef],
         pos: Pos,
         pre: Option<Word>,
     ) -> EvalResult<Word> {
@@ -3478,15 +3490,20 @@ impl Evaluator {
             if first {
                 first_type = v.value_type();
             }
-            let s = self.coerce_to_string(
-                v,
-                &mut ctx,
-                ppos,
-                "while evaluating a path segment",
-                false,
-                first_type == ValueType::String,
-                !first,
-            )?;
+            let s = self
+                .coerce_to_string(
+                    v,
+                    &mut ctx,
+                    ppos,
+                    "while evaluating a path segment",
+                    false,
+                    first_type == ValueType::String,
+                    !first,
+                )
+                .map_err(|e| match u16::try_from(k) {
+                    Ok(failed) => e.explained(ppos, concat(env, parts, failed)),
+                    Err(_) => e,
+                })?;
             let bytes = match s {
                 Cow::Borrowed(bytes) => bytes,
                 Cow::Owned(bytes) => self.arena.alloc_bytes(&bytes),
@@ -3726,6 +3743,20 @@ impl ArithOp {
             (ArithOp::Div, false) => "while evaluating the second operand of the division",
         }
     }
+}
+
+/// What the report of a selection reads, when the value `subject.path` is
+/// not a set.
+fn operand(env: &'static EnvObj, subject: IrRef, path: &'static [AttrElemIr]) -> Detail {
+    let env = HeapEnv(env);
+    Detail::Operand { env, subject, path }
+}
+
+/// What the report of a concatenation whose operand at `failed` is not a
+/// string reads.
+fn concat(env: &'static EnvObj, parts: &'static [IrRef], failed: u16) -> Detail {
+    let env = HeapEnv(env);
+    Detail::Concat { env, parts, failed }
 }
 
 /// Best-effort position of an IR node, for error messages.

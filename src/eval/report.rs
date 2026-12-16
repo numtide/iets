@@ -1,7 +1,7 @@
 //! An error's frames turned into text, once it reaches a user. The unwind
 //! records facts (`Frame`); this is where they become lines.
 
-use super::{Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, Pos};
+use super::{Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, Pos, ir_pos};
 use crate::compile::ir::{AttrElemIr, Ir, IrRef, ParamIr};
 use crate::log::{self, TraceLine};
 use crate::runtime::{EnvObj, Word};
@@ -282,6 +282,18 @@ impl Evaluator {
             }
             None => (None, None),
         };
+        let notes = match rich {
+            true => self.notes(e),
+            false => Vec::new(),
+        };
+        let notes = (notes.into_iter())
+            .map(|(msg, p)| {
+                if let Some((shown, r)) = evaluated(p) {
+                    trees.add(&shown, &r);
+                }
+                log::Note { msg, pos: at(p) }
+            })
+            .collect();
         let sources = match rich && provenance::enabled() {
             true => trees.0.into_iter().map(|t| self.source_line(t)).collect(),
             false => Vec::new(),
@@ -298,10 +310,7 @@ impl Evaluator {
             site,
             sources,
             suggestions: self.suggestions(e),
-            notes: match rich {
-                true => self.notes(e),
-                false => Vec::new(),
-            },
+            notes,
             ..log::Report::new(e.kind.code(), msg)
         }
     }
@@ -311,7 +320,6 @@ impl Evaluator {
     fn suggestions(&self, e: &Error) -> Vec<String> {
         let name = |s: &Sym| self.interner.name_str(*s);
         let (word, names): (Sym, Vec<&str>) = match e.detail() {
-            Detail::None | Detail::Cycle { .. } | Detail::Assert { .. } => return Vec::new(),
             Detail::MissingAttr { attrs, name: w } => {
                 (*w, attrs.iter().map(|a| name(&a.sym)).collect())
             }
@@ -322,6 +330,7 @@ impl Evaluator {
                 ParamIr::Ident => return Vec::new(),
             },
             Detail::Names { names, name: w } => (*w, names.iter().map(name).collect()),
+            _ => return Vec::new(),
         };
         let found = suggest::closest(name(&word), names, 3);
         found.into_iter().map(str::to_string).collect()
@@ -369,17 +378,31 @@ impl Evaluator {
         }
     }
 
-    /// What the report can say about the values an error is about.
-    fn notes(&self, e: &Error) -> Vec<log::Note> {
+    /// What the report can say about the values an error is about, each
+    /// with where the value was defined.
+    fn notes(&self, e: &Error) -> Vec<(String, Pos)> {
         match e.detail() {
             Detail::Assert { env, cond } => self.assert_notes(e, env.0, cond).unwrap_or_default(),
+            Detail::Concat { env, parts, failed } => (parts.iter())
+                .take(usize::from(*failed) + 1)
+                .filter_map(|p| self.operand_note(env.0, p, &[], Pos::NONE))
+                .collect(),
+            Detail::Operand { env, subject, path } => {
+                let note = self.operand_note(env.0, subject, path, e.pos);
+                note.into_iter().collect()
+            }
             _ => Vec::new(),
         }
     }
 
     /// The value of each operand of a failed comparison in an `assert`,
     /// when the operand is not a literal and already has one.
-    fn assert_notes(&self, e: &Error, env: &'static EnvObj, cond: IrRef) -> Option<Vec<log::Note>> {
+    fn assert_notes(
+        &self,
+        e: &Error,
+        env: &'static EnvObj,
+        cond: IrRef,
+    ) -> Option<Vec<(String, Pos)>> {
         let (f, off) = self.file_of(e.pos)?;
         let (src, ast) = f.parsed(|| self.source_of(f, e.pos))?;
         let (id, _) = ast.node_at(off, |x| matches!(x, Expr::Assert { .. }))?;
@@ -406,10 +429,7 @@ impl Evaluator {
             let span = ast.span(x);
             let text = String::from_utf8_lossy(src.get(span.start as usize..span.end as usize)?);
             let value = print::show_value_short(self, w);
-            Some(log::Note {
-                msg: format!("'{}' is {value}", clip(&text)),
-                pos: None,
-            })
+            Some((format!("'{}' is {value}", clip(&text)), Pos::NONE))
         };
         Some(
             [note(*lhs, *l), note(*rhs, *r)]
@@ -417,6 +437,63 @@ impl Evaluator {
                 .flatten()
                 .collect(),
         )
+    }
+
+    /// `'cfg.port' is a string: "80"`, with where `port` was defined, for
+    /// the value `ir.path` when it selects static names from a variable
+    /// and each attribute on the way already has a value. With no `path`,
+    /// `ir` must be such a selection; with one, `at` is the selection's
+    /// position.
+    fn operand_note(
+        &self,
+        env: &'static EnvObj,
+        ir: IrRef,
+        path: &[AttrElemIr],
+        at: Pos,
+    ) -> Option<(String, Pos)> {
+        let statics = |p: &[AttrElemIr]| {
+            let name = |e: &AttrElemIr| match e {
+                AttrElemIr::Static(sym) => Some(*sym),
+                AttrElemIr::Dynamic(_) => None,
+            };
+            p.iter().map(name).collect::<Option<Vec<_>>>()
+        };
+        let (subject, names, pos) = match (ir, path) {
+            (Ir::Select1 { subject, sym, .. }, []) => (*subject, vec![*sym], ir_pos(ir)),
+            (Ir::Select(s) | Ir::SelectCount(s), []) => (s.subject, statics(s.path)?, ir_pos(ir)),
+            (_, []) => return None,
+            (_, path) => (ir, statics(path)?, at),
+        };
+        let mut v = forced(Evaluator::peek(env, subject)?)?;
+        let mut defined = Pos::NONE;
+        for &name in &names {
+            let a = v.as_attrs()?.get(name)?;
+            v = forced(a.cell.get())?;
+            defined = a.pos;
+        }
+        let (f, off) = self.file_of(pos)?;
+        let (src, ast) = f.parsed(|| self.source_of(f, pos))?;
+        let (id, span) = ast.node_at(off, |x| matches!(x, Expr::Select { .. }))?;
+        let text = |s: Span| {
+            src.get(s.start as usize..s.end as usize)
+                .map(String::from_utf8_lossy)
+        };
+        let source = match (path, ast.expr(id)) {
+            ([], _) => text(span)?.into_owned(),
+            // the names of the selection that came before the one that failed
+            (_, Expr::Select { subject, .. }) => {
+                let mut s = text(ast.span(*subject))?.into_owned();
+                for name in names {
+                    s.push('.');
+                    s.push_str(self.interner.name_str(name));
+                }
+                s
+            }
+            _ => return None,
+        };
+        let what = v.value_type().name();
+        let value = print::show_value_short(self, v);
+        Some((format!("'{}' is {what}: {value}", clip(&source)), defined))
     }
 
     fn trace_line(

@@ -340,6 +340,9 @@ pub struct Evaluator {
     /// `(prefix, path)` entries, `-I` first then `NIX_PATH`.
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     pub call_depth: u32,
+    /// The `tryEval` calls this fiber is inside. An error they catch is
+    /// never shown, so it leaves no frames (`Evaluator::frame`).
+    pub(crate) try_depth: u32,
     /// `__toString` calls this fiber made coercing a value, for
     /// `derivationStrict` to tell which attributes ran one.
     pub to_string_calls: u32,
@@ -944,6 +947,7 @@ impl EvalConfig {
             // a pure evaluation keeps the empty one (eval.cc:EvalState)
             search_path,
             call_depth: 0,
+            try_depth: 0,
             to_string_calls: 0,
             call_limit: if self.session.profile.on() {
                 0
@@ -1813,12 +1817,9 @@ impl Evaluator {
                     // as in Nix's `forceValueDeep` and the parallel walk
                     self.force_cell(&attr.cell)
                         .and_then(|v| self.deeper(Pos::NONE, |ev| ev.force_deep_inner(v, seen)))
-                        .map_err(|mut e| {
-                            e.push(Frame::Attr {
-                                pos: attr.pos,
-                                sym: attr.sym,
-                            });
-                            e
+                        .map_err(|e| {
+                            let (pos, sym) = (attr.pos, attr.sym);
+                            self.frame(e, Frame::Attr { pos, sym })
                         })?;
                 }
             }
@@ -1829,10 +1830,7 @@ impl Evaluator {
                 for (i, c) in l.cells().iter().enumerate() {
                     self.force_cell(c)
                         .and_then(|v| self.deeper(Pos::NONE, |ev| ev.force_deep_inner(v, seen)))
-                        .map_err(|mut e| {
-                            e.add_list_trace(Pos::NONE, i);
-                            e
-                        })?;
+                        .map_err(|e| self.frame(e, Frame::list_index(Pos::NONE, i)))?;
                 }
             }
             _ => {}
@@ -2218,13 +2216,16 @@ impl Evaluator {
                             (fenv, lam) = (env2, inner);
                             continue;
                         }
-                        cur = self.eval(env2, last.body).map_err(|mut e| {
-                            e.push(Frame::Call {
-                                lam: last.pos,
-                                name: last.name,
-                                site: pos,
-                            });
-                            e
+                        cur = self.eval(env2, last.body).map_err(|e| {
+                            let (lam, name) = (last.pos, last.name);
+                            self.frame(
+                                e,
+                                Frame::Call {
+                                    lam,
+                                    name,
+                                    site: pos,
+                                },
+                            )
                         })?;
                         if PROF {
                             self.prof_leave(d);
@@ -2242,12 +2243,14 @@ impl Evaluator {
                     } else {
                         0
                     };
-                    cur = (op.f)(self, &args[..arity], pos).map_err(|mut e| {
-                        e.push(Frame::Builtin {
-                            name: op.name,
-                            site: pos,
-                        });
-                        e
+                    cur = (op.f)(self, &args[..arity], pos).map_err(|e| {
+                        self.frame(
+                            e,
+                            Frame::Builtin {
+                                name: op.name,
+                                site: pos,
+                            },
+                        )
                     })?;
                     if PROF {
                         self.prof_leave(d);
@@ -2271,12 +2274,14 @@ impl Evaluator {
                     } else {
                         0
                     };
-                    cur = (op.f)(self, &all[..arity], pos).map_err(|mut e| {
-                        e.push(Frame::Builtin {
-                            name: op.name,
-                            site: pos,
-                        });
-                        e
+                    cur = (op.f)(self, &all[..arity], pos).map_err(|e| {
+                        self.frame(
+                            e,
+                            Frame::Builtin {
+                                name: op.name,
+                                site: pos,
+                            },
+                        )
                     })?;
                     if PROF {
                         self.prof_leave(d);
@@ -2383,11 +2388,9 @@ impl Evaluator {
                         lam.pos,
                         "while evaluating the value passed for the lambda argument",
                     )
-                    .map_err(|mut e| {
-                        if !pos.is_none() {
-                            e.push(Frame::CallSite { site: pos });
-                        }
-                        e
+                    .map_err(|e| match pos.is_none() {
+                        true => e,
+                        false => self.frame(e, Frame::CallSite { site: pos }),
                     })?;
                 let mut i = 0;
                 if *has_bind {
@@ -3122,10 +3125,25 @@ impl Evaluator {
                 }
             }
         };
-        self.force_cell(&attr.cell).map_err(|mut e| {
-            e.push(Frame::Attr { pos: attr.pos, sym });
-            e
-        })
+        self.force_cell(&attr.cell)
+            .map_err(|e| self.frame(e, Frame::Attr { pos: attr.pos, sym }))
+    }
+
+    /// Whether a `tryEval` this fiber is inside will catch `e`: then
+    /// nobody sees its trace.
+    #[inline]
+    fn caught(&self, e: &Error) -> bool {
+        self.try_depth > 0 && e.is_catchable()
+    }
+
+    /// `e` with the frame `f` on its trace, unless it will be caught.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn frame(&self, mut e: Box<Error>, f: Frame) -> Box<Error> {
+        if !self.caught(&e) {
+            e.push(f);
+        }
+        e
     }
 
     /// The frame of a selection through `path` whose attribute, defined at
@@ -3141,8 +3159,9 @@ impl Evaluator {
         path: &'static [AttrElemIr],
     ) -> Box<Error> {
         if path.iter().all(|e| matches!(e, AttrElemIr::Static(_))) {
-            e.push(Frame::AttrPath { pos, path });
-        } else {
+            return self.frame(e, Frame::AttrPath { pos, path });
+        }
+        if !self.caught(&e) {
             let path = self.show_attr_path(env, path);
             e.add_trace(pos, format!("while evaluating the attribute '{path}'"));
         }

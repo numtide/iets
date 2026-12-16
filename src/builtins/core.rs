@@ -258,7 +258,9 @@ fn try_eval(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         .stats
         .census
         .scope_enter(ev.arena.bytes_allocated, ev.par.on);
+    ev.try_depth += 1;
     let r = ev.force(args[0]);
+    ev.try_depth -= 1;
     #[cfg(feature = "stats2")]
     if scope {
         let (bytes, escapes) = ev.arena.stats.census.scope_leave(ev.arena.bytes_allocated);

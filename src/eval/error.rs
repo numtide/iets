@@ -217,14 +217,17 @@ impl Error {
         self.trace.push(f);
     }
 
-    pub(crate) fn add_list_trace(&mut self, pos: Pos, index: usize) {
-        let index = u32::try_from(index).unwrap_or(u32::MAX);
-        self.push(Frame::ListIndex { pos, index });
-    }
-
     /// Errors that `tryEval` turns into `{ success = false; }`.
     pub fn is_catchable(&self) -> bool {
         matches!(self.kind, ErrorKind::Throw | ErrorKind::Assert)
+    }
+}
+
+impl Frame {
+    /// The frame of the element at `index` of a list.
+    pub fn list_index(pos: Pos, index: usize) -> Frame {
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        Frame::ListIndex { pos, index }
     }
 }
 

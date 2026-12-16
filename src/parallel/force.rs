@@ -139,6 +139,7 @@ pub unsafe fn init_ctx(ev: &mut Evaluator, slot: *mut Slot) {
         awaited: Vec::new(),
     };
     ev.call_depth = 0;
+    ev.try_depth = 0;
 }
 
 /// Exclusive borrow of the slot this evaluator's fiber runs on.
@@ -823,12 +824,9 @@ fn deep_inner(
                 demand,
                 (T_ATTRS_DEEP, Word::from_ref(a)),
                 |i| &attrs[i].cell,
-                |_, i, mut e| {
-                    e.push(eval::Frame::Attr {
-                        pos: attrs[i].pos,
-                        sym: attrs[i].sym,
-                    });
-                    e
+                |ev, i, e| {
+                    let (pos, sym) = (attrs[i].pos, attrs[i].sym);
+                    ev.frame(e, eval::Frame::Attr { pos, sym })
                 },
             )
         }
@@ -847,10 +845,7 @@ fn deep_inner(
                 demand,
                 (T_LIST_DEEP, w),
                 |i| &cells[i],
-                |_, i, mut e| {
-                    e.add_list_trace(Pos::NONE, i);
-                    e
-                },
+                |ev, i, e| ev.frame(e, eval::Frame::list_index(Pos::NONE, i)),
             )
         }
         _ => Ok(()),

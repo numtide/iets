@@ -76,5 +76,5 @@ error: kaboom
        defined at ./errors/context.nix:3:5
      9 │ countDown 10
        │ ^
-  33 while evaluating 'errors/context.nix'
-  1 frame not shown; --show-trace shows it
+  33 while calling the 'importRaw' builtin
+  34 while evaluating 'errors/context.nix'

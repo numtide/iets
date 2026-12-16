@@ -167,6 +167,8 @@ position in the project, the frames of a cycle, and the last frame, and
 ends with
 `N frames not shown (TREES); --show-trace shows them`, where `TREES`
 names the trees of the frames left out (the first two, then `and K more`).
+A trace that would leave out a single frame is not cut: the line that says
+so would take that frame's place.
 A file is in the project when it lies in a lint root
 (`docs/reference/lints.md`, "Scope") or below the project root above the
 entry's directory (`docs/reference/settings.md`, "The project file").

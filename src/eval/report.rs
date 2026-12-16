@@ -769,6 +769,17 @@ fn shown(steps: &[Step], mine: &[bool], all: bool) -> Vec<bool> {
         };
         show.push(keep);
     }
+    // the line that says what is not shown takes as much room as one frame
+    let hidden: usize = (steps.iter().zip(&show))
+        .map(|(s, keep)| match (s, keep) {
+            (Step::Frame(_), false) => 1,
+            (Step::Repeat { period, times }, false) => period * times,
+            _ => 0,
+        })
+        .sum();
+    if hidden < 2 {
+        return vec![true; steps.len()];
+    }
     show
 }
 

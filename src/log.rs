@@ -953,12 +953,9 @@ impl Report {
         s
     }
 
-    /// `N frames not shown (TREES); --show-trace shows them`
+    /// `N frames not shown (TREES); --show-trace shows them`: a report
+    /// never leaves out a single frame.
     fn not_shown(&self, short: &dyn Fn(&str) -> String) -> String {
-        let (frames, them) = match self.hidden {
-            1 => ("frame", "it"),
-            _ => ("frames", "them"),
-        };
         let trees = match &self.hidden_in[..] {
             [] => String::new(),
             [a] => format!(" ({})", short(a)),
@@ -966,7 +963,7 @@ impl Report {
             [a, b, rest @ ..] => format!(" ({}, {} and {} more)", short(a), short(b), rest.len()),
         };
         format!(
-            "{} {frames} not shown{trees}; --show-trace shows {them}",
+            "{} frames not shown{trees}; --show-trace shows them",
             self.hidden
         )
     }

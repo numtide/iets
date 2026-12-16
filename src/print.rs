@@ -185,7 +185,7 @@ fn print_value<const MODERN: bool>(
         } else if w.thunk_unforced(st) || w.thunk_speculated(st) {
             out.extend_from_slice(b"<CODE>");
         } else {
-            return print_value::<MODERN>(ev, w.thunk_value(), cell, out, seen, depth);
+            return print_value::<MODERN>(ev, w.thunk_value(st), cell, out, seen, depth);
         }
         return Ok(());
     } else {
@@ -300,6 +300,7 @@ pub fn show_value_short(ev: &Evaluator, w: Word) -> String {
 }
 
 fn show_short(ev: &Evaluator, w: Word, out: &mut String, depth: usize) {
+    let w = w.peek_demanded();
     if w.is_thunk() {
         out.push_str("«thunk»");
         return;
@@ -453,14 +454,15 @@ fn print_json_inner(
 ) -> EvalResult<()> {
     let mut w = if strict { ev.force(w)? } else { w };
     while w.is_thunk() {
-        if w.thunk_state_cell().get() != Word::EMPTY {
+        let demanded = w.peek_demanded();
+        if demanded == w {
             return Err(Error::boxed(
                 ErrorKind::Type,
                 "cannot convert a thunk to JSON",
                 pos,
             ));
         }
-        w = w.thunk_value();
+        w = demanded;
     }
     match w.view() {
         Value::Int(i) => out.extend_from_slice(itoa::Buffer::new().format(i).as_bytes()),

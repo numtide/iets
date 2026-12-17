@@ -3035,12 +3035,34 @@ impl Evaluator {
         if let Some(w) = self.globals.table.get(&sym) {
             return self.force(*w);
         }
-        bail!(
-            ErrorKind::UndefinedVar,
-            pos,
-            "undefined variable '{}'",
-            self.interner.name_str(sym)
-        )
+        Err(self.undefined_with_var(env, sym, withs, pos))
+    }
+
+    /// `undefined variable 'NAME'` for a name no `with` held, with the set
+    /// of the innermost one, which the lookup forced, for the report's
+    /// suggestions.
+    #[cold]
+    #[inline(never)]
+    fn undefined_with_var(
+        &self,
+        env: &'static EnvObj,
+        sym: Sym,
+        withs: &[u32],
+        pos: Pos,
+    ) -> Box<Error> {
+        let msg = format!("undefined variable '{}'", self.interner.name_str(sym));
+        let e = Error::boxed(ErrorKind::UndefinedVar, msg, pos);
+        let innermost = withs.first().and_then(|&d| {
+            let mut e = env;
+            for _ in 0..d {
+                e = e.up()?;
+            }
+            e.slot(0).get().as_attrs()
+        });
+        match innermost {
+            Some(attrs) => e.with_detail(Detail::MissingAttr { attrs, name: sym }),
+            None => e,
+        }
     }
 
     fn attr_name(&mut self, env: &'static EnvObj, elem: &AttrElemIr) -> EvalResult<Sym> {

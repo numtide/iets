@@ -88,6 +88,9 @@ pub struct FileInfo {
     /// The source of a text that is not a file (`-E`, `--arg`, the
     /// embedded corepkgs), all small, for an error's source lines.
     pub(crate) text: Option<Box<[u8]>>,
+    /// The CRC-32 of the source the evaluation read, to know a second read
+    /// of the file for its report or a lint's site is that source.
+    crc: u32,
 }
 
 impl FileInfo {
@@ -101,12 +104,19 @@ impl FileInfo {
             allows: OnceLock::new(),
             parsed: OnceLock::new(),
             text: None,
+            crc: crc32fast::hash(src),
         }
     }
 
     /// The offset of each line's first byte in `src`.
     pub fn line_table(src: &[u8]) -> Vec<u32> {
         newline_starts(src).unwrap_or_else(|| syntax::line_starts(src))
+    }
+
+    /// Whether `src`, read again, is the source the evaluation read: a file
+    /// changed or replaced since, even by text of the same lines, is not.
+    pub(crate) fn holds(&self, src: &[u8]) -> bool {
+        crc32fast::hash(src) == self.crc
     }
 
     /// Every compile of one path sees the same source, so a second set

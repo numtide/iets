@@ -1137,3 +1137,23 @@ fn a_file_shortened_before_the_report_shows_no_lines() {
     let shown = (r.trace.iter()).filter_map(|t| t.excerpt.as_ref());
     assert!(shown.flat_map(|x| &x.lines).all(|l| l != "1"));
 }
+
+/// A file replaced, after the evaluation read it, by other text with the
+/// same length and lines: its line table matches, so only its bytes can
+/// tell. The report shows no source lines and no note from the new text.
+#[test]
+fn a_file_replaced_by_text_of_its_layout_shows_no_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.nix");
+    fs::write(&file, "let a = 1; in a.b").unwrap();
+    let mut ev = Evaluator::new();
+    let e = ev
+        .eval_string("import ./x.nix", &sys::path_to_internal(dir.path()))
+        .unwrap_err();
+    fs::write(&file, "let a = 1; in 123").unwrap();
+    let r = report_of(&ev, &e);
+    assert!(r.excerpt.is_none());
+    let shown = (r.trace.iter()).filter_map(|t| t.excerpt.as_ref());
+    assert!(shown.flat_map(|x| &x.lines).all(|l| !l.contains("123")));
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+}

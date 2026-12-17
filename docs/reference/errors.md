@@ -177,9 +177,10 @@ error: attribute 'abd' missing
   they do. It also leaves out the call of `builtins.addErrorContext`
   after the context it added, which says what the call was for.
 
-Source lines are read when the error is reported, so a file that changed
-since the evaluation read it shows none. A line over 200 characters is
-cut, around the mark when it has one. `eval-jobs` shows no source lines.
+Source lines are read when the error is reported, so a file whose bytes
+changed since the evaluation read it, even to text with the same lines,
+shows none, and gives no notes. A line over 200 characters is cut, around
+the mark when it has one. `eval-jobs` shows no source lines.
 
 A trace of more than 12 lines, a repeated block counted once, is cut. It
 keeps the 3 frames nearest the error and the 3 nearest the command, every

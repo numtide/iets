@@ -125,10 +125,7 @@ impl<'a> Cx<'a> {
     /// positions count.
     fn source(&mut self, f: &FileInfo) -> Option<Rc<[u8]>> {
         let ev = self.ev;
-        let read = || {
-            let src: Rc<[u8]> = ev.source_of(f)?.into();
-            (FileInfo::line_table(&src) == f.line_starts).then_some(src)
-        };
+        let read = || Some(Rc::from(ev.source_of(f)?));
         self.sources.entry(f.base).or_insert_with(read).clone()
     }
 
@@ -441,13 +438,18 @@ impl Evaluator {
         }
     }
 
-    /// The source of the file `f`, read again for the report. Only a
-    /// regular file, opened without blocking: a FIFO the evaluation read is
-    /// empty now, and a second open would wait for a writer that is gone.
+    /// The source of the file `f`, read again for the report, when it is
+    /// still the source the evaluation read (`FileInfo::holds`): its lines,
+    /// spans and names are then the ones the positions count, and a file
+    /// replaced since, which may be one the evaluation could not read,
+    /// shows nothing. Only a regular file, opened without blocking: a FIFO
+    /// the evaluation read is empty now, and a second open would wait for a
+    /// writer that is gone.
     fn source_of(&self, f: &FileInfo) -> Option<Vec<u8>> {
         match &f.text {
             Some(t) => Some(t.to_vec()),
-            None => store_hooks::resolve(self, &f.path).read(self, true).ok(),
+            None => (store_hooks::resolve(self, &f.path).read(self, true).ok())
+                .filter(|src| f.holds(src)),
         }
     }
 

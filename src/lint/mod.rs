@@ -1158,7 +1158,12 @@ impl Evaluator {
     /// it ends. `None` for a source that is not a file, such as `-E`.
     pub fn lint_site_of(&self, id: LintId, pos: Pos) -> Option<Site> {
         let (f, off) = self.file_of(pos)?;
-        let (src, ast) = f.parsed(|| self.read_source(&f.path, pos).ok())?;
+        let read = || {
+            self.read_source(&f.path, pos)
+                .ok()
+                .filter(|src| f.holds(src))
+        };
+        let (src, ast) = f.parsed(read)?;
         let (span, replacement) = site::finding(src, ast, id, off)?;
         Some(Site {
             start: span.start.into(),

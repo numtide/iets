@@ -67,8 +67,9 @@ an `assert`.
 Each new diagnostic follows the same steps:
 
 1. Write the case first: a `.nix` file in `tests/errors/` and the stderr you
-   want. The expected file is the specification, and the diff a reviewer
-   reads.
+   want. A case about a file in the store goes in `tests/errors/store/`,
+   where `<storelib>` names a tree in a store of the test's own. The
+   expected file is the specification, and the diff a reviewer reads.
 2. Say which facts the message needs and where each is last available. A
    fact at hand where the error is raised is kept as a pointer at C1, and
    shown at C2.

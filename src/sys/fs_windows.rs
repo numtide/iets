@@ -188,6 +188,11 @@ pub fn opened_stamp(f: &File, _m: &Metadata) -> io::Result<((u64, u64), i64)> {
     ))
 }
 
+/// Which file on its volume the open `f` is.
+pub fn opened_id(f: &File, _m: &Metadata) -> Option<(u64, u64)> {
+    open_id(f)
+}
+
 fn open_ctime(f: &File) -> io::Result<i64> {
     // SAFETY: the handle is open and the struct is the size the call expects.
     let ticks = unsafe {

@@ -178,12 +178,13 @@ impl Files {
     /// Register the file at `path`, or return its id: every compile of one
     /// path reads the same text. The line table is made outside the lock;
     /// a racing add of the same path keeps the first.
-    pub fn add(&self, path: &[u8], src: &[u8]) -> FileId {
+    pub fn add(&self, path: &[u8], src: &[u8], disk_id: Option<(u64, u64)>) -> FileId {
         if let Some(id) = self.0.adder.lock().unwrap().ids.get(path) {
             return *id;
         }
         let span = source_span(src.len());
-        let info = FileInfo::new(path.to_vec(), src, 0);
+        let mut info = FileInfo::new(path.to_vec(), src, 0);
+        info.disk_id = disk_id;
         let mut a = self.0.adder.lock().unwrap();
         if let Some(id) = a.ids.get(path) {
             return *id;

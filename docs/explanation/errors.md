@@ -169,7 +169,7 @@ where it does.
   the error says which kind of node it is about.
 - **The source may have changed.** Text isn't kept, and with the IR cache a
   file is read but never parsed. Lines are read again when the error is
-  reported, and left out when they no longer match.
+  reported, and left out unless the same file still holds the same bytes.
 - **Tail calls limit context.** A frame for each `if` or operator would put
   an error handler on calls that end in a tail call, which costs stack and
   instructions on every run. Frames exist only where an error branch already

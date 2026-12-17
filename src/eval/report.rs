@@ -439,16 +439,16 @@ impl Evaluator {
     }
 
     /// The source of the file `f`, read again for the report or a lint's
-    /// site, if its CRC-32 is the evaluation's (`FileInfo::holds`). That
-    /// catches a file changed or replaced since, but is no secret: a
-    /// replacement made to have it passes. Only a regular file, opened
-    /// without blocking: a FIFO the evaluation read is empty now, and a
-    /// second open would wait for a writer that is gone.
+    /// site, if the same file still holds the same bytes
+    /// (`FileInfo::holds`). Only a regular file, opened without blocking: a
+    /// FIFO the evaluation read is empty now, and a second open would wait
+    /// for a writer that is gone.
     pub(crate) fn source_of(&self, f: &FileInfo) -> Option<Vec<u8>> {
         match &f.text {
             Some(t) => Some(t.to_vec()),
-            None => (store_hooks::resolve(self, &f.path).read(self, true).ok())
-                .filter(|src| f.holds(src)),
+            None => (store_hooks::resolve(self, &f.path).read_again(self).ok())
+                .filter(|(src, id)| f.holds(src, *id))
+                .map(|(src, _)| src),
         }
     }
 

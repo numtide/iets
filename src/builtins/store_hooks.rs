@@ -481,6 +481,10 @@ pub enum At<'a> {
 /// A failed read: the verb Nix names the failed step with, and the error.
 pub type Failed = (&'static str, io::Error);
 
+/// A source's bytes and which file on disk gave them
+/// (`sys::fs::opened_id`), `None` for a tree or text held in memory.
+pub type Sourced = (Vec<u8>, Option<(u64, u64)>);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     FileBuiltin,
@@ -633,21 +637,27 @@ impl SrcPath {
     /// A sized Nix source read requires exactly `st_size` bytes. A raw
     /// transport read streams to the end.
     pub fn read(&self, ev: &Evaluator, sized: bool) -> Result<Vec<u8>, Failed> {
-        self.read_with(
-            ev,
-            if sized {
-                ReadMode::FileBuiltin
-            } else {
-                ReadMode::Transport
-            },
-        )
+        let mode = if sized {
+            ReadMode::FileBuiltin
+        } else {
+            ReadMode::Transport
+        };
+        self.read_with(ev, mode, false).map(|(src, _)| src)
     }
 
-    pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Vec<u8>, Failed> {
-        self.read_with(ev, ReadMode::Import)
+    /// `import`'s read, and which file on disk gave the bytes
+    /// (`sys::fs::opened_id`): `None` for a tree or text held in memory.
+    pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Sourced, Failed> {
+        self.read_with(ev, ReadMode::Import, true)
     }
 
-    fn read_with(&self, ev: &Evaluator, mode: ReadMode) -> Result<Vec<u8>, Failed> {
+    /// A sized read of a source again, for an error's report, and which
+    /// file on disk gave the bytes.
+    pub(crate) fn read_again(&self, ev: &Evaluator) -> Result<Sourced, Failed> {
+        self.read_with(ev, ReadMode::FileBuiltin, true)
+    }
+
+    fn read_with(&self, ev: &Evaluator, mode: ReadMode, id: bool) -> Result<Sourced, Failed> {
         let sized = mode == ReadMode::FileBuiltin;
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
@@ -666,10 +676,12 @@ impl SrcPath {
                 if sized && !meta.is_file() {
                     return Err((STAT, errno::is_a_directory()));
                 }
+                let disk_id = id.then(|| sys::fs::opened_id(&f, &meta)).flatten();
                 // Imports can also read streams, including completion's FIFO.
                 let sized = sized || mode == ReadMode::Import && meta.is_file();
                 ev.trace()
                     .read_with(&p, &f, &meta, |f| read_disk(f, meta.len(), sized))
+                    .map(|src| (src, disk_id))
                     .map_err(|e| read_failure(e, &f, &p))
             }
             At::Spool(tree, name) => match tree.read(&self.rel) {
@@ -679,10 +691,10 @@ impl SrcPath {
                 }
                 r => {
                     treestore::record(ev, &tree, name);
-                    r.map_err(|e| (READ, e))
+                    r.map(|src| (src, None)).map_err(|e| (READ, e))
                 }
             },
-            At::Mem(b) => Ok(b.to_vec()),
+            At::Mem(b) => Ok((b.to_vec(), None)),
         }
     }
 

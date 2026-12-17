@@ -1160,6 +1160,26 @@ fn a_file_replaced_by_text_of_its_layout_shows_no_lines() {
     assert!(!named_b, "{:?}", r.notes);
 }
 
+/// A file replaced, after the evaluation read it, by another file with
+/// the same bytes, as a link swapped in would be: its CRC matches, so only
+/// which file it is can tell. The report shows no source lines or notes.
+#[test]
+fn a_file_replaced_by_another_with_its_bytes_shows_no_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.nix");
+    fs::write(&file, "let a = 1; in a.b").unwrap();
+    let mut ev = Evaluator::new();
+    let e = ev
+        .eval_string("import ./x.nix", &sys::path_to_internal(dir.path()))
+        .unwrap_err();
+    let other = dir.path().join("y.nix");
+    fs::write(&other, "let a = 1; in a.b").unwrap();
+    fs::rename(&other, &file).unwrap();
+    let r = report_of(&ev, &e);
+    assert!(r.excerpt.is_none());
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+}
+
 /// A lint's finding in a text that is not a file has no site, and leaves
 /// the text's parse to the report: a later error in it keeps its notes.
 #[test]

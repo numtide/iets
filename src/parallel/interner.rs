@@ -8,7 +8,7 @@ use std::process;
 use std::ptr;
 use std::str::from_utf8;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::runtime::heap::Heap;
 use crate::session::Session;
@@ -57,6 +57,12 @@ pub(crate) fn sym_slot(s: Sym) -> usize {
     (s.0 as usize ^ flip) & (MAX_SYMS - 1)
 }
 
+/// `k` of a helper's `k`th id, below `MAX_SYMS`.
+#[inline]
+fn rank_slot(s: Sym) -> usize {
+    s.0 as usize & (MAX_SYMS - 1)
+}
+
 /// Hash for the shard and for the per-handle cache, which read the high
 /// bits FxHash fills well. No mix here: it would run on every intern, and
 /// only the shared table needs the low bits.
@@ -75,8 +81,10 @@ struct Inner {
     /// `prefixes[sym_slot(id)]`: [`prefix`] of the name, stored with it, so
     /// sorting by name compares integers in one dense table.
     prefixes: *mut AtomicU64,
-    /// `ranks[sym_slot(id)]` of a provisional id once published, else 0.
-    ranks: *mut AtomicU64,
+    /// `ranks[k]` of the `k`th provisional id once published, else 0, so
+    /// it fills from the start. The first provisional id maps it: a run
+    /// without helpers maps none.
+    ranks: OnceLock<Ranks>,
     /// Ids handed out: the demand path's in the low half, helpers' in the
     /// high half. One word, so the two never take the same slot.
     ids: AtomicU64,
@@ -92,9 +100,17 @@ impl Drop for Inner {
     fn drop(&mut self) {
         unmap_per_sym(self.names);
         unmap_per_sym(self.prefixes);
-        unmap_per_sym(self.ranks);
+        if let Some(r) = self.ranks.get() {
+            unmap_per_sym(r.0);
+        }
     }
 }
+
+struct Ranks(*mut AtomicU64);
+
+// SAFETY: a table of atomics, unmapped by `Inner`'s drop.
+unsafe impl Sync for Ranks {}
+unsafe impl Send for Ranks {}
 
 // SAFETY: the name table is append-only; each entry is written once with
 // Release before its id escapes and read with Acquire.
@@ -204,7 +220,7 @@ impl Interner {
                 shards: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
                 names,
                 prefixes: per_sym(),
-                ranks: per_sym(),
+                ranks: OnceLock::new(),
                 ids: AtomicU64::new(0),
                 published: Mutex::new(0),
                 heap,
@@ -283,6 +299,8 @@ impl Interner {
             process::exit(1);
         }
         let id = if self.helper {
+            // before the id escapes, so `rank` finds the table
+            self.ranks();
             PROVISIONAL | (helpers - 1) as u32
         } else {
             (demand - 1) as u32
@@ -331,8 +349,10 @@ impl Interner {
         if s.0 < PROVISIONAL {
             return Some((s.0 as u64 + 1) << 32);
         }
-        // SAFETY: `sym_slot` indexes the mapping.
-        let r = unsafe { (*self.shared.ranks.add(sym_slot(s))).load(Ordering::Acquire) };
+        // a provisional id exists only once its interner mapped the table
+        let ranks = self.shared.ranks.get()?;
+        // SAFETY: `rank_slot` indexes the mapping.
+        let r = unsafe { (*ranks.0.add(rank_slot(s))).load(Ordering::Acquire) };
         (r != 0).then_some(r)
     }
 
@@ -359,13 +379,18 @@ impl Interner {
         }
         let mut n = self.shared.published.lock().unwrap();
         // SAFETY: as in `rank`.
-        let rank = unsafe { &*self.shared.ranks.add(sym_slot(s)) };
+        let rank = unsafe { &*self.ranks().add(rank_slot(s)) };
         if rank.load(Ordering::Relaxed) != 0 {
             return;
         }
         *n += 1;
         let ids = self.len() as u64;
         rank.store((ids << 32) | *n as u64, Ordering::Release);
+    }
+
+    /// The rank table, mapped on first use.
+    fn ranks(&self) -> *mut AtomicU64 {
+        self.shared.ranks.get_or_init(|| Ranks(per_sym())).0
     }
 
     /// A lookup that does not intern: a name no source mentioned has no
@@ -494,6 +519,18 @@ mod tests {
             (&b"h"[..], &b"a"[..], &b"z"[..])
         );
         assert_eq!(i.len(), MAX_SYMS - 1);
+    }
+
+    /// Only a helper's name maps the rank table.
+    #[test]
+    fn the_rank_table_waits_for_a_helper_name() {
+        let mut i = Interner::new();
+        i.intern(b"a");
+        assert!(i.shared.ranks.get().is_none());
+        i.helper = true;
+        let h = i.intern(b"h");
+        assert!(i.shared.ranks.get().is_some());
+        assert_eq!(i.rank(h), None);
     }
 
     /// Publishing a ranked name again neither counts nor moves its rank, so

@@ -369,6 +369,13 @@ impl Evaluator {
             ErrorKind::Assert => |x| matches!(x, Expr::Assert { .. }),
             _ => return None,
         };
+        // a builtin such as getAttr raised it where it was called, and the
+        // node that starts there is the call, not a selection
+        if let Some(Frame::Builtin { site, .. }) = e.trace.first()
+            && *site == e.pos
+        {
+            return None;
+        }
         let (_, ast) = f.parsed(|| self.source_of(f, e.pos))?;
         let (id, span) = ast.node_at(off, kind)?;
         match ast.expr(id) {

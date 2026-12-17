@@ -1,0 +1,11 @@
+error: attribute 'abd' missing
+
+  at ./errors/getattr.nix:1:1
+     1 │ builtins.getAttr "abd" { abc = 1; }
+       │ ^ did you mean 'abc'?
+
+  trace, innermost first
+   1 while calling the '__getAttr' builtin
+       at ./errors/getattr.nix:1:1
+   2 while calling the 'importRaw' builtin
+   3 while evaluating 'errors/getattr.nix'

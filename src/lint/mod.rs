@@ -1155,14 +1155,14 @@ impl Evaluator {
 
     /// The byte span of the site and its edit (`site::finding`), from a
     /// second parse of the file: the IR keeps where a node starts, not where
-    /// it ends. `None` for a source that is not a file, such as `-E`.
+    /// it ends. `None` for a source that is not a file, such as `-E`, whose
+    /// parse stays for an error's report.
     pub fn lint_site_of(&self, id: LintId, pos: Pos) -> Option<Site> {
         let (f, off) = self.file_of(pos)?;
-        let read = || {
-            self.read_source(&f.path, pos)
-                .ok()
-                .filter(|src| f.holds(src))
-        };
+        if f.text.is_some() {
+            return None;
+        }
+        let read = || self.source_of(f);
         let (src, ast) = f.parsed(read)?;
         let (span, replacement) = site::finding(src, ast, id, off)?;
         Some(Site {

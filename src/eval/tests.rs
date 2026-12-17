@@ -1157,3 +1157,17 @@ fn a_file_replaced_by_text_of_its_layout_shows_no_lines() {
     assert!(shown.flat_map(|x| &x.lines).all(|l| !l.contains("123")));
     assert!(r.notes.is_empty(), "{:?}", r.notes);
 }
+
+/// A lint's finding in a text that is not a file has no site, and leaves
+/// the text's parse to the report: a later error in it keeps its notes.
+#[test]
+fn a_lint_in_a_text_leaves_its_parse_to_the_report() {
+    let mut lints = Config::default();
+    lints.set("eq-type-mismatch", Level::Warn).unwrap();
+    let mut ev = EvalConfig::new().lints(lints).build();
+    let src = r#"let cfg = { port = "80"; }; in builtins.seq (1 == "a") (cfg.port + 1)"#;
+    let e = ev.eval_string(src, b"/").unwrap_err();
+    let r = report_of(&ev, &e);
+    let note = (r.notes.iter()).find(|n| n.msg.starts_with("'cfg.port' is a string"));
+    assert!(note.is_some(), "{:?}", r.notes);
+}

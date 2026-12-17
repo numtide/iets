@@ -438,14 +438,14 @@ impl Evaluator {
         }
     }
 
-    /// The source of the file `f`, read again for the report, when it is
-    /// still the source the evaluation read (`FileInfo::holds`): its lines,
-    /// spans and names are then the ones the positions count, and a file
-    /// replaced since, which may be one the evaluation could not read,
-    /// shows nothing. Only a regular file, opened without blocking: a FIFO
-    /// the evaluation read is empty now, and a second open would wait for a
-    /// writer that is gone.
-    fn source_of(&self, f: &FileInfo) -> Option<Vec<u8>> {
+    /// The source of the file `f`, read again for the report or a lint's
+    /// site, when it is still the source the evaluation read
+    /// (`FileInfo::holds`): its lines, spans and names are then the ones
+    /// the positions count, and a file replaced since, which may be one the
+    /// evaluation could not read, shows nothing. Only a regular file, opened
+    /// without blocking: a FIFO the evaluation read is empty now, and a
+    /// second open would wait for a writer that is gone.
+    pub(crate) fn source_of(&self, f: &FileInfo) -> Option<Vec<u8>> {
         match &f.text {
             Some(t) => Some(t.to_vec()),
             None => (store_hooks::resolve(self, &f.path).read(self, true).ok())

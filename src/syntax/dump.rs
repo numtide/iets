@@ -103,7 +103,7 @@ impl<'a> Walker<'a> {
                     Tree::Node("formal", f.span, fields)
                 };
                 let formals = self.ast.formals(formals).iter().map(formal).collect();
-                let arg = bind.map_or(Tree::Null, |b| self.name(b));
+                let arg = bind.map_or(Tree::Null, |b| self.name(self.ast.at_name(b).0));
                 (arg, Tree::List(formals), ellipsis)
             }
         };

@@ -70,6 +70,8 @@ pub struct Ast {
     pub binds: Vec<Bind>,
     /// `inherit` names.
     pub names: Vec<(Sym, Span)>,
+    /// Each function's `@` name, where it is written.
+    pub at_names: Vec<(Sym, Span)>,
     pub formals: Vec<Formal>,
     /// Constructs the parser accepts but a lint may report (docs/reference/lints.md).
     pub notes: Vec<Note>,
@@ -119,6 +121,11 @@ impl Ast {
     #[inline]
     pub fn names(&self, r: Range) -> &[(Sym, Span)] {
         &self.names[r.bounds()]
+    }
+    /// A function's `@` name, as `Param::Formals::bind` indexes it.
+    #[inline]
+    pub fn at_name(&self, i: u32) -> (Sym, Span) {
+        self.at_names[i as usize]
     }
     #[inline]
     pub fn formals(&self, r: Range) -> &[Formal] {
@@ -192,7 +199,7 @@ impl Ast {
                 match param {
                     Param::Ident(s) => scope.push((s, here)),
                     Param::Formals { bind, formals, .. } => {
-                        scope.extend(bind.map(|s| (s, here)));
+                        scope.extend(bind.map(|i| self.at_name(i)));
                         scope.extend(self.formals(formals).iter().map(|f| (f.name, f.span)));
                     }
                 }
@@ -384,8 +391,9 @@ pub enum BindKind {
 pub enum Param {
     Ident(Sym),
     Formals {
-        /// `name @ { ... }` or `{ ... } @ name`.
-        bind: Option<Sym>,
+        /// `name @ { ... }` or `{ ... } @ name`: the name's index in
+        /// `Ast::at_names`, with where it is written.
+        bind: Option<u32>,
         formals: Range,
         ellipsis: bool,
     },

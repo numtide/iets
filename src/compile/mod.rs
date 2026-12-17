@@ -1173,6 +1173,7 @@ impl<'a> Compiler<'a> {
                 formals,
                 ellipsis,
             } => {
+                let bind = bind.map(|i| ast.at_name(i).0);
                 let formals = ast.formals(formals);
                 let mut sorted: Vec<_> = formals.iter().collect();
                 sorted.sort_by_key(|f| f.name);

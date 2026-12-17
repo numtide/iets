@@ -714,17 +714,34 @@ impl Excerpt {
             }
             if i == at {
                 // a tab stays a tab, so the mark lines up under it; a wide
-                // character takes two columns and a combining one none
+                // character takes two columns and a combining one none. A
+                // tab inside the mark is as wide as it is printed: to the
+                // next stop of 8 from the start of the line (`filter_ansi`)
+                let stop = |x: usize| x + 8 - x % 8;
+                let mut x = visible_width(lead) + width + 3;
                 let mut chars = l.chars();
                 let mut pad = String::new();
                 for c in chars.by_ref().take(col) {
                     match c {
-                        '\t' => pad.push('\t'),
-                        c => pad.extend(iter::repeat_n(' ', c.width().unwrap_or(0))),
+                        '\t' => {
+                            pad.push('\t');
+                            x = stop(x);
+                        }
+                        c => {
+                            let w = c.width().unwrap_or(0);
+                            pad.extend(iter::repeat_n(' ', w));
+                            x += w;
+                        }
                     }
                 }
-                let cols: usize = chars.take(len).map(|c| c.width().unwrap_or(1)).sum();
-                let mark = p.on(Paint::ERROR, &"^".repeat(cols.max(1)));
+                let from = x;
+                for c in chars.take(len) {
+                    x = match c {
+                        '\t' => stop(x),
+                        c => x + c.width().unwrap_or(1),
+                    };
+                }
+                let mark = p.on(Paint::ERROR, &"^".repeat((x - from).max(1)));
                 let gutter = p.on(Paint::FAINT, &format!("{:width$} │", ""));
                 let _ = write!(s, "\n{lead}{gutter} {pad}{mark}");
                 if let Some(a) = after {

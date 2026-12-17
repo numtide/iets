@@ -1006,11 +1006,15 @@ impl Evaluator {
     }
 
     /// The project the command evaluated: the root `project::find` gives
-    /// at or above the first lint root, the entry's directory.
-    pub fn project_dir(&self) -> Option<Vec<u8>> {
-        let first = self.lint_config().roots.first()?;
-        let root = project::find(&sys::path_from_internal(first))?;
-        Some(sys::path_to_internal(&root))
+    /// at or above the first lint root, the entry's directory. Found once,
+    /// since it walks the file system.
+    pub fn project_dir(&self) -> Option<&[u8]> {
+        let find = || {
+            let first = self.lint_config().roots.first()?;
+            let root = project::find(&sys::path_from_internal(first))?;
+            Some(sys::path_to_internal(&root))
+        };
+        self.project_dir.get_or_init(find).as_deref()
     }
 
     /// Whether the file `path` is the user's: under a lint root through the

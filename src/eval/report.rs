@@ -92,7 +92,7 @@ enum Step<'a> {
 /// the sources of the files it shows.
 struct Cx<'a> {
     ev: &'a Evaluator,
-    project: Option<Vec<u8>>,
+    project: Option<&'a [u8]>,
     mine: FxHashMap<u32, bool>,
     sources: FxHashMap<u32, Option<Rc<[u8]>>>,
     /// The file lines the report shows, by file base and line index.
@@ -115,7 +115,7 @@ impl<'a> Cx<'a> {
         let Some((f, _)) = ev.file_of(p) else {
             return false;
         };
-        let project = self.project.as_deref();
+        let project = self.project;
         *(self.mine.entry(f.base)).or_insert_with(|| ev.in_project(&f.path, project))
     }
 

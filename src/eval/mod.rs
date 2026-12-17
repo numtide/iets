@@ -390,6 +390,9 @@ pub struct Evaluator {
     pub project_markers: SharedMap<Vec<u8>, bool>,
     /// Lint levels (docs/reference/lints.md).
     lint_config: lint::Config,
+    /// `project_dir`, found once: the lint roots do not change, and each
+    /// error's report asks.
+    pub(crate) project_dir: OnceLock<Option<Vec<u8>>>,
     pub(crate) lint_enabled: lint::allow::Mask,
     /// The warnings emitted so far.
     pub lints: Lints,
@@ -993,6 +996,7 @@ impl EvalConfig {
             project_markers: Default::default(),
             lint_enabled: self.lints.enabled_anywhere(),
             lint_config: self.lints,
+            project_dir: OnceLock::new(),
             lints: Default::default(),
             drv: DrvState::new(
                 self.keep_aterm,

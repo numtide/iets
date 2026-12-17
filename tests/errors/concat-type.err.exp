@@ -5,9 +5,9 @@ error: cannot coerce an integer to a string: 1
        │                                         ^
   note: 'cfg.port' is a string: "80", defined at ./errors/concat-type.nix:1:13
 
-  trace, innermost first
-   1 while evaluating a path segment
-       at ./errors/concat-type.nix:1:41
-   2 while evaluating the attribute 'open'
-       at ./errors/concat-type.nix:1:34
-   3 while evaluating 'errors/concat-type.nix'
+  trace, from the error out to the command
+  ┌ 1  while evaluating a path segment
+  │      at ./errors/concat-type.nix:1:41
+  ├ 2  while evaluating the attribute 'open'
+  │      at ./errors/concat-type.nix:1:34
+  └ 3  while evaluating 'errors/concat-type.nix'

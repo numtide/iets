@@ -6,50 +6,50 @@ error: kaboom
        │       ^
      6 │     else
 
-  trace, innermost first
-   1 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-     7 │       builtins.addErrorContext "while counting down; n = ${toString n}" ("x" + countDown (n - 1));
-       │                                                                                ^
-   2 while counting down; n = 1
-   3 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-   4 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-   5 while counting down; n = 2
-   6 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-   7 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-   8 while counting down; n = 3
-   9 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-  10 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-     12 frames not shown
-  11 while counting down; n = 8
-  12 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-  13 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-  14 while counting down; n = 9
-  15 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-  16 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-  17 while counting down; n = 10
-  18 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-  19 while calling 'countDown'
-       at ./errors/context.nix:9:1
-       defined at ./errors/context.nix:3:5
-     9 │ countDown 10
-       │ ^
-  20 while evaluating 'errors/context.nix'
+  trace, from the error out to the command
+  ┌  1  while calling 'countDown'
+  │       at ./errors/context.nix:7:80
+  │       defined at ./errors/context.nix:3:5
+  │       7 │       builtins.addErrorContext "while counting down; n = ${toString n}" ("x" + countDown (n - 1));
+  │         │                                                                                ^
+  ├  2  while counting down; n = 1
+  ├  3  while calling the '__addErrorContext' builtin
+  │       at ./errors/context.nix:7:7
+  ├  4  while calling 'countDown'
+  │       at ./errors/context.nix:7:80
+  │       defined at ./errors/context.nix:3:5
+  ├  5  while counting down; n = 2
+  ├  6  while calling the '__addErrorContext' builtin
+  │       at ./errors/context.nix:7:7
+  ├  7  while calling 'countDown'
+  │       at ./errors/context.nix:7:80
+  │       defined at ./errors/context.nix:3:5
+  ├  8  while counting down; n = 3
+  ├  9  while calling the '__addErrorContext' builtin
+  │       at ./errors/context.nix:7:7
+  ├ 10  while calling 'countDown'
+  │       at ./errors/context.nix:7:80
+  │       defined at ./errors/context.nix:3:5
+  ┆     12 frames not shown
+  ├ 11  while counting down; n = 8
+  ├ 12  while calling the '__addErrorContext' builtin
+  │       at ./errors/context.nix:7:7
+  ├ 13  while calling 'countDown'
+  │       at ./errors/context.nix:7:80
+  │       defined at ./errors/context.nix:3:5
+  ├ 14  while counting down; n = 9
+  ├ 15  while calling the '__addErrorContext' builtin
+  │       at ./errors/context.nix:7:7
+  ├ 16  while calling 'countDown'
+  │       at ./errors/context.nix:7:80
+  │       defined at ./errors/context.nix:3:5
+  ├ 17  while counting down; n = 10
+  ├ 18  while calling the '__addErrorContext' builtin
+  │       at ./errors/context.nix:7:7
+  ├ 19  while calling 'countDown'
+  │       at ./errors/context.nix:9:1
+  │       defined at ./errors/context.nix:3:5
+  │       9 │ countDown 10
+  │         │ ^
+  └ 20  while evaluating 'errors/context.nix'
   --show-trace shows every frame

@@ -4,7 +4,7 @@ error: function 'anonymous lambda' called with unexpected argument 'alhpa'
      1 │ ({ alpha }: alpha) { alpha = 1; alhpa = 2; }
        │  ^ did you mean 'alpha'?
 
-  trace, innermost first
-   1 from call site
-       at ./errors/call-unexpected-arg.nix:1:2
-   2 while evaluating 'errors/call-unexpected-arg.nix'
+  trace, from the error out to the command
+  ┌ 1  from call site
+  │      at ./errors/call-unexpected-arg.nix:1:2
+  └ 2  while evaluating 'errors/call-unexpected-arg.nix'

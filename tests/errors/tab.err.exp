@@ -6,7 +6,7 @@ error: attribute 'c' missing
        │                ^^^^^^^^^^^^
      3 │ }
 
-  trace, innermost first
-   1 while evaluating the attribute 'a'
-       at ./errors/tab.nix:2:2
-   2 while evaluating 'errors/tab.nix'
+  trace, from the error out to the command
+  ┌ 1  while evaluating the attribute 'a'
+  │      at ./errors/tab.nix:2:2
+  └ 2  while evaluating 'errors/tab.nix'

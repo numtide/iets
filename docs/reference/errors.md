@@ -96,8 +96,8 @@ attribute, is never a hint: it is in `suggestions`.
 
 An evaluation error prints its message, its position with the source
 lines there, and its trace: the frames the error left on its way out,
-innermost first. `docs/explanation/errors.md` says why it is built this
-way, and what it costs.
+from the error out to the command. `docs/explanation/errors.md` says why
+it is built this way, and what it costs.
 
 ```text
 $ iets eval default.nix
@@ -109,13 +109,13 @@ error: attribute 'abd' missing
        │       ^^^^^^^^^^^^^^^^ did you mean 'abc'?
      6 │ }
 
-  trace, innermost first
-   1 while evaluating the attribute 'y'
-       at ./default.nix:5:3
-   2 while calling anonymous lambda
-       at ./default.nix:4:1
-       defined at ./lib.nix:1:1
-   3 while evaluating 'default.nix'
+  trace, from the error out to the command
+  ┌ 1  while evaluating the attribute 'y'
+  │      at ./default.nix:5:3
+  ├ 2  while calling anonymous lambda
+  │      at ./default.nix:4:1
+  │      defined at ./lib.nix:1:1
+  └ 3  while evaluating 'default.nix'
 ```
 
 - The first line is `error: MESSAGE`, and each position follows `at `, as
@@ -145,8 +145,12 @@ error: attribute 'abd' missing
 - A frame with its position in the project shows that line, and with
   `--show-trace` every frame with a position does. A line the text
   already showed is not shown again.
+- The trace is a rail: `┌` marks frame 1, where the error was raised,
+  `├` each frame after it, and `└` the last, what the command evaluated.
+  What the text says about a frame hangs under it, after `│`. A trace of
+  one frame marks it `─`.
 - A call names where it was made and, after `defined at`, where the
-  lambda is.
+  lambda is, unless that is the same place.
 - A frame's message that runs over several lines has its further lines
   indented to the message.
 - A block of up to 8 frames that repeats is shown once, followed by

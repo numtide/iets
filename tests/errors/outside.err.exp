@@ -6,24 +6,24 @@ error: bottom
        │                          ^
      3 │   f1 = n: go n;
 
-  trace, innermost first
-   1 while calling 'go'
-       at /errlib/deep.nix:2:52
-       defined at /errlib/deep.nix:2:8
-   2 while evaluating the attribute 'v'
-       at /errlib/deep.nix:2:48
-     (previous 2 frames repeated 29 more times)
-   3 while calling 'go'
-       at /errlib/deep.nix:3:11
-       defined at /errlib/deep.nix:2:8
-     6 frames not shown
-   4 while calling 'f7'
-       at /errlib/deep.nix:10:11
-       defined at /errlib/deep.nix:9:8
-   5 while calling 'f8'
-       at ./errors/outside.nix:1:2
-       defined at /errlib/deep.nix:10:8
-     1 │ (import <errlib/deep.nix>) 30
-       │  ^
-   6 while evaluating 'errors/outside.nix'
+  trace, from the error out to the command
+  ┌ 1  while calling 'go'
+  │      at /errlib/deep.nix:2:52
+  │      defined at /errlib/deep.nix:2:8
+  ├ 2  while evaluating the attribute 'v'
+  │      at /errlib/deep.nix:2:48
+  │    (previous 2 frames repeated 29 more times)
+  ├ 3  while calling 'go'
+  │      at /errlib/deep.nix:3:11
+  │      defined at /errlib/deep.nix:2:8
+  ┆    6 frames not shown
+  ├ 4  while calling 'f7'
+  │      at /errlib/deep.nix:10:11
+  │      defined at /errlib/deep.nix:9:8
+  ├ 5  while calling 'f8'
+  │      at ./errors/outside.nix:1:2
+  │      defined at /errlib/deep.nix:10:8
+  │      1 │ (import <errlib/deep.nix>) 30
+  │        │  ^
+  └ 6  while evaluating 'errors/outside.nix'
   --show-trace shows every frame

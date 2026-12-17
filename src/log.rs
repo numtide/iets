@@ -699,13 +699,15 @@ impl Paint {
 }
 
 impl Excerpt {
-    /// Each line after its number, and the mark under the marked line,
-    /// followed by `after` when there is one.
-    fn write(&self, s: &mut String, after: Option<&str>, p: Paint) {
+    /// Each line after its number, right-aligned in `width` columns after
+    /// `lead`, and the mark under the marked line, followed by `after` when
+    /// there is one.
+    fn write(&self, s: &mut String, lead: &str, width: usize, after: Option<&str>, p: Paint) {
         let (at, col, len) = self.mark;
         for (i, l) in self.lines.iter().enumerate() {
             let n = self.first_line as usize + i;
-            let _ = write!(s, "\n{}", p.on(Paint::FAINT, &format!("{n:>6} │")));
+            let gutter = p.on(Paint::FAINT, &format!("{n:>width$} │"));
+            let _ = write!(s, "\n{lead}{gutter}");
             if !l.is_empty() {
                 let _ = write!(s, " {l}");
             }
@@ -715,12 +717,20 @@ impl Excerpt {
                     .map(|c| if c == '\t' { '\t' } else { ' ' })
                     .collect();
                 let mark = p.on(Paint::ERROR, &"^".repeat(len.max(1)));
-                let _ = write!(s, "\n{} {pad}{mark}", p.on(Paint::FAINT, "       │"));
+                let gutter = p.on(Paint::FAINT, &format!("{:width$} │", ""));
+                let _ = write!(s, "\n{lead}{gutter} {pad}{mark}");
                 if let Some(a) = after {
                     let _ = write!(s, " {a}");
                 }
             }
         }
+    }
+
+    /// The columns its largest line number takes.
+    fn width(&self) -> usize {
+        (self.first_line as usize + self.lines.len().saturating_sub(1))
+            .to_string()
+            .len()
     }
 }
 
@@ -878,7 +888,7 @@ impl Report {
         }
         let guess = self.did_you_mean();
         match &self.excerpt {
-            Some(x) => x.write(&mut s, guess.as_deref(), p),
+            Some(x) => x.write(&mut s, "", 6, guess.as_deref(), p),
             None => {
                 if let Some(g) = &guess {
                     let _ = write!(s, "\n  {g}");
@@ -892,41 +902,7 @@ impl Report {
             }
         }
         if !self.trace.is_empty() {
-            s.push_str("\n\n  trace, innermost first");
-            let mut n = 0;
-            for t in &self.trace {
-                if t.is_marker() {
-                    let _ = write!(s, "\n     {}", p.on(Paint::FAINT, &t.msg));
-                    continue;
-                }
-                n += 1;
-                let _ = write!(s, "\n{} ", p.on(Paint::STRONG, &format!("{n:>4}")));
-                for (i, l) in t.msg.lines().enumerate() {
-                    match i {
-                        0 => s.push_str(l),
-                        _ => {
-                            let _ = write!(s, "\n     {}", l.trim_start());
-                        }
-                    }
-                }
-                if let Some(at) = &t.pos {
-                    let _ = write!(s, "\n       at {}", short(at));
-                }
-                if let Some(d) = &t.defined {
-                    let _ = write!(s, "\n       defined at {}", short(d));
-                }
-                if let Some(e) = t.evaluated.as_ref().filter(|_| all) {
-                    let e = format!("evaluated as {e}");
-                    let _ = write!(s, "\n       {}", p.on(Paint::FAINT, &e));
-                }
-                if let Some(x) = &t.excerpt {
-                    x.write(&mut s, None, p);
-                }
-            }
-            if self.hidden > 0 {
-                let hint = "--show-trace shows every frame";
-                let _ = write!(s, "\n  {}", p.on(Paint::FAINT, hint));
-            }
+            self.write_trace(&mut s, p, &short, all);
         }
         if !self.sources.is_empty() {
             let mut t = String::from("sources");
@@ -951,6 +927,74 @@ impl Report {
             s.push_str(h);
         }
         s
+    }
+
+    /// The trace as a rail that joins the frames, from the error out to
+    /// the command: each frame numbered on the rail, what is known of it
+    /// hanging under it, and a dotted stretch where frames were left out.
+    fn write_trace(&self, s: &mut String, p: Paint, short: &dyn Fn(&str) -> String, all: bool) {
+        let frames = self.trace.iter().filter(|t| !t.is_marker()).count();
+        let w = frames.to_string().len();
+        let last = self.trace.iter().rposition(|t| !t.is_marker());
+        let rail = |glyph: &str| p.on(Paint::FAINT, glyph);
+        s.push_str("\n\n  trace, from the error out to the command");
+        let mut n = 0;
+        for (i, t) in self.trace.iter().enumerate() {
+            // past the last frame the rail has nothing left to join
+            let on = last.is_some_and(|l| i < l);
+            let line = rail(if on { "│" } else { " " });
+            if t.is_marker() {
+                let glyph = if t.kind == "hidden" {
+                    rail("┆")
+                } else {
+                    line
+                };
+                let msg = p.on(Paint::FAINT, &t.msg);
+                let _ = write!(s, "\n  {glyph} {:w$}  {msg}", "");
+                continue;
+            }
+            n += 1;
+            let glyph = match (n, on) {
+                (1, true) => "┌",
+                (1, false) => "─",
+                (_, true) => "├",
+                (_, false) => "└",
+            };
+            let num = p.on(Paint::STRONG, &format!("{n:>w$}"));
+            let mut lines = t.msg.lines();
+            let head = format!("  {} {num}  {}", rail(glyph), lines.next().unwrap_or(""));
+            let _ = write!(s, "\n{}", head.trim_end());
+            // what hangs under a frame starts under its message, on the rail
+            let under = format!("  {line} {:w$}  ", "");
+            for l in lines {
+                match l.trim() {
+                    "" => {
+                        let _ = write!(s, "\n{}", under.trim_end());
+                    }
+                    l => {
+                        let _ = write!(s, "\n{under}{l}");
+                    }
+                }
+            }
+            if let Some(at) = &t.pos {
+                let _ = write!(s, "\n{under}  at {}", short(at));
+            }
+            // a call made where its lambda is says the place once
+            if let Some(d) = t.defined.as_ref().filter(|d| t.pos.as_ref() != Some(*d)) {
+                let _ = write!(s, "\n{under}  defined at {}", short(d));
+            }
+            if let Some(e) = t.evaluated.as_ref().filter(|_| all) {
+                let e = p.on(Paint::FAINT, &format!("evaluated as {e}"));
+                let _ = write!(s, "\n{under}  {e}");
+            }
+            if let Some(x) = &t.excerpt {
+                x.write(s, &format!("{under}  "), x.width(), None, p);
+            }
+        }
+        if self.hidden > 0 {
+            let hint = "--show-trace shows every frame";
+            let _ = write!(s, "\n  {}", p.on(Paint::FAINT, hint));
+        }
     }
 
     /// logging.cc:JSONLogger::logEI; `text` is the `msg` field.
@@ -1641,9 +1685,9 @@ mod tests {
         let text = r.text();
         assert_eq!(
             text,
-            "error: attribute 'abd' missing\n  at ./b.nix:3:7\n\n  trace, innermost first\n   1 while calling 'f'\n       at «string»:1:9"
+            "error: attribute 'abd' missing\n  at ./b.nix:3:7\n\n  trace, from the error out to the command\n  ─ 1  while calling 'f'\n         at «string»:1:9"
         );
-        let want = r#"{"action":"msg","code":"missing-attr","column":7,"file":"/a/b.nix:3:7","hint":"did you mean 'abc'?","level":0,"line":3,"msg":"error: attribute 'abd' missing\n  at ./b.nix:3:7\n\n  trace, innermost first\n   1 while calling 'f'\n       at «string»:1:9","raw_msg":"attribute 'abd' missing"}"#;
+        let want = r#"{"action":"msg","code":"missing-attr","column":7,"file":"/a/b.nix:3:7","hint":"did you mean 'abc'?","level":0,"line":3,"msg":"error: attribute 'abd' missing\n  at ./b.nix:3:7\n\n  trace, from the error out to the command\n  ─ 1  while calling 'f'\n         at «string»:1:9","raw_msg":"attribute 'abd' missing"}"#;
         assert_eq!(r.record(&text).to_string(), want);
         let s = Session::new();
         let _entered = s.enter();

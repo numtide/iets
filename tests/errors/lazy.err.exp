@@ -4,11 +4,11 @@ error: cannot add a string to an integer
      1 │ let cfg = { port = 1 + "x"; }; open = cfg.port; in { inherit open; }.open
        │                    ^
 
-  trace, innermost first
-   1 while evaluating the attribute 'port'
-       at ./errors/lazy.nix:1:13
-   2 while evaluating this expression
-       at ./errors/lazy.nix:1:39
-   3 while evaluating the attribute 'open'
-       at ./errors/lazy.nix:1:62
-   4 while evaluating 'errors/lazy.nix'
+  trace, from the error out to the command
+  ┌ 1  while evaluating the attribute 'port'
+  │      at ./errors/lazy.nix:1:13
+  ├ 2  while evaluating this expression
+  │      at ./errors/lazy.nix:1:39
+  ├ 3  while evaluating the attribute 'open'
+  │      at ./errors/lazy.nix:1:62
+  └ 4  while evaluating 'errors/lazy.nix'

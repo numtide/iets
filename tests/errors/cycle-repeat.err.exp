@@ -4,17 +4,17 @@ error: infinite recursion encountered
      1 │ let f = n: if n == 0 then x.a else f (n - 1); x = { a = f 20; }; in x.a
        │                                                         ^
 
-  trace, innermost first
-   1 while evaluating the attribute 'a'
-       at ./errors/cycle-repeat.nix:1:53
-   2 while calling 'f'
-       at ./errors/cycle-repeat.nix:1:36
-       defined at ./errors/cycle-repeat.nix:1:9
-     (previous frame repeated 19 more times)
-   3 while calling 'f'
-       at ./errors/cycle-repeat.nix:1:57
-       defined at ./errors/cycle-repeat.nix:1:9
-     (the 22 frames above form the cycle)
-   4 while evaluating the attribute 'a'
-       at ./errors/cycle-repeat.nix:1:53
-   5 while evaluating 'errors/cycle-repeat.nix'
+  trace, from the error out to the command
+  ┌ 1  while evaluating the attribute 'a'
+  │      at ./errors/cycle-repeat.nix:1:53
+  ├ 2  while calling 'f'
+  │      at ./errors/cycle-repeat.nix:1:36
+  │      defined at ./errors/cycle-repeat.nix:1:9
+  │    (previous frame repeated 19 more times)
+  ├ 3  while calling 'f'
+  │      at ./errors/cycle-repeat.nix:1:57
+  │      defined at ./errors/cycle-repeat.nix:1:9
+  │    (the 22 frames above form the cycle)
+  ├ 4  while evaluating the attribute 'a'
+  │      at ./errors/cycle-repeat.nix:1:53
+  └ 5  while evaluating 'errors/cycle-repeat.nix'

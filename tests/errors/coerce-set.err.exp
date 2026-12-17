@@ -4,7 +4,7 @@ error: cannot coerce a set to a string: { a = 1; }
      1 │ "${ { a = 1; } }"
        │     ^
 
-  trace, innermost first
-   1 while evaluating a path segment
-       at ./errors/coerce-set.nix:1:5
-   2 while evaluating 'errors/coerce-set.nix'
+  trace, from the error out to the command
+  ┌ 1  while evaluating a path segment
+  │      at ./errors/coerce-set.nix:1:5
+  └ 2  while evaluating 'errors/coerce-set.nix'

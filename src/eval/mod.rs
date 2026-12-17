@@ -2938,7 +2938,12 @@ impl Evaluator {
         // the right operand first, as ExprOpUpdate::evalForUpdate
         // (eval.cc): `tryEval (1 // throw "x")` catches the throw
         let b = self.eval_fast(env, r)?;
-        let b = self.force_attrs(b, *pos, "in the right operand of the update (//) operator")?;
+        let b = self.force(b)?;
+        let Value::Attrs(b) = b.view() else {
+            // at the operand, whose position is looked up only now
+            let ctx = "in the right operand of the update (//) operator";
+            return self.type_error("a set", b, operand_pos(r, *pos), ctx);
+        };
         let a = self.eval_fast(env, l)?;
         let a = self.force_attrs(a, *pos, "in the left operand of the update (//) operator")?;
         #[cfg(feature = "stats2")]
@@ -2963,11 +2968,12 @@ impl Evaluator {
             *pos,
             "in the left operand of the list concatenation operator",
         )?;
-        let b = self.force_list(
-            b,
-            *pos,
-            "in the right operand of the list concatenation operator",
-        )?;
+        let b = self.force(b)?;
+        let Value::List(b) = b.view() else {
+            // at the operand, whose position is looked up only now
+            let ctx = "in the right operand of the list concatenation operator";
+            return self.type_error("a list", b, operand_pos(r, *pos), ctx);
+        };
         self.concat_lists(&[a, b], *pos)
     }
 
@@ -3864,6 +3870,16 @@ pub fn error_pos(ir: &Ir) -> Pos {
         Ir::Local { pos, .. } => *pos,
         Ir::Let(l) => error_pos(l.body),
         ir => ir_pos(ir),
+    }
+}
+
+/// Where an error about the operand `ir` of an operation at `op` is: the
+/// operand's own position, or the operation's for a literal, which has
+/// none.
+fn operand_pos(ir: &Ir, op: Pos) -> Pos {
+    match error_pos(ir) {
+        p if p.is_none() => op,
+        p => p,
     }
 }
 

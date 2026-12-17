@@ -165,15 +165,15 @@ cut, around the mark when it has one. `eval-jobs` shows no source lines:
 it would read a file for each failing job.
 
 A trace of more than 12 lines, a repeated block counted once, is cut. It
-keeps the 3 frames nearest the error, every context the program added
-(`builtins.addErrorContext`, a builtin's own context), the derivations
-being made, every frame with a position in the project, the frames of a
-cycle, and the last frame, and
-ends with
-`N frames not shown (TREES); --show-trace shows them`, where `TREES`
-names the trees of the frames left out (the first two, then `and K more`).
-A trace that would leave out a single frame is not cut: the line that says
-so would take that frame's place.
+keeps the 3 frames nearest the error and the 3 nearest the command, every
+context the program added (`builtins.addErrorContext`, a builtin's own
+context), the derivations being made, every frame with a position in the
+project and the frames of a cycle: at most 20 of them, the first and last
+10, unless only one frame would be left out. Each run of frames it leaves
+out is one line in its place, `N frames not shown (TREES)`, where `TREES`
+names the trees of those frames (the first two, then `and K more`), and
+the trace ends with `--show-trace shows every frame`. A single frame is
+never left out.
 A file is in the project when it lies in a lint root
 (`docs/reference/lints.md`, "Scope") or below the project root above the
 entry's directory (`docs/reference/settings.md`, "The project file").

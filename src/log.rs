@@ -733,9 +733,10 @@ pub struct TraceLine {
     /// Where the lambda of a call is.
     pub defined: Option<String>,
     /// What the frame was doing: `context`, `call`, `call-site`, `builtin`,
-    /// `attr`, `list`, `thunk`, `derivation` or `entry` (the command's input); or a marker about
-    /// the frames before it: `repeat` (they repeat), `cycle` (they form
-    /// the cycle of an infinite recursion).
+    /// `attr`, `list`, `thunk`, `derivation` or `entry` (the command's
+    /// input); or a line about other frames: `repeat` (the frames before
+    /// it repeat), `cycle` (they form the cycle of an infinite recursion),
+    /// `hidden` (frames left out here).
     pub kind: &'static str,
     /// One of its positions is in the project the command evaluated.
     pub in_project: bool,
@@ -758,9 +759,9 @@ impl TraceLine {
         }
     }
 
-    /// A line about the frames before it, without a number of its own.
+    /// A line about other frames, without a number of its own.
     pub fn is_marker(&self) -> bool {
-        matches!(self.kind, "repeat" | "cycle")
+        matches!(self.kind, "repeat" | "cycle" | "hidden")
     }
 }
 
@@ -804,7 +805,8 @@ pub struct Report {
     /// The working directory, for an evaluation error: its text names a
     /// file below it as `./rest`. `None` keeps Nix's layout.
     pub cwd: Option<String>,
-    /// Frames left out of `trace`, which `--show-trace` shows.
+    /// Frames left out of `trace`, which `--show-trace` shows; a `hidden`
+    /// line in `trace` stands for each run of them.
     pub hidden: usize,
     /// The source lines at `pos`.
     pub excerpt: Option<Excerpt>,
@@ -813,8 +815,6 @@ pub struct Report {
     /// The trees the positions name, when a position names its file by
     /// another path than the one the evaluator read.
     pub sources: Vec<SourceLine>,
-    /// The trees of the frames left out of `trace`.
-    pub hidden_in: Vec<String>,
     /// The names closest to the one the error is about: a guess, so never
     /// a `hint`.
     pub suggestions: Vec<String>,
@@ -836,7 +836,6 @@ impl Report {
             excerpt: None,
             evaluated: None,
             sources: Vec::new(),
-            hidden_in: Vec::new(),
             suggestions: Vec::new(),
             notes: Vec::new(),
         }
@@ -925,7 +924,8 @@ impl Report {
                 }
             }
             if self.hidden > 0 {
-                let _ = write!(s, "\n  {}", p.on(Paint::FAINT, &self.not_shown(&short)));
+                let hint = "--show-trace shows every frame";
+                let _ = write!(s, "\n  {}", p.on(Paint::FAINT, hint));
             }
         }
         if !self.sources.is_empty() {
@@ -951,21 +951,6 @@ impl Report {
             s.push_str(h);
         }
         s
-    }
-
-    /// `N frames not shown (TREES); --show-trace shows them`: a report
-    /// never leaves out a single frame.
-    fn not_shown(&self, short: &dyn Fn(&str) -> String) -> String {
-        let trees = match &self.hidden_in[..] {
-            [] => String::new(),
-            [a] => format!(" ({})", short(a)),
-            [a, b] => format!(" ({}, {})", short(a), short(b)),
-            [a, b, rest @ ..] => format!(" ({}, {} and {} more)", short(a), short(b), rest.len()),
-        };
-        format!(
-            "{} frames not shown{trees}; --show-trace shows them",
-            self.hidden
-        )
     }
 
     /// logging.cc:JSONLogger::logEI; `text` is the `msg` field.

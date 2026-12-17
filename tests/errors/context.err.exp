@@ -30,48 +30,26 @@ error: kaboom
   10 while calling 'countDown'
        at ./errors/context.nix:7:80
        defined at ./errors/context.nix:3:5
-  11 while counting down; n = 4
+     12 frames not shown
+  11 while counting down; n = 8
   12 while calling the '__addErrorContext' builtin
        at ./errors/context.nix:7:7
   13 while calling 'countDown'
        at ./errors/context.nix:7:80
        defined at ./errors/context.nix:3:5
-  14 while counting down; n = 5
+  14 while counting down; n = 9
   15 while calling the '__addErrorContext' builtin
        at ./errors/context.nix:7:7
   16 while calling 'countDown'
        at ./errors/context.nix:7:80
        defined at ./errors/context.nix:3:5
-  17 while counting down; n = 6
+  17 while counting down; n = 10
   18 while calling the '__addErrorContext' builtin
        at ./errors/context.nix:7:7
   19 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-  20 while counting down; n = 7
-  21 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-  22 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-  23 while counting down; n = 8
-  24 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-  25 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-  26 while counting down; n = 9
-  27 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-  28 while calling 'countDown'
-       at ./errors/context.nix:7:80
-       defined at ./errors/context.nix:3:5
-  29 while counting down; n = 10
-  30 while calling the '__addErrorContext' builtin
-       at ./errors/context.nix:7:7
-  31 while calling 'countDown'
        at ./errors/context.nix:9:1
        defined at ./errors/context.nix:3:5
      9 │ countDown 10
        │ ^
-  32 while evaluating 'errors/context.nix'
+  20 while evaluating 'errors/context.nix'
+  --show-trace shows every frame

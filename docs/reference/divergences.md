@@ -943,9 +943,9 @@ iets's error text has Nix's first line, `error: MESSAGE`, and puts each
 position after `at `, but lays out the rest its own way
 (`docs/reference/errors.md`). A file below the working directory is
 `./PATH`, the trace is numbered, and a repeating block of frames is shown
-once. A long trace keeps the frames nearest the error, the contexts the
-program added, the frames in the project and the command's input. Nix
-cuts a long trace by count. Both print the source lines at the position.
+once. A long trace keeps the frames nearest the error and the command,
+the contexts the program added, the frames in the project, at most 20,
+and says where it left frames out. Nix cuts a long trace by count. Both print the source lines at the position.
 iets marks the whole node a missing attribute, an undefined variable or a
 failed `assert` is about, where Nix marks one character. Both suggest the
 closest names, in other words:

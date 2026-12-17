@@ -13,7 +13,7 @@ use crate::syntax::symbol::{FxHashMap, FxHashSet, Sym};
 use crate::sys;
 use crate::{print, provenance, suggest};
 use std::rc::Rc;
-use std::{env, ptr};
+use std::{env, mem, ptr};
 
 /// The trees a report's positions name by another path than the one the
 /// evaluator read: each name the text gives, with the tree read, once, in
@@ -49,8 +49,14 @@ const MAX_PERIOD: usize = 8;
 /// A trace of at most this many lines, repeats counted once, is shown whole.
 const SHORT_TRACE: usize = 12;
 
-/// The frames nearest the error, which a longer trace always shows.
+/// The frames nearest the error, and nearest the command, which a longer
+/// trace always shows.
 const NEAREST: usize = 3;
+const OUTERMOST: usize = 3;
+
+/// At most this many frames of a longer trace are shown: the first and
+/// the last half of the ones it would keep, so its middle is left out.
+const MOST: usize = 20;
 
 /// The characters of a source line the text shows; a marked line shows
 /// them from `LEAD` before the mark.
@@ -223,26 +229,41 @@ impl Evaluator {
         if let Some((shown, r)) = &read {
             trees.add(shown, r);
         }
+        // an eval-jobs error is read away from this directory, so its paths
+        // stay whole: `shorten` leaves a path under `/` as it is
+        let cwd = match rich {
+            true => cwd(),
+            false => Some("/".to_string()),
+        };
         let mut hidden = 0;
-        let mut hidden_in = Trees::default();
+        // the frames left out since the last line shown, and their trees
+        let mut run = (0, Trees::default());
         let mut trace = Vec::with_capacity(steps.len());
         // the frames so far, a repeated block counted as often as it came
         let mut frames = 0;
         for ((s, mine), show) in steps.iter().zip(mine).zip(show) {
-            frames += match s {
+            let n = match s {
                 Step::Frame(_) => 1,
                 Step::Repeat { period, times } => period * times,
                 Step::Cycle => 0,
             };
-            match (s, show) {
-                (Step::Frame(f), false) => {
-                    hidden += 1;
+            frames += n;
+            if !show {
+                hidden += n;
+                run.0 += n;
+                if let Step::Frame(f) = s {
                     for (shown, read) in positions(f).into_iter().filter_map(evaluated) {
-                        hidden_in.add(&shown, &read);
+                        run.1.add(&shown, &read);
                     }
                 }
-                (Step::Repeat { period, times }, false) => hidden += period * times,
-                (Step::Frame(f), true) => {
+                continue;
+            }
+            if run.0 > 0 {
+                let (n, trees) = mem::take(&mut run);
+                trace.push(elided(n, trees, cwd.as_deref()));
+            }
+            match s {
+                Step::Frame(f) => {
                     let p = primary(f);
                     let excerpt = (rich && (all || cx.in_project(p)))
                         .then(|| cx.excerpt(p, false, None))
@@ -262,11 +283,11 @@ impl Evaluator {
                         ..self.trace_line(f, &at, rewrite)
                     })
                 }
-                (Step::Repeat { period, times }, true) => {
+                Step::Repeat { period, times } => {
                     trace.push(TraceLine::new("repeat", repeated(*period, *times), None))
                 }
-                (Step::Cycle, _) => {
-                    // a cycle's frames are the ones before its end, all shown
+                Step::Cycle => {
+                    // a cycle's frames are the ones before its end
                     let msg = match frames {
                         0 => continue,
                         1 => "(the frame above forms the cycle)".to_string(),
@@ -275,6 +296,9 @@ impl Evaluator {
                     trace.push(TraceLine::new("cycle", msg, None))
                 }
             }
+        }
+        if run.0 > 0 {
+            trace.push(elided(run.0, run.1, cwd.as_deref()));
         }
         // the command's own input alone says nothing the command line did not
         if let [t] = &trace[..]
@@ -314,14 +338,8 @@ impl Evaluator {
             evaluated: read.map(|(_, r)| r),
             trace,
             hint: e.hint.clone(),
-            // an eval-jobs error is read away from this directory, so its
-            // paths stay whole: `shorten` leaves a path under `/` as it is
-            cwd: match rich {
-                true => cwd(),
-                false => Some("/".to_string()),
-            },
+            cwd,
             hidden,
-            hidden_in: hidden_in.0.into_iter().map(|(label, _)| label).collect(),
             excerpt,
             site,
             sources,
@@ -754,55 +772,97 @@ fn cut_around(line: String, col: &mut usize, len: &mut usize) -> String {
 }
 
 /// Which steps a report shows. A short trace, or any with `all`, shows every
-/// one. A longer trace shows the contexts a program gave, the command's
-/// input, the `NEAREST` frames, the frames in the project (`mine`), and
-/// the repeat counts of shown frames.
+/// one. A longer trace shows the `NEAREST` frames and the `OUTERMOST`
+/// ones, the contexts a program gave, the frames in the project (`mine`)
+/// and those of a cycle, and the repeat counts of shown frames: at most
+/// `MOST` frames, unless only one would be left out. A run of one frame is
+/// shown rather than counted.
 fn shown(steps: &[Step], mine: &[bool], all: bool) -> Vec<bool> {
     if all || steps.len() <= SHORT_TRACE {
         return vec![true; steps.len()];
     }
     // the frames of a cycle, which come before its end
-    let cycle = steps
-        .iter()
+    let cycle = (steps.iter())
         .position(|s| matches!(s, Step::Cycle))
         .unwrap_or(0);
-    let mut show = Vec::with_capacity(steps.len());
-    let mut frames = 0;
+    let total = (steps.iter())
+        .filter(|s| matches!(s, Step::Frame(_)))
+        .count();
+    let mut show = vec![false; steps.len()];
+    let mut k = 0;
     for (i, s) in steps.iter().enumerate() {
-        let keep = match s {
+        show[i] = match s {
             Step::Frame(f) => {
-                frames += 1;
+                k += 1;
                 // what the program was doing, which no other frame says
                 let context = matches!(
                     f,
                     Frame::Text { .. } | Frame::Entry { .. } | Frame::Derivation { .. }
                 );
-                context || frames <= NEAREST || mine[i] || i < cycle
-            }
-            // a repeat line counts the frames just above it: all or none
-            Step::Repeat { period, .. } => {
-                let keep = show[i - period..].iter().any(|s| *s);
-                if keep {
-                    show[i - period..].fill(true);
-                }
-                keep
+                let end = k <= NEAREST || k > total.saturating_sub(OUTERMOST);
+                end || context || mine[i] || i < cycle
             }
             Step::Cycle => true,
+            Step::Repeat { .. } => false,
         };
-        show.push(keep);
     }
-    // the line that says what is not shown takes as much room as one frame
-    let hidden: usize = (steps.iter().zip(&show))
-        .map(|(s, keep)| match (s, keep) {
-            (Step::Frame(_), false) => 1,
-            (Step::Repeat { period, times }, false) => period * times,
-            _ => 0,
-        })
-        .sum();
-    if hidden < 2 {
-        return vec![true; steps.len()];
+    // a run of one is shown, so the cap below counts it
+    show_lone_frames(steps, &mut show);
+    // too many to keep: keep the ends of them, and leave out the middle
+    let kept: Vec<usize> = (0..steps.len())
+        .filter(|&i| show[i] && matches!(steps[i], Step::Frame(_)))
+        .collect();
+    if kept.len() > MOST {
+        for &i in &kept[MOST / 2..kept.len() - MOST / 2] {
+            show[i] = false;
+        }
     }
+    // a repeat line counts the frames just above it: all or none
+    for (i, s) in steps.iter().enumerate() {
+        if let Step::Repeat { period, .. } = s {
+            let keep = show[i - period..i].iter().any(|s| *s);
+            show[i - period..=i].fill(keep);
+        }
+    }
+    show_lone_frames(steps, &mut show);
     show
+}
+
+/// Shows each run of left-out steps that holds one frame: the line that
+/// would count it takes as much room as the frame.
+fn show_lone_frames(steps: &[Step], show: &mut [bool]) {
+    let mut i = 0;
+    while i < steps.len() {
+        let start = i;
+        let mut frames = 0;
+        while i < steps.len() && !show[i] {
+            frames += match steps[i] {
+                Step::Frame(_) => 1,
+                Step::Repeat { period, times } => period * times,
+                Step::Cycle => 0,
+            };
+            i += 1;
+        }
+        if frames == 1 {
+            show[start..i].fill(true);
+        }
+        i = i.max(start + 1);
+    }
+}
+
+/// The line that stands for `n` frames left out, with the trees their
+/// positions are in: the first two, then how many more.
+fn elided(n: usize, trees: Trees, cwd: Option<&str>) -> TraceLine {
+    let labels: Vec<String> = (trees.0.into_iter())
+        .map(|(label, _)| log::shorten(&label, cwd))
+        .collect();
+    let trees = match &labels[..] {
+        [] => String::new(),
+        [a] => format!(" ({a})"),
+        [a, b] => format!(" ({a}, {b})"),
+        [a, b, rest @ ..] => format!(" ({a}, {b} and {} more)", rest.len()),
+    };
+    TraceLine::new("hidden", format!("{n} frames not shown{trees}"), None)
 }
 
 fn repeated(period: usize, times: usize) -> String {

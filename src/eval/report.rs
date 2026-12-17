@@ -224,7 +224,14 @@ impl Evaluator {
         let mut hidden = 0;
         let mut hidden_in = Trees::default();
         let mut trace = Vec::with_capacity(steps.len());
+        // the frames so far, a repeated block counted as often as it came
+        let mut frames = 0;
         for ((s, mine), show) in steps.iter().zip(mine).zip(show) {
+            frames += match s {
+                Step::Frame(_) => 1,
+                Step::Repeat { period, times } => period * times,
+                Step::Cycle => 0,
+            };
             match (s, show) {
                 (Step::Frame(f), false) => {
                     hidden += 1;
@@ -257,8 +264,8 @@ impl Evaluator {
                     trace.push(TraceLine::new("repeat", repeated(*period, *times), None))
                 }
                 (Step::Cycle, _) => {
-                    let n = trace.iter().filter(|t| !t.is_marker()).count();
-                    let msg = match n {
+                    // a cycle's frames are the ones before its end, all shown
+                    let msg = match frames {
                         0 => continue,
                         1 => "(the frame above forms the cycle)".to_string(),
                         n => format!("(the {n} frames above form the cycle)"),

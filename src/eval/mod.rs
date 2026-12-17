@@ -3261,6 +3261,22 @@ impl Evaluator {
         e
     }
 
+    /// `e` with the context `msg` at `pos` on its trace, unless it will be
+    /// caught: the text is made only for an error someone may see.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn context<M: Into<String>>(
+        &self,
+        mut e: Box<Error>,
+        pos: Pos,
+        msg: impl FnOnce() -> M,
+    ) -> Box<Error> {
+        if !self.caught(&e) {
+            e.add_trace(pos, msg());
+        }
+        e
+    }
+
     /// The frame of a selection through `path` whose attribute, defined at
     /// `pos`, failed. A dynamic name is shown as it is now, which needs
     /// evaluation, so it is rendered here; that is rare.

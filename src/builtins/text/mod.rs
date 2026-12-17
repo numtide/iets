@@ -524,10 +524,9 @@ fn generic_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wo
     let mut keys = ClosureKeys::default();
     let mut res: Vec<Word> = Vec::new();
     while let Some(e) = work.pop_front() {
-        let ea = ev.force_attrs(e, Pos::NONE, "").map_err(|mut err| {
-            err.add_trace(Pos::NONE, "in genericClosure element");
-            err
-        })?;
+        let ea = ev
+            .force_attrs(e, Pos::NONE, "")
+            .map_err(|err| ev.context(err, Pos::NONE, || "in genericClosure element"))?;
         let e = Word::from_ref(ea);
         let Some(key) = ea.get(key_sym) else {
             return Err(missing_attr("key", "in genericClosure element", pos));

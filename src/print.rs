@@ -504,15 +504,11 @@ fn print_json_inner(
                 first = false;
                 json_escape(out, ev.interner.name(attr.sym))?;
                 out.push(b':');
-                print_json(ev, attr.cell.get(), out, ctx, strict, attr.pos).map_err(|mut e| {
-                    e.add_trace(
-                        attr.pos,
-                        format!(
-                            "while evaluating attribute '{}'",
-                            ev.interner.name_str(attr.sym)
-                        ),
-                    );
-                    e
+                print_json(ev, attr.cell.get(), out, ctx, strict, attr.pos).map_err(|e| {
+                    let name = ev.interner.name_str(attr.sym);
+                    ev.context(e, attr.pos, || {
+                        format!("while evaluating attribute '{name}'")
+                    })
                 })?;
             }
             out.push(b'}');

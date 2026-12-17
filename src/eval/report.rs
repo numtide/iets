@@ -801,7 +801,14 @@ fn shown(steps: &[Step], mine: &[bool], all: bool) -> Vec<bool> {
                 );
                 context || frames <= NEAREST || mine[i] || i < cycle
             }
-            Step::Repeat { period, .. } => show[i - period..].iter().any(|s| *s),
+            // a repeat line counts the frames just above it: all or none
+            Step::Repeat { period, .. } => {
+                let keep = show[i - period..].iter().any(|s| *s);
+                if keep {
+                    show[i - period..].fill(true);
+                }
+                keep
+            }
             Step::Cycle => true,
         };
         show.push(keep);

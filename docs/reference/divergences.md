@@ -988,8 +988,9 @@ things differ from Nix 2.36:
   Nix reports without a position and with the position in its trace,
   such as `throw`, has the position here.
 - **`code` and `hint`** are extra keys, and so are `start` and `end`, the
-  bytes the mark of an evaluation error covers, `evaluated`, `sources` and
-  `suggestions`; Nix has none of them.
+  bytes the mark of an evaluation error covers, `evaluated`, `sources`,
+  `suggestions` and `notes`, and, on each `trace` entry, `kind`,
+  `in_project`, `defined` and `evaluated`; Nix has none of them.
 - **A failed build's record** has the position of the derivation; Nix's
   has none.
 - **eval-jobs** puts out a record for each failed job; nix-eval-jobs

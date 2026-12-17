@@ -48,7 +48,7 @@ flowchart TD
   caught -- yes --> drop[dropped, with no frames]
   caught -- no --> report[the command reports it]
   report --> collapse[a repeating block of frames shown once]
-  collapse --> balance[a long trace keeps the nearest frames, the contexts and the project's]
+  collapse --> balance[a long trace keeps its ends, the contexts and the project's frames, and counts each run it leaves out in place]
   balance --> source[source lines read again, nodes found by parsing again]
   source --> trees[each file named as you edit it, and the tree it came from]
   trees --> out[text on stderr, record under internal-json]
@@ -118,10 +118,16 @@ workload:
 
 At each step every other workload stayed within 0.5 % of the commit
 before, and against the start most fell: `calls` by 1.3 %, `hello` by
-0.3 %. The report costs nothing while evaluating, because it runs only
-when an error reaches the command. Notes, cycles and lazy values cost the
-`errors` workload 3.5 %: each thunk an error leaves now checks whether the
-error will be caught and whether it is the thunk a recursion found. In
+0.3 %. Rendering the report costs nothing while evaluating, because it
+runs only when an error reaches the command; the 0.3 % that step added to
+the `errors` workload is the detail each error now carries when it is
+raised. Notes, cycles and lazy values cost the `errors` workload 3.5 %:
+each thunk an error leaves now checks whether the error will be caught
+and whether it is the thunk a recursion found. Every error in that
+workload is caught by `tryEval`, which keeps no frames, so it measures
+raising and unwinding, not pushing frames: those are pushed only for an
+error no `tryEval` catches, one that reaches you or one a parallel helper
+throws away. In
 `bench-ab`, run for frames as facts, the report and the notes, no
 scenario's wall-time interval started above +2 %, and peak memory rose by
 at most 0.9 %. Until the report changed the text, the outputs matched.

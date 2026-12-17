@@ -157,16 +157,16 @@ error: attribute 'abd' missing
   `(previous N frames repeated K more times)`.
 - An infinite recursion marks the frames between the two forces of the
   value that needed itself with `(the N frames above form the cycle)`.
-- The last frame names what the command evaluated: `'FILE'` or `the
-  expression`, and its `-A` path. A trace with nothing else is left out.
+- With iets's own commands, the last frame names what the command
+  evaluated: `'FILE'` or `the expression`, and its `-A` path. The classic
+  commands have no such frame. A trace with nothing else is left out.
 - The trace leaves out the frame of a builtin that raised the error at the
   error's own position, such as `throw`, and the frame of iets's own lazy
   `import` of the command's file.
 
 Source lines are read when the error is reported, so a file that changed
 since the evaluation read it shows none. A line over 200 characters is
-cut, around the mark when it has one. `eval-jobs` shows no source lines:
-it would read a file for each failing job.
+cut, around the mark when it has one. `eval-jobs` shows no source lines.
 
 A trace of more than 12 lines, a repeated block counted once, is cut. It
 keeps the 3 frames nearest the error and the 3 nearest the command, every
@@ -194,7 +194,8 @@ the path the evaluator read, a `sources` section ends the text with one
 line for each such tree: its name, the reference it was fetched from, the
 tree the evaluator read, and `held in the input store` when its files are
 in iets's input store rather than in `/nix/store`. With `--show-trace`,
-each such position is followed by `evaluated as PATH:LINE:COL`.
+the error's position and each frame's `at` position are followed by
+`evaluated as PATH:LINE:COL` when the evaluator read another path.
 
 ```text
   sources

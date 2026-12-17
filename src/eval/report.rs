@@ -170,8 +170,8 @@ impl<'a> Cx<'a> {
         };
         let marked = text(line);
         let col = (start - starts[line]) as usize;
-        // a file saved again with no newline at its end keeps its line
-        // table, and its line may now end before the mark
+        // the file read again had the CRC the evaluation's had; a line that
+        // ends before the mark means another text with that CRC
         if col > marked.len() {
             return None;
         }
@@ -439,10 +439,9 @@ impl Evaluator {
     }
 
     /// The source of the file `f`, read again for the report or a lint's
-    /// site, when it is still the source the evaluation read
-    /// (`FileInfo::holds`): its lines, spans and names are then the ones
-    /// the positions count, and a file replaced since, which may be one the
-    /// evaluation could not read, shows nothing. Only a regular file, opened
+    /// site, if its CRC-32 is the evaluation's (`FileInfo::holds`). That
+    /// catches a file changed or replaced since, but is no secret: a
+    /// replacement made to have it passes. Only a regular file, opened
     /// without blocking: a FIFO the evaluation read is empty now, and a
     /// second open would wait for a writer that is gone.
     pub(crate) fn source_of(&self, f: &FileInfo) -> Option<Vec<u8>> {

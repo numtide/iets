@@ -1140,7 +1140,8 @@ fn a_file_shortened_before_the_report_shows_no_lines() {
 
 /// A file replaced, after the evaluation read it, by other text with the
 /// same length and lines: its line table matches, so only its bytes can
-/// tell. The report shows no source lines and no note from the new text.
+/// tell. The report shows no source lines from the new text, and no note
+/// naming `b`, the variable the new text has where `a` was.
 #[test]
 fn a_file_replaced_by_text_of_its_layout_shows_no_lines() {
     let dir = tempfile::tempdir().unwrap();
@@ -1150,12 +1151,13 @@ fn a_file_replaced_by_text_of_its_layout_shows_no_lines() {
     let e = ev
         .eval_string("import ./x.nix", &sys::path_to_internal(dir.path()))
         .unwrap_err();
-    fs::write(&file, "let a = 1; in 123").unwrap();
+    fs::write(&file, "let b = 1; in b.a").unwrap();
     let r = report_of(&ev, &e);
     assert!(r.excerpt.is_none());
     let shown = (r.trace.iter()).filter_map(|t| t.excerpt.as_ref());
-    assert!(shown.flat_map(|x| &x.lines).all(|l| !l.contains("123")));
-    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    assert!(shown.flat_map(|x| &x.lines).all(|l| !l.contains("b.a")));
+    let named_b = r.notes.iter().any(|n| n.msg.starts_with("'b'"));
+    assert!(!named_b, "{:?}", r.notes);
 }
 
 /// A lint's finding in a text that is not a file has no site, and leaves

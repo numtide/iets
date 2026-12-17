@@ -817,72 +817,97 @@ fn the_classic_names_build_their_imports() {
     );
 }
 
-/// An import whose build takes a second and gives `"START-END"` in ns.
-const TIMED: &str = r#"i: import (import ./drv.nix "t${toString i}.nix"
-  "s=$(date +%s%N); sleep 1; printf '\"%s-%s\"' $s $(date +%s%N) > $out")
-"#;
-
-/// The `START-END` intervals in `text`, by start.
-fn intervals(text: &str) -> Vec<(u128, u128)> {
-    let mut all: Vec<(u128, u128)> = text
-        .split(|c: char| !c.is_ascii_digit() && c != '-')
-        .filter_map(|w| {
-            let (a, b) = w.split_once('-')?;
-            Some((a.parse().ok()?, b.parse().ok()?))
-        })
-        .collect();
-    all.sort();
-    all
+/// Shell that waits until `dir` holds `need` files, and leaves their count
+/// in `$#` (an empty `dir` leaves the pattern, so it counts 0). A handshake
+/// and not a sleep: 1200 polls (about 60 s) are only a failure bound, so a
+/// run whose builds never start ends instead of hanging. A passing run never
+/// reaches it.
+fn wait_for(dir: &str, need: &str) -> String {
+    format!(
+        "k=0; while set -- {dir}/*; [ -e $1 ] || set --; [ $# -lt {need} ] && [ $k -lt 1200 ]; do sleep 0.05; k=$((k + 1)); done"
+    )
 }
 
+/// Writes `marked.nix`: `dir: need: i:` imports a build that marks its start
+/// in `started/dir`, waits for `need` marks there and gives their count as
+/// `"N"`. The sandbox is off, so builds see `started`, which it returns.
+fn marked(s: &Store, dirs: &[&str]) -> String {
+    let started = s.dir().join("started");
+    for d in dirs {
+        fs::create_dir_all(started.join(d)).unwrap();
+    }
+    let m = started.to_str().unwrap().to_string();
+    let wait = wait_for(&format!("{m}/${{dir}}"), "${toString need}");
+    s.write(
+        "marked.nix",
+        &format!(
+            r#"dir: need: i: import (import ./drv.nix "t${{toString i}}.nix"
+  ": > {m}/${{dir}}/t${{toString i}}; {wait}; printf '\"%s\"' $# > $out")
+"#
+        ),
+    );
+    m
+}
+
+/// A certain fan-out builds at once: the first build to start ends only once
+/// a second one has started.
 #[test]
 fn builds_behind_a_certain_fan_out_run_at_once() {
-    let s = store!();
+    // the default is the CPU count
+    let s = store!(("max-jobs", "8"));
     fixture(&s);
-    s.write("timed.nix", TIMED);
-    s.write("deep.nix", "builtins.genList (import ./timed.nix) 8\n");
+    marked(&s, &["deep", "coerce"]);
+    s.write(
+        "deep.nix",
+        "builtins.genList (import ./marked.nix \"deep\" 2) 8\n",
+    );
     s.write(
         "coerce.nix",
-        r#"builtins.concatStringsSep " " (map (i: import ./timed.nix (i + 8)) (builtins.genList (i: i) 8))"#,
+        r#"builtins.concatStringsSep " " (map (i: import ./marked.nix "coerce" 2 (i + 8)) (builtins.genList (i: i) 8))"#,
     );
     for args in [&["--strict", "deep.nix"][..], &["--raw", "coerce.nix"]] {
-        let ran = intervals(&out(eval4(&s, args)));
-        assert_eq!(ran.len(), 8, "{args:?}");
-        let overlaps = ran.windows(2).filter(|w| w[1].0 < w[0].1).count();
-        assert!(overlaps > 0, "{args:?}: no two builds overlap: {ran:?}");
+        let text = out(eval4(&s, args));
+        let seen: Vec<u32> = text
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|w| w.parse().ok())
+            .collect();
+        assert_eq!(seen.len(), 8, "{args:?}: {text}");
+        assert!(
+            seen.iter().all(|&n| n >= 2),
+            "{args:?}: a build ran alone: {text}"
+        );
     }
 }
 
 /// An import gives four more. A helper gave up the first for its build, and
-/// forces it again when it is built, so the builds behind it run at once and
-/// not as the demand path gets to them.
+/// forces it again when it is built, so the builds behind it start while the
+/// demand path still waits for the first element.
 #[test]
 fn builds_behind_a_built_import_run_at_once() {
     let s = store!(("max-jobs", "8"));
     fixture(&s);
-    s.write("timed.nix", TIMED);
+    let m = marked(&s, &["nested"]);
+    // the first element ends once the four builds behind it have started
     s.write(
         "nested.nix",
-        r#"let
+        &r#"let
   inner = import ./drv.nix "inner.nix"
-    "echo 'timed: builtins.genList timed 4' > $out";
-  # long enough for the others to be built and read on a slow machine
+    "echo 'marked: builtins.genList (marked \"nested\" 1) 4' > $out";
   slow = import ./drv.nix "slow.nix"
-    "s=$(date +%s%N); sleep 5; printf '\"%s-%s\"' $s $(date +%s%N) > $out";
-  one = i: if i == 0 then import slow else import inner (import ./timed.nix);
+    "@WAIT@; printf '\"seen %s\"' $# > $out";
+  one = i: if i == 0 then import slow else import inner (import ./marked.nix);
 in
 builtins.genList one 4
-"#,
+"#
+        .replace("@WAIT@", &wait_for(&format!("{m}/nested"), "4")),
     );
     let o = eval4(&s, &["--strict", "nested.nix"]);
     let dbg = stderr(&o);
-    let mut ran = intervals(&out(o));
-    ran.dedup();
+    let text = out(o);
     // the demand path waits for the first element while the others are read
-    let meanwhile = ran.iter().filter(|r| r.0 < ran[0].1).count();
-    assert_eq!(
-        meanwhile, 5,
-        "builds waited for the demand path: {ran:?}\n{dbg}"
+    assert!(
+        text.contains("\"seen 4\""),
+        "builds waited for the demand path: {text}\n{dbg}"
     );
 }
 

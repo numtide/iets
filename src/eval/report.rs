@@ -182,8 +182,9 @@ impl<'a> Cx<'a> {
 impl Evaluator {
     /// The report of `e`, with `msg` as its message. `at` names a position
     /// and `rewrite` maps a message from the trace as the caller mapped
-    /// `msg`. A `rich` report reads the files it names, for their source
-    /// lines.
+    /// `msg`. A `rich` report is for the terminal it runs in: it reads the
+    /// files it names, for their source lines, and names a file below the
+    /// working directory as `./rest`.
     pub fn explain(
         &self,
         e: &Error,
@@ -304,7 +305,12 @@ impl Evaluator {
             evaluated: read.map(|(_, r)| r),
             trace,
             hint: e.hint.clone(),
-            cwd: cwd(),
+            // an eval-jobs error is read away from this directory, so its
+            // paths stay whole: `shorten` leaves a path under `/` as it is
+            cwd: match rich {
+                true => cwd(),
+                false => Some("/".to_string()),
+            },
             hidden,
             hidden_in: hidden_in.0.into_iter().map(|(label, _)| label).collect(),
             excerpt,

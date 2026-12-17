@@ -988,7 +988,8 @@ impl Report {
         if let Some(h) = &self.hint {
             o.insert("hint".into(), h.as_str().into());
         }
-        if let Some(s) = &self.site {
+        // byte offsets mean nothing without the file they are in
+        if let Some(s) = self.site.as_ref().filter(|_| !no_pos) {
             o.insert("start".into(), s.start.into());
             o.insert("end".into(), s.end.into());
             if let Some(r) = &s.replacement {

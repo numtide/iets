@@ -42,6 +42,15 @@ const LIB: &str = r#"rec {
   check = x: if x > 2 then throw "${toString x} is over 2" else x;
   checkAll = xs: map check xs;
   checkIn = x: builtins.addErrorContext "while checking ${toString ./lib.nix}" (check x);
+  go = n: if n == 0 then throw "bottom" else { v = go (n - 1); }.v;
+  f1 = n: go n;
+  f2 = n: f1 n;
+  f3 = n: f2 n;
+  f4 = n: f3 n;
+  f5 = n: f4 n;
+  f6 = n: f5 n;
+  f7 = n: f6 n;
+  f8 = n: f7 n;
 }
 "#;
 

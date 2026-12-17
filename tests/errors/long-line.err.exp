@@ -1,0 +1,9 @@
+error: attribute 'missing' missing
+
+  at ./errors/long-line.nix:1:246
+     1 │ …defghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef" { }.missing ]
+       │                                                                                                                                                                                             ^^^^^^^^^^^
+
+  trace, from the error out to the command
+  ┌ 1  while evaluating list element at index 1
+  └ 2  while evaluating 'errors/long-line.nix'

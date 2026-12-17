@@ -1,12 +1,14 @@
 //! An error's frames turned into text, once it reaches a user. The unwind
 //! records facts (`Frame`); this is where they become lines.
 
-use super::{Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, Pos, ir_pos};
+use super::{
+    Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, HeapEnv, Pos, error_pos, ir_pos,
+};
 use crate::compile::ir::{AttrElemIr, Ir, IrRef, ParamIr};
 use crate::log::{self, TraceLine};
 use crate::runtime::{EnvObj, Word};
 use crate::store::source::Src;
-use crate::syntax::ast::{BinOp, Expr, ExprId, Span};
+use crate::syntax::ast::{Expr, Span};
 use crate::syntax::symbol::{FxHashMap, FxHashSet, Sym};
 use crate::sys;
 use crate::{print, provenance, suggest};
@@ -402,62 +404,38 @@ impl Evaluator {
     /// What the report can say about the values an error is about, each
     /// with where the value was defined.
     fn notes(&self, e: &Error) -> Vec<(String, Pos)> {
+        let note = |env: &HeapEnv, ir: IrRef| self.operand_note(env.0, ir, &[], Pos::NONE);
         match e.detail() {
-            Detail::Assert { env, cond } => self.assert_notes(e, env.0, cond).unwrap_or_default(),
-            Detail::Concat { env, parts, failed } => (parts.iter())
-                .take(usize::from(*failed) + 1)
-                .filter_map(|p| self.operand_note(env.0, p, &[], Pos::NONE))
-                .collect(),
+            Detail::Assert {
+                env,
+                cond: Ir::Eq(l, r, _) | Ir::Ne(l, r, _) | Ir::Lt(l, r, _) | Ir::Ge(l, r, _),
+            } => {
+                // in the order they are written: the compiler swaps the
+                // operands of `>` and `<=`
+                let mut sides = [*l, *r];
+                sides.sort_by_key(|s| error_pos(s).0);
+                sides.into_iter().filter_map(|s| note(env, s)).collect()
+            }
+            // the first operand of a `+` made it a join of strings; the
+            // operands of an interpolation in between did not fail
+            Detail::Concat {
+                env,
+                parts,
+                failed,
+                join,
+            } => {
+                let failed = usize::from(*failed);
+                let first = (*join && failed > 0).then_some(0);
+                (first.into_iter().chain([failed]))
+                    .filter_map(|i| note(env, parts[i]))
+                    .collect()
+            }
             Detail::Operand { env, subject, path } => {
                 let note = self.operand_note(env.0, subject, path, e.pos);
                 note.into_iter().collect()
             }
             _ => Vec::new(),
         }
-    }
-
-    /// The value of each operand of a failed comparison in an `assert`,
-    /// when the operand is not a literal and already has one.
-    fn assert_notes(
-        &self,
-        e: &Error,
-        env: &'static EnvObj,
-        cond: IrRef,
-    ) -> Option<Vec<(String, Pos)>> {
-        let (f, off) = self.file_of(e.pos)?;
-        let (src, ast) = f.parsed(|| self.source_of(f, e.pos))?;
-        let (id, _) = ast.node_at(off, |x| matches!(x, Expr::Assert { .. }))?;
-        let Expr::Assert { cond: c, .. } = ast.expr(id) else {
-            return None;
-        };
-        let Expr::Binary { op, lhs, rhs } = ast.expr(*c) else {
-            return None;
-        };
-        // the compiler turns `a > b` into `b < a`, and `a <= b` into `b >= a`
-        let (l, r) = match (op, cond) {
-            (BinOp::Eq, Ir::Eq(l, r, _))
-            | (BinOp::Ne, Ir::Ne(l, r, _))
-            | (BinOp::Lt, Ir::Lt(l, r, _))
-            | (BinOp::Ge, Ir::Ge(l, r, _)) => (l, r),
-            (BinOp::Gt, Ir::Lt(r, l, _)) | (BinOp::Le, Ir::Ge(r, l, _)) => (l, r),
-            _ => return None,
-        };
-        let note = |x: ExprId, ir: IrRef| {
-            if matches!(ir, Ir::Const(_)) {
-                return None;
-            }
-            let w = forced(Evaluator::peek(env, ir)?)?;
-            let span = ast.span(x);
-            let text = String::from_utf8_lossy(src.get(span.start as usize..span.end as usize)?);
-            let value = print::show_value_short(self, w);
-            Some((format!("'{}' is {value}", clip(&text)), Pos::NONE))
-        };
-        Some(
-            [note(*lhs, *l), note(*rhs, *r)]
-                .into_iter()
-                .flatten()
-                .collect(),
-        )
     }
 
     /// `'cfg.port' is a string: "80"`, with where `port` was defined, for

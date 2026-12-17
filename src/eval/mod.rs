@@ -3526,8 +3526,12 @@ impl Evaluator {
                     !first,
                 )
                 .map_err(|e| match u16::try_from(k) {
-                    Ok(failed) => e.explained(ppos, concat(env, parts, failed)),
-                    Err(_) => e,
+                    // a set fails on what its __toString or outPath gives,
+                    // which the operand only leads to
+                    Ok(failed) if v.as_attrs().is_none() => {
+                        e.explained(ppos, concat(env, parts, failed, !force_string))
+                    }
+                    _ => e,
                 })?;
             let bytes = match s {
                 Cow::Borrowed(bytes) => bytes,
@@ -3778,10 +3782,15 @@ fn operand(env: &'static EnvObj, subject: IrRef, path: &'static [AttrElemIr]) ->
 }
 
 /// What the report of a concatenation whose operand at `failed` is not a
-/// string reads.
-fn concat(env: &'static EnvObj, parts: &'static [IrRef], failed: u16) -> Detail {
+/// string reads; `join` for a `+`, whose first operand made it a join.
+fn concat(env: &'static EnvObj, parts: &'static [IrRef], failed: u16, join: bool) -> Detail {
     let env = HeapEnv(env);
-    Detail::Concat { env, parts, failed }
+    Detail::Concat {
+        env,
+        parts,
+        failed,
+        join,
+    }
 }
 
 /// Best-effort position of an IR node. A variable has none here: the lints

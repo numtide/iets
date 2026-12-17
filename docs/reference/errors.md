@@ -128,17 +128,18 @@ error: attribute 'abd' missing
 - For a missing attribute, an undefined variable or an argument a function
   does not take, the text gives the closest names there, at most 3, after
   the mark: `did you mean 'a', 'b' or 'c'?`.
-- A failed `assert` whose condition compares two values (`==`, `!=`, `<`,
-  `<=`, `>`, `>=`) gives the value of each side that is not a literal and
-  that the comparison evaluated, on lines like `note: 'a' is 1`, after the
-  mark.
-- Selecting from a value that is not a set gives a note on that value,
-  and joining strings with `+` or an interpolation gives one on each
-  operand up to the one that is not a string. A note is given for a
-  variable that has a value, with where it was bound, and for a value
-  that selects static names from a variable, once each attribute on the
-  way has a value, with where the last one was defined:
-  `note: 'cfg.port' is a string: "80", defined at ./cfg.nix:1:13`.
+- Notes after the mark give the values an error is about:
+  `note: 'cfg.port' is a string: "80", defined at ./cfg.nix:1:13`. A
+  note is given for a variable, with where it was bound, and for a value
+  that selects static names from a variable, with where its last
+  attribute was defined, once the value is there: a note never evaluates.
+  - A failed `assert` whose condition compares two values (`==`, `!=`,
+    `<`, `<=`, `>`, `>=`) gives a note on each side.
+  - Selecting from a value that is not a set gives a note on that value.
+  - A `+` of strings with an operand that is not a string gives a note on
+    its first operand, which made it a join of strings, and on that
+    operand; an interpolation, on that operand alone. An operand that is
+    a set gives none: its own message shows its value.
 - `eval-jobs` gives no notes.
 - A frame with its position in the project shows that line, and with
   `--show-trace` every frame with a position does. A line the text

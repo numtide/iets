@@ -3,5 +3,5 @@ error: assertion failed
   at ./errors/assert-eq.nix:1:22
      1 │ let a = 1; b = 2; in assert a == b; 3
        │                             ^^^^^^
-  note: 'a' is 1
-  note: 'b' is 2
+  note: 'a' is an integer: 1, defined at ./errors/assert-eq.nix:1:5
+  note: 'b' is an integer: 2, defined at ./errors/assert-eq.nix:1:12

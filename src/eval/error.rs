@@ -218,12 +218,13 @@ pub enum Detail {
         env: HeapEnv,
         cond: IrRef,
     },
-    /// The operands `parts`, evaluated in `env`, of a `+` or an
+    /// The operands `parts`, evaluated in `env`, of a `+` (`join`) or an
     /// interpolation whose operand at `failed` is not a string.
     Concat {
         env: HeapEnv,
         parts: &'static [IrRef],
         failed: u16,
+        join: bool,
     },
     /// The value `subject.path`, evaluated in `env`, of a selection, which
     /// is not a set; `path` is empty when it is the subject's own.
@@ -251,9 +252,15 @@ impl fmt::Debug for Detail {
                 .finish(),
             Detail::Cycle { thunk } => f.debug_struct("Cycle").field("thunk", thunk).finish(),
             Detail::Assert { .. } => f.write_str("Assert"),
-            Detail::Concat { parts, failed, .. } => (f.debug_struct("Concat"))
+            Detail::Concat {
+                parts,
+                failed,
+                join,
+                ..
+            } => (f.debug_struct("Concat"))
                 .field("parts", &parts.len())
                 .field("failed", failed)
+                .field("join", join)
                 .finish(),
             Detail::Operand { .. } => f.write_str("Operand"),
         }

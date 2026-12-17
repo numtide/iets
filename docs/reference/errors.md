@@ -126,8 +126,9 @@ error: attribute 'abd' missing
   undefined one and the condition of a failed `assert`; elsewhere it marks
   one character.
 - For a missing attribute, an undefined variable or an argument a function
-  does not take, the text gives the closest names there, at most 3, after
-  the mark: `did you mean 'a', 'b' or 'c'?`.
+  does not take, the text gives the closest names there after the mark:
+  at most 3, all as close as the closest, and no `__` builtin alias unless
+  the name starts with `__`: `did you mean 'a', 'b' or 'c'?`.
 - Notes after the mark give the values an error is about:
   `note: 'cfg.port' is a string: "80", defined at ./cfg.nix:1:13`. A
   note is given for a variable, with where it was bound, and for a value

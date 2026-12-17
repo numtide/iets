@@ -1441,6 +1441,9 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
     // the column the line being written has reached, counted up to
     // `counted` in `out`: the rest is counted only when a tab comes
     let (mut col, mut counted) = (0usize, 0usize);
+    // every cut below falls before or after an ASCII byte (an escape, its
+    // final byte, a tab, CR or BEL), never inside a character, so `s`
+    // slices there as it is
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -1449,7 +1452,7 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
                 let last;
                 (i, last) = eat_escape(b, i);
                 if !filter_all && last == b'm' {
-                    out.push_str(&String::from_utf8_lossy(&b[start..i]));
+                    out.push_str(&s[start..i]);
                 }
             }
             b'\t' => {
@@ -1466,12 +1469,12 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
                 while i < b.len() && !matches!(b[i], 0x1b | b'\t' | b'\r' | 0x07) {
                     i += 1;
                 }
-                let chunk = String::from_utf8_lossy(&b[start..i]);
+                let chunk = &s[start..i];
                 if let Some(n) = chunk.rfind('\n') {
                     col = 0;
                     counted = out.len() + n + 1;
                 }
-                out.push_str(&chunk);
+                out.push_str(chunk);
             }
         }
     }
@@ -1884,6 +1887,8 @@ mod tests {
         assert_eq!(filter_ansi("a\tb", false), "a       b");
         // a tab stop counts from the start of its own line
         assert_eq!(filter_ansi("abc\n\tb", false), "abc\n        b");
+        // an escape cut short by a character beyond ASCII keeps the character
+        assert_eq!(filter_ansi("a\x1bé\x1b[1ébc\x1b]é\x07d", true), "aéébcd");
     }
 
     #[test]

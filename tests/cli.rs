@@ -9,11 +9,21 @@ use iets::store::hash::{HashAlgo, hash_bytes};
 use iets::sys::path_to_internal;
 use rstest::rstest;
 #[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Stdio;
 use std::process::{Command, Output};
+#[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{env, fs};
 use tempfile::tempdir;
 
@@ -531,6 +541,51 @@ mod budget {
         assert_eq!(complete("0"), "lib\n:6\n");
         feed.join().unwrap();
     }
+}
+
+/// The report reads a file again for its source lines. A FIFO read once is
+/// empty, and a second open would wait for a writer that is gone: the
+/// error shows no source lines, and the command ends.
+#[cfg(unix)]
+#[rstest]
+fn an_error_in_a_fifo_is_reported_without_its_lines(bin: Iets) {
+    let d = tempdir().unwrap();
+    let fifo = d.path().join("x.nix");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c is a valid C string
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "fifo");
+    let feed = thread::spawn(move || fs::write(fifo, "{ a = 1; }.b").expect("feed"));
+    let mut child = bin
+        .cmd()
+        .current_dir(d.path())
+        .args(["eval", "-f", "x.nix"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run iets");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("wait for iets") {
+            break s;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            if let Err(e) = child.kill() {
+                eprintln!("kill iets: {e}");
+            }
+            panic!("iets still runs after 60 s: the report waits on the FIFO");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    feed.join().unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert_eq!(err, "error: attribute 'b' missing\n  at ./x.nix:1:1\n");
 }
 
 /// A flake with checks `a` and `b` under `dir`.

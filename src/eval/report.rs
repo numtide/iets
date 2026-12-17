@@ -4,6 +4,7 @@
 use super::{
     Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, HeapEnv, Pos, error_pos, ir_pos, own_code,
 };
+use crate::builtins::store_hooks;
 use crate::compile::ir::{AttrElemIr, Ir, IrRef, ParamIr};
 use crate::log::{self, TraceLine};
 use crate::runtime::{EnvObj, Word};
@@ -109,13 +110,10 @@ impl<'a> Cx<'a> {
     /// The source of `f`, read once. `None` when it cannot be read, or has
     /// changed since it was compiled: its lines would not be the ones the
     /// positions count.
-    fn source(&mut self, f: &FileInfo, pos: Pos) -> Option<Rc<[u8]>> {
+    fn source(&mut self, f: &FileInfo) -> Option<Rc<[u8]>> {
         let ev = self.ev;
         let read = || {
-            let src: Rc<[u8]> = match &f.text {
-                Some(t) => Rc::from(&**t),
-                None => ev.read_source(&f.path, pos).ok()?.into(),
-            };
+            let src: Rc<[u8]> = ev.source_of(f)?.into();
             (FileInfo::line_table(&src) == f.line_starts).then_some(src)
         };
         self.sources.entry(f.base).or_insert_with(read).clone()
@@ -133,7 +131,7 @@ impl<'a> Cx<'a> {
     ) -> Option<(log::Excerpt, Span)> {
         let ev = self.ev;
         let (f, off) = ev.file_of(pos)?;
-        let src = self.source(f, pos)?;
+        let src = self.source(f)?;
         let starts = &f.line_starts;
         let Span { start, end } = span.unwrap_or(Span {
             start: off,
@@ -405,7 +403,7 @@ impl Evaluator {
         {
             return None;
         }
-        let (_, ast) = f.parsed(|| self.source_of(f, e.pos))?;
+        let (_, ast) = f.parsed(|| self.source_of(f))?;
         let (id, span) = ast.node_at(off, kind)?;
         match ast.expr(id) {
             Expr::Assert { cond, .. } => Some(ast.span(*cond)),
@@ -413,11 +411,13 @@ impl Evaluator {
         }
     }
 
-    /// The source of the file `f`, for parsing it again.
-    fn source_of(&self, f: &FileInfo, pos: Pos) -> Option<Vec<u8>> {
+    /// The source of the file `f`, read again for the report. Only a
+    /// regular file, opened without blocking: a FIFO the evaluation read is
+    /// empty now, and a second open would wait for a writer that is gone.
+    fn source_of(&self, f: &FileInfo) -> Option<Vec<u8>> {
         match &f.text {
             Some(t) => Some(t.to_vec()),
-            None => self.read_source(&f.path, pos).ok(),
+            None => store_hooks::resolve(self, &f.path).read(self, true).ok(),
         }
     }
 
@@ -492,7 +492,7 @@ impl Evaluator {
             defined = a.pos;
         }
         let (f, off) = self.file_of(pos)?;
-        let (src, ast) = f.parsed(|| self.source_of(f, pos))?;
+        let (src, ast) = f.parsed(|| self.source_of(f))?;
         let (id, span) = ast.node_at(off, |x| matches!(x, Expr::Select { .. }))?;
         let text = |s: Span| {
             src.get(s.start as usize..s.end as usize)
@@ -521,7 +521,7 @@ impl Evaluator {
     fn local_note(&self, env: &'static EnvObj, ir: IrRef, pos: Pos) -> Option<(String, Pos)> {
         let v = forced(Evaluator::peek(env, ir)?)?;
         let (f, off) = self.file_of(pos)?;
-        let (src, ast) = f.parsed(|| self.source_of(f, pos))?;
+        let (src, ast) = f.parsed(|| self.source_of(f))?;
         let (id, span) = ast.node_at(off, |x| matches!(x, Expr::Var(_)))?;
         let name = String::from_utf8_lossy(src.get(span.start as usize..span.end as usize)?);
         let defined = ast

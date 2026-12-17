@@ -41,6 +41,18 @@ impl Trees {
             self.0.push((label.to_string(), tree.to_string()));
         }
     }
+
+    /// `msg` with the path of a file in each tree named by the tree's label,
+    /// as a position names it. A tree's own path keeps its name.
+    fn relabel(&self, msg: String) -> String {
+        self.0.iter().fold(msg, |msg, (label, tree)| {
+            let tree = format!("{tree}/");
+            match msg.contains(&tree) {
+                true => msg.replace(&tree, &format!("{label}/")),
+                false => msg,
+            }
+        })
+    }
 }
 
 /// The longest block of frames a repeat may span: a recursion through a
@@ -334,7 +346,15 @@ impl Evaluator {
                 log::Note { msg, pos: at(p) }
             })
             .collect();
-        let sources = match rich && provenance::enabled() {
+        let named = rich && provenance::enabled();
+        if named {
+            // a context names a file as the positions do, now that the
+            // `sources` lines say what each name stands for
+            for t in &mut trace {
+                t.msg = trees.relabel(mem::take(&mut t.msg));
+            }
+        }
+        let sources = match named {
             true => trees.0.into_iter().map(|t| self.source_line(t)).collect(),
             false => Vec::new(),
         };

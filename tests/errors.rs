@@ -41,6 +41,7 @@ const TREE: &str = "5nkhmqz763hkvibmrjbwfapcvva1zmcx-source";
 const LIB: &str = r#"rec {
   check = x: if x > 2 then throw "${toString x} is over 2" else x;
   checkAll = xs: map check xs;
+  checkIn = x: builtins.addErrorContext "while checking ${toString ./lib.nix}" (check x);
 }
 "#;
 

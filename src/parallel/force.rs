@@ -334,14 +334,20 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
             }
         }
         Err(e) => {
-            let mut e = ev.thunk_frame(e, w);
+            // a cancellation is a helper's and is thrown away: nobody sees
+            // its frames, so it takes none
+            let cancelled = e.kind == ErrorKind::Cancelled;
+            let mut e = match cancelled {
+                true => e,
+                false => ev.thunk_frame(e, w),
+            };
             e.close_cycle(key);
-            if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
+            if !ev.par.is_main && !cancelled {
                 slot_ref(ev).runtime().note_failed(key);
             }
             // a `tryEval` above may catch the error and keep its value: the
             // thunk that forced this one carries what it did
-            if ev.par.cancelled || e.kind == ErrorKind::Cancelled || ev.par.frames == 0 {
+            if ev.par.cancelled || cancelled || ev.par.frames == 0 {
                 ev.par.fx.0.truncate(mark);
             }
             thunk::publish(unsafe { slot_mut(ev) }, cell, payload);

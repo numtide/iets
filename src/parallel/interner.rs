@@ -53,7 +53,7 @@ const _: () = assert!(MAX_SYMS <= PROVISIONAL as usize);
 #[inline]
 pub(crate) fn sym_slot(s: Sym) -> usize {
     // all ones for a helper's id, which turns `k` into `MAX_SYMS - 1 - k`
-    let flip = ((s.0 >> 30) as usize).wrapping_neg();
+    let flip = ((s.0 >> PROVISIONAL.trailing_zeros()) as usize).wrapping_neg();
     (s.0 as usize ^ flip) & (MAX_SYMS - 1)
 }
 
@@ -280,6 +280,11 @@ impl Interner {
         if let Some(&pair) = shard.read().unwrap().find(bucket, |&(k, _)| k == name) {
             return pair;
         }
+        if self.helper {
+            // mapped outside the lock, and before the id escapes, so `rank`
+            // finds the table
+            self.ranks();
+        }
         let mut w = shard.write().unwrap();
         let slot = match w.entry(bucket, |&(k, _)| k == name, |&(k, _)| table_hash(k)) {
             Entry::Occupied(slot) => return *slot.get(),
@@ -299,8 +304,6 @@ impl Interner {
             process::exit(1);
         }
         let id = if self.helper {
-            // before the id escapes, so `rank` finds the table
-            self.ranks();
             PROVISIONAL | (helpers - 1) as u32
         } else {
             (demand - 1) as u32
@@ -377,9 +380,10 @@ impl Interner {
         if self.rank(s).is_some() {
             return;
         }
+        let ranks = self.ranks();
         let mut n = self.shared.published.lock().unwrap();
         // SAFETY: as in `rank`.
-        let rank = unsafe { &*self.ranks().add(rank_slot(s)) };
+        let rank = unsafe { &*ranks.add(rank_slot(s)) };
         if rank.load(Ordering::Relaxed) != 0 {
             return;
         }

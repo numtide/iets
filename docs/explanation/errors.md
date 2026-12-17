@@ -90,7 +90,9 @@ commit before it:
 - **Instructions.** `nix run .#bench-callgrind` with a baseline saved from
   the commit before: no workload rises by more than 0.5 %. The `errors`
   workload raises 5,000 errors 50 calls deep under `tryEval` and stays below
-  its count before frames were facts.
+  its count before frames were facts. The `reported` workload has
+  `eval-jobs` report 1,000 such errors no `tryEval` catches, so it counts
+  their frames and the report made of them.
 - **Wall time.** `nix run .#bench-ab -- BEFORE AFTER`: no scenario's interval
   starts above +2 %, and peak memory rises by at most 1 %.
 - **Output.** `bench-ab` also compares outputs. A change to the error text

@@ -73,6 +73,7 @@ set `IETS_BENCH_FLAMEGRAPHS=1` on both runs.
 | `producer_inputs` | Build consumer derivations with shared and individual producer inputs |
 | `fixed_derivations` | Derive store paths for flat and recursive fixed-output recipes |
 | `errors` | Raise 5,000 errors 50 calls deep and catch each with `tryEval` |
+| `evaluate_jobs::reported` | Run `eval-jobs` over 1,000 jobs that each fail 50 calls deep, and report each error |
 | `frontend::parse`, `frontend::ast_json` | Parse the same 2,000-binding literal quietly or emit its AST |
 | `components::plain_sets` | Print 8,192 ordinary attribute sets through classic `nix eval`, checking the bytes against Nix |
 | `render::json`, `render::nix` | Evaluate and render that literal as strict JSON or Nix syntax |

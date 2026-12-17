@@ -15,9 +15,11 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::{Child, Output};
 use std::time::Duration;
+use std::{io, thread};
 
 use e2e::{Builder, Store, checks_flake, ok, stderr, stdout};
 use serde_json::Value;
@@ -59,21 +61,24 @@ fn start() -> Option<Grpc> {
         eprintln!("skipped: IETS_TEST_NIX_GRPC_DAEMON unset");
         return None;
     };
+    start_daemon(&bin)
+}
+
+/// `start` with the daemon binary `bin`.
+fn start_daemon(bin: &str) -> Option<Grpc> {
     let s = Store::start_with(&[])?;
     let b = s.builder("b", &[("max-jobs", "4")]);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let ready_path = s.dir().join("ready");
     let ready = UnixDatagram::bind(&ready_path).unwrap();
-    ready
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    ready.set_nonblocking(true).unwrap();
     let log = s.dir().join("grpc.log");
     let f = fs::File::create(&log).unwrap();
     // The daemon accepts a bound listener on fd 3 using systemd socket activation.
     let activate = r#"LISTEN_FDS=1 LISTEN_PID=$$ exec "$@" 3<&0 </dev/null"#;
     let mut c = s.nix("sh");
-    c.args(["-c", activate, "sh", &bin]);
+    c.args(["-c", activate, "sh", bin]);
     // --proxy-store is what the native RPCs read and write: the chroot store
     // itself, since through the socket a LocalFSStore resolves real paths
     // under the store dir
@@ -87,19 +92,47 @@ fn start() -> Option<Grpc> {
         .stderr(f)
         .process_group(0);
     let daemon = c.spawn().unwrap();
-    let g = Grpc {
+    let mut g = Grpc {
         url: format!("grpc://{addr}?insecure=1"),
         s,
         b,
         log,
         daemon,
     };
+    // no deadline: the daemon either reports ready or exits
     let mut message = [0; 32];
-    let n = ready
-        .recv(&mut message)
-        .unwrap_or_else(|e| panic!("{e}: {}", g.log()));
+    let n = loop {
+        // before recv, so a daemon that reports ready and then exits is ready
+        let exited = g.daemon.try_wait().unwrap();
+        match ready.recv(&mut message) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("{e}: {}", g.log()),
+        }
+        if let Some(status) = exited {
+            panic!(
+                "nix-grpc-daemon exited ({status}) before it was ready: {}",
+                g.log()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(&message[..n], b"READY=1");
     Some(g)
+}
+
+#[test]
+fn a_grpc_daemon_that_exits_fails_at_once() {
+    let e = match catch_unwind(AssertUnwindSafe(|| start_daemon("false"))) {
+        Ok(None) => {
+            eprintln!("skipped: no nix-daemon on PATH");
+            return;
+        }
+        Ok(Some(_)) => panic!("false reported ready"),
+        Err(e) => e,
+    };
+    let msg = e.downcast_ref::<String>().unwrap();
+    assert!(msg.contains("exited"), "{msg}");
 }
 
 #[test]

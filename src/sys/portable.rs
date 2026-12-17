@@ -51,6 +51,10 @@ pub unsafe fn discard(p: *mut u8, len: usize) {
     unsafe { vm::reset(p, len) };
 }
 
+pub fn without_symlinks(_path: &Path) -> bool {
+    false
+}
+
 /// Never proven here, so callers walk the path themselves.
 pub fn beneath(_root: &File, _rel: &Path, _follow: bool) -> Option<bool> {
     None

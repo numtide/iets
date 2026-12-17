@@ -163,6 +163,11 @@ error: attribute 'abd' missing
 - The trace leaves out the frame of a builtin that raised the error at the
   error's own position, such as `throw`, and the frame of iets's own lazy
   `import` of the command's file.
+- Without `--show-trace`, the trace leaves out a frame whose every
+  position is in iets's own Nix code, such as the `derivationStrict` call
+  and the `drvPath` selection in `«derivation-internal»`: no file you can
+  open holds them, and the `while evaluating derivation` frame says what
+  they do.
 
 Source lines are read when the error is reported, so a file that changed
 since the evaluation read it shows none. A line over 200 characters is

@@ -3849,6 +3849,15 @@ pub fn dir_of(path: &[u8]) -> &[u8] {
     }
 }
 
+/// Whether `path` names iets's own Nix code, such as
+/// `«derivation-internal»`: a pseudo-file other than the command's own
+/// text, `«string»` or `«arg»`.
+pub fn own_code(path: &[u8]) -> bool {
+    path.starts_with("\u{ab}".as_bytes())
+        && path != "\u{ab}string\u{bb}".as_bytes()
+        && path != "\u{ab}arg\u{bb}".as_bytes()
+}
+
 impl Evaluator {
     /// `--arg`/`--argstr` handling: call a formals lambda with the matching
     /// subset of `args`, unwrapping `__functor` sets first. The result is

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::env::Env;
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, own_code};
 use crate::log::{self, Site};
 use crate::session::Session;
 use crate::syntax::symbol::{FxHashMap, FxHasher};
@@ -985,9 +985,10 @@ impl Evaluator {
     /// locked input the configuration names is `Input`.
     pub fn where_of_path(&self, path: &[u8]) -> Where {
         if path.starts_with("\u{ab}".as_bytes()) {
-            let entry =
-                path == "\u{ab}string\u{bb}".as_bytes() || path == "\u{ab}arg\u{bb}".as_bytes();
-            return if entry { Where::Root } else { Where::Elsewhere };
+            return match own_code(path) {
+                true => Where::Elsewhere,
+                false => Where::Root,
+            };
         }
         let mut input = None;
         let p = self.local_path(path, |flake| {

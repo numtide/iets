@@ -2,7 +2,7 @@
 //! records facts (`Frame`); this is where they become lines.
 
 use super::{
-    Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, HeapEnv, Pos, error_pos, ir_pos,
+    Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, HeapEnv, Pos, error_pos, ir_pos, own_code,
 };
 use crate::compile::ir::{AttrElemIr, Ir, IrRef, ParamIr};
 use crate::log::{self, TraceLine};
@@ -211,7 +211,9 @@ impl Evaluator {
         };
         let all = log::show_trace();
         let mut cx = Cx::new(self);
-        let frames = kept(e, all);
+        let frames = kept(e, all, |p| {
+            self.file_of(p).is_some_and(|(f, _)| own_code(&f.path))
+        });
         let steps = collapse(&frames);
         let mine: Vec<bool> = (steps.iter())
             .map(|s| match s {
@@ -610,22 +612,30 @@ fn cwd() -> Option<String> {
     Some(String::from_utf8_lossy(&sys::path_to_internal(&d)).into_owned())
 }
 
-/// The frames a report shows: a lazy value's only with `--show-trace`,
-/// and then not one at the error's position or at that of another kind
-/// of frame next to it, which says where it is already. Never the frame
-/// of the builtin that raised the error where the error says it is, nor
-/// that of iets's own lazy import, which no file calls.
-fn kept(e: &Error, all: bool) -> Vec<&Frame> {
+/// The frames a report shows: it leaves out a frame that says no more than
+/// the text around it, or whose code no file a user can open holds.
+fn kept(e: &Error, all: bool, own: impl Fn(Pos) -> bool) -> Vec<&Frame> {
     let t = &e.trace;
     let said = |j: Option<usize>, pos: Pos| match j.and_then(|j| t.get(j)) {
         Some(Frame::Thunk { .. }) | None => false,
         Some(f) => positions(f).contains(&pos),
     };
+    let own_only = |f: &Frame| {
+        let ps = positions(f);
+        ps.iter().any(|p| !p.is_none()) && ps.iter().all(|&p| p.is_none() || own(p))
+    };
     let keep = |(i, f): &(usize, &Frame)| match f {
+        // a lazy value only with `--show-trace`, and not one at the error's
+        // position or at that of the frame of another kind next to it
         Frame::Thunk { pos } => {
             all && *pos != e.pos && !said(i.checked_sub(1), *pos) && !said(Some(i + 1), *pos)
         }
+        // iets's own Nix code, such as `derivationStrict` in
+        // `«derivation-internal»`, unless `--show-trace`
+        _ if !all && own_only(f) => false,
+        // the builtin that raised the error, where the error says it is
         Frame::Builtin { site, .. } if *i == 0 && *site == e.pos => false,
+        // iets's own lazy import, which no file calls
         Frame::Builtin { name, site } => !(*name == "importRaw" && site.is_none()),
         _ => true,
     };

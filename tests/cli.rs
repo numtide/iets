@@ -197,9 +197,8 @@ fn eval_jobs_error_keeps_whole_paths_and_no_source_lines(bin: Iets) {
         format!(
             "error: cannot coerce an integer to a string: 1\n  at {p}:4:74\n\n  \
              trace, from the error out to the command\n  \
-             ┌ 1  while evaluating a path segment\n  │      at {p}:4:74\n  \
-             ├ 2  while evaluating attribute 'open' of derivation 'b'\n  │      at {p}:4:67\n  \
-             └ 3  while evaluating derivation 'b'\n         at {p}:4:20"
+             ┌ 1  while evaluating attribute 'open' of derivation 'b'\n  │      at {p}:4:67\n  \
+             └ 2  while evaluating derivation 'b'\n         at {p}:4:20"
         )
     );
 }

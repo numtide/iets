@@ -2,7 +2,8 @@
 //! records facts (`Frame`); this is where they become lines.
 
 use super::{
-    Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, HeapEnv, Pos, error_pos, ir_pos, own_code,
+    Detail, Error, ErrorKind, Evaluator, FileInfo, Frame, HeapEnv, PATH_SEGMENT, Pos, error_pos,
+    ir_pos, own_code,
 };
 use crate::builtins::store_hooks;
 use crate::compile::ir::{AttrElemIr, Ir, IrRef, ParamIr};
@@ -669,6 +670,8 @@ fn kept(e: &Error, all: bool, own: impl Fn(Pos) -> bool) -> Vec<&Frame> {
         _ if !all && own_only(f) => false,
         // the builtin that raised the error, where the error says it is
         Frame::Builtin { site, .. } if *i == 0 && *site == e.pos => false,
+        // a string part's context at the error, which only repeats its position
+        Frame::Text { pos, msg } if *i == 0 && *pos == e.pos && &**msg == PATH_SEGMENT => false,
         // the call of `builtins.addErrorContext` after the context it added,
         // which says what the call was for, unless `--show-trace`
         Frame::Builtin { name, .. } if !all && *name == "__addErrorContext" => !context_before(*i),

@@ -2611,7 +2611,7 @@ impl Evaluator {
     fn eval_k_search_path(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::SearchPath { name, pos } = ir);
         let n = self.eval(env, name)?;
-        let n = self.force_string_no_ctx(n, *pos, "while evaluating a path segment")?;
+        let n = self.force_string_no_ctx(n, *pos, PATH_SEGMENT)?;
         let entries = self.search_path.clone();
         let p = self.find_file(&entries, n, *pos)?;
         Ok(self.arena.mk_path(&p))
@@ -3547,7 +3547,7 @@ impl Evaluator {
                     v,
                     &mut ctx,
                     ppos,
-                    "while evaluating a path segment",
+                    PATH_SEGMENT,
                     false,
                     first_type == ValueType::String,
                     !first,
@@ -3874,6 +3874,10 @@ pub fn dir_of(path: &[u8]) -> &[u8] {
         None => b".",
     }
 }
+
+/// The context of a part of a string or path that did not coerce, as Nix
+/// words it; the report leaves it out where the error itself is.
+pub(crate) const PATH_SEGMENT: &str = "while evaluating a path segment";
 
 /// Whether `path` names iets's own Nix code, such as
 /// `«derivation-internal»`: a pseudo-file other than the command's own

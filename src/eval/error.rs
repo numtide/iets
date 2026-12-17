@@ -178,20 +178,22 @@ impl fmt::Debug for Frame {
 
 /// An environment of the session heap, kept by an error for its report.
 #[derive(Clone, Copy)]
-pub struct HeapEnv(pub &'static EnvObj);
+pub(crate) struct HeapEnv(pub(crate) &'static EnvObj);
 
-// SAFETY: the session heap is shared by every worker and outlives the
-// error, since nothing in it is freed while the session lives, and the
-// report reads the environment only after the evaluation that raised the
-// error has ended. Like every `Word` the library hands out, it is read on
-// whichever thread renders it.
+// SAFETY: nothing in the session heap is freed while the session lives,
+// so the environment outlives the error. Its `up` pointer is written once,
+// before the environment is published, and its slots are `Cell`s, atomic
+// words read with acquire. A report may run while helper fibers still
+// force thunks of the same environment (`Run::eval` reports inside the
+// main fiber), and `report::forced` reads a thunk's state with the same
+// acquire check as the parallel fast path, so it sees a value or nothing.
 unsafe impl Send for HeapEnv {}
 unsafe impl Sync for HeapEnv {}
 
 /// What an error's report may say beyond its message, as the facts at hand
 /// where it was raised: pointers into the session heap, read when the
 /// error reaches a user (`eval::report`) and never before.
-pub enum Detail {
+pub(crate) enum Detail {
     None,
     /// `name` was looked up in `attrs`.
     MissingAttr {

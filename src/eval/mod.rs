@@ -18,7 +18,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, mem};
 
-pub use error::{Detail, Error, ErrorKind, EvalResult, Frame, HeapEnv, Pos};
+pub(crate) use error::{Detail, HeapEnv};
+pub use error::{Error, ErrorKind, EvalResult, Frame, Pos};
 
 use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};

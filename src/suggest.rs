@@ -31,7 +31,11 @@ pub fn closest<'a>(
     let mut close: Vec<(usize, &str)> = (candidates.into_iter())
         .filter(|c| internal || !c.starts_with("__"))
         .map(|c| (distance(word, c), c))
-        .filter(|(d, c)| d * 3 <= c.len() || (*d <= 2 && c.len() >= 5))
+        .filter(|(d, c)| {
+            // in characters, as `distance` counts
+            let len = c.chars().count();
+            d * 3 <= len || (*d <= 2 && len >= 5)
+        })
         .collect();
     close.sort_unstable();
     close.dedup();
@@ -66,5 +70,11 @@ mod tests {
         let names = ["mapAttrs", "__mapAttrs"];
         assert_eq!(closest("mapAtrs", names, 3), ["mapAttrs"]);
         assert_eq!(closest("__mapAtrs", names, 3), ["__mapAttrs"]);
+    }
+
+    #[test]
+    fn a_candidate_is_measured_in_characters() {
+        // two characters, both edits away: six bytes long, but no typo
+        assert_eq!(closest("ab", ["变量"], 3), Vec::<&str>::new());
     }
 }

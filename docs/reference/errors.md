@@ -186,11 +186,12 @@ keeps the 3 frames nearest the error and the 3 nearest the command, every
 context the program added (`builtins.addErrorContext`, a builtin's own
 context), the derivations being made, every frame with a position in the
 project and the frames of a cycle: at most 20 of them, the first and last
-10, unless only one frame would be left out. Each run of frames it leaves
-out is one line in its place, `N frames not shown (TREES)`, where `TREES`
-names the trees of those frames (the first two, then `and K more`), and
-the trace ends with `--show-trace shows every frame`. A single frame is
-never left out.
+10, unless only one frame would be left out. A repeated block is kept or
+left out whole, so fewer may show when one lies across the cut. Each run
+of frames it leaves out is one line in its place, `N frames not shown
+(TREES)`, where `TREES` names the trees of those frames (the first two,
+then `and K more`), and the trace ends with `--show-trace shows every
+frame`. A single frame is never left out.
 A file is in the project when it lies in a lint root
 (`docs/reference/lints.md`, "Scope") or below the project root above the
 entry's directory (`docs/reference/settings.md`, "The project file").

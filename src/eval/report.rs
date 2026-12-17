@@ -858,20 +858,40 @@ fn shown(steps: &[Step], mine: &[bool], all: bool) -> Vec<bool> {
     }
     // a run of one is shown, so the cap below counts it
     show_lone_frames(steps, &mut show);
-    // too many to keep: keep the ends of them, and leave out the middle
-    let kept: Vec<usize> = (0..steps.len())
-        .filter(|&i| show[i] && matches!(steps[i], Step::Frame(_)))
-        .collect();
-    if kept.len() > MOST {
-        for &i in &kept[MOST / 2..kept.len() - MOST / 2] {
-            show[i] = false;
-        }
-    }
     // a repeat line counts the frames just above it: all or none
+    let mut grouped = vec![false; steps.len()];
     for (i, s) in steps.iter().enumerate() {
         if let Step::Repeat { period, .. } = s {
             let keep = show[i - period..i].iter().any(|s| *s);
             show[i - period..=i].fill(keep);
+            grouped[i - period..i].fill(true);
+        }
+    }
+    // too many to keep: keep the ends of them, and leave out the middle. A
+    // repeated block is one unit of its frames, kept or left out whole
+    let units: Vec<(usize, usize, usize)> = (0..steps.len())
+        .filter(|&i| show[i])
+        .filter_map(|i| match steps[i] {
+            Step::Frame(_) if !grouped[i] => Some((i, i, 1)),
+            Step::Repeat { period, .. } => Some((i - period, i, period)),
+            _ => None,
+        })
+        .collect();
+    if units.iter().map(|u| u.2).sum::<usize>() > MOST {
+        // the units from one end that fit in half the frames
+        let half = |units: &mut dyn Iterator<Item = &(usize, usize, usize)>| {
+            let mut n = 0;
+            units
+                .take_while(|u| {
+                    n += u.2;
+                    n <= MOST / 2
+                })
+                .count()
+        };
+        let front = half(&mut units.iter());
+        let back = half(&mut units.iter().rev());
+        for &(first, last, _) in &units[front..units.len() - back] {
+            show[first..=last].fill(false);
         }
     }
     show_lone_frames(steps, &mut show);
@@ -922,4 +942,30 @@ fn repeated(period: usize, times: usize) -> String {
     };
     let s = if times == 1 { "" } else { "s" };
     format!("({what} repeated {times} more time{s})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_keeps_a_repeated_block_whole_within_the_most_frames() {
+        let frames: Vec<Frame> = (0..26).map(|i| Frame::Thunk { pos: Pos(i) }).collect();
+        // frames 10 and 11 come three more times; every frame is the
+        // project's, so each would be kept but for the cap
+        let mut steps: Vec<Step> = frames.iter().map(Step::Frame).collect();
+        steps.insert(
+            11,
+            Step::Repeat {
+                period: 2,
+                times: 3,
+            },
+        );
+        let show = shown(&steps, &vec![true; steps.len()], false);
+        let frames_shown = (steps.iter().zip(&show))
+            .filter(|(s, on)| **on && matches!(s, Step::Frame(_)))
+            .count();
+        assert!(frames_shown <= MOST, "{frames_shown} frames shown");
+        assert_eq!(show[9..=11], [show[9]; 3], "the block whole or not at all");
+    }
 }

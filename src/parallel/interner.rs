@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::process;
 use std::ptr;
 use std::str::from_utf8;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::runtime::heap::Heap;
@@ -38,11 +38,24 @@ pub const MAX_SYMS: usize = 1 << 30;
 #[cfg(target_pointer_width = "32")]
 pub const MAX_SYMS: usize = 1 << 22;
 
-/// The first id a helper hands out. Attribute equality and `deepSeq` visit
-/// names in the order the demand path interned them, as the sequential run
-/// does. A helper's new name sorts after every demand-path id until the
-/// demand path takes the helper's work and publishes it with a rank.
-pub(crate) const PROVISIONAL: u32 = (MAX_SYMS / 2) as u32;
+/// The bit that marks a helper's id. Equality and `deepSeq` visit names in
+/// the order the demand path interned them; a helper's new name sorts last
+/// until the demand path publishes it with a rank. Helper ids fill the
+/// per-symbol tables from the top (`PROVISIONAL | k` in slot
+/// `MAX_SYMS - 1 - k`), so a run without helpers has every slot.
+pub(crate) const PROVISIONAL: u32 = 1 << 30;
+
+// Demand ids stay below the mark, and helper ids below bit 31, which
+// `profile` keeps for itself.
+const _: () = assert!(MAX_SYMS <= PROVISIONAL as usize);
+
+/// The slot of `s` in a per-symbol table.
+#[inline]
+pub(crate) fn sym_slot(s: Sym) -> usize {
+    // all ones for a helper's id, which turns `k` into `MAX_SYMS - 1 - k`
+    let flip = ((s.0 >> 30) as usize).wrapping_neg();
+    (s.0 as usize ^ flip) & (MAX_SYMS - 1)
+}
 
 /// Hash for the shard and for the per-handle cache, which read the high
 /// bits FxHash fills well. No mix here: it would run on every intern, and
@@ -56,16 +69,17 @@ fn hash_bytes(b: &[u8]) -> u64 {
 
 struct Inner {
     shards: Vec<RwLock<SharedTable>>,
-    /// `names[id]` points at a name in `heap`. Written once,
+    /// `names[sym_slot(id)]` points at a name in `heap`. Written once,
     /// before the id is published through a shard.
     names: *mut AtomicPtr<&'static [u8]>,
-    /// `prefixes[id]`: [`prefix`] of the name, stored with it, so sorting
-    /// by name compares integers in one dense table.
+    /// `prefixes[sym_slot(id)]`: [`prefix`] of the name, stored with it, so
+    /// sorting by name compares integers in one dense table.
     prefixes: *mut AtomicU64,
-    /// `ranks[id]` of a provisional id once published, else 0.
+    /// `ranks[sym_slot(id)]` of a provisional id once published, else 0.
     ranks: *mut AtomicU64,
-    next: AtomicU32,
-    next_provisional: AtomicU32,
+    /// Ids handed out: the demand path's in the low half, helpers' in the
+    /// high half. One word, so the two never take the same slot.
+    ids: AtomicU64,
     /// Provisional ids ranked so far. Each increment ranks one that had no
     /// rank, under the lock whoever calls, so it stays below `MAX_SYMS`.
     published: Mutex<u32>,
@@ -191,8 +205,7 @@ impl Interner {
                 names,
                 prefixes: per_sym(),
                 ranks: per_sym(),
-                next: AtomicU32::new(0),
-                next_provisional: AtomicU32::new(PROVISIONAL),
+                ids: AtomicU64::new(0),
                 published: Mutex::new(0),
                 heap,
             }),
@@ -258,24 +271,29 @@ impl Interner {
         };
         let entry = self.shared.heap.alloc_name(name);
         let leaked = *entry;
-        let (next, end) = if self.helper {
-            (&self.shared.next_provisional, MAX_SYMS as u32)
-        } else {
-            (&self.shared.next, PROVISIONAL)
-        };
-        let id = next.fetch_add(1, Ordering::Relaxed);
-        if id >= end {
+        let one = if self.helper { 1 << 32 } else { 1 };
+        let ids = self.shared.ids.fetch_add(one, Ordering::Relaxed) + one;
+        let (demand, helpers) = (ids & u32::MAX as u64, ids >> 32);
+        // the last helper id stays below `!(1 << 31)`, `profile`'s anonymous
+        // lambda
+        if demand + helpers > MAX_SYMS as u64 || helpers >= MAX_SYMS as u64 {
             // no way back from here: the id is already handed out, and the
             // caller's signature cannot fail
-            errln!("error: too many symbols (more than {PROVISIONAL})");
+            errln!("error: too many symbols (more than {MAX_SYMS})");
             process::exit(1);
         }
-        // SAFETY: id < MAX_SYMS indexes the mappings. The prefix is stored
+        let id = if self.helper {
+            PROVISIONAL | (helpers - 1) as u32
+        } else {
+            (demand - 1) as u32
+        };
+        let i = sym_slot(Sym(id));
+        // SAFETY: `sym_slot` indexes the mappings, and the counts above keep the
+        // demand path's slots and the helpers' apart. The prefix is stored
         // first, so the release of the name publishes it too.
         unsafe {
-            (*self.shared.prefixes.add(id as usize)).store(prefix(name), Ordering::Relaxed);
-            (*self.shared.names.add(id as usize))
-                .store(ptr::from_ref(entry).cast_mut(), Ordering::Release);
+            (*self.shared.prefixes.add(i)).store(prefix(name), Ordering::Relaxed);
+            (*self.shared.names.add(i)).store(ptr::from_ref(entry).cast_mut(), Ordering::Release);
         }
         slot.insert((leaked, Sym(id)));
         (leaked, Sym(id))
@@ -313,8 +331,8 @@ impl Interner {
         if s.0 < PROVISIONAL {
             return Some((s.0 as u64 + 1) << 32);
         }
-        // SAFETY: s < MAX_SYMS indexes the mapping.
-        let r = unsafe { (*self.shared.ranks.add(s.0 as usize)).load(Ordering::Acquire) };
+        // SAFETY: `sym_slot` indexes the mapping.
+        let r = unsafe { (*self.shared.ranks.add(sym_slot(s))).load(Ordering::Acquire) };
         (r != 0).then_some(r)
     }
 
@@ -341,12 +359,12 @@ impl Interner {
         }
         let mut n = self.shared.published.lock().unwrap();
         // SAFETY: as in `rank`.
-        let rank = unsafe { &*self.shared.ranks.add(s.0 as usize) };
+        let rank = unsafe { &*self.shared.ranks.add(sym_slot(s)) };
         if rank.load(Ordering::Relaxed) != 0 {
             return;
         }
         *n += 1;
-        let ids = self.shared.next.load(Ordering::Relaxed) as u64;
+        let ids = self.len() as u64;
         rank.store((ids << 32) | *n as u64, Ordering::Release);
     }
 
@@ -362,11 +380,10 @@ impl Interner {
     }
 
     pub fn name(&self, s: Sym) -> &'static [u8] {
-        assert!((s.0 as usize) < MAX_SYMS);
-        // SAFETY: ids come from `intern`, whose entry store happened before
-        // the id was published.
+        // SAFETY: `sym_slot` indexes the mapping. Ids come from `intern`, whose
+        // entry store happened before the id was published.
         unsafe {
-            let p = (*self.shared.names.add(s.0 as usize)).load(Ordering::Acquire);
+            let p = (*self.shared.names.add(sym_slot(s))).load(Ordering::Acquire);
             assert!(!p.is_null(), "unknown symbol {}", s.0);
             *p
         }
@@ -376,18 +393,18 @@ impl Interner {
     /// it; on a tie, compare the names.
     #[inline]
     pub fn prefix(&self, s: Sym) -> u64 {
-        assert!((s.0 as usize) < MAX_SYMS);
         // SAFETY: as in `name`; the prefix was stored before the id was
         // published.
-        unsafe { (*self.shared.prefixes.add(s.0 as usize)).load(Ordering::Relaxed) }
+        unsafe { (*self.shared.prefixes.add(sym_slot(s))).load(Ordering::Relaxed) }
     }
 
     pub fn name_str(&self, s: Sym) -> &'static str {
         from_utf8(self.name(s)).unwrap_or("<non-utf8>")
     }
 
+    /// The demand path's ids, which are `0..len`.
     pub fn len(&self) -> usize {
-        self.shared.next.load(Ordering::Relaxed) as usize
+        (self.shared.ids.load(Ordering::Relaxed) & u32::MAX as u64) as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -450,6 +467,33 @@ mod tests {
         assert_eq!(i.name(e), b"");
         assert_eq!(i.intern(b""), e);
         assert_eq!(i.len(), 1);
+    }
+
+    /// Helpers take slots from the top, so the demand path keeps the whole
+    /// table: its ids run on past half of it, and up to the helpers' last.
+    #[test]
+    fn helper_ids_leave_the_demand_path_every_slot() {
+        let mut i = Interner::new();
+        i.helper = true;
+        let h = i.intern(b"h");
+        assert_eq!(h, Sym(PROVISIONAL));
+        assert_eq!(sym_slot(h), MAX_SYMS - 1);
+        i.helper = false;
+        let half = MAX_SYMS as u64 / 2;
+        i.shared.ids.fetch_add(half, Ordering::Relaxed);
+        let a = i.intern(b"a");
+        assert_eq!(a, Sym(half as u32));
+        assert_eq!(i.rank(a), Some((half + 1) << 32));
+        i.shared
+            .ids
+            .fetch_add(MAX_SYMS as u64 - half - 3, Ordering::Relaxed);
+        let z = i.intern(b"z");
+        assert_eq!(sym_slot(z), MAX_SYMS - 2);
+        assert_eq!(
+            (i.name(h), i.name(a), i.name(z)),
+            (&b"h"[..], &b"a"[..], &b"z"[..])
+        );
+        assert_eq!(i.len(), MAX_SYMS - 1);
     }
 
     /// Publishing a ranked name again neither counts nor moves its rank, so

@@ -169,7 +169,8 @@ error: attribute 'abd' missing
   position is in iets's own Nix code, such as the `derivationStrict` call
   and the `drvPath` selection in `«derivation-internal»`: no file you can
   open holds them, and the `while evaluating derivation` frame says what
-  they do.
+  they do. It also leaves out the call of `builtins.addErrorContext`
+  after the context it added, which says what the call was for.
 
 Source lines are read when the error is reported, so a file that changed
 since the evaluation read it shows none. A line over 200 characters is

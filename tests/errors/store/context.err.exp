@@ -11,14 +11,12 @@ error: 3 is over 2
   │      at <storelib>/lib.nix:4:81
   │      defined at <storelib>/lib.nix:2:11
   ├ 2  while checking <storelib>/lib.nix
-  ├ 3  while calling the '__addErrorContext' builtin
-  │      at <storelib>/lib.nix:4:16
-  ├ 4  while calling 'checkIn'
+  ├ 3  while calling 'checkIn'
   │      at ./errors/store/context.nix:1:1
   │      defined at <storelib>/lib.nix:4:13
   │      1 │ (import <storelib/lib.nix>).checkIn 3
   │        │ ^
-  └ 5  while evaluating 'errors/store/context.nix'
+  └ 4  while evaluating 'errors/store/context.nix'
 
   sources
     <storelib>  evaluated as /store/5nkhmqz763hkvibmrjbwfapcvva1zmcx-source

@@ -649,6 +649,11 @@ fn kept(e: &Error, all: bool, own: impl Fn(Pos) -> bool) -> Vec<&Frame> {
         let ps = positions(f);
         ps.iter().any(|p| !p.is_none()) && ps.iter().all(|&p| p.is_none() || own(p))
     };
+    // the context `builtins.addErrorContext` added, just inside its call
+    let context_before = |i: usize| {
+        let before = i.checked_sub(1).and_then(|j| t.get(j));
+        matches!(before, Some(Frame::Text { pos, .. }) if pos.is_none())
+    };
     let keep = |(i, f): &(usize, &Frame)| match f {
         // a lazy value only with `--show-trace`, and not one at the error's
         // position or at that of the frame of another kind next to it
@@ -660,6 +665,9 @@ fn kept(e: &Error, all: bool, own: impl Fn(Pos) -> bool) -> Vec<&Frame> {
         _ if !all && own_only(f) => false,
         // the builtin that raised the error, where the error says it is
         Frame::Builtin { site, .. } if *i == 0 && *site == e.pos => false,
+        // the call of `builtins.addErrorContext` after the context it added,
+        // which says what the call was for, unless `--show-trace`
+        Frame::Builtin { name, .. } if !all && *name == "__addErrorContext" => !context_before(*i),
         // iets's own lazy import, which no file calls
         Frame::Builtin { name, site } => !(*name == "importRaw" && site.is_none()),
         _ => true,

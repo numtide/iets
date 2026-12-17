@@ -8,7 +8,7 @@ use std::process;
 use std::ptr;
 use std::str::from_utf8;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::runtime::heap::Heap;
 use crate::session::Session;
@@ -66,7 +66,9 @@ struct Inner {
     ranks: *mut AtomicU64,
     next: AtomicU32,
     next_provisional: AtomicU32,
-    published: AtomicU32,
+    /// Provisional ids ranked so far. Each increment ranks one that had no
+    /// rank, under the lock whoever calls, so it stays below `MAX_SYMS`.
+    published: Mutex<u32>,
     /// The session memory the names live in: a `Sym`'s name outlives this
     /// table and lives as long as the session's values.
     heap: Arc<Heap>,
@@ -191,7 +193,7 @@ impl Interner {
                 ranks: per_sym(),
                 next: AtomicU32::new(0),
                 next_provisional: AtomicU32::new(PROVISIONAL),
-                published: AtomicU32::new(0),
+                published: Mutex::new(0),
                 heap,
             }),
             cache: empty_cache(),
@@ -334,18 +336,18 @@ impl Interner {
     /// Ranks provisional `s` here, unless it already has a rank. Only the
     /// demand path publishes.
     pub(crate) fn publish(&self, s: Sym) {
-        if s.0 < PROVISIONAL {
+        if self.rank(s).is_some() {
             return;
         }
-        let ids = self.shared.next.load(Ordering::Relaxed) as u64;
-        let n = self.shared.published.fetch_add(1, Ordering::Relaxed) as u64;
+        let mut n = self.shared.published.lock().unwrap();
         // SAFETY: as in `rank`.
-        let _ = unsafe { &*self.shared.ranks.add(s.0 as usize) }.compare_exchange(
-            0,
-            (ids << 32) | (n + 1),
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
+        let rank = unsafe { &*self.shared.ranks.add(s.0 as usize) };
+        if rank.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        *n += 1;
+        let ids = self.shared.next.load(Ordering::Relaxed) as u64;
+        rank.store((ids << 32) | *n as u64, Ordering::Release);
     }
 
     /// A lookup that does not intern: a name no source mentioned has no
@@ -448,6 +450,27 @@ mod tests {
         assert_eq!(i.name(e), b"");
         assert_eq!(i.intern(b""), e);
         assert_eq!(i.len(), 1);
+    }
+
+    /// Publishing a ranked name again neither counts nor moves its rank, so
+    /// the count stays below the number of names.
+    #[test]
+    fn publishing_a_ranked_name_again_counts_nothing() {
+        let mut i = Interner::new();
+        i.helper = true;
+        let a = i.intern(b"a");
+        let b = i.intern(b"b");
+        i.helper = false;
+        i.publish(a);
+        let rank = i.rank(a);
+        for _ in 0..3 {
+            i.publish(a);
+        }
+        assert_eq!(*i.shared.published.lock().unwrap(), 1);
+        i.publish(b);
+        assert_eq!(*i.shared.published.lock().unwrap(), 2);
+        assert_eq!(i.rank(a), rank);
+        assert!(i.rank(a) < i.rank(b));
     }
 
     #[test]

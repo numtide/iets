@@ -160,6 +160,11 @@ impl<'a> Cx<'a> {
         };
         let marked = text(line);
         let col = (start - starts[line]) as usize;
+        // a file saved again with no newline at its end keeps its line
+        // table, and its line may now end before the mark
+        if col > marked.len() {
+            return None;
+        }
         let to = (end.saturating_sub(starts[line]) as usize).clamp(col, marked.len());
         let chars = |b: &[u8]| String::from_utf8_lossy(b).chars().count();
         let mut mark = (line - first, chars(&marked[..col]), chars(&marked[col..to]));

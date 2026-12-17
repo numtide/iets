@@ -5,6 +5,7 @@ use super::{ErrorKind, EvalConfig, Evaluator, Frame, Pos};
 use hegel::generators as gs;
 use rstest::rstest;
 
+use crate::api::report_of;
 use crate::api::value::Eval;
 use crate::compile::Compiler;
 use crate::lint::{Config, Level};
@@ -1114,4 +1115,25 @@ fn read_through_a_flat_local_copy_obeys_the_lint_level() {
         "{}",
         err.msg
     );
+}
+
+/// A file saved again before the report reads it: with no newline at its
+/// end, its line table still matches while its line is shorter than the
+/// error's column. The report shows no source lines, as for any changed
+/// file, where it used to panic.
+#[test]
+fn a_file_shortened_before_the_report_shows_no_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.nix");
+    fs::write(&file, "let a = 1; in a.b").unwrap();
+    let mut ev = Evaluator::new();
+    let e = ev
+        .eval_string("import ./x.nix", &sys::path_to_internal(dir.path()))
+        .unwrap_err();
+    fs::write(&file, "1").unwrap();
+    let r = report_of(&ev, &e);
+    assert!(r.excerpt.is_none());
+    // no frame shows the file's new text either
+    let shown = (r.trace.iter()).filter_map(|t| t.excerpt.as_ref());
+    assert!(shown.flat_map(|x| &x.lines).all(|l| l != "1"));
 }

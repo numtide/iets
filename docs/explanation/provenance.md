@@ -78,9 +78,10 @@ error's text, a position in a tree in the store that a search path entry
 `PATH`: `<nixpkgs>/lib/modules.nix:1285:9`. Everywhere else, such as the
 `pos` field of `eval-jobs --provenance`, it keeps the store path. A local
 tree or file named by a search path entry keeps its own path, which is
-already one you can open. A locked input's name wins over a search path
-entry for the same tree. The build log keeps the store path, because
-neither name is a path.
+already one you can open, and so does a tree whose prefix another entry
+has too: `<lib>` would not say which of them it meant. A locked input's
+name wins over a search path entry for the same tree. The build log keeps
+the store path, because neither name is a path.
 
 An evaluation error says which tree each such name stands for in its
 `sources` lines, with the reference a fetched tree came from

@@ -201,14 +201,14 @@ error or a frame next to it is at that position.
 
 A position names the file you would edit: the local file a store copy
 stands for, `NAME/PATH` in a locked input, `<PREFIX>/PATH` in a tree in
-the store that a search path entry names, and any other file by its own
-path (`docs/explanation/provenance.md`). When that is not
-the path the evaluator read, a `sources` section ends the text with one
-line for each such tree: its name, the reference it was fetched from, the
-tree the evaluator read, and `held in the input store` when its files are
-in iets's input store rather than in `/nix/store`. A frame's message that
-names a file in one of these trees by the path the evaluator read names
-it as the positions do, as in
+the store that a search path entry names with a prefix no other entry
+has, and any other file by its own path (`docs/explanation/provenance.md`).
+When that is not the path the evaluator read, a `sources` section ends
+the text with one line for each such tree: its name, the reference it was
+fetched from, the tree the evaluator read, and `held in the input store`
+when its files are in iets's input store rather than in `/nix/store`. A
+frame's message that names a file in one of these trees by the path the
+evaluator read names it as the positions do, as in
 `` while evaluating definitions from `<nixpkgs>/nixos/modules/tasks/filesystems/zfs.nix' ``.
 The error's own message keeps its text. With `--show-trace`, the error's
 position and each frame's `at` position are followed by `evaluated as

@@ -30,6 +30,28 @@ struct Entry {
     local: Vec<u8>,
 }
 
+/// The trees in the store that search path entries `PREFIX=PATH` name, as
+/// `<PREFIX>`, for a prefix no other entry has: `<lib>` for two trees
+/// would name neither, as a lookup through it finds the first.
+fn search_labels(search: &[(Vec<u8>, Vec<u8>)]) -> Vec<Entry> {
+    let once = |prefix: &[u8]| search.iter().filter(|(p, _)| p == prefix).count() == 1;
+    let mut out = Vec::new();
+    for (prefix, path) in search {
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        let in_store = split_store_path(path).is_some_and(|(b, _)| !b.is_empty());
+        if !prefix.is_empty() && in_store && once(prefix) {
+            let mut label = b"<".to_vec();
+            label.extend_from_slice(prefix);
+            label.push(b'>');
+            out.push(Entry {
+                prefix: path.to_vec(),
+                local: label,
+            });
+        }
+    }
+    out
+}
+
 /// Store-path prefix to local directory, longest match first.
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {
@@ -163,18 +185,7 @@ impl SourceMap {
                 local: name.into_bytes(),
             });
         }
-        for (prefix, path) in ev.search_path() {
-            let path = path.strip_suffix(b"/").unwrap_or(path);
-            if !prefix.is_empty() && split_store_path(path).is_some_and(|(b, _)| !b.is_empty()) {
-                let mut label = b"<".to_vec();
-                label.extend_from_slice(prefix);
-                label.push(b'>');
-                m.search.push(Entry {
-                    prefix: path.to_vec(),
-                    local: label,
-                });
-            }
-        }
+        m.search = search_labels(ev.search_path());
         m
     }
 
@@ -606,5 +617,19 @@ mod tests {
                 .unwrap()
                 .ends_with("defined at nixpkgs/pkgs/stdenv/generic/make-derivation.nix:651:11")
         );
+    }
+
+    #[test]
+    fn a_search_prefix_two_entries_share_labels_neither() {
+        let entry = |p: &str, t: &str| (p.as_bytes().to_vec(), t.as_bytes().to_vec());
+        let labels = search_labels(&[
+            entry("lib", "/nix/store/aaaa-a"),
+            entry("nixpkgs", "/nix/store/bbbb-b/"),
+            entry("lib", "/nix/store/cccc-c"),
+        ]);
+        let got: Vec<(&[u8], &[u8])> = (labels.iter())
+            .map(|e| (&e.prefix[..], &e.local[..]))
+            .collect();
+        assert_eq!(got, [(&b"/nix/store/bbbb-b"[..], &b"<nixpkgs>"[..])]);
     }
 }

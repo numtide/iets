@@ -54,6 +54,8 @@ rawzip = "0.5.2"
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "lzip"] }
 bzip2 = "0.6"
 brotli-decompressor = "6"
+# The columns a character of source takes under an error's mark (src/log.rs).
+unicode-width = "0.1"
 
 # WASI preview 1 has no sockets or threads, and mimalloc has no use without them.
 [target.'cfg(not(target_os = "wasi"))'.dependencies]

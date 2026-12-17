@@ -15,9 +15,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{self, SystemTime};
-use std::{env, mem};
+use std::{env, iter, mem};
 
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthChar;
 
 use crate::cli::help;
 use crate::display::{Display, Size, Term, Tty, visible_width};
@@ -712,11 +713,18 @@ impl Excerpt {
                 let _ = write!(s, " {l}");
             }
             if i == at {
-                // a tab stays a tab, so the mark lines up under it
-                let pad: String = (l.chars().take(col))
-                    .map(|c| if c == '\t' { '\t' } else { ' ' })
-                    .collect();
-                let mark = p.on(Paint::ERROR, &"^".repeat(len.max(1)));
+                // a tab stays a tab, so the mark lines up under it; a wide
+                // character takes two columns and a combining one none
+                let mut chars = l.chars();
+                let mut pad = String::new();
+                for c in chars.by_ref().take(col) {
+                    match c {
+                        '\t' => pad.push('\t'),
+                        c => pad.extend(iter::repeat_n(' ', c.width().unwrap_or(0))),
+                    }
+                }
+                let cols: usize = chars.take(len).map(|c| c.width().unwrap_or(1)).sum();
+                let mark = p.on(Paint::ERROR, &"^".repeat(cols.max(1)));
                 let gutter = p.on(Paint::FAINT, &format!("{:width$} │", ""));
                 let _ = write!(s, "\n{lead}{gutter} {pad}{mark}");
                 if let Some(a) = after {
@@ -1430,7 +1438,9 @@ pub fn strip_escapes(s: &[u8]) -> Vec<u8> {
 pub fn filter_ansi(s: &str, filter_all: bool) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut col = 0usize;
+    // the column the line being written has reached, counted up to
+    // `counted` in `out`: the rest is counted only when a tab comes
+    let (mut col, mut counted) = (0usize, 0usize);
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -1444,13 +1454,11 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
             }
             b'\t' => {
                 i += 1;
-                loop {
-                    col += 1;
-                    out.push(' ');
-                    if col.is_multiple_of(8) {
-                        break;
-                    }
-                }
+                col += columns(&out[counted..]);
+                let pad = 8 - col % 8;
+                out.extend(iter::repeat_n(' ', pad));
+                col += pad;
+                counted = out.len();
             }
             b'\r' | 0x07 => i += 1,
             _ => {
@@ -1459,16 +1467,35 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
                     i += 1;
                 }
                 let chunk = String::from_utf8_lossy(&b[start..i]);
-                // a tab stop is counted from the start of its own line
-                col = match chunk.rfind('\n') {
-                    Some(n) => chunk[n + 1..].chars().count(),
-                    None => col + chunk.chars().count(),
-                };
+                if let Some(n) = chunk.rfind('\n') {
+                    col = 0;
+                    counted = out.len() + n + 1;
+                }
                 out.push_str(&chunk);
             }
         }
     }
     out
+}
+
+/// The columns `s` takes on a terminal, as Nix's `widechar_wcwidth`
+/// counts them: two for a wide character, none for a combining one or a
+/// colour code.
+fn columns(s: &str) -> usize {
+    let mut n = 0;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            n += c.width().unwrap_or(0);
+        } else if chars.next() == Some('[') {
+            for t in chars.by_ref() {
+                if ('@'..='~').contains(&t) {
+                    break;
+                }
+            }
+        }
+    }
+    n
 }
 
 #[cfg(test)]
@@ -1897,6 +1924,34 @@ mod tests {
         assert_eq!(
             build_report(None, "status 3: Cannot build", 100).code,
             "build-failed"
+        );
+    }
+
+    #[test]
+    fn a_mark_counts_the_columns_a_character_takes() {
+        // a tab, two wide emoji, an `e` with a combining accent, a space
+        let line = "\t🚀🚀e\u{301} x";
+        let marked = |col, len| {
+            let x = Excerpt {
+                first_line: 1,
+                lines: vec![line.to_string()],
+                mark: (0, col, len),
+            };
+            let mut s = String::new();
+            x.write(&mut s, "", 1, None, Paint(false));
+            s.lines().last().unwrap().to_string()
+        };
+        assert_eq!(marked(6, 1), "  │ \t      ^");
+        assert_eq!(marked(1, 2), "  │ \t^^^^");
+    }
+
+    #[test]
+    fn a_tab_stop_counts_the_columns_before_it() {
+        // a wide character takes two columns, a colour code none
+        assert_eq!(filter_ansi("日\ta\tb", true), "日      a       b");
+        assert_eq!(
+            filter_ansi("x\n\x1b[1m日\x1b[0m\ty", false),
+            "x\n\x1b[1m日\x1b[0m      y"
         );
     }
 }

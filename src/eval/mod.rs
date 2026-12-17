@@ -11,6 +11,7 @@ mod tests;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::ptr;
 use std::str::from_utf8;
@@ -2822,17 +2823,23 @@ impl Evaluator {
                 cond,
                 then,
                 else_,
-                pos
+                ..
             } = ir
         );
-        let c = self.eval_bool(env, cond, *pos, "while evaluating a branch condition")?;
+        let c = self.eval_bool(env, cond, ir, false, "while evaluating a branch condition")?;
         self.eval(env, if c { then } else { else_ })
     }
 
     #[inline(never)]
     fn eval_k_assert(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::Assert { cond, body, pos } = ir);
-        if !self.eval_bool(env, cond, *pos, "in the condition of the assert statement")? {
+        if !self.eval_bool(
+            env,
+            cond,
+            ir,
+            false,
+            "in the condition of the assert statement",
+        )? {
             let e = Error::boxed(ErrorKind::Assert, "assertion failed", *pos);
             let env = HeapEnv(env);
             return Err(e.with_detail(Detail::Assert { env, cond }));
@@ -2842,8 +2849,8 @@ impl Evaluator {
 
     #[inline(never)]
     fn eval_k_not(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::Not(e, pos) = ir);
-        let b = self.eval_bool(env, e, *pos, "in the argument of the not operator")?;
+        node!(Ir::Not(e, _) = ir);
+        let b = self.eval_bool(env, e, ir, false, "in the argument of the not operator")?;
         Ok(Word::from_bool(!b))
     }
 
@@ -2889,46 +2896,37 @@ impl Evaluator {
 
     #[inline(never)]
     fn eval_k_and(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::And(l, r, pos) = ir);
-        if !self.eval_bool(env, l, *pos, "in the left operand of the AND (&&) operator")? {
+        node!(Ir::And(l, r, _) = ir);
+        let ctx = "in the left operand of the AND (&&) operator";
+        if !self.eval_bool(env, l, ir, false, ctx)? {
             return Ok(Word::FALSE);
         }
-        let b = self.eval_bool(
-            env,
-            r,
-            *pos,
-            "in the right operand of the AND (&&) operator",
-        )?;
+        let ctx = "in the right operand of the AND (&&) operator";
+        let b = self.eval_bool(env, r, ir, true, ctx)?;
         Ok(Word::from_bool(b))
     }
 
     #[inline(never)]
     fn eval_k_or(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::Or(l, r, pos) = ir);
-        if self.eval_bool(env, l, *pos, "in the left operand of the OR (||) operator")? {
+        node!(Ir::Or(l, r, _) = ir);
+        let ctx = "in the left operand of the OR (||) operator";
+        if self.eval_bool(env, l, ir, false, ctx)? {
             return Ok(Word::TRUE);
         }
-        let b = self.eval_bool(env, r, *pos, "in the right operand of the OR (||) operator")?;
+        let ctx = "in the right operand of the OR (||) operator";
+        let b = self.eval_bool(env, r, ir, true, ctx)?;
         Ok(Word::from_bool(b))
     }
 
     #[inline(never)]
     fn eval_k_impl(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::Impl(l, r, pos) = ir);
-        if !self.eval_bool(
-            env,
-            l,
-            *pos,
-            "in the left operand of the IMPL (->) operator",
-        )? {
+        node!(Ir::Impl(l, r, _) = ir);
+        let ctx = "in the left operand of the IMPL (->) operator";
+        if !self.eval_bool(env, l, ir, false, ctx)? {
             return Ok(Word::TRUE);
         }
-        let b = self.eval_bool(
-            env,
-            r,
-            *pos,
-            "in the right operand of the IMPL (->) operator",
-        )?;
+        let ctx = "in the right operand of the IMPL (->) operator";
+        let b = self.eval_bool(env, r, ir, true, ctx)?;
         Ok(Word::from_bool(b))
     }
 
@@ -3001,20 +2999,51 @@ impl Evaluator {
         self.arith(a, b, ArithOp::Div, *pos)
     }
 
+    /// What `ir` gives, the condition or an operand of `node` (its right
+    /// one when `right`), as a Boolean.
     #[inline]
     fn eval_bool(
         &mut self,
         env: &'static EnvObj,
         ir: IrRef,
-        pos: Pos,
+        node: IrRef,
+        right: bool,
         ctx: &str,
     ) -> EvalResult<bool> {
         let v = self.eval_fast(env, ir)?;
         match v {
             Word::TRUE => Ok(true),
             Word::FALSE => Ok(false),
-            _ => self.type_error("a Boolean", v, pos, ctx),
+            _ => Err(self.not_a_bool(env, node, right, v, ctx)),
         }
+    }
+
+    /// The error of the condition or operand of `node` that gave `v`, not a
+    /// Boolean: at the operand, with a note on the variable or selection it
+    /// names. Out of line, and finding the operand and the position in
+    /// `node`, so a check that passes keeps no more alive than it did.
+    #[cold]
+    #[inline(never)]
+    fn not_a_bool(
+        &self,
+        env: &'static EnvObj,
+        node: IrRef,
+        right: bool,
+        v: Word,
+        ctx: &str,
+    ) -> Box<Error> {
+        let (ir, pos) = match node {
+            Ir::If { cond, pos, .. } | Ir::Assert { cond, pos, .. } | Ir::Not(cond, pos) => {
+                (*cond, *pos)
+            }
+            Ir::And(l, r, pos) | Ir::Or(l, r, pos) | Ir::Impl(l, r, pos) => {
+                (if right { *r } else { *l }, *pos)
+            }
+            _ => unreachable!("only a condition or a Boolean operator wants a Boolean"),
+        };
+        let at = operand_pos(ir, pos);
+        let Err(e) = self.type_error::<Infallible>("a Boolean", v, at, ctx);
+        e.with_detail(operand(env, ir, &[]))
     }
 
     fn eval_with_var(

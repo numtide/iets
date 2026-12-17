@@ -139,6 +139,9 @@ error: attribute 'abd' missing
   - A failed `assert` whose condition compares two values (`==`, `!=`,
     `<`, `<=`, `>`, `>=`) gives a note on each side.
   - Selecting from a value that is not a set gives a note on that value.
+  - A condition of `if` or `assert`, or an operand of `!`, `&&`, `||` or
+    `->`, that is not a Boolean gives a note on that value, and the mark
+    sits under it.
   - A `+` of strings with an operand that is not a string gives a note on
     its first operand, which made it a join of strings, and on that
     operand; an interpolation, on that operand alone. An operand that is

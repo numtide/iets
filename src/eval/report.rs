@@ -207,7 +207,8 @@ impl Evaluator {
     /// and `rewrite` maps a message from the trace as the caller mapped
     /// `msg`. A `rich` report is for the terminal it runs in: it reads the
     /// files it names, for their source lines, and names a file below the
-    /// working directory as `./rest`.
+    /// working directory as `./rest`. One that is not, eval-jobs', names a
+    /// position as `describe_pos` does.
     pub fn explain(
         &self,
         e: &Error,
@@ -218,8 +219,11 @@ impl Evaluator {
     ) -> log::Report {
         let at = |p: Pos| (!p.is_none()).then(|| at(p));
         // a position by the path the evaluator read, when the text names
-        // the file by another one
+        // the file by another one, which only a rich report does
         let evaluated = |p: Pos| {
+            if !rich {
+                return None;
+            }
             let shown = at(p)?;
             let read = self.describe_pos(p);
             (read != shown).then_some((shown, read))

@@ -25,7 +25,7 @@ use crate::env::Env;
 use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, Frame, Pos, search_path};
 use crate::flake::{eval_flake_value, parse_flake_ref, select_output};
 use crate::lint::{self, Level, Scope};
-use crate::provenance::{describe_pos, rewrite_msg};
+use crate::provenance::{report_pos, rewrite_msg};
 use crate::runtime::Word;
 use crate::session::Session;
 use crate::store::path::{StorePath, store_dir};
@@ -226,7 +226,7 @@ pub fn flake_ref(f: &str, cwd: &[u8]) -> error::Result<flake::FlakeRef> {
 /// the store paths inside the messages name the local file the source was
 /// copied from, when one is known (docs/explanation/provenance.md).
 pub fn report_of(ev: &Evaluator, e: &Error) -> log::Report {
-    let at = |pos: Pos| describe_pos(ev, pos).unwrap_or_else(|| ev.describe_pos(pos));
+    let at = |pos: Pos| report_pos(ev, pos).unwrap_or_else(|| ev.describe_pos(pos));
     ev.lints.flush();
     // a lint message resolves its own paths (lint::Evaluator::lint_shown_path)
     let msg = if e.kind == ErrorKind::Lint {

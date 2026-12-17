@@ -179,8 +179,9 @@ evaluating this expression` where the value's expression is, unless the
 error or a frame next to it is at that position.
 
 A position names the file you would edit: the local file a store copy
-stands for, `NAME/PATH` in a locked input, `<PREFIX>/PATH` in the tree of
-a search path entry (`docs/explanation/provenance.md`). When that is not
+stands for, `NAME/PATH` in a locked input, `<PREFIX>/PATH` in a tree in
+the store that a search path entry names, and any other file by its own
+path (`docs/explanation/provenance.md`). When that is not
 the path the evaluator read, a `sources` section ends the text with one
 line for each such tree: its name, the reference it was fetched from, the
 tree the evaluator read, and `held in the input store` when its files are

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::eval::{Evaluator, Pos};
 use crate::session::Session;
-use crate::store::path::{StorePath, drv_name, is_name_byte, store_dir};
+use crate::store::path::{StorePath, drv_name, is_name_byte, split_store_path, store_dir};
 use crate::store::source::SourceOrigin;
 
 pub fn enabled() -> bool {
@@ -39,6 +39,9 @@ pub struct SourceMap {
     /// Locked input trees by lock node name, for positions only: the name
     /// is not a path, so text rewrites never use it.
     inputs: Vec<Entry>,
+    /// Trees in the store by the search path entry `<PREFIX>` naming them,
+    /// for positions only, as `inputs`.
+    search: Vec<Entry>,
 }
 
 impl SourceMap {
@@ -95,10 +98,23 @@ impl SourceMap {
         Self::mapped(&self.entries, path)
     }
 
-    /// `<input>/<tail>` for a file inside a locked input no local
-    /// directory stands for.
+    /// `<input>/<tail>` for a file of a locked input no local directory
+    /// stands for.
     pub fn label(&self, path: &[u8]) -> Option<Vec<u8>> {
         Self::mapped(&self.inputs, path)
+    }
+
+    /// `<PREFIX>/<tail>` for a file of a tree in the store a search path
+    /// entry names. A search path entry names a tree, so its own path gets
+    /// no label.
+    pub fn search_label(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let e = self.search.iter().find(|e| {
+            path.strip_prefix(&e.prefix[..])
+                .is_some_and(|rest| rest.starts_with(b"/"))
+        })?;
+        let mut out = e.local.clone();
+        out.extend_from_slice(&path[e.prefix.len()..]);
+        Some(out)
     }
 
     /// Every store path this map knows, replaced by its local path. Only
@@ -136,8 +152,9 @@ impl SourceMap {
     }
 
     /// The trees this evaluation copied, plus the `source-map` setting.
-    /// A locked input is labeled with its lock node name, and the tree of a
-    /// search path entry `PREFIX=PATH` with `<PREFIX>`; the input wins.
+    /// A locked input is labeled with its lock node name, and a tree in the
+    /// store that a search path entry `PREFIX=PATH` names with `<PREFIX>`;
+    /// the input wins. A local tree or file keeps its own path.
     pub fn from_eval(ev: &Evaluator) -> SourceMap {
         let mut m = SourceMap::from_sources(&ev.known.origins());
         for (p, name) in ev.known.inputs() {
@@ -147,12 +164,13 @@ impl SourceMap {
             });
         }
         for (prefix, path) in ev.search_path() {
-            if !prefix.is_empty() && path.starts_with(b"/") {
+            let path = path.strip_suffix(b"/").unwrap_or(path);
+            if !prefix.is_empty() && split_store_path(path).is_some_and(|(b, _)| !b.is_empty()) {
                 let mut label = b"<".to_vec();
                 label.extend_from_slice(prefix);
                 label.push(b'>');
-                m.inputs.push(Entry {
-                    prefix: path.clone(),
+                m.search.push(Entry {
+                    prefix: path.to_vec(),
                     local: label,
                 });
             }
@@ -196,6 +214,18 @@ pub fn describe_pos(ev: &Evaluator, pos: Pos) -> Option<String> {
 }
 
 pub fn describe_pos_with(ev: &Evaluator, map: &SourceMap, pos: Pos) -> Option<String> {
+    describe(ev, map, pos, false)
+}
+
+/// `describe_pos`, with a tree in the store a search path entry names as
+/// `<PREFIX>`: for an evaluation error's text, whose `sources` lines say
+/// what each name stands for. Other output, such as eval-jobs' `pos` field,
+/// keeps the store path.
+pub fn report_pos(ev: &Evaluator, pos: Pos) -> Option<String> {
+    describe(ev, lazy_map(ev), pos, true)
+}
+
+fn describe(ev: &Evaluator, map: &SourceMap, pos: Pos, search: bool) -> Option<String> {
     let (f, off) = ev.file_of(pos)?;
     if is_pseudo(&f.path) {
         return None;
@@ -204,6 +234,7 @@ pub fn describe_pos_with(ev: &Evaluator, map: &SourceMap, pos: Pos) -> Option<St
     let path = if enabled() {
         map.locate(&f.path)
             .or_else(|| map.label(&f.path))
+            .or_else(|| search.then(|| map.search_label(&f.path)).flatten())
             .unwrap_or_else(|| f.path.clone())
     } else {
         f.path.clone()
@@ -530,6 +561,21 @@ mod tests {
             b"nixpkgs/pkgs/a.nix".to_vec()
         );
         assert!(m.label(b"/nix/store/cccc-source-x/a.nix").is_none());
+        // a file-type input is its own store path
+        assert_eq!(
+            m.label(b"/nix/store/cccc-source").unwrap(),
+            b"nixpkgs".to_vec()
+        );
+        // a search path entry names a tree, never a file
+        m.search.push(Entry {
+            prefix: b"/nix/store/dddd-source".to_vec(),
+            local: b"<lib>".to_vec(),
+        });
+        assert_eq!(
+            m.search_label(b"/nix/store/dddd-source/a.nix").unwrap(),
+            b"<lib>/a.nix".to_vec()
+        );
+        assert!(m.search_label(b"/nix/store/dddd-source").is_none());
         assert_eq!(
             m.rewrite(b"/nix/store/cccc-source/a.nix"),
             b"/nix/store/cccc-source/a.nix".to_vec()

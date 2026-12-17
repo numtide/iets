@@ -116,6 +116,36 @@ fn eval_jobs_reports_each_derivation_definition(
     }
 }
 
+/// `<PREFIX>` names a tree in the store a search path entry names only in an
+/// error's text: a job that succeeds keeps the store path in its `pos`.
+#[cfg(unix)]
+#[rstest]
+fn eval_jobs_pos_keeps_the_store_path_of_a_search_path_tree(bin: Iets) {
+    let d = tempdir().unwrap();
+    let store = d.path().canonicalize().unwrap().join("store");
+    let tree = store.join("5nkhmqz763hkvibmrjbwfapcvva1zmcx-source");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(
+        tree.join("lib.nix"),
+        "derivation { name = \"x\"; system = \"x\"; builder = \"/bin/sh\"; }\n",
+    )
+    .unwrap();
+    fs::write(d.path().join("jobs.nix"), "{ x = import <lib/lib.nix>; }").unwrap();
+    let o = bin
+        .cmd()
+        .current_dir(d.path())
+        .env("NIX_STORE_DIR", &store)
+        .args(["eval-jobs", "--quiet", "--no-tracing-cache", "--impure"])
+        .args(["--no-instantiate", "--provenance", "-I"])
+        .arg(format!("lib={}", tree.display()))
+        .arg("jobs.nix")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let row: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(row["pos"], format!("{}/lib.nix:1:14", tree.display()));
+}
+
 #[rstest]
 fn help_and_version_go_to_stdout(bin: Iets) {
     for args in [

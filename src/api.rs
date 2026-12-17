@@ -316,7 +316,7 @@ pub fn evaluate_with(
 ) -> Result<Word, Box<Error>> {
     input_and_args(ev, &a, loaded)
         .and_then(|(root, args)| select(ev, root, a.attr.as_deref(), args, !a.args.is_empty()))
-        .map_err(|e| entered(e, &a))
+        .map_err(|e| entered(e, a.input.as_ref(), a.attr.as_deref()))
 }
 
 /// Visit each selected value in order, applying explicit auto arguments to
@@ -326,47 +326,53 @@ pub fn evaluate_each(
     a: &EvalArgs,
     mut each: impl FnMut(&mut Evaluator, Word) -> Result<(), Box<Error>>,
 ) -> Result<(), Box<Error>> {
-    let mut all = || {
-        let (root, args) = input_and_args(ev, a, &mut Loaded::default())?;
-        let mut emit = |path: &str| {
-            let v = installable::find_along_attr_path(ev, root, path, args)?;
-            let v = if a.args.is_empty() {
-                v
-            } else {
-                ev.auto_call(v, args)?
-            };
-            each(ev, v)
+    let input = a.input.as_ref();
+    let (root, args) = input_and_args(ev, a, &mut Loaded::default())
+        .map_err(|e| entered(e, input, a.attr.as_deref()))?;
+    let mut emit = |path: &str| {
+        let v = installable::find_along_attr_path(ev, root, path, args)?;
+        let v = if a.args.is_empty() {
+            v
+        } else {
+            ev.auto_call(v, args)?
         };
-        if a.attrs.is_empty() {
-            return emit(a.attr.as_deref().unwrap_or(""));
-        }
-        for attr in &a.attrs {
-            emit(attr)?;
-        }
-        Ok(())
+        each(ev, v)
     };
-    all().map_err(|e| entered(e, a))
+    if a.attrs.is_empty() {
+        let attr = a.attr.as_deref();
+        return emit(attr.unwrap_or("")).map_err(|e| entered(e, input, attr));
+    }
+    // the error names the `-A` it came from, not the last one
+    for attr in &a.attrs {
+        emit(attr).map_err(|e| entered(e, input, Some(attr)))?;
+    }
+    Ok(())
 }
 
 /// What a command evaluates, as its activity and the last frame of its
 /// error name it: `'FILE'` or `the expression`, then ` -A ATTR`.
 pub fn describe_input(a: &EvalArgs) -> String {
-    let what = match &a.input {
+    describe(a.input.as_ref(), a.attr.as_deref())
+}
+
+fn describe(input: Option<&Input>, attr: Option<&str>) -> String {
+    let what = match input {
         Some(Input::Flake(f) | Input::File(f)) => format!("'{f}'"),
         Some(Input::Expr(_)) => "the expression".into(),
         None => String::new(),
     };
-    match &a.attr {
+    match attr {
         Some(p) => format!("{what} -A {p}"),
         None => what,
     }
 }
 
-/// `e` with the command's input as its outermost frame.
+/// `e` with the command's input, and the `-A` of it that was being
+/// evaluated, as its outermost frame.
 #[cold]
-fn entered(mut e: Box<Error>, a: &EvalArgs) -> Box<Error> {
-    if a.input.is_some() {
-        let what = describe_input(a).into_boxed_str();
+pub fn entered(mut e: Box<Error>, input: Option<&Input>, attr: Option<&str>) -> Box<Error> {
+    if input.is_some() {
+        let what = describe(input, attr).into_boxed_str();
         e.push(Frame::Entry { what });
     }
     e

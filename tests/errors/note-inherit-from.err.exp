@@ -1,0 +1,11 @@
+error: expected a set but found an integer: 1
+
+  at ./errors/note-inherit-from.nix:1:54
+     1 │ let s = { inherit (t) port; }; t = { port = 1; }; in s.port.x
+       │                                                      ^
+  note: 's.port' is an integer: 1, defined at ./errors/note-inherit-from.nix:1:23
+
+  trace, from the error out to the command
+  ┌ 1  while selecting an attribute
+  │      at ./errors/note-inherit-from.nix:1:54
+  └ 2  while evaluating 'errors/note-inherit-from.nix'

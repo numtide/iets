@@ -156,6 +156,54 @@ fn eval_jobs_pos_keeps_the_store_path_of_a_search_path_tree(bin: Iets) {
     assert_eq!(row["pos"], format!("{}/lib.nix:1:14", tree.display()));
 }
 
+/// A failing job's `error` keeps whole paths, since Hydra shows it away from
+/// this directory, and has no source lines and no notes: the excerpt under
+/// `abd` and the note on `cfg.port` that `iets eval` prints are not in it.
+#[rstest]
+fn eval_jobs_error_keeps_whole_paths_and_no_source_lines(bin: Iets) {
+    let d = tempdir().unwrap();
+    let file = d.path().join("jobs.nix");
+    fs::write(
+        &file,
+        concat!(
+            "let cfg = { port = \"80\"; }; in\n",
+            "{\n",
+            "  a = { abc = 1; }.abd;\n",
+            "  b = derivation { name = \"b\"; system = \"x\"; builder = \"/bin/sh\"; open = cfg.port + 1; };\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let o = bin
+        .cmd()
+        .args(["eval-jobs", "--quiet", "--no-tracing-cache", "--impure"])
+        .args(["--no-instantiate", "--workers", "1"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let mut rows: Vec<serde_json::Value> = stdout(&o)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows.sort_by(|a, b| a["attr"].as_str().cmp(&b["attr"].as_str()));
+    let p = String::from_utf8(path_to_internal(&file)).unwrap();
+    assert_eq!(
+        rows[0]["error"],
+        format!("error: attribute 'abd' missing\n  at {p}:3:7\n  did you mean 'abc'?")
+    );
+    assert_eq!(
+        rows[1]["error"],
+        format!(
+            "error: cannot coerce an integer to a string: 1\n  at {p}:4:74\n\n  \
+             trace, from the error out to the command\n  \
+             ┌ 1  while evaluating a path segment\n  │      at {p}:4:74\n  \
+             ├ 2  while evaluating attribute 'open' of derivation 'b'\n  │      at {p}:4:67\n  \
+             └ 3  while evaluating derivation 'b'\n         at {p}:4:20"
+        )
+    );
+}
+
 #[rstest]
 fn help_and_version_go_to_stdout(bin: Iets) {
     for args in [

@@ -31,8 +31,9 @@ struct Entry {
 }
 
 /// The trees in the store that search path entries `PREFIX=PATH` name, as
-/// `<PREFIX>`, for a prefix no other entry has: `<lib>` for two trees
-/// would name neither, as a lookup through it finds the first.
+/// `<PREFIX>`, for a prefix no other entry has: a lookup through `<lib>`
+/// tries each entry with that prefix in turn, so the label would not say
+/// which of their trees a file is in.
 fn search_labels(search: &[(Vec<u8>, Vec<u8>)]) -> Vec<Entry> {
     let once = |prefix: &[u8]| search.iter().filter(|(p, _)| p == prefix).count() == 1;
     let mut out = Vec::new();

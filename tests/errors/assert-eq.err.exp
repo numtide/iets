@@ -5,7 +5,3 @@ error: assertion failed
        │                             ^^^^^^
   note: 'a' is 1
   note: 'b' is 2
-
-  trace, innermost first
-   1 while calling the 'importRaw' builtin
-   2 while evaluating 'errors/assert-eq.nix'

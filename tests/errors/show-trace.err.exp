@@ -7,56 +7,53 @@ error: bottom
      3 │   f1 = n: go n;
 
   trace, innermost first
-   1 while calling the 'throw' builtin
-       at /errlib/deep.nix:2:26
-   2 while calling 'go'
+   1 while calling 'go'
        at /errlib/deep.nix:2:52
        defined at /errlib/deep.nix:2:8
-   3 while evaluating the attribute 'v'
+   2 while evaluating the attribute 'v'
        at /errlib/deep.nix:2:48
      (previous 2 frames repeated 29 more times)
-   4 while calling 'go'
+   3 while calling 'go'
        at /errlib/deep.nix:3:11
        defined at /errlib/deep.nix:2:8
-   5 while calling 'f1'
+   4 while calling 'f1'
        at /errlib/deep.nix:4:11
        defined at /errlib/deep.nix:3:8
      4 │   f2 = n: f1 n;
        │           ^
-   6 while calling 'f2'
+   5 while calling 'f2'
        at /errlib/deep.nix:5:11
        defined at /errlib/deep.nix:4:8
      5 │   f3 = n: f2 n;
        │           ^
-   7 while calling 'f3'
+   6 while calling 'f3'
        at /errlib/deep.nix:6:11
        defined at /errlib/deep.nix:5:8
      6 │   f4 = n: f3 n;
        │           ^
-   8 while calling 'f4'
+   7 while calling 'f4'
        at /errlib/deep.nix:7:11
        defined at /errlib/deep.nix:6:8
      7 │   f5 = n: f4 n;
        │           ^
-   9 while calling 'f5'
+   8 while calling 'f5'
        at /errlib/deep.nix:8:11
        defined at /errlib/deep.nix:7:8
      8 │   f6 = n: f5 n;
        │           ^
-  10 while calling 'f6'
+   9 while calling 'f6'
        at /errlib/deep.nix:9:11
        defined at /errlib/deep.nix:8:8
      9 │   f7 = n: f6 n;
        │           ^
-  11 while calling 'f7'
+  10 while calling 'f7'
        at /errlib/deep.nix:10:11
        defined at /errlib/deep.nix:9:8
     10 │   f8 = n: f7 n;
        │           ^
-  12 while calling 'f8'
+  11 while calling 'f8'
        at ./errors/show-trace.nix:1:2
        defined at /errlib/deep.nix:10:8
      1 │ (import <errlib/deep.nix>) 30
        │  ^
-  13 while calling the 'importRaw' builtin
-  14 while evaluating 'errors/show-trace.nix'
+  12 while evaluating 'errors/show-trace.nix'

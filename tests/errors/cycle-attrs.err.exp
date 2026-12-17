@@ -12,5 +12,4 @@ error: infinite recursion encountered
      (the 2 frames above form the cycle)
    3 while evaluating the attribute 'x.v'
        at ./errors/cycle-attrs.nix:1:24
-   4 while calling the 'importRaw' builtin
-   5 while evaluating 'errors/cycle-attrs.nix'
+   4 while evaluating 'errors/cycle-attrs.nix'

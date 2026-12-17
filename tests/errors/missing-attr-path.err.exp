@@ -3,7 +3,3 @@ error: attribute 'opensshh' missing
   at ./errors/missing-attr-path.nix:1:51
      1 │ let cfg = { services.openssh.enable = true; }; in cfg.services.opensshh.enable
        │                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ did you mean 'openssh'?
-
-  trace, innermost first
-   1 while calling the 'importRaw' builtin
-   2 while evaluating 'errors/missing-attr-path.nix'

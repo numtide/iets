@@ -11,5 +11,4 @@ error: cannot add a string to an integer
        at ./errors/lazy.nix:1:39
    3 while evaluating the attribute 'open'
        at ./errors/lazy.nix:1:62
-   4 while calling the 'importRaw' builtin
-   5 while evaluating 'errors/lazy.nix'
+   4 while evaluating 'errors/lazy.nix'

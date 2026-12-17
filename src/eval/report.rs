@@ -609,7 +609,9 @@ fn cwd() -> Option<String> {
 
 /// The frames a report shows: a lazy value's only with `--show-trace`,
 /// and then not one at the error's position or at that of another kind
-/// of frame next to it, which says where it is already.
+/// of frame next to it, which says where it is already. Never the frame
+/// of the builtin that raised the error where the error says it is, nor
+/// that of iets's own lazy import, which no file calls.
 fn kept(e: &Error, all: bool) -> Vec<&Frame> {
     let t = &e.trace;
     let said = |j: Option<usize>, pos: Pos| match j.and_then(|j| t.get(j)) {
@@ -620,6 +622,8 @@ fn kept(e: &Error, all: bool) -> Vec<&Frame> {
         Frame::Thunk { pos } => {
             all && *pos != e.pos && !said(i.checked_sub(1), *pos) && !said(Some(i + 1), *pos)
         }
+        Frame::Builtin { site, .. } if *i == 0 && *site == e.pos => false,
+        Frame::Builtin { name, site } => !(*name == "importRaw" && site.is_none()),
         _ => true,
     };
     t.iter().enumerate().filter(keep).map(|(_, f)| f).collect()

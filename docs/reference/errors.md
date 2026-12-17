@@ -115,8 +115,7 @@ error: attribute 'abd' missing
    2 while calling anonymous lambda
        at ./default.nix:4:1
        defined at ./lib.nix:1:1
-   3 while calling the 'importRaw' builtin
-   4 while evaluating 'default.nix'
+   3 while evaluating 'default.nix'
 ```
 
 - The first line is `error: MESSAGE`, and each position follows `at `, as
@@ -154,6 +153,9 @@ error: attribute 'abd' missing
   value that needed itself with `(the N frames above form the cycle)`.
 - The last frame names what the command evaluated: `'FILE'` or `the
   expression`, and its `-A` path. A trace with nothing else is left out.
+- The trace leaves out the frame of a builtin that raised the error at the
+  error's own position, such as `throw`, and the frame of iets's own lazy
+  `import` of the command's file.
 
 Source lines are read when the error is reported, so a file that changed
 since the evaluation read it shows none. A line over 200 characters is

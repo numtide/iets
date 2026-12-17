@@ -3,7 +3,3 @@ error: syntax error, unexpected ';'
   at ./errors/parse.nix:1:14
      1 │ { a = 1; b = ; }
        │              ^
-
-  trace, innermost first
-   1 while calling the 'importRaw' builtin
-   2 while evaluating 'errors/parse.nix'

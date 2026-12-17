@@ -1,4 +1,5 @@
-use crate::compile::ir::{AttrElemIr, IrRef, LambdaIr};
+use super::operand_pos;
+use crate::compile::ir::{AttrElemIr, Ir, IrRef, LambdaIr};
 use crate::runtime::{AttrsObj, EnvObj};
 use crate::store::hash::Hash;
 use crate::syntax::symbol::Sym;
@@ -311,6 +312,24 @@ impl Error {
             true => self.with_detail(d),
             false => self,
         }
+    }
+
+    /// `self` raised at the operand `ir`'s own position, with the context
+    /// it took there, when it is the type error raised at `at` itself: a
+    /// variable's lint site is its string's, but its error is its own.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn moved(mut self: Box<Self>, at: Pos, ir: &Ir) -> Box<Self> {
+        if self.kind == ErrorKind::Type && self.pos == at {
+            let to = operand_pos(ir, at);
+            self.pos = to;
+            if let Some(Frame::Text { pos, .. }) = self.trace.first_mut()
+                && *pos == at
+            {
+                *pos = to;
+            }
+        }
+        self
     }
 
     pub(crate) fn detail(&self) -> &Detail {

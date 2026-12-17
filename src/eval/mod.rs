@@ -3558,13 +3558,16 @@ impl Evaluator {
                     first_type == ValueType::String,
                     !first,
                 )
-                .map_err(|e| match u16::try_from(k) {
-                    // a set fails on what its __toString or outPath gives,
-                    // which the operand only leads to
-                    Ok(failed) if v.as_attrs().is_none() => {
-                        e.explained(ppos, concat(env, parts, failed, !force_string))
+                .map_err(|e| {
+                    match u16::try_from(k) {
+                        // a set fails on what its __toString or outPath gives,
+                        // which the operand only leads to
+                        Ok(failed) if v.as_attrs().is_none() => {
+                            e.explained(ppos, concat(env, parts, failed, !force_string))
+                        }
+                        _ => e,
                     }
-                    _ => e,
+                    .moved(ppos, part)
                 })?;
             let bytes = match s {
                 Cow::Borrowed(bytes) => bytes,

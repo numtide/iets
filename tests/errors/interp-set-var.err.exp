@@ -1,0 +1,5 @@
+error: cannot coerce a set to a string: { }
+
+  at ./errors/interp-set-var.nix:1:22
+     1 │ let x = { }; in "a ${x}"
+       │                      ^

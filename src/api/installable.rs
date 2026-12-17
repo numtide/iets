@@ -418,7 +418,7 @@ pub fn drv_roots(
         let mut found = false;
         for c in s.ctx {
             match c {
-                Ctx::Built { drv, output } => {
+                Ctx::Built { drv, output, .. } => {
                     let (layers, root) = runtime::split_built(drv);
                     if !layers.is_empty() {
                         return Err(bad(
@@ -430,7 +430,7 @@ pub fn drv_roots(
                     roots.push((parse_drv(root)?, Some(out)));
                     found = true;
                 }
-                Ctx::DrvDeep(drv) => {
+                Ctx::DrvDeep(drv, _) => {
                     roots.push((parse_drv(drv)?, None));
                     found = true;
                 }
@@ -782,7 +782,7 @@ pub fn to_program(ev: &mut Evaluator, v: Word, path: &[String]) -> EvalResult<Pr
     let (mut roots, mut sources) = (Vec::new(), Vec::new());
     for c in ctx {
         match c {
-            Ctx::Built { drv, output } => {
+            Ctx::Built { drv, output, .. } => {
                 let (layers, root) = runtime::split_built(drv);
                 if !layers.is_empty() {
                     return Err(unsupported("the output of a dynamic derivation"));
@@ -792,7 +792,7 @@ pub fn to_program(ev: &mut Evaluator, v: Word, path: &[String]) -> EvalResult<Pr
                     output: String::from_utf8_lossy(output).into_owned(),
                 });
             }
-            Ctx::DrvDeep(_) => return Err(unsupported("every output of a derivation")),
+            Ctx::DrvDeep(..) => return Err(unsupported("every output of a derivation")),
             Ctx::Opaque(p) => sources.push(parse_drv(p)?),
             Ctx::Impure(_) => {}
         }

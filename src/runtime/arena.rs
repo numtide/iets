@@ -15,7 +15,7 @@ use super::value::{Ctx, ListObj, ScalarKey};
 use super::word::Word;
 use crate::parallel::shared::ArenaUse;
 use crate::session::Session;
-use crate::syntax::symbol::{FxBuild, FxHashMap, FxHashSet};
+use crate::syntax::symbol::{FxBuild, FxHashMap};
 use crate::sys::{self, vm};
 
 const CHUNK: usize = 32 << 20;
@@ -48,8 +48,8 @@ pub struct Arena {
     /// them once one was made (EMPTY until then). nixpkgs builds the same
     /// text millions of times (docs/explanation/evaluation.md).
     pub(crate) strings: FxHashMap<u64, StrEntry>,
-    /// Context slices by content.
-    pub(crate) ctxs: FxHashSet<&'static [Ctx]>,
+    /// Context slices by content, `Made` included (`Arena::intern_ctx`).
+    pub(crate) ctxs: HashTable<&'static [Ctx]>,
     /// The session memory the chunks belong to.
     heap: Arc<Heap>,
     /// The one `[ ]` and the one `{ }`, made on first use. Nothing writes
@@ -114,7 +114,7 @@ impl Arena {
             stats: Stats::default(),
             folded: Box::default(),
             strings: FxHashMap::default(),
-            ctxs: FxHashSet::default(),
+            ctxs: HashTable::new(),
             heap,
             empty_list: None,
             empty_attrs: None,

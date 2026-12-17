@@ -47,7 +47,10 @@ pub fn closest<'a>(
         .map(|c| (c, c.chars().count()))
         .filter(|&(_, len)| chars.abs_diff(len) <= most(len))
         .collect();
-    let work = (near.iter()).fold(0usize, |w, &(_, len)| w.saturating_add(chars * len));
+    // saturating: on a 32-bit target two names of 65,536 characters wrap
+    let work = (near.iter()).fold(0usize, |w, &(_, len)| {
+        w.saturating_add(chars.saturating_mul(len))
+    });
     if work > WORK {
         return Vec::new();
     }

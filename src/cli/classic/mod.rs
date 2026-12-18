@@ -297,8 +297,9 @@ pub fn eval_config(c: &Common, cfg: &Config) -> EvalConfig {
     eval_config_with(c, cfg, &EvalArgs::new())
 }
 
-/// `eval_config` with the IR cache of a command's own cache flags: the
-/// default one is not opened, which would make its directory.
+/// `eval_config` with the IR cache and the `builtins.wasm` disk memo of a
+/// command's own cache flags: the default IR cache is not opened, which would
+/// make its directory.
 pub fn eval_config_with(c: &Common, cfg: &Config, cache: &EvalArgs) -> EvalConfig {
     let pure = c
         .flags
@@ -309,9 +310,11 @@ pub fn eval_config_with(c: &Common, cfg: &Config, cache: &EvalArgs) -> EvalConfi
         (false, Some(f)) => eval::dir_of(&abs_path(f, &cwd)).to_vec(),
         _ => cwd,
     };
+    let ec = EvalConfig::new();
+    #[cfg(not(target_os = "wasi"))]
+    let ec = ec.wasm_disk_cache(!cache.no_wasm_cache);
     // the root alone feeds the provenance fallback
-    EvalConfig::new()
-        .system(&cfg.system())
+    ec.system(&cfg.system())
         .pure(pure)
         .restrict_eval(cfg.restrict_eval())
         .allowed_uris(cfg.allowed_uris())

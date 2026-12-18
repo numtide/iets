@@ -879,6 +879,113 @@ fn flags_that_turn_the_cache_off(work: Work) {
     }
 }
 
+/// The `builtins.wasm` memo follows the cache switch, not the tracing cache:
+/// `--no-cache` and `IETS_CACHE=0` keep it in memory, and the per-cache flags
+/// leave `wasm-memo` on.
+#[cfg(not(target_os = "wasi"))]
+#[rstest]
+fn the_wasm_memo_follows_the_cache_switch(work: Work) {
+    let wasm_bytes = wat::parse_str(
+        r#"(module
+          (import "nix_eval_v1" "input_read" (func $in (param i32 i32 i32) (result i32)))
+          (import "nix_eval_v1" "output_ok" (func $out (param i32 i32)))
+          (memory (export "memory") 1)
+          (func (export "inc") (param $len i32)
+            (drop (call $in (i32.const 0) (i32.const 0) (local.get $len)))
+            ;; CBOR uint 41 is 0x18 0x29; add 1 to produce 0x18 0x2a (42).
+            (i32.store8 (i32.const 1) (i32.add (i32.load8_u (i32.const 1)) (i32.const 1)))
+            (call $out (i32.const 0) (local.get $len))))"#,
+    )
+    .expect("compile wat");
+    let mod_path = work.path("inc.wasm");
+    fs::write(&mod_path, &wasm_bytes).expect("write inc.wasm");
+    let expr = format!(
+        r#"(builtins.wasm {{ path = {}; function = "inc"; }}) 41"#,
+        mod_path.display()
+    );
+    let run = |dir: &str, flags: &[&str], env: &[(&str, &str)]| {
+        let o = hermetic::ok(
+            work.iets()
+                .envs(env.iter().copied())
+                .env("IETS_STATS", "1")
+                .args(["eval", "--impure", "--cache-dir", dir])
+                .args(flags)
+                .args(["-E", &expr]),
+        );
+        assert_eq!(stdout(&o), "42");
+        stderr(&o)
+    };
+    let cases: [(&[&str], bool); 4] = [
+        (&[], true),
+        (&["--no-tracing-cache"], true),
+        (&["--no-ir-cache"], true),
+        (&["--no-cache"], false),
+    ];
+    for (i, (flags, memo)) in cases.into_iter().enumerate() {
+        let dir = work.s(&format!("memo{i}"));
+        run(&dir, flags, &[]);
+        let got = work.path(&format!("memo{i}/wasm-memo")).exists();
+        assert_eq!(got, memo, "{flags:?}");
+    }
+    let dir = work.s("memo-off");
+    run(&dir, &[], &[("IETS_CACHE", "0")]);
+    assert!(!work.path("memo-off/wasm-memo").exists(), "IETS_CACHE=0");
+
+    // without the tracing cache, the second run is answered from the memo on disk
+    let dir = work.s("memo-hit");
+    run(&dir, &["--no-tracing-cache"], &[]);
+    let err = run(&dir, &["--no-tracing-cache"], &[]);
+    assert!(err.contains("hits=1 (disk=1)"), "{err}");
+}
+
+/// A guest can answer a failed `fs_read` with a value, so the failure needs
+/// an observation as much as a read does: a path the guest could not read,
+/// missing and then a directory, is read once it is a file.
+#[cfg(not(target_os = "wasi"))]
+#[rstest]
+fn a_wasm_read_that_failed_is_redone_once_the_path_changes(work: Work) {
+    let wasm_bytes = wat::parse_str(
+        r#"(module
+          (import "nix_eval_v1" "fs_read" (func $read (param i32 i32 i32 i32 i32) (result i64)))
+          (import "nix_eval_v1" "output_ok" (func $out (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "x")
+          ;; the result of reading `x` as a one-byte CBOR integer: 4, -1 or -2
+          (func (export "code") (param i32)
+            (local $r i32)
+            (local.set $r (i32.wrap_i64
+              (call $read (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 64) (i32.const 16))))
+            (i32.store8 (i32.const 32) (select (local.get $r)
+              (i32.sub (i32.const 0x1f) (local.get $r))
+              (i32.ge_s (local.get $r) (i32.const 0))))
+            (call $out (i32.const 32) (i32.const 1))))"#,
+    )
+    .expect("compile wat");
+    let mod_path = work.path("read.wasm");
+    fs::write(&mod_path, &wasm_bytes).expect("write read.wasm");
+    fs::create_dir_all(work.path("root")).unwrap();
+    let expr = format!(
+        r#"(builtins.wasm {{ path = {}; function = "code"; }}) {}"#,
+        mod_path.display(),
+        work.s("root"),
+    );
+    let check = |want: &str| {
+        let r = work.eval(&["-E", &expr]);
+        assert_eq!(r.out.trim(), want, "{}", r.status);
+        assert!(r.status.contains("wrote"), "{}", r.status);
+        assert!(work.eval(&["-E", &expr]).status.contains("cache: hit"));
+    };
+    check("-1");
+    fs::create_dir(work.path("root/x")).unwrap();
+    check("-2");
+
+    fs::remove_dir(work.path("root/x")).unwrap();
+    work.write("root/x", "abcd");
+    let r = work.eval(&["-E", &expr]);
+    assert_eq!(r.out.trim(), "4", "{}", r.status);
+    assert!(r.status.contains("miss ("), "{}", r.status);
+}
+
 #[rstest]
 fn a_warm_import_preserves_the_callers_warning_order(work: Work) {
     let file = work.write("warnings.nix", "rec { zebra = /first; yak = /second; }");

@@ -182,12 +182,26 @@ fn the_builtins_names() {
         };
         let real = names(&f.both("nix-instantiate", &args(all)).real);
         let ours = names(&f.ours("nix-instantiate").args(args("")).output().unwrap());
+        // Builtins added beyond stock Nix 2.34.
+        let extensions = ["wasm"];
         let missing: Vec<_> = real.iter().filter(|n| !ours.contains(n)).collect();
-        let extra: Vec<_> = ours.iter().filter(|n| !real.contains(n)).collect();
+        let extra: Vec<_> = ours
+            .iter()
+            .filter(|n| !real.contains(n) && !extensions.contains(&n.as_str()))
+            .collect();
         c.check(
             &format!("builtins {mode}"),
             !real.is_empty() && missing.is_empty() && extra.is_empty(),
             format!("missing {missing:?}, extra {extra:?}"),
+        );
+        let absent: Vec<_> = extensions
+            .iter()
+            .filter(|n| !ours.iter().any(|o| o == *n))
+            .collect();
+        c.check(
+            &format!("extensions {mode}"),
+            absent.is_empty(),
+            format!("missing extensions {absent:?}"),
         );
     }
 }

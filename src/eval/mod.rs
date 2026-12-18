@@ -24,8 +24,9 @@ pub use error::{Error, ErrorKind, EvalResult, Frame, Pos};
 
 use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};
+use crate::builtins;
 use crate::builtins::derivation::DrvState;
-use crate::builtins::{self, store_hooks};
+use crate::builtins::store_hooks::{self, Origin};
 use crate::compile::cache::{self, IrCache};
 use crate::compile::ir::{
     AttrElemIr, AttrsIr, BindIr, BindScope, Ir, IrRef, LambdaIr, LetIr, ParamIr, SelectIr,
@@ -91,10 +92,13 @@ pub struct FileInfo {
     /// The CRC-32 of the source the evaluation read, to know a second read
     /// of the file for its report or a lint's site is that source.
     crc: u32,
-    /// Which file on disk the evaluation read (`sys::fs::opened_id`), so
-    /// that a second read of another file, a link swapped in, is not that
-    /// source: the CRC is no secret, and a swap can be made to match it.
-    pub(crate) disk_id: Option<(u64, u64)>,
+    /// The source's length, so that a second read of a file of another
+    /// size stops before it reads.
+    pub(crate) len: usize,
+    /// Where the evaluation read the source, so that a second read reads
+    /// only from there (`SrcPath::read_again`): the CRC is no secret, and a
+    /// file swapped in can be made to match it.
+    pub(crate) origin: Origin,
 }
 
 impl FileInfo {
@@ -109,7 +113,8 @@ impl FileInfo {
             parsed: OnceLock::new(),
             text: None,
             crc: crc32fast::hash(src),
-            disk_id: None,
+            len: src.len(),
+            origin: Origin::Held,
         }
     }
 
@@ -118,11 +123,11 @@ impl FileInfo {
         newline_starts(src).unwrap_or_else(|| syntax::line_starts(src))
     }
 
-    /// Whether `src`, read again from the file `disk_id`, is the source the
-    /// evaluation read: a file changed since, even to text of the same
-    /// lines, is not, nor is another file in its place.
-    pub(crate) fn holds(&self, src: &[u8], disk_id: Option<(u64, u64)>) -> bool {
-        self.disk_id.is_none_or(|d| disk_id == Some(d)) && crc32fast::hash(src) == self.crc
+    /// Whether `src`, read again from where the evaluation read it, is the
+    /// source it read: a file changed since, even to text of the same
+    /// lines, is not.
+    pub(crate) fn holds(&self, src: &[u8]) -> bool {
+        crc32fast::hash(src) == self.crc
     }
 
     /// Every compile of one path sees the same source, so a second set
@@ -1165,10 +1170,10 @@ impl Evaluator {
     }
 
     /// Register a source file: only its path and line table are kept, so
-    /// 40 MB of nixpkgs text does not stay resident. `disk_id` is which
-    /// file on disk gave `src`.
-    pub fn add_file(&mut self, path: &[u8], src: &[u8], disk_id: Option<(u64, u64)>) -> FileId {
-        self.files.add(path, src, disk_id)
+    /// 40 MB of nixpkgs text does not stay resident. `origin` is where
+    /// `src` came from.
+    pub fn add_file(&mut self, path: &[u8], src: &[u8], origin: Origin) -> FileId {
+        self.files.add(path, src, origin)
     }
 
     /// The file holding `pos` and the offset inside it.
@@ -1207,11 +1212,11 @@ impl Evaluator {
         &mut self,
         path: &[u8],
         src: Vec<u8>,
-        disk_id: Option<(u64, u64)>,
+        origin: Origin,
         base_dir: &[u8],
         extra_scope: Option<&[Sym]>,
     ) -> EvalResult<IrRef> {
-        let file = self.add_file(path, &src, disk_id);
+        let file = self.add_file(path, &src, origin);
         let lints = self.compile_lints(path);
         self.compile_source_inner(file, &src, base_dir, extra_scope, Some(&lints))
             .map(|(ir, _, _)| ir)
@@ -1298,17 +1303,17 @@ impl Evaluator {
         &mut self,
         path: &[u8],
         src: Vec<u8>,
-        disk_id: Option<(u64, u64)>,
+        origin: Origin,
         base_dir: &[u8],
     ) -> EvalResult<IrRef> {
         if path.starts_with(CorePkgs::PREFIX) {
             return self.compile_internal(path, &src);
         }
         let Some(cache) = self.ir_cache.clone() else {
-            return self.compile_path(path, src, disk_id, base_dir, None);
+            return self.compile_path(path, src, origin, base_dir, None);
         };
         if src.len() < cache.min_size || base_dir != dir_of(path) {
-            return self.compile_path(path, src, disk_id, base_dir, None);
+            return self.compile_path(path, src, origin, base_dir, None);
         }
         let t0 = Instant::now();
         let lints = self.compile_lints(path);
@@ -1320,7 +1325,7 @@ impl Evaluator {
             &lints.compile_key(),
             self.pure(),
         );
-        let file = self.add_file(path, &src, disk_id);
+        let file = self.add_file(path, &src, origin);
         let base = self.files[file.0 as usize].base;
         if let Some(bytes) = cache.read(&key) {
             let before = self.arena.bytes_allocated;
@@ -1414,10 +1419,10 @@ impl Evaluator {
         pos: Pos,
     ) -> EvalResult<Word> {
         let resolved = self.resolve_import_path(path, pos)?;
-        let (src, disk_id) = self.read_source(&resolved, pos)?;
+        let (src, origin) = self.read_source(&resolved, pos)?;
         let names: Vec<Sym> = scope.iter().map(|a| a.sym).collect();
         let dir = dir_of(&resolved).to_vec();
-        let ir = self.compile_path(&resolved, src, disk_id, &dir, Some(&names))?;
+        let ir = self.compile_path(&resolved, src, origin, &dir, Some(&names))?;
         let env = self.arena.alloc_env(Some(self.root_env), names.len());
         for (slot, a) in env.slots_n(names.len()).iter().zip(scope.iter()) {
             slot.set(a.cell.get());
@@ -1560,7 +1565,7 @@ impl Evaluator {
         )
     }
 
-    /// The source of an import, and which file on disk gave it.
+    /// The source of an import, and where it came from.
     pub(crate) fn read_source(
         &self,
         resolved: &[u8],
@@ -1569,7 +1574,7 @@ impl Evaluator {
         if let Some(rest) = resolved.strip_prefix(CorePkgs::PREFIX)
             && let Some(src) = builtins::corepkgs(rest)
         {
-            return Ok((src.to_vec(), None));
+            return Ok((src.to_vec(), Origin::Held));
         }
         match store_hooks::resolve(self, resolved).read_import(self) {
             Ok(s) => Ok(s),

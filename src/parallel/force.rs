@@ -1065,9 +1065,9 @@ fn import_raw(ev: &mut Evaluator, args: &[Word], _pos: Pos) -> EvalResult<Word> 
     let resolved = args[0].as_string().expect("path string").bytes;
     let pos = Pos(args[1].imm_int_value() as u32);
     let timing = ev.par.timeline_start.map(|start| (start, Instant::now()));
-    let (src, disk_id) = ev.read_source(resolved, pos)?;
+    let (src, origin) = ev.read_source(resolved, pos)?;
     let dir = eval::dir_of(resolved).to_vec();
-    let ir = ev.compile_file(resolved, src, disk_id, &dir)?;
+    let ir = ev.compile_file(resolved, src, origin, &dir)?;
     if let Some((start, t0)) = timing {
         // SAFETY: this fiber owns its slot; the borrow ends with the
         // statement and nothing else borrows the slot here.

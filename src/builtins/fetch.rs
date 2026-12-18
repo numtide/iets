@@ -573,6 +573,7 @@ pub fn emit_tree_attrs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builtins::store_hooks::Origin;
     use crate::compile::cache::{deserialize, serialize};
     use crate::eval::EvalConfig;
     use crate::lint::Config;
@@ -817,10 +818,10 @@ mod tests {
         let _entered = session.enter();
         let mut ev = Evaluator::new();
         let src = "t:\n  { s = t; }.s.revCount + { inherit (t) revCount; }.revCount";
-        let file = ev.add_file(b"/t/f.nix", src.as_bytes(), None);
+        let file = ev.add_file(b"/t/f.nix", src.as_bytes(), Origin::Held);
         let base = ev.files[file.0 as usize].base;
         let ir = ev
-            .compile_file(b"/t/f.nix", src.into(), None, b"/t")
+            .compile_file(b"/t/f.nix", src.into(), Origin::Held, b"/t")
             .unwrap();
         let allows = Allows::default();
         let entry = serialize(&ev, ir, base, &[], &allows).unwrap();

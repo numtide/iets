@@ -1522,6 +1522,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread::Builder;
 
+    use crate::builtins::store_hooks::Origin;
     use crate::eval::EvalConfig;
     use crate::print;
 
@@ -1531,10 +1532,10 @@ mod tests {
     /// A valid entry for `SRC`, with the evaluator that made it.
     fn entry() -> (Evaluator, Vec<u8>, u32, u32) {
         let mut ev = Evaluator::new();
-        let file = ev.add_file(PATH, SRC.as_bytes(), None);
+        let file = ev.add_file(PATH, SRC.as_bytes(), Origin::Held);
         let base = ev.files[file.0 as usize].base;
         let ir = ev
-            .compile_file(PATH, SRC.as_bytes().to_vec(), None, b"/t")
+            .compile_file(PATH, SRC.as_bytes().to_vec(), Origin::Held, b"/t")
             .expect("compile");
         let bytes = serialize(&ev, ir, base, &[], &Allows::default()).expect("entry");
         (ev, bytes, base, SRC.len() as u32)
@@ -1567,7 +1568,9 @@ mod tests {
                 .search_path(search_path)
                 .ir_cache(Some(cache.clone()))
                 .build();
-            let ir = ev.compile_file(PATH, src.to_vec(), None, b"/t").unwrap();
+            let ir = ev
+                .compile_file(PATH, src.to_vec(), Origin::Held, b"/t")
+                .unwrap();
             strict_print(&mut ev, ir)
         };
         assert_eq!(eval(vec![]), "[ 0 0 0 ]");
@@ -1586,7 +1589,9 @@ mod tests {
         let mut ev = EvalConfig::new().ir_cache(Some(cache.clone())).build();
         let source = b"./payload";
         let read = |ev: &mut Evaluator, base: &[u8]| {
-            let ir = ev.compile_file(PATH, source.to_vec(), None, base).unwrap();
+            let ir = ev
+                .compile_file(PATH, source.to_vec(), Origin::Held, base)
+                .unwrap();
             let value = ev.eval(ev.root_env, ir).unwrap();
             let runtime::Value::Path(path) = value.view() else {
                 panic!("path")
@@ -1695,11 +1700,11 @@ mod tests {
         for (n, src) in CASES.iter().enumerate() {
             let path = format!("/t/fuzz{n}.nix").into_bytes();
             let mut ev = Evaluator::new();
-            let file = ev.add_file(&path, src.as_bytes(), None);
+            let file = ev.add_file(&path, src.as_bytes(), Origin::Held);
             let base = ev.files[file.0 as usize].base;
             let span = src.len() as u32;
             let ir = ev
-                .compile_file(&path, src.as_bytes().to_vec(), None, b"/t")
+                .compile_file(&path, src.as_bytes().to_vec(), Origin::Held, b"/t")
                 .expect("compile");
             let bytes = serialize(&ev, ir, base, &[], &Allows::default()).expect("entry");
             let want = strict_print(&mut ev, ir);

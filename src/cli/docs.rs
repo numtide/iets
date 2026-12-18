@@ -103,6 +103,11 @@ pub static PAGES: &[Page] = &[
         include_str!("../../docs/reference/builtins.md"),
     ),
     embedded(
+        "wasm",
+        "deterministic builtins.wasm, host ABI, and CBOR schema",
+        include_str!("../../docs/reference/wasm.md"),
+    ),
+    embedded(
         "divergences",
         "where iets differs from Nix 2.36.0",
         include_str!("../../docs/reference/divergences.md"),

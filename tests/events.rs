@@ -4,22 +4,40 @@
 mod hermetic;
 
 use hermetic::{Iets, bin};
+#[cfg(not(target_os = "wasi"))]
+use iets::sys::path_to_internal;
 use rstest::rstest;
 use std::path::Path;
 use std::process::Output;
 use std::{env, fs};
 use tempfile::tempdir;
 
-/// `groups` is `IETS_EVENTS`; the sink stays stderr, which is its default.
-fn eval(bin: &Iets, expr: &str, groups: Option<&str>) -> Output {
+/// `p` as a Nix path expression: a path literal cannot hold the colon of a
+/// drive, so this goes through the evaluator's `/C:/...` form on Windows.
+#[cfg(not(target_os = "wasi"))]
+fn nix_path(p: &Path) -> String {
+    let internal = String::from_utf8(path_to_internal(p)).expect("utf-8 path");
+    // `${` in a temporary directory's name is text, not interpolation
+    let quoted = serde_json::to_string(&internal).expect("json escape");
+    format!("(/. + {})", quoted.replace("${", "\\${"))
+}
+
+fn eval_args(bin: &Iets, extra: &[&str], expr: &str, groups: Option<&str>) -> Output {
     let mut c = bin.cmd();
-    c.args(["eval", "--no-cache", "--raw", "-E", expr])
+    c.args(["eval", "--no-cache", "--raw"])
+        .args(extra)
+        .args(["-E", expr])
         .env_remove("IETS_EVENTS_TO");
     match groups {
         Some(v) => c.env("IETS_EVENTS", v),
         None => c.env_remove("IETS_EVENTS"),
     };
     c.output().expect("run iets")
+}
+
+/// `groups` is `IETS_EVENTS`; the sink stays stderr, which is its default.
+fn eval(bin: &Iets, expr: &str, groups: Option<&str>) -> Output {
+    eval_args(bin, &[], expr, groups)
 }
 
 fn stderr(bin: &Iets, expr: &str, groups: Option<&str>) -> String {
@@ -109,4 +127,84 @@ fn the_sink_is_its_own_knob(bin: Iets) {
     );
     let written = fs::read_to_string(&file).expect("the events file");
     assert!(written.contains(r#""event":"store-add""#), "{written}");
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[rstest]
+fn wasm_events_and_stats_report_calls_and_hits(bin: Iets) {
+    let dir = tempdir().expect("tempdir");
+    let wasm = wat::parse_str(
+        r#"(module
+          (import "nix_eval_v1" "input_read" (func $in (param i32 i32 i32) (result i32)))
+          (import "nix_eval_v1" "output_ok" (func $out (param i32 i32)))
+          (memory (export "memory") 1)
+          (func (export "inc") (param $len i32)
+            (drop (call $in (i32.const 0) (i32.const 0) (local.get $len)))
+            (i32.store8 (i32.const 1) (i32.add (i32.load8_u (i32.const 1)) (i32.const 1)))
+            (call $out (i32.const 0) (local.get $len))))"#,
+    )
+    .expect("compile wat");
+    let mod_path = dir.path().join("inc.wasm");
+    fs::write(&mod_path, wasm).expect("write wasm");
+    let expr = format!(
+        r#"let f = builtins.wasm {{ path = {}; function = "inc"; }}; in toString ((f 41) + (f 41))"#,
+        nix_path(&mod_path)
+    );
+    let o = eval_args(&bin, &["--impure"], &expr, Some("wasm"));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let err = String::from_utf8(o.stderr).expect("utf-8 stderr");
+    let mut hits: Vec<String> = err
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["event"] == "wasm-call")
+        .map(|v| {
+            assert_eq!(v["function"], "inc", "{v}");
+            v["hit"].as_str().expect("a hit kind").to_string()
+        })
+        .collect();
+    hits.sort();
+    assert_eq!(hits, ["memory", "miss"], "{err}");
+
+    let o = bin
+        .cmd()
+        .args(["eval", "--impure", "--no-cache", "--raw", "-E", &expr])
+        .env("IETS_STATS", "1")
+        .env_remove("IETS_EVENTS")
+        .output()
+        .expect("run iets");
+    assert_eq!(o.status.code(), Some(0));
+    let stats_err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        stats_err.contains("wasm: calls=2 hits=1 (disk=0) misses=1"),
+        "{stats_err}"
+    );
+}
+
+/// A call that loads but fails still reports its event, as an `error`.
+#[cfg(not(target_os = "wasi"))]
+#[rstest]
+fn a_failed_wasm_call_reports_an_error_event(bin: Iets) {
+    let dir = tempdir().expect("tempdir");
+    let wasm = wat::parse_str(
+        r#"(module
+          (memory (export "memory") 1)
+          (func (export "f") (param i32) unreachable))"#,
+    )
+    .expect("compile wat");
+    let mod_path = dir.path().join("trap.wasm");
+    fs::write(&mod_path, wasm).expect("write wasm");
+    let expr = format!(
+        r#"builtins.wasm {{ path = {}; function = "f"; }} null"#,
+        nix_path(&mod_path)
+    );
+    let o = eval_args(&bin, &["--impure"], &expr, Some("wasm"));
+    assert_ne!(o.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(r#""event":"wasm-call""#), "{err}");
+    assert!(err.contains(r#""hit":"error""#), "{err}");
 }

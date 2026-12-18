@@ -8,6 +8,8 @@ mod hermetic;
 use hermetic::{Iets, stderr, stdout};
 use rstest::{fixture, rstest};
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -260,6 +262,54 @@ fn stderr_trace_can_change_the_value_of_a_file_read(work: Work) {
     let native = eval(Some(&alias), true);
     assert_eq!(stdout(&native), "13");
     assert_eq!(warm.stdout, native.stdout);
+}
+
+/// A hit on a base entry that reads a file this run's stderr appends to is a
+/// miss, as a primary one is: the trace the evaluation prints lands in it.
+#[cfg(unix)]
+#[rstest]
+fn a_base_hit_that_reads_stderr_is_a_miss(work: Work) {
+    let data = work.path("input");
+    fs::write(&data, b"seed").unwrap();
+    let expr = r#"builtins.trace "T" (builtins.stringLength (builtins.readFile (builtins.getEnv "FILE")))"#;
+    let eval = |args: &[&str], sink: &Path| {
+        let sink = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sink)
+            .unwrap();
+        let result = work
+            .iets()
+            .env("FILE", &data)
+            .args(["eval", "--impure"])
+            .args(args)
+            .args(["-E", expr])
+            .stderr(sink)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        result
+    };
+    let base = work.s("stderrbase");
+    assert_eq!(
+        stdout(&eval(&["--cache-dir", &base], &work.path("seeding"))),
+        "4"
+    );
+    let primary = work.s("stderrprimary");
+    let layered = [
+        "--cache-read-only",
+        "--cache-dir",
+        &primary,
+        "--cache-base-dir",
+        &base,
+    ];
+    // a base hit replays no trace
+    let separate = work.path("stderr");
+    assert_eq!(stdout(&eval(&layered, &separate)), "4");
+    assert!(fs::read(&separate).unwrap().is_empty());
+    let alias = work.path("alias");
+    fs::hard_link(&data, &alias).unwrap();
+    assert_eq!(stdout(&eval(&layered, &alias)), "13");
 }
 
 #[rstest]
@@ -879,6 +929,113 @@ fn flags_that_turn_the_cache_off(work: Work) {
     }
 }
 
+/// The `builtins.wasm` memo follows the cache switch, not the tracing cache:
+/// `--no-cache` and `IETS_CACHE=0` keep it in memory, and the per-cache flags
+/// leave `wasm-memo` on.
+#[cfg(not(target_os = "wasi"))]
+#[rstest]
+fn the_wasm_memo_follows_the_cache_switch(work: Work) {
+    let wasm_bytes = wat::parse_str(
+        r#"(module
+          (import "nix_eval_v1" "input_read" (func $in (param i32 i32 i32) (result i32)))
+          (import "nix_eval_v1" "output_ok" (func $out (param i32 i32)))
+          (memory (export "memory") 1)
+          (func (export "inc") (param $len i32)
+            (drop (call $in (i32.const 0) (i32.const 0) (local.get $len)))
+            ;; CBOR uint 41 is 0x18 0x29; add 1 to produce 0x18 0x2a (42).
+            (i32.store8 (i32.const 1) (i32.add (i32.load8_u (i32.const 1)) (i32.const 1)))
+            (call $out (i32.const 0) (local.get $len))))"#,
+    )
+    .expect("compile wat");
+    let mod_path = work.path("inc.wasm");
+    fs::write(&mod_path, &wasm_bytes).expect("write inc.wasm");
+    let expr = format!(
+        r#"(builtins.wasm {{ path = {}; function = "inc"; }}) 41"#,
+        mod_path.display()
+    );
+    let run = |dir: &str, flags: &[&str], env: &[(&str, &str)]| {
+        let o = hermetic::ok(
+            work.iets()
+                .envs(env.iter().copied())
+                .env("IETS_STATS", "1")
+                .args(["eval", "--impure", "--cache-dir", dir])
+                .args(flags)
+                .args(["-E", &expr]),
+        );
+        assert_eq!(stdout(&o), "42");
+        stderr(&o)
+    };
+    let cases: [(&[&str], bool); 4] = [
+        (&[], true),
+        (&["--no-tracing-cache"], true),
+        (&["--no-ir-cache"], true),
+        (&["--no-cache"], false),
+    ];
+    for (i, (flags, memo)) in cases.into_iter().enumerate() {
+        let dir = work.s(&format!("memo{i}"));
+        run(&dir, flags, &[]);
+        let got = work.path(&format!("memo{i}/wasm-memo")).exists();
+        assert_eq!(got, memo, "{flags:?}");
+    }
+    let dir = work.s("memo-off");
+    run(&dir, &[], &[("IETS_CACHE", "0")]);
+    assert!(!work.path("memo-off/wasm-memo").exists(), "IETS_CACHE=0");
+
+    // without the tracing cache, the second run is answered from the memo on disk
+    let dir = work.s("memo-hit");
+    run(&dir, &["--no-tracing-cache"], &[]);
+    let err = run(&dir, &["--no-tracing-cache"], &[]);
+    assert!(err.contains("hits=1 (disk=1)"), "{err}");
+}
+
+/// A guest can answer a failed `fs_read` with a value, so the failure needs
+/// an observation as much as a read does: a path the guest could not read,
+/// missing and then a directory, is read once it is a file.
+#[cfg(not(target_os = "wasi"))]
+#[rstest]
+fn a_wasm_read_that_failed_is_redone_once_the_path_changes(work: Work) {
+    let wasm_bytes = wat::parse_str(
+        r#"(module
+          (import "nix_eval_v1" "fs_read" (func $read (param i32 i32 i32 i32 i32) (result i64)))
+          (import "nix_eval_v1" "output_ok" (func $out (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "x")
+          ;; the result of reading `x` as a one-byte CBOR integer: 4, -1 or -2
+          (func (export "code") (param i32)
+            (local $r i32)
+            (local.set $r (i32.wrap_i64
+              (call $read (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 64) (i32.const 16))))
+            (i32.store8 (i32.const 32) (select (local.get $r)
+              (i32.sub (i32.const 0x1f) (local.get $r))
+              (i32.ge_s (local.get $r) (i32.const 0))))
+            (call $out (i32.const 32) (i32.const 1))))"#,
+    )
+    .expect("compile wat");
+    let mod_path = work.path("read.wasm");
+    fs::write(&mod_path, &wasm_bytes).expect("write read.wasm");
+    fs::create_dir_all(work.path("root")).unwrap();
+    let expr = format!(
+        r#"(builtins.wasm {{ path = {}; function = "code"; }}) {}"#,
+        mod_path.display(),
+        work.s("root"),
+    );
+    let check = |want: &str| {
+        let r = work.eval(&["-E", &expr]);
+        assert_eq!(r.out.trim(), want, "{}", r.status);
+        assert!(r.status.contains("wrote"), "{}", r.status);
+        assert!(work.eval(&["-E", &expr]).status.contains("cache: hit"));
+    };
+    check("-1");
+    fs::create_dir(work.path("root/x")).unwrap();
+    check("-2");
+
+    fs::remove_dir(work.path("root/x")).unwrap();
+    work.write("root/x", "abcd");
+    let r = work.eval(&["-E", &expr]);
+    assert_eq!(r.out.trim(), "4", "{}", r.status);
+    assert!(r.status.contains("miss ("), "{}", r.status);
+}
+
 #[rstest]
 fn a_warm_import_preserves_the_callers_warning_order(work: Work) {
     let file = work.write("warnings.nix", "rec { zebra = /first; yak = /second; }");
@@ -1163,4 +1320,735 @@ fn eval_cache_retains_each_stdout_write(work: Work) {
     let err = stderr(&hit);
     assert!(!err.contains("evaluated b"), "{err}");
     assert!(err.contains("write of 3 bytes"), "{err}");
+}
+
+struct ReadOnlyGuard(PathBuf);
+
+impl Drop for ReadOnlyGuard {
+    fn drop(&mut self) {
+        set_tree_readonly(&self.0, false);
+    }
+}
+
+fn set_tree_readonly(root: &Path, readonly: bool) {
+    // making it read-only must work, or a test passes on a tree it did not
+    // protect; putting it back is best effort, so it hides no earlier failure
+    let set = |p: &Path, mode: u32| {
+        let r = fs::set_permissions(p, fs::Permissions::from_mode(mode));
+        if readonly {
+            r.unwrap_or_else(|e| panic!("chmod {mode:o} {}: {e}", p.display()));
+        }
+    };
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if readonly {
+            dirs.push(dir.clone());
+        } else {
+            set(&dir, 0o700);
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(md) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if md.is_dir() {
+                stack.push(p);
+            } else if md.is_file() {
+                set(&p, if readonly { 0o444 } else { 0o600 });
+            }
+        }
+    }
+    if readonly {
+        for dir in dirs.into_iter().rev() {
+            set(&dir, 0o555);
+        }
+    }
+}
+
+/// Git clones are a cache layer too: a pinned commit is read from an
+/// existing clone without fetching, under `--cache-read-only` and from the
+/// base under a writable primary, which gets no clone of its own; a cold
+/// commit under `--cache-read-only` fails and says why.
+#[rstest]
+fn git_clones_are_read_only_and_layered(work: Work) {
+    let git = |dir: &Path, args: &[&str]| {
+        let mut c = Command::new("git");
+        // none of the test process's `GIT_DIR` and the like
+        hermetic::isolate(&mut c);
+        let o = c
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.org")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.org")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", stderr(&o));
+        stdout(&o)
+    };
+    let repo = work.path("gitwork");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    work.write("gitwork/a", "from-git\n");
+    git(&repo, &["add", "a"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let rev = git(&repo, &["rev-parse", "HEAD"]);
+    let remote = work.path("remote.git");
+    git(
+        &repo,
+        &["clone", "-q", "--bare", ".", remote.to_str().unwrap()],
+    );
+    let expr = format!(
+        r#"builtins.readFile ((builtins.fetchGit {{ url = "file://{}"; rev = "{rev}"; }}) + "/a")"#,
+        remote.display()
+    );
+    // the default branch, which only a clone's own ref names
+    let by_ref = format!(
+        r#"builtins.readFile ((builtins.fetchGit {{ url = "file://{}"; }}) + "/a")"#,
+        remote.display()
+    );
+    let run_on = |expr: &str, args: &[&str]| {
+        work.iets()
+            .env("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon")
+            .args(["eval", "--impure", "--raw", "--no-tracing-cache"])
+            .args(args)
+            .args(["-E", expr])
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str]| run_on(&expr, args);
+    let seeded = work.s("gitcache");
+    let seed = run(&["--cache-dir", &seeded]);
+    assert!(seed.status.success(), "{}", stderr(&seed));
+    assert_eq!(stdout(&seed), "from-git");
+    let seed = run_on(&by_ref, &["--cache-dir", &seeded]);
+    assert!(seed.status.success(), "{}", stderr(&seed));
+    // a cache with the clone and not the tree the input store made of it
+    let clone_only = work.s("gitcloneonly");
+    let seed = run(&["--cache-dir", &clone_only]);
+    assert!(seed.status.success(), "{}", stderr(&seed));
+    fs::remove_dir_all(work.path("gitcloneonly/inputs")).unwrap();
+    // the commits behind it, counted in a history clone of each of two caches
+    let count = format!(
+        r#"toString (builtins.fetchGit {{ url = "file://{}"; rev = "{rev}"; }}).revCount"#,
+        remote.display()
+    );
+    let (hist_base, hist_primary) = (work.s("githistbase"), work.s("githistprimary"));
+    for cache in [&hist_base, &hist_primary] {
+        let seed = run_on(&count, &["--cache-dir", cache]);
+        assert!(seed.status.success(), "{}", stderr(&seed));
+        assert_eq!(stdout(&seed), "1");
+    }
+    // nothing but the clones can answer now
+    fs::remove_dir_all(&remote).unwrap();
+    let before = fingerprint(&work.path("gitcache"));
+
+    let read_only = run(&["--cache-read-only", "--cache-dir", &seeded]);
+    assert!(read_only.status.success(), "{}", stderr(&read_only));
+    assert_eq!(stdout(&read_only), "from-git");
+    assert_eq!(fingerprint(&work.path("gitcache")), before);
+
+    // the commit's tree is read out of the clone and kept nowhere
+    let clone_before = fingerprint(&work.path("gitcloneonly"));
+    let from_clone = run(&["--cache-read-only", "--cache-dir", &clone_only]);
+    assert!(from_clone.status.success(), "{}", stderr(&from_clone));
+    assert_eq!(stdout(&from_clone), "from-git");
+    assert_eq!(fingerprint(&work.path("gitcloneonly")), clone_before);
+    assert!(!work.path("gitcloneonly/inputs").exists());
+
+    let primary = work.s("gitprimary");
+    let layered = run(&["--cache-dir", &primary, "--cache-base-dir", &seeded]);
+    assert!(layered.status.success(), "{}", stderr(&layered));
+    assert_eq!(stdout(&layered), "from-git");
+    assert_eq!(fingerprint(&work.path("gitcache")), before);
+    assert_eq!(
+        entries(&work.path("gitprimary/git")),
+        0,
+        "no clone in the primary"
+    );
+
+    // offline, the base's ref answers what the writable primary lacks
+    let primary = work.s("gitoffline");
+    let offline = work
+        .iets()
+        .env("IETS_OFFLINE", "1")
+        .env("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon")
+        .args(["eval", "--impure", "--raw", "--no-tracing-cache"])
+        .args(["--cache-dir", &primary, "--cache-base-dir", &seeded])
+        .args(["-E", &by_ref])
+        .output()
+        .unwrap();
+    assert!(offline.status.success(), "{}", stderr(&offline));
+    assert_eq!(stdout(&offline), "from-git");
+    assert_eq!(fingerprint(&work.path("gitcache")), before);
+
+    // online with the remote gone, the base's branch answers a fetch that failed
+    let unreachable = run_on(
+        &by_ref,
+        &[
+            "--cache-dir",
+            &work.s("gitfailed"),
+            "--cache-base-dir",
+            &seeded,
+        ],
+    );
+    assert!(unreachable.status.success(), "{}", stderr(&unreachable));
+    assert_eq!(stdout(&unreachable), "from-git");
+    assert!(stderr(&unreachable).contains("continuing with the cached base clone"));
+
+    // offline, a ref the writable clone holds packed needs no fetch either
+    let clone = fs::read_dir(work.path("gitcache/git"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("HEAD").is_file())
+        .expect("the seeded clone");
+
+    // a primary clone that cannot be made gives way to the base's branch
+    let blocked = work.path("gitblocked/git");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::copy(work.path("gitcache/git/version"), blocked.join("version")).unwrap();
+    fs::write(blocked.join(clone.file_name().unwrap()), "").unwrap();
+    let args = [
+        "--cache-dir",
+        &work.s("gitblocked"),
+        "--cache-base-dir",
+        &seeded,
+    ];
+    let unmade = run_on(&by_ref, &args);
+    assert!(unmade.status.success(), "{}", stderr(&unmade));
+    assert_eq!(stdout(&unmade), "from-git");
+    assert!(stderr(&unmade).contains("continuing with the cached base clone"));
+
+    // and a primary history that cannot be locked, to the base's
+    let lock = fs::read_dir(work.path("githistprimary/git"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with("-history.lock"))
+        .expect("the history clone's lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let args = ["--cache-dir", &hist_primary, "--cache-base-dir", &hist_base];
+    let counted = run_on(&count, &args);
+    assert!(counted.status.success(), "{}", stderr(&counted));
+    assert_eq!(stdout(&counted), "1");
+
+    git(&clone, &["pack-refs", "--all"]);
+    let packed = work
+        .iets()
+        .env("IETS_OFFLINE", "1")
+        .env("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon")
+        .args(["eval", "--impure", "--raw", "--no-tracing-cache"])
+        .args(["--cache-dir", &seeded, "-E", &by_ref])
+        .output()
+        .unwrap();
+    assert!(packed.status.success(), "{}", stderr(&packed));
+    assert_eq!(stdout(&packed), "from-git");
+
+    // a clone whose `HEAD` is detached answers the default branch with it
+    let head = git(&clone, &["rev-parse", "HEAD"]);
+    fs::write(clone.join("HEAD"), format!("{head}\n")).unwrap();
+    let detached = run_on(&by_ref, &["--cache-read-only", "--cache-dir", &seeded]);
+    assert!(detached.status.success(), "{}", stderr(&detached));
+    assert_eq!(stdout(&detached), "from-git");
+
+    let cold = run(&["--cache-read-only", "--cache-dir", &work.s("gitcold")]);
+    assert!(!cold.status.success());
+    let err = stderr(&cold);
+    assert!(
+        err.contains(&rev) && err.contains("--cache-read-only keeps iets from fetching it"),
+        "{err}"
+    );
+}
+
+/// A primary entry that no longer holds, or that does not open, does not
+/// hide the base's: a read-only run, which cannot replace the primary's,
+/// hits the base's, and so does a writable one past a damaged entry.
+#[rstest]
+fn the_base_answers_past_a_primary_entry_that_fails(work: Work) {
+    let run = |args: &[&str], value: &str| {
+        let o = work
+            .iets()
+            .env("IETS_BASE_PROBE", value)
+            .args(["eval", "--impure", "--raw", "--timings"])
+            .args(args)
+            .args(["-E", r#"builtins.getEnv "IETS_BASE_PROBE""#])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        (stdout(&o), stderr(&o))
+    };
+    let (primary, base) = (work.s("failprimary"), work.s("failbase"));
+    assert_eq!(run(&["--cache-dir", &primary], "one").0, "one");
+    assert_eq!(run(&["--cache-dir", &base], "two").0, "two");
+    let both = ["--cache-dir", &primary, "--cache-base-dir", &base];
+    let read_only = [&both[..], &["--cache-read-only"]].concat();
+    let (out, err) = run(&read_only, "two");
+    assert_eq!(out, "two");
+    assert!(err.contains("cache: hit"), "{err}");
+
+    // a primary entry that does not open is discarded, and the base answers
+    let entry = fs::read_dir(work.path("failprimary/trace"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("entry"))
+        .find(|p| p.is_file())
+        .expect("the primary's entry");
+    fs::write(&entry, b"damaged").unwrap();
+    let (out, err) = run(&both, "two");
+    assert_eq!(out, "two");
+    assert!(err.contains("cache: hit"), "{err}");
+    assert!(!entry.exists(), "the damaged entry stays");
+}
+
+/// An entry from the base that read a variable is checked with the base's
+/// own key, so it hits from a fresh writable primary as well as read-only.
+/// The last `--cache-base-dir` given is the one used.
+#[rstest]
+fn a_base_entry_that_read_a_variable_hits(work: Work) {
+    let base = work.s("envbase");
+    let run = |args: &[&str], value: &str| {
+        let o = work
+            .iets()
+            .env("IETS_BASE_PROBE", value)
+            .args(["eval", "--impure", "--raw", "--timings"])
+            .args(args)
+            .args(["-E", r#"builtins.getEnv "IETS_BASE_PROBE""#])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        (stdout(&o), stderr(&o))
+    };
+    let (out, err) = run(&["--cache-dir", &base], "one");
+    assert_eq!(out, "one");
+    assert!(err.contains("cache: wrote"), "{err}");
+
+    let primary = work.s("envprimary");
+    let nowhere = work.s("nowhere");
+    let layered = [
+        "--cache-dir",
+        &primary,
+        "--cache-base-dir",
+        &nowhere,
+        "--cache-base-dir",
+        &base,
+    ];
+    let (out, err) = run(&layered, "one");
+    assert_eq!(out, "one");
+    assert!(err.contains("cache: hit"), "{err}");
+    let read_only = work.s("envro");
+    let (_, err) = run(
+        &[
+            "--cache-dir",
+            &read_only,
+            "--cache-base-dir",
+            &base,
+            "--cache-read-only",
+        ],
+        "one",
+    );
+    assert!(err.contains("cache: hit"), "{err}");
+
+    let (out, err) = run(&layered, "two");
+    assert_eq!(out, "two");
+    assert!(err.contains("cache: miss ("), "{err}");
+}
+
+/// A read-only `--cache-dir` that others can open is read only as far as no
+/// one else can write in it: an entry others can write is skipped, and a
+/// directory in it others can write refuses the store.
+#[rstest]
+fn a_read_only_cache_others_can_write_in_is_not_trusted(work: Work) {
+    let cache = work.s("rowrite");
+    let top = work.write("rw/top.nix", "40 + 2\n");
+    assert_eq!(work.eval(&["--cache-dir", &cache, &top]).out, "42");
+    let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let trace = work.path("rowrite/trace");
+    let (dir, file) = {
+        let mut stack = vec![trace.clone()];
+        let mut found = None;
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                let ft = e.file_type().unwrap();
+                if ft.is_dir() {
+                    stack.push(e.path());
+                } else if found.is_none() && d != trace {
+                    found = Some((d.clone(), e.path()));
+                }
+            }
+        }
+        found.expect("an entry file")
+    };
+    let ro = || {
+        work.iets()
+            .args(["eval", "--impure", "--strict", "--timings"])
+            .args(["--cache-dir", &cache, "--cache-read-only", &top])
+            .output()
+            .unwrap()
+    };
+    // others may open it
+    mode(&trace, 0o755);
+    assert!(stderr(&ro()).contains("cache: hit"), "{}", stderr(&ro()));
+    mode(&file, 0o666);
+    let skipped = ro();
+    assert!(skipped.status.success(), "{}", stderr(&skipped));
+    assert_eq!(stdout(&skipped), "42");
+    assert!(
+        !stderr(&skipped).contains("cache: hit"),
+        "{}",
+        stderr(&skipped)
+    );
+    // a base that holds the primary's directory does not vouch for it
+    let under_base = work
+        .iets()
+        .args(["eval", "--impure", "--strict", "--timings"])
+        .args(["--cache-dir", &cache, "--cache-base-dir", &work.s("")])
+        .args(["--cache-read-only", &top])
+        .output()
+        .unwrap();
+    assert!(under_base.status.success(), "{}", stderr(&under_base));
+    assert!(
+        !stderr(&under_base).contains("cache: hit"),
+        "{}",
+        stderr(&under_base)
+    );
+    mode(&file, 0o600);
+    // named as the base too, it is trusted as the base is
+    mode(&trace, 0o777);
+    let as_base = work
+        .iets()
+        .args(["eval", "--impure", "--strict", "--timings"])
+        .args(["--cache-dir", &cache, "--cache-base-dir", &cache])
+        .args(["--cache-read-only", &top])
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&as_base).contains("cache: hit"),
+        "{}",
+        stderr(&as_base)
+    );
+    assert!(
+        !stderr(&as_base).contains("will not use it"),
+        "{}",
+        stderr(&as_base)
+    );
+    mode(&trace, 0o755);
+    mode(&dir, 0o777);
+    let refused = ro();
+    assert_eq!(stdout(&refused), "42");
+    assert!(
+        stderr(&refused).contains("holds a directory another user owns or can write to"),
+        "{}",
+        stderr(&refused)
+    );
+    mode(&dir, 0o700);
+}
+
+#[rstest]
+fn cache_read_only_and_base_dir_layering(work: Work) {
+    let base = work.s("basecache");
+    let overlay = work.s("overlaycache");
+    let big_body = format!("{}\n41 + 1\n", "# pad\n".repeat(300));
+    let dep = work.write("ro/dep.nix", &big_body);
+    let top = work.write("ro/top.nix", "import ./dep.nix\n");
+
+    // 1. Seed the base cache (trace + ir).
+    let seed = work.eval(&["--cache-dir", &base, &top]);
+    assert_eq!(seed.rc, 0, "{}", seed.status);
+    assert_eq!(seed.out, "42");
+    assert!(seed.status.contains("miss (no entry)"));
+    assert_eq!(entries(&work.path("basecache/trace")), 1);
+    // a hit touches its entry's directory, which `fingerprint` does not see:
+    // two days old, so a touch, which waits a day between two, would show
+    let entry_dirs: Vec<PathBuf> = fs::read_dir(work.path("basecache/trace"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    let old = SystemTime::now() - Duration::from_secs(2 * 86_400);
+    for d in &entry_dirs {
+        fs::File::open(d).unwrap().set_modified(old).unwrap();
+    }
+    let dir_times = || -> Vec<SystemTime> {
+        let mtime = |d: &PathBuf| fs::metadata(d).unwrap().modified().unwrap();
+        entry_dirs.iter().map(mtime).collect()
+    };
+    let dirs_before = dir_times();
+
+    let _guard = ReadOnlyGuard(work.path("basecache"));
+    set_tree_readonly(&work.path("basecache"), true);
+    let base_before = fingerprint(&work.path("basecache"));
+
+    // 3. --cache-read-only hits the 0555 base cache directly without writing anything.
+    let ro_hit = work.eval(&["--cache-dir", &base, "--cache-read-only", &top]);
+    assert_eq!(ro_hit.rc, 0, "{}", ro_hit.status);
+    assert_eq!(ro_hit.out, "42");
+    assert!(
+        ro_hit.status.contains("cache: hit"),
+        "expected read-only cache hit: {}",
+        ro_hit.status
+    );
+    assert_eq!(fingerprint(&work.path("basecache")), base_before);
+    assert_eq!(dir_times(), dirs_before);
+
+    // 4. --cache-read-only on a miss writes nothing.
+    let other = work.write("ro/other.nix", "20 + 22\n");
+    let ro_miss = work.eval(&["--cache-dir", &base, "--cache-read-only", &other]);
+    assert_eq!(ro_miss.rc, 0, "{}", ro_miss.status);
+    assert_eq!(ro_miss.out, "42");
+    assert!(ro_miss.status.contains("miss"));
+    assert_eq!(fingerprint(&work.path("basecache")), base_before);
+
+    // A read-only run cannot make its --cache-dir private, so it refuses one
+    // that others can write to; one they can only read is used (above).
+    let trace = work.path("basecache/trace");
+    fs::set_permissions(&trace, fs::Permissions::from_mode(0o575)).unwrap();
+    let shared = work
+        .iets()
+        .args([
+            "eval",
+            "--impure",
+            "--timings",
+            "--cache-read-only",
+            "--cache-dir",
+        ])
+        .args([&base, &top])
+        .output()
+        .unwrap();
+    fs::set_permissions(&trace, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(stdout(&shared), "42");
+    let shared_err = stderr(&shared);
+    assert!(
+        shared_err.contains("is writable by other users") && !shared_err.contains("cache: hit"),
+        "expected the group-writable read-only store to be refused: {shared_err}"
+    );
+
+    // 5. --cache-base-dir layers read-only base beneath writable overlay.
+    // Touch dep.nix with same content -> forces SHA-256 rehash + refresh into overlay only.
+    // A file written in the last two seconds is rehashed too, so count none exactly.
+    touch(1_700_000_000, &[&dep]);
+    let layered = work.eval(&["--cache-dir", &overlay, "--cache-base-dir", &base, &top]);
+    assert_eq!(layered.rc, 0, "{}", layered.status);
+    assert_eq!(layered.out, "42");
+    assert!(
+        layered.status.contains("cache: hit") && !layered.status.contains(" 0 rehashed"),
+        "expected layered hash-verified hit from base: {}",
+        layered.status
+    );
+    assert_eq!(fingerprint(&work.path("basecache")), base_before);
+    assert_eq!(
+        entries(&work.path("overlaycache/trace")),
+        1,
+        "refreshed entry must be written to writable overlay"
+    );
+
+    // 6. Second run hits the overlay's refreshed entry.
+    let overlay_hit = work.eval(&["--cache-dir", &overlay, "--cache-base-dir", &base, &top]);
+    assert_eq!(overlay_hit.rc, 0, "{}", overlay_hit.status);
+    assert!(
+        overlay_hit.status.contains("cache: hit"),
+        "expected a hit from overlay: {}",
+        overlay_hit.status
+    );
+
+    // 7. IR cache also falls back to read-only base when tracing cache is disabled.
+    let overlay_ir = work.s("overlayir");
+    let ir_out = work
+        .iets()
+        .env("IETS_IR_STATS", "1")
+        .args([
+            "eval",
+            "--impure",
+            "--no-tracing-cache",
+            "--cache-dir",
+            &overlay_ir,
+            "--cache-base-dir",
+            &base,
+            &top,
+        ])
+        .output()
+        .unwrap();
+    assert!(ir_out.status.success(), "{}", stderr(&ir_out));
+    assert_eq!(stdout(&ir_out), "42");
+    assert!(
+        stderr(&ir_out).contains("ir-cache load"),
+        "expected IR load from read-only base: {}",
+        stderr(&ir_out)
+    );
+    assert_eq!(fingerprint(&work.path("basecache")), base_before);
+
+    // Input store (inputs/) also falls back to read-only base for locked flakes.
+    set_tree_readonly(&work.path("basecache"), false);
+    let tbsrc = work.path("ro-tbsrc");
+    work.write("ro-tbsrc/a", "from-base-inputs\n");
+    let tgz = work.path("ro-tb.tar.gz");
+    let tar_status = Command::new("tar")
+        // none of the developer's `TAR_OPTIONS`, which could leave a file out
+        .env_remove("TAR_OPTIONS")
+        .args([
+            "czf",
+            tgz.to_str().unwrap(),
+            "-C",
+            work.path("").to_str().unwrap(),
+            "ro-tbsrc",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_status.success());
+    let nar_hash = iets::store::nar::nar_hash(&tbsrc).unwrap().to_sri();
+    let url = format!("file://{}", tgz.display());
+    let fl = work.s("ro-flake");
+    work.write(
+        "ro-flake/flake.nix",
+        &format!(
+            r#"{{ inputs.tb = {{ url = "{url}"; flake = false; }}; outputs = {{ self, tb }}: {{ v = builtins.readFile (tb + "/a"); }}; }}"#
+        ),
+    );
+    work.write(
+        "ro-flake/flake.lock",
+        &format!(
+            r#"{{
+  "nodes": {{
+    "root": {{ "inputs": {{ "tb": "tb" }} }},
+    "tb": {{
+      "flake": false,
+      "locked": {{
+        "lastModified": 1,
+        "narHash": "{nar_hash}",
+        "type": "tarball",
+        "url": "{url}"
+      }},
+      "original": {{ "type": "tarball", "url": "{url}" }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}"#
+        ),
+    );
+    let seed_fl_res = work
+        .iets()
+        .env("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon")
+        .args([
+            "eval",
+            "--impure",
+            "--raw",
+            "--cache-dir",
+            &base,
+            &format!("{fl}#v"),
+        ])
+        .output()
+        .unwrap();
+    assert!(seed_fl_res.status.success(), "{}", stderr(&seed_fl_res));
+    assert_eq!(stdout(&seed_fl_res), "from-base-inputs");
+    // nothing but the base's inputs/ can answer now
+    fs::remove_file(&tgz).unwrap();
+
+    // two days old, so a touch, which waits a day between two, would show
+    let old = SystemTime::now() - Duration::from_secs(2 * 86_400);
+    for (f, _, _) in fingerprint(&work.path("basecache/inputs")) {
+        fs::File::open(&f).unwrap().set_modified(old).unwrap();
+    }
+    set_tree_readonly(&work.path("basecache"), true);
+    let base_fl_before = fingerprint(&work.path("basecache"));
+    let overlay_fl = work.s("overlayfl");
+    let ro_fl_res = work
+        .iets()
+        .env("IETS_OFFLINE", "1")
+        .env("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon")
+        .args([
+            "eval",
+            "--impure",
+            "--raw",
+            "--no-tracing-cache",
+            "--cache-dir",
+            &overlay_fl,
+            "--cache-base-dir",
+            &base,
+            &format!("{fl}#v"),
+        ])
+        .output()
+        .unwrap();
+    assert!(ro_fl_res.status.success(), "{}", stderr(&ro_fl_res));
+    assert_eq!(stdout(&ro_fl_res), "from-base-inputs");
+    assert_eq!(fingerprint(&work.path("basecache")), base_fl_before);
+
+    // Without the base, the input is cold, and a read-only run cannot store it.
+    let cold = work
+        .iets()
+        .env("NIX_DAEMON_SOCKET_PATH", "/nonexistent/iets-no-daemon")
+        .args([
+            "eval",
+            "--impure",
+            "--raw",
+            "--cache-read-only",
+            "--cache-dir",
+        ])
+        .arg(work.s("coldcache"))
+        .arg(format!("{fl}#v"))
+        .output()
+        .unwrap();
+    assert!(!cold.status.success());
+    let cold_err = stderr(&cold);
+    assert!(
+        cold_err.contains("cannot fetch input")
+            && cold_err.contains("--cache-read-only keeps iets from storing it"),
+        "{cold_err}"
+    );
+
+    // Foreign directory with no format version is refused in read-only mode.
+    let bad_base = work.s("badbase");
+    work.write("badbase/trace/unexpected.txt", "nope");
+    let bad = work
+        .iets()
+        .args([
+            "eval",
+            "--impure",
+            "--cache-dir",
+            &bad_base,
+            "--cache-read-only",
+            &other,
+        ])
+        .output()
+        .unwrap();
+    assert!(bad.status.success());
+    assert!(
+        stderr(&bad).contains("is not an iets cache"),
+        "expected foreign-file rejection: {}",
+        stderr(&bad)
+    );
+    // a `--cache-dir` that is the base however spelled is the base, never
+    // written: the run misses, evaluates, and leaves it as it was
+    let spelled = format!("{}/../{}", work.s("ro"), "basecache");
+    // writable, so a write the layering lets through would land
+    set_tree_readonly(&work.path("basecache"), false);
+    let base_now = fingerprint(&work.path("basecache"));
+    let third = work.write("ro/third.nix", "40 + 3\n");
+    let as_base = work.eval(&["--cache-dir", &spelled, "--cache-base-dir", &base, &third]);
+    assert_eq!(as_base.rc, 0, "{}", as_base.status);
+    assert_eq!(as_base.out, "43");
+    assert_eq!(fingerprint(&work.path("basecache")), base_now);
+
+    // as a base, it names the option that put it there
+    let bad = work
+        .iets()
+        .args(["eval", "--impure", "--cache-base-dir", &bad_base, &other])
+        .output()
+        .unwrap();
+    assert!(bad.status.success());
+    assert!(
+        stderr(&bad).contains("point --cache-base-dir"),
+        "expected the base's option: {}",
+        stderr(&bad)
+    );
 }

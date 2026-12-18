@@ -1,0 +1,5 @@
+error: attribute 'b' missing
+
+  at ./errors/tab-mark.nix:1:24
+     1 │ let s = { a = 1; }; in s               .b
+       │                        ^^^^^^^^^^^^^^^^^^

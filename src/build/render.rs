@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use super::event::{BuildEvent, Kind, fmt_duration};
 
-use crate::log::{interactive, json, note_mismatch, plain, strip_ansi};
+use crate::log::{color, interactive, json, note_mismatch, plain, strip_ansi};
 use crate::store::path::find_store_prefix;
 use crate::sys::tty;
 
@@ -77,11 +77,6 @@ impl Style {
             quiet: false,
         }
     }
-}
-
-/// Colour goes to a terminal that wants it.
-pub fn color() -> bool {
-    interactive() && env::var_os("NO_COLOR").is_none() && !json()
 }
 
 /// The status line under the builds, in the colours of the rows above it.

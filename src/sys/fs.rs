@@ -91,6 +91,11 @@ pub fn opened_stamp(_f: &File, m: &Metadata) -> io::Result<((u64, u64), i64)> {
     Ok(((m.dev(), m.ino()), change_time(m)))
 }
 
+/// Which file on its device the open `f` is, from its metadata `m`.
+pub fn opened_id(_f: &File, m: &Metadata) -> Option<(u64, u64)> {
+    Some((m.dev(), m.ino()))
+}
+
 /// Whether `path` still names the open file `f`: false once it was unlinked,
 /// or replaced by another file.
 pub fn same_file(f: &File, path: &Path) -> bool {

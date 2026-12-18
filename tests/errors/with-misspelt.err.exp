@@ -1,0 +1,9 @@
+error: undefined variable 'firefx'
+
+  at ./errors/with-misspelt.nix:1:55
+     1 │ let pkgs = { firefox = 1; git = 2; }; in with pkgs; [ firefx git ]
+       │                                                       ^^^^^^ did you mean 'firefox'?
+
+  trace, from the error out to the command
+  ┌ 1  while evaluating list element at index 0
+  └ 2  while evaluating 'errors/with-misspelt.nix'

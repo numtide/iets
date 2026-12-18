@@ -81,7 +81,7 @@ section lists.
 | `--option NAME VALUE` | set a nix.conf setting. Store settings apply according to the command and builder (see `docs/reference/settings.md`). |
 | `--json-log-path PATH` | also write every log record to `PATH` |
 | `--log-format F` | `internal-json`, `raw`, `raw-with-logs`, `bar`, `bar-with-logs` |
-| `--show-trace` | put the trace into the JSON error records too |
+| `--show-trace` | the whole trace, in the error text and the JSON error records |
 | `--workers N` | evaluator threads; `N >= 1` |
 | `--timings` | report each phase and the cache on stderr |
 | `--no-tracing-cache` | do not read or write the tracing cache |
@@ -697,7 +697,7 @@ lines have no `stats`.
 | `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. |
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
-| `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
+| `--show-trace` | accepted | The error text shows every frame of the trace, where it otherwise shortens a long one. With `--log-format internal-json` the trace also goes into the error records, as in Nix. |
 | `--option k v` | as for `eval` | `allow-import-from-derivation`, `restrict-eval`, and `allowed-uris` are applied. `eval-cache` holds on its own: iets has no Nix evaluation cache. Unimplemented client settings and every store setting (substituters) give one `ignored-setting` warning. |
 | `--quiet`, `--verbose`, `--debug` | `--quiet` only | `--quiet` drops the stderr summary. `--verbose` and `--debug` give one `ignored-flag` warning: iets has one log level. |
 | `--log-format F` | accepted | `internal-json`: stderr is Nix's `@nix {...}` records, with a `code` and a `hint` on each error. `raw`, `raw-with-logs`, `bar`, `bar-with-logs`: plain lines. |

@@ -26,6 +26,8 @@ use std::path::PathBuf;
 
 use crate::error;
 use crate::eval::{EvalResult, Evaluator, Pos};
+use crate::fetch::http;
+use crate::flake::flakeref;
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::path::StorePath;
 
@@ -81,6 +83,18 @@ pub fn to_url(a: &Attrs) -> String {
         parts.push(format!("{k}={v}"));
     }
     parts.join("&")
+}
+
+/// The reference a tree was fetched from, as an error's sources show it:
+/// without the attributes that only check the tree, and without
+/// credentials.
+pub fn shown_ref(a: &Attrs) -> String {
+    let mut a = a.clone();
+    for k in ["narHash", "lastModified", "revCount"] {
+        a.remove(k);
+    }
+    let s = flakeref::attrs_to_string(a.clone()).unwrap_or_else(|_| to_url(&a));
+    http::shown(&s)
 }
 
 /// The attributes as JSON, for error messages.

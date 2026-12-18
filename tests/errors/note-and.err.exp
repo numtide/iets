@@ -1,0 +1,11 @@
+error: expected a Boolean but found an integer: 1
+
+  at ./errors/note-and.nix:1:39
+     1 │ let cfg = { enable = 1; }; in true && cfg.enable
+       │                                       ^
+  note: 'cfg.enable' is an integer: 1, defined at ./errors/note-and.nix:1:13
+
+  trace, from the error out to the command
+  ┌ 1  in the right operand of the AND (&&) operator
+  │      at ./errors/note-and.nix:1:39
+  └ 2  while evaluating 'errors/note-and.nix'

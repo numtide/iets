@@ -1,0 +1,11 @@
+error: assertion failed
+
+  at ./errors/note-at-args.nix:1:19
+     1 │ ({ x, ... }@args: assert args == { }; 1) { x = 1; }
+       │                          ^^^^^^^^^^^
+  note: 'args' is a set: { x = 1; }, defined at ./errors/note-at-args.nix:1:13
+
+  trace, from the error out to the command
+  ┌ 1  while calling anonymous lambda
+  │      at ./errors/note-at-args.nix:1:2
+  └ 2  while evaluating 'errors/note-at-args.nix'

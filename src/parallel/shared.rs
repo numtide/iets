@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::vec::IntoIter;
 
+use crate::builtins::store_hooks::Origin;
 use crate::eval::{FileInfo, Pos};
 use crate::runtime::Word;
 use crate::runtime::arena::NSTATS;
@@ -178,12 +179,13 @@ impl Files {
     /// Register the file at `path`, or return its id: every compile of one
     /// path reads the same text. The line table is made outside the lock;
     /// a racing add of the same path keeps the first.
-    pub fn add(&self, path: &[u8], src: &[u8]) -> FileId {
+    pub fn add(&self, path: &[u8], src: &[u8], origin: Origin) -> FileId {
         if let Some(id) = self.0.adder.lock().unwrap().ids.get(path) {
             return *id;
         }
         let span = source_span(src.len());
-        let info = FileInfo::new(path.to_vec(), src, 0);
+        let mut info = FileInfo::new(path.to_vec(), src, 0);
+        info.origin = origin;
         let mut a = self.0.adder.lock().unwrap();
         if let Some(id) = a.ids.get(path) {
             return *id;
@@ -194,10 +196,11 @@ impl Files {
     }
 
     /// Register a text that `path` only names (`«string»`, `«arg»`): two
-    /// texts may share a name.
+    /// texts may share a name. The text stays, for an error's source lines.
     pub fn add_text(&self, path: &[u8], src: &[u8]) -> FileId {
         let span = source_span(src.len());
-        let info = FileInfo::new(path.to_vec(), src, 0);
+        let mut info = FileInfo::new(path.to_vec(), src, 0);
+        info.text = Some(src.into());
         self.0.push(&mut self.0.adder.lock().unwrap(), info, span)
     }
 

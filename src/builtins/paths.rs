@@ -132,10 +132,7 @@ pub fn coerce_to_path(
     pos: Pos,
     err_ctx: &str,
 ) -> EvalResult<Vec<u8>> {
-    let w = ev.force(w).map_err(|mut e| {
-        e.add_trace(pos, err_ctx);
-        e
-    })?;
+    let w = ev.force(w).map_err(|e| ev.context(e, pos, || err_ctx))?;
     match w.view() {
         Value::Path(p) => return Ok(p.path.to_vec()),
         Value::Attrs(a) => {
@@ -856,10 +853,8 @@ pub(crate) fn add_path(
     expected: Option<Hash>,
     in_store: Option<StorePath>,
 ) -> EvalResult<StorePath> {
-    add_path_inner(ev, pos, name, path, filter, method, expected, in_store).map_err(|mut e| {
-        e.add_trace(pos, format!("while adding path '{}'", lossy(path)));
-        e
-    })
+    add_path_inner(ev, pos, name, path, filter, method, expected, in_store)
+        .map_err(|e| ev.context(e, pos, || format!("while adding path '{}'", lossy(path))))
 }
 
 /// The store path `path` lies under when the value that named it carried a

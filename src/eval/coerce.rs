@@ -164,10 +164,7 @@ impl Evaluator {
                             copy_to_store,
                             canonicalize,
                         )
-                        .map_err(|mut e| {
-                            e.add_trace(pos, err_ctx);
-                            e
-                        })?;
+                        .map_err(|e| self.context(e, pos, || err_ctx))?;
                     out.extend_from_slice(&s);
                     if n + 1 < cells.len() {
                         let v2 = self.force(v)?;

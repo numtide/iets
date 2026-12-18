@@ -1,0 +1,10 @@
+error: expected a set but found a list: [ ]
+
+  at ./errors/update-operand.nix:1:48
+     1 │ let base = { a = 1; }; extra = [ ]; in base // extra
+       │                                                ^
+
+  trace, from the error out to the command
+  ┌ 1  in the right operand of the update (//) operator
+  │      at ./errors/update-operand.nix:1:48
+  └ 2  while evaluating 'errors/update-operand.nix'

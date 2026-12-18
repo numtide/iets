@@ -481,6 +481,20 @@ pub enum At<'a> {
 /// A failed read: the verb Nix names the failed step with, and the error.
 pub type Failed = (&'static str, io::Error);
 
+/// Where a source's bytes came from, so that a report reads it again only
+/// from there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A tree iets holds, in its input store or in memory.
+    Held,
+    /// A file on disk, by `sys::fs::opened_id`: `None` when the platform
+    /// could not say which file it was.
+    Disk(Option<(u64, u64)>),
+}
+
+/// A source's bytes and where they came from.
+pub type Sourced = (Vec<u8>, Origin);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     FileBuiltin,
@@ -503,6 +517,30 @@ fn read_disk(file: impl Read, size: u64, sized: bool) -> io::Result<Vec<u8>> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(bytes)
+}
+
+/// The regular file at `p`, read again for a report, if it is `len` bytes
+/// long and, when `id` is given, the file `id`: both shown by the open
+/// descriptor before a byte is read. A device is not opened at all.
+fn read_file_again(
+    ev: &Evaluator,
+    p: &[u8],
+    id: Option<(u64, u64)>,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let path = os(p);
+    if !fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let f = sys::fs::open_nonblocking(&path).ok()?;
+    let meta = f.metadata().ok()?;
+    let same = id.is_none_or(|id| sys::fs::opened_id(&f, &meta) == Some(id));
+    if !meta.is_file() || !same || meta.len() != len as u64 {
+        return None;
+    }
+    (ev.trace())
+        .read_with(p, &f, &meta, |f| read_disk(f, meta.len(), true))
+        .ok()
 }
 
 fn read_failure(error: io::Error, file: &fs::File, name: &[u8]) -> Failed {
@@ -633,21 +671,41 @@ impl SrcPath {
     /// A sized Nix source read requires exactly `st_size` bytes. A raw
     /// transport read streams to the end.
     pub fn read(&self, ev: &Evaluator, sized: bool) -> Result<Vec<u8>, Failed> {
-        self.read_with(
-            ev,
-            if sized {
-                ReadMode::FileBuiltin
-            } else {
-                ReadMode::Transport
-            },
-        )
+        let mode = if sized {
+            ReadMode::FileBuiltin
+        } else {
+            ReadMode::Transport
+        };
+        self.read_with(ev, mode, false).map(|(src, _)| src)
     }
 
-    pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Vec<u8>, Failed> {
-        self.read_with(ev, ReadMode::Import)
+    /// `import`'s read, and where the bytes came from.
+    pub(crate) fn read_import(&self, ev: &Evaluator) -> Result<Sourced, Failed> {
+        self.read_with(ev, ReadMode::Import, true)
     }
 
-    fn read_with(&self, ev: &Evaluator, mode: ReadMode) -> Result<Vec<u8>, Failed> {
+    /// A source read again for an error's report, only from its `origin`
+    /// and at its length `len`: a file on disk must be the same file, which
+    /// the open descriptor shows before a byte is read, so a file swapped
+    /// in, of any size, is neither read nor shown.
+    pub(crate) fn read_again(&self, ev: &Evaluator, origin: Origin, len: usize) -> Option<Vec<u8>> {
+        match (self.at()?, origin) {
+            (At::Disk(p), Origin::Disk(Some(id))) => read_file_again(ev, &p, Some(id), len),
+            // a held tree evicted since falls back to the store (`locate_in`),
+            // whose files nobody rewrites
+            (At::Disk(p), Origin::Held)
+                if split_store_path(&p).is_some_and(|(b, _)| !b.is_empty()) =>
+            {
+                read_file_again(ev, &p, None, len)
+            }
+            (At::Spool(..) | At::Mem(_), Origin::Held) => {
+                self.read(ev, true).ok().filter(|src| src.len() == len)
+            }
+            _ => None,
+        }
+    }
+
+    fn read_with(&self, ev: &Evaluator, mode: ReadMode, id: bool) -> Result<Sourced, Failed> {
         let sized = mode == ReadMode::FileBuiltin;
         match self.at().ok_or((STAT, enoent()))? {
             At::Disk(p) => {
@@ -666,10 +724,12 @@ impl SrcPath {
                 if sized && !meta.is_file() {
                     return Err((STAT, errno::is_a_directory()));
                 }
+                let origin = Origin::Disk(id.then(|| sys::fs::opened_id(&f, &meta)).flatten());
                 // Imports can also read streams, including completion's FIFO.
                 let sized = sized || mode == ReadMode::Import && meta.is_file();
                 ev.trace()
                     .read_with(&p, &f, &meta, |f| read_disk(f, meta.len(), sized))
+                    .map(|src| (src, origin))
                     .map_err(|e| read_failure(e, &f, &p))
             }
             At::Spool(tree, name) => match tree.read(&self.rel) {
@@ -679,10 +739,10 @@ impl SrcPath {
                 }
                 r => {
                     treestore::record(ev, &tree, name);
-                    r.map_err(|e| (READ, e))
+                    r.map(|src| (src, Origin::Held)).map_err(|e| (READ, e))
                 }
             },
-            At::Mem(b) => Ok(b.to_vec()),
+            At::Mem(b) => Ok((b.to_vec(), Origin::Held)),
         }
     }
 
@@ -997,5 +1057,28 @@ mod tests {
         assert_eq!(read(1).unwrap(), b"4");
         assert!(read(0).unwrap().is_empty());
         assert_eq!(read_disk(src, 0, false).unwrap(), src);
+    }
+
+    /// A report reads a source again only from the file the import read, at
+    /// the length it had: not from a file of another size, not for a tree
+    /// iets held, and not at all when the platform could not say which file
+    /// the import read.
+    #[test]
+    fn a_source_is_read_again_only_from_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x.nix");
+        fs::write(&file, b"42").unwrap();
+        let ev = Evaluator::new();
+        let at = resolve(&ev, &sys::path_to_internal(&file));
+        let (src, origin) = at.read_import(&ev).unwrap();
+        assert!(matches!(origin, Origin::Disk(Some(_))), "{origin:?}");
+        assert_eq!(at.read_again(&ev, origin, 2), Some(src));
+        assert_eq!(at.read_again(&ev, origin, 3), None);
+        assert_eq!(at.read_again(&ev, Origin::Disk(None), 2), None);
+        assert_eq!(at.read_again(&ev, Origin::Held, 2), None);
+        let other = dir.path().join("y.nix");
+        fs::write(&other, b"42").unwrap();
+        fs::rename(&other, &file).unwrap();
+        assert_eq!(at.read_again(&ev, origin, 2), None);
     }
 }

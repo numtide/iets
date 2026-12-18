@@ -1,0 +1,9 @@
+error: attribute '日本' missing
+
+  at ./errors/wide-chars.nix:1:12
+     1 │ [ "日本" { }."日本" ]
+       │          ^^^^^^^^^^
+
+  trace, from the error out to the command
+  ┌ 1  while evaluating list element at index 1
+  └ 2  while evaluating 'errors/wide-chars.nix'

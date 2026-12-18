@@ -1,0 +1,5 @@
+error: infinite recursion encountered
+
+  at ./errors/cycle-let.nix:1:9
+     1 │ let a = b; b = a; in a
+       │         ^

@@ -8,19 +8,20 @@
 //! functions here act on the one this thread entered.
 
 use crate::sys::net::UnixStream;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{self, SystemTime};
-use std::{env, mem};
+use std::{env, iter, mem};
 
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthChar;
 
 use crate::cli::help;
 use crate::display::{Display, Size, Term, Tty, visible_width};
-use crate::eval::{Error, Pos};
 use crate::progress::{Board, Mode};
 use crate::session::Session;
 use crate::sys;
@@ -291,10 +292,14 @@ pub fn json() -> bool {
     cur().log.json.load(Ordering::Relaxed)
 }
 
-/// `--show-trace`: the text always has the trace; a record carries it only
-/// then, as in Nix.
+/// `--show-trace`: the text shows every frame of the trace, and a record
+/// carries the trace only then, as in Nix.
 pub fn set_show_trace() {
     cur().log.show_trace.store(true, Ordering::Relaxed);
+}
+
+pub fn show_trace() -> bool {
+    cur().log.show_trace.load(Ordering::Relaxed)
 }
 
 /// This process answers to one of Nix's names (`cli::classic::dispatch`).
@@ -606,6 +611,11 @@ pub fn interactive() -> bool {
     stderr_is_tty() && env::var("TERM").is_ok_and(|t| t != "dumb")
 }
 
+/// Colour goes to a terminal that wants it.
+pub fn color() -> bool {
+    interactive() && env::var_os("NO_COLOR").is_none() && !json()
+}
+
 /// logging.cc:SimpleLogger::log filters every line it writes; an
 /// internal-json record keeps the bytes it was given.
 pub fn on_stderr(text: &str) -> String {
@@ -661,6 +671,156 @@ pub struct Site {
     pub replacement: Option<String>,
 }
 
+/// Source lines around a position, as an error's text shows them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Excerpt {
+    /// The number of the first of `lines`, from 1.
+    pub first_line: u32,
+    pub lines: Vec<String>,
+    /// The marked line, as an index into `lines`, then the mark's column
+    /// and length in characters.
+    pub mark: (usize, usize, usize),
+}
+
+/// ANSI styles for an error's text, or none.
+#[derive(Clone, Copy)]
+struct Paint(bool);
+
+impl Paint {
+    const ERROR: &str = "\x1b[1;31m";
+    const STRONG: &str = "\x1b[1m";
+    const FAINT: &str = "\x1b[2m";
+
+    fn on(self, style: &str, s: &str) -> String {
+        match self.0 {
+            true => format!("{style}{s}\x1b[0m"),
+            false => s.to_string(),
+        }
+    }
+}
+
+impl Excerpt {
+    /// Each line after its number, right-aligned in `width` columns after
+    /// `lead`, and the mark under the marked line, followed by `after` when
+    /// there is one.
+    fn write(&self, s: &mut String, lead: &str, width: usize, after: Option<&str>, p: Paint) {
+        let (at, col, len) = self.mark;
+        for (i, l) in self.lines.iter().enumerate() {
+            let n = self.first_line as usize + i;
+            let gutter = p.on(Paint::FAINT, &format!("{n:>width$} │"));
+            let _ = write!(s, "\n{lead}{gutter}");
+            if !l.is_empty() {
+                let _ = write!(s, " {l}");
+            }
+            if i == at {
+                // a tab stays a tab, so the mark lines up under it; a wide
+                // character takes two columns and a combining one none. A
+                // tab inside the mark is as wide as it is printed: to the
+                // next stop of 8 from the start of the line (`filter_ansi`)
+                let stop = |x: usize| x + 8 - x % 8;
+                let mut x = visible_width(lead) + width + 3;
+                let mut chars = l.chars();
+                let mut pad = String::new();
+                for c in chars.by_ref().take(col) {
+                    match c {
+                        '\t' => {
+                            pad.push('\t');
+                            x = stop(x);
+                        }
+                        c => {
+                            let w = c.width().unwrap_or(0);
+                            pad.extend(iter::repeat_n(' ', w));
+                            x += w;
+                        }
+                    }
+                }
+                let from = x;
+                for c in chars.take(len) {
+                    x = match c {
+                        '\t' => stop(x),
+                        c => x + c.width().unwrap_or(1),
+                    };
+                }
+                let mark = p.on(Paint::ERROR, &"^".repeat((x - from).max(1)));
+                let gutter = p.on(Paint::FAINT, &format!("{:width$} │", ""));
+                let _ = write!(s, "\n{lead}{gutter} {pad}{mark}");
+                if let Some(a) = after {
+                    let _ = write!(s, " {a}");
+                }
+            }
+        }
+    }
+
+    /// The columns its largest line number takes.
+    fn width(&self) -> usize {
+        (self.first_line as usize + self.lines.len().saturating_sub(1))
+            .to_string()
+            .len()
+    }
+}
+
+/// One line of an error's trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceLine {
+    pub msg: String,
+    /// `file:line:col`, as `Report::pos`.
+    pub pos: Option<String>,
+    /// Where the lambda of a call is.
+    pub defined: Option<String>,
+    /// What the frame was doing: `context`, `call`, `call-site`, `builtin`,
+    /// `attr`, `list`, `thunk`, `derivation` or `entry` (the command's
+    /// input); or a line about other frames: `repeat` (the frames before
+    /// it repeat), `cycle` (they form the cycle of an infinite recursion),
+    /// `hidden` (frames left out here).
+    pub kind: &'static str,
+    /// One of its positions is in the project the command evaluated.
+    pub in_project: bool,
+    /// The source line at `pos`.
+    pub excerpt: Option<Excerpt>,
+    /// `pos` by the path the evaluator read, when that is another one.
+    pub evaluated: Option<String>,
+}
+
+impl TraceLine {
+    pub fn new(kind: &'static str, msg: impl Into<String>, pos: Option<String>) -> TraceLine {
+        TraceLine {
+            msg: msg.into(),
+            pos,
+            defined: None,
+            kind,
+            in_project: false,
+            excerpt: None,
+            evaluated: None,
+        }
+    }
+
+    /// A line about other frames, without a number of its own.
+    pub fn is_marker(&self) -> bool {
+        matches!(self.kind, "repeat" | "cycle" | "hidden")
+    }
+}
+
+/// One tree an error's positions name, under the name the text gives it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceLine {
+    /// The directory, input or search path entry the positions name.
+    pub label: String,
+    /// The tree the evaluator read for it.
+    pub evaluated: String,
+    /// The reference it was fetched from.
+    pub remote: Option<String>,
+    /// Its files are in the input store, not on disk.
+    pub held: bool,
+}
+
+/// What an error's report adds about the values it is about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub msg: String,
+    /// Where the value was defined, `file:line:col`.
+    pub pos: Option<String>,
+}
+
 /// One error (or, at level 1, warning) for stderr.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
@@ -671,12 +831,29 @@ pub struct Report {
     pub raw: String,
     /// `file:line:col`, as Nix prints a position.
     pub pos: Option<String>,
-    /// Innermost first, each with its position.
-    pub trace: Vec<(String, Option<String>)>,
+    /// Innermost first.
+    pub trace: Vec<TraceLine>,
     /// What to do about it. The text shows it for a usage or unsupported error only.
     pub hint: Option<String>,
     /// Where it is in the file as bytes, and the edit, when they are known.
     pub site: Option<Site>,
+    /// The working directory, for an evaluation error: its text names a
+    /// file below it as `./rest`. `None` keeps Nix's layout.
+    pub cwd: Option<String>,
+    /// Frames left out of `trace`, which `--show-trace` shows; a `hidden`
+    /// line in `trace` stands for each run of them.
+    pub hidden: usize,
+    /// The source lines at `pos`.
+    pub excerpt: Option<Excerpt>,
+    /// `pos` by the path the evaluator read, when that is another one.
+    pub evaluated: Option<String>,
+    /// The trees the positions name, when a position names its file by
+    /// another path than the one the evaluator read.
+    pub sources: Vec<SourceLine>,
+    /// The names closest to the one the error is about: a guess, so never
+    /// a `hint`.
+    pub suggestions: Vec<String>,
+    pub notes: Vec<Note>,
 }
 
 impl Report {
@@ -689,37 +866,82 @@ impl Report {
             trace: Vec::new(),
             hint: None,
             site: None,
+            cwd: None,
+            hidden: 0,
+            excerpt: None,
+            evaluated: None,
+            sources: Vec::new(),
+            suggestions: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
-    /// An evaluation error; `at` names a position, `msg` is the message
-    /// and `rewrite` maps a trace message as the caller maps `msg`.
-    pub fn eval(
-        e: &Error,
-        msg: &str,
-        at: &dyn Fn(Pos) -> String,
-        rewrite: &dyn Fn(&str) -> String,
-    ) -> Report {
-        let at = |p: Pos| (!p.is_none()).then(|| at(p));
-        Report {
-            pos: at(e.pos),
-            trace: e.trace.iter().map(|(p, m)| (rewrite(m), at(*p))).collect(),
-            hint: e.hint.clone(),
-            ..Report::new(e.kind.code(), msg)
-        }
+    /// `did you mean 'a', 'b' or 'c'?`
+    fn did_you_mean(&self) -> Option<String> {
+        let q: Vec<String> = self.suggestions.iter().map(|n| format!("'{n}'")).collect();
+        let names = match &q[..] {
+            [] => return None,
+            [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => q.concat(),
+        };
+        Some(format!("did you mean {names}?"))
     }
 
-    /// The text Nix-style commands print, without the last newline.
+    /// The text Nix-style commands print, without the last newline
+    /// (docs/reference/errors.md).
     pub fn text(&self) -> String {
-        let mut s = format!("error: {}", self.raw);
-        if let Some(p) = &self.pos {
-            s.push_str(&format!("\n       at {p}"));
+        self.render(Paint(false))
+    }
+
+    fn render(&self, p: Paint) -> String {
+        let short = |p: &str| shorten(p, self.cwd.as_deref());
+        let all = show_trace();
+        let mut s = format!("{} {}", p.on(Paint::ERROR, "error:"), self.raw);
+        if self.excerpt.is_some() {
+            s.push('\n');
         }
-        for (m, p) in &self.trace {
-            match p {
-                Some(p) => s.push_str(&format!("\n       … {m} at {p}")),
-                None => s.push_str(&format!("\n       … {m}")),
+        if let Some(at) = &self.pos {
+            let indent = if self.cwd.is_some() { "  " } else { "       " };
+            let _ = write!(s, "\n{indent}at {}", short(at));
+        }
+        if let Some(e) = self.evaluated.as_ref().filter(|_| all) {
+            let _ = write!(
+                s,
+                "\n  {}",
+                p.on(Paint::FAINT, &format!("evaluated as {e}"))
+            );
+        }
+        let guess = self.did_you_mean();
+        match &self.excerpt {
+            Some(x) => x.write(&mut s, "", 6, guess.as_deref(), p),
+            None => {
+                if let Some(g) = &guess {
+                    let _ = write!(s, "\n  {g}");
+                }
             }
+        }
+        for n in &self.notes {
+            let _ = write!(s, "\n  note: {}", n.msg);
+            if let Some(at) = &n.pos {
+                let _ = write!(s, ", defined at {}", short(at));
+            }
+        }
+        if !self.trace.is_empty() {
+            self.write_trace(&mut s, p, &short, all);
+        }
+        if !self.sources.is_empty() {
+            let mut t = String::from("sources");
+            let labels: Vec<String> = self.sources.iter().map(|t| short(&t.label)).collect();
+            let w = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            for (src, l) in self.sources.iter().zip(&labels) {
+                let mut parts: Vec<String> = src.remote.iter().cloned().collect();
+                parts.push(format!("evaluated as {}", src.evaluated));
+                if src.held {
+                    parts.push("held in the input store".into());
+                }
+                let _ = write!(t, "\n    {l:<w$}  {}", parts.join(", "));
+            }
+            let _ = write!(s, "\n\n  {}", p.on(Paint::FAINT, &t));
         }
         if let Some(h) = self
             .hint
@@ -730,6 +952,74 @@ impl Report {
             s.push_str(h);
         }
         s
+    }
+
+    /// The trace as a rail that joins the frames, from the error out to
+    /// the command: each frame numbered on the rail, what is known of it
+    /// hanging under it, and a dotted stretch where frames were left out.
+    fn write_trace(&self, s: &mut String, p: Paint, short: &dyn Fn(&str) -> String, all: bool) {
+        let frames = self.trace.iter().filter(|t| !t.is_marker()).count();
+        let w = frames.to_string().len();
+        let last = self.trace.iter().rposition(|t| !t.is_marker());
+        let rail = |glyph: &str| p.on(Paint::FAINT, glyph);
+        s.push_str("\n\n  trace, from the error out to the command");
+        let mut n = 0;
+        for (i, t) in self.trace.iter().enumerate() {
+            // past the last frame the rail has nothing left to join
+            let on = last.is_some_and(|l| i < l);
+            let line = rail(if on { "│" } else { " " });
+            if t.is_marker() {
+                let glyph = if t.kind == "hidden" {
+                    rail("┆")
+                } else {
+                    line
+                };
+                let msg = p.on(Paint::FAINT, &t.msg);
+                let _ = write!(s, "\n  {glyph} {:w$}  {msg}", "");
+                continue;
+            }
+            n += 1;
+            let glyph = match (n, on) {
+                (1, true) => "┌",
+                (1, false) => "─",
+                (_, true) => "├",
+                (_, false) => "└",
+            };
+            let num = p.on(Paint::STRONG, &format!("{n:>w$}"));
+            let mut lines = t.msg.lines();
+            let head = format!("  {} {num}  {}", rail(glyph), lines.next().unwrap_or(""));
+            let _ = write!(s, "\n{}", head.trim_end());
+            // what hangs under a frame starts under its message, on the rail
+            let under = format!("  {line} {:w$}  ", "");
+            for l in lines {
+                match l.trim() {
+                    "" => {
+                        let _ = write!(s, "\n{}", under.trim_end());
+                    }
+                    l => {
+                        let _ = write!(s, "\n{under}{l}");
+                    }
+                }
+            }
+            if let Some(at) = &t.pos {
+                let _ = write!(s, "\n{under}  at {}", short(at));
+            }
+            // a call made where its lambda is says the place once
+            if let Some(d) = t.defined.as_ref().filter(|d| t.pos.as_ref() != Some(*d)) {
+                let _ = write!(s, "\n{under}  defined at {}", short(d));
+            }
+            if let Some(e) = t.evaluated.as_ref().filter(|_| all) {
+                let e = p.on(Paint::FAINT, &format!("evaluated as {e}"));
+                let _ = write!(s, "\n{under}  {e}");
+            }
+            if let Some(x) = &t.excerpt {
+                x.write(s, &format!("{under}  "), x.width(), None, p);
+            }
+        }
+        if self.hidden > 0 {
+            let hint = "--show-trace shows every frame";
+            let _ = write!(s, "\n  {}", p.on(Paint::FAINT, hint));
+        }
     }
 
     /// logging.cc:JSONLogger::logEI; `text` is the `msg` field.
@@ -746,32 +1036,75 @@ impl Report {
         // ("while evaluating the attribute"), and the error has none
         let no_pos = classic() && self.code == "missing-attr";
         o.extend(pos_fields(self.pos.as_deref().filter(|_| !no_pos)));
+        if let Some(e) = self.evaluated.as_ref().filter(|_| !no_pos) {
+            o.insert("evaluated".into(), e.as_str().into());
+        }
         if let Some(h) = &self.hint {
             o.insert("hint".into(), h.as_str().into());
         }
-        if let Some(s) = &self.site {
+        // byte offsets mean nothing without the file they are in
+        if let Some(s) = self.site.as_ref().filter(|_| !no_pos) {
             o.insert("start".into(), s.start.into());
             o.insert("end".into(), s.end.into());
             if let Some(r) = &s.replacement {
                 o.insert("replacement".into(), r.as_str().into());
             }
         }
-        if cur().log.show_trace.load(Ordering::Relaxed) && !self.trace.is_empty() {
-            let t = self.trace.iter().map(|(m, p)| {
-                let mut f = serde_json::Map::from_iter(pos_fields(p.as_deref()));
-                f.insert("raw_msg".into(), m.as_str().into());
+        if show_trace() && !self.trace.is_empty() {
+            let t = self.trace.iter().map(|t| {
+                let mut f = serde_json::Map::from_iter(pos_fields(t.pos.as_deref()));
+                f.insert("raw_msg".into(), t.msg.as_str().into());
+                f.insert("kind".into(), t.kind.into());
+                f.insert("in_project".into(), t.in_project.into());
+                if let Some(d) = &t.defined {
+                    f.insert("defined".into(), d.as_str().into());
+                }
+                if let Some(e) = &t.evaluated {
+                    f.insert("evaluated".into(), e.as_str().into());
+                }
                 Value::Object(f)
             });
             o.insert("trace".into(), t.collect());
+        }
+        if !self.sources.is_empty() {
+            let t = self.sources.iter().map(|t| {
+                let mut f = serde_json::Map::new();
+                f.insert("label".into(), t.label.as_str().into());
+                f.insert("evaluated".into(), t.evaluated.as_str().into());
+                if let Some(r) = &t.remote {
+                    f.insert("remote".into(), r.as_str().into());
+                }
+                if t.held {
+                    f.insert("held".into(), true.into());
+                }
+                Value::Object(f)
+            });
+            o.insert("sources".into(), t.collect());
+        }
+        if !self.suggestions.is_empty() {
+            o.insert("suggestions".into(), self.suggestions.clone().into());
+        }
+        if !self.notes.is_empty() {
+            let t = self.notes.iter().map(|n| {
+                let mut f = serde_json::Map::from_iter(pos_fields(n.pos.as_deref()));
+                f.insert("raw_msg".into(), n.msg.as_str().into());
+                Value::Object(f)
+            });
+            o.insert("notes".into(), t.collect());
         }
         v
     }
 
     /// Prints the report and returns the exit code. Classic mode always
-    /// uses 1, as Nix does.
+    /// uses 1, as Nix does. A terminal that wants colour gets it; the
+    /// record's `msg` stays plain.
     pub fn emit(&self) -> i32 {
         let text = self.text();
-        out(&self.record(&text), Some(&text));
+        let painted = color().then(|| self.render(Paint(true)));
+        out(
+            &self.record(&text),
+            Some(painted.as_deref().unwrap_or(&text)),
+        );
         match self.code {
             _ if help::command().is_none() => 1,
             "usage" => 2,
@@ -793,6 +1126,18 @@ fn pos_fields(pos: Option<&str>) -> [(String, Value); 3] {
         ("column".into(), lc.map(|l| l.1).into()),
         ("file".into(), pos.into()),
     ]
+}
+
+/// `pos` with the working directory `cwd` as `.`: `./rest` below it.
+pub fn shorten(pos: &str, cwd: Option<&str>) -> String {
+    let rest = cwd
+        .filter(|c| *c != "/")
+        .and_then(|c| pos.strip_prefix(c))
+        .filter(|r| r.is_empty() || r.starts_with('/'));
+    match rest {
+        Some(r) => format!(".{r}"),
+        None => pos.to_string(),
+    }
 }
 
 /// build-result.cc:failingExitStatus of one failed build, from its
@@ -1110,7 +1455,12 @@ pub fn strip_escapes(s: &[u8]) -> Vec<u8> {
 pub fn filter_ansi(s: &str, filter_all: bool) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut col = 0usize;
+    // the column the line being written has reached, counted up to
+    // `counted` in `out`: the rest is counted only when a tab comes
+    let (mut col, mut counted) = (0usize, 0usize);
+    // every cut below falls before or after an ASCII byte (an escape, its
+    // final byte, a tab, CR or BEL), never inside a character, so `s`
+    // slices there as it is
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -1119,18 +1469,16 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
                 let last;
                 (i, last) = eat_escape(b, i);
                 if !filter_all && last == b'm' {
-                    out.push_str(&String::from_utf8_lossy(&b[start..i]));
+                    out.push_str(&s[start..i]);
                 }
             }
             b'\t' => {
                 i += 1;
-                loop {
-                    col += 1;
-                    out.push(' ');
-                    if col.is_multiple_of(8) {
-                        break;
-                    }
-                }
+                col += columns(&out[counted..]);
+                let pad = 8 - col % 8;
+                out.extend(iter::repeat_n(' ', pad));
+                col += pad;
+                counted = out.len();
             }
             b'\r' | 0x07 => i += 1,
             _ => {
@@ -1138,13 +1486,36 @@ pub fn filter_ansi(s: &str, filter_all: bool) -> String {
                 while i < b.len() && !matches!(b[i], 0x1b | b'\t' | b'\r' | 0x07) {
                     i += 1;
                 }
-                let chunk = String::from_utf8_lossy(&b[start..i]);
-                col += chunk.chars().count();
-                out.push_str(&chunk);
+                let chunk = &s[start..i];
+                if let Some(n) = chunk.rfind('\n') {
+                    col = 0;
+                    counted = out.len() + n + 1;
+                }
+                out.push_str(chunk);
             }
         }
     }
     out
+}
+
+/// The columns `s` takes on a terminal, as Nix's `widechar_wcwidth`
+/// counts them: two for a wide character, none for a combining one or a
+/// colour code.
+fn columns(s: &str) -> usize {
+    let mut n = 0;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            n += c.width().unwrap_or(0);
+        } else if chars.next() == Some('[') {
+            for t in chars.by_ref() {
+                if ('@'..='~').contains(&t) {
+                    break;
+                }
+            }
+        }
+    }
+    n
 }
 
 #[cfg(test)]
@@ -1349,22 +1720,27 @@ mod tests {
     fn record_is_nix_log_ei_plus_code_and_hint() {
         let r = Report {
             pos: Some("/a/b.nix:3:7".into()),
-            trace: vec![("while calling 'f'".into(), Some("«string»:1:9".into()))],
+            trace: vec![TraceLine::new(
+                "call",
+                "while calling 'f'",
+                Some("«string»:1:9".into()),
+            )],
             hint: Some("did you mean 'abc'?".into()),
+            cwd: Some("/a".into()),
             ..Report::new("missing-attr", "attribute 'abd' missing")
         };
         let text = r.text();
         assert_eq!(
             text,
-            "error: attribute 'abd' missing\n       at /a/b.nix:3:7\n       … while calling 'f' at «string»:1:9"
+            "error: attribute 'abd' missing\n  at ./b.nix:3:7\n\n  trace, from the error out to the command\n  ─ 1  while calling 'f'\n         at «string»:1:9"
         );
-        let want = r#"{"action":"msg","code":"missing-attr","column":7,"file":"/a/b.nix:3:7","hint":"did you mean 'abc'?","level":0,"line":3,"msg":"error: attribute 'abd' missing\n       at /a/b.nix:3:7\n       … while calling 'f' at «string»:1:9","raw_msg":"attribute 'abd' missing"}"#;
+        let want = r#"{"action":"msg","code":"missing-attr","column":7,"file":"/a/b.nix:3:7","hint":"did you mean 'abc'?","level":0,"line":3,"msg":"error: attribute 'abd' missing\n  at ./b.nix:3:7\n\n  trace, from the error out to the command\n  ─ 1  while calling 'f'\n         at «string»:1:9","raw_msg":"attribute 'abd' missing"}"#;
         assert_eq!(r.record(&text).to_string(), want);
         let s = Session::new();
         let _entered = s.enter();
         s.log.show_trace.store(true, Ordering::Relaxed);
         let v = r.record(&text);
-        let t = r#"[{"column":9,"file":"«string»:1:9","line":1,"raw_msg":"while calling 'f'"}]"#;
+        let t = r#"[{"column":9,"file":"«string»:1:9","in_project":false,"kind":"call","line":1,"raw_msg":"while calling 'f'"}]"#;
         assert_eq!(v["trace"].to_string(), t);
     }
 
@@ -1526,6 +1902,10 @@ mod tests {
         assert_eq!(filter_ansi("a\x1b]8;;http://x\x1b\\b", false), "ab");
         assert_eq!(filter_ansi("a\rb\x07", false), "ab");
         assert_eq!(filter_ansi("a\tb", false), "a       b");
+        // a tab stop counts from the start of its own line
+        assert_eq!(filter_ansi("abc\n\tb", false), "abc\n        b");
+        // an escape cut short by a character beyond ASCII keeps the character
+        assert_eq!(filter_ansi("a\x1bé\x1b[1ébc\x1b]é\x07d", true), "aéébcd");
     }
 
     #[test]
@@ -1566,6 +1946,34 @@ mod tests {
         assert_eq!(
             build_report(None, "status 3: Cannot build", 100).code,
             "build-failed"
+        );
+    }
+
+    #[test]
+    fn a_mark_counts_the_columns_a_character_takes() {
+        // a tab, two wide emoji, an `e` with a combining accent, a space
+        let line = "\t🚀🚀e\u{301} x";
+        let marked = |col, len| {
+            let x = Excerpt {
+                first_line: 1,
+                lines: vec![line.to_string()],
+                mark: (0, col, len),
+            };
+            let mut s = String::new();
+            x.write(&mut s, "", 1, None, Paint(false));
+            s.lines().last().unwrap().to_string()
+        };
+        assert_eq!(marked(6, 1), "  │ \t      ^");
+        assert_eq!(marked(1, 2), "  │ \t^^^^");
+    }
+
+    #[test]
+    fn a_tab_stop_counts_the_columns_before_it() {
+        // a wide character takes two columns, a colour code none
+        assert_eq!(filter_ansi("日\ta\tb", true), "日      a       b");
+        assert_eq!(
+            filter_ansi("x\n\x1b[1m日\x1b[0m\ty", false),
+            "x\n\x1b[1m日\x1b[0m      y"
         );
     }
 }

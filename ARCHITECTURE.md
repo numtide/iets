@@ -78,7 +78,9 @@ The evaluator:
   (8-byte tagged word), `value.rs` (heap objects), `census.rs` (the memory
   census).
 - `eval/`: the tree-walking evaluator over IR — `force`, apply, the `with`
-  chain, operators, equality, `coerce.rs`, `error.rs`.
+  chain, operators, equality, `coerce.rs`, `error.rs` (the error, its
+  trace of `Frame`s and its `Detail`), `report.rs` (an error turned into
+  text when it is reported).
 - `builtins/`: primops, one file per family. `store_hooks.rs` maps each
   store path the evaluator reads to its bytes.
 - `parallel/`: worker threads, fibers, work-stealing deques, the thunk
@@ -209,6 +211,7 @@ Why the layer exists, and when an operation is warranted:
 | Why is there a plumbing layer, and what did it cost? | `docs/explanation/plumbing-and-porcelain.md` |
 | Why trace a store path back to a file? | `docs/explanation/provenance.md` |
 | Why may a pure evaluation not fetch a local file by its hash? | `docs/explanation/pure-eval-and-local-sources.md` |
+| How does an error explain itself without slowing evaluation? | `docs/explanation/errors.md` |
 | What was tried and removed? | `docs/explanation/history.md` |
 
 Reference material — every command, setting, error code, lint, builtin,
@@ -267,7 +270,10 @@ bail!(ErrorKind::Eval, pos, "cannot create list of size {}", n);
 The kinds are in `src/eval/error.rs`. `tryEval` catches only `Throw` and
 `Assert`. When iets does not support a call, use `Unsupported`. Then a
 classic command name runs the real Nix instead. To add a trace line, call
-`e.add_trace(pos, msg)`.
+`e.add_trace(pos, msg)`. A frame on a hot path is a `Frame` of positions,
+symbols and pointers, added with `Evaluator::frame` and turned into text by
+`eval/report.rs` only when the error is reported
+(`docs/explanation/errors.md`).
 
 ## Benchmarks
 

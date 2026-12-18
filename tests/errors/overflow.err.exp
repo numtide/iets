@@ -1,0 +1,15 @@
+error: stack overflow; max-call-depth exceeded
+
+  at ./errors/overflow.nix:1:12
+     1 │ let f = x: f (x + 1); in f 0
+       │            ^
+
+  trace, from the error out to the command
+  ┌ 1  while calling 'f'
+  │      at ./errors/overflow.nix:1:12
+  │      defined at ./errors/overflow.nix:1:9
+  │    (previous frame repeated 9997 more times)
+  ├ 2  while calling 'f'
+  │      at ./errors/overflow.nix:1:26
+  │      defined at ./errors/overflow.nix:1:9
+  └ 3  while evaluating 'errors/overflow.nix'

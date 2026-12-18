@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use std::{fs, slice};
 
-const MAGIC: &[u8; 8] = b"IETS_IR4";
+const MAGIC: &[u8; 8] = b"IETS_IR5";
 
 /// Byte tags of an entry. The values are the format: changing one changes
 /// `MAGIC`.
@@ -557,10 +557,11 @@ impl Ser {
                 self.tag(IrTag::Const);
                 self.word(*w);
             }
-            Ir::Local { depth, idx } => {
+            Ir::Local { depth, idx, pos } => {
                 self.tag(IrTag::Local);
                 put_u32(&mut self.out, *depth);
                 put_u32(&mut self.out, *idx);
+                self.pos(*pos);
             }
             Ir::WithVar { sym, withs, pos } => {
                 self.tag(IrTag::WithVar);
@@ -1230,6 +1231,7 @@ impl<'a> De<'a, '_> {
             IrTag::Local => {
                 let depth = self.u32();
                 let idx = self.u32();
+                let pos = self.pos();
                 // the slot this names is read without a bounds check at
                 // evaluation time, so the frame it lands in decides it here
                 let slot = match self.frame_of(depth) {
@@ -1241,7 +1243,7 @@ impl<'a> De<'a, '_> {
                     None => None,
                 };
                 match slot {
-                    Some(idx) => Ir::Local { depth, idx },
+                    Some(idx) => Ir::Local { depth, idx, pos },
                     None => {
                         self.ok = false;
                         Ir::Const(Word::NULL)
@@ -1520,6 +1522,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread::Builder;
 
+    use crate::builtins::store_hooks::Origin;
     use crate::eval::EvalConfig;
     use crate::print;
 
@@ -1529,10 +1532,10 @@ mod tests {
     /// A valid entry for `SRC`, with the evaluator that made it.
     fn entry() -> (Evaluator, Vec<u8>, u32, u32) {
         let mut ev = Evaluator::new();
-        let file = ev.add_file(PATH, SRC.as_bytes());
+        let file = ev.add_file(PATH, SRC.as_bytes(), Origin::Held);
         let base = ev.files[file.0 as usize].base;
         let ir = ev
-            .compile_file(PATH, SRC.as_bytes().to_vec(), b"/t")
+            .compile_file(PATH, SRC.as_bytes().to_vec(), Origin::Held, b"/t")
             .expect("compile");
         let bytes = serialize(&ev, ir, base, &[], &Allows::default()).expect("entry");
         (ev, bytes, base, SRC.len() as u32)
@@ -1565,7 +1568,9 @@ mod tests {
                 .search_path(search_path)
                 .ir_cache(Some(cache.clone()))
                 .build();
-            let ir = ev.compile_file(PATH, src.to_vec(), b"/t").unwrap();
+            let ir = ev
+                .compile_file(PATH, src.to_vec(), Origin::Held, b"/t")
+                .unwrap();
             strict_print(&mut ev, ir)
         };
         assert_eq!(eval(vec![]), "[ 0 0 0 ]");
@@ -1584,7 +1589,9 @@ mod tests {
         let mut ev = EvalConfig::new().ir_cache(Some(cache.clone())).build();
         let source = b"./payload";
         let read = |ev: &mut Evaluator, base: &[u8]| {
-            let ir = ev.compile_file(PATH, source.to_vec(), base).unwrap();
+            let ir = ev
+                .compile_file(PATH, source.to_vec(), Origin::Held, base)
+                .unwrap();
             let value = ev.eval(ev.root_env, ir).unwrap();
             let runtime::Value::Path(path) = value.view() else {
                 panic!("path")
@@ -1693,11 +1700,11 @@ mod tests {
         for (n, src) in CASES.iter().enumerate() {
             let path = format!("/t/fuzz{n}.nix").into_bytes();
             let mut ev = Evaluator::new();
-            let file = ev.add_file(&path, src.as_bytes());
+            let file = ev.add_file(&path, src.as_bytes(), Origin::Held);
             let base = ev.files[file.0 as usize].base;
             let span = src.len() as u32;
             let ir = ev
-                .compile_file(&path, src.as_bytes().to_vec(), b"/t")
+                .compile_file(&path, src.as_bytes().to_vec(), Origin::Held, b"/t")
                 .expect("compile");
             let bytes = serialize(&ev, ir, base, &[], &Allows::default()).expect("entry");
             let want = strict_print(&mut ev, ir);

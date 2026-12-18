@@ -282,10 +282,13 @@ fn resolve(
     if a.input.is_none() {
         arg_error("nothing to evaluate: give -E EXPR or FILE")
     }
+    let (input, attr) = (a.input.clone(), a.attr.clone());
     let v = api::evaluate_with(ev, a, loaded)?;
     let args = cli::auto_args(ev, &args, &cli::cwd())?;
     let mut roots = Vec::new();
-    roots_of(ev, v, args, &target, &mut roots)?;
+    // a derivation is forced here, after evaluate_with has returned
+    roots_of(ev, v, args, &target, &mut roots)
+        .map_err(|e| api::entered(e, input.as_ref(), attr.as_deref()))?;
     for (p, _) in &roots {
         ev.drv.set_attr(p, &target);
     }

@@ -1,0 +1,32 @@
+error: bottom
+
+  at <storelib>/lib.nix:5:26
+     4 │   checkIn = x: builtins.addErrorContext "while checking ${toString ./lib.nix}" (check x);
+     5 │   go = n: if n == 0 then throw "bottom" else { v = go (n - 1); }.v;
+       │                          ^
+     6 │   f1 = n: go n;
+
+  trace, from the error out to the command
+  ┌ 1  while calling 'go'
+  │      at <storelib>/lib.nix:5:52
+  │      defined at <storelib>/lib.nix:5:8
+  ├ 2  while evaluating the attribute 'v'
+  │      at <storelib>/lib.nix:5:48
+  │    (previous 2 frames repeated 29 more times)
+  ├ 3  while calling 'go'
+  │      at <storelib>/lib.nix:6:11
+  │      defined at <storelib>/lib.nix:5:8
+  ┆    6 frames not shown (<storelib>)
+  ├ 4  while calling 'f7'
+  │      at <storelib>/lib.nix:13:11
+  │      defined at <storelib>/lib.nix:12:8
+  ├ 5  while calling 'f8'
+  │      at ./errors/store/deep.nix:1:1
+  │      defined at <storelib>/lib.nix:13:8
+  │      1 │ (import <storelib/lib.nix>).f8 30
+  │        │ ^
+  └ 6  while evaluating 'errors/store/deep.nix'
+  --show-trace shows every frame
+
+  sources
+    <storelib>  evaluated as /store/5nkhmqz763hkvibmrjbwfapcvva1zmcx-source

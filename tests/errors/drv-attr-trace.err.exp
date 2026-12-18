@@ -1,0 +1,22 @@
+error: cannot coerce a set to a string: { }
+
+  at ./errors/drv-attr-trace.nix:1:52
+     1 │ (derivation { name = "x"; system = "x86_64-linux"; builder = { }; }).drvPath
+       │                                                    ^
+
+  trace, from the error out to the command
+  ┌ 1  while evaluating attribute 'builder' of derivation 'x'
+  │      at ./errors/drv-attr-trace.nix:1:52
+  ├ 2  while evaluating derivation 'x'
+  │      at ./errors/drv-attr-trace.nix:1:15
+  ├ 3  while calling the 'derivationStrict' builtin
+  │      at «derivation-internal»:36:12
+  │      36 │   strict = derivationStrict drvAttrs;
+  │         │            ^
+  ├ 4  while evaluating this expression
+  │      at «derivation-internal»:50:17
+  │      50 │       drvPath = strict.drvPath;
+  │         │                 ^
+  ├ 5  while evaluating the attribute 'drvPath'
+  │      at «derivation-internal»:50:7
+  └ 6  while evaluating 'errors/drv-attr-trace.nix'

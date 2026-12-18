@@ -84,8 +84,9 @@ fn a_flake_names_the_working_copy() {
         .args(["eval", "--no-tracing-cache", &format!("{fd}/bad.nix")])
         .output()
         .unwrap();
+    // the text names a file below the working directory as `./PATH`
     assert!(
-        stderr(&bad).contains(&format!("{fd}/bad.nix:1:1")),
+        stderr(&bad).contains("at ./flake/bad.nix:1:1"),
         "{}",
         stderr(&bad)
     );

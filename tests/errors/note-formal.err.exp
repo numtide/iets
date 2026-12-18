@@ -1,0 +1,13 @@
+error: expected a set but found an integer: 80
+
+  at ./errors/note-formal.nix:1:12
+     1 │ ({ port }: port.x) { port = 80; }
+       │            ^
+  note: 'port' is an integer: 80, defined at ./errors/note-formal.nix:1:4
+
+  trace, from the error out to the command
+  ┌ 1  while selecting an attribute
+  │      at ./errors/note-formal.nix:1:12
+  ├ 2  while calling anonymous lambda
+  │      at ./errors/note-formal.nix:1:2
+  └ 3  while evaluating 'errors/note-formal.nix'

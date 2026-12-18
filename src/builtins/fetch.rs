@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::builtins::{fetch_git, paths, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::fetch::http;
 use crate::flake::{self, flakeref};
 use crate::lint::purity::{self, tree_level};
 use crate::lint::{Level, LintId};
@@ -327,6 +328,7 @@ pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> Eva
     }
     if sha256.is_none() {
         let sp = source::fetch_tarball_unhashed(ev, &url, &name, pos)?;
+        ev.known.set_from(&sp, http::shown(&url));
         return Ok(paths::store_path_string(ev, &sp));
     }
     source::check_uri(ev, &url, pos)?;
@@ -451,6 +453,7 @@ pub fn fetchurl_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResu
         None => None,
     };
     let sp = source::fetch_file(ev, &a.url, &name, expected, pos)?;
+    ev.known.set_from(&sp, http::shown(&a.url));
     Ok(paths::store_path_string(ev, &sp))
 }
 
@@ -570,6 +573,7 @@ pub fn emit_tree_attrs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builtins::store_hooks::Origin;
     use crate::compile::cache::{deserialize, serialize};
     use crate::eval::EvalConfig;
     use crate::lint::Config;
@@ -814,9 +818,11 @@ mod tests {
         let _entered = session.enter();
         let mut ev = Evaluator::new();
         let src = "t:\n  { s = t; }.s.revCount + { inherit (t) revCount; }.revCount";
-        let file = ev.add_file(b"/t/f.nix", src.as_bytes());
+        let file = ev.add_file(b"/t/f.nix", src.as_bytes(), Origin::Held);
         let base = ev.files[file.0 as usize].base;
-        let ir = ev.compile_file(b"/t/f.nix", src.into(), b"/t").unwrap();
+        let ir = ev
+            .compile_file(b"/t/f.nix", src.into(), Origin::Held, b"/t")
+            .unwrap();
         let allows = Allows::default();
         let entry = serialize(&ev, ir, base, &[], &allows).unwrap();
         let (ir, _, _) = deserialize(&mut ev, &entry, base, src.len() as u32, false).unwrap();

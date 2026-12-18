@@ -22,10 +22,10 @@ pub mod watch;
 
 use crate::compile::cache::IrCache;
 use crate::env::Env;
-use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, Pos, search_path};
+use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, Frame, Pos, search_path};
 use crate::flake::{eval_flake_value, parse_flake_ref, select_output};
 use crate::lint::{self, Level, Scope};
-use crate::provenance::{describe_pos, rewrite_msg};
+use crate::provenance::{report_pos, rewrite_msg};
 use crate::runtime::Word;
 use crate::session::Session;
 use crate::store::path::{StorePath, store_dir};
@@ -226,7 +226,7 @@ pub fn flake_ref(f: &str, cwd: &[u8]) -> error::Result<flake::FlakeRef> {
 /// the store paths inside the messages name the local file the source was
 /// copied from, when one is known (docs/explanation/provenance.md).
 pub fn report_of(ev: &Evaluator, e: &Error) -> log::Report {
-    let at = |pos: Pos| describe_pos(ev, pos).unwrap_or_else(|| ev.describe_pos(pos));
+    let at = |pos: Pos| report_pos(ev, pos).unwrap_or_else(|| ev.describe_pos(pos));
     ev.lints.flush();
     // a lint message resolves its own paths (lint::Evaluator::lint_shown_path)
     let msg = if e.kind == ErrorKind::Lint {
@@ -236,7 +236,7 @@ pub fn report_of(ev: &Evaluator, e: &Error) -> log::Report {
     };
     // input fetch errors open with "iets: " (source/remote.rs); after "error: " that only doubles
     let msg = msg.strip_prefix("iets: ").unwrap_or(&msg);
-    let mut r = log::Report::eval(e, msg, &at, &|m| rewrite_msg(ev, m));
+    let mut r = ev.explain(e, msg, &at, &|m| rewrite_msg(ev, m), true);
     if e.kind == ErrorKind::Lint {
         r.site = ev.lint_site_of_error(e);
     }
@@ -314,8 +314,9 @@ pub fn evaluate_with(
     a: EvalArgs,
     loaded: &mut Loaded,
 ) -> Result<Word, Box<Error>> {
-    let (root, args) = input_and_args(ev, &a, loaded)?;
-    select(ev, root, a.attr.as_deref(), args, !a.args.is_empty())
+    input_and_args(ev, &a, loaded)
+        .and_then(|(root, args)| select(ev, root, a.attr.as_deref(), args, !a.args.is_empty()))
+        .map_err(|e| entered(e, a.input.as_ref(), a.attr.as_deref()))
 }
 
 /// Visit each selected value in order, applying explicit auto arguments to
@@ -325,7 +326,9 @@ pub fn evaluate_each(
     a: &EvalArgs,
     mut each: impl FnMut(&mut Evaluator, Word) -> Result<(), Box<Error>>,
 ) -> Result<(), Box<Error>> {
-    let (root, args) = input_and_args(ev, a, &mut Loaded::default())?;
+    let input = a.input.as_ref();
+    let (root, args) = input_and_args(ev, a, &mut Loaded::default())
+        .map_err(|e| entered(e, input, a.attr.as_deref()))?;
     let mut emit = |path: &str| {
         let v = installable::find_along_attr_path(ev, root, path, args)?;
         let v = if a.args.is_empty() {
@@ -336,12 +339,43 @@ pub fn evaluate_each(
         each(ev, v)
     };
     if a.attrs.is_empty() {
-        return emit(a.attr.as_deref().unwrap_or(""));
+        let attr = a.attr.as_deref();
+        return emit(attr.unwrap_or("")).map_err(|e| entered(e, input, attr));
     }
+    // the error names the `-A` it came from, not the last one
     for attr in &a.attrs {
-        emit(attr)?;
+        emit(attr).map_err(|e| entered(e, input, Some(attr)))?;
     }
     Ok(())
+}
+
+/// What a command evaluates, as its activity and the last frame of its
+/// error name it: `'FILE'` or `the expression`, then ` -A ATTR`.
+pub fn describe_input(a: &EvalArgs) -> String {
+    describe(a.input.as_ref(), a.attr.as_deref())
+}
+
+fn describe(input: Option<&Input>, attr: Option<&str>) -> String {
+    let what = match input {
+        Some(Input::Flake(f) | Input::File(f)) => format!("'{f}'"),
+        Some(Input::Expr(_)) => "the expression".into(),
+        None => String::new(),
+    };
+    match attr {
+        Some(p) => format!("{what} -A {p}"),
+        None => what,
+    }
+}
+
+/// `e` with the command's input, and the `-A` of it that was being
+/// evaluated, as its outermost frame.
+#[cold]
+pub fn entered(mut e: Box<Error>, input: Option<&Input>, attr: Option<&str>) -> Box<Error> {
+    if input.is_some() {
+        let what = describe(input, attr).into_boxed_str();
+        e.push(Frame::Entry { what });
+    }
+    e
 }
 
 fn select(

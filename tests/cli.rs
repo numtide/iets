@@ -9,11 +9,21 @@ use iets::store::hash::{HashAlgo, hash_bytes};
 use iets::sys::path_to_internal;
 use rstest::rstest;
 #[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Stdio;
 use std::process::{Command, Output};
+#[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{env, fs};
 use tempfile::tempdir;
 
@@ -114,6 +124,83 @@ fn eval_jobs_reports_each_derivation_definition(
             )
         );
     }
+}
+
+/// `<PREFIX>` names a tree in the store a search path entry names only in an
+/// error's text: a job that succeeds keeps the store path in its `pos`.
+#[cfg(unix)]
+#[rstest]
+fn eval_jobs_pos_keeps_the_store_path_of_a_search_path_tree(bin: Iets) {
+    let d = tempdir().unwrap();
+    let store = d.path().canonicalize().unwrap().join("store");
+    let tree = store.join("5nkhmqz763hkvibmrjbwfapcvva1zmcx-source");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(
+        tree.join("lib.nix"),
+        "derivation { name = \"x\"; system = \"x\"; builder = \"/bin/sh\"; }\n",
+    )
+    .unwrap();
+    fs::write(d.path().join("jobs.nix"), "{ x = import <lib/lib.nix>; }").unwrap();
+    let o = bin
+        .cmd()
+        .current_dir(d.path())
+        .env("NIX_STORE_DIR", &store)
+        .args(["eval-jobs", "--quiet", "--no-tracing-cache", "--impure"])
+        .args(["--no-instantiate", "--provenance", "-I"])
+        .arg(format!("lib={}", tree.display()))
+        .arg("jobs.nix")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let row: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(row["pos"], format!("{}/lib.nix:1:14", tree.display()));
+}
+
+/// A failing job's `error` keeps whole paths, since Hydra shows it away from
+/// this directory, and has no source lines and no notes: the excerpt under
+/// `abd` and the note on `cfg.port` that `iets eval` prints are not in it.
+#[rstest]
+fn eval_jobs_error_keeps_whole_paths_and_no_source_lines(bin: Iets) {
+    let d = tempdir().unwrap();
+    let file = d.path().join("jobs.nix");
+    fs::write(
+        &file,
+        concat!(
+            "let cfg = { port = \"80\"; }; in\n",
+            "{\n",
+            "  a = { abc = 1; }.abd;\n",
+            "  b = derivation { name = \"b\"; system = \"x\"; builder = \"/bin/sh\"; open = cfg.port + 1; };\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let o = bin
+        .cmd()
+        .args(["eval-jobs", "--quiet", "--no-tracing-cache", "--impure"])
+        .args(["--no-instantiate", "--workers", "1"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let mut rows: Vec<serde_json::Value> = stdout(&o)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows.sort_by(|a, b| a["attr"].as_str().cmp(&b["attr"].as_str()));
+    let p = String::from_utf8(path_to_internal(&file)).unwrap();
+    assert_eq!(
+        rows[0]["error"],
+        format!("error: attribute 'abd' missing\n  at {p}:3:7\n  did you mean 'abc'?")
+    );
+    assert_eq!(
+        rows[1]["error"],
+        format!(
+            "error: cannot coerce an integer to a string: 1\n  at {p}:4:74\n\n  \
+             trace, from the error out to the command\n  \
+             ┌ 1  while evaluating attribute 'open' of derivation 'b'\n  │      at {p}:4:67\n  \
+             └ 2  while evaluating derivation 'b'\n         at {p}:4:20"
+        )
+    );
 }
 
 #[rstest]
@@ -503,6 +590,51 @@ mod budget {
     }
 }
 
+/// The report reads a file again for its source lines. A FIFO read once is
+/// empty, and a second open would wait for a writer that is gone: the
+/// error shows no source lines, and the command ends.
+#[cfg(unix)]
+#[rstest]
+fn an_error_in_a_fifo_is_reported_without_its_lines(bin: Iets) {
+    let d = tempdir().unwrap();
+    let fifo = d.path().join("x.nix");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c is a valid C string
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "fifo");
+    let feed = thread::spawn(move || fs::write(fifo, "{ a = 1; }.b").expect("feed"));
+    let mut child = bin
+        .cmd()
+        .current_dir(d.path())
+        .args(["eval", "-f", "x.nix"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run iets");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("wait for iets") {
+            break s;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            if let Err(e) = child.kill() {
+                eprintln!("kill iets: {e}");
+            }
+            panic!("iets still runs after 60 s: the report waits on the FIFO");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    feed.join().unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert_eq!(err, "error: attribute 'b' missing\n  at ./x.nix:1:1\n");
+}
+
 /// A flake with checks `a` and `b` under `dir`.
 fn two_checks(dir: &Path) {
     fs::create_dir_all(dir).expect("create the flake directory");
@@ -788,7 +920,10 @@ fn json_lambda_errors_point_to_the_definition(bin: Iets) {
             .unwrap();
         let err = stderr(&o);
         assert_eq!(o.status.code(), Some(1), "{err}");
-        let location = err.lines().nth(1).unwrap_or_default();
+        let location = err
+            .lines()
+            .find(|l| l.starts_with("  at "))
+            .unwrap_or_default();
         assert!(location.ends_with("function.nix:2:3"), "{err}");
     }
 }

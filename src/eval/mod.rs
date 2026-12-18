@@ -2,6 +2,7 @@
 
 pub mod coerce;
 pub mod error;
+pub mod report;
 pub mod search_path;
 
 #[cfg(test)]
@@ -10,6 +11,7 @@ mod tests;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::ptr;
 use std::str::from_utf8;
@@ -17,12 +19,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, mem};
 
-pub use error::{Error, ErrorKind, EvalResult, Pos};
+pub(crate) use error::{Detail, HeapEnv};
+pub use error::{Error, ErrorKind, EvalResult, Frame, Pos};
 
 use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};
+use crate::builtins;
 use crate::builtins::derivation::DrvState;
-use crate::builtins::{self, store_hooks};
+use crate::builtins::store_hooks::{self, Origin};
 use crate::compile::cache::{self, IrCache};
 use crate::compile::ir::{
     AttrElemIr, AttrsIr, BindIr, BindScope, Ir, IrRef, LambdaIr, LetIr, ParamIr, SelectIr,
@@ -82,20 +86,48 @@ pub struct FileInfo {
     /// The source and its tree, read and parsed again for the first finding
     /// in the file (`lint::site`).
     parsed: OnceLock<Option<(Vec<u8>, Ast)>>,
+    /// The source of a text that is not a file (`-E`, `--arg`, the
+    /// embedded corepkgs), all small, for an error's source lines.
+    pub(crate) text: Option<Box<[u8]>>,
+    /// The CRC-32 of the source the evaluation read, to know a second read
+    /// of the file for its report or a lint's site is that source.
+    crc: u32,
+    /// The source's length, so that a second read of a file of another
+    /// size stops before it reads.
+    pub(crate) len: usize,
+    /// Where the evaluation read the source, so that a second read reads
+    /// only from there (`SrcPath::read_again`): the CRC is no secret, and a
+    /// file swapped in can be made to match it.
+    pub(crate) origin: Origin,
 }
 
 impl FileInfo {
     pub(crate) fn new(path: Vec<u8>, src: &[u8], base: u32) -> FileInfo {
-        let line_starts = newline_starts(src).unwrap_or_else(|| syntax::line_starts(src));
         FileInfo {
             #[cfg(feature = "stats2")]
             census_id: census::next_file_id(),
             path,
             base,
-            line_starts,
+            line_starts: FileInfo::line_table(src),
             allows: OnceLock::new(),
             parsed: OnceLock::new(),
+            text: None,
+            crc: crc32fast::hash(src),
+            len: src.len(),
+            origin: Origin::Held,
         }
+    }
+
+    /// The offset of each line's first byte in `src`.
+    pub fn line_table(src: &[u8]) -> Vec<u32> {
+        newline_starts(src).unwrap_or_else(|| syntax::line_starts(src))
+    }
+
+    /// Whether `src`, read again from where the evaluation read it, is the
+    /// source it read: a file changed since, even to text of the same
+    /// lines, is not.
+    pub(crate) fn holds(&self, src: &[u8]) -> bool {
+        crc32fast::hash(src) == self.crc
     }
 
     /// Every compile of one path sees the same source, so a second set
@@ -339,6 +371,9 @@ pub struct Evaluator {
     /// `(prefix, path)` entries, `-I` first then `NIX_PATH`.
     search_path: Vec<(Vec<u8>, Vec<u8>)>,
     pub call_depth: u32,
+    /// The `tryEval` calls this fiber is inside. An error they catch is
+    /// never shown, so it leaves no frames (`Evaluator::frame`).
+    pub(crate) try_depth: u32,
     /// `__toString` calls this fiber made coercing a value, for
     /// `derivationStrict` to tell which attributes ran one.
     pub to_string_calls: u32,
@@ -377,6 +412,9 @@ pub struct Evaluator {
     pub project_markers: SharedMap<Vec<u8>, bool>,
     /// Lint levels (docs/reference/lints.md).
     lint_config: lint::Config,
+    /// `project_dir`, found once: the lint roots do not change, and each
+    /// error's report asks.
+    pub(crate) project_dir: OnceLock<Option<Vec<u8>>>,
     pub(crate) lint_enabled: lint::allow::Mask,
     /// The warnings emitted so far.
     pub lints: Lints,
@@ -459,6 +497,9 @@ pub struct Known {
     /// A realised output read from the outputs cache. Not an origin: the
     /// builder has it, so no upload ships it.
     pub pulled: Option<Arc<Pulled>>,
+    /// The reference the tree was fetched from (`source::shown_ref`), for
+    /// the sources an error names.
+    pub from: Option<Arc<str>>,
 }
 
 impl SharedMap<StorePath, Known> {
@@ -523,6 +564,15 @@ impl SharedMap<StorePath, Known> {
         let (base, rest) = split_store_path(path)?;
         let sp = StorePath::from_base_name(from_utf8(base).ok()?).ok()?;
         Some((path.len() - rest.len(), self.get(&sp)?))
+    }
+
+    /// Records where `p` was fetched from, when its entry has no record
+    /// yet. It adds no entry: an entry makes a path readable under
+    /// pure-eval.
+    pub fn set_from(&self, p: &StorePath, from: String) {
+        if let Some(k) = self.lock().get_mut(p) {
+            k.from.get_or_insert_with(|| from.into());
+        }
     }
 
     /// The root is named before any input is fetched and keeps its name.
@@ -943,6 +993,7 @@ impl EvalConfig {
             // a pure evaluation keeps the empty one (eval.cc:EvalState)
             search_path,
             call_depth: 0,
+            try_depth: 0,
             to_string_calls: 0,
             call_limit: if self.session.profile.on() {
                 0
@@ -967,6 +1018,7 @@ impl EvalConfig {
             project_markers: Default::default(),
             lint_enabled: self.lints.enabled_anywhere(),
             lint_config: self.lints,
+            project_dir: OnceLock::new(),
             lints: Default::default(),
             drv: DrvState::new(
                 self.keep_aterm,
@@ -1118,9 +1170,10 @@ impl Evaluator {
     }
 
     /// Register a source file: only its path and line table are kept, so
-    /// 40 MB of nixpkgs text does not stay resident.
-    pub fn add_file(&mut self, path: &[u8], src: &[u8]) -> FileId {
-        self.files.add(path, src)
+    /// 40 MB of nixpkgs text does not stay resident. `origin` is where
+    /// `src` came from.
+    pub fn add_file(&mut self, path: &[u8], src: &[u8], origin: Origin) -> FileId {
+        self.files.add(path, src, origin)
     }
 
     /// The file holding `pos` and the offset inside it.
@@ -1159,10 +1212,11 @@ impl Evaluator {
         &mut self,
         path: &[u8],
         src: Vec<u8>,
+        origin: Origin,
         base_dir: &[u8],
         extra_scope: Option<&[Sym]>,
     ) -> EvalResult<IrRef> {
-        let file = self.add_file(path, &src);
+        let file = self.add_file(path, &src, origin);
         let lints = self.compile_lints(path);
         self.compile_source_inner(file, &src, base_dir, extra_scope, Some(&lints))
             .map(|(ir, _, _)| ir)
@@ -1249,16 +1303,17 @@ impl Evaluator {
         &mut self,
         path: &[u8],
         src: Vec<u8>,
+        origin: Origin,
         base_dir: &[u8],
     ) -> EvalResult<IrRef> {
         if path.starts_with(CorePkgs::PREFIX) {
             return self.compile_internal(path, &src);
         }
         let Some(cache) = self.ir_cache.clone() else {
-            return self.compile_path(path, src, base_dir, None);
+            return self.compile_path(path, src, origin, base_dir, None);
         };
         if src.len() < cache.min_size || base_dir != dir_of(path) {
-            return self.compile_path(path, src, base_dir, None);
+            return self.compile_path(path, src, origin, base_dir, None);
         }
         let t0 = Instant::now();
         let lints = self.compile_lints(path);
@@ -1270,7 +1325,7 @@ impl Evaluator {
             &lints.compile_key(),
             self.pure(),
         );
-        let file = self.add_file(path, &src);
+        let file = self.add_file(path, &src, origin);
         let base = self.files[file.0 as usize].base;
         if let Some(bytes) = cache.read(&key) {
             let before = self.arena.bytes_allocated;
@@ -1364,10 +1419,10 @@ impl Evaluator {
         pos: Pos,
     ) -> EvalResult<Word> {
         let resolved = self.resolve_import_path(path, pos)?;
-        let src = self.read_source(&resolved, pos)?;
+        let (src, origin) = self.read_source(&resolved, pos)?;
         let names: Vec<Sym> = scope.iter().map(|a| a.sym).collect();
         let dir = dir_of(&resolved).to_vec();
-        let ir = self.compile_path(&resolved, src, &dir, Some(&names))?;
+        let ir = self.compile_path(&resolved, src, origin, &dir, Some(&names))?;
         let env = self.arena.alloc_env(Some(self.root_env), names.len());
         for (slot, a) in env.slots_n(names.len()).iter().zip(scope.iter()) {
             slot.set(a.cell.get());
@@ -1510,11 +1565,16 @@ impl Evaluator {
         )
     }
 
-    pub(crate) fn read_source(&self, resolved: &[u8], pos: Pos) -> EvalResult<Vec<u8>> {
+    /// The source of an import, and where it came from.
+    pub(crate) fn read_source(
+        &self,
+        resolved: &[u8],
+        pos: Pos,
+    ) -> EvalResult<store_hooks::Sourced> {
         if let Some(rest) = resolved.strip_prefix(CorePkgs::PREFIX)
             && let Some(src) = builtins::corepkgs(rest)
         {
-            return Ok(src.to_vec());
+            return Ok((src.to_vec(), Origin::Held));
         }
         match store_hooks::resolve(self, resolved).read_import(self) {
             Ok(s) => Ok(s),
@@ -1564,11 +1624,8 @@ impl Evaluator {
         let state = w.thunk_state_cell();
         let st = state.get();
         if st.is_blackhole() {
-            bail!(
-                ErrorKind::InfiniteRecursion,
-                self.thunk_pos(w),
-                "infinite recursion encountered"
-            );
+            let cell = state as *const _ as u64;
+            return Err(Error::recursion(self.thunk_pos(w), cell));
         }
         if !w.thunk_unforced(st) {
             if st == Word::SPECULATED_FX {
@@ -1598,6 +1655,8 @@ impl Evaluator {
             }
             Err(e) => {
                 state.set(st);
+                let mut e = self.thunk_frame(e, w);
+                e.close_cycle(state as *const _ as u64);
                 Err(e)
             }
         }
@@ -1664,9 +1723,29 @@ impl Evaluator {
     /// Position of a claimed or unforced thunk, for the recursion error.
     pub fn thunk_pos(&self, w: Word) -> Pos {
         match w.thunk_kind() {
-            Kind::Thunk => ir_pos(w.as_thunk().ir()),
+            Kind::Thunk => error_pos(w.as_thunk().ir()),
             _ => Pos::NONE,
         }
+    }
+
+    /// `e` leaving the force of the thunk `w`, with the frame of where `w`
+    /// is, unless it will be caught; only `--show-trace` shows it.
+    #[inline]
+    pub(crate) fn thunk_frame(&self, e: Box<Error>, w: Word) -> Box<Error> {
+        match self.caught(&e) {
+            true => e,
+            false => self.push_thunk_frame(e, w),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_thunk_frame(&self, mut e: Box<Error>, w: Word) -> Box<Error> {
+        let pos = self.thunk_pos(w);
+        if !pos.is_none() {
+            e.push(Frame::Thunk { pos });
+        }
+        e
     }
 
     /// Wrap `ir` for lazy evaluation in `env`, sharing existing values and
@@ -1675,7 +1754,7 @@ impl Evaluator {
     pub fn maybe_thunk(&mut self, env: &'static EnvObj, ir: IrRef) -> Word {
         match ir {
             Ir::Const(w) => *w,
-            Ir::Local { depth, idx } => {
+            Ir::Local { depth, idx, .. } => {
                 let w = env.local_slot(*depth, *idx).get();
                 // a slot of the env under construction (`let x = x;`): thunk it
                 // so forcing reports infinite recursion instead of reading EMPTY
@@ -1774,7 +1853,7 @@ impl Evaluator {
     fn peek(env: &'static EnvObj, ir: IrRef) -> Option<Word> {
         match ir {
             Ir::Const(w) => Some(*w),
-            Ir::Local { depth, idx } => Some(env.try_local_slot(*depth, *idx)?.get()),
+            Ir::Local { depth, idx, .. } => Some(env.try_local_slot(*depth, *idx)?.get()),
             _ => None,
         }
     }
@@ -1812,15 +1891,9 @@ impl Evaluator {
                     // as in Nix's `forceValueDeep` and the parallel walk
                     self.force_cell(&attr.cell)
                         .and_then(|v| self.deeper(Pos::NONE, |ev| ev.force_deep_inner(v, seen)))
-                        .map_err(|mut e| {
-                            e.add_trace(
-                                attr.pos,
-                                format!(
-                                    "while evaluating the attribute '{}'",
-                                    self.interner.name_str(attr.sym)
-                                ),
-                            );
-                            e
+                        .map_err(|e| {
+                            let (pos, sym) = (attr.pos, attr.sym);
+                            self.frame(e, Frame::Attr { pos, sym })
                         })?;
                 }
             }
@@ -1831,10 +1904,7 @@ impl Evaluator {
                 for (i, c) in l.cells().iter().enumerate() {
                     self.force_cell(c)
                         .and_then(|v| self.deeper(Pos::NONE, |ev| ev.force_deep_inner(v, seen)))
-                        .map_err(|mut e| {
-                            e.add_list_trace(Pos::NONE, i);
-                            e
-                        })?;
+                        .map_err(|e| self.frame(e, Frame::list_index(Pos::NONE, i)))?;
                 }
             }
             _ => {}
@@ -2220,15 +2290,16 @@ impl Evaluator {
                             (fenv, lam) = (env2, inner);
                             continue;
                         }
-                        cur = self.eval(env2, last.body).map_err(|mut e| {
-                            e.add_trace(
-                                last.pos,
-                                format!("while calling {}", self.lambda_desc(last)),
-                            );
-                            if !pos.is_none() {
-                                e.add_trace(pos, "from call site");
-                            }
-                            e
+                        cur = self.eval(env2, last.body).map_err(|e| {
+                            let (lam, name) = (last.pos, last.name);
+                            self.frame(
+                                e,
+                                Frame::Call {
+                                    lam,
+                                    name,
+                                    site: pos,
+                                },
+                            )
                         })?;
                         if PROF {
                             self.prof_leave(d);
@@ -2246,9 +2317,14 @@ impl Evaluator {
                     } else {
                         0
                     };
-                    cur = (op.f)(self, &args[..arity], pos).map_err(|mut e| {
-                        e.add_trace(pos, format!("while calling the '{}' builtin", op.name));
-                        e
+                    cur = (op.f)(self, &args[..arity], pos).map_err(|e| {
+                        self.frame(
+                            e,
+                            Frame::Builtin {
+                                name: op.name,
+                                site: pos,
+                            },
+                        )
                     })?;
                     if PROF {
                         self.prof_leave(d);
@@ -2272,9 +2348,14 @@ impl Evaluator {
                     } else {
                         0
                     };
-                    cur = (op.f)(self, &all[..arity], pos).map_err(|mut e| {
-                        e.add_trace(pos, format!("while calling the '{}' builtin", op.name));
-                        e
+                    cur = (op.f)(self, &all[..arity], pos).map_err(|e| {
+                        self.frame(
+                            e,
+                            Frame::Builtin {
+                                name: op.name,
+                                site: pos,
+                            },
+                        )
                     })?;
                     if PROF {
                         self.prof_leave(d);
@@ -2381,11 +2462,9 @@ impl Evaluator {
                         lam.pos,
                         "while evaluating the value passed for the lambda argument",
                     )
-                    .map_err(|mut e| {
-                        if !pos.is_none() {
-                            e.add_trace(pos, "from call site");
-                        }
-                        e
+                    .map_err(|e| match pos.is_none() {
+                        true => e,
+                        false => self.frame(e, Frame::CallSite { site: pos }),
                     })?;
                 let mut i = 0;
                 if *has_bind {
@@ -2414,7 +2493,7 @@ impl Evaluator {
                                     ),
                                     lam.pos,
                                 );
-                                e.add_trace(pos, "from call site");
+                                e.push(Frame::CallSite { site: pos });
                                 return Err(Box::new(e));
                             }
                         },
@@ -2433,8 +2512,9 @@ impl Evaluator {
                                 ),
                                 lam.pos,
                             );
-                            e.add_trace(pos, "from call site");
-                            return Err(Box::new(e));
+                            e.push(Frame::CallSite { site: pos });
+                            let d = Detail::UnexpectedArg { lam, name: a.sym };
+                            return Err(Box::new(e).with_detail(d));
                         }
                     }
                 }
@@ -2446,13 +2526,6 @@ impl Evaluator {
     fn lambda_name(&self, lam: &LambdaIr) -> String {
         match lam.name {
             Some(n) => self.interner.name_str(n).to_string(),
-            None => "anonymous lambda".to_string(),
-        }
-    }
-
-    fn lambda_desc(&self, lam: &LambdaIr) -> String {
-        match lam.name {
-            Some(n) => format!("'{}'", self.interner.name_str(n)),
             None => "anonymous lambda".to_string(),
         }
     }
@@ -2474,7 +2547,7 @@ impl Evaluator {
     fn eval_fast(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         match ir {
             Ir::Const(w) => return Ok(*w),
-            Ir::Local { depth, idx } => {
+            Ir::Local { depth, idx, .. } => {
                 let w = env.local_slot(*depth, *idx).get();
                 if !w.is_thunk() {
                     return Ok(w);
@@ -2536,7 +2609,7 @@ impl Evaluator {
 
     #[inline(never)]
     fn eval_k_local(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::Local { depth, idx } = ir);
+        node!(Ir::Local { depth, idx, .. } = ir);
         self.force_cell(env.local_slot(*depth, *idx))
     }
 
@@ -2568,7 +2641,7 @@ impl Evaluator {
     fn eval_k_search_path(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::SearchPath { name, pos } = ir);
         let n = self.eval(env, name)?;
-        let n = self.force_string_no_ctx(n, *pos, "while evaluating a path segment")?;
+        let n = self.force_string_no_ctx(n, *pos, PATH_SEGMENT)?;
         let entries = self.search_path.clone();
         let p = self.find_file(&entries, n, *pos)?;
         Ok(self.arena.mk_path(&p))
@@ -2739,8 +2812,8 @@ impl Evaluator {
             _ => false,
         };
         if empty
-            && matches!(cond, Ir::Local { depth, idx: 0 } if *depth == u32::from(inner.base == 0))
-            && matches!(then, Ir::Local { depth: 0, idx } if *idx == inner.base)
+            && matches!(cond, Ir::Local { depth, idx: 0, .. } if *depth == u32::from(inner.base == 0))
+            && matches!(then, Ir::Local { depth: 0, idx, .. } if *idx == inner.base)
         {
             self.conditional_set = Some((outer, *else_));
             Some(*else_)
@@ -2779,26 +2852,34 @@ impl Evaluator {
                 cond,
                 then,
                 else_,
-                pos
+                ..
             } = ir
         );
-        let c = self.eval_bool(env, cond, *pos, "while evaluating a branch condition")?;
+        let c = self.eval_bool(env, cond, ir, false, "while evaluating a branch condition")?;
         self.eval(env, if c { then } else { else_ })
     }
 
     #[inline(never)]
     fn eval_k_assert(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
         node!(Ir::Assert { cond, body, pos } = ir);
-        if !self.eval_bool(env, cond, *pos, "in the condition of the assert statement")? {
-            bail!(ErrorKind::Assert, *pos, "assertion failed");
+        if !self.eval_bool(
+            env,
+            cond,
+            ir,
+            false,
+            "in the condition of the assert statement",
+        )? {
+            let e = Error::boxed(ErrorKind::Assert, "assertion failed", *pos);
+            let env = HeapEnv(env);
+            return Err(e.with_detail(Detail::Assert { env, cond }));
         }
         self.eval(env, body)
     }
 
     #[inline(never)]
     fn eval_k_not(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::Not(e, pos) = ir);
-        let b = self.eval_bool(env, e, *pos, "in the argument of the not operator")?;
+        node!(Ir::Not(e, _) = ir);
+        let b = self.eval_bool(env, e, ir, false, "in the argument of the not operator")?;
         Ok(Word::from_bool(!b))
     }
 
@@ -2844,46 +2925,37 @@ impl Evaluator {
 
     #[inline(never)]
     fn eval_k_and(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::And(l, r, pos) = ir);
-        if !self.eval_bool(env, l, *pos, "in the left operand of the AND (&&) operator")? {
+        node!(Ir::And(l, r, _) = ir);
+        let ctx = "in the left operand of the AND (&&) operator";
+        if !self.eval_bool(env, l, ir, false, ctx)? {
             return Ok(Word::FALSE);
         }
-        let b = self.eval_bool(
-            env,
-            r,
-            *pos,
-            "in the right operand of the AND (&&) operator",
-        )?;
+        let ctx = "in the right operand of the AND (&&) operator";
+        let b = self.eval_bool(env, r, ir, true, ctx)?;
         Ok(Word::from_bool(b))
     }
 
     #[inline(never)]
     fn eval_k_or(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::Or(l, r, pos) = ir);
-        if self.eval_bool(env, l, *pos, "in the left operand of the OR (||) operator")? {
+        node!(Ir::Or(l, r, _) = ir);
+        let ctx = "in the left operand of the OR (||) operator";
+        if self.eval_bool(env, l, ir, false, ctx)? {
             return Ok(Word::TRUE);
         }
-        let b = self.eval_bool(env, r, *pos, "in the right operand of the OR (||) operator")?;
+        let ctx = "in the right operand of the OR (||) operator";
+        let b = self.eval_bool(env, r, ir, true, ctx)?;
         Ok(Word::from_bool(b))
     }
 
     #[inline(never)]
     fn eval_k_impl(&mut self, env: &'static EnvObj, ir: IrRef) -> EvalResult<Word> {
-        node!(Ir::Impl(l, r, pos) = ir);
-        if !self.eval_bool(
-            env,
-            l,
-            *pos,
-            "in the left operand of the IMPL (->) operator",
-        )? {
+        node!(Ir::Impl(l, r, _) = ir);
+        let ctx = "in the left operand of the IMPL (->) operator";
+        if !self.eval_bool(env, l, ir, false, ctx)? {
             return Ok(Word::TRUE);
         }
-        let b = self.eval_bool(
-            env,
-            r,
-            *pos,
-            "in the right operand of the IMPL (->) operator",
-        )?;
+        let ctx = "in the right operand of the IMPL (->) operator";
+        let b = self.eval_bool(env, r, ir, true, ctx)?;
         Ok(Word::from_bool(b))
     }
 
@@ -2893,7 +2965,12 @@ impl Evaluator {
         // the right operand first, as ExprOpUpdate::evalForUpdate
         // (eval.cc): `tryEval (1 // throw "x")` catches the throw
         let b = self.eval_fast(env, r)?;
-        let b = self.force_attrs(b, *pos, "in the right operand of the update (//) operator")?;
+        let b = self.force(b)?;
+        let Value::Attrs(b) = b.view() else {
+            // at the operand, whose position is looked up only now
+            let ctx = "in the right operand of the update (//) operator";
+            return self.type_error("a set", b, operand_pos(r, *pos), ctx);
+        };
         let a = self.eval_fast(env, l)?;
         let a = self.force_attrs(a, *pos, "in the left operand of the update (//) operator")?;
         #[cfg(feature = "stats2")]
@@ -2918,11 +2995,12 @@ impl Evaluator {
             *pos,
             "in the left operand of the list concatenation operator",
         )?;
-        let b = self.force_list(
-            b,
-            *pos,
-            "in the right operand of the list concatenation operator",
-        )?;
+        let b = self.force(b)?;
+        let Value::List(b) = b.view() else {
+            // at the operand, whose position is looked up only now
+            let ctx = "in the right operand of the list concatenation operator";
+            return self.type_error("a list", b, operand_pos(r, *pos), ctx);
+        };
         self.concat_lists(&[a, b], *pos)
     }
 
@@ -2950,20 +3028,51 @@ impl Evaluator {
         self.arith(a, b, ArithOp::Div, *pos)
     }
 
+    /// What `ir` gives, the condition or an operand of `node` (its right
+    /// one when `right`), as a Boolean.
     #[inline]
     fn eval_bool(
         &mut self,
         env: &'static EnvObj,
         ir: IrRef,
-        pos: Pos,
+        node: IrRef,
+        right: bool,
         ctx: &str,
     ) -> EvalResult<bool> {
         let v = self.eval_fast(env, ir)?;
         match v {
             Word::TRUE => Ok(true),
             Word::FALSE => Ok(false),
-            _ => self.type_error("a Boolean", v, pos, ctx),
+            _ => Err(self.not_a_bool(env, node, right, v, ctx)),
         }
+    }
+
+    /// The error of the condition or operand of `node` that gave `v`, not a
+    /// Boolean: at the operand, with a note on the variable or selection it
+    /// names. Out of line, and finding the operand and the position in
+    /// `node`, so a check that passes keeps no more alive than it did.
+    #[cold]
+    #[inline(never)]
+    fn not_a_bool(
+        &self,
+        env: &'static EnvObj,
+        node: IrRef,
+        right: bool,
+        v: Word,
+        ctx: &str,
+    ) -> Box<Error> {
+        let (ir, pos) = match node {
+            Ir::If { cond, pos, .. } | Ir::Assert { cond, pos, .. } | Ir::Not(cond, pos) => {
+                (*cond, *pos)
+            }
+            Ir::And(l, r, pos) | Ir::Or(l, r, pos) | Ir::Impl(l, r, pos) => {
+                (if right { *r } else { *l }, *pos)
+            }
+            _ => unreachable!("only a condition or a Boolean operator wants a Boolean"),
+        };
+        let at = operand_pos(ir, pos);
+        let Err(e) = self.type_error::<Infallible>("a Boolean", v, at, ctx);
+        e.with_detail(operand(env, ir, &[]))
     }
 
     fn eval_with_var(
@@ -2994,19 +3103,41 @@ impl Evaluator {
         if let Some(w) = self.globals.table.get(&sym) {
             return self.force(*w);
         }
-        bail!(
-            ErrorKind::UndefinedVar,
-            pos,
-            "undefined variable '{}'",
-            self.interner.name_str(sym)
-        )
+        Err(self.undefined_with_var(env, sym, withs, pos))
+    }
+
+    /// `undefined variable 'NAME'` for a name no `with` held, with the set
+    /// of the innermost one, which the lookup forced, for the report's
+    /// suggestions.
+    #[cold]
+    #[inline(never)]
+    fn undefined_with_var(
+        &self,
+        env: &'static EnvObj,
+        sym: Sym,
+        withs: &[u32],
+        pos: Pos,
+    ) -> Box<Error> {
+        let msg = format!("undefined variable '{}'", self.interner.name_str(sym));
+        let e = Error::boxed(ErrorKind::UndefinedVar, msg, pos);
+        let innermost = withs.first().and_then(|&d| {
+            let mut e = env;
+            for _ in 0..d {
+                e = e.up()?;
+            }
+            e.slot(0).get().as_attrs()
+        });
+        match innermost {
+            Some(attrs) => e.with_detail(Detail::MissingAttr { attrs, name: sym }),
+            None => e,
+        }
     }
 
     fn attr_name(&mut self, env: &'static EnvObj, elem: &AttrElemIr) -> EvalResult<Sym> {
         match elem {
             AttrElemIr::Static(s) => Ok(*s),
             AttrElemIr::Dynamic(e) => {
-                let pos = ir_pos(e);
+                let pos = error_pos(e);
                 let v = self.eval(env, e)?;
                 self.force_sym(v, pos, "while evaluating an attribute name")
             }
@@ -3017,7 +3148,7 @@ impl Evaluator {
         &mut self,
         env: &'static EnvObj,
         subject: IrRef,
-        path: &[AttrElemIr],
+        path: &'static [AttrElemIr],
         default: Option<IrRef>,
         pos: Pos,
     ) -> EvalResult<Word> {
@@ -3036,31 +3167,24 @@ impl Evaluator {
                     }
                 },
                 None => {
-                    let attrs = self.force_attrs(v, pos, "while selecting an attribute")?;
+                    let attrs = self
+                        .force_attrs(v, pos, "while selecting an attribute")
+                        .map_err(|e| {
+                            let done = &path[..path.len() - 1 - elems.len()];
+                            e.explained(pos, operand(env, subject, done))
+                        })?;
                     match attrs.get(name) {
                         Some(a) => a,
-                        None => bail!(
-                            ErrorKind::MissingAttr,
-                            pos,
-                            "attribute '{}' missing",
-                            self.interner.name_str(name)
-                        ),
+                        None => return Err(self.missing_attr(attrs, name, pos)),
                     }
                 }
             };
             // Nix evaluates the next name before forcing the selected value,
             // but only after this lookup succeeds (a default can stop here).
             next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
-            v = self.force_cell(&attr.cell).map_err(|mut e| {
-                e.add_trace(
-                    attr.pos,
-                    format!(
-                        "while evaluating the attribute '{}'",
-                        self.show_attr_path(env, path)
-                    ),
-                );
-                e
-            })?;
+            v = self
+                .force_cell(&attr.cell)
+                .map_err(|e| self.attr_path_frame(e, env, attr.pos, path))?;
         }
         Ok(v)
     }
@@ -3070,16 +3194,24 @@ impl Evaluator {
     /// `eval_select`, cost 0.16 % of the instructions on nixos-server.
     #[cold]
     #[inline(never)]
-    fn eval_select_count(&mut self, env: &'static EnvObj, s: &SelectIr) -> EvalResult<Word> {
+    fn eval_select_count(
+        &mut self,
+        env: &'static EnvObj,
+        s: &'static SelectIr,
+    ) -> EvalResult<Word> {
         let mut v = self.eval(env, s.subject)?;
         let mut elems = s.path.iter();
         let mut next = elems.next().map(|e| self.attr_name(env, e)).transpose()?;
         while let Some(name) = next {
             let Some(a) = v.as_attrs().and_then(|a| a.get(name)) else {
                 let Some(d) = s.default else {
-                    self.force_attrs(v, s.pos, "while selecting an attribute")?;
-                    let name = self.interner.name_str(name);
-                    bail!(ErrorKind::MissingAttr, s.pos, "attribute '{name}' missing");
+                    let attrs = self
+                        .force_attrs(v, s.pos, "while selecting an attribute")
+                        .map_err(|e| {
+                            let done = &s.path[..s.path.len() - 1 - elems.len()];
+                            e.explained(s.pos, operand(env, s.subject, done))
+                        })?;
+                    return Err(self.missing_attr(attrs, name, s.pos));
                 };
                 if v.as_attrs().is_none() {
                     or_non_attrs(self, v, s.pos)?;
@@ -3092,11 +3224,7 @@ impl Evaluator {
                 true => purity::count_read(self, &a.cell, s.pos),
                 false => self.force_cell(&a.cell),
             };
-            v = read.map_err(|mut e| {
-                let path = self.show_attr_path(env, s.path);
-                e.add_trace(a.pos, format!("while evaluating the attribute '{path}'"));
-                e
-            })?;
+            v = read.map_err(|e| self.attr_path_frame(e, env, a.pos, s.path))?;
         }
         Ok(v)
     }
@@ -3122,28 +3250,82 @@ impl Evaluator {
                 }
             },
             None => {
-                let attrs = self.force_attrs(v, pos, "while selecting an attribute")?;
+                let attrs = self
+                    .force_attrs(v, pos, "while selecting an attribute")
+                    .map_err(|e| e.explained(pos, operand(env, subject, &[])))?;
                 match attrs.get(sym) {
                     Some(a) => a,
-                    None => bail!(
-                        ErrorKind::MissingAttr,
-                        pos,
-                        "attribute '{}' missing",
-                        self.interner.name_str(sym)
-                    ),
+                    None => return Err(self.missing_attr(attrs, sym, pos)),
                 }
             }
         };
-        self.force_cell(&attr.cell).map_err(|mut e| {
-            e.add_trace(
-                attr.pos,
-                format!(
-                    "while evaluating the attribute '{}'",
-                    self.interner.name_str(sym)
-                ),
-            );
-            e
-        })
+        self.force_cell(&attr.cell)
+            .map_err(|e| self.frame(e, Frame::Attr { pos: attr.pos, sym }))
+    }
+
+    /// `attribute 'NAME' missing`, with the set it was looked up in.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn missing_attr(&self, attrs: &'static AttrsObj, name: Sym, pos: Pos) -> Box<Error> {
+        let text = String::from_utf8_lossy(self.interner.name(name));
+        let msg = format!("attribute '{text}' missing");
+        Error::boxed(ErrorKind::MissingAttr, msg, pos)
+            .with_detail(Detail::MissingAttr { attrs, name })
+    }
+
+    /// Whether a `tryEval` this fiber is inside will catch `e`: then
+    /// nobody sees its trace.
+    #[inline]
+    fn caught(&self, e: &Error) -> bool {
+        self.try_depth > 0 && e.is_catchable()
+    }
+
+    /// `e` with the frame `f` on its trace, unless it will be caught.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn frame(&self, mut e: Box<Error>, f: Frame) -> Box<Error> {
+        if !self.caught(&e) {
+            e.push(f);
+        }
+        e
+    }
+
+    /// `e` with the context `msg` at `pos` on its trace, unless it will be
+    /// caught: the text is made only for an error someone may see.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn context<M: Into<String>>(
+        &self,
+        mut e: Box<Error>,
+        pos: Pos,
+        msg: impl FnOnce() -> M,
+    ) -> Box<Error> {
+        if !self.caught(&e) {
+            e.add_trace(pos, msg());
+        }
+        e
+    }
+
+    /// The frame of a selection through `path` whose attribute, defined at
+    /// `pos`, failed. A dynamic name is shown as it is now, which needs
+    /// evaluation, so it is rendered here; that is rare.
+    #[cold]
+    #[inline(never)]
+    fn attr_path_frame(
+        &mut self,
+        mut e: Box<Error>,
+        env: &'static EnvObj,
+        pos: Pos,
+        path: &'static [AttrElemIr],
+    ) -> Box<Error> {
+        if path.iter().all(|e| matches!(e, AttrElemIr::Static(_))) {
+            return self.frame(e, Frame::AttrPath { pos, path });
+        }
+        if !self.caught(&e) {
+            let path = self.show_attr_path(env, path);
+            e.add_trace(pos, format!("while evaluating the attribute '{path}'"));
+        }
+        e
     }
 
     fn show_attr_path(&mut self, env: &'static EnvObj, path: &[AttrElemIr]) -> String {
@@ -3338,7 +3520,7 @@ impl Evaluator {
         &mut self,
         env: &'static EnvObj,
         force_string: bool,
-        parts: &[IrRef],
+        parts: &'static [IrRef],
         pos: Pos,
     ) -> EvalResult<Word> {
         // `+` of numbers is most of the calls: no string buffers for them
@@ -3368,14 +3550,18 @@ impl Evaluator {
         };
         for part in rest {
             let v = self.eval(env, part)?;
-            let ppos = ir_pos(part);
-            let ppos = if ppos.is_none() { pos } else { ppos };
+            // only an error names where the part is: a sum that succeeds
+            // never looks
+            let ppos = || match error_pos(part) {
+                p if p.is_none() => pos,
+                p => p,
+            };
             match (float, v.view()) {
                 (false, Value::Int(i)) => match n.checked_add(i) {
                     Some(x) => n = x,
                     None => bail!(
                         ErrorKind::Eval,
-                        ppos,
+                        ppos(),
                         "integer overflow in adding {} + {}",
                         n,
                         i
@@ -3389,13 +3575,13 @@ impl Evaluator {
                 (true, Value::Float(f)) => nf += f,
                 (false, _) => bail!(
                     ErrorKind::Eval,
-                    ppos,
+                    ppos(),
                     "cannot add {} to an integer",
                     v.value_type().name()
                 ),
                 (true, _) => bail!(
                     ErrorKind::Eval,
-                    ppos,
+                    ppos(),
                     "cannot add {} to a float",
                     v.value_type().name()
                 ),
@@ -3414,7 +3600,7 @@ impl Evaluator {
         &mut self,
         env: &'static EnvObj,
         force_string: bool,
-        parts: &[IrRef],
+        parts: &'static [IrRef],
         pos: Pos,
         pre: Option<Word>,
     ) -> EvalResult<Word> {
@@ -3436,15 +3622,27 @@ impl Evaluator {
             if first {
                 first_type = v.value_type();
             }
-            let s = self.coerce_to_string(
-                v,
-                &mut ctx,
-                ppos,
-                "while evaluating a path segment",
-                false,
-                first_type == ValueType::String,
-                !first,
-            )?;
+            let s = self
+                .coerce_to_string(
+                    v,
+                    &mut ctx,
+                    ppos,
+                    PATH_SEGMENT,
+                    false,
+                    first_type == ValueType::String,
+                    !first,
+                )
+                .map_err(|e| {
+                    match u16::try_from(k) {
+                        // a set fails on what its __toString or outPath gives,
+                        // which the operand only leads to
+                        Ok(failed) if v.as_attrs().is_none() => {
+                            e.explained(ppos, concat(env, parts, failed, !force_string))
+                        }
+                        _ => e,
+                    }
+                    .moved(ppos, part)
+                })?;
             let bytes = match s {
                 Cow::Borrowed(bytes) => bytes,
                 Cow::Owned(bytes) => self.arena.alloc_bytes(&bytes),
@@ -3686,7 +3884,28 @@ impl ArithOp {
     }
 }
 
-/// Best-effort position of an IR node, for error messages.
+/// What the report of a selection reads, when the value `subject.path` is
+/// not a set.
+fn operand(env: &'static EnvObj, subject: IrRef, path: &'static [AttrElemIr]) -> Detail {
+    let env = HeapEnv(env);
+    Detail::Operand { env, subject, path }
+}
+
+/// What the report of a concatenation whose operand at `failed` is not a
+/// string reads; `join` for a `+`, whose first operand made it a join.
+fn concat(env: &'static EnvObj, parts: &'static [IrRef], failed: u16, join: bool) -> Detail {
+    let env = HeapEnv(env);
+    Detail::Concat {
+        env,
+        parts,
+        failed,
+        join,
+    }
+}
+
+/// Best-effort position of an IR node. A variable has none here: the lints
+/// of a string's coercion are sited where the string starts, the line an
+/// `# iets: allow` covers. `error_pos` gives a variable its own.
 pub fn ir_pos(ir: &Ir) -> Pos {
     match ir {
         Ir::WithVar { pos, .. }
@@ -3721,12 +3940,45 @@ pub fn ir_pos(ir: &Ir) -> Pos {
     }
 }
 
+/// The position an error raised at `ir` names: `ir_pos`, and a variable's
+/// own.
+pub fn error_pos(ir: &Ir) -> Pos {
+    match ir {
+        Ir::Local { pos, .. } => *pos,
+        Ir::Let(l) => error_pos(l.body),
+        ir => ir_pos(ir),
+    }
+}
+
+/// Where an error about the operand `ir` of an operation at `op` is: the
+/// operand's own position, or the operation's for a literal, which has
+/// none.
+fn operand_pos(ir: &Ir, op: Pos) -> Pos {
+    match error_pos(ir) {
+        p if p.is_none() => op,
+        p => p,
+    }
+}
+
 pub fn dir_of(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|&b| b == b'/') {
         Some(0) => b"/",
         Some(i) => &path[..i],
         None => b".",
     }
+}
+
+/// The context of a part of a string or path that did not coerce, as Nix
+/// words it; the report leaves it out where the error itself is.
+pub(crate) const PATH_SEGMENT: &str = "while evaluating a path segment";
+
+/// Whether `path` names iets's own Nix code, such as
+/// `«derivation-internal»`: a pseudo-file other than the command's own
+/// text, `«string»` or `«arg»`.
+pub fn own_code(path: &[u8]) -> bool {
+    path.starts_with("\u{ab}".as_bytes())
+        && path != "\u{ab}string\u{bb}".as_bytes()
+        && path != "\u{ab}arg\u{bb}".as_bytes()
 }
 
 impl Evaluator {

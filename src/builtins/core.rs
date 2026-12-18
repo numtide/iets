@@ -227,7 +227,7 @@ fn warn(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
 fn add_error_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     match ev.force(args[1]) {
         Ok(v) => Ok(v),
-        Err(mut e) => {
+        Err(e) => {
             let mut ctx = Vec::new();
             let msg = ev
                 .coerce_to_string(
@@ -245,8 +245,9 @@ fn add_error_context(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
                         parallel::journal(ev);
                     }
                 })?;
-            e.add_trace(Pos::NONE, String::from_utf8_lossy(&msg).into_owned());
-            Err(e)
+            // the message is evaluated even for a caught error, as Nix does:
+            // one that fails replaces the error; only the text is skipped
+            Err(ev.context(e, Pos::NONE, || String::from_utf8_lossy(&msg).into_owned()))
         }
     }
 }
@@ -258,7 +259,9 @@ fn try_eval(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         .stats
         .census
         .scope_enter(ev.arena.bytes_allocated, ev.par.on);
+    ev.try_depth += 1;
     let r = ev.force(args[0]);
+    ev.try_depth -= 1;
     #[cfg(feature = "stats2")]
     if scope {
         let (bytes, escapes) = ev.arena.stats.census.scope_leave(ev.arena.bytes_allocated);

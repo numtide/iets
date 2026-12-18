@@ -44,6 +44,7 @@ pub mod sink;
 pub mod source;
 pub mod stdout;
 pub mod store;
+pub mod suggest;
 pub mod syntax;
 pub mod sys;
 pub mod trace;

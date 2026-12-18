@@ -1,0 +1,10 @@
+error: function 'anonymous lambda' called without required argument 'b'
+
+  at ./errors/call-missing-arg.nix:1:2
+     1 │ ({ a, b }: a) { a = 1; }
+       │  ^
+
+  trace, from the error out to the command
+  ┌ 1  from call site
+  │      at ./errors/call-missing-arg.nix:1:2
+  └ 2  while evaluating 'errors/call-missing-arg.nix'

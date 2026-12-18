@@ -353,20 +353,10 @@ fn need_input(a: &EvalArgs) {
 
 /// Nix has no activity for evaluation, so this is `actUnknown`.
 pub fn evaluating(a: &EvalArgs) -> Activity {
-    let what = match &a.input {
-        Some(Input::Flake(f) | Input::File(f)) => format!("'{f}'"),
-        Some(Input::Expr(_)) => "the expression".into(),
-        None => String::new(),
-    };
-    let attr = a
-        .attr
-        .as_ref()
-        .map(|p| format!(" -A {p}"))
-        .unwrap_or_default();
     Activity::new(
         log::LVL_TALKATIVE,
         log::ACT_UNKNOWN,
-        &format!("evaluating {what}{attr}"),
+        &format!("evaluating {}", api::describe_input(a)),
         vec![],
     )
 }

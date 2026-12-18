@@ -45,6 +45,11 @@ pub struct Session {
     settings: OnceLock<Settings>,
     /// `--cache-dir`, which comes after the settings are read.
     cache_dir: OnceLock<PathBuf>,
+    /// `--cache-base-dir`, read-only fallback cache root; the last one given
+    /// wins, as `EvalArgs` keeps it.
+    cache_base_dir: Mutex<Option<PathBuf>>,
+    /// `--cache-read-only`: never write, touch, or sweep cache stores.
+    cache_read_only: AtomicBool,
     /// What this run was asked for and does not do (`crate::ignored`).
     pub ignored: Ignored,
     /// The local tree store this run reads fetched trees from
@@ -108,10 +113,11 @@ impl Session {
         Entered(prev, PhantomData)
     }
 
-    /// This session's settings: the environment knobs alone until
-    /// [`Session::load_settings`] reads the files (docs/reference/settings.md).
+    /// This session's settings: the knobs of its own environment alone until
+    /// [`Session::load_settings`] reads the files (docs/reference/settings.md),
+    /// on a thread that entered another session too.
     pub fn settings(&self) -> &Settings {
-        self.settings.get_or_init(Settings::default)
+        self.settings.get_or_init(|| Settings::of_env(&self.env))
     }
 
     /// The environment settings with `IETS_STATS` at `level`, for a test that
@@ -120,7 +126,7 @@ impl Session {
     pub(crate) fn set_stats_for_test(&self, level: u8) {
         let s = Settings {
             stats: level,
-            ..Settings::default()
+            ..Settings::of_env(&self.env)
         };
         let _ = self.settings.set(s);
     }
@@ -143,6 +149,32 @@ impl Session {
 
     pub fn cache_dir(&self) -> Option<&PathBuf> {
         self.cache_dir.get()
+    }
+
+    /// Sets this session's read-only base cache directory; a later call
+    /// replaces it. A no-op on the fallback session, which every thread shares.
+    pub fn set_cache_base_dir(&self, dir: &str) {
+        if !ptr::eq(self, &*fallback()) {
+            *self.cache_base_dir.lock().unwrap() = Some(PathBuf::from(dir));
+        }
+    }
+
+    /// `--cache-base-dir`, if given; `cachefs::base_root` adds the settings.
+    pub fn cache_base_dir(&self) -> Option<PathBuf> {
+        self.cache_base_dir.lock().unwrap().clone()
+    }
+
+    /// Marks this session's cache stores read-only. A no-op on the fallback
+    /// session, which every thread shares.
+    pub fn set_cache_read_only(&self) {
+        if !ptr::eq(self, &*fallback()) {
+            self.cache_read_only.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// `--cache-read-only`; `cachefs::is_read_only` adds the settings.
+    pub fn cache_read_only(&self) -> bool {
+        self.cache_read_only.load(Ordering::Relaxed)
     }
 
     /// Settings made elsewhere, for a run whose file did not load.
@@ -217,6 +249,17 @@ mod tests {
         }
         let _entered = a.enter();
         assert_eq!(crate::log::take_mismatches().len(), 1);
+    }
+
+    /// A host that builds an evaluator for a session it did not enter gets
+    /// that session's knobs, not those of the session the thread is in.
+    #[test]
+    fn a_sessions_settings_come_from_its_own_environment() {
+        let ambient = Session::with_env(Env::isolated());
+        let _entered = ambient.enter();
+        let owner = Session::with_env(Env::isolated().with([("IETS_CACHE_READ_ONLY", "1")]));
+        assert!(owner.settings().cache_read_only);
+        assert!(!ambient.settings().cache_read_only);
     }
 
     fn eval_in(s: &Arc<Session>, expr: &str) -> (Evaluator, Word) {

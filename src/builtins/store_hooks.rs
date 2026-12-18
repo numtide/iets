@@ -519,6 +519,30 @@ fn read_disk(file: impl Read, size: u64, sized: bool) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The regular file at `p`, read again for a report, if it is `len` bytes
+/// long and, when `id` is given, the file `id`: both shown by the open
+/// descriptor before a byte is read. A device is not opened at all.
+fn read_file_again(
+    ev: &Evaluator,
+    p: &[u8],
+    id: Option<(u64, u64)>,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let path = os(p);
+    if !fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let f = sys::fs::open_nonblocking(&path).ok()?;
+    let meta = f.metadata().ok()?;
+    let same = id.is_none_or(|id| sys::fs::opened_id(&f, &meta) == Some(id));
+    if !meta.is_file() || !same || meta.len() != len as u64 {
+        return None;
+    }
+    (ev.trace())
+        .read_with(p, &f, &meta, |f| read_disk(f, meta.len(), true))
+        .ok()
+}
+
 fn read_failure(error: io::Error, file: &fs::File, name: &[u8]) -> Failed {
     if error.kind() != io::ErrorKind::UnexpectedEof {
         return (READ, error);
@@ -666,21 +690,13 @@ impl SrcPath {
     /// in, of any size, is neither read nor shown.
     pub(crate) fn read_again(&self, ev: &Evaluator, origin: Origin, len: usize) -> Option<Vec<u8>> {
         match (self.at()?, origin) {
-            (At::Disk(p), Origin::Disk(Some(id))) => {
-                let path = os(&p);
-                // a device is not opened at all
-                if !fs::metadata(&path).ok()?.is_file() {
-                    return None;
-                }
-                let f = sys::fs::open_nonblocking(&path).ok()?;
-                let meta = f.metadata().ok()?;
-                let same = meta.is_file() && sys::fs::opened_id(&f, &meta) == Some(id);
-                if !same || meta.len() != len as u64 {
-                    return None;
-                }
-                (ev.trace())
-                    .read_with(&p, &f, &meta, |f| read_disk(f, meta.len(), true))
-                    .ok()
+            (At::Disk(p), Origin::Disk(Some(id))) => read_file_again(ev, &p, Some(id), len),
+            // a held tree evicted since falls back to the store (`locate_in`),
+            // whose files nobody rewrites
+            (At::Disk(p), Origin::Held)
+                if split_store_path(&p).is_some_and(|(b, _)| !b.is_empty()) =>
+            {
+                read_file_again(ev, &p, None, len)
             }
             (At::Spool(..) | At::Mem(_), Origin::Held) => {
                 self.read(ev, true).ok().filter(|src| src.len() == len)

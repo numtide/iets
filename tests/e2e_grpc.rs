@@ -54,7 +54,17 @@ impl Grpc {
     }
 }
 
-fn start(cache: Option<&str>) -> Option<Grpc> {
+#[derive(Clone, Copy)]
+enum Proxy {
+    Local,
+    Socket,
+}
+
+fn start() -> Option<Grpc> {
+    start_with(Proxy::Local, None)
+}
+
+fn start_with(proxy: Proxy, cache: Option<&str>) -> Option<Grpc> {
     let Ok(bin) = env::var("IETS_TEST_NIX_GRPC_DAEMON") else {
         eprintln!("skipped: IETS_TEST_NIX_GRPC_DAEMON unset");
         return None;
@@ -78,10 +88,12 @@ fn start(cache: Option<&str>) -> Option<Grpc> {
     let activate = r#"LISTEN_FDS=1 LISTEN_PID=$$ exec "$@" 3<&0 </dev/null"#;
     let mut c = s.nix("sh");
     c.args(["-c", activate, "sh", &bin]);
-    // --proxy-store is what the native RPCs read and write: the chroot store
-    // itself, since through the socket a LocalFSStore resolves real paths
-    // under the store dir
-    if cache.is_none() {
+    if let Some(url) = cache {
+        c.env("NIX_CONFIG", format!("substituters = {url}"));
+    }
+    // Native RPCs normally open the chroot directly to resolve real paths.
+    // Only the socket goes through nix-daemon's substitution handler.
+    if matches!(proxy, Proxy::Local) {
         c.args(["--proxy-store", &b.store()]);
     }
     c.args(["--listen", &addr.to_string()])
@@ -110,7 +122,7 @@ fn start(cache: Option<&str>) -> Option<Grpc> {
 
 #[test]
 fn a_source_tree_and_a_closure() {
-    let Some(g) = start(None) else { return };
+    let Some(g) = start() else { return };
     let s = &g.s;
 
     // built on the daemon, drv and source deleted here first
@@ -168,7 +180,7 @@ fn farm(s: &Store) -> PathBuf {
 /// store over the worker protocol, and an out-link fetches the output back.
 #[test]
 fn classic_nix_build() {
-    let Some(g) = start(None) else { return };
+    let Some(g) = start() else { return };
     let s = &g.s;
     let nix = farm(s);
     let case = e2e::make_case(s, "c4", "iets-grpc-e2e-classic");
@@ -227,7 +239,7 @@ fn classic_nix_build() {
 /// farm's own `TimedOut` verdict, and no warning that the setting is ignored.
 #[test]
 fn the_farm_enforces_the_build_limits() {
-    let Some(g) = start(None) else { return };
+    let Some(g) = start() else { return };
     let s = &g.s;
     let nix = farm(s);
     let mut classic = s.iets_as(&nix);
@@ -269,7 +281,7 @@ fn the_farm_enforces_the_build_limits() {
 /// protocol on the same store.
 #[test]
 fn the_same_verdicts_as_the_worker_protocol() {
-    let Some(g) = start(None) else { return };
+    let Some(g) = start() else { return };
     let s = &g.s;
     // two flakes, so neither run finds the other's outputs built
     let verdicts = |url: &str, dir: &str| -> (Option<i32>, String, Vec<(String, bool)>) {
@@ -308,7 +320,7 @@ fn the_same_verdicts_as_the_worker_protocol() {
 /// An import builds on the farm and is read from the outputs cache.
 #[test]
 fn an_import_builds_on_the_farm() {
-    let Some(g) = start(None) else { return };
+    let Some(g) = start() else { return };
     let s = &g.s;
     // the scripts end in a builtin (tests/e2e_ifd.rs says why)
     s.write(
@@ -346,7 +358,7 @@ in {
 
 #[test]
 fn a_multi_root_build_names_every_attribute() {
-    let Some(g) = start(None) else { return };
+    let Some(g) = start() else { return };
     let s = &g.s;
     let a = e2e::make_case(s, "c7a", "iets-grpc-e2e-multi-a");
     let b = e2e::make_case(s, "c7b", "iets-grpc-e2e-multi-b");
@@ -364,9 +376,25 @@ fn a_multi_root_build_names_every_attribute() {
 
 #[test]
 fn a_substitutable_dep_asks_nothing_below_it() {
+    check_substitution(Proxy::Socket, "a", 1);
+}
+
+#[test]
+fn a_deep_cache_hit_skips_its_cached_input() {
+    check_substitution(Proxy::Socket, "top", 3);
+}
+
+#[test]
+fn a_local_proxy_that_ignores_substitution_falls_back_to_building() {
+    check_substitution(Proxy::Local, "a", 3);
+}
+
+fn check_substitution(proxy: Proxy, root: &str, assignments: usize) {
     let dir = tempfile::tempdir().unwrap();
     let cache = format!("file://{}?trusted=1", dir.path().display());
-    let Some(g) = start(Some(&cache)) else { return };
+    let Some(g) = start_with(proxy, Some(&cache)) else {
+        return;
+    };
     let s = &g.s;
     s.write(
         "substitute.nix",
@@ -383,23 +411,29 @@ let
         "echo @NONCE@ > $out"
       ];
     };
+  top = drv "top" mid true;
+  mid = drv "mid" a true;
   a = drv "a" b false;
   b = drv "b" c true;
   c = drv "c" "" true;
 in
 {
-  inherit a b;
+  inherit top a b c;
 }
 "#,
     );
     let build = |attr: &str| stdout(&ok(s.iets().args(["build", "substitute.nix", "-A", attr])));
     let a = build("a");
     let b = build("b");
-    ok(s.nix("nix").args(["copy", "--to", &cache, &a, &b]));
+    let c = build("c");
+    ok(s.nix("nix").args(["copy", "--to", &cache, &a, &b, &c]));
 
-    let o = g.build(&["substitute.nix", "-A", "a"]);
+    let o = g.build(&["substitute.nix", "-A", root]);
     assert!(o.status.success(), "{}\n{}", stderr(&o), g.log());
     let log = g.log();
-    assert_eq!(log.matches("event=assigned ").count(), 1, "{log}");
-    assert!(g.b.real(&b).exists(), "missing substituted output: {b}");
+    assert_eq!(log.matches("event=assigned ").count(), assignments, "{log}");
+    assert!(g.b.real(&b).exists(), "missing dependency: {b}");
+    if matches!(proxy, Proxy::Socket) {
+        assert!(!g.b.real(&c).exists(), "unneeded input fetched: {c}");
+    }
 }

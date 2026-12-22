@@ -172,17 +172,26 @@ pub struct Resolved {
     pub store_sources: usize,
 }
 
-/// Levels of the graph `missing_top_down` asks about one call at a time
-/// before it asks about the closure of what is left in one call.
+/// Levels to check individually before looking ahead over the remaining graph.
 const TOP_DOWN_LEVELS: usize = 2;
 
 /// A node and the paths it is wanted for.
 pub type Want<N> = (N, Vec<StorePath>);
-type Query<'a> = &'a mut dyn FnMut(&[StorePath], bool) -> Result<HashSet<String>>;
+
+/// Each query returns store path base names. Only `Substitute` may fetch paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathQuery {
+    Valid,
+    Substitute,
+    /// Paths for which the store knows no substitute.
+    Unknown,
+}
+
+pub type Query<'a> = &'a mut dyn FnMut(&[StorePath], PathQuery) -> Result<HashSet<String>>;
 
 /// The nodes reachable from `roots` whose wanted paths the store lacks. A
 /// missing node wants what `children` names; a held one answers for its
-/// closure, so a warm store answers in one or two small calls.
+/// closure. Only reached outputs may be substituted.
 /// `answered`: what the store holds of the roots' paths, if already asked.
 pub fn missing_top_down<N: Copy + Eq + Hashable>(
     roots: Vec<Want<N>>,
@@ -197,7 +206,11 @@ pub fn missing_top_down<N: Copy + Eq + Hashable>(
         asked.extend(roots.iter().flat_map(|(_, k)| k.iter().cloned()));
     }
     let mut wanted: HashMap<N, HashSet<StorePath>> = HashMap::new();
-    let mut walked: HashSet<N> = HashSet::new();
+    // A shared derivation can have many referrers. Parse its attributes once.
+    let mut allowed = HashMap::new();
+    let mut eligible =
+        |n| can_substitute.is_some_and(|allow| *allowed.entry(n).or_insert_with(|| allow(n)));
+    let mut unknown = HashSet::new();
     let mut missing: HashSet<N> = HashSet::new();
     let mut level = roots;
     for depth in 0.. {
@@ -209,39 +222,63 @@ pub fn missing_top_down<N: Copy + Eq + Hashable>(
         if level.is_empty() {
             break;
         }
-        let mut ask: Vec<StorePath> = level
-            .iter()
-            .flat_map(|(_, k)| k)
-            .filter(|k| asked.insert((*k).clone()))
-            .cloned()
-            .collect();
-        if depth >= TOP_DOWN_LEVELS {
+        let mut check = Vec::new();
+        let mut fetch = HashSet::new();
+        for (n, keys) in &level {
+            if eligible(*n) {
+                fetch.extend(keys.iter().cloned());
+            }
+            if depth <= TOP_DOWN_LEVELS {
+                check.extend(keys.iter().filter(|k| asked.insert((*k).clone())).cloned());
+            }
+        }
+        let mut probe = HashSet::new();
+        if depth == TOP_DOWN_LEVELS {
+            let mut walked = HashSet::new();
             let mut stack: Vec<N> = level.iter().map(|(n, _)| *n).collect();
             while let Some(n) = stack.pop() {
                 if !walked.insert(n) {
                     continue;
                 }
                 for (c, keys) in children(n)? {
-                    ask.extend(keys.into_iter().filter(|k| asked.insert(k.clone())));
+                    if eligible(c) {
+                        probe.extend(keys.iter().cloned());
+                    }
+                    check.extend(keys.into_iter().filter(|k| asked.insert(k.clone())));
                     stack.push(c);
                 }
             }
         }
-        if !ask.is_empty() {
-            valid.extend(query(&ask, false)?);
+        // A substitution query also answers validity for the current level.
+        if probe.is_empty() {
+            check.retain(|p| !fetch.contains(p));
         }
-        if let Some(can_substitute) = can_substitute {
-            let missing_paths: HashSet<_> = level
+        if !check.is_empty() {
+            valid.extend(query(&check, PathQuery::Valid)?);
+        }
+        // A read-only probe rules out cold paths in one call. Even a
+        // positive cache answer still needs a successful substitution.
+        if !probe.is_empty() {
+            if level
                 .iter()
-                .filter(|(n, _)| can_substitute(*n))
                 .flat_map(|(_, keys)| keys)
-                .filter(|k| !valid.contains(k.base_name()))
-                .cloned()
-                .collect();
-            if !missing_paths.is_empty() {
-                let paths: Vec<_> = missing_paths.into_iter().collect();
-                valid.extend(query(&paths, true)?);
+                .all(|p| valid.contains(p.base_name()))
+            {
+                break;
             }
+            probe.extend(fetch.iter().cloned());
+            let paths: Vec<_> = probe
+                .into_iter()
+                .filter(|p| !valid.contains(p.base_name()))
+                .collect();
+            if !paths.is_empty() {
+                unknown = query(&paths, PathQuery::Unknown)?;
+            }
+        }
+        fetch.retain(|p| !valid.contains(p.base_name()) && !unknown.contains(p.base_name()));
+        if !fetch.is_empty() {
+            let paths: Vec<_> = fetch.into_iter().collect();
+            valid.extend(query(&paths, PathQuery::Substitute)?);
         }
         let mut next = Vec::new();
         for (n, keys) in level {

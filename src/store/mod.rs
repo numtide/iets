@@ -9,4 +9,5 @@ pub mod locate;
 pub mod nar;
 pub mod narinfo;
 pub mod path;
+pub mod resolve;
 pub mod source;

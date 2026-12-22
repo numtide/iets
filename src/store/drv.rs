@@ -748,6 +748,27 @@ impl Derivation {
         }
     }
 
+    /// Whether every output has a path before the build
+    /// (derivations.cc:DerivationType::hasKnownOutputPaths).
+    pub(crate) fn has_known_output_paths(&self) -> bool {
+        self.outputs.values().all(|o| {
+            matches!(
+                o,
+                DerivationOutput::InputAddressed(_) | DerivationOutput::Fixed { .. }
+            )
+        })
+    }
+
+    /// derivation-options.cc:getRequiredSystemFeatures: what a machine must
+    /// offer to build this.
+    pub(crate) fn required_system_features(&self) -> BTreeSet<String> {
+        let mut set = self.declared_system_features();
+        if !self.has_known_output_paths() {
+            set.insert("ca-derivations".into());
+        }
+        set
+    }
+
     /// Inserts or replaces `key` in the sorted env.
     pub fn env_set(&mut self, key: &str, value: Vec<u8>) {
         match self.env.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
@@ -1671,6 +1692,24 @@ pub(crate) mod tests {
         assert_eq!(
             e.0,
             "Cannot have an environment variable named '__json'. This key is reserved for encoding structured attrs"
+        );
+    }
+
+    #[test]
+    fn unknown_outputs_require_ca_in_addition_to_declared_features() {
+        let mut drv = Derivation::default();
+        drv.env_set("requiredSystemFeatures", b"kvm".to_vec());
+        drv.outputs.insert("out".into(), DerivationOutput::Deferred);
+        assert_eq!(
+            drv.required_system_features(),
+            BTreeSet::from(["ca-derivations".into(), "kvm".into()])
+        );
+        let known = StorePath::from_base_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x").unwrap();
+        drv.outputs
+            .insert("out".into(), DerivationOutput::InputAddressed(known));
+        assert_eq!(
+            drv.required_system_features(),
+            BTreeSet::from(["kvm".into()])
         );
     }
 }

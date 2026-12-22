@@ -11,7 +11,7 @@ pub mod emit;
 pub mod instantiate;
 pub mod line;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::iter;
 use std::str;
@@ -25,7 +25,7 @@ use crate::parallel::force::{
 use crate::print::{json_escape, lexicographic_order, print_json};
 use crate::runtime::{self, Attr, AttrsObj, Ctx, Value, Word};
 use crate::session::Session;
-use crate::store::drv::{Derivation, DerivationOutput, load_derivation_from_store};
+use crate::store::drv::load_derivation_from_store;
 use crate::store::path::{StorePath, store_dir};
 use crate::syntax::symbol::{FxHashMap, Sym};
 use crate::{log, provenance};
@@ -579,21 +579,6 @@ fn meta_json(ev: &mut Evaluator, a: &'static AttrsObj, out: &mut Vec<u8>) -> Eva
     Ok(())
 }
 
-/// derivation-options.cc:getRequiredSystemFeatures.
-fn required_system_features(drv: &Derivation) -> BTreeSet<String> {
-    let mut set = drv.declared_system_features();
-    let known = drv.outputs.values().all(|o| {
-        matches!(
-            o,
-            DerivationOutput::InputAddressed(_) | DerivationOutput::Fixed { .. }
-        )
-    });
-    if !known {
-        set.insert("ca-derivations".into());
-    }
-    set
-}
-
 /// worker.cc:extractConstituents: the `.drv`s in the string context of
 /// `constituents`, the job names in it, and `_hydraGlobConstituents`.
 fn extract_constituents(
@@ -800,7 +785,7 @@ fn job_inner(ev: &mut Evaluator, a: &'static AttrsObj, path: &[String]) -> EvalR
         }
         extra.insert(
             "requiredSystemFeatures".into(),
-            line::json_str_list(required_system_features(&drv).iter()),
+            line::json_str_list(drv.required_system_features().iter()),
         );
         drv.platform.into_bytes()
     };
@@ -1088,17 +1073,6 @@ mod tests {
         let err = check_meta(&mut ev, nested, Pos::NONE).unwrap_err();
         assert_eq!(err.kind, ErrorKind::StackOverflow);
         assert_eq!(ev.call_depth, MAX_CALL_DEPTH);
-    }
-
-    #[test]
-    fn unknown_outputs_require_ca_in_addition_to_declared_features() {
-        let mut drv = Derivation::default();
-        drv.env_set("requiredSystemFeatures", b"kvm".to_vec());
-        drv.outputs.insert("out".into(), DerivationOutput::Deferred);
-        assert_eq!(
-            required_system_features(&drv),
-            BTreeSet::from(["ca-derivations".into(), "kvm".into()])
-        );
     }
 
     #[test]

@@ -73,9 +73,7 @@ impl Grpc {
 /// A `Want` and a `BuildDerivation` per derivation of the batch's closure, at
 /// most `max-builds` in flight, a derivation only once its inputs are done.
 /// Derivations whose outputs the store already reports valid are skipped. The
-/// C++ plugin sends them anyway and lets the niks3 claim answer `AlreadyValid`,
-/// which costs one RPC per derivation; one extra `QueryValidPaths` over the
-/// output paths is cheaper and asks the same store.
+/// planner batches checks for output paths before scheduling any builds.
 fn build_batch(
     c: &mut Client,
     t: &mut Timings,
@@ -101,8 +99,8 @@ fn build_batch(
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    let needs = missing_drvs(drvs, &roots, &mut |names| {
-        build::query_valid_paths(c, names, t)
+    let needs = missing_drvs(drvs, &roots, &mut |paths, mode| {
+        build::query_outputs(c, paths, mode, t)
     })?;
 
     let mut jobs: Vec<build::Job> = Vec::new();
@@ -227,7 +225,7 @@ fn build_batch(
 fn missing_drvs<'a>(
     drvs: &'a BTreeMap<StorePath, Derivation>,
     roots: &[(&'a StorePath, &[String])],
-    query: &mut dyn FnMut(&[String]) -> Result<HashSet<String>>,
+    query: plan::Query<'_>,
 ) -> Result<HashSet<&'a StorePath>> {
     let want = |p: &'a StorePath, names: &mut dyn Iterator<Item = &String>| {
         let drv = &drvs[p];
@@ -267,14 +265,8 @@ fn missing_drvs<'a>(
                 .collect()
         },
         None,
-        &mut |paths| {
-            query(
-                &paths
-                    .iter()
-                    .map(|p| p.base_name().to_string())
-                    .collect::<Vec<_>>(),
-            )
-        },
+        Some(&|p| drvs[p].allow_substitutes()),
+        query,
     )
 }
 
@@ -435,6 +427,7 @@ impl Backend for Grpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::plan::PathQuery::{Substitute, Unknown, Valid};
     use crate::store::drv::{DerivationOutput, InputNode};
 
     fn sp(name: &str) -> StorePath {
@@ -476,21 +469,22 @@ mod tests {
         drvs: &BTreeMap<StorePath, Derivation>,
         root: &[String],
         valid: &[&str],
-    ) -> (Vec<String>, Vec<Vec<String>>) {
+        cached: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
         let root_path = sp("root.drv");
-        let valid: HashSet<String> = valid
-            .iter()
-            .map(|v| sp(v).base_name().to_string())
-            .collect();
         let mut calls = Vec::new();
-        let needs = missing_drvs(drvs, &[(&root_path, root)], &mut |names| {
-            let mut asked: Vec<String> = names.iter().map(|n| n[33..].to_string()).collect();
+        let needs = missing_drvs(drvs, &[(&root_path, root)], &mut |paths, mode| {
+            let mut asked: Vec<_> = paths.iter().map(StorePath::name).collect();
             asked.sort();
-            calls.push(asked);
-            Ok(names
+            calls.push(format!("{mode:?} {}", asked.join(" ")));
+            Ok(paths
                 .iter()
-                .filter(|n| valid.contains(*n))
-                .cloned()
+                .filter(|p| match mode {
+                    Valid => valid.contains(&p.name()),
+                    Substitute => valid.contains(&p.name()) || cached.contains(&p.name()),
+                    Unknown => !valid.contains(&p.name()) && !cached.contains(&p.name()),
+                })
+                .map(|p| p.base_name().to_string())
                 .collect())
         })
         .unwrap();
@@ -522,58 +516,145 @@ mod tests {
     #[test]
     fn a_built_root_asks_nothing_below_it() {
         let held = ["root-out", "a-out", "b-out", "c-out", "d-out"];
-        let (needs, calls) = run(&chain(), &[], &held);
+        let (needs, calls) = run(&chain(), &[], &held, &[]);
         assert!(needs.is_empty());
-        assert_eq!(calls, [["root-out"]]);
+        assert_eq!(calls, ["Substitute root-out"]);
     }
 
     #[test]
     fn a_built_input_stops_the_walk() {
-        let (needs, calls) = run(&chain(), &[], &["a-out", "b-out", "c-out", "d-out"]);
+        let (needs, calls) = run(&chain(), &[], &["a-out", "b-out", "c-out", "d-out"], &[]);
         assert_eq!(needs, ["root"]);
-        assert_eq!(calls, [["root-out"], ["a-out"]]);
+        assert_eq!(calls, ["Substitute root-out", "Substitute a-out"]);
     }
 
     #[test]
-    fn a_cold_store_is_asked_the_rest_in_one_call() {
-        let (needs, calls) = run(&chain(), &[], &[]);
+    fn a_cold_store_is_asked_once_per_query_mode_after_two_levels() {
+        let (needs, calls) = run(&chain(), &[], &[], &[]);
         assert_eq!(needs, ["a", "b", "c", "d", "root"]);
         assert_eq!(
             calls,
-            vec![
-                vec!["root-out"],
-                vec!["a-out"],
-                vec!["b-out", "c-out", "d-out"]
+            [
+                "Substitute root-out",
+                "Substitute a-out",
+                "Valid b-out c-out d-out",
+                "Unknown b-out c-out d-out",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_cold_chain_costs_the_same_four_calls() {
+        let mut drvs = chain();
+        let mut prev = "d".to_string();
+        for i in 5..64 {
+            let next = format!("node{i}");
+            let (path, d) = drv(&prev, &["out"], &[(&next, &["out"])]);
+            drvs.insert(path, d);
+            prev = next;
+        }
+        let (path, d) = drv(&prev, &["out"], &[]);
+        drvs.insert(path, d);
+        let (needs, calls) = run(&drvs, &[], &[], &[]);
+        assert_eq!(needs.len(), 64);
+        assert_eq!(calls.len(), 4, "{calls:?}");
+    }
+
+    #[test]
+    fn a_valid_frontier_needs_no_cache_probe_below_it() {
+        let (needs, calls) = run(&chain(), &[], &["b-out"], &[]);
+        assert_eq!(needs, ["a", "root"]);
+        assert_eq!(
+            calls,
+            [
+                "Substitute root-out",
+                "Substitute a-out",
+                "Valid b-out c-out d-out",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inconclusive_probe_does_not_skip_builds() {
+        let drvs = chain();
+        let root = sp("root.drv");
+        let mut attempts = 0;
+        let needs = missing_drvs(&drvs, &[(&root, &[])], &mut |_, mode| {
+            if mode == Substitute {
+                attempts += 1;
+            }
+            Ok(HashSet::new())
+        })
+        .unwrap();
+        assert_eq!(attempts, 5);
+        assert_eq!(needs.len(), 5);
+    }
+
+    #[test]
+    fn a_cache_hit_does_not_fetch_its_inputs() {
+        let (needs, calls) = run(&chain(), &[], &[], &["c-out", "d-out"]);
+        assert_eq!(needs, ["a", "b", "root"]);
+        assert_eq!(
+            calls,
+            [
+                "Substitute root-out",
+                "Substitute a-out",
+                "Valid b-out c-out d-out",
+                "Unknown b-out c-out d-out",
+                "Substitute c-out",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_bulk_probe_skips_ineligible_outputs() {
+        let mut drvs = chain();
+        drvs.get_mut(&sp("c.drv")).unwrap().structured_attrs =
+            Some(r#"{"allowSubstitutes":false}"#.into());
+        let (needs, calls) = run(&drvs, &[], &[], &["c-out", "d-out"]);
+        assert_eq!(needs, ["a", "b", "c", "root"]);
+        assert_eq!(
+            calls,
+            [
+                "Substitute root-out",
+                "Substitute a-out",
+                "Valid b-out c-out d-out",
+                "Unknown b-out d-out",
+                "Substitute d-out",
             ]
         );
     }
 
     #[test]
     fn an_input_below_a_built_one_is_not_built() {
-        let (needs, calls) = run(&chain(), &[], &["c-out"]);
+        let (needs, calls) = run(&chain(), &[], &["c-out"], &[]);
         assert_eq!(needs, ["a", "b", "root"]);
         assert_eq!(
             calls,
-            vec![
-                vec!["root-out"],
-                vec!["a-out"],
-                vec!["b-out", "c-out", "d-out"]
+            [
+                "Substitute root-out",
+                "Substitute a-out",
+                "Valid b-out c-out d-out",
+                "Unknown b-out d-out",
             ]
         );
     }
 
     #[test]
     fn an_input_output_nobody_uses_is_not_wanted() {
-        let (needs, calls) = run(&split(), &[], &["dep-out"]);
+        let (needs, calls) = run(&split(), &[], &["dep-out"], &[]);
         assert_eq!(needs, ["root"]);
-        assert_eq!(calls, [vec!["root-dev", "root-out"], vec!["dep-out"]]);
+        assert_eq!(
+            calls,
+            ["Substitute root-dev root-out", "Substitute dep-out"]
+        );
     }
 
     #[test]
     fn a_root_is_wanted_for_the_requested_outputs_only() {
-        let (needs, calls) = run(&split(), &["out".into()], &["root-out"]);
+        let (needs, calls) = run(&split(), &["out".into()], &["root-out"], &[]);
         assert!(needs.is_empty());
-        assert_eq!(calls, [["root-out"]]);
+        assert_eq!(calls, ["Substitute root-out"]);
     }
 
     /// `dep^dev` is wanted only through `mid`.
@@ -588,21 +669,21 @@ mod tests {
 
     #[test]
     fn a_held_drv_wants_nothing_of_its_inputs() {
-        let (needs, calls) = run(&diamond(), &[], &["mid-out", "dep-out"]);
+        let (needs, calls) = run(&diamond(), &[], &["mid-out", "dep-out"], &[]);
         assert_eq!(needs, ["root"]);
-        assert_eq!(calls, [vec!["root-out"], vec!["dep-out", "mid-out"]]);
+        assert_eq!(calls, ["Substitute root-out", "Substitute dep-out mid-out"]);
     }
 
     #[test]
     fn a_later_want_can_make_a_held_input_missing() {
-        let (needs, calls) = run(&diamond(), &[], &["dep-out"]);
+        let (needs, calls) = run(&diamond(), &[], &["dep-out"], &[]);
         assert_eq!(needs, ["dep", "mid", "root"]);
         assert_eq!(
             calls,
             [
-                vec!["root-out"],
-                vec!["dep-out", "mid-out"],
-                vec!["dep-dev"]
+                "Substitute root-out",
+                "Substitute dep-out mid-out",
+                "Substitute dep-dev",
             ]
         );
     }
@@ -611,7 +692,7 @@ mod tests {
     fn an_unknown_output_is_an_error() {
         let drvs = [drv("root", &["out"], &[])].into();
         let root = sp("root.drv");
-        let e = missing_drvs(&drvs, &[(&root, &["bin".into()])], &mut |_| {
+        let e = missing_drvs(&drvs, &[(&root, &["bin".into()])], &mut |_, _| {
             Ok(HashSet::new())
         })
         .unwrap_err();

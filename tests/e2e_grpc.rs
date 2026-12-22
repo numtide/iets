@@ -54,13 +54,27 @@ impl Grpc {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Proxy {
+    Local,
+    Socket,
+}
+
 fn start() -> Option<Grpc> {
+    start_with(Proxy::Local, None)
+}
+
+fn start_with(proxy: Proxy, cache: Option<&str>) -> Option<Grpc> {
     let Ok(bin) = env::var("IETS_TEST_NIX_GRPC_DAEMON") else {
         eprintln!("skipped: IETS_TEST_NIX_GRPC_DAEMON unset");
         return None;
     };
     let s = Store::start_with(&[])?;
-    let b = s.builder("b", &[("max-jobs", "4")]);
+    let mut opts = vec![("max-jobs", "4")];
+    if let Some(url) = cache {
+        opts.push(("substituters", url));
+    }
+    let b = s.builder("b", &opts);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let ready_path = s.dir().join("ready");
@@ -74,13 +88,17 @@ fn start() -> Option<Grpc> {
     let activate = r#"LISTEN_FDS=1 LISTEN_PID=$$ exec "$@" 3<&0 </dev/null"#;
     let mut c = s.nix("sh");
     c.args(["-c", activate, "sh", &bin]);
-    // --proxy-store is what the native RPCs read and write: the chroot store
-    // itself, since through the socket a LocalFSStore resolves real paths
-    // under the store dir
+    if let Some(url) = cache {
+        c.env("NIX_CONFIG", format!("substituters = {url}"));
+    }
+    // Native RPCs normally open the chroot directly to resolve real paths.
+    // Only the socket goes through nix-daemon's substitution handler.
+    if matches!(proxy, Proxy::Local) {
+        c.args(["--proxy-store", &b.store()]);
+    }
     c.args(["--listen", &addr.to_string()])
         .arg("--proxy-socket")
         .arg(b.socket())
-        .args(["--proxy-store", &b.store()])
         .env("NOTIFY_SOCKET", ready_path)
         .stdin(OwnedFd::from(listener))
         .stdout(f.try_clone().unwrap())
@@ -354,4 +372,68 @@ fn a_multi_root_build_names_every_attribute() {
         );
     }
     assert_eq!(stdout(&o).lines().count(), 2);
+}
+
+#[test]
+fn a_substitutable_dep_asks_nothing_below_it() {
+    check_substitution(Proxy::Socket, "a", 1);
+}
+
+#[test]
+fn a_deep_cache_hit_skips_its_cached_input() {
+    check_substitution(Proxy::Socket, "top", 3);
+}
+
+#[test]
+fn a_local_proxy_that_ignores_substitution_falls_back_to_building() {
+    check_substitution(Proxy::Local, "a", 3);
+}
+
+fn check_substitution(proxy: Proxy, root: &str, assignments: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = format!("file://{}?trusted=1", dir.path().display());
+    let Some(g) = start_with(proxy, Some(&cache)) else {
+        return;
+    };
+    let s = &g.s;
+    s.write(
+        "substitute.nix",
+        r#"
+let
+  drv =
+    name: dep: allowSubstitutes:
+    derivation {
+      inherit name dep allowSubstitutes;
+      system = "@SYSTEM@";
+      builder = "@SHELL@";
+      args = [
+        "-c"
+        "echo @NONCE@ > $out"
+      ];
+    };
+  top = drv "top" mid true;
+  mid = drv "mid" a true;
+  a = drv "a" b false;
+  b = drv "b" c true;
+  c = drv "c" "" true;
+in
+{
+  inherit top a b c;
+}
+"#,
+    );
+    let build = |attr: &str| stdout(&ok(s.iets().args(["build", "substitute.nix", "-A", attr])));
+    let a = build("a");
+    let b = build("b");
+    let c = build("c");
+    ok(s.nix("nix").args(["copy", "--to", &cache, &a, &b, &c]));
+
+    let o = g.build(&["substitute.nix", "-A", root]);
+    assert!(o.status.success(), "{}\n{}", stderr(&o), g.log());
+    let log = g.log();
+    assert_eq!(log.matches("event=assigned ").count(), assignments, "{log}");
+    assert!(g.b.real(&b).exists(), "missing dependency: {b}");
+    if matches!(proxy, Proxy::Socket) {
+        assert!(!g.b.real(&c).exists(), "unneeded input fetched: {c}");
+    }
 }

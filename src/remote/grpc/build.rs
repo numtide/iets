@@ -118,6 +118,34 @@ pub fn query_valid_paths(
     query(c, names, false, t)
 }
 
+/// QueryMissing takes full, opaque store paths and replies with base names.
+/// Only its negative answers are useful here. A cache entry can still fail
+/// to download, so only QueryValidPaths can spare a build.
+pub fn query_outputs(
+    c: &mut Client,
+    paths: &[StorePath],
+    mode: plan::PathQuery,
+    t: &mut Timings,
+) -> Result<HashSet<String>> {
+    if mode == plan::PathQuery::Unknown {
+        t.calls += 1;
+        let req = proto::QueryMissingRequest {
+            targets: paths.iter().map(ToString::to_string).collect(),
+        };
+        let reply = c.call("QueryMissing", |mut stub, h| {
+            let req = req.clone();
+            async move { stub.query_missing(c_request(req, &h)).await }
+        });
+        // This is speculative. If the endpoint lacks QueryMissing or a
+        // lookup fails, try substitution as each output is reached.
+        return Ok(reply
+            .map(|r| r.unknown.into_iter().collect())
+            .unwrap_or_default());
+    }
+    let names: Vec<_> = paths.iter().map(|p| p.base_name().to_string()).collect();
+    query(c, &names, mode == plan::PathQuery::Substitute, t)
+}
+
 fn query(
     c: &mut Client,
     names: &[String],

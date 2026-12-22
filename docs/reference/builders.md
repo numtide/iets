@@ -239,10 +239,13 @@ First, one `StoreInfo` call, for the trust flag. Then:
    `substitute` answers.
 3. `AddMultipleToStore`: one client-streamed zstd stream that decompresses
    to the worker-protocol framing the `unix://` path writes.
-4. `QueryValidPaths` on output paths, top-down from the roots: first the
-   roots' outputs, then the outputs of the input derivations of each
-   derivation that has a missing output. After two levels, iets asks about
-   everything left in one call. Nothing below a built output is built.
+4. iets checks the requested outputs with `QueryValidPaths`, starting at
+   the roots. It asks the store to substitute outputs unless their derivation
+   sets `allowSubstitutes = false`. After two levels it checks the remaining
+   paths for validity in bulk. A single `QueryMissing` then rules out known
+   cache misses among eligible paths. If that lookup fails, iets tries
+   substitution as it reaches each level. Only a confirmed valid output
+   lets iets skip its build and the inputs needed just for that build.
 5. For each derivation, with at most `max-builds` in flight, and only once
    every input derivation of it is done: a `Want` on the batch's one
    `Scheduler.Schedule` stream. The scheduler answers `Cached` (the verdict
@@ -259,6 +262,11 @@ First, one `StoreInfo` call, for the trust flag. Then:
 iets never opens the worker-protocol tunnel (`Connect`), which a farm
 endpoint refuses with `UNIMPLEMENTED`. That is why `nix` needs
 `--eval-store auto` there and iets doesn't.
+
+For a standalone `nix-grpc-daemon`, use `--proxy-socket` to let nix-daemon
+substitute outputs from its configured caches. With an explicit
+`--proxy-store local?root=…`, Nix 2.36 checks local validity only, even
+when asked to substitute. In that case iets schedules the missing builds.
 
 ### `write` tokens
 

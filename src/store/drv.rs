@@ -9,7 +9,7 @@ use crate::syntax::symbol::FxHashMap;
 use super::hash::{
     Hash, HashAlgo, HashError, HashFormat, base16_encode_into, base16_encode_into_bytes, hash_bytes,
 };
-use super::json::{check_structured_attrs, document_of};
+use super::json::{check_structured_attrs, document_of, members};
 use super::path::{
     DRV_EXTENSION, IngestionMethod, StorePath, StorePathError, make_fixed_output_path,
     make_output_path, make_text_path_sorted, output_path_name, store_dir,
@@ -713,6 +713,17 @@ impl Derivation {
     /// `env_get` of a value that is UTF-8; `None` for one that is not.
     pub fn env_str(&self, key: &str) -> Option<&str> {
         self.env_get(key).and_then(|v| str::from_utf8(v).ok())
+    }
+
+    pub(crate) fn allow_substitutes(&self) -> bool {
+        let Some(json) = &self.structured_attrs else {
+            return self.env_get("allowSubstitutes").is_none_or(|v| v == b"1");
+        };
+        members(json.as_bytes(), |key| {
+            (key == "allowSubstitutes").then_some("allowSubstitutes")
+        })
+        .first()
+        .is_none_or(|(_, value)| value == "true")
     }
 
     /// The features requested by the derivation itself, before output-type inference.

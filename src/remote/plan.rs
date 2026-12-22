@@ -178,6 +178,7 @@ const TOP_DOWN_LEVELS: usize = 2;
 
 /// A node and the paths it is wanted for.
 pub type Want<N> = (N, Vec<StorePath>);
+type Query<'a> = &'a mut dyn FnMut(&[StorePath], bool) -> Result<HashSet<String>>;
 
 /// The nodes reachable from `roots` whose wanted paths the store lacks. A
 /// missing node wants what `children` names; a held one answers for its
@@ -187,7 +188,8 @@ pub fn missing_top_down<N: Copy + Eq + Hashable>(
     roots: Vec<Want<N>>,
     children: &dyn Fn(N) -> Result<Vec<Want<N>>>,
     answered: Option<&HashSet<String>>,
-    query: &mut dyn FnMut(&[StorePath]) -> Result<HashSet<String>>,
+    can_substitute: Option<&dyn Fn(N) -> bool>,
+    query: Query<'_>,
 ) -> Result<HashSet<N>> {
     let mut valid: HashSet<String> = answered.cloned().unwrap_or_default();
     let mut asked: HashSet<StorePath> = HashSet::new();
@@ -226,7 +228,20 @@ pub fn missing_top_down<N: Copy + Eq + Hashable>(
             }
         }
         if !ask.is_empty() {
-            valid.extend(query(&ask)?);
+            valid.extend(query(&ask, false)?);
+        }
+        if let Some(can_substitute) = can_substitute {
+            let missing_paths: HashSet<_> = level
+                .iter()
+                .filter(|(n, _)| can_substitute(*n))
+                .flat_map(|(_, keys)| keys)
+                .filter(|k| !valid.contains(k.base_name()))
+                .cloned()
+                .collect();
+            if !missing_paths.is_empty() {
+                let paths: Vec<_> = missing_paths.into_iter().collect();
+                valid.extend(query(&paths, true)?);
+            }
         }
         let mut next = Vec::new();
         for (n, keys) in level {
@@ -271,7 +286,8 @@ impl Plan {
                     .collect())
             },
             answered,
-            query,
+            None,
+            &mut |paths, _| query(paths),
         )
     }
 

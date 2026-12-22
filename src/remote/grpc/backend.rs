@@ -101,8 +101,8 @@ fn build_batch(
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    let needs = missing_drvs(drvs, &roots, &mut |names| {
-        build::query_valid_paths(c, names, t)
+    let needs = missing_drvs(drvs, &roots, &mut |names, substitute| {
+        build::query(c, names, substitute, t)
     })?;
 
     let mut jobs: Vec<build::Job> = Vec::new();
@@ -221,13 +221,15 @@ fn build_batch(
     Ok(out)
 }
 
+type Query<'a> = &'a mut dyn FnMut(&[String], bool) -> Result<HashSet<String>>;
+
 /// The derivations of the roots' closure the store must build: a root for
 /// its `outputs` (empty: all), an input for the outputs a missing referrer
 /// uses (nix's `missingForBuild`).
 fn missing_drvs<'a>(
     drvs: &'a BTreeMap<StorePath, Derivation>,
     roots: &[(&'a StorePath, &[String])],
-    query: &mut dyn FnMut(&[String]) -> Result<HashSet<String>>,
+    query: Query<'_>,
 ) -> Result<HashSet<&'a StorePath>> {
     let want = |p: &'a StorePath, names: &mut dyn Iterator<Item = &String>| {
         let drv = &drvs[p];
@@ -267,12 +269,14 @@ fn missing_drvs<'a>(
                 .collect()
         },
         None,
-        &mut |paths| {
+        Some(&|p| drvs[p].allow_substitutes()),
+        &mut |paths, substitute| {
             query(
                 &paths
                     .iter()
                     .map(|p| p.base_name().to_string())
                     .collect::<Vec<_>>(),
+                substitute,
             )
         },
     )
@@ -483,7 +487,10 @@ mod tests {
             .map(|v| sp(v).base_name().to_string())
             .collect();
         let mut calls = Vec::new();
-        let needs = missing_drvs(drvs, &[(&root_path, root)], &mut |names| {
+        let needs = missing_drvs(drvs, &[(&root_path, root)], &mut |names, substitute| {
+            if substitute {
+                return Ok(HashSet::new());
+            }
             let mut asked: Vec<String> = names.iter().map(|n| n[33..].to_string()).collect();
             asked.sort();
             calls.push(asked);
@@ -611,7 +618,7 @@ mod tests {
     fn an_unknown_output_is_an_error() {
         let drvs = [drv("root", &["out"], &[])].into();
         let root = sp("root.drv");
-        let e = missing_drvs(&drvs, &[(&root, &["bin".into()])], &mut |_| {
+        let e = missing_drvs(&drvs, &[(&root, &["bin".into()])], &mut |_, _| {
             Ok(HashSet::new())
         })
         .unwrap_err();

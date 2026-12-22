@@ -118,7 +118,7 @@ pub fn query_valid_paths(
     query(c, names, false, t)
 }
 
-fn query(
+pub fn query(
     c: &mut Client,
     names: &[String],
     substitute: bool,

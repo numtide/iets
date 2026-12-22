@@ -61,18 +61,32 @@ enum Proxy {
 }
 
 fn start() -> Option<Grpc> {
-    start_with(Proxy::Local, None)
+    start_with(Proxy::Local, None, "")
 }
 
-fn start_with(proxy: Proxy, cache: Option<&str>) -> Option<Grpc> {
+/// What a farm needs to build floating content-addressed and dynamic
+/// derivations. `dynamic-derivations` is also what makes a builder offer
+/// `builder-rpc-v0`.
+const CA: &str = "ca-derivations dynamic-derivations";
+
+/// `features` are experimental features of the farm: of the builder's
+/// nix-daemon, which builds, and of nix-grpc-daemon, which offers the
+/// scheduler the system features they bring.
+fn start_with(proxy: Proxy, cache: Option<&str>, features: &str) -> Option<Grpc> {
     let Ok(bin) = env::var("IETS_TEST_NIX_GRPC_DAEMON") else {
         eprintln!("skipped: IETS_TEST_NIX_GRPC_DAEMON unset");
         return None;
     };
     let s = Store::start_with(&[])?;
     let mut opts = vec![("max-jobs", "4")];
+    let mut config = String::new();
     if let Some(url) = cache {
         opts.push(("substituters", url));
+        config.push_str(&format!("substituters = {url}\n"));
+    }
+    if !features.is_empty() {
+        opts.push(("extra-experimental-features", features));
+        config.push_str(&format!("extra-experimental-features = {features}\n"));
     }
     let b = s.builder("b", &opts);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -88,8 +102,8 @@ fn start_with(proxy: Proxy, cache: Option<&str>) -> Option<Grpc> {
     let activate = r#"LISTEN_FDS=1 LISTEN_PID=$$ exec "$@" 3<&0 </dev/null"#;
     let mut c = s.nix("sh");
     c.args(["-c", activate, "sh", &bin]);
-    if let Some(url) = cache {
-        c.env("NIX_CONFIG", format!("substituters = {url}"));
+    if !config.is_empty() {
+        c.env("NIX_CONFIG", config);
     }
     // Native RPCs normally open the chroot directly to resolve real paths.
     // Only the socket goes through nix-daemon's substitution handler.
@@ -392,7 +406,7 @@ fn a_local_proxy_that_ignores_substitution_falls_back_to_building() {
 fn check_substitution(proxy: Proxy, root: &str, assignments: usize) {
     let dir = tempfile::tempdir().unwrap();
     let cache = format!("file://{}?trusted=1", dir.path().display());
-    let Some(g) = start_with(proxy, Some(&cache)) else {
+    let Some(g) = start_with(proxy, Some(&cache), "") else {
         return;
     };
     let s = &g.s;
@@ -436,4 +450,213 @@ in
     if matches!(proxy, Proxy::Socket) {
         assert!(!g.b.real(&c).exists(), "unneeded input fetched: {c}");
     }
+}
+
+/// `a` and `b` float, and `b` reads `a`. `c` reads `b`, so its
+/// input-addressed output has no path until `b` is built.
+const CA_NIX: &str = r#"
+let
+  drv = name: script: extra: derivation ({
+    inherit name;
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    args = [ "-c" script ];
+  } // extra);
+  ca = { __contentAddressed = true; outputHashMode = "recursive"; outputHashAlgo = "sha256"; };
+in rec {
+  a = drv "ca-a" "echo a-@NONCE@ > $out" ca;
+  b = drv "ca-b" "read -r x < ${a}; echo b-$x > $out" ca;
+  c = drv "ca-c" "read -r x < ${b}; echo c-$x > $out" { };
+}
+"#;
+
+/// Builds attribute `attr` of `file` on the farm and fetches it back: the
+/// output path and its content.
+fn build_and_fetch(g: &Grpc, file: &str, attr: &str) -> (String, String) {
+    let fetch = g.s.dir().join(format!("fetch-{attr}"));
+    let o = g.build(&["--fetch-to", fetch.to_str().unwrap(), file, "-A", attr]);
+    assert!(o.status.success(), "{}\n{}", stderr(&o), g.log());
+    let out = stdout(&o);
+    let base = out.rsplit('/').next().unwrap();
+    let text = fs::read_to_string(fetch.join(base)).unwrap_or_else(|e| panic!("{out}: {e}"));
+    (out, text)
+}
+
+/// What Nix names the same output, over the worker protocol on the farm's
+/// store.
+fn nix_out_path(g: &Grpc, file: &str, attr: &str) -> String {
+    stdout(&ok(g.s.nix("nix").args([
+        "build",
+        "--store",
+        &g.b.url(),
+        // Nix reads a derivation back as a file to take an output of its
+        // output, and the farm's store is not at its store directory
+        "--eval-store",
+        "auto",
+        "--extra-experimental-features",
+        CA,
+        "--no-link",
+        "--print-out-paths",
+        "-f",
+        file,
+        attr,
+    ])))
+}
+
+#[test]
+fn a_floating_derivation_builds_on_the_farm() {
+    let Some(g) = start_with(Proxy::Local, None, CA) else {
+        return;
+    };
+    g.s.write("ca.nix", CA_NIX);
+    let (out, text) = build_and_fetch(&g, "ca.nix", "a");
+    assert!(text.starts_with("a-"), "{text}");
+    assert_eq!(out, nix_out_path(&g, "ca.nix", "a"));
+    let log = g.log();
+    assert_eq!(log.matches("event=assigned ").count(), 1, "{log}");
+}
+
+/// Each derivation above a floating one goes to the farm resolved: its
+/// inputs are the paths the farm built, and its own output path follows
+/// from them, as Nix computes it.
+#[test]
+fn a_chain_above_a_floating_derivation_builds_on_the_farm() {
+    let Some(g) = start_with(Proxy::Local, None, CA) else {
+        return;
+    };
+    g.s.write("ca.nix", CA_NIX);
+    let (out, text) = build_and_fetch(&g, "ca.nix", "c");
+    assert!(text.starts_with("c-b-a-"), "{text}");
+    assert_eq!(out, nix_out_path(&g, "ca.nix", "c"));
+    let log = g.log();
+    assert_eq!(log.matches("event=assigned ").count(), 3, "{log}");
+
+    // No path to ask the farm for: each derivation goes to a worker again,
+    // which answers with the outputs that it holds.
+    let o = g.build(&["ca.nix", "-A", "c"]);
+    assert!(o.status.success(), "{}\n{}", stderr(&o), g.log());
+    assert_eq!(stdout(&o), out);
+}
+
+/// `made` is a dynamic derivation: the builder of `producer` adds `dyn-a`
+/// and `dyn-e`, which reads `dyn-a`, to the farm's store, and submits the
+/// `.drv` of `dyn-e` as its output (`builder-rpc-v0`). `c` reads what that
+/// one builds.
+const DYNAMIC_NIX: &str = r#"
+let
+  env = import ./pkgs/env.nix;
+  # In two parts: whole, Nix would take it for the output of `producer`.
+  placeholder = builtins.placeholder "out";
+  half = builtins.substring 0 20 placeholder;
+  rest = builtins.substring 20 40 placeholder;
+  producer = derivation {
+    # the name of the path that it submits
+    name = "dyn-e.drv";
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    requiredSystemFeatures = [ "builder-rpc-v0" ];
+    __contentAddressed = true;
+    outputHashMode = "text";
+    outputHashAlgo = "sha256";
+    PATH = "@NIX@:${env.path}";
+    args = [ "-c" ''
+      set -eu
+      export NIX_CONFIG='extra-experimental-features = nix-command ca-derivations dynamic-derivations'
+      # the client in the sandbox must name paths as the farm's store does
+      export NIX_STORE_DIR=$NIX_STORE
+      out="${half}""${rest}"
+      add() {
+        nix derivation add <<EOF
+      {
+        "name": "$1",
+        "version": 4,
+        "system": "@SYSTEM@",
+        "builder": "@SHELL@",
+        "args": ["-c", "$2"],
+        "env": {"out": "$out"},
+        "inputs": {"drvs": {$3}, "srcs": []},
+        "outputs": {"out": {"method": "nar", "hashAlgo": "sha256"}}
+      }
+      EOF
+      }
+      a=$(add dyn-a 'echo a-@NONCE@ > $out' "")
+      # nix-upstream-output: what stands for the output of `dyn-a` in `dyn-e`
+      a=''${a##*/}
+      clear=nix-upstream-output:''${a%%-*}:dyn-a
+      read -r hex _ < <(printf %s "$clear" | sha256sum)
+      upstream=/$(nix hash convert --hash-algo sha256 --from base16 --to nix32 "$hex")
+      e=$(add dyn-e "read -r x < $upstream; echo e-\$x > \$out" "\"$a\": {\"outputs\": [\"out\"], \"dynamicOutputs\": {}}")
+      nix store submit-output "$e" out
+    '' ];
+  };
+  made = builtins.outputOf producer.outPath "out";
+in {
+  c = derivation {
+    name = "dyn-c";
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    args = [ "-c" "read -r x < ${made}; echo c-$x > $out" ];
+  };
+}
+"#;
+
+/// The farm builds the producer, the derivations it made, which only the
+/// farm holds, and then the consumer, resolved with what they built.
+#[test]
+fn a_dynamic_derivation_builds_on_the_farm() {
+    let Some(g) = start_with(Proxy::Local, None, CA) else {
+        return;
+    };
+    let nix = e2e::resolved("nix");
+    let text = DYNAMIC_NIX.replace("@NIX@", nix.parent().unwrap().to_str().unwrap());
+    g.s.write("dynamic.nix", &text);
+    let (out, text) = build_and_fetch(&g, "dynamic.nix", "c");
+    assert!(text.starts_with("c-e-a-"), "{text}");
+    let log = g.log();
+    // the producer, `dyn-a`, `dyn-e` and `c`
+    assert_eq!(log.matches("event=assigned ").count(), 4, "{log}");
+    assert_eq!(out, nix_out_path(&g, "dynamic.nix", "c"));
+}
+
+/// A failed build gives no output path, so what reads it is not built: in
+/// the same round for a floating input, in no later round for the
+/// consumer of a dynamic derivation.
+#[test]
+fn a_failed_floating_input_fails_what_reads_it() {
+    let Some(g) = start_with(Proxy::Local, None, CA) else {
+        return;
+    };
+    g.s.write(
+        "bad.nix",
+        r#"
+let
+  drv = name: script: extra: derivation ({
+    inherit name;
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    args = [ "-c" script ];
+  } // extra);
+  ca = { __contentAddressed = true; outputHashMode = "recursive"; outputHashAlgo = "sha256"; };
+  bad = drv "ca-bad" "echo broken-@NONCE@; exit 1" ca;
+  maker = drv "ca-maker.drv" "echo no-derivation-@NONCE@; exit 1" (ca // { outputHashMode = "text"; });
+in {
+  top = drv "ca-top" "read -r x < ${bad}; echo $x > $out" { };
+  dynamic = drv "ca-dynamic" "read -r x < ${builtins.outputOf maker.outPath "out"}; echo $x > $out" { };
+}
+"#,
+    );
+    for (attr, said) in [("top", "broken-"), ("dynamic", "no-derivation-")] {
+        let o = g.build(&["--json", "bad.nix", "-A", attr]);
+        let err = stderr(&o);
+        assert!(!o.status.success(), "{attr}: {err}\n{}", g.log());
+        assert!(err.contains(said), "{attr}: {err}");
+        let j: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {err}"));
+        let outcomes = j["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 1, "{j}");
+        assert_eq!(outcomes[0]["success"], false, "{j}");
+        let reason = outcomes[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("dependency"), "{attr}: {reason}");
+    }
+    let log = g.log();
+    assert_eq!(log.matches("event=assigned ").count(), 2, "{log}");
 }

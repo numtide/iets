@@ -193,11 +193,14 @@ pub type Query<'a> = &'a mut dyn FnMut(&[StorePath], PathQuery) -> Result<HashSe
 /// missing node wants what `children` names; a held one answers for its
 /// closure. Only reached outputs may be substituted.
 /// `answered`: what the store holds of the roots' paths, if already asked.
+/// `pathless`: a node whose wanted paths nobody knows before it is built. No
+/// store can answer for it, so it is missing as soon as it is reached.
 pub fn missing_top_down<N: Copy + Eq + Hashable>(
     roots: Vec<Want<N>>,
     children: &dyn Fn(N) -> Result<Vec<Want<N>>>,
     answered: Option<&HashSet<String>>,
     can_substitute: Option<&dyn Fn(N) -> bool>,
+    pathless: &dyn Fn(N) -> bool,
     query: Query<'_>,
 ) -> Result<HashSet<N>> {
     let mut valid: HashSet<String> = answered.cloned().unwrap_or_default();
@@ -217,7 +220,7 @@ pub fn missing_top_down<N: Copy + Eq + Hashable>(
         level.retain_mut(|(n, keys)| {
             let w = wanted.entry(*n).or_default();
             keys.retain(|k| w.insert(k.clone()));
-            !keys.is_empty() && !missing.contains(n)
+            (!keys.is_empty() || pathless(*n)) && !missing.contains(n)
         });
         if level.is_empty() {
             break;
@@ -259,11 +262,9 @@ pub fn missing_top_down<N: Copy + Eq + Hashable>(
         // A read-only probe rules out cold paths in one call. Even a
         // positive cache answer still needs a successful substitution.
         if !probe.is_empty() {
-            if level
-                .iter()
-                .flat_map(|(_, keys)| keys)
-                .all(|p| valid.contains(p.base_name()))
-            {
+            if level.iter().all(|(n, keys)| {
+                !pathless(*n) && keys.iter().all(|p| valid.contains(p.base_name()))
+            }) {
                 break;
             }
             probe.extend(fetch.iter().cloned());
@@ -282,7 +283,9 @@ pub fn missing_top_down<N: Copy + Eq + Hashable>(
         }
         let mut next = Vec::new();
         for (n, keys) in level {
-            if keys.iter().any(|k| !valid.contains(k.base_name())) && missing.insert(n) {
+            if (pathless(n) || keys.iter().any(|k| !valid.contains(k.base_name())))
+                && missing.insert(n)
+            {
                 next.extend(children(n)?);
             }
         }
@@ -324,6 +327,7 @@ impl Plan {
             },
             answered,
             None,
+            &|_| false,
             &mut |paths, _| query(paths),
         )
     }

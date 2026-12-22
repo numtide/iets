@@ -266,6 +266,7 @@ fn missing_drvs<'a>(
         },
         None,
         Some(&|p| drvs[p].allow_substitutes()),
+        &|_| false,
         query,
     )
 }

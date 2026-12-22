@@ -6,7 +6,7 @@
 //! drives these calls as the dispatcher's backend.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Seek, Write};
 
 use std::path::Path;
@@ -346,29 +346,52 @@ pub struct Limits {
 
 /// One derivation the farm must build, in the shape `BuildDerivation` wants.
 pub struct Job {
+    /// What the farm builds.
     pub drv_path: StorePath,
     pub drv: Derivation,
     pub input_srcs: BTreeSet<StorePath>,
     pub features: Vec<String>,
+    /// The derivation the batch asked for: `drv_path`, or the one that was
+    /// resolved to it. The events and the messages of the build name it.
+    pub shown: StorePath,
+    /// The `.drv` of a resolved derivation. It was made after the upload, so
+    /// the farm gets it on the worker's `NOT_FOUND`.
+    resolved: Option<Object>,
     limits: Limits,
 }
 
 impl Job {
-    /// The features the balancer routes on.
+    /// The features the scheduler and the balancer route on are the ones Nix
+    /// requires of a machine: a builder checks a derivation against them.
     pub fn new(
         drv_path: StorePath,
         drv: Derivation,
         input_srcs: BTreeSet<StorePath>,
         limits: Limits,
     ) -> Job {
-        let features = drv.declared_system_features().into_iter().collect();
+        let features = drv.required_system_features().into_iter().collect();
         Job {
+            shown: drv_path.clone(),
             drv_path,
             drv,
             input_srcs,
             features,
+            resolved: None,
             limits,
         }
+    }
+
+    /// `drv` is `shown` resolved (`store::resolve`): its inputs are sources,
+    /// and its path is that of the `.drv` Nix would write for it.
+    pub fn resolved(shown: StorePath, drv: Derivation, limits: Limits) -> Result<Job> {
+        let aterm = drv.unparse()?;
+        let drv_path = drv.drv_path_for(&aterm)?;
+        let object = Object::drv(drv_path.clone(), Arc::new(aterm), drv.input_srcs.clone());
+        let mut job = Job::new(drv_path, drv, BTreeSet::new(), limits);
+        job.input_srcs = job.drv.input_srcs.clone();
+        job.shown = shown;
+        job.resolved = Some(object);
+        Ok(job)
     }
 
     fn request(&self, assign_id: u64) -> Result<proto::BuildDerivationRequest> {
@@ -448,7 +471,7 @@ pub fn build(
             if left.is_zero() {
                 return Err(Error::Store(format!(
                     "'{}': waited {}s, and every worker the scheduler assigned turns builds away (last '{worker}')",
-                    job.drv_path,
+                    job.shown,
                     sched.grace().as_secs()
                 )));
             }
@@ -471,7 +494,7 @@ pub fn build(
                 if bounces > c.cfg.reschedule_retries {
                     return Err(Error::Store(format!(
                         "'{}': gave up after {} reschedules",
-                        job.drv_path, c.cfg.reschedule_retries
+                        job.shown, c.cfg.reschedule_retries
                     )));
                 }
                 thread::sleep(reschedule_pause(bounces));
@@ -524,10 +547,10 @@ fn build_derivation(
     headers.push(("x-nix-worker", at.worker.to_string()));
 
     *calls += 1;
-    let mut r = try_build_derivation(c, &req, &headers, &job.drv_path, tx, act);
+    let mut r = try_build_derivation(c, &req, &headers, &job.shown, tx, act);
     if matches!(&r, Err(s) if s.code() == tonic::Code::NotFound) {
-        *calls += upload_closure(c, objects, &job.drv_path, &headers)? + 1;
-        r = try_build_derivation(c, &req, &headers, &job.drv_path, tx, act);
+        *calls += upload_closure(c, objects, job, &headers)? + 1;
+        r = try_build_derivation(c, &req, &headers, &job.shown, tx, act);
     }
     match r {
         Ok(res) => Ok(Some(res)),
@@ -541,7 +564,7 @@ fn build_derivation(
             | tonic::Code::Internal => {
                 errln!(
                     "{}: {}, asking the scheduler again",
-                    job.drv_path,
+                    job.shown,
                     first_line(s.message())
                 );
                 Ok(None)
@@ -551,11 +574,13 @@ fn build_derivation(
     }
 }
 
+/// `shown` is the derivation the events are for, which is not the one in
+/// `req` when that one is resolved.
 fn try_build_derivation(
     c: &Client,
     req: &proto::BuildDerivationRequest,
     headers: &Headers,
-    drv_path: &StorePath,
+    shown: &StorePath,
     tx: &Sender<Event>,
     act: &Activity,
 ) -> result::Result<BuildResult, tonic::Status> {
@@ -564,7 +589,7 @@ fn try_build_derivation(
     let mut stream =
         c.rt.block_on(async { stub.build_derivation(req).await })?
             .into_inner();
-    let drv = drv_path.to_string();
+    let drv = shown.to_string();
     let mut res: Option<BuildResult> = None;
     while let Some(msg) = c.rt.block_on(stream.next()).transpose()? {
         match msg.event {
@@ -613,11 +638,13 @@ impl Objects {
         }
     }
 
-    /// `drv_path` and everything it references, references before referrers.
-    fn closure(&self, drv_path: &StorePath) -> Vec<&Object> {
+    /// `roots` and everything they reference, references before referrers.
+    fn closure<'a>(&'a self, roots: impl IntoIterator<Item = &'a StorePath>) -> Vec<&'a Object> {
         let mut out = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
-        let mut stack = vec![(drv_path.base_name(), false)];
+        let mut stack: Vec<(&str, bool)> = (roots.into_iter())
+            .map(|p| (p.base_name(), false))
+            .collect();
         while let Some((name, expanded)) = stack.pop() {
             let Some(o) = self.by_name.get(name) else {
                 continue;
@@ -649,15 +676,36 @@ impl Objects {
 
 /// store.cc:`uploadDrvClosure`: `QueryValidPaths` on the closure with the same
 /// routing headers, then `AddMultipleToStore` of what the worker lacks.
-fn upload_closure(
-    c: &Client,
-    objects: &Objects,
-    drv_path: &StorePath,
-    headers: &Headers,
-) -> Result<usize> {
-    let closure = objects.closure(drv_path);
+fn upload_closure(c: &Client, objects: &Objects, job: &Job, headers: &Headers) -> Result<usize> {
+    let mut calls = 0;
+    let closure = match &job.resolved {
+        None => objects.closure([&job.drv_path]),
+        Some(drv) => {
+            // The `.drv` references its inputs, so the worker registers it
+            // only when it holds them all. The ones this run did not upload
+            // are what the farm built, maybe on another worker, or what the
+            // store had from the start: the worker fetches those itself.
+            let farm: Vec<String> = (job.input_srcs.iter())
+                .filter(|p| !objects.by_name.contains_key(p.base_name()))
+                .map(|p| p.base_name().to_string())
+                .collect();
+            if !farm.is_empty() {
+                let req = proto::QueryValidPathsRequest {
+                    paths: farm,
+                    substitute: true,
+                };
+                let mut stub = c.stub.clone();
+                c.rt.block_on(async { stub.query_valid_paths(c_request(req, headers)).await })
+                    .map_err(|s| c.status_error(&s, "QueryValidPaths"))?;
+                calls += 1;
+            }
+            let mut closure = objects.closure(&job.input_srcs);
+            closure.push(drv);
+            closure
+        }
+    };
     if closure.is_empty() {
-        return Ok(0);
+        return Ok(calls);
     }
     let mut stub = c.stub.clone();
     let req = proto::QueryValidPathsRequest {
@@ -679,10 +727,10 @@ fn upload_closure(
         .filter(|o| !valid.contains(o.store_path().base_name()))
         .collect();
     if missing.is_empty() {
-        return Ok(1);
+        return Ok(calls + 1);
     }
     upload(c, &missing, headers)
-        .map(|_| 2)
+        .map(|_| calls + 2)
         .map_err(|s| c.status_error(&s, "AddMultipleToStore"))
 }
 
@@ -782,6 +830,56 @@ pub fn fetch_into_dir(
         }
         Ok(())
     })
+}
+
+/// `root` and the derivations of its closure that `known` lacks, read from
+/// the store. A dynamic derivation is the output of a build, so only the
+/// farm holds it and the derivations that build made for it.
+pub fn fetch_drvs(
+    c: &mut Client,
+    root: &StorePath,
+    known: &dyn Fn(&StorePath) -> bool,
+    t: &mut Timings,
+) -> Result<Vec<Drv>> {
+    let mut found: Vec<StorePath> = Vec::new();
+    let mut seen: HashSet<StorePath> = HashSet::new();
+    let mut queue = vec![root.clone()];
+    while !queue.is_empty() {
+        let batch: Vec<StorePath> = mem::take(&mut queue)
+            .into_iter()
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
+        let infos = query_path_infos(c, &batch, t)?;
+        for p in &batch {
+            let Some(info) = infos.get(p) else {
+                return Err(Error::Protocol(format!(
+                    "'{p}' has no path info on '{}'",
+                    c.cfg.authority
+                )));
+            };
+            for r in &info.references {
+                let r = StorePath::parse(r)?;
+                if r.is_derivation() && !known(&r) && !seen.contains(&r) {
+                    queue.push(r);
+                }
+            }
+        }
+        found.extend(batch);
+    }
+    let dir = tempfile::tempdir().map_err(|e| Error::io("cannot create a directory", e))?;
+    fetch_into_dir(c, &found, dir.path(), t)?;
+    found
+        .into_iter()
+        .map(|path| {
+            let file = dir.path().join(path.base_name());
+            let aterm = fs::read(&file)
+                .map_err(|e| Error::io(format!("cannot read '{}'", file.display()), e))?;
+            Ok(Drv {
+                path,
+                aterm: Arc::new(aterm),
+            })
+        })
+        .collect()
 }
 
 /// Registers `paths` and their closure in the local nix-daemon so an out-link
@@ -898,6 +996,8 @@ mod tests {
 
     use crate::build::backend::tests::every_timing;
     use crate::store::drv::DerivationOutput;
+    use crate::store::hash::HashAlgo;
+    use crate::store::path::IngestionMethod;
 
     #[test]
     fn upload_chunks_always_request_signature_checks() {
@@ -1021,7 +1121,7 @@ mod tests {
         objects.extend(&[&leaf_object, &text_object, &root]);
         assert_eq!(
             objects
-                .closure(&drv)
+                .closure([&drv])
                 .iter()
                 .map(|o| o.store_path())
                 .collect::<Vec<_>>(),
@@ -1057,7 +1157,8 @@ mod tests {
     #[test]
     fn required_features_come_from_the_env_or_structured_attrs() {
         let mut drv = Derivation::default();
-        drv.outputs.insert("out".into(), DerivationOutput::Deferred);
+        let out = StorePath::from_base_name("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-x").unwrap();
+        (drv.outputs).insert("out".into(), DerivationOutput::InputAddressed(out));
         let want_features = |drv| {
             let path = StorePath::from_base_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x.drv").unwrap();
             Job::new(path, drv, BTreeSet::new(), Limits::default())
@@ -1070,6 +1171,67 @@ mod tests {
         drv.structured_attrs = Some(json.into());
         assert_eq!(want_features(drv.clone()), ["kvm"]);
         drv.structured_attrs = Some("{".into());
-        assert!(want_features(drv).is_empty());
+        assert!(want_features(drv.clone()).is_empty());
+
+        // A builder with `ca-derivations` off cannot build a floating
+        // output, and it offers the feature only when it is on.
+        let floating = DerivationOutput::CaFloating {
+            method: IngestionMethod::Recursive,
+            algo: HashAlgo::Sha256,
+        };
+        drv.outputs.insert("out".into(), floating);
+        drv.structured_attrs = Some(json.into());
+        assert_eq!(want_features(drv), ["ca-derivations", "kvm"]);
+    }
+
+    /// The farm builds the resolved derivation. The scheduler looks its
+    /// outputs up in the cache, so the `Want` names the ones that got a
+    /// path, and the batch keeps the name it asked for.
+    #[test]
+    fn a_resolved_job_asks_for_the_resolved_derivation() {
+        let shown = StorePath::from_base_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x.drv").unwrap();
+        let src = StorePath::from_base_name("cccccccccccccccccccccccccccccccc-dep").unwrap();
+        let out = StorePath::from_base_name("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-x").unwrap();
+        let drv = Derivation {
+            name: "x".into(),
+            outputs: [("out".into(), DerivationOutput::InputAddressed(out.clone()))].into(),
+            input_srcs: [src.clone()].into(),
+            platform: "x86_64-linux".into(),
+            builder: "/bin/sh".into(),
+            ..Derivation::default()
+        };
+        let job = Job::resolved(shown.clone(), drv.clone(), Limits::default()).unwrap();
+        assert_eq!(job.shown, shown);
+        assert_eq!(job.drv_path, drv.drv_path().unwrap());
+        assert_ne!(job.drv_path, shown);
+        let want = job.want();
+        assert_eq!(want.drv_path, job.drv_path.base_name());
+        assert_eq!(want.out_keys, [format!("{}.narinfo", out.hash_part())]);
+        assert_eq!(want.inputs, [src.to_string()]);
+        assert_eq!(job.request(1).unwrap().drv_path, job.drv_path.base_name());
+
+        // the worker gets the `.drv` on its NOT_FOUND, after the sources it
+        // references that this run uploaded
+        let source = Object::source(
+            src.clone(),
+            SourceOrigin::text(b"dep".to_vec(), BTreeSet::new()),
+        )
+        .unwrap();
+        let mut objects = Objects::default();
+        objects.extend(&[&source]);
+        let Some(Object::Drv {
+            path,
+            aterm,
+            references,
+            ..
+        }) = &job.resolved
+        else {
+            panic!("no .drv to upload");
+        };
+        assert_eq!((path, references), (&job.drv_path, &drv.input_srcs));
+        assert_eq!(**aterm, drv.unparse().unwrap());
+        let closure = objects.closure(&job.input_srcs);
+        assert_eq!(closure.len(), 1);
+        assert_eq!(closure[0].store_path(), &src);
     }
 }

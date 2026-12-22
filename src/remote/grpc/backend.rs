@@ -15,24 +15,25 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::build::backend::{self, Backend, Batch, Phase, Status, add_roots, link_targets, local};
 use crate::build::fanout;
 use crate::error::{Error, Result};
 use crate::log::{
-    self, ACT_BUILD, ACT_BUILDS, ACT_COPY_PATH, ACT_COPY_PATHS, ACT_REALISE, ACT_UNKNOWN, Activity,
-    LVL_ERROR, LVL_INFO, LVL_TALKATIVE, RES_PROGRESS,
+    self, ACT_BUILD, ACT_BUILD_WAITING, ACT_BUILDS, ACT_COPY_PATH, ACT_COPY_PATHS, ACT_REALISE,
+    ACT_UNKNOWN, Activity, LVL_ERROR, LVL_INFO, LVL_TALKATIVE, RES_PROGRESS,
 };
 use crate::remote::copy::Copying;
 use crate::remote::event::{Event, Started, Stopped};
 use crate::remote::plan::{self, Object, Plan};
 use crate::remote::worker::{Connection, failed_event};
-use crate::store::drv::Derivation;
+use crate::store::drv::{Derivation, InputNode};
 use crate::store::path::StorePath;
+use crate::store::resolve::{resolve, should_resolve};
 
 use super::build::{self, Limits, Objects, Timings};
 use super::drvwire::{BuildResult, basic_input_srcs};
@@ -45,8 +46,12 @@ pub struct Grpc {
     /// Everything this run uploaded, so a `NOT_FOUND` retry can re-send one
     /// derivation's closure.
     objects: Objects,
-    /// The derivations the submitted batches named, for their output paths.
+    /// The derivations the submitted batches named, for their output paths,
+    /// and the dynamic ones that their builds produced.
     drvs: BTreeMap<StorePath, Derivation>,
+    /// The output paths that the builds gave, for the derivations that name
+    /// none.
+    realised: Mutex<Realised>,
     limits: Limits,
 }
 
@@ -65,163 +70,500 @@ impl Grpc {
             c,
             objects: Objects::default(),
             drvs: BTreeMap::new(),
+            realised: Mutex::default(),
             limits,
         })
     }
 }
 
-/// A `Want` and a `BuildDerivation` per derivation of the batch's closure, at
-/// most `max-builds` in flight, a derivation only once its inputs are done.
-/// Derivations whose outputs the store already reports valid are skipped. The
-/// planner batches checks for output paths before scheduling any builds.
-fn build_batch(
+/// The paths that only a build gives: a floating content-addressed output
+/// from the build result, a deferred one from the resolved derivation. Keyed
+/// by the derivation the batch names, whatever the farm built in its place.
+#[derive(Default)]
+struct Realised(HashMap<StorePath, BTreeMap<String, StorePath>>);
+
+impl Realised {
+    fn get(&self, drv: &StorePath, output: &str) -> Option<&StorePath> {
+        self.0.get(drv)?.get(output)
+    }
+}
+
+/// The path of `drv!output`: the one the derivation names, else the one its
+/// build gave.
+fn output_of(
+    drvs: &BTreeMap<StorePath, Derivation>,
+    realised: &Realised,
+    drv: &StorePath,
+    output: &str,
+) -> Option<StorePath> {
+    build::output_path(drvs, drv, output).or_else(|| realised.get(drv, output).cloned())
+}
+
+/// One use of a dynamic derivation: `producer!output` is a `.drv`, and a job
+/// reads the outputs `wanted` of that one.
+struct Dynamic {
+    producer: StorePath,
+    /// The `.drv`, once a derivation or a build names it.
+    produced: Option<StorePath>,
+    wanted: Vec<String>,
+}
+
+fn dynamic_inputs(
+    drv: &Derivation,
+    output_of: &dyn Fn(&StorePath, &str) -> Option<StorePath>,
+) -> Vec<Dynamic> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(StorePath, &InputNode)> = (drv.input_drvs.iter())
+        .filter(|(_, node)| !node.children.is_empty())
+        .map(|(path, node)| (path.clone(), node))
+        .collect();
+    while let Some((producer, node)) = stack.pop() {
+        for (output, child) in &node.children {
+            let produced = output_of(&producer, output);
+            if let Some(next) = &produced
+                && !child.children.is_empty()
+            {
+                stack.push((next.clone(), child));
+            }
+            out.push(Dynamic {
+                producer: producer.clone(),
+                produced,
+                wanted: (child.outputs.iter().chain(child.children.keys()))
+                    .cloned()
+                    .collect(),
+            });
+        }
+    }
+    out
+}
+
+/// What one job waits for.
+struct Deps {
+    /// Its input derivations, and the derivations those produced.
+    all: Vec<StorePath>,
+    /// It reads a derivation that a job not yet run produces: nobody can
+    /// say in this round what to build for it.
+    waits: bool,
+}
+
+fn deps(
+    drvs: &BTreeMap<StorePath, Derivation>,
+    realised: &Realised,
+    todo: &BTreeSet<StorePath>,
+    path: &StorePath,
+) -> Deps {
+    let drv = &drvs[path];
+    let dynamic = dynamic_inputs(drv, &|d, o| output_of(drvs, realised, d, o));
+    let waits = dynamic.iter().any(|d| todo.contains(&d.producer));
+    let mut all: Vec<StorePath> = (drv.input_drvs.keys().cloned())
+        .chain(dynamic.into_iter().filter_map(|d| d.produced))
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    Deps { all, waits }
+}
+
+/// The derivations of the closure of `roots` that the farm must build.
+fn plan_builds(
     c: &mut Client,
     t: &mut Timings,
-    objects: &Objects,
     drvs: &BTreeMap<StorePath, Derivation>,
-    batch: &Batch<'_>,
-    limits: Limits,
-    on_event: &mut dyn FnMut(Event),
-) -> Result<HashMap<String, Status>> {
-    let mut out: HashMap<String, Status> = batch
-        .jobs
+    roots: &[(StorePath, Vec<String>)],
+) -> Result<BTreeSet<StorePath>> {
+    let roots = roots
         .iter()
-        .map(|j| (j.drv.to_string(), Status::ok()))
-        .collect();
-    let roots = batch
-        .jobs
-        .iter()
-        .map(|j| {
-            drvs.get_key_value(&j.drv)
-                .map(|(k, _)| (k, j.outputs.as_slice()))
+        .map(|(path, outputs)| {
+            drvs.get_key_value(path)
+                .map(|(k, _)| (k, outputs.as_slice()))
                 .ok_or_else(|| {
-                    Error::Plan(format!("'{}' is not in the batch's closure", j.drv)).local()
+                    Error::Plan(format!("'{path}' is not in the batch's closure")).local()
                 })
         })
         .collect::<Result<Vec<_>>>()?;
     let needs = missing_drvs(drvs, &roots, &mut |paths, mode| {
         build::query_outputs(c, paths, mode, t)
     })?;
+    Ok(needs.into_iter().cloned().collect())
+}
 
-    let mut jobs: Vec<build::Job> = Vec::new();
-    let mut index: HashMap<&StorePath, usize> = HashMap::new();
-    for (drv_path, drv) in drvs {
-        if !needs.contains(drv_path) {
+/// Loads the derivations that finished builds produced, which only the farm
+/// holds, and plans what the jobs of `todo` read of them. Returns how many
+/// jobs that added.
+fn plan_dynamic(
+    c: &mut Client,
+    t: &mut Timings,
+    drvs: &mut BTreeMap<StorePath, Derivation>,
+    realised: &Mutex<Realised>,
+    todo: &mut BTreeSet<StorePath>,
+    done: &HashSet<StorePath>,
+    planned: &mut HashSet<(StorePath, Vec<String>)>,
+) -> Result<usize> {
+    let mut added = 0;
+    loop {
+        let ready: Vec<(StorePath, Vec<String>)> = {
+            let realised = realised.lock().unwrap();
+            (todo.iter())
+                .flat_map(|p| dynamic_inputs(&drvs[p], &|d, o| output_of(drvs, &realised, d, o)))
+                .filter(|d| !todo.contains(&d.producer))
+                .filter_map(|d| Some((d.produced?, d.wanted)))
+                .filter(|want| !planned.contains(want))
+                .collect()
+        };
+        if ready.is_empty() {
+            return Ok(added);
+        }
+        for want in ready {
+            if !planned.insert(want.clone()) {
+                continue;
+            }
+            if !drvs.contains_key(&want.0) {
+                let fetched = build::fetch_drvs(c, &want.0, &|p| drvs.contains_key(p), t)?;
+                drvs.extend(build::drv_table(&fetched)?);
+            }
+            for path in plan_builds(c, t, drvs, &[want])? {
+                if !done.contains(&path) && todo.insert(path) {
+                    added += 1;
+                }
+            }
+        }
+    }
+}
+
+/// What became of the jobs of a batch so far.
+struct Verdicts {
+    /// One per derivation the caller asked for.
+    out: HashMap<String, Status>,
+    done: HashSet<StorePath>,
+    failed: HashSet<StorePath>,
+}
+
+impl Verdicts {
+    /// A failure goes on the job when the caller asked for the derivation,
+    /// else out as an event: the renderer still wants the verdict of a
+    /// dependency. `None`: the fan-out never reached the job.
+    fn set(&mut self, path: StorePath, res: Option<&BuildResult>, on_event: &mut dyn FnMut(Event)) {
+        let failure = match res {
+            Some(res) if res.success() => None,
+            Some(res) => Some((
+                format!("status {}: {}", res.status, res.error_msg),
+                log::build_exit(res.status, &res.error_msg),
+            )),
+            None => Some(("the farm never reached this derivation".to_string(), 1)),
+        };
+        if let Some((reason, exit)) = failure {
+            let drv = path.to_string();
+            match self.out.get_mut(&drv) {
+                Some(slot) => *slot = Status::failed(reason, exit),
+                None => on_event(failed_event(&drv, &reason)),
+            }
+            self.failed.insert(path.clone());
+        }
+        self.done.insert(path);
+    }
+
+    /// Takes the jobs out of `todo` that need one that failed in an earlier
+    /// round: a fan-out only stops the dependants of its own jobs.
+    fn block(
+        &mut self,
+        drvs: &BTreeMap<StorePath, Derivation>,
+        realised: &Mutex<Realised>,
+        todo: &mut BTreeSet<StorePath>,
+        on_event: &mut dyn FnMut(Event),
+    ) {
+        let mut hit = !self.failed.is_empty();
+        while hit {
+            let stopped: Vec<(StorePath, StorePath)> = {
+                let realised = realised.lock().unwrap();
+                (todo.iter())
+                    .filter_map(|p| {
+                        let deps = deps(drvs, &realised, todo, p);
+                        let dep = deps.all.into_iter().find(|d| self.failed.contains(d))?;
+                        Some((p.clone(), dep))
+                    })
+                    .collect()
+            };
+            hit = !stopped.is_empty();
+            for (path, dep) in stopped {
+                todo.remove(&path);
+                self.set(path, Some(&blocked(&dep)), on_event);
+            }
+        }
+    }
+}
+
+/// 10 = DependencyFailed.
+fn blocked(dep: &StorePath) -> BuildResult {
+    BuildResult {
+        status: 10,
+        error_msg: format!("dependency '{dep}' failed"),
+        ..BuildResult::default()
+    }
+}
+
+/// The paths a successful build gave the outputs of `drv` that had none.
+/// `built` is what the farm built: `drv` itself, or `drv` resolved.
+fn record(
+    realised: &Mutex<Realised>,
+    path: &StorePath,
+    drv: &Derivation,
+    built: &Derivation,
+    res: &BuildResult,
+) -> Result<()> {
+    for (name, output) in &drv.outputs {
+        if output.path(&drv.name, name)?.is_some() {
             continue;
         }
-        // nothing was sent yet
-        let srcs = basic_input_srcs(drv_path, drv, &|dep, output| {
-            build::output_path(drvs, dep, output)
-        })
-        .map_err(Error::local)?;
-        index.insert(drv_path, jobs.len());
-        jobs.push(build::Job::new(drv_path.clone(), drv.clone(), srcs, limits));
+        let resolved = match built.outputs.get(name) {
+            Some(o) => o.path(&built.name, name)?,
+            None => None,
+        };
+        let Some(out) = resolved.or_else(|| res.built_outputs.get(name).cloned()) else {
+            return Err(Error::Protocol(format!(
+                "'{path}': the builder did not report the path of output '{name}'"
+            )));
+        };
+        let mut realised = realised.lock().unwrap();
+        (realised.0.entry(path.clone()).or_default()).insert(name.clone(), out);
     }
-    t.drvs += jobs.len();
-    t.drvs_cached += drvs.len() - jobs.len();
-    if jobs.is_empty() {
+    Ok(())
+}
+
+/// A `Want` and a `BuildDerivation` per derivation of the batch's closure, at
+/// most `max-builds` in flight, a derivation only once its inputs are done.
+/// Derivations whose outputs the store already reports valid are skipped. The
+/// planner batches checks for output paths before scheduling any builds.
+/// A derivation that reads an output with no path before its build goes
+/// resolved (`store::resolve`): a worker knows paths, not their derivations.
+/// One round, plus one per producer of a dynamic derivation to wait for.
+#[allow(clippy::too_many_arguments)]
+fn build_batch(
+    c: &mut Client,
+    t: &mut Timings,
+    objects: &Objects,
+    drvs: &mut BTreeMap<StorePath, Derivation>,
+    realised: &Mutex<Realised>,
+    batch: &Batch<'_>,
+    limits: Limits,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<HashMap<String, Status>> {
+    let out: HashMap<String, Status> = batch
+        .jobs
+        .iter()
+        .map(|j| (j.drv.to_string(), Status::ok()))
+        .collect();
+    let roots: Vec<(StorePath, Vec<String>)> = (batch.jobs.iter())
+        .map(|j| (j.drv.clone(), j.outputs.clone()))
+        .collect();
+    let mut todo = plan_builds(c, t, drvs, &roots)?;
+    t.drvs += todo.len();
+    t.drvs_cached += drvs.len() - todo.len();
+    if todo.is_empty() {
         return Ok(out);
     }
-    let graph: Vec<fanout::Job> = jobs
-        .iter()
-        .map(|j| fanout::Job {
-            deps: j
-                .drv
-                .input_drvs
-                .keys()
-                .filter_map(|d| index.get(d).copied())
-                .collect(),
-        })
-        .collect();
 
     let sched = Sched::open(c)?;
-    let client: &Client = c;
-    let jobs = &jobs;
     let calls = AtomicUsize::new(0);
     // no daemon to report, so the activities of build/worker.cc come from here
     let _realise = Activity::new(LVL_ERROR, ACT_REALISE, "", vec![]);
     let builds = Activity::new(LVL_ERROR, ACT_BUILDS, "", vec![]);
     let _substitutions = Activity::new(LVL_ERROR, ACT_COPY_PATHS, "", vec![]);
-    let counts = Mutex::new([0u64, jobs.len() as u64, 0, 0]);
+    let counts = Mutex::new([0u64, todo.len() as u64, 0, 0]);
     let progress = |f: &dyn Fn(&mut [u64; 4])| {
         let mut n = counts.lock().unwrap();
         f(&mut n);
         builds.result(RES_PROGRESS, n.iter().map(|&v| v.into()).collect());
     };
-    let url = client.cfg.url();
-    let build = |i: usize, tx: &Sender<Event>| -> BuildResult {
-        let job = &jobs[i];
-        let drv = job.drv_path.to_string();
-        let f = vec![drv.as_str().into(), url.as_str().into(), 1.into(), 1.into()];
-        let act = Activity::new(
-            LVL_INFO,
-            ACT_BUILD,
-            &format!("building '{drv}' on '{url}'"),
-            f,
-        );
-        progress(&|n| n[2] += 1);
-        let _ = tx.send(Event::Started(Started {
-            drv_path: drv.clone(),
-        }));
-        let res = match build::build(client, &sched, job, objects, tx, &act) {
-            Ok((res, n)) => {
-                calls.fetch_add(n, Ordering::Relaxed);
-                res
-            }
-            // 9 = MiscFailure. nix reports only the top level result, so name
-            // the leaf that broke.
-            Err(e) => BuildResult {
-                status: 9,
-                error_msg: e.to_string(),
-                ..BuildResult::default()
-            },
-        };
-        progress(&|n| {
-            n[2] -= 1;
-            n[if res.success() { 0 } else { 3 }] += 1;
-        });
-        let _ = tx.send(Event::Stopped(Stopped {
-            drv_path: drv,
-            built: res.success(),
-        }));
-        res
+    let url = c.cfg.url();
+    // Two derivations can resolve to one, and the scheduler knows a `Want`
+    // by its derivation: the second waits for the result of the first.
+    let once: Mutex<HashMap<StorePath, Arc<OnceLock<BuildResult>>>> = Mutex::default();
+    let mut verdicts = Verdicts {
+        out,
+        done: HashSet::new(),
+        failed: HashSet::new(),
     };
-    let work = fanout::Work {
-        build: &build,
-        ok: &BuildResult::success,
-        // 10 = DependencyFailed.
-        blocked: &|_, dep| BuildResult {
-            status: 10,
-            error_msg: format!("dependency '{}' failed", jobs[dep].drv_path),
-            ..BuildResult::default()
-        },
-    };
-    let results = fanout::run(&graph, client.cfg.max_builds, &work, on_event);
-    t.calls += calls.load(Ordering::Relaxed);
+    let mut planned = HashSet::new();
 
-    for (i, res) in results.iter().enumerate() {
-        let drv = jobs[i].drv_path.to_string();
-        let (reason, exit) = match res {
-            Some(res) if res.success() => continue,
-            Some(res) => (
-                format!("status {}: {}", res.status, res.error_msg),
-                log::build_exit(res.status, &res.error_msg),
-            ),
-            None => ("the farm never reached this derivation".to_string(), 1),
+    while !todo.is_empty() {
+        verdicts.block(drvs, realised, &mut todo, on_event);
+        let added = plan_dynamic(
+            c,
+            t,
+            drvs,
+            realised,
+            &mut todo,
+            &verdicts.done,
+            &mut planned,
+        )?;
+        if added > 0 {
+            t.drvs += added;
+            progress(&|n| n[1] += added as u64);
+            verdicts.block(drvs, realised, &mut todo, on_event);
+        }
+
+        let drvs = &*drvs;
+        let (paths, graph) = {
+            let realised = realised.lock().unwrap();
+            let deps: BTreeMap<&StorePath, Deps> = (todo.iter())
+                .map(|p| (p, deps(drvs, &realised, &todo, p)))
+                .collect();
+            let mut later: HashSet<&StorePath> = (deps.iter())
+                .filter(|(_, d)| d.waits)
+                .map(|(p, _)| *p)
+                .collect();
+            if !later.is_empty() {
+                let mut dependants: HashMap<&StorePath, Vec<&StorePath>> = HashMap::new();
+                for (p, d) in &deps {
+                    for dep in &d.all {
+                        dependants.entry(dep).or_default().push(p);
+                    }
+                }
+                let mut stack: Vec<&StorePath> = later.iter().copied().collect();
+                while let Some(p) = stack.pop() {
+                    for d in dependants.get(p).into_iter().flatten() {
+                        if later.insert(d) {
+                            stack.push(d);
+                        }
+                    }
+                }
+            }
+            let paths: Vec<StorePath> = (todo.iter())
+                .filter(|p| !later.contains(p))
+                .cloned()
+                .collect();
+            let index: HashMap<&StorePath, usize> =
+                paths.iter().enumerate().map(|(i, p)| (p, i)).collect();
+            let graph: Vec<fanout::Job> = (paths.iter())
+                .map(|p| fanout::Job {
+                    deps: (deps[p].all.iter())
+                        .filter_map(|d| index.get(d).copied())
+                        .collect(),
+                })
+                .collect();
+            (paths, graph)
         };
-        match out.get_mut(&drv) {
-            Some(slot) => *slot = Status::failed(reason, exit),
-            // A dependency, not something the caller asked for: the renderer
-            // still wants its verdict.
-            None => on_event(failed_event(&drv, &reason)),
+        if paths.is_empty() {
+            break;
+        }
+        // `None`: resolved once the jobs before it gave its inputs their paths
+        let ready: Vec<Option<build::Job>> = (paths.iter())
+            .map(|path| {
+                let drv = &drvs[path];
+                let named = |dep: &StorePath, output: &str| build::output_path(drvs, dep, output);
+                if should_resolve(drv, &named) {
+                    return Ok(None);
+                }
+                let srcs = basic_input_srcs(path, drv, &named)?;
+                Ok(Some(build::Job::new(
+                    path.clone(),
+                    drv.clone(),
+                    srcs,
+                    limits,
+                )))
+            })
+            .collect::<Result<_>>()?;
+
+        let client: &Client = c;
+        let run = |i: usize, tx: &Sender<Event>, act: &Activity| -> Result<BuildResult> {
+            let path = &paths[i];
+            let resolved;
+            let (job, _resolution) = match &ready[i] {
+                Some(job) => (job, None),
+                None => {
+                    let drv = {
+                        let realised = realised.lock().unwrap();
+                        resolve(&drvs[path], &|d, o| output_of(drvs, &realised, d, o))?
+                    };
+                    resolved = build::Job::resolved(path.clone(), drv, limits)?;
+                    // derivation-resolution-goal.cc:resolveDerivation
+                    let to = resolved.drv_path.to_string();
+                    let what = format!("resolved derivation: '{path}' -> '{to}'");
+                    let f = vec![path.to_string().into(), to.into()];
+                    let act = Activity::new(LVL_INFO, ACT_BUILD_WAITING, &what, f);
+                    (&resolved, Some(act))
+                }
+            };
+            let cell = Arc::clone(
+                once.lock()
+                    .unwrap()
+                    .entry(job.drv_path.clone())
+                    .or_default(),
+            );
+            let res = cell
+                .get_or_init(
+                    || match build::build(client, &sched, job, objects, tx, act) {
+                        Ok((res, n)) => {
+                            calls.fetch_add(n, Ordering::Relaxed);
+                            res
+                        }
+                        Err(e) => misc_failure(&e),
+                    },
+                )
+                .clone();
+            if res.success() {
+                record(realised, path, &drvs[path], &job.drv, &res)?;
+            }
+            Ok(res)
+        };
+        let build = |i: usize, tx: &Sender<Event>| -> BuildResult {
+            let drv = paths[i].to_string();
+            let f = vec![drv.as_str().into(), url.as_str().into(), 1.into(), 1.into()];
+            let act = Activity::new(
+                LVL_INFO,
+                ACT_BUILD,
+                &format!("building '{drv}' on '{url}'"),
+                f,
+            );
+            progress(&|n| n[2] += 1);
+            let _ = tx.send(Event::Started(Started {
+                drv_path: drv.clone(),
+            }));
+            let res = run(i, tx, &act).unwrap_or_else(|e| misc_failure(&e));
+            progress(&|n| {
+                n[2] -= 1;
+                n[if res.success() { 0 } else { 3 }] += 1;
+            });
+            let _ = tx.send(Event::Stopped(Stopped {
+                drv_path: drv,
+                built: res.success(),
+            }));
+            res
+        };
+        let work = fanout::Work {
+            build: &build,
+            ok: &BuildResult::success,
+            blocked: &|_, dep| blocked(&paths[dep]),
+        };
+        let results = fanout::run(&graph, client.cfg.max_builds, &work, on_event);
+        for (path, res) in paths.into_iter().zip(results) {
+            todo.remove(&path);
+            verdicts.set(path, res.as_ref(), on_event);
         }
     }
-    Ok(out)
+    t.calls += calls.load(Ordering::Relaxed);
+    if let Some(path) = todo.first() {
+        return Err(Error::Plan(format!(
+            "'{path}' waits for a dynamic derivation that no build of the batch produces"
+        )));
+    }
+    Ok(verdicts.out)
+}
+
+/// 9 = MiscFailure. nix reports only the top level result, so name the leaf
+/// that broke.
+fn misc_failure(e: &Error) -> BuildResult {
+    BuildResult {
+        status: 9,
+        error_msg: e.to_string(),
+        ..BuildResult::default()
+    }
 }
 
 /// The derivations of the roots' closure the store must build: a root for
 /// its `outputs` (empty: all), an input for the outputs a missing referrer
-/// uses (nix's `missingForBuild`).
+/// uses (nix's `missingForBuild`). An output with no path before its build
+/// cannot be asked for, so its derivation is one to build when it is reached:
+/// the farm then answers from what it built before.
 fn missing_drvs<'a>(
     drvs: &'a BTreeMap<StorePath, Derivation>,
     roots: &[(&'a StorePath, &[String])],
@@ -230,14 +572,9 @@ fn missing_drvs<'a>(
     let want = |p: &'a StorePath, names: &mut dyn Iterator<Item = &String>| {
         let drv = &drvs[p];
         let paths = names
-            .map(|name| match drv.outputs.get(name) {
-                Some(o) => o.path(&drv.name, name)?.ok_or_else(|| {
-                    Error::Plan(format!(
-                        "'{p}': output '{name}' has no statically known path; the build \
-                         farm needs statically known input and output paths"
-                    ))
-                }),
-                None => Err(Error::Plan(format!("'{p}' has no output '{name}'"))),
+            .filter_map(|name| match drv.outputs.get(name) {
+                Some(o) => o.path(&drv.name, name).map_err(Error::from).transpose(),
+                None => Some(Err(Error::Plan(format!("'{p}' has no output '{name}'")))),
             })
             .collect::<Result<_>>()?;
         Ok((p, paths))
@@ -266,7 +603,7 @@ fn missing_drvs<'a>(
         },
         None,
         Some(&|p| drvs[p].allow_substitutes()),
-        &|_| false,
+        &|p| !drvs[p].has_known_output_paths(),
         query,
     )
 }
@@ -336,7 +673,8 @@ impl Backend for Grpc {
             &mut self.c,
             &mut self.t,
             &self.objects,
-            &self.drvs,
+            &mut self.drvs,
+            &self.realised,
             batch,
             self.limits,
             on_event,
@@ -358,13 +696,13 @@ impl Backend for Grpc {
             .get(&path)
             .ok_or_else(|| Error::Plan(format!("'{drv}' is not in the batch's closure")))?;
         let mut out = BTreeMap::new();
+        let realised = self.realised.lock().unwrap();
         for (name, o) in &d.outputs {
-            let Some(p) = o.path(&d.name, name)? else {
-                return Err(Error::Plan(format!(
-                    "'{drv}': output '{name}' has no statically known path"
-                )));
+            let p = match o.path(&d.name, name)? {
+                Some(p) => Some(p.to_string()),
+                None => realised.get(&path, name).map(ToString::to_string),
             };
-            out.insert(name.clone(), Some(p.to_string()));
+            out.insert(name.clone(), p);
         }
         self.t.common.outputs += t0.elapsed();
         Ok(out)
@@ -429,7 +767,9 @@ impl Backend for Grpc {
 mod tests {
     use super::*;
     use crate::remote::plan::PathQuery::{Substitute, Unknown, Valid};
-    use crate::store::drv::{DerivationOutput, InputNode};
+    use crate::store::drv::DerivationOutput;
+    use crate::store::hash::HashAlgo;
+    use crate::store::path::IngestionMethod;
 
     fn sp(name: &str) -> StorePath {
         const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -698,5 +1038,219 @@ mod tests {
         })
         .unwrap_err();
         assert!(e.to_string().contains("has no output 'bin'"), "{e}");
+    }
+
+    /// `drv`, with outputs that get their paths from the build.
+    fn floating(name: &str, inputs: &[(&str, &[&str])]) -> (StorePath, Derivation) {
+        let (path, mut d) = drv(name, &["out"], inputs);
+        let out = DerivationOutput::CaFloating {
+            method: IngestionMethod::Recursive,
+            algo: HashAlgo::Sha256,
+        };
+        d.outputs.insert("out".into(), out);
+        (path, d)
+    }
+
+    #[test]
+    fn a_floating_root_is_built_and_asked_nothing() {
+        let drvs = [
+            floating("root", &[("a", &["out"])]),
+            drv("a", &["out"], &[]),
+        ]
+        .into();
+        let (needs, calls) = run(&drvs, &[], &["a-out"], &[]);
+        assert_eq!(needs, ["root"]);
+        assert_eq!(calls, ["Substitute a-out"]);
+    }
+
+    /// `root` and `a` have paths, `b` floats: the farm cannot say whether it
+    /// holds what `b` builds, so `b` is asked of the farm as a build.
+    #[test]
+    fn a_floating_input_of_a_missing_derivation_is_built() {
+        let drvs: BTreeMap<_, _> = [
+            drv("root", &["out"], &[("a", &["out"])]),
+            drv("a", &["out"], &[("b", &["out"])]),
+            floating("b", &[("c", &["out"])]),
+            drv("c", &["out"], &[("d", &["out"])]),
+            drv("d", &["out"], &[]),
+        ]
+        .into();
+        let (needs, calls) = run(&drvs, &[], &["c-out"], &[]);
+        assert_eq!(needs, ["a", "b", "root"]);
+        assert_eq!(
+            calls,
+            [
+                "Substitute root-out",
+                "Substitute a-out",
+                "Valid c-out d-out",
+                "Unknown d-out",
+            ]
+        );
+        let (needs, calls) = run(&drvs, &[], &["a-out"], &[]);
+        assert_eq!(needs, ["root"]);
+        assert_eq!(calls, ["Substitute root-out", "Substitute a-out"]);
+        let (needs, _) = run(&drvs, &[], &[], &[]);
+        assert_eq!(needs, ["a", "b", "c", "d", "root"]);
+    }
+
+    /// The bulk look-ahead below the second level ends the walk when the
+    /// store holds every path of the level. A level with a floating
+    /// derivation is never held.
+    #[test]
+    fn a_floating_derivation_deep_in_the_closure_is_still_built() {
+        let drvs: BTreeMap<_, _> = [
+            drv("root", &["out"], &[("a", &["out"])]),
+            drv("a", &["out"], &[("b", &["out"]), ("f", &["out"])]),
+            drv("b", &["out"], &[("c", &["out"])]),
+            floating("f", &[("c", &["out"])]),
+            drv("c", &["out"], &[]),
+        ]
+        .into();
+        let (needs, _) = run(&drvs, &[], &["b-out", "c-out"], &[]);
+        assert_eq!(needs, ["a", "f", "root"]);
+    }
+
+    /// `root` reads the `out` of the derivation that `maker^out` is.
+    fn dynamic() -> BTreeMap<StorePath, Derivation> {
+        let (maker_path, maker) = floating("maker", &[]);
+        let (root_path, mut root) = drv("root", &["out"], &[("dep", &["out"])]);
+        root.outputs
+            .insert("out".into(), DerivationOutput::Deferred);
+        let child = InputNode::of(["out".to_string()].into());
+        let node = InputNode {
+            outputs: BTreeSet::new(),
+            children: [("out".to_string(), child)].into(),
+        };
+        root.input_drvs.insert(maker_path.clone(), node);
+        [
+            (root_path, root),
+            (maker_path, maker),
+            drv("dep", &["out"], &[]),
+        ]
+        .into()
+    }
+
+    #[test]
+    fn the_producer_of_a_dynamic_derivation_is_built() {
+        let (needs, calls) = run(&dynamic(), &[], &["dep-out"], &[]);
+        assert_eq!(needs, ["maker", "root"]);
+        assert_eq!(calls, ["Substitute dep-out"]);
+    }
+
+    /// A consumer waits while its producer is still to build. Then the
+    /// derivation the producer made is one of its dependencies.
+    #[test]
+    fn a_consumer_waits_for_its_producer() {
+        let mut drvs = dynamic();
+        let (root, maker) = (sp("root.drv"), sp("maker.drv"));
+        let mut realised = Realised::default();
+        let mut todo: BTreeSet<StorePath> = [root.clone(), maker.clone()].into();
+        let d = deps(&drvs, &realised, &todo, &root);
+        assert!(d.waits);
+        assert_eq!(d.all, [sp("dep.drv"), maker.clone()]);
+        assert!(!deps(&drvs, &realised, &todo, &maker).waits);
+
+        let (made_path, made) = floating("made", &[]);
+        drvs.insert(made_path.clone(), made);
+        (realised.0.entry(maker.clone()).or_default()).insert("out".into(), made_path.clone());
+        todo.remove(&maker);
+        let d = deps(&drvs, &realised, &todo, &root);
+        assert!(!d.waits);
+        let mut want = vec![sp("dep.drv"), maker.clone(), made_path.clone()];
+        want.sort();
+        assert_eq!(d.all, want);
+
+        // resolved once `made` is built too: only what it built is an input
+        let out = |d: &StorePath, o: &str| output_of(&drvs, &realised, d, o);
+        assert!(should_resolve(&drvs[&root], &|d, o| build::output_path(
+            &drvs, d, o
+        )));
+        assert!(resolve(&drvs[&root], &out).is_err());
+        (realised.0.entry(made_path).or_default()).insert("out".into(), sp("made-built"));
+        let out = |d: &StorePath, o: &str| output_of(&drvs, &realised, d, o);
+        let resolved = resolve(&drvs[&root], &out).unwrap();
+        let srcs: Vec<&str> = resolved.input_srcs.iter().map(StorePath::name).collect();
+        assert_eq!(srcs, ["dep-out", "made-built"]);
+    }
+
+    /// A floating output gets the path of the build result, a deferred one
+    /// that of the resolved derivation, under the derivation the batch names.
+    #[test]
+    fn the_paths_a_build_gave_are_recorded() {
+        let realised = Mutex::new(Realised::default());
+        let (path, f) = floating("f", &[]);
+        let mut res = BuildResult::default();
+        let e = record(&realised, &path, &f, &f, &res).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("did not report the path of output 'out'"),
+            "{e}"
+        );
+        res.built_outputs.insert("out".into(), sp("f-built"));
+        record(&realised, &path, &f, &f, &res).unwrap();
+        assert_eq!(
+            realised.lock().unwrap().get(&path, "out"),
+            Some(&sp("f-built"))
+        );
+
+        let (path, mut deferred) = drv("d", &["out"], &[("f", &["out"])]);
+        let (_, resolved) = drv("d", &["out"], &[]);
+        deferred
+            .outputs
+            .insert("out".into(), DerivationOutput::Deferred);
+        // 2 = AlreadyValid, as the scheduler's `Cached` is told
+        let cached = BuildResult {
+            status: 2,
+            ..BuildResult::default()
+        };
+        record(&realised, &path, &deferred, &resolved, &cached).unwrap();
+        assert_eq!(
+            realised.lock().unwrap().get(&path, "out"),
+            Some(&sp("d-out"))
+        );
+
+        // a path the derivation names is not the farm's to give
+        let (path, plain) = drv("p", &["out"], &[]);
+        record(&realised, &path, &plain, &plain, &cached).unwrap();
+        assert_eq!(realised.lock().unwrap().get(&path, "out"), None);
+    }
+
+    /// The consumer of a producer that failed is not built in a later round,
+    /// nor is what needs that consumer.
+    #[test]
+    fn a_failed_producer_stops_its_consumers() {
+        let mut drvs = dynamic();
+        let (top_path, top) = drv("top", &["out"], &[("root", &["out"])]);
+        drvs.insert(top_path.clone(), top);
+        let (root, maker) = (sp("root.drv"), sp("maker.drv"));
+        let realised = Mutex::new(Realised::default());
+        let mut verdicts = Verdicts {
+            out: [(top_path.to_string(), Status::ok())].into(),
+            done: HashSet::new(),
+            failed: HashSet::new(),
+        };
+        let mut events = Vec::new();
+        let mut on_event = |e: Event| events.push(e);
+        let mut todo: BTreeSet<StorePath> = [root.clone(), top_path.clone()].into();
+        verdicts.block(&drvs, &realised, &mut todo, &mut on_event);
+        assert_eq!(todo.len(), 2);
+
+        let failure = BuildResult {
+            status: 3,
+            error_msg: "builder failed".into(),
+            ..BuildResult::default()
+        };
+        verdicts.set(maker.clone(), Some(&failure), &mut on_event);
+        verdicts.block(&drvs, &realised, &mut todo, &mut on_event);
+        assert!(todo.is_empty());
+        assert_eq!(
+            verdicts.failed,
+            [root.clone(), maker.clone(), top_path.clone()].into()
+        );
+        let top = &verdicts.out[&top_path.to_string()];
+        assert!(!top.ok);
+        assert_eq!(top.reason, format!("status 10: dependency '{root}' failed"));
+        // `maker` and `root` are dependencies: their verdicts go to the renderer
+        assert_eq!(events.len(), 2);
     }
 }

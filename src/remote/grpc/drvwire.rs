@@ -234,8 +234,7 @@ pub fn basic_input_srcs(
         for o in &node.outputs {
             let Some(p) = output_of(dep, o) else {
                 return Err(Error::Plan(format!(
-                    "'{drv_path}': input '{dep}!{o}' has no statically known path; \
-                     the build farm needs statically known input and output paths"
+                    "'{drv_path}': input '{dep}!{o}' has no path before its build"
                 )));
             };
             srcs.insert(p);

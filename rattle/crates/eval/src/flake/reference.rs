@@ -459,7 +459,11 @@ fn input_of_url(url: Url, is_flake: bool) -> Result<Attrs> {
             let authority = url.authority.as_deref();
             path_input(if path.is_empty() { "/".to_string() } else { path }, &url.query, authority)
         }
-        _ => unsupported(format!("flake reference scheme '{}'", url.scheme)),
+        (Some("hg"), _) => unsupported(format!("flake reference scheme '{}'", url.scheme)),
+        (Some("file"), "git") => {
+            wrong(format!("input '{}' is unsupported; did you mean 'git+file' instead of 'file+git'?", url.text()))
+        }
+        _ => wrong(format!("input '{}' is unsupported", url.text())),
     }
 }
 
@@ -581,7 +585,9 @@ fn revision(text: &str) -> String {
 }
 
 fn url_of_input(input: &Attrs) -> Result<Url> {
-    let kind = text_attr(input, "type").unwrap_or("");
+    let Some(kind) = text_attr(input, "type") else {
+        return wrong("'type' attribute to specify input scheme is required but not provided".to_string());
+    };
     let is_forge = matches!(kind, "github" | "gitlab" | "sourcehut");
     let mut url = match kind {
         "path" => return path_url(input),
@@ -592,7 +598,8 @@ fn url_of_input(input: &Attrs) -> Result<Url> {
             check_one_version(input, &format!("input {}", json_of(input)))?;
             Url::new(kind, vec![need(input, "owner")?, need(input, "repo")?])
         }
-        _ => return unsupported(format!("flake reference type '{kind}'")),
+        "hg" => return unsupported(format!("flake reference type '{kind}'")),
+        _ => return wrong(format!("cannot show unsupported input '{}'", json_of(input))),
     };
     if is_forge || kind == "indirect" {
         url.path.extend(text_attr(input, "ref").map(String::from));
@@ -680,10 +687,12 @@ mod tests {
 
     #[test]
     fn wrong_references() {
-        for reference in ["./foo", "github:a", "github:a/b#x", "nixpkgs/a/b/c", "/a#%zz", "github:a/b/c?ref=d"] {
+        for reference in
+            ["./foo", "github:a", "github:a/b#x", "nixpkgs/a/b/c", "/a#%zz", "github:a/b/c?ref=d", "foo:bar"]
+        {
             assert!(matches!(parse_absolute(reference), Err(Refused::Wrong(_))), "{reference}");
         }
-        for reference in ["foo:bar", "hg+https://x.org/a", "https://[::1]/a"] {
+        for reference in ["hg+https://x.org/a", "https://[::1]/a"] {
             assert!(matches!(parse_absolute(reference), Err(Refused::Unsupported(_))), "{reference}");
         }
     }

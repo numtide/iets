@@ -228,6 +228,23 @@ impl Heap {
         self.new_thunk(thunk)
     }
 
+    /// A new thunk for the call of one that is busy with a call.
+    ///
+    /// Nix marks an expression while it evaluates it, but not a call from a builtin such as `map`. If such a call needs its
+    /// own value, Nix makes it again, until an expression needs its own value or there are too many calls.
+    #[cold]
+    #[inline(never)]
+    pub fn same_call(&mut self, busy: Word) -> Option<Word> {
+        let thunk = at(busy);
+        let (state, function) = unsafe { read_pair(thunk) };
+        if state & state::BUSY_APPLY == 0 {
+            return None;
+        }
+        let count = (state & !state::BUSY_APPLY) >> 2;
+        let args: Vec<Word> = (0..count as usize).map(|i| unsafe { *thunk.add(2 + i) }).collect();
+        Some(self.app(function, &args))
+    }
+
     #[inline(always)]
     fn new_thunk(&mut self, thunk: *mut u32) -> Word {
         if cfg!(debug_assertions) {
@@ -268,6 +285,7 @@ impl Heap {
         debug_assert!(self.done(cell).is_none());
         match unsafe { read_pair(at(cell)) }.0 {
             state::FAILED => Pending::Failed,
+            state if state & state::BUSY_APPLY != 0 => Pending::Application,
             state if state & 3 == state::BUSY => Pending::Busy,
             state if state & 3 == state::APPLY => Pending::Application,
             _ => Pending::Code,

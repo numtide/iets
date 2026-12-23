@@ -142,7 +142,16 @@ impl Vm {
         }
     }
 
+    /// Only some kinds of input need the feature `flakes`.
+    pub(super) fn need_input_feature(&mut self, input: &Attrs) -> Result<(), Failed> {
+        match text_attr(input, "type") {
+            Some("path" | "indirect" | "github" | "gitlab" | "sourcehut") => self.need_feature("flakes", ""),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn check_input(&mut self, input: &Attrs) -> Result<(), Failed> {
+        self.need_input_feature(input)?;
         check_attributes(input).map_err(|why| self.fail_reference(why))?;
         let verified = ["verifyCommit", "keytype", "publicKey", "publicKeys"];
         if text_attr(input, "type") == Some("git") && verified.iter().any(|&name| input.contains_key(name)) {
@@ -292,9 +301,12 @@ impl Vm {
     }
 
     fn tree_url(&mut self, value: Word) -> Result<Attrs, Failed> {
-        let url = self.need_string(value);
+        let url = self.coerced(value, crate::ops::Coerce::PLAIN);
         let url = self.explain(url, "while evaluating the first argument passed to 'fetchTree'")?;
-        self.need_feature("flakes", "passing a string argument to 'fetchTree'")?;
+        if !self.has_feature("flakes") {
+            let msg = "passing a string argument to 'fetchTree' requires the 'flakes' experimental feature";
+            return Err(self.failed(Class::Eval, msg));
+        }
         let url = String::from_utf8_lossy(self.text_of(url)).into_owned();
         match parse(&url, true) {
             Ok(reference) if reference.dir.is_empty() && !reference.bare => Ok(reference.input),

@@ -192,6 +192,17 @@ nix --eval -E 'builtins.tryEval (throw "x")'
 nix --eval -E '{ "b c" = 1; }."b d"'
 nix --eval -E 'let a = { "if" = { "b c" = throw "x"; }; }; b = "b c"; in a."if".${b}'
 nix --eval -E 'builtins.path { path = ./.; "b c" = 1; }'
+nix --eval --strict --show-trace -E 'let a = { }; f = n: a.${n} or (throw "x"); in f "b"'
+nix --eval --strict --show-trace -E 'let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]'
+nix --eval --strict --show-trace -E 'let v = map (x: throw "x") [ 1 ]; in builtins.listToAttrs (map (name: { inherit name; }) v)'
+nix --eval --strict --show-trace -E 'let v = builtins.mapAttrs (n: x: throw "x") { outPath = 1; }; in "${v}"'
+nix --eval --strict --show-trace -E 'let f = builtins.warn "m"; s = { w = f (throw "x"); }; in s.w'
+nix --eval --strict --show-trace -E 'let g = builtins.foldl'"'"' (a: b: throw "x") 1; in g [ 1 2 ]'
+nix --eval --strict --show-trace -E 'let v = map (builtins.seq 1) [ (throw "x") ]; in 1 + builtins.head v'
+nix --eval --strict --show-trace -E 'let f = x: y: throw "x"; in (f 1) 2'
+nix --eval --strict --show-trace -E 'let a = throw "x"; b = { inherit (a) c; }; in b.c'
+nix --eval --strict --show-trace -E 'let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t'
+nix --eval --strict -E 'let l = map (x: builtins.trace l 1) [ 1 ]; in l'
 # The command line
 nix --foo
 nix --eval --foo -E 1
@@ -266,6 +277,13 @@ nix --eval -E 'builtins ? currentSystem' --pure-eval --impure
 nix --eval -E 'builtins ? getFlake' --extra-experimental-features flakes
 nix --eval -E 'builtins ? getFlake' --experimental-features 'flakes nope'
 nix --eval -E 'builtins ? fetchTree' --experimental-features flakes
+nix --eval --strict -E 'builtins.parseFlakeRef "git+https://a.b/c?dir=d"'
+nix --eval --strict -E 'builtins.parseFlakeRef "github:a/b"'
+nix --eval --strict -E 'builtins.parseFlakeRef "x:a"'
+nix --eval --strict -E 'builtins.flakeRefToString { }'
+nix --eval --strict -E 'builtins.flakeRefToString { type = "path"; path = "/a"; }'
+nix --eval --strict -E 'builtins.tryEval (builtins.getFlake (throw "x"))'
+nix --eval --extra-experimental-features fetch-tree -E 'builtins.fetchTree "github:a/b"'
 nix --eval -E '1 |> (x: x)'
 nix --eval -E '1 |> (x: x)' --extra-experimental-features pipe-operators
 nix --eval -E 'builtins.warn "x" 1'

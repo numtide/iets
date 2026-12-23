@@ -676,7 +676,18 @@ impl<'t> Parser<'t> {
 
     fn pipe_call(&mut self, at: u32, function: NodeId, argument: NodeId) -> NodeId {
         let arguments = self.push_extra(&[1, argument]);
-        self.node(NodeKind::Call, at, function, arguments)
+        self.node(NodeKind::Call, self.place_of_call(function, at), function, arguments)
+    }
+
+    /// Nix adds the arguments of a call to the call that is its function, as in `(f a) b`, also if that one comes from an
+    /// operator. So the place of the first call is the place of both.
+    fn place_of_call(&self, function: NodeId, at: u32) -> u32 {
+        let function = self.tree.node(function);
+        match function.kind {
+            NodeKind::Call | NodeKind::Negate | NodeKind::Sub | NodeKind::Mul | NodeKind::Div => function.at,
+            NodeKind::Less | NodeKind::Greater | NodeKind::SearchPath => function.at,
+            _ => at,
+        }
     }
 
     /// An expression of operators with at least this level.
@@ -745,7 +756,7 @@ impl<'t> Parser<'t> {
             self.tree.pending.push(argument);
         }
         let arguments = self.take_pending(mark, true);
-        Ok(self.node(NodeKind::Call, at, function, arguments))
+        Ok(self.node(NodeKind::Call, self.place_of_call(function, at), function, arguments))
     }
 
     fn selection(&mut self) -> Result<NodeId> {

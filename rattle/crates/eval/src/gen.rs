@@ -858,17 +858,20 @@ impl Gen<'_> {
     /// A thunk for one name of an `inherit (e)`.
     fn inherited(&mut self, source: u32, name: Sym, at: u32) -> u32 {
         let start = self.words.len();
-        self.at = at;
+        self.at = self.position(self.tree.sources[source as usize].value);
         match self.state.sources[source as usize] {
             SourceAt::Constant(word) => {
                 self.emit(op::K, 0);
                 self.operand(word);
             }
-            SourceAt::Slot(at) => self.select_local(at),
+            SourceAt::Slot(local) => self.select_local(local),
         }
+        self.within(start, "while selecting an attribute", self.at);
+        let selection = self.words.len();
+        self.at = at;
         self.emit_named(op::SEL, name);
         self.emit(op::RET, 0);
-        self.within_selection(start, &[name], &[], at);
+        self.within_selection(selection, &[name], &[], at);
         desc::make(desc::THUNK, self.finish(start))
     }
 

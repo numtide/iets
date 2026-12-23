@@ -385,6 +385,11 @@ impl Vm {
                         if state & 3 == state::DONE {
                             acc = second;
                         } else if state & 3 == state::BUSY {
+                            if let Some(call) = self.heap.same_call(acc) {
+                                acc = call;
+                                next = Next::Force;
+                                continue;
+                            }
                             self.fail_forced(acc, cs, pc.addr() as u32, word_of(fp));
                             pc = code::at(Code::RETURN);
                             next = Next::Fail;

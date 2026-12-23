@@ -447,8 +447,14 @@ impl Vm {
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion");
                     }
-                    let (state, _) = read_pair(at(top.kind));
+                    let (state, function) = read_pair(at(top.kind));
                     let body = if state & state::BUSY_APPLY == 0 { Some(state >> 2) } else { None };
+                    if body.is_none()
+                        && !self.is_caught(regs.cs)
+                        && let Some(function) = self.heap.done(function)
+                    {
+                        self.add_result(function, (state & !state::BUSY_APPLY) >> 2);
+                    }
                     write_pair(at(top.kind), state::FAILED, self.error.keep());
                     self.add_waiting(regs.cs, top.pc, top.fp, body);
                     continue;

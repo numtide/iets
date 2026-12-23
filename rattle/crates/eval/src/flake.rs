@@ -154,22 +154,23 @@ impl Vm {
 
     /// `builtins.getFlake`
     pub(crate) fn get_flake(&mut self, cell: Word) -> Answer {
-        self.need_feature("flakes", "")?;
         let value = self.forced(cell)?;
         if let Some(path) = self.heap.as_path(value) {
             let path = path.to_vec();
+            self.need_feature("flakes", "")?;
             return self.flake_in_store(&path, b"");
         }
         let text = self.need_plain_text(value);
         let text = self.explain(text, "while evaluating the argument passed to builtins.getFlake")?;
         let text = String::from_utf8_lossy(&text).into_owned();
-        let reference = parse_absolute(&text).map_err(|why| self.fail_reference(why))?;
+        let reference = self.absolute_reference(&text)?;
         if self.options.pure && !is_locked(&reference.input) {
             let msg = format!(
                 "cannot call 'getFlake' on unlocked flake reference '{text}', at «none»:0 (use --impure to override)"
             );
             return Err(self.failed(Class::Eval, msg));
         }
+        self.need_feature("flakes", "")?;
         if let Some(path) = text_attr(&reference.input, "path")
             && self.is_mounted(path.as_bytes())
         {
@@ -256,10 +257,9 @@ impl Vm {
 
     /// `builtins.parseFlakeRef`
     pub(crate) fn parse_flake_ref(&mut self, cell: Word) -> Answer {
-        self.need_feature("flakes", "")?;
         let text = self.need_plain_text(cell);
         let text = self.explain(text, "while evaluating the argument passed to builtins.parseFlakeRef")?;
-        let reference = parse_absolute(&String::from_utf8_lossy(&text)).map_err(|why| self.fail_reference(why))?;
+        let reference = self.absolute_reference(&String::from_utf8_lossy(&text))?;
         let mut attrs = reference.input;
         if !reference.dir.is_empty() {
             attrs.insert("dir".into(), Attr::Text(reference.dir));
@@ -276,9 +276,14 @@ impl Vm {
         Ok(self.set_of(&mut entries, 0))
     }
 
+    fn absolute_reference(&mut self, text: &str) -> Result<Reference, Failed> {
+        let reference = parse_absolute(text).map_err(|why| self.fail_reference(why))?;
+        self.need_input_feature(&reference.input)?;
+        Ok(reference)
+    }
+
     /// `builtins.flakeRefToString`
     pub(crate) fn flake_ref_to_string(&mut self, cell: Word) -> Answer {
-        self.need_feature("flakes", "")?;
         let set = self.need_set(cell);
         let set = self.explain(set, "while evaluating the argument passed to builtins.flakeRefToString")?;
         let attrs = match self.attrs_of(set, false)? {

@@ -3,7 +3,7 @@
 //! The code of `a.b.c` does not keep the sets that it goes through. So this module goes through them again, from the local
 //! where the selection starts. It works while the frame of the operation is there, so `Vm::unwind` calls it.
 
-use crate::builtins::{BUILTINS, Last};
+use crate::builtins::{BUILTINS, Builtin, Last};
 use crate::code::{Code, OPERATIONS, desc, op};
 use crate::error::{Msg, Place, Step, Trace};
 use crate::slow::ActiveFrame;
@@ -42,6 +42,8 @@ enum Start {
     /// The descriptor of a local.
     Local(u32),
     Value(Word),
+    /// The first item of the list with this descriptor. The selection is the function, which must be `head`.
+    First(Box<Selection>, u32),
     /// Another expression, whose value is gone.
     Unknown,
 }
@@ -93,10 +95,17 @@ fn selection(code: &Code, operations: &[u32]) -> Option<Selection> {
             op::K => Start::Value(code.word(last + 4)),
             op::LOC => Start::Local(desc::local(a, 0)),
             op::LOCD | op::LSEL => Start::Local(desc::local(a & 0xFFFF, a >> 16)),
+            op::CALL
+                if a == 1
+                    && let Some(function) = selection(code, before) =>
+            {
+                Start::First(Box::new(function), code.word(last + 4))
+            }
             _ => Start::Unknown,
         };
         names.reverse();
-        return Some(Selection { start, names, before: before.len() });
+        let before = if let Start::First(function, _) = &start { function.before } else { before.len() };
+        return Some(Selection { start, names, before });
     }
 }
 
@@ -150,12 +159,8 @@ impl Vm {
         let word = self.code.word(last);
         if word & 0xFF == op::CALL {
             let function = self.walk_selection(before, frame).and_then(|selected| self.heap.done(selected.cell));
-            let function = function.filter(|&function| waiting != Waiting::Not && is_builtin(function));
-            if let Some(number) = function.map(|function| function - FIRST_BUILTIN)
-                && BUILTINS[number as usize].arity as u32 == word >> 8
-                && matches!(BUILTINS[number as usize].last, Last::Cell | Last::Value)
-            {
-                self.error.add(Step::Result(number));
+            if let Some(function) = function.filter(|_| waiting != Waiting::Not) {
+                self.add_result(function, word >> 8);
             }
         }
         let (mut rest, mut waiting) = (&operations[..], waiting);
@@ -180,6 +185,37 @@ impl Vm {
         }
         let names = later_names(&self.code, end);
         self.add_names(&names, frame);
+        for i in 0..before.len() {
+            self.add_absent_name(&operations[..=i], last, frame);
+        }
+    }
+
+    /// Adds the step for the dynamic name that the last of these operations did not find, if `failed` is in the default.
+    fn add_absent_name(&mut self, operations: &[u32], failed: u32, frame: ActiveFrame) {
+        let Some(&end) = operations.last() else { return };
+        let word = self.code.word(end);
+        if matches!(word & 0xFF, op::SELDOR | op::SELDCOR)
+            && end + 4 * (word >> 8) <= failed
+            && let Some(name) = selection(&self.code, operations).and_then(|mut selection| selection.names.pop())
+        {
+            self.add_names(&[name], frame);
+        }
+    }
+
+    /// Adds the step for a failure of what a builtin gave as its result, if a call with so many arguments runs the builtin.
+    pub(crate) fn add_result(&mut self, function: Word, given: u32) {
+        let (builtin, held) = self.innermost(function);
+        if !is_builtin(builtin) {
+            return;
+        }
+        let number = builtin - FIRST_BUILTIN;
+        let Builtin { arity, last, .. } = BUILTINS[number as usize];
+        if arity as u32 == held + given
+            && matches!(last, Last::Cell | Last::Value)
+            && !self.error.is_about_builtin(number)
+        {
+            self.error.add(Step::Result(number));
+        }
     }
 
     /// Adds the steps for the values of dynamic names. The result has all names whose value is known.
@@ -226,11 +262,27 @@ impl Vm {
         self.last_attribute(&selection, frame)
     }
 
+    /// The first item of a list, if the function is the builtin `head`.
+    fn first_item(&mut self, function: Word, list: u32, frame: ActiveFrame) -> Option<Word> {
+        let function = self.heap.done(function).filter(|&function| is_builtin(function))?;
+        if BUILTINS[(function - FIRST_BUILTIN) as usize].name != "__head"
+            || !matches!(list & 7, desc::LOCAL | desc::WIDE_LOCAL)
+        {
+            return None;
+        }
+        let list = self.heap.done(frame.local(&self.code, list)).filter(|&list| self.heap.is_list(list))?;
+        (list != EMPTY_LIST).then(|| self.heap.item(list, 0))
+    }
+
     fn last_attribute(&mut self, selection: &Selection, frame: ActiveFrame) -> Option<Selected> {
         let names = self.add_names(&selection.names, frame);
         let cell = match selection.start {
             Start::Local(descriptor) => frame.local(&self.code, descriptor),
             Start::Value(value) => value,
+            Start::First(ref function, list) => {
+                let function = self.last_attribute(function, frame)?.cell;
+                self.first_item(function, list, frame)?
+            }
             Start::Unknown => return None,
         };
         let mut selected = Selected { cell, path: Vec::new(), at: None };

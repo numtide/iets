@@ -446,6 +446,7 @@ impl Vm {
         }
         if let Some(cell) = self.get(v, sym::OUT_PATH) {
             let Ok(value) = self.forced(cell) else {
+                self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));
             };
             let at = Place::Attribute(self.origin_of(v), sym::OUT_PATH);
@@ -478,6 +479,7 @@ impl Vm {
         at: Place,
     ) -> Result<T, Failed> {
         if result.is_err() {
+            self.place_call_at(at);
             self.error.place_wrong_type(at);
             self.trace_at(why, at);
         }

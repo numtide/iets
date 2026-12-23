@@ -316,6 +316,19 @@ impl Errors {
         steps
     }
 
+    /// Whether the last step names this builtin already. For a partial application, a failure of the builtin itself and one
+    /// of its result look the same to the caller.
+    pub(crate) fn is_about_builtin(&self, builtin: u32) -> bool {
+        match self.links.get(self.last as usize).map(|link| link.step) {
+            Some(Step::Argument(number)) => number == builtin,
+            Some(Step::Text(index)) => {
+                let Trace { msg, at, .. } = self.trace(index);
+                *at == Place::Caller && msg.as_bytes() == calling_builtin(BUILTINS[builtin as usize].name).as_bytes()
+            }
+            _ => false,
+        }
+    }
+
     pub fn trace(&self, index: u32) -> &Trace {
         &self.traces[index as usize]
     }

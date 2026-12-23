@@ -1234,6 +1234,265 @@ $ nix --eval -E 'builtins.path { path = ./.; "b c" = 1; }'
 !             1| builtins.path { path = ./.; "b c" = 1; }
 !              |                             ^
 = 1
+$ nix --eval --strict --show-trace -E 'let a = { }; f = n: a.${n} or (throw "x"); in f "b"'
+! error:
+!        … from call site
+!          at «string»:1:47:
+!             1| let a = { }; f = n: a.${n} or (throw "x"); in f "b"
+!              |                                               ^
+! 
+!        … while calling 'f'
+!          at «string»:1:18:
+!             1| let a = { }; f = n: a.${n} or (throw "x"); in f "b"
+!              |                  ^
+! 
+!        … while evaluating the attribute 'b'
+!          at «string»:1:21:
+!             1| let a = { }; f = n: a.${n} or (throw "x"); in f "b"
+!              |                     ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:32:
+!             1| let a = { }; f = n: a.${n} or (throw "x"); in f "b"
+!              |                                ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]'
+! error:
+!        … from call site
+!          at «string»:1:77:
+!             1| let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]
+!              |                                                                             ^
+! 
+!        … while calling 'f'
+!          at «string»:1:49:
+!             1| let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]
+!              |                                                 ^
+! 
+!        … in the argument of '?'
+!          at «string»:1:52:
+!             1| let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]
+!              |                                                    ^
+! 
+!        … while evaluating the attribute 'b.value'
+!          at «string»:1:52:
+!             1| let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]
+!              |                                                    ^
+! 
+!        … from the definition of 'b.value'
+!          at «string»:1:83:
+!             1| let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]
+!              |                                                                                   ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:34:
+!             1| let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]
+!              |                                  ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let v = map (x: throw "x") [ 1 ]; in builtins.listToAttrs (map (name: { inherit name; }) v)'
+! error:
+!        … while calling the 'listToAttrs' builtin
+!          at «string»:1:38:
+!             1| let v = map (x: throw "x") [ 1 ]; in builtins.listToAttrs (map (name: { inherit name; }) v)
+!              |                                      ^
+! 
+!        … while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs
+!          at «string»:1:81:
+!             1| let v = map (x: throw "x") [ 1 ]; in builtins.listToAttrs (map (name: { inherit name; }) v)
+!              |                                                                                 ^
+! 
+!        … from call site
+!          at «string»:1:81:
+!             1| let v = map (x: throw "x") [ 1 ]; in builtins.listToAttrs (map (name: { inherit name; }) v)
+!              |                                                                                 ^
+! 
+!        … while calling anonymous lambda
+!          at «string»:1:14:
+!             1| let v = map (x: throw "x") [ 1 ]; in builtins.listToAttrs (map (name: { inherit name; }) v)
+!              |              ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:17:
+!             1| let v = map (x: throw "x") [ 1 ]; in builtins.listToAttrs (map (name: { inherit name; }) v)
+!              |                 ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let v = builtins.mapAttrs (n: x: throw "x") { outPath = 1; }; in "${v}"'
+! error:
+!        … while evaluating the `outPath` attribute
+! 
+!        … while calling anonymous lambda
+!          at «string»:1:31:
+!             1| let v = builtins.mapAttrs (n: x: throw "x") { outPath = 1; }; in "${v}"
+!              |                               ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:34:
+!             1| let v = builtins.mapAttrs (n: x: throw "x") { outPath = 1; }; in "${v}"
+!              |                                  ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let f = builtins.warn "m"; s = { w = f (throw "x"); }; in s.w'
+! evaluation warning: m
+! error:
+!        … while evaluating the attribute 'w'
+!          at «string»:1:59:
+!             1| let f = builtins.warn "m"; s = { w = f (throw "x"); }; in s.w
+!              |                                                           ^
+! 
+!        … from the definition of 'w'
+!          at «string»:1:34:
+!             1| let f = builtins.warn "m"; s = { w = f (throw "x"); }; in s.w
+!              |                                  ^
+! 
+!        … while calling the 'warn' builtin
+!          at «string»:1:38:
+!             1| let f = builtins.warn "m"; s = { w = f (throw "x"); }; in s.w
+!              |                                      ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:41:
+!             1| let f = builtins.warn "m"; s = { w = f (throw "x"); }; in s.w
+!              |                                         ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let g = builtins.foldl'"'"' (a: b: throw "x") 1; in g [ 1 2 ]'
+! error:
+!        … while calling the 'foldl'' builtin
+!          at «string»:1:49:
+!             1| let g = builtins.foldl' (a: b: throw "x") 1; in g [ 1 2 ]
+!              |                                                 ^
+! 
+!        … while calling anonymous lambda
+!          at «string»:1:29:
+!             1| let g = builtins.foldl' (a: b: throw "x") 1; in g [ 1 2 ]
+!              |                             ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:32:
+!             1| let g = builtins.foldl' (a: b: throw "x") 1; in g [ 1 2 ]
+!              |                                ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let v = map (builtins.seq 1) [ (throw "x") ]; in 1 + builtins.head v'
+! error:
+!        … in an operand of '+'
+!          at «string»:1:54:
+!             1| let v = map (builtins.seq 1) [ (throw "x") ]; in 1 + builtins.head v
+!              |                                                      ^
+! 
+!        … while calling the 'head' builtin
+!          at «string»:1:54:
+!             1| let v = map (builtins.seq 1) [ (throw "x") ]; in 1 + builtins.head v
+!              |                                                      ^
+! 
+!        … while calling the 'seq' builtin
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:33:
+!             1| let v = map (builtins.seq 1) [ (throw "x") ]; in 1 + builtins.head v
+!              |                                 ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let f = x: y: throw "x"; in (f 1) 2'
+! error:
+!        … from call site
+!          at «string»:1:30:
+!             1| let f = x: y: throw "x"; in (f 1) 2
+!              |                              ^
+! 
+!        … while calling 'f'
+!          at «string»:1:12:
+!             1| let f = x: y: throw "x"; in (f 1) 2
+!              |            ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:15:
+!             1| let f = x: y: throw "x"; in (f 1) 2
+!              |               ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let a = throw "x"; b = { inherit (a) c; }; in b.c'
+! error:
+!        … while evaluating the attribute 'c'
+!          at «string»:1:47:
+!             1| let a = throw "x"; b = { inherit (a) c; }; in b.c
+!              |                                               ^
+! 
+!        … from the definition of 'c'
+!          at «string»:1:38:
+!             1| let a = throw "x"; b = { inherit (a) c; }; in b.c
+!              |                                      ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:35:
+!             1| let a = throw "x"; b = { inherit (a) c; }; in b.c
+!              |                                   ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:9:
+!             1| let a = throw "x"; b = { inherit (a) c; }; in b.c
+!              |         ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t'
+! error:
+!        … entering the infinite recursion
+! 
+!        … while evaluating the attribute 'a'
+!          at «string»:1:88:
+!             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
+!              |                                                                                        ^
+! 
+!        … from call site
+!          at «string»:1:88:
+!             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
+!              |                                                                                        ^
+! 
+!        … while calling anonymous lambda
+!          at «string»:1:31:
+!             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
+!              |                               ^
+! 
+!        … in an operand of '+'
+!          at «string»:1:49:
+!             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
+!              |                                                 ^
+! 
+!        … while evaluating the attribute 'b'
+!          at «string»:1:49:
+!             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
+!              |                                                 ^
+! 
+!        … from call site
+!          at «string»:1:49:
+!             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
+!              |                                                 ^
+! 
+!        … while calling anonymous lambda
+!          at «string»:1:31:
+!             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
+!              |                               ^
+! 
+!        error: infinite recursion encountered
+!        at «string»:1:62:
+!             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
+!              |                                                              ^
+= 1
+$ nix --eval --strict -E 'let l = map (x: builtins.trace l 1) [ 1 ]; in l'
+> [ 1 ]
+! trace: [ «thunk» ]
+= 0
 $ nix --foo
 ! error: unrecognised flag '--foo'
 ! Try 'nix-instantiate --help' for more information.
@@ -1542,6 +1801,57 @@ $ nix --eval -E 'builtins ? getFlake' --experimental-features 'flakes nope'
 $ nix --eval -E 'builtins ? fetchTree' --experimental-features flakes
 > true
 = 0
+$ nix --eval --strict -E 'builtins.parseFlakeRef "git+https://a.b/c?dir=d"'
+> { dir = "d"; type = "git"; url = "https://a.b/c"; }
+= 0
+$ nix --eval --strict -E 'builtins.parseFlakeRef "github:a/b"'
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "github:a/b"
+!              | ^
+! 
+!        error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it
+= 1
+$ nix --eval --strict -E 'builtins.parseFlakeRef "x:a"'
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "x:a"
+!              | ^
+! 
+!        error: input 'x:a' is unsupported
+= 1
+$ nix --eval --strict -E 'builtins.flakeRefToString { }'
+! error:
+!        … while calling the 'flakeRefToString' builtin
+!          at «string»:1:1:
+!             1| builtins.flakeRefToString { }
+!              | ^
+! 
+!        error: 'type' attribute to specify input scheme is required but not provided
+= 1
+$ nix --eval --strict -E 'builtins.flakeRefToString { type = "path"; path = "/a"; }'
+! error:
+!        … while calling the 'flakeRefToString' builtin
+!          at «string»:1:1:
+!             1| builtins.flakeRefToString { type = "path"; path = "/a"; }
+!              | ^
+! 
+!        error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it
+= 1
+$ nix --eval --strict -E 'builtins.tryEval (builtins.getFlake (throw "x"))'
+> { success = false; value = false; }
+= 0
+$ nix --eval --extra-experimental-features fetch-tree -E 'builtins.fetchTree "github:a/b"'
+! error:
+!        … while calling the 'fetchTree' builtin
+!          at «string»:1:1:
+!             1| builtins.fetchTree "github:a/b"
+!              | ^
+! 
+!        error: passing a string argument to 'fetchTree' requires the 'flakes' experimental feature
+= 1
 $ nix --eval -E '1 |> (x: x)'
 ! error: experimental Nix feature 'pipe-operators' is disabled; add '--extra-experimental-features pipe-operators' to enable it
 !        at «string»:1:3:

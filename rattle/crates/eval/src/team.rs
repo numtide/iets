@@ -32,7 +32,7 @@ pub struct Par {
     pub(crate) stopped: bool,
     needs_order: bool,
     is_second: bool,
-    /// The first pass did not come to the texts of what runs now.
+    /// The first pass did not come to the texts of what runs now, or not to all those before them.
     has_new_texts: bool,
     caught: u32,
     failed: Vec<Failure>,
@@ -363,12 +363,13 @@ impl Vm {
         if self.par.stopped || !self.can_speak() {
             return false;
         }
-        self.par.unordered == 0 || self.need_order().is_ok()
+        self.par.unordered == 0 && !self.par.has_new_texts || self.need_order().is_ok()
     }
 
-    /// Runs something that only the last pass does. If it writes a text, the program starts again with one thread.
+    /// Runs something, perhaps for the first time in the last pass. If it writes a new text, the program starts again with one thread.
     pub(crate) fn with_new_texts<T>(&mut self, are_new: bool, run: impl FnOnce(&mut Vm) -> T) -> T {
-        let before = std::mem::replace(&mut self.par.has_new_texts, are_new);
+        let before = self.par.has_new_texts;
+        self.par.has_new_texts |= are_new;
         let result = run(self);
         self.par.has_new_texts = before;
         result

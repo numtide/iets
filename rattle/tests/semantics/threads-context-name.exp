@@ -1,0 +1,4 @@
+exit 1
+out: 
+trace: text
+last error: attribute 'name' missing

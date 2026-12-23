@@ -81,14 +81,17 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
 - **`vm.may_print()`** is the only door for a text to stderr. It is false for a helper, in the second pass, and in a walk whose
   order is not known. `vm.warn` and `vm.tell` ask it.
 - `vm.need_main()?` comes before a read of the network, of a flake or of Git, and before code that warns without a `Vm`.
-- `vm.unordered(count, |vm| ..)` is for a walk through a set in any order. An error or a text in it needs the order of Nix.
+- `vm.see_in_order(set, |vm, name, cell| ..)` goes through a set in the order of Nix. With several threads the order is not
+  known, so an error or a text in it needs a new start. `vm.unordered(count, |vm| ..)` is the part that does this. `count` is
+  the number of ways to end: a name that only one of two sets has is one, too.
 - `vm.need_order()?` is for something that only a sequential evaluation does right: the program starts again with one thread.
   It costs the time of the whole evaluation, so use it only if the result can be wrong. `vm.knows_order()` tells whether it is
   needed. `NIXEVAL_STARTS=FILE` shows each new start, and `quick.sh` fails if a workload has one.
 - A builtin that is about to force many cells calls `vm.offer_items(list, How::Value)` or `vm.offer_slots(set, how)` first. One
   that calls a function for each item uses `vm.calls(f, list)` and `vm.do_call(&calls, i)`. Offer only what Nix surely forces
   if nothing fails.
-- A helper that goes into a value asks `is_new_walk` first. A value can contain itself, as each derivation does.
+- A helper that goes into a value asks `is_new_walk` first. A value can contain itself, as each derivation does. A look at a
+  value without a force needs a limit, also through `outPath`.
 - A helper makes no list with more than 4 million items from a number (`vm.may_make_items`). If a helper finds no room at all,
   it sleeps until the end, and the main thread takes the thunks that it needs.
 
@@ -101,7 +104,8 @@ other values stay. So a text about a cell without a value can be wrong in the se
 
 Only the second pass makes traces (`needs_details`). Two things need care there:
 
-- Code that Nix runs only for a trace can print. It runs in `vm.with_new_texts`, and a text there needs a new start.
+- Code that Nix runs only for a trace can print. It runs in `vm.with_new_texts`, and a text there needs a new start. The text
+  of an `addErrorContext` is such code already in the first pass: this pass left out the names before it.
 - A `tryEval` can have caught the error of the same thunk in the first pass, and Nix shows the traces of both times. So each
   thread calls `note_caught` for such a thunk.
 
@@ -182,7 +186,7 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
     ./workloads.sh BIN                                        the four workloads and their instructions
     ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 5 minutes
-    ../../tests/semantics/run.sh check BIN                    258 cases from Nix
+    ../../tests/semantics/run.sh check BIN                    261 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
 hello 300 M, minimal 3022 M, server 3913 M, plasma 6550 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are

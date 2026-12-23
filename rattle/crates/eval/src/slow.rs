@@ -636,18 +636,26 @@ impl Vm {
 
     /// Adds the text of `addErrorContext` to the error.
     fn add_context(&mut self, text: Word) {
+        // The first pass leaves out the texts of the names before this context. See `needs_details`.
+        let is_caught = self.is_caught();
+        let are_new = par::is_on() && !is_caught;
         let waiting = self.error.set_aside();
         let (mut bytes, mut contexts) = (Vec::new(), Union::default());
         let how = crate::ops::Coerce { more: false, copy: false, canon: true };
         // Nix goes on after an error in a file that this text imports. A helper finds the error too late for that: then the
         // evaluation starts again and checks each file at its import.
-        let (note, at) = match self.coerce(text, how, &mut bytes, &mut contexts) {
+        let result = self.with_new_texts(are_new, |vm| vm.coerce(text, how, &mut bytes, &mut contexts));
+        let (note, at) = match result {
             Ok(()) => (Msg::from(bytes), Place::Unknown),
             Err(Failed) => {
                 let at = self.place_of_error().map_or(Place::Unknown, Place::Source);
                 (Msg::new(BAD_CONTEXT).bytes(self.error.current.msg.as_bytes()), at)
             }
         };
+        if is_caught && result.is_err() {
+            // No second pass makes the details of this error.
+            let _ = self.need_order();
+        }
         self.error.resume(waiting);
         self.add_note(note, at);
     }

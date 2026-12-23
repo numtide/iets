@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """threads.py SEED COUNT BIN    random programs with one thread and with several: the same result, texts and traces?
 
-FUZZ is the program `fuzz` (default: ../../target/debug/fuzz). WORKERS=8 threads, and each cell with work goes to a helper.
-Nix does not run here: `run.sh hunt` compares one thread with Nix. The exit code is not 0 if there is a difference.
+The programs come from `dense.py`. FUZZ=PROGRAM takes those of `fuzz` (../../target/debug/fuzz), which has right types.
+WORKERS=8 threads, and each cell with work goes to a helper. Nix does not run here: `run.sh hunt` compares one thread with
+Nix. The exit code is not 0 if there is a difference.
 """
 import collections
 import concurrent.futures
@@ -11,8 +12,10 @@ import pathlib
 import subprocess
 import sys
 
+import dense
+
 HERE = pathlib.Path(__file__).resolve().parent
-FUZZ = os.environ.get("FUZZ", str(HERE / "../../target/debug/fuzz"))
+FUZZ = os.environ.get("FUZZ")
 FORMATS = {"s": ["--strict"], "l": [], "j": ["--strict", "--json"], "x": ["--strict", "--xml"]}
 ONE = {
     "PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NIX_REMOTE": "dummy://", "NIX_STATE_DIR": "/var/empty",
@@ -31,9 +34,16 @@ def run(binary, environment, flags, text):
     return result.returncode, result.stdout, result.stderr
 
 
-def compare(seed, number, binary):
+def program_of(seed, number):
+    if not FUZZ:
+        flags, text = dense.program(seed, number)
+        return flags, text.encode()
     program = subprocess.run([FUZZ, "show", seed, str(number), "1"], capture_output=True, check=True).stdout
-    flags, text = FORMATS[chr(program[0])], program[1:]
+    return FORMATS[chr(program[0])], program[1:]
+
+
+def compare(seed, number, binary):
+    flags, text = program_of(seed, number)
     return number, run(binary, ONE, flags, text), run(binary, MANY, flags, text)
 
 
@@ -47,7 +57,7 @@ def main():
             state = "same" if one == many else "exit" if one[0] != many[0] else "value" if one[1] != many[1] else "stderr"
             states[state] += 1
             if state != "same":
-                print(f"{state}: fuzz show {seed} {number} 1", flush=True)
+                print(f"{state}: {'fuzz show' if FUZZ else 'dense.py'} {seed} {number}", flush=True)
     print(f"{count} programs:", ", ".join(f"{state} {n}" for state, n in states.items()))
     sys.exit(states["same"] != count)
 

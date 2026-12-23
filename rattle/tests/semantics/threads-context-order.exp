@@ -1,0 +1,9 @@
+exit 1
+out: 
+trace: name of the text
+trace: name of the text
+trace: first name
+trace: first name
+trace: second name
+trace: text
+last error: attribute 'a' missing

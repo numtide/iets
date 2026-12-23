@@ -106,7 +106,8 @@ impl Vm {
             return true;
         }
         match self.get(value, sym::OUT_PATH) {
-            Some(path) => self.has_work(path, how, level + 1),
+            // It can be the set itself.
+            Some(path) => level > 1 || self.has_work(path, how, level + 1),
             None => how == How::Json,
         }
     }

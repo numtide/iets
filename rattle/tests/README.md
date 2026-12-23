@@ -9,7 +9,7 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
 
 | Script | What it compares |
 |---|---|
-| `semantics/run.sh check BIN [NAME..]` | 258 small programs: values, traces, the last error |
+| `semantics/run.sh check BIN [NAME..]` | 261 small programs: values, traces, the last error |
 | `recorded.sh BIN` | 1,415 expressions about the builtins: values, texts, traces |
 | `lang.sh BIN nix` | the language tests of Nix 2.36.0, with positions and traces |
 | `lang.sh BIN iets` | the language tests of iets; Nix runs beside BIN |
@@ -43,8 +43,9 @@ and `bench.sh` has one core, so also one thread. These variables change the thre
 - `NIXEVAL_STARTS=FILE`: a line for each second pass and each new start, with its reason.
 
 Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `quick.sh BIN` must be good with 1, 4, 8 and 16
-threads, several times, `sanitize.sh thread` may show no race, and `fuzz/threads.py 1 40000 BIN` no difference. `quick.sh` writes `NAME.starts`, and it fails if a workload or a
-name of nixpkgs needs a new start: that is a loss of all the time before it.
+threads, several times, `sanitize.sh thread` may show no race, and `fuzz/threads.py 1 100000 BIN` no difference. `quick.sh`
+writes `NAME.starts`, and it fails if a workload or a name of nixpkgs needs a new start: that is a loss of all the time
+before it.
 
 `random-programs.py` needs Python: `nix shell nixpkgs#python3 -c tests/random-programs.py 1 5000 BIN:all`. With `:all`, only
 `place` is a normal difference. Without it, a program with two errors can show another one of them (DESIGN.md, section 12).

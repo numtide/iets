@@ -73,6 +73,17 @@ const CA: &str = "ca-derivations dynamic-derivations";
 /// nix-daemon, which builds, and of nix-grpc-daemon, which offers the
 /// scheduler the system features they bring.
 fn start_with(proxy: Proxy, cache: Option<&str>, features: &str) -> Option<Grpc> {
+    start_farm(proxy, cache, features, &[])
+}
+
+/// `builder`: more options of the builder's nix-daemon, which nix-grpc-daemon
+/// does not read.
+fn start_farm(
+    proxy: Proxy,
+    cache: Option<&str>,
+    features: &str,
+    builder: &[(&str, &str)],
+) -> Option<Grpc> {
     let Ok(bin) = env::var("IETS_TEST_NIX_GRPC_DAEMON") else {
         eprintln!("skipped: IETS_TEST_NIX_GRPC_DAEMON unset");
         return None;
@@ -88,6 +99,7 @@ fn start_with(proxy: Proxy, cache: Option<&str>, features: &str) -> Option<Grpc>
         opts.push(("extra-experimental-features", features));
         config.push_str(&format!("extra-experimental-features = {features}\n"));
     }
+    opts.extend_from_slice(builder);
     let b = s.builder("b", &opts);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -453,7 +465,8 @@ in
 }
 
 /// `a` and `b` float, and `b` reads `a`. `c` reads `b`, so its
-/// input-addressed output has no path until `b` is built.
+/// input-addressed output has no path until `b` is built. So for `held` and
+/// `a`, and only the builder's nix-daemon has the feature `held` requires.
 const CA_NIX: &str = r#"
 let
   drv = name: script: extra: derivation ({
@@ -467,6 +480,7 @@ in rec {
   a = drv "ca-a" "echo a-@NONCE@ > $out" ca;
   b = drv "ca-b" "read -r x < ${a}; echo b-$x > $out" ca;
   c = drv "ca-c" "read -r x < ${b}; echo c-$x > $out" { };
+  held = drv "ca-held" "read -r x < ${a}; echo held-$x > $out" { requiredSystemFeatures = [ "only-the-builder" ]; };
 }
 "#;
 
@@ -531,11 +545,36 @@ fn a_chain_above_a_floating_derivation_builds_on_the_farm() {
     let log = g.log();
     assert_eq!(log.matches("event=assigned ").count(), 3, "{log}");
 
-    // No path to ask the farm for: each derivation goes to a worker again,
-    // which answers with the outputs that it holds.
+    // No path to ask the farm for `a` and `b`: each goes to a worker again,
+    // which answers with the outputs that it holds. `c` then has a path.
     let o = g.build(&["ca.nix", "-A", "c"]);
     assert!(o.status.success(), "{}\n{}", stderr(&o), g.log());
     assert_eq!(stdout(&o), out);
+    let log = g.log();
+    assert_eq!(log.matches("event=assigned ").count(), 5, "{log}");
+}
+
+/// The farm holds the output of `held`, and no worker can build it: the
+/// scheduler would wait for one.
+#[test]
+fn an_output_the_farm_holds_needs_no_worker_once_it_has_a_path() {
+    let builder = [("extra-system-features", "only-the-builder")];
+    let Some(g) = start_farm(Proxy::Local, None, CA, &builder) else {
+        return;
+    };
+    g.s.write("ca.nix", CA_NIX);
+    let out = nix_out_path(&g, "ca.nix", "held");
+
+    let url = format!("{}&restart-grace=5", g.url);
+    let o = (g.s.iets())
+        .args(["build", "--builder", &url, "--no-tracing-cache"])
+        .args(["ca.nix", "-A", "held"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}\n{}", stderr(&o), g.log());
+    assert_eq!(stdout(&o), out);
+    let log = g.log();
+    assert_eq!(log.matches("event=assigned ").count(), 1, "{log}");
 }
 
 /// `made` is a dynamic derivation: the builder of `producer` adds `dyn-a`
@@ -590,12 +629,24 @@ let
     '' ];
   };
   made = builtins.outputOf producer.outPath "out";
-in {
-  c = derivation {
-    name = "dyn-c";
+  reads = name: input: derivation {
+    inherit name;
     system = "@SYSTEM@";
     builder = "@SHELL@";
-    args = [ "-c" "read -r x < ${made}; echo c-$x > $out" ];
+    args = [ "-c" "read -r x < ${input}; echo c-$x > $out" ];
+  };
+in {
+  c = reads "dyn-c" made;
+  # `dyn-e` has no such output
+  lost = reads "dyn-lost" (builtins.outputOf producer.outPath "lost");
+  solo = derivation {
+    name = "dyn-solo";
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    __contentAddressed = true;
+    outputHashMode = "recursive";
+    outputHashAlgo = "sha256";
+    args = [ "-c" "echo solo-@NONCE@ > $out" ];
   };
 }
 "#;
@@ -616,6 +667,46 @@ fn a_dynamic_derivation_builds_on_the_farm() {
     // the producer, `dyn-a`, `dyn-e` and `c`
     assert_eq!(log.matches("event=assigned ").count(), 4, "{log}");
     assert_eq!(out, nix_out_path(&g, "dynamic.nix", "c"));
+}
+
+/// `lost` reads an output that the dynamic derivation does not have. That
+/// fails `lost` alone: `c`, which reads another output of the same one, and
+/// `solo` are built.
+#[test]
+fn a_missing_output_of_a_dynamic_derivation_fails_only_what_reads_it() {
+    let Some(g) = start_with(Proxy::Local, None, CA) else {
+        return;
+    };
+    let nix = e2e::resolved("nix");
+    let text = DYNAMIC_NIX.replace("@NIX@", nix.parent().unwrap().to_str().unwrap());
+    let file = g.s.write("dynamic.nix", &text);
+    let roots = format!("with import {}; [ c lost solo ]", file.display());
+    let o = g.build(&["--json", "--impure", "-E", &roots]);
+    let err = stderr(&o);
+    assert!(!o.status.success(), "{err}\n{}", g.log());
+    let j: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {err}"));
+    let outcomes = j["outcomes"].as_array().unwrap();
+    let built = |name: &str| {
+        let of = |o: &&Value| {
+            o["drv"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("-{name}.drv"))
+        };
+        let o = outcomes
+            .iter()
+            .find(of)
+            .unwrap_or_else(|| panic!("{name}: {j}"));
+        (
+            o["success"] == true,
+            o["reason"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    assert_eq!(outcomes.len(), 3, "{j}");
+    assert!(built("dyn-c").0, "{j}");
+    assert!(built("dyn-solo").0, "{j}");
+    let (ok, reason) = built("dyn-lost");
+    assert!(!ok && reason.contains("has no output 'lost'"), "{j}");
 }
 
 /// A failed build gives no output path, so what reads it is not built: in

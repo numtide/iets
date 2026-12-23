@@ -153,6 +153,18 @@ fn query(
     t: &mut Timings,
 ) -> Result<HashSet<String>> {
     t.calls += 1;
+    query_valid(c, names, substitute)
+}
+
+/// Whether the store holds every one of `paths`. `substitute`: it may first
+/// fetch the ones it lacks.
+pub fn holds(c: &Client, paths: &[StorePath], substitute: bool) -> Result<bool> {
+    let names: Vec<_> = paths.iter().map(|p| p.base_name().to_string()).collect();
+    let valid = query_valid(c, &names, substitute)?;
+    Ok(names.iter().all(|name| valid.contains(name)))
+}
+
+fn query_valid(c: &Client, names: &[String], substitute: bool) -> Result<HashSet<String>> {
     let req = proto::QueryValidPathsRequest {
         paths: names.to_vec(),
         substitute,

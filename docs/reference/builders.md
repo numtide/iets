@@ -283,6 +283,11 @@ does (`getRequiredSystemFeatures`).
   through the upload of step 3. Before that upload, iets asks the worker
   to substitute the inputs that another worker built (`QueryValidPaths`
   with `substitute`).
+- A resolved derivation can name its outputs. iets then asks the farm for
+  the ones that the batch reads (`QueryValidPaths`, with `substitute` when
+  the derivation allows substitutes). If the farm holds them, iets sends
+  no `Want`: the scheduler would wait for a worker with the features of
+  the derivation.
 - Two derivations that resolve to the same `.drv` cost one build.
 - A derivation with paths for all its inputs and outputs is not resolved.
   It goes to the farm as it is.
@@ -292,7 +297,9 @@ A dynamic derivation is the output of another derivation, its producer
 `.drv` files that the producer made from the farm (`QueryPathInfos`,
 `FetchNars`), checks their outputs as in step 4 and builds what is
 missing. A derivation that reads a dynamic derivation waits until all
-other builds of the batch that are not behind it are done. A producer that
+other builds of the batch that are not behind it are done. A derivation
+that reads an output that the dynamic derivation does not have fails, and
+the other derivations of the batch are built. A producer that
 sends its results to the store by itself declares the system feature
 `builder-rpc-v0`. iets passes that feature to the scheduler as any other
 feature.

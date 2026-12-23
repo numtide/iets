@@ -187,41 +187,61 @@ fn plan_builds(
 }
 
 /// Loads the derivations that finished builds produced, which only the farm
-/// holds, and plans what the jobs of `todo` read of them. Returns how many
-/// jobs that added.
+/// holds, and plans what the jobs of `todo` read of them. A job that reads an
+/// output such a derivation does not have fails, and no other job with it.
+/// Returns how many jobs that added.
+#[allow(clippy::too_many_arguments)]
 fn plan_dynamic(
     c: &mut Client,
     t: &mut Timings,
     drvs: &mut BTreeMap<StorePath, Derivation>,
     realised: &Mutex<Realised>,
     todo: &mut BTreeSet<StorePath>,
-    done: &HashSet<StorePath>,
+    verdicts: &mut Verdicts,
     planned: &mut HashSet<(StorePath, Vec<String>)>,
+    on_event: &mut dyn FnMut(Event),
 ) -> Result<usize> {
     let mut added = 0;
     loop {
-        let ready: Vec<(StorePath, Vec<String>)> = {
+        let ready: Vec<(StorePath, (StorePath, Vec<String>))> = {
             let realised = realised.lock().unwrap();
             (todo.iter())
-                .flat_map(|p| dynamic_inputs(&drvs[p], &|d, o| output_of(drvs, &realised, d, o)))
-                .filter(|d| !todo.contains(&d.producer))
-                .filter_map(|d| Some((d.produced?, d.wanted)))
-                .filter(|want| !planned.contains(want))
+                .flat_map(|p| {
+                    dynamic_inputs(&drvs[p], &|d, o| output_of(drvs, &realised, d, o))
+                        .into_iter()
+                        .map(move |d| (p, d))
+                })
+                .filter(|(_, d)| !todo.contains(&d.producer))
+                .filter_map(|(p, d)| Some((p.clone(), (d.produced?, d.wanted))))
+                .filter(|(_, want)| !planned.contains(want))
                 .collect()
         };
         if ready.is_empty() {
             return Ok(added);
         }
-        for want in ready {
+        for (reader, want) in ready {
+            if !todo.contains(&reader) {
+                continue;
+            }
+            let (produced, wanted) = &want;
+            if !drvs.contains_key(produced) {
+                let fetched = build::fetch_drvs(c, produced, &|p| drvs.contains_key(p), t)?;
+                drvs.extend(build::drv_table(&fetched)?);
+            }
+            let lacks = drvs
+                .get(produced)
+                .and_then(|drv| (wanted.iter()).find(|name| !drv.outputs.contains_key(*name)));
+            if let Some(name) = lacks {
+                let e = Error::Plan(format!("'{produced}' has no output '{name}'"));
+                todo.remove(&reader);
+                verdicts.set(reader, Some(&misc_failure(&e)), on_event);
+                continue;
+            }
             if !planned.insert(want.clone()) {
                 continue;
             }
-            if !drvs.contains_key(&want.0) {
-                let fetched = build::fetch_drvs(c, &want.0, &|p| drvs.contains_key(p), t)?;
-                drvs.extend(build::drv_table(&fetched)?);
-            }
             for path in plan_builds(c, t, drvs, &[want])? {
-                if !done.contains(&path) && todo.insert(path) {
+                if !verdicts.done.contains(&path) && todo.insert(path) {
                     added += 1;
                 }
             }
@@ -328,6 +348,54 @@ fn record(
     Ok(())
 }
 
+/// The outputs that the batch reads of each derivation: the ones a root is
+/// asked for (none named: all of them), and the ones a derivation to build
+/// reads of an input.
+fn outputs_read<'a>(
+    drvs: &'a BTreeMap<StorePath, Derivation>,
+    roots: impl Iterator<Item = &'a (StorePath, Vec<String>)>,
+    readers: impl Iterator<Item = &'a StorePath>,
+) -> HashMap<&'a StorePath, BTreeSet<&'a str>> {
+    let mut read: HashMap<&StorePath, BTreeSet<&str>> = HashMap::new();
+    for (path, outputs) in roots {
+        let names = read.entry(path).or_default();
+        match (outputs.as_slice(), drvs.get(path)) {
+            ([], Some(drv)) => names.extend(drv.outputs.keys().map(String::as_str)),
+            _ => names.extend(outputs.iter().map(String::as_str)),
+        }
+    }
+    for reader in readers {
+        for (input, node) in &drvs[reader].input_drvs {
+            let names = node.outputs.iter().chain(node.children.keys());
+            (read.entry(input).or_default()).extend(names.map(String::as_str));
+        }
+    }
+    read
+}
+
+/// The paths of the outputs `names` of `drv`, when it names them all.
+fn known_paths(drv: &Derivation, names: Option<&BTreeSet<&str>>) -> Result<Option<Vec<StorePath>>> {
+    let mut paths = Vec::new();
+    for (name, output) in &drv.outputs {
+        if names.is_some_and(|names| !names.contains(name.as_str())) {
+            continue;
+        }
+        match output.path(&drv.name, name)? {
+            Some(path) => paths.push(path),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(paths).filter(|paths| !paths.is_empty()))
+}
+
+/// 2 = AlreadyValid.
+fn already_valid() -> BuildResult {
+    BuildResult {
+        status: 2,
+        ..BuildResult::default()
+    }
+}
+
 /// A `Want` and a `BuildDerivation` per derivation of the batch's closure, at
 /// most `max-builds` in flight, a derivation only once its inputs are done.
 /// Derivations whose outputs the store already reports valid are skipped. The
@@ -386,18 +454,22 @@ fn build_batch(
 
     while !todo.is_empty() {
         verdicts.block(drvs, realised, &mut todo, on_event);
+        let failed = verdicts.failed.len();
         let added = plan_dynamic(
             c,
             t,
             drvs,
             realised,
             &mut todo,
-            &verdicts.done,
+            &mut verdicts,
             &mut planned,
+            on_event,
         )?;
         if added > 0 {
             t.drvs += added;
             progress(&|n| n[1] += added as u64);
+        }
+        if added > 0 || verdicts.failed.len() > failed {
             verdicts.block(drvs, realised, &mut todo, on_event);
         }
 
@@ -462,6 +534,14 @@ fn build_batch(
                 )))
             })
             .collect::<Result<_>>()?;
+        let read = match ready.iter().all(Option::is_some) {
+            true => HashMap::new(),
+            false => outputs_read(
+                drvs,
+                roots.iter().chain(&planned),
+                todo.iter().chain(&verdicts.done),
+            ),
+        };
 
         let client: &Client = c;
         let run = |i: usize, tx: &Sender<Event>, act: &Activity| -> Result<BuildResult> {
@@ -480,6 +560,17 @@ fn build_batch(
                     let what = format!("resolved derivation: '{path}' -> '{to}'");
                     let f = vec![path.to_string().into(), to.into()];
                     let act = Activity::new(LVL_INFO, ACT_BUILD_WAITING, &what, f);
+                    // The plan could not ask for these outputs: they had no
+                    // path. The scheduler would wait for a worker with the
+                    // features of the derivation, even to say that they exist.
+                    if let Some(outputs) = known_paths(&resolved.drv, read.get(path))? {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        if build::holds(client, &outputs, resolved.drv.allow_substitutes())? {
+                            let res = already_valid();
+                            record(realised, path, &drvs[path], &resolved.drv, &res)?;
+                            return Ok(res);
+                        }
+                    }
                     (&resolved, Some(act))
                 }
             };
@@ -1252,5 +1343,27 @@ mod tests {
         assert_eq!(top.reason, format!("status 10: dependency '{root}' failed"));
         // `maker` and `root` are dependencies: their verdicts go to the renderer
         assert_eq!(events.len(), 2);
+    }
+
+    /// The root is asked for all its outputs, and reads `out` of `dep`.
+    #[test]
+    fn a_job_is_asked_for_the_outputs_that_the_batch_reads() {
+        let drvs: BTreeMap<StorePath, Derivation> = [
+            drv("root", &["out", "doc"], &[("dep", &["out"])]),
+            drv("dep", &["out", "dev"], &[]),
+        ]
+        .into();
+        let (root, dep) = (sp("root.drv"), sp("dep.drv"));
+        let roots = [(root.clone(), vec![])];
+        let read = outputs_read(&drvs, roots.iter(), [&root].into_iter());
+        let asked = |path: &StorePath| -> Vec<String> {
+            let paths = known_paths(&drvs[path], read.get(path)).unwrap().unwrap();
+            paths.iter().map(|p| p.name().to_string()).collect()
+        };
+        assert_eq!(asked(&root), ["root-doc", "root-out"]);
+        assert_eq!(asked(&dep), ["dep-out"]);
+
+        let (_, pathless) = floating("pathless", &[]);
+        assert!(known_paths(&pathless, None).unwrap().is_none());
     }
 }

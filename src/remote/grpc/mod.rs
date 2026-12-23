@@ -163,7 +163,7 @@ impl Client {
     /// One unary call with the store's fixed headers and the `UNAVAILABLE`
     /// retry loop of `GrpcStore::retrying`: the first call waits
     /// `connect-timeout` for the service, later ones get `RESTART_GRACE`.
-    pub fn call<T, F, Fut>(&mut self, what: &str, mut attempt: F) -> Result<T>
+    pub fn call<T, F, Fut>(&self, what: &str, mut attempt: F) -> Result<T>
     where
         F: FnMut(NixRemoteClient<Channel>, Headers) -> Fut,
         Fut: Future<Output = result::Result<tonic::Response<T>, tonic::Status>>,

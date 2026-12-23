@@ -28,7 +28,7 @@ let
     CARGO_PROFILE = "dev";
   };
   withDev = dev // {
-    cargoArtifacts = craneLib.buildDepsOnly (dev // { cargoCheckExtraArgs = "--all-targets"; });
+    cargoArtifacts = craneLib.buildDepsOnly (dev // { cargoCheckExtraArgs = "--workspace --all-targets"; });
     doInstallCargoArtifacts = false;
   };
 in
@@ -47,7 +47,7 @@ in
       ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
       # no e2e test may skip for want of nix-daemon
       IETS_TEST_E2E = "1";
-      cargoNextestExtraArgs = "--no-fail-fast";
+      cargoNextestExtraArgs = "--workspace --no-fail-fast";
       # cargo would create /homeless-shelter, and then that daemon refuses to
       # build without a sandbox
       postUnpack = "export HOME=$(mktemp -d)";
@@ -61,7 +61,7 @@ in
   stats2 = craneLib.cargoNextest (
     withDev
     // {
-      cargoNextestExtraArgs = "--features stats2 --lib runtime::value::tests";
+      cargoNextestExtraArgs = "-p iets-core --features stats2 --lib runtime::value::tests";
     }
   );
   # every nixpkgs drv against nix-eval-jobs (tests/nixpkgs_eval.rs), with
@@ -100,10 +100,10 @@ in
       }
     );
   # nextest runs no doctests
-  doctest = craneLib.cargoDocTest withDev;
-  doc = craneLib.cargoDoc (withDev // { RUSTDOCFLAGS = "-D warnings"; });
+  doctest = craneLib.cargoDocTest (withDev // { cargoTestExtraArgs = "--workspace"; });
+  doc = craneLib.cargoDoc (withDev // { RUSTDOCFLAGS = "-D warnings"; cargoDocExtraArgs = "--workspace --no-deps"; });
   clippy = craneLib.cargoClippy (
-    withDev // { cargoClippyExtraArgs = "--all-targets -- -D warnings"; }
+    withDev // { cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings"; }
   );
   # the library facade: every example links the library only (docs/reference/library.md)
   examples = craneLib.mkCargoDerivation (
@@ -122,7 +122,7 @@ in
   # VERSION is what the release effect publishes; cargo cannot read it
   version =
     let
-      cargo = (lib.importTOML ../Cargo.toml).package.version;
+      cargo = (lib.importTOML ../Cargo.toml).workspace.package.version;
     in
     runCommand "iets-version" { } (
       if cargo == commonArgs.version then

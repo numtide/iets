@@ -701,6 +701,23 @@ dependencies = [
 name = "iets"
 version = "0.4.1"
 dependencies = [
+ "hegeltest",
+ "iets-core",
+ "iets-e2e",
+ "libc",
+ "libmimalloc-sys",
+ "mimalloc",
+ "ring",
+ "rstest",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "iets-core"
+version = "0.4.1"
+dependencies = [
  "base64 0.23.1",
  "blake3",
  "brotli-decompressor",
@@ -713,6 +730,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "iets-store",
+ "iets-syntax",
+ "iets-sys",
  "indexmap",
  "itoa",
  "libc",
@@ -721,7 +741,6 @@ dependencies = [
  "lzma-rust2",
  "md-5",
  "memchr",
- "mimalloc",
  "percent-encoding",
  "prost",
  "protox",
@@ -750,6 +769,64 @@ dependencies = [
  "webpki-roots",
  "windows-sys 0.101.0",
  "zstd",
+]
+
+[[package]]
+name = "iets-e2e"
+version = "0.0.0"
+dependencies = [
+ "iets-store",
+ "iets-sys",
+ "libc",
+ "rstest",
+ "rustix",
+ "serde_json",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
+name = "iets-store"
+version = "0.4.1"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "iets-sys",
+ "md-5",
+ "rstest",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tar",
+ "tempfile",
+ "zstd",
+]
+
+[[package]]
+name = "iets-syntax"
+version = "0.4.1"
+dependencies = [
+ "hashbrown 0.17.2",
+ "hegeltest",
+ "iets-sys",
+ "indexmap",
+ "memchr",
+ "rstest",
+ "serde_json",
+]
+
+[[package]]
+name = "iets-sys"
+version = "0.4.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "hegeltest",
+ "itoa",
+ "libc",
+ "rstest",
+ "rustix",
+ "tempfile",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

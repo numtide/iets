@@ -13,9 +13,8 @@ let
   bin = [
     ../Cargo.toml
     ../Cargo.lock
-    ../build.rs
-    ../proto
     ../src
+    ../crates
     ../docs/reference
   ];
 in

@@ -1,4 +1,4 @@
-mod hermetic;
+use iets_e2e::hermetic;
 
 use hermetic::{Iets, bin, ok, stderr};
 use rstest::rstest;

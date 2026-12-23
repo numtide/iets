@@ -64,7 +64,7 @@ impl Vm {
             }
             draft.needs_rpc
         } else {
-            let values = self.from_json(&draft.options);
+            let values = self.from_any_json(&draft.options);
             let mut reader = Reader { vm: self, values, inputs };
             reader.check()?;
             reader.has_system_feature(BUILDER_RPC)

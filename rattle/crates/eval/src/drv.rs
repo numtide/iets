@@ -139,7 +139,7 @@ impl Key {
 impl Vm {
     /// `attrs` is a value.
     pub fn derivation_strict(&mut self, attrs: Word) -> Word {
-        self.make_derivation(attrs).unwrap_or(ERR)
+        self.nested(|vm| vm.make_derivation(attrs)).unwrap_or(ERR)
     }
 
     fn make_derivation(&mut self, attrs: Word) -> Result<Word, Failed> {
@@ -231,8 +231,8 @@ impl Vm {
             }
             draft.args.push(b'"');
             let start = draft.args.len();
-            let read = self.coerce(self.heap.item(args, i), Coerce::ENV, &mut draft.args, &mut draft.context);
-            self.explain(read, "while evaluating an element of the argument list")?;
+            let why = "while evaluating an element of the argument list";
+            self.coerce_for(self.heap.item(args, i), Coerce::ENV, why, &mut draft.args, &mut draft.context)?;
             escape_from(&mut draft.args, start);
             draft.args.push(b'"');
         }
@@ -275,7 +275,7 @@ impl Vm {
             "setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. \
              Set '__structuredAttrs = true' instead.",
         );
-        let read = self.from_json(&draft.env[start..]);
+        let read = self.from_any_json(&draft.env[start..]);
         if read == ERR || !self.is_set(read) {
             let why = match read {
                 ERR => std::mem::take(&mut self.error.current.msg),

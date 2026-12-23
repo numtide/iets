@@ -227,9 +227,11 @@ impl<'c> Evaluation<'c> {
                 out.push(b'\n');
             }
             Format::Raw => {
-                let result = self.vm.coerce(value, Coerce::COPY, out, &mut context);
-                let output = if self.command.is_eval { "eval command" } else { "nix-instantiate" };
-                self.vm.explain(result, &format!("while generating the {output} output"))?;
+                let what = match self.command.is_eval {
+                    true => "while generating the eval command output",
+                    false => "while generating the nix-instantiate output",
+                };
+                self.vm.coerce_for(value, Coerce::COPY, what, out, &mut context)?;
             }
             Format::Xml => self.vm.print_xml(value, Xml { strict, location }, out, &mut context)?,
         }

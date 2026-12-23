@@ -61,6 +61,8 @@ struct Reader<'t> {
     unescaped: Vec<u8>,
     has_escape: bool,
     problem: String,
+    /// Whether all numbers and strings must be possible in Nix.
+    is_for_nix: bool,
 }
 
 impl Reader<'_> {
@@ -357,8 +359,17 @@ impl Values {
 impl Vm {
     /// `builtins.fromJSON`
     pub fn from_json(&mut self, text: &[u8]) -> Word {
-        let mut reader =
-            Reader { text, at: 0, start: 0, unescaped: Vec::new(), has_escape: false, problem: String::new() };
+        self.json_value(text, true)
+    }
+
+    /// The value of any JSON text. Numbers and strings that Nix cannot have are wrong in it.
+    pub(crate) fn from_any_json(&mut self, text: &[u8]) -> Word {
+        self.json_value(text, false)
+    }
+
+    fn json_value(&mut self, text: &[u8], is_for_nix: bool) -> Word {
+        let (unescaped, problem) = (Vec::new(), String::new());
+        let mut reader = Reader { text, at: 0, start: 0, unescaped, has_escape: false, problem, is_for_nix };
         self.read_json(&mut reader).unwrap_or(ERR)
     }
 
@@ -402,10 +413,11 @@ impl Vm {
             }
             Token::Constant(value) => value,
             Token::Text => {
-                self.check_no_nul(reader.string())?;
+                self.check_json_text(reader)?;
                 self.heap.string(reader.string(), 0)
             }
             Token::Int(i) => self.heap.int(i),
+            Token::Large(_) if !reader.is_for_nix => self.heap.int(0),
             Token::Large(i) => {
                 let msg = format!("unsigned json number {i} outside of Nix integer range");
                 return Err(self.failed(Class::Eval, msg));
@@ -468,7 +480,7 @@ impl Vm {
         if token != Token::Text {
             return Err(self.fail_json(reader.message(token, "object key", Token::Text.name())));
         }
-        self.check_no_nul(reader.string())?;
+        self.check_json_text(reader)?;
         values.entries.push((self.syms.intern(reader.string()), NULL));
         match reader.token() {
             Token::Colon => Ok(()),
@@ -481,6 +493,10 @@ impl Vm {
         self.fail(Class::Eval, msg);
         self.trace("while decoding a JSON string", None);
         Failed
+    }
+
+    fn check_json_text(&mut self, reader: &Reader) -> Result<(), Failed> {
+        if reader.is_for_nix { self.check_no_nul(reader.string()) } else { Ok(()) }
     }
 
     /// A string of Nix has no NUL.

@@ -52,7 +52,7 @@ impl Vm {
     }
 
     fn write_json_value(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
-        let v = self.forced(cell)?;
+        let v = self.forced(cell).inspect_err(|_| self.place_call_at(at))?;
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             to.string(text);
             *to.context = self.ctxs.join(*to.context, context);

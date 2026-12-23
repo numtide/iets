@@ -288,3 +288,9 @@ Programs that `tests/fuzz` found, or made smaller by hand.
 … from the definition of 'a'
 … from the definition of 'a'
 ! z
+> let a = { name = "a"; system = "x"; builder = "a"; __structuredAttrs = true; exportReferencesGraph = 1; }; in [ (derivation a).drvPath (derivation a).drvPath ]
+= [ "/nix/store/4p8lr4z5bqqb8ki3icnfwlkz75bwlf8f-a.drv" "/nix/store/4p8lr4z5bqqb8ki3icnfwlkz75bwlf8f-a.drv" ]
+~ warning: 'exportReferencesGraph' in structured attrs is not a JSON object, ignoring
+~ warning: 'exportReferencesGraph' in structured attrs is not a JSON object, ignoring
+> builtins.storePath (builtins.findFile [ ] "nix/fetchurl.nix")
+! path '<nix/fetchurl.nix>' is not in the Nix store

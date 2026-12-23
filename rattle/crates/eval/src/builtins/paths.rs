@@ -10,6 +10,7 @@ use crate::hash::{Algo, Digest};
 use crate::internal::{self, inner_path, path_in_tree, plain_path};
 use crate::ops::Coerce;
 use crate::parse::canonical_path;
+use crate::print::write_path;
 use crate::spath::{self, Method};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
@@ -351,6 +352,11 @@ fn store_path(vm: &mut Vm, a: Args) -> Answer {
     let dir = vm.options.store_dir.clone();
     if !spath::is_store_path(&dir, &path) {
         path = vm.resolved(&path, true)?;
+    }
+    if path.strip_prefix(&dir[..]).is_none_or(|rest| !rest.starts_with(b"/")) {
+        let mut shown = Vec::new();
+        write_path(&path, &mut shown);
+        return Err(vm.failed(Class::Eval, Msg::new("path '").bytes(&shown).text("' is not in the Nix store")));
     }
     let object = spath::object_of(&dir, &path).map_err(|error| vm.fail_name(error))?;
     let item = vm.syms.intern(object);

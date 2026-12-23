@@ -37,6 +37,8 @@ struct Reader<'v> {
     vm: &'v mut Vm,
     values: Word,
     inputs: &'v Inputs,
+    /// It gave a warning.
+    warns: bool,
 }
 
 type Checked = Result<(), Failed>;
@@ -57,16 +59,17 @@ impl Vm {
         }
     }
 
-    pub(super) fn check_options(&mut self, draft: &Draft, inputs: &Inputs) -> Checked {
+    pub(super) fn check_options(&mut self, draft: &mut Draft, inputs: &Inputs) -> Checked {
         let needs_rpc = if draft.options.is_empty() {
             if let Some(graph) = &draft.graph {
-                Reader { vm: self, values: EMPTY_SET, inputs }.graph_of_words(graph)?;
+                Reader { vm: self, values: EMPTY_SET, inputs, warns: false }.graph_of_words(graph)?;
             }
             draft.needs_rpc
         } else {
             let values = self.from_any_json(&draft.options);
-            let mut reader = Reader { vm: self, values, inputs };
+            let mut reader = Reader { vm: self, values, inputs, warns: false };
             reader.check()?;
+            draft.warns = reader.warns;
             reader.has_system_feature(BUILDER_RPC)
         };
         if needs_rpc {
@@ -87,7 +90,11 @@ impl Reader<'_> {
         })?;
         self.option("exportReferencesGraph", |reader, value| match reader.vm.json_type(value) {
             "object" => reader.each_value(value, |reader, _, paths| reader.graph_paths(paths)),
-            _ => Ok(()),
+            _ => {
+                reader.warns = true;
+                reader.vm.warn("'exportReferencesGraph' in structured attrs is not a JSON object, ignoring");
+                Ok(())
+            }
         })?;
         for (name, kind) in [
             ("__sandboxProfile", "string"),

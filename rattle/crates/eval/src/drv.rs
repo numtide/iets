@@ -74,6 +74,8 @@ struct Draft {
     submits_outputs: bool,
     /// It has the system feature for that. Structured attributes do not say it here.
     needs_rpc: bool,
+    /// An equal one must give the warning about its options again.
+    warns: bool,
 }
 
 impl Draft {
@@ -94,6 +96,7 @@ impl Draft {
             &mut self.impure,
             &mut self.submits_outputs,
             &mut self.needs_rpc,
+            &mut self.warns,
         ] {
             *flag = false;
         }
@@ -404,7 +407,7 @@ impl Vm {
         }
         let made = self.new_derivation(draft)?;
         // A second one must give the warning about its hash again.
-        if draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
+        if !draft.warns && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
             self.drvs.made.insert(key, made);
         }
         Ok(made)

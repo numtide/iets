@@ -92,7 +92,7 @@ const EXPERIMENTAL: [(&str, &str); 3] =
     [("fetchTree", "fetch-tree"), ("__fetchClosure", "fetch-closure"), ("__outputOf", "dynamic-derivations")];
 
 /// Functions that the evaluator gives to its own texts.
-const INTERNAL: [&str; 2] = ["fetchFinalTree", "unknownTreeAttribute"];
+const INTERNAL: [&str; 3] = ["fetchFinalTree", "unknownTreeAttribute", "countRevisions"];
 
 impl Vm {
     fn is_enabled(&self, builtin: &str) -> bool {

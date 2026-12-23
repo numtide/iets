@@ -2,6 +2,7 @@
 //!
 //! The root is a folder on the disk. An input is a store object that must be there already.
 
+mod commits;
 mod lock;
 mod reference;
 mod trees;
@@ -273,7 +274,7 @@ impl Vm {
         self.need_feature("flakes", "")?;
         let set = self.need_set(cell);
         let set = self.explain(set, "while evaluating the argument passed to builtins.flakeRefToString")?;
-        let attrs = match self.attrs_of(set)? {
+        let attrs = match self.attrs_of(set, false)? {
             Ok(attrs) => attrs,
             Err(name) => return Err(self.bad_flake_ref_attribute(set, &name)),
         };
@@ -292,7 +293,7 @@ impl Vm {
         }
         let msg =
             Msg::new("flake reference attribute sets may only contain integers, Booleans, and strings, but attribute ");
-        let msg = msg.text(name).text(" is ").bytes(&self.type_text(value));
+        let msg = msg.text(&format!("'{name}' is ")).bytes(&self.type_text(value));
         self.failed(Class::Eval, msg)
     }
 }

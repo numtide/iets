@@ -25,9 +25,10 @@ builtins! {
     "__addDrvOutputDependencies" 1 Value add_output_dependencies;
     "__fetchurl" 1 Value |vm: &mut Vm, a| vm.fetch_file(vm.arg(a, 0), Method::Flat);
     "fetchTarball" 1 Value |vm: &mut Vm, a| vm.fetch_file(vm.arg(a, 0), Method::Nar);
-    "fetchGit" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("fetchGit"));
+    "fetchGit" 1 Value |vm: &mut Vm, a| vm.fetch_git(vm.arg(a, 0));
     "fetchTree" 1 Value |vm: &mut Vm, a| vm.fetch_tree(vm.arg(a, 0));
     "unknownTreeAttribute" 1 Value |vm: &mut Vm, a| vm.unknown_tree_attribute(vm.arg(a, 0));
+    "countRevisions" 2 Cell |vm: &mut Vm, a| vm.count_revisions(vm.arg(a, 0), vm.arg(a, 1));
     "fetchFinalTree" 1 Value |vm: &mut Vm, a| vm.fetch_final_tree(vm.arg(a, 0));
     "fetchMercurial" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("fetchMercurial"));
     "__fetchClosure" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("builtins.fetchClosure"));

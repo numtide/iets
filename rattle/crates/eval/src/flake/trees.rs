@@ -55,7 +55,7 @@ fn find_object(path: &[u8]) -> Option<Vec<u8>> {
     places.find(|place| sys::lstat(place).is_ok())
 }
 
-fn shown(input: &Attrs) -> String {
+pub(super) fn shown(input: &Attrs) -> String {
     to_text(input.clone()).unwrap_or_default()
 }
 
@@ -63,11 +63,7 @@ fn shown(input: &Attrs) -> String {
 fn unknown_attributes(input: &Attrs) -> &'static [&'static str] {
     match text_attr(input, "type") {
         Some("tarball") => &["lastModified", "lastModifiedDate"],
-        Some("github" | "gitlab" | "sourcehut") => &["rev", "shortRev", "lastModified", "lastModifiedDate"],
-        Some("git") if input.get("shallow") == Some(&Attr::Flag(true)) => {
-            &["rev", "shortRev", "lastModified", "lastModifiedDate"]
-        }
-        Some("git") => &["rev", "shortRev", "lastModified", "lastModifiedDate", "revCount"],
+        Some("github" | "gitlab" | "sourcehut" | "git") => &["rev", "shortRev", "lastModified", "lastModifiedDate"],
         _ => &[],
     }
 }
@@ -78,19 +74,30 @@ impl Vm {
         let path = canonical_path(text_attr(reference, "path").unwrap_or("/").as_bytes());
         let is_source = spath::is_store_path(&self.options.store_dir, &path)
             && spath::name_part(&self.options.store_dir, &path) == b"source";
-        let mut buffer = Vec::new();
-        let tree = nar_hash(Algo::Sha256, &path, &mut buffer, &mut |_, _| Ok(true));
-        let tree = tree.map_err(|error| self.fail_nar(error))?;
-        self.check_nar_hash(reference, &tree.digest)?;
-
+        if let Err(error) = sys::lstat(&path) {
+            let reason = error.to_string();
+            let reason = reason.split(" (os error").next().unwrap_or_default();
+            let msg = Msg::new("opening file \"").bytes(&path).text("\": ").text(reason);
+            return Err(self.failed(Class::Io, msg));
+        }
         let mut input = reference.clone();
-        input.insert("narHash".into(), sri(&tree.digest));
-        let newest = if is_source { 0 } else { tree.newest.max(0) as u64 };
+        let (store_path, newest) = self.hashed_tree(path, &mut input)?;
+        let newest = if is_source { 0 } else { newest.max(0) as u64 };
         input.entry("lastModified".into()).or_insert(Attr::Int(newest));
-        let store_path =
-            if is_source { path.clone() } else { self.fixed_path(b"source", Method::Nar, &tree.digest, 0)? };
-        self.mount(&store_path, path);
         Ok((store_path, input))
+    }
+
+    /// The store path of a folder that is an input, and the time of its last change.
+    pub(super) fn hashed_tree(&mut self, folder: Vec<u8>, input: &mut Attrs) -> Result<(Vec<u8>, i64), Failed> {
+        let mut buffer = Vec::new();
+        let tree = nar_hash(Algo::Sha256, &folder, &mut buffer, &mut |_, _| Ok(true));
+        let tree = tree.map_err(|error| self.fail_nar(error))?;
+        self.check_nar_hash(input, &tree.digest)?;
+        input.insert("narHash".into(), sri(&tree.digest));
+        let name = text_attr(input, "name").unwrap_or("source");
+        let store_path = self.fixed_path(name.as_bytes(), Method::Nar, &tree.digest, 0)?;
+        self.mount(&store_path, folder);
+        Ok((store_path, tree.newest))
     }
 
     fn check_nar_hash(&mut self, reference: &Attrs, found: &Digest) -> Result<(), Failed> {
@@ -114,8 +121,8 @@ impl Vm {
     }
 
     /// The attributes of an input that is an argument.
-    fn input_of(&mut self, set: Word, function: &str) -> Result<Attrs, Failed> {
-        match self.attrs_of(set)? {
+    pub(super) fn input_of(&mut self, set: Word, function: &str) -> Result<Attrs, Failed> {
+        match self.attrs_of(set, true)? {
             Ok(input) => Ok(input),
             Err(name) => Err(self.bad_input_attribute(set, &name, function)),
         }
@@ -138,19 +145,19 @@ impl Vm {
     pub(crate) fn fetch_final_tree(&mut self, cell: Word) -> Answer {
         let input = self.need_set(cell)?;
         let input = self.input_of(input, "fetchTree")?;
-        self.check_is_locked(&input)?;
+        self.check_is_locked(&input, "fetchTree")?;
         let path = self.stored_tree(&input)?;
         let mut entries = self.tree_entries(path, &input);
         Ok(self.set_of(&mut entries, 0))
     }
 
-    fn check_is_locked(&mut self, input: &Attrs) -> Result<(), Failed> {
+    pub(super) fn check_is_locked(&mut self, input: &Attrs, function: &str) -> Result<(), Failed> {
         if !self.options.pure || is_locked(input) {
             return Ok(());
         }
         let shown = shown(input);
         if text_attr(input, "narHash").is_none() {
-            let msg = format!("in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{shown}'");
+            let msg = format!("in pure evaluation mode, '{function}' doesn't fetch unlocked input '{shown}'");
             return Err(self.failed(Class::Eval, msg));
         }
         self.warn(&format!(
@@ -168,8 +175,11 @@ impl Vm {
         let name = text_attr(input, "name").unwrap_or("source");
         let path = self.fixed_path(name.as_bytes(), Method::Nar, &digest, 0)?;
         if !self.is_mounted(&path) {
-            let Some(place) = find_object(&path) else { return Err(self.fail_download(&shown(input), &path)) };
-            self.mount(&path, place);
+            match find_object(&path) {
+                Some(place) => self.mount(&path, place),
+                None if text_attr(input, "type") == Some("git") => drop(self.commit_tree(input)?),
+                None => return Err(self.fail_download(&shown(input), &path)),
+            }
         }
         Ok(self.syms.intern(&path))
     }
@@ -184,7 +194,7 @@ impl Vm {
     pub(crate) fn fetch_tree(&mut self, cell: Word) -> Answer {
         let value = self.forced(cell)?;
         let input = if self.is_set(value) { self.tree_argument(value)? } else { self.tree_url(value)? };
-        self.check_is_locked(&input)?;
+        self.check_is_locked(&input, "fetchTree")?;
         if text_attr(&input, "type") == Some("path") {
             if !text_attr(&input, "path").is_some_and(|path| path.starts_with('/')) {
                 let msg = format!("cannot fetch input '{}' because it uses a relative path", shown(&input));
@@ -195,8 +205,19 @@ impl Vm {
             let mut entries = self.tree_entries(path, &input);
             return Ok(self.set_of(&mut entries, 0));
         }
+        let is_git = text_attr(&input, "type") == Some("git");
+        if is_git && text_attr(&input, "narHash").is_none() {
+            let (path, input) = self.commit_tree(&input)?;
+            let path = self.syms.intern(&path);
+            let mut entries = self.tree_entries(path, &input);
+            self.add_count(&input, &mut entries);
+            return Ok(self.set_of(&mut entries, 0));
+        }
         let path = self.stored_tree(&input)?;
         let mut entries = self.tree_entries(path, &input);
+        if is_git {
+            self.add_count(&input, &mut entries);
+        }
         let fail = self.internal_builtin("unknownTreeAttribute");
         for name in unknown_attributes(&input) {
             let name_sym = self.syms.intern(name.as_bytes());

@@ -14,6 +14,7 @@ pub mod files;
 pub mod flake;
 #[path = "gen.rs"]
 pub mod r#gen;
+pub mod git;
 pub mod hash;
 pub mod heap;
 pub mod json;

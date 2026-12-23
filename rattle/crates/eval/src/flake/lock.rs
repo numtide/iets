@@ -72,8 +72,8 @@ impl Vm {
         names.into_iter().zip(self.slots(set).iter().copied()).collect()
     }
 
-    /// The attributes of a reference, or the name of one that cannot be a part of a reference.
-    pub(super) fn attrs_of(&mut self, set: Word) -> Result<Result<Attrs, String>, Failed> {
+    /// The attributes of a reference, with `paths` also those that are a path, or the name of one that cannot be a part of a reference.
+    pub(super) fn attrs_of(&mut self, set: Word, paths: bool) -> Result<Result<Attrs, String>, Failed> {
         let mut attrs = Attrs::new();
         for (name, cell) in self.entries(set) {
             let name = shown(self.syms.text(name));
@@ -84,6 +84,7 @@ impl Vm {
                 _ => match (self.heap.as_int(value), self.heap.is_string(value)) {
                     (Some(number), _) if number >= 0 => Attr::Int(number as u64),
                     (_, true) => Attr::Text(shown(self.text_of(value))),
+                    _ if paths && self.heap.as_path(value).is_some() => Attr::Text(shown(self.text_of(value))),
                     _ => return Ok(Err(name)),
                 },
             };
@@ -145,7 +146,7 @@ impl Vm {
         let Some(locked) = self.member_named(node, "locked").filter(|&locked| self.is_set(locked)) else {
             return Ok(false);
         };
-        let Ok(locked) = self.attrs_of(locked)? else { return Ok(false) };
+        let Ok(locked) = self.attrs_of(locked, false)? else { return Ok(false) };
         let is_relative = text_attr(&locked, "path").is_some_and(|path| !path.starts_with('/'));
         Ok(match text_attr(&locked, "type") {
             Some("path") if is_relative => true,
@@ -259,7 +260,7 @@ impl Vm {
                 let Some(found) = self.member_named(node, "original").filter(|&found| self.is_set(found)) else {
                     return Ok(expected);
                 };
-                let is_same = self.attrs_of(found)?.is_ok_and(|found| normal(found) == normal(original));
+                let is_same = self.attrs_of(found, false)?.is_ok_and(|found| normal(found) == normal(original));
                 Ok(if is_same { None } else { expected })
             }
         }
@@ -311,7 +312,7 @@ impl Vm {
             }
         }
         let reference = self.set_of(&mut reference, 0);
-        let Ok(mut attrs) = self.attrs_of(reference)? else { return Ok(Declared::Unknown) };
+        let Ok(mut attrs) = self.attrs_of(reference, false)? else { return Ok(Declared::Unknown) };
         if text_attr(&attrs, "dir") == Some("") {
             attrs.remove("dir");
         }

@@ -356,6 +356,13 @@ impl Heap {
         }
     }
 
+    /// Another thunk for the same value as one that has a `waiting_body`.
+    pub(crate) fn copy_of_waiting(&mut self, cell: Word) -> Word {
+        assert!(self.waiting_body(cell).is_some());
+        let (state, frame) = unsafe { read_pair(at(cell)) };
+        self.new_thunk(state, frame)
+    }
+
     /// What a cell without a value is.
     pub fn pending(&self, cell: Word) -> Pending {
         debug_assert!(self.done(cell).is_none());

@@ -219,7 +219,6 @@ nix --eval -E 'builtins.flakeRefToString { type = "tarball"; url = "https://h.or
 nix --eval -E 'builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; lastModified = "1"; }' --option extra-experimental-features flakes
 nix --eval -E 'builtins.parseFlakeRef "github:a/b?rev=1"' --option extra-experimental-features flakes
 nix --eval -E 'builtins.parseFlakeRef "path:%2F/a"' --option extra-experimental-features flakes
-nix --eval -E 'builtins.fetchTree { type = "path"; path = "a"; }' --option extra-experimental-features flakes
 nix --eval -E 'builtins.fetchGit { url = "./a"; revCount = -1; }'
 nix --eval --strict -E 'map builtins.parseFlakeRef [ "https://[::1]:80/a?b c=1" "nixpkgs/a/0123456789012345678901234567890123456789" "github:a/b/v1.0/x" "git+ssh://git@h.org/a?ref=%C3%A9" ]' --option extra-experimental-features flakes
 nix --eval -E 'builtins.parseFlakeRef "https://h.org/a?b=c{"'

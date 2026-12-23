@@ -1735,17 +1735,6 @@ $ nix --eval -E 'builtins.parseFlakeRef "path:%2F/a"' --option extra-experimenta
 ! 
 !        error: URL path component '/' contains '/', which is not allowed in file names
 = 1
-$ nix --eval -E 'builtins.fetchTree { type = "path"; path = "a"; }' --option extra-experimental-features flakes
-! error:
-!        … while calling the 'fetchTree' builtin
-!          at «string»:1:1:
-!             1| builtins.fetchTree { type = "path"; path = "a"; }
-!              | ^
-! 
-!        … while fetching the input 'path:a'
-! 
-!        error: creating directory "/fake-home/.cache/nix/fetcher-locks": Permission denied
-= 1
 $ nix --eval -E 'builtins.fetchGit { url = "./a"; revCount = -1; }'
 ! error:
 !        … while calling the 'fetchGit' builtin

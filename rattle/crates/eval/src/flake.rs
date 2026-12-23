@@ -6,6 +6,7 @@ mod commits;
 mod input;
 mod lock;
 mod reference;
+mod schema;
 mod trees;
 
 use reference::{Attr, Attrs, Reference, parse, parse_absolute, text_attr, to_text, without_fragment};
@@ -37,6 +38,8 @@ struct Root {
     input: Attrs,
     /// The folder of the flake in the tree, or an empty text.
     dir: Vec<u8>,
+    /// How Nix shows the flake.
+    shown: String,
 }
 
 /// `parseAttrPath`: a dot separates, and quotes can hold one.
@@ -189,7 +192,7 @@ impl Vm {
             return Err(self.failed(Class::Eval, msg));
         };
         let dir = rest.strip_prefix(b"/").unwrap_or(rest).to_vec();
-        self.call_flake(Root { store_path: object.to_vec(), input: Attrs::new(), dir })
+        self.call_flake(Root { store_path: object.to_vec(), input: Attrs::new(), dir, shown: "flake:get-flake".into() })
     }
 
     fn flake_of(&mut self, reference: &Reference) -> Answer {
@@ -206,15 +209,40 @@ impl Vm {
         let dir = canonical_path(format!("/{}", reference.dir).as_bytes())[1..].to_vec();
         let file = joined(&[b"/", &dir[..]].concat(), b"flake.nix");
         self.need_tracked(&reference.input, &input, &store_path, &String::from_utf8_lossy(&file[1..]))?;
-        self.call_flake(Root { store_path, input, dir })
+        self.call_flake(Root { store_path, input, dir, shown: reference.text() })
+    }
+
+    /// The source tree with the attributes of `inputs.self`, if it does not have them. `applySelfAttrs`
+    fn fetched_again(&mut self, root: &Root, own: Attrs) -> Result<Option<Root>, Failed> {
+        let is_git = text_attr(&root.input, "type") == Some("git");
+        if !is_git || own.iter().all(|(name, value)| root.input.get(name) == Some(value)) {
+            return Ok(None);
+        }
+        let mut input = root.input.clone();
+        input.extend(own);
+        for name in ["narHash", "dirtyRev", "dirtyShortRev"] {
+            input.remove(name);
+        }
+        let (store_path, input) = self.source_tree(&input)?;
+        Ok(Some(Root { store_path, input, dir: root.dir.clone(), shown: root.shown.clone() }))
     }
 
     /// `callFlake`
     fn call_flake(&mut self, root: Root) -> Answer {
         let folder = joined(&root.store_path, &root.dir);
-        let cell = self.import(&joined(&folder, b"flake.nix"));
+        let file = joined(&folder, b"flake.nix");
+        let cell = self.import(&file);
+        if cell == ERR {
+            return Err(Failed);
+        }
+        let schema = self.read_flake(&file, cell, &root.shown)?;
         let flake = self.need_set(cell)?;
-        self.check_schema(flake)?;
+        if let Some(name) = schema.own.keys().find(|name| !["submodules", "lfs"].contains(&&***name)) {
+            return Err(self.failed(Class::Eval, format!("flake 'self' attribute '{name}' is not supported")));
+        }
+        if let Some(root) = self.fetched_again(&root, schema.own)? {
+            return self.call_flake(root);
+        }
         // Nix, too, needs the feature only now.
         self.need_feature("flakes", "")?;
         let lock_file = joined(&folder, b"flake.lock");
@@ -223,11 +251,7 @@ impl Vm {
             _ => lock::EMPTY.into(),
         };
         let lock = self.read_lock(&text)?;
-        let inputs = self.syms.intern(b"inputs");
-        if let Some(inputs) = self.get(flake, inputs) {
-            let inputs = self.need_set(inputs)?;
-            self.check_inputs(&lock, inputs)?;
-        }
+        self.check_inputs(&lock, schema.inputs)?;
         let outputs = self.need_attr(flake, sym::OUTPUTS)?;
         let outputs = self.need_function(outputs)?;
         self.check_arguments(&lock, outputs)?;
@@ -246,24 +270,6 @@ impl Vm {
         let function = self.import(internal::CALL_FLAKE);
         let fetch = self.internal_builtin("fetchFinalTree");
         self.called(function, &[text, overrides, fetch])
-    }
-
-    /// `readFlake`: the attributes that a flake can have.
-    fn check_schema(&mut self, flake: Word) -> Result<(), Failed> {
-        let known: [&[u8]; 4] = [b"description", b"inputs", b"outputs", b"nixConfig"];
-        let shape = self.shape_of(flake);
-        let unknown = self.shapes.names(shape).iter().copied().find(|&name| !known.contains(&self.syms.text(name)));
-        if let Some(name) = unknown {
-            let msg = Msg::new("the flake has an unsupported attribute '").bytes(self.syms.text(name)).text("'");
-            return Err(self.failed(Class::Eval, msg));
-        }
-        if let Some(description) = self.get(flake, sym::DESCRIPTION) {
-            self.need_string(description)?;
-        }
-        if self.get(flake, sym::OUTPUTS).is_none() {
-            return Err(self.failed(Class::Eval, "the flake lacks attribute 'outputs'"));
-        }
-        Ok(())
     }
 
     /// `builtins.parseFlakeRef`
@@ -500,6 +506,34 @@ mod tests {
             assert!(error.contains(expected), "{expected}: {error}");
         }
     }
+
+    /// The messages come from Nix 2.36.0.
+    #[test]
+    fn values_that_nix_does_not_evaluate() {
+        let outputs = "outputs = _: { value = 1; };";
+        for (rest, expected) in [
+            ("let a = 1; in { OUT }", "must be an attribute set"),
+            ("{ description = \"a\" + \"b\"; OUT }", "expected a string but got a thunk at"),
+            ("rec { description = outputs2; outputs2 = \"a\"; OUT }", "expected a string but got a thunk at"),
+            ("{ inputs.x.url = 1; OUT }", "expected a string or a path but got an integer at"),
+            ("{ inputs.x.flake = !true; OUT }", "expected a Boolean but got a thunk at"),
+            ("{ inputs.x.follows = \"a b\"; OUT }", "invalid flake input attribute path element 'a b'"),
+            ("{ inputs.x = { url = \"path:/a\"; foo = 1; }; OUT }", "unexpected flake input attribute 'foo', at"),
+            ("{ inputs.x = { type = \"git\"; url = \"a\"; }; OUT }", "'a' doesn't have a scheme"),
+            ("{ inputs.self.foo = 1; OUT }", "flake 'self' attribute 'foo' is not supported"),
+            ("{ nixConfig.a = \"a\" + \"b\"; OUT }", "flake configuration setting 'a' is a thunk"),
+            ("{ foo = 1; OUT }", "has an unsupported attribute 'foo', at"),
+            ("{ }", "lacks attribute 'outputs'"),
+        ] {
+            let error = Folder::new("schema", &rest.replace("OUT", outputs), "").eval("value");
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        let flake =
+            "{ ${\"desc\" + \"ription\"} = 1; nixConfig = { a = [ \"b\" ]; }; inputs.self.submodules = true; OUT }";
+        assert_eq!(Folder::new("names", &flake.replace("OUT", outputs), EMPTY_LOCK).eval("value"), "1");
+    }
+
+    const EMPTY_LOCK: &str = "{\"nodes\": {\"root\": {}}, \"root\": \"root\", \"version\": 7}";
 
     #[test]
     fn dates() {

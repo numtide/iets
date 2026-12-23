@@ -93,6 +93,9 @@ impl Vm {
             ));
         }
         self.need_folder(input)?;
+        if has_flag(input, "exportIgnore") && has_flag(input, "submodules") {
+            return Err(self.failed(Class::Eval, "exportIgnore and submodules are not supported together yet"));
+        }
         if path.is_some_and(|path| !is_repository(&absolute(path.as_bytes()))) {
             return Err(self.failed(Class::Eval, format!("Failed to fetch git repository '{url}'")));
         }

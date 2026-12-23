@@ -20,6 +20,12 @@ pub enum Outcome {
     Crash,
 }
 
+impl Outcome {
+    pub fn has_answer(&self) -> bool {
+        !matches!(self, Outcome::Slow | Outcome::Crash)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Answer {
     pub outcome: Outcome,

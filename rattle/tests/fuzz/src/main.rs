@@ -148,7 +148,13 @@ impl Hunt {
             let round = ROUND.min((first + count - at) as usize);
             let texts: Vec<String> = (0..round as u64).map(|i| source(seed, at + i, &self.signatures)).collect();
             let (theirs, own) = self.programs.answers(&texts);
+            // The group of a program without an answer. Then only one of the two starts again without the names from before.
+            let mut broken = None;
             for i in 0..round {
+                let group = i / self.programs.group;
+                if !theirs[i].outcome.has_answer() {
+                    broken = Some(group);
+                }
                 match theirs[i].outcome {
                     Outcome::Value(_) => values += 1,
                     Outcome::Error { .. } => errors += 1,
@@ -157,6 +163,12 @@ impl Hunt {
                 let Some(difference) = compare(&theirs[i], &own[i]) else {
                     continue;
                 };
+                if broken == Some(group) && theirs[i].outcome.has_answer() {
+                    let (theirs, own) = self.alone.answers(&texts[i..=i]);
+                    if compare(&theirs[0], &own[0]).is_none() {
+                        continue;
+                    }
+                }
                 repeated += (difference == Difference::Repeated) as usize;
                 late += (difference == Difference::LateCheck) as usize;
                 if self.is_wanted(difference) {

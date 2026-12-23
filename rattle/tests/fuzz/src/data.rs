@@ -177,3 +177,68 @@ pub const HASHES: [&str; 6] = [
     "d41d8cd98f00b204e9800998ecf8427e",
     "sha256-abc",
 ];
+
+/// Values that no type gives.
+pub const RARE: [&str; 16] = [
+    "builtins.nixVersion",
+    "builtins.langVersion",
+    "builtins.storeDir",
+    "builtins.currentSystem",
+    "builtins.nixPath",
+    "https://a.b/c?d=e",
+    "__curPos",
+    "(rec { a = 1; b = a; __overrides = { a = 2; c = a; }; })",
+    "(rec { a = 1; f = x: a; __overrides = { f = 3; }; }).f",
+    "{ a.b = 1; a = { c = 2; }; }",
+    "(let or = 1; in [ or ])",
+    "<a/b>",
+    "~/x",
+    "[ (x: x) (x: x) ]",
+    "(let f = x: x; in f == f)",
+    "({ f = x: x; } == { f = x: x; })",
+];
+
+/// Names that the parser uses for operators and for `<a>`.
+pub const HIDDEN_FUNCTIONS: [&str; 6] = ["__sub", "__lessThan", "__mul", "__div", "__findFile", "__nixPath"];
+
+pub const SEARCH_PATHS: [&str; 6] = [
+    "[ { prefix = \"a\"; path = ./dir; } ]",
+    "[ { path = ./dir; } { prefix = \"a\"; path = ./.; } ]",
+    "[ { prefix = \"a/b.txt\"; path = ./a.txt; } { prefix = \"a\"; path = ./absent; } ]",
+    "[ { prefix = \"\"; path = \"${./dir}\"; } ]",
+    "[ { path = 1; } ]",
+    "[ ]",
+];
+
+pub const SEARCHED: [&str; 6] = ["a", "a/b.txt", "b.txt", "dir/b.txt", "nix/fetchurl.nix", "absent"];
+
+pub const FLAKE_REFS: [&str; 10] = [
+    "github:a/b",
+    "github:a/b/c?dir=d",
+    "github:a/b?ref=c&rev=0123456789012345678901234567890123456789",
+    "git+https://a.b/c?ref=d&shallow=1",
+    "path:/a/b?lastModified=1",
+    "nixpkgs/x",
+    "nixpkgs",
+    "https://a.b/c.tar.gz",
+    "tarball+https://a.b/c",
+    "a:b",
+];
+
+/// Attributes that change what a derivation is.
+pub const DERIVATION_OPTIONS: [(&str, &str); 14] = [
+    ("passAsFile", "[ \"a\" \"name\" ]"),
+    ("allowedReferences", "[ \"out\" ]"),
+    ("disallowedRequisites", "[ ./a.txt ]"),
+    ("exportReferencesGraph", "[ \"x\" ./a.txt ]"),
+    ("outputChecks", "{ out = { maxSize = 1; }; }"),
+    ("__contentAddressed", "true"),
+    ("__contentAddressed", "false"),
+    ("__impure", "true"),
+    ("impureEnvVars", "[ \"a\" ]"),
+    ("requiredSystemFeatures", "[ \"kvm\" ]"),
+    ("preferLocalBuild", "true"),
+    ("meta", "{ a = throw \"meta\"; }"),
+    ("__json", "\"{}\""),
+    ("outputHash", "\"\""),
+];

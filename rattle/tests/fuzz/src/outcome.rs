@@ -39,6 +39,8 @@ pub enum Difference {
     Place,
     /// Only whether the text of a list that contains itself starts with a copy of it. The README has the reason.
     Repeated,
+    /// Our evaluator printed lines before it found an error that Nix finds in the parser. The README has the reason.
+    LateCheck,
     /// One of them gave no answer.
     Unknown,
 }
@@ -167,8 +169,17 @@ pub fn compare(theirs: &Answer, own: &Answer) -> Option<Difference> {
     if found == Difference::Lines && words(&theirs.lines) == words(&own.lines) {
         return None;
     }
+    if found == Difference::Lines && is_from_parser(theirs) {
+        return Some(Difference::LateCheck);
+    }
     let is_text = matches!(found, Difference::Lines | Difference::Message);
     Some(if is_text && plain(theirs) == plain(own) { Difference::Repeated } else { found })
+}
+
+/// Whether Nix found the error before it evaluated anything. With names from a `with`, this is a guess.
+fn is_from_parser(theirs: &Answer) -> bool {
+    matches!(&theirs.outcome, Outcome::Error { class, .. } if class == "Syntax" || class == "Undefined")
+        && theirs.lines.is_empty()
 }
 
 /// The texts of an answer, with one level less for each list that contains itself.

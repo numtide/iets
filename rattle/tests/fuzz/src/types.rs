@@ -269,4 +269,9 @@ pub const PLAIN: &str = "
     toPath : path -> str
     isNull : any -> bool
     warn : str -> a -> a
+    traceVerbose : any -> a -> a
+    addDrvOutputDependencies : str -> str
+    readFileType : path -> str
+    storePath : textual -> str
+    derivationStrict : drv -> { any }
 ";

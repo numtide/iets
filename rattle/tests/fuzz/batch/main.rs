@@ -29,7 +29,11 @@ fn run(text: &[u8], group: usize, first: usize, check: CheckMode) {
         if number % group == 0 {
             kept = None;
         }
-        let new = |late| Vm::new(Options { late, check, max_call_depth, ..Options::default() }).expect("an evaluator");
+        let features = vec!["flakes".to_string()];
+        let new = |late| {
+            let options = Options { late, check, max_call_depth, features: features.clone(), ..Options::default() };
+            Vm::new(options).expect("an evaluator")
+        };
         let mut vm = kept.take().unwrap_or_else(|| new(true));
         let mut record = answer(&mut vm, number, program, dir.as_bytes());
         let is_wrong = vm.has_wrong_code();

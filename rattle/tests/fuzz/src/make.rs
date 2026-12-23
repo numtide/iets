@@ -435,7 +435,7 @@ impl Maker<'_> {
     fn wrapped(&mut self, wanted: &Type, depth: usize) -> Tree {
         let value = self.make(wanted, depth);
         let of = self.some_type(1);
-        match self.random.below(14) {
+        match self.random.below(15) {
             0 | 1 => select(call(builtin("tryEval"), [value]), "value"),
             2 => call(builtin("seq"), [self.make(&of, depth), value]),
             3 => call(builtin("deepSeq"), [self.make(&of, depth), value]),
@@ -456,13 +456,30 @@ impl Maker<'_> {
                 call(builtin("foldl'"), [function("a", function("f", word("f a"))), value, Tree::List(vec![id])])
             }
             10 => self.fixed_point(wanted, value),
-            11 => {
+            11 => self.with_hidden_function(value, depth),
+            12 => {
                 let fields = vec![bind("a", value), bind("b", self.make(&of, depth))];
                 let from = Tree::Set { rec: true, bindings: fields };
                 select(from, "a")
             }
-            12 => call(builtin("getAttr"), [text("k"), set(vec![bind("k", value)])]),
+            13 => call(builtin("getAttr"), [text("k"), set(vec![bind("k", value)])]),
             _ => Tree::With(Box::new(set(vec![bind("w", value)])), Box::new(word("w"))),
+        }
+    }
+
+    /// `value` where a name that the parser uses has another meaning.
+    fn with_hidden_function(&mut self, value: Tree, depth: usize) -> Tree {
+        let name = *self.random.pick(&HIDDEN_FUNCTIONS);
+        let function = match name {
+            "__nixPath" => word(*self.random.pick(&SEARCH_PATHS)),
+            "__findFile" => self.function(&Type::Any, &arrow(Type::Text, Type::Path), depth.min(1)),
+            "__lessThan" => self.function(&Type::Number, &arrow(Type::Number, Type::Bool), depth.min(1)),
+            _ => self.function(&Type::Number, &arrow(Type::Number, Type::Number), depth.min(1)),
+        };
+        if self.random.percent(70) {
+            Tree::Let(vec![bind(name, function)], Box::new(value))
+        } else {
+            Tree::With(Box::new(set(vec![bind(name, function)])), Box::new(value))
         }
     }
 
@@ -551,7 +568,7 @@ impl Maker<'_> {
 
     fn anything(&mut self, depth: usize) -> Tree {
         let path = *self.random.pick(&NIX_FILES);
-        match self.random.below(24) {
+        match self.random.below(28) {
             0 => word("(let v = { self = v; n = 1; }; in v)"),
             1 => word("(let v = [ v 1 ]; in v)"),
             2 => word("(rec { a = { b = a; f = x: x; }; c = a; })"),
@@ -573,6 +590,12 @@ impl Maker<'_> {
             15 => {
                 // The names of a `with` that has more than the generator knows.
                 Tree::With(Box::new(self.make(&attrs(Type::Any), depth)), Box::new(self.make(&Type::Any, depth)))
+            }
+            16 => word(*self.random.pick(&RARE)),
+            17 => call(builtin("parseFlakeRef"), [text(*self.random.pick(&FLAKE_REFS))]),
+            18 => {
+                let parsed = call(builtin("parseFlakeRef"), [text(*self.random.pick(&FLAKE_REFS))]);
+                call(builtin("flakeRefToString"), [parsed])
             }
             _ => {
                 let of = self.some_type(2);
@@ -765,6 +788,9 @@ impl Maker<'_> {
             }
             18 => {
                 let kind = *self.random.pick(&["md5", "sha1", "sha256", "sha512"]);
+                if self.random.percent(30) {
+                    return call(builtin("hashFile"), [text(kind), word(*self.random.pick(&PATHS))]);
+                }
                 call(builtin("hashString"), [text(kind), self.make(&Type::Text, depth)])
             }
             19 => call(builtin("readFile"), [word(*self.random.pick(&PATHS))]),
@@ -797,7 +823,7 @@ impl Maker<'_> {
     }
 
     fn path(&mut self, depth: usize) -> Tree {
-        match self.random.below(8) {
+        match self.random.below(10) {
             0..=2 => word(*self.random.pick(&PATHS)),
             3 | 4 => {
                 let more = *self.random.pick(&["/x", "", "/../y", "z", "/.", "//w"]);
@@ -808,6 +834,14 @@ impl Maker<'_> {
                 Tree::Path(vec![Part::Raw("./dir/".to_string()), Part::Value(inner)])
             }
             6 => call(builtin("dirOf"), [self.make(&Type::Path, depth)]),
+            7 => {
+                let (paths, name) = (*self.random.pick(&SEARCH_PATHS), *self.random.pick(&SEARCHED));
+                word(format!("(let __nixPath = {paths}; in <{name}>)"))
+            }
+            8 => {
+                let paths = word(*self.random.pick(&SEARCH_PATHS));
+                call(builtin("findFile"), [paths, text(*self.random.pick(&SEARCHED))])
+            }
             _ => {
                 let filter = self.function(&Type::Text, &arrow(Type::Text, Type::Bool), depth.min(1));
                 let path = word(*self.random.pick(&["./dir", "./a.txt", "./dir/b.txt"]));
@@ -1128,6 +1162,11 @@ impl Maker<'_> {
         if self.random.percent(10) {
             bindings.push(bind("__ignoreNulls", word("true")));
             bindings.push(bind("nothing", word("null")));
+        }
+        for &(name, value) in &DERIVATION_OPTIONS {
+            if self.random.percent(3) {
+                bindings.push(bind(name, word(value)));
+            }
         }
         for name in self.some_names(3) {
             let of = self

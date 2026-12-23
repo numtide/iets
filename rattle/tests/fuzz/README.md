@@ -15,5 +15,12 @@ The report counts «repeated» apart. In `let l = [ l ]; in …`, the cell of `l
 list is `[ [ «repeated» ] ]` if Nix has the copy (`l + 1`), and `[ «repeated» ]` if it has the cell (`throw l`). Our
 evaluator does not always know which one Nix has when a builtin made the cell. Only a trace or an error shows this.
 
+It counts «late check» apart, too. By default, a helper thread looks for syntax errors and unknown names while the
+evaluator runs (point 1 of `design/DECISIONS.md`). So a `trace` can print a line before the error comes. With `MODE=all`,
+the check comes first, and there is no such difference.
+
+`DEPTH=50` sets another `max-call-depth`. Then many programs reach the limit. With less than about 20, a value can come
+here where Nix has an error: we do not count the last call of a builtin that calls nothing.
+
 A repair needs a case in `../../crates/eval/src/cases/fuzz.txt`, or in `../semantics` if it needs a file. The expected result
 comes from Nix.

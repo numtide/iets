@@ -148,6 +148,7 @@ int main(int argc, char ** argv)
     settings.readOnlyMode = true;
     // Without this, an error has no lines about the calls of functions.
     loggerSettings.showTrace = true;
+    experimentalFeatureSettings.set("experimental-features", "flakes");
 
     fetchers::Settings fetchSettings;
     EvalSettings evalSettings{settings.readOnlyMode};

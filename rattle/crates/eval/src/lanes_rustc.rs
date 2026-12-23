@@ -27,6 +27,12 @@ pub fn eq8(p: &[u32; 8], y: u32) -> u32 {
     }
 }
 
+/// A bit for each of 8 words that equals `y` or is not immediate.
+pub fn equal_or_not_immediate(p: &[u32; 8], y: u32) -> u32 {
+    let is_found = |&word: &u32| word == y || word < crate::word::FIRST_IMMEDIATE;
+    p.iter().enumerate().map(|(i, word)| (is_found(word) as u32) << i).sum()
+}
+
 /// Adds a text.
 pub fn append(text: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(text);

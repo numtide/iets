@@ -414,7 +414,7 @@ impl Vm {
         }
         let flags = [draft.structured, draft.content_addressed, draft.impure, draft.submits_outputs];
         let flags = flags.iter().fold(0, |all, &flag| all << 1 | flag as u64);
-        let mut key = Key(self.drvs.seed, (draft.context as u64) << 32 | flags);
+        let mut key = Key(self.drvs.seed, (self.ctxs.settled(draft.context) as u64) << 32 | flags);
         for text in [&draft.name, &draft.args, &draft.env] {
             key.add(text);
         }

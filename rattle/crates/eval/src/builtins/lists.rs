@@ -6,6 +6,7 @@ use super::keys::Keys;
 use super::peeksort::peeksort;
 use super::{Answer, Args, BUILTINS, builtins};
 use crate::error::{Class, Failed, Msg};
+use crate::lanes::equal_or_not_immediate;
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -110,12 +111,48 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
 fn elem(vm: &mut Vm, a: Args) -> Answer {
     let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.elem")?;
     let wanted = vm.arg(a, 0);
-    for i in 0..vm.length(list) {
+    let count = vm.length(list);
+    let word = if count == 0 { None } else { word_of_equal(vm, wanted)? };
+    let mut i = 0;
+    while i < count {
+        if let Some(word) = word {
+            i += others_before(&vm.heap.items(list).expect("a list")[i..], word);
+            if i == count {
+                break;
+            }
+        }
         if vm.cell_eq(wanted, vm.heap.item(list, i))? {
             return Ok(TRUE);
         }
+        vm.heap.shorten_item(list, i);
+        i += 1;
     }
     Ok(FALSE)
+}
+
+/// The only immediate word that equals the value of a cell, or `HOLE` if there is none. `None` if there can be more of them.
+fn word_of_equal(vm: &mut Vm, cell: Word) -> Result<Option<Word>, Failed> {
+    let value = vm.forced(cell)?;
+    if !is_obj(value) {
+        return Ok(Some(value));
+    }
+    if !vm.heap.is_string(value) {
+        return Ok(None);
+    }
+    Ok(Some(vm.syms.find(vm.text_of(value)).map_or(HOLE, sym_word)))
+}
+
+/// The number of immediate words before `word` or before another cell or object.
+fn others_before(items: &[Word], word: Word) -> usize {
+    let (lanes, rest) = items.as_chunks::<8>();
+    for (i, lane) in lanes.iter().enumerate() {
+        let found = equal_or_not_immediate(lane, word);
+        if found != 0 {
+            return i * 8 + found.trailing_zeros() as usize;
+        }
+    }
+    let other = |&item: &Word| item == word || is_obj(item) || is_thunk(item);
+    lanes.len() * 8 + rest.iter().position(other).unwrap_or(rest.len())
 }
 
 fn concat_lists(vm: &mut Vm, a: Args) -> Answer {

@@ -108,6 +108,18 @@
 = true
 > let s = { f = x: x; }; in builtins.elem s [ s ]
 = true
+> let e = builtins.elem; many = builtins.genList (i: if i == 3 then "x" + "3" else if i == 25 then 25.0 else if i == 26 then builtins.map else i * 1) 30; again = builtins.deepSeq many many; in [ (e "x3" many) (e 25 many) (e 24.0 many) (e 29 many) (e 30 many) (e "no such text" many) (e 27 many) (e 26 many) ]
+= [ true true true true false false true false ]
+> let e = builtins.elem; many = builtins.genList (i: if i == 3 then "x" + "3" else if i == 25 then 25.0 else if i == 26 then builtins.map else i * 1) 30; again = builtins.deepSeq many many; in [ (e "x3" again) (e 25 again) (e 24.0 again) (e 29 again) (e 30 again) (e { } again) (e { } (again ++ [ { } ])) (e [ ] (again ++ [ [ ] ])) ]
+= [ true true true true false false true true ]
+> let e = builtins.elem; many = builtins.genList (i: if i == 3 then "x" + "3" else if i == 25 then 25.0 else if i == 26 then builtins.map else i * 1) 30; again = builtins.deepSeq many many; in [ (e 99 again) (e (builtins.elemAt again 26) again) (e builtins.map again) (e builtins.map [ builtins.map ]) (again == again) (many == map (x: x) many) ]
+= [ false false false false true false ]
+> let e = builtins.elem; names = builtins.attrNames (builtins.listToAttrs (builtins.genList (i: { name = "k${toString i}"; value = 1; }) 40)); in [ (e "k39" names) (e ("k" + "17") names) (e "k40" names) (e ("k" + "4x") names) (e null (names ++ [ null ])) (e true (names ++ [ false ])) ]
+= [ true true false false true false ]
+> let e = builtins.elem; names = builtins.attrNames (builtins.listToAttrs (builtins.genList (i: { name = "k${toString i}"; value = 1; }) 40)); in e "k41" (names ++ [ (throw "needed") ])
+! needed
+> let e = builtins.elem; names = builtins.attrNames (builtins.listToAttrs (builtins.genList (i: { name = "k${toString i}"; value = 1; }) 40)); in e "k4" (names ++ [ (throw "not needed") ])
+= true
 > builtins.concatLists [ [ 1 ] [ ] [ 2 3 ] ]
 = [ 1 2 3 ]
 > builtins.concatLists [ ]

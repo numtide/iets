@@ -17,6 +17,14 @@ pub fn eq8(p: &[u32; 8], y: u32) -> u32 {
     u32x8::from_array(*p).simd_eq(u32x8::splat(y)).to_bitmask() as u32
 }
 
+/// A bit for each of 8 words that equals `y` or is not immediate.
+#[inline(always)]
+pub fn equal_or_not_immediate(p: &[u32; 8], y: u32) -> u32 {
+    let words = u32x8::from_array(*p);
+    let is_immediate = words.simd_ge(u32x8::splat(crate::word::FIRST_IMMEDIATE));
+    (words.simd_eq(u32x8::splat(y)) | !is_immediate).to_bitmask() as u32
+}
+
 /// The bytes that `escape` handles at once.
 const LANE: usize = 32;
 

@@ -530,6 +530,20 @@ impl Heap {
         self.items(list).expect("a list")[i]
     }
 
+    /// Puts the value of a thunk in its place in a list. `==` can tell a builtin function in a thunk from one without.
+    pub fn shorten_item(&mut self, list: Word, i: usize) {
+        let cell = self.item(list, i);
+        if is_thunk(cell)
+            && let Some(value) = self.done(cell)
+            && !is_obj(value)
+            && !is_builtin(value)
+        {
+            let object = at(list);
+            // SAFETY: `item` found an item at this place, and nobody holds a reference to the items here.
+            unsafe { *object.add(if *object >> 8 == LONG_LIST { 2 } else { 1 } + i) = value };
+        }
+    }
+
     /// A list of `n > 0` items that the caller fills.
     #[inline(always)]
     pub(crate) fn new_list(&mut self, n: usize) -> (Word, *mut Word) {

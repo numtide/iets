@@ -1,24 +1,24 @@
 ! error:
 !        … while calling the 'seq' builtin
-!          at /pwd/cycle-of-items.nix:8:1:
-!             7| in
-!             8| builtins.seq warm (builtins.deepSeq xs 1)
+!          at /pwd/cycle-of-items.nix:9:1:
+!             8| in
+!             9| builtins.seq warm (builtins.deepSeq xs 1)
 !              | ^
-!             9|
+!            10|
 ! 
 !        … while calling the 'deepSeq' builtin
-!          at /pwd/cycle-of-items.nix:8:20:
-!             7| in
-!             8| builtins.seq warm (builtins.deepSeq xs 1)
+!          at /pwd/cycle-of-items.nix:9:20:
+!             8| in
+!             9| builtins.seq warm (builtins.deepSeq xs 1)
 !              |                    ^
-!             9|
+!            10|
 ! 
 !        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
 ! 
 !        error: stack overflow; max-call-depth exceeded
-!        at /pwd/cycle-of-items.nix:3:46:
-!             2| let
-!             3|   work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 20000);
+!        at /pwd/cycle-of-items.nix:4:46:
+!             3| let
+!             4|   work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 20000);
 !              |                                              ^
-!             4|   warm = builtins.deepSeq (builtins.genList work 400) 1;
+!             5|   warm = builtins.deepSeq (builtins.genList work 400) 1;
 = 1

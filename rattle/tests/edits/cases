@@ -309,3 +309,20 @@ rm -rf "$CACHE"; echo > "$CACHE"; echo 2 > y.nix
 echo '{ a = import ./y.nix; b = builtins.foldl'\'' (a: b: a + b) 0 (builtins.genList (x: x) 300000); }' > x.nix; echo 1 > y.nix
 ---
 echo 2 > y.nix; together=4
+
+[flake-input] a file of an input that is in the folder of a flake. The input keeps its place in the lock file
+cp -r "$tests/cli/files/flake" f; chmod -R u+w f; store=yes
+arguments=(--extra-experimental-features 'flakes nix-command' -E "let o = (builtins.getFlake \"path:$PWD/f\").outputs; in [ o.value o.data o.paths o.hashes o.attrs ]")
+---
+echo '{ outputs = { self }: { value = 60; }; }' > f/input/flake.nix; echo new > f/sub/text
+
+[flake-self-input] a flake input with the name self is a list of settings, and the inputs of an input change
+cp -r "$tests/cli/files/flake" f; chmod -R u+w f; store=yes
+arguments=(--extra-experimental-features 'flakes nix-command' -E "let o = (builtins.getFlake \"path:$PWD/f\").outputs; in [ o.value o.attrs ]")
+---
+sed -i 's/inputs = {/inputs = { self.submodules = false;/' f/flake.nix; echo '{ outputs = { self, input ? { value = 7; } }: { value = input.value; }; }' > f/other/flake.nix
+
+[links-of-a-chain] a file behind 30 links, and then behind 60. Linux follows only 40, Nix follows 1,024
+mkdir l0; echo 5 > l0/a; for ((i = 1; i <= 60; i++)); do ln -s l$((i - 1)) l$i; done; ln -s l30 last; echo '[ (builtins.readFile ./last/a) (builtins.readDir ./last) (builtins.baseNameOf (toString ./last)) "${./last/a}" ]' > x.nix
+---
+rm last; ln -s l60 last; echo 6 > l0/a

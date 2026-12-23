@@ -1,0 +1,24 @@
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while evaluating the attribute 'b'
+!          at /pwd/origin-list-to-attrs.nix:6:9:
+!             5| in
+!             6| [ set.a set.b ]
+!              |         ^
+!             7|
+! 
+!        … from the definition of 'b'
+!          at /pwd/origin-list-to-attrs.nix:3:41:
+!             2| let
+!             3|   element = name: value: { inherit name value; };
+!              |                                         ^
+!             4|   set = builtins.listToAttrs [ (element "a" 1) (element "b" (1 + "x")) (element "c" (throw "c")) (element "b" (throw "second")) ];
+! 
+!        error: cannot add a string to an integer
+!        at /pwd/origin-list-to-attrs.nix:4:66:
+!             3|   element = name: value: { inherit name value; };
+!             4|   set = builtins.listToAttrs [ (element "a" 1) (element "b" (1 + "x")) (element "c" (throw "c")) (element "b" (throw "second")) ];
+!              |                                                                  ^
+!             5| in
+= 1

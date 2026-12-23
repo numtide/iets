@@ -56,9 +56,10 @@ with_nix() { XDG_CACHE_HOME=$dir/cache.nix evaluate nix "$NIX_ORACLE" >"$dir/wan
 compare() {
   local label=$name/$1 i state; shift
   for ((i = 0; i < together; i++)); do
-    (XDG_CACHE_HOME=$CACHE NIXEVAL_COUNTS=$dir/counts evaluate bin "$bin" "${@//@/$CACHE}" >"$dir/got$i") &
+    (XDG_CACHE_HOME=$CACHE NIXEVAL_COUNTS=$dir/got.counts evaluate bin "$bin" "${@//@/$CACHE}" >"$dir/got$i") &
   done
   wait
+  [ ! -e "$dir/got.counts" ] || cat "$dir/got.counts" >>"$dir/counts"
   for ((i = 0; i < together; i++)); do
     unpack "$dir/got$i" "$dir/got"
     state=$(state "$dir")

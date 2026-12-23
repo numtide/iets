@@ -3410,3 +3410,338 @@ $ d=$(mktemp -d); git -C $d init -q; echo 1 >$d/a; git -C $d add a; for v in A=1
 > { a = "regular"; }
 > { a = "regular"; }
 = 0
+$ nix_eval --json path:./flake#value
+> 42
+= 0
+$ nix_eval --raw path:$PWD/flake#text
+> a text¬
+= 0
+$ nix_eval --json path:./flake#names
+> ["data","input","other","self"]
+= 0
+$ nix_eval --json path:./flake#attrs
+> {"data":["lastModified","lastModifiedDate","narHash","outPath","sourceInfo"],"input":["_type","inputs","lastModified","lastModifiedDate","narHash","outPath","outputs","sourceInfo","value"],"other":["_type","inputs","lastModified","lastModifiedDate","narHash","outPath","outputs","sourceInfo","value"],"self":["_type","attrs","broken","data","function","hashes","inputs","lastModified","lastModifiedDate","legacyPackages","names","narHash","outPath","outputs","packages","paths","sourceInfo","text","value"]}
+= 0
+$ nix_eval --json path:./flake#paths
+> ["/nix/store/xlff9jv6zqc4jakp0iardlwdymfxvxlq-source","/nix/store/xlff9jv6zqc4jakp0iardlwdymfxvxlq-source/./input","/nix/store/xlff9jv6zqc4jakp0iardlwdymfxvxlq-source/./other","/nix/store/xlff9jv6zqc4jakp0iardlwdymfxvxlq-source/./sub"]
+= 0
+$ nix_eval --json path:./flake#hashes
+> ["sha256-pwbPAx/n/mmLTHhvhyFpRqoRryCifWtwZnEjT2mfpWI=","sha256-pwbPAx/n/mmLTHhvhyFpRqoRryCifWtwZnEjT2mfpWI=","sha256-pwbPAx/n/mmLTHhvhyFpRqoRryCifWtwZnEjT2mfpWI=","sha256-pwbPAx/n/mmLTHhvhyFpRqoRryCifWtwZnEjT2mfpWI="]
+= 0
+$ nix_eval --json path:./flake#data
+> "data\n"
+= 0
+$ nix_eval --json path:./flake#default
+> "/nix/store/0mnkwa2v4gipn65psbd571km43qyrw4q-default"
+= 0
+$ nix_eval --json path:./flake#other
+> "/nix/store/ll1pwgpw5sxq3sxjyb77nh58aafzb22m-other"
+= 0
+$ nix_eval --json path:./flake
+> "/nix/store/0mnkwa2v4gipn65psbd571km43qyrw4q-default"
+= 0
+$ nix_eval --raw path:./flake#default.drvPath
+> /nix/store/8xyxga1gpklbw0id3wzxzgw4m03mv8f5-default.drv¬
+= 0
+$ nix_eval --json path:./flake#packages.x86_64-linux
+> {"default":"/nix/store/0mnkwa2v4gipn65psbd571km43qyrw4q-default","other":"/nix/store/ll1pwgpw5sxq3sxjyb77nh58aafzb22m-other"}
+= 0
+$ nix_eval --json 'path:./flake#set."a.b"'
+> {"c":5}
+= 0
+$ nix_eval --json 'path:./flake#set."a.b".c'
+> 5
+= 0
+$ nix_eval --json path:./flake#broken
+! error:
+!        … while calling the 'throw' builtin
+!          at /nix/store/xlff9jv6zqc4jakp0iardlwdymfxvxlq-source/flake.nix:25:16:
+!            24|       function = x: x;
+!            25|       broken = throw "broken";
+!              |                ^
+!            26|       packages.x86_64-linux = {
+! 
+!        error: broken
+= 1
+$ nix_eval --json path:./flake#function
+! error: cannot convert a function to JSON
+!        at /nix/store/xlff9jv6zqc4jakp0iardlwdymfxvxlq-source/flake.nix:24:18:
+!            23|       data = builtins.readFile "${data}/text";
+!            24|       function = x: x;
+!              |                  ^
+!            25|       broken = throw "broken";
+= 1
+$ nix_eval --json path:./flake#absent
+! error: flake 'path:/pwd/flake' does not provide attribute 'packages.x86_64-linux.absent', 'legacyPackages.x86_64-linux.absent' or 'absent'
+= 1
+$ nix_eval --json path:./flake/input#value
+> 40
+= 0
+$ nix_eval --json path:./dir#value
+! error: path '/nix/store/0pgc869zcm5mhhlbqayk7mlmxpfh4lnx-source/flake.nix' does not exist
+= 1
+$ nix_eval --json 'path:./flake?dir=input#value'
+> 40
+= 0
+$ nix_eval --json --expr '1 + 1'
+> 2
+= 0
+$ nix_eval --json --expr 'builtins ? currentTime'
+> false
+= 0
+$ nix_eval --impure --json --expr 'builtins ? currentTime'
+> true
+= 0
+$ nix_eval --json --expr 'builtins.getEnv "HOME"'
+> ""
+= 0
+$ nix_eval --impure --json --expr 'builtins.getEnv "HOME"'
+> "/fake-home"
+= 0
+$ nix_eval --json --expr 'import ./dir'
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import ./dir
+!              | ^
+! 
+!        error: access to absolute path '/pwd/dir' is forbidden in pure evaluation mode (use '--impure' to override)
+= 1
+$ nix_eval --impure --json --expr 'import ./dir'
+> "dir"
+= 0
+$ nix_eval --impure --json --file dir
+> "dir"
+= 0
+$ nix_eval --impure --raw --expr '"a"'
+> a¬
+= 0
+$ nix_eval --impure --raw --expr '1'
+! error:
+!        … while generating the eval command output
+! 
+!        error: cannot coerce an integer to a string: 1
+= 1
+$ nix --eval -E '1 >= 2 >= 3'
+! error: syntax error, unexpected '>='
+!        at «string»:1:8:
+!             1| 1 >= 2 >= 3
+!              |        ^
+= 1
+$ nix --eval -E '1 <= 2 <= 3'
+! error: syntax error, unexpected '<='
+!        at «string»:1:8:
+!             1| 1 <= 2 <= 3
+!              |        ^
+= 1
+$ nix --eval -E '1 > 2 > 3'
+! error: syntax error, unexpected '>'
+!        at «string»:1:7:
+!             1| 1 > 2 > 3
+!              |       ^
+= 1
+$ nix --eval -E '1 < 2 < 3'
+! error: syntax error, unexpected '<'
+!        at «string»:1:7:
+!             1| 1 < 2 < 3
+!              |       ^
+= 1
+$ nix --eval -E '1 == 2 == 3'
+! error: syntax error, unexpected '=='
+!        at «string»:1:8:
+!             1| 1 == 2 == 3
+!              |        ^
+= 1
+$ nix --eval -E '1 != 2 != 3'
+! error: syntax error, unexpected '!='
+!        at «string»:1:8:
+!             1| 1 != 2 != 3
+!              |        ^
+= 1
+$ nix --eval -E '1 == 2 != 3'
+! error: syntax error, unexpected '!='
+!        at «string»:1:8:
+!             1| 1 == 2 != 3
+!              |        ^
+= 1
+$ nix --eval -E '1 >= 2 < 3'
+! error: syntax error, unexpected '<'
+!        at «string»:1:8:
+!             1| 1 >= 2 < 3
+!              |        ^
+= 1
+$ nix --eval -E 'true -> false -> true'
+> true
+= 0
+$ nix --eval --strict -E '[ (1 >= 2 == false) (2 < 3 == true) (1 + 1 >= 2) (1 >= 1 - 1) (true || 1 >= 2) (!true == false) (- 1 >= - 2) ]'
+> [ true true true true true true true ]
+= 0
+$ nix --eval --strict -E '[ ({ } // { a = 1; } ? a) (1 - 2 - 3) (8 / 4 / 2) (2 * 3 - 1) ([ 1 ] ++ [ 2 ] ++ [ 3 ] == [ 1 2 3 ]) (false -> 1 -> 2) ]'
+! error:
+!        … while evaluating list element at index 0
+! 
+!        … in the right operand of '//'
+!          at «string»:1:11:
+!             1| [ ({ } // { a = 1; } ? a) (1 - 2 - 3) (8 / 4 / 2) (2 * 3 - 1) ([ 1 ] ++ [ 2 ] ++ [ 3 ] == [ 1 2 3 ]) (false -> 1 -> 2) ]
+!              |           ^
+! 
+!        error: expected a set but found a Boolean: true
+= 1
+$ nix --eval -E '{ or }: 1'
+! error: syntax error, unexpected '}', expecting '.' or '='
+!        at «string»:1:6:
+!             1| { or }: 1
+!              |      ^
+= 1
+$ nix --eval -E '{ "a" }: 1'
+! error: syntax error, unexpected '}', expecting '.' or '='
+!        at «string»:1:7:
+!             1| { "a" }: 1
+!              |       ^
+= 1
+$ nix --eval -E '{ 1 }: 1'
+! error: syntax error, unexpected integer, expecting 'inherit'
+!        at «string»:1:3:
+!             1| { 1 }: 1
+!              |   ^
+= 1
+$ nix --eval -E '{ a, }: 1'
+> <LAMBDA>
+= 0
+$ nix --eval -E '{ a, , b }: 1'
+! error: syntax error, unexpected ',', expecting identifier or '...' or '}'
+!        at «string»:1:6:
+!             1| { a, , b }: 1
+!              |      ^
+= 1
+$ nix --eval -E '{ ..., a }: 1'
+! error: syntax error, unexpected ',', expecting '}'
+!        at «string»:1:6:
+!             1| { ..., a }: 1
+!              |      ^
+= 1
+$ nix --eval -E '{ a ? }: 1'
+! error: syntax error, unexpected '}'
+!        at «string»:1:7:
+!             1| { a ? }: 1
+!              |       ^
+= 1
+$ nix --eval -E '{ a.b }: 1'
+! error: syntax error, unexpected '}', expecting '.' or '='
+!        at «string»:1:7:
+!             1| { a.b }: 1
+!              |       ^
+= 1
+$ nix --eval -E '{ a, a }: 1'
+! error: duplicate formal function argument 'a'
+!        at «string»:1:6:
+!             1| { a, a }: 1
+!              |      ^
+= 1
+$ nix --eval -E 'a @ { a }: 1'
+! error: duplicate formal function argument 'a'
+!        at «string»:1:1:
+!             1| a @ { a }: 1
+!              | ^
+= 1
+$ nix --eval -E '({ or ? 2 }: or) { }'
+! error: syntax error, unexpected '?', expecting '.' or '='
+!        at «string»:1:7:
+!             1| ({ or ? 2 }: or) { }
+!              |       ^
+= 1
+$ nix --eval -E 'let { a = 1; body = a; }'
+> 1
+= 0
+$ nix --eval -E 'let { a = 1; }'
+! error:
+!        … while evaluating the attribute 'body'
+!          at «string»:1:1:
+!             1| let { a = 1; }
+!              | ^
+! 
+!        error: attribute 'body' missing
+= 1
+$ nix --eval -E 'let { body = a; a = b; b = body; }'
+! error:
+!        … while evaluating the attribute 'body'
+!          at «string»:1:1:
+!             1| let { body = a; a = b; b = body; }
+!              | ^
+! 
+!        … from the definition of 'body'
+!          at «string»:1:7:
+!             1| let { body = a; a = b; b = body; }
+!              |       ^
+! 
+!        … entering the infinite recursion
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: infinite recursion encountered
+!        at «string»:1:21:
+!             1| let { body = a; a = b; b = body; }
+!              |                     ^
+= 1
+$ nix --eval -E '__unsafeGetAttrPos "body" (let { body = { body = 1; }; })'
+> null
+= 0
+$ NIX_ABORT_ON_WARN=1 nix --eval -E 'builtins.warn "a" 1'
+! evaluation warning: a
+! error:
+!        … while calling the 'warn' builtin
+!          at «string»:1:1:
+!             1| builtins.warn "a" 1
+!              | ^
+! 
+!        error: aborting to reveal stack trace of warning, as abort-on-warn is set
+= 1
+$ NIX_ABORT_ON_WARN=yes nix --eval -E 'builtins.warn "a" 1'
+! evaluation warning: a
+! error:
+!        … while calling the 'warn' builtin
+!          at «string»:1:1:
+!             1| builtins.warn "a" 1
+!              | ^
+! 
+!        error: aborting to reveal stack trace of warning, as abort-on-warn is set
+= 1
+$ NIX_ABORT_ON_WARN=true nix --eval -E 'builtins.warn "a" 1'
+! evaluation warning: a
+! error:
+!        … while calling the 'warn' builtin
+!          at «string»:1:1:
+!             1| builtins.warn "a" 1
+!              | ^
+! 
+!        error: aborting to reveal stack trace of warning, as abort-on-warn is set
+= 1
+$ NIX_ABORT_ON_WARN=false nix --eval -E 'builtins.warn "a" 1'
+> 1
+! evaluation warning: a
+= 0
+$ NIX_ABORT_ON_WARN=0 nix --eval -E 'builtins.warn "a" 1'
+> 1
+! evaluation warning: a
+= 0
+$ NIX_ABORT_ON_WARN= nix --eval -E 'builtins.warn "a" 1'
+> 1
+! evaluation warning: a
+= 0
+$ nix --eval -E 'builtins.warn "a" 1' --option abort-on-warn true
+! evaluation warning: a
+! error:
+!        … while calling the 'warn' builtin
+!          at «string»:1:1:
+!             1| builtins.warn "a" 1
+!              | ^
+! 
+!        error: aborting to reveal stack trace of warning, as abort-on-warn is set
+= 1
+$ d=$(mktemp -d); cp -r flake "$d/f"; chmod -R u+w "$d"; cd "$d/f"; nix_eval --json .#value; nix_eval --json .#hashes; cd ..; nix_eval --json ./f#value; nix_eval --json f#value 2>&1 | grep -c error; cd f/input; nix_eval --json .#value; cd /; rm -rf "$d"
+> 42
+> ["sha256-pwbPAx/pwdn/pwdmmLTHhvhyFpRqoRryCifWtwZnEjT2mfpWI=","sha256-pwbPAx/pwdn/pwdmmLTHhvhyFpRqoRryCifWtwZnEjT2mfpWI=","sha256-pwbPAx/pwdn/pwdmmLTHhvhyFpRqoRryCifWtwZnEjT2mfpWI=","sha256-pwbPAx/pwdn/pwdmmLTHhvhyFpRqoRryCifWtwZnEjT2mfpWI="]
+> 42
+> 1
+> 40
+= 0

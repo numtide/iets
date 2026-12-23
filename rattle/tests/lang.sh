@@ -101,7 +101,7 @@ batch() {
   for name; do
     rm -f "$dir"/want.*
     if [ "$suite" = nix ]; then want_recorded "$name" "$dir"; else want_from_nix "$name" "$dir"; fi
-    STORE_MODE=$(cat "$dir/want.mode" 2>/dev/null) limited 10 "$name" "$bin" >"$dir/raw.out" 2>"$dir/raw.err"
+    NIXEVAL_COUNTS=$dir/got.counts STORE_MODE=$(cat "$dir/want.mode" 2>/dev/null) limited 10 "$name" "$bin" >"$dir/raw.out" 2>"$dir/raw.err"
     echo $? >"$dir/got.code"
     normal "$dir/raw.out" >"$dir/got.out"
     normal "$dir/raw.err" >"$dir/got.err"

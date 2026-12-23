@@ -3,6 +3,7 @@
 # Without BIN, it builds the program with rattle, and also runs the unit tests with both compilers.
 # QUICK=FOLDER (default $OUT/quick) gets NAME.txt with the output of each part and NAME.states with the state of each case.
 # A part is good if each case is `ok` or has the state that is in the file `known`.
+# PARTS="cli edits" runs only these parts.
 # WAS=FOLDER, the folder of an earlier run: prints each case that was good there and is not good now.
 # The settings NIXEVAL_* and OPTIONS="--check all" are for each evaluation: OPTIONS go in front of its arguments.
 set -u
@@ -17,6 +18,7 @@ start=$SECONDS
 # part NAME COMMAND..    runs in the background
 part() {
   local name=$1; shift
+  [[ " ${PARTS:-$name} " = *" $name "* ]] || return 0
   (
     STATES=$QUICK/$name.states nice -n 15 "$@" >"$QUICK/$name.txt" 2>&1; code=$?
     # Status 1 is a difference. All others say that the part did not do its work.
@@ -71,6 +73,7 @@ part ways "$tests/ways/run.sh" check "$bin"
 part edits "$tests/edits/run.sh" "$bin"
 part workloads "$tests/workloads.sh" "$bin"
 part nixpkgs "$tests/nixpkgs.sh" sample "$bin"
+[ "$(jobs -p)" ] || { echo "there is no part $PARTS"; exit 2; }
 finish; bad=$?
 
 all_states() { cat "$1"/*.states | LC_ALL=C sort; }

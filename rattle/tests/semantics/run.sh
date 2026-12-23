@@ -22,7 +22,7 @@ result() {
 
 check() {
   local dir=$1 name=$2 state
-  result "$name" >"$dir/got"
+  NIXEVAL_COUNTS=$dir/got.counts result "$name" >"$dir/got"
   unpack "$name.exp" "$dir/want"
   unpack "$dir/got" "$dir/got"
   state=$(state "$dir")

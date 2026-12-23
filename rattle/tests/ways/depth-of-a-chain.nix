@@ -1,4 +1,5 @@
 # --json --strict | each value needs the one before, so Nix reaches max-call-depth, in each order of the items
+# fails
 let
   work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 20000);
   warm = builtins.deepSeq (builtins.genList work 400) 1;

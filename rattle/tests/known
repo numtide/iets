@@ -8,3 +8,7 @@ place ways/plain/cycle-of-items
 place ways/plain/depth-of-a-chain
 exit ways/plain/garbage-20-gb
 place semantics/trace-caught-then-thrown
+place ways/plain/error-of-caught-value
+exit semantics/scoped-operands
+exit edits/links-of-a-chain/edit
+exit edits/links-of-a-chain/edit-again

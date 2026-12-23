@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh record|check BIN [REGEX]   BIN = a program with the interface of nix-instantiate
-# Each line of `cases` is a shell command that runs in files/, and `nix` is BIN. `results` has what Nix gives: "$ COMMAND", and
+# Each line of `cases` is a shell command that runs in files/. `nix` is BIN, and `nix_eval` is its form `eval`. `results` has what Nix gives: "$ COMMAND", and
 # then the text that `recorded` in ../lib.sh makes.
 # STATES=FILE gets a line "STATE cli/COMMAND" for each case. SHOW=1 prints the differences.
 set -u
@@ -12,10 +12,20 @@ export NIX_REMOTE=dummy:// HOME=/fake-home XDG_CONFIG_HOME=/var/empty XDG_CONFIG
 
 nix() { timeout -k 1 10 bash -c 'exec -a nix-instantiate "$0" "$@"' "$bin" "$@"; }
 
+# `nix eval` of Nix is the same file as nix-instantiate. It copies flakes to a store, so it gets an empty one for this run.
+nix_eval() {
+  local features=(--extra-experimental-features "flakes nix-command") store errors code
+  store=$(scratch) errors=$(mktemp -p "$SCRATCH")
+  NIX_REMOTE=$store timeout -k 1 30 bash -c 'exec -a nix "$0" "$@"' "$bin" eval "${features[@]}" "$@" 2>"$errors"; code=$?
+  # Nix shows where the files of the store are.
+  sed "s!$store/nix/store!/nix/store!g" "$errors" >&2
+  return $code
+}
+
 check() {
   local dir=$1 name=$2 state
   NIX_CASE=$name awk 'index($0, "$ ") == 1 {on = $0 == "$ " ENVIRON["NIX_CASE"]} on' "$tests/cli/results" >"$dir/want"
-  recorded eval "$name" >"$dir/got"
+  NIXEVAL_COUNTS=$dir/got.counts recorded eval "$name" >"$dir/got"
   unpack "$dir/want" "$dir/want"
   unpack "$dir/got" "$dir/got"
   state=$(state "$dir")

@@ -12,6 +12,7 @@
 #   # slow            leave it out without SLOW=1
 #   # memory 1.10     the limit for `memory`, as a ratio to the way `plain`
 #   # parallel        the state `idle` is possible
+#   # fails           Nix gives an error. A program without this line that ends with an error compares nothing: its state is `test`
 #   # again WHY       it may start again, because of WHY
 set -u
 . "$(dirname "$0")/../lib.sh"
@@ -50,6 +51,7 @@ check() {
   unpack "$dir/got" "$dir/got"
   unpack "$name.exp" "$dir/want"
   state=$(state "$dir")
+  if has "$name" fails; then [ "$(cat "$dir/want.code")" != 0 ]; else [ "$(cat "$dir/want.code")" = 0 ]; fi || state=test
   [ ! -e "$dir/counts" ] || cat "$dir/counts" >>"$SCRATCH/counts.$way"
   if [ "$state" = ok ] && [ "$way" != plain ]; then
     limit=$(directive "$name" memory)

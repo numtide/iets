@@ -101,7 +101,7 @@ check_whole() {
     mv -T "$kept.new" "$kept"
   fi
   cp "$kept"/want.* "$work"
-  whole "$bin" "$work/got"
+  NIXEVAL_COUNTS=$work/got.counts whole "$bin" "$work/got"
   state=$(state "$work")
   # The order of the warnings can differ and all be there.
   [ "$state" != stderr ] || ! cmp -s <(sort "$work/want.err") <(sort "$work/got.err") || state=order

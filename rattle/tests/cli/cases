@@ -445,3 +445,72 @@ nix --eval -E "$(printf 'builtins.toFile "a\351b" ""')"
 nix --eval -E "$(printf 'derivation { name = "\351 b"; system = "a"; builder = "b"; }')"
 for n in 65535 65536; do echo "{ $(seq -s, -f 'a%.0f' $n) }: 1" | nix --eval - 2>&1 | cut -c1-80; done
 d=$(mktemp -d); git -C $d init -q; echo 1 >$d/a; git -C $d add a; for v in A=1 GIT_INDEX_FILE=/x GIT_WORK_TREE=/ GIT_OBJECT_DIRECTORY=/x GIT_DIR=/x; do env $v XDG_CACHE_HOME=$d/.git/c bash -c "$(declare -f nix); bin='$bin'; nix --eval --strict -E 'builtins.readDir (builtins.fetchGit $d)'" 2>/dev/null; done; rm -r $d
+# The form `eval`, and flakes
+nix_eval --json path:./flake#value
+nix_eval --raw path:$PWD/flake#text
+nix_eval --json path:./flake#names
+nix_eval --json path:./flake#attrs
+nix_eval --json path:./flake#paths
+nix_eval --json path:./flake#hashes
+nix_eval --json path:./flake#data
+nix_eval --json path:./flake#default
+nix_eval --json path:./flake#other
+nix_eval --json path:./flake
+nix_eval --raw path:./flake#default.drvPath
+nix_eval --json path:./flake#packages.x86_64-linux
+nix_eval --json 'path:./flake#set."a.b"'
+nix_eval --json 'path:./flake#set."a.b".c'
+nix_eval --json path:./flake#broken
+nix_eval --json path:./flake#function
+nix_eval --json path:./flake#absent
+nix_eval --json path:./flake/input#value
+nix_eval --json path:./dir#value
+nix_eval --json 'path:./flake?dir=input#value'
+nix_eval --json --expr '1 + 1'
+nix_eval --json --expr 'builtins ? currentTime'
+nix_eval --impure --json --expr 'builtins ? currentTime'
+nix_eval --json --expr 'builtins.getEnv "HOME"'
+nix_eval --impure --json --expr 'builtins.getEnv "HOME"'
+nix_eval --json --expr 'import ./dir'
+nix_eval --impure --json --expr 'import ./dir'
+nix_eval --impure --json --file dir
+nix_eval --impure --raw --expr '"a"'
+nix_eval --impure --raw --expr '1'
+# Operators that do not chain
+nix --eval -E '1 >= 2 >= 3'
+nix --eval -E '1 <= 2 <= 3'
+nix --eval -E '1 > 2 > 3'
+nix --eval -E '1 < 2 < 3'
+nix --eval -E '1 == 2 == 3'
+nix --eval -E '1 != 2 != 3'
+nix --eval -E '1 == 2 != 3'
+nix --eval -E '1 >= 2 < 3'
+nix --eval -E 'true -> false -> true'
+nix --eval --strict -E '[ (1 >= 2 == false) (2 < 3 == true) (1 + 1 >= 2) (1 >= 1 - 1) (true || 1 >= 2) (!true == false) (- 1 >= - 2) ]'
+nix --eval --strict -E '[ ({ } // { a = 1; } ? a) (1 - 2 - 3) (8 / 4 / 2) (2 * 3 - 1) ([ 1 ] ++ [ 2 ] ++ [ 3 ] == [ 1 2 3 ]) (false -> 1 -> 2) ]'
+# Set patterns that are wrong
+nix --eval -E '{ or }: 1'
+nix --eval -E '{ "a" }: 1'
+nix --eval -E '{ 1 }: 1'
+nix --eval -E '{ a, }: 1'
+nix --eval -E '{ a, , b }: 1'
+nix --eval -E '{ ..., a }: 1'
+nix --eval -E '{ a ? }: 1'
+nix --eval -E '{ a.b }: 1'
+nix --eval -E '{ a, a }: 1'
+nix --eval -E 'a @ { a }: 1'
+nix --eval -E '({ or ? 2 }: or) { }'
+nix --eval -E 'let { a = 1; body = a; }'
+nix --eval -E 'let { a = 1; }'
+nix --eval -E 'let { body = a; a = b; b = body; }'
+nix --eval -E '__unsafeGetAttrPos "body" (let { body = { body = 1; }; })'
+# A warning can stop the evaluation
+NIX_ABORT_ON_WARN=1 nix --eval -E 'builtins.warn "a" 1'
+NIX_ABORT_ON_WARN=yes nix --eval -E 'builtins.warn "a" 1'
+NIX_ABORT_ON_WARN=true nix --eval -E 'builtins.warn "a" 1'
+NIX_ABORT_ON_WARN=false nix --eval -E 'builtins.warn "a" 1'
+NIX_ABORT_ON_WARN=0 nix --eval -E 'builtins.warn "a" 1'
+NIX_ABORT_ON_WARN= nix --eval -E 'builtins.warn "a" 1'
+nix --eval -E 'builtins.warn "a" 1' --option abort-on-warn true
+# The folder of a flake
+d=$(mktemp -d); cp -r flake "$d/f"; chmod -R u+w "$d"; cd "$d/f"; nix_eval --json .#value; nix_eval --json .#hashes; cd ..; nix_eval --json ./f#value; nix_eval --json f#value 2>&1 | grep -c error; cd f/input; nix_eval --json .#value; cd /; rm -rf "$d"

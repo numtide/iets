@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # builtins.sh BIN    the cases about builtins in ../crates/eval/src/cases, with traces, against the results of Nix there
-# STATES=FILE gets a line "ok|bad builtins/FILE" for each file.
+# STATES=FILE gets a line "ok|again|bad builtins/FILE" for each file.
 set -u
 . "$(dirname "$0")/lib.sh"
 bin=$(full_path "$1")
@@ -15,8 +15,8 @@ export STATES=${STATES:-$SCRATCH/states} bin
 
 check() {
   local report state=bad
-  report=$(./run.sh check "$bin" "$1")
-  [[ $report != *", all equal" ]] || state=ok
+  report=$(NIXEVAL_COUNTS=$1.counts ./run.sh check "$bin" "$1")
+  if [[ $report = *", all equal" ]]; then state=ok; ! grep -qs '^again ' "$1.counts" || state=again; fi
   echo "$state builtins/$1" >>"$STATES"
   [ $state = ok ] || printf '%s\n' "$report" "$(head -"${LINES_MAX:-20}" "$1.diff")"
 }

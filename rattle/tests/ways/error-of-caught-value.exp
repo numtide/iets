@@ -1,0 +1,54 @@
+! error:
+!        … while evaluating list element at index 100
+! 
+!        … while evaluating the attribute 'name'
+!          at /pwd/error-of-caught-value.nix:13:54:
+!            12| in
+!            13| caught ++ map work (builtins.genList (i: i) 60) ++ [ (builtins.elemAt packages 7).name ]
+!              |                                                      ^
+!            14|
+! 
+!        … from the definition of 'name'
+!          at /pwd/error-of-caught-value.nix:6:5:
+!             5|   package = i: rec {
+!             6|     name = "p-${version}";
+!              |     ^
+!             7|     version = if work i == 0 then "1" else throw "broken ${toString i}";
+! 
+!        … while evaluating the attribute 'path'
+!          at /pwd/error-of-caught-value.nix:11:38:
+!            10|   packages = builtins.genList package 40;
+!            11|   caught = map (p: (builtins.tryEval p.path).success) packages;
+!              |                                      ^
+!            12| in
+! 
+!        … from the definition of 'path'
+!          at /pwd/error-of-caught-value.nix:8:5:
+!             7|     version = if work i == 0 then "1" else throw "broken ${toString i}";
+!             8|     path = "${name}/out";
+!              |     ^
+!             9|   };
+! 
+!        … in an operand of '+'
+!          at /pwd/error-of-caught-value.nix:8:15:
+!             7|     version = if work i == 0 then "1" else throw "broken ${toString i}";
+!             8|     path = "${name}/out";
+!              |               ^
+!             9|   };
+! 
+!        … in an operand of '+'
+!          at /pwd/error-of-caught-value.nix:6:17:
+!             5|   package = i: rec {
+!             6|     name = "p-${version}";
+!              |                 ^
+!             7|     version = if work i == 0 then "1" else throw "broken ${toString i}";
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/error-of-caught-value.nix:7:44:
+!             6|     name = "p-${version}";
+!             7|     version = if work i == 0 then "1" else throw "broken ${toString i}";
+!              |                                            ^
+!             8|     path = "${name}/out";
+! 
+!        error: broken 7
+= 1

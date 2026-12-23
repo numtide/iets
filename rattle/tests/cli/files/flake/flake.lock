@@ -1,0 +1,52 @@
+{
+  "nodes": {
+    "data": {
+      "flake": false,
+      "locked": {
+        "path": "./sub",
+        "type": "path"
+      },
+      "original": {
+        "path": "./sub",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "input": {
+      "locked": {
+        "path": "./input",
+        "type": "path"
+      },
+      "original": {
+        "path": "./input",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "other": {
+      "inputs": {
+        "input": [
+          "input"
+        ]
+      },
+      "locked": {
+        "path": "./other",
+        "type": "path"
+      },
+      "original": {
+        "path": "./other",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "root": {
+      "inputs": {
+        "data": "data",
+        "input": "input",
+        "other": "other"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

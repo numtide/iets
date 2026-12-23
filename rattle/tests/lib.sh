@@ -81,16 +81,18 @@ unpack() {
 last_error() { grep -aE '^ *error: .' "$1" | tail -1 | sed 's/^ *//'; }
 
 # state DIR    compares DIR/got.{code,out,err} with DIR/want.*. See README.md for the states. A part of `want` that is missing
-# is not compared; without `want.code`, Nix has given no result.
+# is not compared; without `want.code`, Nix has given no result. DIR/got.counts is the file of NIXEVAL_COUNTS of this run.
 state() {
-  local dir=$1 want got
+  local dir=$1 want got good=ok
+  ! grep -qs '^again ' "$dir/got.counts" || good=again
+  rm -f "$dir/got.counts"
   same() { [ ! -e "$dir/want.$1" ] || cmp -s "$dir/want.$1" "$dir/got.$1"; }
   got=$(cat "$dir/got.code")
   if [ "$got" -ge 124 ]; then echo crash; return; fi
   want=$(cat "$dir/want.code" 2>/dev/null) || { echo unknown; return; }
   if [ "$got" != "$want" ]; then echo exit
   elif ! same out; then echo value
-  elif same err; then echo ok
+  elif same err; then echo $good
   elif [ "$want" = 0 ]; then echo stderr
   elif [ "$(last_error "$dir/want.err")" = "$(last_error "$dir/got.err")" ]; then echo place
   else echo message; fi

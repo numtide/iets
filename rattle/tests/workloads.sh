@@ -27,7 +27,7 @@ check() {
   read -r _ want warnings <<<"$(grep "^$1 " "$results")"
   echo 0 >"$dir/want.code"
   echo "$want" >"$dir/want.out"
-  result "$bin" "$1" "$dir/got"
+  NIXEVAL_COUNTS=$dir/got.counts result "$bin" "$1" "$dir/got"
   mv "$dir/got.err" "$dir/errors"
   if [ -s "$dir/errors" ]; then sha256sum <"$dir/errors" | cut -d' ' -f1; fi >"$dir/got.err"
   if [ -n "$warnings" ]; then echo "$warnings"; fi >"$dir/want.err"

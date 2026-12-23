@@ -1,0 +1,26 @@
+! error:
+!        … while evaluating list element at index 2
+! 
+!        … while evaluating the attribute 'c.d'
+!          at /pwd/origin-list-to-attrs-last.nix:9:15:
+!             8| in
+!             9| [ set.a set.b set.c.d ]
+!              |               ^
+!            10|
+! 
+!        … from the definition of 'c.d'
+!          at /pwd/origin-list-to-attrs-last.nix:6:29:
+!             5|     { name = "b"; value = 2; }
+!             6|     { name = "c"; value = { d = throw "deep"; }; }
+!              |                             ^
+!             7|   ];
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/origin-list-to-attrs-last.nix:6:33:
+!             5|     { name = "b"; value = 2; }
+!             6|     { name = "c"; value = { d = throw "deep"; }; }
+!              |                                 ^
+!             7|   ];
+! 
+!        error: deep
+= 1

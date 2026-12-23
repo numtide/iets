@@ -10,6 +10,7 @@ use nixeval::lex::{Dialect, Lexer, Tok};
 use nixeval::parse::{SyntaxError, Tree, parse, parse_to_show};
 use nixeval::pos::line_col;
 use nixeval::quick::Quick;
+use nixeval::skip::groups_are_right;
 use nixeval::show::show;
 use nixeval::sym::Syms;
 use nixeval::word::{NONE, Sym};
@@ -141,6 +142,9 @@ impl Probe {
                     (false, true) => println!("{path}: skip.rs is wrong"),
                     (false, false) => {}
                 }
+            }
+            if !groups_are_right(&text) {
+                println!("{path}: skip_group and find_marks give different ends");
             }
             match (parsed, result) {
                 (Ok(()), Ok(())) => {}

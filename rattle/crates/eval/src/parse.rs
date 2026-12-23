@@ -5,7 +5,7 @@
 
 use crate::error::Msg;
 use crate::lex::{Lexer, Tok, Token, parse_float, parse_integer};
-use crate::skip::{plain_end, skip_group, skip_value};
+use crate::skip::{is_short_value, plain_end, skip_group, skip_value};
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, unescape};
 use crate::sym::{self, Syms};
 use crate::table::{NumberMap, pair};
@@ -921,15 +921,23 @@ impl<'t> Parser<'t> {
     /// The value of a binding. A long one is not read.
     fn binding_value(&mut self) -> Result<NodeId> {
         let start = self.token.at;
-        if self.late
-            && let Some(end) = skip_value(self.lexer.text, start)
-            && is_late_value(start, end)
-        {
-            self.lexer.next = end as usize;
-            self.advance();
-            return Ok(self.node(NodeKind::Late, start, start, end));
+        if self.late && !self.ends_soon(start) {
+            if let Some(end) = skip_value(self.lexer.text, start)
+                && is_late_value(start, end)
+            {
+                self.lexer.next = end as usize;
+                self.advance();
+                return Ok(self.node(NodeKind::Late, start, start, end));
+            }
         }
         self.expr()
+    }
+
+    /// Whether the value from here on is too short to be late. `let`, `with` and `assert` have a `;` of their own.
+    #[inline(always)]
+    fn ends_soon(&self, start: u32) -> bool {
+        !matches!(self.token.kind, Tok::Let | Tok::With | Tok::Assert)
+            && is_short_value(self.lexer.text, start, LATE_VALUE)
     }
 
     /// Reads a value that `binding_value` left out.

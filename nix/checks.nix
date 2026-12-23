@@ -31,6 +31,18 @@ let
     cargoArtifacts = craneLib.buildDepsOnly (dev // { cargoCheckExtraArgs = "--workspace --all-targets"; });
     doInstallCargoArtifacts = false;
   };
+  # A CLI edit can reuse the libraries and their test binaries. Match the
+  # testkit feature that the root package enables through its dev-dependencies.
+  testCrates = craneLib.mkCargoDerivation (dev // {
+    src = sources.testCrates;
+    pnameSuffix = "-test-crates";
+    inherit (withDev) cargoArtifacts;
+    buildPhaseCargoCommand = "cargo test --locked --workspace --exclude iets --features iets-core/testkit --no-run";
+    installPhaseCommand = ''
+      mkdir -p "$out"
+      pwd -P > "$out/source-root"
+    '';
+  });
 in
 {
   bench-smoke = benchmarks.smoke;
@@ -56,6 +68,15 @@ in
     }
     // lib.optionalAttrs stdenv.hostPlatform.isLinux {
       IETS_TEST_NIX_GRPC_DAEMON = "${import ./nix-grpc-store.nix { inherit pkgs nix; }}/bin/nix-grpc-daemon";
+      # Tests embed absolute fixture paths. Linux sandboxes normally share
+      # /build/source, while Darwin uses a fresh directory for every build.
+      # Choose the artifacts before Crane restores them in postPatch.
+      cargoArtifacts = testCrates;
+      prePatch = ''
+        if [[ $(<"$cargoArtifacts/source-root") != "$(pwd -P)" ]]; then
+          cargoArtifacts=${withDev.cargoArtifacts}
+        fi
+      '';
     }
   );
   stats2 = craneLib.cargoNextest (

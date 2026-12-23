@@ -2,6 +2,7 @@
 //!
 //! It gives the tokens outside of strings and paths. The parser reads the inside of those itself.
 
+use crate::scan::{Tables, next_in, next_not_in, tables};
 use crate::sym::{self, Syms};
 use crate::word::Sym;
 
@@ -168,53 +169,47 @@ pub fn is_class(c: u8, class: u8) -> bool {
     CLASSES[c as usize] & class != 0
 }
 
-/// A byte of value 1 in each place of a word.
-const EACH: u64 = 0x0101_0101_0101_0101;
-
-#[inline(always)]
-fn word_at(text: &[u8], at: usize) -> Option<u64> {
-    text.get(at..)?.first_chunk::<8>().map(|bytes| u64::from_le_bytes(*bytes))
+/// Classes for the search with 32-byte compares.
+mod wide {
+    /// `class::ID`
+    pub const ID: u8 = 1 | 2 | 4 | 8 | 16;
+    /// `class::SPACE`
+    pub const SPACE: u8 = 32 | 64;
+    pub const LINE_END: u8 = 1;
+    pub const STAR: u8 = 2;
 }
 
-/// The highest bit of each byte that is zero. Bytes after the first zero can be wrong.
-#[inline(always)]
-fn zero_bytes(word: u64) -> u64 {
-    word.wrapping_sub(EACH) & !word & EACH << 7
-}
+static WORDS: Tables = tables([
+    (b"0123456789", 1),
+    (b"ABCDEFGHIJKLMNOabcdefghijklmno", 2),
+    (b"PQRSTUVWXYZpqrstuvwxyz", 4),
+    (b"_", 8),
+    (b"-'", 16),
+    (b" ", 32),
+    (b"\t\n\r", 64),
+]);
 
-/// The next byte that is `a`, `b` or `c`, or the end of the text.
-#[inline(always)]
-pub fn next_of(text: &[u8], mut at: usize, a: u8, b: u8, c: u8) -> usize {
-    while let Some(word) = word_at(text, at) {
-        let [a, b, c] = [a, b, c].map(|mark| zero_bytes(word ^ (EACH * mark as u64)));
-        if a | b | c != 0 {
-            return at + (a | b | c).trailing_zeros() as usize / 8;
-        }
-        at += 8;
-    }
-    while at < text.len() && text[at] != a && text[at] != b && text[at] != c {
-        at += 1;
-    }
-    at
-}
+static COMMENTS: Tables = tables([(b"\n\r", wide::LINE_END), (b"*", wide::STAR)]);
 
 /// The end of the comment `# …` that starts here.
 #[inline(never)]
 pub fn line_end(text: &[u8], at: usize) -> usize {
-    next_of(text, at, b'\n', b'\r', b'\r')
+    next_in(text, at, &COMMENTS, wide::LINE_END)
 }
 
 /// The end of the comment `/* … */` that starts here. Without its end it is no comment, but operators.
 #[inline(never)]
 pub fn comment_end(text: &[u8], start: usize) -> Option<usize> {
     let mut at = start + 2;
-    while at + 1 < text.len() {
-        if text[at] == b'*' && text[at + 1] == b'/' {
-            return Some(at + 2);
+    loop {
+        at = next_in(text, at, &COMMENTS, wide::STAR) + 1;
+        if at >= text.len() {
+            return None;
         }
-        at += 1;
+        if text[at] == b'/' {
+            return Some(at + 1);
+        }
     }
-    None
 }
 
 #[derive(Clone, Copy)]
@@ -251,6 +246,12 @@ impl<'t> Lexer<'t> {
         at
     }
 
+    /// The end of a run of bytes that can continue a name.
+    #[inline(always)]
+    pub fn word_end(&self, at: usize) -> usize {
+        next_not_in(self.text, at, &WORDS, wide::ID)
+    }
+
     /// The end of the next token of a path, after its first one: `{PATH}|{PATH_SEG}|{PATH_CHAR}+`
     pub fn path_part_end(&self, start: usize) -> usize {
         let mut at = self.run(start, class::PATH);
@@ -279,22 +280,17 @@ impl<'t> Lexer<'t> {
 
     /// The end of a run of space, without comments.
     #[inline(always)]
-    pub fn space_end(&self, mut at: usize) -> usize {
-        while self.is(at, class::SPACE) {
-            at += 1;
-            if self.text[at - 1] == b'\n' {
-                while word_at(self.text, at) == Some(EACH * b' ' as u64) {
-                    at += 8;
-                }
-            }
-        }
-        at
+    pub fn space_end(&self, at: usize) -> usize {
+        next_not_in(self.text, at, &WORDS, wide::SPACE)
     }
 
     /// Skips space and comments.
     #[inline(always)]
     pub fn skip_space(&mut self) {
-        // All bytes that start either are at most `/`.
+        // One space between two tokens is the most common case. All bytes that start space or a comment are at most `/`.
+        if self.byte(self.next) == b' ' {
+            self.next += 1;
+        }
         if self.byte(self.next) <= b'/' {
             self.skip_space_here();
         }
@@ -343,7 +339,7 @@ impl<'t> Lexer<'t> {
         if !is_class(first, class::START) {
             return self.scan_other(at, first);
         }
-        let end = self.run(at + 1, class::ID);
+        let end = self.word_end(at + 1);
         if at >= self.plain
             && matches!(self.byte(end), b'/' | b'.' | b'+' | b':')
             && let Some(found) = self.path_or_uri(at)
@@ -524,6 +520,15 @@ pub fn parse_float(text: &[u8]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::check_class;
+
+    #[test]
+    fn wide_classes_are_the_same() {
+        check_class(&WORDS, wide::ID, |c| is_class(c, class::ID));
+        check_class(&WORDS, wide::SPACE, |c| is_class(c, class::SPACE));
+        check_class(&COMMENTS, wide::LINE_END, |c| c == b'\n' || c == b'\r');
+        check_class(&COMMENTS, wide::STAR, |c| c == b'*');
+    }
 
     fn kinds(text: &str) -> Vec<(Tok, String)> {
         let mut syms = Syms::new();

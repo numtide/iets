@@ -4,7 +4,7 @@ use crate::exact;
 use crate::lex::Dialect;
 use crate::parse::{SyntaxError, Tree, parse_to_show};
 use crate::pos::line_col;
-use crate::quick::{Quick, Verdict};
+use crate::quick::Quick;
 use crate::show::show;
 use crate::sym::Syms;
 use crate::word::{NONE, Sym};
@@ -68,15 +68,16 @@ fn place(text: &[u8], byte: u32) -> String {
 fn each_case_has_the_answer_of_nix() {
     let mut quick = Quick::new(GLOBALS.iter().map(|name| name.as_bytes()));
     let cases = include_str!("cases/front.txt").strip_prefix("> ").unwrap();
+    quick.compare_skips = true;
     for case in cases.split("\n> ") {
         let (text, want) = case.split_once('\n').unwrap();
         let got = answer(text.as_bytes());
         assert_eq!(got.trim_end(), want.trim_end(), "{text}");
         let is_fine = !want.contains("  error: ") && !want.contains("  warning at ");
-        match quick.check(text.as_bytes(), Dialect::default(), &[]) {
-            Verdict::Fine { skips_are_right } => assert!(is_fine && skips_are_right, "{text}"),
-            Verdict::Unsure => {}
-        }
+        let wrong = quick.skips.wrong;
+        let is_good = quick.check(text.as_bytes(), Dialect::default(), &[]);
+        assert!(is_fine || !is_good, "{text}");
+        assert!(!is_fine || quick.skips.wrong == wrong, "{text}");
     }
 }
 
@@ -110,8 +111,8 @@ fn a_text_can_nest_deeper_than_the_stack_allows() {
         let mut syms = Syms::new();
         assert!(exact::read(&text, Dialect::default(), &mut syms, &[SUB]).result.is_ok(), "{open}");
         let mut quick = Quick::new([&b"__sub"[..]].into_iter());
-        assert_eq!(quick.check(&text, Dialect::default(), &[]), Verdict::Unsure, "{open}");
-        assert_ne!(quick.check(b"1", Dialect::default(), &[]), Verdict::Unsure);
+        assert!(!quick.check(&text, Dialect::default(), &[]), "{open}");
+        assert!(quick.check(b"1", Dialect::default(), &[]));
     }
 }
 

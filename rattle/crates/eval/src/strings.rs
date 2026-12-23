@@ -1,6 +1,7 @@
 //! The inside of strings, as N/lexer.l cuts it, and the indentation of `''…''`.
 
-use crate::lex::{Lexer, next_of};
+use crate::lex::Lexer;
+use crate::skip::indented_mark;
 
 pub fn unescape(c: u8) -> u8 {
     match c {
@@ -76,7 +77,7 @@ pub fn indented_token(lexer: &Lexer, start: usize) -> (Indented, usize) {
     let text = lexer.text;
     let mut at = start;
     loop {
-        at = next_of(text, at, b'\'', b'$', 0);
+        at = indented_mark(text, at);
         let (this, second, third) = (lexer.byte(at), lexer.byte(at + 1), lexer.byte(at + 2));
         // Pairs that stay a part of the plain text.
         let is_plain_pair = match this {

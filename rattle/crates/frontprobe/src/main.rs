@@ -5,11 +5,11 @@ mod fuzz;
 use std::io::Write;
 use std::time::Instant;
 
-use nixeval::exact::{self, Warning};
+use nixeval::exact::{self, Reading};
 use nixeval::lex::{Dialect, Lexer, Tok};
 use nixeval::parse::{SyntaxError, Tree, parse, parse_to_show};
 use nixeval::pos::line_col;
-use nixeval::quick::{Quick, Verdict};
+use nixeval::quick::Quick;
 use nixeval::show::show;
 use nixeval::sym::Syms;
 use nixeval::word::{NONE, Sym};
@@ -69,15 +69,14 @@ impl Probe {
         std::io::stdout().write_all(&out).expect("standard output");
     }
 
-    fn read_exactly(&self, text: &[u8]) -> (Vec<Warning>, Result<(), SyntaxError>) {
+    fn read_exactly(&self, text: &[u8]) -> Reading {
         let mut syms = Syms::new();
         let base: Vec<Sym> = self.globals.iter().map(|name| syms.intern(name)).collect();
-        let reading = exact::read(text, self.dialect, &mut syms, &base);
-        (reading.warnings, reading.result)
+        exact::read(text, self.dialect, &mut syms, &base)
     }
 
     fn report(&mut self, text: &[u8], dir: &[u8], with_tree: bool, out: &mut Vec<u8>) {
-        let (warnings, result) = self.read_exactly(text);
+        let Reading { warnings, result, .. } = self.read_exactly(text);
         for warning in warnings {
             let (line, column) = line_col(text, warning.start);
             out.extend_from_slice(format!("warning at {line}:{column}\n").as_bytes());
@@ -117,18 +116,25 @@ impl Probe {
 
     fn agree(&mut self, files: &[String]) {
         let (mut unsure, mut refused) = (0, 0);
+        self.quick.compare_skips = true;
         for path in files {
             let text = std::fs::read(path).expect("a file");
-            let (warnings, result) = self.read_exactly(&text);
+            let Reading { warnings, result, skips_are_right } = self.read_exactly(&text);
             let is_fine = warnings.is_empty() && result.is_ok();
             let mut tree = Tree::new();
             let parsed = parse_to_show(&text, &mut Syms::new(), b"/", &mut tree);
-            match self.quick.check(&text, self.dialect, &[]) {
-                Verdict::Fine { .. } if !is_fine => println!("{path}: quick.rs accepts it, exact.rs does not"),
-                Verdict::Fine { skips_are_right: false } => println!("{path}: skip.rs is wrong"),
-                Verdict::Fine { .. } => {}
-                Verdict::Unsure if is_fine => unsure += 1,
-                Verdict::Unsure => refused += 1,
+            let wrong = self.quick.skips.wrong;
+            match (self.quick.check(&text, self.dialect, &[]), is_fine) {
+                (true, true) => {}
+                (true, false) => println!("{path}: quick.rs accepts it, exact.rs does not"),
+                (false, true) => {
+                    println!("{path}: too hard for quick.rs");
+                    unsure += 1;
+                }
+                (false, false) => refused += 1,
+            }
+            if is_fine && (self.quick.skips.wrong > wrong || !skips_are_right) {
+                println!("{path}: skip.rs is wrong");
             }
             match (parsed, result) {
                 (Ok(()), Ok(())) => {}
@@ -144,6 +150,7 @@ impl Probe {
             "{} files, {refused} with an error or a warning, {unsure} good ones too hard for quick.rs",
             files.len()
         );
+        println!("bindings: {:?}", self.quick.skips);
     }
 
     fn speed(&mut self, part: &str, rounds: u32, files: &[String]) {

@@ -24,6 +24,11 @@ mod lanes;
 #[cfg(not(feature = "rattle"))]
 #[path = "lanes_rustc.rs"]
 mod lanes;
+#[cfg(feature = "rattle")]
+mod lanes_scan;
+#[cfg(not(feature = "rattle"))]
+#[path = "lanes_scan_rustc.rs"]
+mod lanes_scan;
 pub mod lex;
 pub mod nar;
 pub mod ops;
@@ -34,6 +39,7 @@ pub mod print;
 pub mod quick;
 pub mod regex;
 pub mod run;
+pub mod scan;
 pub mod set;
 pub mod shape;
 pub mod skip;

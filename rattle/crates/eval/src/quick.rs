@@ -3,19 +3,10 @@
 //! It makes no tree and no message. It says "no error", or that it is not sure. Then `exact.rs` reads the text again.
 
 use crate::lex::{Dialect, Lexer, Tok, Token, parse_float, parse_integer};
-use crate::parse::{is_late_argument, is_late_value};
-use crate::skip::{plain_end, skip_group, skip_value};
-use crate::strings::{Indented, indented_start, indented_token};
+use crate::skip::{find_marks, plain_end, skip_value};
+use crate::strings::unescaped;
 use crate::sym::{self, Syms};
 use crate::word::{NONE, Sym};
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Verdict {
-    /// Nix accepts the text without a warning.
-    Fine { skips_are_right: bool },
-    /// It can have an error or a warning, or it is too deep for this parser.
-    Unsure,
-}
 
 /// The parser uses native recursion, and a helper thread has a stack of 2 MiB.
 const MAX_DEPTH: u32 = 300;
@@ -49,6 +40,14 @@ struct Names {
     recursive: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Skips {
+    pub right: u32,
+    /// `skip_value` was not sure, so the parser would read the value at once.
+    pub unsure: u32,
+    pub wrong: u32,
+}
+
 /// The tables of the check. They keep their memory, and the numbers of the names, from one text to the next.
 pub struct Quick {
     syms: Syms,
@@ -68,6 +67,11 @@ pub struct Quick {
     paths: Vec<Sym>,
     sets: Vec<Names>,
     formals: Vec<Sym>,
+    /// The brackets and quotes that `skip.rs` finds. This parser compares each one with its own.
+    marks: Vec<u32>,
+    /// For tests: compare each binding with `skip_value`, and count the results. It takes much time.
+    pub compare_skips: bool,
+    pub skips: Skips,
 }
 
 impl Quick {
@@ -88,20 +92,26 @@ impl Quick {
             paths: Vec::new(),
             sets: Vec::new(),
             formals: Vec::new(),
+            marks: Vec::new(),
+            compare_skips: false,
+            skips: Skips::default(),
         };
         quick.forget_scopes();
         quick
     }
 
+    /// Whether Nix accepts the text without a warning, and `skip.rs` finds the right ends in it. `false` means "not sure".
     /// `extra` has the names of `scopedImport`.
-    pub fn check(&mut self, text: &[u8], dialect: Dialect, extra: &[Vec<u8>]) -> Verdict {
+    pub fn check(&mut self, text: &[u8], dialect: Dialect, extra: &[Vec<u8>]) -> bool {
         let extra: Vec<Sym> = extra.iter().map(|name| self.syms.intern(name)).collect();
         extra.iter().for_each(|&name| self.define(name));
+        let mut marks = std::mem::take(&mut self.marks);
+        find_marks(text, &mut marks);
         let token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
         let lexer = Lexer::new(text, 0);
-        let mut reader = Reader { lexer, token, dialect, withs: 0, depth: 0, skips_are_right: true, state: self };
+        let mut reader = Reader { lexer, token, dialect, withs: 0, depth: 0, marks: &marks, state: self };
         let is_fine = reader.file().is_ok();
-        let skips_are_right = reader.skips_are_right;
+        self.marks = marks;
         extra.iter().for_each(|&name| self.undefine(name));
         if !is_fine {
             self.forget_scopes();
@@ -109,7 +119,7 @@ impl Quick {
         self.entries.clear();
         self.paths.clear();
         self.sets.clear();
-        if is_fine { Verdict::Fine { skips_are_right } } else { Verdict::Unsure }
+        is_fine
     }
 
     fn forget_scopes(&mut self) {
@@ -225,7 +235,8 @@ struct Reader<'t> {
     /// The number of `with` around this place. Inside of one, each name can be defined.
     withs: u32,
     depth: u32,
-    skips_are_right: bool,
+    /// Those that are left.
+    marks: &'t [u32],
     state: &'t mut Quick,
 }
 
@@ -272,6 +283,21 @@ impl Reader<'_> {
         }
         self.advance();
         Ok(())
+    }
+
+    /// Goes over a bracket.
+    #[inline(always)]
+    fn bracket(&mut self, kind: Tok) -> Result<()> {
+        self.mark(self.token.at)?;
+        self.want(kind)
+    }
+
+    /// Compares the place of a bracket or a quote. `skip_group` is wrong in this text if they differ.
+    #[inline(always)]
+    fn mark(&mut self, at: u32) -> Result<()> {
+        let Some((&place, rest)) = self.marks.split_first() else { return Err(Unsure) };
+        self.marks = rest;
+        if place == at { Ok(()) } else { Err(Unsure) }
     }
 
     #[inline(always)]
@@ -404,9 +430,9 @@ impl Reader<'_> {
         if arg != NONE {
             self.add_formal(arg);
         }
-        self.want(Tok::BraceOpen)?;
+        self.bracket(Tok::BraceOpen)?;
         self.formals()?;
-        self.want(Tok::BraceClose)?;
+        self.bracket(Tok::BraceClose)?;
         if self.token.kind == Tok::At {
             self.advance();
             if arg != NONE || self.token.kind != Tok::Id || self.is_or() {
@@ -549,15 +575,7 @@ impl Reader<'_> {
 
     /// An argument of a function or an item of a list.
     fn argument(&mut self) -> Result<()> {
-        let is_group = self.token.kind == Tok::ParenOpen;
-        let start = self.token.at;
-        let kind = if is_group {
-            self.group(Some(start))?;
-            self.after_simple(OTHER)?
-        } else {
-            self.selection()?
-        };
-        if kind == OLD_OR { Err(Unsure) } else { Ok(()) }
+        if self.selection()? == OLD_OR { Err(Unsure) } else { Ok(()) }
     }
 
     fn selection(&mut self) -> Result<Kind> {
@@ -588,21 +606,10 @@ impl Reader<'_> {
         Ok(kind)
     }
 
-    /// `(a)`. With `start`, it compares the end with that of `skip_group`.
-    fn group(&mut self, start: Option<u32>) -> Result<Kind> {
-        self.advance();
+    fn group(&mut self) -> Result<Kind> {
+        self.bracket(Tok::ParenOpen)?;
         let kind = self.expr()?;
-        if self.token.kind != Tok::ParenClose {
-            return Err(Unsure);
-        }
-        if let Some(start) = start
-            && let Some(end) = skip_group(self.lexer.text, start)
-            && end != self.token.end
-            && is_late_argument(start, end)
-        {
-            self.skips_are_right = false;
-        }
-        self.advance();
+        self.bracket(Tok::ParenClose)?;
         Ok(kind)
     }
 
@@ -627,9 +634,11 @@ impl Reader<'_> {
             }
             Tok::Str => self.quoted_name(),
             Tok::DollarCurly => {
+                // The place of the `{`.
+                self.mark(self.token.at + 1)?;
                 self.advance();
                 let kind = self.expr()?;
-                self.want(Tok::BraceClose)?;
+                self.bracket(Tok::BraceClose)?;
                 if kind == TEXT { Err(Unsure) } else { Ok(DYNAMIC) }
             }
             _ => Err(Unsure),
@@ -641,12 +650,18 @@ impl Reader<'_> {
         let end = plain_end(self.lexer.text, start);
         if self.lexer.byte(end) == b'"' {
             let name = self.state.syms.intern(&self.lexer.text[start..end]);
+            self.mark(self.token.at)?;
+            self.mark(end as u32)?;
             self.lexer.next = end + 1;
             self.advance();
             return Ok(name);
         }
-        // With an escape and no value, the name needs the unescaped text.
-        if self.string()? == TEXT { Err(Unsure) } else { Ok(DYNAMIC) }
+        let close = self.marks.get(1).map_or(start, |&place| place as usize);
+        if self.string(1)? != TEXT {
+            return Ok(DYNAMIC);
+        }
+        let (name, _) = unescaped(&self.lexer.text[start..close]);
+        Ok(self.state.syms.intern(&name))
     }
 
     fn simple(&mut self) -> Result<Kind> {
@@ -663,20 +678,21 @@ impl Reader<'_> {
             Tok::Int if parse_integer(&self.lexer.text[at as usize..end as usize]).is_none() => return Err(Unsure),
             Tok::Float if parse_float(&self.lexer.text[at as usize..end as usize]).is_none() => return Err(Unsure),
             Tok::Int | Tok::Float | Tok::SearchPath => {}
-            Tok::Str => return self.string(),
-            Tok::IndStr => return self.indented_string(),
+            Tok::Str => return self.string(1),
+            Tok::IndStr => return self.string(2),
             Tok::Path => return self.path_literal(),
             Tok::Uri => {
                 self.advance();
                 return Ok(TEXT);
             }
-            Tok::ParenOpen => return self.group(None),
+            Tok::ParenOpen => return self.group(),
             Tok::BracketOpen => {
                 self.deeper()?;
-                self.advance();
+                self.bracket(Tok::BracketOpen)?;
                 while self.token.kind != Tok::BracketClose {
                     self.argument()?;
                 }
+                self.mark(self.token.at)?;
                 self.depth -= 1;
             }
             Tok::BraceOpen => return self.braces(false),
@@ -696,9 +712,9 @@ impl Reader<'_> {
     }
 
     fn braces(&mut self, recursive: bool) -> Result<Kind> {
-        self.want(Tok::BraceOpen)?;
+        self.bracket(Tok::BraceOpen)?;
         let names = self.bindings(Tok::BraceClose, recursive)?;
-        self.advance();
+        self.bracket(Tok::BraceClose)?;
         if recursive {
             self.leave_scope(self.state.sets[names as usize]);
         }
@@ -749,7 +765,7 @@ impl Reader<'_> {
         self.advance();
         let has_source = self.token.kind == Tok::ParenOpen;
         if has_source {
-            self.group(None)?;
+            self.group()?;
         }
         while self.token.kind != Tok::Semicolon {
             let name = self.attribute_name()?;
@@ -783,25 +799,26 @@ impl Reader<'_> {
         }
         let start = self.token.at;
         let value = self.expr()?;
-        if self.token.kind != Tok::Semicolon {
-            return Err(Unsure);
+        if self.state.compare_skips {
+            let skips = &mut self.state.skips;
+            match skip_value(self.lexer.text, start) {
+                None => skips.unsure += 1,
+                Some(end) if end == self.token.at => skips.right += 1,
+                Some(_) => skips.wrong += 1,
+            }
         }
-        if let Some(end) = skip_value(self.lexer.text, start)
-            && end != self.token.at
-            && is_late_value(start, end)
-        {
-            self.skips_are_right = false;
-        }
-        self.advance();
+        self.want(Tok::Semicolon)?;
         self.state.open.push(Entry { name, path, length, value });
         Ok(())
     }
 
-    /// The value in a `${…}`. `at` is the byte after the `{`. The lexer is after the `}` then.
+    /// The value in a `${…}`. `at` is the place of the `{`. The lexer is after the `}` then.
     fn interpolated(&mut self, at: usize) -> Result<Kind> {
-        self.lexer.next = at;
+        self.mark(at as u32)?;
+        self.lexer.next = at + 1;
         self.advance();
         let kind = self.expr()?;
+        self.mark(self.token.at)?;
         if self.token.kind != Tok::BraceClose {
             return Err(Unsure);
         }
@@ -809,45 +826,22 @@ impl Reader<'_> {
         Ok(kind)
     }
 
-    fn string(&mut self) -> Result<Kind> {
-        let size = self.lexer.text.len();
-        let mut next = self.lexer.next;
+    /// `"…"` or `''…''`. The walk of `find_marks` read its text, so only the values are left.
+    fn string(&mut self, quotes: usize) -> Result<Kind> {
+        self.mark(self.token.at)?;
         let mut kind = TEXT;
         loop {
-            next = plain_end(self.lexer.text, next);
-            match (self.lexer.byte(next), self.lexer.byte(next + 1)) {
-                (b'"', _) => break,
-                (b'\\', _) if next + 1 < size => next += 2,
-                (b'$', b'{') => {
-                    self.interpolated(next + 2)?;
-                    kind = OTHER;
-                    next = self.lexer.next;
-                }
-                (b'$', b'$') => next += 2,
-                (b'$' | b'\r', _) => next += 1,
-                _ => return Err(Unsure),
+            let Some(&place) = self.marks.first() else { return Err(Unsure) };
+            if self.lexer.byte(place as usize) != b'{' {
+                self.marks = &self.marks[1..];
+                self.lexer.next = place as usize + quotes;
+                self.advance();
+                return Ok(kind);
+            }
+            if self.interpolated(place as usize)? != TEXT || quotes == 1 {
+                kind = OTHER;
             }
         }
-        self.lexer.next = next + 1;
-        self.advance();
-        Ok(kind)
-    }
-
-    fn indented_string(&mut self) -> Result<Kind> {
-        self.lexer.next = indented_start(&self.lexer, self.lexer.next);
-        let mut kind = TEXT;
-        loop {
-            let (token, end) = indented_token(&self.lexer, self.lexer.next);
-            self.lexer.next = end;
-            match token {
-                Indented::Open if self.interpolated(end)? != TEXT => kind = OTHER,
-                Indented::Close => break,
-                Indented::End => return Err(Unsure),
-                _ => {}
-            }
-        }
-        self.advance();
-        Ok(kind)
     }
 
     fn path_literal(&mut self) -> Result<Kind> {
@@ -868,7 +862,7 @@ impl Reader<'_> {
         loop {
             let start = self.lexer.next;
             if self.lexer.starts_interpolation(start) {
-                self.interpolated(start + 2)?;
+                self.interpolated(start + 1)?;
                 has_value = true;
                 continue;
             }

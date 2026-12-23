@@ -13,7 +13,7 @@ use crate::exact::{self, Reading, Warning};
 use crate::lex::Dialect;
 use crate::parse::SyntaxError;
 use crate::pos::line_col;
-use crate::quick::{Quick, Verdict};
+use crate::quick::Quick;
 use crate::sym::Syms;
 use crate::vm::Vm;
 use crate::word::{FileId, Sym};
@@ -69,23 +69,19 @@ struct Job {
     texts: Vec<Text>,
 }
 
+/// A text that `quick.rs` was not sure about.
 struct Finding {
     file: FileId,
-    problem: Problem,
-}
-
-enum Problem {
-    Reading(Reading),
-    WrongSkip,
+    reading: Reading,
 }
 
 impl Shared {
-    fn quick_check(&self, texts: &[Text]) -> Vec<Verdict> {
+    fn are_fine(&self, texts: &[Text]) -> Vec<bool> {
         let idle = self.idle.lock().unwrap().pop();
         let mut quick = idle.unwrap_or_else(|| Quick::new(self.globals.iter().map(Vec::as_slice)));
-        let verdicts = texts.iter().map(|text| quick.check(text.bytes, self.dialect, &text.extra)).collect();
+        let answers = texts.iter().map(|text| quick.check(text.bytes, self.dialect, &text.extra)).collect();
         self.idle.lock().unwrap().push(quick);
-        verdicts
+        answers
     }
 
     fn read_exactly(&self, text: &Text) -> Reading {
@@ -97,17 +93,9 @@ impl Shared {
 }
 
 fn work(job: Job) -> Vec<Finding> {
-    let verdicts = job.shared.quick_check(&job.texts);
-    let mut findings = Vec::new();
-    for (text, verdict) in job.texts.iter().zip(verdicts) {
-        let problem = match verdict {
-            Verdict::Fine { skips_are_right: true } => continue,
-            Verdict::Fine { skips_are_right: false } => Problem::WrongSkip,
-            Verdict::Unsure => Problem::Reading(job.shared.read_exactly(text)),
-        };
-        findings.push(Finding { file: text.file, problem });
-    }
-    findings
+    let answers = job.shared.are_fine(&job.texts);
+    let unsure = job.texts.iter().zip(answers).filter(|(_, is_fine)| !is_fine);
+    unsure.map(|(text, _)| Finding { file: text.file, reading: job.shared.read_exactly(text) }).collect()
 }
 
 impl Checks {
@@ -187,9 +175,8 @@ impl Vm {
         let reading = exact::read(text.bytes, shared.dialect, &mut self.syms, &base);
         self.print_warnings(text.file, &reading.warnings);
         reading.result.map_err(|error| self.fail_syntax(text.file, error))?;
-        let file = text.file;
-        if shared.quick_check(&[text]) != [Verdict::Fine { skips_are_right: true }] {
-            self.checks.exact_files.push(file);
+        if !reading.skips_are_right {
+            self.checks.exact_files.push(text.file);
         }
         Ok(())
     }
@@ -197,16 +184,15 @@ impl Vm {
     /// Waits for all helpers. The caller must do this before it prints or writes anything. An error of a check wins over an
     /// error of the evaluation.
     pub fn finish_checks(&mut self) -> Result<(), Failed> {
-        for Finding { file, problem } in self.checks.findings() {
+        for Finding { file, reading } in self.checks.findings() {
             if self.checks.error.is_some() {
                 break;
             }
-            match problem {
-                Problem::WrongSkip => self.checks.exact_files.push(file),
-                Problem::Reading(reading) => {
-                    self.print_warnings(file, &reading.warnings);
-                    self.checks.error = reading.result.err().map(|error| (file, error));
-                }
+            self.print_warnings(file, &reading.warnings);
+            match reading.result {
+                Err(error) => self.checks.error = Some((file, error)),
+                Ok(()) if !reading.skips_are_right => self.checks.exact_files.push(file),
+                Ok(()) => {}
             }
         }
         match self.checks.error.clone() {

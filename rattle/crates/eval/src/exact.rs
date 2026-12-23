@@ -10,6 +10,7 @@ use crate::grammar::*;
 use crate::lex::{Dialect, Lexer, Tok, parse_float, parse_integer};
 use crate::parse::SyntaxError;
 use crate::print::write_name;
+use crate::skip::find_marks;
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, text_end, unescaped};
 use crate::sym::{self, Syms};
 use crate::word::{NONE, Sym};
@@ -158,6 +159,8 @@ pub struct Warning {
 pub struct Reading {
     pub warnings: Vec<Warning>,
     pub result: Result<(), SyntaxError>,
+    /// Whether `skip.rs` finds the brackets and quotes of this text. It has a meaning only if there is no error.
+    pub skips_are_right: bool,
 }
 
 type NodeId = u32;
@@ -278,6 +281,10 @@ struct Tokens<'t> {
     before: (u32, u32),
     /// Where Nix sees the end of the text, if a path is before it. Its lexer goes back by one token too many there.
     end_after_path: Option<u32>,
+    /// The brackets and quotes that `skip.rs` finds, and the number of those that this lexer found too.
+    marks: Vec<u32>,
+    seen_marks: usize,
+    skips_are_right: bool,
 }
 
 impl Tokens<'_> {
@@ -291,7 +298,21 @@ impl Tokens<'_> {
         self.before = (self.last.0, token.start);
         self.last = (token.start, token.end);
         self.lexer.next = token.end as usize;
+        self.compare_mark(&token);
         Ok(token)
+    }
+
+    fn compare_mark(&mut self, token: &Token) {
+        let place = match token.symbol {
+            Symbol::DollarCurly => token.start + 1,
+            Symbol::BraceOpen | Symbol::ParenOpen | Symbol::BracketOpen | Symbol::Quote | Symbol::IndOpen => {
+                token.start
+            }
+            Symbol::BraceClose | Symbol::ParenClose | Symbol::BracketClose | Symbol::IndClose => token.start,
+            _ => return,
+        };
+        self.skips_are_right &= self.marks.get(self.seen_marks) == Some(&place);
+        self.seen_marks += 1;
     }
 
     fn raw(&self, start: usize, end: usize) -> &[u8] {
@@ -516,8 +537,9 @@ fn zero_error(start: usize, text: &[u8]) -> SyntaxError {
 /// It interns each name when Nix does it.
 pub fn read(text: &[u8], dialect: Dialect, syms: &mut Syms, base: &[Sym]) -> Reading {
     let mut parser = Exact::new(text, dialect, syms);
+    find_marks(text, &mut parser.tokens.marks);
     let result = parser.parse().and_then(|root| parser.find_free_names(root, base));
-    Reading { warnings: parser.warnings, result }
+    Reading { warnings: parser.warnings, result, skips_are_right: parser.tokens.skips_are_right }
 }
 
 /// The error of a text that is not in the grammar. Settings cannot forbid something here.
@@ -565,6 +587,9 @@ impl<'t> Exact<'t> {
             last: (0, 0),
             before: (0, 0),
             end_after_path: None,
+            marks: Vec::new(),
+            seen_marks: 0,
+            skips_are_right: true,
         };
         Exact { tokens, syms, nodes: Vec::new(), stack: Vec::new(), warnings: Vec::new() }
     }

@@ -62,6 +62,17 @@ impl Files {
         self.files.len()
     }
 
+    /// A text that is not in a file. `dir` is the folder for its relative paths.
+    pub(crate) fn add_text(&mut self, name: &[u8], dir: &[u8], text: &[u8]) -> FileId {
+        let text = self.texts.keep(text);
+        self.add(name, dir, text)
+    }
+
+    /// The next import reads the file again.
+    pub(crate) fn forget_imports(&mut self) {
+        self.imported.clear();
+    }
+
     pub(crate) fn add(&mut self, path: &[u8], dir: &[u8], text: &'static [u8]) -> FileId {
         let (path, dir) = (self.texts.keep(path), self.texts.keep(dir));
         self.files.push(File { path, dir, text });
@@ -146,12 +157,14 @@ impl Vm {
         }
         let class = if msg.as_bytes().starts_with(b"undefined variable") { Class::Undefined } else { Class::Syntax };
         self.failed(class, msg);
-        self.error.set_place(Place::Source(Pos { file, byte: error.byte }));
+        if error.byte != NONE {
+            self.error.set_place(Place::Source(Pos { file, byte: error.byte }));
+        }
         Failed
     }
 
     /// Follows links, and adds `default.nix` to a folder. `resolveExprPath` in N/parser.y.
-    fn resolve_import(&mut self, path: &[u8]) -> Result<Vec<u8>, Failed> {
+    pub(crate) fn resolve_import(&mut self, path: &[u8]) -> Result<Vec<u8>, Failed> {
         let mut path = path.to_vec();
         if path.starts_with(INTERNAL_DIR) {
             return Ok(path);
@@ -172,7 +185,7 @@ impl Vm {
         Err(self.failed(Class::Io, msg))
     }
 
-    fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
+    pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
         if let Some(name) = path.strip_prefix(INTERNAL_DIR) {
             let text = INTERNAL_FILES.iter().find(|file| file.0 == name).map(|file| file.1);
             let Some(text) = text else { return Err(self.fail_no_path(path)) };

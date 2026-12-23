@@ -3,84 +3,100 @@
 //! A wrong end would change the meaning of a program, so each case that is not clear goes through `Lexer::scan`. `None`
 //! means "not sure"; then the parser reads the text at once.
 
-use crate::lanes::classes;
 use crate::lex::{Lexer, Tok, class, comment_end, is_class, line_end};
+use crate::scan::{Tables, next_in, tables};
 
 /// What the scan is inside of. The values are also the byte classes that can end or open something there.
 mod inside {
     pub const CODE: u8 = 1 | 2;
     pub const STRING: u8 = 8 | 32;
     pub const INDENTED: u8 = 16;
-    /// A line end or a zero byte. Only the parser needs them.
-    pub const RARE: u8 = 4 | 64;
+    /// Only the parser needs these two.
+    pub const RETURN: u8 = 4;
+    pub const ZERO: u8 = 64;
 }
 
-/// For the low and the high half of a byte: the classes that a byte with this half can have. A byte has a class if both
-/// halves have it. All bytes of one class have the same low halves or the same high half, so there are no false hits.
-const TABLES: ([u8; 32], [u8; 32]) = {
-    const MARKS: [(u8, u8); 17] = [
-        (b'\r', 4),
-        (0, 64),
-        (b'{', 1),
-        (b'}', 1),
-        (b'[', 1),
-        (b']', 1),
-        (b'(', 2),
-        (b')', 2),
-        (b'\'', 2),
-        (b'"', 2),
-        (b'#', 2),
-        (b'/', 2),
-        (b'"', 8),
-        (b'$', 8),
-        (b'\\', 32),
-        (b'\'', 16),
-        (b'$', 16),
-    ];
-    let mut low = [0; 32];
-    let mut high = [0; 32];
-    let mut i = 0;
-    while i < MARKS.len() {
-        let (byte, class) = MARKS[i];
-        let (l, h) = ((byte & 15) as usize, (byte >> 4) as usize);
-        // The byte shuffle works on two halves of 16 bytes.
-        low[l] |= class;
-        low[l + 16] |= class;
-        high[h] |= class;
-        high[h + 16] |= class;
-        i += 1;
-    }
-    (low, high)
-};
-
-const MAX_DEPTH: usize = 512;
+static MARKS: Tables =
+    tables([(b"{}[]", 1), (b"()'\"#/", 2), (b"\r", 4), (b"\"$", 8), (b"'$", 16), (b"\\", 32), (b"\0", 64)]);
 
 /// The next byte that has a meaning in a string.
 #[inline(always)]
 pub fn plain_end(text: &[u8], at: usize) -> usize {
-    next_mark(text, at, inside::STRING | inside::RARE)
+    next_in(text, at, &MARKS, inside::STRING | inside::RETURN | inside::ZERO)
 }
 
-/// The next byte with one of the classes, or the end of the text.
+/// The next byte that has a meaning in an indented string.
 #[inline(always)]
-fn next_mark(text: &[u8], mut at: usize, marks: u8) -> usize {
-    while let Some(lane) = text.get(at..).and_then(|rest| rest.first_chunk::<32>()) {
-        let found = classes(lane, &TABLES.0, &TABLES.1, marks);
-        if found != 0 {
-            return at + found.trailing_zeros() as usize;
-        }
-        at += 32;
-    }
-    next_mark_at_end(text, at, marks)
+pub fn indented_mark(text: &[u8], at: usize) -> usize {
+    next_in(text, at, &MARKS, inside::INDENTED | inside::ZERO)
 }
 
-#[inline(never)]
-fn next_mark_at_end(text: &[u8], at: usize, marks: u8) -> usize {
-    let rest = &text[at.min(text.len())..];
-    let mut lane = [0; 32];
-    lane[..rest.len()].copy_from_slice(rest);
-    let found = classes(&lane, &TABLES.0, &TABLES.1, marks);
-    if found == 0 { text.len() } else { at + found.trailing_zeros() as usize }
+/// What `walk` is inside of now, and what it does at a bracket or a quote.
+trait Nesting {
+    /// More classes of bytes that end the walk.
+    const STOPS: u8;
+    /// `false` ends the walk.
+    fn open(&mut self, outer: u8, at: usize) -> bool;
+    /// The mode outside of this pair, or `None` at the end of the walk.
+    fn close(&mut self, at: usize) -> Option<u8>;
+}
+
+/// To find the partner of the first bracket.
+struct Partner {
+    outer: [u8; 128],
+    depth: usize,
+}
+
+impl Nesting for Partner {
+    const STOPS: u8 = 0;
+
+    #[inline(always)]
+    fn open(&mut self, outer: u8, _at: usize) -> bool {
+        if self.depth == self.outer.len() {
+            return false;
+        }
+        self.outer[self.depth] = outer;
+        self.depth += 1;
+        true
+    }
+
+    #[inline(always)]
+    fn close(&mut self, _at: usize) -> Option<u8> {
+        self.depth -= 1;
+        if self.depth == 0 { None } else { Some(self.outer[self.depth]) }
+    }
+}
+
+/// To find all brackets and quotes of a text.
+struct All<'m> {
+    outer: Vec<u8>,
+    places: &'m mut Vec<u32>,
+}
+
+impl Nesting for All<'_> {
+    const STOPS: u8 = inside::ZERO;
+
+    #[inline(always)]
+    fn open(&mut self, outer: u8, at: usize) -> bool {
+        self.outer.push(outer);
+        self.places.push(at as u32);
+        true
+    }
+
+    #[inline(always)]
+    fn close(&mut self, at: usize) -> Option<u8> {
+        self.places.push(at as u32);
+        self.outer.pop()
+    }
+}
+
+/// Finds each bracket and quote that opens or closes something, up to a zero byte. For `${` it is the place of the `{`.
+///
+/// If these are the places that the lexer of Nix finds, then `skip_group` is right in this text: it makes the same steps from
+/// an opening bracket as this walk. And `skip_value` reads all other tokens with the lexer.
+pub fn find_marks(text: &[u8], places: &mut Vec<u32>) {
+    places.clear();
+    walk(&Lexer::new(text, 0), 0, &mut All { outer: Vec::new(), places });
 }
 
 /// `open` is the index of an opening bracket or quote. The result is the index after its partner.
@@ -90,15 +106,19 @@ pub fn skip_group(t: &[u8], open: u32) -> Option<u32> {
 
 #[inline(never)]
 fn group(lexer: &Lexer, open: usize) -> Option<usize> {
-    let mut outer = [0u8; MAX_DEPTH];
-    let mut depth = 0;
+    walk(lexer, open, &mut Partner { outer: [0; 128], depth: 0 })
+}
+
+/// Goes from `start` to the end of the outer pair. The result is the index after it.
+#[inline(always)]
+fn walk<N: Nesting>(lexer: &Lexer, start: usize, nesting: &mut N) -> Option<usize> {
     let mut mode = inside::CODE;
-    let mut at = open;
+    let mut at = start;
     // The last string ended here. Its closing quotes look like a part of a name.
-    let mut floor = open;
+    let mut floor = start;
     loop {
-        at = next_mark(lexer.text, at, mode);
-        if at >= lexer.text.len() {
+        at = next_in(lexer.text, at, &MARKS, mode | N::STOPS);
+        if at >= lexer.text.len() || N::STOPS != 0 && lexer.text[at] == 0 {
             return None;
         }
         let next = lexer.byte(at + 1);
@@ -107,18 +127,15 @@ fn group(lexer: &Lexer, open: usize) -> Option<usize> {
             (inside::CODE, b'{' | b'(' | b'[') => (1, inside::CODE),
             (inside::CODE, b'"') => (1, inside::STRING),
             (inside::CODE, b'}' | b')' | b']') | (inside::STRING, b'"') => {
+                let Some(outer) = nesting.close(at) else { return Some(at + 1) };
                 at += 1;
-                depth -= 1;
-                if depth == 0 {
-                    return Some(at);
-                }
-                mode = outer[depth];
+                mode = outer;
                 floor = at;
                 continue;
             }
             (inside::CODE, b'\'') => {
                 if next != b'\'' || is_in_word(lexer, floor, at) {
-                    at = lexer.run(at, class::ID);
+                    at = lexer.word_end(at);
                     continue;
                 }
                 (2, inside::INDENTED)
@@ -144,12 +161,9 @@ fn group(lexer: &Lexer, open: usize) -> Option<usize> {
                     b'\'' | b'$' => at += 3,
                     b'\\' => at += 4,
                     _ => {
+                        let Some(outer) = nesting.close(at) else { return Some(at + 2) };
                         at += 2;
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(at);
-                        }
-                        mode = outer[depth];
+                        mode = outer;
                         floor = at;
                     }
                 }
@@ -168,11 +182,10 @@ fn group(lexer: &Lexer, open: usize) -> Option<usize> {
                 }
             },
         };
-        if depth == MAX_DEPTH {
+        // At a `${`, this is the `{`.
+        if !nesting.open(mode, at + (lexer.text[at] == b'$') as usize) {
             return None;
         }
-        outer[depth] = mode;
-        depth += 1;
         mode = opens;
         at += length;
         floor = at;
@@ -251,6 +264,15 @@ fn path_end(lexer: &Lexer, at: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::check_class;
+
+    #[test]
+    fn each_mark_has_its_classes() {
+        check_class(&MARKS, inside::CODE, |c| b"{}[]()'\"#/".contains(&c));
+        check_class(&MARKS, inside::STRING, |c| b"\"$\\".contains(&c));
+        check_class(&MARKS, inside::INDENTED, |c| b"'$".contains(&c));
+        check_class(&MARKS, inside::RETURN | inside::ZERO, |c| b"\r\0".contains(&c));
+    }
 
     /// `value` is what comes before the last `;` of the text.
     fn check_value(value: &str) {

@@ -8,7 +8,7 @@ disagree, Nix is right.
 | Team | Files in `src/` |
 |---|---|
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
-| B | `lex` `skip` `parse` `check` |
+| B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `origin` `pos` |
 | D | `run` `slow` `ops` `error` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `xml` `version` |
@@ -72,13 +72,25 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 304 M, minimal 3272 M, server 4207 M, plasma 6182 M.
+hello 296 M, minimal 3249 M, server 4189 M, plasma 6193 M (`workloads.sh` counts with `--check off`).
+
+## Checks of a file
+
+`import` does not wait for the check of a file. So the text can have an error that the evaluator does not know yet.
+`Vm::checked` waits after the evaluation. **Call `vm.finish_checks()?` before you write to a store or start a program.**
+`--check all` checks at the import, and gives symbols their numbers in the order of Nix.
+
+Nix visits attributes in the order of their symbols, and `cases/first_names.txt` has its first ones. `sym.rs` and the
+builtins do not use this order yet. So `trace` and `deepSeq` can visit a set in another order than Nix.
+
+`Vm::show_file` and `Vm::show_text` make the output of `nix-instantiate --parse`.
+
+    ./front.sh $OUT/frontprobe.o3 suite                       55 parse tests from Nix; also: trees, agree, fuzz
 
 ## What is not real yet
 
 `grep -rn 'STAND-IN\|NOT DONE' src` has the full list, with the team for each. The most important ones:
 
 - **Store paths and hashes are not those of Nix.** They look like real ones. Nothing is written to a store.
-- `--check` works only as `off`. An error in a value that nobody uses stays unknown.
 - No error and no attribute has a position. `__curPos` and `unsafeGetAttrPos` give null.
 - XML, flakes and all fetchers give the error "not supported yet". `nar_hash` gives `Unsupported`, and nobody calls it.

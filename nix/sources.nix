@@ -13,9 +13,8 @@ let
   bin = [
     ../Cargo.toml
     ../Cargo.lock
-    ../build.rs
-    ../proto
     ../src
+    ../crates
     ../docs/reference
   ];
 in
@@ -31,9 +30,9 @@ in
     ]
   );
   ab = sourceOf [
-    ../Cargo.toml
-    ../Cargo.lock
-    ../examples/ab.rs
+    ../bench/Cargo.toml
+    ../bench/Cargo.lock
+    ../bench/ab.rs
   ];
   bench = sourceOf [
     ../bench/Cargo.toml

@@ -14,6 +14,8 @@ pub mod docs;
 pub mod eval;
 pub mod help;
 pub mod jobs;
+#[cfg(test)]
+mod lint_tests;
 pub mod parse;
 pub mod plumbing;
 pub mod prefetch;

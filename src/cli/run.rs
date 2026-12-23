@@ -104,7 +104,7 @@ pub fn dispatch(session: &Session, mut argv: Vec<String>, classic: Option<String
     if classic.is_none() {
         match argv.first().map(String::as_str) {
             Some("--version" | "version") => {
-                cli::render::bytes(concat!(env!("IETS_VERSION"), "\n").as_bytes());
+                cli::render::bytes(concat!("iets ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
                 return 0;
             }
             Some("--help" | "-h" | "help") => {
@@ -150,7 +150,7 @@ pub fn dispatch(session: &Session, mut argv: Vec<String>, classic: Option<String
         .log
         .progress
         .set_hidden(!session.settings().progress);
-    session.events.open(session.settings());
+    log::open_events(&session.events, session.settings());
     profile::open(&Session::current());
     let code = command(argv, classic);
     session.profile.write();

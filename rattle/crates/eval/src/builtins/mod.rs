@@ -91,8 +91,14 @@ pub struct BuiltinState {}
 const EXPERIMENTAL: [(&str, &str); 3] =
     [("fetchTree", "fetch-tree"), ("__fetchClosure", "fetch-closure"), ("__outputOf", "dynamic-derivations")];
 
+/// No expression can name these.
+const HIDDEN: [&str; 2] = ["__lineOfPosition", "__columnOfPosition"];
+
 impl Vm {
     fn is_enabled(&self, builtin: &str) -> bool {
+        if HIDDEN.contains(&builtin) {
+            return false;
+        }
         let needed = EXPERIMENTAL.iter().find(|entry| entry.0 == builtin);
         needed.is_none_or(|entry| self.options.features.iter().any(|feature| feature == entry.1))
     }
@@ -161,7 +167,8 @@ impl Vm {
     fn derivation_function(&mut self) -> Word {
         let late = std::mem::replace(&mut self.options.late, false);
         let check = std::mem::replace(&mut self.options.check, crate::check::CheckMode::Off);
-        let cell = self.eval_text(include_str!("../nix/derivation.nix").as_bytes(), b"/");
+        let text = include_str!("../nix/derivation.nix").as_bytes();
+        let cell = self.eval_named(b"/derivation-internal.nix", text, b"/");
         self.options.late = late;
         self.options.check = check;
         let function = self.force(cell);

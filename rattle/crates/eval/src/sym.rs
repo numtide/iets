@@ -236,6 +236,23 @@ impl Syms {
         }
     }
 
+    /// The number of a text that has one.
+    pub fn find(&self, bytes: &[u8]) -> Option<Sym> {
+        let hash = if bytes.len() > SHORT { hash(bytes) } else { Short::new(bytes).hash() };
+        let mask = self.slots.len() - 1;
+        let mut at = hash as usize;
+        loop {
+            let slot = self.slots[at & mask];
+            if slot == 0 {
+                return None;
+            }
+            if (slot >> 32) as u32 == hash && self.text(slot as u32 - 1) == bytes {
+                return Some(slot as u32 - 1);
+            }
+            at += 1;
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn add(&mut self, bytes: &[u8], hash: u32, slot: usize) -> Sym {
@@ -280,6 +297,7 @@ mod tests {
         let numbers: Vec<Sym> = names.iter().map(|name| syms.intern(name.as_bytes())).collect();
         for (name, &number) in names.iter().zip(&numbers) {
             assert_eq!(syms.intern(name.as_bytes()), number);
+            assert_eq!(syms.find(name.as_bytes()), Some(number));
             assert_eq!(syms.text(number), name.as_bytes());
         }
         assert_eq!(syms.intern(b"outPath"), OUT_PATH);

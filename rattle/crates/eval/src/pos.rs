@@ -1,33 +1,116 @@
 //! Positions in source files.
 
+use crate::error::Msg;
+use crate::lex::line_end;
+use crate::source::BodySource;
 use crate::vm::Vm;
-use crate::word::FileId;
+use crate::word::{BodyId, FileId, NONE};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Pos {
     pub file: FileId,
     pub byte: u32,
 }
 
-/// Line and column of a byte, both from 1. The column counts bytes, as Nix does. A line ends with LF, CR LF or CR.
+/// The first byte of each line. A line ends with LF, CR LF or CR.
+pub struct Lines(Vec<u32>);
+
+impl Lines {
+    pub fn new(text: &[u8]) -> Lines {
+        let mut starts = Vec::with_capacity(text.len() / 32);
+        let mut at = 0;
+        loop {
+            starts.push(at as u32);
+            at = line_end(text, at);
+            if at == text.len() {
+                return Lines(starts);
+            }
+            at += if text[at..].starts_with(b"\r\n") { 2 } else { 1 };
+        }
+    }
+
+    /// Line and column of a byte, both from 1. The column counts bytes, as Nix does.
+    pub fn line_col(&self, byte: u32) -> (u32, u32) {
+        let line = self.0.partition_point(|&start| start <= byte);
+        (line as u32, byte - self.0[line - 1] + 1)
+    }
+}
+
+/// As `Lines::line_col`, for one position in a text. A byte after the end is the end.
 pub fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
-    let byte = (byte as usize).min(text.len());
-    let is_line_end = |&at: &usize| text[at] == b'\n' || text[at] == b'\r' && text.get(at + 1) != Some(&b'\n');
-    let line = (0..byte).filter(is_line_end).count() as u32 + 1;
-    let start = (0..byte).rev().find(is_line_end).map_or(0, |end| end + 1);
-    (line, (byte - start) as u32 + 1)
+    Lines::new(text).line_col(byte.min(text.len() as u32))
 }
 
 impl Vm {
-    /// The source position of a code address.
-    ///
-    /// STAND-IN (team C): it needs `recompile`. `Code::unit_of` already finds the text that an address comes from.
-    pub fn code_pos(&mut self, _pc: u32) -> Option<Pos> {
-        None
+    /// The positions of the body that has a code address, and the word offset of the address.
+    fn source_at(&mut self, pc: u32) -> Option<(FileId, &BodySource, u32)> {
+        let body = self.code.body_of(pc)?;
+        let offset = (pc - self.code.body(body).pc) / 4;
+        self.body_source(body).map(|(file, source)| (file, source, offset))
+    }
+
+    /// The source position of the operation that has the word at a code address. For an error, this is the operation that
+    /// failed. `None` if Nix has no position for it.
+    pub fn code_pos(&mut self, pc: u32) -> Option<Pos> {
+        let (file, source, offset) = self.source_at(pc)?;
+        source.at(offset).map(|byte| Pos { file, byte })
+    }
+
+    /// The same for the operation before the address. A control record has the address where the code goes on, so this is
+    /// the operation that waits for a value.
+    pub fn code_pos_before(&mut self, pc: u32) -> Option<Pos> {
+        self.code_pos(pc.checked_sub(4)?)
+    }
+
+    /// The position of the expression that gave the name to the selection at an address, such as `x` in `a.${x}`. An error
+    /// about this name has this position.
+    pub fn dynamic_name_pos(&mut self, pc: u32) -> Option<Pos> {
+        let (file, source, offset) = self.source_at(pc)?;
+        let at = source.names.binary_search_by_key(&offset, |name| name.0).ok()?;
+        Some(source.names[at].1).filter(|&byte| byte != NONE).map(|byte| Pos { file, byte })
+    }
+
+    /// The traces that Nix adds to an error of the operation at an address, the inner ones first. They tell about the
+    /// expressions of its body that have it inside, such as "in the left operand of '=='".
+    pub fn code_traces(&mut self, pc: u32) -> Vec<(Msg, Option<Pos>)> {
+        let Some((file, source, offset)) = self.source_at(pc) else { return Vec::new() };
+        let around = source.within.iter().filter(|within| (within.first..within.end).contains(&offset));
+        around
+            .map(|within| {
+                let pos = if within.byte == NONE { None } else { Some(Pos { file, byte: within.byte }) };
+                (Msg::new(&within.text), pos)
+            })
+            .collect()
+    }
+
+    /// The position of the function whose body runs. For `a: b: c: …`, one body takes all arguments, and Nix is in the last
+    /// function then.
+    pub fn function_pos(&mut self, b: BodyId) -> Option<Pos> {
+        let last = (self.code.body(b).arity as u32).checked_sub(1)?;
+        self.argument_pos(b, last)
+    }
+
+    /// The position of the function that takes argument `i`. A value that has `i` arguments already is this function.
+    pub fn argument_pos(&mut self, b: BodyId, i: u32) -> Option<Pos> {
+        let (file, source) = self.body_source(b)?;
+        source.arguments.get(i as usize).map(|&byte| Pos { file, byte })
     }
 
     pub fn line_col(&self, p: Pos) -> (u32, u32) {
-        line_col(self.files.text(p.file), p.byte)
+        let mut known = self.origins.lines.borrow_mut();
+        known.entry(p.file).or_insert_with(|| Lines::new(self.files.text(p.file))).line_col(p.byte)
+    }
+
+    /// `FILE:LINE:COLUMN` as messages have it.
+    pub fn show_pos(&self, p: Option<Pos>) -> Vec<u8> {
+        let Some(p) = p else { return "«none»:0".as_bytes().to_vec() };
+        let (line, column) = self.line_col(p);
+        [self.files.file(p.file).path, format!(":{line}:{column}").as_bytes()].concat()
+    }
+
+    /// Whether the text has a path. The text of `-E` has none.
+    pub(crate) fn is_in_file(&self, f: FileId) -> bool {
+        self.files.file(f).path.starts_with(b"/")
     }
 }
 
@@ -35,17 +118,18 @@ impl Vm {
 mod tests {
     use super::line_col;
 
+    fn all(text: &[u8]) -> Vec<(u32, u32)> {
+        (0..=text.len() as u32).map(|byte| line_col(text, byte)).collect()
+    }
+
     #[test]
     fn lines_and_columns_start_at_one() {
-        let text = b"ab\n\ncd";
-        let all: Vec<(u32, u32)> = (0..7).map(|byte| line_col(text, byte)).collect();
-        assert_eq!(all, [(1, 1), (1, 2), (1, 3), (2, 1), (3, 1), (3, 2), (3, 3)]);
+        assert_eq!(all(b"ab\n\ncd"), [(1, 1), (1, 2), (1, 3), (2, 1), (3, 1), (3, 2), (3, 3)]);
+        assert_eq!(all(b""), [(1, 1)]);
     }
 
     #[test]
     fn a_carriage_return_ends_a_line() {
-        let text = b"a\r\nb\rc";
-        let all: Vec<(u32, u32)> = (0..7).map(|byte| line_col(text, byte)).collect();
-        assert_eq!(all, [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (3, 1), (3, 2)]);
+        assert_eq!(all(b"a\r\nb\rc"), [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (3, 1), (3, 2)]);
     }
 }

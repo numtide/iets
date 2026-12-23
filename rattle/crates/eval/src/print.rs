@@ -77,7 +77,7 @@ impl Vm {
 
     /// `seen` has the sets by object, and the lists by cell.
     fn print_new(&mut self, cell: Word, seen: &mut HashSet<Word>, out: &mut Vec<u8>) -> Result<(), Failed> {
-        let Some(v) = self.heap.done(cell) else {
+        let Some(v) = self.known_value(cell) else {
             out.extend_from_slice(b"<CODE>");
             return Ok(());
         };
@@ -203,7 +203,7 @@ impl Show {
             vm.fail(Class::Recursion, "stack overflow; max-call-depth exceeded");
             return;
         }
-        let Some(v) = vm.heap.done(cell) else { return self.text("«thunk»") };
+        let Some(v) = vm.known_value(cell) else { return self.text("«thunk»") };
         if vm.heap.is_string(v) {
             let text = vm.text_of(v);
             write_string(&text[..text.len().min(self.bytes)], &mut self.out);
@@ -336,6 +336,9 @@ mod tests {
         let value = vm.eval_text(b"{ b = 1 + 1; a = [ \"x\" ]; \"c d\" = f: f; type = 2; }", b"/");
         let value = vm.force(value);
         let shown = String::from_utf8(vm.show(value)).unwrap();
-        assert_eq!(shown, "{ type = 2; a = [ \"x\" ]; b = «thunk»; \"c d\" = «lambda c d»; }");
+        assert_eq!(shown, "{ type = 2; a = «thunk»; b = «thunk»; \"c d\" = «thunk»; }");
+        vm.deep(value).unwrap();
+        let shown = String::from_utf8(vm.show(value)).unwrap();
+        assert_eq!(shown, "{ type = 2; a = [ \"x\" ]; b = 2; \"c d\" = «lambda c d»; }");
     }
 }

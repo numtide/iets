@@ -1,24 +1,25 @@
 //! Origins: where the names of a set were written.
 //!
-//! A set has a number of 24 bits. 0 means that no position is known.
-//!
-//! STAND-IN (team C): no literal has an origin yet, so every set has 0, and `attr_pos` finds nothing. `set.rs` and `gen.rs`
-//! already call these functions at the right places.
+//! A set has a number of 24 bits, the index of an entry here. 0 means that Nix has no position for its names.
 
-use crate::pos::Pos;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crate::pos::{Lines, Pos};
+use crate::sym;
+use crate::sys::exit_full;
 use crate::vm::Vm;
 use crate::word::*;
 
-/// Section 9.4 of the design has the meaning of each form.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum OriginEntry {
     /// The names of a literal.
     Lit(LitId),
     /// `left // right`, with the shape of the right side.
     Pair { left: OriginId, right: OriginId, right_shape: ShapeId },
-    /// One dynamic name of a literal, added to a set with the origin `base`.
-    Dynamic { base: OriginId, name: Sym, literal: LitId, index: u32 },
-    /// `listToAttrs` of elements with one origin.
+    /// One dynamic name of a literal.
+    Dynamic(Pos),
+    /// `listToAttrs` of elements with one origin: the `value` of an element.
     Value(OriginId),
     /// `listToAttrs` of a list with different origins.
     Each(Word),
@@ -26,28 +27,218 @@ pub enum OriginEntry {
     Formals(BodyId),
 }
 
+const MAX_ORIGINS: usize = 1 << 24;
+
 /// The fields of `Vm` for this module.
-#[derive(Default)]
-pub struct Origins {}
+pub struct Origins {
+    entries: Vec<OriginEntry>,
+    /// Of the entries that an operation can make again.
+    known: HashMap<OriginEntry, OriginId>,
+    /// By file.
+    pub(crate) lines: RefCell<HashMap<FileId, Lines>>,
+}
+
+impl Default for Origins {
+    fn default() -> Origins {
+        // Nobody reads entry 0.
+        let entries = vec![OriginEntry::Lit(NONE)];
+        Origins { entries, known: HashMap::new(), lines: RefCell::default() }
+    }
+}
 
 impl Origins {
-    pub fn literal(&mut self, _literal: LitId) -> OriginId {
-        0
+    fn push(&mut self, entry: OriginEntry) -> OriginId {
+        if self.entries.len() == MAX_ORIGINS {
+            exit_full("table of positions");
+        }
+        self.entries.push(entry);
+        self.entries.len() as u32 - 1
+    }
+
+    fn intern(&mut self, entry: OriginEntry) -> OriginId {
+        if let Some(&known) = self.known.get(&entry) {
+            return known;
+        }
+        let number = self.push(entry);
+        self.known.insert(entry, number);
+        number
+    }
+
+    /// Call it one time for each literal.
+    pub fn literal(&mut self, literal: LitId) -> OriginId {
+        self.push(OriginEntry::Lit(literal))
+    }
+
+    /// Call it one time for each dynamic name in the source.
+    pub fn dynamic(&mut self, at: Pos) -> OriginId {
+        self.push(OriginEntry::Dynamic(at))
     }
 
     /// At least one side is not 0.
-    pub fn pair(&mut self, _left: OriginId, _right: OriginId, _right_shape: ShapeId) -> OriginId {
-        0
+    #[inline(never)]
+    pub fn pair(&mut self, left: OriginId, right: OriginId, right_shape: ShapeId) -> OriginId {
+        // An origin gives the same answer for a name on both sides. So a loop that adds sets of one literal makes no entries.
+        if left == right {
+            return left;
+        }
+        self.intern(OriginEntry::Pair { left, right, right_shape })
     }
 }
 
 impl Vm {
     /// The number of an entry. The same entry has the same number.
-    pub fn origin(&mut self, _entry: OriginEntry) -> OriginId {
-        0
+    pub fn origin(&mut self, entry: OriginEntry) -> OriginId {
+        self.origins.intern(entry)
     }
 
-    pub fn attr_pos(&mut self, _origin: OriginId, _name: Sym) -> Option<Pos> {
+    /// The position of a name in a set with this origin. A name in a text that is not a file has none.
+    pub fn attr_pos(&mut self, origin: OriginId, name: Sym) -> Option<Pos> {
+        self.attr_place(origin, name).filter(|pos| self.is_in_file(pos.file))
+    }
+
+    /// As `attr_pos`, but also for a name in the text of `-E`. Error messages show it.
+    pub fn attr_place(&mut self, origin: OriginId, name: Sym) -> Option<Pos> {
+        match self.written(origin, name)? {
+            (OriginEntry::Lit(literal), name) => self.literal_pos(literal, name),
+            (OriginEntry::Formals(body), name) => self.formal_pos(body, name),
+            (OriginEntry::Dynamic(pos), _) => Some(pos),
+            _ => None,
+        }
+    }
+
+    /// The file of `attr_pos`. It is known without a compile.
+    pub fn attr_file(&mut self, origin: OriginId, name: Sym) -> Option<FileId> {
+        let file = match self.written(origin, name)? {
+            (OriginEntry::Lit(literal), _) => self.code.units[self.unit_of_literal(literal)? as usize].file,
+            (OriginEntry::Formals(body), _) => {
+                self.code.units[self.code.unit_of(self.code.body(body).pc)? as usize].file
+            }
+            (OriginEntry::Dynamic(pos), _) => pos.file,
+            _ => return None,
+        };
+        Some(file).filter(|&file| self.is_in_file(file))
+    }
+
+    /// The part of a source that has a name: a `Lit`, `Dynamic` or `Formals`, and the name there.
+    fn written(&mut self, mut origin: OriginId, mut name: Sym) -> Option<(OriginEntry, Sym)> {
+        while origin != 0 {
+            let entry = self.origins.entries[origin as usize];
+            match entry {
+                OriginEntry::Lit(literal) => {
+                    let shape = self.code.lits.get(literal).shape;
+                    return self.shapes.find(shape, name).map(|_| (entry, name));
+                }
+                OriginEntry::Formals(body) => {
+                    let form = &self.code.forms[self.code.body(body).form as usize];
+                    return form.names.binary_search(&name).ok().map(|_| (entry, name));
+                }
+                OriginEntry::Dynamic(_) => return Some((entry, name)),
+                OriginEntry::Pair { left, right, right_shape } => {
+                    origin = if self.shapes.find(right_shape, name).is_some() { right } else { left };
+                }
+                OriginEntry::Value(element) => (origin, name) = (element, sym::VALUE),
+                OriginEntry::Each(list) => {
+                    let element = self.element_named(list, name)?;
+                    (origin, name) = (self.origin_of(element), sym::VALUE);
+                }
+            }
+        }
         None
+    }
+
+    /// The first element that `listToAttrs` used for a name. It has forced all of this.
+    fn element_named(&mut self, list: Word, name: Sym) -> Option<Word> {
+        for i in 0..self.length(list) {
+            let element = self.heap.done(self.heap.item(list, i))?;
+            let cell = self.get(element, sym::NAME)?;
+            let text = self.heap.done(cell)?;
+            if *self.text_of(text) == *self.syms.text(name) {
+                return Some(element);
+            }
+        }
+        None
+    }
+
+    fn unit_of_literal(&self, literal: LitId) -> Option<u32> {
+        self.code.last_unit(|unit| unit.lit <= literal)
+    }
+
+    fn literal_pos(&mut self, literal: LitId, name: Sym) -> Option<Pos> {
+        let unit = self.unit_of_literal(literal)?;
+        let file = self.code.units[unit as usize].file;
+        self.source_of(unit).name(literal, name).map(|byte| Pos { file, byte })
+    }
+
+    fn formal_pos(&mut self, b: BodyId, name: Sym) -> Option<Pos> {
+        let form = &self.code.forms[self.code.body(b).form as usize];
+        let at = form.names.binary_search(&name).ok()?;
+        let (file, source) = self.body_source(b)?;
+        Some(Pos { file, byte: source.formals[at] })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::eval;
+
+    /// The positions of names, as `line:column`, or `-` if there is none.
+    const POSITIONS: &str = r#"
+let
+  at = n: s: let p = builtins.unsafeGetAttrPos n s; in if p == null then "-" else "${toString p.line}:${toString p.column}";
+  dyn = n: s: s // { ${n} = 1; };
+"#;
+
+    /// The value of a file. The text of `-E` has no positions.
+    fn eval_file(name: &str, text: &str) -> String {
+        let path = std::env::temp_dir().join(format!("nixeval-{name}-{}.nix", std::process::id()));
+        std::fs::write(&path, text).expect("a temporary file");
+        let value = eval(&format!("import {}", path.display()));
+        std::fs::remove_file(&path).expect("the temporary file");
+        value
+    }
+
+    fn positions(name: &str, rest: &str) -> String {
+        eval_file(name, &format!("{}{rest}", &POSITIONS[1..]))
+    }
+
+    #[test]
+    fn names_of_literals() {
+        let text = "  s = { a = 1; b.c = 2; b.d = 3; inherit at; inherit (s.b) c; b = { e = 4; }; };\n\
+                    in [ (at \"a\" s) (at \"b\" s) (at \"c\" s.b) (at \"d\" s.b) (at \"e\" s.b) (at \"at\" s) (at \"c\" s) ]";
+        assert_eq!(positions("literals", text), r#"[ "4:9" "4:16" "4:16" "4:25" "4:69" "4:42" "4:60" ]"#);
+    }
+
+    #[test]
+    fn names_that_come_from_operations() {
+        let text = "  s = { a = 1; b = 2; };\n  l = builtins.listToAttrs;\n\
+                    in [ (at \"a\" (s // { b = 1; })) (at \"b\" (s // { b = 1; })) (at \"x\" (dyn \"x\" s)) (at \"a\" (dyn \"x\" s))\n\
+                    (at \"b\" (removeAttrs s [ \"a\" ])) (at \"a\" (builtins.intersectAttrs { a = 1; } s))\n\
+                    (at \"a\" (builtins.mapAttrs (n: v: v) s)) (at \"b\" (builtins.mapAttrs (n: v: v) s // { b = 1; }))\n\
+                    (at \"b\" (l (map (name: { inherit name; value = 1; }) [ \"a\" \"b\" ])))\n\
+                    (at \"b\" (l [ { name = \"a\"; value = 1; } { name = \"b\"; value = 2; } { name = \"b\"; value = 3; } ]))\n\
+                    (at \"b\" (builtins.functionArgs ({ a, b ? 1 }: a))) ]";
+        let expected = r#"[ "4:9" "6:49" "3:22" "4:9" "4:16" "4:9" "-" "8:86" "9:40" "10:55" "11:38" ]"#;
+        assert_eq!(positions("operations", text), expected);
+    }
+
+    /// 300 names make an overlay. The second one is made flat.
+    #[test]
+    fn names_of_large_sets() {
+        let text = "  many = builtins.listToAttrs (builtins.genList (i: { name = \"n${toString i}\"; value = i; }) 300);\n\
+                    \x20 a = many // { n5 = 1; x = 1; };\n  b = { y = 1; n6 = 1; } // a;\n\
+                    in builtins.deepSeq (builtins.attrValues b) (map (n: at n b) [ \"n4\" \"n5\" \"n6\" \"x\" \"y\" ])";
+        assert_eq!(positions("large", text), r#"[ "4:80" "5:17" "4:80" "5:25" "6:9" ]"#);
+    }
+
+    #[test]
+    fn a_text_has_no_positions() {
+        assert_eq!(eval("builtins.unsafeGetAttrPos \"a\" { a = 1; }"), "null");
+        assert_eq!(eval("__curPos"), "null");
+    }
+
+    #[test]
+    fn the_own_position() {
+        let text = "let p = __curPos; in [\n p.line p.column __curPos.line (builtins.baseNameOf p.file == \"\") ]";
+        assert_eq!(eval_file("own", text), "[ 1 9 2 false ]");
     }
 }

@@ -245,6 +245,15 @@ impl Heap {
         if state & 3 == state::DONE { Some(value) } else { None }
     }
 
+    /// The body of a thunk that nobody has forced.
+    pub(crate) fn waiting_body(&self, cell: Word) -> Option<BodyId> {
+        if !is_thunk(cell) {
+            return None;
+        }
+        let (state, _) = unsafe { read_pair(at(cell)) };
+        if state & 3 == state::CODE { Some(state >> 2) } else { None }
+    }
+
     /// `None` for an immediate word.
     #[inline(always)]
     pub fn kind(&self, w: Word) -> Option<Kind> {

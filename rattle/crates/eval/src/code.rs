@@ -6,7 +6,6 @@
 //!
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
-use crate::sym::Syms;
 use crate::sys::{CODE_BYTES, CODE_START, exit_full};
 use crate::table::Table;
 use crate::word::*;
@@ -26,8 +25,8 @@ pub enum Arg {
     /// See `frame`.
     Frame,
     Part,
-    /// The number of the dynamic name in its literal, from 0. It is for positions.
-    Index,
+    /// The origin of a dynamic name.
+    Origin,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -141,8 +140,8 @@ operations! {
     SET(Literal) 0 0,
     /// `acc` = a list of `a` items.
     LIST(Count; list) 0 0,
-    /// `acc` is a name and `top` a set. `acc` = the set with one more name. A null name adds nothing.
-    ADYN(Index, Desc) 1 0,
+    /// `acc` is a name and `top` a set. `acc` = the set with one more name, which has the origin `a`. A null name adds nothing.
+    ADYN(Origin, Desc) 1 0,
     /// `acc` = what the descriptor makes.
     MK(None, Desc) 0 0,
     /// Finds a name in `a` sets of `with`, the inner one first. The descriptors are `LOCAL` or `WIDE_LOCAL`.
@@ -264,6 +263,8 @@ pub struct Late {
     pub end: u32,
     pub scope: u32,
     pub level: u32,
+    /// The name that a function gets if the value is one, or `NONE`.
+    pub name: Sym,
     pub body: BodyId,
 }
 
@@ -288,22 +289,37 @@ pub struct Form {
     pub ellipsis: bool,
 }
 
-/// What an error about a function says.
-#[derive(Clone, Copy, Debug)]
-pub struct FunctionName {
-    /// `NONE` for a function without a name.
-    pub name: Sym,
-}
-
-/// The code of one file or of one late value. Its bodies are those from `body` to the next unit, and for a late value also
-/// `Late::body`.
+/// The code of one file or of one late value. Its code, bodies and sets are those from here to the next unit. A late value
+/// has the body `Late::body`, too.
 #[derive(Clone, Copy, Debug)]
 pub struct Unit {
     pub pc: u32,
     pub body: BodyId,
+    pub lit: LitId,
     pub file: FileId,
     /// `NONE` for a file.
     pub late: u32,
+    /// The scope around it. `Late` has the level of a late value, and a file has level 0.
+    pub scope: u32,
+    /// Whether the parser could leave long values out.
+    pub leaves_out: bool,
+}
+
+/// The number of entries in each table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ends {
+    pub pc: u32,
+    pub body: BodyId,
+    pub desc: u32,
+    pub lit: LitId,
+    pub cache: u32,
+    pub constant: u32,
+    pub scope: u32,
+    pub scope_name: u32,
+    pub late: u32,
+    pub form: u32,
+    pub assert: u32,
+    pub name: u32,
 }
 
 /// An `assert`. For the message of a failed `assert a == b`, Nix evaluates `a` and `b` again.
@@ -340,7 +356,7 @@ pub struct Code {
     pub units: Vec<Unit>,
     pub asserts: Vec<Assert>,
     /// By body number, only for functions with a name.
-    pub names: Vec<(BodyId, FunctionName)>,
+    pub names: Vec<(BodyId, Sym)>,
 }
 
 impl Code {
@@ -395,6 +411,12 @@ impl Code {
         unsafe { *at(pc) }
     }
 
+    #[cfg(test)]
+    pub(crate) fn change_word(&mut self, pc: u32, word: u32) {
+        assert!((CODE_START..self.next).contains(&(pc as usize)) && pc & 3 == 0);
+        unsafe { *(at(pc) as *mut u32) = word };
+    }
+
     #[inline(always)]
     pub fn body(&self, b: BodyId) -> Body {
         self.bodies.get(b)
@@ -419,29 +441,78 @@ impl Code {
         self.push_body(&[operation(op::LATE, number)], Body::THUNK)
     }
 
-    /// The unit that a code address belongs to.
-    pub fn unit_of(&self, pc: u32) -> Option<Unit> {
-        let after = self.units.partition_point(|unit| unit.pc <= pc);
-        if after == 0 { None } else { Some(self.units[after - 1]) }
+    /// The number of the unit that a code address belongs to.
+    pub fn unit_of(&self, pc: u32) -> Option<u32> {
+        self.last_unit(|unit| unit.pc <= pc)
+    }
+
+    /// The last unit that starts before something. `is_before` is false from some unit on.
+    pub(crate) fn last_unit(&self, is_before: impl Fn(&Unit) -> bool) -> Option<u32> {
+        (self.units.partition_point(is_before) as u32).checked_sub(1)
+    }
+
+    /// The bodies of a unit. The body of a late value comes last.
+    pub(crate) fn bodies_of(&self, unit: u32) -> impl Iterator<Item = BodyId> {
+        let Unit { body, late, .. } = self.units[unit as usize];
+        let end = self.units.get(unit as usize + 1).map_or(self.bodies.len(), |next| next.body);
+        let own = if late == NONE { None } else { Some(self.lates.get(late).body) };
+        (body..end).chain(own)
+    }
+
+    /// The late value that has this body.
+    pub(crate) fn late_of(&self, b: BodyId) -> Option<u32> {
+        self.lates.all().binary_search_by_key(&b, |late| late.body).ok().map(|at| at as u32)
     }
 
     /// The body that a code address belongs to.
     pub fn body_of(&self, pc: u32) -> Option<BodyId> {
-        let after = self.units.partition_point(|unit| unit.pc <= pc);
-        let unit = self.units.get(after.checked_sub(1)?)?;
-        let end = self.units.get(after).map_or(self.bodies.len(), |next| next.body);
-        let own = if unit.late == NONE { None } else { Some(self.lates.get(unit.late).body) };
-        let found = (unit.body..end).chain(own).filter(|&body| (unit.pc..=pc).contains(&self.body(body).pc));
+        let unit = self.unit_of(pc)?;
+        let start = self.units[unit as usize].pc;
+        let found = self.bodies_of(unit).filter(|&body| (start..=pc).contains(&self.body(body).pc));
         found.max_by_key(|&body| self.body(body).pc)
     }
 
+    /// The name of a function, as errors show it. `x: { a }: b` has two functions with one name.
     pub fn name_of(&self, b: BodyId) -> Option<Sym> {
         let at = self.names.binary_search_by_key(&b, |entry| entry.0).ok()?;
-        Some(self.names[at].1.name)
+        Some(self.names[at].1)
+    }
+
+    pub fn ends(&self) -> Ends {
+        Ends {
+            pc: self.end(),
+            body: self.bodies.len(),
+            desc: self.descs.len(),
+            lit: self.lits.len(),
+            cache: self.caches.len(),
+            constant: self.consts.len(),
+            scope: self.scopes.len(),
+            scope_name: self.scope_names.len(),
+            late: self.lates.len(),
+            form: self.forms.len() as u32,
+            assert: self.asserts.len() as u32,
+            name: self.names.len() as u32,
+        }
+    }
+
+    /// Drops everything that was made after `ends`. Nobody may have run it.
+    pub(crate) fn roll_back(&mut self, ends: &Ends) {
+        self.next = ends.pc as usize;
+        self.bodies.truncate(ends.body);
+        self.descs.truncate(ends.desc);
+        self.lits.truncate(ends.lit);
+        self.caches.truncate(ends.cache);
+        self.consts.truncate(ends.constant);
+        self.scopes.truncate(ends.scope);
+        self.scope_names.truncate(ends.scope_name);
+        self.lates.truncate(ends.late);
+        self.forms.truncate(ends.form as usize);
+        self.asserts.truncate(ends.assert as usize);
+        self.names.truncate(ends.name as usize);
     }
 
     /// The code of a body in words. The number of words of the last operation is not checked.
-    fn decode(&self, pc: u32) -> (Operation, u32, Vec<u32>) {
+    pub(crate) fn decode(&self, pc: u32) -> (Operation, u32, Vec<u32>) {
         let word = self.word(pc);
         let operation = OPERATIONS[(word & 0xFF) as usize];
         let list = if operation.list { (word >> 8) as usize } else { 0 };
@@ -450,73 +521,8 @@ impl Code {
     }
 
     /// Whether the operation at `pc` is the last one of a straight run.
-    fn ends_run(word: u32) -> bool {
+    pub(crate) fn ends_run(word: u32) -> bool {
         matches!(word & 0xFF, op::RET | op::FAIL | op::LATE | op::JMP)
-    }
-
-    /// Checks a new body: jumps stay inside, the operand stack has the same height on all ways, and each slot of its own
-    /// frames is filled before somebody reads it, and filled once.
-    pub fn verify(&self, b: BodyId) -> Result<(), String> {
-        verify::Verifier::new(self, b).run()
-    }
-
-    /// The code of a body as text.
-    pub fn show(&self, b: BodyId, y: &Syms) -> String {
-        let body = self.body(b);
-        let mut out = format!("body {b}: arity {}, slots {}\n", body.arity, body.header >> 8);
-        let mut pc = body.pc;
-        let mut end = pc;
-        loop {
-            let word = self.word(pc);
-            let (operation, a, operands) = self.decode(pc);
-            let at = (pc - body.pc) / 4;
-            out += &format!("{at:5} {}{}", operation.name, self.show_arg(operation.arg, a, at));
-            if operation.arg == Arg::Jump {
-                end = end.max(pc + 4 * a);
-            }
-            for (i, &operand) in operands.iter().enumerate() {
-                let kind = operation.operands.get(i).copied().unwrap_or(Operand::Desc);
-                out += &match kind {
-                    Operand::Name => format!(" {}", y.show(operand)),
-                    Operand::Desc => format!(" {}", show_desc(operand)),
-                    Operand::Word => format!(" {operand:#x}"),
-                    Operand::Cache | Operand::Slot | Operand::Depth => format!(" {operand}"),
-                };
-            }
-            out.push('\n');
-            pc += 4 * (1 + operands.len() as u32);
-            if Code::ends_run(word) && pc > end {
-                return out;
-            }
-        }
-    }
-
-    fn show_arg(&self, arg: Arg, a: u32, at: u32) -> String {
-        match arg {
-            Arg::None => String::new(),
-            Arg::Local => format!(" {}^{}", a & 0xFFFF, a >> 16),
-            Arg::Jump => format!(" ->{}", at + a),
-            Arg::Frame => format!(" {}{}", a & MAX_FRAME, if a > MAX_FRAME { " heap" } else { "" }),
-            Arg::Literal => {
-                let lit = self.lits.get(a);
-                let descs: Vec<String> = (0..lit.n).map(|i| show_desc(self.descs.get(lit.desc + i))).collect();
-                format!(" shape {} [{}]", lit.shape, descs.join(" "))
-            }
-            _ => format!(" {a}"),
-        }
-    }
-}
-
-fn show_desc(descriptor: u32) -> String {
-    let payload = descriptor >> 3;
-    match descriptor & 7 {
-        desc::LOCAL => format!("{}^{}", payload & 0xFFFF, payload >> 16),
-        desc::CONST => format!("const:{payload}"),
-        desc::THUNK => format!("thunk:{payload}"),
-        desc::FUNCTION => format!("function:{payload}"),
-        desc::READY_SET => format!("set:{payload}"),
-        desc::READY_LIST => format!("list:{payload}"),
-        _ => format!("wide:{payload}"),
     }
 }
 
@@ -531,192 +537,4 @@ pub(crate) fn at(pc: u32) -> *const u32 {
 #[inline(always)]
 pub(crate) fn at(pc: u32) -> *const u32 {
     pc as usize as *const u32
-}
-
-mod verify {
-    use super::*;
-
-    #[derive(Clone, PartialEq)]
-    struct State {
-        height: u32,
-        /// For each open frame that this body made: which slots are filled. The frame of the function is the first.
-        frames: Vec<Vec<bool>>,
-    }
-
-    pub struct Verifier<'c> {
-        code: &'c Code,
-        start: u32,
-        /// What is known at the target of a jump, by address.
-        waiting: Vec<(u32, State)>,
-        state: State,
-    }
-
-    type Check = Result<(), String>;
-
-    impl<'c> Verifier<'c> {
-        pub fn new(code: &'c Code, b: BodyId) -> Verifier<'c> {
-            let body = code.body(b);
-            let mut frames = Vec::new();
-            if body.header != 0 {
-                let mut slots = vec![false; (body.header >> 8) as usize];
-                let filled = if body.form == NONE {
-                    body.arity as usize
-                } else {
-                    1 + code.forms[body.form as usize].names.len()
-                };
-                slots[..filled].fill(true);
-                frames.push(slots);
-            }
-            Verifier { code, start: body.pc, waiting: Vec::new(), state: State { height: 0, frames } }
-        }
-
-        pub fn run(mut self) -> Check {
-            let mut pc = self.start;
-            loop {
-                let word = self.code.word(pc);
-                if (word & 0xFF) as usize >= OPERATIONS.len() {
-                    return Err(format!("unknown operation {word:#x}"));
-                }
-                self.step(pc).map_err(|error| format!("at {}: {error}", (pc - self.start) / 4))?;
-                let length = 1 + self.code.decode(pc).2.len() as u32;
-                pc += 4 * length;
-                if !self.arrive(pc, Code::ends_run(word))? {
-                    return Ok(());
-                }
-            }
-        }
-
-        /// Joins the states of all ways that lead to `pc`. False if there is none, so the body has ended.
-        fn arrive(&mut self, pc: u32, ended: bool) -> Result<bool, String> {
-            if ended && !self.waiting.iter().any(|(target, _)| *target == pc) {
-                return if self.waiting.is_empty() { Ok(false) } else { Err("code that nothing reaches".into()) };
-            }
-            let mut joined = if ended { None } else { Some(self.state.clone()) };
-            for (_, state) in self.waiting.extract_if(.., |(target, _)| *target == pc) {
-                joined = Some(match joined {
-                    None => state,
-                    Some(other) => join(other, state)?,
-                });
-            }
-            self.state = joined.expect("a state");
-            Ok(true)
-        }
-
-        fn step(&mut self, pc: u32) -> Check {
-            let (operation, a, operands) = self.code.decode(pc);
-            let word = self.code.word(pc) & 0xFF;
-            let takes = operation.takes as u32 + if matches!(word, op::CATS | op::CATP) { a } else { 0 };
-            self.state.height = self.state.height.checked_sub(takes).ok_or("the operand stack is empty")?;
-            self.state.height += operation.adds as u32;
-            self.check_arg(pc, operation.arg, a)?;
-            match word {
-                op::RET if self.state.height != 0 => return Err("words stay on the operand stack".into()),
-                op::SETS => return self.fill(operands[0], &operands[1..]),
-                op::ENTER => {
-                    self.state.frames.push(vec![false; (a & MAX_FRAME) as usize]);
-                    return Ok(());
-                }
-                op::LEAVE => {
-                    self.state.frames.pop().ok_or("no frame to leave")?;
-                }
-                op::WIDE => self.read(operands[0], operands[1])?,
-                op::LSEL if !matches!(self.code.word(pc + 4) & 0xFF, op::SEL | op::SELOR) => {
-                    return Err("LSEL before another operation".into());
-                }
-                _ => {}
-            }
-            for (i, &operand) in operands.iter().enumerate() {
-                match operation.operands.get(i).copied().unwrap_or(Operand::Desc) {
-                    Operand::Desc => self.check_desc(operand)?,
-                    Operand::Cache if operand >= self.code.caches.len() => return Err("no such cache".into()),
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-
-        fn check_arg(&mut self, pc: u32, arg: Arg, a: u32) -> Check {
-            match arg {
-                Arg::Slot => self.read(a, 0),
-                Arg::Local => self.read(a & 0xFFFF, a >> 16),
-                Arg::Jump => {
-                    if a == 0 {
-                        return Err("a jump without a distance".into());
-                    }
-                    self.waiting.push((pc + 4 * a, self.state.clone()));
-                    Ok(())
-                }
-                Arg::Literal => self.check_literal(a),
-                _ => Ok(()),
-            }
-        }
-
-        /// `SETS` fills one slot after the other, so a later descriptor can read an earlier slot.
-        fn fill(&mut self, first: u32, descs: &[u32]) -> Check {
-            for (slot, &descriptor) in (first as usize..).zip(descs) {
-                self.check_desc(descriptor)?;
-                let frame = self.state.frames.last_mut().ok_or("no frame to fill")?;
-                let filled = frame.get_mut(slot).ok_or("no such slot")?;
-                if std::mem::replace(filled, true) {
-                    return Err(format!("slot {slot} is filled twice"));
-                }
-            }
-            Ok(())
-        }
-
-        fn read(&self, slot: u32, depth: u32) -> Check {
-            let frames = &self.state.frames;
-            // Frames outside of this body are complete, or a thunk could not read them.
-            let Some(frame) = frames.len().checked_sub(1 + depth as usize) else { return Ok(()) };
-            match frames[frame].get(slot as usize) {
-                Some(true) => Ok(()),
-                Some(false) => Err(format!("slot {slot} of frame {depth} is read before it is filled")),
-                None => Err(format!("no slot {slot} in frame {depth}")),
-            }
-        }
-
-        fn check_desc(&self, descriptor: u32) -> Check {
-            let (kind, payload) = (descriptor & 7, descriptor >> 3);
-            match kind {
-                desc::LOCAL => self.read(payload & 0xFFFF, payload >> 16),
-                desc::WIDE_LOCAL => self.read(self.code.descs.get(payload), self.code.descs.get(payload + 1)),
-                desc::CONST if payload < self.code.consts.len() => Ok(()),
-                desc::THUNK if payload < self.code.bodies.len() && self.code.body(payload).arity == 0 => Ok(()),
-                desc::FUNCTION if payload < self.code.bodies.len() && self.code.body(payload).arity != 0 => Ok(()),
-                desc::READY_SET => self.check_ready(payload),
-                desc::READY_LIST => self.check_items(payload),
-                _ => Err(format!("bad descriptor {descriptor:#x}")),
-            }
-        }
-
-        fn check_literal(&self, literal: LitId) -> Check {
-            let lit = self.code.lits.get(literal);
-            (0..lit.n).try_for_each(|i| self.check_desc(self.code.descs.get(lit.desc + i)))
-        }
-
-        fn check_ready(&self, literal: LitId) -> Check {
-            let lit = self.code.lits.get(literal);
-            let is_ready = |i| !matches!(self.code.descs.get(lit.desc + i) & 7, desc::THUNK | desc::FUNCTION);
-            if !(0..lit.n).all(is_ready) {
-                return Err("a ready set with a thunk".into());
-            }
-            self.check_literal(literal)
-        }
-
-        fn check_items(&self, first: u32) -> Check {
-            (0..self.code.descs.get(first)).try_for_each(|i| self.check_desc(self.code.descs.get(first + 1 + i)))
-        }
-    }
-
-    fn join(mut a: State, b: State) -> Result<State, String> {
-        if a.height != b.height || a.frames.len() != b.frames.len() {
-            return Err("two ways with different stacks".into());
-        }
-        for (left, right) in a.frames.iter_mut().zip(b.frames) {
-            for (slot, other) in left.iter_mut().zip(right) {
-                *slot &= other;
-            }
-        }
-        Ok(a)
-    }
 }

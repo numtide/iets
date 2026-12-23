@@ -5,6 +5,7 @@
 pub mod builtins;
 pub mod check;
 pub mod code;
+mod disasm;
 pub mod ctx;
 pub mod drv;
 pub mod error;
@@ -44,6 +45,7 @@ pub mod set;
 pub mod shape;
 pub mod skip;
 pub mod slow;
+pub mod source;
 pub mod spath;
 pub mod show;
 pub mod strings;
@@ -53,6 +55,7 @@ pub mod table;
 #[cfg(test)]
 mod testing;
 pub mod toml;
+mod verify;
 pub mod version;
 pub mod vm;
 pub mod word;

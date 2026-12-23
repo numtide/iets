@@ -1,0 +1,17 @@
+! error:
+!        … while calling the 'seq' builtin
+!          at /pwd/error-at-the-end.nix:2:1:
+!             1| # --json --strict | an error after the evaluation of a system
+!             2| builtins.seq (import ../../../bench/workloads/nixos-server.nix) (throw "at the end")
+!              | ^
+!             3|
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/error-at-the-end.nix:2:66:
+!             1| # --json --strict | an error after the evaluation of a system
+!             2| builtins.seq (import ../../../bench/workloads/nixos-server.nix) (throw "at the end")
+!              |                                                                  ^
+!             3|
+! 
+!        error: at the end
+= 1

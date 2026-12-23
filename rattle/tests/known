@@ -4,3 +4,6 @@ unknown iets/eval-fail-regex-backtracking
 place semantics/ctx-errors-path
 place semantics/rec-blackhole-setpattern
 place semantics/rec-eq-deep-over
+place ways/plain/cycle-of-items
+place ways/plain/depth-of-a-chain
+exit ways/plain/garbage-20-gb

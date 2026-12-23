@@ -1,0 +1,26 @@
+! error:
+!        … while calling the 'seq' builtin
+!          at /pwd/cycle-of-attributes.nix:8:1:
+!             7| in
+!             8| builtins.seq warm (builtins.deepSeq xs 1)
+!              | ^
+!             9|
+! 
+!        … while calling the 'deepSeq' builtin
+!          at /pwd/cycle-of-attributes.nix:8:20:
+!             7| in
+!             8| builtins.seq warm (builtins.deepSeq xs 1)
+!              |                    ^
+!             9|
+! 
+!        … entering the infinite recursion
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: infinite recursion encountered
+!        at /pwd/cycle-of-attributes.nix:6:31:
+!             5|   n = 100;
+!             6|   xs = builtins.genList (i: { v = work i + (builtins.elemAt xs (if i == n - 1 then 0 else i + 1)).v; }) n;
+!              |                               ^
+!             7| in
+= 1

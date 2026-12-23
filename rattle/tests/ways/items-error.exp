@@ -1,0 +1,27 @@
+! trace: host 0
+! trace: host 1
+! trace: host 2
+! trace: host 3
+! trace: host 4
+! trace: host 5
+! trace: host 6
+! trace: host 7
+! error:
+!        … while evaluating attribute 'h17'
+!          at /pwd/items-error.nix:6:78:
+!             5| in
+!             6| builtins.listToAttrs (builtins.genList (i: { name = "h${toString (i + 10)}"; value = item i; }) 12)
+!              |                                                                              ^
+!             7|
+! 
+!        … while calling the 'trace' builtin
+!          at /pwd/items-error.nix:4:13:
+!             3|   w = builtins.foldl' (a: b: a + b) 0 (builtins.genList (x: x) 200000);
+!             4|   item = i: builtins.trace "host ${toString i}" (if i == 7 then throw "seven" else w + i);
+!              |             ^
+!             5| in
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: seven
+= 1

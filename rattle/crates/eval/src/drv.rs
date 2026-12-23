@@ -361,7 +361,7 @@ impl Vm {
     fn warn_about(&mut self, draft: &Draft, key: Sym, text: &str) {
         let at = self.attr_place(self.origin_of(draft.attrs), key);
         let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
-        if !self.error.is_quiet {
+        if self.can_speak() {
             self.warn_while(doing.as_bytes(), text.as_bytes(), at);
         }
     }

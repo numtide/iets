@@ -1686,6 +1686,40 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval -E 'let late = [ { a = unknown; } ]; in builtins.trace "never" 1'
+! error: undefined variable 'unknown'
+!        at «string»:1:20:
+!             1| let late = [ { a = unknown; } ]; in builtins.trace "never" 1
+!              |                    ^
+= 1
+$ nix --eval -E 'builtins.trace "one" (builtins.trace "two" (import ./fails/unknown.nix))'
+! trace: one
+! trace: two
+! error:
+!        … while calling the 'trace' builtin
+!          at «string»:1:1:
+!             1| builtins.trace "one" (builtins.trace "two" (import ./fails/unknown.nix))
+!              | ^
+! 
+!        … while calling the 'trace' builtin
+!          at «string»:1:23:
+!             1| builtins.trace "one" (builtins.trace "two" (import ./fails/unknown.nix))
+!              |                       ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: undefined variable 'unknown'
+!        at /pwd/fails/unknown.nix:1:14:
+!             1| { a = 1; b = unknown; }
+!              |              ^
+!             2|
+= 1
+$ nix --eval -E 'builtins.trace "after the warning" ((x: x) or 1)'
+! error: undefined variable 'or'
+!        at «string»:1:37:
+!             1| builtins.trace "after the warning" ((x: x) or 1)
+!              |                                     ^
+= 1
 $ nix --eval -E '(derivation { name = "a"; system = "x"; builder = "b"; __structuredAttrs = true; b = builtins.substring 0 1 "é"; }).drvPath'
 ! error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
 = 1

@@ -69,7 +69,7 @@ fn deep_seq(vm: &mut Vm, a: Args) -> Answer {
 fn trace(vm: &mut Vm, a: Args) -> Answer {
     let value = vm.forced(vm.arg(a, 0))?;
     let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(value) };
-    if !vm.error.is_quiet {
+    if vm.can_speak() {
         messages::log(&[b"trace: ", &text[..]].concat());
     }
     Ok(vm.arg(a, 1))
@@ -82,7 +82,7 @@ fn trace_verbose(vm: &mut Vm, a: Args) -> Answer {
 fn warn(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument; the message passed to builtins.warn";
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
-    if !vm.error.is_quiet {
+    if vm.can_speak() {
         messages::warn(vm.text_of(text));
     }
     if vm.options.abort_on_warn {

@@ -10,7 +10,7 @@ disagree, Nix is right.
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
-| D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` |
+| D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `daemon` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
@@ -125,7 +125,8 @@ dynamic names.
   "from call site" has no position.
 - `need_*` and `coerce_for` take the reason of Nix. Nix adds the reason of a string to each failure, but the reason of a
   list, a set or a coercion only to a wrong type.
-- `nested` counts a native level as a call, as `callDepth` of Nix does. A native function that calls itself must use it.
+- `nested` counts a native level as a call. Use it exactly where Nix has `addCallDepth`, but not for the call of a builtin,
+  which is counted already. A native function that calls itself and has no `addCallDepth` in Nix uses `recursive`.
 
 ## What is not done
 

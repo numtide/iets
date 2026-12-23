@@ -51,6 +51,7 @@ impl Vm {
                 Operand::Slot => format!("slot {operand}"),
                 Operand::Depth => format!("^{operand}"),
                 Operand::Cache => format!("cache {operand}"),
+                Operand::Length => format!("of {operand}"),
             };
         }
         out
@@ -63,6 +64,7 @@ impl Vm {
             Arg::Slot => format!(" {}", show_place(a, 0)),
             Arg::Jump => format!(" ->{}", at + a),
             Arg::Frame => format!(" {}{}", a & MAX_FRAME, if a > MAX_FRAME { " in the heap" } else { "" }),
+            Arg::Length => format!(" of {a}"),
             Arg::Literal => format!(" {}", self.show_literal(a)),
             _ => format!(" {a}"),
         }

@@ -27,6 +27,8 @@ pub enum Arg {
     Part,
     /// The origin of a dynamic name.
     Origin,
+    /// How many words both operands have. They end at the operation.
+    Length,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,6 +40,8 @@ pub enum Operand {
     Desc,
     Slot,
     Depth,
+    /// As `Arg::Length`.
+    Length,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -132,8 +136,8 @@ operations! {
     JEQ(Jump) 1 0,
     JNE(Jump) 1 0,
     /// Jumps if `top < acc`.
-    JLT(Jump) 1 0,
-    JNLT(Jump) 1 0,
+    JLT(Jump, Length) 1 0,
+    JNLT(Jump, Length) 1 0,
     PUSH(None) 0 1,
     PUSHK(None, Word) 0 1,
     /// Coerces `acc` to a part of a string, path or sum, then pushes it. See `part`.
@@ -166,9 +170,9 @@ operations! {
     CATP(Count) 0 0,
     /// `top + acc`. `top` comes from `PUSHS` with `part::FIRST`, or it is a constant.
     ADD(None) 1 0,
-    SUB(None) 1 0,
-    MUL(None) 1 0,
-    DIV(None) 1 0,
+    SUB(Length) 1 0,
+    MUL(Length) 1 0,
+    DIV(Length) 1 0,
     /// Fails with "assertion … failed".
     FAIL(Assert) 0 0,
     /// Makes the code of a late body, then continues there.

@@ -174,7 +174,7 @@ impl Vm {
             }
         }
         let context = self.ctxs.from_elems(elems);
-        let modulo = self.nested(|vm| vm.modulo_of(&text, &read, context))?;
+        let modulo = self.recursive(|vm| vm.modulo_of(&text, &read, context))?;
         let mut outputs = Vec::with_capacity(read.outputs.len());
         for output in &read.outputs {
             let name = self.syms.intern(output.name);

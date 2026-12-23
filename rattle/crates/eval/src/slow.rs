@@ -5,7 +5,7 @@ use crate::code::{self, Code, cache, desc};
 use crate::details::{Copied, Waiting, end_of};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
-use crate::run::{Found, Next, Record, Regs, args_at, outer_frame, record};
+use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
 use crate::sym;
 use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
@@ -109,10 +109,12 @@ impl Vm {
             self.fail_here(Class::Recursion, "infinite recursion encountered");
             self.error.cycle = thunk;
         }
-        let top = unsafe { (*cs.sub(1)).kind };
+        (self.machine.sp, self.machine.cs) = (sp, cs);
+        unsafe { (*cs).pc = Code::RETURN };
+        let top = self.records().len() - 1;
+        let top = self.kind_at(top);
         if !is_thunk(top) || !self.is_extra_step(top, pc) {
-            (self.machine.sp, self.machine.cs) = (sp, cs);
-            self.add_waiting(cs, pc, fp, None);
+            self.add_waiting(pc, fp, None);
         }
     }
 
@@ -120,10 +122,10 @@ impl Vm {
     /// what waits then. `thunk` is the body of what it waited for, if this is known.
     #[cold]
     #[inline(never)]
-    fn add_waiting(&mut self, cs: *mut Record, pc: u32, fp: Word, thunk: Option<BodyId>) {
+    fn add_waiting(&mut self, pc: u32, fp: Word, thunk: Option<BodyId>) {
         if pc != Code::RETURN {
             let frame = ActiveFrame(at(fp));
-            let is_caught = self.is_caught(cs);
+            let is_caught = self.is_caught();
             self.add_details(pc, frame, Waiting::For(thunk), is_caught);
         }
         self.add_caller(pc);
@@ -131,19 +133,18 @@ impl Vm {
 
     /// Adds the step for the call of a builtin.
     pub(crate) fn add_caller(&mut self, pc: u32) {
+        let pc = pc & !IN_BUILTIN;
         if pc != Code::RETURN {
             self.error.add(Step::Before(pc));
         }
     }
 
-    /// Whether a `tryEval` will catch the current error, so that nobody sees it. `cs` is the end of the records.
-    fn is_caught(&mut self, cs: *mut Record) -> bool {
+    /// Whether a `tryEval` will catch the current error, so that nobody sees it.
+    fn is_caught(&mut self) -> bool {
         if let Some(is_caught) = self.error.is_caught {
             return is_caught;
         }
-        let first = self.machine.first_record;
-        let records = unsafe { std::slice::from_raw_parts(first, cs.offset_from_unsigned(first)) };
-        let is_caught = self.error.current.class.is_caught() && records.iter().any(|record| record.kind == record::TRY);
+        let is_caught = self.error.current.class.is_caught() && self.has_try();
         self.error.is_caught = Some(is_caught);
         is_caught
     }
@@ -155,6 +156,7 @@ impl Vm {
             let builtin = &BUILTINS[number as usize];
             self.machine.sp = args.add(builtin.arity as usize);
             self.machine.cs = regs.cs;
+            (*regs.cs).pc = Code::RETURN;
             regs.acc = (builtin.f)(self, args_at(args));
             if regs.acc == ERR {
                 return Next::Fail;
@@ -460,17 +462,25 @@ impl Vm {
     unsafe fn unwind(&mut self, regs: &mut Regs) -> Next {
         unsafe {
             (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
-            let pc = regs.pc.addr() as u32;
+            (*regs.cs).pc = Code::RETURN;
+            let operator = self.depth.failed.take();
+            let pc = operator.unwrap_or(regs.pc.addr() as u32);
             if pc != Code::RETURN {
-                let is_caught = self.is_caught(regs.cs);
+                let is_caught = self.is_caught();
                 self.add_details(end_of(&self.code, pc), ActiveFrame(regs.fp), Waiting::Not, is_caught);
-                self.error.add(Step::At(pc));
+                self.error.add(operator.map_or(Step::At(pc), Step::Call));
             }
             loop {
                 regs.cs = regs.cs.sub(1);
+                if (*regs.cs).kind == record::MARK {
+                    (*regs.cs).kind = self.remove_mark();
+                }
                 let top = *regs.cs;
                 regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
                 (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
+                if top.kind & 0xFF != record::NATIVE {
+                    (*regs.cs).pc = Code::RETURN;
+                }
                 if is_thunk(top.kind) {
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion", Place::Unknown);
@@ -478,7 +488,7 @@ impl Vm {
                     let (state, _) = read_pair(at(top.kind));
                     let body = if state & state::BUSY_APPLY == 0 { Some(state >> 2) } else { None };
                     write_pair(at(top.kind), state::FAILED, self.error.keep());
-                    self.add_waiting(regs.cs, top.pc, top.fp, body);
+                    self.add_waiting(top.pc, top.fp, body);
                     continue;
                 }
                 match top.kind & 0xFF {
@@ -488,7 +498,7 @@ impl Vm {
                         regs.pc = std::ptr::null();
                         return Next::Run;
                     }
-                    record::RETURN => self.add_waiting(regs.cs, top.pc, top.fp, None),
+                    record::RETURN => self.add_waiting(top.pc, top.fp, None),
                     record::BUILTIN => {
                         self.error.add(Step::Argument(top.kind >> 8));
                         self.add_caller(top.pc);
@@ -553,59 +563,57 @@ impl Vm {
         self.add_note(note, at);
     }
 
-    /// Sets `max-call-depth`. This is for before the evaluation.
-    pub fn set_max_calls(&mut self, calls: u32) {
-        self.machine.max_calls = calls as usize;
-        self.machine.limit = self.machine.first_record.wrapping_add(calls as usize);
-    }
-
-    /// Counts the calls that are active as Nix does, or fewer.
-    fn active_calls(&self, cs: *mut Record) -> usize {
-        let first = self.machine.first_record;
-        let records = unsafe { std::slice::from_raw_parts(first, cs.offset_from_unsigned(first)) };
-        self.machine.nested + records.iter().filter(|record| self.is_call(record)).count()
-    }
-
     /// Whether one more level of a native function is possible.
     #[cold]
     #[inline(never)]
     pub(crate) fn may_nest(&mut self) -> bool {
-        let cs = self.machine.cs;
-        let Some(free) = self.machine.max_calls.checked_sub(self.active_calls(cs)) else { return false };
-        self.machine.limit = cs.wrapping_add(free + 2);
-        true
+        let active = self.calls_of_native();
+        self.excess(active + 1) == 0
     }
 
     /// False if there are too many calls.
     #[cold]
     #[inline(never)]
     pub(crate) fn check_depth(&mut self, cs: *mut Record) -> bool {
-        let calls = self.active_calls(cs);
-        let most = self.machine.max_calls + 1;
-        if calls > most {
-            self.fail_here(Class::Recursion, TOO_MANY_CALLS);
-            let last = unsafe { &mut *cs.sub(1) };
-            if last.kind == record::RETURN {
-                // The call does not start, so its record must give no line.
-                last.kind = record::MORE;
-            }
-            return false;
+        self.machine.cs = cs;
+        let excess = self.excess(0);
+        if excess == 0 {
+            return true;
         }
-        // Each call adds at least one record, so nothing can be missed until then.
-        self.machine.limit = cs.wrapping_add(most + 1 - calls);
-        true
+        self.fail_here(Class::Recursion, TOO_MANY_CALLS);
+        let last = unsafe { &mut *cs.sub(1) };
+        if last.kind == record::RETURN {
+            // The call does not start, so its record must give no line.
+            last.kind = record::MORE;
+            let pc = last.pc;
+            self.note_failed(pc, excess - 1);
+        }
+        false
     }
 
-    /// Whether Nix has a call for this record. A native force is a part of a call that is counted already, or of an operator.
-    fn is_call(&self, record: &Record) -> bool {
-        const NATIVE_CALL: u32 = record::NATIVE | (Next::Apply as u32) << 8;
-        if is_thunk(record.kind) {
-            return unsafe { *at(record.kind) } & state::BUSY_APPLY == state::BUSY_APPLY;
+    /// As `check_depth`, for the operator at `pc`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_operator(&mut self, cs: *mut Record, pc: u32) -> bool {
+        self.machine.cs = cs;
+        let operators = self.operators_around(pc);
+        let excess = self.excess(operators);
+        if excess > 0 {
+            self.fail_here(Class::Recursion, TOO_MANY_CALLS);
+            self.note_failed(pc, excess);
         }
-        match record.kind & 0xFF {
-            record::BUILTIN => record.pc != Code::RETURN,
-            _ => matches!(record.kind, record::RETURN | record::FUNCTOR | NATIVE_CALL),
-        }
+        excess == 0
+    }
+
+    /// Where native code runs. See `IN_BUILTIN`.
+    pub(crate) fn native_place(&self) -> u32 {
+        unsafe { (*self.machine.cs).pc }
+    }
+
+    /// The control stack up to `machine.cs`.
+    pub(crate) fn records(&mut self) -> &mut [Record] {
+        let first = self.machine.first_record;
+        unsafe { std::slice::from_raw_parts_mut(first, self.machine.cs.offset_from_unsigned(first)) }
     }
 
     /// The address of the code, or 0 for a failure.
@@ -839,12 +847,16 @@ mod tests {
         }
     }
 
-    /// The numbers are those of Nix, or at most two more.
+    /// The numbers are those of Nix.
     #[test]
     fn depth_of_calls() {
         for (expression, expected) in [
             ("let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 9999", "9999"),
-            ("let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10001", TOO_MANY),
+            ("let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10000", TOO_MANY),
+            ("let f = n: if n == 0 then 0 else 1 - f (n - 1); in f 4999", "1"),
+            ("let f = n: if n == 0 then 0 else 1 - f (n - 1); in f 5000", TOO_MANY),
+            ("let f = n: if n == 0 then 0 else builtins.head [ (f (n - 1)) ]; in f 4999", "0"),
+            ("let f = n: if n == 0 then 0 else builtins.head [ (f (n - 1)) ]; in f 5000", TOO_MANY),
             ("let f = n: x: f n x; in f 1 2", TOO_MANY),
             ("{ __functor = x: x; } 2", TOO_MANY),
             ("{ __functor = self: x: self x; } 2", TOO_MANY),
@@ -861,10 +873,10 @@ mod tests {
     fn a_small_limit_of_calls() {
         let (_lock, mut vm) = vm();
         vm.set_max_calls(50);
-        for (depth, is_fine) in [(49, true), (52, false), (49, true), (5000, false), (1, true)] {
+        for (depth, is_fine) in [(49, true), (50, false), (49, true), (5000, false), (1, true)] {
             for body in ["if n < 1 then 0 else 1 + f (n - 1)", "if n < 1 then 0 else f (n - 1)"] {
                 let value = vm.eval_text(format!("let f = n: {body}; in f {}", depth - 1).as_bytes(), b"/");
-                assert_eq!(vm.deep(value).is_ok(), is_fine, "{depth} {body}");
+                assert_eq!(vm.forced(value).is_ok(), is_fine, "{depth} {body}");
             }
         }
     }

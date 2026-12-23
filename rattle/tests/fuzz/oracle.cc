@@ -153,7 +153,8 @@ int main(int argc, char ** argv)
     EvalSettings evalSettings{settings.readOnlyMode};
     evalSettings.enableImportFromDerivation = false;
     evalSettings.nixPath = Strings{};
-    evalSettings.maxCallDepth = 1000;
+    const char * depth = getenv("DEPTH");
+    evalSettings.maxCallDepth = depth ? std::stoul(depth) : 1000;
     flake::Settings flakeSettings;
     flakeSettings.configureEvalSettings(evalSettings);
     auto store = openStore("dummy://");

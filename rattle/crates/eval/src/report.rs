@@ -222,9 +222,11 @@ impl Lines {
                     self.names.push((pc, msg));
                 }
             }
-            Step::At(pc) => self.operation(vm, pc),
+            Step::At(pc) => self.operation(vm, pc, 0),
+            // The first line around an operator is that of its call.
+            Step::Call(pc) => self.operation(vm, pc, 1),
             Step::Before(end) => match operation_before(&vm.code, end) {
-                Some(pc) => self.operation(vm, pc),
+                Some(pc) => self.operation(vm, pc, 0),
                 None => self.place_waiting(None),
             },
             Step::Argument(builtin) => {
@@ -260,8 +262,9 @@ impl Lines {
         }
     }
 
-    fn operation(&mut self, vm: &mut Vm, pc: u32) {
-        let around = vm.code_traces(pc, &std::mem::take(&mut self.names));
+    fn operation(&mut self, vm: &mut Vm, pc: u32, not_started: usize) {
+        let mut around = vm.code_traces(pc, &std::mem::take(&mut self.names));
+        around.drain(..not_started);
         let selected =
             around.iter().filter_map(|(text, _)| text.as_bytes().strip_prefix(SELECTION)?.strip_suffix(b"'"));
         let definitions: Vec<_> = selected.map(|path| self.definition(vm, path)).collect();

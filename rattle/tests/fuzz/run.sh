@@ -3,13 +3,14 @@
 # run.sh text FILE..               compares the programs in files. The first byte is the format: s, l, j or x.
 # run.sh show SEED FIRST COUNT     prints programs
 # JOBS=5   MODE=helpers|all   GROUP=1: programs for one evaluator   PLACES=1: also compare traces   BUILD=0: no build
+# DEPTH=1000: max-call-depth
 # $OUT/fuzz/report.txt gets each kind of difference with a small program. The exit code is not 0 if there is one.
 set -euo pipefail
 . "$(dirname "$0")/../lib.sh"
 root=$(dirname "$tests")
 export OUT=${OUT:-$root/.build} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target} THREADS=${THREADS:-5} JOBS=${JOBS:-5}
 work=$OUT/fuzz
-export ORACLE=$work/oracle BATCH=${BATCH:-$OUT/batch.o3}
+export ORACLE=$work/oracle BATCH=${BATCH:-$OUT/batch.o3} DEPTH=${DEPTH:-1000}
 mkdir -p "$work"
 if [ "${BUILD:-1}" = 1 ]; then
   (cd "$root" && nix develop "$root/.." -c cargo build -q -j "$THREADS" -p fuzz && tools/build.sh o3 batch) >"$work/build.txt" 2>&1 ||

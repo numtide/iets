@@ -24,12 +24,12 @@ fn run(text: &[u8], group: usize, first: usize, check: CheckMode) {
     let dir = std::env::current_dir().expect("a folder").into_os_string().into_string().expect("a plain name");
     let programs: Vec<&[u8]> = text.split_inclusive(|&c| c == 0).map(|text| &text[..text.len() - 1]).collect();
     let mut kept: Option<Vm> = None;
+    let max_call_depth = std::env::var("DEPTH").map_or(1000, |depth| depth.parse().expect("a depth"));
     for (number, program) in programs.iter().enumerate().skip(first) {
         if number % group == 0 {
             kept = None;
         }
-        let new =
-            |late| Vm::new(Options { late, check, max_call_depth: 1000, ..Options::default() }).expect("an evaluator");
+        let new = |late| Vm::new(Options { late, check, max_call_depth, ..Options::default() }).expect("an evaluator");
         let mut vm = kept.take().unwrap_or_else(|| new(true));
         let mut record = answer(&mut vm, number, program, dir.as_bytes());
         let is_wrong = vm.has_wrong_code();

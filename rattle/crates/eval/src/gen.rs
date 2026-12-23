@@ -6,6 +6,7 @@
 //! The same text and the same scope must give the same code, because `recompile` depends on it.
 
 use crate::code::*;
+use crate::depth::MAX_OPERATORS;
 use crate::dynamic_function::NAMED_LATER;
 use crate::error::Msg;
 use crate::heap::{Heap, header};
@@ -157,6 +158,8 @@ struct Gen<'v> {
     at: u32,
     /// `None` when it makes new code.
     trail: Option<Box<Trail>>,
+    /// How many operators are around the next operation of this body, of those that `depth.rs` counts.
+    operators: u32,
     error: Option<SyntaxError>,
 }
 
@@ -290,6 +293,7 @@ impl Vm {
             has_frame: false,
             at: NONE,
             trail,
+            operators: 0,
             error: None,
         };
         let made = make(&mut r#gen);
@@ -487,8 +491,10 @@ impl Gen<'_> {
     fn thunk(&mut self, n: NodeId, name: Sym) -> Result<BodyId> {
         let start = self.words.len();
         let had_frame = std::mem::replace(&mut self.has_frame, false);
+        let operators = std::mem::take(&mut self.operators);
         self.named_expr(n, name, true)?;
         self.has_frame = had_frame;
+        self.operators = operators;
         Ok(self.finish(start))
     }
 
@@ -689,6 +695,7 @@ impl Gen<'_> {
     fn function(&mut self, node: Node, name: Sym) -> Result<BodyId> {
         let start = self.words.len();
         let had_frame = std::mem::replace(&mut self.has_frame, true);
+        let operators = std::mem::take(&mut self.operators);
         let mark = self.open_mark();
         self.level += 1;
         self.frames.push(Frame { slots: 0 });
@@ -702,6 +709,7 @@ impl Gen<'_> {
         body.in_heap = (slots > MAX_STACK_FRAME || self.captures_frame(start)) as u16;
         self.level -= 1;
         self.has_frame = had_frame;
+        self.operators = operators;
         self.close_scope(mark);
         let number = self.finish_function(start, body);
         if let Some(trail) = &mut self.trail {
@@ -1403,35 +1411,53 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Code for the operands of an operator that Nix counts as a call. The result is their length.
+    fn operands(&mut self, make: impl FnOnce(&mut Self) -> Result<()>) -> Result<u32> {
+        let first = self.words.len();
+        self.operators += 1;
+        make(self)?;
+        self.operators -= 1;
+        Ok((self.words.len() - first) as u32)
+    }
+
+    /// Whether an operator must be a call: it is another function, or there are too many operators around it.
+    fn is_call(&self, operator: Sym) -> bool {
+        self.operators == MAX_OPERATORS || self.is_changed(operator)
+    }
+
     fn arithmetic(&mut self, node: Node) -> Result<()> {
         let (name, op, text) = match node.kind {
             NodeKind::Sub => (sym::SUB, op::SUB, "while calling the 'sub' builtin"),
             NodeKind::Mul => (sym::MUL, op::MUL, "while calling the 'mul' builtin"),
             _ => (sym::DIV, op::DIV, "while calling the 'div' builtin"),
         };
-        if self.is_changed(name) {
+        if self.is_call(name) {
             return self.call_operator(name, node.at, |this| Ok(vec![this.desc(node.a)?, this.desc(node.b)?]));
         }
         let first = self.words.len();
-        self.push_argument(node.a)?;
-        self.argument(node.b)?;
+        let length = self.operands(|this| {
+            this.push_argument(node.a)?;
+            this.argument(node.b)
+        })?;
         self.at = node.at;
-        self.emit(op, 0);
+        self.emit(op, length);
         self.within(first, text, node.at);
         Ok(())
     }
 
     fn negate(&mut self, node: Node) -> Result<()> {
         let zero = small_int_word(0).expect("a small integer");
-        if self.is_changed(sym::SUB) {
+        if self.is_call(sym::SUB) {
             return self.call_operator(sym::SUB, node.at, |this| Ok(vec![this.const_desc(zero), this.desc(node.a)?]));
         }
         let first = self.words.len();
-        self.emit(op::PUSHK, 0);
-        self.operand(zero);
-        self.argument(node.a)?;
+        let length = self.operands(|this| {
+            this.emit(op::PUSHK, 0);
+            this.operand(zero);
+            this.argument(node.a)
+        })?;
         self.at = node.at;
-        self.emit(op::SUB, 0);
+        self.emit(op::SUB, length);
         self.within(first, "while calling the 'sub' builtin", node.at);
         Ok(())
     }
@@ -1683,16 +1709,19 @@ impl Gen<'_> {
         when: bool,
         jumps: &mut Vec<usize>,
     ) -> Result<()> {
-        if self.is_changed(sym::LESS_THAN) {
+        if self.is_call(sym::LESS_THAN) {
             self.call_operator(sym::LESS_THAN, at, |this| Ok(vec![this.desc(left)?, this.desc(right)?]))?;
             self.emit_jump(if when { op::JT } else { op::JF }, jumps);
             return Ok(());
         }
         let first = self.words.len();
-        self.push_argument(left)?;
-        self.argument(right)?;
+        let length = self.operands(|this| {
+            this.push_argument(left)?;
+            this.argument(right)
+        })?;
         self.at = at;
         self.emit_jump(if when { op::JLT } else { op::JNLT }, jumps);
+        self.operand(length);
         self.within(first, "while calling the 'lessThan' builtin", at);
         Ok(())
     }

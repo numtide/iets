@@ -110,14 +110,24 @@ impl Vm {
         result
     }
 
+    /// As `nested`, for something that is a part of a call for Nix.
+    pub(crate) fn recursive<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
+        if self.machine.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.too_deep(Place::Unknown));
+        }
+        self.machine.native_depth += 1;
+        let result = f(self);
+        self.machine.native_depth -= 1;
+        result
+    }
+
     /// The start of a native call. After it, there must be an `end_call`.
     #[inline(always)]
     pub(crate) fn start_call(&mut self, at: Place) -> Result<(), Failed> {
-        let is_near = self.machine.cs.wrapping_add(1) >= self.machine.limit;
+        let is_near = self.machine.cs >= self.machine.limit;
         if is_near && !self.may_nest() || self.machine.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.too_deep(at));
         }
-        self.machine.nested += 1;
         self.machine.limit = self.machine.limit.wrapping_sub(1);
         self.machine.native_depth += 1;
         Ok(())
@@ -127,7 +137,6 @@ impl Vm {
     pub(crate) fn end_call(&mut self) {
         self.machine.native_depth -= 1;
         self.machine.limit = self.machine.limit.wrapping_add(1);
-        self.machine.nested -= 1;
     }
 
     #[cold]
@@ -193,10 +202,14 @@ impl Vm {
 
     /// `==` for two elements. Here the same cell is equal to itself, also with a function or a NaN in it.
     pub fn cell_eq(&mut self, x: Word, y: Word) -> Result<bool, Failed> {
-        let a = self.forced(x)?;
-        let b = self.forced(y)?;
-        let is_one_cell = x == y || a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y);
-        if is_one_cell { Ok(true) } else { self.value_eq(a, b) }
+        self.nested(|vm| {
+            let a = vm.forced(x)?;
+            let b = vm.forced(y)?;
+            if x == y || a == b && vm.heap.keeps_cell(a) && vm.is_one_cell(x, y) {
+                return Ok(true);
+            }
+            if is_obj(a) || is_obj(b) { vm.objects_eq(a, b) } else { Ok(a == b && !is_builtin(a)) }
+        })
     }
 
     fn lists_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
@@ -364,7 +377,7 @@ impl Vm {
             return Ok(x < y);
         }
         if self.heap.is_list(a) && self.heap.is_list(b) {
-            return self.nested(|vm| vm.list_less(a, b));
+            return self.recursive(|vm| vm.list_less(a, b));
         }
         Err(self.fail_compare(a, b))
     }
@@ -629,18 +642,25 @@ impl Vm {
 
     fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
         let is_copy = line.at == Place::Caller;
-        let (line, v) = (Line { cell: if is_copy { 0 } else { v }, ..line }, self.forced(v)?);
-        if self.heap.is_string(v) {
+        let cell = if is_copy { 0 } else { v };
+        if let Some(v) = self.heap.done(v).filter(|&v| self.heap.is_string(v)) {
             return Ok(v);
         }
-        self.peeled(v, line.at, &mut |vm, peeled| {
-            let inner = peeled.value;
-            if vm.heap.is_string(inner) {
-                return Ok(inner);
+        self.nested(|vm| {
+            let v = vm.forced(v)?;
+            if vm.heap.is_string(v) {
+                return Ok(v);
             }
-            let (mut text, mut context) = (Vec::new(), 0);
-            vm.coerce_value(inner, how, line.of(v, peeled), &mut text, &mut context)?;
-            Ok(vm.heap.string(&text, context))
+            vm.peeled(v, line.at, &mut |vm, peeled| {
+                let inner = peeled.value;
+                if vm.heap.is_string(inner) {
+                    return Ok(inner);
+                }
+                let (mut text, mut context) = (Vec::new(), 0);
+                let line = Line { cell, ..line };
+                vm.coerce_value(inner, how, line.of(v, peeled), &mut text, &mut context)?;
+                Ok(vm.heap.string(&text, context))
+            })
         })
     }
 
@@ -669,13 +689,14 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut CtxId,
     ) -> Result<(), Failed> {
-        let (line, v) = (Line { cell: v, ..line }, self.forced(v)?);
-        if let Some((text, context)) = self.heap.str(&self.syms, v) {
+        if let Some((text, context)) = self.heap.done(v).and_then(|v| self.heap.str(&self.syms, v)) {
             out.extend_from_slice(text);
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
+        let line = Line { cell: v, ..line };
         self.nested(|vm| {
+            let v = vm.forced(v)?;
             vm.peeled(v, line.at, &mut |vm, inner| vm.coerce_value(inner.value, how, line.of(v, inner), out, c))
         })
     }

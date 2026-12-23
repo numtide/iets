@@ -174,6 +174,7 @@ impl Verifier<'_, '_> {
             match operation.operands.get(i).copied().unwrap_or(Operand::Desc) {
                 Operand::Desc => self.descriptor(operand)?,
                 Operand::Cache => ensure(operand < self.code.caches.len(), "no such cache")?,
+                Operand::Length => self.operands(pc, operand)?,
                 _ => {}
             }
         }
@@ -197,8 +198,13 @@ impl Verifier<'_, '_> {
             }
             Arg::Late => self.late(a),
             Arg::Assert => ensure((a as usize) < self.code.asserts.len(), "no such assert"),
+            Arg::Length => self.operands(pc, a),
             _ => Ok(()),
         }
+    }
+
+    fn operands(&self, pc: u32, length: u32) -> Check {
+        ensure(length != 0 && length <= (pc - self.start) / 4, "operands of a wrong length")
     }
 
     /// `SETS` fills one slot after the other, so a later descriptor can read an earlier slot.

@@ -265,6 +265,12 @@ impl Heap {
         if state & 3 == state::CODE { Some(state >> 2) } else { None }
     }
 
+    /// Whether a thunk is the application of a function that runs.
+    pub(crate) fn is_applying(&self, thunk: Word) -> bool {
+        assert!(is_thunk(thunk));
+        unsafe { *at(thunk) & state::BUSY_APPLY == state::BUSY_APPLY }
+    }
+
     /// A slot of the frame of a thunk that has a `waiting_body`.
     pub(crate) fn slot_of_waiting(&self, cell: Word, slot: u32) -> Word {
         assert!(self.waiting_body(cell).is_some());

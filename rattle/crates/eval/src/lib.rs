@@ -10,6 +10,7 @@ pub mod check;
 pub mod code;
 pub mod ctx;
 pub mod daemon;
+mod depth;
 mod details;
 mod disasm;
 mod dynamic_function;

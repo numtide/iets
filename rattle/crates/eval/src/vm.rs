@@ -7,6 +7,7 @@ use crate::alias::Aliases;
 use crate::check::{CheckMode, Checks};
 use crate::code::Code;
 use crate::ctx::Ctxs;
+use crate::depth::Depth;
 use crate::drv::Drvs;
 use crate::error::Errors;
 use crate::files::Files;
@@ -98,6 +99,7 @@ pub struct Vm {
     pub checks: Checks,
     pub(crate) ranks: Ranks,
     pub(crate) aliases: Aliases,
+    pub(crate) depth: Depth,
     pub drvs: Drvs,
     pub flakes: Flakes,
     pub regexes: Regexes,
@@ -131,6 +133,7 @@ impl Vm {
             checks: Checks::default(),
             ranks: Ranks::new(),
             aliases: Aliases::default(),
+            depth: Depth::default(),
             drvs: Drvs::default(),
             flakes: Flakes::default(),
             regexes: Regexes::default(),

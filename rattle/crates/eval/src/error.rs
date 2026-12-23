@@ -132,6 +132,8 @@ pub enum Step {
     Name(u32),
     /// The operation at this address failed.
     At(u32),
+    /// The operator at this address did not start, because there are too many calls.
+    Call(u32),
     /// The operation that ends at this address waited for what failed.
     Before(u32),
     /// The last argument of this builtin failed, before its function ran.

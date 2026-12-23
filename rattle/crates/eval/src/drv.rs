@@ -141,7 +141,7 @@ impl Key {
 impl Vm {
     /// `attrs` is a value.
     pub fn derivation_strict(&mut self, attrs: Word) -> Word {
-        self.nested(|vm| vm.make_derivation(attrs)).unwrap_or(ERR)
+        self.make_derivation(attrs).unwrap_or(ERR)
     }
 
     fn make_derivation(&mut self, attrs: Word) -> Result<Word, Failed> {

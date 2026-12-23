@@ -62,7 +62,7 @@ fn seq(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn deep_seq(vm: &mut Vm, a: Args) -> Answer {
-    vm.nested(|vm| vm.deep(vm.arg(a, 0)))?;
+    vm.deep(vm.arg(a, 0))?;
     Ok(vm.arg(a, 1))
 }
 

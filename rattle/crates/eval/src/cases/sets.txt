@@ -60,6 +60,8 @@
 = { b = 2; }
 > removeAttrs { a = 1; } [ ]
 = { a = 1; }
+> let f = s: removeAttrs s l; l = [ "d" "a" "zz" "b" "a" "c" ]; in [ (f { a = 1; x = 2; b = 3; }) (f { b = 3; x = 5; a = 1; }) (f { a = 1; }) (f { a = 2; }) (f (builtins.mapAttrs (n: v: n + v) { a = "1"; x = "2"; b = "3"; })) ]
+= [ { x = 2; } { x = 5; } { } { } { x = "x2"; } ]
 > removeAttrs { } [ "a" ]
 = { }
 > removeAttrs { a = 1; } [ 1 ]

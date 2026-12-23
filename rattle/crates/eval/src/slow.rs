@@ -621,7 +621,7 @@ impl Vm {
             return self.get(set, name).unwrap_or(ERR);
         }
         let shape = self.shape_of(set);
-        let slot = self.shapes.find(shape, name);
+        let slot = self.shapes.find_again(shape, name);
         if slot.is_some() || keep_absent {
             self.code.caches.set(cache_index, cache(shape, slot.unwrap_or(NONE)));
         }

@@ -89,7 +89,7 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 314 M, minimal 3038 M, server 3966 M, plasma 5968 M (`workloads.sh` counts with `--check off`).
+hello 311 M, minimal 2950 M, server 3850 M, plasma 5756 M (`workloads.sh` counts with `--check off`).
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
 

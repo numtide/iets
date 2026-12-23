@@ -273,13 +273,26 @@ impl Vm {
                     word
                 }};
             }
-            // The object in `acc`, if it is a set with the shape of the cache.
-            macro_rules! cached_set {
-                ($cache:expr) => {{
+            // The set in `acc`, and the slot of a name or `NONE`, if a cache has it.
+            macro_rules! known_slot {
+                ($name:expr, $cache:expr) => {{
                     if is_obj(acc) {
                         let object = at(acc);
                         let (header, shape) = read_pair(object);
-                        if header as u8 == Kind::Set as u8 && shape == $cache as u32 { Some(object) } else { None }
+                        let last = self.cache_at($cache);
+                        if header as u8 != Kind::Set as u8 {
+                            None
+                        } else if shape == last as u32 {
+                            Some((object, (last >> 32) as u32))
+                        } else {
+                            let slot = self.shapes.recent(shape, $name);
+                            if let Some(slot) = slot {
+                                *(self.code.caches.start().add($cache as usize) as *mut u64) = code::cache(shape, slot);
+                                Some((object, slot))
+                            } else {
+                                None
+                            }
+                        }
                     } else {
                         None
                     }
@@ -544,19 +557,19 @@ impl Vm {
                                     let place = outer_frame(fp, word >> 24).add(SLOTS + (a & 0xFFFF) as usize);
                                     pc = pc.add(1);
                                     force_place!(place, pc);
-                                    let cache = self.cache_at(*pc.add(2));
-                                    if let Some(object) = cached_set!(cache)
-                                        && (cache >> 32) as u32 != NONE
+                                    if let Some((object, slot)) = known_slot!(*pc.add(1), *pc.add(2))
+                                        && slot != NONE
                                     {
                                         pc = pc.add(3);
-                                        force_place!(object.add(SLOTS + (cache >> 32) as usize), pc);
+                                        force_place!(object.add(SLOTS + slot as usize), pc);
                                     }
                                 }
                                 op::SEL => {
-                                    let cache = self.cache_at(*pc.add(2));
-                                    if let Some(object) = cached_set!(cache) {
+                                    if let Some((object, slot)) = known_slot!(*pc.add(1), *pc.add(2))
+                                        && slot != NONE
+                                    {
                                         pc = pc.add(3);
-                                        force_place!(object.add(SLOTS + (cache >> 32) as usize), pc);
+                                        force_place!(object.add(SLOTS + slot as usize), pc);
                                         continue 'code;
                                     }
                                     try_acc!(self.select(acc, *pc.add(1), *pc.add(2)));
@@ -565,14 +578,13 @@ impl Vm {
                                 }
                                 op::SELOR => {
                                     let a = *pc >> 8;
-                                    let cache = self.cache_at(*pc.add(2));
-                                    if let Some(object) = cached_set!(cache) {
-                                        if (cache >> 32) as u32 == NONE {
+                                    if let Some((object, slot)) = known_slot!(*pc.add(1), *pc.add(2)) {
+                                        if slot == NONE {
                                             pc = pc.add(a as usize);
                                             continue 'code;
                                         }
                                         pc = pc.add(3);
-                                        force_place!(object.add(SLOTS + (cache >> 32) as usize), pc);
+                                        force_place!(object.add(SLOTS + slot as usize), pc);
                                         continue 'code;
                                     }
                                     let found = self.find(acc, *pc.add(1), *pc.add(2));
@@ -626,9 +638,8 @@ impl Vm {
                                 op::JHAS | op::JNHAS => {
                                     let word = *pc;
                                     let a = word >> 8;
-                                    let cache = self.cache_at(*pc.add(2));
-                                    let has = if cached_set!(cache).is_some() {
-                                        (cache >> 32) as u32 != NONE
+                                    let has = if let Some((_, slot)) = known_slot!(*pc.add(1), *pc.add(2)) {
+                                        slot != NONE
                                     } else {
                                         self.find(acc, *pc.add(1), *pc.add(2)) != ERR
                                     };
@@ -973,27 +984,30 @@ impl Vm {
                         sp = args.add(a as usize);
                         leave_to!(Next::Apply, a);
                     }
-                    // Half of all returns come to another return.
+                    // Half of all returns come to another return. Each field is a load of its own, because `push_record` wrote it so.
                     let mut top = cs;
-                    let unusual = loop {
+                    let is_unusual = loop {
                         top = top.sub(1);
-                        let record = *top;
-                        if is_thunk(record.kind) {
+                        let kind = (*top).kind;
+                        if is_thunk(kind) {
                             let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
-                            write_pair(at(record.kind), done, acc);
-                        } else if record.kind != record::RETURN {
-                            break Some(record);
+                            write_pair(at(kind), done, acc);
+                        } else if kind != record::RETURN {
+                            break true;
                         }
-                        let then = code::at(record.pc);
+                        let then = code::at((*top).pc);
                         if *then != op::RET {
                             pc = then;
-                            fp = at(record.fp);
-                            sp = std::ptr::without_provenance_mut(record.sp as usize);
-                            break None;
+                            fp = at((*top).fp);
+                            sp = std::ptr::without_provenance_mut((*top).sp as usize);
+                            break false;
                         }
                     };
                     cs = top;
-                    let Some(record) = unusual else { continue 'code };
+                    if !is_unusual {
+                        continue 'code;
+                    }
+                    let record = *top;
                     let more = record.kind >> 8;
                     match record.kind & 0xFF {
                         record::NATIVE => {

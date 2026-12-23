@@ -42,13 +42,20 @@ struct Found {
 pub struct SetState {
     /// The last searches in overlays.
     found: Vec<Found>,
+    /// Empty lists with room.
+    names: Vec<Sym>,
+    runs: Vec<Run>,
 }
 
 const FOUND: usize = 4096;
 
+/// `removeAttrs` keeps a plan for a list with this many names. A shorter list is mostly new each time.
+const LONG_REMOVAL: usize = 4;
+
 impl SetState {
     pub fn new() -> SetState {
-        SetState { found: vec![Found { overlay: 0, name: 0, leaf: ERR, slot: 0 }; FOUND] }
+        let nothing = Found { overlay: 0, name: 0, leaf: ERR, slot: 0 };
+        SetState { found: vec![nothing; FOUND], names: Vec::new(), runs: Vec::new() }
     }
 }
 
@@ -237,8 +244,9 @@ impl Vm {
 
     /// `sorted` is in the order of symbol numbers, without double names.
     pub fn set_from(&mut self, sorted: &[(Sym, Word)], o: OriginId) -> Word {
-        let names: Vec<Sym> = sorted.iter().map(|entry| entry.0).collect();
-        let shape = self.shapes.intern(&names);
+        self.sets.names.clear();
+        self.sets.names.extend(sorted.iter().map(|entry| entry.0));
+        let shape = self.shapes.intern(&self.sets.names);
         self.new_set(shape, o, |slots| {
             for (slot, entry) in slots.iter_mut().zip(sorted) {
                 *slot = entry.1;
@@ -305,6 +313,51 @@ impl Vm {
                     *to = *from.add(slot as usize);
                 }
             })
+        }
+    }
+
+    /// `removeAttrs s list`, if `without` had this shape and this list before.
+    #[inline]
+    pub fn without_again(&mut self, s: Word, list: Word) -> Option<Word> {
+        if s == EMPTY_SET {
+            return Some(s);
+        }
+        let plan = self.shapes.known_removal(self.shape_word(s), list)?;
+        let shape = self.shapes.plan(plan).0;
+        Some(self.part(s, shape, |vm| vm.shapes.plan(plan).1))
+    }
+
+    /// The set without the names at some slots, which are in ascending order. They are those of a list.
+    pub fn without(&mut self, s: Word, list: Word, removed: &[u32]) -> Word {
+        let from = self.shape_of(s);
+        let size = self.shapes.size(from);
+        if size > Run::MAX_NAMES || (size - removed.len() as u32) * 4 < size {
+            let mut next = removed.iter().copied().peekable();
+            let kept: Vec<u32> = (0..size).filter(|&slot| next.next_if_eq(&slot).is_none()).collect();
+            return self.selected(s, &kept, self.origin_of(s));
+        }
+        let (mut names, mut runs) = (std::mem::take(&mut self.sets.names), std::mem::take(&mut self.sets.runs));
+        let shape = self.shapes.without(from, removed, &mut names, &mut runs);
+        if self.length(list) >= LONG_REMOVAL {
+            self.shapes.keep_removal(from, list, shape, &runs);
+        }
+        let made = self.part(s, shape, |_| &runs);
+        (self.sets.names, self.sets.runs) = (names, runs);
+        made
+    }
+
+    /// The set with the slots of `s` in some runs, which have the names of `shape`. `s` is not empty.
+    #[inline(always)]
+    fn part<'r>(&'r mut self, s: Word, shape: ShapeId, runs: impl FnOnce(&'r Vm) -> &'r [Run]) -> Word {
+        let size = self.shapes.size(shape) as usize;
+        if size == 0 {
+            return EMPTY_SET;
+        }
+        unsafe {
+            let from = self.all_slots(s);
+            let object = self.alloc_set(shape, size, self.origin_of(s));
+            copy_runs(runs(self), from, from, object.add(SLOTS));
+            word_of(object)
         }
     }
 

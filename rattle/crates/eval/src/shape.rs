@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::lanes::eq8;
 use crate::sym::Syms;
 use crate::table::{NumberMap, pair};
-use crate::word::{NONE, OriginId, ShapeId, Sym};
+use crate::word::{NONE, OriginId, ShapeId, Sym, Word};
 
 pub type PlanId = u32;
 
@@ -116,6 +116,21 @@ impl Arena {
     }
 }
 
+/// The answer of a search: `pair(shape, name)`, and the slot or `NONE`.
+#[derive(Clone, Copy)]
+struct Recent {
+    key: u64,
+    slot: u32,
+}
+
+const RECENT: usize = 4096;
+
+#[inline(always)]
+fn recent_at(s: ShapeId, y: Sym) -> usize {
+    let mixed = (s as usize).wrapping_mul(0x9E37_79B1) ^ (y as usize).wrapping_mul(0x85EB_CA77);
+    (mixed >> 8) % RECENT
+}
+
 pub struct Shapes {
     shapes: Vec<Shape>,
     /// Shape number + 1, or 0.
@@ -123,10 +138,14 @@ pub struct Shapes {
     orders: Vec<u32>,
     plans: Vec<Plan>,
     plan_of: NumberMap,
+    /// The plan of a shape without the names of a list.
+    removal_of: NumberMap,
     /// The shapes of the layers of an overlay, and the shape with all their names.
     union_of: HashMap<Box<[ShapeId]>, ShapeId>,
     /// The shape with only this name.
     single: NumberMap,
+    /// The last searches.
+    recent: Box<[Recent; RECENT]>,
     arena: Arena,
 }
 
@@ -159,8 +178,10 @@ impl Shapes {
             orders: Vec::new(),
             plans: Vec::with_capacity(1 << 13),
             plan_of: NumberMap::new(1 << 14),
+            removal_of: NumberMap::new(1 << 12),
             union_of: HashMap::new(),
             single: NumberMap::new(1 << 12),
+            recent: Box::new([Recent { key: u64::MAX, slot: NONE }; RECENT]),
             arena: Arena { chunks: Vec::new() },
         };
         shapes.intern(&[]);
@@ -253,6 +274,27 @@ impl Shapes {
         if found != 0 { Some(found.trailing_zeros()) } else { None }
     }
 
+    /// The slot of a name, or `NONE`, if this is one of the last searches.
+    #[inline(always)]
+    pub(crate) fn recent(&self, s: ShapeId, y: Sym) -> Option<u32> {
+        let recent = &self.recent[recent_at(s, y)];
+        if recent.key == pair(s, y) { Some(recent.slot) } else { None }
+    }
+
+    /// As `find`, but it remembers the answer.
+    #[inline(always)]
+    pub(crate) fn find_again(&mut self, s: ShapeId, y: Sym) -> Option<u32> {
+        let slot = match self.recent(s, y) {
+            Some(slot) => slot,
+            None => {
+                let slot = self.find(s, y).unwrap_or(NONE);
+                self.recent[recent_at(s, y)] = Recent { key: pair(s, y), slot };
+                slot
+            }
+        };
+        if slot == NONE { None } else { Some(slot) }
+    }
+
     /// The slots in byte order of the names.
     pub fn order(&mut self, s: ShapeId, y: &Syms) -> &[u32] {
         if self.shape(s).order == NONE {
@@ -312,17 +354,54 @@ impl Shapes {
             }
         });
         let shape = self.intern(&names);
+        let plan = self.add_plan(shape, &runs);
+        self.plan_of.insert(pair(a, b), plan);
+        plan
+    }
+
+    fn add_plan(&mut self, shape: ShapeId, runs: &[Run]) -> PlanId {
         let words: Vec<u32> = runs.iter().map(|run| run.0).collect();
         self.plans.push(Plan {
             runs: self.arena.add(&words) as *const Run,
             run_count: words.len() as u32,
-            size: names.len() as u32,
+            size: self.size(shape),
             shape,
             origins: (0, 0, 0),
         });
-        let plan = self.plans.len() as u32 - 1;
-        self.plan_of.insert(pair(a, b), plan);
-        plan
+        self.plans.len() as u32 - 1
+    }
+
+    /// The shape without the names at some slots, which are in ascending order. `runs` gets the slots that stay.
+    pub(crate) fn without(
+        &mut self,
+        s: ShapeId,
+        removed: &[u32],
+        names: &mut Vec<Sym>,
+        runs: &mut Vec<Run>,
+    ) -> ShapeId {
+        names.clear();
+        runs.clear();
+        let all = self.names(s);
+        let mut first = 0;
+        for end in removed.iter().copied().chain([all.len() as u32]) {
+            if first < end {
+                names.extend_from_slice(&all[first as usize..end as usize]);
+                runs.push(Run(first | (end - first) << 16));
+            }
+            first = end + 1;
+        }
+        self.intern(names)
+    }
+
+    /// The plan for a set with this shape without the names of a list, if they met before.
+    #[inline(always)]
+    pub(crate) fn known_removal(&self, s: ShapeId, list: Word) -> Option<PlanId> {
+        self.removal_of.get(pair(s, list))
+    }
+
+    pub(crate) fn keep_removal(&mut self, s: ShapeId, list: Word, shape: ShapeId, runs: &[Run]) {
+        let plan = self.add_plan(shape, runs);
+        self.removal_of.insert(pair(s, list), plan);
     }
 
     /// The plan for `a // b`, if this pair met before.

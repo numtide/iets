@@ -13,6 +13,7 @@ mod details;
 mod disasm;
 pub mod drv;
 pub mod error;
+mod escape;
 pub mod exact;
 pub mod files;
 pub mod flake;

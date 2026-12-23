@@ -11,7 +11,7 @@ disagree, Nix is right.
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `error` `assert` `details` `report` |
-| E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `version`, and `cases/*` |
+| E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `daemon` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
 
@@ -89,7 +89,7 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 323 M, minimal 3195 M, server 4176 M, plasma 6398 M (`workloads.sh` counts with `--check off`).
+hello 314 M, minimal 3038 M, server 3966 M, plasma 5968 M (`workloads.sh` counts with `--check off`).
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
 

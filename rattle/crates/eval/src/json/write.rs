@@ -2,6 +2,7 @@
 
 use super::float_text;
 use crate::error::{Class, Failed, Msg, Place};
+use crate::escape::write_json_string;
 use crate::ops::{Coerce, Peeled};
 use crate::vm::Vm;
 use crate::word::*;
@@ -15,7 +16,7 @@ struct Writer<'w> {
 
 impl Writer<'_> {
     fn string(&mut self, text: &[u8]) {
-        let is_ascii = write_string(text, self.out);
+        let is_ascii = write_json_string(text, self.out);
         if !is_ascii && self.problem.is_none() {
             self.problem = std::str::from_utf8(text).err().map(|error| utf8_problem(text, error));
         }
@@ -142,90 +143,9 @@ impl Vm {
     }
 }
 
-const ONES: u64 = u64::MAX / 255;
-const HIGH_BITS: u64 = ONES * 0x80;
-
-/// A high bit for a byte that needs an escape. Only the first one is right.
-#[inline(always)]
-fn special_bytes(eight: u64) -> u64 {
-    let quote = (eight ^ (ONES * b'"' as u64)).wrapping_sub(ONES);
-    let backslash = (eight ^ (ONES * b'\\' as u64)).wrapping_sub(ONES);
-    let control = eight.wrapping_sub(ONES * b' ' as u64);
-    (quote | backslash | control) & !eight & HIGH_BITS
-}
-
-/// Adds a JSON string. It copies the runs between special characters. True if all bytes are ASCII.
-pub fn write_string(text: &[u8], out: &mut Vec<u8>) -> bool {
-    out.reserve(text.len() + 2);
-    out.push(b'"');
-    let (mut start, mut at, mut all) = (0, 0, 0u64);
-    while let Some(bytes) = text.get(at..).and_then(<[u8]>::first_chunk::<8>) {
-        let eight = u64::from_le_bytes(*bytes);
-        all |= eight;
-        let special = special_bytes(eight);
-        if special == 0 {
-            at += 8;
-            continue;
-        }
-        at += (special.trailing_zeros() / 8) as usize;
-        out.extend_from_slice(&text[start..at]);
-        write_escape(text[at], out);
-        at += 1;
-        start = at;
-    }
-    for (i, &c) in text.iter().enumerate().skip(at) {
-        all |= c as u64;
-        if c < b' ' || c == b'"' || c == b'\\' {
-            out.extend_from_slice(&text[start..i]);
-            write_escape(c, out);
-            start = i + 1;
-        }
-    }
-    out.extend_from_slice(&text[start..]);
-    out.push(b'"');
-    all & HIGH_BITS == 0
-}
-
-fn write_escape(c: u8, out: &mut Vec<u8>) {
-    match c {
-        b'"' | b'\\' => out.extend_from_slice(&[b'\\', c]),
-        b'\n' => out.extend_from_slice(b"\\n"),
-        b'\r' => out.extend_from_slice(b"\\r"),
-        b'\t' => out.extend_from_slice(b"\\t"),
-        8 => out.extend_from_slice(b"\\b"),
-        12 => out.extend_from_slice(b"\\f"),
-        _ => out.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::Random;
-
-    fn plain(text: &[u8]) -> Vec<u8> {
-        let mut out = vec![b'"'];
-        for &c in text {
-            if c < b' ' || c == b'"' || c == b'\\' { write_escape(c, &mut out) } else { out.push(c) }
-        }
-        out.push(b'"');
-        out
-    }
-
-    #[test]
-    fn strings_with_escapes_at_each_place() {
-        let mut random = Random::new(1);
-        let letters = b"abcdefghijklmnop !#[]\x7f\"\\\n\x01\xc3";
-        for _ in 0..5000 {
-            let len = random.below(40);
-            let rare = random.below(3) == 0;
-            let end = if rare { letters.len() } else { 20 };
-            let text: Vec<u8> = (0..len).map(|_| letters[random.below(end as u32) as usize]).collect();
-            let mut out = Vec::new();
-            assert_eq!(write_string(&text, &mut out), text.is_ascii());
-            assert_eq!(out, plain(&text));
-        }
-    }
 
     #[test]
     fn problems() {

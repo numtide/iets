@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use crate::code::part;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
+use crate::lanes::append;
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::run::MAX_NATIVE_DEPTH;
@@ -543,7 +544,7 @@ impl Vm {
     ) -> Result<(), Failed> {
         let v = self.forced(v)?;
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
-            out.extend_from_slice(text);
+            append(text, out);
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
@@ -560,18 +561,18 @@ impl Vm {
         c: &mut CtxId,
     ) -> Result<(), Failed> {
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
-            out.extend_from_slice(text);
+            append(text, out);
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
         if let Some(path) = self.heap.as_path(v) {
             if !how.copy {
-                out.extend_from_slice(plain_path(path));
+                append(plain_path(path), out);
                 return Ok(());
             }
             let path = path.to_vec();
             let (copy, context) = self.copy_to_store(&path)?;
-            out.extend_from_slice(self.syms.text(copy));
+            append(self.syms.text(copy), out);
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }

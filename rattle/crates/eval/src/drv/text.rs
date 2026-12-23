@@ -6,8 +6,9 @@ use native::sha256::{sha256, sha256_pair};
 use super::known::{Inputs, Modulo, Record};
 use super::{Draft, Outputs};
 use crate::error::Failed;
+use crate::escape::write_escaped;
 use crate::hash::{Digest, write_base16};
-use crate::lanes::classes;
+use crate::lanes::append;
 use crate::spath;
 use crate::vm::Vm;
 use crate::word::*;
@@ -22,79 +23,12 @@ struct Output<'t> {
     variable: &'t [u8],
 }
 
-/// For the low and the high half of a byte: `"`, `\\` and the three white characters. See `skip::TABLES`.
-const SPECIAL: ([u8; 32], [u8; 32]) = {
-    const MARKS: [(u8, u8); 5] = [(b'\t', 1), (b'\n', 1), (b'\r', 1), (b'"', 2), (b'\\', 4)];
-    let (mut low, mut high) = ([0; 32], [0; 32]);
-    let mut i = 0;
-    while i < 2 * MARKS.len() {
-        let (byte, class) = MARKS[i / 2];
-        let half = i % 2 * 16;
-        low[half + (byte & 15) as usize] |= class;
-        high[half + (byte >> 4) as usize] |= class;
-        i += 1;
-    }
-    (low, high)
-};
-
-/// A bit for each special character in the 32 bytes from `at`.
-#[inline(always)]
-fn special_bits(text: &[u8], at: usize) -> u32 {
-    match text[at..].first_chunk::<32>() {
-        Some(lane) => classes(lane, &SPECIAL.0, &SPECIAL.1, 7),
-        None => {
-            let mut lane = [0; 32];
-            lane[..text.len() - at].copy_from_slice(&text[at..]);
-            classes(&lane, &SPECIAL.0, &SPECIAL.1, 7)
-        }
-    }
-}
-
-/// Escapes the text from `start` to the end, where it is.
-pub fn escape_from(text: &mut Vec<u8>, start: usize) {
-    let mut end = text.len();
-    let mut left = (start..end).step_by(32).map(|at| special_bits(text, at).count_ones() as usize).sum::<usize>();
-    if left == 0 {
-        return;
-    }
-    text.resize(end + left, 0);
-    // From the last one to the first one: the text behind it moves by the number of backslashes before it.
-    let mut lane = start + (end - start - 1) / 32 * 32;
-    loop {
-        let mut bits = special_bits(&text[..end], lane);
-        while bits != 0 {
-            let at = lane + 31 - bits.leading_zeros() as usize;
-            bits &= !(1 << (at - lane));
-            text.copy_within(at + 1..end, at + 1 + left);
-            text[at + left] = match text[at] {
-                b'\n' => b'n',
-                b'\r' => b'r',
-                b'\t' => b't',
-                c => c,
-            };
-            left -= 1;
-            text[at + left] = b'\\';
-            end = at;
-        }
-        if left == 0 {
-            return;
-        }
-        lane -= 32;
-    }
-}
-
-pub fn write_escaped(text: &[u8], out: &mut Vec<u8>) {
-    let start = out.len();
-    out.extend_from_slice(text);
-    escape_from(out, start);
-}
-
 /// Writes `["a","b"]`. The texts have no special characters.
 fn write_list<'t>(texts: impl Iterator<Item = &'t [u8]>, out: &mut Vec<u8>) {
     out.push(b'[');
     for (i, text) in texts.enumerate() {
-        out.extend_from_slice(if i == 0 { b"\"" } else { b",\"" });
-        out.extend_from_slice(text);
+        append(if i == 0 { b"\"" } else { b",\"" }, out);
+        append(text, out);
         out.push(b'"');
     }
     out.push(b']');
@@ -189,7 +123,7 @@ impl Vm {
         kind.reserve(inputs.references.len() * 100);
         for &path in &inputs.references {
             kind.push(b':');
-            kind.extend_from_slice(self.syms.text(path));
+            append(self.syms.text(path), &mut kind);
         }
         let name = [name, b".drv"].concat();
         match spath::store_path_in(&self.options.store_dir, &kind, &Digest::of_sha256(digest), &name) {
@@ -201,31 +135,31 @@ impl Vm {
     /// With `masked`, a hash stands for each input derivation.
     fn write_text(&self, draft: &Draft, inputs: &Inputs, masked: bool, outputs: &[Output], text: &mut Vec<u8>) {
         text.clear();
-        text.extend_from_slice(b"Derive([");
+        append(b"Derive([", text);
         for (i, (&name, output)) in draft.outputs.iter().zip(outputs).enumerate() {
-            text.extend_from_slice(if i == 0 { b"(\"" } else { b",(\"" });
+            append(if i == 0 { b"(\"" } else { b",(\"" }, text);
             for part in [self.syms.text(name), output.path, output.algo.as_bytes(), output.hash.as_bytes()] {
-                text.extend_from_slice(part);
-                text.extend_from_slice(b"\",\"");
+                append(part, text);
+                append(b"\",\"", text);
             }
             text.truncate(text.len() - 2);
             text.push(b')');
         }
-        text.extend_from_slice(b"],[");
+        append(b"],[", text);
         if masked {
             self.write_masked_inputs(inputs, text);
         } else {
             self.write_inputs(inputs, text);
         }
-        text.extend_from_slice(b"],");
+        append(b"],", text);
         write_list(inputs.sources.iter().map(|&path| self.syms.text(path)), text);
-        text.extend_from_slice(b",\"");
-        text.extend_from_slice(&draft.system);
-        text.extend_from_slice(b"\",\"");
-        text.extend_from_slice(&draft.builder);
-        text.extend_from_slice(b"\",[");
-        text.extend_from_slice(&draft.args);
-        text.extend_from_slice(b"],");
+        append(b",\"", text);
+        append(&draft.system, text);
+        append(b"\",\"", text);
+        append(&draft.builder, text);
+        append(b"\",[", text);
+        append(&draft.args, text);
+        append(b"],", text);
         let start = text.len();
         self.write_variables(draft, outputs, text);
         // Each variable starts with a comma, and the list starts in place of the first one.
@@ -233,7 +167,7 @@ impl Vm {
             Some(comma) => *comma = b'[',
             None => text.push(b'['),
         }
-        text.extend_from_slice(b"])");
+        append(b"])", text);
     }
 
     /// The variables of the draft, and one for each output. That one replaces an attribute with its name.
@@ -247,26 +181,26 @@ impl Vm {
             }
             let name_text = self.syms.text(name);
             first += draft.entries[first..].partition_point(|entry| self.syms.text(entry.0) < name_text);
-            text.extend_from_slice(&draft.env[done..start_of(first)]);
+            append(&draft.env[done..start_of(first)], text);
             done = start_of(first);
             if draft.entries.get(first).is_some_and(|entry| entry.0 == name) {
                 first += 1;
                 done = start_of(first);
             }
-            text.extend_from_slice(b",(\"");
+            append(b",(\"", text);
             write_escaped(name_text, text);
-            text.extend_from_slice(b"\",\"");
-            text.extend_from_slice(output.variable);
-            text.extend_from_slice(b"\")");
+            append(b"\",\"", text);
+            append(output.variable, text);
+            append(b"\")", text);
         }
-        text.extend_from_slice(&draft.env[done..]);
+        append(&draft.env[done..], text);
     }
 
     fn write_inputs(&self, inputs: &Inputs, text: &mut Vec<u8>) {
         for (i, input) in inputs.drvs.iter().enumerate() {
-            text.extend_from_slice(if i == 0 { b"(\"" } else { b",(\"" });
-            text.extend_from_slice(self.syms.text(input.drv));
-            text.extend_from_slice(b"\",");
+            append(if i == 0 { b"(\"" } else { b",(\"" }, text);
+            append(self.syms.text(input.drv), text);
+            append(b"\",", text);
             write_list(input.outputs.iter().map(|&name| self.syms.text(name)), text);
             text.push(b')');
         }
@@ -274,39 +208,11 @@ impl Vm {
 
     pub(super) fn write_masked_inputs(&self, inputs: &Inputs, text: &mut Vec<u8>) {
         for (i, (hash, outputs)) in inputs.masked.iter().enumerate() {
-            text.extend_from_slice(if i == 0 { b"(\"" } else { b",(\"" });
+            append(if i == 0 { b"(\"" } else { b",(\"" }, text);
             write_base16(hash, text);
-            text.extend_from_slice(b"\",");
+            append(b"\",", text);
             write_list(outputs.iter().map(|&name| self.syms.text(name)), text);
             text.push(b')');
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testing::Random;
-
-    #[test]
-    fn escapes_in_place() {
-        for (text, expected) in [("", ""), ("abc", "abc"), ("a\"b\\\n", "a\\\"b\\\\\\n"), ("\r\t", "\\r\\t")] {
-            let mut out = b"\"keep\"".to_vec();
-            write_escaped(text.as_bytes(), &mut out);
-            assert_eq!(out, ["\"keep\"", expected].concat().as_bytes());
-        }
-    }
-
-    #[test]
-    fn escapes_long_texts() {
-        let mut random = Random::new(3);
-        for length in 0..200 {
-            let text: String =
-                (0..length).map(|_| char::from(b"abcdefgh\"\\\n\r\t"[random.below(13) as usize])).collect();
-            let mut out = b"keep".to_vec();
-            write_escaped(text.as_bytes(), &mut out);
-            let expected = text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-            assert_eq!(out, ["keep", &expected.replace('\r', "\\r").replace('\t', "\\t")].concat().as_bytes());
         }
     }
 }

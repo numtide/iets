@@ -5,6 +5,7 @@
 use native::sha256::sha256;
 
 use crate::hash::{Algo, Digest, is_nix32, write_base16, write_nix32};
+use crate::lanes::append;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NameError(pub String);
@@ -54,21 +55,21 @@ pub fn store_path(kind: &[u8], inner: &Digest, name: &[u8]) -> Result<Vec<u8>, N
 
 pub fn store_path_in(dir: &[u8], kind: &[u8], inner: &Digest, name: &[u8]) -> Result<Vec<u8>, NameError> {
     let mut seed = Vec::with_capacity(kind.len() + dir.len() + name.len() + 80);
-    seed.extend_from_slice(kind);
+    append(kind, &mut seed);
     seed.push(b':');
-    seed.extend_from_slice(inner.algo.name().as_bytes());
+    append(inner.algo.name().as_bytes(), &mut seed);
     seed.push(b':');
     write_base16(inner.as_bytes(), &mut seed);
     for part in [dir, name] {
         seed.push(b':');
-        seed.extend_from_slice(part);
+        append(part, &mut seed);
     }
     let mut path = Vec::with_capacity(dir.len() + name.len() + HASH_DIGITS + 2);
-    path.extend_from_slice(dir);
+    append(dir, &mut path);
     path.push(b'/');
     write_nix32(&folded(&sha256(&seed)), &mut path);
     path.push(b'-');
-    path.extend_from_slice(name);
+    append(name, &mut path);
     match check_name(name) {
         Ok(()) => Ok(path),
         Err(NameError(why)) => {
@@ -118,10 +119,10 @@ pub fn fixed_path(
 
 fn kind_with_references(kind: &[u8], references: &[&[u8]]) -> Vec<u8> {
     let mut text = Vec::with_capacity(kind.len() + references.iter().map(|path| path.len() + 1).sum::<usize>());
-    text.extend_from_slice(kind);
+    append(kind, &mut text);
     for path in references {
         text.push(b':');
-        text.extend_from_slice(path);
+        append(path, &mut text);
     }
     text
 }

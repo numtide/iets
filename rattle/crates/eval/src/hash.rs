@@ -10,6 +10,7 @@ use blocks::Blocks;
 use native::sha256::Sha256;
 
 use crate::error::{Class, Failed, Msg};
+use crate::lanes::append;
 use crate::vm::Vm;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,10 +126,10 @@ pub fn write_base16(bytes: &[u8], out: &mut Vec<u8>) {
     let mut groups = bytes.chunks_exact(4);
     for group in &mut groups {
         let number = u32::from_be_bytes(group.try_into().expect("4 bytes"));
-        out.extend_from_slice(&eight_digits(number));
+        append(&eight_digits(number), out);
     }
     for &byte in groups.remainder() {
-        out.extend_from_slice(&eight_digits(byte as u32)[6..]);
+        append(&eight_digits(byte as u32)[6..], out);
     }
 }
 

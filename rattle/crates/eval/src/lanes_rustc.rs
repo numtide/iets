@@ -26,3 +26,21 @@ pub fn eq8(p: &[u32; 8], y: u32) -> u32 {
         _mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32
     }
 }
+
+/// Adds a text.
+pub fn append(text: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(text);
+}
+
+/// See `lanes.rt`.
+pub fn escape(text: &mut Vec<u8>, start: usize, letters: &[u8; 256], as_numbers: bool) -> bool {
+    let plain = text.split_off(start);
+    for &c in &plain {
+        match letters[c as usize] {
+            0 if as_numbers && c < b' ' => text.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
+            0 => text.push(c),
+            letter => text.extend_from_slice(&[b'\\', letter]),
+        }
+    }
+    plain.is_ascii()
+}

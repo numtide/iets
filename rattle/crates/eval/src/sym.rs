@@ -3,6 +3,7 @@
 //! The first numbers are the fixed list of Nix, in its order, because Nix compares and forces sets in the order of its
 //! symbol numbers.
 
+use crate::lanes::append;
 use crate::word::Sym;
 
 macro_rules! fixed_symbols {
@@ -261,7 +262,7 @@ impl Syms {
             crate::sys::exit_full("symbol table");
         }
         let start = self.text.len() as u32;
-        self.text.extend_from_slice(bytes);
+        append(bytes, &mut self.text);
         self.spans.push(Span { start, end: self.text.len() as u32 });
         self.slots[slot] = (hash as u64) << 32 | (symbol + 1) as u64;
         if self.spans.len() * 4 > self.slots.len() * 3 {

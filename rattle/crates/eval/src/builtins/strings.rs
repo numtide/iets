@@ -2,6 +2,7 @@
 
 use super::{Answer, Args, builtins};
 use crate::error::{Class, Failed, Msg};
+use crate::lanes::append;
 use crate::ops::Coerce;
 use crate::regex::{self, Regex};
 use crate::sym;
@@ -84,7 +85,7 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let mut text = Vec::new();
     for i in 0..vm.length(list) {
         if i > 0 {
-            text.extend_from_slice(vm.text_of(separator));
+            append(vm.text_of(separator), &mut text);
         }
         let why = "while evaluating one element of the list of strings to concat passed to builtins.concatStringsSep";
         vm.add_text_for(vm.heap.item(list, i), Coerce::COPY, why, &mut text, &mut context)?;
@@ -124,7 +125,7 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
                 context = vm.ctxs.join(context, vm.heap.context(new));
                 used[i] = true;
             }
-            out.extend_from_slice(vm.text_of(new));
+            append(vm.text_of(new), &mut out);
             step = patterns[i].len();
         }
         if step == 0 {

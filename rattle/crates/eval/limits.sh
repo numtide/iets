@@ -49,7 +49,18 @@ large=$(mktemp --suffix=.nix) bad=$(mktemp --suffix=.nix)
 { echo '{ a = 1; b = ['; yes '(x: x)' | head -20000; echo ']; }'; } > "$large"
 sed 's/; }$/; c = nobody; }/' "$large" > "$bad"
 threads=3 expect "no helper threads" unlimited 0 1 "(import $large).a"
-threads=3 expect "an error without helper threads" unlimited 1 "error: undefined variable 'nobody'
+threads=3 expect "an error without helper threads" unlimited 1 "error:
+       … while selecting an attribute
+         at «string»:1:2:
+            1| (import $bad).a
+             |  ^
+
+       … while calling the 'import' builtin
+         at «string»:1:2:
+            1| (import $bad).a
+             |  ^
+
+       error: undefined variable 'nobody'
        at $bad:20002:8:
         20001| (x: x)
         20002| ]; c = nobody; }

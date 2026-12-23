@@ -290,6 +290,7 @@ class Program:
 ENVIRONMENT = {
     "PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NIX_REMOTE": "dummy://", "NIX_STATE_DIR": "/var/empty",
     "NIX_CONF_DIR": "/var/empty", "NIX_USER_CONF_FILES": "/dev/null", "NIX_PATH": "", "NO_COLOR": "1", "LC_ALL": "C",
+    **{name: value for name, value in os.environ.items() if name.startswith("NIXEVAL_")},
 }
 
 

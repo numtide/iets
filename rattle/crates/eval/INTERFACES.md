@@ -170,7 +170,7 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
     ./workloads.sh BIN                                        the four workloads and their instructions
     ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 5 minutes
-    ../../tests/semantics/run.sh check BIN                    254 cases from Nix
+    ../../tests/semantics/run.sh check BIN                    256 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
 hello 300 M, minimal 3020 M, server 3911 M, plasma 6630 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are

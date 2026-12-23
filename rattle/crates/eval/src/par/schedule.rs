@@ -3,7 +3,7 @@
 //! There are more threads than may run at the same time, because some of them wait for a thunk of another one. A thread that
 //! may run has a turn, and with it a part of the heap. A thread that waits or has no task gives both away.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
 
@@ -107,6 +107,8 @@ pub struct Team {
     pub settings: Settings,
     turns: Shared<Turns>,
     tasks: Shared<VecDeque<Task>>,
+    /// See `is_new_walk`.
+    walked: Shared<HashSet<Word>>,
     signs: Shared<Signs>,
 }
 
@@ -199,6 +201,7 @@ impl Team {
             settings,
             turns: Shared::new(turns),
             tasks: Shared::new(VecDeque::new()),
+            walked: Shared::new(HashSet::new()),
             signs: Shared::new(signs),
         }
     }
@@ -209,6 +212,7 @@ impl Team {
             settings: self.settings,
             turns: self.turns.again(helper),
             tasks: self.tasks.again(helper),
+            walked: self.walked.again(helper),
             signs: self.signs.again(helper),
         }
     }
@@ -270,6 +274,13 @@ impl Team {
             turns.start(&self.signs, next);
         }
         turns.show(&self.signs);
+    }
+
+    /// Whether no thread has gone through this list or set to force all that is in it. A value can contain itself, and many
+    /// values can share one, so without this the helpers have work without an end.
+    pub fn is_new_walk(&mut self, value: Word) -> bool {
+        let _lock = self.walked.lock();
+        self.walked.insert(value)
     }
 
     /// Some cells of the oldest task.
@@ -416,6 +427,9 @@ impl Team {
             }
         }
         self.signs.stop.store(0, Ordering::SeqCst);
+        // The memory of these values can have others after this.
+        let _lock = self.walked.lock();
+        self.walked.clear();
     }
 
     pub(crate) fn is_idle(&mut self) -> bool {

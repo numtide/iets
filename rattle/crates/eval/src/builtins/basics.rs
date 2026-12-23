@@ -75,6 +75,10 @@ fn trace(vm: &mut Vm, a: Args) -> Answer {
             vm.need_order()?;
         }
         let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(cell) };
+        if vm.needs_order() {
+            // The text can have a wrong name or position.
+            vm.need_order()?;
+        }
         messages::log(&[b"trace: ", &text[..]].concat());
     }
     vm.go_on()?;

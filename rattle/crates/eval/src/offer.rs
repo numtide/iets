@@ -29,23 +29,43 @@ impl Vm {
     /// Lets the helpers force the items of a list that the caller is about to force, first to last.
     #[inline(always)]
     pub(crate) fn offer_items(&mut self, list: Word, how: How) {
-        if par::is_on() {
-            self.offer_waiting(list, self.length(list) as u32, how, |vm, i| vm.heap.item(list, i as usize));
+        if par::is_on()
+            && let Some(task) = self.waiting_items(list, how)
+            && self.is_new_walk(list, how)
+        {
+            self.offer(task);
         }
     }
 
     /// The same for all slots of a set.
     #[inline(always)]
     pub(crate) fn offer_slots(&mut self, set: Word, how: How) {
-        if par::is_on() {
-            let size = self.set_size(set);
-            self.offer_waiting(set, size, how, |vm, i| vm.slot(set, i));
+        if par::is_on()
+            && let Some(task) = self.waiting_slots(set, how)
+            && self.is_new_walk(set, how)
+        {
+            self.offer(task);
         }
     }
 
-    /// Offers the cells from the second one with work to the last one. The caller takes the first one.
+    /// See `Team::is_new_walk`. The other tasks do not go into a value.
+    fn is_new_walk(&mut self, value: Word, how: How) -> bool {
+        !matches!(how, How::Deep | How::Json) || self.par.team.is_new_walk(value)
+    }
+
     #[inline(never)]
-    fn offer_waiting(&mut self, source: Word, count: u32, how: How, cell: impl Fn(&mut Vm, u32) -> Word) {
+    fn waiting_items(&mut self, list: Word, how: How) -> Option<Task> {
+        self.waiting(list, self.length(list) as u32, how, |vm, i| vm.heap.item(list, i as usize))
+    }
+
+    #[inline(never)]
+    fn waiting_slots(&mut self, set: Word, how: How) -> Option<Task> {
+        let size = self.set_size(set);
+        self.waiting(set, size, how, |vm, i| vm.slot(set, i))
+    }
+
+    /// The cells from the second one with work to the last one. The caller takes the first one.
+    fn waiting(&mut self, source: Word, count: u32, how: How, cell: impl Fn(&mut Vm, u32) -> Word) -> Option<Task> {
         let (mut found, mut next, mut end) = (0, 0, 0);
         for i in 0..count {
             let cell = cell(self, i);
@@ -57,9 +77,7 @@ impl Vm {
                 end = i + 1;
             }
         }
-        if found > 1 {
-            self.offer(Task { how, source, next, end, calls: 0 });
-        }
+        (found > 1).then_some(Task { how, source, next, end, calls: 0 })
     }
 
     /// Whether a cell has work that nobody does yet. Most cells of a derivation have none.
@@ -204,10 +222,18 @@ impl Vm {
         if how == How::Value || level > MAX_LEVELS {
             return Ok(());
         }
+        if self.par.team.must_stop() {
+            return Err(Failed);
+        }
         if self.heap.is_list(value) {
             let count = self.length(value);
-            if count > FEW_ITEMS {
-                self.offer_items(value, how);
+            if count > 1 && !self.is_new_walk(value, how) {
+                return Ok(());
+            }
+            if count > FEW_ITEMS
+                && let Some(task) = self.waiting_items(value, how)
+            {
+                self.offer(task);
             }
             return (0..count).try_for_each(|i| self.help_with(self.heap.item(value, i), how, level + 1));
         }
@@ -225,7 +251,12 @@ impl Vm {
                 return Ok(());
             }
         }
-        self.offer_slots(value, how);
+        if !self.is_new_walk(value, how) {
+            return Ok(());
+        }
+        if let Some(task) = self.waiting_slots(value, how) {
+            self.offer(task);
+        }
         for i in 0..self.set_size(value) {
             let cell = self.slot(value, i);
             self.help_with(cell, how, level + 1)?;

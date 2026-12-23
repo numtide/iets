@@ -459,6 +459,16 @@ mod tests {
     }
 
     #[test]
+    fn a_value_can_contain_itself() {
+        let set = "let s = { a = s; b = s; c = { inherit s; again = s; }; }; in";
+        assert_eq!(eval_with_threads(4, &format!("{set} builtins.deepSeq s 1")), "1");
+        let list = "let l = [ l l l l l l ]; in";
+        assert_eq!(eval_with_threads(4, &format!("{list} builtins.deepSeq l 1")), "1");
+        let text = format!("{list} builtins.tryEval (builtins.toJSON [ (throw \"x\") l l ])");
+        assert_eq!(eval_with_threads(4, &text), "{ success = false; value = false; }");
+    }
+
+    #[test]
     fn nobody_works_after_wait_idle() {
         let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
         let endless = "let forever = i: forever (i + 1); in

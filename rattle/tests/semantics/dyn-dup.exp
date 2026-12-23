@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: dynamic attribute 'a' already defined at DIR/dyn-dup.nix:2:19

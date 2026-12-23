@@ -205,16 +205,9 @@ impl Vm {
         }
     }
 
-    /// Evaluates and waits for the checks. If a value was skipped in a wrong way, it evaluates again.
-    pub fn checked<T>(&mut self, mut evaluate: impl FnMut(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
-        let result = evaluate(self);
-        self.finish_checks()?;
-        if self.options.check != CheckMode::Helpers || self.checks.exact_files.is_empty() {
-            return result;
-        }
-        self.options.check = CheckMode::All;
-        self.files.forget_imports();
-        evaluate(self)
+    /// Whether a value that the parser skipped has another end, so the evaluation is of no use. Only `finish_checks` finds it.
+    pub fn has_wrong_code(&self) -> bool {
+        self.options.late && self.options.check == CheckMode::Helpers && !self.checks.exact_files.is_empty()
     }
 
     fn print_warnings(&self, file: FileId, warnings: &[Warning]) {
@@ -259,10 +252,15 @@ mod tests {
 
     const MODES: [CheckMode; 2] = [CheckMode::Helpers, CheckMode::All];
 
+    fn checked<T>(vm: &mut Vm, evaluate: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
+        let result = evaluate(vm);
+        vm.finish_checks().and(result)
+    }
+
     fn message_of(check: CheckMode, features: &[&str], text: &str) -> String {
         let features = features.iter().map(|feature| feature.to_string()).collect();
         let (_lock, mut vm) = vm_with(Options { check, features, ..Options::default() });
-        let result = vm.checked(|vm| {
+        let result = checked(&mut vm, |vm| {
             let cell = vm.eval_text(text.as_bytes(), b"/");
             vm.forced(cell)
         });
@@ -302,7 +300,7 @@ mod tests {
     fn many_files_give_the_error_of_the_first_one() {
         let (_lock, mut vm) = vm_with(Options { check: CheckMode::Helpers, ..Options::default() });
         let padding = "# padding\n".repeat(1000);
-        let result = vm.checked(|vm| {
+        let result = checked(&mut vm, |vm| {
             for i in 0..100 {
                 let name = if i < 40 { "null".to_owned() } else { format!("x{i}") };
                 vm.eval_text(format!("{padding}{{ a = 1; b = {name}; }}").as_bytes(), b"/");

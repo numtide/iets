@@ -1,0 +1,2 @@
+exit 0
+out: { all = [ "out" "dev" ]; dev = "/nix/store/ksdby84d0n355g5jxrli70hbfc6m8dm2-d-dev"; devOut = "/nix/store/w4xnsf74bk68c042hxsq0r10vg7qjg3s-d"; drvPath = "/nix/store/x4f8nir70w4wzv5x9q17c8pmxipax5fl-d.drv"; eq = false; names = [ "all" "bad" "builder" "dev" "drvAttrs" "drvPath" "name" "out" "outPath" "outputName" "outputs" "system" "type" ]; outPath = "/nix/store/w4xnsf74bk68c042hxsq0r10vg7qjg3s-d"; outputName = "out"; type = "derivation"; }

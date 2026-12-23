@@ -1,0 +1,2 @@
+# --strict | two 'let' of one function body: closures of the first keep their values after the second
+let f = c: ((let a = c + 1; h = x: a + x; in { g = x: a + x; i = h; j = a; }) // (let b = c + 100; k = x: b; in { m = x: b + x; n = k; })); r = f 1; q = z: (let a = z; in (y: a)) (let b = z + 1; in b) + (let c = 7; in (y: c)) 0; w = z: (with { a = z; }; (y: a)) (with { a = 5; }; a); in [ (r.g 1) (r.i 1) r.j (r.m 1) (r.n 0) (q 3) (w 1) ]

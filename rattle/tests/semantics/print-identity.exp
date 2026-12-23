@@ -1,0 +1,2 @@
+exit 0
+out: { a = [ 1 ]; b = «repeated»; c = [ 1 ]; d = { x = 1; }; e = «repeated»; f = «repeated»; g = { x = 1; }; h = «repeated»; i = { }; j = { }; k = [ «repeated» ]; m = [ 1 ]; n = [ 1 ]; }

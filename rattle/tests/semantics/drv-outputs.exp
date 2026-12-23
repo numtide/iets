@@ -1,0 +1,2 @@
+exit 0
+out: [ [ "/nix/store/acz15396jmvac9m5cpk449zq53qj5yy0-o.drv" "/nix/store/an6q0dfxbd8xd0w5zyjalsyh7j8c20si-o-dev" ] [ "/nix/store/x37l59gps7kzwnwap11db84xc5vjgrqd-o.drv" "/nix/store/jvdbc6n6kawi0mgzkdgscryinmxm0rzd-o" ] [ "/nix/store/865l9arzhbi44w836dplhyi4vksbrx9h-o.drv" "/nix/store/slimizxyjgvqkhrnbsc9cwjpvkwlgn61-o-bin" ] [ "/nix/store/dfj1nz00p4vz1lfw1azi22a3cfhp6m17-o.drv" "/nix/store/212wff8vfq4d0y8jjanrsvqxfhqkz9gh-o" ] [ "/nix/store/2qp991p10s6ay1iwhblg6g5smqzzwpz3-o.drv" "/nix/store/a04wq4ly2xzp3fpvxby5wlkf9wwss9l7-o" ] ]

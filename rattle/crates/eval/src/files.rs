@@ -89,11 +89,6 @@ impl Files {
         self.add(name, dir, text)
     }
 
-    /// The next import reads the file again.
-    pub(crate) fn forget_imports(&mut self) {
-        self.imported.clear();
-    }
-
     pub(crate) fn add(&mut self, path: &[u8], dir: &[u8], text: &'static [u8]) -> FileId {
         let (path, dir) = (self.texts.keep(path), self.texts.keep(dir));
         self.files.push(File { path, dir, text });
@@ -116,6 +111,14 @@ pub fn base_name(path: &[u8]) -> &[u8] {
 
 pub fn joined(dir: &[u8], name: &[u8]) -> Vec<u8> {
     canonical_path(&[dir, b"/", name].concat())
+}
+
+/// `x` for the path of `<nix/x>`, which is a file in the program.
+pub fn internal_name(path: &[u8]) -> Option<&[u8]> {
+    if path.len() + 1 == INTERNAL_DIR.len() && INTERNAL_DIR.starts_with(path) {
+        return Some(b"");
+    }
+    path.strip_prefix(INTERNAL_DIR)
 }
 
 impl Vm {
@@ -159,7 +162,7 @@ impl Vm {
     }
 
     /// As `eval_text`. `path` is what positions show.
-    pub(crate) fn eval_named(&mut self, path: &[u8], text: &[u8], dir: &[u8]) -> Word {
+    pub fn eval_named(&mut self, path: &[u8], text: &[u8], dir: &[u8]) -> Word {
         let text = self.files.texts.keep(text);
         let f = self.files.add(path, dir, text);
         self.compiled(f, &[]).unwrap_or(ERR)
@@ -359,6 +362,14 @@ mod tests {
         assert_eq!(rest("nixpkgs", "nixpkgs/lib"), Some(&b"lib"[..]));
         assert_eq!(rest("nixpkgs", "nixpkgs2"), None);
         assert_eq!(rest("", "a/b"), Some(&b"a/b"[..]));
+    }
+
+    #[test]
+    fn internal_paths() {
+        assert_eq!(internal_name(b"/__corepkgs__/a/b"), Some(&b"a/b"[..]));
+        assert_eq!(internal_name(b"/__corepkgs__"), Some(&b""[..]));
+        assert_eq!(internal_name(b"/__corepkgs"), None);
+        assert_eq!(internal_name(b"/"), None);
     }
 
     #[test]

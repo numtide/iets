@@ -1,0 +1,2 @@
+exit 0
+out: { a = 1; b = 1; q = "inner"; s = { q = "inner"; }; }

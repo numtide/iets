@@ -1,0 +1,2 @@
+# --strict | map, filter and sort on an empty list do not look at the function; any, all, concatMap, partition, foldl' do
+[ (builtins.map (throw "f") [ ]) (builtins.filter (throw "f") [ ]) (builtins.sort (throw "f") [ ]) (builtins.tryEval (builtins.any (throw "f") [ ])) (builtins.tryEval (builtins.all (throw "f") [ ])) (builtins.tryEval (builtins.concatMap (throw "f") [ ])) (builtins.tryEval (builtins.partition (throw "f") [ ])) (builtins.tryEval (builtins.foldl' (throw "f") 0 [ ])) (builtins.tryEval (builtins.groupBy (throw "f") [ ])) ]

@@ -1,0 +1,38 @@
+# TEAM REGEX      The team that repairs a failing case. The regular expression is for a line "STATE SUITE/NAME".
+# The first line that fits counts. Teams: ../crates/eval/INTERFACES.md
+
+# Command lines
+B ^\S+ cli/.*(lint-|short-path-literals|pipe-operators|\|>|a = 1; a = 2|syntax|1 \+'|-E ''$|-E 1 \+|bad\.nix)
+C ^\S+ cli/.*--xml.*(--strict -E|default\.nix|c = x: x)
+C ^(value|stderr) cli/.*let (x|l) = 
+D ^exit cli/.*(max-call-depth|n - 1)
+E ^\S+ cli/.*(abort-on-warn|ABORT_ON_WARN)
+F ^(value|exit|message) cli/.*(\./text|\./absent|derivation \{|<nix/|--find-file|a=dir|nix/)
+E ^(place|message) cli/.*--json.*(--strict|add 1|__toString)
+D ^place cli/
+D ^message cli/.*assert
+
+# Language tests of Nix and of iets
+B ^\S+ \S+/parse-
+B ^\S+ \S+/eval-(okay|fail)-(abs-path|home-path|short-path|url-literal|deprecate-cursed-or|pipe-operators|string-nul|dynamic-binding-scope)
+C ^\S+ \S+/eval-(okay|fail)-(curpos|getattrpos|inherit-attr-pos|dup-dynamic|compare-operand-order|eq-slot|bad-string-interpolation-[13])
+D ^\S+ \S+/eval-(okay|fail)-(assert|.*addErrorContext|.*stack-overflow|functor-loop)
+F ^(value|exit|message|crash) \S+/eval-(okay|fail)-(derivation|hash|convertHash|context|path|fetch|flake|parse-flake|getflake|search-path|readDir|readfile|filterSource|nonexist|virtual|toString-peel|toJSON-peel|groupBy|zipAttrsWith|nan-to-string|json-attr|import-follows|addDrvOutput|bad-string-interpolation-2)
+E ^(value|exit|message|crash) \S+/eval-(okay|fail)-(from|toJSON|xml|toxml|regex)
+E ^stderr \S+/eval-okay-warn
+D ^(place|stderr) \S+/eval-
+
+# Semantics
+B ^\S+ semantics/(import-bad|eq-function-formals2)
+C ^\S+ semantics/(pos-|dyn-dup|overrides-dynamic|trace-|drv-coerce-fail)
+D ^\S+ semantics/order-assert
+E ^\S+ semantics/(float-|misc-(json|toml|xml)|str-bytes)
+F ^\S+ semantics/(ctx-|drv-|path-|misc-hash|order-other|str-plus-path)
+
+# Derivations
+F ^\S+ workloads/
+E ^\S+ nixpkgs/(botanEsdm|esdm|sapling)$
+C ^\S+ nixpkgs/nixpkgs-manual$
+F ^\S+ nixpkgs/
+
+? .

@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: multiple outputs are not supported in fixed-output derivations

@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: JSON serialization error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3

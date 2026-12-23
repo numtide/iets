@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: path 'DIR/tree/default.nix' does not exist

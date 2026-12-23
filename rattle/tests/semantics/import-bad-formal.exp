@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: duplicate formal function argument 'x'

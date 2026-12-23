@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: the string '1' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')

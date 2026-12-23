@@ -1,0 +1,2 @@
+exit 0
+out: [ "-a-b-c-" "1b1b" "12" "abc" "XaXaX" "bnn" "x" ]

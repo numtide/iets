@@ -1,0 +1,2 @@
+exit 0
+out: { "" = 6; "1x" = 7; _x = 9; "a b" = 1; a'b = 4; a-b = 5; e = [ [ ] { } ]; f = <LAMBDA>; g = <LAMBDA>; "if" = 2; neg = -5; or = 3; p = <PRIMOP>; pth = /a/b; q = <PRIMOP-APP>; r = <LAMBDA>; s = "\n\t\r\"\\\${a} $x $\${b}"; "é" = 8; }

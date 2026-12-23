@@ -4,7 +4,7 @@
 use crate::testing::eval_with;
 use crate::vm::Options;
 
-const FILES: [(&str, &str); 10] = [
+const FILES: [(&str, &str); 11] = [
     ("basics", include_str!("../cases/basics.txt")),
     ("numbers", include_str!("../cases/numbers.txt")),
     ("lists", include_str!("../cases/lists.txt")),
@@ -15,6 +15,7 @@ const FILES: [(&str, &str); 10] = [
     ("toml", include_str!("../cases/toml.txt")),
     ("random", include_str!("../cases/random.txt")),
     ("versions", include_str!("../cases/versions.txt")),
+    ("xml", include_str!("../cases/xml.txt")),
 ];
 
 const PRELUDE: &str = include_str!("../cases/prelude.txt");
@@ -49,12 +50,6 @@ fn is_same(result: &str, expected: &str) -> bool {
 #[test]
 fn recorded_results() {
     check(&FILES);
-}
-
-#[test]
-#[ignore = "the writer comes with the printer of team G"]
-fn recorded_xml() {
-    check(&[("xml", include_str!("../cases/xml.txt"))]);
 }
 
 fn check(files: &[(&str, &str)]) {

@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 
-use crate::error::{Class, Failed};
+use crate::error::{Class, Failed, Msg, Place};
+use crate::files::internal_name;
+use crate::heap::Pending;
 use crate::lex::{class, is_class};
+use crate::pos::Pos;
 use crate::run::MAX_NATIVE_DEPTH;
 use crate::sym;
 use crate::vm::Vm;
@@ -67,7 +70,16 @@ pub fn write_name(name: &[u8], out: &mut Vec<u8>) {
     if is_plain && !is_keyword { out.extend_from_slice(name) } else { write_string(name, out) }
 }
 
+/// A path. For one in the program, it is what the user wrote.
+pub fn write_path(path: &[u8], out: &mut Vec<u8>) {
+    match internal_name(path) {
+        Some(name) => out.extend_from_slice(&[b"<nix/", name, b">"].concat()),
+        None => out.extend_from_slice(path),
+    }
+}
+
 const REPEATED: &str = "«repeated»";
+const CYCLE: &str = "«potential infinite recursion»";
 
 impl Vm {
     /// Adds a value or a cell as `nix-instantiate --eval` prints it. It forces nothing: use `deep` before, for `--strict`.
@@ -78,7 +90,8 @@ impl Vm {
     /// `seen` has the sets by object, and the lists by cell.
     fn print_new(&mut self, cell: Word, seen: &mut HashSet<Word>, out: &mut Vec<u8>) -> Result<(), Failed> {
         let Some(v) = self.known_value(cell) else {
-            out.extend_from_slice(b"<CODE>");
+            let is_busy = self.heap.pending(cell) == Pending::Busy;
+            out.extend_from_slice(if is_busy { CYCLE } else { "<CODE>" }.as_bytes());
             return Ok(());
         };
         let is_set = self.is_set(v);
@@ -119,7 +132,7 @@ impl Vm {
         } else if !self.print_scalar(v, out) {
             let name = match self.heap.kind(v) {
                 None => "<PRIMOP>",
-                Some(Kind::Pap) if is_builtin(self.innermost(v)) => "<PRIMOP-APP>",
+                Some(Kind::Pap) if is_builtin(self.innermost(v).0) => "<PRIMOP-APP>",
                 Some(_) => "<LAMBDA>",
             };
             out.extend_from_slice(name.as_bytes());
@@ -134,7 +147,7 @@ impl Vm {
             FALSE => "false".to_string(),
             _ => {
                 if let Some(path) = self.heap.as_path(v) {
-                    out.extend_from_slice(path);
+                    write_path(path, out);
                     return true;
                 }
                 match (self.heap.as_int(v), self.heap.as_float(v)) {
@@ -148,12 +161,79 @@ impl Vm {
         true
     }
 
-    /// The function of a partial application.
-    fn innermost(&self, mut f: Word) -> Word {
-        while let Some((inner, _)) = self.heap.as_partial(f) {
+    /// The function of a partial application, and how many arguments it has.
+    pub(crate) fn innermost(&self, mut f: Word) -> (Word, u32) {
+        let mut held = 0;
+        while let Some((inner, args)) = self.heap.as_partial(f) {
             f = inner;
+            held += args.len() as u32;
         }
-        f
+        (f, held)
+    }
+
+    /// Adds a value as `--json` prints it, and its context to `c`. Without `strict`, a value that is not evaluated is an error.
+    /// A path goes to the store.
+    pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        if !strict {
+            self.need_evaluated(v, None)?;
+        }
+        self.json(v, true, out, c)
+    }
+
+    /// Fails for the first thunk that the JSON of the value needs. `home` is the attribute that the value is in:
+    /// the origin of its set, and its name.
+    fn need_evaluated(&mut self, cell: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
+        let Some(v) = self.known_value(cell) else {
+            let what = if self.heap.pending(cell) == Pending::Failed { "an error" } else { "a thunk" };
+            let failed = self.failed(Class::Type, format!("cannot convert {what} to JSON"));
+            self.error.current.at = self.place_of(home).map_or(Place::Unknown, Place::Source);
+            return Err(failed);
+        };
+        self.nested(|vm| {
+            if vm.is_set(v) {
+                return vm.need_evaluated_set(v, home);
+            }
+            for i in 0..if vm.heap.is_list(v) { vm.length(v) } else { 0 } {
+                if let Err(Failed) = vm.need_evaluated(vm.heap.item(v, i), home) {
+                    let at = vm.place_of(home);
+                    vm.trace(format!("while evaluating list element at index {i}"), at);
+                    return Err(Failed);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn place_of(&mut self, home: Option<(OriginId, Sym)>) -> Option<Pos> {
+        home.and_then(|(origin, name)| self.attr_place(origin, name))
+    }
+
+    fn need_evaluated_set(&mut self, set: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
+        if self.get(set, sym::TO_STRING).is_some() {
+            return Ok(());
+        }
+        if let Some(path) = self.get(set, sym::OUT_PATH) {
+            // `json` finds the same failure again, and explains it.
+            let Ok(path) = self.forced(path) else { return Ok(()) };
+            if let Err(Failed) = self.need_evaluated(path, home) {
+                let at = self.attr_place(self.origin_of(set), sym::OUT_PATH);
+                self.trace("while using the `outPath` attribute", at);
+                return Err(Failed);
+            }
+            return Ok(());
+        }
+        let shape = self.shape_of(set);
+        for k in 0..self.set_size(set) {
+            let (name, cell) = self.nth_by_name(set, shape, k);
+            let home = Some((self.origin_of(set), name));
+            if let Err(Failed) = self.need_evaluated(cell, home) {
+                let at = self.place_of(home);
+                let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(name)).text("'");
+                self.trace(msg, at);
+                return Err(Failed);
+            }
+        }
+        Ok(())
     }
 
     /// A value for `trace`, without limits.
@@ -173,9 +253,7 @@ impl Vm {
     }
 }
 
-/// `Printer` in N/print.cc.
-///
-/// STAND-IN (team G): a function has no position, and there is no layout with several lines.
+/// `Printer` in N/print.cc, for options without `prettyIndent`: only `nix eval` and the REPL have it.
 struct Show {
     seen: HashSet<Word>,
     /// How many names and elements are printed.
@@ -203,7 +281,9 @@ impl Show {
             vm.fail(Class::Recursion, "stack overflow; max-call-depth exceeded");
             return;
         }
-        let Some(v) = vm.known_value(cell) else { return self.text("«thunk»") };
+        let Some(v) = vm.known_value(cell) else {
+            return self.text(if vm.heap.pending(cell) == Pending::Busy { CYCLE } else { "«thunk»" });
+        };
         if vm.heap.is_string(v) {
             let text = vm.text_of(v);
             write_string(&text[..text.len().min(self.bytes)], &mut self.out);
@@ -280,16 +360,22 @@ impl Show {
         self.text(" ]");
     }
 
-    fn function(&mut self, vm: &Vm, f: Word) {
-        let inner = vm.innermost(f);
-        if is_builtin(inner) {
-            let start = if f == inner { "" } else { "partially applied " };
+    fn function(&mut self, vm: &mut Vm, f: Word) {
+        let (inner, held) = vm.innermost(f);
+        let Some((body, _)) = vm.heap.lambda(inner) else {
+            let start = if held == 0 { "" } else { "partially applied " };
             return self.text(&format!("«{start}primop {}»", vm.builtin_name(inner)));
-        }
+        };
         self.text("«lambda");
-        if let Some(name) = vm.heap.lambda(inner).and_then(|(body, _)| vm.code.name_of(body)) {
+        if let Some(name) = vm.code.name_of(body) {
             self.text(" ");
             self.out.extend_from_slice(vm.syms.text(name));
+        }
+        if let Some(pos) = vm.argument_pos(body, held) {
+            let (line, column) = vm.line_col(pos);
+            self.text(" @ ");
+            self.out.extend_from_slice(vm.files.file(pos.file).path);
+            self.text(&format!(":{line}:{column}"));
         }
         self.text("»");
     }
@@ -339,6 +425,6 @@ mod tests {
         assert_eq!(shown, "{ type = 2; a = «thunk»; b = «thunk»; \"c d\" = «thunk»; }");
         vm.deep(value).unwrap();
         let shown = String::from_utf8(vm.show(value)).unwrap();
-        assert_eq!(shown, "{ type = 2; a = [ \"x\" ]; b = 2; \"c d\" = «lambda c d»; }");
+        assert_eq!(shown, "{ type = 2; a = [ \"x\" ]; b = 2; \"c d\" = «lambda c d @ «string»:1:35»; }");
     }
 }

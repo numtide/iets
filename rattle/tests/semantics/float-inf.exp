@@ -1,0 +1,2 @@
+exit 0
+out: { json = [ "null" "null" "null" ]; print = [ inf -inf -nan ]; str = [ "inf" "-inf" "-nan" ]; }

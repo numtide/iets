@@ -1,0 +1,2 @@
+# RW --strict | drvPath in an attribute: all derivations and sources of its closure become inputs, with all their outputs
+let a = derivation { name = "a"; system = "x"; builder = "b"; outputs = [ "out" "dev" ]; }; f = builtins.toFile "f" "1"; c = derivation { name = "c"; system = "x"; builder = "b"; i = a.dev; src = builtins.toFile "s" "see ${f}"; }; r = derivation { name = "r"; system = "x"; builder = "b"; d = c.drvPath; }; in [ r.drvPath r.outPath ]

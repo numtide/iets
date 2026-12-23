@@ -216,7 +216,7 @@ impl Vm {
                     let frame = self.in_heap(frame);
                     (self.heap.new_lambda(payload, word_of(frame)), frame)
                 }
-                _ => (self.build_ready(descriptor, frame), frame),
+                _ => (self.wide_local(descriptor, frame), frame),
             }
         }
     }

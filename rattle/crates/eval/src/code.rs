@@ -206,12 +206,8 @@ pub mod desc {
     pub const THUNK: u32 = 2;
     /// A new function of a body.
     pub const FUNCTION: u32 = 3;
-    /// A set by literal number, all of whose parts are ready: constants, filled slots, and sets and lists of them.
-    pub const READY_SET: u32 = 4;
-    /// A list of ready parts: index in `descs` of the number of items, then their descriptors.
-    pub const READY_LIST: u32 = 5;
     /// A `LOCAL` that does not fit: index in `descs` of the slot and the depth.
-    pub const WIDE_LOCAL: u32 = 6;
+    pub const WIDE_LOCAL: u32 = 4;
 
     pub const MAX_LOCAL_DEPTH: u32 = (1 << 13) - 1;
 

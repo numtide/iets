@@ -1,0 +1,7 @@
+exit 1
+out: 
+trace: l
+trace: r
+trace: l
+trace: r
+last error: an integer with value '1' is not equal to an integer with value '2'

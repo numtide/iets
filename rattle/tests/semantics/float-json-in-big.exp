@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: unsigned json number 9223372036854775808 outside of Nix integer range

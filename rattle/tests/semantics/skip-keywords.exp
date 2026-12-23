@@ -1,0 +1,2 @@
+exit 0
+out: { a = "x+let"; b = "0001-let.patch"; c = "http://example.org/?let=1"; d = [ "1-in" 5 ]; e = 1; f = "9-with"; g = "http://example.org/a+assert"; h = 1; i = 1; }

@@ -1,0 +1,2 @@
+exit 0
+out: [ false true false true "lambda" true ]

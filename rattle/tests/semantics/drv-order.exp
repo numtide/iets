@@ -1,0 +1,11 @@
+exit 0
+out: "/nix/store/3qdc57mbszdi8fdpcxyy6psj0ai2vr2k-d.drv"
+trace: name
+trace: structured
+trace: ignore
+trace: Z
+trace: a
+trace: args
+trace: b
+trace: builder
+trace: system

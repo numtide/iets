@@ -88,13 +88,6 @@ pub static BUILTINS: [Builtin; COUNT] = {
     all
 };
 
-/// The fields of `Vm` for the builtins.
-#[derive(Default)]
-pub struct BuiltinState {
-    /// The setting `abort-on-warn`.
-    pub abort_on_warn: bool,
-}
-
 /// Builtins that exist only with an experimental feature.
 const EXPERIMENTAL: [(&str, &str); 3] =
     [("fetchTree", "fetch-tree"), ("__fetchClosure", "fetch-closure"), ("__outputOf", "dynamic-derivations")];

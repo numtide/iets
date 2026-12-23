@@ -1,0 +1,2 @@
+# --strict | __functor: self argument, chains, currying, functor of a functor
+let f = { v = 10; __functor = self: x: self.v + x; }; g = { __functor = { __functor = _: self: x: x * 2; }; }; h = f // { v = 1; }; in [ (f 1) (g 4) (h 1) (map f [ 1 2 ]) (builtins.isFunction f) (builtins.typeOf f) (builtins.isAttrs f) (({ __functor = _: a: b: a + b; }) 1 2) (builtins.foldl' { __functor = _: a: b: a + b; } 0 [ 1 2 3 ]) ]

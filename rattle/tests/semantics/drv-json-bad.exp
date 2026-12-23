@@ -1,0 +1,4 @@
+exit 1
+out: 
+warning:
+last error: cannot process __json attribute: [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected end of input; expected string literal

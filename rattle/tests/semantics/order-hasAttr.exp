@@ -1,0 +1,4 @@
+exit 0
+out: true
+trace: name
+trace: set

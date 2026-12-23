@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: attempt to call something which is not a function but an integer: 1

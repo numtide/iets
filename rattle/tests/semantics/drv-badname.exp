@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: invalid derivation name: name 'a b' contains illegal character ' '. Please pass a different 'name'.

@@ -42,6 +42,16 @@ pub mod state {
     pub const FAILED: u32 = 0x4000_0002;
 }
 
+/// A thunk that is not done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pending {
+    Code,
+    Application,
+    /// It needs its own value.
+    Busy,
+    Failed,
+}
+
 /// The place of the slots of a set, a frame or a partial application.
 pub const SLOTS: usize = 2;
 const STRING_BYTES: usize = 3;
@@ -252,6 +262,16 @@ impl Heap {
         }
         let (state, _) = unsafe { read_pair(at(cell)) };
         if state & 3 == state::CODE { Some(state >> 2) } else { None }
+    }
+    /// What a cell without a value is.
+    pub fn pending(&self, cell: Word) -> Pending {
+        debug_assert!(self.done(cell).is_none());
+        match unsafe { read_pair(at(cell)) }.0 {
+            state::FAILED => Pending::Failed,
+            state if state & 3 == state::BUSY => Pending::Busy,
+            state if state & 3 == state::APPLY => Pending::Application,
+            _ => Pending::Code,
+        }
     }
 
     /// `None` for an immediate word.

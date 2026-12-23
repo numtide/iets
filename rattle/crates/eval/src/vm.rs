@@ -3,7 +3,6 @@
 //! The functions of a module are in `impl Vm` blocks in its file. A module changes its own fields, and calls functions for
 //! the fields of others.
 
-use crate::builtins::BuiltinState;
 use crate::check::{CheckMode, Checks};
 use crate::code::Code;
 use crate::ctx::Ctxs;
@@ -23,18 +22,32 @@ use crate::shape::Shapes;
 use crate::slow::SlowState;
 use crate::sym::Syms;
 
+/// What to do with a literal that a lint finds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lint {
+    Ignore,
+    Warn,
+    Fatal,
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Make the code of a long value at its first use.
     pub late: bool,
     pub check: CheckMode,
-    /// The result is printed without `--strict`, so keep the thunks that Nix keeps.
-    pub lazy_print: bool,
     /// `--pure-eval`
     pub pure: bool,
     /// `--readonly-mode`: compute store paths, but write nothing to the store.
     pub read_only: bool,
     pub trace_verbose: bool,
+    /// `builtins.warn` fails after its text.
+    pub abort_on_warn: bool,
+    /// The nested calls that are allowed.
+    pub max_call_depth: u32,
+    /// `lint-url-literals`, `lint-short-path-literals` and `lint-absolute-path-literals`.
+    pub lint_urls: Lint,
+    pub lint_short_paths: Lint,
+    pub lint_absolute_paths: Lint,
     /// The names of the experimental features that are on, as `nix.conf` has them.
     pub features: Vec<String>,
     /// Prefix and path, in the order of the search. The prefix can be empty.
@@ -48,10 +61,14 @@ impl Default for Options {
         Options {
             late: true,
             check: CheckMode::Helpers,
-            lazy_print: false,
             pure: false,
             read_only: true,
             trace_verbose: false,
+            abort_on_warn: false,
+            max_call_depth: 10_000,
+            lint_urls: Lint::Ignore,
+            lint_short_paths: Lint::Ignore,
+            lint_absolute_paths: Lint::Ignore,
             features: Vec::new(),
             search_path: Vec::new(),
             store_dir: b"/nix/store".to_vec(),
@@ -78,7 +95,6 @@ pub struct Vm {
     pub checks: Checks,
     pub drvs: Drvs,
     pub flakes: Flakes,
-    pub builtins: BuiltinState,
     pub regexes: Regexes,
     pub printer: PrintState,
 }
@@ -110,10 +126,10 @@ impl Vm {
             checks: Checks::default(),
             drvs: Drvs::default(),
             flakes: Flakes::default(),
-            builtins: BuiltinState::default(),
             regexes: Regexes::default(),
             printer: PrintState::default(),
         };
+        vm.set_max_calls(vm.options.max_call_depth);
         vm.define_builtins();
         Ok(vm)
     }

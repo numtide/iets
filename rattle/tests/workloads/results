@@ -1,0 +1,11 @@
+nixos-minimal "/nix/store/ryj2gvncm7ny06c1bcdgkw4kysfv8crz-nixos-system-minimal-27.05pre-git.drv"
+nixos-plasma "/nix/store/1826cy7n5lnkcz541wvsm44fghyzlrm1-nixos-system-plasma-27.05pre-git.drv"
+nixos-server "/nix/store/l4f2qhkrm4l4rrivsp5v5gv9pqid9j0a-nixos-system-server-27.05pre-git.drv"
+nixpkgs-hello "/nix/store/rn7g165i9hzzznzrlh53gli2nfzmf97n-hello-2.12.3.drv"
+nixpkgs-intersect-lists 0d05bcd846d8445a31b323bf98b81772e1bdc31ab0134605796eca705bf005ed
+synthetic/attrs 2003
+synthetic/calls 15792
+synthetic/derivations {"count":100,"digest":"93992c8668eb390e01499c1ea64d40863403ba29ceb9ffb4b544a3c9976e79f9"}
+synthetic/fixed-derivations "54e5be761db238fac542a7f7bd5d635b4d10f0989eb246e18754031c7c9e5dcc"
+synthetic/producer-inputs "c7a9060d2092cd2ca7ce5d5d303dd3e1f4bd4ac4d249496771bc0fc27a3f4ec9"
+synthetic/strings 50000

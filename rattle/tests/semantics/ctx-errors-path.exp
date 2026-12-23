@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: a string that refers to a store path cannot be appended to a path

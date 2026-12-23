@@ -1,6 +1,5 @@
 //! Types, evaluation order, errors and output.
 
-use std::ffi::OsString;
 
 use super::{Answer, Args, builtins, messages};
 use crate::error::{Class, Msg};
@@ -83,8 +82,7 @@ fn warn(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument; the message passed to builtins.warn";
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
     messages::warn(vm.text_of(text));
-    let is_fatal = |value: OsString| ["1", "yes", "true"].iter().any(|&yes| value == yes);
-    if vm.builtins.abort_on_warn || std::env::var_os("NIX_ABORT_ON_WARN").is_some_and(is_fatal) {
+    if vm.options.abort_on_warn {
         let msg = "aborting to reveal stack trace of warning, as abort-on-warn is set";
         return Err(vm.failed(Class::Eval, msg));
     }

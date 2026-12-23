@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: syntax error, unexpected end of file

@@ -707,34 +707,10 @@ impl Vm {
 
     // Values.
 
-    /// The descriptors that need no thunk but are not in `build`.
+    #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn build_ready(&mut self, descriptor: u32, fp: *mut u32) -> Word {
-        unsafe {
-            let payload = descriptor >> 3;
-            let (word, items, first, n) = match descriptor & 7 {
-                desc::READY_SET => {
-                    let lit = self.code.lits.get(payload);
-                    let object = self.alloc_set(lit.shape, lit.n as usize, lit.origin);
-                    (word_of(object), object.add(SLOTS), lit.desc, lit.n)
-                }
-                desc::READY_LIST => {
-                    let n = self.code.descs.get(payload);
-                    let (word, items) = self.heap.new_list(n as usize);
-                    (word, items, payload + 1, n)
-                }
-                _ => return *place_of_local(&self.code, descriptor, fp),
-            };
-            for i in 0..n {
-                let part = self.code.descs.get(first + i);
-                *items.add(i as usize) = match part & 7 {
-                    desc::LOCAL => *place_of_local(&self.code, part, fp),
-                    desc::CONST => self.code.consts.get(part >> 3),
-                    _ => self.build_ready(part, fp),
-                };
-            }
-            word
-        }
+    pub(crate) unsafe fn wide_local(&self, descriptor: u32, fp: *mut u32) -> Word {
+        unsafe { *place_of_local(&self.code, descriptor, fp) }
     }
 
     /// Runs `OVERRIDE`.

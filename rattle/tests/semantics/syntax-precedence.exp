@@ -1,0 +1,2 @@
+exit 0
+out: [ true true -6 -4 true true true 1 { a = 2; b = 3; } ]

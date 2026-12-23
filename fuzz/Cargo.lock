@@ -680,6 +680,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "unicode-width",
  "url",
  "webpki-roots",
  "windows-sys 0.101.0",

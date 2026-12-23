@@ -843,7 +843,7 @@ Class 1 covers these flags:
 | `--no-gc-warning` on `nix-build`, `nix-shell` | Only `nix-instantiate` prints that warning. `nix-instantiate` implements the flag. |
 | `--no-location` | It changes `--xml` output only, and `--xml` falls back. |
 | `--experimental-features`, `--extra-experimental-features` | The features that iets has are always on (see "Experimental-feature builtins"). A feature that iets does not have falls back in classic mode, and gives an `ignored-setting` warning in iets's own commands (`docs/reference/classic.md`). |
-| `--show-trace`, `--log-format bar` | iets always prints the full trace, and renders builds its own way; `docs/reference/classic.md` lists both. |
+| `--log-format bar` | iets renders builds its own way; `docs/reference/classic.md` lists it. |
 
 These flags are not ignored:
 
@@ -939,9 +939,17 @@ follow Nix: `nix build` and `nix-build` always bring the outputs back
 
 ## Error text on stderr
 
-iets's error messages usually give Nix's first line and a position, but less
-around them. Nix prints the source lines at the position with a caret, and
-for a missing attribute it suggests the closest name. iets prints neither:
+iets's error text has Nix's first line, `error: MESSAGE`, and puts each
+position after `at `, but lays out the rest its own way
+(`docs/reference/errors.md`). A file below the working directory is
+`./PATH`, the trace is a numbered rail from the error out to the command,
+and a repeating block of frames is shown once. A long trace keeps the
+frames nearest the error and the command, the contexts the program
+added, the frames in the project, at most 20, and says where it left
+frames out. Nix cuts a long trace by count. Both print the source lines
+at the position. iets marks the whole node a missing attribute, an
+undefined variable or a failed `assert` is about, where Nix marks one
+character. Both suggest the closest names, worded differently:
 
 ```
 $ nix-instantiate --eval -E '{abc=1;}.abd'
@@ -953,11 +961,14 @@ error: attribute 'abd' missing
 
 $ iets eval -E '{abc=1;}.abd'
 error: attribute 'abd' missing
-       at «string»:1:1
+
+  at «string»:1:1
+     1 │ {abc=1;}.abd
+       │ ^^^^^^^^^^^^ did you mean 'abc'?
 ```
 
-The trace lines (`… while calling …`) can differ in number, order and wording.
-stdout and the exit code are the same.
+The trace can differ from Nix's in number, order and wording. stdout and
+the exit code are the same.
 
 ## Errors, exit codes and `--log-format internal-json`
 
@@ -971,12 +982,15 @@ things differ from Nix 2.36:
 - **Usage errors** exit 2. Nix exits 1, and so does
   classic mode.
 - **Unsupported features** exit 3. Classic mode falls back to Nix.
-- **`msg`** holds iets's plain text: no ANSI colors, no source
-  excerpt. `raw_msg`, `line`, `column` and `file` are the fields to
+- **`msg`** holds iets's plain text, source lines included, without ANSI
+  colors. `raw_msg`, `line`, `column` and `file` are the fields to
   compare; they differ from Nix where the text differs. An error that
   Nix reports without a position and with the position in its trace,
   such as `throw`, has the position here.
-- **`code` and `hint`** are extra keys; Nix has neither.
+- **`code` and `hint`** are extra keys, and so are `start` and `end`, the
+  bytes the mark of an evaluation error covers, `evaluated`, `sources`,
+  `suggestions` and `notes`, and, on each `trace` entry, `kind`,
+  `in_project`, `defined` and `evaluated`; Nix has none of them.
 - **A failed build's record** has the position of the derivation; Nix's
   has none.
 - **eval-jobs** puts out a record for each failed job; nix-eval-jobs

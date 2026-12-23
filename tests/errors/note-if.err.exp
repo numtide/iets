@@ -1,0 +1,11 @@
+error: expected a Boolean but found a string: "yes"
+
+  at ./errors/note-if.nix:1:27
+     1 │ let enable = "yes"; in if enable then 1 else 2
+       │                           ^
+  note: 'enable' is a string: "yes", defined at ./errors/note-if.nix:1:5
+
+  trace, from the error out to the command
+  ┌ 1  while evaluating a branch condition
+  │      at ./errors/note-if.nix:1:27
+  └ 2  while evaluating 'errors/note-if.nix'

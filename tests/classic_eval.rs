@@ -1136,7 +1136,8 @@ fn auto_call_a_function_file() {
             && lines.iter().all(|l| *l == lines[0]),
         format!("{lines:?}"),
     );
-    let location = format!("{na}:2:3");
+    // Nix names the file by its absolute path, iets as `./needs-arg.nix`
+    let location = format!("{}:2:3", na.rsplit('/').next().unwrap());
     for out in outs {
         let message = stderr(&out);
         assert!(message.contains(&location), "{message}");

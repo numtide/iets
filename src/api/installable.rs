@@ -8,7 +8,7 @@ use std::str::from_utf8;
 use crate::api::build::Root;
 use crate::builtins::derivation::downstream_placeholder;
 use crate::builtins::strings::parse_drv_name_bytes;
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
+use crate::eval::{Detail, Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::runtime::{self, AttrsObj, Cell, Ctx, Value, Word};
 use crate::store::path::StorePath;
 use crate::{argv, cachefs};
@@ -312,11 +312,10 @@ pub fn find_along_attr_path(
                 }
                 let sym = ev.sym(attr.as_bytes());
                 let Some(a) = attrs.get(sym) else {
-                    return Err(Error::boxed(
-                        ErrorKind::MissingAttr,
-                        format!("attribute '{attr}' in selection path '{attr_path}' not found"),
-                        Pos::NONE,
-                    ));
+                    let msg =
+                        format!("attribute '{attr}' in selection path '{attr_path}' not found");
+                    let e = Error::boxed(ErrorKind::MissingAttr, msg, Pos::NONE);
+                    return Err(e.with_detail(Detail::MissingAttr { attrs, name: sym }));
                 };
                 v = a.cell.get();
             }

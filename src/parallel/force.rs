@@ -139,6 +139,7 @@ pub unsafe fn init_ctx(ev: &mut Evaluator, slot: *mut Slot) {
         awaited: Vec::new(),
     };
     ev.call_depth = 0;
+    ev.try_depth = 0;
 }
 
 /// Exclusive borrow of the slot this evaluator's fiber runs on.
@@ -272,13 +273,7 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
                 }
                 return Ok(w.thunk_value());
             }
-            Claim::Mine => {
-                return Err(Error::boxed(
-                    ErrorKind::InfiniteRecursion,
-                    "infinite recursion encountered",
-                    ev.thunk_pos(w),
-                ));
-            }
+            Claim::Mine => return Err(Error::recursion(ev.thunk_pos(w), key)),
             Claim::Busy(cur) => {
                 if thunk::wait(unsafe { slot_mut(ev) }, cell, cur).is_err() {
                     ev.par.cancelled = true;
@@ -339,12 +334,20 @@ fn claim_and_run(ev: &mut Evaluator, w: Word, cell: &'static Cell) -> EvalResult
             }
         }
         Err(e) => {
-            if !ev.par.is_main && e.kind != ErrorKind::Cancelled {
+            // a cancellation is a helper's and is thrown away: nobody sees
+            // its frames, so it takes none
+            let cancelled = e.kind == ErrorKind::Cancelled;
+            let mut e = match cancelled {
+                true => e,
+                false => ev.thunk_frame(e, w),
+            };
+            e.close_cycle(key);
+            if !ev.par.is_main && !cancelled {
                 slot_ref(ev).runtime().note_failed(key);
             }
             // a `tryEval` above may catch the error and keep its value: the
             // thunk that forced this one carries what it did
-            if ev.par.cancelled || e.kind == ErrorKind::Cancelled || ev.par.frames == 0 {
+            if ev.par.cancelled || cancelled || ev.par.frames == 0 {
                 ev.par.fx.0.truncate(mark);
             }
             thunk::publish(unsafe { slot_mut(ev) }, cell, payload);
@@ -824,15 +827,8 @@ fn deep_inner(
                 (T_ATTRS_DEEP, Word::from_ref(a)),
                 |i| &attrs[i].cell,
                 |ev, i, e| {
-                    let mut e = e;
-                    e.add_trace(
-                        attrs[i].pos,
-                        format!(
-                            "while evaluating the attribute '{}'",
-                            ev.interner.name_str(attrs[i].sym)
-                        ),
-                    );
-                    e
+                    let (pos, sym) = (attrs[i].pos, attrs[i].sym);
+                    ev.frame(e, eval::Frame::Attr { pos, sym })
                 },
             )
         }
@@ -851,10 +847,7 @@ fn deep_inner(
                 demand,
                 (T_LIST_DEEP, w),
                 |i| &cells[i],
-                |_, i, mut e| {
-                    e.add_list_trace(Pos::NONE, i);
-                    e
-                },
+                |ev, i, e| ev.frame(e, eval::Frame::list_index(Pos::NONE, i)),
             )
         }
         _ => Ok(()),
@@ -1072,9 +1065,9 @@ fn import_raw(ev: &mut Evaluator, args: &[Word], _pos: Pos) -> EvalResult<Word> 
     let resolved = args[0].as_string().expect("path string").bytes;
     let pos = Pos(args[1].imm_int_value() as u32);
     let timing = ev.par.timeline_start.map(|start| (start, Instant::now()));
-    let src = ev.read_source(resolved, pos)?;
+    let (src, origin) = ev.read_source(resolved, pos)?;
     let dir = eval::dir_of(resolved).to_vec();
-    let ir = ev.compile_file(resolved, src, &dir)?;
+    let ir = ev.compile_file(resolved, src, origin, &dir)?;
     if let Some((start, t0)) = timing {
         // SAFETY: this fiber owns its slot; the borrow ends with the
         // statement and nothing else borrows the slot here.

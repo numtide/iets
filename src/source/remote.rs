@@ -17,7 +17,8 @@ use std::{result, slice};
 
 use super::scm::{Commit, Entry};
 use super::{
-    AttrVal, Attrs, Tree, keyed, parse_nar_hash, refs, revs, str_attr, to_url, valid_paths,
+    AttrVal, Attrs, Tree, keyed, parse_nar_hash, refs, revs, shown_ref, str_attr, to_url,
+    valid_paths,
 };
 use crate::builtins::{fetch_git, store_hooks};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
@@ -557,6 +558,7 @@ pub fn ensure_readable(
 ) -> EvalResult<()> {
     check_local(ev, attrs, pos)?;
     ev.known.lock().entry(sp.clone()).or_default();
+    ev.known.set_from(sp, shown_ref(attrs));
     let full = sp.to_full_string();
     if valid_in_store(ev, sp, IngestionMethod::Recursive, nar_hash) {
         return Ok(());

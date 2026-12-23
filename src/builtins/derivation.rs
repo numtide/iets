@@ -16,7 +16,7 @@ use indexmap::{IndexMap, map::Entry};
 use crate::sys::tmp;
 
 use super::{Registry, drv_options, store_hooks};
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Frame, Pos, bail};
 use crate::lint::{LintId, coerce, purity};
 use crate::parallel::shared::SharedMap;
 use crate::print::{json_escape_str, lexicographic_order, print_json};
@@ -309,27 +309,22 @@ fn derivation_strict(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<
             pos,
             "while evaluating the `name` attribute passed to builtins.derivationStrict",
         )
-        .map_err(|mut e| {
-            e.add_trace(
+        .map_err(|e| {
+            ev.context(
+                e,
                 name_attr.pos,
-                "while evaluating the derivation attribute 'name'",
-            );
-            e
+                || "while evaluating the derivation attribute 'name'",
+            )
         })?;
     let drv_name = utf8(drv_name, pos)?;
     let s = syms(ev);
-    derivation_strict_internal(ev, drv_name, attrs, pos, name_attr.pos, &s, None).map_err(
-        |mut e| {
-            e.add_trace(
-            Pos::NONE,
-            format!(
-                "while evaluating derivation '{drv_name}'\n  whose name attribute is located at {}",
-                ev.describe_pos(name_attr.pos)
-            ),
-        );
-            e
-        },
-    )
+    derivation_strict_internal(ev, drv_name, attrs, pos, name_attr.pos, &s, None).map_err(|e| {
+        let f = Frame::Derivation {
+            name: drv_name,
+            pos: name_attr.pos,
+        };
+        ev.frame(e, f)
+    })
 }
 
 struct Builder<'a> {
@@ -679,15 +674,11 @@ fn derivation_strict_internal(
         let (env_at, args_at) = (b.drv.env.len(), b.drv.args.len());
         let json_at = b.json.as_ref().map_or(0, Vec::len);
         let calls_at = ev.to_string_calls;
-        process_attr(ev, &mut b, attr.sym, key, attr.cell.get(), pos, attr.pos).map_err(
-            |mut e| {
-                e.add_trace(
-                    attr.pos,
-                    format!("while evaluating attribute '{key}' of derivation '{drv_name}'"),
-                );
-                e
-            },
-        )?;
+        process_attr(ev, &mut b, attr.sym, key, attr.cell.get(), pos, attr.pos).map_err(|e| {
+            ev.context(e, attr.pos, || {
+                format!("while evaluating attribute '{key}' of derivation '{drv_name}'")
+            })
+        })?;
         // an attribute that ran a `__toString`, also in a thunk it forced
         if keeps_source && ev.to_string_calls != calls_at {
             let bytes = match &b.json {

@@ -1,0 +1,6 @@
+error: cannot coerce an integer to a string: 1
+
+  at ./errors/note-interpolation.nix:1:31
+     1 │ let a = "x"; b = 1; in "${a}${b}"
+       │                               ^
+  note: 'b' is an integer: 1, defined at ./errors/note-interpolation.nix:1:14

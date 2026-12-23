@@ -106,7 +106,7 @@ impl Canon<'_> {
                             v.push(atom("..."));
                         }
                         (
-                            bind.map_or(atom("_"), |b| Sx::Str(self.name(b))),
+                            bind.map_or(atom("_"), |b| Sx::Str(self.name(self.ast.at_name(b).0))),
                             node("formals", v),
                         )
                     }

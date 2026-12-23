@@ -65,13 +65,9 @@ pub fn finding(src: &[u8], ast: &Ast, id: LintId, off: u32) -> Option<(Span, Opt
         let names = ast.names.iter().map(|(_, s)| s);
         names.chain(ast.binds.iter().map(|b| &b.span)).find(at)
     };
-    let node = |kind: &Kind| {
-        let nodes = ast.exprs.iter().zip(&ast.spans);
-        let here = nodes.filter(|(e, s)| at(s) && kind(e)).map(|(_, s)| s);
-        here.min_by_key(|s| s.end)
-    };
-    let span = binds.then(binding).flatten();
-    let span = *span.or_else(|| kinds.iter().find_map(node))?;
+    let node = |kind: &Kind| ast.node_at(off, kind).map(|(_, s)| s);
+    let span = binds.then(binding).flatten().copied();
+    let span = span.or_else(|| kinds.iter().find_map(node))?;
     let text = String::from_utf8_lossy(src.get(span.start as usize..span.end as usize)?);
     let edit = match id {
         LintId::UrlLiteral if !text.starts_with(['"', '\'']) => Some(format!("\"{text}\"")),

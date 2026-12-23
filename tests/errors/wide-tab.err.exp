@@ -1,0 +1,9 @@
+error: attribute 'b' missing
+
+  at ./errors/wide-tab.nix:1:9
+     1 │ [ "日" { }.b ]
+       │        ^^^^^
+
+  trace, from the error out to the command
+  ┌ 1  while evaluating list element at index 1
+  └ 2  while evaluating 'errors/wide-tab.nix'

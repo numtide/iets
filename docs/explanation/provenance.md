@@ -72,8 +72,20 @@ always has the position.
 
 A position in a locked input that no local directory stands for shows the
 lock node name in place of the store path:
-`nixpkgs/pkgs/stdenv/generic/make-derivation.nix:651:11`. The build log
-keeps the store path, because the node name isn't a path.
+`nixpkgs/pkgs/stdenv/generic/make-derivation.nix:651:11`. In an evaluation
+error's text, a position in a tree in the store that a search path entry
+`PREFIX=PATH` (`-I`, `NIX_PATH`) names shows `<PREFIX>` in place of
+`PATH`: `<nixpkgs>/lib/modules.nix:1285:9`. Everywhere else, such as the
+`pos` field of `eval-jobs --provenance`, it keeps the store path. A local
+tree or file named by a search path entry keeps its own path, which is
+already one you can open, and so does a tree whose prefix another entry
+has too: `<lib>` would not say which of them it meant. A locked input's
+name wins over a search path entry for the same tree. The build log keeps
+the store path, because neither name is a path.
+
+An evaluation error says which tree each such name stands for in its
+`sources` lines, with the reference a fetched tree came from
+(`docs/reference/errors.md`).
 
 **The attribute path comes from the command line walk.** Classic mode records
 the path it walked, and `iets build` uses `-A` or the flake fragment.

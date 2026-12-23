@@ -1,0 +1,8 @@
+error: cannot coerce an integer to a string: 8080
+
+  at ./errors/interp-var-line.nix:5:12
+     4 │ ''
+     5 │   listen ${port}
+       │            ^
+     6 │ ''
+  note: 'port' is an integer: 8080, defined at ./errors/interp-var-line.nix:2:3

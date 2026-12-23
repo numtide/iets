@@ -5,7 +5,7 @@
 pub mod cache;
 pub mod ir;
 
-use crate::eval::{Error, ErrorKind, Pos};
+use crate::eval::{Detail, Error, ErrorKind, Pos};
 use crate::lint::{self, Level, LintId};
 use crate::runtime::{Arena, AttrsObj, Word};
 use crate::syntax::ast::{
@@ -314,7 +314,7 @@ impl<'a> Compiler<'a> {
                 Scope::Lexical { names, shares } => {
                     if let Some(&idx) = names.get(&sym) {
                         self.note_capture(n - 1 - d);
-                        return Ok(self.alloc(Ir::Local { depth, idx }));
+                        return Ok(self.alloc(Ir::Local { depth, idx, pos }));
                     }
                     if !shares {
                         depth += 1;
@@ -346,11 +346,22 @@ impl<'a> Compiler<'a> {
             let withs = self.arena.alloc_slice(&withs);
             return Ok(self.alloc(Ir::WithVar { sym, withs, pos }));
         }
-        err(
-            ErrorKind::UndefinedVar,
-            format!("undefined variable '{}'", self.interner.name_str(sym)),
-            pos,
-        )
+        Err(self.undefined(sym, pos))
+    }
+
+    /// `undefined variable 'NAME'`, with every name in scope there.
+    #[cold]
+    fn undefined(&self, sym: Sym, pos: Pos) -> Box<Error> {
+        let lexical = self.scopes.iter().flat_map(|s| match s {
+            Scope::Lexical { names, .. } => Some(names.keys().copied()),
+            Scope::With => None,
+        });
+        let names: Box<[Sym]> = (lexical.flatten())
+            .chain(self.globals.table.keys().copied())
+            .collect();
+        let msg = format!("undefined variable '{}'", self.interner.name_str(sym));
+        Box::new(Error::new(ErrorKind::UndefinedVar, msg, pos))
+            .with_detail(Detail::Names { names, name: sym })
     }
 
     fn expr(&mut self, id: ExprId) -> CResult<IrRef> {
@@ -942,6 +953,7 @@ impl<'a> Compiler<'a> {
                     let subject = self.alloc(Ir::Local {
                         depth: 0,
                         idx: fi as u32,
+                        pos: bpos,
                     });
                     (self.inherit_from(subject, sym, bpos), BindScope::From)
                 }
@@ -1065,6 +1077,7 @@ impl<'a> Compiler<'a> {
                     let subject = self.alloc(Ir::Local {
                         depth: 0,
                         idx: at + (nbinds + fi) as u32,
+                        pos: bpos,
                     });
                     (self.inherit_from(subject, sym, bpos), BindScope::Own)
                 }
@@ -1160,6 +1173,7 @@ impl<'a> Compiler<'a> {
                 formals,
                 ellipsis,
             } => {
+                let bind = bind.map(|i| ast.at_name(i).0);
                 let formals = ast.formals(formals);
                 let mut sorted: Vec<_> = formals.iter().collect();
                 sorted.sort_by_key(|f| f.name);

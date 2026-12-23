@@ -18,7 +18,7 @@ use std::str;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, OnceLock};
 
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, MAX_CALL_DEPTH, Pos};
+use crate::eval::{Detail, Error, ErrorKind, EvalResult, Evaluator, MAX_CALL_DEPTH, Pos};
 use crate::parallel::force::{
     CellState, T_JOB, bail_requested, fanout_range, stack_exhausted, stack_low, take_cell,
 };
@@ -282,9 +282,16 @@ fn is_plain_identifier(s: &str) -> bool {
         && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'-'))
 }
 
-/// `api::report`'s report without the provenance rewrite.
+/// `api::report`'s report without the provenance rewrite, and without the
+/// source lines, which would read a file for each failing job.
 pub fn error_report(ev: &Evaluator, e: &Error) -> log::Report {
-    log::Report::eval(e, &e.msg, &|p| ev.describe_pos(p), &|m| m.to_string())
+    ev.explain(
+        e,
+        &e.msg,
+        &|p| ev.describe_pos(p),
+        &|m| m.to_string(),
+        false,
+    )
 }
 
 pub const FNV_BASIS: u64 = 0xcbf29ce484222325;
@@ -400,11 +407,9 @@ pub fn find_along_attr_path(ev: &mut Evaluator, root: Word, path: &[String]) -> 
         };
         let sym = ev.sym(name.as_bytes());
         let Some(a) = attrs.get(sym) else {
-            return Err(Error::boxed(
-                ErrorKind::MissingAttr,
-                format!("attribute '{name}' in selection path '{selection}' not found"),
-                Pos::NONE,
-            ));
+            let msg = format!("attribute '{name}' in selection path '{selection}' not found");
+            let e = Error::boxed(ErrorKind::MissingAttr, msg, Pos::NONE);
+            return Err(e.with_detail(Detail::MissingAttr { attrs, name: sym }));
         };
         v = a.cell.get();
     }

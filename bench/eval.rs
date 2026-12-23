@@ -30,11 +30,27 @@ fn command() -> Command {
 #[bench::derivations(args = ("derivations.nix"), teardown = check_derivations())]
 #[bench::producer_inputs(args = ("producer-inputs.nix"), teardown = check_output("c7a9060d2092cd2ca7ce5d5d303dd3e1f4bd4ac4d249496771bc0fc27a3f4ec9"))]
 #[bench::fixed_derivations(args = ("fixed-derivations.nix"), teardown = check_output("54e5be761db238fac542a7f7bd5d635b4d10f0989eb246e18754031c7c9e5dcc"))]
+#[bench::errors(args = ("errors.nix"), teardown = check_output(5_000))]
 fn evaluate(fixture: &str) -> Command {
     command()
         .args(["eval", "--strict", "--json", "--no-cache", "--workers", "1"])
         .arg(workloads().join("synthetic").join(fixture))
         .stdout(Stdio::File("output".into()))
+        .build()
+}
+
+// eval-jobs reports each failing job's error, so its frames are pushed and
+// then read: the cost the `errors` workload, whose errors tryEval catches,
+// leaves out
+#[binary_benchmark]
+#[bench::reported(args = ("reported.nix"), teardown = check_reported(1_000))]
+fn evaluate_jobs(fixture: &str) -> Command {
+    command()
+        .args(["eval-jobs", "--no-cache", "--quiet", "--no-instantiate"])
+        .args(["--workers", "1", "--max-memory-size", "0"])
+        .arg(workloads().join("synthetic").join(fixture))
+        .stdout(Stdio::File("output".into()))
+        .stderr(Stdio::File("errors".into()))
         .build()
 }
 
@@ -155,6 +171,21 @@ fn check_derivations() {
     }));
 }
 
+/// `n` jobs, each failing with the `throw` at the bottom of its unwind.
+fn check_reported(n: usize) {
+    let output = fs::read_to_string("output").unwrap();
+    let failed = output
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|job| {
+            job["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("error: leaf"))
+        })
+        .count();
+    assert_eq!(failed, n);
+}
+
 fn check_parse() {
     let errors = fs::read_to_string("errors").unwrap();
     assert!(errors.starts_with("1 files, ") && errors.contains(", 0 errors, "));
@@ -203,7 +234,7 @@ fn compare_reference(mut nix: ProcessCommand, json: bool) {
     }
 }
 
-binary_benchmark_group!(name = evaluation; benchmarks = evaluate);
+binary_benchmark_group!(name = evaluation; benchmarks = evaluate, evaluate_jobs);
 binary_benchmark_group!(name = components; benchmarks = frontend, render, plain_sets);
 fn config() -> BinaryBenchmarkConfig {
     let mut config = BinaryBenchmarkConfig::default();

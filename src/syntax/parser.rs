@@ -345,6 +345,12 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// A function's `@` name and where it is written: its index.
+    fn add_name(&mut self, name: Sym, span: Span) -> u32 {
+        self.ast.at_names.push((name, span));
+        (self.ast.at_names.len() - 1) as u32
+    }
+
     #[inline]
     fn add(&mut self, e: Expr, start: u32, end: u32) -> ExprId {
         let id = ExprId(self.ast.exprs.len() as u32);
@@ -404,10 +410,11 @@ impl<'a> Parser<'a> {
                         self.expect(Tok::Colon, "expecting ':'")?;
                         let body = self.parse_function()?;
                         self.validate_formals(formals, Some((name, t.span())))?;
+                        let bind = Some(self.add_name(name, t.span()));
                         Ok(self.add(
                             Expr::Lambda {
                                 param: Param::Formals {
-                                    bind: Some(name),
+                                    bind,
                                     formals,
                                     ellipsis,
                                 },
@@ -423,20 +430,24 @@ impl<'a> Parser<'a> {
             Tok::LBrace if self.is_formals() => {
                 let (formals, ellipsis) = self.parse_formals()?;
                 let mut bind = None;
+                let mut at = None;
                 if self.peek().kind == Tok::At {
                     self.bump();
                     let n = self.expect(Tok::Id, "expecting identifier")?;
+                    let name = self.interner.intern(self.text(n));
                     // parser.y reports the clash at the start of the rule
-                    bind = Some((self.interner.intern(self.text(n)), t.span()));
+                    bind = Some((name, t.span()));
+                    at = Some((name, n.span()));
                 }
                 self.expect(Tok::Colon, "expecting ':'")?;
                 // parser.y validates the formals once the body is parsed
                 let body = self.parse_function()?;
                 self.validate_formals(formals, bind)?;
+                let bind = at.map(|(name, span)| self.add_name(name, span));
                 Ok(self.add(
                     Expr::Lambda {
                         param: Param::Formals {
-                            bind: bind.map(|b| b.0),
+                            bind,
                             formals,
                             ellipsis,
                         },

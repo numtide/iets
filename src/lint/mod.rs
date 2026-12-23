@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::env::Env;
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, own_code};
 use crate::log::{self, Site};
 use crate::session::Session;
 use crate::syntax::symbol::{FxHashMap, FxHasher};
@@ -985,9 +985,10 @@ impl Evaluator {
     /// locked input the configuration names is `Input`.
     pub fn where_of_path(&self, path: &[u8]) -> Where {
         if path.starts_with("\u{ab}".as_bytes()) {
-            let entry =
-                path == "\u{ab}string\u{bb}".as_bytes() || path == "\u{ab}arg\u{bb}".as_bytes();
-            return if entry { Where::Root } else { Where::Elsewhere };
+            return match own_code(path) {
+                true => Where::Elsewhere,
+                false => Where::Root,
+            };
         }
         let mut input = None;
         let p = self.local_path(path, |flake| {
@@ -1001,6 +1002,33 @@ impl Evaluator {
         match input {
             Some(i) => Where::Input(i),
             None => Where::Elsewhere,
+        }
+    }
+
+    /// The project the command evaluated: the root `project::find` gives
+    /// at or above the first lint root, the entry's directory. Found once,
+    /// since it walks the file system.
+    pub fn project_dir(&self) -> Option<&[u8]> {
+        let find = || {
+            let first = self.lint_config().roots.first()?;
+            let root = project::find(&sys::path_from_internal(first))?;
+            Some(sys::path_to_internal(&root))
+        };
+        self.project_dir.get_or_init(find).as_deref()
+    }
+
+    /// Whether the file `path` is the user's: under a lint root through the
+    /// store copies (`Where::Root`), or below `project`, the command's
+    /// `project_dir`.
+    pub fn in_project(&self, path: &[u8], project: Option<&[u8]>) -> bool {
+        if self.where_of_path(path) == Where::Root {
+            return true;
+        }
+        match project {
+            Some(dir) if !path.starts_with("\u{ab}".as_bytes()) => {
+                under(&self.local_path(path, |_| {}), dir)
+            }
+            _ => false,
         }
     }
 
@@ -1127,10 +1155,15 @@ impl Evaluator {
 
     /// The byte span of the site and its edit (`site::finding`), from a
     /// second parse of the file: the IR keeps where a node starts, not where
-    /// it ends. `None` for a source that is not a file, such as `-E`.
+    /// it ends. `None` for a source that is not a file, such as `-E`, whose
+    /// parse stays for an error's report.
     pub fn lint_site_of(&self, id: LintId, pos: Pos) -> Option<Site> {
         let (f, off) = self.file_of(pos)?;
-        let (src, ast) = f.parsed(|| self.read_source(&f.path, pos).ok())?;
+        if f.text.is_some() {
+            return None;
+        }
+        let read = || self.source_of(f);
+        let (src, ast) = f.parsed(read)?;
         let (span, replacement) = site::finding(src, ast, id, off)?;
         Some(Site {
             start: span.start.into(),

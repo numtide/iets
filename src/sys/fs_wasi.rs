@@ -130,6 +130,11 @@ pub fn opened_stamp(f: &File, _m: &Metadata) -> io::Result<((u64, u64), i64)> {
     Ok(((s.st_dev, s.st_ino), change_time(&s)))
 }
 
+/// Which file on its device the open `f` is.
+pub fn opened_id(f: &File, _m: &Metadata) -> Option<(u64, u64)> {
+    rustix::fs::fstat(f).ok().map(|s| (s.st_dev, s.st_ino))
+}
+
 /// Whether `path` still names the open file `f`: false once it was unlinked,
 /// or replaced by another file.
 pub fn same_file(f: &File, path: &Path) -> bool {

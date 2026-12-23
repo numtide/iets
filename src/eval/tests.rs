@@ -1,10 +1,11 @@
 use std::collections::HashSet;
 use std::fs;
 
-use super::{ErrorKind, EvalConfig, Evaluator, Pos};
+use super::{ErrorKind, EvalConfig, Evaluator, Frame, Pos};
 use hegel::generators as gs;
 use rstest::rstest;
 
+use crate::api::report_of;
 use crate::api::value::Eval;
 use crate::compile::Compiler;
 use crate::lint::{Config, Level};
@@ -55,16 +56,12 @@ fn deep_force_traces_list_indices(#[case] workers: usize) {
     let indices: Vec<_> = error
         .trace
         .iter()
-        .filter(|(_, m)| m.starts_with("while evaluating list element"))
-        .map(|(pos, m)| (*pos, m.as_str()))
+        .filter_map(|f| match f {
+            Frame::ListIndex { pos, index } => Some((*pos, *index)),
+            _ => None,
+        })
         .collect();
-    assert_eq!(
-        indices,
-        [
-            (Pos::NONE, "while evaluating list element at index 0"),
-            (Pos::NONE, "while evaluating list element at index 1")
-        ]
-    );
+    assert_eq!(indices, [(Pos::NONE, 0), (Pos::NONE, 1)]);
 }
 
 #[rstest]
@@ -1118,4 +1115,81 @@ fn read_through_a_flat_local_copy_obeys_the_lint_level() {
         "{}",
         err.msg
     );
+}
+
+/// A file saved again before the report reads it: with no newline at its
+/// end, its line table still matches while its line is shorter than the
+/// error's column. The report shows no source lines, as for any changed
+/// file, where it used to panic.
+#[test]
+fn a_file_shortened_before_the_report_shows_no_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.nix");
+    fs::write(&file, "let a = 1; in a.b").unwrap();
+    let mut ev = Evaluator::new();
+    let e = ev
+        .eval_string("import ./x.nix", &sys::path_to_internal(dir.path()))
+        .unwrap_err();
+    fs::write(&file, "1").unwrap();
+    let r = report_of(&ev, &e);
+    assert!(r.excerpt.is_none());
+    // no frame shows the file's new text either
+    let shown = (r.trace.iter()).filter_map(|t| t.excerpt.as_ref());
+    assert!(shown.flat_map(|x| &x.lines).all(|l| l != "1"));
+}
+
+/// A file replaced, after the evaluation read it, by other text with the
+/// same length and lines: its line table matches, so only its bytes can
+/// tell. The report shows no source lines from the new text, and no note
+/// naming `b`, the variable the new text has where `a` was.
+#[test]
+fn a_file_replaced_by_text_of_its_layout_shows_no_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.nix");
+    fs::write(&file, "let a = 1; in a.b").unwrap();
+    let mut ev = Evaluator::new();
+    let e = ev
+        .eval_string("import ./x.nix", &sys::path_to_internal(dir.path()))
+        .unwrap_err();
+    fs::write(&file, "let b = 1; in b.a").unwrap();
+    let r = report_of(&ev, &e);
+    assert!(r.excerpt.is_none());
+    let shown = (r.trace.iter()).filter_map(|t| t.excerpt.as_ref());
+    assert!(shown.flat_map(|x| &x.lines).all(|l| !l.contains("b.a")));
+    let named_b = r.notes.iter().any(|n| n.msg.starts_with("'b'"));
+    assert!(!named_b, "{:?}", r.notes);
+}
+
+/// A file replaced, after the evaluation read it, by another file with
+/// the same bytes, as a link swapped in would be: its CRC matches, so only
+/// which file it is can tell. The report shows no source lines or notes.
+#[test]
+fn a_file_replaced_by_another_with_its_bytes_shows_no_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.nix");
+    fs::write(&file, "let a = 1; in a.b").unwrap();
+    let mut ev = Evaluator::new();
+    let e = ev
+        .eval_string("import ./x.nix", &sys::path_to_internal(dir.path()))
+        .unwrap_err();
+    let other = dir.path().join("y.nix");
+    fs::write(&other, "let a = 1; in a.b").unwrap();
+    fs::rename(&other, &file).unwrap();
+    let r = report_of(&ev, &e);
+    assert!(r.excerpt.is_none());
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+}
+
+/// A lint's finding in a text that is not a file has no site, and leaves
+/// the text's parse to the report: a later error in it keeps its notes.
+#[test]
+fn a_lint_in_a_text_leaves_its_parse_to_the_report() {
+    let mut lints = Config::default();
+    lints.set("eq-type-mismatch", Level::Warn).unwrap();
+    let mut ev = EvalConfig::new().lints(lints).build();
+    let src = r#"let cfg = { port = "80"; }; in builtins.seq (1 == "a") (cfg.port + 1)"#;
+    let e = ev.eval_string(src, b"/").unwrap_err();
+    let r = report_of(&ev, &e);
+    let note = (r.notes.iter()).find(|n| n.msg.starts_with("'cfg.port' is a string"));
+    assert!(note.is_some(), "{:?}", r.notes);
 }

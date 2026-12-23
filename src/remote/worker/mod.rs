@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use super::super::store::path;
 use super::event::{Event, Failed, Log, Phase, Started, Stopped};
+use super::external::ExternalConfig;
 use super::grpc::GrpcConfig;
 use super::grpc::drvwire::PathInfo;
 use crate::config::{self, Config};
@@ -171,6 +172,9 @@ pub enum Transport {
     /// nix-grpc-store, which does not speak the worker protocol; see
     /// `crate::remote::grpc`.
     Grpc(Box<GrpcConfig>),
+    /// External `iets-store-<scheme>` helper resolved from `PATH`; see
+    /// `crate::remote::external`.
+    External(Box<ExternalConfig>),
     Ssh {
         user: Option<String>,
         host: String,
@@ -200,6 +204,9 @@ impl Transport {
         if let Some(cfg) = GrpcConfig::parse(url, default_system) {
             return Ok(Some(Transport::Grpc(Box::new(cfg?))));
         }
+        if let Some(cfg) = ExternalConfig::parse(url, default_system, &Env::process()) {
+            return Ok(Some(Transport::External(Box::new(cfg?))));
+        }
         Transport::parse_worker(url, &Env::process())
     }
 
@@ -209,6 +216,7 @@ impl Transport {
             Transport::Unix(p) if *p == default_socket() => "daemon".into(),
             Transport::Unix(p) => format!("unix://{}", p.display()),
             Transport::Grpc(cfg) => cfg.url(),
+            Transport::External(cfg) => cfg.redacted_url(),
             Transport::Ssh {
                 user: Some(u),
                 host,
@@ -654,6 +662,12 @@ impl Connection {
                     return Err(Error::Usage(format!(
                         "'{}' is a gRPC store, not a worker-protocol daemon",
                         cfg.url()
+                    )));
+                }
+                Transport::External(cfg) => {
+                    return Err(Error::Usage(format!(
+                        "'{}' is an external store helper, not a worker-protocol daemon",
+                        cfg.redacted_url()
                     )));
                 }
                 Transport::Unix(path) => {

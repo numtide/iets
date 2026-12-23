@@ -63,6 +63,11 @@ pub static PAGES: &[Page] = &[
         include_str!("../../docs/reference/builders.md"),
     ),
     embedded(
+        "store-helpers",
+        "the external iets-store-<scheme> helper protocol",
+        include_str!("../../docs/reference/store-helpers.md"),
+    ),
+    embedded(
         "flakes",
         "flake references, getFlake and the fetchers",
         include_str!("../../docs/reference/flakes.md"),

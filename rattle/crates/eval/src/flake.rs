@@ -134,7 +134,7 @@ impl Vm {
         }
         let path = String::from_utf8_lossy(&path).into_owned();
         reference.input.insert("path".into(), Attr::Text(path));
-        Ok(())
+        reference.take_parameters().map_err(|why| self.fail_reference(why))
     }
 
     /// The cell at the end of a path of attributes, or `None` if a step does not exist.

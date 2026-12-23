@@ -5,6 +5,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use crate::hash::revision_digest;
+use crate::settings::warn;
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Attr {
     Text(String),
@@ -69,6 +72,15 @@ impl Reference {
         self.input = git_input(url);
     }
 
+    /// A path without a scheme that is in no repository takes its parameters.
+    pub fn take_parameters(&mut self) -> Result<()> {
+        if self.bare {
+            let path = text_attr(&self.input, "path").unwrap_or_default().to_string();
+            self.input = path_input(path, &std::mem::take(&mut self.query), Some(""))?;
+        }
+        Ok(())
+    }
+
     pub fn text(&self) -> String {
         let mut input = self.input.clone();
         if !self.dir.is_empty() {
@@ -115,10 +127,15 @@ fn decode(part: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// A parameter without `=` is ignored, and the first one of two wins.
+/// The first one of two parameters wins.
 fn decode_query(query: &str) -> Result<BTreeMap<String, String>> {
     let mut parameters = BTreeMap::new();
-    for (name, value) in query.split('&').filter_map(|part| part.split_once('=')) {
+    for part in query.split('&').filter(|_| !query.is_empty()) {
+        let Some((name, value)) = part.split_once('=') else {
+            let part = part.replace(' ', "%20").replace('"', "%22");
+            warn(&format!("dubious URI query '{part}' is missing equal sign '=', ignoring"));
+            continue;
+        };
         parameters.entry(decode(name)?).or_insert(decode(value)?);
     }
     Ok(parameters)
@@ -259,14 +276,24 @@ fn attr_of_parameter(name: &str, value: &str) -> Option<Attr> {
     }
 }
 
-fn path_input(path: String, query: &BTreeMap<String, String>) -> Attrs {
-    let mut input = Attrs::from([("type".into(), text("path")), ("path".into(), Attr::Text(path))]);
+/// `authority` is for the URL in an error message.
+fn path_input(path: String, query: &BTreeMap<String, String>, authority: Option<&str>) -> Result<Attrs> {
+    let shown = || {
+        let mut url = Url::new("path", path.split('/').map(String::from).collect());
+        (url.authority, url.query) = (authority.map(String::from), query.clone());
+        url.text()
+    };
+    let mut input = Attrs::from([("type".into(), text("path")), ("path".into(), Attr::Text(path.clone()))]);
     for (name, value) in query {
-        if let Some(value) = attr_of_parameter(name, value) {
-            input.insert(name.clone(), value);
+        if !["rev", "narHash", "revCount", "lastModified"].contains(&&**name) {
+            return wrong(format!("path URL '{}' has unsupported parameter '{name}'", shown()));
         }
+        let Some(value) = attr_of_parameter(name, value) else {
+            return wrong(format!("path URL '{}' has invalid parameter '{name}'", shown()));
+        };
+        input.insert(name.clone(), value);
     }
-    input
+    Ok(input)
 }
 
 const ARCHIVES: [&str; 7] = [".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"];
@@ -361,7 +388,8 @@ fn input_of_url(url: Url, is_flake: bool) -> Result<Attrs> {
         (None, "flake") => indirect_input(&url.parts(), &url.text()),
         (None, "path") => {
             let path = without_double_slashes(&url.path.join("/"));
-            Ok(path_input(if path.is_empty() { "/".to_string() } else { path }, &url.query))
+            let authority = url.authority.as_deref();
+            path_input(if path.is_empty() { "/".to_string() } else { path }, &url.query, authority)
         }
         _ => unsupported(format!("flake reference scheme '{}'", url.scheme)),
     }
@@ -379,7 +407,7 @@ pub fn parse(reference: &str, is_flake: bool) -> Result<Reference> {
         let (path, query) = place.split_once('?').unwrap_or((place, ""));
         let mut query = decode_query(query)?;
         let dir = query.remove("dir").unwrap_or_default();
-        let input = path_input(without_double_slashes(path), &query);
+        let input = path_input(without_double_slashes(path), &BTreeMap::new(), None)?;
         return Ok(Reference { input, dir, fragment: decode(fragment)?, bare: true, query });
     }
     let mut url = Url::parse(reference)?;
@@ -390,13 +418,14 @@ pub fn parse(reference: &str, is_flake: bool) -> Result<Reference> {
 
 /// As `parse`, for a caller without a base folder and without a use for a fragment.
 pub fn parse_absolute(reference: &str) -> Result<Reference> {
-    let parsed = parse(reference, true)?;
+    let mut parsed = parse(reference, true)?;
     if parsed.bare && !text_attr(&parsed.input, "path").is_some_and(|path| path.starts_with('/')) {
         return wrong(format!("flake reference '{reference}' is not an absolute path"));
     }
     if !parsed.fragment.is_empty() {
         return wrong(format!("unexpected fragment '{}' in flake reference '{reference}'", parsed.fragment));
     }
+    parsed.take_parameters()?;
     Ok(parsed)
 }
 
@@ -466,7 +495,7 @@ fn git_url(input: &Attrs) -> Result<Url> {
     url.scheme = if transport == "git" { transport.to_string() } else { format!("git+{transport}") };
     for name in ["ref", "rev"] {
         if let Some(value) = text_attr(input, name) {
-            url.query.insert(name.into(), if name == "rev" { value.to_lowercase() } else { value.to_string() });
+            url.query.insert(name.into(), if name == "rev" { revision(value) } else { value.to_string() });
         }
     }
     for name in ["shallow", "lfs", "submodules", "exportIgnore", "verifyCommit"] {
@@ -475,6 +504,11 @@ fn git_url(input: &Attrs) -> Result<Url> {
         }
     }
     Ok(url)
+}
+
+/// `Input::getRev` and `gitRev` of Nix: the revision can be a hash in any form.
+fn revision(text: &str) -> String {
+    revision_digest(text.as_bytes()).map_or(text.to_lowercase(), |digest| digest.base16())
 }
 
 fn url_of_input(input: &Attrs) -> Result<Url> {
@@ -493,7 +527,7 @@ fn url_of_input(input: &Attrs) -> Result<Url> {
     };
     if is_forge || kind == "indirect" {
         url.path.extend(text_attr(input, "ref").map(String::from));
-        url.path.extend(text_attr(input, "rev").map(str::to_lowercase));
+        url.path.extend(text_attr(input, "rev").map(revision));
     }
     if kind != "indirect"
         && let Some(hash) = text_attr(input, "narHash")

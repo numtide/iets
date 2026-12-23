@@ -104,6 +104,6 @@ $ . $files/store.sh; stored good; p=$PWD/s/00000000000000000000000000000000-x; n
 > 1
 > { "a.nix" = "regular"; }
 = 0
-$ . $files/store.sh; large 1 >new; large 2 >other; p=$PWD/s/00000000000000000000000000000000-x; mkdir flag; cp new $p/a.nix; nix --eval --strict -E "let f = import $p/a.nix; ready = builtins.foldl' (found: n: found || builtins.readDir $PWD/flag ? go) false (builtins.genList (n: n) 500000); in builtins.seq f.a (builtins.trace \"read\" (builtins.seq ready f.name3000))" 2>err & until grep -q read err; do sleep 0.01; done; cat other >$p/a.nix; touch flag/go; wait
+$ . $files/store.sh; large 1 >new; large 2 >other; p=$PWD/s/00000000000000000000000000000000-x; mkdir flag; cp new $p/a.nix; nix --eval --strict -E "let f = import $p/a.nix; ready = builtins.foldl' (found: n: found || builtins.readDir $PWD/flag ? go) false (builtins.genList (n: n) 500000); in builtins.seq f.a (builtins.trace \"read\" (builtins.seq ready f.name3000))" 2>err & until grep -qs read err; do sleep 0.01; done; cat other >$p/a.nix; touch flag/go; wait
 > { long = [ 1 3000 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 ]; }
 = 0

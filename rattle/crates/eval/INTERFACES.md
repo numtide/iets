@@ -136,11 +136,14 @@ A trouble that Nix does not have, such as a store of another kind, is `Trouble::
 Only `Checked::good` in `check.rs` leads to the cache. `work` puts a file there after its whole check, if this found nothing. So
 a finding that nobody reads cannot make a file good.
 
-A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/nixeval/check-v*` has a hash of its path. The
-sources of the check are in the version, so a change of them needs no other step. `--check helpers` does not use the cache.
+A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/nixeval/check-v*` has a hash of its text. A
+path is not enough: another store, or a later build, can have another text there. The sources of the check are in the
+version, so a change of them needs no other step. When it writes, the cache deletes its files that did not
+change for two weeks. `--check helpers` does not use the cache.
+
 Files with a warning, files outside the store and `scopedImport` are checked in each run. A file counts as a store file
-only if it has the time 1, as a link in the store can lead to a file that changes. Instructions with an empty and a warm
-cache: hello 331 M and 292 M, minimal 3522 M and 2950 M, server 4409 M and 3821 M, plasma 7013 M and 6387 M.
+only if it has the time 1, as a link in the store can lead to a file that changes. Instructions without and with a warm
+cache: hello 332 M and 295 M, minimal 3529 M and 2977 M, server 4422 M and 3853 M, plasma 7035 M and 6431 M.
 
 The order of names does not depend on the checks: `rank.rs` finds it in each mode when an operation needs it. Only the
 order of messages does: without `--check all`, a `trace` can print a line before the syntax error of an imported file.

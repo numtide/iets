@@ -80,6 +80,18 @@ impl Vm {
         self.heap.slot_of_waiting(cell, word >> 8).map(|target| Alias { target, pc })
     }
 
+    /// Whether Nix has the same cell in both places if its symbols have the right order.
+    pub(crate) fn can_be_one_cell(&mut self, x: Word, y: Word) -> bool {
+        self.last_target(x) == self.last_target(y)
+    }
+
+    fn last_target(&mut self, mut cell: Word) -> Word {
+        while let Some(Alias { target, .. }) = self.alias_of(cell) {
+            cell = target;
+        }
+        cell
+    }
+
     /// Whether Nix has the same cell in both places. The values of both cells are there, and they are the same word.
     #[cold]
     #[inline(never)]

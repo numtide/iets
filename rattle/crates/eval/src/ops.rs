@@ -216,11 +216,34 @@ impl Vm {
         self.nested(|vm| {
             let a = vm.forced(x)?;
             let b = vm.forced(y)?;
-            if x == y || a == b && vm.heap.keeps_cell(a) && vm.is_one_cell(x, y) {
+            if x == y {
                 return Ok(true);
+            }
+            if a == b && vm.heap.keeps_cell(a) {
+                return vm.value_eq_itself(a, x, y);
             }
             if is_obj(a) || is_obj(b) { vm.objects_eq(a, b) } else { Ok(a == b && !is_builtin(a)) }
         })
+    }
+
+    /// `==` for two cells with the same value.
+    #[cold]
+    #[inline(never)]
+    fn value_eq_itself(&mut self, value: Word, x: Word, y: Word) -> Result<bool, Failed> {
+        if self.knows_order() && self.is_one_cell(x, y) {
+            return Ok(true);
+        }
+        if self.knows_order() || !self.can_be_one_cell(x, y) {
+            return self.objects_eq(value, value);
+        }
+        let was_in_doubt = std::mem::replace(&mut self.par.is_in_doubt, true);
+        self.count_doubt()?;
+        let equal = self.objects_eq(value, value);
+        self.par.is_in_doubt = was_in_doubt;
+        if equal.is_err() || equal == Ok(false) {
+            self.need_order()?;
+        }
+        equal
     }
 
     fn lists_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {

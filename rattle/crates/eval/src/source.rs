@@ -229,31 +229,42 @@ pub(crate) fn interpolation_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
 }
 
 impl Vm {
+    /// As `Code::unit_of`, with the lock.
+    pub(crate) fn unit_of(&self, pc: u32) -> Option<u32> {
+        self.last_unit(|unit| unit.pc <= pc)
+    }
+
+    /// As `Code::last_unit`, with the lock.
+    pub(crate) fn last_unit(&self, is_before: impl Fn(&Unit) -> bool) -> Option<u32> {
+        let _lock = self.code.lock();
+        self.code.last_unit(is_before)
+    }
+
     /// The positions of the code of a unit. The last answers are kept.
     pub(crate) fn source_of(&mut self, unit: u32) -> &UnitSource {
         const KEPT: usize = 16;
-        let known = &self.generator.known_units;
+        let known = &self.parser.known_units;
         let at = known.iter().position(|source| source.unit == unit).unwrap_or_else(|| {
             let source = self.compile_again(unit, |_, _| {});
-            let known = &mut self.generator.known_units;
+            let known = &mut self.parser.known_units;
             known.truncate(KEPT - 1);
             known.insert(0, source);
             0
         });
-        &self.generator.known_units[at]
+        &self.parser.known_units[at]
     }
 
     /// The positions of a body, and the unit that has it.
     pub fn body_source(&mut self, b: BodyId) -> Option<(FileId, &BodySource)> {
         let pc = self.code.body(b).pc;
-        let unit = self.code.unit_of(pc)?;
+        let unit = self.unit_of(pc)?;
         let file = self.code.units[unit as usize].file;
         self.source_of(unit).body(b).map(|source| (file, source))
     }
 
     /// The definition of a name in a set, if its value is a thunk with this body.
     pub(crate) fn binding_pos(&mut self, b: BodyId, name: Sym) -> Option<Pos> {
-        let unit = self.code.last_unit(|unit| unit.body <= b)?;
+        let unit = self.last_unit(|unit| unit.body <= b)?;
         let file = self.code.units[unit as usize].file;
         self.source_of(unit).binding(b, name).map(|byte| Pos { file, byte })
     }

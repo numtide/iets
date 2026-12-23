@@ -69,10 +69,15 @@ fn deep_seq(vm: &mut Vm, a: Args) -> Answer {
 fn trace(vm: &mut Vm, a: Args) -> Answer {
     let cell = vm.arg(a, 0);
     let value = vm.forced(cell)?;
-    let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(cell) };
-    if vm.can_speak() {
+    if vm.may_print() {
+        if vm.is_set(value) || vm.heap.is_list(value) {
+            // The text shows which parts have no value yet.
+            vm.need_order()?;
+        }
+        let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(cell) };
         messages::log(&[b"trace: ", &text[..]].concat());
     }
+    vm.go_on()?;
     Ok(vm.arg(a, 1))
 }
 
@@ -83,9 +88,10 @@ fn trace_verbose(vm: &mut Vm, a: Args) -> Answer {
 fn warn(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument; the message passed to builtins.warn";
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
-    if vm.can_speak() {
+    if vm.may_print() {
         messages::warn(vm.text_of(text));
     }
+    vm.go_on()?;
     if vm.options.abort_on_warn {
         let msg = "aborting to reveal stack trace of warning, as abort-on-warn is set";
         return Err(vm.failed(Class::Eval, msg));

@@ -6,6 +6,7 @@
 //!
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
+use crate::par;
 use crate::sys::{CODE_BYTES, CODE_START, FixedTable, exit_full};
 use crate::table::{NumberMap, Table};
 use crate::word::*;
@@ -421,7 +422,7 @@ pub struct Code {
     /// A symbol and its entry in `GenState::names`.
     pub scope_names: Table<(Sym, u64)>,
     pub lates: Table<Late>,
-    pub forms: Vec<Form>,
+    pub forms: Table<Form>,
     pub units: Table<Unit>,
     pub asserts: Table<Assert>,
     /// By body number, only for functions with a name. `DYNAMIC` and an origin stand for the name that the attribute with
@@ -447,10 +448,10 @@ impl Code {
             scopes: Table::new("table of scopes", 1 << 24),
             scope_names: Table::new("table of names", 1 << 26),
             lates: Table::new("table of late values", 1 << 24),
-            forms: Vec::new(),
-            units: Table::growing(1 << 8),
-            asserts: Table::growing(1 << 8),
-            names: Table::growing(1 << 8),
+            forms: Table::shared("table of patterns", 1 << 22, 1 << 8),
+            units: Table::shared("table of units", 1 << 24, 1 << 8),
+            asserts: Table::shared("table of asserts", 1 << 24, 1 << 8),
+            names: Table::shared("table of function names", 1 << 24, 1 << 8),
             later_names: NumberMap::new(1 << 8),
         };
         code.push_words(&[operation(op::RET, 0)]);
@@ -479,8 +480,9 @@ impl Code {
         (self.next - CODE_START) / 4
     }
 
+    /// The address comes from a thread that has written the word.
     pub fn word(&self, pc: u32) -> u32 {
-        assert!((CODE_START..self.next).contains(&(pc as usize)) && pc & 3 == 0);
+        assert!((CODE_START..CODE_START + CODE_BYTES).contains(&(pc as usize)) && pc & 3 == 0);
         unsafe { *at(pc) }
     }
 
@@ -492,19 +494,28 @@ impl Code {
 
     #[inline(always)]
     pub fn body(&self, b: BodyId) -> Body {
-        self.bodies.get(b)
+        // SAFETY: a number of a body. Only `pc` can change.
+        unsafe {
+            let body = self.bodies.place(b);
+            Body { pc: par::read(&raw const (*body).pc), ..*body }
+        }
     }
 
     pub fn push_body(&mut self, words: &[u32], body: Body) -> BodyId {
         let pc = self.push_words(words);
-        self.bodies.push(Body { pc, ..body })
+        let number = self.bodies.push(Body { pc, ..body });
+        if par::is_on() && number >= par::MAX_BODIES {
+            exit_full("table of functions");
+        }
+        number
     }
 
     /// Gives a late body its code.
     pub fn place_late(&mut self, late: u32, words: &[u32]) -> u32 {
         let pc = self.push_words(words);
-        let number = self.lates.get(late).body;
-        self.bodies.set(number, Body { pc, ..self.body(number) });
+        let body = self.bodies.place(self.lates.get(late).body);
+        // SAFETY: a field of the body. A reader that sees the address finds the code.
+        unsafe { par::publish(&raw mut (*body).pc, pc) };
         pc
     }
 
@@ -516,12 +527,14 @@ impl Code {
 
     /// The memory of the tables beside the code.
     pub fn table_bytes(&self) -> usize {
-        let forms = self.forms.iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
+        let forms = self.forms.all().iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
         let lists = self.units.bytes() + self.asserts.bytes() + self.names.bytes();
         let code = self.bodies.bytes() + self.descs.bytes() + self.lits.bytes() + self.caches.bytes();
         let scopes = self.consts.bytes() + self.scopes.bytes() + self.scope_names.bytes() + self.lates.bytes();
         forms.sum::<usize>() + lists + code + scopes
     }
+
+    // The next functions search in a table, so they are for a thread that has the lock.
 
     /// The number of the unit that a code address belongs to.
     pub fn unit_of(&self, pc: u32) -> Option<u32> {
@@ -565,7 +578,7 @@ impl Code {
             scope: self.scopes.len(),
             scope_name: self.scope_names.len(),
             late: self.lates.len(),
-            form: self.forms.len() as u32,
+            form: self.forms.len(),
             assert: self.asserts.len(),
             name: self.names.len(),
         }
@@ -582,7 +595,7 @@ impl Code {
         self.scopes.truncate(ends.scope);
         self.scope_names.truncate(ends.scope_name);
         self.lates.truncate(ends.late);
-        self.forms.truncate(ends.form as usize);
+        self.forms.truncate(ends.form);
         self.asserts.truncate(ends.assert);
         self.names.truncate(ends.name);
     }

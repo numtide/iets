@@ -141,8 +141,8 @@ impl Vm {
         text
     }
 
-    fn function_text(&self, body: BodyId) -> Vec<u8> {
-        match self.code.name_of(body) {
+    fn function_text(&mut self, body: BodyId) -> Vec<u8> {
+        match self.function_name(body) {
             Some(name) => [b"'", self.syms.text(name), b"'"].concat(),
             None => b"anonymous lambda".to_vec(),
         }

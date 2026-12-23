@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::par::Shared;
 use crate::pos::{Lines, Pos};
 use crate::source::WHOLE_SET;
 use crate::sym;
@@ -51,39 +52,64 @@ const MAX_LOOP: u32 = 8;
 
 /// The fields of `Vm` for this module.
 pub struct Origins {
-    entries: Table<OriginEntry>,
-    index: Numbers,
+    all: Shared<All>,
     /// By file.
     pub(crate) lines: RefCell<HashMap<FileId, Lines>>,
 }
 
+struct All {
+    entries: Table<OriginEntry>,
+    index: Numbers,
+}
+
 impl Default for Origins {
     fn default() -> Origins {
+        let all =
+            All { entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12), index: Numbers::new(1 << 13) };
+        let mut origins = Origins { all: Shared::new(all), lines: RefCell::default() };
         // Nobody reads entry 0.
-        let mut origins =
-            Origins { entries: Table::growing(1 << 12), index: Numbers::new(1 << 13), lines: RefCell::default() };
         origins.intern(OriginEntry::Lit(NONE));
         origins
     }
 }
 
 impl Origins {
+    /// The same origins for a helper thread.
+    pub fn again(&self, helper: u32) -> Origins {
+        Origins { all: self.all.again(helper), lines: RefCell::default() }
+    }
+
     pub fn bytes(&self) -> usize {
-        self.entries.bytes() + self.index.bytes()
+        let _lock = self.all.lock();
+        self.all.entries.bytes() + self.all.index.bytes()
+    }
+
+    #[inline(always)]
+    fn entry(&self, origin: OriginId) -> OriginEntry {
+        self.all.entries.get(origin)
+    }
+
+    fn find(&self, entry: OriginEntry) -> Result<OriginId, usize> {
+        self.all.index.find(entry.hash(), |number| self.entry(number) == entry)
     }
 
     fn intern(&mut self, entry: OriginEntry) -> OriginId {
-        match self.index.find(entry.hash(), |number| self.entries.get(number) == entry) {
-            Ok(number) => number,
-            Err(slot) => {
-                if self.entries.len() as usize == MAX_ORIGINS {
-                    exit_full("table of positions");
-                }
-                let number = self.entries.push(entry);
-                self.index.add(slot, number, |number| self.entries.get(number).hash());
-                number
-            }
+        if let Ok(number) = self.find(entry) {
+            return number;
         }
+        let _lock = self.all.lock();
+        // Another thread can have added it before the lock.
+        let slot = match self.find(entry) {
+            Ok(number) => return number,
+            Err(slot) => slot,
+        };
+        let all = &mut *self.all;
+        if all.entries.len() as usize == MAX_ORIGINS {
+            exit_full("table of positions");
+        }
+        let number = all.entries.push(entry);
+        all.index.add(slot, number, |number| all.entries.get(number).hash());
+        number
     }
 
     pub fn literal(&mut self, literal: LitId) -> OriginId {
@@ -96,7 +122,7 @@ impl Origins {
 
     /// Whether the value of this dynamic name may be a function.
     pub(crate) fn may_be_function(&self, dynamic: OriginId) -> bool {
-        matches!(self.entries[dynamic as usize], OriginEntry::Dynamic { may_be_function: true, .. })
+        matches!(self.entry(dynamic), OriginEntry::Dynamic { may_be_function: true, .. })
     }
 
     /// At least one side is not 0.
@@ -107,7 +133,7 @@ impl Origins {
             return left;
         }
         let entry = OriginEntry::Pair { left, right, right_shape };
-        if let Ok(known) = self.index.find(entry.hash(), |number| self.entries.get(number) == entry) {
+        if let Ok(known) = self.find(entry) {
             return known;
         }
         let left = self.without(left, right, right_shape, MAX_LOOP);
@@ -117,7 +143,7 @@ impl Origins {
     /// `origin` without a pair with this right side: a new pair answers for all of its names. So a loop that adds sets of some
     /// literals makes no new entries after its first rounds.
     fn without(&mut self, origin: OriginId, right: OriginId, right_shape: ShapeId, steps: u32) -> OriginId {
-        let OriginEntry::Pair { left, right: other, right_shape: shape } = self.entries[origin as usize] else {
+        let OriginEntry::Pair { left, right: other, right_shape: shape } = self.entry(origin) else {
             return origin;
         };
         if (other, shape) == (right, right_shape) {
@@ -157,7 +183,7 @@ impl Vm {
     /// `Bindings::pos` in N/include/nix/expr/attr-set.hh: only a literal has it. The result of `removeAttrs` has the origin of
     /// a literal, but another shape.
     pub fn set_place(&mut self, origin: OriginId, shape: ShapeId) -> Option<Pos> {
-        match self.origins.entries[origin as usize] {
+        match self.origins.entry(origin) {
             OriginEntry::Lit(literal) if origin != 0 && self.code.lits.get(literal).shape == shape => {
                 self.literal_pos(literal, WHOLE_SET)
             }
@@ -170,7 +196,7 @@ impl Vm {
         let file = match self.written(origin, name)? {
             (OriginEntry::Lit(literal), _) => self.code.units[self.unit_of_literal(literal)? as usize].file,
             (OriginEntry::Formals(body), _) => {
-                self.code.units[self.code.unit_of(self.code.body(body).pc)? as usize].file
+                self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file
             }
             (OriginEntry::Dynamic { at, .. }, _) => at.file,
             _ => return None,
@@ -181,7 +207,7 @@ impl Vm {
     /// The part of a source that has a name: a `Lit`, `Dynamic` or `Formals`, and the name there.
     fn written(&mut self, mut origin: OriginId, mut name: Sym) -> Option<(OriginEntry, Sym)> {
         while origin != 0 {
-            let entry = self.origins.entries.get(origin);
+            let entry = self.origins.entry(origin);
             match entry {
                 OriginEntry::Lit(literal) => {
                     let shape = self.code.lits.get(literal).shape;
@@ -219,7 +245,7 @@ impl Vm {
     }
 
     fn unit_of_literal(&self, literal: LitId) -> Option<u32> {
-        self.code.last_unit(|unit| unit.lit <= literal)
+        self.last_unit(|unit| unit.lit <= literal)
     }
 
     fn literal_pos(&mut self, literal: LitId, name: Sym) -> Option<Pos> {
@@ -269,7 +295,7 @@ let
         for i in 0..1000 {
             state = origins.pair(state, literals[i % 4], i as ShapeId % 4);
         }
-        assert!(origins.entries.len() < 60, "{}", origins.entries.len());
+        assert!(origins.all.entries.len() < 60, "{}", origins.all.entries.len());
     }
 
     #[test]

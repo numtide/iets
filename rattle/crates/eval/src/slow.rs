@@ -6,7 +6,8 @@ use crate::code::{self, Code, cache, desc, op};
 use crate::ctx::Union;
 use crate::details::{Copied, Waiting, end_of, end_of_waiting};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
-use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
+use crate::heap::{SLOTS, at, both, read_pair, read_thunk, state, word_of, write_pair};
+use crate::par;
 use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
 use crate::source::SELECTING;
 use crate::sym;
@@ -72,7 +73,7 @@ impl Vm {
         if !is_thunk(cell) {
             return Place::Unknown;
         }
-        let (state, function) = unsafe { read_pair(at(cell)) };
+        let (state, function) = unsafe { read_thunk::<true>(at(cell)) };
         let function = self.heap.done(function).filter(|_| state & 3 == state::APPLY);
         function.map_or(Place::Unknown, |function| self.place_of_value(function))
     }
@@ -108,7 +109,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) unsafe fn fail_forced(&mut self, thunk: Word, (sp, cs): (*mut u32, *mut Record), pc: u32, fp: Word) {
-        let (state, number) = unsafe { read_pair(at(thunk)) };
+        let (state, number) = unsafe { read_thunk::<true>(at(thunk)) };
         if state == state::FAILED {
             self.error.repeat(number);
         } else {
@@ -154,9 +155,9 @@ impl Vm {
 
     /// The arguments of the call operation at `pc`.
     pub(crate) fn args_again(&mut self, pc: u32, frame: ActiveFrame) -> Vec<Word> {
-        let frame = unsafe { self.in_heap(frame.0) };
+        let frame = unsafe { self.in_heap::<true>(frame.0) };
         let count = self.code.word(pc) >> 8;
-        (1..=count).map(|i| unsafe { self.build(self.code.word(pc + 4 * i), frame) }.0).collect()
+        (1..=count).map(|i| unsafe { self.build::<true>(self.code.word(pc + 4 * i), frame) }.0).collect()
     }
 
     /// Adds the step for the call of a builtin.
@@ -166,8 +167,11 @@ impl Vm {
         }
     }
 
-    /// Whether a `tryEval` will catch the current error, so that nobody sees it.
+    /// Whether nobody sees the current error: a `tryEval` will catch it, or this is the first of two passes.
     fn is_caught(&mut self) -> bool {
+        if par::is_on() {
+            return true;
+        }
         if let Some(is_caught) = self.error.is_caught {
             return is_caught;
         }
@@ -196,12 +200,20 @@ impl Vm {
     unsafe fn apply(&mut self, regs: &mut Regs) -> Next {
         unsafe {
             self.return_next(regs);
-            if self.heap.done(regs.acc).is_none() {
-                let args = regs.sp.sub(regs.count as usize);
-                self.push_record(regs, record::MORE | regs.count << 8, 0, 0, args);
-                return Next::Force;
-            }
             let function = regs.acc;
+            match self.heap.done(function) {
+                None => {
+                    let args = regs.sp.sub(regs.count as usize);
+                    self.push_record(regs, record::MORE | regs.count << 8, 0, 0, args);
+                    return Next::Force;
+                }
+                // Another thread finished it after the check in `run`.
+                Some(value) if value != function => {
+                    regs.acc = value;
+                    return Next::Apply;
+                }
+                Some(_) => {}
+            }
             if is_builtin(function) {
                 return self.apply_builtin(regs, function - FIRST_BUILTIN);
             }
@@ -310,7 +322,7 @@ impl Vm {
                 self.fail_argument(if cell == HOLE { argument } else { cell }, cell == HOLE, function);
                 return std::ptr::null_mut();
             }
-            let (frame, _) = self.new_frame(body.header, body.in_heap != 0, sp);
+            let (frame, _) = self.new_frame::<true>(body.header, body.in_heap != 0, sp);
             write_pair(frame, body.header, outer);
             *frame.add(SLOTS) = if cell == HOLE { argument } else { cell };
             let names = frame.add(SLOTS + 1);
@@ -415,7 +427,7 @@ impl Vm {
                     continue;
                 }
                 let default = self.code.forms[form as usize].defaults[i];
-                let (word, new) = self.build(default, frame);
+                let (word, new) = self.build::<true>(default, frame);
                 frame = new;
                 *frame.add(SLOTS + 1 + i) = word;
             }
@@ -426,7 +438,7 @@ impl Vm {
     /// An error about the argument of a function with a set pattern.
     fn fail_names(&mut self, class: Class, function: Word, problem: &str, name: Sym) -> Failed {
         let (body, _) = self.heap.lambda(function).expect("a function");
-        let called = self.code.name_of(body).map_or(&b"anonymous lambda"[..], |name| self.syms.text(name));
+        let called = self.function_name(body).map_or(&b"anonymous lambda"[..], |name| self.syms.text(name));
         let msg = Msg::new("function '").bytes(called).text("' called ").text(problem);
         self.fail(class, msg.text(" argument '").bytes(&self.quoted_name(name)).text("'"));
         self.error.set_place(Place::Function(body));
@@ -513,6 +525,10 @@ impl Vm {
                 if top.kind & 0xFF != record::NATIVE {
                     (*regs.cs).pc = Code::RETURN;
                 }
+                if is_thunk(top.kind) && par::is_on() {
+                    self.fail_shared(top.kind);
+                    continue;
+                }
                 if is_thunk(top.kind) {
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion", Place::Unknown);
@@ -551,12 +567,13 @@ impl Vm {
                     }
                     record::MORE if top.pc != 0 => self.add_builtin_result(top.pc - FIRST_BUILTIN),
                     record::PATTERN => self.trace_at(CALL_SITE, Place::PlacedCaller),
-                    record::TRY if self.error.current.class.is_caught() => {
+                    record::TRY if self.error.current.class.is_caught() && self.may_catch() => {
                         regs.acc = self.try_result(false, FALSE);
                         self.return_next(regs);
                         return Next::Run;
                     }
                     record::TRY => self.trace_at(calling_builtin("tryEval"), Place::Caller),
+                    record::CONTEXT if self.is_helper() => {}
                     record::CONTEXT => {
                         self.add_context(top.pc);
                     }
@@ -571,9 +588,19 @@ impl Vm {
         }
     }
 
+    /// Writes the current error to a thunk that this thread runs, or gives the thunk back.
+    unsafe fn fail_shared(&mut self, thunk: Word) {
+        if self.is_helper() {
+            return self.release_own(thunk);
+        }
+        let failed = both(state::FAILED, self.error.keep());
+        let before = unsafe { par::swap_both(at(thunk), failed) };
+        self.note_failure(thunk, before);
+    }
+
     /// The value of the code of a thunk. The frame lies in the heap or below `machine.sp`.
     pub(crate) fn evaluated_in(&mut self, body: BodyId, frame: ActiveFrame) -> Result<Word, Failed> {
-        let frame = word_of(unsafe { self.in_heap(frame.0) });
+        let frame = word_of(unsafe { self.in_heap::<true>(frame.0) });
         let thunk = self.heap.thunk(body, frame);
         self.forced(thunk)
     }
@@ -581,7 +608,7 @@ impl Vm {
     /// The error of an `assert`. `fp` is its frame, which lies in the heap or below `machine.sp`.
     #[cold]
     pub(crate) unsafe fn fail_assert(&mut self, number: u32, fp: *mut u32) {
-        let frame = word_of(unsafe { self.in_heap(fp) });
+        let frame = word_of(unsafe { self.in_heap::<true>(fp) });
         self.explain_assert(number, frame);
     }
 
@@ -716,7 +743,7 @@ impl Vm {
         let shape = self.shape_of(set);
         let slot = self.shapes.find_again(shape, name);
         if slot.is_some() || keep_absent {
-            self.code.caches.set(cache_index, cache(shape, slot.unwrap_or(NONE)));
+            unsafe { self.set_cache::<true>(cache_index, cache(shape, slot.unwrap_or(NONE))) };
         }
         slot.map_or(ERR, |slot| self.slot(set, slot))
     }

@@ -1,5 +1,7 @@
 //! Objects and thunks in one region at a fixed address. Nothing is freed, and nothing moves.
 //!
+//! With several threads, each one makes its objects in parts of its own. See `par.rs`.
+//!
 //! An object starts with a header `kind:8 | x:24`, the kind in the low byte. Offsets are in words:
 //!
 //! | Kind | x | +1 | +2 and more |
@@ -20,8 +22,9 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
+use crate::par;
 use crate::sym::Syms;
-use crate::sys::{self, LARGE_WORDS, OBJECT_START, Region, THUNK_START};
+use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
 use crate::word::*;
 
 /// The state word of a thunk. The two low bits tell the kind of state.
@@ -96,6 +99,21 @@ pub(crate) unsafe fn read_pair(p: *mut u32) -> (u32, u32) {
     (both as u32, (both >> 32) as u32)
 }
 
+/// The state of a thunk, and its second word. With `MANY`, another thread can write to it now.
+#[inline(always)]
+pub(crate) unsafe fn read_thunk<const MANY: bool>(p: *mut u32) -> (u32, u32) {
+    if !MANY {
+        return unsafe { read_pair(p) };
+    }
+    let both = unsafe { par::read_both(p) };
+    (both as u32, (both >> 32) as u32)
+}
+
+#[inline(always)]
+pub(crate) fn both(low: u32, high: u32) -> u64 {
+    low as u64 | (high as u64) << 32
+}
+
 /// Copies `count` words, and at most 7 words more. So the words after them must be free: in an object that is new, or on the
 /// operand stack.
 #[inline(always)]
@@ -143,11 +161,13 @@ macro_rules! count {
 struct Starts {
     first: Word,
     bits: Vec<u64>,
+    /// Other threads have made things in the area, so nothing is known about a bit that is not set.
+    has_others: bool,
 }
 
 impl Starts {
     fn new(first: Word) -> Starts {
-        Starts { first, bits: Vec::new() }
+        Starts { first, bits: Vec::new(), has_others: par::is_on() }
     }
 
     fn add(&mut self, w: Word) {
@@ -160,7 +180,7 @@ impl Starts {
 
     fn has(&self, w: Word) -> bool {
         let i = w.wrapping_sub(self.first) as usize;
-        self.bits.get(i / 64).is_some_and(|bits| bits >> (i % 64) & 1 != 0)
+        self.has_others || self.bits.get(i / 64).is_some_and(|bits| bits >> (i % 64) & 1 != 0)
     }
 }
 
@@ -192,10 +212,40 @@ unsafe fn is_same_text(a: *const u32, b: *const u32) -> bool {
     }
 }
 
+/// The parts of the heap that a thread fills. A thread that sleeps has none, so another one can go on with them.
+#[derive(Default)]
+pub struct Area {
+    objects: Space,
+    thunks: Space,
+}
+
+/// Addresses in one of the two areas.
+#[derive(Clone, Copy, Default)]
+struct Space {
+    next: usize,
+    /// After this address, a thread looks for more room. It is some way before the end.
+    limit: usize,
+    end: usize,
+}
+
+impl Space {
+    fn new((next, end): (usize, usize)) -> Space {
+        Space { next, limit: end - 4 * SMALL_WORDS, end }
+    }
+}
+
 pub struct Heap {
     hp: *mut u32,
     tp: *mut u32,
-    pub(crate) region: Region,
+    /// `Space::limit` and `Space::end` of both areas.
+    object_limit: usize,
+    object_end: usize,
+    thunk_limit: usize,
+    thunk_end: usize,
+    /// `None` in a helper thread.
+    region: Option<Region>,
+    /// The bytes for objects and for thunks.
+    rooms: (usize, usize),
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
@@ -205,29 +255,138 @@ pub struct Heap {
     thunks: Starts,
 }
 
+/// Something with fewer words fits between `Space::limit` and `Space::end`.
+const SMALL_WORDS: usize = 1 << 18;
+const FIRST_OBJECT: Word = (OBJECT_START / 8) as Word;
+
 impl Heap {
     pub fn new() -> std::io::Result<Heap> {
         let region = Region::new()?;
-        const FIRST_OBJECT: Word = (OBJECT_START / 8) as Word;
-        let mut heap = Heap {
-            hp: at(FIRST_OBJECT),
-            tp: at(FIRST_THUNK),
-            region,
-            root_frame: 0,
-            counts: Counts::default(),
-            recent_texts: vec![0; RECENT_TEXTS],
-            objects: Starts::new(FIRST_OBJECT),
-            thunks: Starts::new(FIRST_THUNK),
-        };
+        let mut heap = Heap::empty(region.rooms());
+        heap.region = Some(region);
+        if !par::is_on() {
+            heap.take_all();
+        }
         let root = heap.alloc(2);
         unsafe { write_pair(root, header(Kind::Frame, 0), 0) };
         heap.root_frame = word_of(root);
         Ok(heap)
     }
 
-    /// Bytes of objects and of thunks.
+    /// The heap of a helper thread. Its first part comes from the thread that wakes it.
+    pub fn again(&self) -> Heap {
+        Heap { root_frame: self.root_frame, ..Heap::empty(self.rooms) }
+    }
+
+    fn empty(rooms: (usize, usize)) -> Heap {
+        Heap {
+            hp: at(FIRST_OBJECT),
+            tp: at(FIRST_THUNK),
+            object_limit: 0,
+            object_end: 0,
+            thunk_limit: 0,
+            thunk_end: 0,
+            region: None,
+            rooms,
+            root_frame: 0,
+            counts: Counts::default(),
+            recent_texts: vec![0; RECENT_TEXTS],
+            objects: Starts::new(FIRST_OBJECT),
+            thunks: Starts::new(FIRST_THUNK),
+        }
+    }
+
+    /// The stacks of the main thread.
+    pub fn stacks(&self) -> sys::Stacks {
+        self.region.as_ref().expect("the heap of the main thread").stacks()
+    }
+
+    /// This thread goes on alone, with all the room that is left.
+    pub(crate) fn take_all(&mut self) {
+        let all = |part: Part, room: usize| part.take_rest(room).unwrap_or_else(|| sys::exit_full("heap"));
+        self.set_objects(Space::new(all(Part::Objects, self.rooms.0)));
+        self.set_thunks(Space::new(all(Part::Thunks, self.rooms.1)));
+    }
+
+    /// Gives the parts away. After this, the thread can make nothing before `set_area`.
+    pub(crate) fn take_area(&mut self) -> Area {
+        let area = Area {
+            objects: Space { next: self.hp.addr(), limit: self.object_limit, end: self.object_end },
+            thunks: Space { next: self.tp.addr(), limit: self.thunk_limit, end: self.thunk_end },
+        };
+        (self.object_limit, self.object_end, self.thunk_limit, self.thunk_end) = (0, 0, 0, 0);
+        area
+    }
+
+    pub(crate) fn set_area(&mut self, area: Area) {
+        self.set_objects(area.objects);
+        self.set_thunks(area.thunks);
+    }
+
+    fn set_objects(&mut self, space: Space) {
+        self.hp = sys::pointer(space.next) as *mut u32;
+        (self.object_limit, self.object_end) = (space.limit, space.end);
+    }
+
+    fn set_thunks(&mut self, space: Space) {
+        self.tp = sys::pointer(space.next) as *mut u32;
+        (self.thunk_limit, self.thunk_end) = (space.limit, space.end);
+    }
+
+    /// Takes new parts if those of this thread are nearly full. This is the only place that looks at the limits of the heap
+    /// between two steps of an evaluation. False: there is no part for a helper, so it has to give up its task.
+    #[inline(always)]
+    pub(crate) fn keep_room(&mut self, is_helper: bool) -> bool {
+        if self.hp.addr() <= self.object_limit && self.tp.addr() <= self.thunk_limit {
+            return true;
+        }
+        self.take_parts(is_helper)
+    }
+
+    /// The last parts are for the main thread, and for what a helper makes before its next call of `keep_room`.
+    #[cold]
+    #[inline(never)]
+    fn take_parts(&mut self, is_helper: bool) -> bool {
+        const KEPT: usize = 16;
+        let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
+        if is_helper && (is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1)) {
+            return false;
+        }
+        if self.hp.addr() > self.object_limit {
+            self.more_objects(0);
+        }
+        if self.tp.addr() > self.thunk_limit {
+            self.more_thunks(0);
+        }
+        true
+    }
+
+    /// A new part with room for so many words.
+    #[cold]
+    #[inline(never)]
+    fn more_objects(&mut self, words: usize) {
+        if words * 4 > self.object_end.saturating_sub(self.hp.addr()) || self.hp.addr() > self.object_limit {
+            let least = words * 4 + 8 * SMALL_WORDS;
+            let part = Part::Objects.take(least, self.rooms.0).unwrap_or_else(|| sys::exit_full("heap"));
+            self.set_objects(Space::new(part));
+        }
+    }
+
+    /// As `more_objects`.
+    #[cold]
+    #[inline(never)]
+    fn more_thunks(&mut self, words: usize) {
+        if words * 4 > self.thunk_end.saturating_sub(self.tp.addr()) || self.tp.addr() > self.thunk_limit {
+            let least = words * 4 + 8 * SMALL_WORDS;
+            let part = Part::Thunks.take(least, self.rooms.1).unwrap_or_else(|| sys::exit_full("heap"));
+            self.set_thunks(Space::new(part));
+        }
+    }
+
+    /// Bytes of objects and of thunks. With several threads, these are the bytes of all parts that a thread took.
     pub fn used(&self) -> (usize, usize) {
-        (self.hp.addr() - BASE - OBJECT_START, self.tp.addr() - BASE - THUNK_START)
+        let rest = (self.object_end - self.hp.addr(), self.thunk_end - self.tp.addr());
+        (Part::Objects.taken() - rest.0, Part::Thunks.taken() - rest.1)
     }
 
     /// Bytes of all objects and thunks.
@@ -240,9 +399,21 @@ impl Heap {
     /// Room for an object. The caller fills all of it before the next allocation or force.
     #[inline(always)]
     pub(crate) fn alloc(&mut self, words: usize) -> *mut u32 {
-        if words >= LARGE_WORDS {
-            self.check_large(words);
+        if words >= SMALL_WORDS || self.hp.addr() > self.object_limit {
+            self.more_objects(words);
         }
+        self.alloc_here(words)
+    }
+
+    /// As `alloc`, for the operations of `run`. With one thread, a guard lies at the end of the area, and an object with fewer
+    /// than `LARGE_WORDS` words cannot jump over it.
+    #[inline(always)]
+    pub(crate) fn alloc_in<const MANY: bool>(&mut self, words: usize) -> *mut u32 {
+        if MANY || words >= LARGE_WORDS { self.alloc(words) } else { self.alloc_here(words) }
+    }
+
+    #[inline(always)]
+    fn alloc_here(&mut self, words: usize) -> *mut u32 {
         let object = self.hp;
         self.hp = unsafe { object.add((words + 1) & !1) };
         if cfg!(debug_assertions) {
@@ -251,23 +422,23 @@ impl Heap {
         object
     }
 
-    /// Smaller objects cannot jump over the guard at the end of the area.
-    #[cold]
-    #[inline(never)]
-    fn check_large(&self, words: usize) {
-        if words * 4 > self.region.object_end().saturating_sub(self.hp.addr()) {
-            sys::exit_full("heap");
+    /// Room for a thunk with so many words. The next `alloc_thunk` or `new_thunk` takes it.
+    #[inline(always)]
+    pub(crate) fn thunk_room(&mut self, words: usize) {
+        if words >= SMALL_WORDS || self.tp.addr() > self.thunk_limit {
+            self.more_thunks(words);
         }
     }
 
     /// A thunk that nobody has forced.
     pub fn thunk(&mut self, body: BodyId, frame: Word) -> Word {
+        self.thunk_room(2);
         self.new_thunk(body << 2 | state::CODE, frame)
     }
 
-    /// `state` is `body << 2 | CODE`.
+    /// `state` is `body << 2 | CODE`. The caller has looked for room.
     #[inline(always)]
-    pub fn new_thunk(&mut self, state: u32, frame: Word) -> Word {
+    pub(crate) fn new_thunk(&mut self, state: u32, frame: Word) -> Word {
         debug_assert!(state & 3 == state::CODE);
         crate::count!(self.counts.thunks);
         let thunk = self.tp;
@@ -282,6 +453,7 @@ impl Heap {
     #[inline]
     pub fn app(&mut self, f: Word, args: &[Word]) -> Word {
         crate::count!(self.counts.applications);
+        self.thunk_room(2 + args.len());
         let thunk = self.tp;
         unsafe {
             self.tp = thunk.add((2 + args.len() + 1) & !1);
@@ -296,18 +468,18 @@ impl Heap {
     /// The function and the arguments of a call that is not done.
     pub fn busy_call(&self, busy: Word) -> Option<(Word, Vec<Word>)> {
         let thunk = at(busy);
-        let (state, function) = unsafe { read_pair(thunk) };
-        if state & state::BUSY_APPLY == 0 {
+        let (state, function) = unsafe { read_thunk::<true>(thunk) };
+        if !par::is_busy(state) || state & state::BUSY_APPLY == 0 {
             return None;
         }
-        let count = (state & !state::BUSY_APPLY) >> 2;
+        let count = par::argument_count(state);
         Some((function, (0..count as usize).map(|i| unsafe { *thunk.add(2 + i) }).collect()))
     }
 
     #[inline(always)]
     fn thunk_word(&mut self, thunk: *mut u32) -> Word {
         if cfg!(debug_assertions) {
-            debug_assert!(self.tp.addr() <= self.region.thunk_end());
+            debug_assert!(self.tp.addr() <= self.thunk_end);
             self.thunks.add(word_of(thunk));
         }
         word_of(thunk)
@@ -327,7 +499,7 @@ impl Heap {
             return Some(cell);
         }
         debug_assert!(self.thunks.has(cell), "no thunk starts at the word {cell:#x}");
-        let (state, value) = unsafe { read_pair(at(cell)) };
+        let (state, value) = unsafe { read_thunk::<true>(at(cell)) };
         if state & 3 == state::DONE { Some(value) } else { None }
     }
 
@@ -336,30 +508,32 @@ impl Heap {
         if !is_thunk(cell) {
             return None;
         }
-        let (state, _) = unsafe { read_pair(at(cell)) };
+        let (state, _) = unsafe { read_thunk::<true>(at(cell)) };
         if state & 3 == state::CODE { Some(state >> 2) } else { None }
     }
 
     /// Whether a thunk is the application of a function that runs.
     pub(crate) fn is_applying(&self, thunk: Word) -> bool {
         assert!(is_thunk(thunk));
-        unsafe { *at(thunk) & state::BUSY_APPLY == state::BUSY_APPLY }
+        unsafe { par::read(at(thunk)) & state::BUSY_APPLY != 0 }
     }
 
-    /// A slot of the frame of a thunk that has a `waiting_body`.
-    pub(crate) fn slot_of_waiting(&self, cell: Word, slot: u32) -> Word {
-        assert!(self.waiting_body(cell).is_some());
+    /// A slot of the frame of a thunk that nobody has forced.
+    pub(crate) fn slot_of_waiting(&self, cell: Word, slot: u32) -> Option<Word> {
+        self.waiting_body(cell)?;
         unsafe {
-            let (_, frame) = read_pair(at(cell));
+            let (state, frame) = read_thunk::<true>(at(cell));
+            if state & 3 != state::CODE {
+                return None;
+            }
             assert!(slot < *at(frame) >> 8);
-            *at(frame).add(SLOTS + slot as usize)
+            Some(par::read(at(frame).add(SLOTS + slot as usize)))
         }
     }
 
     /// What a cell without a value is.
     pub fn pending(&self, cell: Word) -> Pending {
-        debug_assert!(self.done(cell).is_none());
-        match unsafe { read_pair(at(cell)) }.0 {
+        match unsafe { par::read(at(cell)) } {
             state::FAILED => Pending::Failed,
             state if state & state::BUSY_APPLY != 0 => Pending::Application,
             state if state & (3 | state::BUSY_APPLY) == state::BUSY => Pending::Busy,
@@ -689,9 +863,9 @@ impl Heap {
 
     /// `header` is `header(Kind::Lambda, body)`.
     #[inline(always)]
-    pub(crate) fn new_lambda(&mut self, header: u32, frame: Word) -> Word {
+    pub(crate) fn new_lambda<const MANY: bool>(&mut self, header: u32, frame: Word) -> Word {
         debug_assert!(header as u8 == Kind::Lambda as u8);
-        let object = self.alloc(2);
+        let object = self.alloc_in::<MANY>(2);
         unsafe { write_pair(object, header, frame) };
         word_of(object)
     }
@@ -867,7 +1041,7 @@ mod tests {
     #[test]
     fn functions_and_thunks() {
         let (_lock, mut heap) = heap();
-        let lambda = heap.new_lambda(header(Kind::Lambda, 77), 5);
+        let lambda = heap.new_lambda::<false>(header(Kind::Lambda, 77), 5);
         assert_eq!(heap.lambda(lambda), Some((77, 5)));
         let partial = heap.partial(lambda, &[1, 2, 3]);
         assert_eq!(heap.as_partial(partial), Some((lambda, &[1, 2, 3][..])));

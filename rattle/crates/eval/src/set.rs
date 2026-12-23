@@ -8,6 +8,7 @@
 //! All functions take a value word that is a set, if they do not say something else.
 
 use crate::heap::{SLOTS, at, copy_words, header, kind_at, word_of, write_pair};
+use crate::par;
 use crate::shape::{PlanId, Run};
 use crate::table::pair;
 use crate::vm::Vm;
@@ -78,10 +79,10 @@ impl Vm {
         self.heap.is_kind(s, Kind::Overlay)
     }
 
-    /// The shape word of a set that is not empty. It can be `NO_SHAPE`.
+    /// The shape word of a set that is not empty. It can be `NO_SHAPE`, and then another thread can write it now.
     #[inline(always)]
     pub(crate) fn shape_word(&self, s: Word) -> u32 {
-        unsafe { *self.heap.object(s).add(1) }
+        unsafe { par::read(self.heap.object(s).add(1)) }
     }
 
     /// The layers of a set that is not empty. One that is no overlay is its own only layer.
@@ -91,7 +92,7 @@ impl Vm {
         }
         unsafe {
             let object = at(*s);
-            if *object.add(FLAT) != 0 {
+            if par::read(object.add(FLAT)) != 0 {
                 return std::slice::from_raw_parts(object.add(FLAT), 1);
             }
             std::slice::from_raw_parts(object.add(LAYERS), *object.add(COUNT) as usize)
@@ -166,7 +167,7 @@ impl Vm {
     unsafe fn read_slot(&mut self, s: Word, i: u32) -> Word {
         unsafe {
             debug_assert!(!self.is_overlay(s) && i < self.shapes.size(self.shape_word(s)));
-            let cell = *at(s).add(SLOTS + i as usize);
+            let cell = par::read(at(s).add(SLOTS + i as usize));
             if cell == HOLE { self.fill_hole(s, i) } else { cell }
         }
     }
@@ -195,16 +196,18 @@ impl Vm {
             let (f, source) = (*slots.add(n), *slots.add(n + 1));
             if self.heap.is_kind(f, Kind::Frame) {
                 for i in 0..n {
-                    if *slots.add(i) == HOLE {
-                        *slots.add(i) = self.literal_cell(source, f, i);
+                    if par::read(slots.add(i)) == HOLE {
+                        let cell = self.literal_cell(source, f, i);
+                        par::fill(slots.add(i), cell);
                     }
                 }
                 return slots;
             }
             let values = self.all_slots(source);
             for i in 0..n {
-                if *slots.add(i) == HOLE {
-                    *slots.add(i) = self.heap.app(f, &[sym_word(*names.add(i)), *values.add(i)]);
+                if par::read(slots.add(i)) == HOLE {
+                    let cell = self.heap.app(f, &[sym_word(*names.add(i)), *values.add(i)]);
+                    par::fill(slots.add(i), cell);
                 }
             }
             slots
@@ -215,7 +218,7 @@ impl Vm {
     #[inline(always)]
     unsafe fn literal_cell(&mut self, literal: LitId, frame: Word, i: usize) -> Word {
         let first = self.code.lits.get(literal).desc;
-        unsafe { self.build(self.code.descs.get(first + i as u32), at(frame)).0 }
+        unsafe { self.build::<true>(self.code.descs.get(first + i as u32), at(frame)).0 }
     }
 
     /// Makes a cell of a set of the kind `Mapped`: `f name value`, or what the literal has there.
@@ -233,8 +236,7 @@ impl Vm {
                 let value = self.slot(source, i);
                 self.heap.app(f, &[sym_word(name), value])
             };
-            *object.add(SLOTS + i as usize) = cell;
-            cell
+            par::fill(object.add(SLOTS + i as usize), cell)
         }
     }
 
@@ -448,11 +450,11 @@ impl Vm {
             let origin = self.update_origin(plan, a, b);
             let (left, right) = (self.all_slots(a), self.all_slots(b));
             let (shape, n) = {
-                let plan = self.shapes.plan_mut(plan);
+                let plan = self.shapes.whole_plan(plan);
                 (plan.shape, plan.size as usize)
             };
             let object = self.alloc_set(shape, n, origin);
-            copy_runs(self.shapes.plan_mut(plan).runs(), left, right, object.add(SLOTS));
+            copy_runs(self.shapes.whole_plan(plan).runs(), left, right, object.add(SLOTS));
             word_of(object)
         }
     }
@@ -464,18 +466,19 @@ impl Vm {
         if left | right == 0 {
             return 0;
         }
-        let last = self.shapes.plan_mut(plan).origins;
+        let last = self.shapes.last_origins(plan);
         if (last.0, last.1) == (left, right) {
             return last.2;
         }
-        let origin = self.origins.pair(left, right, self.shape_word(b));
-        self.shapes.plan_mut(plan).origins = (left, right, origin);
+        let shape = self.shape_word(b);
+        let origin = self.origins.pair(left, right, shape);
+        self.shapes.keep_origins(plan, (left, right, origin));
         origin
     }
 
     /// The number of names of a set that is not empty, or more.
     fn bound(&self, s: Word) -> u32 {
-        if self.is_overlay(s) { unsafe { *at(s).add(BOUND) } } else { self.shapes.size(self.shape_word(s)) }
+        if self.is_overlay(s) { unsafe { par::read(at(s).add(BOUND)) } } else { self.shapes.size(self.shape_word(s)) }
     }
 
     /// `a // b` for large sets.
@@ -493,13 +496,19 @@ impl Vm {
                 let merged = self.merge_layers(layers[i], layers[i + 1]);
                 layers[i] = merged;
                 layers.remove(i + 1);
-                // A side keeps a merge of its own layers, so the next `//` with it does not merge them again.
+                // A side keeps a merge of its own layers, so the next `//` with it does not merge them again. Another thread
+                // can read the layers of a side.
+                let can_keep = !par::is_on();
                 if i + 1 < from_a {
-                    self.replace_two_layers(a, i, merged);
+                    if can_keep {
+                        self.replace_two_layers(a, i, merged);
+                    }
                     from_a -= 1;
                 } else if i + from_b > layers.len() {
                     let after = layers.len() - i - 1;
-                    self.replace_two_layers(b, self.layers(&b).len() - after - 2, merged);
+                    if can_keep {
+                        self.replace_two_layers(b, self.layers(&b).len() - after - 2, merged);
+                    }
                     from_b -= 1;
                 } else {
                     // Now only this layer lies between those of `a` and those of `b`.
@@ -568,7 +577,10 @@ impl Vm {
     fn origin_over(&mut self, below: OriginId, layer: Word) -> OriginId {
         match self.origin_of(layer) {
             0 if below == 0 => 0,
-            origin => self.origins.pair(below, origin, self.shape_word(layer)),
+            origin => {
+                let shape = self.shape_word(layer);
+                self.origins.pair(below, origin, shape)
+            }
         }
     }
 
@@ -616,8 +628,8 @@ impl Vm {
         let shapes: Vec<ShapeId> = self.layers(&s).iter().map(|&layer| self.shape_word(layer)).collect();
         let shape = self.shapes.union(&shapes);
         unsafe {
-            *at(s).add(1) = shape;
-            *at(s).add(BOUND) = self.shapes.size(shape);
+            par::publish(at(s).add(1), shape);
+            par::publish(at(s).add(BOUND), self.shapes.size(shape));
         }
         shape
     }
@@ -632,7 +644,7 @@ impl Vm {
                 [only] => only,
                 _ => self.flat_set(&layers, self.origin_of(s)),
             };
-            *at(s).add(FLAT) = flat;
+            par::publish(at(s).add(FLAT), flat);
             flat
         }
     }

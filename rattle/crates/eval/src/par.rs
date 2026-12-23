@@ -1,0 +1,321 @@
+//! Several threads that evaluate on one heap: what they share, and how they read and write it.
+//!
+//! Each thread has a `Vm` of its own, with its own stacks and its own part of the heap. The tables that give numbers to names,
+//! shapes, contexts and code are shared. A writer has the lock of the table. A reader needs none: it gets the number of an
+//! entry from another thread only after that thread has written the entry.
+//!
+//! A thread claims a thunk before it runs it: the state word of a busy thunk has the number of its thread. Thread 0 is the
+//! main thread. It does what a sequential evaluation does, in the same order, and it alone writes errors to thunks and
+//! texts to the terminal. The helpers force cells that the main thread needs later. A helper that cannot go on gives its
+//! thunks back as they were.
+//!
+//! `schedule.rs` says which threads run. `team.rs` has what a `Vm` does as one of them.
+
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+
+use crate::heap::state;
+use crate::vm::Vm;
+use crate::word::*;
+
+mod schedule;
+pub use schedule::*;
+
+/// The main thread, those that run, and those that wait for a thunk of another one.
+pub const MAX_THREADS: usize = 64;
+
+/// The number of the thread in the state word of a busy thunk.
+pub const OWNER_SHIFT: u32 = 24;
+const OWNER_MASK: u32 = (MAX_THREADS as u32 - 1) << OWNER_SHIFT;
+/// In the state word of a busy thunk: another thread waits for it.
+pub const WAITED: u32 = 1 << 30;
+/// The owner takes the place of the high bits of a body number.
+pub const MAX_BODIES: u32 = 1 << (OWNER_SHIFT - 2);
+
+#[inline(always)]
+pub fn owner_of(state: u32) -> u32 {
+    (state & OWNER_MASK) >> OWNER_SHIFT
+}
+
+#[inline(always)]
+pub fn is_busy(state: u32) -> bool {
+    state & 3 == state::BUSY && state != state::FAILED
+}
+
+/// The number of arguments in the state word of an application, which can run now.
+#[inline(always)]
+pub fn argument_count(state: u32) -> u32 {
+    (state & ((1 << OWNER_SHIFT) - 1)) >> 2
+}
+
+/// The state of a busy thunk before its claim.
+pub fn unclaimed(busy: u32) -> u32 {
+    let state = busy & !(OWNER_MASK | WAITED);
+    if state & state::BUSY_APPLY == 0 {
+        state ^ (state::CODE ^ state::BUSY)
+    } else {
+        state & !state::BUSY_APPLY ^ (state::APPLY ^ state::BUSY)
+    }
+}
+
+/// A place for one writer at a time, which its users arrange.
+pub(crate) struct Global<T>(UnsafeCell<T>);
+
+unsafe impl<T> Sync for Global<T> {}
+
+impl<T> Global<T> {
+    pub const fn new(value: T) -> Global<T> {
+        Global(UnsafeCell::new(value))
+    }
+
+    #[inline(always)]
+    pub fn at(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+/// It changes only while no helper runs.
+static ON: Global<bool> = Global::new(false);
+
+/// Whether more than one thread can run now.
+#[inline(always)]
+pub fn is_on() -> bool {
+    unsafe { *ON.at() }
+}
+
+fn set_on(is_on: bool) {
+    unsafe { *ON.at() = is_on }
+}
+
+// A word that another thread can write is read one time, with one of these functions. The compiler can load a plain one again,
+// and get another value then.
+
+/// What the writer wrote before this word is visible after the read.
+///
+/// # Safety
+/// `p` is the address of an aligned word of the heap or of a table.
+#[inline(always)]
+pub unsafe fn read(p: *const u32) -> u32 {
+    unsafe { (*(p as *const AtomicU32)).load(Ordering::Acquire) }
+}
+
+/// Two words at once, the first one in the low half.
+///
+/// # Safety
+/// As for `read`, with an address that is a multiple of 8.
+#[inline(always)]
+pub unsafe fn read_both(p: *const u32) -> u64 {
+    unsafe { (*(p as *const AtomicU64)).load(Ordering::Acquire) }
+}
+
+/// Writes after all writes before it.
+///
+/// # Safety
+/// As for `read`.
+#[inline(always)]
+pub unsafe fn publish(p: *mut u32, word: u32) {
+    unsafe { (*(p as *const AtomicU32)).store(word, Ordering::Release) }
+}
+
+/// The address of a table that another thread can put there.
+///
+/// # Safety
+/// As for `read_both`.
+#[inline(always)]
+pub unsafe fn read_address<T>(p: *const *mut T) -> *mut T {
+    unsafe { (*(p as *const AtomicPtr<T>)).load(Ordering::Acquire) }
+}
+
+/// # Safety
+/// As for `read_both`.
+#[inline(always)]
+pub unsafe fn publish_address<T>(p: *mut *mut T, address: *mut T) {
+    unsafe { (*(p as *const AtomicPtr<T>)).store(address, Ordering::Release) }
+}
+
+/// # Safety
+/// As for `read_both`.
+#[inline(always)]
+pub unsafe fn publish_both(p: *mut u32, words: u64) {
+    unsafe { (*(p as *const AtomicU64)).store(words, Ordering::Release) }
+}
+
+/// Writes two words, and gives the old ones.
+///
+/// # Safety
+/// As for `read_both`.
+#[inline(always)]
+pub unsafe fn swap_both(p: *mut u32, words: u64) -> u64 {
+    unsafe { (*(p as *const AtomicU64)).swap(words, Ordering::SeqCst) }
+}
+
+/// Writes two words if the old ones are still there.
+///
+/// # Safety
+/// As for `read_both`.
+#[inline(always)]
+pub unsafe fn change_both(p: *mut u32, old: u64, new: u64) -> bool {
+    unsafe { (*(p as *const AtomicU64)).compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst).is_ok() }
+}
+
+/// Fills a slot that is a `HOLE`. The result is what the slot has then.
+///
+/// # Safety
+/// As for `read`.
+#[inline(always)]
+pub unsafe fn fill(p: *mut u32, cell: Word) -> Word {
+    if !is_on() {
+        unsafe { *p = cell };
+        return cell;
+    }
+    let slot = unsafe { &*(p as *const AtomicU32) };
+    slot.compare_exchange(HOLE, cell, Ordering::SeqCst, Ordering::SeqCst).map_or_else(|other| other, |_| cell)
+}
+
+/// Ends the work of all helpers. After this, each of them sleeps, the queue is empty, no lock is held, and no thunk belongs to
+/// a helper. The next task wakes them again. Only the main thread calls it, when it runs no thunk. This is the only way to
+/// stop the helpers.
+pub fn wait_idle(vm: &mut Vm) {
+    debug_assert!(!vm.is_helper() && !vm.records().iter().any(|record| is_thunk(record.kind)));
+    vm.par.team.wait_idle();
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static LOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread has no lock now. Nobody waits for a thunk with one. Only a debug build knows it.
+pub fn holds_no_lock() -> bool {
+    #[cfg(debug_assertions)]
+    return LOCKS.get() == 0;
+    #[cfg(not(debug_assertions))]
+    true
+}
+
+/// A table that all threads use. This is the handle of one thread.
+///
+/// `Deref` is for reads of entries that are complete. With more than one thread, `DerefMut` needs the lock.
+pub struct Shared<T> {
+    at: *mut Inner<T>,
+    /// The thread. The handle of the main thread frees the table, after the end of the helpers.
+    me: u32,
+}
+
+struct Inner<T> {
+    table: T,
+    lock: Lock,
+}
+
+// SAFETY: the rules above.
+unsafe impl<T> Send for Shared<T> {}
+
+impl<T> Shared<T> {
+    pub fn new(table: T) -> Shared<T> {
+        Shared { at: Box::into_raw(Box::new(Inner { table, lock: Lock::new() })), me: 0 }
+    }
+
+    /// The handle of a helper thread.
+    pub fn again(&self, helper: u32) -> Shared<T> {
+        Shared { at: self.at, me: helper }
+    }
+
+    /// The thread can have this lock already. Nobody evaluates anything while he has one.
+    #[inline]
+    pub fn lock(&self) -> Guard {
+        if !is_on() {
+            return Guard(None);
+        }
+        let lock = unsafe { &(*self.at).lock };
+        lock.lock(self.me);
+        Guard(Some(lock))
+    }
+
+    pub fn is_locked_here(&self) -> bool {
+        unsafe { (*self.at).lock.is_of(self.me) }
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        if self.me == 0 {
+            drop(unsafe { Box::from_raw(self.at) });
+        }
+    }
+}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        unsafe { &(*self.at).table }
+    }
+}
+
+impl<T> DerefMut for Shared<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut (*self.at).table }
+    }
+}
+
+/// A lock for some lines of code.
+#[repr(align(64))]
+struct Lock {
+    /// The number of the thread and 1, or 0.
+    owner: AtomicU32,
+    /// How often its owner has it, without the first time.
+    depth: AtomicU32,
+}
+
+/// Gives the lock back at the end of a block.
+pub struct Guard(Option<*const Lock>);
+
+impl Lock {
+    const fn new() -> Lock {
+        Lock { owner: AtomicU32::new(0), depth: AtomicU32::new(0) }
+    }
+
+    fn lock(&self, me: u32) {
+        #[cfg(debug_assertions)]
+        LOCKS.set(LOCKS.get() + 1);
+        if self.is_of(me) {
+            self.depth.store(self.depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            return;
+        }
+        let mut tries = 0;
+        while self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            while self.owner.load(Ordering::Relaxed) != 0 {
+                tries += 1;
+                if tries % 128 == 0 { std::thread::yield_now() } else { std::hint::spin_loop() }
+            }
+        }
+    }
+
+    fn is_of(&self, me: u32) -> bool {
+        self.owner.load(Ordering::Relaxed) == me + 1
+    }
+
+    fn unlock(&self) {
+        #[cfg(debug_assertions)]
+        LOCKS.set(LOCKS.get() - 1);
+        let depth = self.depth.load(Ordering::Relaxed);
+        if depth == 0 {
+            self.owner.store(0, Ordering::Release);
+        } else {
+            self.depth.store(depth - 1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Guard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(lock) = self.0 {
+            // SAFETY: the table lives longer than the lock of one thread.
+            unsafe { (*lock).unlock() }
+        }
+    }
+}

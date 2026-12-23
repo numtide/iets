@@ -41,6 +41,8 @@ pub struct Depth {
     marks: Vec<Mark>,
     /// `Machine::limit` as an index, for no nested functions.
     limit: usize,
+    /// The calls around the task of a helper thread.
+    before: usize,
     /// The answers of `calls_waiting_at`.
     waiting: HashMap<(u32, bool), usize>,
     /// The operator that is one call too many.
@@ -52,6 +54,19 @@ impl Vm {
     pub fn set_max_calls(&mut self, calls: u32) {
         self.machine.max_calls = calls as usize;
         self.set_limit(self.limit_after(0, 0));
+    }
+
+    /// The calls that Nix has around the work of this helper thread. It has no records now.
+    pub(crate) fn set_calls_before(&mut self, calls: u32) {
+        self.depth.before = calls as usize;
+        self.depth.marks.clear();
+        self.set_limit(self.limit_after(0, self.depth.before));
+    }
+
+    /// The calls that are active now.
+    pub(crate) fn active_calls(&mut self) -> u32 {
+        let height = self.records().len();
+        (self.calls_of(height) + self.native_calls() + self.calls_of_native()) as u32
     }
 
     /// The limit if the first `count` records stand for `calls`.
@@ -84,7 +99,7 @@ impl Vm {
 
     /// The calls that the first `count` records stand for. The last mark is one of them.
     fn calls_of(&mut self, count: usize) -> usize {
-        let (first, calls) = self.depth.marks.last().map_or((0, 0), |mark| (mark.place + 1, mark.calls));
+        let (first, calls) = self.depth.marks.last().map_or((0, self.depth.before), |mark| (mark.place + 1, mark.calls));
         calls + (first..count).map(|i| self.calls_at(i)).sum::<usize>()
     }
 

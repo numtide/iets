@@ -42,11 +42,11 @@ impl Vm {
         inputs: &Inputs,
         outputs: Outputs,
     ) -> Result<Word, Failed> {
-        let [mut text, mut other] = std::mem::take(&mut self.drvs.texts);
+        let [mut text, mut other] = std::mem::take(&mut self.drafts.texts);
         let made = self.write_with(draft, inputs, outputs, &mut text, &mut other);
         clear_buffer(&mut text);
         clear_buffer(&mut other);
-        self.drvs.texts = [text, other];
+        self.drafts.texts = [text, other];
         made
     }
 
@@ -102,13 +102,14 @@ impl Vm {
                 digest
             }
         };
-        self.drvs.bytes += text.len() as u64;
         let drv = self.drv_path(&draft.name, inputs, digest)?;
         let mut outputs = Vec::with_capacity(count);
         for (i, &name) in draft.outputs.iter().enumerate() {
             outputs.push((name, self.output_string(drv, name, paths.get(i).map_or(b"", |path| path))));
         }
         let made = self.result_set(drv, &outputs);
+        let _lock = self.drvs.lock();
+        self.drvs.bytes += text.len() as u64;
         self.drvs.known.insert(drv, Record { attrs: draft.attrs, modulo, outputs, inputs: inputs.context });
         Ok(made)
     }

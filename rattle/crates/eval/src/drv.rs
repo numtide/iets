@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
 use crate::builtins::messages::Level;
+use crate::par::How;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::escape::{escape_from, write_escaped};
@@ -37,10 +38,16 @@ pub struct Drvs {
     /// The attributes and the result of the first derivation with a name. A name that is new needs no `content_key`. When
     /// the name comes again, the attributes go to `made`, and they are `NONE` here.
     first: HashMap<u128, (Word, Word)>,
+    /// For `Key`.
+    seed: u64,
+}
+
+/// What each thread has of its own for this module.
+#[derive(Default)]
+pub(crate) struct Drafts {
     /// Drafts that nobody uses, for their buffers. The attributes of a derivation can make other derivations.
     spare: Vec<Draft>,
     texts: [Vec<u8>; 2],
-    seed: u64,
     long: Vec<content::Long>,
     /// How many warnings there were about options.
     warnings: u64,
@@ -123,6 +130,10 @@ enum Outputs {
 }
 
 impl Drvs {
+    pub fn new() -> Drvs {
+        Drvs { seed: std::hash::RandomState::new().build_hasher().finish() | 1, ..Drvs::default() }
+    }
+
     /// The memory for what stays of each derivation.
     pub fn table_bytes(&self) -> usize {
         self.known.bytes() + self.made.capacity() * size_of::<(u128, Word)>()
@@ -204,30 +215,30 @@ impl Vm {
         let name = name.map_err(|_| {
             self.trace_part(attrs, sym::NAME, Msg::new("while evaluating the derivation attribute 'name'"))
         })?;
-        let mut name_key = Key(self.drv_seed(), 0);
+        let mut name_key = Key(self.drvs.seed, 0);
         name_key.add(self.text_of(name));
         let content = if self.is_name_known(name_key.value()) { self.content_key(attrs) } else { None };
-        if let Some(&made) = content.and_then(|key| self.drvs.made.get(&key)) {
+        if let Some(made) = content.and_then(|key| self.made_before(key)) {
             self.tell_made(name, made);
             return Ok(made);
         }
-        let mut draft = self.drvs.spare.pop().unwrap_or_default();
+        let mut draft = self.drafts.spare.pop().unwrap_or_default();
         draft.reset();
         draft.attrs = attrs;
         draft.name.extend_from_slice(self.text_of(name));
-        let warnings = self.drvs.warnings;
+        let warnings = self.drafts.warnings;
         let result = self.read_attributes(attrs, &mut draft).and_then(|()| self.new_derivation(&mut draft));
         match result {
             Ok(made) => {
                 // A second one must give the warnings about its hash and its options again.
-                if warnings == self.drvs.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
+                if warnings == self.drafts.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
                     self.keep_made(name_key.value(), content, attrs, made);
                 }
                 self.tell_made(name, made);
             }
             Err(Failed) => self.trace_always(Msg::new("while evaluating derivation '").bytes(&draft.name).text("'")),
         }
-        self.drvs.spare.push(draft);
+        self.drafts.spare.push(draft);
         result
     }
 
@@ -238,6 +249,7 @@ impl Vm {
         }
         draft.structured = self.flag(attrs, sym::STRUCTURED_ATTRS, "`__structuredAttrs`")?;
         draft.ignore_nulls = self.flag(attrs, sym::IGNORE_NULLS, "`__ignoreNulls`")?;
+        self.offer_attributes(attrs, draft.structured);
         let out = self.syms.intern(b"out");
         draft.outputs.push(out);
         let shape = self.shape_of(attrs);
@@ -261,6 +273,10 @@ impl Vm {
         }
         draft.context = self.ctxs.union(&draft.contexts);
         Ok(())
+    }
+
+    fn offer_attributes(&mut self, attrs: Word, structured: bool) {
+        self.offer_slots(attrs, if structured { How::Json } else { How::Text });
     }
 
     fn flag(&mut self, attrs: Word, name: Sym, shown: &str) -> Result<bool, Failed> {
@@ -418,9 +434,9 @@ impl Vm {
     }
 
     fn warn_about(&mut self, draft: &Draft, key: Sym, text: &str) {
-        let at = self.attr_place(self.origin_of(draft.attrs), key);
-        let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
-        if self.can_speak() {
+        if self.may_print() {
+            let at = self.attr_place(self.origin_of(draft.attrs), key);
+            let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
             self.warn_while(doing.as_bytes(), text.as_bytes(), at);
         }
     }
@@ -469,29 +485,36 @@ impl Vm {
 
     /// Whether a derivation with this name was made before.
     fn is_name_known(&mut self, name: u128) -> bool {
-        let Some(&(attrs, made)) = self.drvs.first.get(&name) else { return false };
-        if attrs != NONE {
-            self.drvs.first.insert(name, (NONE, NONE));
-            if let Some(key) = self.content_key(attrs) {
-                self.drvs.made.insert(key, made);
-            }
+        let (attrs, made) = {
+            let _lock = self.drvs.lock();
+            let Some(first) = self.drvs.first.get_mut(&name) else { return false };
+            std::mem::replace(first, (NONE, NONE))
+        };
+        if attrs != NONE
+            && let Some(key) = self.content_key(attrs)
+        {
+            self.note_made(key, made);
         }
         true
     }
 
-    fn keep_made(&mut self, name: u128, content: Option<u128>, attrs: Word, made: Word) {
-        if content.is_none() && !self.is_name_known(name) {
-            self.drvs.first.insert(name, (attrs, made));
-        } else if let Some(key) = content.or_else(|| self.content_key(attrs)) {
-            self.drvs.made.insert(key, made);
-        }
+    fn made_before(&self, content: u128) -> Option<Word> {
+        let _lock = self.drvs.lock();
+        self.drvs.made.get(&content).copied()
     }
 
-    fn drv_seed(&mut self) -> u64 {
-        if self.drvs.seed == 0 {
-            self.drvs.seed = std::hash::RandomState::new().build_hasher().finish() | 1;
+    fn note_made(&mut self, content: u128, made: Word) {
+        let _lock = self.drvs.lock();
+        self.drvs.made.entry(content).or_insert(made);
+    }
+
+    fn keep_made(&mut self, name: u128, content: Option<u128>, attrs: Word, made: Word) {
+        if content.is_none() && !self.is_name_known(name) {
+            let _lock = self.drvs.lock();
+            self.drvs.first.entry(name).or_insert((attrs, made));
+        } else if let Some(key) = content.or_else(|| self.content_key(attrs)) {
+            self.note_made(key, made);
         }
-        self.drvs.seed
     }
 
     /// The text of a derivation that this evaluation made. It is made again, because almost nobody reads it.
@@ -522,6 +545,7 @@ impl Vm {
         }
         let made = self.write_derivation(draft, &inputs, outputs)?;
         self.check_written(draft, &inputs, made)?;
+        let _lock = self.drvs.lock();
         self.drvs.count += 1;
         Ok(made)
     }

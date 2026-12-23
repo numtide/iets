@@ -3,7 +3,8 @@
 //! The first numbers are the fixed list of Nix, in its order, because Nix compares and forces sets in the order of its
 //! symbol numbers.
 
-use crate::table::{Table, filled, give_back};
+use crate::par::{self, Shared};
+use crate::table::{Slots, Table, free_place};
 use crate::word::Sym;
 
 macro_rules! fixed_symbols {
@@ -164,57 +165,79 @@ struct Span {
 /// The number of short names that `Syms` can find without its large table. It is a power of two.
 const RECENT: usize = 4096;
 
+const SLOTS: usize = 1 << 17;
+/// A symbol has 28 bits in a word.
+const MOST: usize = 1 << 28;
+/// No text has this size.
+const NOTHING: (Short, Sym) = (Short { first: 0, last: 0, size: u32::MAX }, 0);
+
 pub struct Syms {
-    /// The last short names, by their hash.
+    /// The last short names of this thread, by their hash.
     recent: Vec<(Short, Sym)>,
+    all: Shared<Names>,
+}
+
+struct Names {
     /// `hash << 32 | symbol + 1`, or 0.
-    slots: Vec<u64>,
+    slots: Slots<u64>,
     spans: Table<Span>,
     text: Table<u8>,
 }
 
 impl Syms {
+    /// For one thread.
     pub fn new() -> Syms {
-        Syms::with_slots(1 << 17)
+        Syms::empty(SLOTS).with_fixed()
     }
 
-    /// For a part of the names.
+    /// For one thread, and for a part of the names.
     pub fn small() -> Syms {
-        Syms::with_slots(1 << 13)
+        Syms::empty(1 << 13).with_fixed()
     }
 
-    fn with_slots(slots: usize) -> Syms {
-        let mut syms = Syms::empty(slots);
-        for (number, text) in FIXED.iter().enumerate() {
-            assert_eq!(syms.intern(text.as_bytes()), number as Sym);
-        }
-        syms
+    /// For all threads of an evaluation.
+    pub(crate) fn shared() -> Syms {
+        let spans = Table::shared("symbol table", MOST, SLOTS / 2);
+        let text = Table::shared("symbol table", u32::MAX as usize, SLOTS * 8);
+        Syms::with(Names { slots: Slots::new(SLOTS, 0), spans, text }).with_fixed()
     }
 
-    /// Without the fixed list, so only `intern` gives the numbers. `slots` is a power of two.
+    /// For one thread, without the fixed list. So only `intern` gives the numbers. `slots` is a power of two.
     pub(crate) fn empty(slots: usize) -> Syms {
-        // No text has this size.
-        let unused = (Short { first: 0, last: 0, size: u32::MAX }, 0);
-        Syms {
-            recent: vec![unused; RECENT],
-            slots: filled(slots, 0),
-            spans: Table::growing(slots / 2),
-            text: Table::growing(slots * 8),
+        let (spans, text) = (Table::growing(slots / 2), Table::growing(slots * 8));
+        Syms::with(Names { slots: Slots::new(slots, 0), spans, text })
+    }
+
+    fn with(names: Names) -> Syms {
+        Syms { recent: vec![NOTHING; RECENT], all: Shared::new(names) }
+    }
+
+    fn with_fixed(mut self) -> Syms {
+        for (number, text) in FIXED.iter().enumerate() {
+            assert_eq!(self.intern(text.as_bytes()), number as Sym);
         }
+        self
+    }
+
+    /// The same symbols for a helper thread.
+    pub fn again(&self, helper: u32) -> Syms {
+        Syms { recent: vec![NOTHING; RECENT], all: self.all.again(helper) }
     }
 
     pub fn len(&self) -> usize {
-        self.spans.len() as usize
+        let _lock = self.all.lock();
+        self.all.spans.len() as usize
     }
 
     pub fn bytes(&self) -> usize {
-        self.slots.len() * size_of::<u64>() + self.spans.bytes() + self.text.bytes()
+        let _lock = self.all.lock();
+        self.all.slots.bytes() + self.all.spans.bytes() + self.all.text.bytes()
     }
 
     #[inline]
     pub fn text(&self, s: Sym) -> &[u8] {
-        let span = self.spans.get(s);
-        &self.text.all()[span.start as usize..span.end as usize]
+        let span = self.all.spans.get(s);
+        self.all.text.part(span.start, span.end - span.start)
     }
 
     /// The text for a message.
@@ -241,32 +264,31 @@ impl Syms {
 
     #[inline(never)]
     fn intern_hashed(&mut self, bytes: &[u8], hash: u32) -> Sym {
-        let mask = self.slots.len() - 1;
-        let mut at = hash as usize;
-        loop {
-            let slot = self.slots[at & mask];
-            if slot == 0 {
-                return self.add(bytes, hash, at & mask);
-            }
-            if (slot >> 32) as u32 == hash && self.text(slot as u32 - 1) == bytes {
-                return slot as u32 - 1;
-            }
-            at += 1;
+        match self.look(bytes, hash) {
+            Ok(symbol) => symbol,
+            Err(_) => self.add(bytes, hash),
         }
     }
 
     /// The number of a text that has one.
     pub fn find(&self, bytes: &[u8]) -> Option<Sym> {
         let hash = if bytes.len() > SHORT { hash(bytes) } else { Short::new(bytes).hash() };
-        let mask = self.slots.len() - 1;
+        self.look(bytes, hash).ok()
+    }
+
+    /// The number of a text, or the free place for it.
+    #[inline(always)]
+    fn look(&self, bytes: &[u8], hash: u32) -> Result<Sym, *mut u64> {
+        let slots = self.all.slots.view();
         let mut at = hash as usize;
         loop {
-            let slot = self.slots[at & mask];
+            // SAFETY: a place of the table.
+            let slot = unsafe { par::read_both(slots.place(at) as *const u32) };
             if slot == 0 {
-                return None;
+                return Err(slots.place(at));
             }
             if (slot >> 32) as u32 == hash && self.text(slot as u32 - 1) == bytes {
-                return Some(slot as u32 - 1);
+                return Ok(slot as u32 - 1);
             }
             at += 1;
         }
@@ -274,34 +296,40 @@ impl Syms {
 
     #[cold]
     #[inline(never)]
-    fn add(&mut self, bytes: &[u8], hash: u32, slot: usize) -> Sym {
+    fn add(&mut self, bytes: &[u8], hash: u32) -> Sym {
+        let _lock = self.all.lock();
+        // Another thread can have added it before the lock.
+        match self.look(bytes, hash) {
+            Ok(symbol) => symbol,
+            Err(place) => self.all.add(bytes, hash, place),
+        }
+    }
+}
+
+impl Names {
+    fn add(&mut self, bytes: &[u8], hash: u32, place: *mut u64) -> Sym {
         let symbol = self.spans.len();
-        if symbol >> 28 != 0 || self.text.all().len() + bytes.len() > u32::MAX as usize {
+        if symbol as usize == MOST || self.text.len() as usize + bytes.len() > u32::MAX as usize {
             crate::sys::exit_full("symbol table");
         }
         let start = self.text.extend(bytes);
         self.spans.push(Span { start, end: self.text.len() });
-        self.slots[slot] = (hash as u64) << 32 | (symbol + 1) as u64;
-        if self.len() * 4 > self.slots.len() * 3 {
-            self.grow();
+        // SAFETY: a free place. A reader that sees the symbol finds its text.
+        unsafe { par::publish_both(place as *mut u32, (hash as u64) << 32 | (symbol + 1) as u64) };
+        if self.spans.len() as usize * 4 > self.slots.len() * 3 {
+            self.slots.grow(0, |old, new| {
+                for at in 0..=old.mask {
+                    // SAFETY: places of both tables.
+                    unsafe {
+                        let slot = *old.place(at);
+                        if slot != 0 {
+                            *free_place(new, (slot >> 32) as u32) = slot;
+                        }
+                    }
+                }
+            });
         }
         symbol
-    }
-
-    fn grow(&mut self) {
-        let doubled = filled(self.slots.len() * 2, 0);
-        let old = std::mem::replace(&mut self.slots, doubled);
-        let mask = self.slots.len() - 1;
-        for &slot in &old {
-            if slot != 0 {
-                let mut at = (slot >> 32) as usize;
-                while self.slots[at & mask] != 0 {
-                    at += 1;
-                }
-                self.slots[at & mask] = slot;
-            }
-        }
-        give_back(old);
     }
 }
 

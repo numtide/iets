@@ -8,14 +8,15 @@ use crate::check::{CheckMode, Checks};
 use crate::code::Code;
 use crate::ctx::Ctxs;
 use crate::depth::Depth;
-use crate::drv::Drvs;
+use crate::drv::{Drafts, Drvs};
 use crate::error::Errors;
 use crate::files::Files;
 use crate::flake::Flakes;
-use crate::r#gen::GenState;
+use crate::r#gen::{GenState, Parser};
 use crate::heap::Heap;
 use crate::ops::OpsState;
 use crate::origin::Origins;
+use crate::par::{Settings, Shared};
 use crate::print::PrintState;
 use crate::rank::Ranks;
 use crate::regex::Regexes;
@@ -24,6 +25,8 @@ use crate::set::SetState;
 use crate::shape::Shapes;
 use crate::slow::SlowState;
 use crate::sym::Syms;
+use crate::sys::{Stacks, Texts};
+use crate::team::Par;
 
 /// What to do with a literal that a lint finds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -65,6 +68,8 @@ pub struct Options {
     /// When the heap has more bytes than this, copies of the process evaluate the rest of a JSON result. The heap of each
     /// copy can grow by as much.
     pub heap_step: usize,
+    /// How many threads evaluate.
+    pub threads: Settings,
 }
 
 impl Default for Options {
@@ -87,30 +92,39 @@ impl Default for Options {
             store_dir: b"/nix/store".to_vec(),
             system: b"x86_64-linux".to_vec(),
             heap_step: 512 << 20,
+            threads: Settings::with_threads(1),
         }
     }
 }
 
+/// Each thread has one. A field that is `Shared`, or that has `Shared` in it, is a handle for something that all of them use.
 pub struct Vm {
+    /// The first field, so the helper threads end before the main thread drops what they use.
+    pub par: Par,
     pub options: Options,
     pub heap: Heap,
     pub syms: Syms,
     pub shapes: Shapes,
     pub sets: SetState,
     pub origins: Origins,
-    pub code: Code,
-    pub generator: GenState,
+    pub code: Shared<Code>,
+    /// The lock of `code` is for this, too.
+    pub generator: Shared<GenState>,
+    pub(crate) parser: Parser,
     pub(crate) machine: Machine,
     pub(crate) slow: SlowState,
     pub ops: OpsState,
     pub error: Errors,
     pub ctxs: Ctxs,
-    pub files: Files,
-    pub checks: Checks,
+    pub files: Shared<Files>,
+    /// Where this thread puts the texts of its files, if there are several threads.
+    pub(crate) texts: Option<Texts>,
+    pub checks: Shared<Checks>,
     pub(crate) ranks: Ranks,
-    pub(crate) aliases: Aliases,
+    pub(crate) aliases: Shared<Aliases>,
     pub(crate) depth: Depth,
-    pub drvs: Drvs,
+    pub drvs: Shared<Drvs>,
+    pub(crate) drafts: Drafts,
     pub flakes: Flakes,
     pub regexes: Regexes,
     pub printer: PrintState,
@@ -139,35 +153,74 @@ impl Vm {
     /// The evaluator uses native recursion for some things. Call it on a thread with a large stack; see
     /// `native::stack::with_stack`.
     pub fn new(options: Options) -> std::io::Result<Vm> {
+        let par = Par::new(options.threads);
         // Its region holds the code and the operand stack, too.
         let heap = Heap::new()?;
         let code = Code::new();
         let mut vm = Vm {
+            par,
             options,
-            syms: Syms::new(),
+            syms: Syms::shared(),
             shapes: Shapes::new(),
             sets: SetState::new(),
             origins: Origins::default(),
-            generator: GenState::new(&code),
-            code,
-            machine: Machine::new(&heap),
+            generator: Shared::new(GenState::new(&code)),
+            parser: Parser::default(),
+            code: Shared::new(code),
+            machine: Machine::new(heap.stacks()),
             heap,
             slow: SlowState::new(),
             ops: OpsState::default(),
             error: Errors::new(),
             ctxs: Ctxs::new(),
-            files: Files::new()?,
-            checks: Checks::default(),
+            files: Shared::new(Files::new()?),
+            texts: if crate::par::is_on() { Some(Texts::new()?) } else { None },
+            checks: Shared::new(Checks::default()),
             ranks: Ranks::new(),
-            aliases: Aliases::default(),
+            aliases: Shared::new(Aliases::default()),
             depth: Depth::default(),
-            drvs: Drvs::default(),
+            drvs: Shared::new(Drvs::new()),
+            drafts: Drafts::default(),
             flakes: Flakes::default(),
             regexes: Regexes::default(),
             printer: PrintState::default(),
         };
         vm.set_max_calls(vm.options.max_call_depth);
         vm.define_builtins();
+        Ok(vm)
+    }
+
+    /// The evaluator of a helper thread, on the heap and the tables of this one.
+    pub(crate) fn for_helper(&self, helper: u32) -> std::io::Result<Vm> {
+        let mut vm = Vm {
+            par: self.par.again(helper),
+            options: self.options.clone(),
+            heap: self.heap.again(),
+            syms: self.syms.again(helper),
+            shapes: self.shapes.again(helper),
+            sets: SetState::new(),
+            origins: self.origins.again(helper),
+            code: self.code.again(helper),
+            generator: self.generator.again(helper),
+            parser: Parser::default(),
+            machine: Machine::new(Stacks::of_helper(helper)?),
+            slow: SlowState::new(),
+            ops: OpsState::default(),
+            error: Errors::new(),
+            ctxs: self.ctxs.again(helper),
+            files: self.files.again(helper),
+            texts: Some(Texts::new()?),
+            checks: self.checks.again(helper),
+            ranks: Ranks::new(),
+            aliases: self.aliases.again(helper),
+            depth: Depth::default(),
+            drvs: self.drvs.again(helper),
+            drafts: Drafts::default(),
+            flakes: Flakes::default(),
+            regexes: Regexes::default(),
+            printer: PrintState::default(),
+        };
+        vm.set_max_calls(vm.options.max_call_depth);
         Ok(vm)
     }
 }

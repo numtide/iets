@@ -5,6 +5,7 @@
 //! somebody reads the error.
 
 use crate::builtins::BUILTINS;
+use crate::par;
 use crate::pos::Pos;
 use crate::print::write_path;
 use crate::vm::Vm;
@@ -31,6 +32,8 @@ pub enum Class {
     Library,
     /// A part of this evaluator that does not exist yet.
     Unsupported,
+    /// One of several threads gives up. See `team.rs`.
+    Stopped,
 }
 
 impl Class {
@@ -440,6 +443,9 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_at(&mut self, msg: impl Into<Msg>, at: Place) {
+        if par::is_on() {
+            return;
+        }
         self.error.add_trace(Trace { msg: msg.into(), at, always: false });
     }
 

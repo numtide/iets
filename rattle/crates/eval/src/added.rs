@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ctx::{Elem, tag};
 use crate::daemon::Daemon;
@@ -19,7 +19,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 /// The files of a tree that a filter kept, as paths that start with the slash of its root.
-pub(crate) type Kept = Option<Rc<HashSet<Vec<u8>>>>;
+pub(crate) type Kept = Option<Arc<HashSet<Vec<u8>>>>;
 
 enum Object {
     Text {
@@ -39,6 +39,7 @@ enum Object {
     },
 }
 
+/// The lock of `Files` is for this, too.
 pub struct Added {
     /// By their store paths.
     objects: HashMap<Vec<u8>, Object>,
@@ -51,7 +52,6 @@ pub struct Added {
     daemon: Option<Daemon>,
     /// Folders without the links in them.
     folders: HashMap<Vec<u8>, Vec<u8>>,
-    buffer: Vec<u8>,
 }
 
 /// Where the bytes of a file are.
@@ -95,7 +95,6 @@ impl Added {
             stored: HashMap::new(),
             daemon: None,
             folders: HashMap::new(),
-            buffer: Vec::new(),
         }
     }
 
@@ -132,6 +131,11 @@ impl Added {
 }
 
 impl Vm {
+    fn locate<'p>(&self, path: &'p [u8]) -> Located<'p> {
+        let _lock = self.files.lock();
+        self.files.added.locate(&self.options.store_dir, path)
+    }
+
     /// Where a file is, if the evaluation may read it. `follow` says whether the last part can be a link to follow.
     pub fn access<'p>(&mut self, path: &'p [u8], follow: bool) -> Result<Located<'p>, Failed> {
         if let Some(file) = internal::find(path) {
@@ -144,11 +148,11 @@ impl Vm {
             self.add_made_derivation(path)?;
         }
         if !self.options.pure {
-            return Ok(self.files.added.locate(&self.options.store_dir, path));
+            return Ok(self.locate(path));
         }
         let path = self.resolved(path, follow)?;
         self.check_allowed(&path)?;
-        Ok(match self.files.added.locate(&self.options.store_dir, &path) {
+        Ok(match self.locate(&path) {
             Located::Disk(path) => Located::Disk(path.into_owned().into()),
             Located::Text(text) => Located::Text(text),
             Located::Names(names) => Located::Names(names),
@@ -166,6 +170,7 @@ impl Vm {
         let references = self.references_of(drv)?.into_iter().map(|item| Elem { item, tag: tag::PATH }).collect();
         let object = Object::Text { text: text.leak(), references: self.ctxs.from_elems(references) };
         // Pure evaluation can import it, but not read it.
+        let _lock = self.files.lock();
         self.files.added.objects.insert(path.to_vec(), object);
         Ok(())
     }
@@ -175,6 +180,7 @@ impl Vm {
             return true;
         }
         let store = &self.options.store_dir[..];
+        let _lock = self.files.lock();
         match spath::split(store, path) {
             Some((object, _)) => self.files.added.allowed.contains(object),
             // The folders above an allowed path are allowed.
@@ -195,6 +201,7 @@ impl Vm {
     /// Lets pure evaluation read a store object.
     pub fn allow(&mut self, path: &[u8]) {
         if self.options.pure {
+            let _lock = self.files.lock();
             self.files.added.allowed.insert(path.to_vec());
         }
     }
@@ -214,11 +221,16 @@ impl Vm {
         if folder == b"/" {
             return Ok(folder.to_vec());
         }
-        if let Some(found) = self.files.added.folders.get(folder) {
-            return Ok(found.clone());
+        let known = {
+            let _lock = self.files.lock();
+            self.files.added.folders.get(folder).cloned()
+        };
+        if let Some(found) = known {
+            return Ok(found);
         }
         let above = self.resolved_folder(parent(folder), whole)?;
         let found = self.walk(above, base_name(folder), true, whole)?;
+        let _lock = self.files.lock();
         self.files.added.folders.insert(folder.to_vec(), found.clone());
         Ok(found)
     }
@@ -248,7 +260,7 @@ impl Vm {
     /// The text of a link, or `None` if the file is no link. The folders of `path` have no links.
     fn link_target(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>, Failed> {
         self.check_allowed(path)?;
-        let Located::Disk(real) = self.files.added.locate(&self.options.store_dir, path) else { return Ok(None) };
+        let Located::Disk(real) = self.locate(path) else { return Ok(None) };
         match sys::lstat(&real) {
             Ok(FileKind::Link) => {}
             Ok(_) => return Ok(None),
@@ -321,11 +333,16 @@ impl Vm {
             Ok(files) => files,
             Err(error) => return Err(self.fail_read("opening directory", path, error)),
         };
-        let (kept, rest) = self.files.added.kept_below(&self.options.store_dir, path);
+        let (kept, rest) = self.kept_below(path);
         if kept.is_some() {
             files.retain(|(name, _)| is_kept(&kept, &[&rest[..], b"/", name].concat()));
         }
         Ok(files)
+    }
+
+    fn kept_below(&self, path: &[u8]) -> (Kept, Vec<u8>) {
+        let _lock = self.files.lock();
+        self.files.added.kept_below(&self.options.store_dir, path)
     }
 
     #[cold]
@@ -363,6 +380,7 @@ impl Vm {
 
     /// Whether this evaluation made the store object.
     pub fn is_added(&self, path: Sym) -> bool {
+        let _lock = self.files.lock();
         self.files.added.objects.contains_key(self.syms.text(path))
     }
 
@@ -419,8 +437,8 @@ impl Vm {
     }
 
     fn hash_tree(&mut self, path: &[u8], source: &[u8], filter: Word) -> Result<(Digest, Kept), Failed> {
-        let mut buffer = std::mem::take(&mut self.files.added.buffer);
-        let (hidden, rest) = self.files.added.kept_below(&self.options.store_dir, path);
+        let mut buffer = std::mem::take(&mut self.ops.buffer);
+        let (hidden, rest) = self.kept_below(path);
         let mut kept = HashSet::new();
         let is_filtered = filter != NONE || hidden.is_some();
         let mut keep = |file: &[u8], kind: FileKind| {
@@ -435,9 +453,9 @@ impl Vm {
             Ok(keeps)
         };
         let tree = nar_hash(Algo::Sha256, source, &mut buffer, &mut keep);
-        self.files.added.buffer = buffer;
+        self.ops.buffer = buffer;
         match tree {
-            Ok(tree) => Ok((tree.digest, is_filtered.then(|| Rc::new(kept)))),
+            Ok(tree) => Ok((tree.digest, is_filtered.then(|| Arc::new(kept)))),
             Err(NarError::Failed) => Err(Failed),
             Err(error) => Err(self.fail_nar(error)),
         }
@@ -471,6 +489,7 @@ impl Vm {
 
     fn keep_object(&mut self, path: &[u8], object: Object) {
         self.allow(path);
+        let _lock = self.files.lock();
         // Nix writes nothing then, so nobody can read the object.
         if self.options.read_only && !self.files.added.mounts.contains(path) {
             return;
@@ -480,12 +499,14 @@ impl Vm {
 
     /// Says that a store path has the files of a folder, or those of them that are `kept`.
     pub(crate) fn mount(&mut self, path: &[u8], source: Vec<u8>, kept: Kept) {
+        let _lock = self.files.lock();
         self.files.added.mounts.insert(path.to_vec());
         self.keep_object(path, Object::Tree { source, kept, references: 0 });
     }
 
     pub(crate) fn is_mounted(&self, path: &[u8]) -> bool {
         let object = spath::split(&self.options.store_dir, path).map_or(path, |parts| parts.0);
+        let _lock = self.files.lock();
         self.files.added.mounts.contains(object)
     }
 
@@ -507,6 +528,7 @@ impl Vm {
     /// `builtins.toFile`
     pub fn add_text(&mut self, name: &[u8], text: &[u8], references: CtxId) -> Result<Sym, Failed> {
         let path = self.fixed_path(name, Method::Text, &hash(Algo::Sha256, text), references)?;
+        let _lock = self.files.lock();
         if !self.files.added.objects.contains_key(&path) {
             let text = self.files.keep_text(text);
             self.keep_object(&path, Object::Text { text, references });
@@ -530,6 +552,8 @@ impl Vm {
 
     /// The references as a context, or `None` if there is no such object.
     pub fn references_if_valid(&mut self, path: &[u8]) -> Result<Option<CtxId>, Failed> {
+        // It holds the lock while the daemon works, because there is one connection.
+        let _lock = self.files.lock();
         if let Some(
             Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. },
         ) = self.files.added.objects.get(path)
@@ -599,7 +623,7 @@ impl Vm {
             return Err(self.failed(Class::Eval, msg));
         }
         self.warn(&format!("built '{shown}' during evaluation due to an import from derivation"));
-        Ok(())
+        self.go_on()
     }
 
     /// Nix builds the output here. This evaluator can only use what is there already.

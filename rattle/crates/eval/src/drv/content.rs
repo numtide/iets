@@ -42,9 +42,10 @@ impl Vm {
     /// It forces the same cells as `read_attributes`, in the same order and at the same depth. `None` means that
     /// `read_attributes` must do the work: there is an error, a warning, or a function to call.
     pub(super) fn content_key(&mut self, attrs: Word) -> Option<u128> {
-        let mut key = Key(self.drv_seed(), 0);
+        let mut key = Key(self.drvs.seed, 0);
         let structured = self.quick_flag(attrs, sym::STRUCTURED_ATTRS)?;
         let ignore_nulls = self.quick_flag(attrs, sym::IGNORE_NULLS)?;
+        self.offer_attributes(attrs, structured);
         key.add_number(structured as u64, ignore_nulls as u64);
         let shape = self.shape_of(attrs);
         for k in 0..self.set_size(attrs) {
@@ -264,16 +265,16 @@ impl Vm {
             key.add_number(mark::STRING, context as u64);
             return add_text(text, key);
         }
-        if self.drvs.long.is_empty() {
-            self.drvs.long.resize(SLOTS, Long::default());
+        if self.drafts.long.is_empty() {
+            self.drafts.long.resize(SLOTS, Long::default());
         }
         let slot = string as usize % SLOTS;
-        if self.drvs.long[slot].word != string {
+        if self.drafts.long[slot].word != string {
             let mut hash = Key(self.drvs.seed, FOLD_2);
             add_text(text, &mut hash)?;
-            self.drvs.long[slot] = Long { word: string, hash: (hash.0, hash.1) };
+            self.drafts.long[slot] = Long { word: string, hash: (hash.0, hash.1) };
         }
-        let hash = self.drvs.long[slot].hash;
+        let hash = self.drafts.long[slot].hash;
         key.add_number(mark::LONG, context as u64);
         key.add_number(hash.0, hash.1);
         Some(())

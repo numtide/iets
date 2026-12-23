@@ -11,7 +11,7 @@ use crate::word::*;
 pub(crate) const NAMED_LATER: Sym = NONE - 1;
 
 impl Code {
-    /// The name of a function, as errors show it. `x: { a }: b` has two functions with one name.
+    /// The name of a function after a sequential evaluation. See `Vm::function_name`.
     pub fn name_of(&self, body: BodyId) -> Option<Sym> {
         let name = self.first_name_of(body)?;
         if name == NAMED_LATER { self.later_names.get(self.value_of_name(body) as u64) } else { Some(name) }
@@ -33,10 +33,23 @@ impl Code {
 }
 
 impl Vm {
+    /// The name of a function, as errors show it. `x: { a }: b` has two functions with one name.
+    pub fn function_name(&mut self, body: BodyId) -> Option<Sym> {
+        let _lock = self.code.lock();
+        if self.code.first_name_of(body)? == NAMED_LATER && !self.knows_order() {
+            let _ = self.need_order();
+            return None;
+        }
+        self.code.name_of(body)
+    }
+
     /// `cell` is the new value of `name`.
     #[cold]
     #[inline(never)]
     pub(crate) fn name_dynamic_function(&mut self, cell: Word, name: Sym) {
+        if !self.knows_order() {
+            return;
+        }
         if let Some(body) = self.heap.waiting_body(cell) {
             self.code.later_names.set(body as u64, name);
         }

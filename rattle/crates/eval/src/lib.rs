@@ -42,8 +42,10 @@ mod lanes_scan;
 mod lanes_scan;
 pub mod lex;
 pub mod nar;
+mod offer;
 pub mod ops;
 pub mod origin;
+pub mod par;
 pub mod parse;
 pub mod passed;
 pub mod pos;
@@ -67,6 +69,7 @@ pub mod strings;
 pub mod sym;
 pub mod sys;
 pub mod table;
+pub mod team;
 #[cfg(test)]
 mod testing;
 pub mod toml;

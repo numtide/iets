@@ -322,7 +322,7 @@ impl Show {
             return self.text(&format!("«{start}primop {}»", vm.builtin_name(inner)));
         };
         self.text("«lambda");
-        if let Some(name) = vm.code.name_of(body) {
+        if let Some(name) = vm.function_name(body) {
             self.text(" ");
             write_name(vm.syms.text(name), &mut self.out);
         }

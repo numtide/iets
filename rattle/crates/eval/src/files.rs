@@ -15,7 +15,8 @@ use crate::pos::Pos;
 use crate::print::write_path;
 use crate::spath::{self, Method};
 use crate::sym;
-use crate::sys::{self, FileKind, FileMap, Texts};
+use crate::sys::{self, FileKind, FileMap, SourceText, Texts};
+use crate::table::Table;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -32,6 +33,8 @@ pub struct File {
     pub whole: &'static [u8],
     /// A hash of the path and the size of a file in the store, or 0. No such file changes.
     pub stored: u64,
+    /// See `FileMap::let_go`.
+    pub(crate) map: Option<FileMap>,
 }
 
 /// The limit of Nix for a chain of links.
@@ -40,10 +43,12 @@ const MAX_LINKS: usize = 1024;
 /// What a function did when the system gave an error. Nix writes the path in double quotes here.
 pub(crate) const STATUS: &str = "getting status of";
 
-/// The fields of `Vm` for this module.
+/// The fields of `Vm` for this module. Each function that reads one of the maps has the lock.
 pub struct Files {
     texts: Texts,
-    files: Vec<File>,
+    files: Table<File>,
+    /// The files that a thread compiles now.
+    importing: Vec<Vec<u8>>,
     /// The result cell for each path that was imported, before and after the links are resolved.
     imported: HashMap<Vec<u8>, Word>,
     /// The results of the search, by the path that was tried.
@@ -63,7 +68,8 @@ impl Files {
     pub fn new() -> IoResult<Files> {
         Ok(Files {
             texts: Texts::new()?,
-            files: Vec::new(),
+            files: Table::shared("table of files", 1 << 22, 0),
+            importing: Vec::new(),
             imported: HashMap::new(),
             searched: HashMap::new(),
             entries: HashMap::new(),
@@ -86,13 +92,8 @@ impl Files {
         self.file(f).text
     }
 
-    /// See `FileMap::let_go`.
-    pub(crate) fn map_of(&self, f: FileId) -> Option<FileMap> {
-        self.texts.map_of(self.text(f))
-    }
-
     pub fn len(&self) -> usize {
-        self.files.len()
+        self.files.len() as usize
     }
 
     pub(crate) fn keep_text(&mut self, text: &[u8]) -> &'static [u8] {
@@ -102,10 +103,10 @@ impl Files {
     /// A text that is not in a file. `dir` is the folder for its relative paths.
     pub(crate) fn add_text(&mut self, name: &[u8], dir: &[u8], text: &[u8]) -> FileId {
         let text = self.texts.keep(text);
-        self.add(name, dir, text)
+        self.add(name, dir, SourceText::kept(text), 0)
     }
 
-    pub(crate) fn add(&mut self, path: &[u8], dir: &[u8], text: &'static [u8]) -> FileId {
+    fn add(&mut self, path: &[u8], dir: &[u8], SourceText { text, map, .. }: SourceText, stored: u64) -> FileId {
         let dir = self.texts.keep(dir);
         let (path, shown) = match internal::find(path) {
             Some(file) => (file.inner, file.shown),
@@ -114,17 +115,12 @@ impl Files {
                 (path, path)
             }
         };
-        self.push(File { path, shown, dir, text, whole: text, stored: 0 })
+        self.files.push(File { path, shown, dir, text, whole: text, stored, map })
     }
 
     /// The first part of another file as a file. Its positions are positions of that file.
     pub(crate) fn add_start(&mut self, of: File, text: &'static [u8]) -> FileId {
-        self.push(File { text, ..of })
-    }
-
-    fn push(&mut self, file: File) -> FileId {
-        self.files.push(file);
-        self.files.len() as FileId - 1
+        self.files.push(File { text, ..of })
     }
 }
 
@@ -148,27 +144,57 @@ pub fn joined(dir: &[u8], name: &[u8]) -> Vec<u8> {
 impl Vm {
     /// The result cell of a file. It is the same one for each import of the file.
     pub fn import(&mut self, path: &[u8]) -> Word {
-        if let Some(&cell) = self.files.imported.get(path) {
-            return cell;
+        match self.imported(path) {
+            Some(cell) => cell,
+            None => self.import_new(path).unwrap_or(ERR),
         }
-        self.import_new(path).unwrap_or(ERR)
+    }
+
+    fn imported(&self, path: &[u8]) -> Option<Word> {
+        let _lock = self.files.lock();
+        self.files.imported.get(path).copied()
     }
 
     #[inline(never)]
     fn import_new(&mut self, path: &[u8]) -> Result<Word, Failed> {
         let file = self.resolve_import(path)?;
-        let cell = match self.files.imported.get(&file) {
-            Some(&cell) => cell,
+        let cell = match self.start_import(&file) {
+            Some(cell) => cell,
             None => {
-                self.tell_file(&file);
-                let f = self.read_source(&file)?;
-                let cell = self.compiled(f, &[])?;
+                let cell = self.import_file(&file);
+                let _lock = self.files.lock();
+                self.files.importing.retain(|other| *other != file);
+                let cell = cell?;
                 self.files.imported.insert(file, cell);
                 cell
             }
         };
+        let _lock = self.files.lock();
         self.files.imported.insert(path.to_vec(), cell);
         Ok(cell)
+    }
+
+    /// The result cell of a file, or `None` if this thread has to make it. Another thread can be about to make it.
+    fn start_import(&mut self, file: &[u8]) -> Option<Word> {
+        loop {
+            {
+                let _lock = self.files.lock();
+                if let Some(&cell) = self.files.imported.get(file) {
+                    return Some(cell);
+                }
+                if !self.files.importing.iter().any(|other| other == file) {
+                    self.files.importing.push(file.to_vec());
+                    return None;
+                }
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn import_file(&mut self, file: &[u8]) -> Result<Word, Failed> {
+        self.tell_file(file)?;
+        let f = self.read_source(file)?;
+        self.compiled(f, &[])
     }
 
     /// The first file of an evaluation. As in Nix, an `import` of the same file evaluates it again.
@@ -180,8 +206,9 @@ impl Vm {
 
     /// The path of the file whose value is `cell`, if `import` made it. `pc` is the address of its code.
     pub(crate) fn file_of(&self, cell: Word, pc: u32) -> Option<&'static [u8]> {
-        let unit = &self.code.units[self.code.unit_of(pc)? as usize];
+        let unit = &self.code.units[self.unit_of(pc)? as usize];
         let file = self.files.file(unit.file);
+        let _lock = self.files.lock();
         (self.files.imported.get(file.path) == Some(&cell)).then_some(file.shown)
     }
 
@@ -190,13 +217,13 @@ impl Vm {
         let shape = self.shape_of(scope);
         let names = self.shapes.names(shape).to_vec();
         let extra: Vec<(Sym, Word)> = names.into_iter().zip(self.slots(scope).iter().copied()).collect();
-        self.tell_file(path);
+        self.tell_file(path)?;
         let file = self.resolve_import(path)?;
         let f = self.read_source(&file)?;
         self.compiled(f, &extra)
     }
 
-    fn tell_file(&mut self, path: &[u8]) {
+    fn tell_file(&mut self, path: &[u8]) -> Result<(), Failed> {
         self.tell(Level::Talkative, |_| {
             let mut text = b"evaluating file '".to_vec();
             match internal::find(path) {
@@ -206,6 +233,7 @@ impl Vm {
             text.push(b'\'');
             text
         });
+        self.go_on()
     }
 
     /// The cell of an expression that is not in a file. `dir` is the folder for its relative paths.
@@ -215,8 +243,10 @@ impl Vm {
 
     /// As `eval_text`. `path` is what positions show.
     pub fn eval_named(&mut self, path: &[u8], text: &[u8], dir: &[u8]) -> Word {
-        let text = self.files.texts.keep(text);
-        let f = self.files.add(path, dir, text);
+        let f = {
+            let _lock = self.files.lock();
+            self.files.add_text(path, dir, text)
+        };
         self.compiled(f, &[]).unwrap_or(ERR)
     }
 
@@ -270,9 +300,12 @@ impl Vm {
         let (text, stored) = match self.access(path, true)? {
             Located::Disk(real) => {
                 let stays = spath::split(&self.options.store_dir, &real).is_some();
-                match self.files.texts.read(&real, stays) {
-                    Ok((text, true)) if stays => (text, hashed(text.len() as u64, &real)),
-                    Ok((text, _)) => (text, 0),
+                match self.read_text(&real, stays) {
+                    Ok(read) if stays && read.is_stored => {
+                        let stored = hashed(read.text.len() as u64, &real);
+                        (read, stored)
+                    }
+                    Ok(read) => (read, 0),
                     Err(error) => {
                         // An import has no trace for an error in the links.
                         self.resolved(path, true)?;
@@ -280,12 +313,19 @@ impl Vm {
                     }
                 }
             }
-            Located::Text(text) => (text, 0),
+            Located::Text(text) => (SourceText::kept(text), 0),
             Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
         };
-        let file = self.files.add(path, parent(path), text);
-        self.files.files[file as usize].stored = stored;
-        Ok(file)
+        let _lock = self.files.lock();
+        Ok(self.files.add(path, parent(path), text, stored))
+    }
+
+    /// Each thread has an area of its own for the texts, so the others do not wait for the disk.
+    fn read_text(&mut self, path: &[u8], stays: bool) -> IoResult<SourceText> {
+        match &mut self.texts {
+            Some(texts) => texts.read(path, stays),
+            None => self.files.texts.read(path, stays),
+        }
     }
 
     #[cold]
@@ -357,17 +397,26 @@ impl Vm {
             return Ok(None);
         }
         let path = joined(&absolute(entry), rest);
-        if let Some(found) = self.files.searched.get(&path) {
-            return Ok(found.clone());
+        let known = {
+            let _lock = self.files.lock();
+            self.files.searched.get(&path).cloned()
+        };
+        if let Some(found) = known {
+            return Ok(found);
         }
         let real = self.resolved(&path, true)?;
         let found = self.file_kind(&real, false)?.map(|_| real);
+        let _lock = self.files.lock();
         self.files.searched.insert(path, found.clone());
         Ok(found)
     }
 
     fn entry_exists(&mut self, entry: &[u8]) -> Result<bool, Failed> {
-        if let Some(&exists) = self.files.entries.get(entry) {
+        let known = {
+            let _lock = self.files.lock();
+            self.files.entries.get(entry).copied()
+        };
+        if let Some(exists) = known {
             return Ok(exists);
         }
         let shown = String::from_utf8_lossy(entry);
@@ -379,13 +428,19 @@ impl Vm {
         if !exists {
             self.warn(&format!("Nix search path entry '{shown}' does not exist, ignoring"));
         }
+        self.go_on()?;
+        let _lock = self.files.lock();
         self.files.entries.insert(entry.to_vec(), exists);
         Ok(exists)
     }
 
     /// The store path of a copy, and its context.
     pub fn copy_to_store(&mut self, path: &[u8]) -> Result<(Sym, CtxId), Failed> {
-        if let Some(&copied) = self.files.copied.get(path) {
+        let known = {
+            let _lock = self.files.lock();
+            self.files.copied.get(path).copied()
+        };
+        if let Some(copied) = known {
             return Ok(copied);
         }
         if path.ends_with(b".drv") {
@@ -394,6 +449,7 @@ impl Vm {
         let name = store_name(path);
         let item = self.add_tree(path, Adding { name, method: Method::Nar, filter: NONE, references: 0 })?;
         let context = self.ctxs.one(Elem { item, tag: tag::PATH });
+        let _lock = self.files.lock();
         self.files.copied.insert(path.to_vec(), (item, context));
         Ok((item, context))
     }

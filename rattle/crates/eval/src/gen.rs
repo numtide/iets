@@ -13,6 +13,7 @@ use crate::error::Msg;
 use crate::heap::{Heap, header};
 use crate::lex::{Lexer, class, is_class};
 use crate::origin::Origins;
+use crate::par;
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
 use crate::shape::Shapes;
@@ -57,7 +58,6 @@ pub struct GenState {
     names: Table<u64>,
     /// The index in `Code::consts` of a word.
     consts: NumberMap,
-    tree: Option<Box<Tree>>,
     words: Vec<u32>,
     /// `names` has the names of this scope now.
     scope: u32,
@@ -68,8 +68,19 @@ pub struct GenState {
     sources: Vec<SourceAt>,
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
-    /// The positions of the unit that somebody asked for last.
-    pub(crate) known_units: Vec<UnitSource>,
+}
+
+/// What each thread has of its own for this module.
+pub(crate) struct Parser {
+    tree: Option<Box<Tree>>,
+    /// The positions of the units that somebody asked for last.
+    pub known_units: Vec<UnitSource>,
+}
+
+impl Default for Parser {
+    fn default() -> Parser {
+        Parser { tree: Some(Box::new(Tree::new())), known_units: Vec::new() }
+    }
 }
 
 impl GenState {
@@ -77,14 +88,12 @@ impl GenState {
         GenState {
             names: Table::growing(1 << 14),
             consts: NumberMap::new(1 << 14),
-            tree: Some(Box::new(Tree::new())),
             words: Vec::new(),
             scope: 0,
             outer: Vec::new(),
             withs: Vec::new(),
             sources: Vec::new(),
             first: code.ends(),
-            known_units: Vec::new(),
         }
     }
 
@@ -179,7 +188,7 @@ struct Gen<'v> {
 impl Vm {
     /// `extra` has the names of `scopedImport`.
     pub fn compile_file(&mut self, f: FileId, extra: &[(Sym, Word)]) -> std::result::Result<BodyId, SyntaxError> {
-        let leaves_out = self.options.late && !self.checks.is_exact(f);
+        let leaves_out = self.options.late && !self.is_exact(f);
         let scope = self.scope_of_names(extra);
         self.compile_unit(f, NONE, scope, leaves_out)
     }
@@ -199,20 +208,47 @@ impl Vm {
         scope: u32,
         leaves_out: bool,
     ) -> std::result::Result<u32, SyntaxError> {
-        let first = self.code.ends();
-        let Ends { pc, body, lit, .. } = first;
-        let unit = Unit { pc, body, lit, file, late, scope, leaves_out, calls_for_names: false };
-        self.code.units.push(unit);
-        let made = self.generate(&unit, None)?.0;
-        if cfg!(debug_assertions) {
-            self.generator.first = first;
+        let mut unit = Unit { pc: 0, body: 0, lit: 0, file, late, scope, leaves_out, calls_for_names: false };
+        let mut tree = self.parser.tree.take().expect("one compile at a time");
+        // The other threads do not wait for the parser.
+        let parsed = self.parse_unit(&unit, &mut tree);
+        let _lock = self.code.lock();
+        let made = parsed.and_then(|()| match self.code_of_late(late) {
+            Some(pc) => Ok(pc),
+            None => {
+                let first = self.code.ends();
+                (unit.pc, unit.body, unit.lit) = (first.pc, first.body, first.lit);
+                self.code.units.push(unit);
+                self.generator.first = first;
+                self.with_gen(&tree, &unit, None, |r#gen| r#gen.unit(late)).map(|made| made.0)
+            }
+        });
+        self.parser.tree = Some(tree);
+        if cfg!(debug_assertions)
+            && unit.pc != 0
+            && let Ok(made) = made
+        {
             self.check_unit(made);
         }
-        Ok(made)
+        if par::is_on() && self.code.bodies.len() > par::MAX_BODIES {
+            // The state of a busy thunk has no room for the numbers of more bodies.
+            let _ = self.need_order();
+        }
+        made
+    }
+
+    /// The address of the code of a late value, if another thread has made it.
+    fn code_of_late(&self, late: u32) -> Option<u32> {
+        if late == NONE || !par::is_on() {
+            return None;
+        }
+        let pc = self.code.body(self.code.lates.get(late).body).pc;
+        (self.code.word(pc) & 0xFF != op::LATE).then_some(pc)
     }
 
     /// Compiles a unit again, calls `look` with the ends of the tables before the new code, then drops this code.
     pub(crate) fn compile_again(&mut self, number: u32, look: impl FnOnce(&mut Vm, &Ends)) -> UnitSource {
+        let _lock = self.code.lock();
         let unit = self.code.units[number as usize];
         let now = self.code.ends();
         let trail = Some(Box::new(Trail::new(number, &unit, &now)));
@@ -235,7 +271,10 @@ impl Vm {
             return Some(value);
         }
         let body = self.heap.waiting_body(cell)?;
-        let late = self.code.late_of(body)?;
+        let late = {
+            let _lock = self.code.lock();
+            self.code.late_of(body)?
+        };
         if self.code.word(self.code.body(body).pc) & 0xFF == op::LATE {
             self.compile_late(late).ok()?;
         }
@@ -249,22 +288,24 @@ impl Vm {
         unit: &Unit,
         trail: Option<Box<Trail>>,
     ) -> std::result::Result<(u32, Option<Box<Trail>>), SyntaxError> {
-        let mut tree = self.generator.tree.take().expect("one compile at a time");
-        let file = self.files.file(unit.file);
-        let parsed = if unit.late == NONE {
-            parse(file.text, &mut self.syms, file.dir, unit.leaves_out, &mut tree)
-        } else {
-            let Late { start, end, .. } = self.code.lates.get(unit.late);
-            parse_at(file.text, start, end, &mut self.syms, file.dir, &mut tree)
-        };
+        let mut tree = self.parser.tree.take().expect("one compile at a time");
+        let parsed = self.parse_unit(unit, &mut tree);
         let made = parsed.and_then(|()| self.with_gen(&tree, unit, trail, |r#gen| r#gen.unit(unit.late)));
-        self.generator.tree = Some(tree);
-        if unit.late == NONE
-            && let Some(map) = self.files.map_of(unit.file)
-        {
+        self.parser.tree = Some(tree);
+        made
+    }
+
+    fn parse_unit(&mut self, unit: &Unit, tree: &mut Tree) -> std::result::Result<(), SyntaxError> {
+        let file = self.files.file(unit.file);
+        if unit.late != NONE {
+            let Late { start, end, .. } = self.code.lates.get(unit.late);
+            return parse_at(file.text, start, end, &mut self.syms, file.dir, tree);
+        }
+        let parsed = parse(file.text, &mut self.syms, file.dir, unit.leaves_out, tree);
+        if let Some(map) = file.map {
             map.let_go();
         }
-        made
+        parsed
     }
 
     fn scope_of_names(&mut self, names: &[(Sym, Word)]) -> u32 {
@@ -273,6 +314,7 @@ impl Vm {
         }
         let entries: Vec<(Sym, u64)> =
             names.iter().map(|&(name, word)| (name, entry::CONSTANT | word as u64)).collect();
+        let _lock = self.code.lock();
         let first = self.code.scope_names.extend(&entries);
         let end = self.code.scope_names.len();
         self.code.scopes.push(Scope { parent: 0, level: 0, first, end, at: 0 })
@@ -797,8 +839,7 @@ impl Gen<'_> {
             self.set_ready(formal.name);
         }
         let names = formals.iter().map(|formal| formal.name).collect();
-        self.code.forms.push(Form { names, defaults, ellipsis: lambda.ellipsis });
-        let form = self.code.forms.len() as u32 - 1;
+        let form = self.code.forms.push(Form { names, defaults, ellipsis: lambda.ellipsis });
         Ok((Body { arity: 1, form, ..Body::THUNK }, lambda.body))
     }
 

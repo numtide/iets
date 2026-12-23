@@ -9,14 +9,16 @@ use crate::internal::plain_path;
 use crate::lanes::append;
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
-use crate::run::MAX_NATIVE_DEPTH;
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
 
 /// The fields of `Vm` for this module.
 #[derive(Default)]
-pub struct OpsState {}
+pub struct OpsState {
+    /// The bytes of a file that `nar_hash` reads.
+    pub(crate) buffer: Vec<u8>,
+}
 
 /// How deep a comparison looks for values that are there already. It is a limit for the work that is done twice.
 const KNOWN_LEVELS: u32 = 3;
@@ -114,7 +116,7 @@ impl Vm {
 
     /// As `nested`, for something that is a part of a call for Nix.
     pub(crate) fn recursive<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
-        if self.machine.native_depth >= MAX_NATIVE_DEPTH {
+        if self.machine.native_depth >= self.machine.most_native {
             return Err(self.too_deep(Place::Unknown));
         }
         self.machine.native_depth += 1;
@@ -127,7 +129,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn start_call(&mut self, at: Place) -> Result<(), Failed> {
         let is_near = self.machine.cs >= self.machine.limit;
-        if is_near && !self.may_nest() || self.machine.native_depth >= MAX_NATIVE_DEPTH {
+        if is_near && !self.may_nest() || self.machine.native_depth >= self.machine.most_native {
             return Err(self.too_deep(at));
         }
         self.machine.limit = self.machine.limit.wrapping_sub(1);

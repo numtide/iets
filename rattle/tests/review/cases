@@ -48,3 +48,15 @@ nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext \"\${toStr
 nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\"))).success 1 ]"
 nix --eval -E "builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\")"
 nix --eval -E "builtins.trace \"a\" (builtins.addErrorContext (toString (import $files/late-error.nix).a) (builtins.trace \"b\" (throw \"x\")))"
+# The names of a table have the order of the hash table in the C++ library, and those of a source tree a fixed order.
+nix --eval --strict -E 'let t = builtins.fromTOML "zz=1\nbb=2\ncc=3\n"; u = n: builtins.mapAttrs (m: v: if n == m then throw "x" else 7) t; in map (n: (builtins.tryEval (t == u n)).success) [ "zz" "bb" "cc" ]'
+nix --eval -E "import $files/show-order.nix (builtins.fromTOML (builtins.readFile $files/order.toml))"
+nix --eval -E "map (n: import $files/show-order.nix (builtins.fromTOML (builtins.concatStringsSep \"\\n\" (builtins.genList (i: \"key\${toString (n * i)} = 1\") n)))) [ 13 14 29 30 60 ]" --strict
+nix --eval -E 'builtins.fromTOML "a = 1\nb = \"\\u0000b\"\nc = \"\\u0000c\"\nd = \"\\u0000d\""'
+nix --eval -E 'builtins.fromTOML "\"\\u0000a\" = 1\n\"\\u0000b\" = 1\n\"\\u0000c\" = 1"'
+nix --eval -E 'builtins.fromTOML "a = 1979-05-27\nb = \"\\u0000b\""'; nix --eval -E 'builtins.fromTOML "c = 1979-05-27\nb = \"\\u0000b\""'
+nix --eval -E "let t = builtins.fromTOML \"zz = 1979-05-27\\nyy = 07:32:00\\nxx = { value = 1, _type = 2 }\"; in import $files/show-order.nix t" --extra-experimental-features parse-toml-timestamps
+nix --eval -E 'let e = builtins.tryEval (builtins.fromTOML "zz = 1\nbb = 2\nzz = 3"); in e' 2>&1 | head -3
+own_tree; nix --eval --extra-experimental-features 'flakes fetch-tree' -E "import $files/show-order.nix (builtins.fetchTree { type = \"path\"; path = \"$PWD/tree\"; })"
+own_tree; nix --eval -E "import $files/show-order.nix (builtins.fetchGit $PWD/repository)" 2>&1 | grep -v dirty
+own_tree; nix --eval --extra-experimental-features 'flakes fetch-tree' -E "let f = builtins.getFlake \"path:$PWD/tree\"; in import $files/show-order.nix (removeAttrs f [ \"value\" \"outputs\" ])"

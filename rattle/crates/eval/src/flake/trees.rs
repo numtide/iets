@@ -63,6 +63,19 @@ pub(super) fn shown(input: &Attrs) -> String {
     to_text(input.clone()).unwrap_or_default()
 }
 
+/// The names of a source tree, in the order in which `emitTreeAttrs` makes them.
+const TREE_NAMES: [&str; 9] = [
+    "narHash",
+    "submodules",
+    "rev",
+    "shortRev",
+    "revCount",
+    "dirtyRev",
+    "dirtyShortRev",
+    "lastModified",
+    "lastModifiedDate",
+];
+
 /// The attributes that Nix gets from the source and not from the reference.
 fn unknown_attributes(input: &Attrs) -> &'static [&'static str] {
     match text_attr(input, "type") {
@@ -171,7 +184,7 @@ impl Vm {
         self.check_is_locked(&input, "fetchTree")?;
         let path = self.stored_tree(&input)?;
         let mut entries = self.tree_entries(path, &input);
-        Ok(self.set_of(&mut entries, 0))
+        Ok(self.tree_set(&mut entries))
     }
 
     pub(super) fn check_is_locked(&mut self, input: &Attrs, function: &str) -> Result<(), Failed> {
@@ -248,7 +261,7 @@ impl Vm {
             let (path, input) = self.source_tree(&input)?;
             let path = self.syms.intern(&path);
             let mut entries = self.tree_entries(path, &input);
-            return Ok(self.set_of(&mut entries, 0));
+            return Ok(self.tree_set(&mut entries));
         }
         let is_git = text_attr(&input, "type") == Some("git");
         if is_git && text_attr(&input, "narHash").is_none() {
@@ -256,7 +269,7 @@ impl Vm {
             let path = self.syms.intern(&path);
             let mut entries = self.tree_entries(path, &input);
             self.add_count(&input, &mut entries);
-            return Ok(self.set_of(&mut entries, 0));
+            return Ok(self.tree_set(&mut entries));
         }
         let path = self.stored_tree(&input)?;
         let mut entries = self.tree_entries(path, &input);
@@ -265,13 +278,13 @@ impl Vm {
         }
         let fail = self.internal_builtin("unknownTreeAttribute");
         for name in unknown_attributes(&input) {
-            let name_sym = self.name_of(name.as_bytes());
+            let name_sym = self.syms.intern(name.as_bytes());
             if !entries.iter().any(|entry| entry.0 == name_sym) {
                 let what = self.heap.string(format!("the '{name}' of the input '{}'", shown(&input)).as_bytes(), 0);
                 entries.push((name_sym, self.heap.app(fail, &[what])));
             }
         }
-        Ok(self.set_of(&mut entries, 0))
+        Ok(self.tree_set(&mut entries))
     }
 
     fn tree_argument(&mut self, set: Word) -> Result<Attrs, Failed> {
@@ -397,12 +410,12 @@ impl Vm {
         Ok(self.heap.string(&path, context))
     }
 
-    /// `emitTreeAttrs`
+    /// `emitTreeAttrs`. `tree_set` makes the set.
     pub(super) fn tree_entries(&mut self, store_path: Sym, input: &Attrs) -> Vec<(Sym, Word)> {
         let context = self.ctxs.one(Elem { item: store_path, tag: tag::PATH });
         let path = self.syms.text(store_path).to_vec();
         let mut entries = vec![(sym::OUT_PATH, self.heap.string(&path, context))];
-        let mut add = |vm: &mut Vm, name: &str, value: Word| entries.push((vm.name_of(name.as_bytes()), value));
+        let mut add = |vm: &mut Vm, name: &str, value: Word| entries.push((vm.syms.intern(name.as_bytes()), value));
         if text_attr(input, "type") == Some("git") {
             add(self, "submodules", bool_word(input.get("submodules") == Some(&Attr::Flag(true))));
         }
@@ -427,5 +440,14 @@ impl Vm {
             }
         }
         entries
+    }
+    pub(super) fn tree_set(&mut self, entries: &mut [(Sym, Word)]) -> Word {
+        for name in TREE_NAMES {
+            let name = self.syms.intern(name.as_bytes());
+            if entries.iter().any(|entry| entry.0 == name) {
+                self.ranks.note(name);
+            }
+        }
+        self.set_of(entries, 0)
     }
 }

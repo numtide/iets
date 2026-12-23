@@ -256,15 +256,17 @@ impl Vm {
         let outputs = self.need_function(outputs)?;
         self.check_arguments(&lock, outputs)?;
 
+        let source_info_name = self.name_of(b"sourceInfo");
         let store_path = self.syms.intern(&root.store_path);
         let mut source_info = self.tree_entries(store_path, &root.input);
         if text_attr(&root.input, "type") == Some("git") {
             self.add_count(&root.input, &mut source_info);
         }
-        let source_info = self.set_of(&mut source_info, 0);
-        let [source_info_name, dir_name] = [&b"sourceInfo"[..], b"dir"].map(|name| self.name_of(name));
+        let source_info = self.tree_set(&mut source_info);
+        let dir_name = self.name_of(b"dir");
         let dir = self.heap.string(&root.dir, 0);
         let root_override = self.set_of(&mut [(source_info_name, source_info), (dir_name, dir)], 0);
+        self.ranks.note(lock.root);
         let overrides = self.single(lock.root, root_override, 0);
         let text = self.heap.string(&text, 0);
         let function = self.import(internal::CALL_FLAKE);

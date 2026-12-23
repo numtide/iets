@@ -319,7 +319,7 @@ impl<'v, 't> Parser<'v, 't> {
             b'\'' => self.literal_string()?.into(),
             _ => self.bare_key()?.into(),
         };
-        Ok(self.vm.name_of(&text))
+        Ok(self.vm.syms.intern(&text))
     }
 
     fn bare_key(&mut self) -> Parsed<&'t [u8]> {

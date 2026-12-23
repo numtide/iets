@@ -648,3 +648,346 @@ $ nix --eval -E "builtins.trace \"a\" (builtins.addErrorContext (toString (impor
 ! 
 !        error: x
 = 1
+$ nix --eval --strict -E 'let t = builtins.fromTOML "zz=1\nbb=2\ncc=3\n"; u = n: builtins.mapAttrs (m: v: if n == m then throw "x" else 7) t; in map (n: (builtins.tryEval (t == u n)).success) [ "zz" "bb" "cc" ]'
+> [ true true false ]
+= 0
+$ nix --eval -E "import $files/show-order.nix (builtins.fromTOML (builtins.readFile $files/order.toml))"
+> true
+! trace: .name
+! trace: .
+! trace: .late
+! trace: .late.x
+! trace: .late.x.y
+! trace: .late.x.y.k1
+! trace: .late.x.y.m1
+! trace: .late._czbttof_7jy
+! trace: .late.diaeq1kdf
+! trace: .late.t7ns26lr
+! trace: .late.ri1q
+! trace: .late.6rhxo55zbka52ztj0
+! trace: .late.bfqfoeqh
+! trace: .late.xq-mb0y
+! trace: .late.qfj
+! trace: .late.bz99nfd02is5
+! trace: .late.p2g158z6tnovmiz
+! trace: .late.zhkken659o2v21i9mpflv9fu
+! trace: .late.y6spsc3lkr2aqxv9upctnwla
+! trace: .late.9
+! trace: .late.7nyrvd5r-xi6
+! trace: .late.k40v
+! trace: .late.e62rynne_fj7qxi
+! trace: .late.9mt
+! trace: .late.5jsjc616i
+! trace: .late.av90ric7phkqdlm
+! trace: .late.6-b_ofbcixgy29db
+! trace: .late.8p5qa3e68f7e4qeqpno35ye4
+! trace: .late.j86-5ufrdl1e
+! trace: .late.scmejvqt-ia4d5rgn5s7s333
+! trace: .late.4bs
+! trace: .late.yuhvauvzh
+! trace: .late.32byv7s6ehogfqrc
+! trace: .late.asqxezy
+! trace: .late.yf4r6mp6a
+! trace: .late.ex1rdrgdsjpr16umx
+! trace: .late.bqcab69m6
+! trace: .late.tqqzpt49
+! trace: .package
+! trace: .package/0.name
+! trace: .package/0.z2u
+! trace: .package/0.checksum
+! trace: .package/0.7q9m2i0
+! trace: .package/0.version
+! trace: .package/0.source
+! trace: .package/1.name
+! trace: .package/1.checksum
+! trace: .package/1.version
+! trace: .package/1.source
+! trace: .package/1.p1e
+! trace: .package/1.thjxjqi
+! trace: .package/2.name
+! trace: .package/2.checksum
+! trace: .package/2.version
+! trace: .package/2.source
+! trace: .package/2.xbv
+! trace: .package/2.inner
+! trace: .package/2.inner.aa1
+! trace: .package/2.inner.zz1
+! trace: .package/2.ogz5kok16zv0mwu
+! trace: .dotted
+! trace: .dotted.bb
+! trace: .dotted.zz
+! trace: .dotted.zz.a
+! trace: .dotted.zz.b
+! trace: .gxbenyjqwx4hh534
+! trace: .inline
+! trace: .inline.cg629be2
+! trace: .inline.7794g9dpm
+! trace: .inline.tfjgvq4k7bn7xj8
+! trace: .inline.7
+! trace: .inline.6vompzom75wbbr4q
+! trace: .inline.66mr26846
+! trace: .inline.fq7xkwo8
+! trace: .inline.w
+! trace: .inline.w2wxfog
+! trace: .inline.4mvn4a4
+! trace: .inline.wfhym4l1vfz3zfkkibj_3j4w
+! trace: .inline.99ib
+! trace: .inline.g
+! trace: .inline.i1mnbqns6p_uq80i
+! trace: .inline.4h9d
+! trace: .inline._706i8j76b2lajl
+! trace: .a-j
+! trace: .ncf10epf91d-ho_d
+! trace: ._zdoc9is0j8h-t9lg
+! trace: .0ce9-uvw5_3efr4
+! trace: .-mxg9e-dn581u3_3x
+! trace: .plpf-t75
+! trace: .list
+! trace: .list/0.alpha
+! trace: .list/0.zeta
+! trace: .list/1.alpha
+! trace: .list/1.beta
+! trace: .list/1.omega
+! trace: .ü
+! trace: .2seh60kvj
+! trace: .with space
+! trace: .edt-2sywb3wkh5dnsipzz5fk
+! trace: .g4zdmen2khvd
+! trace: .z9ri19r0wyojflj
+! trace: .oa5_lqs
+! trace: .j
+! trace: .jzde8gx_d
+! trace: .8x-ui6d39zzz
+= 0
+$ nix --eval -E "map (n: import $files/show-order.nix (builtins.fromTOML (builtins.concatStringsSep \"\\n\" (builtins.genList (i: \"key\${toString (n * i)} = 1\") n)))) [ 13 14 29 30 60 ]" --strict
+> [ true true true true true ]
+! trace: .key156
+! trace: .key78
+! trace: .key65
+! trace: .key117
+! trace: .key52
+! trace: .key104
+! trace: .key91
+! trace: .key39
+! trace: .key143
+! trace: .key130
+! trace: .key26
+! trace: .key13
+! trace: .key0
+! trace: .key0
+! trace: .key42
+! trace: .key70
+! trace: .key126
+! trace: .key28
+! trace: .key14
+! trace: .key84
+! trace: .key140
+! trace: .key56
+! trace: .key98
+! trace: .key112
+! trace: .key154
+! trace: .key182
+! trace: .key168
+! trace: .key0
+! trace: .key812
+! trace: .key783
+! trace: .key754
+! trace: .key725
+! trace: .key638
+! trace: .key609
+! trace: .key522
+! trace: .key493
+! trace: .key464
+! trace: .key696
+! trace: .key406
+! trace: .key377
+! trace: .key232
+! trace: .key29
+! trace: .key348
+! trace: .key58
+! trace: .key87
+! trace: .key116
+! trace: .key551
+! trace: .key145
+! trace: .key174
+! trace: .key290
+! trace: .key667
+! trace: .key435
+! trace: .key261
+! trace: .key580
+! trace: .key203
+! trace: .key319
+! trace: .key0
+! trace: .key870
+! trace: .key450
+! trace: .key330
+! trace: .key270
+! trace: .key240
+! trace: .key90
+! trace: .key180
+! trace: .key210
+! trace: .key630
+! trace: .key810
+! trace: .key300
+! trace: .key60
+! trace: .key120
+! trace: .key390
+! trace: .key510
+! trace: .key690
+! trace: .key750
+! trace: .key420
+! trace: .key480
+! trace: .key360
+! trace: .key570
+! trace: .key600
+! trace: .key540
+! trace: .key660
+! trace: .key150
+! trace: .key720
+! trace: .key780
+! trace: .key30
+! trace: .key840
+! trace: .key0
+! trace: .key240
+! trace: .key180
+! trace: .key300
+! trace: .key60
+! trace: .key120
+! trace: .key420
+! trace: .key480
+! trace: .key360
+! trace: .key600
+! trace: .key540
+! trace: .key660
+! trace: .key720
+! trace: .key780
+! trace: .key840
+! trace: .key1680
+! trace: .key3120
+! trace: .key1800
+! trace: .key1200
+! trace: .key2460
+! trace: .key1140
+! trace: .key1980
+! trace: .key1020
+! trace: .key2340
+! trace: .key2640
+! trace: .key3180
+! trace: .key3540
+! trace: .key900
+! trace: .key2520
+! trace: .key1080
+! trace: .key960
+! trace: .key1440
+! trace: .key1500
+! trace: .key1380
+! trace: .key2940
+! trace: .key1260
+! trace: .key1920
+! trace: .key3240
+! trace: .key3420
+! trace: .key1560
+! trace: .key1740
+! trace: .key1860
+! trace: .key2040
+! trace: .key2100
+! trace: .key2160
+! trace: .key2220
+! trace: .key1620
+! trace: .key2280
+! trace: .key2580
+! trace: .key2700
+! trace: .key1320
+! trace: .key2400
+! trace: .key2760
+! trace: .key2820
+! trace: .key2880
+! trace: .key3000
+! trace: .key3060
+! trace: .key3300
+! trace: .key3360
+! trace: .key3480
+= 0
+$ nix --eval -E 'builtins.fromTOML "a = 1\nb = \"\\u0000b\"\nc = \"\\u0000c\"\nd = \"\\u0000d\""'
+! error:
+!        … while calling the 'fromTOML' builtin
+!          at «string»:1:1:
+!             1| builtins.fromTOML "a = 1\nb = \"\\u0000b\"\nc = \"\\u0000c\"\nd = \"\\u0000d\""
+!              | ^
+! 
+!        error: while parsing TOML: error: input string '␀c' cannot be represented as Nix string because it contains null bytes
+= 1
+$ nix --eval -E 'builtins.fromTOML "\"\\u0000a\" = 1\n\"\\u0000b\" = 1\n\"\\u0000c\" = 1"'
+! error:
+!        … while calling the 'fromTOML' builtin
+!          at «string»:1:1:
+!             1| builtins.fromTOML "\"\\u0000a\" = 1\n\"\\u0000b\" = 1\n\"\\u0000c\" = 1"
+!              | ^
+! 
+!        error: while parsing TOML: error: input string '␀c' cannot be represented as Nix string because it contains null bytes
+= 1
+$ nix --eval -E 'builtins.fromTOML "a = 1979-05-27\nb = \"\\u0000b\""'; nix --eval -E 'builtins.fromTOML "c = 1979-05-27\nb = \"\\u0000b\""'
+! error:
+!        … while calling the 'fromTOML' builtin
+!          at «string»:1:1:
+!             1| builtins.fromTOML "a = 1979-05-27\nb = \"\\u0000b\""
+!              | ^
+! 
+!        error: while parsing TOML: error: input string '␀b' cannot be represented as Nix string because it contains null bytes
+! error:
+!        … while calling the 'fromTOML' builtin
+!          at «string»:1:1:
+!             1| builtins.fromTOML "c = 1979-05-27\nb = \"\\u0000b\""
+!              | ^
+! 
+!        error: while parsing TOML: error: input string '␀b' cannot be represented as Nix string because it contains null bytes
+= 1
+$ nix --eval -E "let t = builtins.fromTOML \"zz = 1979-05-27\\nyy = 07:32:00\\nxx = { value = 1, _type = 2 }\"; in import $files/show-order.nix t" --extra-experimental-features parse-toml-timestamps
+> true
+! trace: .xx
+! trace: .xx.value
+! trace: .xx._type
+! trace: .yy
+! trace: .yy.value
+! trace: .yy._type
+! trace: .zz
+! trace: .zz.value
+! trace: .zz._type
+= 0
+$ nix --eval -E 'let e = builtins.tryEval (builtins.fromTOML "zz = 1\nbb = 2\nzz = 3"); in e' 2>&1 | head -3
+> error:
+>        … while calling the 'tryEval' builtin
+>          at «string»:1:9:
+= 0
+$ own_tree; nix --eval --extra-experimental-features 'flakes fetch-tree' -E "import $files/show-order.nix (builtins.fetchTree { type = \"path\"; path = \"$PWD/tree\"; })"
+> true
+! trace: .outPath
+! trace: .narHash
+! trace: .lastModified
+! trace: .lastModifiedDate
+= 0
+$ own_tree; nix --eval -E "import $files/show-order.nix (builtins.fetchGit $PWD/repository)" 2>&1 | grep -v dirty
+> trace: .outPath
+> trace: .narHash
+> trace: .submodules
+> trace: .rev
+> trace: .shortRev
+> trace: .revCount
+> trace: .lastModified
+> trace: .lastModifiedDate
+> true
+= 0
+$ own_tree; nix --eval --extra-experimental-features 'flakes fetch-tree' -E "let f = builtins.getFlake \"path:$PWD/tree\"; in import $files/show-order.nix (removeAttrs f [ \"value\" \"outputs\" ])"
+> true
+! trace: .outPath
+! trace: .inputs
+! trace: .sourceInfo
+! trace: .sourceInfo.outPath
+! trace: .sourceInfo.narHash
+! trace: .sourceInfo.lastModified
+! trace: .sourceInfo.lastModifiedDate
+! trace: .narHash
+! trace: .lastModified
+! trace: .lastModifiedDate
+! trace: ._type
+= 0

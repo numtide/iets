@@ -20,6 +20,17 @@ own_store() {
   for name; do cp "$files/$name" "$store$name"; chmod 444 "$store$name"; touch -d @1 "$store$name"; done
 }
 
+# own_tree    a flake and its Git repository, with a file that is not in it. Nix can add them to its store
+own_tree() {
+  export NIX_REMOTE='dummy://?read-only=false'
+  mkdir tree
+  echo '{ outputs = { self }: { value = self; }; }' >tree/flake.nix
+  echo 1 >tree/x
+  touch -d @1000000000 tree/* tree
+  cp -r tree repository
+  git -C repository init -q && git -C repository add x
+}
+
 result() {
   local folder; folder=$(mktemp -d)
   echo "\$ $1"

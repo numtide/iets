@@ -247,12 +247,12 @@ impl Vm {
         let short_revision = self.heap.string(&[b'0'; 7], 0);
         let count = self.heap.int(0);
         for (name, value) in [("rev", revision), ("shortRev", short_revision), ("revCount", count)] {
-            let name = self.name_of(name.as_bytes());
+            let name = self.syms.intern(name.as_bytes());
             if !entries.iter().any(|entry| entry.0 == name) {
                 entries.push((name, value));
             }
         }
-        Ok(self.set_of(&mut entries, 0))
+        Ok(self.tree_set(&mut entries))
     }
 
     fn git_argument(&mut self, cell: Word) -> Result<Attrs, Failed> {

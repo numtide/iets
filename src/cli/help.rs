@@ -65,6 +65,7 @@ Evaluate an expression, a file or a locked flake and print the value.
   --strict              evaluate the whole value, not only the top level
   --json                print the value as JSON
   --raw                 print a string as it is, without quotes or newline
+  --read-write-mode     register evaluated derivations and sources
   --dump-drvs DIR       write the ATerm of each derivation to DIR
   --builder URL         where an import from derivation builds: daemon,
                         unix:///path, ssh-ng://[user@]host or

@@ -146,6 +146,8 @@ Evaluate and print the value. It takes the shared flags.
 - `--builder URL` sets where an import from derivation builds: `daemon`,
   `unix:///path`, `ssh-ng://[user@]host` or `grpc://host:port`. The
   default is the `builder` setting.
+- `--read-write-mode` registers evaluated derivations unless
+  `--readonly-mode` is set.
 
 Streams and exit codes:
 

@@ -176,7 +176,7 @@ impl Writer<'_> {
         let origin = self.vm.origin_of(set);
         for k in 0..self.vm.set_size(set) {
             let (name, cell) = self.vm.nth_by_name(set, shape, k);
-            let place = if self.how.location { self.vm.attr_pos(origin, name) } else { None };
+            let place = if self.how.location { self.vm.attribute_place(origin, name) } else { None };
             let text = self.vm.syms.text(name).to_vec();
             let place = self.place(place);
             let mut attributes = place.attributes();

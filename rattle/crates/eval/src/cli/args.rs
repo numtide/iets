@@ -82,8 +82,10 @@ pub struct Command {
 pub enum Stop {
     Help,
     Version,
-    /// A wrong command line.
+    /// A wrong command line or setting.
     Usage(String),
+    /// Another error.
+    Failure(String),
 }
 
 type Parsed<T> = Result<T, Stop>;

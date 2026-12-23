@@ -2,7 +2,7 @@
 # run.sh record|check BIN [REGEX]   BIN = a program with the interface of nix-instantiate
 # Each line of `cases` is a shell command that runs in files/, and `nix` is BIN. `results` has what Nix gives:
 #   $ COMMAND     > a line of the output     ! a line of the standard error output     = the exit status
-# STATES=FILE gets a line "STATE COMMAND" for each case, with the states of ../lang.sh. SHOW=1 prints the differences.
+# STATES=FILE gets a line "STATE cli/COMMAND" for each case, with the states of ../lang.sh. SHOW=1 prints the differences.
 set -u
 . "$(dirname "$0")/../lib.sh"
 mode=$1; bin=$(full_path "$2"); shift 2
@@ -45,12 +45,14 @@ check() {
   want=$(NIX_CASE=$1 awk 'index($0, "$ ") == 1 {on = $0 == "$ " ENVIRON["NIX_CASE"]} on' "$tests/cli/results")
   got=$(result "$1")
   state=$(state "$want" "$got")
-  echo "$state $1" >>"$STATES"
+  echo "$state cli/$1" >>"$STATES"
   [ "$state" = ok ] || [ -z "${SHOW:-}" ] || printf '%s\n' "--- $state $1" "$(diff <(echo "$want") <(echo "$got") | head -"${LINES_MAX:-20}")"
 }
 
 if [ "$mode" = batch ]; then
-  for number; do check "$(sed -n "${number}p" ../cases)"; done
+  # Other batches print at the same time.
+  report=$(for number; do check "$(sed -n "${number}p" ../cases)"; done)
+  [ -z "$report" ] || echo "$report"
   exit
 fi
 numbers=$(grep -nE -e "${1:-.}" ../cases | grep -v ':#' | cut -d: -f1)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # workloads.sh BIN [NAME..]           compares ../../bench/workloads with the results of Nix in workloads/results
 # workloads.sh record NIX [NAME..]    makes that file again
-# A long result is in the file as its SHA-256. STATES=FILE gets a line "ok|value|exit NAME" for each workload.
+# A long result is in the file as its SHA-256. STATES=FILE gets a line "ok|value|exit workloads/NAME" for each workload.
 set -u
 . "$(dirname "$0")/lib.sh"
 clean_env
@@ -23,7 +23,7 @@ check() {
   got=$(result "$bin" "$1")
   want=$(grep "^$1 " "$results" | cut -d' ' -f2-)
   if [ "$got" = failed ]; then state=exit; elif [ "$got" != "$want" ]; then state=value; fi
-  echo "$state $1" >>"$STATES"
+  echo "$state workloads/$1" >>"$STATES"
   [ $state = ok ] || printf '%s\n' "--- $state $1" "want $want" "got  $got" "$(grep 'error: .' "$errors/${1//\//-}" | tail -1)"
 }
 

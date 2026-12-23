@@ -1,9 +1,10 @@
 //! Attribute paths, and calls of functions with the arguments of the command line.
 
-use nixeval::error::{Class, Failed, Msg};
+use nixeval::error::{Class, Failed, Msg, Place};
+use nixeval::origin::OriginEntry;
 use nixeval::sym;
 use nixeval::vm::Vm;
-use nixeval::word::{NONE, Sym, Word};
+use nixeval::word::{BodyId, NONE, Sym, Word};
 
 /// `parseAttrPath` in N/attr-path.cc.
 fn parts(path: &[u8]) -> Result<Vec<Vec<u8>>, Msg> {
@@ -125,29 +126,30 @@ pub fn auto_call(vm: &mut Vm, function: Word, args: Word) -> Result<Word, Failed
         let Some(functor) = vm.get(function, sym::FUNCTOR) else { return Ok(function) };
         function = vm.called(functor, &[function])?;
     }
-    let form = vm.heap.lambda(function).map_or(NONE, |(body, _)| vm.code.body(body).form);
+    let Some((body, _)) = vm.heap.lambda(function) else { return Ok(function) };
+    let form = vm.code.body(body).form;
     if form == NONE {
         return Ok(function);
     }
-    let argument = if vm.code.forms[form as usize].ellipsis { args } else { accepted(vm, form, args)? };
+    let argument = if vm.code.forms[form as usize].ellipsis { args } else { accepted(vm, body, args)? };
     vm.called(function, &[argument])
 }
 
 /// The arguments that a function without `...` can take.
-fn accepted(vm: &mut Vm, form: u32, args: Word) -> Result<Word, Failed> {
-    let form = vm.code.forms[form as usize].clone();
+fn accepted(vm: &mut Vm, body: BodyId, args: Word) -> Result<Word, Failed> {
+    let form = vm.code.forms[vm.code.body(body).form as usize].clone();
     let mut taken: Vec<(Sym, Word)> = Vec::new();
     for (&name, &default) in form.names.iter().zip(&form.defaults) {
         match vm.get(args, name) {
             Some(cell) => taken.push((name, cell)),
             None if default != NONE => {}
-            None => return Err(missing_argument(vm, name)),
+            None => return Err(missing_argument(vm, body, name)),
         }
     }
     Ok(vm.set_from(&taken, 0))
 }
 
-fn missing_argument(vm: &mut Vm, name: Sym) -> Failed {
+fn missing_argument(vm: &mut Vm, body: BodyId, name: Sym) -> Failed {
     let start = Msg::new("cannot evaluate a function that has an argument without a value ('");
     let msg = start.bytes(vm.syms.text(name)).text(
         "')
@@ -156,7 +158,10 @@ this case it must have its arguments supplied either by default
 values, or passed explicitly with '--arg' or '--argstr'. See
 https://nix.dev/manual/nix/stable/language/syntax.html#functions.",
     );
-    vm.failed(Class::MissingArg, msg)
+    let failed = vm.failed(Class::MissingArg, msg);
+    let origin = vm.origin(OriginEntry::Formals(body));
+    vm.error.current.at = vm.attribute_place(origin, name).map_or(Place::Unknown, Place::Source);
+    failed
 }
 
 #[cfg(test)]

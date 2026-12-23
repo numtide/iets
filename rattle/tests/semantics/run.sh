@@ -2,7 +2,7 @@
 # run.sh record|check BIN [NAME..]   BIN = a program with the interface of nix-instantiate
 # A case is NAME.nix. Line 1 is "# <flags for nix-instantiate> | <what it proves>".
 # NAME.exp holds: exit code, stdout, trace and warning lines, last error message (without position and traces).
-# STATES=FILE gets a line "ok|bad NAME" for each case.
+# STATES=FILE gets a line "ok|bad semantics/NAME" for each case.
 set -u
 . "$(dirname "$0")/../lib.sh"
 mode=$1; bin=$(full_path "$2"); shift 2
@@ -27,12 +27,14 @@ result() {
 
 if [ "$mode" = batch ]; then
   mode=check
-  for case; do
-    if difference=$(diff "$case.exp" <(result "$case")); then echo "ok $case" >>"$STATES"; else
-      echo "bad $case" >>"$STATES"
+  # Other batches print at the same time.
+  report=$(for case; do
+    if difference=$(diff "$case.exp" <(result "$case")); then echo "ok semantics/$case" >>"$STATES"; else
+      echo "bad semantics/$case" >>"$STATES"
       printf '%s\n' "--- $case: $(head -1 "$case.nix" | sed 's/.*| *//')" "$(head -"${LINES_MAX:-12}" <<<"$difference")"
     fi
-  done
+  done)
+  [ -z "$report" ] || echo "$report"
   exit
 fi
 

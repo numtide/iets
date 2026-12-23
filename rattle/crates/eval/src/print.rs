@@ -89,6 +89,13 @@ pub(crate) fn function_place(_vm: &mut Vm, _body: BodyId, _held: u32) -> Option<
 }
 
 impl Vm {
+    /// Where a name of a set was written. Unlike `attr_pos`, this is also for the text of `-E`.
+    ///
+    /// STAND-IN (team C): the answer is `attr_place(origin, name)`.
+    pub fn attribute_place(&mut self, origin: OriginId, name: Sym) -> Option<Pos> {
+        self.attr_pos(origin, name)
+    }
+
     /// The value of a cell, if Nix has evaluated it at this time.
     ///
     /// STAND-IN (team C): a constant with late code, such as a long string, is a thunk here, but not for Nix. The answer is
@@ -225,7 +232,7 @@ impl Vm {
             let (name, cell) = self.nth_by_name(set, shape, k);
             if let Err(Failed) = self.need_evaluated(cell) {
                 let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(name)).text("'");
-                let at = self.attr_pos(self.origin_of(set), name);
+                let at = self.attribute_place(self.origin_of(set), name);
                 self.trace(msg, at);
                 return Err(Failed);
             }

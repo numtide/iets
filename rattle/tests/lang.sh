@@ -113,8 +113,9 @@ batch() {
       for part in out err; do
         [ -e "$dir/want.$part" ] && diff "$dir/want.$part" "$dir/got.$part" | head -"${LINES_MAX:-20}"
       done
-    fi
+    fi >>"$dir/report"
   done
+  [ -e "$dir/report" ] && cat "$dir/report"
   rm -rf "$dir"
 }
 

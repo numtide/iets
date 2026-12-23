@@ -5,6 +5,7 @@
 # Each difference is one line: NAME, what Nix has, what BIN has. The results of Nix stay in $REFS and are made once.
 #
 # A part of nixpkgs that fails is cut in halves until one name is left, so an error of one package hides no other.
+# STATES=FILE gets a line "ok|value nixpkgs/NAME" for each name.
 # LOOSE=1 leaves out the hash of each path: use it while the store paths are not real.
 set -u
 . "$(dirname "$0")/lib.sh"
@@ -61,7 +62,9 @@ without_hash() { if [ -n "${LOOSE:-}" ]; then sed -E 's|/nix/store/[0-9a-z]{32}-
 compare() {
   local bad
   LC_ALL=C join -t$'\t' -a1 -a2 -e '(absent)' -o 0,1.2,2.2 <(without_hash <"$1") <(without_hash <"$2") |
-    awk -F'\t' '$2 != $3' >"$work/differences"
+    awk -F'\t' -v states="${STATES:-/dev/null}" '
+      {print ($2 == $3 ? "ok" : "value") " nixpkgs/" $1 >states}
+      $2 != $3' >"$work/differences"
   cat "$work/differences"
   bad=$(wc -l <"$work/differences")
   echo "nixpkgs: $(wc -l <"$1") names, $bad different"

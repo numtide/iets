@@ -3,6 +3,8 @@
 use nixeval::sys;
 use nixeval::vm::{Lint, Options};
 
+use crate::cli::args::Stop;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Switch,
@@ -187,7 +189,7 @@ fn lint(name: &str, value: &str) -> Result<Lint, Problem> {
 
 impl Settings {
     /// The files of the machine and of the user, then `$NIX_CONFIG` and `$NIX_PATH`.
-    pub fn from_system() -> Result<Settings, String> {
+    pub fn from_system() -> Result<Settings, Stop> {
         let mut settings = Settings::default();
         settings.abort_on_warn =
             matches!(sys::env(b"NIX_ABORT_ON_WARN").as_deref(), Some(b"1") | Some(b"yes") | Some(b"true"));
@@ -210,14 +212,14 @@ impl Settings {
     }
 
     /// A file that nobody can read is no error, as in Nix.
-    fn read(&mut self, path: &[u8]) -> Result<(), String> {
+    fn read(&mut self, path: &[u8]) -> Result<(), Stop> {
         match sys::read_file(path) {
             Ok(text) => self.apply(&text, path),
             Err(_) => Ok(()),
         }
     }
 
-    fn apply(&mut self, text: &[u8], path: &[u8]) -> Result<(), String> {
+    fn apply(&mut self, text: &[u8], path: &[u8]) -> Result<(), Stop> {
         let mut pairs = Vec::new();
         collect(&String::from_utf8_lossy(text), path, &mut pairs)?;
         let has_search_path = sys::env(b"NIX_PATH").is_some();
@@ -230,7 +232,7 @@ impl Settings {
             }
             match self.set(&name, &value) {
                 Err(Problem::Unknown) => self.unknown.push(name),
-                Err(Problem::Invalid(text)) => return Err(text),
+                Err(Problem::Invalid(text)) => return Err(Stop::Usage(text)),
                 Ok(()) => {}
             }
         }
@@ -399,7 +401,7 @@ pub fn is_url(text: &[u8]) -> bool {
 }
 
 /// `parseConfigFiles` in N/../libutil/configuration.cc.
-fn collect(text: &str, path: &[u8], pairs: &mut Vec<(String, String)>) -> Result<(), String> {
+fn collect(text: &str, path: &[u8], pairs: &mut Vec<(String, String)>) -> Result<(), Stop> {
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("");
         let words: Vec<&str> = line.split_ascii_whitespace().collect();
@@ -412,19 +414,20 @@ fn collect(text: &str, path: &[u8], pairs: &mut Vec<(String, String)>) -> Result
             }
             _ => {
                 let place = String::from_utf8_lossy(path);
-                return Err(format!("syntax error in configuration line '{line}' in \"{place}\""));
+                return Err(Stop::Usage(format!("syntax error in configuration line '{line}' in \"{place}\"")));
             }
         }
     }
     Ok(())
 }
 
-fn include(file: &str, from: &[u8], must_exist: bool, pairs: &mut Vec<(String, String)>) -> Result<(), String> {
+fn include(file: &str, from: &[u8], must_exist: bool, pairs: &mut Vec<(String, String)>) -> Result<(), Stop> {
     let path = nixeval::files::joined(nixeval::files::parent(from), file.as_bytes());
     let path = if file.starts_with('/') { file.as_bytes().to_vec() } else { path };
     if sys::stat(&path).is_err() {
         let (path, from) = (String::from_utf8_lossy(&path), String::from_utf8_lossy(from));
-        return if must_exist { Err(format!("file \"{path}\" included from \"{from}\" not found")) } else { Ok(()) };
+        let text = format!("file \"{path}\" included from \"{from}\" not found");
+        return if must_exist { Err(Stop::Failure(text)) } else { Ok(()) };
     }
     match sys::read_file(&path) {
         Ok(text) => collect(&String::from_utf8_lossy(&text), &path, pairs),
@@ -470,7 +473,7 @@ mod tests {
         assert_eq!(pairs, [("system".to_string(), "x y".to_string()), ("sandbox".to_string(), String::new())]);
         assert_eq!(
             collect("a b", b"/c", &mut pairs),
-            Err("syntax error in configuration line 'a b' in \"/c\"".to_string())
+            Err(Stop::Usage("syntax error in configuration line 'a b' in \"/c\"".to_string()))
         );
     }
 }

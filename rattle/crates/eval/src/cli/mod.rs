@@ -16,7 +16,7 @@ use settings::{Settings, directory};
 /// `arguments` starts with the name of the program. The result is the exit status.
 pub fn run(mut arguments: Vec<Vec<u8>>) -> i32 {
     let program = String::from_utf8_lossy(&arguments.remove(0)).into_owned();
-    let command = Settings::from_system().map_err(Stop::Usage).and_then(|settings| args::read(arguments, settings));
+    let command = Settings::from_system().and_then(|settings| args::read(arguments, settings));
     let result = match command {
         Ok(command) => execute(&command),
         Err(Stop::Help) => print(args::USAGE),
@@ -24,6 +24,7 @@ pub fn run(mut arguments: Vec<Vec<u8>>) -> i32 {
         Err(Stop::Usage(text)) => {
             Err(format!("error: {text}\nTry '{program} --help' for more information.\n").into_bytes())
         }
+        Err(Stop::Failure(text)) => Err(format!("error: {text}\n").into_bytes()),
     };
     let Err(report) = result else { return 0 };
     let _ = std::io::stderr().write_all(&report);

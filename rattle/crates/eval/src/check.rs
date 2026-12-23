@@ -249,6 +249,11 @@ impl Vm {
         reading.result.expect_err("the same text has an error again")
     }
 
+    /// Whether a helper found an error. The evaluation was somewhere else then, so its traces are not those of Nix.
+    pub fn has_late_error(&self) -> bool {
+        self.checks.error.is_some()
+    }
+
     /// Waits for all helpers. The caller must do this before it prints or writes anything. An error of a check wins over an
     /// error of the evaluation.
     pub fn finish_checks(&mut self) -> Result<(), Failed> {

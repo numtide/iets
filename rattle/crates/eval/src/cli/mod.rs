@@ -51,14 +51,10 @@ fn execute(command: &Command, program: &str) -> Result<(), Vec<u8>> {
         let mut evaluation = start.map_err(|error| cannot("start the evaluator", error))?;
         let result = evaluation.run();
         let class = evaluation.vm.error.current.class;
-        // Only the order of Nix gives the same first error. Without it, a failure is no sure result.
-        let needs_order = result.is_err()
-            && class != Class::Unsupported
-            && options.check == CheckMode::Helpers
-            && command.check.is_none();
-        if evaluation.vm.has_wrong_code() || needs_order {
+        let has_late_error = options.check == CheckMode::Helpers && evaluation.vm.has_late_error();
+        if evaluation.vm.has_wrong_code() || has_late_error {
             options.late &= !evaluation.vm.has_wrong_code();
-            if needs_order {
+            if has_late_error {
                 options.check = CheckMode::All;
             }
             written = evaluation.written;

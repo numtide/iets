@@ -405,7 +405,9 @@ impl Repository {
         if lines.is_empty() {
             return Ok(HashSet::new());
         }
-        let is_strange = |line: &&[u8]| matches!(line.trim_ascii_start(), [b'"' | b'!', ..]);
+        // A pattern in libgit2 can have a space after a backslash. In `git`, each space ends it.
+        let has_space = |line: &[u8]| has(line, b"\\ ") || has(line, b"\\\t");
+        let is_strange = |line: &&[u8]| matches!(line.trim_ascii_start(), [b'"' | b'!', ..]) || has_space(line);
         // The first source with a rule for a file decides. If no rule takes the attribute away, each source can add files.
         let can_take_away = |line: &&[u8]| {
             has(line, b"[attr]")
@@ -639,6 +641,10 @@ mod tests {
         let tree = repository.work_tree(false).unwrap();
         assert!(tree.is_dirty && !tree.has_submodules);
         assert_eq!(sorted(tree), ["/.gitattributes", "/link", "/new", "/sub", "/sub/hidden", "/sub/shown", "/x"]);
+
+        fs::write(path_of(&folder.place("source/.gitattributes")), "a\\ b export-ignore\n").unwrap();
+        folder.git(&[b"add", b".gitattributes"], None);
+        assert!(repository.work_tree(true).is_err());
     }
 
     #[test]

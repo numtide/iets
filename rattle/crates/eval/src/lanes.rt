@@ -25,6 +25,17 @@ pub fn equal_or_not_immediate(p: &[u32; 8], y: u32) -> u32 {
     (words.simd_eq(u32x8::splat(y)) | !is_immediate).to_bitmask() as u32
 }
 
+/// The two digits to the base 16 of each byte.
+#[inline(always)]
+pub fn digits16(bytes: &[u8; 16]) -> [u8; 32] {
+    let digits = u8x32::from_array(*b"0123456789abcdef0123456789abcdef");
+    let words: u16x16 = u8x16::from_array(*bytes).cast();
+    let halves = (words >> u16x16::splat(4)) | ((words & u16x16::splat(15)) << u16x16::splat(8));
+    // SAFETY: both have 32 bytes, and all of them are valid.
+    let halves: u8x32 = unsafe { std::mem::transmute(halves) };
+    digits.swizzle_dyn_within::<16>(halves).to_array()
+}
+
 /// The bytes that `escape` handles at once.
 const LANE: usize = 32;
 

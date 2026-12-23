@@ -33,6 +33,11 @@ pub fn equal_or_not_immediate(p: &[u32; 8], y: u32) -> u32 {
     p.iter().enumerate().map(|(i, word)| (is_found(word) as u32) << i).sum()
 }
 
+/// The two digits to the base 16 of each byte.
+pub fn digits16(bytes: &[u8; 16]) -> [u8; 32] {
+    std::array::from_fn(|i| b"0123456789abcdef"[(bytes[i / 2] >> if i % 2 == 0 { 4 } else { 0 } & 15) as usize])
+}
+
 /// Adds a text.
 pub fn append(text: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(text);

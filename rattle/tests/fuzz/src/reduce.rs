@@ -130,10 +130,10 @@ fn fewer_bindings(bindings: &[Binding]) -> Vec<Vec<Binding>> {
             Binding::InheritFrom(from, names) if names.len() == 1 => {
                 changed[i] = bind(&names[0], select(from.clone(), &names[0]));
             }
-            Binding::InheritFrom(from, names) => {
+            Binding::InheritFrom(from, names) if !names.is_empty() => {
                 changed[i] = Binding::InheritFrom(from.clone(), names[1..].to_vec());
             }
-            Binding::Inherit(_) => continue,
+            Binding::InheritFrom(..) | Binding::Inherit(_) => continue,
         }
         found.push(changed);
     }

@@ -774,6 +774,79 @@ $ nix --eval -E 'builtins.toJSON { "if" = throw "x"; }'
 ! 
 !        error: x
 = 1
+$ NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = builtins.trace "once" 1; in [ 0 x x { a = 2; b = [ x (x + 1) { } [ ] ]; } x ]'
+> [0,1,1,{"a":2,"b":[1,2,{},[]]},1]
+! trace: once
+= 0
+$ NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = builtins.trace "x" { y = builtins.trace "y" 2; }; in { a = 1; b = x // { c = 3; }; d = x.y; e = x; f.g.h = builtins.trace "h" x; }'
+> {"a":1,"b":{"c":3,"y":2},"d":2,"e":{"y":2},"f":{"g":{"h":{"y":2}}}}
+! trace: x
+! trace: y
+! trace: h
+= 0
+$ NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b = builtins.trace "b" 2; c = [ 1 { d = throw "x"; } ]; e = builtins.trace "e" 3; }'
+! trace: b
+! error:
+!        … while evaluating attribute 'c'
+!          at «string»:1:36:
+!             1| { a = 1; b = builtins.trace "b" 2; c = [ 1 { d = throw "x"; } ]; e = builtins.trace "e" 3; }
+!              |                                    ^
+! 
+!        … while evaluating list element at index 1
+!          at «string»:1:36:
+!             1| { a = 1; b = builtins.trace "b" 2; c = [ 1 { d = throw "x"; } ]; e = builtins.trace "e" 3; }
+!              |                                    ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1
+$ NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = [ x ]; y = y; in [ 1 2 y ]'
+! error:
+!        … while evaluating list element at index 2
+! 
+!        … entering the infinite recursion
+! 
+!        error: infinite recursion encountered
+!        at «string»:1:20:
+!             1| let x = [ x ]; y = y; in [ 1 2 y ]
+!              |                    ^
+= 1
+$ NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '[ 1 (let f = x: 1 + f x; in f 1) 3 ]'
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … in an operand of '+'
+!          at «string»:1:21:
+!             1| [ 1 (let f = x: 1 + f x; in f 1) 3 ]
+!              |                     ^
+! 
+!        (9998 duplicate frames omitted)
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at «string»:1:21:
+!             1| [ 1 (let f = x: 1 + f x; in f 1) 3 ]
+!              |                     ^
+= 1
+$ NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b.outPath = "x"; c.__toString = s: "y"; d = 1.5; e = x: x; }'
+! error:
+!        … while evaluating attribute 'e'
+!          at «string»:1:59:
+!             1| { a = 1; b.outPath = "x"; c.__toString = s: "y"; d = 1.5; e = x: x; }
+!              |                                                           ^
+! 
+!        error: cannot convert a function to JSON
+!        at «string»:1:63:
+!             1| { a = 1; b.outPath = "x"; c.__toString = s: "y"; d = 1.5; e = x: x; }
+!              |                                                               ^
+= 1
+$ NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'builtins.genList (i: { inherit i; squares = builtins.genList (k: i * k) i; }) 20'
+> [{"i":0,"squares":[]},{"i":1,"squares":[0]},{"i":2,"squares":[0,2]},{"i":3,"squares":[0,3,6]},{"i":4,"squares":[0,4,8,12]},{"i":5,"squares":[0,5,10,15,20]},{"i":6,"squares":[0,6,12,18,24,30]},{"i":7,"squares":[0,7,14,21,28,35,42]},{"i":8,"squares":[0,8,16,24,32,40,48,56]},{"i":9,"squares":[0,9,18,27,36,45,54,63,72]},{"i":10,"squares":[0,10,20,30,40,50,60,70,80,90]},{"i":11,"squares":[0,11,22,33,44,55,66,77,88,99,110]},{"i":12,"squares":[0,12,24,36,48,60,72,84,96,108,120,132]},{"i":13,"squares":[0,13,26,39,52,65,78,91,104,117,130,143,156]},{"i":14,"squares":[0,14,28,42,56,70,84,98,112,126,140,154,168,182]},{"i":15,"squares":[0,15,30,45,60,75,90,105,120,135,150,165,180,195,210]},{"i":16,"squares":[0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240]},{"i":17,"squares":[0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255,272]},{"i":18,"squares":[0,18,36,54,72,90,108,126,144,162,180,198,216,234,252,270,288,306]},{"i":19,"squares":[0,19,38,57,76,95,114,133,152,171,190,209,228,247,266,285,304,323,342]}]
+= 0
+$ NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '[ 1 ]' -E '[ 2 3 ]'
+> [1]
+> [2,3]
+= 0
 $ nix --eval --raw -E '"a\nb"'
 > a
 > b¬

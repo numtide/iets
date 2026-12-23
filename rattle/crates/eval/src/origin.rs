@@ -9,10 +9,11 @@ use crate::pos::{Lines, Pos};
 use crate::source::WHOLE_SET;
 use crate::sym;
 use crate::sys::exit_full;
+use crate::table::{Numbers, Table, pair};
 use crate::vm::Vm;
 use crate::word::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OriginEntry {
     /// The names of a literal.
     Lit(LitId),
@@ -28,6 +29,21 @@ pub enum OriginEntry {
     Formals(BodyId),
 }
 
+impl OriginEntry {
+    fn hash(self) -> u32 {
+        let (key, more) = match self {
+            OriginEntry::Lit(literal) => (pair(1, literal), 0),
+            OriginEntry::Pair { left, right, right_shape } => (pair(left, right), right_shape + 6),
+            OriginEntry::Dynamic { at, may_be_function } => (pair(at.file, at.byte), 2 + may_be_function as u32),
+            OriginEntry::Value(origin) => (pair(3, origin), 0),
+            OriginEntry::Each(list) => (pair(4, list), 0),
+            OriginEntry::Formals(body) => (pair(5, body), 0),
+        };
+        let mixed = (key.rotate_left(29) ^ more as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mixed >> 32) as u32
+    }
+}
+
 const MAX_ORIGINS: usize = 1 << 24;
 
 /// How many pairs `Origins::pair` looks at to find an older one with the same right side.
@@ -35,9 +51,8 @@ const MAX_LOOP: u32 = 8;
 
 /// The fields of `Vm` for this module.
 pub struct Origins {
-    entries: Vec<OriginEntry>,
-    /// Of the entries that an operation can make again.
-    known: HashMap<OriginEntry, OriginId>,
+    entries: Table<OriginEntry>,
+    index: Numbers,
     /// By file.
     pub(crate) lines: RefCell<HashMap<FileId, Lines>>,
 }
@@ -45,37 +60,38 @@ pub struct Origins {
 impl Default for Origins {
     fn default() -> Origins {
         // Nobody reads entry 0.
-        let entries = vec![OriginEntry::Lit(NONE)];
-        Origins { entries, known: HashMap::new(), lines: RefCell::default() }
+        let mut origins =
+            Origins { entries: Table::growing(1 << 12), index: Numbers::new(1 << 13), lines: RefCell::default() };
+        origins.intern(OriginEntry::Lit(NONE));
+        origins
     }
 }
 
 impl Origins {
-    fn push(&mut self, entry: OriginEntry) -> OriginId {
-        if self.entries.len() == MAX_ORIGINS {
-            exit_full("table of positions");
-        }
-        self.entries.push(entry);
-        self.entries.len() as u32 - 1
+    pub fn bytes(&self) -> usize {
+        self.entries.bytes() + self.index.bytes()
     }
 
     fn intern(&mut self, entry: OriginEntry) -> OriginId {
-        if let Some(&known) = self.known.get(&entry) {
-            return known;
+        match self.index.find(entry.hash(), |number| self.entries.get(number) == entry) {
+            Ok(number) => number,
+            Err(slot) => {
+                if self.entries.len() as usize == MAX_ORIGINS {
+                    exit_full("table of positions");
+                }
+                let number = self.entries.push(entry);
+                self.index.add(slot, number, |number| self.entries.get(number).hash());
+                number
+            }
         }
-        let number = self.push(entry);
-        self.known.insert(entry, number);
-        number
     }
 
-    /// Call it one time for each literal.
     pub fn literal(&mut self, literal: LitId) -> OriginId {
-        self.push(OriginEntry::Lit(literal))
+        self.intern(OriginEntry::Lit(literal))
     }
 
-    /// Call it one time for each dynamic name in the source.
     pub fn dynamic(&mut self, at: Pos, may_be_function: bool) -> OriginId {
-        self.push(OriginEntry::Dynamic { at, may_be_function })
+        self.intern(OriginEntry::Dynamic { at, may_be_function })
     }
 
     /// Whether the value of this dynamic name may be a function.
@@ -91,15 +107,11 @@ impl Origins {
             return left;
         }
         let entry = OriginEntry::Pair { left, right, right_shape };
-        if let Some(&known) = self.known.get(&entry) {
+        if let Ok(known) = self.index.find(entry.hash(), |number| self.entries.get(number) == entry) {
             return known;
         }
-        let number = match self.without(left, right, right_shape, MAX_LOOP) {
-            same if same == left => self.push(entry),
-            left => self.intern(OriginEntry::Pair { left, right, right_shape }),
-        };
-        self.known.insert(entry, number);
-        number
+        let left = self.without(left, right, right_shape, MAX_LOOP);
+        self.intern(OriginEntry::Pair { left, right, right_shape })
     }
 
     /// `origin` without a pair with this right side: a new pair answers for all of its names. So a loop that adds sets of some
@@ -169,7 +181,7 @@ impl Vm {
     /// The part of a source that has a name: a `Lit`, `Dynamic` or `Formals`, and the name there.
     fn written(&mut self, mut origin: OriginId, mut name: Sym) -> Option<(OriginEntry, Sym)> {
         while origin != 0 {
-            let entry = self.origins.entries[origin as usize];
+            let entry = self.origins.entries.get(origin);
             match entry {
                 OriginEntry::Lit(literal) => {
                     let shape = self.code.lits.get(literal).shape;

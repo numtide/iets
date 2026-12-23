@@ -34,6 +34,11 @@ impl SlowState {
     pub fn new() -> SlowState {
         SlowState { plan_of: NumberMap::new(1 << 12), plans: Vec::new(), copied: Vec::new() }
     }
+
+    pub fn bytes(&self) -> usize {
+        let plans = self.plans.iter().map(|plan| plan.len() * 4 + size_of::<Box<[u32]>>());
+        self.plan_of.bytes() + plans.sum::<usize>()
+    }
 }
 
 /// The frame of an operation that failed or waits. The records above it are gone, but nothing ran since then.

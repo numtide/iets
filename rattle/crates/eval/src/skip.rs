@@ -5,6 +5,7 @@
 
 use crate::lex::{Lexer, Tok, class, comment_end, is_class, line_end};
 use crate::scan::{Tables, next_in, tables};
+use crate::table::Table;
 
 /// What the scan is inside of. The values are also the byte classes that can end or open something there.
 mod inside {
@@ -70,7 +71,7 @@ impl Nesting for Partner {
 /// To find all brackets and quotes of a text.
 struct All<'m> {
     outer: Vec<u8>,
-    places: &'m mut Vec<u32>,
+    places: &'m mut Table<u32>,
 }
 
 impl Nesting for All<'_> {
@@ -94,7 +95,7 @@ impl Nesting for All<'_> {
 ///
 /// If these are the places that the lexer of Nix finds, then `skip_group` is right in this text: it makes the same steps from
 /// an opening bracket as this walk. And `skip_value` reads all other tokens with the lexer.
-pub fn find_marks(text: &[u8], places: &mut Vec<u32>) {
+pub fn find_marks(text: &[u8], places: &mut Table<u32>) {
     places.clear();
     walk(&Lexer::new(text, 0), 0, &mut All { outer: Vec::new(), places });
 }

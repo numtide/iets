@@ -1,7 +1,6 @@
 //! String contexts: which store paths a string refers to. The empty context has number 0.
 
-use crate::sys::exit_full;
-use crate::table::{NumberMap, pair};
+use crate::table::{NumberMap, Numbers, Table, pair};
 use crate::word::{CtxId, Sym};
 
 /// The low bits of `Elem::tag`.
@@ -30,10 +29,10 @@ struct Span {
 }
 
 pub struct Ctxs {
-    spans: Vec<Span>,
-    elems: Vec<Elem>,
-    /// Context number + 1 by hash, or 0.
-    slots: Vec<u32>,
+    spans: Table<Span>,
+    elems: Table<Elem>,
+    /// The contexts by their elements.
+    index: Numbers,
     /// The context with only this element.
     single: NumberMap,
     /// The union of two contexts.
@@ -94,9 +93,9 @@ fn merge(a: &[Elem], b: &[Elem]) -> Vec<Elem> {
 impl Ctxs {
     pub fn new() -> Ctxs {
         let mut ctxs = Ctxs {
-            spans: Vec::new(),
-            elems: Vec::new(),
-            slots: vec![0; 1 << 12],
+            spans: Table::growing(1 << 10),
+            elems: Table::growing(1 << 10),
+            index: Numbers::new(1 << 12),
             single: NumberMap::new(1 << 12),
             joined: NumberMap::new(1 << 12),
         };
@@ -106,39 +105,16 @@ impl Ctxs {
 
     /// `elems` is sorted, without double elements.
     fn intern(&mut self, elems: &[Elem]) -> CtxId {
-        let (hash, mask) = (hash(elems), self.slots.len() - 1);
-        let mut at = hash as usize;
-        while self.slots[at & mask] != 0 {
-            let context = self.slots[at & mask] - 1;
-            if self.spans[context as usize].hash == hash && self.elems(context) == elems {
-                return context;
+        let hash = hash(elems);
+        let is_it = |context| self.spans.get(context).hash == hash && self.elems(context) == elems;
+        match self.index.find(hash, is_it) {
+            Ok(context) => context,
+            Err(slot) => {
+                let start = self.elems.extend(elems);
+                let context = self.spans.push(Span { start, end: self.elems.len(), hash });
+                self.index.add(slot, context, |context| self.spans.get(context).hash);
+                context
             }
-            at += 1;
-        }
-        let context = self.spans.len() as CtxId;
-        if self.elems.len() + elems.len() > u32::MAX as usize {
-            exit_full("table of string contexts");
-        }
-        let start = self.elems.len() as u32;
-        let Ok(end) = u32::try_from(self.elems.len() + elems.len()) else { crate::sys::exit_full("context table") };
-        self.elems.extend_from_slice(elems);
-        self.spans.push(Span { start, end, hash });
-        self.slots[at & mask] = context + 1;
-        if self.spans.len() * 2 > self.slots.len() {
-            self.grow();
-        }
-        context
-    }
-
-    fn grow(&mut self) {
-        let mask = self.slots.len() * 2 - 1;
-        self.slots = vec![0; mask + 1];
-        for (context, span) in self.spans.iter().enumerate() {
-            let mut at = span.hash as usize;
-            while self.slots[at & mask] != 0 {
-                at += 1;
-            }
-            self.slots[at & mask] = context as u32 + 1;
         }
     }
 
@@ -200,9 +176,14 @@ impl Ctxs {
         context
     }
 
+    pub fn bytes(&self) -> usize {
+        let lists = self.spans.bytes() + self.elems.bytes() + self.index.bytes();
+        lists + self.single.bytes() + self.joined.bytes()
+    }
+
     pub fn elems(&self, c: CtxId) -> &[Elem] {
-        let span = self.spans[c as usize];
-        &self.elems[span.start as usize..span.end as usize]
+        let span = self.spans.get(c);
+        &self.elems.all()[span.start as usize..span.end as usize]
     }
 }
 

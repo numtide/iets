@@ -18,6 +18,7 @@ use crate::quick::Quick;
 use crate::rank::Made;
 use crate::sym::Syms;
 use crate::sys::MAX_SOURCE;
+use crate::sys::drop_pages;
 use crate::vm::{Options, Vm};
 use crate::word::{FileId, Sym};
 
@@ -70,6 +71,7 @@ struct Text {
     bytes: &'static [u8],
     /// The names of `scopedImport`.
     extra: Vec<Vec<u8>>,
+    is_mapped: bool,
 }
 
 struct Job {
@@ -113,8 +115,13 @@ impl Shared {
 }
 
 fn work(job: Job) -> Vec<Checked> {
+    let mapped: Vec<&'static [u8]> = job.texts.iter().filter(|text| text.is_mapped).map(|text| text.bytes).collect();
     let answers = job.shared.read_quickly(&job.texts);
-    job.texts.into_iter().zip(answers).map(|(text, made)| Checked::new(&job.shared, text, made)).collect()
+    let checked =
+        job.texts.into_iter().zip(answers).map(|(text, made)| Checked::new(&job.shared, text, made)).collect();
+    // After this, the evaluator needs small parts of a large file at most.
+    mapped.into_iter().for_each(drop_pages);
+    checked
 }
 
 impl Checked {
@@ -133,6 +140,12 @@ impl Checks {
     /// Whether `skip_value` gives a wrong end in this file, so no value of it may be late.
     pub fn is_exact(&self, f: FileId) -> bool {
         !self.exact_files.is_empty() && self.exact_files.contains(&f)
+    }
+
+    /// For a copy of the process, which has none of their threads. They must have nothing to do.
+    pub fn forget_helpers(&mut self) {
+        debug_assert!(self.tickets.is_empty());
+        std::mem::forget(self.pool.take());
     }
 
     fn take_job(&mut self, shared: &Arc<Shared>) -> Job {
@@ -200,7 +213,8 @@ impl Vm {
         }
         let shared = self.shared_for_checks();
         let bytes = self.files.text(f);
-        let text = Text { file: f, bytes, extra: extra.iter().map(|&name| self.syms.text(name).to_vec()).collect() };
+        let extra_texts = extra.iter().map(|&name| self.syms.text(name).to_vec()).collect();
+        let text = Text { file: f, bytes, extra: extra_texts, is_mapped: self.files.is_mapped(f) };
         if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }

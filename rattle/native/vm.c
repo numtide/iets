@@ -27,5 +27,11 @@ int64_t native_reserve(uintptr_t at, size_t bytes, int huge_pages) {
 /* Gives the memory back. The bytes read as zero from now on, or as the file that is mapped there. 0 or an error number. */
 int native_discard(uintptr_t at, size_t bytes) { return madvise((void *)at, bytes, MADV_DONTNEED) ? errno : 0; }
 
+/* Takes the memory for all pages of this part in one call. It is advice: without it, each page is a fault later. */
+void native_populate(uintptr_t at, size_t bytes) {
+  uintptr_t first = at & ~(uintptr_t)4095;
+  madvise((void *)first, at + bytes - first, 23); /* MADV_POPULATE_WRITE, which is new in Linux 5.14 */
+}
+
 /* Makes each access to these pages a fault. */
 int native_protect(uintptr_t at, size_t bytes) { return mprotect((void *)at, bytes, PROT_NONE) ? errno : 0; }

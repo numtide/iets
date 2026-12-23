@@ -32,6 +32,9 @@ a test. Say both in your report.
 - Each `pub` function that DESIGN.md section 20 names. New functions are free. To change a fixed one, report it.
 - A Rust reference into the heap ends at the next call that can evaluate or allocate. Copy the word or the text first.
 - A word that native code keeps over a call needs no root: nothing moves, and nothing is freed.
+- A string that you make can be an older object with the same bytes and context. So never change a string.
+- A list that can get large is a `Table`, and a hash table is a `Numbers` or a `NumberMap`. They take memory in large steps,
+  and give it back. `--stats` has a line for the memory of each group of tables.
 
 ## Add a builtin
 

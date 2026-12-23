@@ -9,6 +9,7 @@ use crate::error::Failed;
 use crate::hash::{Digest, write_base16};
 use crate::lanes::classes;
 use crate::spath;
+use crate::table::clear_buffer;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -109,6 +110,8 @@ impl Vm {
     ) -> Result<Word, Failed> {
         let [mut text, mut other] = std::mem::take(&mut self.drvs.texts);
         let made = self.write_with(draft, inputs, outputs, &mut text, &mut other);
+        clear_buffer(&mut text);
+        clear_buffer(&mut other);
         self.drvs.texts = [text, other];
         made
     }

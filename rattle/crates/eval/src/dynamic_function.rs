@@ -19,14 +19,14 @@ impl Code {
 
     /// The name that the compiler gave.
     pub(crate) fn first_name_of(&self, body: BodyId) -> Option<Sym> {
-        let at = self.names.binary_search_by_key(&body, |entry| entry.0).ok()?;
+        let at = self.names.all().binary_search_by_key(&body, |entry| entry.0).ok()?;
         Some(self.names[at].1)
     }
 
     /// The thunk that makes this function. The compiler ends a function, then the function around it, then the thunk.
     fn value_of_name(&self, function: BodyId) -> BodyId {
         let unit = self.unit_of(self.body(function).pc).expect("a unit") as usize;
-        let end = self.units.get(unit + 1).map_or(self.bodies.len(), |next| next.body);
+        let end = self.units.all().get(unit + 1).map_or(self.bodies.len(), |next| next.body);
         let outer = (function + 1..end).find(|&body| self.first_name_of(body) != Some(NAMED_LATER));
         outer.unwrap_or_else(|| self.lates.get(self.units[unit].late).body)
     }

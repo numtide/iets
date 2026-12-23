@@ -145,6 +145,34 @@ impl Starts {
     }
 }
 
+/// How many texts the heap can find again.
+const RECENT_TEXTS: usize = 1 << 14;
+/// The memory for a shorter text is not worth a search.
+const LEAST_SHARED: usize = 24;
+
+/// A hash of the context, the length and some of the bytes of a text object with at least 8 bytes.
+unsafe fn sample(text: *const u32) -> u32 {
+    const PLACES: usize = 4;
+    unsafe {
+        let len = *text.add(2) as usize;
+        let bytes = text.add(STRING_BYTES) as *const u8;
+        let mut state = (*text.add(1) as u64) << 32 | len as u64;
+        for i in 0..=PLACES {
+            let word = (bytes.add((len - 8) * i / PLACES) as *const u64).read_unaligned();
+            state = (state.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        (state >> 32) as u32
+    }
+}
+
+unsafe fn is_same_text(a: *const u32, b: *const u32) -> bool {
+    unsafe {
+        let len = *a.add(2);
+        let bytes = |text: *const u32| std::slice::from_raw_parts(text.add(STRING_BYTES) as *const u8, len as usize);
+        *a == *b && *a.add(1) == *b.add(1) && len == *b.add(2) && bytes(a) == bytes(b)
+    }
+}
+
 pub struct Heap {
     hp: *mut u32,
     tp: *mut u32,
@@ -152,6 +180,8 @@ pub struct Heap {
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
+    /// The last texts, by their `sample`, or 0.
+    recent_texts: Vec<Word>,
     objects: Starts,
     thunks: Starts,
 }
@@ -166,6 +196,7 @@ impl Heap {
             region,
             root_frame: 0,
             counts: Counts::default(),
+            recent_texts: vec![0; RECENT_TEXTS],
             objects: Starts::new(FIRST_OBJECT),
             thunks: Starts::new(FIRST_THUNK),
         };
@@ -178,6 +209,13 @@ impl Heap {
     /// Bytes of objects and of thunks.
     pub fn used(&self) -> (usize, usize) {
         (self.hp.addr() - BASE - OBJECT_START, self.tp.addr() - BASE - THUNK_START)
+    }
+
+    /// Bytes of all objects and thunks.
+    #[inline(always)]
+    pub fn bytes(&self) -> usize {
+        let (objects, thunks) = self.used();
+        objects + thunks
     }
 
     /// Room for an object. The caller fills all of it before the next allocation or force.
@@ -378,17 +416,37 @@ impl Heap {
         }
     }
 
+    /// The last object made, or an older one with the same text. On a NixOS system, half of the memory for texts would hold a
+    /// text again.
+    #[inline(always)]
+    fn shared(&mut self, text: Word) -> Word {
+        let len = unsafe { *at(text).add(2) } as usize;
+        if len < LEAST_SHARED { text } else { self.find_same(text) }
+    }
+
+    #[inline(never)]
+    fn find_same(&mut self, text: Word) -> Word {
+        let place = unsafe { sample(at(text)) } as usize % RECENT_TEXTS;
+        let known = self.recent_texts[place];
+        if known != 0 && unsafe { is_same_text(at(known), at(text)) } {
+            self.hp = at(text);
+            return known;
+        }
+        self.recent_texts[place] = text;
+        text
+    }
+
     pub fn string(&mut self, bytes: &[u8], context: CtxId) -> Word {
         let (word, room) = self.text_object(Kind::Str, 0, bytes.len(), context);
         room.copy_from_slice(bytes);
-        word
+        self.shared(word)
     }
 
     /// `fill` writes all bytes.
     pub fn string_with(&mut self, len: usize, context: CtxId, fill: impl FnOnce(&mut [u8])) -> Word {
         let (word, room) = self.text_object(Kind::Str, 0, len, context);
         fill(room);
-        word
+        self.shared(word)
     }
 
     /// The text of a set that is the first operand of `+`. Only `Vm::add` reads the mark, and it never returns this object.
@@ -501,7 +559,7 @@ impl Heap {
                 to = to.add(text.len());
             }
         }
-        word
+        self.shared(word)
     }
 
     /// A part of a string or a path, with a new context.
@@ -509,7 +567,7 @@ impl Heap {
         let from = self.text_of(y, w)[range.clone()].as_ptr();
         let (word, room) = self.text_object(Kind::Str, 0, range.len(), context);
         unsafe { std::ptr::copy_nonoverlapping(from, room.as_mut_ptr(), range.len()) };
-        word
+        self.shared(word)
     }
 
     /// The bytes of a string or a path that is no symbol. This does not borrow the symbols.
@@ -683,6 +741,26 @@ mod tests {
         assert_eq!(heap.as_float(word), Some(-0.5));
         assert_eq!(heap.as_number(word), Some(-0.5));
         assert!(heap.keeps_cell(word));
+    }
+
+    #[test]
+    fn equal_texts_share_an_object() {
+        let (_lock, mut heap) = heap();
+        let syms = Syms::new();
+        let text = |i: u8| [&[b'a'; 90][..], &[i], &[b'z'; 40]].concat();
+        let first = heap.string(&text(0), 0);
+        let used = heap.used();
+        assert_eq!(heap.string(&text(0), 0), first);
+        assert_eq!(heap.join_texts(&syms, &[first], 0), first);
+        assert_eq!(heap.slice(&syms, first, 0..131, 0), first);
+        assert_eq!(heap.used(), used);
+        for (other, context) in [(text(1), 0), (text(0), 1), (text(0)[..130].to_vec(), 0)] {
+            let word = heap.string(&other, context);
+            assert_ne!(word, first);
+            assert_eq!(heap.str(&syms, word), Some((&other[..], context)));
+        }
+        assert_ne!(heap.string_from_set(&text(0), 0), first);
+        assert_eq!(heap.str(&syms, first), Some((&text(0)[..], 0)));
     }
 
     #[test]

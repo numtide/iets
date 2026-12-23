@@ -188,6 +188,8 @@ pub fn is_late_argument(start: u32, end: u32) -> bool {
 
 /// Larger sets use a hash table to find a name.
 const SMALL_SET: u32 = 16;
+/// The first size of `Tree::names`. It gets this size again when it has old names of many files.
+const NAMES: usize = 1 << 12;
 
 pub struct Tree {
     pub nodes: Vec<Node>,
@@ -221,7 +223,7 @@ impl Tree {
             floats: Vec::new(),
             text_spans: Vec::new(),
             text_bytes: Vec::new(),
-            names: NumberMap::new(1 << 12),
+            names: NumberMap::new(NAMES),
             sets_before: 0,
             pending: Vec::new(),
         }
@@ -230,6 +232,7 @@ impl Tree {
     /// Makes it empty, but keeps the memory for the next text.
     fn clear(&mut self) {
         self.sets_before += self.sets.len() as u32;
+        self.names.restart_over(NAMES / 2, NAMES);
         self.nodes.clear();
         self.extra.clear();
         self.root = NONE;

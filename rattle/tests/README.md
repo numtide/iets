@@ -35,5 +35,7 @@ warnings); `message` (another message); `value`; `exit` (fails and must not, or 
 `sanitize.sh miri [TEST..]` runs unit tests under Miri. AddressSanitizer uses the address of the heap for itself, so it needs a
 copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.
 
+- `NIXEVAL_HEAP_STEP=0 quick.sh BIN` tests `--json` with a copy of the process for each attribute and item.
+
 To add a case, record it from Nix: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`, `workloads.sh record NIX NAME`.
 Never record from this program. `owners` says which team repairs a case.

@@ -62,6 +62,9 @@ pub struct Options {
     pub search_path: Vec<(Vec<u8>, Vec<u8>)>,
     pub store_dir: Vec<u8>,
     pub system: Vec<u8>,
+    /// When the heap has more bytes than this, copies of the process evaluate the rest of a JSON result. The heap of each
+    /// copy can grow by as much.
+    pub heap_step: usize,
 }
 
 impl Default for Options {
@@ -83,6 +86,7 @@ impl Default for Options {
             search_path: Vec::new(),
             store_dir: b"/nix/store".to_vec(),
             system: b"x86_64-linux".to_vec(),
+            heap_step: 512 << 20,
         }
     }
 }
@@ -113,6 +117,23 @@ pub struct Vm {
 }
 
 impl Vm {
+    /// The memory of the tables, for `--stats`.
+    pub fn table_bytes(&self) -> [(&'static str, usize); 11] {
+        [
+            ("text-bytes", self.files.text_bytes()),
+            ("symbol-table-bytes", self.syms.bytes()),
+            ("shape-bytes", self.shapes.bytes()),
+            ("shape-index-bytes", self.shapes.index_bytes()),
+            ("code-table-bytes", self.code.table_bytes()),
+            ("generator-bytes", self.generator.bytes()),
+            ("origin-bytes", self.origins.bytes()),
+            ("context-bytes", self.ctxs.bytes()),
+            ("derivation-table-bytes", self.drvs.table_bytes()),
+            ("pattern-bytes", self.slow.bytes()),
+            ("error-bytes", self.error.bytes()),
+        ]
+    }
+
     /// A process can have one `Vm` at a time, because its heap has a fixed address.
     ///
     /// The evaluator uses native recursion for some things. Call it on a thread with a large stack; see

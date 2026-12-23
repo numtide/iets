@@ -21,7 +21,7 @@ pub fn text(vm: &mut Vm) -> String {
         ("derivation-bytes", vm.drvs.bytes as usize),
     ];
     let mut text = String::new();
-    for (name, value) in counters {
+    for (name, value) in counters.into_iter().chain(vm.table_bytes()) {
         let _ = writeln!(text, "{name} {value}");
     }
     event_counters(vm, &mut text);
@@ -30,7 +30,7 @@ pub fn text(vm: &mut Vm) -> String {
 
 /// Each one has a unit of code of its own.
 fn late_values_made(vm: &Vm) -> usize {
-    vm.code.units.iter().filter(|unit| unit.late != nixeval::word::NONE).count()
+    vm.code.units.all().iter().filter(|unit| unit.late != nixeval::word::NONE).count()
 }
 
 #[cfg(not(feature = "stats"))]

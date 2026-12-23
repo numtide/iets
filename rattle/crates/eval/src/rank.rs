@@ -234,7 +234,7 @@ impl Vm {
 
     /// Symbols that have the order of Nix, for all names until now.
     pub(crate) fn symbols_of_nix(&mut self) -> Syms {
-        let mut syms = Syms::empty();
+        let mut syms = Syms::empty(1 << 17);
         first_names().for_each(|name| _ = syms.intern(name));
         for &event in &self.ranks.log {
             match event {

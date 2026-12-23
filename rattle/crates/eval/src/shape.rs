@@ -7,14 +7,14 @@ use std::collections::HashMap;
 
 use crate::lanes::eq8;
 use crate::sym::Syms;
-use crate::sys::exit_full;
-use crate::table::{NumberMap, pair};
+use crate::table::{NumberMap, Numbers, Table, pair};
 use crate::word::{NONE, OriginId, ShapeId, Sym};
 
 pub type PlanId = u32;
 
 pub const EMPTY: ShapeId = 0;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Shape {
     pub names: *const Sym,
@@ -62,6 +62,7 @@ impl Run {
 }
 
 /// How to make `a // b` for two shapes.
+#[derive(Clone, Copy)]
 pub struct Plan {
     runs: *const Run,
     run_count: u32,
@@ -87,15 +88,14 @@ const CHUNK_LANES: usize = 1 << 15;
 
 /// Arrays that never move.
 struct Arena {
-    chunks: Vec<Vec<Lane>>,
+    chunks: Vec<Table<Lane>>,
 }
 
 impl Arena {
     fn add(&mut self, words: &[u32]) -> *const u32 {
         let lanes = words.len().div_ceil(8).max(1);
-        let full = self.chunks.last().is_none_or(|chunk| chunk.capacity() - chunk.len() < lanes);
-        if full {
-            self.chunks.push(Vec::with_capacity(CHUNK_LANES.max(lanes)));
+        if self.chunks.last().is_none_or(|chunk| chunk.free() < lanes) {
+            self.chunks.push(Table::growing(CHUNK_LANES.max(lanes)));
         }
         let chunk = self.chunks.last_mut().unwrap();
         let first = chunk.len();
@@ -107,22 +107,20 @@ impl Arena {
         if words.is_empty() {
             chunk.push(Lane([NONE; 8]));
         }
-        unsafe { chunk.as_ptr().add(first) as *const u32 }
+        unsafe { chunk.start().add(first as usize) as *const u32 }
     }
-}
 
-impl Arena {
     fn bytes(&self) -> usize {
-        self.chunks.iter().map(|chunk| chunk.len() * size_of::<Lane>()).sum()
+        self.chunks.iter().map(Table::bytes).sum()
     }
 }
 
 pub struct Shapes {
-    shapes: Vec<Shape>,
-    /// Shape number + 1, or 0.
-    slots: Vec<u32>,
-    orders: Vec<u32>,
-    plans: Vec<Plan>,
+    shapes: Table<Shape>,
+    /// The shapes by their names.
+    index: Numbers,
+    orders: Table<u32>,
+    plans: Table<Plan>,
     plan_of: NumberMap,
     /// The shapes of the layers of an overlay, and the shape with all their names.
     union_of: HashMap<Box<[ShapeId]>, ShapeId>,
@@ -155,10 +153,10 @@ fn first_bytes(text: &[u8]) -> u64 {
 impl Shapes {
     pub fn new() -> Shapes {
         let mut shapes = Shapes {
-            shapes: Vec::with_capacity(1 << 15),
-            slots: vec![0; if cfg!(miri) { 1 << 4 } else { 1 << 16 }],
-            orders: Vec::new(),
-            plans: Vec::with_capacity(1 << 13),
+            shapes: Table::growing(1 << 15),
+            index: Numbers::new(if cfg!(miri) { 1 << 4 } else { 1 << 16 }),
+            orders: Table::growing(1 << 12),
+            plans: Table::growing(1 << 13),
             plan_of: NumberMap::new(1 << 14),
             union_of: HashMap::new(),
             single: NumberMap::new(1 << 12),
@@ -169,12 +167,19 @@ impl Shapes {
     }
 
     pub fn len(&self) -> usize {
-        self.shapes.len()
+        self.shapes.len() as usize
     }
 
     /// The memory for names and plans.
     pub fn bytes(&self) -> usize {
-        self.arena.bytes() + self.shapes.len() * size_of::<Shape>() + self.plans.len() * size_of::<Plan>()
+        self.arena.bytes() + self.shapes.bytes() + self.plans.bytes()
+    }
+
+    /// The memory of the tables to find them.
+    pub fn index_bytes(&self) -> usize {
+        let unions = self.union_of.keys().map(|shapes| shapes.len() * 4 + size_of::<(Box<[ShapeId]>, ShapeId)>());
+        let lists = self.index.bytes() + self.orders.bytes();
+        lists + self.plan_of.bytes() + self.single.bytes() + unions.sum::<usize>()
     }
 
     #[inline(always)]
@@ -198,39 +203,19 @@ impl Shapes {
     pub fn intern(&mut self, sorted: &[Sym]) -> ShapeId {
         debug_assert!(sorted.is_sorted_by(|a, b| a < b));
         let hash = hash_names(sorted);
-        let mask = self.slots.len() - 1;
-        let mut at = hash as usize;
-        while self.slots[at & mask] != 0 {
-            let found = self.slots[at & mask] - 1;
-            if self.shape(found).hash == hash && self.names(found) == sorted {
-                return found;
-            }
-            at += 1;
+        let is_it = |shape| self.shape(shape).hash == hash && self.names(shape) == sorted;
+        match self.index.find(hash, is_it) {
+            Ok(shape) => shape,
+            Err(slot) => self.add(sorted, hash, slot),
         }
-        self.add(sorted, hash, at & mask)
     }
 
     #[cold]
     fn add(&mut self, sorted: &[Sym], hash: u32, slot: usize) -> ShapeId {
         let names = self.arena.add(sorted);
-        self.shapes.push(Shape { names, n: sorted.len() as u32, hash, order: NONE, pad: 0 });
-        self.slots[slot] = self.shapes.len() as u32;
-        if self.shapes.len() * 2 > self.slots.len() {
-            self.grow();
-        }
-        self.shapes.len() as u32 - 1
-    }
-
-    fn grow(&mut self) {
-        let mask = self.slots.len() * 2 - 1;
-        self.slots = vec![0; mask + 1];
-        for (number, shape) in self.shapes.iter().enumerate() {
-            let mut at = shape.hash as usize;
-            while self.slots[at & mask] != 0 {
-                at += 1;
-            }
-            self.slots[at & mask] = number as u32 + 1;
-        }
+        let number = self.shapes.push(Shape { names, n: sorted.len() as u32, hash, order: NONE, pad: 0 });
+        self.index.add(slot, number, |shape| self.shapes.get(shape).hash);
+        number
     }
 
     /// The shape with only this name.
@@ -260,20 +245,20 @@ impl Shapes {
             self.sort_names(s, y);
         }
         let shape = self.shape(s);
-        &self.orders[shape.order as usize..][..shape.n as usize]
+        &self.orders.all()[shape.order as usize..][..shape.n as usize]
     }
 
     /// The names, and the slots in byte order of the names. Somebody must have called `order` for this shape.
     pub fn ordered(&self, s: ShapeId) -> (&[Sym], &[u32]) {
         let shape = self.shape(s);
-        (self.names(s), &self.orders[shape.order as usize..][..shape.n as usize])
+        (self.names(s), &self.orders.all()[shape.order as usize..][..shape.n as usize])
     }
 
     /// The k-th name in byte order, and its slot. Somebody must have called `order` for this shape.
     #[inline(always)]
     pub fn nth_by_name(&self, s: ShapeId, k: u32) -> (Sym, u32) {
         let shape = self.shape(s);
-        let slot = self.orders[(shape.order + k) as usize];
+        let slot = self.orders.get(shape.order + k);
         (self.names(s)[slot as usize], slot)
     }
 
@@ -287,11 +272,8 @@ impl Shapes {
             .map(|(slot, &name)| (first_bytes(y.text(name)), name, slot as u32))
             .collect();
         order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| y.text(a.1).cmp(y.text(b.1))));
-        if self.orders.len() + order.len() >= NONE as usize {
-            exit_full("table of name orders");
-        }
-        self.shapes[s as usize].order = self.orders.len() as u32;
-        self.orders.extend(order.iter().map(|entry| entry.2));
+        let order: Vec<u32> = order.iter().map(|entry| entry.2).collect();
+        self.shapes[s as usize].order = self.orders.extend(&order);
     }
 
     /// The plan for `a // b`.
@@ -317,14 +299,13 @@ impl Shapes {
         });
         let shape = self.intern(&names);
         let words: Vec<u32> = runs.iter().map(|run| run.0).collect();
-        self.plans.push(Plan {
+        let plan = self.plans.push(Plan {
             runs: self.arena.add(&words) as *const Run,
             run_count: words.len() as u32,
             size: names.len() as u32,
             shape,
             origins: (0, 0, 0),
         });
-        let plan = self.plans.len() as u32 - 1;
         self.plan_of.insert(pair(a, b), plan);
         plan
     }

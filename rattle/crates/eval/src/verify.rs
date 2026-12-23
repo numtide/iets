@@ -197,7 +197,7 @@ impl Verifier<'_, '_> {
                 self.literal(a)
             }
             Arg::Late => self.late(a),
-            Arg::Assert => ensure((a as usize) < self.code.asserts.len(), "no such assert"),
+            Arg::Assert => ensure(a < self.code.asserts.len(), "no such assert"),
             Arg::Length => self.operands(pc, a),
             _ => Ok(()),
         }
@@ -369,7 +369,7 @@ mod tests {
         let (_lock, mut vm) = vm();
         vm.options.late = false;
         vm.eval_text(text.as_bytes(), b"/");
-        let number = vm.code.units.len() as u32 - 1;
+        let number = vm.code.units.len() - 1;
         let bodies: Vec<_> = vm.code.bodies_of(number).collect();
         let root = *bodies.last().expect("a body");
         assert_eq!(vm.code.verify_unit(number, root, &vm.shapes), Ok(()), "{text}");

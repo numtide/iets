@@ -228,6 +228,12 @@ impl Errors {
         }
     }
 
+    pub fn bytes(&self) -> usize {
+        let raised = self.raised.iter().map(|raised| raised.error.msg.0.len() + size_of::<Raised>());
+        let traces = self.traces.iter().map(|trace| trace.msg.0.len() + size_of::<Trace>());
+        raised.sum::<usize>() + traces.sum::<usize>() + self.links.len() * size_of::<Link>()
+    }
+
     fn start(&mut self, error: EvalError) {
         self.finish();
         self.current = error;

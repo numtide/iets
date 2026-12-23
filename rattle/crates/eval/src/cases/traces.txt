@@ -1,0 +1,1172 @@
+> 1 + (2 + (throw "x"))
+error:
+       … in an operand of '+'
+         at «string»:1:8:
+            1| 1 + (2 + (throw "x"))
+             |        ^
+
+       … in an operand of '+'
+         at «string»:1:11:
+            1| 1 + (2 + (throw "x"))
+             |           ^
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: x
+> let s = { a.b.c = throw "oh"; }; in s.a.b.c
+error:
+       … while evaluating the attribute 'a.b.c'
+         at «string»:1:37:
+            1| let s = { a.b.c = throw "oh"; }; in s.a.b.c
+             |                                     ^
+
+       … from the definition of 'a.b.c'
+         at «string»:1:11:
+            1| let s = { a.b.c = throw "oh"; }; in s.a.b.c
+             |           ^
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: oh
+> let x = { inherit y; }; y = throw "e"; in x.y
+error:
+       … while evaluating the attribute 'y'
+         at «string»:1:43:
+            1| let x = { inherit y; }; y = throw "e"; in x.y
+             |                                           ^
+
+       … from the definition of 'y'
+         at «string»:1:19:
+            1| let x = { inherit y; }; y = throw "e"; in x.y
+             |                   ^
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: e
+> let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+error:
+       … while evaluating the attribute 'foo'
+         at «string»:1:18:
+            1| let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+             |                  ^
+
+       … from the definition of 'foo'
+         at «string»:1:37:
+            1| let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+             |                                     ^
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: bar
+> let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+error:
+       … while evaluating the condition of the assertion '(x == { a = [ (1) (2) ({ b = 4; }) ]; })'
+         at «string»:1:41:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                                         ^
+
+       … while comparing attribute 'a'
+         at «string»:1:51:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                                                   ^
+
+       (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+
+       error: an integer with value '3' is not equal to an integer with value '4'
+>> a
+error: undefined variable 'a'
+       at «string»:1:1:
+            1| a
+             | ^
+>> !"a"
+error:
+       … in the argument of '!'
+
+       error: expected a Boolean but found a string: "a"
+>> !1
+error:
+       … in the argument of '!'
+
+       error: expected a Boolean but found an integer: 1
+>> 1 && true
+error:
+       … in the left operand of '&&'
+
+       error: expected a Boolean but found an integer: 1
+>> false || 1
+error:
+       … in the right operand of '||'
+
+       error: expected a Boolean but found an integer: 1
+>> assert false; 2
+error: assertion 'false' failed
+       at «string»:1:1:
+            1| assert false; 2
+             | ^
+>> 1 + null
+error: cannot add null to an integer
+       at «string»:1:5:
+            1| 1 + null
+             |     ^
+>> 1.5 + null
+error: cannot add null to a float
+       at «string»:1:7:
+            1| 1.5 + null
+             |       ^
+>> 1 ? ${1}
+error:
+       … while evaluating an attribute name
+
+       error: expected a string but found an integer: 1
+>> 1 + "a"
+error: cannot add a string to an integer
+       at «string»:1:5:
+            1| 1 + "a"
+             |     ^
+>> 1.5 + "a"
+error: cannot add a string to a float
+       at «string»:1:7:
+            1| 1.5 + "a"
+             |       ^
+>> if 1 then 2 else 3
+error:
+       … while evaluating a branch condition
+
+       error: expected a Boolean but found an integer: 1
+>> assert 1; 2
+error:
+       … in the condition of the assert statement
+
+       error: expected a Boolean but found an integer: 1
+>> rec { __overrides = 1; }
+error:
+       … while evaluating the `__overrides` attribute
+
+       error: expected a set but found an integer: 1
+>> 1 + { outPath = "a"; }
+error: cannot add a set to an integer
+       at «string»:1:5:
+            1| 1 + { outPath = "a"; }
+             |     ^
+>> 1.${"a"}
+error: syntax error, unexpected '${', expecting end of file
+       at «string»:1:3:
+            1| 1.${"a"}
+             |   ^
+>> { } 1
+error: attempt to call something which is not a function but a set: { }
+       at «string»:1:1:
+            1| { } 1
+             | ^
+>> throw "a${"b"}"
+error:
+       … while calling the 'throw' builtin
+         at «string»:1:1:
+            1| throw "a${"b"}"
+             | ^
+
+       error: ab
+>> with throw "x"; a
+error:
+       … while calling the 'throw' builtin
+         at «string»:1:6:
+            1| with throw "x"; a
+             |      ^
+
+       error: x
+>> { }.a
+error:
+       … while evaluating the attribute 'a'
+         at «string»:1:1:
+            1| { }.a
+             | ^
+
+       error: attribute 'a' missing
+>> 9223372036854775807 + 1
+error: integer overflow in adding 9223372036854775807 + 1
+       at «string»:1:23:
+            1| 9223372036854775807 + 1
+             |                       ^
+>> { } + 1
+error:
+       … while evaluating a path segment
+         at «string»:1:1:
+            1| { } + 1
+             | ^
+
+       error: cannot coerce a set to a string: { }
+>> [ ] + 1
+error:
+       … while evaluating a path segment
+         at «string»:1:1:
+            1| [ ] + 1
+             | ^
+
+       error: cannot coerce a list to a string: [ ]
+>> null + 1
+error:
+       … while evaluating a path segment
+         at «string»:1:1:
+            1| null + 1
+             | ^
+
+       error: cannot coerce null to a string: null
+>> "${1}"
+error:
+       … while evaluating a path segment
+         at «string»:1:2:
+            1| "${1}"
+             |  ^
+
+       error: cannot coerce an integer to a string: 1
+>> "${1.5}"
+error:
+       … while evaluating a path segment
+         at «string»:1:2:
+            1| "${1.5}"
+             |  ^
+
+       error: cannot coerce a float to a string: 1.5
+>> true + 1
+error:
+       … while evaluating a path segment
+         at «string»:1:1:
+            1| true + 1
+             | ^
+
+       error: cannot coerce a Boolean to a string: true
+>> "${[ 1 ]}"
+error:
+       … while evaluating a path segment
+         at «string»:1:2:
+            1| "${[ 1 ]}"
+             |  ^
+
+       error: cannot coerce a list to a string: [ 1 ]
+>> let x = x; in x
+error:
+       … entering the infinite recursion
+
+       error: infinite recursion encountered
+       at «string»:1:9:
+            1| let x = x; in x
+             |         ^
+>> rec { __overrides = throw "a"; }
+error:
+       … while calling the 'throw' builtin
+         at «string»:1:21:
+            1| rec { __overrides = throw "a"; }
+             |                     ^
+
+       error: a
+>> builtins.head [ ]
+error:
+       … while calling the 'head' builtin
+         at «string»:1:1:
+            1| builtins.head [ ]
+             | ^
+
+       error: 'builtins.head' called on an empty list
+>> "${{ a = 1; }}"
+error:
+       … while evaluating a path segment
+         at «string»:1:2:
+            1| "${{ a = 1; }}"
+             |  ^
+
+       error: cannot coerce a set to a string: { a = 1; }
+>> 1 ++ 2
+error:
+       … while evaluating one of the elements to concatenate
+         at «string»:1:3:
+            1| 1 ++ 2
+             |   ^
+
+       error: expected a list but found an integer: 1
+>> abort "a"
+error:
+       … while calling the 'abort' builtin
+         at «string»:1:1:
+            1| abort "a"
+             | ^
+
+       error: evaluation aborted with the following error message: 'a'
+>> { } ++ [ ]
+error:
+       … while evaluating one of the elements to concatenate
+         at «string»:1:5:
+            1| { } ++ [ ]
+             |     ^
+
+       error: expected a list but found a set: { }
+>> 1 < null
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:3:
+            1| 1 < null
+             |   ^
+
+       error: cannot compare an integer with null; values are 1 and null
+>> { } < 1
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:5:
+            1| { } < 1
+             |     ^
+
+       error: cannot compare a set with an integer; values are { } and 1
+>> 1 < "a"
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:3:
+            1| 1 < "a"
+             |   ^
+
+       error: cannot compare an integer with a string; values are 1 and "a"
+>> [ ] < 1
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:5:
+            1| [ ] < 1
+             |     ^
+
+       error: cannot compare a list with an integer; values are [ ] and 1
+>> "a" < 1
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:5:
+            1| "a" < 1
+             |     ^
+
+       error: cannot compare a string with an integer; values are "a" and 1
+>> 1.5 < "a"
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:5:
+            1| 1.5 < "a"
+             |     ^
+
+       error: cannot compare a float with a string; values are 1.5 and "a"
+>> "${builtins.map}"
+error:
+       … while evaluating a path segment
+         at «string»:1:2:
+            1| "${builtins.map}"
+             |  ^
+
+       error: cannot coerce the built-in function 'map' to a string: «primop map»
+>> builtins.elemAt [ 1 2 ] 2
+error:
+       … while calling the 'elemAt' builtin
+         at «string»:1:1:
+            1| builtins.elemAt [ 1 2 ] 2
+             | ^
+
+       error: 'builtins.elemAt' called with index 2 on a list of size 2
+>> builtins.elemAt [ 1 2 ] (-1)
+error:
+       … while calling the 'elemAt' builtin
+         at «string»:1:1:
+            1| builtins.elemAt [ 1 2 ] (-1)
+             | ^
+
+       error: 'builtins.elemAt' called with index -1 on a list of size 2
+>> assert "a" == "b"; 1
+error:
+       … while evaluating the condition of the assertion '("a" == "b")'
+         at «string»:1:1:
+            1| assert "a" == "b"; 1
+             | ^
+
+       error: string '"a"' is not equal to string '"b"'
+>> builtins.functionArgs { __functor = self: { a }: a; }
+error:
+       … while calling the 'functionArgs' builtin
+         at «string»:1:1:
+            1| builtins.functionArgs { __functor = self: { a }: a; }
+             | ^
+
+       error: 'functionArgs' requires a function
+>> !null
+error:
+       … in the argument of '!'
+         at «string»:1:2:
+            1| !null
+             |  ^
+
+       error: expected a Boolean but found null: null
+       at «string»:1:2:
+            1| !null
+             |  ^
+>> 4611686018427387904 * 2
+error:
+       … while calling the 'mul' builtin
+         at «string»:1:21:
+            1| 4611686018427387904 * 2
+             |                     ^
+
+       error: integer overflow in multiplying 4611686018427387904 * 2
+>> builtins.addErrorContext "outer" (throw "in")
+error:
+       … outer
+
+       … while calling the 'throw' builtin
+         at «string»:1:35:
+            1| builtins.addErrorContext "outer" (throw "in")
+             |                                   ^
+
+       error: in
+>> 9223372036854775807 - (-1)
+error:
+       … while calling the 'sub' builtin
+         at «string»:1:21:
+            1| 9223372036854775807 - (-1)
+             |                     ^
+
+       error: integer overflow in subtracting 9223372036854775807 - -1
+>> assert false == true; 1
+error:
+       … while evaluating the condition of the assertion '(false == true)'
+         at «string»:1:1:
+            1| assert false == true; 1
+             | ^
+
+       error: boolean 'false' is not equal to boolean 'true'
+>> assert 1 == "a"; 1
+error:
+       … while evaluating the condition of the assertion '(1 == "a")'
+         at «string»:1:1:
+            1| assert 1 == "a"; 1
+             | ^
+
+       error: an integer of value '1' is not equal to a string of value '"a"'
+>> "a" * 1.5
+error:
+       … while calling the 'mul' builtin
+         at «string»:1:5:
+            1| "a" * 1.5
+             |     ^
+
+       … while evaluating the first of the multiplication
+
+       error: expected a float but found a string: "a"
+>> let s = { a = [ (throw "y") ]; }; in s.a
+error:
+       … while evaluating list element at index 0
+
+       … while calling the 'throw' builtin
+         at «string»:1:18:
+            1| let s = { a = [ (throw "y") ]; }; in s.a
+             |                  ^
+
+       error: y
+>> { } < { }
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:5:
+            1| { } < { }
+             |     ^
+
+       error: cannot compare a set with a set; values of that type are incomparable (values are { } and { })
+>> assert 1 == 1.5; 1
+error:
+       … while evaluating the condition of the assertion '(1 == 1.5)'
+         at «string»:1:1:
+            1| assert 1 == 1.5; 1
+             | ^
+
+       error: an integer with value '1' is not equal to a float with value '1.5'
+>> null < null
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:6:
+            1| null < null
+             |      ^
+
+       error: cannot compare null with null; values of that type are incomparable (values are null and null)
+>> assert null == true; 1
+error:
+       … while evaluating the condition of the assertion '(null == true)'
+         at «string»:1:1:
+            1| assert null == true; 1
+             | ^
+
+       error: null of value 'null' is not equal to a Boolean of value 'true'
+>> "a" - 1.5
+error:
+       … while calling the 'sub' builtin
+         at «string»:1:5:
+            1| "a" - 1.5
+             |     ^
+
+       … while evaluating the first argument of the subtraction
+
+       error: expected a float but found a string: "a"
+>> 1 - "a"
+error:
+       … while calling the 'sub' builtin
+         at «string»:1:3:
+            1| 1 - "a"
+             |   ^
+
+       … while evaluating the second argument of the subtraction
+
+       error: expected an integer but found a string: "a"
+>> assert (((1)) == (2)); 1
+error:
+       … while evaluating the condition of the assertion '(1 == 2)'
+         at «string»:1:1:
+            1| assert (((1)) == (2)); 1
+             | ^
+
+       error: an integer with value '1' is not equal to an integer with value '2'
+>> 1 * "a"
+error:
+       … while calling the 'mul' builtin
+         at «string»:1:3:
+            1| 1 * "a"
+             |   ^
+
+       … while evaluating the second argument of the multiplication
+
+       error: expected an integer but found a string: "a"
+>> "a" * 1
+error:
+       … while calling the 'mul' builtin
+         at «string»:1:5:
+            1| "a" * 1
+             |     ^
+
+       … while evaluating the first argument of the multiplication
+
+       error: expected an integer but found a string: "a"
+>> builtins.add 1 "a"
+error:
+       … while calling the 'add' builtin
+         at «string»:1:1:
+            1| builtins.add 1 "a"
+             | ^
+
+       … while evaluating the second argument of the addition
+
+       error: expected an integer but found a string: "a"
+>> true < false
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:6:
+            1| true < false
+             |      ^
+
+       error: cannot compare a Boolean with a Boolean; values of that type are incomparable (values are true and false)
+>> "${builtins.map (x: x)}"
+error:
+       … while evaluating a path segment
+         at «string»:1:2:
+            1| "${builtins.map (x: x)}"
+             |  ^
+
+       error: cannot coerce the partially applied built-in function 'map' to a string: «partially applied primop map»
+>> [ { } ] < [ 1 ]
+error:
+       … while calling the 'lessThan' builtin
+         at «string»:1:9:
+            1| [ { } ] < [ 1 ]
+             |         ^
+
+       … while comparing two list elements
+
+       error: cannot compare a set with an integer; values are { } and 1
+>> "a${throw "b"}c"
+error:
+       … in an operand of '+'
+         at «string»:1:5:
+            1| "a${throw "b"}c"
+             |     ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:5:
+            1| "a${throw "b"}c"
+             |     ^
+
+       error: b
+>> ({ a }: a) { }
+error:
+       … from call site
+         at «string»:1:1:
+            1| ({ a }: a) { }
+             | ^
+
+       error: function 'anonymous lambda' called without required argument 'a'
+       at «string»:1:2:
+            1| ({ a }: a) { }
+             |  ^
+>> { ${1} = 2; }
+error:
+       … while evaluating the name of a dynamic attribute
+         at «string»:1:3:
+            1| { ${1} = 2; }
+             |   ^
+
+       error: expected a string but found an integer: 1
+       at «string»:1:3:
+            1| { ${1} = 2; }
+             |   ^
+>> { ${{ }} = 2; }
+error:
+       … while evaluating the name of a dynamic attribute
+         at «string»:1:3:
+            1| { ${{ }} = 2; }
+             |   ^
+
+       error: expected a string but found a set: { }
+       at «string»:1:3:
+            1| { ${{ }} = 2; }
+             |   ^
+>> null.a
+error:
+       … while evaluating the attribute 'a'
+         at «string»:1:1:
+            1| null.a
+             | ^
+
+       … while selecting an attribute
+         at «string»:1:1:
+            1| null.a
+             | ^
+
+       error: expected a set but found null: null
+>> assert (x: x) == (x: x); 1
+error:
+       … while evaluating the condition of the assertion '((x: x) == (x: x))'
+         at «string»:1:1:
+            1| assert (x: x) == (x: x); 1
+             | ^
+
+       error: distinct functions and immediate comparisons of identical functions compare as unequal
+>> assert { a = 1; } == { b = 1; }; 1
+error:
+       … while evaluating the condition of the assertion '({ a = 1; } == { b = 1; })'
+         at «string»:1:1:
+            1| assert { a = 1; } == { b = 1; }; 1
+             | ^
+
+       error: attribute name 'a' is contained in '{ a = 1; }', but not in '{ b = 1; }'
+>> assert [ 1 ] == [ ]; 1
+error:
+       … while evaluating the condition of the assertion '([ (1) ] == [ ])'
+         at «string»:1:1:
+            1| assert [ 1 ] == [ ]; 1
+             | ^
+
+       error: list of size '1' is not equal to list of size '0', left hand side is '[ 1 ]', right hand side is '[ ]'
+>> ({ a }: a) 1
+error:
+       … from call site
+         at «string»:1:1:
+            1| ({ a }: a) 1
+             | ^
+
+       … while evaluating the value passed for the lambda argument
+         at «string»:1:2:
+            1| ({ a }: a) 1
+             |  ^
+
+       error: expected a set but found an integer: 1
+>> ({ a }: a) { a = 1; b = 1; }
+error:
+       … from call site
+         at «string»:1:1:
+            1| ({ a }: a) { a = 1; b = 1; }
+             | ^
+
+       error: function 'anonymous lambda' called with unexpected argument 'b'
+       at «string»:1:2:
+            1| ({ a }: a) { a = 1; b = 1; }
+             |  ^
+       Did you mean a?
+>> assert { a = 1; } == { a = 1; b = 1; }; 1
+error:
+       … while evaluating the condition of the assertion '({ a = 1; } == { a = 1; b = 1; })'
+         at «string»:1:1:
+            1| assert { a = 1; } == { a = 1; b = 1; }; 1
+             | ^
+
+       error: attribute names of attribute set '{ a = 1; }' differs from attribute set '{ a = 1; b = 1; }'
+>> { outPath = 1; } + 1
+error:
+       … while using the `outPath` attribute
+         at «string»:1:3:
+            1| { outPath = 1; } + 1
+             |   ^
+
+       … while evaluating a path segment
+         at «string»:1:1:
+            1| { outPath = 1; } + 1
+             | ^
+
+       error: cannot coerce an integer to a string: 1
+>> { __toString = 1; } + "a"
+error:
+       … while calling the `__toString` attribute
+         at «string»:1:3:
+            1| { __toString = 1; } + "a"
+             |   ^
+
+       error: attempt to call something which is not a function but an integer: 1
+       at «string»:1:3:
+            1| { __toString = 1; } + "a"
+             |   ^
+>> ({ a, b ? a, ... }@x: b) (throw "arg")
+error:
+       … from call site
+         at «string»:1:1:
+            1| ({ a, b ? a, ... }@x: b) (throw "arg")
+             | ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:27:
+            1| ({ a, b ? a, ... }@x: b) (throw "arg")
+             |                           ^
+
+       error: arg
+>> ({ a, b ? a, ... }@x: b) [ ]
+error:
+       … from call site
+         at «string»:1:1:
+            1| ({ a, b ? a, ... }@x: b) [ ]
+             | ^
+
+       … while evaluating the value passed for the lambda argument
+         at «string»:1:2:
+            1| ({ a, b ? a, ... }@x: b) [ ]
+             |  ^
+
+       error: expected a set but found a list: [ ]
+>> { __functor = 1; } 2
+error:
+       … while calling a functor (an attribute set with a '__functor' attribute)
+         at «string»:1:1:
+            1| { __functor = 1; } 2
+             | ^
+
+       error: attempt to call something which is not a function but an integer: 1
+       at «string»:1:3:
+            1| { __functor = 1; } 2
+             |   ^
+>> builtins.addErrorContext (throw "text") (throw "in")
+error:
+       … while evaluating the error message passed to builtins.addErrorContext, another error occurred: text
+
+       … while calling the 'throw' builtin
+         at «string»:1:42:
+            1| builtins.addErrorContext (throw "text") (throw "in")
+             |                                          ^
+
+       error: in
+>> { __toString = s: 1; } + "a"
+error:
+       … while using the result of the `__toString` attribute
+         at «string»:1:3:
+            1| { __toString = s: 1; } + "a"
+             |   ^
+
+       … while evaluating a path segment
+         at «string»:1:1:
+            1| { __toString = s: 1; } + "a"
+             | ^
+
+       error: cannot coerce an integer to a string: 1
+>> let s = { a.b.c = 1; }; in (s.a).b.d
+error:
+       … while evaluating the attribute 'b.d'
+         at «string»:1:28:
+            1| let s = { a.b.c = 1; }; in (s.a).b.d
+             |                            ^
+
+       … from the definition of 'b'
+         at «string»:1:11:
+            1| let s = { a.b.c = 1; }; in (s.a).b.d
+             |           ^
+
+       error: attribute 'd' missing
+       Did you mean c?
+>> builtins.elemAt [ 1 ] (throw "x")
+error:
+       … while calling the 'elemAt' builtin
+         at «string»:1:1:
+            1| builtins.elemAt [ 1 ] (throw "x")
+             | ^
+
+       … while evaluating the second argument passed to 'builtins.elemAt'
+
+       … while calling the 'throw' builtin
+         at «string»:1:24:
+            1| builtins.elemAt [ 1 ] (throw "x")
+             |                        ^
+
+       error: x
+>> ({ a, b ? a, ... }@x: b) { a = throw "z"; }
+error:
+       … from call site
+         at «string»:1:1:
+            1| ({ a, b ? a, ... }@x: b) { a = throw "z"; }
+             | ^
+
+       … while calling anonymous lambda
+         at «string»:1:2:
+            1| ({ a, b ? a, ... }@x: b) { a = throw "z"; }
+             |  ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:32:
+            1| ({ a, b ? a, ... }@x: b) { a = throw "z"; }
+             |                                ^
+
+       error: z
+>> let s = { a = x: x.foo; }; in s.a { }
+error:
+       … from call site
+         at «string»:1:31:
+            1| let s = { a = x: x.foo; }; in s.a { }
+             |                               ^
+
+       … while calling 'a'
+         at «string»:1:15:
+            1| let s = { a = x: x.foo; }; in s.a { }
+             |               ^
+
+       … while evaluating the attribute 'foo'
+         at «string»:1:18:
+            1| let s = { a = x: x.foo; }; in s.a { }
+             |                  ^
+
+       error: attribute 'foo' missing
+>> builtins.foldl' (a: b: throw "x") 0 [ 1 ]
+error:
+       … while calling the 'foldl'' builtin
+         at «string»:1:1:
+            1| builtins.foldl' (a: b: throw "x") 0 [ 1 ]
+             | ^
+
+       … while calling anonymous lambda
+         at «string»:1:21:
+            1| builtins.foldl' (a: b: throw "x") 0 [ 1 ]
+             |                     ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:24:
+            1| builtins.foldl' (a: b: throw "x") 0 [ 1 ]
+             |                        ^
+
+       error: x
+>> builtins.addErrorContext "foo" (builtins.head [ (abort "x") ])
+error:
+       … foo
+
+       … while calling the 'head' builtin
+         at «string»:1:33:
+            1| builtins.addErrorContext "foo" (builtins.head [ (abort "x") ])
+             |                                 ^
+
+       … while calling the 'abort' builtin
+         at «string»:1:50:
+            1| builtins.addErrorContext "foo" (builtins.head [ (abort "x") ])
+             |                                                  ^
+
+       error: evaluation aborted with the following error message: 'x'
+>> assert (with { a = 1; }; if a < 2 then rec { inherit (builtins) x; inherit ({}) z y; "a b" = 1; ${"c"} = 2; } else 1) == null; 1
+error:
+       … while evaluating the condition of the assertion '((with { a = 1; }; (if (__lessThan a 2) then rec { inherit (builtins) x; inherit ({ }) y z; "a b" = 1; c = 2; } else 1)) == null)'
+         at «string»:1:1:
+            1| assert (with { a = 1; }; if a < 2 then rec { inherit (builtins) x; inherit ({}) z y; "a b" = 1; ${"c"} = 2; } else 1) == null; 1
+             | ^
+
+       error: a set of value '{ "a b" = 1; c = 2; x = «thunk»; y = «thunk»; z = «thunk»; }' is not equal to null of value 'null'
+>> { __functor = x: x; } 2
+error:
+       … while calling a functor (an attribute set with a '__functor' attribute)
+         at «string»:1:1:
+            1| { __functor = x: x; } 2
+             | ^
+
+       … while calling a functor (an attribute set with a '__functor' attribute)
+         at «string»:1:3:
+            1| { __functor = x: x; } 2
+             |   ^
+
+       (9999 duplicate frames omitted)
+
+       error: stack overflow; max-call-depth exceeded
+       at «string»:1:3:
+            1| { __functor = x: x; } 2
+             |   ^
+>> let s = { a.b.c = throw "oh"; }; in s.a.b.c
+error:
+       … while evaluating the attribute 'a.b.c'
+         at «string»:1:37:
+            1| let s = { a.b.c = throw "oh"; }; in s.a.b.c
+             |                                     ^
+
+       … from the definition of 'a.b.c'
+         at «string»:1:11:
+            1| let s = { a.b.c = throw "oh"; }; in s.a.b.c
+             |           ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:19:
+            1| let s = { a.b.c = throw "oh"; }; in s.a.b.c
+             |                   ^
+
+       error: oh
+>> let x = { inherit y; }; y = throw "e"; in x.y
+error:
+       … while evaluating the attribute 'y'
+         at «string»:1:43:
+            1| let x = { inherit y; }; y = throw "e"; in x.y
+             |                                           ^
+
+       … from the definition of 'y'
+         at «string»:1:19:
+            1| let x = { inherit y; }; y = throw "e"; in x.y
+             |                   ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:29:
+            1| let x = { inherit y; }; y = throw "e"; in x.y
+             |                             ^
+
+       error: e
+>> ({ __functor = self: x: throw "hi"; } 2 3)
+error:
+       … while calling a functor (an attribute set with a '__functor' attribute)
+         at «string»:1:2:
+            1| ({ __functor = self: x: throw "hi"; } 2 3)
+             |  ^
+
+       … from call site
+         at «string»:1:4:
+            1| ({ __functor = self: x: throw "hi"; } 2 3)
+             |    ^
+
+       … while calling '__functor'
+         at «string»:1:22:
+            1| ({ __functor = self: x: throw "hi"; } 2 3)
+             |                      ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:25:
+            1| ({ __functor = self: x: throw "hi"; } 2 3)
+             |                         ^
+
+       error: hi
+>> builtins.mapAttrs (n: v: builtins.head v) { a = [ (throw "u") ]; }
+error:
+       … while evaluating the attribute 'a'
+
+       … while calling anonymous lambda
+         at «string»:1:23:
+            1| builtins.mapAttrs (n: v: builtins.head v) { a = [ (throw "u") ]; }
+             |                       ^
+
+       … while calling the 'head' builtin
+         at «string»:1:26:
+            1| builtins.mapAttrs (n: v: builtins.head v) { a = [ (throw "u") ]; }
+             |                          ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:52:
+            1| builtins.mapAttrs (n: v: builtins.head v) { a = [ (throw "u") ]; }
+             |                                                    ^
+
+       error: u
+>> let f = x: assert ( ( x.a == [ 3 ] ) ); x; in f { a = [ 4 ]; }
+error:
+       … from call site
+         at «string»:1:47:
+            1| let f = x: assert ( ( x.a == [ 3 ] ) ); x; in f { a = [ 4 ]; }
+             |                                               ^
+
+       … while calling 'f'
+         at «string»:1:9:
+            1| let f = x: assert ( ( x.a == [ 3 ] ) ); x; in f { a = [ 4 ]; }
+             |         ^
+
+       … while evaluating the condition of the assertion '((x).a == [ (3) ])'
+         at «string»:1:12:
+            1| let f = x: assert ( ( x.a == [ 3 ] ) ); x; in f { a = [ 4 ]; }
+             |            ^
+
+       … while comparing list element 0
+         at «string»:1:27:
+            1| let f = x: assert ( ( x.a == [ 3 ] ) ); x; in f { a = [ 4 ]; }
+             |                           ^
+
+       error: an integer with value '4' is not equal to an integer with value '3'
+>> let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+error:
+       … from call site
+         at «string»:1:31:
+            1| let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+             |                               ^
+
+       … while calling 'a'
+         at «string»:1:15:
+            1| let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+             |               ^
+
+       … while evaluating the attribute 'foo'
+         at «string»:1:18:
+            1| let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+             |                  ^
+
+       … from the definition of 'foo'
+         at «string»:1:37:
+            1| let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+             |                                     ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:43:
+            1| let s = { a = x: x.foo; }; in s.a { foo = throw "bar"; }
+             |                                           ^
+
+       error: bar
+>> let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+error:
+       … while evaluating the condition of the assertion '(x == { a = [ (1) (2) ({ b = 4; }) ]; })'
+         at «string»:1:41:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                                         ^
+
+       … while comparing attribute 'a'
+         at «string»:1:51:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                                                   ^
+
+       … where left hand side is
+         at «string»:1:11:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |           ^
+
+       … where right hand side is
+         at «string»:1:56:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                                                        ^
+
+       … while comparing list element 2
+         at «string»:1:51:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                                                   ^
+
+       … while comparing attribute 'b'
+         at «string»:1:51:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                                                   ^
+
+       … where left hand side is
+         at «string»:1:23:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                       ^
+
+       … where right hand side is
+         at «string»:1:68:
+            1| let x = { a = [ 1 2 { b = 3; } ]; }; in assert (x == { a = [ 1 2 { b = 4; } ]; }); 3
+             |                                                                    ^
+
+       error: an integer with value '3' is not equal to an integer with value '4'
+> 1 ++ [ ]
+error:
+       … while evaluating one of the elements to concatenate
+         at «string»:1:3:
+            1| 1 ++ [ ]
+             |   ^
+
+       error: expected a list but found an integer: 1
+> let x = x; in x
+error:
+       … entering the infinite recursion
+
+       error: infinite recursion encountered
+       at «string»:1:9:
+            1| let x = x; in x
+             |         ^
+>> builtins.addErrorContext "a\nb" (throw "c\nd")
+error:
+       … a
+       b
+
+       … while calling the 'throw' builtin
+         at «string»:1:34:
+            1| builtins.addErrorContext "a\nb" (throw "c\nd")
+             |                                  ^
+
+       error: c
+       d
+>> { __functor = self: x: throw "a"; } 1
+error:
+       … while calling a functor (an attribute set with a '__functor' attribute)
+         at «string»:1:1:
+            1| { __functor = self: x: throw "a"; } 1
+             | ^
+
+       … from call site
+         at «string»:1:3:
+            1| { __functor = self: x: throw "a"; } 1
+             |   ^
+
+       … while calling '__functor'
+         at «string»:1:21:
+            1| { __functor = self: x: throw "a"; } 1
+             |                     ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:24:
+            1| { __functor = self: x: throw "a"; } 1
+             |                        ^
+
+       error: a
+> ({ abc }: 1) { abd = 2; abc = 1; }
+error:
+       … from call site
+         at «string»:1:1:
+            1| ({ abc }: 1) { abd = 2; abc = 1; }
+             | ^
+
+       error: function 'anonymous lambda' called with unexpected argument 'abd'
+       at «string»:1:2:
+            1| ({ abc }: 1) { abd = 2; abc = 1; }
+             |  ^
+       Did you mean abc?
+> { abc = 1; abd = 1; }.abe
+error:
+       … while evaluating the attribute 'abe'
+         at «string»:1:1:
+            1| { abc = 1; abd = 1; }.abe
+             | ^
+
+       error: attribute 'abe' missing
+       Did you mean one of abc or abd?
+>> let f = n: if n == 0 then throw "a" else f (n - 1); in f 9
+error:
+       … from call site
+         at «string»:1:56:
+            1| let f = n: if n == 0 then throw "a" else f (n - 1); in f 9
+             |                                                        ^
+
+       … while calling 'f'
+         at «string»:1:9:
+            1| let f = n: if n == 0 then throw "a" else f (n - 1); in f 9
+             |         ^
+
+       … from call site
+         at «string»:1:42:
+            1| let f = n: if n == 0 then throw "a" else f (n - 1); in f 9
+             |                                          ^
+
+       (17 duplicate frames omitted)
+
+       … while calling the 'throw' builtin
+         at «string»:1:27:
+            1| let f = n: if n == 0 then throw "a" else f (n - 1); in f 9
+             |                           ^
+
+       error: a

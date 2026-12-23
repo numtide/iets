@@ -1,0 +1,264 @@
+//! The message of a failed `assert`. For `assert a == b`, Nix evaluates `a` and `b` again and tells where they differ:
+//! `ExprAssert::eval` and `assertEqValues` in N/eval.cc.
+
+use crate::code::{Assert, Late};
+use crate::error::{Class, Failed, Msg, Place};
+use crate::files::File;
+use crate::lex::Lexer;
+use crate::parse::{NodeKind, Tree, parse_at};
+use crate::pos::Pos;
+use crate::skip::{skip_group, skip_value};
+use crate::sym;
+use crate::tree_text::TreeText;
+use crate::vm::Vm;
+use crate::word::*;
+
+/// A part of a source, from the first byte to the one after the last.
+type Span = (u32, u32);
+
+impl Vm {
+    /// `frame` is the frame of the assertion. It lies in the heap.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn explain_assert(&mut self, number: u32, frame: Word) {
+        let assert = self.code.asserts[number as usize];
+        let file = self.files.file(assert.file);
+        let place = Place::Source(Pos { file: assert.file, byte: assert.at });
+        let start = assert.at + "assert".len() as u32;
+        let condition = (start, skip_value(file.text, start).expect("the end of a condition"));
+        let tree = self.tree_of(file, condition).expect("a condition");
+        let mut text = TreeText { file, syms: &mut self.syms, out: Vec::new() };
+        text.node(&tree, tree.root);
+        let text = text.out;
+        let root = tree.node(tree.root);
+        if root.kind == NodeKind::Equal {
+            let (left, right) = self.sides(assert, condition, root.at);
+            let operator = Place::Source(Pos { file: assert.file, byte: root.at });
+            if self.compare_again(frame, left, right, operator).is_err() {
+                if self.error.current.class == Class::Assert {
+                    let msg = Msg::new("while evaluating the condition of the assertion '").bytes(&text).text("'");
+                    self.trace_at(msg, place);
+                }
+                return;
+            }
+        }
+        self.fail(Class::Assert, Msg::new("assertion '").bytes(&text).text("' failed"));
+        self.error.set_place(place);
+    }
+
+    fn tree_of(&mut self, file: File, (start, end): Span) -> Option<Tree> {
+        let mut tree = Tree::new();
+        parse_at(file.text, start, end, &mut self.syms, file.dir, &mut tree).ok().map(|()| tree)
+    }
+
+    /// Both sides of an `==` at `operator`. The tree has no parentheses, so this function looks for those around the whole.
+    ///
+    /// The parser would read on after the left side. So this side has a file of its own that ends there.
+    fn sides(&mut self, assert: Assert, (mut start, mut end): Span, operator: u32) -> (Late, Late) {
+        let file = self.files.file(assert.file);
+        let left = File { text: &file.text[..operator as usize], ..file };
+        while self.tree_of(left, (start, operator)).is_none() {
+            let mut lexer = Lexer::new(file.text, start as usize);
+            lexer.skip_space();
+            let open = lexer.next as u32;
+            end = skip_group(file.text, open).expect("a closing parenthesis") - 1;
+            start = open + 1;
+        }
+        let Assert { file: number, scope, level, .. } = assert;
+        let left = self.files.add(left.path, left.dir, left.text);
+        let right = operator + "==".len() as u32;
+        (
+            Late { file: left, start, end: operator, scope, level, body: NONE, name: NONE },
+            Late { file: number, start: right, end, scope, level, body: NONE, name: NONE },
+        )
+    }
+
+    fn compare_again(&mut self, frame: Word, left: Late, right: Late, at: Place) -> Result<(), Failed> {
+        let left = self.evaluated(frame, left)?;
+        let right = self.evaluated(frame, right)?;
+        self.assert_equal(left, right, at)
+    }
+
+    fn evaluated(&mut self, frame: Word, late: Late) -> Result<Word, Failed> {
+        let body = self.code.push_late(late);
+        let thunk = self.heap.thunk(body, frame);
+        self.forced(thunk)
+    }
+
+    /// Fails if two cells differ. It follows `value_eq`. `at` is the `==`.
+    fn assert_equal(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
+        self.nested(|vm| vm.assert_equal_here(x, y, at))
+    }
+
+    fn assert_equal_here(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
+        let (a, b) = (self.forced(x)?, self.forced(y)?);
+        if is_thunk(x) && x == y {
+            return Ok(());
+        }
+        if self.heap.as_number(a).is_some() && self.heap.as_number(b).is_some() {
+            return if self.value_eq(a, b)? { Ok(()) } else { Err(self.differ(a, b, " with value '")) };
+        }
+        let kind = self.type_name(a);
+        if kind != self.type_name(b) {
+            return Err(self.differ(a, b, " of value '"));
+        }
+        match kind {
+            "a set" => self.assert_equal_sets(a, b, at),
+            "a list" => self.assert_equal_lists(a, b, at),
+            "a function" => Err(self.failed(Class::Assert, FUNCTIONS)),
+            _ if self.value_eq(a, b)? => Ok(()),
+            _ => Err(self.differ_as(a, b, kind.strip_prefix("a ").unwrap_or(kind))),
+        }
+    }
+
+    fn assert_equal_lists(&mut self, a: Word, b: Word, at: Place) -> Result<(), Failed> {
+        let (n, m) = (self.length(a), self.length(b));
+        if n != m {
+            let sizes = format!("list of size '{n}' is not equal to list of size '{m}', left hand side is '");
+            let msg = Msg::from(sizes).bytes(&self.show(a)).text("', right hand side is '").bytes(&self.show(b));
+            return Err(self.failed(Class::Assert, msg.text("'")));
+        }
+        for i in 0..n {
+            let result = self.assert_equal(self.heap.item(a, i), self.heap.item(b, i), at);
+            self.explain_at(result, at, || format!("while comparing list element {i}").into())?;
+        }
+        Ok(())
+    }
+
+    fn assert_equal_sets(&mut self, a: Word, b: Word, at: Place) -> Result<(), Failed> {
+        if self.is_derivation(a)?
+            && self.is_derivation(b)?
+            && let (Some(x), Some(y)) = (self.get(a, sym::OUT_PATH), self.get(b, sym::OUT_PATH))
+        {
+            let result = self.assert_equal(x, y, at);
+            return self.explain_at(result, at, || "while comparing a derivation by its 'outPath' attribute".into());
+        }
+        if self.set_size(a) != self.set_size(b) {
+            let msg = Msg::new("attribute names of attribute set '").bytes(&self.show(a));
+            let msg = msg.text("' differs from attribute set '").bytes(&self.show(b)).text("'");
+            return Err(self.failed(Class::Assert, msg));
+        }
+        let (left, right) = (self.shape_of(a), self.shape_of(b));
+        for i in 0..self.set_size(a) {
+            let (name, other) = (self.shapes.names(left)[i as usize], self.shapes.names(right)[i as usize]);
+            if name != other {
+                return Err(self.differ_in_name(a, b, name, other));
+            }
+            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            let result = self.assert_equal(x, y, at);
+            if result.is_err() {
+                self.trace_compared(a, b, name, at);
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    fn trace_compared(&mut self, a: Word, b: Word, name: Sym, operator: Place) {
+        for (set, side) in [(b, "right"), (a, "left")] {
+            if let Some(at) = self.attr_place(self.origin_of(set), name) {
+                self.trace(format!("where {side} hand side is"), Some(at));
+            }
+        }
+        let name = self.quoted_name(name);
+        self.trace_at(Msg::new("while comparing attribute '").bytes(&name).text("'"), operator);
+    }
+
+    fn explain_at<T>(&mut self, result: Result<T, Failed>, at: Place, text: impl FnOnce() -> Msg) -> Result<T, Failed> {
+        if result.is_err() {
+            self.trace_at(text(), at);
+        }
+        result
+    }
+
+    /// Two sets of the same size have different names.
+    fn differ_in_name(&mut self, a: Word, b: Word, name: Sym, other: Sym) -> Failed {
+        let is_left = self.get(b, name).is_none();
+        let (name, there, here) = if is_left {
+            (name, "' is contained in '", "', but not in '")
+        } else {
+            (other, "' is missing in '", "', but is contained in '")
+        };
+        let msg = Msg::new("attribute name '").bytes(&self.quoted_name(name)).text(there).bytes(&self.show(a));
+        let msg = msg.text(here).bytes(&self.show(b)).text("'");
+        self.failed(Class::Assert, msg)
+    }
+
+    /// `before` stands between a type and its value.
+    fn differ(&mut self, a: Word, b: Word, before: &str) -> Failed {
+        let msg = Msg::from(self.type_text(a)).text(before).bytes(&self.show(a)).text("' is not equal to ");
+        let msg = msg.bytes(&self.type_text(b)).text(before).bytes(&self.show(b)).text("'");
+        self.failed(Class::Assert, msg)
+    }
+
+    fn differ_as(&mut self, a: Word, b: Word, kind: &str) -> Failed {
+        let kind = if kind == "Boolean" { "boolean" } else { kind };
+        let msg = Msg::new(kind).text(" '").bytes(&self.show(a)).text("' is not equal to ");
+        let msg = msg.text(kind).text(" '").bytes(&self.show(b)).text("'");
+        self.failed(Class::Assert, msg)
+    }
+}
+
+const FUNCTIONS: &str = "distinct functions and immediate comparisons of identical functions compare as unequal";
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::eval;
+
+    #[test]
+    fn a_condition_in_the_message() {
+        for (expression, text) in [
+            ("assert false; 1", "false"),
+            ("assert 1 < 2 && !(2 >= 1); 1", "((__lessThan 1 2) && (! (! (__lessThan 2 1))))"),
+            ("assert 1 != 1; 1", "(1 != 1)"),
+            ("assert (builtins.sub 2) 1 != 1; 1", "(((builtins).sub 2 1) != 1)"),
+            ("assert (-1) == 1 && (2 - 1) 3; 1", "(((__sub 0 1) == 1) && (__sub 2 1 3))"),
+            ("let s = { a = 1; }; in assert s ? b.\"b c\"; 1", "((s) ? b.\"b c\")"),
+            (
+                "assert ({ b ? [ 2.5 ], a, ... }@s: s.a or (!b)) { a = with { }; false; }; 1",
+                "(({ a, b ? [ (2.5) ], ... } @ s: (s).a or ((! b))) { a = (with { }; false); })",
+            ),
+            (
+                "assert let inherit ({ a = false; }) a; in if true then a else \"x${\"y\"}\" + 1 - 2; 1",
+                "(let inherit ({ a = false; }) a; in (if true then a else (__sub ((\"x\" + \"y\") + 1) 2)))",
+            ),
+        ] {
+            assert_eq!(eval(expression), format!("error: assertion '{text}' failed"), "{expression}");
+        }
+    }
+
+    #[test]
+    fn the_difference_of_both_sides() {
+        for (expression, expected) in [
+            ("assert 1 == 2; 1", "an integer with value '1' is not equal to an integer with value '2'"),
+            ("assert 1 == 1.5; 1", "an integer with value '1' is not equal to a float with value '1.5'"),
+            ("assert 1 == \"a\"; 1", "an integer of value '1' is not equal to a string of value '\"a\"'"),
+            ("assert \"a\" == \"b\"; 1", "string '\"a\"' is not equal to string '\"b\"'"),
+            ("assert false == true; 1", "boolean 'false' is not equal to boolean 'true'"),
+            ("assert /a == /b; 1", "path '/a' is not equal to path '/b'"),
+            (
+                "assert [ 1 ] == [ ]; 1",
+                "list of size '1' is not equal to list of size '0', left hand side is '[ 1 ]', right hand side is '[ ]'",
+            ),
+            (
+                "assert { a = 1; } == { b = 1; }; 1",
+                "attribute name 'a' is contained in '{ a = 1; }', but not in '{ b = 1; }'",
+            ),
+            (
+                "assert { a = 1; } == { }; 1",
+                "attribute names of attribute set '{ a = 1; }' differs from attribute set '{ }'",
+            ),
+            (
+                "assert (x: x) == (x: x); 1",
+                "distinct functions and immediate comparisons of identical functions compare as unequal",
+            ),
+            ("assert (((1)) == (2)); 1", "an integer with value '1' is not equal to an integer with value '2'"),
+            (
+                "let f = x: assert ( ( x.a == [ 3 ] ) ); x; in f { a = [ 4 ]; }",
+                "an integer with value '4' is not equal to an integer with value '3'",
+            ),
+        ] {
+            assert_eq!(eval(expression), format!("error: {expected}"), "{expression}");
+        }
+    }
+}

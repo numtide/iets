@@ -1,8 +1,13 @@
 //! Errors. A failure is the word `ERR` or the value `Failed`, and the error itself is in `vm.error`. There is no unwinding.
+//!
+//! What the evaluator did when the error came is a list of steps, from the error outward. `Vm::unwind` makes one for each
+//! control record that it removes, so a step holds only numbers. `report.rs` makes the text of Nix from them, and only if
+//! somebody reads the error.
 
+use crate::builtins::BUILTINS;
 use crate::pos::Pos;
 use crate::vm::Vm;
-use crate::word::{ERR, NONE, Sym, Word};
+use crate::word::{BodyId, ERR, NONE, OriginId, Sym, Word};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -70,47 +75,146 @@ impl From<Vec<u8>> for Msg {
     }
 }
 
+/// Where an error or a trace is. `report.rs` turns it into a position.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Place {
+    /// Nix gives no position.
     Unknown,
-    /// The address of the operation that failed. `Vm::code_pos` turns it into a position, only when somebody reads it.
+    /// The address of an operation.
     Code(u32),
     Source(Pos),
+    /// The head of the function with this body.
+    Function(BodyId),
+    /// The definition of a name in a set with this origin.
+    Attribute(OriginId, Sym),
+    /// The operation of the next `Step::At`: the one that failed, or that called the builtin that failed.
+    Caller,
+    /// The operation before that one. It gave the value in `acc`.
+    Operand,
 }
 
-#[derive(Clone, Debug)]
-pub struct Trace {
-    pub msg: Msg,
-    pub at: Place,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct EvalError {
     pub class: Class,
     pub msg: Msg,
     pub at: Place,
-    /// The first one is the nearest to the error.
-    pub traces: Vec<Trace>,
+    /// Names that somebody could mean instead of an absent one, the best one first.
+    pub similar: Vec<Vec<u8>>,
+}
+
+/// A line of a trace that has its text already.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Trace {
+    pub msg: Msg,
+    pub at: Place,
+    /// Nix prints it without `--show-trace`, too, however many there are.
+    pub always: bool,
+}
+
+/// A part of a trace.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// The index in `Errors::traces`.
+    Text(u32),
+    /// The next step is at a selection, which had this attribute already. The index is as for `Text`, and the text is only
+    /// the path.
+    Defined(u32),
+    /// The operation at this address failed.
+    At(u32),
+    /// The operation that ends at this address waited for what failed.
+    Before(u32),
+    /// The last argument of this builtin failed, before its function ran.
+    Argument(u32),
+    /// The value that this builtin gave as its result failed.
+    Result(u32),
+    /// The value of the attribute that is here made the call that failed.
+    Attribute(Pos),
+    /// The function with this body made the call that failed. This is so if Nix forces a call that nobody waited for.
+    Function(BodyId),
+    /// Something without a position waited for what failed.
+    Native,
 }
 
 /// The error is in `vm.error`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Failed;
 
+struct Link {
+    step: Step,
+    /// The step before it, nearer to the error, or `NONE`.
+    inner: u32,
+}
+
+struct Raised {
+    error: EvalError,
+    /// Its last step, or `NONE`.
+    last: u32,
+}
+
 /// The fields of `Vm` for this module.
 pub struct Errors {
     /// The error of the last failure. It stays until the next one.
     pub current: EvalError,
-    /// The errors of failed thunks, by number.
-    kept: Vec<EvalError>,
-    /// The number of `current` in `kept`, or `NONE`.
+    /// The last step of the current error, or `NONE`.
+    last: u32,
+    /// The index of the current error in `raised`, if a failed thunk keeps it, or `NONE`.
     number: u32,
+    raised: Vec<Raised>,
+    links: Vec<Link>,
+    traces: Vec<Trace>,
+    /// `raised` needs the links and the traces before these numbers. A new error can use the other ones again.
+    kept: (usize, usize),
+    /// The thunk that needs its own value.
+    pub(crate) cycle: Word,
+    /// Whether a `tryEval` will catch the current error. `None` if nobody looked.
+    pub(crate) is_caught: Option<bool>,
+}
+
+/// An error that waits while something else runs.
+pub(crate) struct Waiting {
+    error: EvalError,
+    last: u32,
+    number: u32,
+    cycle: Word,
 }
 
 impl Errors {
     pub fn new() -> Errors {
-        let current = EvalError { class: Class::Eval, msg: Msg::default(), at: Place::Unknown, traces: Vec::new() };
-        Errors { current, kept: Vec::new(), number: NONE }
+        let current = EvalError { class: Class::Eval, msg: Msg::default(), at: Place::Unknown, similar: Vec::new() };
+        Errors {
+            current,
+            last: NONE,
+            number: NONE,
+            raised: Vec::new(),
+            links: Vec::new(),
+            traces: Vec::new(),
+            kept: (0, 0),
+            cycle: NONE,
+            is_caught: None,
+        }
+    }
+
+    fn start(&mut self, error: EvalError) {
+        self.finish();
+        self.current = error;
+        self.last = NONE;
+        self.number = NONE;
+        self.cycle = NONE;
+        self.is_caught = None;
+        self.links.truncate(self.kept.0);
+        self.traces.truncate(self.kept.1);
+    }
+
+    /// The current error gets no more steps.
+    fn finish(&mut self) {
+        if self.number != NONE {
+            self.raised[self.number as usize].last = self.last;
+            self.keep_steps();
+        }
+    }
+
+    fn keep_steps(&mut self) {
+        self.kept = (self.links.len(), self.traces.len());
     }
 
     /// Says where the current error is, if nobody did.
@@ -120,29 +224,90 @@ impl Errors {
         }
     }
 
+    pub(crate) fn add(&mut self, step: Step) {
+        self.links.push(Link { step, inner: self.last });
+        self.last = self.links.len() as u32 - 1;
+    }
+
+    /// Says more about what waited than the `Step::Native` that is the last step.
+    pub(crate) fn set_step(&mut self, step: Step) {
+        if let Some(link) = self.links.get_mut(self.last as usize)
+            && link.step == Step::Native
+        {
+            link.step = step;
+        }
+    }
+
+    pub(crate) fn add_trace(&mut self, trace: Trace) {
+        let index = self.new_trace(trace);
+        self.add(Step::Text(index));
+    }
+
+    pub(crate) fn new_trace(&mut self, trace: Trace) -> u32 {
+        self.traces.push(trace);
+        self.traces.len() as u32 - 1
+    }
+
     /// The number that a failed thunk keeps for the current error.
     pub(crate) fn keep(&mut self) -> u32 {
         if self.number == NONE {
-            self.number = self.kept.len() as u32;
-            self.kept.push(self.current.clone());
+            self.number = self.raised.len() as u32;
+            self.raised.push(Raised { error: self.current.clone(), last: NONE });
         }
         self.number
     }
 
     /// Fails again with the error of a failed thunk.
+    ///
+    /// It starts with all steps of the first failure, also with those outside of the thunk. This is so for Nix, too: the
+    /// thunk keeps the exception, which gets the other lines later.
     pub(crate) fn repeat(&mut self, number: u32) {
-        self.current = self.kept[number as usize].clone();
-        self.number = number;
+        self.finish();
+        let Raised { error, last } = &self.raised[number as usize];
+        let (error, last) = (error.clone(), *last);
+        self.start(error);
+        self.last = last;
+    }
+
+    pub(crate) fn set_aside(&mut self) -> Waiting {
+        self.finish();
+        self.keep_steps();
+        Waiting { error: self.current.clone(), last: self.last, number: self.number, cycle: self.cycle }
+    }
+
+    pub(crate) fn resume(&mut self, waiting: Waiting) {
+        self.finish();
+        self.current = waiting.error;
+        self.last = waiting.last;
+        self.number = waiting.number;
+        self.cycle = waiting.cycle;
+        self.is_caught = None;
+    }
+
+    /// The steps of the current error. The first one is the nearest to the error.
+    pub fn steps(&self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let mut next = self.last;
+        while next != NONE {
+            let link = &self.links[next as usize];
+            steps.push(link.step);
+            next = link.inner;
+        }
+        steps.reverse();
+        steps
+    }
+
+    pub fn trace(&self, index: u32) -> &Trace {
+        &self.traces[index as usize]
     }
 }
 
 impl Vm {
-    /// Always `ERR`.
+    /// Always `ERR`. The error has no position: `fail_here` gives it one.
     #[cold]
     #[inline(never)]
     pub fn fail(&mut self, class: Class, msg: impl Into<Msg>) -> Word {
-        self.error.current = EvalError { class, msg: msg.into(), at: Place::Unknown, traces: Vec::new() };
-        self.error.number = NONE;
+        self.error.start(EvalError { class, msg: msg.into(), at: Place::Unknown, similar: Vec::new() });
         ERR
     }
 
@@ -151,6 +316,14 @@ impl Vm {
     pub fn failed(&mut self, class: Class, msg: impl Into<Msg>) -> Failed {
         self.fail(class, msg);
         Failed
+    }
+
+    /// Always `ERR`. The error is at the operation that runs now. For a builtin, this is its call.
+    #[cold]
+    pub fn fail_here(&mut self, class: Class, msg: impl Into<Msg>) -> Word {
+        self.fail(class, msg);
+        self.error.current.at = Place::Caller;
+        ERR
     }
 
     #[cold]
@@ -169,33 +342,132 @@ impl Vm {
     /// Adds a line about what the evaluator did when the current error came.
     #[cold]
     pub fn trace(&mut self, msg: impl Into<Msg>, at: Option<Pos>) {
-        let at = at.map_or(Place::Unknown, Place::Source);
-        self.error.current.traces.push(Trace { msg: msg.into(), at });
-        self.error.number = NONE;
+        self.trace_at(msg, at.map_or(Place::Unknown, Place::Source));
+    }
+
+    #[cold]
+    pub(crate) fn trace_at(&mut self, msg: impl Into<Msg>, at: Place) {
+        self.error.add_trace(Trace { msg: msg.into(), at, always: false });
+    }
+
+    /// Says which builtin failed. Its function has returned `Failed`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_builtin(&mut self, name: &str) -> Word {
+        self.trace_at(calling_builtin(name), Place::Caller);
+        ERR
     }
 
     pub(crate) fn missing_attribute(&mut self, name: Sym) -> Failed {
-        let msg = Msg::new("attribute '").bytes(self.syms.text(name)).text("' missing");
+        let msg = Msg::new("attribute '").bytes(&self.quoted_name(name)).text("' missing");
         self.failed(Class::Eval, msg)
     }
 
-    /// The error as Nix prints it.
-    ///
-    /// STAND-IN (team D): it prints no position and no source line, and `full` changes nothing. Traces are printed with
-    /// `full` only.
-    pub fn report(&mut self, out: &mut Vec<u8>, full: bool) {
-        let error = self.error.current.clone();
-        if full && !error.traces.is_empty() {
-            out.extend_from_slice(b"error:\n");
-            for trace in error.traces.iter().rev() {
-                out.extend_from_slice("       … ".as_bytes());
-                out.extend_from_slice(trace.msg.as_bytes());
-                out.extend_from_slice(b"\n\n");
-            }
-            out.extend_from_slice(b"       ");
+    /// The error of a selection. It names what is there and has nearly the same name.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_missing_in(&mut self, set: Word, name: Sym) -> Word {
+        let Failed = self.missing_attribute(name);
+        let shape = self.shape_of(set);
+        let names = self.shapes.names(shape).iter().map(|&other| self.syms.text(other));
+        self.error.current.similar = similar_names(self.syms.text(name), names);
+        ERR
+    }
+}
+
+pub(crate) const TOO_MANY_CALLS: &str = "stack overflow; max-call-depth exceeded";
+pub(crate) const CALL_SITE: &str = "from call site";
+
+/// `name` can have the `__` of the global name.
+pub(crate) fn calling_builtin(name: &str) -> String {
+    format!("while calling the '{}' builtin", name.strip_prefix("__").unwrap_or(name))
+}
+
+/// What Nix says if the last argument of a builtin fails, for those with `Last::Value`. The other ones force it themselves.
+pub(crate) fn argument_text(builtin: u32) -> Option<&'static str> {
+    let name = BUILTINS[builtin as usize].name;
+    ARGUMENT_TEXTS.iter().find(|entry| entry.0 == name).map(|entry| entry.1)
+}
+
+const ARGUMENT_TEXTS: [(&str, &str); 12] = [
+    ("__elemAt", "while evaluating the second argument passed to 'builtins.elemAt'"),
+    ("__genList", "while evaluating the second argument passed to builtins.genList"),
+    ("__ceil", "while evaluating the first argument passed to builtins.ceil"),
+    ("__floor", "while evaluating the first argument passed to builtins.floor"),
+    ("__getEnv", "while evaluating the first argument passed to builtins.getEnv"),
+    ("placeholder", "while evaluating the first argument passed to builtins.placeholder"),
+    ("__hasContext", "while evaluating the argument passed to builtins.hasContext"),
+    ("__getContext", "while evaluating the argument passed to builtins.getContext"),
+    ("__parseDrvName", "while evaluating the first argument passed to builtins.parseDrvName"),
+    ("__splitVersion", "while evaluating the first argument passed to builtins.splitVersion"),
+    ("__fromJSON", "while evaluating the first argument passed to builtins.fromJSON"),
+    ("fromTOML", "while evaluating the argument passed to builtins.fromTOML"),
+];
+
+/// Names within two changes of `name`: at most five, the best one first. `Suggestions` in N/../libutil/suggestions.cc.
+pub(crate) fn similar_names<'n>(name: &[u8], all: impl Iterator<Item = &'n [u8]>) -> Vec<Vec<u8>> {
+    let mut near: Vec<(usize, &[u8])> = all
+        .filter(|other| other.len().abs_diff(name.len()) <= MAX_CHANGES)
+        .map(|other| (changes(name, other), other))
+        .filter(|&(count, _)| count <= MAX_CHANGES)
+        .collect();
+    near.sort_unstable();
+    near.truncate(5);
+    near.into_iter().map(|(_, other)| other.to_vec()).collect()
+}
+
+const MAX_CHANGES: usize = 2;
+
+/// The Levenshtein distance.
+fn changes(a: &[u8], b: &[u8]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1).min(row[j] + 1).min(corner + (x != y) as usize);
+            corner = above;
         }
-        out.extend_from_slice(b"error: ");
-        out.extend_from_slice(error.msg.as_bytes());
-        out.push(b'\n');
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::vm;
+
+    #[test]
+    fn names_that_are_near() {
+        let all: [&[u8]; 6] = [b"y", b"xy", b"abc", b"x1", b"zzz", b"foo"];
+        let near = similar_names(b"x", all.into_iter());
+        assert_eq!(near, [&b"x1"[..], b"xy", b"y"]);
+        assert_eq!(changes(b"kitten", b"sitting"), 3);
+        assert_eq!(changes(b"", b"ab"), 2);
+    }
+
+    #[test]
+    fn a_failed_thunk_keeps_the_error() {
+        let (_lock, mut vm) = vm();
+        vm.fail(Class::Throw, "a");
+        vm.trace("inner", None);
+        let number = vm.error.keep();
+        vm.trace("outer", None);
+        vm.fail(Class::Type, "b");
+        vm.trace("other", None);
+        vm.error.repeat(number);
+        assert_eq!(vm.error.current.class, Class::Throw);
+        vm.trace("again", None);
+        let texts: Vec<&[u8]> = vm
+            .error
+            .steps()
+            .into_iter()
+            .map(|step| match step {
+                Step::Text(index) => vm.error.trace(index).msg.as_bytes(),
+                _ => panic!("{step:?}"),
+            })
+            .collect();
+        assert_eq!(texts, [&b"inner"[..], b"outer", b"again"]);
+        assert_eq!(vm.error.links.len(), 3);
     }
 }

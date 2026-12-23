@@ -46,12 +46,16 @@ pub fn eval_with(options: Options, expression: &str) -> String {
         vm.print(value, &mut out)
     });
     if printed.is_err() {
-        out.clear();
-        vm.report(&mut out, false);
-        out.pop();
+        out = [b"error: ", vm.error.current.msg.as_bytes()].concat();
     }
     check_heap(&vm);
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// As `eval`, with the stack that the program has. A test thread has only a small one.
+pub fn eval_deep(expression: &str) -> String {
+    let expression = expression.to_string();
+    native::stack::with_stack(1 << 30, move || eval(&expression))
 }
 
 /// A small generator of numbers. The same seed gives the same numbers.

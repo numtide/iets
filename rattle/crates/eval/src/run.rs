@@ -10,7 +10,7 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
-use crate::error::Class;
+use crate::error::{Class, TOO_MANY_CALLS};
 use crate::heap::{Heap, SLOTS, at, header, read_pair, state, word_of, write_pair};
 use crate::sys::CODE_START;
 use crate::vm::Vm;
@@ -30,7 +30,7 @@ pub(crate) struct Record {
 pub(crate) mod record {
     /// Continue at `pc` with `fp`.
     pub const RETURN: u32 = 0;
-    /// Leave `run`.
+    /// `NATIVE | next << 8`: leave `run`. `next` tells whether native code calls a function or forces a cell.
     pub const NATIVE: u32 = 1;
     /// `BUILTIN | number << 8`: `acc` is its last argument. The other ones lie at `sp`.
     pub const BUILTIN: u32 = 2;
@@ -42,6 +42,8 @@ pub(crate) mod record {
     pub const TRY: u32 = 5;
     /// `addErrorContext`. `pc` = the cell of the text.
     pub const CONTEXT: u32 = 6;
+    /// A step of a call through `__functor`. `pc` = the set.
+    pub const FUNCTOR: u32 = 7;
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +55,7 @@ pub(crate) struct Regs {
     pub acc: Word,
     /// For `Next::Apply`: how many arguments lie below `sp`.
     pub count: u32,
+    pub next: Next,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,8 +63,6 @@ pub(crate) enum Next {
     Run,
     /// Force the cell in `acc`, then continue at `pc` with `fp`.
     Force,
-    /// Give `acc`, a value, to the record on top.
-    Return,
     /// Apply `acc`, then give the result to the record on top.
     Apply,
     /// Handle the error in `vm.error`.
@@ -78,14 +79,22 @@ pub(crate) struct Machine {
     pub sp: *mut u32,
     pub cs: *mut Record,
     pub first_record: *mut Record,
+    /// `max-call-depth` of Nix.
+    pub max_calls: usize,
     /// At this height of the control stack, `Vm::check_depth` counts the calls.
     pub limit: *mut Record,
     /// How many `run` and other recursive native functions are active.
     pub native_depth: u32,
+    /// How many of them are not `run`. Nix counts them as calls.
+    pub nested: usize,
 }
 
-/// Each native level can use 100 KB, because the stack of the evaluator has 1 GiB.
-pub(crate) const MAX_NATIVE_DEPTH: u32 = 10_000;
+/// A call has at most two native levels: one that compares or prints, and one that forces a part of it. Each one can use
+/// 50 KB, because the stack of the evaluator has 1 GiB.
+pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * MAX_CALLS;
+
+/// The default of `max-call-depth`.
+const MAX_CALLS: u32 = 10_000;
 
 impl Machine {
     pub fn new(heap: &Heap) -> Machine {
@@ -94,19 +103,21 @@ impl Machine {
             sp: at(0),
             cs: records,
             first_record: records,
-            limit: unsafe { records.add(crate::slow::MAX_CALLS) },
+            max_calls: MAX_CALLS as usize,
+            limit: records.wrapping_add(MAX_CALLS as usize),
             native_depth: 0,
+            nested: 0,
         }
     }
 }
 
 impl Vm {
     /// The value of a cell, or `ERR`.
-    #[inline]
+    #[inline(always)]
     pub fn force(&mut self, cell: Word) -> Word {
         match self.heap.done(cell) {
             Some(value) => value,
-            None => self.enter(cell, 0, Next::Force),
+            None => unsafe { self.run(cell, 0, Next::Force) },
         }
     }
 
@@ -117,33 +128,7 @@ impl Vm {
                 *self.machine.sp.add(i) = arg;
             }
         }
-        self.enter(f, args.len() as u32, Next::Apply)
-    }
-
-    /// Runs until the record that it pushes gets a value. `count` words lie above `sp`.
-    #[inline(never)]
-    fn enter(&mut self, acc: Word, count: u32, next: Next) -> Word {
-        let (sp, cs) = (self.machine.sp, self.machine.cs);
-        if self.machine.native_depth >= MAX_NATIVE_DEPTH {
-            return self.fail(Class::Recursion, "stack overflow (possible infinite recursion)");
-        }
-        self.machine.native_depth += 1;
-        let result = unsafe {
-            *cs = Record { kind: record::NATIVE, pc: 0, fp: 0, sp: sp.addr() as u32 };
-            let regs = Regs {
-                pc: code::at(Code::RETURN),
-                fp: at(self.heap.root_frame),
-                sp: sp.add(count as usize),
-                cs: cs.add(1),
-                acc,
-                count,
-            };
-            self.run(regs, next)
-        };
-        self.machine.native_depth -= 1;
-        self.machine.sp = sp;
-        self.machine.cs = cs;
-        result
+        unsafe { self.run(f, args.len() as u32, Next::Apply) }
     }
 
     /// Argument `i` of a builtin.
@@ -168,6 +153,24 @@ impl Vm {
     #[inline(always)]
     unsafe fn cache_at(&self, index: u32) -> u64 {
         unsafe { *self.code.caches.start().add(index as usize) }
+    }
+
+    #[inline(always)]
+    fn leave(&mut self, result: Word, sp: *mut u32, cs: *mut Record) -> Word {
+        self.machine.native_depth -= 1;
+        self.machine.sp = sp;
+        self.machine.cs = cs;
+        result
+    }
+
+    /// How many arguments a partial application holds.
+    #[inline(always)]
+    unsafe fn held_count(&self, w: Word) -> Option<u32> {
+        if !is_obj(w) {
+            return None;
+        }
+        let header = unsafe { *at(w) };
+        if header as u8 == Kind::Pap as u8 { Some(header >> 8) } else { None }
     }
 
     /// Room for the frame of a body, and the new `sp`.
@@ -219,15 +222,22 @@ impl Vm {
     }
 
     #[inline(always)]
-    unsafe fn in_heap(&mut self, frame: *mut u32) -> *mut u32 {
+    pub(crate) unsafe fn in_heap(&mut self, frame: *mut u32) -> *mut u32 {
         if frame.addr() < CODE_START { unsafe { self.promote(frame) } } else { frame }
     }
 
-    /// Runs code until the record of `enter` gets a value.
+    /// Runs until the record that it pushes gets a value. `count` words lie above `machine.sp`.
     #[inline(never)]
-    unsafe fn run(&mut self, regs: Regs, mut next: Next) -> Word {
+    unsafe fn run(&mut self, mut acc: Word, mut count: u32, mut next: Next) -> Word {
+        if self.machine.native_depth >= MAX_NATIVE_DEPTH {
+            return self.fail(Class::Recursion, TOO_MANY_CALLS);
+        }
+        self.machine.native_depth += 1;
         unsafe {
-            let Regs { mut pc, mut fp, mut sp, mut cs, mut acc, mut count } = regs;
+            let mut pc = code::at(Code::RETURN);
+            let mut fp = at(self.heap.root_frame);
+            let mut sp = self.machine.sp;
+            let mut cs = self.machine.cs;
 
             macro_rules! save {
                 () => {
@@ -251,8 +261,13 @@ impl Vm {
                 };
             }
             macro_rules! leave_to {
-                ($next:expr) => {{
+                ($next:expr) => {
+                    leave_to!($next, 0)
+                };
+                // `count` always gets a value here, so that the loop does not keep it.
+                ($next:expr, $count:expr) => {{
                     next = $next;
+                    count = $count;
                     break;
                 }};
             }
@@ -334,6 +349,21 @@ impl Vm {
                     *sp
                 }};
             }
+            // Starts a function with a set pattern. `cell` is the cell of the argument or `HOLE`.
+            macro_rules! bind_pattern {
+                ($function:expr, $cell:expr, $argument:expr) => {
+                    let frame = self.bind_pattern($function, $cell, $argument, sp);
+                    if frame.is_null() {
+                        pc = code::at(Code::RETURN);
+                        leave_to!(Next::Fail);
+                    }
+                    if frame.addr() < CODE_START {
+                        sp = frame.add(SLOTS + (*frame >> 8) as usize);
+                    }
+                    fp = frame;
+                    pc = code::at(self.body_at(*at($function) >> 8).pc);
+                };
+            }
             // `acc` = the result of a function that returns `ERR` for a failure.
             macro_rules! try_acc {
                 ($value:expr) => {
@@ -344,30 +374,151 @@ impl Vm {
                 };
             }
 
+            push_record!(record::NATIVE | (next as u32) << 8, 0, 0, sp);
+            sp = sp.add(count as usize);
             loop {
-                if next != Next::Run {
-                    let regs = self.transfer(Regs { pc, fp, sp, cs, acc, count }, next);
-                    if regs.pc.is_null() {
-                        return regs.acc;
+                if next == Next::Force {
+                    next = Next::Run;
+                    if is_thunk(acc) {
+                        let thunk = at(acc);
+                        let (state, second) = read_pair(thunk);
+                        if state & 3 == state::DONE {
+                            acc = second;
+                        } else if state & 3 == state::BUSY {
+                            self.fail_forced(acc, cs, pc.addr() as u32, word_of(fp));
+                            pc = code::at(Code::RETURN);
+                            next = Next::Fail;
+                        } else {
+                            push_record!(acc, pc.addr() as u32, word_of(fp), sp);
+                            if state & 3 == state::CODE {
+                                *thunk = state ^ (state::CODE ^ state::BUSY);
+                                fp = at(second);
+                                pc = code::at(self.body_at(state >> 2).pc);
+                            } else {
+                                *thunk = state ^ (state::APPLY ^ state::BUSY) | state::BUSY_APPLY;
+                                pc = code::at(Code::RETURN);
+                                acc = second;
+                                count = state >> 2;
+                                for i in 0..count as usize {
+                                    *sp.add(i) = *thunk.add(SLOTS + i);
+                                }
+                                sp = sp.add(count as usize);
+                                next = Next::Apply;
+                            }
+                        }
                     }
-                    Regs { pc, fp, sp, cs, acc, count } = regs;
+                }
+                if next == Next::Apply
+                    && let Some(mut function) = self.heap.done(acc)
+                {
+                    if let Some(held) = self.held_count(function) {
+                        function = self.insert_held(function, sp.sub(count as usize), count);
+                        count += held;
+                        sp = sp.add(held as usize);
+                    }
+                    acc = function;
+                    if let Some((number, frame)) = self.heap.lambda(function) {
+                        let body = self.body_at(number);
+                        let arity = body.arity as u32;
+                        let args = sp.sub(count as usize);
+                        pc = code::at(Code::RETURN);
+                        next = Next::Run;
+                        if count < arity {
+                            acc = self.heap.partial(function, std::slice::from_raw_parts(args, count as usize));
+                        } else {
+                            if count > arity {
+                                push_record!(record::MORE | (count - arity) << 8, 0, 0, args.add(arity as usize));
+                            }
+                            if body.form != NONE {
+                                acc = *args;
+                                push_record!(record::PATTERN, function, acc, sp);
+                                next = Next::Force;
+                                continue;
+                            }
+                            let (new, new_sp) = self.new_frame(body.header, body.in_heap != 0, sp);
+                            write_pair(new, body.header, frame);
+                            for i in 0..arity as usize {
+                                *new.add(SLOTS + i) = *args.add(i);
+                            }
+                            sp = new_sp;
+                            fp = new;
+                            pc = code::at(body.pc);
+                        }
+                    }
+                }
+                if next != Next::Run {
+                    let regs = self.transfer(Regs { pc, fp, sp, cs, acc, count, next });
+                    if regs.pc.is_null() {
+                        return self.leave(regs.acc, regs.sp, regs.cs);
+                    }
+                    Regs { pc, fp, sp, cs, acc, count, next } = regs;
+                    if next != Next::Run {
+                        continue;
+                    }
                 }
                 loop {
                     let word = *pc;
                     let a = word >> 8;
                     match word & 0xFF {
                         op::RET => {
-                            let record = *cs.sub(1);
-                            if is_thunk(record.kind) {
-                                let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
-                                write_pair(at(record.kind), done, acc);
-                            } else if record.kind != record::RETURN {
-                                leave_to!(Next::Return);
+                            // Half of all returns come to another return.
+                            let mut top = cs;
+                            let unusual = loop {
+                                top = top.sub(1);
+                                let record = *top;
+                                if is_thunk(record.kind) {
+                                    let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
+                                    write_pair(at(record.kind), done, acc);
+                                } else if record.kind != record::RETURN {
+                                    break Some(record);
+                                }
+                                let then = code::at(record.pc);
+                                if *then != op::RET {
+                                    pc = then;
+                                    fp = at(record.fp);
+                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    break None;
+                                }
+                            };
+                            cs = top;
+                            let Some(record) = unusual else { continue };
+                            let more = record.kind >> 8;
+                            match record.kind & 0xFF {
+                                record::NATIVE => {
+                                    return self.leave(acc, std::ptr::without_provenance_mut(record.sp as usize), cs);
+                                }
+                                record::BUILTIN => {
+                                    let builtin = BUILTINS.get_unchecked(more as usize);
+                                    pc = code::at(record.pc);
+                                    fp = at(record.fp);
+                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    let end = sp.add(builtin.arity as usize);
+                                    *end.sub(1) = acc;
+                                    self.machine.sp = end;
+                                    self.machine.cs = cs;
+                                    acc = (builtin.f)(self, args_at(sp));
+                                    if acc == ERR {
+                                        self.add_caller(record.pc);
+                                        pc = code::at(Code::RETURN);
+                                        leave_to!(Next::Fail);
+                                    }
+                                    force!(pc);
+                                }
+                                record::MORE => {
+                                    sp = std::ptr::without_provenance_mut::<u32>(record.sp as usize).add(more as usize);
+                                    leave_to!(Next::Apply, more);
+                                }
+                                record::PATTERN => {
+                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    bind_pattern!(record.pc, record.fp, acc);
+                                }
+                                kind => {
+                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    if kind == record::TRY {
+                                        acc = self.try_result(true, record.pc);
+                                    }
+                                }
                             }
-                            cs = cs.sub(1);
-                            pc = code::at(record.pc);
-                            fp = at(record.fp);
-                            sp = std::ptr::without_provenance_mut(record.sp as usize);
                         }
                         op::K => {
                             acc = *pc.add(1);
@@ -492,7 +643,7 @@ impl Vm {
                         op::JMP => pc = pc.add(a as usize),
                         op::JF | op::JT => {
                             if acc != TRUE && acc != FALSE {
-                                self.fail_type("a Boolean", acc);
+                                self.fail_condition(acc);
                                 leave_to!(Next::Fail);
                             }
                             jump_if!((acc == TRUE) == (word & 0xFF == op::JT), a, 1);
@@ -560,8 +711,8 @@ impl Vm {
                                                 break;
                                             }
                                         }
-                                        push_return!(then, old_sp);
                                         write_pair(new, body.header, frame);
+                                        push_return!(then, old_sp);
                                         sp = new_sp;
                                         fp = new;
                                         pc = code::at(body.pc);
@@ -574,13 +725,16 @@ impl Vm {
                                         push_return!(then, sp);
                                         push_record!(record::PATTERN, function, HOLE, sp);
                                         pc = code::at(self.body_at(descriptor >> 3).pc);
+                                        continue;
+                                    }
+                                    acc = build!(descriptor);
+                                    push_return!(then, sp);
+                                    if let Some(argument) = self.heap.done(acc) {
+                                        bind_pattern!(function, acc, argument);
                                     } else {
-                                        acc = build!(descriptor);
-                                        push_return!(then, sp);
                                         push_record!(record::PATTERN, function, acc, sp);
                                         pc = code::at(Code::RETURN);
-                                        force!(pc);
-                                        leave_to!(Next::Return);
+                                        leave_to!(Next::Force);
                                     }
                                     continue;
                                 }
@@ -631,8 +785,7 @@ impl Vm {
                             }
                             push_return!(then, args);
                             sp = args.add(a as usize);
-                            count = a;
-                            leave_to!(Next::Apply);
+                            leave_to!(Next::Apply, a);
                         }
                         op::SETS => {
                             let first = SLOTS + *pc.add(1) as usize;

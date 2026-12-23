@@ -1,0 +1,390 @@
+//! The text of an error, as Nix prints it: `showErrorInfo` in N/../libutil/error.cc.
+
+use std::collections::HashSet;
+
+use crate::builtins::BUILTINS;
+use crate::details::operation_before;
+use crate::error::{CALL_SITE, Msg, Place, Step, Trace, argument_text, calling_builtin};
+use crate::pos::Pos;
+use crate::vm::Vm;
+use crate::word::{BodyId, Sym};
+
+/// A line of the trace, or the error itself.
+struct Line {
+    text: Vec<u8>,
+    at: Option<Pos>,
+    always: bool,
+}
+
+const SELECTION: &[u8] = b"while evaluating the attribute '";
+/// Without `--show-trace`, Nix stops when it has printed more lines than this. A position counts as a line.
+const SHORT_TRACE: usize = 3;
+/// So many lines that were printed before are printed again. More of them become one line.
+const FEW_LINES: usize = 5;
+
+impl Vm {
+    /// The error as Nix prints it. `full` is `--show-trace`.
+    pub fn report(&mut self, out: &mut Vec<u8>, full: bool) {
+        let mut lines =
+            Lines { full, lines: Vec::new(), waiting: Vec::new(), after_operand: Vec::new(), definition: None };
+        let error = self.error.current.clone();
+        lines.add(self, error.msg.as_bytes(), error.at);
+        for step in self.error.steps() {
+            lines.step(self, step);
+        }
+        let mut lines = lines.lines.into_iter();
+        let error_line = lines.next().expect("the error");
+        let traces: Vec<Line> = lines.rev().filter(|line| !line.text.is_empty()).collect();
+
+        let mut text = Vec::new();
+        if !traces.is_empty() {
+            self.write_traces(&traces, full, &mut text);
+            text.extend_from_slice(b"\nerror: ");
+        }
+        text.extend_from_slice(&error_line.text);
+        text.push(b'\n');
+        self.write_place(error_line.at, "", &mut text);
+        write_similar(&error.similar, &mut text);
+        indent("error: ", &text, out);
+    }
+
+    /// The first one is the farthest from the error.
+    fn write_traces(&self, lines: &[Line], full: bool, out: &mut Vec<u8>) {
+        let mut seen = HashSet::new();
+        let mut repeated: Vec<&Line> = Vec::new();
+        let (mut printed, mut is_cut) = (0, false);
+        for line in lines {
+            is_cut |= !full && printed > SHORT_TRACE;
+            if is_cut && !line.always {
+                continue;
+            }
+            if !seen.insert((&line.text, line.at.map(|at| (at.file, at.byte)))) {
+                repeated.push(line);
+                continue;
+            }
+            printed += self.write_repeated(&mut repeated, out) + self.write_line(line, out);
+        }
+        self.write_repeated(&mut repeated, out);
+        if is_cut {
+            let text = "\n(stack trace truncated; use '--show-trace' to show the full, detailed trace)\n";
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+
+    /// The result is what it adds to the number of printed lines.
+    fn write_line(&self, line: &Line, out: &mut Vec<u8>) -> usize {
+        out.extend_from_slice("\n… ".as_bytes());
+        out.extend_from_slice(&line.text);
+        out.push(b'\n');
+        1 + self.write_place(line.at, "  ", out) as usize
+    }
+
+    fn write_repeated(&self, lines: &mut Vec<&Line>, out: &mut Vec<u8>) -> usize {
+        let mut positions = 0;
+        if lines.len() > FEW_LINES {
+            out.extend_from_slice(format!("\n({} duplicate frames omitted)\n", lines.len()).as_bytes());
+        } else {
+            for line in lines.iter() {
+                positions += self.write_line(line, out) - 1;
+            }
+        }
+        lines.clear();
+        positions
+    }
+
+    /// False if there is no position.
+    fn write_place(&self, at: Option<Pos>, indent: &str, out: &mut Vec<u8>) -> bool {
+        let Some(at) = at else { return false };
+        let (line, column) = self.line_col(at);
+        out.extend_from_slice(format!("{indent}at ").as_bytes());
+        out.extend_from_slice(&self.place_text(at));
+        out.push(b':');
+        write_source(self.files.text(at.file), line as usize, column as usize, out);
+        out.push(b'\n');
+        true
+    }
+
+    /// `FILE:LINE:COLUMN`
+    pub(crate) fn place_text(&self, at: Pos) -> Vec<u8> {
+        let (line, column) = self.line_col(at);
+        let mut text = self.files.file(at.file).path.to_vec();
+        text.extend_from_slice(format!(":{line}:{column}").as_bytes());
+        text
+    }
+
+    fn function_text(&self, body: BodyId) -> Vec<u8> {
+        self.name_text(self.code.name_of(body), "anonymous lambda", "'").as_bytes().to_vec()
+    }
+
+    /// The name of a function between two quotes, or what a function without a name is called.
+    pub(crate) fn name_text(&self, name: Option<Sym>, unnamed: &str, quote: &str) -> Msg {
+        match name {
+            Some(name) => Msg::new(quote).bytes(self.syms.text(name)).text(quote),
+            None => Msg::new(unnamed),
+        }
+    }
+}
+
+/// The place of the last attribute that a selection had when an error came.
+struct Definition {
+    path: Vec<u8>,
+    at: Pos,
+    /// It is the last one of the whole path, so the selection only waited for its value.
+    is_whole: bool,
+}
+
+/// The lines of a trace, from the error outward. The error is the first one.
+struct Lines {
+    full: bool,
+    lines: Vec<Line>,
+    /// The lines whose place is the next operation.
+    waiting: Vec<usize>,
+    /// The lines whose place is the operation before that one.
+    after_operand: Vec<usize>,
+    /// From `Step::Defined`, for the next operation.
+    definition: Option<u32>,
+}
+
+impl Lines {
+    fn add(&mut self, vm: &mut Vm, text: &[u8], at: Place) {
+        let position = match at {
+            Place::Unknown | Place::Caller | Place::Operand => None,
+            Place::Source(position) => Some(position),
+            Place::Code(pc) => vm.code_pos(pc),
+            Place::Function(body) => vm.function_pos(body),
+            Place::Attribute(origin, name) => vm.attr_place(origin, name),
+        };
+        match at {
+            Place::Caller => self.waiting.push(self.lines.len()),
+            Place::Operand => self.after_operand.push(self.lines.len()),
+            _ => {}
+        }
+        self.lines.push(Line { text: text.to_vec(), at: position, always: false });
+    }
+
+    fn step(&mut self, vm: &mut Vm, step: Step) {
+        match step {
+            Step::Text(index) => {
+                let trace = vm.error.trace(index).clone();
+                self.add(vm, trace.msg.as_bytes(), trace.at);
+                self.lines.last_mut().expect("a line").always = trace.always;
+            }
+            Step::Result(builtin) => {
+                self.place_waiting(None);
+                self.add(vm, calling_builtin(BUILTINS[builtin as usize].name).as_bytes(), Place::Caller);
+            }
+            Step::Defined(index) => self.definition = Some(index),
+            Step::At(pc) => self.operation(vm, pc),
+            Step::Before(end) => match operation_before(&vm.code, end) {
+                Some(pc) => self.operation(vm, pc),
+                None => self.place_waiting(None),
+            },
+            Step::Argument(builtin) => {
+                self.place_waiting(None);
+                self.add(vm, argument_text(builtin).unwrap_or_default().as_bytes(), Place::Unknown);
+                let name = BUILTINS[builtin as usize].name;
+                self.add(vm, calling_builtin(name).as_bytes(), Place::Caller);
+            }
+            Step::Attribute(at) => self.place_waiting(Some(at)),
+            Step::Function(body) => {
+                let at = vm.function_pos(body);
+                self.place_waiting(at);
+            }
+            Step::Native => self.place_waiting(None),
+        }
+    }
+
+    /// The attribute that a selection had, if its place is known. `path` is the whole path of the selection.
+    fn definition(&mut self, vm: &mut Vm, path: &[u8]) -> Option<Definition> {
+        let Trace { msg, at: Place::Attribute(origin, name), .. } = vm.error.trace(self.definition?).clone() else {
+            return None;
+        };
+        // In `(a.b).c` there are two selections, but the walk through the sets has seen one.
+        let mut found = msg.as_bytes();
+        while !path.starts_with(found) {
+            found = &found[found.iter().position(|&c| c == b'.')? + 1..];
+        }
+        let at = vm.attr_place(origin, name)?;
+        Some(Definition { path: found.to_vec(), at, is_whole: found.len() == path.len() })
+    }
+
+    fn place_waiting(&mut self, at: Option<Pos>) {
+        for line in self.waiting.drain(..) {
+            self.lines[line].at = at;
+            if at.is_none() && self.lines[line].text == CALL_SITE.as_bytes() {
+                self.lines[line].text.clear();
+            }
+        }
+    }
+
+    fn operation(&mut self, vm: &mut Vm, pc: u32) {
+        let around = vm.code_traces(pc);
+        let selected = around.iter().find_map(|(text, _)| text.as_bytes().strip_prefix(SELECTION)?.strip_suffix(b"'"));
+        let definition = selected.and_then(|path| self.definition(vm, path));
+        self.definition = None;
+
+        // Nix forces the last value of a selection with the position of its definition.
+        let of_value = definition.as_ref().filter(|definition| definition.is_whole).map(|definition| definition.at);
+        let at = of_value.or_else(|| vm.code_pos(pc));
+        self.place_waiting(at);
+        self.place_operand(vm, pc);
+        self.add_around(vm, &around, definition);
+        self.add_function(vm, pc);
+    }
+
+    fn place_operand(&mut self, vm: &mut Vm, pc: u32) {
+        if !self.after_operand.is_empty() {
+            let at = operation_before(&vm.code, pc).and_then(|pc| vm.code_pos(pc));
+            self.after_operand.drain(..).for_each(|line| self.lines[line].at = at);
+        }
+    }
+
+    /// Adds the lines about the expressions that have the operation inside.
+    fn add_around(&mut self, vm: &mut Vm, around: &[(Msg, Option<Pos>)], mut definition: Option<Definition>) {
+        for (text, at) in around {
+            if text.as_bytes().starts_with(SELECTION)
+                && let Some(Definition { path, at, .. }) = definition.take()
+            {
+                let text = [b"from the definition of '", &path[..], b"'"].concat();
+                self.add(vm, &text, Place::Source(at));
+            }
+            self.add(vm, text.as_bytes(), at.map_or(Place::Unknown, Place::Source));
+        }
+    }
+
+    /// Adds the lines about the call of the function that has the operation.
+    fn add_function(&mut self, vm: &mut Vm, pc: u32) {
+        let Some(body) = vm.code.body_of(pc) else { return };
+        if self.full && vm.code.body(body).arity != 0 {
+            let text = [b"while calling ", &vm.function_text(body)[..]].concat();
+            self.add(vm, &text, Place::Function(body));
+            self.add(vm, CALL_SITE.as_bytes(), Place::Caller);
+        }
+    }
+}
+
+/// The line of the position and the ones beside it.
+fn write_source(text: &[u8], line: usize, column: usize, out: &mut Vec<u8>) {
+    let mut lines = source_lines(text).skip(line.saturating_sub(2));
+    let write = |number: usize, text: Option<&[u8]>, out: &mut Vec<u8>| {
+        if let Some(text) = text {
+            out.extend_from_slice(format!("\n {number:5}| ").as_bytes());
+            out.extend_from_slice(text);
+        }
+        text.is_some()
+    };
+    if line > 1 {
+        write(line - 1, lines.next(), out);
+    }
+    if write(line, lines.next(), out) && column > 0 {
+        out.extend_from_slice(format!("\n      |{}^", " ".repeat(column)).as_bytes());
+    }
+    write(line + 1, lines.next(), out);
+}
+
+/// A line ends with a line feed, a carriage return, or both.
+fn source_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let end = text.iter().position(|&c| matches!(c, b'\r' | b'\n')).unwrap_or(text.len());
+        let after = &text[end..];
+        let after = after.strip_prefix(b"\r").unwrap_or(after);
+        let after = after.strip_prefix(b"\n").unwrap_or(after);
+        rest = if end == text.len() { None } else { Some(after) };
+        Some(&text[..end])
+    })
+}
+
+fn write_similar(names: &[Vec<u8>], out: &mut Vec<u8>) {
+    let Some((last, others)) = names.split_last() else { return };
+    out.extend_from_slice(b"Did you mean ");
+    if !others.is_empty() {
+        out.extend_from_slice(b"one of ");
+        out.extend_from_slice(&others.join(&b", "[..]));
+        out.extend_from_slice(b" or ");
+    }
+    out.extend_from_slice(last);
+    out.extend_from_slice(b"?\n");
+}
+
+/// Puts `first` before the first line and as many spaces before the other ones. No line keeps spaces at its end.
+fn indent(first: &str, text: &[u8], out: &mut Vec<u8>) {
+    let spaces = " ".repeat(first.len());
+    for (i, line) in text.trim_ascii_end().split(|&c| c == b'\n').enumerate() {
+        let line = [if i == 0 { first } else { &spaces }.as_bytes(), line].concat();
+        out.extend_from_slice(line.trim_ascii_end());
+        out.push(b'\n');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::vm;
+
+    fn report(expression: &str, full: bool) -> String {
+        let (_lock, mut vm) = vm();
+        let value = vm.eval_text(expression.as_bytes(), b"/");
+        vm.forced(value).and_then(|value| vm.deep(value)).expect_err("an error");
+        let mut out = Vec::new();
+        vm.report(&mut out, full);
+        String::from_utf8(out).expect("a text")
+    }
+
+    /// The lines without those that `gen.rs` gives: the positions, and what the code around an operation is. Lines that differ
+    /// only in their position are one line.
+    fn outline(text: &str) -> Vec<&str> {
+        const PLACES: [&str; 4] = ["at «string»:", "… from call site", "… from the definition of ", "… where "];
+        const AROUND: [&str; 5] = [
+            "… in the ",
+            "… in an operand of ",
+            "… while selecting an attribute",
+            "… while evaluating the attribute ",
+            "… while evaluating a branch condition",
+        ];
+        let is_source = |line: &str| line.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('|');
+        let is_generated = |line: &str| PLACES.iter().chain(&AROUND).any(|start| line.starts_with(start));
+        let lines = text.lines().map(str::trim_start).filter(|line| !line.is_empty() && *line != "error:");
+        let mut found: Vec<&str> = lines
+            .filter(|line| !is_source(line) && !is_generated(line) && !line.contains(" duplicate frames omitted)"))
+            .collect();
+        found.dedup();
+        found
+    }
+
+    /// `traces.sh` made the file. Without the positions of `gen.rs`, only the outline can be compared, and only if the
+    /// text is not cut after a number of lines.
+    #[test]
+    fn each_error_has_the_text_of_nix() {
+        let has_positions = report("1 ++ [ ]", false).contains("at «string»");
+        let cases = ["\n", include_str!("cases/traces.txt")].concat();
+        for case in cases.split("\n>").skip(1) {
+            let (head, expected) = case.split_once('\n').expect("a case");
+            let (full, expression) = (head.starts_with('>'), head.trim_start_matches(['>', ' ']));
+            let text = report(expression, full);
+            if has_positions {
+                assert_eq!(text.trim_end(), expected.trim_end(), "{expression}");
+            } else if !expected.contains("(stack trace truncated;") {
+                assert_eq!(outline(&text), outline(expected), "{expression}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_equal_lines() {
+        let text = report("let f = n: if n == 0 then throw \"a\" else f (n - 1); in f 9", true);
+        assert!(text.contains(" duplicate frames omitted)\n"), "{text}");
+        assert_eq!(outline(&text), ["… while calling 'f'", "… while calling the 'throw' builtin", "error: a"]);
+    }
+
+    #[test]
+    fn lines_of_a_source() {
+        let mut out = Vec::new();
+        write_source(b"ab\r\ncd\re\n", 2, 2, &mut out);
+        assert_eq!(out, b"\n     1| ab\n     2| cd\n      |  ^\n     3| e");
+        out.clear();
+        write_source(b"ab", 1, 3, &mut out);
+        assert_eq!(out, b"\n     1| ab\n      |   ^");
+    }
+}

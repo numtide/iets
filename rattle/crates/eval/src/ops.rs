@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use crate::code::part;
-use crate::error::{Class, Failed, Msg};
+use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::parse::canonical_path;
-use crate::print::fixed_float;
+use crate::print::{fixed_float, write_name};
 use crate::run::MAX_NATIVE_DEPTH;
 use crate::sym;
 use crate::vm::Vm;
@@ -44,22 +44,50 @@ pub enum Arith {
     Div,
 }
 
+/// The line that Nix adds to the error for a value that has no text.
+#[derive(Clone, Copy)]
+struct Line {
+    text: &'static str,
+    at: Place,
+}
+
+/// What Nix says about an operand that is not a number.
+fn operand_text(op: Arith, which: &str, any_float: bool) -> String {
+    let (operand, operation) = match op {
+        Arith::Add => ("argument ", "addition"),
+        Arith::Sub => ("argument ", "subtraction"),
+        Arith::Mul if any_float && which == "first" => ("", "multiplication"),
+        Arith::Mul => ("argument ", "multiplication"),
+        Arith::Div => ("operand ", "division"),
+    };
+    format!("while evaluating the {which} {operand}of the {operation}")
+}
+
 impl Vm {
     /// Runs a native function that can call itself. Too many levels are an error, as they are for Nix.
     #[inline(always)]
     pub fn nested<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
-        if self.machine.native_depth >= MAX_NATIVE_DEPTH {
-            return Err(self.too_deep());
+        self.nested_at(Place::Unknown, f)
+    }
+
+    #[inline(always)]
+    fn nested_at<T>(&mut self, at: Place, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
+        if self.machine.nested > self.machine.max_calls || self.machine.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.too_deep(at));
         }
+        self.machine.nested += 1;
         self.machine.native_depth += 1;
         let result = f(self);
         self.machine.native_depth -= 1;
+        self.machine.nested -= 1;
         result
     }
 
     #[cold]
-    fn too_deep(&mut self) -> Failed {
-        self.failed(Class::Recursion, "stack overflow; max-call-depth exceeded")
+    fn too_deep(&mut self, at: Place) -> Failed {
+        self.fail(Class::Recursion, TOO_MANY_CALLS);
+        self.error.current.at = at;
+        Failed
     }
 
     /// `force` for a function that returns a `Result`.
@@ -208,7 +236,8 @@ impl Vm {
             let (x, y) = (self.heap.item(a, i), self.heap.item(b, i));
             if !self.cell_eq(x, y)? {
                 let (x, y) = (self.forced(x)?, self.forced(y)?);
-                return self.less(x, y);
+                let less = self.less(x, y);
+                return self.explain(less, "while comparing two list elements");
             }
         }
         unreachable!()
@@ -264,11 +293,11 @@ impl Vm {
     #[cold]
     fn fail_operand(&mut self, op: Arith, a: Word, b: Word, any_float: bool) -> Word {
         let is_bad = |v: Word| if any_float { self.heap.as_number(v).is_none() } else { self.heap.as_int(v).is_none() };
-        if op == Arith::Div && self.heap.as_number(b).is_none() {
-            return self.fail_type("a float", b);
-        }
-        let bad = if is_bad(a) { a } else { b };
-        self.fail_type(if any_float { "a float" } else { "an integer" }, bad)
+        let is_divisor = op == Arith::Div && self.heap.as_number(b).is_none();
+        let (bad, which) = if !is_divisor && is_bad(a) { (a, "first") } else { (b, "second") };
+        self.fail_type(if any_float || is_divisor { "a float" } else { "an integer" }, bad);
+        self.trace(operand_text(op, which, any_float), None);
+        ERR
     }
 
     #[inline(never)]
@@ -305,9 +334,13 @@ impl Vm {
         if self.heap.as_number(right).is_none() {
             let msg = Msg::new("cannot add ").bytes(&self.type_text(right));
             let is_int = self.heap.as_int(left).is_some();
-            return self.fail(Class::Eval, msg.text(if is_int { " to an integer" } else { " to a float" }));
+            return self.fail_here(Class::Eval, msg.text(if is_int { " to an integer" } else { " to a float" }));
         }
-        self.arith(Arith::Add, left, right)
+        let sum = self.arith(Arith::Add, left, right);
+        if sum == ERR {
+            self.error.set_place(Place::Caller);
+        }
+        sum
     }
 
     // Texts.
@@ -329,7 +362,8 @@ impl Vm {
             return v;
         }
         let how = if flags & part::COPY != 0 { Coerce::COPY } else { Coerce::PLAIN };
-        match self.coerced(v, how) {
+        let line = Line { text: "while evaluating a path segment", at: Place::Caller };
+        match self.coerced_with(v, how, line) {
             Ok(text) if first => {
                 let context = self.heap.context(text);
                 let bytes = self.text_of(text).to_vec();
@@ -355,7 +389,7 @@ impl Vm {
     /// The path of a path and some strings.
     pub(crate) fn join_path(&mut self, parts: &[Word]) -> Word {
         if parts.iter().any(|&part| self.heap.context(part) != 0) {
-            return self.fail(Class::Eval, "a string that refers to a store path cannot be appended to a path");
+            return self.fail_here(Class::Eval, "a string that refers to a store path cannot be appended to a path");
         }
         let bytes: Vec<u8> = parts.iter().flat_map(|&part| self.text_of(part)).copied().collect();
         self.heap.path(&canonical_path(&bytes))
@@ -364,52 +398,128 @@ impl Vm {
     /// What a set stands for where a string is needed: the result of `__toString`, or `outPath`. The flag tells whether
     /// `__toString` was called. `v` is a value.
     pub fn peel(&mut self, v: Word) -> Result<(Word, bool), Failed> {
-        let (mut v, mut called) = (v, false);
-        for _ in 0..MAX_NATIVE_DEPTH {
-            if !self.is_set(v) {
-                return Ok((v, called));
-            }
-            if let Some(f) = self.get(v, sym::TO_STRING) {
-                v = self.called(f, &[v])?;
-                called = true;
-            } else if let Some(path) = self.get(v, sym::OUT_PATH) {
-                v = self.forced(path)?;
-            } else {
-                return Ok((v, called));
-            }
+        self.peeled(v, false, &mut |_, inner, called| Ok((inner, called)))
+    }
+
+    /// Gives what a set stands for to `then`. An error in `then` gets a line for each set.
+    pub fn peeled<T>(
+        &mut self,
+        v: Word,
+        called: bool,
+        then: &mut dyn FnMut(&mut Vm, Word, bool) -> Result<T, Failed>,
+    ) -> Result<T, Failed> {
+        if !self.is_set(v) {
+            return then(self, v, called);
         }
-        Err(self.too_deep())
+        if let Some(f) = self.get(v, sym::TO_STRING) {
+            let Ok(text) = self.called(f, &[v]) else {
+                self.place_call(v, sym::TO_STRING);
+                return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
+            };
+            let result = self.nested(|vm| vm.peeled(text, true, then));
+            return result.map_err(|_| {
+                self.trace_part(v, sym::TO_STRING, "while using the result of the `__toString` attribute")
+            });
+        }
+        if let Some(cell) = self.get(v, sym::OUT_PATH) {
+            let Ok(path) = self.forced(cell) else {
+                return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));
+            };
+            let result = self.nested(|vm| vm.peeled(path, called, then));
+            return result.map_err(|_| self.trace_part(v, sym::OUT_PATH, "while using the `outPath` attribute"));
+        }
+        then(self, v, called)
+    }
+
+    /// Says that the attribute of the set made the call that failed.
+    #[cold]
+    pub(crate) fn place_call(&mut self, set: Word, name: Sym) {
+        if let Some(at) = self.attr_place(self.origin_of(set), name) {
+            self.error.set_step(Step::Attribute(at));
+        }
+    }
+
+    /// Adds a line that has the position of an attribute.
+    #[cold]
+    fn trace_part(&mut self, set: Word, name: Sym, text: &str) -> Failed {
+        let at = self.attr_place(self.origin_of(set), name);
+        self.trace(text, at);
+        Failed
     }
 
     /// The string for a value. It is the same word for a string.
     pub fn coerced(&mut self, v: Word, how: Coerce) -> Result<Word, Failed> {
+        self.coerced_for(v, how, "")
+    }
+
+    /// As `coerced`. `what` is the line that Nix adds for a value that has no text.
+    pub fn coerced_for(&mut self, v: Word, how: Coerce, what: &'static str) -> Result<Word, Failed> {
+        self.coerced_with(v, how, Line { text: what, at: Place::Unknown })
+    }
+
+    fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
         let v = self.forced(v)?;
         if self.heap.is_string(v) {
             return Ok(v);
         }
-        if self.is_set(v) {
-            let (inner, _) = self.peel(v)?;
-            if self.heap.is_string(inner) {
+        self.peeled(v, false, &mut |vm, inner, _| {
+            if vm.heap.is_string(inner) {
                 return Ok(inner);
             }
-        }
-        let (mut text, mut context) = (Vec::new(), 0);
-        self.coerce(v, how, &mut text, &mut context)?;
-        Ok(self.heap.string(&text, context))
+            let (mut text, mut context) = (Vec::new(), 0);
+            vm.coerce_value(inner, how, line, &mut text, &mut context)?;
+            Ok(vm.heap.string(&text, context))
+        })
     }
 
     /// Adds the text of a value or cell to `out`, and its context to `c`.
     pub fn coerce(&mut self, v: Word, how: Coerce, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        self.coerce_for(v, how, "", out, c)
+    }
+
+    /// As `coerce`. `what` is the line that Nix adds for a value that has no text.
+    pub fn coerce_for(
+        &mut self,
+        v: Word,
+        how: Coerce,
+        what: &'static str,
+        out: &mut Vec<u8>,
+        c: &mut CtxId,
+    ) -> Result<(), Failed> {
+        self.coerce_with(v, how, Line { text: what, at: Place::Unknown }, out, c)
+    }
+
+    fn coerce_with(
+        &mut self,
+        v: Word,
+        how: Coerce,
+        line: Line,
+        out: &mut Vec<u8>,
+        c: &mut CtxId,
+    ) -> Result<(), Failed> {
         let v = self.forced(v)?;
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             out.extend_from_slice(text);
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
-        self.nested(|vm| vm.coerce_other(v, how, out, c))
+        self.nested(|vm| vm.peeled(v, false, &mut |vm, inner, _| vm.coerce_value(inner, how, line, out, c)))
     }
 
-    fn coerce_other(&mut self, v: Word, how: Coerce, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    /// `v` is a value. It is no set with a text.
+    fn coerce_value(
+        &mut self,
+        v: Word,
+        how: Coerce,
+        line: Line,
+        out: &mut Vec<u8>,
+        c: &mut CtxId,
+    ) -> Result<(), Failed> {
+        if let Some((text, context)) = self.heap.str(&self.syms, v) {
+            out.extend_from_slice(text);
+            *c = self.ctxs.join(*c, context);
+            return Ok(());
+        }
         if let Some(path) = self.heap.as_path(v) {
             if !how.copy {
                 out.extend_from_slice(path);
@@ -421,37 +531,42 @@ impl Vm {
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
-        if self.is_set(v) {
-            let (inner, _) = self.peel(v)?;
-            return if self.is_set(inner) { Err(self.fail_coerce(inner)) } else { self.coerce(inner, how, out, c) };
-        }
-        if !how.more {
-            return Err(self.fail_coerce(v));
-        }
-        if self.heap.is_list(v) {
-            return self.coerce_items(v, how, out, c);
+        if how.more && self.heap.is_list(v) {
+            return self.coerce_items(v, how, line, out, c);
         }
         match v {
-            TRUE => out.push(b'1'),
-            FALSE | NULL => {}
+            TRUE if how.more => out.push(b'1'),
+            FALSE | NULL if how.more => {}
             _ => {
-                if let Some(i) = self.heap.as_int(v) {
+                if let Some(i) = self.heap.as_int(v).filter(|_| how.more) {
                     out.extend_from_slice(i.to_string().as_bytes());
-                } else if let Some(f) = self.heap.as_float(v) {
+                } else if let Some(f) = self.heap.as_float(v).filter(|_| how.more) {
                     out.extend_from_slice(fixed_float(f).as_bytes());
                 } else {
-                    return Err(self.fail_coerce(v));
+                    return Err(self.fail_coerce(v, line));
                 }
             }
         }
         Ok(())
     }
 
-    fn coerce_items(&mut self, list: Word, how: Coerce, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    fn coerce_items(
+        &mut self,
+        list: Word,
+        how: Coerce,
+        line: Line,
+        out: &mut Vec<u8>,
+        c: &mut CtxId,
+    ) -> Result<(), Failed> {
         let n = self.length(list);
         for i in 0..n {
             let item = self.heap.item(list, i);
-            self.coerce(item, how, out, c)?;
+            let of_item = Line { text: "while evaluating one element of the list", ..line };
+            let result = self.coerce_with(item, how, of_item, out, c);
+            if result.is_err() {
+                self.trace_at(line.text, line.at);
+                return result;
+            }
             // Nix puts no space after an empty list.
             if i + 1 < n && self.heap.done(item) != Some(EMPTY_LIST) {
                 out.push(b' ');
@@ -461,9 +576,11 @@ impl Vm {
     }
 
     #[cold]
-    fn fail_coerce(&mut self, v: Word) -> Failed {
+    fn fail_coerce(&mut self, v: Word, line: Line) -> Failed {
         let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").bytes(&self.show(v));
-        self.failed(Class::Type, msg)
+        self.fail(Class::Type, msg);
+        self.trace_at(line.text, line.at);
+        Failed
     }
 
     // Lists.
@@ -478,7 +595,9 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn concat_two_lists(&mut self, left: Word, right: Word) -> Word {
         if !self.heap.is_list(left) || !self.heap.is_list(right) {
-            return self.fail_type("a list", if self.heap.is_list(left) { right } else { left });
+            self.fail_type("a list", if self.heap.is_list(left) { right } else { left });
+            self.trace_at("while evaluating one of the elements to concatenate", Place::Caller);
+            return ERR;
         }
         match (left, right) {
             (EMPTY_LIST, list) | (list, EMPTY_LIST) => list,
@@ -494,24 +613,45 @@ impl Vm {
     }
 
     fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {
-        let v = self.forced(cell)?;
-        let is_set = self.is_set(v);
-        if !(is_set || self.heap.is_list(v)) || !seen.insert(v) {
-            return Ok(());
-        }
-        self.nested(|vm| {
-            if is_set {
+        let applied = self.applied_function(cell);
+        self.nested_at(applied.map_or(Place::Unknown, Place::Function), |vm| {
+            let v = vm.forced(cell).inspect_err(|_| {
+                if let Some(body) = applied {
+                    vm.error.set_step(Step::Function(body));
+                }
+            })?;
+            if vm.is_set(v) && seen.insert(v) {
                 for i in 0..vm.set_size(v) {
                     let cell = vm.slot(v, i);
-                    vm.deep_new(cell, seen)?;
+                    vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))?;
                 }
-            } else {
+            } else if vm.heap.is_list(v) && seen.insert(v) {
                 for i in 0..vm.length(v) {
-                    vm.deep_new(vm.heap.item(v, i), seen)?;
+                    let result = vm.deep_new(vm.heap.item(v, i), seen);
+                    if result.is_err() {
+                        vm.trace(format!("while evaluating list element at index {i}"), None);
+                    }
+                    result?;
                 }
             }
             Ok(())
         })
+    }
+
+    #[cold]
+    fn trace_attribute(&mut self, set: Word, i: u32) -> Failed {
+        let shape = self.shape_of(set);
+        let name = self.shapes.names(shape)[i as usize];
+        let at = self.attr_place(self.origin_of(set), name);
+        self.trace(Msg::new("while evaluating the attribute '").bytes(&self.quoted_name(name)).text("'"), at);
+        Failed
+    }
+
+    /// A name as Nix writes it in a message. It has quotes if it is no identifier.
+    pub(crate) fn quoted_name(&self, name: Sym) -> Vec<u8> {
+        let mut text = Vec::new();
+        write_name(self.syms.text(name), &mut text);
+        text
     }
 
     // Texts of types for messages.

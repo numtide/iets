@@ -49,7 +49,7 @@ macro_rules! builtins {
             name: $name,
             arity: $arity,
             last: crate::builtins::Last::$last,
-            f: |vm, args| $function(vm, args).unwrap_or(crate::word::ERR),
+            f: |vm, args| $function(vm, args).unwrap_or_else(|_| vm.fail_builtin($name)),
         }),*];
     };
 }

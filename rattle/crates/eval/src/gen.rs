@@ -358,7 +358,6 @@ impl GenState {
 
 /// What Nix says about an error in a part of a string, a path or a sum, and about a part that is no text.
 const IN_PART: &str = "in an operand of '+'";
-const PART: &str = "while evaluating a path segment";
 
 /// The start of each function whose argument a body takes, and of each name of its set pattern.
 fn function_positions(tree: &Tree, mut node: Node, arity: u16) -> (Vec<u32>, Vec<u32>) {
@@ -1015,11 +1014,16 @@ impl Gen<'_> {
         }
     }
 
+    fn push_constant(&mut self, n: NodeId) -> bool {
+        let Some(word) = self.constant(self.tree.node(n)) else { return false };
+        self.emit(op::PUSHK, 0);
+        self.operand(word);
+        true
+    }
+
     /// Pushes the value of an operand. `text` is what Nix says about its errors.
     fn push(&mut self, n: NodeId, text: &str) -> Result<()> {
-        if let Some(word) = self.constant(self.tree.node(n)) {
-            self.emit(op::PUSHK, 0);
-            self.operand(word);
+        if self.push_constant(n) {
             return Ok(());
         }
         self.operand_of(n, text)?;
@@ -1047,7 +1051,6 @@ impl Gen<'_> {
         self.operand_of(n, IN_PART)?;
         self.at = at;
         self.emit(op::PUSHS, flags);
-        self.within(self.words.len() - 1, PART, at);
         Ok(())
     }
 
@@ -1139,7 +1142,6 @@ impl Gen<'_> {
                 self.operand_of(node.b, "in the right operand of '++'")?;
                 self.at = node.at;
                 self.emit(op::LCAT, 0);
-                self.within(self.words.len() - 1, "while evaluating one of the elements to concatenate", node.at);
             }
             NodeKind::Add => {
                 let (left, right) = self.sides_of_sum(node);
@@ -1147,7 +1149,6 @@ impl Gen<'_> {
                 self.operand_of(node.b, IN_PART)?;
                 self.at = right;
                 self.emit(op::ADD, 0);
-                self.within(self.words.len() - 1, PART, right);
             }
             NodeKind::Sub | NodeKind::Mul | NodeKind::Div => self.arithmetic(node)?,
             NodeKind::Negate => self.negate(node)?,
@@ -1296,6 +1297,29 @@ impl Gen<'_> {
         (start_of(self.tree, self.text, node.a, node.at), lexer.next as u32)
     }
 
+    /// `acc` = the value of an argument of a builtin that an operator stands for. The builtin forces a variable, and it has
+    /// no position for this.
+    fn argument(&mut self, n: NodeId) -> Result<()> {
+        let node = self.tree.node(n);
+        if node.kind == NodeKind::Var
+            && let Meaning::Local { at, .. } = self.meaning(node.a)
+        {
+            self.at = NONE;
+            self.load(at);
+            return Ok(());
+        }
+        self.expr(n, false)
+    }
+
+    fn push_argument(&mut self, n: NodeId) -> Result<()> {
+        if self.push_constant(n) {
+            return Ok(());
+        }
+        self.argument(n)?;
+        self.emit(op::PUSH, 0);
+        Ok(())
+    }
+
     fn arithmetic(&mut self, node: Node) -> Result<()> {
         let (name, op, text) = match node.kind {
             NodeKind::Sub => (sym::SUB, op::SUB, "while calling the 'sub' builtin"),
@@ -1306,8 +1330,8 @@ impl Gen<'_> {
             return self.call_operator(name, node.at, |this| Ok(vec![this.desc(node.a)?, this.desc(node.b)?]));
         }
         let first = self.words.len();
-        self.push(node.a, "")?;
-        self.expr(node.b, false)?;
+        self.push_argument(node.a)?;
+        self.argument(node.b)?;
         self.at = node.at;
         self.emit(op, 0);
         self.within(first, text, node.at);
@@ -1322,7 +1346,7 @@ impl Gen<'_> {
         let first = self.words.len();
         self.emit(op::PUSHK, 0);
         self.operand(zero);
-        self.expr(node.a, false)?;
+        self.argument(node.a)?;
         self.at = node.at;
         self.emit(op::SUB, 0);
         self.within(first, "while calling the 'sub' builtin", node.at);
@@ -1477,8 +1501,8 @@ impl Gen<'_> {
             NodeKind::Has => self.jump_if_has(node, when, jumps),
             NodeKind::Less => self.jump_if_less((node.a, node.b), node.at, when, jumps),
             NodeKind::Greater => self.jump_if_less((node.b, node.a), node.at, when, jumps),
-            NodeKind::LessEqual => self.jump_if_less((node.b, node.a), node.at, !when, jumps),
-            NodeKind::GreaterEqual => self.jump_if_less((node.a, node.b), node.at, !when, jumps),
+            NodeKind::LessEqual => self.jump_if_not_less((node.b, node.a), node.at, when, jumps),
+            NodeKind::GreaterEqual => self.jump_if_not_less((node.a, node.b), node.at, when, jumps),
             _ => self.expr(n, false).map(|()| {
                 self.at = self.position(n);
                 self.emit_jump(if when { op::JT } else { op::JF }, jumps);
@@ -1563,11 +1587,19 @@ impl Gen<'_> {
             return Ok(());
         }
         let first = self.words.len();
-        self.push(left, "")?;
-        self.expr(right, false)?;
+        self.push_argument(left)?;
+        self.argument(right)?;
         self.at = at;
         self.emit_jump(if when { op::JLT } else { op::JNLT }, jumps);
         self.within(first, "while calling the 'lessThan' builtin", at);
+        Ok(())
+    }
+
+    /// `<=` and `>=` are `!` and a `<` for Nix.
+    fn jump_if_not_less(&mut self, sides: (NodeId, NodeId), at: u32, when: bool, jumps: &mut Vec<usize>) -> Result<()> {
+        let first = self.words.len();
+        self.jump_if_less(sides, at, !when, jumps)?;
+        self.within(first, "in the argument of '!'", at);
         Ok(())
     }
 
@@ -1685,5 +1717,65 @@ mod tests {
         let made = |name: &str| code.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
         let absent: Vec<&str> = OPERATIONS.iter().map(|operation| operation.name).filter(|name| !made(name)).collect();
         assert_eq!(absent, [""; 0]);
+    }
+
+    /// The results are from Nix 2.36.0.
+    #[test]
+    fn names_and_operators() {
+        let cases = [
+            ("let __lessThan = a: b: 5; in 1 < 2", "5"),
+            ("let __lessThan = a: b: 5; in 1 > 2", "5"),
+            ("let __lessThan = a: b: a == 2; in [ (1 > 2) (1 >= 2) (1 <= 2) ]", "[ true true false ]"),
+            (
+                "let __lessThan = a: b: 5; in if 1 >= 2 then 1 else 2",
+                "error: expected a Boolean but found an integer: 5",
+            ),
+            ("let __sub = a: b: [ a b ]; in [ (1 - 2) (-3) ]", "[ [ 1 2 ] [ 0 3 ] ]"),
+            (r#"let __mul = a: b: "m"; __div = a: b: "d"; in [ (1 * 2) (1 / 2) ]"#, r#"[ "m" "d" ]"#),
+            ("let __findFile = a: b: b; __nixPath = 1; in <a/b>", r#""a/b""#),
+            ("let a = [ b ]; b = x: x; in a == [ b ]", "true"),
+            ("({ a ? [ b ], b ? (x: x) }: a == [ b ]) { }", "true"),
+            ("let a = b; b = x: x; in [ a ] == [ b ]", "false"),
+            ("let s = rec { b = a; a = x: x; }; in { x = s.a; } == { x = s.b; }", "false"),
+            ("let f = x: y: { a }: a; in f 1 2 { b = 1; }", "error: function 'f' called without required argument 'a'"),
+            (r#"{ ${"f"} = { a }: a; }.f { }"#, "error: function 'f' called without required argument 'a'"),
+            (
+                "({ f ? ({ a }: a) }: f { }) { }",
+                "error: function 'anonymous lambda' called without required argument 'a'",
+            ),
+            (
+                r#"{ a = 1; b = [ 1 ]; c = { }; d = x: x; e = "${"x"}"; f = [ ]; g = -1; } + 1"#,
+                "error: cannot coerce a set to a string: { a = 1; b = «thunk»; c = «thunk»; d = «thunk»; e = «thunk»; f = [ ]; g = «thunk»; }",
+            ),
+            (
+                r#""" + { a = [ 1 ]; b = { }; c = x: x; d = [ ]; e = null; f = 1.5; g = /a; i = "x"; }"#,
+                r#"error: cannot coerce a set to a string: { a = «thunk»; b = «thunk»; c = «thunk»; d = [ ]; e = null; f = 1.5; g = /a; i = "x"; }"#,
+            ),
+            (
+                "rec { a = 1; b = a; __overrides = { a = 2; c = 3; }; }",
+                "{ __overrides = { a = 2; c = 3; }; a = 2; b = 2; c = 3; }",
+            ),
+            ("rec { __overrides = { a = b; }; a = 1; b = 5; }.a", "5"),
+            (
+                "let a = 1; in rec { inherit a; b = a; __overrides.a = 3; }",
+                "{ __overrides = { a = 3; }; a = 3; b = 3; }",
+            ),
+            (r#"rec { a = 1; ${"b" + ""} = a; }"#, "{ a = 1; b = 1; }"),
+            (r#"let s = "x"; in rec { ${s} = 1; y = s; s = 2; }"#, "error: expected a string but found an integer: 2"),
+            ("({ a ? b, b ? 1, ... }@s: [ a b (s ? a) ]) { c = 1; }", "[ 1 1 false ]"),
+            ("({ a, b ? a }@s: s) { a = 1; }", "{ a = 1; }"),
+            ("with { a = 1; b = 2; }; with { a = 3; }; [ a b ]", "[ 3 2 ]"),
+            ("let a = 1; in with { a = 2; }; a", "1"),
+            ("with { a = 1; }; let a = 2; in a", "2"),
+            ("with { a = 1; }; rec { b = a; a = 3; }", "{ a = 3; b = 3; }"),
+            ("with { a = 1; }; { inherit a; b = { inherit a; }; }", "{ a = 1; b = { a = 1; }; }"),
+            ("let inherit ({ a = 1; }) a; b = a; in b", "1"),
+            ("let a = 1; in { inherit a; } // (let a = 2; in { inherit a; })", "{ a = 2; }"),
+            ("{ a.b = 1; a.c = 2; a = { d = 3; }; }", "{ a = { b = 1; c = 2; d = 3; }; }"),
+            ("let x = 1; in { x = { inherit x; y.x = x; }; }", "{ x = { x = 1; y = { x = 1; }; }; }"),
+        ];
+        for (expression, expected) in cases {
+            assert_eq!(eval(expression), expected, "{expression}");
+        }
     }
 }

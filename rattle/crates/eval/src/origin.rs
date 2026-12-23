@@ -152,7 +152,7 @@ impl Vm {
             let element = self.heap.done(self.heap.item(list, i))?;
             let cell = self.get(element, sym::NAME)?;
             let text = self.heap.done(cell)?;
-            if self.dynamic_name(text) == Ok(name) {
+            if *self.text_of(text) == *self.syms.text(name) {
                 return Some(element);
             }
         }
@@ -234,5 +234,11 @@ let
     fn a_text_has_no_positions() {
         assert_eq!(eval("builtins.unsafeGetAttrPos \"a\" { a = 1; }"), "null");
         assert_eq!(eval("__curPos"), "null");
+    }
+
+    #[test]
+    fn the_own_position() {
+        let text = "let p = __curPos; in [\n p.line p.column __curPos.line (builtins.baseNameOf p.file == \"\") ]";
+        assert_eq!(eval_file("own", text), "[ 1 9 2 false ]");
     }
 }

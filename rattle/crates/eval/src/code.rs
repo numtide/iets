@@ -411,6 +411,12 @@ impl Code {
         unsafe { *at(pc) }
     }
 
+    #[cfg(test)]
+    pub(crate) fn change_word(&mut self, pc: u32, word: u32) {
+        assert!((CODE_START..self.next).contains(&(pc as usize)) && pc & 3 == 0);
+        unsafe { *(at(pc) as *mut u32) = word };
+    }
+
     #[inline(always)]
     pub fn body(&self, b: BodyId) -> Body {
         self.bodies.get(b)

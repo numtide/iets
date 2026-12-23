@@ -340,3 +340,78 @@ pub(crate) fn selection_text(syms: &Syms, names: &[u32]) -> String {
     let show = |&name: &u32| if name & DYNAMIC != 0 { "${…}".to_string() } else { syms.show(name) };
     format!("while evaluating the attribute '{}'", names.iter().map(show).collect::<Vec<_>>().join("."))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::vm;
+
+    /// The first operation with this name: the source from its position, and the traces around it.
+    fn found(text: &str, operation: &str) -> (String, Vec<String>) {
+        let (_lock, mut vm) = vm();
+        vm.options.late = false;
+        vm.eval_text(text.as_bytes(), b"/");
+        let unit = vm.code.units.len() as u32 - 1;
+        let bodies: Vec<_> = vm.code.bodies_of(unit).collect();
+        for body in bodies {
+            let shown = vm.show_body(body);
+            let mut lines = shown.lines().map(|line| line.split_whitespace());
+            let Some(mut line) = lines.find(|line| line.clone().nth(1) == Some(operation)) else { continue };
+            let offset: u32 = line.next().and_then(|offset| offset.parse().ok()).expect("an offset");
+            let pc = vm.code.body(body).pc + 4 * offset;
+            let source = vm.code_pos(pc).map_or("", |at| &text[at.byte as usize..]).to_string();
+            let texts = vm.code_traces(pc).into_iter();
+            return (source, texts.map(|(text, _)| String::from_utf8_lossy(text.as_bytes()).into_owned()).collect());
+        }
+        panic!("no {operation} in {text}");
+    }
+
+    /// The positions and the traces of `nix-instantiate --show-trace`.
+    #[test]
+    fn positions_and_traces() {
+        let cases: [(&str, &str, &str, &[&str]); 19] = [
+            ("f: f 1 2", "CALL", "f 1 2", &[]),
+            ("f: (f) 1", "CALL", "(f) 1", &[]),
+            ("x: (x.a.b) + 1", "SEL", "x.a.b) + 1", &["while evaluating the attribute 'a.b'", "in an operand of '+'"]),
+            ("x: 1 - x.a.b * 2", "SUB", "- x.a.b * 2", &["while calling the 'sub' builtin"]),
+            ("x: -x", "SUB", "-x", &["while calling the 'sub' builtin"]),
+            ("x: 1 - x", "LOC", "", &["while calling the 'sub' builtin"]),
+            ("x: 1 == x", "LOC", "x", &["in the right operand of '=='"]),
+            ("x: x + 1", "ADD", "1", &[]),
+            ("x: x // (x ++ [ ])", "LCAT", "++ [ ])", &["in the right operand of '//'"]),
+            ("x: { } // x // x", "LOC", "x", &["in the right operand of '//'"]),
+            ("x: if x then 1 else 2", "JF", "x then 1 else 2", &["while evaluating a branch condition"]),
+            ("x: assert x; 1", "JT", "x; 1", &["in the condition of the assert statement"]),
+            ("x: 2 >= x", "JLT", ">= x", &["while calling the 'lessThan' builtin", "in the argument of '!'"]),
+            ("x: x > 2", "JNLT", "> 2", &["while calling the 'lessThan' builtin"]),
+            ("x: x && 1 == 2", "JF", "x && 1 == 2", &["in the left operand of '&&'"]),
+            ("x: \"a${x}\"", "PUSHS", "${x}\"", &[]),
+            ("x: ''a${x}''", "LOC", "x}''", &["in an operand of '+'"]),
+            ("x: /a/${x}", "CATP", "/a/${x}", &[]),
+            ("x: { ${x} = 1; }", "ADYN", "${x} = 1; }", &[]),
+        ];
+        for (text, operation, source, traces) in cases {
+            let (at, around) = found(text, operation);
+            assert_eq!((&at[..], around), (source, traces.iter().map(|text| text.to_string()).collect()), "{text}");
+        }
+    }
+
+    #[test]
+    fn functions_and_their_arguments() {
+        let (_lock, mut vm) = vm();
+        let text = b"let f = a: { b, c ? 1 }: d: a; in f";
+        let function = vm.eval_text(text, b"/");
+        let function = vm.force(function);
+        let (body, _) = vm.heap.lambda(function).expect("a function");
+        let mut starts = Vec::new();
+        for i in 0..vm.code.body(body).arity as u32 {
+            starts.push(vm.argument_pos(body, i).expect("a position").byte);
+        }
+        assert_eq!(starts, [8]);
+        assert_eq!(vm.function_pos(body).map(|at| at.byte), Some(8));
+        let plain = vm.eval_text(b"let g = a: b: c: a; in g", b"/");
+        let plain = vm.force(plain);
+        let (body, _) = vm.heap.lambda(plain).expect("a function");
+        assert_eq!(vm.function_pos(body).map(|at| at.byte), Some(14));
+        assert_eq!(vm.argument_pos(body, 1).map(|at| at.byte), Some(11));
+    }
+}

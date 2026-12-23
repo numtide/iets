@@ -352,3 +352,55 @@ fn join(mut a: State, b: State) -> Result<State, String> {
     }
     Ok(a)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::code::{Code, op, operation};
+    use crate::testing::vm;
+
+    /// Compiles `text`, changes the first operation `from` to the result of `change`, and verifies the last unit.
+    fn changed(text: &str, from: u32, change: impl Fn(&mut [u32])) -> String {
+        let (_lock, mut vm) = vm();
+        vm.options.late = false;
+        vm.eval_text(text.as_bytes(), b"/");
+        let number = vm.code.units.len() as u32 - 1;
+        let bodies: Vec<_> = vm.code.bodies_of(number).collect();
+        let root = *bodies.last().expect("a body");
+        assert_eq!(vm.code.verify_unit(number, root, &vm.shapes), Ok(()), "{text}");
+        let pc = bodies.iter().find_map(|&body| find(&vm.code, body, from)).expect("the operation");
+        let length = 1 + vm.code.decode(pc).2.len() as u32;
+        let mut words: Vec<u32> = (0..length).map(|i| vm.code.word(pc + 4 * i)).collect();
+        change(&mut words);
+        for (pc, &word) in (pc..).step_by(4).zip(&words) {
+            vm.code.change_word(pc, word);
+        }
+        vm.code.verify_unit(number, root, &vm.shapes).expect_err(text).1
+    }
+
+    fn find(code: &Code, body: u32, wanted: u32) -> Option<u32> {
+        let mut pc = code.body(body).pc;
+        while code.word(pc) & 0xFF != wanted {
+            if code.word(pc) & 0xFF == op::RET {
+                return None;
+            }
+            pc += 4 * (1 + code.decode(pc).2.len() as u32);
+        }
+        Some(pc)
+    }
+
+    #[test]
+    fn finds_wrong_code() {
+        let cases: [(&str, u32, &dyn Fn(&mut [u32]), &str); 6] = [
+            ("x: x", op::LOC, &|words| words[0] = operation(op::LOC, 7), "slot"),
+            ("x: x - 1", op::PUSH, &|words| words[0] = operation(op::LOC, 0), "stack"),
+            ("x: x + 1", op::LOC, &|words| words[0] = operation(op::PUSH, 0), "stack"),
+            ("x: if x then 1 else 2", op::JF, &|words| words[0] = operation(op::JF, 2), "nothing reaches"),
+            ("x: [ (x x) (x 1) ]", op::LIST, &|words| words[1] = words[2], "two places"),
+            ("x: { a = x 1; b = 2; }", op::SET, &|words| words[0] = operation(op::SET, 0xFFFFFF), "set"),
+        ];
+        for (text, from, change, expected) in cases {
+            let error = changed(text, from, change);
+            assert!(error.contains(expected), "{text}: {error}");
+        }
+    }
+}

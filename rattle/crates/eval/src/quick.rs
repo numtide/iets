@@ -6,7 +6,7 @@ use crate::lex::{Dialect, Lexer, Tok, Token, parse_float, parse_integer};
 use crate::skip::{find_marks, plain_end, skip_value};
 use crate::strings::unescaped;
 use crate::sym::{self, Syms};
-use crate::table::clear_buffer;
+use crate::table::Table;
 use crate::word::{NONE, Sym};
 
 /// The parser uses native recursion, and a helper thread has a stack of 2 MiB.
@@ -54,9 +54,9 @@ pub struct Quick {
     syms: Syms,
     globals: Vec<Sym>,
     /// By symbol: how many scopes around this place define the name.
-    defined: Vec<u32>,
+    defined: Table<u32>,
     /// By symbol: the number of the last list of names that had it.
-    seen_in: Vec<u32>,
+    seen_in: Table<u32>,
     lists: u32,
     /// Used names that no scope around them defines yet. An outer `let` or `rec` can still do it.
     free: Vec<Sym>,
@@ -64,12 +64,12 @@ pub struct Quick {
     free_outside: Vec<Sym>,
     /// The bindings of the sets that are not complete.
     open: Vec<Entry>,
-    entries: Vec<Entry>,
-    paths: Vec<Sym>,
-    sets: Vec<Names>,
+    entries: Table<Entry>,
+    paths: Table<Sym>,
+    sets: Table<Names>,
     formals: Vec<Sym>,
     /// The brackets and quotes that `skip.rs` finds. This parser compares each one with its own.
-    marks: Vec<u32>,
+    marks: Table<u32>,
     /// For tests: compare each binding with `skip_value`, and count the results. It takes much time.
     pub compare_skips: bool,
     pub skips: Skips,
@@ -83,17 +83,17 @@ impl Quick {
         let mut quick = Quick {
             syms,
             globals,
-            defined: Vec::new(),
-            seen_in: Vec::new(),
+            defined: Table::default(),
+            seen_in: Table::default(),
             lists: 0,
             free: Vec::new(),
             free_outside: Vec::new(),
             open: Vec::new(),
-            entries: Vec::new(),
-            paths: Vec::new(),
-            sets: Vec::new(),
+            entries: Table::default(),
+            paths: Table::default(),
+            sets: Table::default(),
             formals: Vec::new(),
-            marks: Vec::new(),
+            marks: Table::default(),
             compare_skips: false,
             skips: Skips::default(),
         };
@@ -110,22 +110,22 @@ impl Quick {
         find_marks(text, &mut marks);
         let token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
         let lexer = Lexer::new(text, 0);
-        let mut reader = Reader { lexer, token, dialect, withs: 0, depth: 0, marks: &marks, state: self };
+        let mut reader = Reader { lexer, token, dialect, withs: 0, depth: 0, marks: marks.all(), state: self };
         let is_fine = reader.file().is_ok();
-        clear_buffer(&mut marks);
+        marks.clear();
         self.marks = marks;
         extra.iter().for_each(|&name| self.undefine(name));
         if !is_fine {
             self.forget_scopes();
         }
-        clear_buffer(&mut self.entries);
-        clear_buffer(&mut self.paths);
-        clear_buffer(&mut self.sets);
+        self.entries.clear();
+        self.paths.clear();
+        self.sets.clear();
         is_fine
     }
 
     fn forget_scopes(&mut self) {
-        self.defined.fill(0);
+        self.defined.all_mut().fill(0);
         self.free.clear();
         self.free_outside.clear();
         self.open.clear();
@@ -137,12 +137,12 @@ impl Quick {
 
     #[inline(always)]
     fn is_defined(&self, name: Sym) -> bool {
-        (name as usize) < self.defined.len() && self.defined[name as usize] != 0
+        name < self.defined.len() && self.defined.get(name) != 0
     }
 
     #[inline(always)]
     fn define(&mut self, name: Sym) {
-        if name as usize >= self.defined.len() {
+        if name >= self.defined.len() {
             self.make_room();
         }
         self.defined[name as usize] += 1;
@@ -156,14 +156,14 @@ impl Quick {
     #[cold]
     #[inline(never)]
     fn make_room(&mut self) {
-        let room = self.syms.len() * 2;
-        self.defined.resize(room, 0);
-        self.seen_in.resize(room, 0);
+        let room = self.syms.len() / 4 * 5 + 1024;
+        self.defined.fill_up(room, 0);
+        self.seen_in.fill_up(room, 0);
     }
 
     fn new_list(&mut self) {
         self.lists += 1;
-        if self.seen_in.len() < self.syms.len() {
+        if (self.seen_in.len() as usize) < self.syms.len() {
             self.make_room();
         }
     }
@@ -210,7 +210,7 @@ impl Quick {
                     inner.push(Entry { name, path: item.path + 1, length: item.length - 1, ..*item });
                     continue;
                 }
-                let Some(&names) = self.sets.get(item.value as usize) else { return false };
+                let Some(&names) = self.sets.all().get(item.value as usize) else { return false };
                 if names.recursive {
                     return false;
                 }
@@ -221,7 +221,7 @@ impl Quick {
     }
 
     fn entries_of(&self, names: Names) -> &[Entry] {
-        &self.entries[names.first as usize..][..names.count as usize]
+        &self.entries.all()[names.first as usize..][..names.count as usize]
     }
 }
 
@@ -752,15 +752,15 @@ impl Reader<'_> {
         if has_double && !state.can_merge(state.open[mark..].to_vec()) {
             return Err(Unsure);
         }
-        let names = Names { first: state.entries.len() as u32, count: (state.open.len() - mark) as u32, recursive };
-        state.entries.extend_from_slice(&state.open[mark..]);
+        let names = Names { first: state.entries.len(), count: (state.open.len() - mark) as u32, recursive };
+        state.entries.extend(&state.open[mark..]);
         state.open.truncate(mark);
         state.sets.push(names);
         if recursive {
             state.settle(free);
             state.free.extend(state.free_outside.drain(outside..));
         }
-        Ok(state.sets.len() as Kind - 1)
+        Ok(state.sets.len() - 1)
     }
 
     fn inherit(&mut self, recursive: bool) -> Result<()> {
@@ -788,13 +788,13 @@ impl Reader<'_> {
 
     fn binding(&mut self, recursive: bool) -> Result<()> {
         let name = self.attribute_name()?;
-        let path = self.state.paths.len() as u32;
+        let path = self.state.paths.len();
         while self.token.kind == Tok::Dot {
             self.advance();
             let name = self.attribute_name()?;
             self.state.paths.push(name);
         }
-        let length = self.state.paths.len() as u32 - path;
+        let length = self.state.paths.len() - path;
         self.want(Tok::Assign)?;
         if recursive && name != DYNAMIC {
             self.state.define(name);

@@ -222,6 +222,12 @@ impl<T> IndexMut<usize> for Table<T> {
     }
 }
 
+impl<T: Copy> Default for Table<T> {
+    fn default() -> Table<T> {
+        Table::growing(0)
+    }
+}
+
 impl<T: Copy> Table<T> {
     pub fn new(what: &'static str, room: usize) -> Table<T> {
         Table { entries: Vec::with_capacity(crate::sys::table_room(room)), ready: 0, fixed: Some(what) }
@@ -261,6 +267,11 @@ impl<T: Copy> Table<T> {
         &self.entries
     }
 
+    #[inline(always)]
+    pub fn all_mut(&mut self) -> &mut [T] {
+        &mut self.entries
+    }
+
     /// The number of entries that fit before the entries move or a fixed table is full.
     pub fn free(&self) -> usize {
         self.entries.capacity() - self.entries.len()
@@ -286,6 +297,12 @@ impl<T: Copy> Table<T> {
     pub fn fill_up(&mut self, len: usize, entry: T) {
         self.make_sure(len.saturating_sub(self.entries.len()));
         self.entries.resize(len.max(self.entries.len()), entry);
+    }
+
+    /// Drops all entries, and the memory if it is large.
+    pub fn clear(&mut self) {
+        clear_buffer(&mut self.entries);
+        self.ready = self.ready.min(self.entries.capacity());
     }
 
     /// Drops the entries from `len` on.

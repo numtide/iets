@@ -13,6 +13,7 @@ use crate::print::write_name;
 use crate::skip::find_marks;
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, text_end, unescaped};
 use crate::sym::{self, Syms};
+use crate::table::Table;
 use crate::vm::Lint;
 use crate::word::{NONE, Sym};
 
@@ -291,7 +292,7 @@ struct Tokens<'t> {
     /// Where Nix sees the end of the text, if a path is before it. Its lexer goes back by one token too many there.
     end_after_path: Option<u32>,
     /// The brackets and quotes that `skip.rs` finds, and the number of those that this lexer found too.
-    marks: Vec<u32>,
+    marks: Table<u32>,
     seen_marks: usize,
     skips_are_right: bool,
 }
@@ -320,7 +321,7 @@ impl Tokens<'_> {
             Symbol::BraceClose | Symbol::ParenClose | Symbol::BracketClose | Symbol::IndClose => token.start,
             _ => return,
         };
-        self.skips_are_right &= self.marks.get(self.seen_marks) == Some(&place);
+        self.skips_are_right &= self.marks.all().get(self.seen_marks) == Some(&place);
         self.seen_marks += 1;
     }
 
@@ -605,7 +606,7 @@ impl<'t> Exact<'t> {
             last: (0, 0),
             before: (0, 0),
             end_after_path: None,
-            marks: Vec::new(),
+            marks: Table::default(),
             seen_marks: 0,
             skips_are_right: true,
         };

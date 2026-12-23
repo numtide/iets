@@ -610,6 +610,7 @@ impl Gen<'_> {
         }
         let known = match node.kind {
             NodeKind::Set => None,
+            _ if node.is_joined_text() => None,
             NodeKind::Var => self.ready_name(node.a),
             _ => self.constant(node).map(|word| self.const_desc(word)),
         };
@@ -1111,8 +1112,15 @@ impl Gen<'_> {
     fn expr(&mut self, n: NodeId, tail: bool) -> Result<()> {
         let node = self.tree.node(n);
         if let Some(word) = self.constant(node) {
-            self.emit(op::K, 0);
-            self.operand(word);
+            if node.is_joined_text() {
+                // `known_value` must not see a constant here.
+                self.emit(op::MK, 0);
+                let descriptor = self.const_desc(word);
+                self.operand(descriptor);
+            } else {
+                self.emit(op::K, 0);
+                self.operand(word);
+            }
             return self.end(tail);
         }
         self.at = node.at;

@@ -10,6 +10,8 @@ nix --eval '<a>' -I a=dir
 nix --eval '<a>'
 nix --eval '<a/default.nix>' -I a=dir
 nix --eval -E 1 2
+nix --eval -E '{ a = '"''"'a$'"''"'; b = '"''"'a'"''"'; c = [ '"''"'x'"''"'${y}'"''"' ]; }'
+nix --eval -E 'builtins.trace { a = '"''"'x'"''"'${y} loooooooooooooooooooooooooooooooooooong looooooooooooooooooooong'"''"'; } 1'
 nix --eval -E 1 'throw "x"' 3
 nix --eval -E
 nix --eval -E ''

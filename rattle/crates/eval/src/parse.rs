@@ -93,8 +93,15 @@ pub struct Node {
     pub b: u32,
 }
 
-/// Nix sees more than one string here, such as in `''a''$b''`. So this is no name of an attribute that Nix knows early.
+/// Nix sees more than one string here, such as in `''a''$b''`. So this is no name of an attribute that Nix knows early, and
+/// its value is a thunk.
 pub const JOINED: u32 = 1;
+
+impl Node {
+    pub fn is_joined_text(self) -> bool {
+        matches!(self.kind, NodeKind::Text | NodeKind::LongText) && self.b == JOINED
+    }
+}
 
 /// In a path or in `Binding::name`: not a symbol but the node of a dynamic name.
 pub const DYNAMIC: u32 = 1 << 31;

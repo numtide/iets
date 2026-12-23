@@ -37,6 +37,13 @@ $ nix --eval -E 1 2
 > 1
 > 2
 = 0
+$ nix --eval -E '{ a = '"''"'a$'"''"'; b = '"''"'a'"''"'; c = [ '"''"'x'"''"'${y}'"''"' ]; }'
+> { a = <CODE>; b = "a"; c = <CODE>; }
+= 0
+$ nix --eval -E 'builtins.trace { a = '"''"'x'"''"'${y} loooooooooooooooooooooooooooooooooooong looooooooooooooooooooong'"''"'; } 1'
+> 1
+! trace: { a = «thunk»; }
+= 0
 $ nix --eval -E 1 'throw "x"' 3
 > 1
 ! error:

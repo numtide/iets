@@ -4,7 +4,7 @@
 use crate::testing::eval_with;
 use crate::vm::Options;
 
-const FILES: [(&str, &str); 13] = [
+const FILES: [(&str, &str); 14] = [
     ("basics", include_str!("../cases/basics.txt")),
     ("numbers", include_str!("../cases/numbers.txt")),
     ("lists", include_str!("../cases/lists.txt")),
@@ -18,6 +18,7 @@ const FILES: [(&str, &str); 13] = [
     ("xml", include_str!("../cases/xml.txt")),
     ("fuzz", include_str!("../cases/fuzz.txt")),
     ("order", include_str!("../cases/order.txt")),
+    ("flakes", include_str!("../cases/flakes.txt")),
 ];
 
 const PRELUDE: &str = include_str!("../cases/prelude.txt");
@@ -61,8 +62,10 @@ fn check(files: &[(&str, &str)]) {
         for case in format!("\n{text}").split("\n> ").skip(1) {
             let (expression, result) = case.split_once('\n').unwrap_or((case, ""));
             let mut options = Options::default();
-            if expression.contains("#timestamps") {
-                options.features.push("parse-toml-timestamps".to_string());
+            for (mark, feature) in [("#timestamps", "parse-toml-timestamps"), ("#flakes", "flakes")] {
+                if expression.contains(mark) {
+                    options.features.push(feature.to_string());
+                }
             }
             let result = (expected(result), eval_with(options, &complete(expression)));
             if !is_same(&result.1, &result.0) {

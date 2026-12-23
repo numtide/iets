@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::hash::revision_digest;
+use crate::flake::branch::is_branch_name;
+use crate::hash::{revision_digest, sha1_digest};
 use crate::json::write_string;
 use crate::settings::warn;
 
@@ -70,7 +71,7 @@ impl Reference {
         if is_shallow {
             url.query.insert("shallow".into(), "1".into());
         }
-        self.input = git_input(url);
+        self.input = git_attrs(url);
     }
 
     /// A path without a scheme that is in no repository takes its parameters.
@@ -128,8 +129,20 @@ fn decode(part: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// What Nix allows after the `?` of an URL.
+const IN_QUERY: &str = "?[] \"";
+
+/// Whether a part of an URL has only characters that need no code. `more` are those of this part alone.
+fn is_encoded(part: &str, more: &str) -> bool {
+    let is_plain = |c: u8| is_unreserved(c) || b"/:@!$&'()*+,;=%".contains(&c) || more.as_bytes().contains(&c);
+    part.bytes().all(is_plain) && decode(part).is_ok()
+}
+
 /// The first one of two parameters wins.
 fn decode_query(query: &str) -> Result<BTreeMap<String, String>> {
+    if !is_encoded(query, IN_QUERY) {
+        return wrong(format!("invalid URI query '{query}': leftover"));
+    }
     let mut parameters = BTreeMap::new();
     for part in query.split('&').filter(|_| !query.is_empty()) {
         let Some((name, value)) = part.split_once('=') else {
@@ -152,16 +165,36 @@ fn is_scheme(text: &str) -> bool {
         && text.bytes().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))
 }
 
+/// Whether Nix reads a flake reference as an URL and not as a path. It allows some more characters after `?` and `#`.
+fn is_url(text: &str) -> bool {
+    text.split_once(':').is_some_and(|(scheme, rest)| is_scheme(scheme) && has_url_characters(rest, IN_QUERY, "? \"^"))
+}
+
+/// `rest` comes after the scheme, `in_query` and `in_fragment` are the characters that only these parts can have.
+fn has_url_characters(rest: &str, in_query: &str, in_fragment: &str) -> bool {
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let path = rest.strip_prefix("//").map_or(rest, |rest| &rest[rest.find('/').unwrap_or(rest.len())..]);
+    is_encoded(path, "") && is_encoded(query, in_query) && is_encoded(fragment, in_fragment)
+}
+
 impl Url {
     fn new(scheme: &str, path: Vec<String>) -> Url {
         Url { scheme: scheme.to_string(), path, ..Url::default() }
     }
 
     fn parse(url: &str) -> Result<Url> {
+        let rest = url.split_once(':').filter(|parts| is_scheme(parts.0)).map_or(url, |parts| parts.1);
+        if !has_url_characters(rest, "?[]", "?") {
+            let why = if decode(url).is_err() { "mismatch" } else { "leftover" };
+            return wrong(format!("'{url}' is not a valid URL: {why}"));
+        }
+        Url::read(url)
+    }
+
+    fn read(url: &str) -> Result<Url> {
         let Some((scheme, rest)) = url.split_once(':').filter(|parts| is_scheme(parts.0)) else {
-            // Nix has another message for other characters.
-            let is_plain = url.bytes().all(|c| is_unreserved(c) || b"/@:!$&'()*+,;=?#%".contains(&c));
-            if !is_plain || url.contains(':') {
+            if url.contains(':') {
                 return unsupported(format!("URL '{url}'"));
             }
             return wrong(format!("'{url}' doesn't have a scheme"));
@@ -245,26 +278,38 @@ fn is_revision(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+fn is_flake_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphabetic())
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+fn checked_id(id: String) -> Result<String> {
+    if is_flake_id(&id) { Ok(id) } else { wrong(format!("'{id}' is not a valid flake ID")) }
+}
+
 /// `ID[/BRANCH-OR-REVISION]`, which Nix looks up in its registry.
 fn is_indirect(place: &str) -> bool {
     let (id, rest) = place.split_once('/').map_or((place, None), |(id, rest)| (id, Some(rest)));
-    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let starts_well = |rest: &str| rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '@');
     let is_rest_char = |c: char| c.is_ascii_alphanumeric() || "_./@+-".contains(c);
-    id.starts_with(|c: char| c.is_ascii_alphabetic())
-        && id.chars().all(is_id_char)
-        && rest.is_none_or(|rest| starts_well(rest) && rest.chars().all(is_rest_char))
+    is_flake_id(id) && rest.is_none_or(|rest| starts_well(rest) && rest.chars().all(is_rest_char))
 }
 
+/// `IndirectInputScheme::inputFromURL`. `shown` is the URL.
 fn indirect_input(parts: &[&str], shown: &str) -> Result<Attrs> {
-    let (branch, revision) = match parts {
+    let is_not = |part: &str, what: &str| wrong(format!("in flake URL '{shown}', '{part}' is not a {what}"));
+    let (branch, revision) = match *parts {
         [_] => (None, None),
         [_, revision] if is_revision(revision) => (None, Some(revision)),
-        [_, branch] => (Some(branch), None),
+        [_, branch] if is_branch_name(branch) => (Some(branch), None),
+        [_, other] => return is_not(other, "commit hash or branch/tag name"),
+        [_, branch, _] if !is_branch_name(branch) => return is_not(branch, "branch/tag name"),
+        [_, _, revision] if !is_revision(revision) => return is_not(revision, "commit hash"),
         [_, branch, revision] => (Some(branch), Some(revision)),
-        _ => return wrong(format!("flake URL '{shown}' is not ID[/REF][/REV]")),
+        _ => return wrong(format!("GitHub URL '{shown}' is invalid")),
     };
-    let mut input = Attrs::from([("type".into(), text("indirect")), ("id".into(), text(parts[0]))]);
+    let mut input =
+        Attrs::from([("type".into(), text("indirect")), ("id".into(), Attr::Text(checked_id(parts[0].to_string())?))]);
     if let Some(branch) = branch {
         input.insert("ref".into(), text(branch));
     }
@@ -326,7 +371,20 @@ fn curl_input(mut url: Url, is_flake: bool) -> Attrs {
     input
 }
 
-fn git_input(mut url: Url) -> Attrs {
+fn git_input(url: Url) -> Result<Attrs> {
+    let input = git_attrs(url);
+    check_git(&input)?;
+    Ok(input)
+}
+
+fn check_git(input: &Attrs) -> Result<()> {
+    match text_attr(input, "ref") {
+        Some(branch) if !is_branch_name(branch) => wrong(format!("invalid Git branch/tag name '{branch}'")),
+        _ => Ok(()),
+    }
+}
+
+fn git_attrs(mut url: Url) -> Attrs {
     let mut input = Attrs::from([("type".into(), text("git"))]);
     for (name, value) in std::mem::take(&mut url.query) {
         match &*name {
@@ -372,7 +430,7 @@ fn forge_input(url: &Url) -> Result<Attrs> {
             return wrong(format!("URL '{shown}' contains multiple {what}"));
         }
     }
-    check_one_version(&input, &format!("input '{shown}'"))?;
+    check_forge(&input)?;
     Ok(input)
 }
 
@@ -438,20 +496,30 @@ pub fn check_attributes(input: &Attrs) -> Result<()> {
     }
 }
 
-fn check_one_version(input: &Attrs, what: &str) -> Result<()> {
-    match (text_attr(input, "ref"), text_attr(input, "rev")) {
-        (Some(branch), Some(revision)) => {
-            wrong(format!("{what} contains both a commit hash ('{revision}') and a branch/tag name ('{branch}')"))
-        }
-        _ => Ok(()),
+/// `GitArchiveInputScheme::inputFromAttrs`.
+fn check_forge(input: &Attrs) -> Result<()> {
+    let (branch, version) = (text_attr(input, "ref"), text_attr(input, "rev"));
+    if let (Some(branch), Some(version)) = (branch, version) {
+        let what = format!("both a commit hash ('{version}') and a branch/tag name ('{branch}')");
+        return wrong(format!("input {} contains {what}", json_of(input)));
     }
+    if let Some(Err(msg)) = version.map(|version| sha1_digest(version.as_bytes())) {
+        return wrong(String::from_utf8_lossy(msg.as_bytes()).into_owned());
+    }
+    let is_host = |host: &str| host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c));
+    let wrong_part = match text_attr(input, "host") {
+        _ if branch.is_some_and(|branch| !is_branch_name(branch)) => "branch/tag name",
+        Some(host) if !is_host(host) => "instance host",
+        _ => return Ok(()),
+    };
+    wrong(format!("input {} contains an invalid {wrong_part}", json_of(input)))
 }
 
 fn input_of_url(url: Url, is_flake: bool) -> Result<Attrs> {
     let (application, transport) = split_scheme(&url.scheme);
     match (application, transport) {
         (None | Some("file" | "tarball"), "file" | "http" | "https") => Ok(curl_input(url, is_flake)),
-        (Some("git"), _) | (None, "git") => Ok(git_input(url)),
+        (Some("git"), _) | (None, "git") => git_input(url),
         (None, "github" | "gitlab" | "sourcehut") => forge_input(&url),
         (None, "flake") => indirect_input(&url.parts(), &url.text()),
         (None, "path") => {
@@ -459,7 +527,12 @@ fn input_of_url(url: Url, is_flake: bool) -> Result<Attrs> {
             let authority = url.authority.as_deref();
             path_input(if path.is_empty() { "/".to_string() } else { path }, &url.query, authority)
         }
-        _ => unsupported(format!("flake reference scheme '{}'", url.scheme)),
+        (Some("hg"), "http" | "https" | "ssh" | "file") => unsupported("Mercurial repository".to_string()),
+        (Some("file"), "git") => {
+            let hint = "did you mean 'git+file' instead of 'file+git'?";
+            wrong(format!("input '{}' is unsupported; {hint}", url.text()))
+        }
+        _ => wrong(format!("input '{}' is unsupported", url.text())),
     }
 }
 
@@ -468,17 +541,17 @@ pub fn parse(reference: &str, is_flake: bool) -> Result<Reference> {
     let (place, fragment) = reference.split_once('#').unwrap_or((reference, ""));
     if is_indirect(place) {
         let parts: Vec<&str> = place.split('/').filter(|part| !part.is_empty()).collect();
-        let input = indirect_input(&parts, place)?;
+        let input = indirect_input(&parts, &format!("flake:{place}"))?;
         return Ok(Reference { input, dir: String::new(), fragment: decode(fragment)?, ..Reference::default() });
     }
-    if !reference.split_once(':').is_some_and(|parts| is_scheme(parts.0)) {
+    if !is_url(reference) {
         let (path, query) = place.split_once('?').unwrap_or((place, ""));
         let mut query = decode_query(query)?;
         let dir = query.remove("dir").unwrap_or_default();
         let input = path_input(without_double_slashes(path), &BTreeMap::new(), None)?;
         return Ok(Reference { input, dir, fragment: decode(fragment)?, bare: true, query });
     }
-    let mut url = Url::parse(reference)?;
+    let mut url = Url::read(reference)?;
     let dir = url.query.remove("dir").unwrap_or_default();
     let fragment = std::mem::take(&mut url.fragment);
     Ok(Reference { input: input_of_url(url, is_flake)?, dir, fragment, ..Reference::default() })
@@ -559,12 +632,13 @@ fn path_url(input: &Attrs) -> Result<Url> {
 }
 
 fn git_url(input: &Attrs) -> Result<Url> {
-    let mut url = Url::parse(&need(input, "url")?)?;
+    check_git(input)?;
+    let mut url = Url::parse(&fixed_git_url(&need(input, "url")?)?)?;
     let transport = url.scheme.strip_prefix("git+").unwrap_or(&url.scheme);
     url.scheme = if transport == "git" { transport.to_string() } else { format!("git+{transport}") };
     for name in ["ref", "rev"] {
         if let Some(value) = text_attr(input, name) {
-            url.query.insert(name.into(), if name == "rev" { revision(value) } else { value.to_string() });
+            url.query.insert(name.into(), if name == "rev" { revision(value)? } else { value.to_string() });
         }
     }
     for name in ["shallow", "lfs", "submodules", "exportIgnore", "verifyCommit"] {
@@ -576,27 +650,33 @@ fn git_url(input: &Attrs) -> Result<Url> {
 }
 
 /// `Input::getRev` and `gitRev` of Nix: the revision can be a hash in any form.
-fn revision(text: &str) -> String {
-    revision_digest(text.as_bytes()).map_or(text.to_lowercase(), |digest| digest.base16())
+fn revision(text: &str) -> Result<String> {
+    let digest = revision_digest(text.as_bytes()).map_or_else(|| sha1_digest(text.as_bytes()), Ok);
+    digest.map(|digest| digest.base16()).or_else(|msg| wrong(String::from_utf8_lossy(msg.as_bytes()).into_owned()))
 }
 
 fn url_of_input(input: &Attrs) -> Result<Url> {
-    let kind = text_attr(input, "type").unwrap_or("");
+    let kind = match input.get("type") {
+        Some(Attr::Text(kind)) => &**kind,
+        Some(_) => return wrong(format!("input attribute 'type' is not a string {}", json_of(input))),
+        None => return wrong("'type' attribute to specify input scheme is required but not provided".to_string()),
+    };
     let is_forge = matches!(kind, "github" | "gitlab" | "sourcehut");
     let mut url = match kind {
         "path" => return path_url(input),
         "git" => return git_url(input),
         "tarball" | "file" => Url::parse(&need(input, "url")?)?,
-        "indirect" => Url::new("flake", vec![need(input, "id")?]),
+        "indirect" => Url::new("flake", vec![checked_id(need(input, "id")?)?]),
         _ if is_forge => {
-            check_one_version(input, &format!("input {}", json_of(input)))?;
+            check_forge(input)?;
             Url::new(kind, vec![need(input, "owner")?, need(input, "repo")?])
         }
-        _ => return unsupported(format!("flake reference type '{kind}'")),
+        "hg" => return unsupported("Mercurial repository".to_string()),
+        _ => return wrong(format!("cannot show unsupported input '{}'", json_of(input))),
     };
     if is_forge || kind == "indirect" {
         url.path.extend(text_attr(input, "ref").map(String::from));
-        url.path.extend(text_attr(input, "rev").map(revision));
+        url.path.extend(text_attr(input, "rev").map(revision).transpose()?);
     }
     if kind != "indirect"
         && let Some(hash) = text_attr(input, "narHash")
@@ -680,10 +760,12 @@ mod tests {
 
     #[test]
     fn wrong_references() {
-        for reference in ["./foo", "github:a", "github:a/b#x", "nixpkgs/a/b/c", "/a#%zz", "github:a/b/c?ref=d"] {
+        for reference in
+            ["./foo", "github:a", "github:a/b#x", "nixpkgs/a/b/c", "/a#%zz", "github:a/b/c?ref=d", "foo:bar"]
+        {
             assert!(matches!(parse_absolute(reference), Err(Refused::Wrong(_))), "{reference}");
         }
-        for reference in ["foo:bar", "hg+https://x.org/a", "https://[::1]/a"] {
+        for reference in ["hg+https://x.org/a", "https://[::1]/a"] {
             assert!(matches!(parse_absolute(reference), Err(Refused::Unsupported(_))), "{reference}");
         }
     }

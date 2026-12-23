@@ -2,6 +2,7 @@
 //!
 //! The root is a folder on the disk. An input is a store object that must be there already.
 
+mod branch;
 mod commits;
 mod lock;
 mod reference;

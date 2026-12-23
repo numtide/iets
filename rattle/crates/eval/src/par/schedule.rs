@@ -224,7 +224,8 @@ impl Team {
         let _lock = self.turns.lock();
         let turns = &*self.turns;
         let helpers = turns.helpers.len() as u32;
-        let is_enough = !turns.idle.is_empty() || !turns.ready.is_empty() || self.signs.queued.load(Ordering::Relaxed) == 0;
+        let is_enough =
+            !turns.idle.is_empty() || !turns.ready.is_empty() || self.signs.queued.load(Ordering::Relaxed) == 0;
         let most = turns.width + self.settings.spare;
         (helpers + 1 < turns.width || !is_enough && helpers + 1 < most).then_some(helpers + 1)
     }

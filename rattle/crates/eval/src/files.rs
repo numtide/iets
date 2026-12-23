@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Result as IoResult};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::added::{Added, Adding, Located};
 use crate::builtins::messages::Level;
@@ -9,6 +10,7 @@ use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::internal::{self, plain_path};
 use crate::ops::Coerce;
+use crate::par;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::passed::hashed;
 use crate::pos::Pos;
@@ -49,6 +51,8 @@ pub struct Files {
     files: Table<File>,
     /// The files that a thread compiles now.
     importing: Vec<Vec<u8>>,
+    /// Changes when a thread is ready with one of these.
+    ended_imports: AtomicU32,
     /// The result cell for each path that was imported, before and after the links are resolved.
     imported: HashMap<Vec<u8>, Word>,
     /// The results of the search, by the path that was tried.
@@ -70,6 +74,7 @@ impl Files {
             texts: Texts::new()?,
             files: Table::shared("table of files", 1 << 22, 0),
             importing: Vec::new(),
+            ended_imports: AtomicU32::new(0),
             imported: HashMap::new(),
             searched: HashMap::new(),
             entries: HashMap::new(),
@@ -164,6 +169,7 @@ impl Vm {
                 let cell = self.import_file(&file);
                 let _lock = self.files.lock();
                 self.files.importing.retain(|other| *other != file);
+                self.files.ended_imports.fetch_add(1, Ordering::Relaxed);
                 let cell = cell?;
                 self.files.imported.insert(file, cell);
                 cell
@@ -177,7 +183,7 @@ impl Vm {
     /// The result cell of a file, or `None` if this thread has to make it. Another thread can be about to make it.
     fn start_import(&mut self, file: &[u8]) -> Option<Word> {
         loop {
-            {
+            let ended = {
                 let _lock = self.files.lock();
                 if let Some(&cell) = self.files.imported.get(file) {
                     return Some(cell);
@@ -186,8 +192,9 @@ impl Vm {
                     self.files.importing.push(file.to_vec());
                     return None;
                 }
-            }
-            std::thread::yield_now();
+                self.files.ended_imports.load(Ordering::Relaxed)
+            };
+            par::wait_until(|| self.files.ended_imports.load(Ordering::Relaxed) != ended);
         }
     }
 

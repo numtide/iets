@@ -63,10 +63,15 @@ impl Vm {
         self.set_limit(self.limit_after(0, self.depth.before));
     }
 
-    /// The calls that are active now.
+    /// At least as many calls as are active now, for a helper that evaluates a part of them. With too many, it can only give up
+    /// where the main thread goes on. An exact count takes longer, so it is for a deep stack.
     pub(crate) fn active_calls(&mut self) -> u32 {
         let height = self.records().len();
-        (self.calls_of(height) + self.native_calls() + self.calls_of_native()) as u32
+        let (first, calls) = self.counted();
+        let native = self.native_calls() + MOST;
+        let most = calls + (height - first) * MOST + native;
+        let calls = if most < self.machine.max_calls / 2 { most } else { self.calls_of(height) + native };
+        calls as u32
     }
 
     /// The limit if the first `count` records stand for `calls`.
@@ -97,9 +102,14 @@ impl Vm {
         excess
     }
 
+    /// How many records the last count has, and their calls.
+    fn counted(&self) -> (usize, usize) {
+        self.depth.marks.last().map_or((0, self.depth.before), |mark| (mark.place + 1, mark.calls))
+    }
+
     /// The calls that the first `count` records stand for. The last mark is one of them.
     fn calls_of(&mut self, count: usize) -> usize {
-        let (first, calls) = self.depth.marks.last().map_or((0, self.depth.before), |mark| (mark.place + 1, mark.calls));
+        let (first, calls) = self.counted();
         calls + (first..count).map(|i| self.calls_at(i)).sum::<usize>()
     }
 

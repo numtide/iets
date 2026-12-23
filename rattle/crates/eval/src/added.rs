@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ctx::{Elem, tag};
 use crate::daemon::Daemon;
@@ -49,7 +49,7 @@ pub struct Added {
     allowed: HashSet<Vec<u8>>,
     /// The references of objects on the disk. It is `None` for an object that is not valid.
     stored: HashMap<Vec<u8>, Option<CtxId>>,
-    daemon: Option<Daemon>,
+    daemon: Mutex<Option<Daemon>>,
     /// Folders without the links in them.
     folders: HashMap<Vec<u8>, Vec<u8>>,
 }
@@ -93,7 +93,7 @@ impl Added {
             mounts: HashSet::new(),
             allowed: HashSet::new(),
             stored: HashMap::new(),
-            daemon: None,
+            daemon: Mutex::default(),
             folders: HashMap::new(),
         }
     }
@@ -115,6 +115,16 @@ impl Added {
                 Located::Disk([&source[..], rest].concat().into())
             }
             Some(_) => Located::Nothing,
+        }
+    }
+
+    /// What is known about the references of an object. The inner `None` says that there is no such object.
+    fn known_references(&self, path: &[u8]) -> Option<Option<CtxId>> {
+        match self.objects.get(path) {
+            Some(
+                Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. },
+            ) => Some(Some(*references)),
+            None => self.stored.get(path).copied(),
         }
     }
 
@@ -552,16 +562,12 @@ impl Vm {
 
     /// The references as a context, or `None` if there is no such object.
     pub fn references_if_valid(&mut self, path: &[u8]) -> Result<Option<CtxId>, Failed> {
-        // It holds the lock while the daemon works, because there is one connection.
-        let _lock = self.files.lock();
-        if let Some(
-            Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. },
-        ) = self.files.added.objects.get(path)
-        {
-            return Ok(Some(*references));
-        }
-        if let Some(&stored) = self.files.added.stored.get(path) {
-            return Ok(stored);
+        let known = {
+            let _lock = self.files.lock();
+            self.files.added.known_references(path)
+        };
+        if let Some(references) = known {
+            return Ok(references);
         }
         let references = match self.ask_daemon(path) {
             Ok(references) => references,
@@ -575,21 +581,24 @@ impl Vm {
             let elems = paths.iter().map(elem).collect();
             self.ctxs.from_elems(elems)
         });
+        let _lock = self.files.lock();
         self.files.added.stored.insert(path.to_vec(), references);
         Ok(references)
     }
 
-    fn ask_daemon(&mut self, path: &[u8]) -> std::io::Result<Option<Vec<Vec<u8>>>> {
+    fn ask_daemon(&self, path: &[u8]) -> std::io::Result<Option<Vec<Vec<u8>>>> {
         // Without the file there is no valid object, so the daemon need not run.
         if sys::lstat(path).is_err() {
             return Ok(None);
         }
-        let mut daemon = match self.files.added.daemon.take() {
+        // An answer can take 20 ms, so the other threads have the lock of the files at this time.
+        let mut kept = self.files.added.daemon.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut daemon = match kept.take() {
             Some(daemon) => daemon,
             None => Daemon::connect()?,
         };
         let references = daemon.references(path)?;
-        self.files.added.daemon = Some(daemon);
+        *kept = Some(daemon);
         Ok(references)
     }
 

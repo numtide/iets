@@ -185,6 +185,9 @@ struct Gen<'v> {
     is_too_large: bool,
 }
 
+/// More bodies than a unit has.
+const MOST_IN_UNIT: u32 = 1 << 20;
+
 impl Vm {
     /// `extra` has the names of `scopedImport`.
     pub fn compile_file(&mut self, f: FileId, extra: &[(Sym, Word)]) -> std::result::Result<BodyId, SyntaxError> {
@@ -213,7 +216,8 @@ impl Vm {
         // The other threads do not wait for the parser.
         let parsed = self.parse_unit(&unit, &mut tree);
         let _lock = self.code.lock();
-        let made = parsed.and_then(|()| match self.code_of_late(late) {
+        let has_room = self.has_room_for_unit();
+        let made = parsed.and(has_room).and_then(|()| match self.code_of_late(late) {
             Some(pc) => Ok(pc),
             None => {
                 let first = self.code.ends();
@@ -230,11 +234,16 @@ impl Vm {
         {
             self.check_unit(made);
         }
-        if par::is_on() && self.code.bodies.len() > par::MAX_BODIES {
-            // The state of a busy thunk has no room for the numbers of more bodies.
-            let _ = self.need_order();
-        }
         made
+    }
+
+    /// With several threads, the state of a busy thunk has no room for the numbers of very many bodies. Then the error says
+    /// nothing, because the program starts again with one thread.
+    fn has_room_for_unit(&mut self) -> std::result::Result<(), SyntaxError> {
+        if self.code.bodies.len() < par::MAX_BODIES - MOST_IN_UNIT || self.need_order().is_ok() {
+            return Ok(());
+        }
+        Err(SyntaxError { byte: NONE, msg: Msg::default(), other: None })
     }
 
     /// The address of the code of a late value, if another thread has made it.

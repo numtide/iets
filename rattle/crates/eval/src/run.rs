@@ -178,8 +178,9 @@ impl Vm {
 
     /// The address of the code of a body. Another thread can compile a late one now.
     #[inline(always)]
-    unsafe fn code_of(&self, b: BodyId) -> *const u32 {
-        unsafe { code::at(par::read(&raw const (*self.code.bodies.start().add(b as usize)).pc)) }
+    unsafe fn code_of<const MANY: bool>(&self, b: BodyId) -> *const u32 {
+        let place = unsafe { &raw const (*self.code.bodies.start().add(b as usize)).pc };
+        code::at(if MANY { unsafe { par::read(place) } } else { unsafe { *place } })
     }
 
     #[inline(always)]
@@ -441,7 +442,7 @@ impl Vm {
                             push_record!(acc, pc.addr() as u32, word_of(fp), sp);
                             if state & 3 == state::CODE {
                                 fp = at(second);
-                                pc = self.code_of(state >> 2);
+                                pc = self.code_of::<MANY>(state >> 2);
                             } else {
                                 acc = second;
                                 count = par::argument_count(state);
@@ -557,7 +558,7 @@ impl Vm {
                             }
                             push_record!(acc, ($then).addr() as u32, word_of(fp), sp);
                             fp = at($frame);
-                            pc = self.code_of($state >> 2);
+                            pc = self.code_of::<MANY>($state >> 2);
                             continue 'code;
                         }};
                     }
@@ -621,7 +622,7 @@ impl Vm {
                                 sp = frame.add(SLOTS + (*frame >> 8) as usize);
                             }
                             fp = frame;
-                            pc = self.code_of(*at($function) >> 8);
+                            pc = self.code_of::<MANY>(*at($function) >> 8);
                         };
                     }
                     crate::count!(
@@ -1055,7 +1056,7 @@ impl Vm {
                                 if desc::is_thunk(descriptor) {
                                     push_return!(then, sp);
                                     push_record!(record::PATTERN, function, HOLE, sp);
-                                    pc = self.code_of(descriptor >> 2);
+                                    pc = self.code_of::<MANY>(descriptor >> 2);
                                     continue 'code;
                                 }
                                 acc = build!(descriptor);
@@ -1092,7 +1093,7 @@ impl Vm {
                                         push_record!(kind, then.addr() as u32 | IN_BUILTIN, word_of(fp), args);
                                         sp = args.add(last);
                                         if is_new {
-                                            pc = self.code_of(descriptor >> 2);
+                                            pc = self.code_of::<MANY>(descriptor >> 2);
                                             continue 'code;
                                         }
                                         pc = code::at(Code::RETURN);

@@ -207,18 +207,15 @@ impl Vm {
         unsafe {
             self.return_next(regs);
             let function = regs.acc;
-            match self.heap.done(function) {
-                None => {
-                    let args = regs.sp.sub(regs.count as usize);
-                    self.push_record(regs, record::MORE | regs.count << 8, 0, 0, args);
-                    return Next::Force;
-                }
-                // Another thread finished it after the check in `run`.
-                Some(value) if value != function => {
+            if is_thunk(function) {
+                // Another thread can finish it after the check in `run`.
+                if let Some(value) = self.heap.done(function) {
                     regs.acc = value;
                     return Next::Apply;
                 }
-                Some(_) => {}
+                let args = regs.sp.sub(regs.count as usize);
+                self.push_record(regs, record::MORE | regs.count << 8, 0, 0, args);
+                return Next::Force;
             }
             if is_builtin(function) {
                 return self.apply_builtin(regs, function - FIRST_BUILTIN);

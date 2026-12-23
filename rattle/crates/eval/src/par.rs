@@ -205,6 +205,15 @@ pub fn holds_no_lock() -> bool {
     LOCKS.get() == 0
 }
 
+/// Waits for something that another thread does soon, and that needs no thunk of this one.
+pub(crate) fn wait_until(is_done: impl Fn() -> bool) {
+    let mut tries = 0u32;
+    while !is_done() {
+        tries = tries.wrapping_add(1);
+        if tries % 128 == 0 { std::thread::yield_now() } else { std::hint::spin_loop() }
+    }
+}
+
 /// Repeats a search that gave this place for a new entry, now with the lock: another thread can have added the entry.
 #[inline(always)]
 pub(crate) fn look_again<T, P>(place: P, look: impl FnOnce() -> Result<T, P>) -> Result<T, P> {
@@ -239,7 +248,7 @@ impl<T> Shared<T> {
     }
 
     /// The thread can have this lock already. Nobody evaluates anything while he has one.
-    #[inline]
+    #[inline(always)]
     pub fn lock(&self) -> Guard {
         if !is_on() {
             return Guard(None);
@@ -295,18 +304,16 @@ impl Lock {
         Lock { owner: AtomicU32::new(0), depth: AtomicU32::new(0) }
     }
 
+    /// A call, so that a program with one thread has only the test of `is_on` in each place.
+    #[inline(never)]
     fn lock(&self, me: u32) {
         LOCKS.set(LOCKS.get() + 1);
         if self.is_of(me) {
             self.depth.store(self.depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             return;
         }
-        let mut tries = 0;
         while self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            while self.owner.load(Ordering::Relaxed) != 0 {
-                tries += 1;
-                if tries % 128 == 0 { std::thread::yield_now() } else { std::hint::spin_loop() }
-            }
+            wait_until(|| self.owner.load(Ordering::Relaxed) == 0);
         }
     }
 
@@ -314,6 +321,7 @@ impl Lock {
         self.owner.load(Ordering::Relaxed) == me + 1
     }
 
+    #[inline(never)]
     fn unlock(&self) {
         LOCKS.set(LOCKS.get() - 1);
         let depth = self.depth.load(Ordering::Relaxed);
@@ -326,7 +334,7 @@ impl Lock {
 }
 
 impl Drop for Guard {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         if let Some(lock) = self.0 {
             // SAFETY: the table lives longer than the lock of one thread.

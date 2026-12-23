@@ -14,12 +14,14 @@
 //! | `Pap` | argument count | function word | arguments |
 //! | `Frame` | slot count | outer frame word | slots |
 //! | `Mapped` | 0 | shape | slots, function cell, source set |
-//! | `Overlay` | origin | shape or `NO_SHAPE` | left, right, flat set or 0, `bound:24 \| depth << 24` |
+//! | `Overlay` | origin | shape or `NO_SHAPE` | flat set or 0, sum of the sizes, layer count, layers |
 //!
 //! A thunk has a state word, and at +1 the value, the frame, the function cell or the error number. See `state`.
+//!
+//! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
 use crate::sym::Syms;
-use crate::sys::{self, HEAP_BYTES, LARGE_WORDS, OBJECT_BYTES, OBJECT_START, Region};
+use crate::sys::{self, LARGE_WORDS, OBJECT_START, Region, THUNK_START};
 use crate::word::*;
 
 /// The state word of a thunk. The two low bits tell the kind of state.
@@ -47,18 +49,9 @@ const LONG_LIST: u32 = 0xFF_FFFF;
 /// In the header of a string: `+` made it from a set, so a path on the right side is not copied to the store.
 const FROM_SET: u32 = 1;
 
-#[cfg(feature = "rattle")]
 #[inline(always)]
 pub(crate) fn at(w: Word) -> *mut u32 {
-    std::ptr::without_provenance_mut(BASE.wrapping_add((w as usize).wrapping_mul(8)))
-}
-
-/// For rustc, a cast from a number may give a pointer to a region that rustc knows nothing of. For Rattle, such a cast hides
-/// the address from the optimizer.
-#[cfg(not(feature = "rattle"))]
-#[inline(always)]
-pub(crate) fn at(w: Word) -> *mut u32 {
-    BASE.wrapping_add((w as usize).wrapping_mul(8)) as *mut u32
+    sys::pointer(BASE.wrapping_add((w as usize).wrapping_mul(8))) as *mut u32
 }
 
 /// The word of an object, a thunk or a frame.
@@ -116,6 +109,31 @@ macro_rules! count {
     };
 }
 
+/// A bit for each 8 bytes of an area: whether something starts there. Only debug builds use it.
+struct Starts {
+    first: Word,
+    bits: Vec<u64>,
+}
+
+impl Starts {
+    fn new(first: Word) -> Starts {
+        Starts { first, bits: Vec::new() }
+    }
+
+    fn add(&mut self, w: Word) {
+        let i = (w - self.first) as usize;
+        if i / 64 >= self.bits.len() {
+            self.bits.resize(i / 64 + 1, 0);
+        }
+        self.bits[i / 64] |= 1 << (i % 64);
+    }
+
+    fn has(&self, w: Word) -> bool {
+        let i = w.wrapping_sub(self.first) as usize;
+        self.bits.get(i / 64).is_some_and(|bits| bits >> (i % 64) & 1 != 0)
+    }
+}
+
 pub struct Heap {
     hp: *mut u32,
     tp: *mut u32,
@@ -123,14 +141,23 @@ pub struct Heap {
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
+    objects: Starts,
+    thunks: Starts,
 }
 
 impl Heap {
     pub fn new() -> std::io::Result<Heap> {
         let region = Region::new()?;
-        let hp = std::ptr::without_provenance_mut(BASE + OBJECT_START);
-        let tp = std::ptr::without_provenance_mut(BASE + OBJECT_BYTES);
-        let mut heap = Heap { hp, tp, region, root_frame: 0, counts: Counts::default() };
+        const FIRST_OBJECT: Word = (OBJECT_START / 8) as Word;
+        let mut heap = Heap {
+            hp: at(FIRST_OBJECT),
+            tp: at(FIRST_THUNK),
+            region,
+            root_frame: 0,
+            counts: Counts::default(),
+            objects: Starts::new(FIRST_OBJECT),
+            thunks: Starts::new(FIRST_THUNK),
+        };
         let root = heap.alloc(2);
         unsafe { write_pair(root, header(Kind::Frame, 0), 0) };
         heap.root_frame = word_of(root);
@@ -139,7 +166,7 @@ impl Heap {
 
     /// Bytes of objects and of thunks.
     pub fn used(&self) -> (usize, usize) {
-        (self.hp.addr() - BASE - OBJECT_START, self.tp.addr() - BASE - OBJECT_BYTES)
+        (self.hp.addr() - BASE - OBJECT_START, self.tp.addr() - BASE - THUNK_START)
     }
 
     /// Room for an object. The caller fills all of it before the next allocation or force.
@@ -150,6 +177,9 @@ impl Heap {
         }
         let object = self.hp;
         self.hp = unsafe { object.add((words + 1) & !1) };
+        if cfg!(debug_assertions) {
+            self.objects.add(word_of(object));
+        }
         object
     }
 
@@ -157,8 +187,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn check_large(&self, words: usize) {
-        let room = (BASE + OBJECT_BYTES - LARGE_WORDS * 4).saturating_sub(self.hp.addr());
-        if words * 4 > room {
+        if words * 4 > self.region.object_end().saturating_sub(self.hp.addr()) {
             sys::exit_full("heap");
         }
     }
@@ -171,7 +200,7 @@ impl Heap {
             self.tp = thunk.add(2);
             write_pair(thunk, body << 2 | state::CODE, frame);
         }
-        word_of(thunk)
+        self.new_thunk(thunk)
     }
 
     /// A thunk that applies `f` to `args`.
@@ -186,8 +215,23 @@ impl Heap {
                 *thunk.add(2 + i) = arg;
             }
         }
-        debug_assert!(self.tp.addr() < BASE + HEAP_BYTES);
+        self.new_thunk(thunk)
+    }
+
+    #[inline(always)]
+    fn new_thunk(&mut self, thunk: *mut u32) -> Word {
+        if cfg!(debug_assertions) {
+            debug_assert!(self.tp.addr() <= self.region.thunk_end());
+            self.thunks.add(word_of(thunk));
+        }
         word_of(thunk)
+    }
+
+    /// The address of an object. In a debug build, this fails if no object starts there.
+    #[inline(always)]
+    pub(crate) fn object(&self, w: Word) -> *mut u32 {
+        debug_assert!(is_obj(w) && self.objects.has(w), "no object starts at the word {w:#x}");
+        at(w)
     }
 
     /// The value of a thunk that is done.
@@ -196,6 +240,7 @@ impl Heap {
         if !is_thunk(cell) {
             return Some(cell);
         }
+        debug_assert!(self.thunks.has(cell), "no thunk starts at the word {cell:#x}");
         let (state, value) = unsafe { read_pair(at(cell)) };
         if state & 3 == state::DONE { Some(value) } else { None }
     }
@@ -206,15 +251,14 @@ impl Heap {
         if !is_obj(w) {
             return None;
         }
-        debug_assert!(w != 0);
-        let kind = unsafe { kind_at(at(w)) } as u8;
+        let kind = unsafe { kind_at(self.object(w)) } as u8;
         debug_assert!((Kind::Set as u8..=Kind::Overlay as u8).contains(&kind), "word {w:x} has kind {kind}");
         Some(unsafe { std::mem::transmute::<u8, Kind>(kind) })
     }
 
     #[inline(always)]
-    fn is_kind(&self, w: Word, kind: Kind) -> bool {
-        is_obj(w) && unsafe { kind_at(at(w)) } == kind as u32
+    pub(crate) fn is_kind(&self, w: Word, kind: Kind) -> bool {
+        is_obj(w) && unsafe { kind_at(self.object(w)) } == kind as u32
     }
 
     #[inline]
@@ -296,7 +340,7 @@ impl Heap {
     }
 
     pub fn is_from_set(&self, w: Word) -> bool {
-        is_obj(w) && unsafe { *at(w) } == header(Kind::Str, FROM_SET)
+        is_obj(w) && unsafe { *self.object(w) } == header(Kind::Str, FROM_SET)
     }
 
     pub fn path(&mut self, bytes: &[u8]) -> Word {
@@ -526,9 +570,39 @@ impl Heap {
     pub fn keeps_cell(&self, w: Word) -> bool {
         if is_obj(w) {
             const PLAIN: u32 = 1 << Kind::Str as u32 | 1 << Kind::Path as u32 | 1 << Kind::Big as u32;
-            return PLAIN >> unsafe { kind_at(at(w)) } & 1 == 0;
+            return PLAIN >> unsafe { kind_at(self.object(w)) } & 1 == 0;
         }
         is_builtin(w)
+    }
+}
+
+/// For `testing::check_heap`, in a debug build.
+#[cfg(test)]
+impl Heap {
+    /// All objects with their words, in the order of their addresses.
+    pub fn all_objects(&self) -> Vec<(Word, &[u32])> {
+        self.all(&self.objects, self.hp)
+    }
+
+    pub fn all_thunks(&self) -> Vec<(Word, &[u32])> {
+        self.all(&self.thunks, self.tp)
+    }
+
+    fn all(&self, starts: &Starts, end: *mut u32) -> Vec<(Word, &[u32])> {
+        let end = word_of(end);
+        let words: Vec<Word> = (starts.first..end).filter(|&w| starts.has(w)).collect();
+        let ends = words.iter().skip(1).copied().chain([end]);
+        let slice =
+            |(&w, end): (&Word, Word)| (w, unsafe { std::slice::from_raw_parts(at(w), (end - w) as usize * 2) });
+        words.iter().zip(ends).map(slice).collect()
+    }
+
+    pub fn is_object(&self, w: Word) -> bool {
+        is_obj(w) && self.objects.has(w)
+    }
+
+    pub fn is_known_thunk(&self, w: Word) -> bool {
+        self.thunks.has(w)
     }
 }
 

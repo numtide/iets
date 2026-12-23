@@ -236,6 +236,16 @@ pub fn private_to_me(_m: &Metadata) -> bool {
     true
 }
 
+/// Fails closed: who may write a directory is in its ACL, which iets does
+/// not read, so it cannot tell that only this user can.
+pub fn closed_to_writers(_m: &Metadata) -> bool {
+    false
+}
+
+/// Why a directory [`closed_to_writers`] refuses is not used.
+pub const OPEN_TO_WRITERS: &str = "may be writable by other users, which iets cannot check on \
+     Windows (a shared read-only cache goes in --cache-base-dir, which is trusted as given)";
+
 pub fn make_executable(_f: &File) -> io::Result<()> {
     Ok(())
 }

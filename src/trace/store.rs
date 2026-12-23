@@ -68,6 +68,14 @@ impl Part {
 pub struct Entry {
     data: Vec<u8>,
     slots: Vec<(u8, u64, u64)>,
+    /// The entry file this generation was read from.
+    path: PathBuf,
+    /// Read from a layer this run writes: only such an entry is touched or
+    /// discarded.
+    writable: bool,
+    /// The `getEnv` key of the layer it was read from, when that is not this
+    /// process's own (`cachefs::layer_env_key`).
+    env_key: Option<[u8; 32]>,
 }
 
 impl Entry {
@@ -75,7 +83,7 @@ impl Entry {
     /// `key`: the caller discards it, as it discards a part that does not
     /// decode. The check covers the key, so an entry copied from another one
     /// is not an entry here either.
-    fn parse(file: fs::File, len: u64, key: &str) -> Option<Entry> {
+    fn parse(file: fs::File, len: u64, key: &str, path: &Path) -> Option<Entry> {
         let mut data = Vec::with_capacity(len as usize + 1);
         (&file).read_to_end(&mut data).ok()?;
         if data.len() < HEADER || data[0] != VERSION {
@@ -96,7 +104,13 @@ impl Entry {
             }
             slots.push((s[0], at, n));
         }
-        Some(Entry { data, slots })
+        Some(Entry {
+            data,
+            slots,
+            path: path.to_path_buf(),
+            writable: false,
+            env_key: None,
+        })
     }
 
     /// The entry file at `path`, for `iets cache dump`. The key is the name
@@ -104,7 +118,19 @@ impl Entry {
     pub fn open(path: &Path) -> Option<Entry> {
         let key = path.parent()?.file_name()?.to_str()?.to_string();
         let (f, md) = cachefs::open_entry(path).file()?;
-        Entry::parse(f, md.len(), &key)
+        Entry::parse(f, md.len(), &key, path)
+    }
+
+    /// Where this generation was read from: the base layer's file on a hit
+    /// there.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The key its `Env` observations were hashed with, when it is not this
+    /// process's (`cachefs::env_key`).
+    pub fn env_key(&self) -> Option<&[u8; 32]> {
+        self.env_key.as_ref()
     }
 
     pub(crate) fn readset(&self) -> Option<Vec<Obs>> {
@@ -136,7 +162,7 @@ pub enum Opened {
 
 #[derive(Clone)]
 pub struct Store {
-    root: PathBuf,
+    layered: cachefs::Layered,
 }
 
 impl Store {
@@ -146,38 +172,88 @@ impl Store {
     /// no home is known.
     pub fn locate(override_dir: Option<&str>) -> Option<Store> {
         Some(Store {
-            root: cachefs::root(override_dir)?.join("trace"),
+            layered: cachefs::Layered::writable(cachefs::root(override_dir)?.join("trace")),
         })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// Prepares the tracing store, applying `--cache-read-only` and any
+    /// read-only `--cache-base-dir` fallback configured on the session.
+    pub fn open_layered(override_dir: Option<&str>, timings: bool) -> Option<Store> {
+        Some(Store {
+            layered: cachefs::Layered::open("trace", cachefs::Shape::Dirs, override_dir, timings)?,
+        })
     }
 
-    pub fn entry_dir(&self, key: &str) -> PathBuf {
-        self.root.join(key)
+    /// The primary store, the one `iets cache gc` sweeps; never the base.
+    pub fn root(&self) -> Option<&Path> {
+        self.layered.primary()
     }
 
-    /// Opens the entry once. Every part a run reads comes from the returned
-    /// [`Entry`], so a sibling that publishes a new generation meanwhile
-    /// cannot be read half.
-    pub fn open(&self, key: &str) -> Opened {
-        let path = self.entry_dir(key).join(ENTRY);
-        let (f, md) = match cachefs::open_entry(&path) {
+    /// Where `key` lives in the primary store.
+    pub fn entry_dir(&self, key: &str) -> Option<PathBuf> {
+        Some(self.layered.primary()?.join(key))
+    }
+
+    /// Whether this run may publish, touch or discard entries.
+    pub fn is_writable(&self) -> bool {
+        self.layered.writable_root().is_some()
+    }
+
+    /// Sets the key `Env` observations hash with, from this store's layers.
+    pub fn use_env_key(&self) {
+        cachefs::use_env_key(&self.layered);
+    }
+
+    fn open_in(dir: &Path, key: &str, trusted: bool) -> Opened {
+        let path = dir.join(key).join(ENTRY);
+        let (f, md) = match cachefs::open_layer_entry(&path, trusted) {
             cachefs::Found::File(f, md) => (f, md),
             cachefs::Found::Missing => return Opened::None,
             cachefs::Found::Foreign => return Opened::Bad,
         };
-        match Entry::parse(f, md.len(), key) {
+        match Entry::parse(f, md.len(), key, &path) {
             Some(e) => Opened::Entry(e),
             None => Opened::Bad,
         }
     }
 
+    /// Opens the entry once. Every part a run reads comes from the returned
+    /// [`Entry`], so a sibling that publishes a new generation meanwhile
+    /// cannot be read half. A layer this run does not write cannot poison a
+    /// bad entry, so the next layer answers instead.
+    pub fn open(&self, key: &str) -> Opened {
+        self.open_each(key).next().unwrap_or(Opened::None)
+    }
+
+    /// The entry in each layer, primary first, as [`Store::open`] opens it:
+    /// what a lookup validates in turn, as a primary entry that is bad or no
+    /// longer holds need not hide the base's.
+    pub fn open_each<'a>(&'a self, key: &'a str) -> impl Iterator<Item = Opened> + 'a {
+        self.layered.layers().filter_map(move |(dir, writable)| {
+            let trusted = self.layered.trusts(dir);
+            match Self::open_in(dir, key, trusted) {
+                Opened::None => None,
+                Opened::Bad if !writable => None,
+                Opened::Entry(mut e) => {
+                    e.writable = writable;
+                    // a writable primary's key is this process's
+                    e.env_key = (!writable)
+                        .then(|| cachefs::layer_env_key(dir, trusted))
+                        .flatten();
+                    Some(Opened::Entry(e))
+                }
+                bad => Some(bad),
+            }
+        })
+    }
+
     /// Publishes `parts` as the whole entry, in one rename under one hold of
-    /// the store lock. `false` when a sibling writer held that lock: the
-    /// entry stays the generation it was and the next run misses.
+    /// the store lock. `false` when a sibling writer held that lock or the
+    /// store is read-only.
     pub fn publish(&self, key: &str, parts: &[(Part, &[u8])]) -> io::Result<bool> {
+        let Some(root) = self.layered.writable_root() else {
+            return Ok(false);
+        };
         let count = u8::try_from(parts.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
         let head = [VERSION, count];
         // an entry over the cap is one no reader will open (cachefs::MAX_ENTRY),
@@ -211,8 +287,8 @@ impl Store {
         chunks.push(&sum);
         chunks.push(&table);
         chunks.extend(parts.iter().map(|(_, b)| *b));
-        let dir = self.entry_dir(key);
-        let Some(_lock) = cachefs::try_write_lock(&self.root)? else {
+        let dir = root.join(key);
+        let Some(_lock) = cachefs::try_write_lock(root)? else {
             return Ok(false);
         };
         // under the lock, so a sibling's discard cannot remove it before the rename
@@ -227,25 +303,32 @@ impl Store {
         let _ = self.publish(key, &[(Part::Result, answer), (Part::Readset, &none)]);
     }
 
-    /// The answer that `keep` put under `key`.
+    /// The answer that `keep` put under `key`, from the first layer that
+    /// holds one: an entry with none, or one that does not open, does not
+    /// hide the base's.
     pub fn kept(&self, key: &str) -> Option<Vec<u8>> {
-        match self.open(key) {
-            Opened::None => None,
-            Opened::Bad => {
-                self.discard(key, &Opened::Bad);
-                None
-            }
-            Opened::Entry(e) => {
-                self.touch(key);
-                e.part(Part::Result)
+        for opened in self.open_each(key) {
+            match opened {
+                Opened::Entry(e) => {
+                    if let Some(answer) = e.part(Part::Result) {
+                        self.touch(key, &e);
+                        return Some(answer);
+                    }
+                }
+                Opened::Bad => self.discard(key, &Opened::Bad),
+                Opened::None => {}
             }
         }
+        None
     }
 
-    /// A hit marks the entry as used; renaming a file into the directory
-    /// already does that, so a republished entry needs no touch.
-    pub fn touch(&self, key: &str) {
-        cachefs::touch(&self.entry_dir(key));
+    /// A hit marks the entry as used, when it is in a layer this run writes;
+    /// renaming a file into the directory already does that, so a
+    /// republished entry needs no touch.
+    pub fn touch(&self, key: &str, entry: &Entry) {
+        if let (true, Some(root)) = (entry.writable, self.layered.writable_root()) {
+            cachefs::touch(&root.join(key));
+        }
     }
 
     /// Poison and wipe, never repair: an entry that does not decode goes.
@@ -255,16 +338,22 @@ impl Store {
     /// that holds the lock past its timeout keeps the entry for a later run
     /// to judge.
     pub fn discard(&self, key: &str, rejected: &Opened) {
-        let Ok(Some(_lock)) = cachefs::try_write_lock(&self.root) else {
+        let Some(root) = self.layered.writable_root() else {
             return;
         };
-        let stale = match (self.open(key), rejected) {
+        if matches!(rejected, Opened::Entry(e) if !e.writable) {
+            return;
+        }
+        let Ok(Some(_lock)) = cachefs::try_write_lock(root) else {
+            return;
+        };
+        let stale = match (Self::open_in(root, key, true), rejected) {
             (Opened::Bad, _) => true,
             (Opened::Entry(now), Opened::Entry(was)) => now.data == was.data,
             _ => false,
         };
         if stale {
-            let _ = fs::remove_dir_all(self.entry_dir(key));
+            let _ = fs::remove_dir_all(root.join(key));
         }
     }
 }
@@ -272,17 +361,35 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::Env;
+    use crate::session::Session;
     use rstest::rstest;
     use tempfile::tempdir;
 
     fn store(d: &Path) -> Store {
         assert!(cachefs::prepare(d, cachefs::Shape::Dirs, false));
         Store {
-            root: d.to_path_buf(),
+            layered: cachefs::Layered::writable(d.to_path_buf()),
         }
     }
 
     const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// A kept answer comes from the first layer that holds one: a primary
+    /// entry without one does not hide the base's.
+    #[test]
+    fn a_kept_answer_is_read_past_a_primary_entry_without_one() {
+        let (primary, base) = (tempdir().unwrap(), tempdir().unwrap());
+        store(&base.path().join("trace")).keep(KEY, b"from the base");
+        let session = Session::with_env(Env::isolated());
+        let _entered = session.enter();
+        let _ = session.settings();
+        session.set_cache_base_dir(base.path().to_str().unwrap());
+        let layered = Store::open_layered(primary.path().to_str(), false).expect("a store");
+        let none = wire::encode_readset(&[]);
+        assert!(layered.publish(KEY, &[(Part::Readset, &none)]).unwrap());
+        assert_eq!(layered.kept(KEY).as_deref(), Some(&b"from the base"[..]));
+    }
 
     #[test]
     fn one_rename_publishes_every_part() {
@@ -305,7 +412,12 @@ mod tests {
         assert_eq!(e.part(Part::Readset).as_deref(), Some(b"obs".as_slice()));
         assert_eq!(e.part(Part::Result).as_deref(), Some(b"out".as_slice()));
         assert_eq!(e.part(Part::Drvs), None);
-        assert_eq!(fs::read_dir(s.entry_dir(KEY)).expect("dir").count(), 1);
+        assert_eq!(
+            fs::read_dir(s.root().unwrap().join(KEY))
+                .expect("dir")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -363,7 +475,7 @@ mod tests {
     fn bytes_that_are_not_an_entry_are_bad_not_a_panic(#[case] bytes: &[u8]) {
         let d = tempdir().unwrap();
         let s = store(d.path());
-        let dir = s.entry_dir(KEY);
+        let dir = s.root().unwrap().join(KEY);
         fs::create_dir_all(&dir).expect("dir");
         fs::write(dir.join(ENTRY), bytes).expect("entry");
         assert!(matches!(s.open(KEY), Opened::Bad));
@@ -384,8 +496,8 @@ mod tests {
             s.open(KEY)
         };
         let corrupt = || {
-            fs::create_dir_all(s.entry_dir(KEY)).expect("dir");
-            fs::write(s.entry_dir(KEY).join(ENTRY), b"\x01").expect("entry");
+            fs::create_dir_all(s.root().unwrap().join(KEY)).expect("dir");
+            fs::write(s.root().unwrap().join(KEY).join(ENTRY), b"\x01").expect("entry");
             s.open(KEY)
         };
 
@@ -402,10 +514,13 @@ mod tests {
         s.discard(KEY, &old);
         assert!(matches!(s.open(KEY), Opened::Entry(_)), "a newer one stays");
         s.discard(KEY, &new);
-        assert!(!s.entry_dir(KEY).exists(), "the rejected one goes");
+        assert!(
+            !s.root().unwrap().join(KEY).exists(),
+            "the rejected one goes"
+        );
 
         let _ = gen_of(b"again");
         s.discard(KEY, &corrupt());
-        assert!(!s.entry_dir(KEY).exists(), "a bad one goes");
+        assert!(!s.root().unwrap().join(KEY).exists(), "a bad one goes");
     }
 }

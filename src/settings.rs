@@ -23,7 +23,9 @@ const KEYS: &[&str] = &[
     "build-gc-root",
     "builder",
     "cache",
+    "cache-base-dir",
     "cache-dir",
+    "cache-read-only",
     "fetch-max-size",
     "fiber-stack-mb",
     "fix-hashes",
@@ -104,6 +106,11 @@ pub struct Settings {
     pub cache: bool,
     /// `cache-dir`, `IETS_CACHE_DIR`: cache root, below `--cache-dir`.
     pub cache_dir: Option<PathBuf>,
+    /// `cache-base-dir`, `IETS_CACHE_BASE_DIR`: read-only fallback cache root,
+    /// below `--cache-base-dir`.
+    pub cache_base_dir: Option<PathBuf>,
+    /// `cache-read-only`, `IETS_CACHE_READ_ONLY`: read caches without writing.
+    pub cache_read_only: bool,
     /// `IETS_IR_STATS`: one line per compiled file on stderr.
     pub ir_stats: bool,
     /// `IETS_IR_MIN`: sources below this size are not cached.
@@ -273,7 +280,7 @@ impl Settings {
     /// The file, then `$IETS_CONFIG`, then `overrides`, then the environment
     /// for the knobs that have a variable. Later wins.
     pub fn load(overrides: &[(String, String)]) -> Result<Settings> {
-        Settings::load_from(&conf_file(), overrides, &Env(session_var))
+        Settings::load_from(&conf_file(), overrides, &Env(&session_var))
     }
 
     fn load_from(file: &Path, overrides: &[(String, String)], env: &Env) -> Result<Settings> {
@@ -394,6 +401,8 @@ impl Settings {
             profile_hz: env.num("IETS_PROFILE_HZ")?.unwrap_or(99),
             cache: env.flag("IETS_CACHE", c.bool("cache")?, true)?,
             cache_dir: env.dir("IETS_CACHE_DIR").or(c.str("cache-dir")?),
+            cache_base_dir: env.dir("IETS_CACHE_BASE_DIR").or(c.str("cache-base-dir")?),
+            cache_read_only: env.flag("IETS_CACHE_READ_ONLY", c.bool("cache-read-only")?, false)?,
             ir_stats: env.set("IETS_IR_STATS"),
             ir_min: env.num("IETS_IR_MIN")?.unwrap_or(1024),
             provenance: env.flag("IETS_PROVENANCE", c.bool("provenance")?, true)?,
@@ -417,8 +426,20 @@ impl Default for Settings {
     /// that does not parse is [`Settings::load`]'s to report, so here the
     /// whole environment is dropped instead of failing a library's session.
     fn default() -> Settings {
-        let empty = || Settings::from_conf(&Conf::default(), &Env(|_| None));
-        Settings::from_conf(&Conf::default(), &Env(session_var))
+        Settings::of_vars(&Env(&session_var))
+    }
+}
+
+impl Settings {
+    /// [`Settings::default`] from `env`, a session's own environment, read
+    /// whether or not this thread entered that session.
+    pub fn of_env(env: &HostEnv) -> Settings {
+        Settings::of_vars(&Env(&|name| env.var_os(name)))
+    }
+
+    fn of_vars(env: &Env) -> Settings {
+        let empty = || Settings::from_conf(&Conf::default(), &Env(&|_| None));
+        Settings::from_conf(&Conf::default(), env)
             .or_else(|_| empty())
             .expect("no file and no environment cannot fail")
     }
@@ -565,7 +586,7 @@ fn env_bool(name: &str, v: &OsStr) -> Result<bool> {
 /// runs the real Nix before iets reads anything else, the settings file
 /// included, so the switch works when a setting is broken.
 pub fn fallback_forced() -> Result<bool> {
-    fallback_forced_from(&Env(session_var))
+    fallback_forced_from(&Env(&session_var))
 }
 
 fn fallback_forced_from(env: &Env) -> Result<bool> {
@@ -577,7 +598,7 @@ impl Settings {
     /// the real Nix is. From the environment alone, like the switch.
     pub fn for_fallback() -> Settings {
         Settings {
-            nix_bin_dir: Env(session_var).dir("IETS_NIX_BIN_DIR"),
+            nix_bin_dir: Env(&session_var).dir("IETS_NIX_BIN_DIR"),
             nix_fallback: NixFallback::Always,
             ..Settings::default()
         }
@@ -596,13 +617,13 @@ fn nix_fallback_var(env: &Env) -> Result<Option<NixFallback>> {
 }
 
 /// The environment a load reads: the session's, or a test's.
-struct Env(fn(&str) -> Option<OsString>);
+struct Env<'a>(&'a dyn Fn(&str) -> Option<OsString>);
 
 fn session_var(name: &str) -> Option<OsString> {
     Session::current().env.var_os(name)
 }
 
-impl Env {
+impl Env<'_> {
     fn str(&self, name: &str) -> Option<String> {
         let v = (self.0)(name)?.into_string().ok()?;
         (!v.is_empty()).then_some(v)
@@ -653,18 +674,18 @@ mod tests {
     use rstest::rstest;
     use tempfile::tempdir;
 
-    const NO_ENV: Env = Env(|_| None);
+    const NO_ENV: Env<'static> = Env(&|_| None);
 
     #[test]
     fn a_forced_fallback_comes_from_the_environment_alone() {
         assert!(!fallback_forced_from(&NO_ENV).unwrap());
-        let always = Env(|n| (n == "IETS_NIX_FALLBACK").then(|| "always".into()));
+        let always = Env(&|n| (n == "IETS_NIX_FALLBACK").then(|| "always".into()));
         assert!(fallback_forced_from(&always).unwrap());
-        let never = Env(|n| (n == "IETS_NIX_FALLBACK").then(|| "never".into()));
+        let never = Env(&|n| (n == "IETS_NIX_FALLBACK").then(|| "never".into()));
         assert!(!fallback_forced_from(&never).unwrap());
         let s = Settings::load_from(Path::new("/nonexistent"), &[], &never).unwrap();
         assert_eq!(s.nix_fallback, NixFallback::Never);
-        let bad = Env(|n| (n == "IETS_NIX_FALLBACK").then(|| "maybe".into()));
+        let bad = Env(&|n| (n == "IETS_NIX_FALLBACK").then(|| "maybe".into()));
         assert!(fallback_forced_from(&bad).is_err());
     }
     /// Where the user file goes under `d`. Nothing writes it yet.
@@ -695,7 +716,7 @@ mod tests {
             "builder = \"user\"\nworkers = 2\nfiber-stack-mb = 2\ncache = false\nfetch-max-size = 1\n",
         )
         .unwrap();
-        let env = Env(|n| match n {
+        let env = Env(&|n| match n {
             "IETS_CONFIG" => Some("builder = \"inline\"\nworkers = 3\n".into()),
             "IETS_WORKERS" => Some("5".into()),
             "IETS_CACHE" => Some("1".into()),
@@ -711,7 +732,7 @@ mod tests {
         assert_eq!(s.builder, vec![BuilderSpec::bare("user")]);
         assert_eq!(s.workers, Some(2));
         assert!(!s.cache);
-        let inline = Env(|n| (n == "IETS_CONFIG").then(|| "workers = 3".into()));
+        let inline = Env(&|n| (n == "IETS_CONFIG").then(|| "workers = 3".into()));
         let s = Settings::load_from(&file, &opts(&[("workers", "4")]), &inline).unwrap();
         assert_eq!(s.workers, Some(4));
         let s = Settings::load_from(&file, &[], &inline).unwrap();
@@ -724,7 +745,7 @@ mod tests {
         let file = user_file(d.path());
         fs::write(&file, "source-map = [\"/nix/store/a=/a\"]\n").unwrap();
         let inline =
-            Env(|n| (n == "IETS_CONFIG").then(|| "source-map = [\"/nix/store/b=/b\"]".into()));
+            Env(&|n| (n == "IETS_CONFIG").then(|| "source-map = [\"/nix/store/b=/b\"]".into()));
         let o = opts(&[("source-map", "/nix/store/c=/c /nix/store/d=/d")]);
         let s = Settings::load_from(&file, &o, &inline).unwrap();
         let stores: Vec<&str> = s.source_map.iter().map(|(s, _)| s.as_str()).collect();
@@ -749,7 +770,7 @@ mod tests {
     #[test]
     fn builder_reads_all_three_forms() {
         let one = |text: &str| {
-            let env = Env(|n| (n == "IETS_CONFIG").then(|| "".into()));
+            let env = Env(&|n| (n == "IETS_CONFIG").then(|| "".into()));
             let d = tempdir().unwrap();
             let file = user_file(d.path());
             fs::write(&file, text).unwrap();
@@ -958,7 +979,7 @@ mod tests {
         assert!(NO_ENV.flag("X", None, true).unwrap());
         assert!(!NO_ENV.flag("X", Some(false), true).unwrap());
         assert!(NO_ENV.flag("X", Some(true), false).unwrap());
-        let zero = Env(|_| Some("0".into()));
+        let zero = Env(&|_| Some("0".into()));
         assert!(!zero.flag("X", Some(true), true).unwrap());
         for off in ["0", "no", "false"] {
             assert!(!env_bool("X", off.as_ref()).unwrap(), "{off}");
@@ -970,7 +991,7 @@ mod tests {
             let e = env_bool("X", bad.as_ref()).map(|_| ()).unwrap_err();
             assert_eq!(e.to_string(), format!("X: '{bad}' is not true or false"));
         }
-        let n = Env(|_| Some("abc".into())).num::<usize>("N");
+        let n = Env(&|_| Some("abc".into())).num::<usize>("N");
         assert_eq!(
             n.map(|_| ()).unwrap_err().to_string(),
             "N: 'abc' is not a number"

@@ -567,29 +567,18 @@ impl<'t> Parser<'t> {
     }
 
     /// Whether the `{` starts a set pattern and not a set.
-    fn is_pattern(&mut self) -> bool {
-        let saved = (self.lexer, self.token);
-        self.advance();
-        let answer = match self.token.kind {
+    fn is_pattern(&self) -> bool {
+        let mut lexer = self.lexer;
+        match lexer.skip_token() {
             Tok::Ellipsis => true,
-            Tok::BraceClose => self.is_pattern_end(),
-            Tok::Id => {
-                self.advance();
-                match self.token.kind {
-                    Tok::Comma | Tok::Question => true,
-                    Tok::BraceClose => self.is_pattern_end(),
-                    _ => false,
-                }
-            }
+            Tok::BraceClose => is_pattern_end(lexer),
+            Tok::Id => match lexer.skip_token() {
+                Tok::Comma | Tok::Question => true,
+                Tok::BraceClose => is_pattern_end(lexer),
+                _ => false,
+            },
             _ => false,
-        };
-        (self.lexer, self.token) = saved;
-        answer
-    }
-
-    fn is_pattern_end(&mut self) -> bool {
-        self.advance();
-        matches!(self.token.kind, Tok::Colon | Tok::At)
+        }
     }
 
     /// From the `{` of a set pattern. `arg` is the name before it, or `NONE`.
@@ -774,7 +763,25 @@ impl<'t> Parser<'t> {
 
     /// The index in `extra` of the number of names and the names.
     fn path(&mut self) -> Result<u32> {
+        let at = self.push_extra(&[0]);
+        while self.token.kind == Tok::Id {
+            self.tree.extra.push(self.token.sym);
+            self.advance();
+            if self.token.kind != Tok::Dot {
+                self.tree.extra[at as usize] = self.tree.extra.len() as u32 - at - 1;
+                return Ok(at);
+            }
+            self.advance();
+        }
+        self.path_with_expressions(at)
+    }
+
+    /// The rest of a path. The first names are already in `extra`, but an expression in the path needs `extra`, too.
+    #[inline(never)]
+    fn path_with_expressions(&mut self, at: u32) -> Result<u32> {
         let mark = self.tree.pending.len();
+        self.tree.pending.extend_from_slice(&self.tree.extra[at as usize + 1..]);
+        self.tree.extra.truncate(at as usize);
         loop {
             let name = self.attribute_name()?;
             self.tree.pending.push(name);
@@ -971,6 +978,19 @@ impl<'t> Parser<'t> {
         Ok(set)
     }
 
+    /// Reads `name =`, which is how most bindings start. Otherwise it reads nothing.
+    #[inline(always)]
+    fn only_name(&mut self) -> Option<Sym> {
+        let next = self.lexer.next;
+        if self.token.kind != Tok::Id || self.lexer.byte(next) != b'=' || self.lexer.byte(next + 1) == b'=' {
+            return None;
+        }
+        let name = self.token.sym;
+        self.lexer.next = next + 1;
+        self.advance();
+        Some(name)
+    }
+
     /// Bindings up to `end`. The caller reads the end itself.
     fn bindings(&mut self, end: Tok) -> Result<u32> {
         let set = self.new_set();
@@ -980,6 +1000,12 @@ impl<'t> Parser<'t> {
                 continue;
             }
             let at = self.token.at;
+            if let Some(name) = self.only_name() {
+                let value = self.binding_value()?;
+                self.want(Tok::Semicolon)?;
+                self.add_attribute(set, Binding { name, value, at, next: NONE, kind: BindingKind::Plain })?;
+                continue;
+            }
             let path = self.path()?;
             self.want(Tok::Assign)?;
             let value = self.binding_value()?;
@@ -1227,7 +1253,7 @@ impl<'t> Parser<'t> {
         let full = match text[0] {
             b'/' => canonical_path(text),
             b'~' => canonical_path(&[&crate::sys::env(b"HOME").unwrap_or_default(), &text[1..]].concat()),
-            _ => canonical_path(&[self.dir, b"/", text].concat()),
+            _ => path_from(self.dir, text),
         };
         if text.ends_with(b"/") || self.lexer.starts_interpolation(end as usize) {
             return self.path_with_values(full);
@@ -1274,22 +1300,28 @@ impl<'t> Parser<'t> {
     }
 }
 
+fn is_pattern_end(mut lexer: Lexer) -> bool {
+    matches!(lexer.skip_token(), Tok::Colon | Tok::At)
+}
+
 /// `CanonPath`: absolute, without empty parts, `.` and `..`.
 pub fn canonical_path(path: &[u8]) -> Vec<u8> {
-    let mut parts: Vec<&[u8]> = Vec::new();
+    path_from(b"/", path)
+}
+
+/// `path` as a path that starts at the folder `dir`, which is canonical.
+fn path_from(dir: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dir.len() + path.len() + 1);
+    out.extend_from_slice(if dir == b"/" { b"" } else { dir });
     for part in path.split(|&c| c == b'/') {
         match part {
             b"" | b"." => {}
-            b".." => {
-                parts.pop();
+            b".." => out.truncate(out.iter().rposition(|&c| c == b'/').unwrap_or(0)),
+            part => {
+                out.push(b'/');
+                out.extend_from_slice(part);
             }
-            part => parts.push(part),
         }
-    }
-    let mut out = Vec::with_capacity(path.len());
-    for part in parts {
-        out.push(b'/');
-        out.extend_from_slice(part);
     }
     if out.is_empty() {
         out.push(b'/');

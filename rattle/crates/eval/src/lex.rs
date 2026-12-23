@@ -364,6 +364,14 @@ impl<'t> Lexer<'t> {
         ahead.byte(ahead.next) == b'{'
     }
 
+    /// Goes over a token. A keyword is a name here.
+    pub fn skip_token(&mut self) -> Tok {
+        self.skip_space();
+        let (kind, end) = self.scan(self.next);
+        self.next = end;
+        kind
+    }
+
     pub fn token(&mut self, y: &mut Syms) -> Token {
         self.skip_space();
         let at = self.next;

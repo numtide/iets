@@ -1,6 +1,7 @@
 //! The inside of strings, as N/lexer.l cuts it, and the indentation of `''…''`.
 
 use crate::lex::Lexer;
+use crate::scan::next_of;
 use crate::skip::indented_mark;
 
 pub fn unescape(c: u8) -> u8 {
@@ -139,9 +140,9 @@ pub fn strip_indentation(text: &[u8], pieces: &[Piece], mut part: impl FnMut(Par
                 part(Part::Value(value));
                 continue;
             }
-            Piece::Plain(start, end) => line.trim(&text[start as usize..end as usize], &mut bytes),
-            Piece::Escaped(escaped) => line.trim(escaped, &mut bytes),
-            Piece::Byte(c) => line.trim(&[c], &mut bytes),
+            Piece::Plain(start, end) => line.trim(text, start as usize, end as usize, &mut bytes),
+            Piece::Escaped(escaped) => line.trim(escaped, 0, escaped.len(), &mut bytes),
+            Piece::Byte(c) => line.trim(&[c], 0, 1, &mut bytes),
         }
         if i + 1 == pieces.len() {
             drop_last_spaces(&mut bytes);
@@ -157,6 +158,17 @@ pub enum Part<'b> {
     Value(u32),
 }
 
+static NEWLINE: [[u8; 32]; 3] = [[b'\n'; 32]; 3];
+
+/// The end of the run of spaces, but not other white space.
+#[inline(always)]
+fn spaces_end(text: &[u8], mut at: usize, end: usize) -> usize {
+    while at < end && text[at] == b' ' {
+        at += 1;
+    }
+    at
+}
+
 fn common_indentation(text: &[u8], pieces: &[Piece]) -> usize {
     let (mut lowest, mut current, mut is_start) = (usize::MAX, 0, true);
     for piece in pieces {
@@ -167,16 +179,21 @@ fn common_indentation(text: &[u8], pieces: &[Piece]) -> usize {
             }
             continue;
         };
-        for &c in &text[start as usize..end as usize] {
-            match c {
-                b'\n' => (is_start, current) = (true, 0),
-                b' ' if is_start => current += 1,
-                _ if is_start => {
-                    is_start = false;
+        let (mut at, end) = (start as usize, end as usize);
+        while at < end {
+            if is_start {
+                let after = spaces_end(text, at, end);
+                (current, at) = (current + after - at, after);
+                if at == end {
+                    break;
+                }
+                if text[at] != b'\n' {
                     lowest = lowest.min(current);
                 }
-                _ => {}
             }
+            at = next_of(text, at, &NEWLINE);
+            is_start = at < end;
+            (current, at) = (0, at + 1);
         }
     }
     lowest
@@ -190,22 +207,21 @@ struct Line {
 }
 
 impl Line {
-    fn trim(&mut self, text: &[u8], out: &mut Vec<u8>) {
-        for &c in text {
+    fn trim(&mut self, text: &[u8], mut at: usize, end: usize, out: &mut Vec<u8>) {
+        while at < end {
+            let mut from = at;
             if self.is_start {
-                if c == b' ' {
-                    self.dropped += 1;
-                    if self.dropped <= self.indentation {
-                        continue;
-                    }
-                } else {
-                    self.dropped = 0;
-                    self.is_start = c == b'\n';
-                }
-            } else if c == b'\n' {
-                self.is_start = true;
+                at = spaces_end(text, at, end);
+                let spaces = at - from;
+                from += spaces.min(self.indentation.saturating_sub(self.dropped));
+                self.dropped += spaces;
             }
-            out.push(c);
+            if at < end {
+                at = next_of(text, at, &NEWLINE);
+                (self.is_start, self.dropped) = (at < end, 0);
+                at = (at + 1).min(end);
+            }
+            out.extend_from_slice(&text[from..at]);
         }
     }
 }
@@ -216,5 +232,91 @@ fn drop_last_spaces(bytes: &mut Vec<u8>) {
         && bytes[newline + 1..].iter().all(|&c| c == b' ')
     {
         bytes.truncate(newline + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `stripIndentation` byte by byte, as Nix has it.
+    fn stripped_slowly(text: &[u8], pieces: &[Piece]) -> Vec<(Vec<u8>, u32)> {
+        let bytes_of = |piece: &Piece| match *piece {
+            Piece::Plain(start, end) => text[start as usize..end as usize].to_vec(),
+            Piece::Escaped(text) => text.to_vec(),
+            Piece::Byte(c) => vec![c],
+            Piece::Value(_) => Vec::new(),
+        };
+        let (mut lowest, mut current, mut is_start) = (usize::MAX, 0, true);
+        for piece in pieces {
+            let bytes = if matches!(piece, Piece::Plain(..)) { bytes_of(piece) } else { vec![b'x'] };
+            for c in bytes {
+                match c {
+                    b'\n' => (is_start, current) = (true, 0),
+                    b' ' if is_start => current += 1,
+                    _ if is_start => (is_start, lowest) = (false, lowest.min(current)),
+                    _ => {}
+                }
+            }
+        }
+        let (mut out, mut dropped, mut is_start) = (Vec::new(), 0, true);
+        for (i, piece) in pieces.iter().enumerate() {
+            if let Piece::Value(value) = *piece {
+                (is_start, dropped) = (false, 0);
+                out.push((Vec::new(), value));
+                continue;
+            }
+            let mut kept = Vec::new();
+            for c in bytes_of(piece) {
+                if is_start && c == b' ' {
+                    dropped += 1;
+                    if dropped <= lowest {
+                        continue;
+                    }
+                } else if is_start {
+                    (is_start, dropped) = (c == b'\n', 0);
+                } else {
+                    is_start = c == b'\n';
+                }
+                kept.push(c);
+            }
+            if i + 1 == pieces.len() {
+                drop_last_spaces(&mut kept);
+            }
+            if !kept.is_empty() {
+                out.push((kept, 0));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn indentation_line_by_line_and_byte_by_byte() {
+        let mut state = 1u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) % below
+        };
+        for _ in 0..5000 {
+            let text: Vec<u8> = (0..random(90)).map(|_| b" \n  a \n\t"[random(8) as usize]).collect();
+            let (mut pieces, mut at) = (Vec::new(), 0);
+            while at < text.len() as u32 {
+                let end = at + 1 + random(text.len() as u32 - at);
+                pieces.push(Piece::Plain(at, end));
+                at = end;
+                match random(6) {
+                    0 => pieces.push(Piece::Value(7)),
+                    1 => pieces.push(Piece::Byte(b"\n x"[random(3) as usize])),
+                    2 => pieces.push(Piece::Escaped(b"$")),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            strip_indentation(&text, &pieces, |part| match part {
+                Part::Text(text) => found.push((text.to_vec(), 0)),
+                Part::Value(value) => found.push((Vec::new(), value)),
+            });
+            assert_eq!(found, stripped_slowly(&text, &pieces), "{} {pieces:?}", text.escape_ascii());
+        }
     }
 }

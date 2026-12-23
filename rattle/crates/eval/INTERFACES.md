@@ -45,8 +45,9 @@ other file.
 
 ## Several threads
 
-By default, 4 threads evaluate one result, and up to 8 a set of at least 8 results. `--workers N` sets the number. Commands that
-need the order of Nix all the time have one thread: see `cli/threads.rs`. `par::is_on()` tells whether there is more than one.
+By default, 4 threads evaluate one result, and up to 8 a set of at least 8 results, but no more than this process has processors.
+`--workers N` sets the number. Commands that need the order of Nix all the time have one thread: see `cli/threads.rs`.
+`par::is_on()` tells whether there is more than one.
 
 The main thread does what a sequential evaluation does, in the same order. The helpers force cells that it needs later. Only
 the main thread writes texts to stderr, makes errors that stay, and ends the program. `par.rs` has the memory model,
@@ -63,6 +64,8 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
 - An entry of a shared table does not change after its number is known, except where its module says so. A read needs no lock.
   A search, `len()` and `all()` need `let _lock = table.lock();`, and an insertion looks again after the lock
   (`par::look_again`).
+- Do not parse, read files or wait for another program while you have a lock. The longest time with one is 2 ms now, for the code
+  of a large file. The connection to the Nix daemon has a lock of its own, because an answer can take 20 ms.
 - **Do not evaluate and do not wait while you have a lock.** The order of locks: code, files, derivations, contexts or
   origins, shapes, symbols. A thread can take a lock two times.
 - A new table for all threads is a `par::Shared`, with `again(helper)` in `Vm::for_helper`. A cache that is only for speed is
@@ -166,11 +169,11 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     nix develop ../../.. -c cargo build --release
     ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
     ./workloads.sh BIN                                        the four workloads and their instructions
-    ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 6 minutes
-    ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
+    ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 5 minutes
+    ../../tests/semantics/run.sh check BIN                    254 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 292 M, minimal 2950 M, server 3820 M, plasma 6386 M (`workloads.sh` counts with `--check off`). About 900 M of plasma are
+hello 300 M, minimal 3020 M, server 3911 M, plasma 6630 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are
 searches for the order of names (`rank.rs`): `==` of gem sets needs it, and hackage-packages.nix is 16.7 MB long.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
@@ -185,7 +188,7 @@ A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/ni
 sources of the check are in the version, so a change of them needs no other step. `--check helpers` does not use the cache.
 Files with a warning, files outside the store and `scopedImport` are checked in each run. A file counts as a store file
 only if it has the time 1, as a link in the store can lead to a file that changes. Instructions with an empty and a warm
-cache: hello 331 M and 292 M, minimal 3522 M and 2950 M, server 4409 M and 3821 M, plasma 7013 M and 6387 M.
+cache, with one thread: hello 340 M and 300 M, minimal 3593 M and 3020 M, server 4500 M and 3911 M, plasma 7258 M and 6630 M.
 
 The order of names does not depend on the checks: `rank.rs` finds it in each mode when an operation needs it. Only the
 order of messages does: without `--check all`, a `trace` can print a line before the syntax error of an imported file.

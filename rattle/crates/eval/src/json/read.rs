@@ -481,7 +481,7 @@ impl Vm {
             return Err(self.fail_json(reader.message(token, "object key", Token::Text.name())));
         }
         self.check_json_text(reader)?;
-        values.entries.push((self.syms.intern(reader.string()), NULL));
+        values.entries.push((self.name_of(reader.string()), NULL));
         match reader.token() {
             Token::Colon => Ok(()),
             token => Err(self.fail_json(reader.message(token, "object separator", Token::Colon.name()))),

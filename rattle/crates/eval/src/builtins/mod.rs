@@ -306,12 +306,20 @@ impl Vm {
 
     /// The symbol of a string without context.
     #[inline(always)]
-    pub fn need_name(&mut self, cell: Word) -> Result<Sym, Failed> {
+    pub fn need_symbol(&mut self, cell: Word) -> Result<Sym, Failed> {
         let value = self.need_plain_string(cell)?;
         if is_symbol(value) {
             return Ok(word_sym(value));
         }
         Ok(self.syms.intern(self.heap.text_of_object(value)))
+    }
+
+    /// As `need_symbol`, for a text that Nix uses as a name of an attribute.
+    #[inline(always)]
+    pub fn need_name(&mut self, cell: Word) -> Result<Sym, Failed> {
+        let name = self.need_symbol(cell)?;
+        self.ranks.note(name);
+        Ok(name)
     }
 
     /// The cell of a name that must exist.

@@ -300,7 +300,10 @@ impl Vm {
             let (name, default) = (pattern.names[i], pattern.defaults[i]);
             let word = match self.get(set, name) {
                 Some(word) => word,
-                None if default == NONE => return Err(self.fail_missing(name, function)),
+                None if default == NONE => {
+                    let shape = self.shape_of(set);
+                    return Err(self.fail_missing(form, shape, function));
+                }
                 None => HOLE,
             };
             has_defaults |= word == HOLE;
@@ -345,15 +348,15 @@ impl Vm {
         for (&name, &default) in pattern.names.iter().zip(&pattern.defaults) {
             let slot = self.shapes.find(shape, name).unwrap_or(NONE);
             if slot == NONE && default == NONE {
-                return Err(self.fail_missing(name, function));
+                return Err(self.fail_missing(form, shape, function));
             }
             let is_constant = slot == NONE && default & 7 == desc::CONST;
             plan.push(if is_constant { CONSTANT | default >> 3 } else { slot });
         }
         if !pattern.ellipsis {
-            let unexpected = self.shapes.names(shape).iter().find(|name| pattern.names.binary_search(name).is_err());
-            if let Some(&name) = unexpected {
-                return Err(self.fail_unexpected(name, form, function));
+            let unexpected = self.shapes.names(shape).iter().any(|name| pattern.names.binary_search(name).is_err());
+            if unexpected {
+                return Err(self.fail_unexpected(form, shape, function));
             }
         }
         self.slow.plans.push(plan.into());
@@ -398,12 +401,21 @@ impl Vm {
     }
 
     #[cold]
-    fn fail_missing(&mut self, name: Sym, function: Word) -> Failed {
+    fn fail_missing(&mut self, form: u32, shape: ShapeId, function: Word) -> Failed {
+        let pattern = &self.code.forms[form as usize];
+        let needed = pattern.names.iter().zip(&pattern.defaults).filter(|entry| *entry.1 == NONE);
+        let missing = needed.map(|entry| *entry.0).filter(|&name| self.shapes.find(shape, name).is_none());
+        let missing: Vec<Sym> = missing.collect();
+        let name = self.first_made(&missing).expect("a name");
         self.fail_names(Class::Type, function, "without required", name)
     }
 
     #[cold]
-    fn fail_unexpected(&mut self, name: Sym, form: u32, function: Word) -> Failed {
+    fn fail_unexpected(&mut self, form: u32, shape: ShapeId, function: Word) -> Failed {
+        let known = &self.code.forms[form as usize].names;
+        let names = self.shapes.names(shape).iter().copied();
+        let unexpected: Vec<Sym> = names.filter(|name| known.binary_search(name).is_err()).collect();
+        let name = self.first_made(&unexpected).expect("a name");
         let failed = self.fail_names(Class::Type, function, "with unexpected", name);
         let names = self.code.forms[form as usize].names.iter().map(|&name| self.syms.text(name));
         self.error.current.similar = similar_names(self.syms.text(name), names);
@@ -659,6 +671,7 @@ impl Vm {
     /// `dynamic_name` with the line for a value that is no name.
     fn used_name(&mut self, name: Word, what: &str, at: Place) -> Result<Sym, Failed> {
         if is_symbol(name) {
+            self.ranks.note(word_sym(name));
             return Ok(word_sym(name));
         }
         let result = self.need_name(name);

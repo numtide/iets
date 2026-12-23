@@ -322,7 +322,7 @@ impl Vm {
             }
             sym::OUTPUTS => {
                 let list = self.need_list(cell)?;
-                let names = (0..self.length(list)).map(|i| self.need_name(self.heap.item(list, i)));
+                let names = (0..self.length(list)).map(|i| self.need_symbol(self.heap.item(list, i)));
                 let names = names.collect::<Result<_, _>>()?;
                 self.set_outputs(names, &mut draft.outputs)?;
             }
@@ -506,6 +506,7 @@ impl Vm {
         let mut entries = Vec::with_capacity(outputs.len() + 1);
         let path = self.heap.slice(&self.syms, sym_word(drv), 0..self.syms.text(drv).len(), whole);
         entries.push((sym::DRV_PATH, path));
+        outputs.iter().for_each(|output| self.ranks.note(output.0));
         entries.extend_from_slice(outputs);
         self.set_of(&mut entries, 0)
     }
@@ -530,6 +531,7 @@ impl Vm {
         let names = self.heap.list_of(outputs.len(), |_, i| sym_word(outputs[i].0));
         let name = self.heap.string(&name, 0);
         let mut entries = vec![(sym::DRV_PATH, path), (sym::NAME, name), (sym::OUTPUTS, names)];
+        outputs.iter().for_each(|output| self.ranks.note(output.0));
         entries.extend_from_slice(&outputs);
         Ok(self.set_of(&mut entries, 0))
     }

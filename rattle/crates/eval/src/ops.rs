@@ -16,6 +16,9 @@ use crate::word::*;
 #[derive(Default)]
 pub struct OpsState {}
 
+/// How deep a comparison looks for values that are there already. It is a limit for the work that is done twice.
+const KNOWN_LEVELS: u32 = 3;
+
 /// The options of `coerceToString` in N/eval.cc.
 #[derive(Clone, Copy, Debug)]
 pub struct Coerce {
@@ -139,22 +142,27 @@ impl Vm {
 
     #[inline(never)]
     fn objects_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
-        if self.heap.is_string(a) {
-            return Ok(self.heap.is_string(b) && self.text_of(a) == self.text_of(b));
-        }
-        if let (Some(x), Some(y)) = (self.heap.as_int(a), self.heap.as_int(b)) {
-            return Ok(x == y);
-        }
-        if let (Some(x), Some(y)) = (self.heap.as_number(a), self.heap.as_number(b)) {
-            return Ok(x == y);
-        }
         if self.heap.is_list(a) && self.heap.is_list(b) {
             return self.lists_eq(a, b);
         }
         if self.is_set(a) && self.is_set(b) {
             return self.sets_eq(a, b);
         }
-        Ok(self.heap.as_path(a).is_some() && self.heap.as_path(a) == self.heap.as_path(b))
+        Ok(self.objects_eq_simply(a, b))
+    }
+
+    /// For values that are not both lists or both sets.
+    fn objects_eq_simply(&self, a: Word, b: Word) -> bool {
+        if self.heap.is_string(a) {
+            return self.heap.is_string(b) && self.text_of(a) == self.text_of(b);
+        }
+        if let (Some(x), Some(y)) = (self.heap.as_int(a), self.heap.as_int(b)) {
+            return x == y;
+        }
+        if let (Some(x), Some(y)) = (self.heap.as_number(a), self.heap.as_number(b)) {
+            return x == y;
+        }
+        self.heap.as_path(a).is_some() && self.heap.as_path(a) == self.heap.as_path(b)
     }
 
     /// `==` for two elements. Here the same cell is equal to itself, also with a function or a NaN in it.
@@ -184,23 +192,114 @@ impl Vm {
         {
             return self.cell_eq(x, y);
         }
-        let shape = self.shape_of(a);
-        let same_names = shape == self.shape_of(b);
-        if !same_names && self.set_size(a) != self.set_size(b) {
+        let (left, right) = (self.shape_of(a), self.shape_of(b));
+        if left == right {
+            return self.slots_eq(a, b, left);
+        }
+        if self.set_size(a) != self.set_size(b) || self.is_known_to_differ(a, b, KNOWN_LEVELS) {
             return Ok(false);
         }
-        // Nix forces the values before the first name that is different.
-        for i in 0..self.set_size(a) {
-            let other = self.shape_of(b);
-            if !same_names && self.shapes.names(shape)[i as usize] != self.shapes.names(other)[i as usize] {
+        let (left_order, right_order) = (self.slot_order(left), self.slot_order(right));
+        for (&i, &j) in left_order.iter().zip(&*right_order) {
+            // Nix forces the values before the first name that is different.
+            if self.shapes.names(left)[i as usize] != self.shapes.names(right)[j as usize] {
                 return Ok(false);
             }
+            let (x, y) = (self.slot(a, i), self.slot(b, j));
+            if !self.cell_eq(x, y)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// For two sets with as many names, but not the same ones: whether no value can fail before Nix finds that.
+    fn is_known_to_differ(&mut self, a: Word, b: Word, levels: u32) -> bool {
+        let shape = self.shape_of(a);
+        (0..self.shapes.size(shape)).all(|i| {
+            let (name, x) = (self.shapes.names(shape)[i as usize], self.slot(a, i));
+            self.get(b, name).is_none_or(|y| self.known_eq(x, y, levels).is_some())
+        })
+    }
+
+    /// The comparison of two sets with the same names. The order counts only if more than one step can fail or can end it.
+    fn slots_eq(&mut self, a: Word, b: Word, shape: ShapeId) -> Result<bool, Failed> {
+        let (mut open, mut is_equal) = (Vec::new(), true);
+        for i in 0..self.shapes.size(shape) {
+            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            match self.known_eq(x, y, KNOWN_LEVELS) {
+                Some(is_same) => is_equal &= is_same,
+                None => open.push(i),
+            }
+        }
+        if open.is_empty() {
+            return Ok(is_equal);
+        }
+        if open.len() > 1 || !is_equal {
+            open = self.slot_order(shape).to_vec();
+        }
+        for i in open {
             let (x, y) = (self.slot(a, i), self.slot(b, i));
             if !self.cell_eq(x, y)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
+    fn known_eq(&mut self, x: Word, y: Word, levels: u32) -> Option<bool> {
+        let (a, b) = (self.heap.done(x)?, self.heap.done(y)?);
+        if x == y {
+            return Some(true);
+        }
+        if !is_obj(a) && !is_obj(b) {
+            return Some(a == b && !is_builtin(a));
+        }
+        if self.heap.is_list(a) && self.heap.is_list(b) {
+            return self.known_lists_eq(a, b, levels.checked_sub(1)?);
+        }
+        if self.is_set(a) && self.is_set(b) {
+            return self.known_sets_eq(a, b, levels.checked_sub(1)?);
+        }
+        Some(self.objects_eq_simply(a, b))
+    }
+
+    fn known_lists_eq(&mut self, a: Word, b: Word, levels: u32) -> Option<bool> {
+        let n = self.length(a);
+        if n != self.length(b) {
+            return Some(false);
+        }
+        for i in 0..n {
+            if !self.known_eq(self.heap.item(a, i), self.heap.item(b, i), levels)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn known_sets_eq(&mut self, a: Word, b: Word, levels: u32) -> Option<bool> {
+        for set in [a, b] {
+            if let Some(kind) = self.get(set, sym::TYPE)
+                && self
+                    .heap
+                    .done(kind)
+                    .is_none_or(|kind| self.heap.is_string(kind) && self.text_of(kind) == b"derivation")
+            {
+                return None;
+            }
+        }
+        let shape = self.shape_of(a);
+        if shape != self.shape_of(b) {
+            let differ = self.set_size(a) != self.set_size(b) || self.is_known_to_differ(a, b, levels);
+            return differ.then_some(false);
+        }
+        let mut is_equal = true;
+        for i in 0..self.shapes.size(shape) {
+            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            is_equal &= self.known_eq(x, y, levels)?;
+        }
+        Some(is_equal)
     }
 
     /// Whether the `type` of a value is `"derivation"`.
@@ -665,7 +764,7 @@ impl Vm {
                 }
             })?;
             if vm.is_set(v) && seen.insert(v) {
-                for i in 0..vm.set_size(v) {
+                for i in vm.deep_order(v) {
                     let cell = vm.slot(v, i);
                     vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))?;
                 }
@@ -680,6 +779,20 @@ impl Vm {
             }
             Ok(())
         })
+    }
+
+    /// The slots of a set in the order in which Nix forces them. It counts only if more than one can fail.
+    fn deep_order(&mut self, set: Word) -> Vec<u32> {
+        let shape = self.shape_of(set);
+        let size = self.shapes.size(shape);
+        let open: Vec<u32> = (0..size).filter(|&i| !self.is_deep(set, i)).collect();
+        if open.len() < 2 { open } else { self.slot_order(shape).to_vec() }
+    }
+
+    /// Whether `deep` has surely nothing to do for the cell.
+    fn is_deep(&mut self, set: Word, i: u32) -> bool {
+        let cell = self.slot(set, i);
+        self.heap.done(cell).is_some_and(|v| !self.is_set(v) && !self.heap.is_list(v))
     }
 
     #[cold]

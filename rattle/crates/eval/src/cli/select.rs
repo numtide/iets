@@ -70,7 +70,7 @@ fn attribute(vm: &mut Vm, set: Word, name: &[u8], path: &[u8]) -> Result<Word, F
         let msg = Msg::new("empty attribute name in selection path '").bytes(path).text("'");
         return Err(vm.failed(Class::Eval, msg));
     }
-    let symbol = vm.syms.intern(name);
+    let symbol = vm.name_of(name);
     if let Some(cell) = vm.get(set, symbol) {
         return Ok(cell);
     }
@@ -138,13 +138,16 @@ pub fn auto_call(vm: &mut Vm, function: Word, args: Word) -> Result<Word, Failed
 /// The arguments that a function without `...` can take.
 fn accepted(vm: &mut Vm, body: BodyId, args: Word) -> Result<Word, Failed> {
     let form = vm.code.forms[vm.code.body(body).form as usize].clone();
-    let mut taken: Vec<(Sym, Word)> = Vec::new();
+    let (mut taken, mut missing): (Vec<(Sym, Word)>, Vec<Sym>) = Default::default();
     for (&name, &default) in form.names.iter().zip(&form.defaults) {
         match vm.get(args, name) {
             Some(cell) => taken.push((name, cell)),
             None if default != NONE => {}
-            None => return Err(missing_argument(vm, body, name)),
+            None => missing.push(name),
         }
+    }
+    if let Some(name) = vm.first_made(&missing) {
+        return Err(missing_argument(vm, body, name));
     }
     Ok(vm.set_from(&taken, 0))
 }

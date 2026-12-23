@@ -10,9 +10,10 @@ use crate::grammar::*;
 use crate::lex::{Dialect, Lexer, Tok, parse_float, parse_integer};
 use crate::parse::SyntaxError;
 use crate::print::write_name;
+use crate::rank::first_names;
 use crate::skip::find_marks;
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, text_end, unescaped};
-use crate::sym::{self, Syms};
+use crate::sym::Syms;
 use crate::vm::Lint;
 use crate::word::{NONE, Sym};
 
@@ -170,6 +171,8 @@ pub struct Reading {
     pub result: Result<(), SyntaxError>,
     /// Whether `skip.rs` finds the brackets and quotes of this text. It has a meaning only if there is no error.
     pub skips_are_right: bool,
+    /// Each symbol that Nix makes, in this order. A symbol can be here more than once.
+    pub made: Vec<Sym>,
 }
 
 type NodeId = u32;
@@ -548,14 +551,15 @@ pub fn read(text: &[u8], dialect: Dialect, syms: &mut Syms, base: &[Sym]) -> Rea
     let mut parser = Exact::new(text, dialect, syms);
     find_marks(text, &mut parser.tokens.marks);
     let result = parser.parse().and_then(|root| parser.find_free_names(root, base));
-    Reading { warnings: parser.warnings, result, skips_are_right: parser.tokens.skips_are_right }
+    let skips_are_right = parser.tokens.skips_are_right;
+    Reading { warnings: parser.warnings, result, skips_are_right, made: parser.made }
 }
 
 /// The symbols of Nix before it reads the first file. Of two free names in a set, Nix reports the older symbol.
 pub fn first_symbols() -> Syms {
-    let mut syms = Syms::new();
-    for name in include_str!("cases/first_names.txt").lines() {
-        syms.intern(name.as_bytes());
+    let mut syms = Syms::empty();
+    for name in first_names() {
+        syms.intern(name);
     }
     syms
 }
@@ -574,6 +578,7 @@ struct Exact<'t> {
     nodes: Vec<Node>,
     stack: Vec<Entry>,
     warnings: Vec<Warning>,
+    made: Vec<Sym>,
 }
 
 /// The state after a symbol was made, `yy_lr_goto_state_`.
@@ -609,7 +614,7 @@ impl<'t> Exact<'t> {
             seen_marks: 0,
             skips_are_right: true,
         };
-        Exact { tokens, syms, nodes: Vec::new(), stack: Vec::new(), warnings: Vec::new() }
+        Exact { tokens, syms, nodes: Vec::new(), stack: Vec::new(), warnings: Vec::new(), made: Vec::new() }
     }
 
     /// The loop of `BisonParser::parse`. It reads a token only when the state needs one, because the order of the errors
@@ -733,7 +738,8 @@ impl<'t> Exact<'t> {
                 select
             }
             Rule::OldOr => {
-                let or = self.add(Node::Var { name: sym::OR, at: start });
+                let name = self.syms.intern(b"or");
+                let or = self.add(Node::Var { name, at: start });
                 self.add(Node::OldOr { start, parts: [node(parts, 0), or], end })
             }
             Rule::Var if self.text_of(&parts[0]) == b"__curPos" => self.parts(&[]),
@@ -916,14 +922,20 @@ impl<'t> Exact<'t> {
     }
 
     fn name(&mut self, entry: &Entry) -> Sym {
-        self.syms.intern(&self.tokens.lexer.text[entry.start as usize..entry.end as usize])
+        let name = self.syms.intern(&self.tokens.lexer.text[entry.start as usize..entry.end as usize]);
+        self.made.push(name);
+        name
     }
 
     fn attribute_name(&mut self, entry: &Entry) -> Name {
         match entry.value {
             Value::Token => Name::Static(self.name(entry)),
             Value::Node(node) => match &self.nodes[node as usize] {
-                Node::Text(text) => Name::Static(self.syms.intern(text)),
+                Node::Text(text) => {
+                    let name = self.syms.intern(text);
+                    self.made.push(name);
+                    Name::Static(name)
+                }
                 _ => Name::Dynamic(node),
             },
             _ => unreachable!(),

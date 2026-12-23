@@ -262,7 +262,7 @@ impl Vm {
         }
         let fail = self.internal_builtin("unknownTreeAttribute");
         for name in unknown_attributes(&input) {
-            let name_sym = self.syms.intern(name.as_bytes());
+            let name_sym = self.name_of(name.as_bytes());
             if !entries.iter().any(|entry| entry.0 == name_sym) {
                 let what = self.heap.string(format!("the '{name}' of the input '{}'", shown(&input)).as_bytes(), 0);
                 entries.push((name_sym, self.heap.app(fail, &[what])));
@@ -384,7 +384,7 @@ impl Vm {
         let context = self.ctxs.one(Elem { item: store_path, tag: tag::PATH });
         let path = self.syms.text(store_path).to_vec();
         let mut entries = vec![(sym::OUT_PATH, self.heap.string(&path, context))];
-        let mut add = |vm: &mut Vm, name: &str, value: Word| entries.push((vm.syms.intern(name.as_bytes()), value));
+        let mut add = |vm: &mut Vm, name: &str, value: Word| entries.push((vm.name_of(name.as_bytes()), value));
         if text_attr(input, "type") == Some("git") {
             add(self, "submodules", bool_word(input.get("submodules") == Some(&Attr::Flag(true))));
         }

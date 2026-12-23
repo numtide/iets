@@ -124,7 +124,7 @@ fn function_args(vm: &mut Vm, a: Args) -> Answer {
 /// For `Last::Try`: `{ success = …; value = …; }`
 impl Vm {
     pub(crate) fn try_result(&mut self, success: bool, value: Word) -> Word {
-        let success_name = self.syms.intern(b"success");
+        let success_name = self.name_of(b"success");
         let mut names = [(sym::VALUE, value), (success_name, bool_word(success))];
         self.set_of(&mut names, 0)
     }

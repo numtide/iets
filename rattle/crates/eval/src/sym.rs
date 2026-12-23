@@ -174,18 +174,23 @@ pub struct Syms {
 
 impl Syms {
     pub fn new() -> Syms {
-        // No text has this size.
-        let unused = (Short { first: 0, last: 0, size: u32::MAX }, 0);
-        let mut syms = Syms {
-            recent: vec![unused; RECENT],
-            slots: vec![0; 1 << 17],
-            spans: Vec::with_capacity(1 << 16),
-            text: Vec::with_capacity(1 << 20),
-        };
+        let mut syms = Syms::empty();
         for (number, text) in FIXED.iter().enumerate() {
             assert_eq!(syms.intern(text.as_bytes()), number as Sym);
         }
         syms
+    }
+
+    /// Without the fixed list, so only `intern` gives the numbers.
+    pub(crate) fn empty() -> Syms {
+        // No text has this size.
+        let unused = (Short { first: 0, last: 0, size: u32::MAX }, 0);
+        Syms {
+            recent: vec![unused; RECENT],
+            slots: vec![0; 1 << 17],
+            spans: Vec::with_capacity(1 << 16),
+            text: Vec::with_capacity(1 << 20),
+        }
     }
 
     pub fn len(&self) -> usize {

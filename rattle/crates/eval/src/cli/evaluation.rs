@@ -104,7 +104,7 @@ impl<'c> Evaluation<'c> {
                     Err(error) => return Err(self.cannot_open(path, error)),
                 },
             };
-            entries.push((self.vm.syms.intern(name), cell));
+            entries.push((self.vm.name_of(name), cell));
         }
         Ok(self.vm.set_of(&mut entries, 0))
     }

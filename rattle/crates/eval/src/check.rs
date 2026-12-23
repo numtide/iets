@@ -3,6 +3,7 @@
 //! The evaluator does not wait for them. `quick.rs` says on a helper thread whether a text is good, and `exact.rs` finds
 //! the message if it is not.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -14,13 +15,14 @@ use crate::lex::Dialect;
 use crate::parse::SyntaxError;
 use crate::pos::{Pos, line_col};
 use crate::quick::Quick;
+use crate::rank::Made;
 use crate::sym::Syms;
 use crate::vm::{Options, Vm};
 use crate::word::{FileId, Sym};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CheckMode {
-    /// For measurements only.
+    /// For measurements only. An error in a value that nobody uses stays hidden, and the names of the files have no rank.
     Off,
     /// On helper threads, while the evaluation runs.
     Helpers,
@@ -36,11 +38,16 @@ const MAX_HELPERS: usize = 4;
 #[derive(Default)]
 pub struct Checks {
     shared: Option<Arc<Shared>>,
-    pool: Option<Pool<Job, Vec<Finding>>>,
+    pool: Option<Pool<Job, Vec<Checked>>>,
     /// In the order of the imports.
-    tickets: Vec<Ticket>,
+    tickets: VecDeque<Ticket>,
     waiting: Vec<Text>,
     waiting_bytes: usize,
+    /// The number of files that went to a job.
+    files: u32,
+    /// The names of these files, in the order of the imports.
+    made: Vec<Made>,
+    findings: Vec<Finding>,
     /// Files where `skip_value` gives a wrong end.
     exact_files: Vec<FileId>,
     /// The first file with an error.
@@ -69,33 +76,56 @@ struct Job {
     texts: Vec<Text>,
 }
 
+struct Checked {
+    made: Made,
+    finding: Option<Finding>,
+}
+
 /// A text that `quick.rs` was not sure about.
 struct Finding {
-    file: FileId,
+    text: Text,
     reading: Reading,
 }
 
 impl Shared {
-    fn are_fine(&self, texts: &[Text]) -> Vec<bool> {
+    /// The names of each text that is fine.
+    fn read_quickly(&self, texts: &[Text]) -> Vec<Option<Made>> {
         let idle = self.idle.lock().unwrap().pop();
         let mut quick = idle.unwrap_or_else(|| Quick::new(self.globals.iter().map(Vec::as_slice)));
-        let answers = texts.iter().map(|text| quick.check(text.bytes, self.dialect, &text.extra)).collect();
+        let answers = texts
+            .iter()
+            .map(|text| {
+                let is_fine = quick.check(text.bytes, self.dialect, &text.extra);
+                is_fine.then(|| Made::Places(text.file, quick.made.as_slice().into()))
+            })
+            .collect();
         self.idle.lock().unwrap().push(quick);
         answers
     }
 
-    fn read_exactly(&self, text: &Text) -> Reading {
-        let mut syms = exact::first_symbols();
+    /// `syms` has the names that are older than the text, in the order of Nix.
+    fn read_exactly(&self, text: &Text, syms: &mut Syms) -> Reading {
         let names = self.globals.iter().chain(&text.extra);
         let base: Vec<Sym> = names.map(|name| syms.intern(name)).collect();
-        exact::read(text.bytes, self.dialect, &mut syms, &base)
+        exact::read(text.bytes, self.dialect, syms, &base)
     }
 }
 
-fn work(job: Job) -> Vec<Finding> {
-    let answers = job.shared.are_fine(&job.texts);
-    let unsure = job.texts.iter().zip(answers).filter(|(_, is_fine)| !is_fine);
-    unsure.map(|(text, _)| Finding { file: text.file, reading: job.shared.read_exactly(text) }).collect()
+fn work(job: Job) -> Vec<Checked> {
+    let answers = job.shared.read_quickly(&job.texts);
+    job.texts.into_iter().zip(answers).map(|(text, made)| Checked::new(&job.shared, text, made)).collect()
+}
+
+impl Checked {
+    fn new(shared: &Shared, text: Text, made: Option<Made>) -> Checked {
+        if let Some(made) = made {
+            return Checked { made, finding: None };
+        }
+        let mut syms = exact::first_symbols();
+        let reading = shared.read_exactly(&text, &mut syms);
+        let made = Made::Texts(reading.made.iter().map(|&name| syms.text(name).to_vec()).collect());
+        Checked { made, finding: Some(Finding { text, reading }) }
+    }
 }
 
 impl Checks {
@@ -115,19 +145,41 @@ impl Checks {
             let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
             Pool::new(threads.saturating_sub(1).clamp(1, MAX_HELPERS), work)
         });
-        self.tickets.push(pool.submit(job));
+        self.tickets.push_back(pool.submit(job));
     }
 
-    fn findings(&mut self) -> Vec<Finding> {
-        let Some(shared) = self.shared.clone() else { return Vec::new() };
+    /// Waits for all jobs.
+    fn finish(&mut self) {
+        let Some(shared) = self.shared.clone() else { return };
         // This thread has nothing else to do, so it does the last job itself.
         let last = work(self.take_job(&shared));
-        let mut findings = Vec::new();
-        for ticket in std::mem::take(&mut self.tickets) {
-            findings.extend(self.pool.as_mut().expect("a ticket comes from the pool").wait(ticket));
+        while let Some(ticket) = self.tickets.pop_front() {
+            self.wait(ticket);
         }
-        findings.extend(last);
-        findings
+        self.keep(last);
+    }
+
+    fn wait(&mut self, ticket: Ticket) {
+        let checked = self.pool.as_mut().expect("a ticket comes from the pool").wait(ticket);
+        self.keep(checked);
+    }
+
+    fn keep(&mut self, checked: Vec<Checked>) {
+        for Checked { made, finding } in checked {
+            self.made.push(made);
+            self.findings.extend(finding);
+        }
+    }
+
+    /// The names of a file, by its number in the order of the imports.
+    pub(crate) fn made(&mut self, number: u32) -> &Made {
+        while self.made.len() <= number as usize {
+            match self.tickets.pop_front() {
+                Some(ticket) => self.wait(ticket),
+                None => self.finish(),
+            }
+        }
+        &self.made[number as usize]
     }
 }
 
@@ -148,6 +200,8 @@ impl Vm {
         if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }
+        self.ranks.note_file(self.checks.files);
+        self.checks.files += 1;
         self.checks.waiting_bytes += bytes.len();
         self.checks.waiting.push(text);
         if self.checks.waiting_bytes >= JOB_BYTES {
@@ -178,27 +232,35 @@ impl Vm {
         let reading = exact::read(text.bytes, shared.dialect, &mut self.syms, &base);
         self.print_warnings(text.file, &reading.warnings);
         if reading.result.is_err() {
-            // The symbols of the evaluator are not in the order of Nix, so they can give another free name.
-            let error = shared.read_exactly(&text).result.err();
-            return Err(self.fail_syntax(text.file, error.expect("the same text has an error again")));
+            let error = self.error_of(&text);
+            return Err(self.fail_syntax(text.file, error));
         }
+        reading.made.iter().for_each(|&name| self.ranks.note(name));
         if !reading.skips_are_right {
             self.checks.exact_files.push(text.file);
         }
         Ok(())
     }
 
+    /// The error of a text that has one. Of two free names in a set, Nix reports the one that it made first.
+    fn error_of(&mut self, text: &Text) -> SyntaxError {
+        let mut syms = self.symbols_of_nix();
+        let reading = self.shared_for_checks().read_exactly(text, &mut syms);
+        reading.result.expect_err("the same text has an error again")
+    }
+
     /// Waits for all helpers. The caller must do this before it prints or writes anything. An error of a check wins over an
     /// error of the evaluation.
     pub fn finish_checks(&mut self) -> Result<(), Failed> {
-        for Finding { file, reading } in self.checks.findings() {
+        self.checks.finish();
+        for Finding { text, reading } in std::mem::take(&mut self.checks.findings) {
             if self.checks.error.is_some() {
                 break;
             }
-            self.print_warnings(file, &reading.warnings);
+            self.print_warnings(text.file, &reading.warnings);
             match reading.result {
-                Err(error) => self.checks.error = Some((file, error)),
-                Ok(()) if !reading.skips_are_right => self.checks.exact_files.push(file),
+                Err(_) => self.checks.error = Some((text.file, self.error_of(&text))),
+                Ok(()) if !reading.skips_are_right => self.checks.exact_files.push(text.file),
                 Ok(()) => {}
             }
         }

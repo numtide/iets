@@ -145,7 +145,7 @@ impl Vm {
             if !self.is_set(value) {
                 return Ok(None);
             }
-            let name = self.syms.intern(name.as_bytes());
+            let name = self.name_of(name.as_bytes());
             let Some(next) = self.get(value, name) else { return Ok(None) };
             cell = next;
         }
@@ -211,7 +211,7 @@ impl Vm {
             _ => lock::EMPTY.into(),
         };
         let lock = self.read_lock(&text)?;
-        let inputs = self.syms.intern(b"inputs");
+        let inputs = self.name_of(b"inputs");
         if let Some(inputs) = self.get(flake, inputs) {
             let inputs = self.need_set(inputs)?;
             self.check_inputs(&lock, inputs)?;
@@ -226,7 +226,7 @@ impl Vm {
             self.add_count(&root.input, &mut source_info);
         }
         let source_info = self.set_of(&mut source_info, 0);
-        let [source_info_name, dir_name] = [&b"sourceInfo"[..], b"dir"].map(|name| self.syms.intern(name));
+        let [source_info_name, dir_name] = [&b"sourceInfo"[..], b"dir"].map(|name| self.name_of(name));
         let dir = self.heap.string(&root.dir, 0);
         let root_override = self.set_of(&mut [(source_info_name, source_info), (dir_name, dir)], 0);
         let overrides = self.single(lock.root, root_override, 0);
@@ -271,7 +271,7 @@ impl Vm {
                 Attr::Int(number) => self.heap.int(number as i64),
                 Attr::Flag(flag) => bool_word(flag),
             };
-            entries.push((self.syms.intern(name.as_bytes()), value));
+            entries.push((self.name_of(name.as_bytes()), value));
         }
         Ok(self.set_of(&mut entries, 0))
     }

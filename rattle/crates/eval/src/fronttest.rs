@@ -1,10 +1,13 @@
 //! The front end against the answers of Nix in `cases/front.txt`, which `front.sh record` made.
 
+use std::collections::HashSet;
+
 use crate::exact::{self, Warning};
 use crate::lex::Dialect;
 use crate::parse::{SyntaxError, Tree, parse_to_show};
 use crate::pos::line_col;
 use crate::quick::Quick;
+use crate::rank::name_at;
 use crate::show::show;
 use crate::sym::Syms;
 use crate::word::{NONE, Sym};
@@ -39,7 +42,7 @@ fn answer(text: &[u8]) -> String {
     }
     match reading.result {
         Ok(()) => {
-            let (mut tree, mut printed) = (Tree::new(), Vec::new());
+            let (mut tree, mut syms, mut printed) = (Tree::new(), Syms::new(), Vec::new());
             assert!(parse_to_show(text, &mut syms, b"/x/y", &mut tree).is_ok(), "{}", text.escape_ascii());
             show(&tree, &syms, &mut printed);
             out.push_str(&format!("  {}\n", str::from_utf8(&printed).unwrap()));
@@ -65,6 +68,23 @@ fn place(text: &[u8], byte: u32) -> String {
     format!("{line}:{column}")
 }
 
+/// The names in the order in which Nix makes their symbols.
+fn made_exactly(text: &str) -> Vec<String> {
+    let mut syms = exact::first_symbols();
+    let base: Vec<Sym> = GLOBALS.iter().map(|name| syms.intern(name.as_bytes())).collect();
+    let made = exact::read(text.as_bytes(), Dialect::default(), &mut syms, &base).made;
+    let mut seen = HashSet::new();
+    made.into_iter().filter(|&name| seen.insert(name)).map(|name| shown(syms.text(name))).collect()
+}
+
+fn made_quickly(quick: &Quick, text: &str) -> Vec<String> {
+    quick.made.iter().map(|found| shown(&name_at(text.as_bytes(), found.at))).collect()
+}
+
+fn shown(name: &[u8]) -> String {
+    name.escape_ascii().to_string()
+}
+
 #[test]
 fn each_case_has_the_answer_of_nix() {
     let mut quick = Quick::new(GLOBALS.iter().map(|name| name.as_bytes()));
@@ -79,6 +99,7 @@ fn each_case_has_the_answer_of_nix() {
         let is_good = quick.check(text.as_bytes(), Dialect::default(), &[]);
         assert!(is_fine || !is_good, "{text}");
         assert!(!is_fine || quick.skips.wrong == wrong, "{text}");
+        assert!(!is_good || made_quickly(&quick, text) == made_exactly(text), "{text}");
     }
 }
 

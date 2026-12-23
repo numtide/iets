@@ -44,6 +44,7 @@ pub mod parse;
 pub mod pos;
 pub mod print;
 pub mod quick;
+pub mod rank;
 pub mod print_xml;
 pub mod regex;
 mod report;

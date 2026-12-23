@@ -149,12 +149,13 @@ impl Vm {
             return Err(self.failed(Class::Assert, msg));
         }
         let (left, right) = (self.shape_of(a), self.shape_of(b));
-        for i in 0..self.set_size(a) {
-            let (name, other) = (self.shapes.names(left)[i as usize], self.shapes.names(right)[i as usize]);
+        let (left_order, right_order) = (self.slot_order(left), self.slot_order(right));
+        for (&i, &j) in left_order.iter().zip(&*right_order) {
+            let (name, other) = (self.shapes.names(left)[i as usize], self.shapes.names(right)[j as usize]);
             if name != other {
                 return Err(self.differ_in_name(a, b, name, other));
             }
-            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            let (x, y) = (self.slot(a, i), self.slot(b, j));
             let result = self.assert_equal(x, y, at);
             if result.is_err() {
                 self.trace_compared(a, b, name, at);

@@ -10,7 +10,7 @@ disagree, Nix is right.
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
-| D | `run` `slow` `ops` `error` `assert` `details` `report` |
+| D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `daemon` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
@@ -56,6 +56,12 @@ The code that the generator makes must depend only on the text and the scope, or
 
 Do not pass a pointer to `pc`, `sp`, `cs` or `acc` to a function: they must stay in
 registers. A copy of them through memory makes the processor wait at each call.
+
+## The order of a set
+
+Symbols here have not the order of Nix. If the order of the names has an influence on a result (an error, a trace, which
+value is forced first), go through `vm.slot_order(shape)`. If Nix makes a symbol from a text while it evaluates, take it
+with `vm.name_of(text)` or `vm.need_name(cell)`, not with `syms.intern`. See `rank.rs`.
 
 ## Positions
 

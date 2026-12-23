@@ -15,6 +15,7 @@ use crate::heap::Heap;
 use crate::ops::OpsState;
 use crate::origin::Origins;
 use crate::print::PrintState;
+use crate::rank::Ranks;
 use crate::regex::Regexes;
 use crate::run::Machine;
 use crate::set::SetState;
@@ -94,6 +95,7 @@ pub struct Vm {
     pub ctxs: Ctxs,
     pub files: Files,
     pub checks: Checks,
+    pub(crate) ranks: Ranks,
     pub drvs: Drvs,
     pub flakes: Flakes,
     pub regexes: Regexes,
@@ -125,6 +127,7 @@ impl Vm {
             ctxs: Ctxs::new(),
             files: Files::new()?,
             checks: Checks::default(),
+            ranks: Ranks::new(),
             drvs: Drvs::default(),
             flakes: Flakes::default(),
             regexes: Regexes::default(),

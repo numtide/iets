@@ -137,7 +137,7 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn compiled(vm: &mut Vm, expression: Word, why: &str) -> Result<Rc<Regex>, Failed> {
-    let name = vm.need(Vm::need_name, expression, why)?;
+    let name = vm.need(Vm::need_symbol, expression, why)?;
     vm.regexes.get(name, vm.syms.text(name)).map_err(|error| {
         let start = match error {
             regex::Error::Invalid => "invalid regular expression '",
@@ -190,7 +190,7 @@ fn parse_drv_name(vm: &mut Vm, a: Args) -> Answer {
     let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let (name, version) = version::split_name(&text);
     let (name, version) = (vm.heap.string(name, 0), vm.heap.string(version, 0));
-    let mut entries = [(sym::NAME, name), (vm.syms.intern(b"version"), version)];
+    let mut entries = [(sym::NAME, name), (vm.name_of(b"version"), version)];
     Ok(vm.set_of(&mut entries, 0))
 }
 

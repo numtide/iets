@@ -116,8 +116,7 @@ impl Writer {
 
     fn space(&mut self) {
         // The evaluator compiles a long value later than a short one.
-        const LONG: &str =
-            " # a value that is as long as this comment gets its code when somebody needs it, but Nix does not do this\n";
+        const LONG: &str = " # a value that is as long as this comment gets its code when somebody needs it, but Nix does not do this\n";
         let spaces =
             ["\n", "\n  ", "  ", "\t", "\r\n", " /* ) */ ", " # ''\n", " # } ]\n", "\n\n", " /* ${ \" */ ", LONG];
         let random = self.random.as_mut();

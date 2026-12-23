@@ -511,7 +511,13 @@ impl State<'_> {
                 let of = self.maker.some_type(1);
                 self.value(&of, depth)
             }
-            Type::Int | Type::Float | Type::Number | Type::Bool | Type::Text | Type::Textual | Type::Path
+            Type::Int
+            | Type::Float
+            | Type::Number
+            | Type::Bool
+            | Type::Text
+            | Type::Textual
+            | Type::Path
             | Type::Null => match self.maker.random.below(12) {
                 0..=5 => self.maker.small(of),
                 6 | 7 => {

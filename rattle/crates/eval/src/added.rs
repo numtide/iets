@@ -346,6 +346,7 @@ impl Vm {
             return Failed;
         };
         let msg = match error.raw_os_error() {
+            Some(EISDIR) if path == b"/" => Msg::new("'/' is not a regular file"),
             Some(EISDIR) => Msg::new("file '").bytes(&path).text("' is not a regular file"),
             Some(ENOTDIR) if sys::stat(&path).is_ok() => Msg::new("'").bytes(&path).text("' is not a directory"),
             _ if is_missing(&error) => return self.fail_no_path(&path),

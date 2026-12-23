@@ -133,6 +133,9 @@ impl Vm {
 
     /// The value of `f` applied to `args`, or `ERR`. `f` can be a cell.
     pub fn call(&mut self, f: Word, args: &[Word]) -> Word {
+        if self.machine.cs >= self.machine.limit && !self.may_nest() {
+            return self.fail_native_call();
+        }
         unsafe {
             for (i, &arg) in args.iter().enumerate() {
                 *self.machine.sp.add(i) = arg;

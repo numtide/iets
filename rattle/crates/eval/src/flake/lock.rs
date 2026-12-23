@@ -110,17 +110,23 @@ impl Vm {
         Ok(Ok(attrs))
     }
 
-    pub(super) fn read_lock(&mut self, text: &[u8]) -> Result<Lock, Failed> {
-        let json = self.from_json(text);
-        if json == ERR {
-            self.trace("while reading the lock file of a flake", None);
-            return Err(Failed);
-        }
+    /// `file` is the path of the lock file, for the messages.
+    pub(super) fn read_lock(&mut self, text: &[u8], file: &[u8]) -> Result<Lock, Failed> {
+        let json = self.aside(|vm| match vm.from_json(text) {
+            ERR => Err(vm.error.current.msg.as_bytes().to_vec()),
+            json => Ok(json),
+        });
+        let json = match json {
+            Ok(json) => json,
+            Err(why) => {
+                let msg = Msg::new("Could not parse '").bytes(file).text("': ").bytes(&why);
+                return Err(self.failed(Class::Eval, msg));
+            }
+        };
         let version = self.member_named(json, "version").and_then(|version| self.heap.as_int(version)).unwrap_or(0);
         if !(5..=7).contains(&version) {
-            return Err(
-                self.failed(Class::Eval, format!("the lock file of the flake has unsupported version {version}"))
-            );
+            let msg = Msg::new("lock file '").bytes(file).text(&format!("' has unsupported version {version}"));
+            return Err(self.failed(Class::Eval, msg));
         }
         let root = self.member_named(json, "root").filter(|&root| self.heap.is_string(root));
         let nodes = self.member_named(json, "nodes").filter(|&nodes| self.is_set(nodes));

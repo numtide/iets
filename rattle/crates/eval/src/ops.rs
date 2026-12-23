@@ -164,6 +164,15 @@ impl Vm {
         Failed
     }
 
+    /// There are too many calls for the call of a native function.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_native_call(&mut self) -> Word {
+        self.fail_here(Class::Recursion, TOO_MANY_CALLS);
+        self.error.add(Step::Native);
+        ERR
+    }
+
     /// `force` for a function that returns a `Result`.
     #[inline(always)]
     pub fn forced(&mut self, cell: Word) -> Result<Word, Failed> {
@@ -789,13 +798,16 @@ impl Vm {
             }
             vm.peeled(v, line.at, &mut |vm, peeled| {
                 let inner = peeled.value;
-                if vm.heap.is_string(inner) {
-                    return Ok(inner);
-                }
-                let (mut text, mut contexts) = (Vec::new(), Union::default());
-                let line = Line { cell, ..line };
-                vm.coerce_value(inner, how, line.of(v, peeled), &mut text, &mut contexts)?;
-                Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
+                let line = Line { cell, ..line }.of(v, peeled);
+                let coerced = |vm: &mut Vm| {
+                    if vm.heap.is_string(inner) {
+                        return Ok(inner);
+                    }
+                    let (mut text, mut contexts) = (Vec::new(), Union::default());
+                    vm.coerce_value(inner, how, line, &mut text, &mut contexts)?;
+                    Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
+                };
+                if !vm.is_set(v) || vm.is_set(inner) { coerced(vm) } else { vm.nested_at(line.at, coerced) }
             })
         })
     }
@@ -833,7 +845,13 @@ impl Vm {
         let line = Line { cell: v, ..line };
         self.nested(|vm| {
             let v = vm.forced(v)?;
-            vm.peeled(v, line.at, &mut |vm, inner| vm.coerce_value(inner.value, how, line.of(v, inner), out, c))
+            vm.peeled(v, line.at, &mut |vm, inner| {
+                let line = line.of(v, inner);
+                if !vm.is_set(v) || vm.is_set(inner.value) {
+                    return vm.coerce_value(inner.value, how, line, out, c);
+                }
+                vm.nested_at(line.at, |vm| vm.coerce_value(inner.value, how, line, out, c))
+            })
         })
     }
 

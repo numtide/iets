@@ -132,7 +132,7 @@ fn elem(vm: &mut Vm, a: Args) -> Answer {
 
 /// The only immediate word that equals the value of a cell, or `HOLE` if there is none. `None` if there can be more of them.
 fn word_of_equal(vm: &mut Vm, cell: Word) -> Result<Option<Word>, Failed> {
-    let value = vm.forced(cell)?;
+    let value = vm.nested(|vm| vm.forced(cell))?;
     if !is_obj(value) {
         return Ok(Some(value));
     }

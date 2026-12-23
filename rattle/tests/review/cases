@@ -73,3 +73,12 @@ own_store with-hash; unset NIX_REMOTE; NIX_STATE_DIR=$PWD/state nix --eval -E "b
 nix --eval -E 1 --store foo://; nix --eval -E 1 --store 'x y'; nix --eval -E 1 --store dummy://a; nix --eval -E 1 --store local:a; nix --eval -E 1 --eval-store foo://; nix --eval -E 1 --store foo:// --eval-store dummy://
 nix --eval -E 'let d = derivation { name = "a"; system = "b"; builder = "c"; }; in builtins.readFile d.drvPath'
 nix --eval --strict -E "let p = path: builtins.path { inherit path; name = \"a\"; sha256 = builtins.hashFile \"sha256\" $files/a.drv; recursive = false; }; in [ (p $files/a.drv) (p $files/with-hash) ]"
+# The text of messages about paths and flakes.
+for e in 'assert ./a == <nix/fetchurl.nix>; 1' 'assert [ <nix/fetchurl.nix> ] == [ ./a ]; 1' 'assert <nix/a> == <nix/b>; 1' 'assert ./a == ./b; 1'; do nix --eval -E "$e"; done
+for e in 'builtins.readFile /.' 'builtins.readFile "/"' 'builtins.readFile /tmp' 'builtins.hashFile "sha256" /.' 'builtins.path { path = /.; recursive = false; name = "a"; }'; do nix --eval -E "$e"; done
+mkdir empty wrong good; echo '{ a = 1; }' >wrong/flake.nix; echo '{ outputs = _: { }; }' >good/flake.nix; ln -s good link; for e in ./empty ./none ./wrong ./good ./link /. '<nix/fetchurl.nix>'; do nix --eval --extra-experimental-features flakes -E "builtins.getFlake $e"; done
+own_tree; cp $files/bad-lock.json tree/flake.lock; touch -d @1000000000 tree/* tree; mkdir old; cp tree/flake.nix old; echo '{ "version": 4 }' >old/flake.lock; for e in ./tree '"path:${toString ./tree}"' ./old; do nix --eval --show-trace --extra-experimental-features flakes -E "builtins.getFlake $e"; done
+# What counts as a call.
+for e in 'toString { __toString = s: s; }' '"${{ __toString = s: s; }}"' 'let a = { __toString = s: toString s; }; in toString a' 'let a = { __toString = s: [ s ]; }; in toString a' 'let a = { outPath = a; }; in toString a'; do nix --eval --show-trace -E "$e"; done
+for e in 'toString X' 'builtins.stringLength X' 'builtins.toJSON X' 'builtins.toXML X' 'builtins.elem X [ "a" ]' 'throw X' 'baseNameOf X' 'builtins.unsafeDiscardStringContext X' 'dirOf X' 'builtins.length [ X ]' '"${X}"'; do for n in 19 20 30; do nix --eval --option max-call-depth 60 -E "let f = n: if n == 0 then \"a\" else ${e//X/(f (n - 1))}; in f $n" 2>&1 | tail -2; done; done
+for n in 59 60; do nix --eval --option max-call-depth 60 -E "let s = builtins.foldl' (a: i: { __toString = _: a; }) 1 (builtins.genList (i: i) $n); in toString s"; done

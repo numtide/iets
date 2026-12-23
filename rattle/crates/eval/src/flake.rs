@@ -163,6 +163,7 @@ impl Vm {
         let value = self.forced(cell)?;
         if let Some(path) = self.heap.as_path(value) {
             let path = path.to_vec();
+            let path = self.resolved(&path, true)?;
             return self.flake_in_store(&path, b"");
         }
         let text = self.need_plain_text(value);
@@ -184,13 +185,10 @@ impl Vm {
         self.flake_of(&reference)
     }
 
-    /// A flake in a store object. Nix knows nothing about its source tree.
+    /// A flake in a store object. Nix knows nothing about its source tree. `call_flake` fails for any other folder.
     fn flake_in_store(&mut self, path: &[u8], dir: &[u8]) -> Answer {
         let path = joined(path, dir);
-        let Some((object, rest)) = spath::split(&self.options.store_dir, &path) else {
-            let msg = Msg::new("path '").bytes(&path).text("' is not in the Nix store");
-            return Err(self.failed(Class::Eval, msg));
-        };
+        let (object, rest) = spath::split(&self.options.store_dir, &path).unwrap_or((&path, b""));
         let dir = rest.strip_prefix(b"/").unwrap_or(rest).to_vec();
         self.call_flake(Root { store_path: object.to_vec(), input: Attrs::new(), dir, shown: "flake:get-flake".into() })
     }
@@ -250,7 +248,11 @@ impl Vm {
             Some(FileKind::Regular { .. }) => self.file_text(&lock_file)?,
             _ => lock::EMPTY.into(),
         };
-        let lock = self.read_lock(&text)?;
+        let lock = self.read_lock(&text, &lock_file).map_err(|_| self.trace_lock(&root))?;
+        if spath::split(&self.options.store_dir, &folder).is_none() {
+            let msg = Msg::new("path '").path(&folder).text("' is not in the Nix store");
+            return Err(self.failed(Class::Eval, msg));
+        }
         self.check_inputs(&lock, schema.inputs)?;
         let outputs = self.need_attr(flake, sym::OUTPUTS)?;
         let outputs = self.need_function(outputs)?;
@@ -272,6 +274,15 @@ impl Vm {
         let function = self.import(internal::CALL_FLAKE);
         let fetch = self.internal_builtin("fetchFinalTree");
         self.called(function, &[text, overrides, fetch])
+    }
+
+    #[cold]
+    fn trace_lock(&mut self, root: &Root) -> Failed {
+        let mut input = root.input.clone();
+        input.insert("dir".into(), Attr::Text(String::from_utf8_lossy(&root.dir).into_owned()));
+        let shown = to_text(input).unwrap_or_else(|_| root.shown.clone());
+        self.trace(format!("while updating the lock file of flake '{shown}'"), None);
+        Failed
     }
 
     /// `builtins.parseFlakeRef`

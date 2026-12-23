@@ -34,7 +34,7 @@ fn without_space_at_end(text: &[u8]) -> &[u8] {
 
 /// Without escape sequences, and with spaces for tabs. The columns count from the start of the text, not of the line, and a wide
 /// character counts as one column, which is not so for Nix.
-fn filtered(text: &[u8]) -> Vec<u8> {
+pub(crate) fn filtered(text: &[u8]) -> Vec<u8> {
     let (mut out, mut column, mut at) = (Vec::with_capacity(text.len() + 1), 0, 0);
     while let Some(&c) = text.get(at) {
         match c {

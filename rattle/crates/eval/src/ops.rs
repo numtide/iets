@@ -58,9 +58,9 @@ pub struct Peeled {
 
 /// The line that Nix adds to the error for a value that has no text.
 #[derive(Clone, Copy)]
-struct Line {
-    text: &'static str,
-    at: Place,
+pub(crate) struct Line {
+    pub text: &'static str,
+    pub at: Place,
 }
 
 /// What Nix says about an operand that is not a number.
@@ -210,7 +210,7 @@ impl Vm {
             return Ok(false);
         }
         let Some(kind) = self.get(v, sym::TYPE) else { return Ok(false) };
-        let kind = self.forced(kind)?;
+        let kind = self.forced(kind).inspect_err(|_| self.place_call(v, sym::TYPE))?;
         Ok(self.heap.is_string(kind) && self.text_of(kind) == b"derivation")
     }
 
@@ -466,9 +466,8 @@ impl Vm {
 
     #[cold]
     pub(crate) fn place_call_at(&mut self, at: Place) {
-        if let Place::Attribute(origin, name) = at
-            && let Some(at) = self.attr_place(origin, name)
-        {
+        if let Place::Attribute(origin, name) = at {
+            let at = self.attr_place(origin, name);
             self.error.set_step(Step::Attribute(at));
         }
     }
@@ -537,7 +536,7 @@ impl Vm {
         self.coerce_with(v, how, Line { text: what, at: Place::Unknown }, out, c)
     }
 
-    fn coerce_with(
+    pub(crate) fn coerce_with(
         &mut self,
         v: Word,
         how: Coerce,

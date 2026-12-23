@@ -52,6 +52,8 @@ pub struct BodySource {
     pub used: Vec<(u32, Byte)>,
     /// The inner ones come first.
     pub within: Vec<Within>,
+    /// The word offsets where each part of a selection starts and ends: a default, or a dynamic name with the `PUSH` before.
+    pub parts: Vec<(u32, u32)>,
     /// For a function: the start of `a: …` for each argument that this body takes.
     pub arguments: Vec<Byte>,
     /// The names of its set pattern, in the order of `Form::names`.
@@ -104,6 +106,7 @@ pub(crate) struct Trail {
     marks: Vec<(u32, Byte)>,
     used: Vec<(u32, Byte)>,
     within: Vec<Within>,
+    parts: Vec<(u32, u32)>,
 }
 
 impl Trail {
@@ -115,6 +118,7 @@ impl Trail {
             marks: Vec::new(),
             used: Vec::new(),
             within: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -128,6 +132,10 @@ impl Trail {
 
     pub fn within(&mut self, first: usize, end: usize, text: String, byte: Byte, names: Vec<DynamicName>) {
         self.within.push(Within { first: first as u32, end: end as u32, text, byte, names });
+    }
+
+    pub fn part(&mut self, first: usize, end: usize) {
+        self.parts.push((first as u32, end as u32));
     }
 
     /// Ends a body that starts at word `start`. `new` is its number in this compile.
@@ -146,7 +154,10 @@ impl Trail {
             (within.first, within.end) = (within.first - start, within.end - start);
             within.names.iter_mut().for_each(|name| name.offset -= start);
         }
-        self.found.bodies.push(BodySource { body, marks, used, within, arguments, formals });
+        let first = self.parts.iter().rposition(|part| part.0 < start).map_or(0, |last| last + 1);
+        let mut parts = self.parts.split_off(first);
+        parts.iter_mut().for_each(|part| *part = (part.0 - start, part.1 - start));
+        self.found.bodies.push(BodySource { body, marks, used, within, parts, arguments, formals });
     }
 
     pub fn name(&mut self, literal: LitId, name: Sym, byte: Byte) {

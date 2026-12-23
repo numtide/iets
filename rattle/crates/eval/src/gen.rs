@@ -1504,7 +1504,19 @@ impl Gen<'_> {
         if !has_default {
             self.end(tail)?;
         } else {
-            self.two_ways(tail, absent, |this| this.end(tail), |this| this.expr(default, tail))?;
+            self.two_ways(
+                tail,
+                absent,
+                |this| this.end(tail),
+                |this| {
+                    let first = this.words.len();
+                    this.expr(default, tail)?;
+                    if let Some(trail) = &mut this.trail {
+                        trail.part(first, this.words.len());
+                    }
+                    Ok(())
+                },
+            )?;
         }
         self.within_selection(first, names, &ends, node.at);
         Ok(())
@@ -1512,10 +1524,12 @@ impl Gen<'_> {
 
     /// Pushes the set in `acc`, then `acc` = the name for the next operation.
     fn dynamic_part(&mut self, name: u32) -> Result<()> {
+        let first = self.words.len();
         self.emit(op::PUSH, 0);
         self.expr(name & !DYNAMIC, false)?;
         let at = self.position(name & !DYNAMIC);
         if let Some(trail) = &mut self.trail {
+            trail.part(first, self.words.len());
             trail.used(self.words.len(), at);
         }
         Ok(())

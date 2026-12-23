@@ -97,6 +97,8 @@ pub enum Place {
     Binding(BodyId, Sym),
     /// The operation of the next `Step::At`: the one that failed, or that called the builtin that failed.
     Caller,
+    /// The same. Without a position, Nix leaves the whole line out.
+    PlacedCaller,
     /// The operation before that one. It gave the value in `acc`.
     Operand,
 }
@@ -138,8 +140,8 @@ pub enum Step {
     Argument(u32),
     /// The value that this builtin gave as its result failed.
     Result(u32),
-    /// The value of the attribute that is here made the call that failed.
-    Attribute(Pos),
+    /// The value of the attribute that is here made the call that failed. `None` if the attribute has no position.
+    Attribute(Option<Pos>),
     /// The function that takes this argument of the body made the call that failed. This is so if Nix forces a call that
     /// nobody waited for.
     Function(BodyId, u32),

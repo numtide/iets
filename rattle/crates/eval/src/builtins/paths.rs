@@ -8,7 +8,7 @@ use crate::error::{Class, Failed, Msg, Place};
 use crate::files::{base_name, parent, store_name};
 use crate::hash::{Algo, Digest};
 use crate::internal::{self, inner_path, path_in_tree, plain_path};
-use crate::ops::Coerce;
+use crate::ops::{Coerce, Line};
 use crate::parse::canonical_path;
 use crate::spath::{self, Method};
 use crate::sys::{self, FileKind};
@@ -34,22 +34,30 @@ builtins! {
 }
 
 impl Vm {
-    /// `coerceToPath` in N/eval.cc.
-    pub fn need_path(&mut self, cell: Word, why: &'static str) -> Result<(Vec<u8>, CtxId), Failed> {
-        let value = self.forced(cell)?;
-        self.peeled(value, Place::Unknown, &mut |vm, peeled| vm.path_of_value(peeled.value, why))
+    pub fn need_path(&mut self, cell: Word, text: &'static str) -> Result<(Vec<u8>, CtxId), Failed> {
+        self.need_path_at(cell, Line { text, at: Place::Unknown })
     }
 
-    fn path_of_value(&mut self, value: Word, why: &'static str) -> Result<(Vec<u8>, CtxId), Failed> {
+    /// `coerceToPath` in N/eval.cc.
+    fn need_path_at(&mut self, cell: Word, why: Line) -> Result<(Vec<u8>, CtxId), Failed> {
+        let Ok(value) = self.forced(cell) else {
+            self.place_call_at(why.at);
+            return Err(Failed);
+        };
+        self.peeled(value, why.at, &mut |vm, peeled| vm.path_of_value(peeled.value, why))
+    }
+
+    fn path_of_value(&mut self, value: Word, why: Line) -> Result<(Vec<u8>, CtxId), Failed> {
         if let Some(path) = self.heap.as_path(value) {
             return Ok((canonical_path(path), 0));
         }
         let (mut text, mut contexts) = (Vec::new(), Union::default());
-        self.coerce_for(value, Coerce::PLAIN, why, &mut text, &mut contexts)?;
+        self.coerce_with(value, Coerce::PLAIN, why, &mut text, &mut contexts)?;
         if text.first() != Some(&b'/') {
             let msg = Msg::new("string '").bytes(&text).text("' doesn't represent an absolute path");
             let failed = self.failed(Class::Eval, msg);
-            return self.explain(Err(failed), why);
+            self.trace_at(why.text, why.at);
+            return Err(failed);
         }
         Ok((canonical_path(&text), self.ctxs.union(&contexts)))
     }
@@ -220,8 +228,8 @@ fn path(vm: &mut Vm, a: Args) -> Answer {
 fn read_path_arg(vm: &mut Vm, name: Sym, cell: Word, at: Place, args: &mut PathArgs) -> Result<(), Failed> {
     match vm.syms.text(name) {
         b"path" => {
-            let why = "while evaluating the 'path' attribute passed to 'builtins.path'";
-            let (path, context) = vm.need_path(cell, why)?;
+            let text = "while evaluating the 'path' attribute passed to 'builtins.path'";
+            let (path, context) = vm.need_path_at(cell, Line { text, at })?;
             (args.path, args.context) = (Some(path), context);
         }
         b"name" => {

@@ -278,7 +278,7 @@ impl Vm {
             }
             if regs.count > arity {
                 let rest = regs.count - arity;
-                self.push_record(regs, record::MORE | rest << 8, 0, 0, args.add(arity as usize));
+                self.push_record(regs, record::MORE | rest << 8, regs.acc, 0, args.add(arity as usize));
             }
             Some(args)
         }
@@ -447,7 +447,7 @@ impl Vm {
         let (body, _) = self.heap.lambda(function).expect("a function");
         self.fail_type("a set", argument);
         self.trace_at("while evaluating the value passed for the lambda argument", Place::Function(body));
-        self.trace_at(CALL_SITE, Place::Caller);
+        self.trace_at(CALL_SITE, Place::PlacedCaller);
     }
 
     #[cold]
@@ -529,7 +529,8 @@ impl Vm {
                         self.error.add(Step::Argument(top.kind >> 8));
                         self.add_caller(top.pc);
                     }
-                    record::PATTERN => self.trace_at(CALL_SITE, Place::Caller),
+                    record::MORE if top.pc != 0 => self.add_builtin_result(top.pc - FIRST_BUILTIN),
+                    record::PATTERN => self.trace_at(CALL_SITE, Place::PlacedCaller),
                     record::TRY if self.error.current.class.is_caught() => {
                         regs.acc = self.try_result(false, FALSE);
                         self.return_next(regs);
@@ -541,7 +542,7 @@ impl Vm {
                     }
                     record::FUNCTOR => {
                         let at = self.attr_place(self.origin_of(top.pc), sym::FUNCTOR);
-                        self.error.add(at.map_or(Step::Native, Step::Attribute));
+                        self.error.add(Step::Attribute(at));
                         self.trace_at(CALLING_FUNCTOR, Place::Caller);
                     }
                     _ => {}
@@ -609,7 +610,7 @@ impl Vm {
             let last = unsafe { &mut *cs.sub(1) };
             if last.kind == record::RETURN {
                 // The call does not start, so its record must give no line.
-                last.kind = record::MORE;
+                (last.kind, last.pc) = (record::MORE, 0);
             }
             return false;
         }

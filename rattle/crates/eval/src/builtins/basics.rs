@@ -45,14 +45,14 @@ fn break_(vm: &mut Vm, a: Args) -> Answer {
 
 fn abort(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the error message passed to builtins.abort";
-    let text = vm.text_for(vm.arg(a, 0), Coerce::PLAIN, why)?;
+    let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
     let msg = Msg::new("evaluation aborted with the following error message: '").bytes(vm.text_of(text)).text("'");
     Err(vm.failed(Class::Abort, msg))
 }
 
 fn throw(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the error message passed to builtin.throw";
-    let text = vm.text_for(vm.arg(a, 0), Coerce::PLAIN, why)?;
+    let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
     Err(vm.failed(Class::Throw, vm.text_of(text).to_vec()))
 }
 

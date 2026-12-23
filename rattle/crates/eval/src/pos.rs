@@ -71,6 +71,12 @@ impl Vm {
         Some(source.used[at].1).filter(|&byte| byte != NONE).map(|byte| Pos { file, byte })
     }
 
+    /// Whether an operation is in the part of a selection that starts at the address `part`. See `BodySource::parts`.
+    pub(crate) fn is_in_part(&mut self, part: u32, pc: u32) -> bool {
+        let Some((_, source, offset)) = self.source_at(pc) else { return false };
+        source.parts.iter().any(|&(first, end)| (first..end).contains(&offset) && pc - 4 * (offset - first) == part)
+    }
+
     /// The address of the code of the expression that a selection starts with. This code ends before the address `end`.
     pub(crate) fn start_of_selection(&mut self, end: u32) -> Option<u32> {
         let (_, source, offset) = self.source_at(end)?;

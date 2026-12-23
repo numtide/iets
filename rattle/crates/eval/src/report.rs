@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::builtins::BUILTINS;
-use crate::builtins::messages::log;
+use crate::builtins::messages::{filtered, log};
 use crate::details::operation_before;
 use crate::error::{CALL_SITE, Msg, Place, Step, Trace, argument_text, calling_builtin};
 use crate::internal;
@@ -171,8 +171,8 @@ fn find_definition(vm: &mut Vm, index: u32, path: &[u8]) -> Option<Definition> {
 struct Lines {
     full: bool,
     lines: Vec<Line>,
-    /// The lines whose place is the next operation.
-    waiting: Vec<usize>,
+    /// The lines whose place is the next operation, and whether a line vanishes if this has no position.
+    waiting: Vec<(usize, bool)>,
     /// The lines whose place is the dynamic name that the operation takes.
     named: Vec<usize>,
     /// From `Step::Defined`, for the next operation: of the inner selections first.
@@ -184,7 +184,7 @@ struct Lines {
 impl Lines {
     fn add(&mut self, vm: &mut Vm, text: &[u8], at: Place) {
         let position = match at {
-            Place::Unknown | Place::Caller | Place::Operand => None,
+            Place::Unknown | Place::Caller | Place::PlacedCaller | Place::Operand => None,
             Place::Source(position) => Some(position),
             Place::Code(pc) => vm.code_pos(pc),
             Place::Used(pc) => vm.used_pos(pc),
@@ -194,7 +194,8 @@ impl Lines {
             Place::Binding(body, name) => vm.binding_pos(body, name),
         };
         match at {
-            Place::Caller => self.waiting.push(self.lines.len()),
+            Place::Caller => self.waiting.push((self.lines.len(), false)),
+            Place::PlacedCaller => self.waiting.push((self.lines.len(), true)),
             Place::Operand => self.named.push(self.lines.len()),
             _ => {}
         }
@@ -229,7 +230,7 @@ impl Lines {
                 let name = BUILTINS[builtin as usize].name;
                 self.add(vm, calling_builtin(name).as_bytes(), Place::Caller);
             }
-            Step::Attribute(at) => self.place_waiting(Some(at)),
+            Step::Attribute(at) => self.place_waiting(at),
             Step::Function(body, i) => {
                 let at = vm.argument_pos(body, i);
                 self.place_waiting(at);
@@ -248,9 +249,9 @@ impl Lines {
     }
 
     fn place_waiting(&mut self, at: Option<Pos>) {
-        for line in self.waiting.drain(..) {
+        for (line, needs_place) in self.waiting.drain(..) {
             self.lines[line].at = at;
-            if at.is_none() && self.lines[line].text == CALL_SITE.as_bytes() {
+            if at.is_none() && needs_place {
                 self.lines[line].text.clear();
             }
         }
@@ -303,7 +304,7 @@ impl Lines {
         if self.full && vm.code.body(body).arity != 0 {
             let text = [b"while calling ", &vm.function_text(body)[..]].concat();
             self.add(vm, &text, Place::Function(body));
-            self.add(vm, CALL_SITE.as_bytes(), Place::Caller);
+            self.add(vm, CALL_SITE.as_bytes(), Place::PlacedCaller);
         }
     }
 }
@@ -341,8 +342,12 @@ fn source_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// The names have a color, as in Nix. So spaces at the end of a name are not at the end of a line, until `log` removes the
+/// color.
 fn write_similar(names: &[Vec<u8>], out: &mut Vec<u8>) {
-    let Some((last, others)) = names.split_last() else { return };
+    let shown: Vec<Vec<u8>> =
+        names.iter().map(|name| [b"\x1b[35;1m", &filtered(name)[..], b"\x1b[0m"].concat()).collect();
+    let Some((last, others)) = shown.split_last() else { return };
     out.extend_from_slice(b"Did you mean ");
     if !others.is_empty() {
         out.extend_from_slice(b"one of ");
@@ -374,7 +379,7 @@ mod tests {
         vm.forced(value).and_then(|value| vm.deep(value)).expect_err("an error");
         let mut out = Vec::new();
         vm.report(&mut out, full);
-        String::from_utf8(out).expect("a text")
+        String::from_utf8(filtered(&out)).expect("a text")
     }
 
     /// The lines without those that `gen.rs` gives: the positions, and what the code around an operation is. Lines that differ

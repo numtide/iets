@@ -3,7 +3,7 @@
 //! The code of `a.b.c` does not keep the sets that it goes through. So this module goes through them again, from the local
 //! where the selection starts. It works while the frame of the operation is there, so `Vm::unwind` calls it.
 
-use crate::builtins::{BUILTINS, Builtin, Last};
+use crate::builtins::{BUILTINS, Last};
 use crate::code::{Arg, Code, OPERATIONS, Operation, desc, op};
 use crate::error::{Msg, Place, Step, Trace};
 use crate::slow::ActiveFrame;
@@ -249,7 +249,7 @@ impl Vm {
             // The operation can be in the expression of a dynamic name. Its set is a selection, too.
             let is_let = |&pc: &u32| matches!(kind(&self.code, pc), op::ENTER | op::SETS);
             let Some(push) = rest[..selection.before].iter().rposition(|pc| !is_let(pc)) else { break };
-            if kind(&self.code, rest[push]) != op::PUSH {
+            if kind(&self.code, rest[push]) != op::PUSH || !self.is_in_part(rest[push], last) {
                 break;
             }
             (rest, waiting) = (&rest[..push], Waiting::Not);
@@ -264,11 +264,11 @@ impl Vm {
         let Some((&failed, before)) = operations.split_last() else { return };
         let mut seen = None;
         for i in (0..before.len()).rev() {
-            let default = default_of(&self.code, before[i]).filter(|&default| default <= failed);
-            if default.is_none() || default == seen {
+            let Some(default) = default_of(&self.code, before[i]) else { continue };
+            if seen == Some(default) || !self.is_in_part(default, failed) {
                 continue;
             }
-            seen = default;
+            seen = Some(default);
             if let Some(selection) = self.selection(&before[..=i]) {
                 self.add_definition(&selection, site, Waiting::Not);
             }
@@ -286,25 +286,25 @@ impl Vm {
     ///
     /// A function can give the builtin that gets the other arguments. Only a new call can tell which one.
     pub(crate) fn add_result(&mut self, function: Word, args: &[Word]) {
-        let (builtin, held) = self.innermost(function);
-        if let Some((body, _)) = self.heap.lambda(builtin) {
-            let missing = self.code.body(body).arity as u32 - held;
-            if let Some((first, others)) = args.split_at_checked(missing as usize).filter(|args| !args.1.is_empty())
-                && let Some(function) = self.quietly(|vm| vm.call_again(function, first))
-            {
+        let (inner, held) = self.innermost(function);
+        let arity = match self.heap.lambda(inner) {
+            Some((body, _)) => self.code.body(body).arity as u32,
+            None if is_builtin(inner) => BUILTINS[(inner - FIRST_BUILTIN) as usize].arity as u32,
+            None => return,
+        };
+        let Some((first, others)) = args.split_at_checked((arity - held) as usize) else { return };
+        if !others.is_empty() {
+            if let Some(function) = self.quietly(|vm| vm.call_again(function, first)) {
                 self.add_result(function, others);
             }
-            return;
+        } else if is_builtin(inner) {
+            self.add_builtin_result(inner - FIRST_BUILTIN);
         }
-        if !is_builtin(builtin) {
-            return;
-        }
-        let number = builtin - FIRST_BUILTIN;
-        let Builtin { arity, last, .. } = BUILTINS[number as usize];
-        if arity as usize == held as usize + args.len()
-            && matches!(last, Last::Cell | Last::Value)
-            && !self.error.is_about_builtin(number)
-        {
+    }
+
+    pub(crate) fn add_builtin_result(&mut self, number: u32) {
+        let gives_cell = matches!(BUILTINS[number as usize].last, Last::Cell | Last::Value);
+        if gives_cell && !self.error.is_about_builtin(number) {
             self.error.add(Step::Result(number));
         }
     }

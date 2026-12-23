@@ -284,8 +284,7 @@ impl Vm {
 
     /// `builtins.flakeRefToString`
     pub(crate) fn flake_ref_to_string(&mut self, cell: Word) -> Answer {
-        let set = self.need_set(cell);
-        let set = self.explain(set, "while evaluating the argument passed to builtins.flakeRefToString")?;
+        let set = self.set_for(cell, "while evaluating the argument passed to builtins.flakeRefToString")?;
         let attrs = match self.attrs_of(set, false)? {
             Ok(attrs) => attrs,
             Err(name) => return Err(self.bad_flake_ref_attribute(set, &name)),

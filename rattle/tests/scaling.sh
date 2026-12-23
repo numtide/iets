@@ -4,8 +4,9 @@
 # scaling.sh commits             the commits of the history
 #
 # Each round runs all programs with all numbers of threads, one after the other, and each second round has the reverse order. No
-# cache is used. All runs of a workload must give one result. The programs:
-#   rattle    BIN with N threads. MORE='NAME=BIN2;..' adds other builds
+# cache is used. All runs of a workload must give one result. The first run of each program is not counted, because it can wait
+# for the disk. The programs:
+#   rattle    BIN with N threads. MORE='NAME=BIN2;..' adds other builds, and a NAME that starts with iets is a build of iets
 #   copies    BIN with one thread and N copies of the process, only for `systems`, and only if BIN can make copies
 #   iets      iets with --workers N
 # The workloads: nixpkgs-hello nixos-minimal nixos-server nixos-plasma systems (16 NixOS hosts in one set) nixpkgs (all of it).
@@ -18,21 +19,26 @@
 #   so many seconds.
 # PLACE=free: the system places the threads, as for users. PLACE=packed: N threads get N processors, first one of each core that
 #   shares the first L3 cache, then those of the next L3 cache, then the second hardware threads.
+# CPUS=8-15: only these processors, in both placements. CPUS=0-7,16-23 PLACE=packed CURVE='8 16' shows what the second hardware
+#   threads of one L3 cache give.
 # ONLY='rattle;copies': only these programs. RAW=FILE keeps a line for each run, and ADD=yes goes on with the lines of an earlier
-#   call for the same BIN. The columns:
-#   workload program threads round instructions cycles ms cpu-ms rss-KiB all-KiB foreign-% hash user-ms sys-ms tasks
+#   call with the same programs and the same placement. ROUNDS=0 then only makes the tables again. The columns:
+#   workload program threads round instructions cycles ms cpu-ms rss-KiB all-KiB foreign-% hash user-ms sys-ms tasks starts
 #
-# Before the first run, each program evaluates a set of equal items, and the threads that run at the same time are counted. More
-# than N, or one instead of several, is an error. Fewer are a choice of the program: "ran" shows them.
+# Before the first run, each program evaluates equal items, as a set of many results and as one result, and the threads that run
+# at the same time are counted. More than N, or one instead of several, is an error. Fewer are a choice of the program: "ran"
+# shows them.
 #
-# RECORD=yes adds the numbers to scaling.csv, and replaces those of the same commit, machine, workload and placement.
-# COMMIT=NAME is the commit of BIN. Default: the one of this folder, if BIN comes from it.
+# RECORD=yes adds the numbers of BIN and of iets to scaling.csv, and replaces those of the same commit, machine, workload and
+# placement. Rows with less than two undisturbed runs are left out. COMMIT=NAME is the commit of BIN. Default: the one of this
+# folder, if BIN comes from it.
 #
 # The columns: "effic." is speedup / threads. "busy" is CPU time / time, so how many threads worked on average. "tasks" is the
 # largest number of threads that existed, with those that wait. RSS is the largest process, "all" all processes. "runs" is the
-# number of undisturbed runs, and only they count for the times: others used at most FOREIGN=25 % of the processors, and the run
-# needed at most 1.25 times the cycles of the best such run of the row, because others can also slow down the memory. "!" means
-# less than two undisturbed runs. The last lines leave these rows out.
+# number of undisturbed runs, and only they count for the times: others used at most FOREIGN=25 % of the machine and of the cores
+# of this run, and the run needed at most 1.25 times the cycles of the best such run of the row, because others can also slow
+# down the memory. "!" means less than two undisturbed runs. The last lines leave these rows out. Each 10 % of foreign load make
+# a run about 8 % slower, with any number of threads. So compare rows with nearly equal foreign load, or use FOREIGN=10.
 # "Not parallel" is the part s of Amdahl's law, time(n) = time(1) * (s + (1 - s) / n), with the least squares up to 8 threads.
 # It contains what the threads cost, too.
 set -u
@@ -79,7 +85,7 @@ curve='
     numbers[i + 1] = n
   }
   # One copy of the process is the same as one thread.
-  function start_of(key) {sub(/copies$/, "rattle", key); return key}'
+  function start_of(key) {if (key ~ /(^|,)copies$/) sub(/copies$/, "rattle", key); return key}'
 
 if [ "${1:-}" = commits ]; then
   awk -F, 'NR > 1 {key = $1 "  " $2 "  " $3; if (!(key in seen)) order[++n] = key; if (!seen[key, $4]++) seen[key] = seen[key] " " $4}
@@ -88,6 +94,7 @@ if [ "${1:-}" = commits ]; then
 fi
 
 if [ "${1:-}" = compare ]; then
+  [ $# = 3 ] || { echo "compare needs two commits of the history" >&2; exit 2; }
   for commit in "$2" "$3"; do
     grep -q "^$commit," "$history" || { echo "the history has no commit $commit. It has:"; "$0" commits; exit 2; }
   done
@@ -130,12 +137,16 @@ if [ "${1:-}" = compare ]; then
   exit
 fi
 
+wrong() { echo "$*" >&2; exit 2; }
+[ $# != 0 ] || wrong "scaling.sh needs a program. The head of the file tells how to use it"
 bin=$(full_path "$1"); shift
 iets=$(full_path "$BASELINE")
+is_part=${CPUS:+yes}
 clean_env
 . "$tests/measure.sh"
 PLACE=${PLACE:-free} all_cpus=$CPUS
-case $PLACE in free | packed) ;; *) echo "PLACE is free or packed" >&2; exit 2 ;; esac
+WHOLE=yes
+case $PLACE in free | packed) ;; *) wrong "PLACE is free or packed" ;; esac
 if [ "${QUICK:-}" = yes ]; then
   [ $# != 0 ] || set -- nixos-server nixos-plasma
   CURVE=${CURVE:-1 2 4 8 16} ROUNDS=${ROUNDS:-4} PATIENCE=${PATIENCE:-15}
@@ -143,34 +154,63 @@ else
   [ $# != 0 ] || set -- nixpkgs-hello nixos-minimal nixos-server nixos-plasma systems nixpkgs
   CURVE=${CURVE:-1 2 3 4 6 8 12 16 24 32}
 fi
+for name; do
+  case $name in nixpkgs | systems | cross) ;; *) [ -e "$workloads/$name.nix" ] || wrong "there is no workload $name" ;; esac
+done
+for n in $CURVE; do [[ $n =~ ^[1-9][0-9]?$ ]] || wrong "CURVE has numbers from 1 to 99, and not $n"; done
 raw=${RAW:-$work/raw}
 [ "${ADD:-}" = yes ] || : >"$raw"
 machine=$(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo | head -1 | tr -d ,)
 if [ "${RECORD:-}" = yes ] && [ -z "${COMMIT:-}" ]; then
-  # A build of another folder with the name of this commit would make the history wrong.
-  case $bin in "$(dirname "$tests")"/*) ;; *) echo "RECORD needs COMMIT, the commit of $bin" >&2; exit 2 ;; esac
+  # Another build with the name of this commit would make the history wrong.
+  crates=$(dirname "$tests")/crates
+  case $bin in "$(dirname "$tests")"/*) ;; *) wrong "RECORD needs COMMIT, the commit of $bin" ;; esac
+  [ -z "$(find "$crates" -newer "$bin" -print -quit)" ] || wrong "$bin is older than the sources"
   COMMIT=$(git -C "$tests" rev-parse --short=8 HEAD)
-  [ -z "$(git -C "$tests" status --porcelain -- "$(dirname "$tests")/crates")" ] || COMMIT+=+
+  [ -z "$(git -C "$tests" status --porcelain -- "$crates")" ] || COMMIT+=+
 fi
+[ "${RECORD:-}" != yes ] || [[ $COMMIT =~ ^[0-9a-f]{7,40}[+]?$ ]] || wrong "$COMMIT is not the name of a commit"
+[ "${RECORD:-}" != yes ] || [ -z "$is_part" ] || wrong "the history has only rows that could use all processors"
 
 programs=("rattle=$bin")
 IFS=';' read -ra more <<<"${MORE:-}"
 [ "${#more[@]}" = 0 ] || programs+=("${more[@]}")
 programs+=("iets=$iets" "copies=$bin")
+names=" $(printf '%s ' "${programs[@]%%=*}")"
+[ "$(tr ' ' '\n' <<<"$names" | sort | uniq -d | grep .)" = "" ] || wrong "two programs have one name:$names"
+IFS=';' read -ra only <<<"${ONLY:-}"
+for name in "${only[@]}"; do [[ $names = *" $name "* ]] || wrong "ONLY has $name, but the programs are:$names"; done
 is_wanted() { [ -z "${ONLY:-}" ] || [[ ";$ONLY;" = *";$1;"* ]]; }
 
+# What the lines of the raw file belong to. ADD=yes with another build or placement would mix them.
+identity() {
+  local program
+  echo "# placement $PLACE,$all_cpus"
+  echo "# nixpkgs $(basename "$NIXPKGS")"
+  for program in "${programs[@]}"; do echo "# ${program%%=*} $(sha256sum <"${program#*=}" | cut -c1-12)"; done
+}
+identity >"$work/identity"
+awk 'NR == FNR {new[$2] = $3; next} /^#/ && $2 in new && new[$2] != $3 {print "RAW is from another " $2; bad = 1} END {exit bad}' \
+  "$work/identity" "$raw" >&2 || exit 2
+[ ! -s "$raw" ] || grep -q '^# placement' "$raw" || wrong "RAW does not say which programs it is from"
+grep -vxFf "$raw" "$work/identity" >"$work/new-lines"
+cat "$work/new-lines" >>"$raw"
+
 # The processors, in the order in which PLACE=packed takes them.
-packed=$(lscpu -p=CPU,CORE,CACHE | awk -F'[,:]' '/^[0-9]/ {print second[$2]++, $NF, $1}' | sort -n -k1,1 -k2,2 -k3,3 | cut -d' ' -f3)
+packed=$(for range in ${CPUS//,/ }; do seq "${range%-*}" "${range#*-}"; done |
+  awk 'NR == FNR {want[$1]; next} $1 in want {print second[$2]++, $3, $1}' - "$work/topology" |
+  sort -n -k1,1 -k2,2 -k3,3 | cut -d' ' -f3)
 place() { CPUS=$all_cpus; [ "$PLACE" = free ] || CPUS=$(head -"$1" <<<"$packed" | paste -sd,); }
 
 # command_of PROGRAM N FILE    sets `words`
 command_of() {
   # shellcheck disable=SC2046 # the settings are words
   case $1 in
-    iets=*) words=("${1#*=}" eval --impure --json --no-cache --workers "$2" "$3"); return ;;
+    iets*) words=("${1#*=}" eval --impure --json --no-cache --workers "$2" "$3"); return ;;
     copies=*) words=(env $(threads_setting 1) NIXEVAL_COPIES="$2") ;;
     *) words=(env $(threads_setting "$2") NIXEVAL_COPIES=0) ;;
   esac
+  words+=(NIXEVAL_STARTS="$work/starts" NIXEVAL_COUNTS="$work/events")
   words+=("${1#*=}" --eval --readonly-mode --strict --json --check helpers "$3")
 }
 
@@ -196,9 +236,12 @@ sample() {
   wait "$pid" && echo "$result"
 }
 
-# count_threads PROGRAM N    sets `count` and `words`. Fewer than 100 items start no helper.
+# count_threads PROGRAM N FORM    sets `count` and `words`. FORM is `many` or `one`: a program can have more threads for a set of
+# many results than for one result. Fewer than 100 items start no helper.
 count_threads() {
-  echo "import $tests/nixpkgs/equal-items.nix { count = $((128 * $2)); }" >"$work/items.nix"
+  local items="import $tests/nixpkgs/equal-items.nix { count = $((128 * $2)); }"
+  [ "$3" = many ] || items="{ result = $items; }"
+  echo "$items" >"$work/items.nix"
   place "$2"
   command_of "$1" "$2" "$work/items.nix"
   count=$(XDG_CACHE_HOME=/var/empty systemd-run --user --scope -q --expand-environment=no \
@@ -208,20 +251,25 @@ count_threads() {
 # prove_threads PROGRAM    writes lines "PROGRAM N COUNT" to $work/ran. Without 1 and 2, a setting that does nothing could look
 # good, because the default of the program could be one of the other numbers.
 prove_threads() {
-  local name=${1%%=*} n text=
+  local name=${1%%=*} n form least text=
   for n in $(printf '%s\n' 1 2 $CURVE | sort -nu); do
     [ "$name$n" != copies1 ] || continue
-    for _ in 1 2 3; do
-      count_threads "$1" "$n"
-      [ "$count" != "$n" ] || break
+    least=$n
+    for form in many one; do
+      [ "$name $form" != "copies one" ] || continue
+      for _ in 1 2 3; do
+        count_threads "$1" "$n" "$form"
+        [ "$count" != "$n" ] || break
+      done
+      if [ "$name $n ${count:-0}" = "copies 2 1" ]; then echo "$name: the program makes none"; return 1; fi
+      if [ -z "$count" ] || [ "$count" -gt "$n" ] || { [ "$n" -gt 1 ] && [ "$count" -lt 2 ]; }; then
+        echo "$name: ${count:-no} threads ran instead of $n for $form of the results. The command: ${words[*]}" >&2
+        exit 1
+      fi
+      [ "$count" -ge "$least" ] || least=$count
     done
-    if [ "$name $n ${count:-0}" = "copies 2 1" ]; then echo "$name: the program makes none"; return 1; fi
-    if [ -z "$count" ] || [ "$count" -gt "$n" ] || { [ "$n" -gt 1 ] && [ "$count" -lt 2 ]; }; then
-      echo "$name: ${count:-no} threads ran instead of $n. The command: ${words[*]}" >&2
-      exit 1
-    fi
-    echo "$name $n $count" >>"$work/ran"
-    text+=" $n"; [ "$count" = "$n" ] || text+=">$count"
+    echo "$name $n $least" >>"$work/ran"
+    text+=" $n"; [ "$least" = "$n" ] || text+=">$least"
   done
   echo "$name: ${1#*=}. Threads that ran at the same time:$text"
 }
@@ -239,18 +287,32 @@ still_noisy() {
 
 # wait_if_noisy    after a run. Uses up `patience`.
 wait_if_noisy() {
-  local before foreign start=$SECONDS
-  read -r _ _ _ _ _ _ foreign _ <<<"$numbers"
-  while [ "${foreign%.*}" -ge "$FOREIGN" ] && [ $((SECONDS - start)) -lt "$patience" ]; do
+  local before other start=$SECONDS
+  read -r _ _ _ _ _ _ other _ <<<"$numbers"
+  while [ "${other%.*}" -ge "$FOREIGN" ] && [ $((SECONDS - start)) -lt "$patience" ]; do
     before=$(busy)
     sleep 1
-    foreign=$((($(busy) - before) / $(taskset -c "$CPUS" nproc)))
+    other=$(foreign "$before" "$(busy)" 100 0)
   done
   patience=$((patience - SECONDS + start))
 }
 
+# run_once WORKLOAD PROGRAM N    sets `numbers`. The last one is how often the evaluation started again, if the program tells it.
+run_once() {
+  local words
+  place "$3"
+  command_of "$2" "$3" "$work/$1.nix"
+  : >"$work/starts"; : >"$work/events"
+  if ! XDG_CACHE_HOME=/var/empty measured "${words[@]}"; then
+    echo "${2%%=*} with $3 threads fails: $1" >&2
+    tail -5 "$work/err" >&2
+    exit 1
+  fi
+  numbers+=" $(cat "$work/starts" "$work/events" "$work/err" | grep -cE '^(again|new start)')"
+}
+
 measure() {
-  local workload=$1 rounds most round words program n runs=() patience=${PATIENCE:-300}
+  local workload=$1 rounds most round program n runs=() patience=${PATIENCE:-300}
   case $workload in nixpkgs | systems | cross) rounds=${ROUNDS:-3} ;; *) rounds=${ROUNDS:-10} ;; esac
   most=$((2 * rounds)); [ "${QUICK:-}" != yes ] || most=$rounds
   prepare "$workload" 1
@@ -261,19 +323,16 @@ measure() {
     done
   done
   : >"$work/load"
+  wait_for_turn 2>/dev/null
+  [ "$most" = 0 ] || for program in "${proved[@]}"; do run_once "$workload" "$program" 8; done
+  end_turn
   for ((round = 1; round <= most; round++)); do
     [ "$round" -le "$rounds" ] || mapfile -t runs < <(still_noisy "$workload")
     [ "${#runs[@]}" != 0 ] || break
     # Other benchmarks can run between two rounds.
     wait_for_turn 2>/dev/null
     while read -r n program <&7; do
-      place "$n"
-      command_of "$program" "$n" "$work/$workload.nix"
-      if ! XDG_CACHE_HOME=/var/empty measured "${words[@]}"; then
-        echo "${program%%=*} with $n threads fails: $workload" >&2
-        tail -5 "$work/err" >&2
-        exit 1
-      fi
+      run_once "$workload" "$program" "$n"
       echo "$workload ${program%%=*} $n $round $numbers" >>"$raw"
       wait_if_noisy
     done 7< <(if [ $((round % 2)) = 1 ]; then printf '%s\n' "${runs[@]}"; else printf '%s\n' "${runs[@]}" | tac; fi)
@@ -281,7 +340,7 @@ measure() {
     cut -d' ' -f1 /proc/loadavg >>"$work/load"
   done
   echo
-  echo "$workload: $((round - 1)) rounds, placement $PLACE, load $(sort -g "$work/load" | head -1) to $(sort -g "$work/load" | tail -1)"
+  echo "$workload: $((round - 1)) rounds in this call, placement $PLACE, load $(sort -g "$work/load" | sed -n '1p; $p' | paste -sd- | sed 's/-/ to /')"
   rows "$workload" >"$work/rows"
   if ! awk -v w="$workload" '$1 == w {seen[$12] = seen[$12] " " $2 "/" $3} END {for (h in seen) n++; if (n > 1) for (h in seen) print h seen[h]; exit n > 1}' "$raw"; then
     echo "THE RESULTS DIFFER"
@@ -290,7 +349,11 @@ measure() {
     return
   fi
   table <"$work/rows"
-  # An evaluation that starts again gives the right result, so only the instructions show it.
+  # An evaluation that starts again gives the right result, so only this number or the instructions show it.
+  awk -v w="$workload" '
+    $1 != w {next}
+    {row = $2 " with " $3 " threads"; if (!(row in runs)) order[++n] = row; runs[row]++; if ($16) again[row]++}
+    END {for (i = 1; i <= n; i++) if (again[order[i]]) print order[i] ": " again[order[i]] " of " runs[order[i]] " runs started again"}' "$raw"
   awk -F, '
     $5 == name && before > 1.2 * $15 {
       printf "%s: %d threads need %.2f times the instructions of %d. Does the evaluation start again?\n", name, threads, before / $15, $7
@@ -371,6 +434,12 @@ table() {
 
 record() {
   [ -s "$history" ] || echo "$header" >"$history"
+  awk -F, -v out="$work/good-rows" '
+    BEGIN {printf "" >out}
+    $5 !~ /^(rattle|iets|copies)$/ {next}
+    $20 < 2 {print $5 " with " $7 " threads is not added: less than two undisturbed runs"; next}
+    {print >out}' "$work/rows"
+  mv "$work/good-rows" "$work/rows"
   awk -F, 'NR == FNR {new[$1, $3, $4, $5, $6, $7]; next} !(($1, $3, $4, $5, $6, $7) in new)' "$work/rows" "$history" >"$work/history"
   cat "$work/history" "$work/rows" >"$history"
   echo "added to $history as $COMMIT"

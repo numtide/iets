@@ -5,6 +5,7 @@ NIXPKGS=$(nixpkgs_path)
 export NIXPKGS NIX_PATH=nixpkgs=$NIXPKGS NIX_REMOTE=dummy://
 CPUS=${CPUS:-0-$(($(nproc --all) - 1))} FOREIGN=${FOREIGN:-25}
 work=$(scratch)
+lscpu -p=CPU,CORE,CACHE | awk -F'[,:]' '/^[0-9]/ {print $1, $2, $NF}' >"$work/topology"
 
 # One benchmark at a time on this machine.
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/nixeval-bench.lock"
@@ -39,12 +40,26 @@ prepare() {
   esac >"$work/$1.nix"
 }
 
-# Clock ticks that all programs used on CPUS.
+# The clock ticks that all programs used on the cores of CPUS, and the number of the hardware threads of these cores. Then the
+# same for the whole machine. A program on the second hardware thread of a core slows down the first one by a third.
 busy() {
   awk -v cpus="$CPUS" '
-    BEGIN {n = split(cpus, part, ","); for (i = 1; i <= n; i++) {m = split(part[i], c, "-"); for (k = c[1]; k <= c[m]; k++) want["cpu" k] = 1}}
-    $1 in want {sum += $2 + $3 + $4 + $7 + $8}
-    END {print sum}' /proc/stat
+    BEGIN {n = split(cpus, part, ","); for (i = 1; i <= n; i++) {m = split(part[i], c, "-"); for (k = c[1]; k <= c[m]; k++) want[k]}}
+    NR == FNR {core["cpu" $1] = $2; if ($1 in want) used[$2]; next}
+    $1 in core {ticks = $2 + $3 + $4 + $7 + $8; all += ticks; machine++; if (core[$1] in used) {own += ticks; threads++}}
+    END {print own, threads, all, machine}' "$work/topology" /proc/stat
+}
+
+# foreign BEFORE AFTER CENTISECONDS CPU-MS    from two results of `busy`: how much of the cores of CPUS other programs used, in %.
+# WHOLE=yes: or of the whole machine, if that is more.
+foreign() {
+  awk -v real="$3" -v cpu="$4" -v whole="${WHOLE:-}" '
+    NR == 1 {own = $1; all = $3; next}
+    {
+      other = 100 * ($1 - own - cpu / 10) / (real * $2)
+      if (whole == "yes") {machine = 100 * ($3 - all - cpu / 10) / (real * $4); if (machine > other) other = machine}
+      printf "%.1f\n", other < 0 ? 0 : other
+    }' <<<"$1"$'\n'"$2"
 }
 
 # Without the memory and the processes of the tools around a program.
@@ -55,7 +70,7 @@ measure_tools() { measured true && idle_peak=$(cat "$work/peak") idle_tasks=$(($
 #   instructions cycles ms cpu-ms rss-KiB all-KiB foreign-% hash user-ms sys-ms tasks
 # rss is the largest process, all is the memory of all processes, and tasks is the largest number of threads of all processes.
 measured() {
-  local before ticks start end code
+  local before after start end code cpu
   rm -f "$work/tasks"
   # The manager of the user can refuse a scope while the system changes its configuration.
   for _ in 1 2 3; do
@@ -71,12 +86,13 @@ measured() {
       cat "$group/pids.peak" >"$work/tasks"
       exit $code' - "$work" "$perf" "$(type -P time)" "$@"
     code=$?
-    ticks=$(($(busy) - before)) end=$EPOCHREALTIME
+    after=$(busy) end=$EPOCHREALTIME
     [ ! -e "$work/tasks" ] || break
     sleep 1
   done
   [ $code = 0 ] || return $code
-  numbers=$(awk -v ticks="$ticks" -v real=$(((${end/./} - ${start/./}) / 10000)) -v cpus="$(taskset -c "$CPUS" nproc)" \
+  cpu=$(awk '/seconds (user|sys)/ {sum += 1000 * $1} END {print sum}' "$work/counts")
+  numbers=$(awk -v other="$(foreign "$before" "$after" $(((${end/./} - ${start/./}) / 10000)) "$cpu")" -v cpu="$cpu" \
     -v rss="$(tail -1 "$work/rss")" -v peak="$(($(cat "$work/peak") - idle_peak))" -v hash="$(sha256sum <"$work/out" | cut -c1-12)" \
     -v tasks="$(($(cat "$work/tasks") - idle_tasks))" '
     {gsub(",", "")}
@@ -86,9 +102,6 @@ measured() {
     /seconds user/ {user = 1000 * $1}
     /seconds sys/ {sys = 1000 * $1}
     END {
-      cpu = user + sys
-      other = 100 * (ticks - cpu / 10) / (real * cpus)
-      if (other < 0) other = 0
       printf "%.0f %.0f %.2f %.1f %d %d %.1f %s %.1f %.1f %d\n", ins, cyc, wall, cpu, rss, peak / 1024, other, hash, user, sys, tasks
     }' "$work/counts")
 }

@@ -12,7 +12,7 @@
 # package in 54 package sets), systems (16 NixOS hosts). Default: start nixpkgs-hello nixos-server nixpkgs.
 #
 # ROUNDS=10, but 3 for nixpkgs, cross and systems. CPUS=0-31: the processors. ONLY='rattle 1;iets 1': only these programs.
-# Other programs disturb the time and the cycles. So these two come only from runs in which others used at most FOREIGN=25 % of
+# Other programs disturb the time and the cycles. So these two come only from runs in which others used at most FOREIGN=25 % of the cores of
 # CPUS, if there are such runs. For a claim about cycles, use one processor: CPUS=2 FOREIGN=5 ROUNDS=20 ONLY='rattle 1;iets 1'.
 # Compare instructions first. The place of the code alone changes the cycles of a build by 4 to 5 %.
 #

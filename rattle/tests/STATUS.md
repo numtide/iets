@@ -11,7 +11,7 @@ which verifies each unit of code. `README.md` explains the suites and the states
 | semantics | 246 | 245 | 246 | 245 | 245 |
 | language tests of Nix | 493 | 493 | 493 | 493 | 493 |
 | language tests of iets | 364 | 363 | 363 | 363 | 363 |
-| command line | 274 | 272 | 272 | 272 | 272 |
+| command line | 300 | 298 | 298 | 298 | 298 |
 | workloads | 11 | 11 | | | |
 | nixpkgs, sample | 725 | 725 | | | |
 | nixpkgs, all names at the top | 28,967 | 28,967 | | | |
@@ -20,13 +20,19 @@ which verifies each unit of code. `README.md` explains the suites and the states
 | builtins with traces, `src/cases/run.sh` | 1,128 | 1,128 | | | |
 | `front.sh suite` | 55 | | | 55 | |
 | `front.sh trees 20` | 2,290 | | | 2,290 | |
-| `limits.sh` | 7 | 6 | | 7 | |
+| `limits.sh` | 18 | 18 | | 18 | |
+| `random-programs.py`, seeds 1 and 2, each 5,000 | 10,000 | 9,997 | 9,999 | 9,997 | |
 
-- Unit tests: 154 passed with Rattle and 156 with rustc (debug), 0 failed. One test is ignored: it needs nixpkgs.
+- Unit tests: 161 passed with Rattle and 163 with rustc (debug), 0 failed. One test is ignored: it needs nixpkgs.
 - The package sets are python3Packages, perlPackages, kdePackages, linuxPackages, haskellPackages, rPackages, vimPlugins,
   emacsPackages, ocamlPackages, texlivePackages, rubyPackages and luaPackages. A name is equal if its `drvPath` or its error
   is equal.
 - The private hosts are compared by their `drvPath`. Their names and results are not in this repository.
+- In `random-programs.py`, `place` counts as equal here: 143 with Rattle, 110 with `--check all`. The three programs that are not
+  equal have two errors, or they show the name of a dynamic attribute (below). The debug build has the results of Rattle with
+  `--check all`.
+- The quick tests also pass with ThreadSanitizer (0 races) and AddressSanitizer (0 errors). Of 139 unit tests under Miri, 114
+  pass, 22 need a C function or a socket, and 3 need more than 1500 s. Miri found no undefined behaviour.
 - The language tests compare the value, the complete text of the error with positions and traces, and the warnings.
 
 ## Cases that fail
@@ -37,7 +43,6 @@ which verifies each unit of code. `README.md` explains the suites and the states
 | iets `eval-fail-regex-backtracking` | exit | There is no result to compare: Nix does not end in 5 s. We give a value | E |
 | cli `--max-call-depth 50`, `f 60` | place | Nix calls a function for `-`, `*`, `/` and `<`, and counts it. We do not. So Nix stops one call earlier, inside `n - 1` | D |
 | cli `NIX_CONF_DIR`, `f 200` | place | The same | D |
-| `limits.sh`, "names of a set that grows" | exit | Only with Rattle: `ulimit -v 8000000` is too small for its tables, and the program ends with "out of stack or table space". 8200000 is enough. The program needs 94 MB of real memory for this case | A |
 
 ## Differences that no case shows
 
@@ -46,6 +51,11 @@ which verifies each unit of code. `README.md` explains the suites and the states
 - `{ b = 1; }.b.c`: the trace has no line "from the definition of 'b'" if the selection starts with neither a variable nor
   a thunk.
 - `s.${k + "c"}`: the trace shows the expression of a dynamic name. Nix shows its value. A variable and a selection are right.
+- `{ ${"c" + ""} = x: 1; }.c + 1`: Nix gives the function the name `c` in a message. We do not, if the name is not constant.
+- `(([ ] 2) 3).n`: the position of a call whose function is a call in parentheses is the first parenthesis, not the function.
+- `with 1; a`: the trace has no position for the `with`.
+- After a value whose end `skip.rs` did not find, the evaluation starts again, and each `trace` prints a second time.
+- A program that never ends does not report the syntax error of an imported file, because `finish_checks` runs at the end.
 - `getFlake "git+file:///absent"` has one more line, "while fetching the input".
 - A Git URL with a relative path shows this path in an error. Nix shows the complete path.
 

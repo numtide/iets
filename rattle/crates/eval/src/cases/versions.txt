@@ -1,0 +1,107 @@
+> builtins.compareVersions "1.10" "1.9"
+= 1
+> builtins.compareVersions "1.0" "1.0"
+= 0
+> builtins.compareVersions "" ""
+= 0
+> builtins.compareVersions "" "1"
+= -1
+> builtins.compareVersions "1" ""
+= 1
+> builtins.compareVersions "" "a"
+= -1
+> builtins.compareVersions "" "pre"
+= 1
+> builtins.compareVersions "2.3pre1" "2.3"
+= -1
+> builtins.compareVersions "2.3pre1" "2.3a"
+= -1
+> builtins.compareVersions "2.3a" "2.3"
+= 1
+> builtins.compareVersions "2.3a" "2.3.1"
+= -1
+> builtins.compareVersions "2.3" "2.3c"
+= -1
+> builtins.compareVersions "2.3.1" "2.3a"
+= 1
+> builtins.compareVersions "2.3.1" "2.3q"
+= 1
+> builtins.compareVersions "1.01" "1.1"
+= 0
+> builtins.compareVersions "1..1" "1.1"
+= 0
+> builtins.compareVersions "1--1" "1.1"
+= 0
+> builtins.compareVersions "4294967296" "1"
+= -1
+> builtins.compareVersions "2147483648" "2147483647"
+= -1
+> builtins.compareVersions "2147483648" "a"
+= -1
+> builtins.compareVersions "99999999999999999999" "99999999999999999998"
+= 1
+> builtins.compareVersions "+1" "1"
+= -1
+> builtins.compareVersions "+1" "0"
+= -1
+> builtins.compareVersions "é" "1"
+= -1
+> builtins.compareVersions 1 "1"
+… while evaluating the first argument passed to builtins.compareVersions
+! expected a string but found an integer: 1
+> builtins.compareVersions "1" 1
+… while evaluating the second argument passed to builtins.compareVersions
+! expected a string but found an integer: 1
+> builtins.compareVersions (ctx "a/b") "1"
+… while evaluating the first argument passed to builtins.compareVersions
+! the string 'a/b' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.compareVersions "1" (ctx "a/b")
+… while evaluating the second argument passed to builtins.compareVersions
+! the string 'a/b' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.compareVersions (throw "first") (throw "second")
+… while evaluating the first argument passed to builtins.compareVersions
+! first
+> builtins.splitVersion "1.2-a"
+= [ "1" "2" "a" ]
+> builtins.splitVersion ""
+= [ ]
+> builtins.splitVersion ".-."
+= [ ]
+> builtins.splitVersion "1a2b"
+= [ "1" "a" "2" "b" ]
+> builtins.splitVersion "1+2_3é4"
+= [ "1" "+" "2" "_" "3" "é" "4" ]
+> builtins.splitVersion 1
+… while evaluating the first argument passed to builtins.splitVersion
+! expected a string but found an integer: 1
+> builtins.splitVersion (ctx "a/b")
+… while evaluating the first argument passed to builtins.splitVersion
+! the string 'a/b' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.parseDrvName "nix-0.12pre"
+= { name = "nix"; version = "0.12pre"; }
+> builtins.parseDrvName "nix"
+= { name = "nix"; version = ""; }
+> builtins.parseDrvName "nix-"
+= { name = "nix-"; version = ""; }
+> builtins.parseDrvName "nix-a"
+= { name = "nix-a"; version = ""; }
+> builtins.parseDrvName "-1"
+= { name = ""; version = "1"; }
+> builtins.parseDrvName "-"
+= { name = "-"; version = ""; }
+> builtins.parseDrvName ""
+= { name = ""; version = ""; }
+> builtins.parseDrvName "a--1"
+= { name = "a"; version = "-1"; }
+> builtins.parseDrvName "a-b-1-2"
+= { name = "a-b"; version = "1-2"; }
+> builtins.parseDrvName "a-é"
+= { name = "a"; version = "é"; }
+> builtins.parseDrvName "a-_1"
+= { name = "a"; version = "_1"; }
+> builtins.parseDrvName 1
+… while evaluating the first argument passed to builtins.parseDrvName
+! expected a string but found an integer: 1
+> builtins.parseDrvName (ctx "a/b")
+… while evaluating the first argument passed to builtins.parseDrvName
+! the string 'a/b' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')

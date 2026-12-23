@@ -1,10 +1,11 @@
 //! Lists.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
+use super::keys::Keys;
 use super::peeksort::peeksort;
 use super::{Answer, Args, BUILTINS, builtins};
-use crate::error::{Class, Failed};
+use crate::error::{Class, Failed, Msg};
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -20,8 +21,8 @@ builtins! {
     "__concatLists" 1 Value concat_lists;
     "__length" 1 Value length;
     "__foldl'" 3 Cell foldl_strict;
-    "__any" 2 Cell |vm: &mut Vm, a| any_or_all(vm, a, true);
-    "__all" 2 Cell |vm: &mut Vm, a| any_or_all(vm, a, false);
+    "__any" 2 Cell |vm: &mut Vm, a| any_or_all(vm, a, true, &ANY);
+    "__all" 2 Cell |vm: &mut Vm, a| any_or_all(vm, a, false, &ALL);
     "__genList" 2 Value gen_list;
     "__sort" 2 Value sort;
     "__partition" 2 Cell partition;
@@ -30,8 +31,9 @@ builtins! {
 }
 
 fn elem_at(vm: &mut Vm, a: Args) -> Answer {
-    let index = vm.need_int(vm.arg(a, 1))?;
-    let list = vm.need_list(vm.arg(a, 0))?;
+    let index =
+        vm.need(Vm::need_int, vm.arg(a, 1), "while evaluating the second argument passed to 'builtins.elemAt'")?;
+    let list = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to 'builtins.elemAt'")?;
     match vm.heap.items(list).and_then(|items| items.get(usize::try_from(index).ok()?)) {
         Some(&item) => Ok(item),
         None => {
@@ -43,7 +45,7 @@ fn elem_at(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn head(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 0))?;
+    let list = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to 'builtins.head'")?;
     if list == EMPTY_LIST {
         return Err(vm.failed(Class::Eval, "'builtins.head' called on an empty list"));
     }
@@ -51,7 +53,7 @@ fn head(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn tail(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 0))?;
+    let list = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to 'builtins.tail'")?;
     if list == EMPTY_LIST {
         return Err(vm.failed(Class::Eval, "'builtins.tail' called on an empty list"));
     }
@@ -59,25 +61,26 @@ fn tail(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn length(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 0))?;
+    let list = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.length")?;
     Ok(vm.heap.int(vm.length(list) as i64))
 }
 
 fn map(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.map")?;
     if list == EMPTY_LIST {
         return Ok(list);
     }
-    let f = vm.need_function(vm.arg(a, 0))?;
+    let f = vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.map")?;
     Ok(vm.heap.list_of(vm.length(list), |heap, i| heap.app(f, &[heap.item(list, i)])))
 }
 
 fn gen_list(vm: &mut Vm, a: Args) -> Answer {
-    let n = vm.need_int(vm.arg(a, 1))?;
+    let n = vm.need(Vm::need_int, vm.arg(a, 1), "while evaluating the second argument passed to builtins.genList")?;
     let Ok(n) = usize::try_from(n) else {
         return Err(vm.failed(Class::Eval, format!("cannot create list of size {n}")));
     };
-    let f = vm.need_function(vm.arg(a, 0))?;
+    let f =
+        vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.genList")?;
     Ok(vm.heap.list_of(n, |heap, i| {
         let index = heap.int(i as i64);
         heap.app(f, &[index])
@@ -85,17 +88,19 @@ fn gen_list(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn filter(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.filter")?;
     if list == EMPTY_LIST {
         return Ok(list);
     }
-    let f = vm.need_function(vm.arg(a, 0))?;
+    let f =
+        vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.filter")?;
     let n = vm.length(list);
     let mut kept = Vec::with_capacity(n);
     for i in 0..n {
         let item = vm.heap.item(list, i);
         let result = vm.called(f, &[item])?;
-        if vm.need_bool(result)? {
+        let why = "while evaluating the return value of the filtering function passed to builtins.filter";
+        if vm.need(Vm::need_bool, result, why)? {
             kept.push(item);
         }
     }
@@ -103,7 +108,7 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn elem(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.elem")?;
     let wanted = vm.arg(a, 0);
     for i in 0..vm.length(list) {
         if vm.cell_eq(wanted, vm.heap.item(list, i))? {
@@ -114,10 +119,11 @@ fn elem(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn concat_lists(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 0))?;
+    let list = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.concatLists")?;
     let mut lists = Vec::with_capacity(vm.length(list));
     for i in 0..vm.length(list) {
-        lists.push(vm.need_list(vm.heap.item(list, i))?);
+        let why = "while evaluating a value of the list passed to builtins.concatLists";
+        lists.push(vm.list_for(vm.heap.item(list, i), why)?);
     }
     Ok(joined(vm, &lists))
 }
@@ -133,19 +139,19 @@ fn joined(vm: &mut Vm, lists: &[Word]) -> Word {
 }
 
 fn concat_map(vm: &mut Vm, a: Args) -> Answer {
-    let f = vm.need_function(vm.arg(a, 0))?;
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let (f, list) = function_and_list(vm, a, &CONCAT_MAP)?;
     let mut lists = Vec::with_capacity(vm.length(list));
     for i in 0..vm.length(list) {
         let result = vm.called(f, &[vm.heap.item(list, i)])?;
-        lists.push(vm.need_list(result)?);
+        lists.push(vm.list_for(result, CONCAT_MAP.result)?);
     }
     Ok(joined(vm, &lists))
 }
 
 fn foldl_strict(vm: &mut Vm, a: Args) -> Answer {
-    let f = vm.need_function(vm.arg(a, 0))?;
-    let list = vm.need_list(vm.arg(a, 2))?;
+    let f =
+        vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.foldlStrict")?;
+    let list = vm.list_for(vm.arg(a, 2), "while evaluating the third argument passed to builtins.foldlStrict")?;
     let mut result = vm.arg(a, 1);
     for i in 0..vm.length(list) {
         result = vm.called(f, &[result, vm.heap.item(list, i)])?;
@@ -153,12 +159,54 @@ fn foldl_strict(vm: &mut Vm, a: Args) -> Answer {
     Ok(result)
 }
 
-fn any_or_all(vm: &mut Vm, a: Args, any: bool) -> Answer {
-    let f = vm.need_function(vm.arg(a, 0))?;
-    let list = vm.need_list(vm.arg(a, 1))?;
+/// The reasons for the function, the list, and the result of the function.
+struct Reasons {
+    function: &'static str,
+    list: &'static str,
+    result: &'static str,
+}
+
+const ANY: Reasons = Reasons {
+    function: "while evaluating the first argument passed to builtins.any",
+    list: "while evaluating the second argument passed to builtins.any",
+    result: "while evaluating the return value of the function passed to builtins.any",
+};
+
+const ALL: Reasons = Reasons {
+    function: "while evaluating the first argument passed to builtins.all",
+    list: "while evaluating the second argument passed to builtins.all",
+    result: "while evaluating the return value of the function passed to builtins.all",
+};
+
+const PARTITION: Reasons = Reasons {
+    function: "while evaluating the first argument passed to builtins.partition",
+    list: "while evaluating the second argument passed to builtins.partition",
+    result: "while evaluating the return value of the partition function passed to builtins.partition",
+};
+
+const GROUP_BY: Reasons = Reasons {
+    function: "while evaluating the first argument passed to builtins.groupBy",
+    list: "while evaluating the second argument passed to builtins.groupBy",
+    result: "while evaluating the return value of the grouping function passed to builtins.groupBy",
+};
+
+const CONCAT_MAP: Reasons = Reasons {
+    function: "while evaluating the first argument passed to builtins.concatMap",
+    list: "while evaluating the second argument passed to builtins.concatMap",
+    result: "while evaluating the return value of the function passed to builtins.concatMap",
+};
+
+#[inline(always)]
+fn function_and_list(vm: &mut Vm, a: Args, why: &Reasons) -> Result<(Word, Word), Failed> {
+    let f = vm.need(Vm::need_function, vm.arg(a, 0), why.function)?;
+    Ok((f, vm.list_for(vm.arg(a, 1), why.list)?))
+}
+
+fn any_or_all(vm: &mut Vm, a: Args, any: bool, why: &Reasons) -> Answer {
+    let (f, list) = function_and_list(vm, a, why)?;
     for i in 0..vm.length(list) {
         let result = vm.called(f, &[vm.heap.item(list, i)])?;
-        if vm.need_bool(result)? == any {
+        if vm.need(Vm::need_bool, result, why.result)? == any {
             return Ok(bool_word(any));
         }
     }
@@ -166,11 +214,11 @@ fn any_or_all(vm: &mut Vm, a: Args, any: bool) -> Answer {
 }
 
 fn sort(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.sort")?;
     if list == EMPTY_LIST {
         return Ok(list);
     }
-    let f = vm.need_function(vm.arg(a, 0))?;
+    let f = vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.sort")?;
     for i in 0..vm.length(list) {
         vm.forced(vm.heap.item(list, i))?;
     }
@@ -178,39 +226,39 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
     if is_builtin(f) && BUILTINS[(f - FIRST_BUILTIN) as usize].name == "__lessThan" {
         peeksort(&mut items, |x, y| {
             let (x, y) = (vm.forced(x)?, vm.forced(y)?);
-            vm.less(x, y)
+            let is_less = vm.less(x, y);
+            vm.explain(is_less, "while evaluating the ordering function passed to builtins.sort")
         })?;
     } else {
         peeksort(&mut items, |x, y| {
             let result = vm.called(f, &[x, y])?;
-            vm.need_bool(result)
+            let why = "while evaluating the return value of the sorting function passed to builtins.sort";
+            vm.need(Vm::need_bool, result, why)
         })?;
     }
     Ok(vm.heap.list(&items))
 }
 
 fn partition(vm: &mut Vm, a: Args) -> Answer {
-    let f = vm.need_function(vm.arg(a, 0))?;
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let (f, list) = function_and_list(vm, a, &PARTITION)?;
     let (mut right, mut wrong) = (Vec::new(), Vec::new());
     for i in 0..vm.length(list) {
         let item = vm.heap.item(list, i);
         vm.forced(item)?;
         let result = vm.called(f, &[item])?;
-        if vm.need_bool(result)? { right.push(item) } else { wrong.push(item) }
+        if vm.need(Vm::need_bool, result, PARTITION.result)? { right.push(item) } else { wrong.push(item) }
     }
     let entries = [(sym::RIGHT, vm.heap.list(&right)), (sym::WRONG, vm.heap.list(&wrong))];
     Ok(vm.set_from(&entries, 0))
 }
 
 fn group_by(vm: &mut Vm, a: Args) -> Answer {
-    let f = vm.need_function(vm.arg(a, 0))?;
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let (f, list) = function_and_list(vm, a, &GROUP_BY)?;
     let mut named = Vec::with_capacity(vm.length(list));
     for i in 0..vm.length(list) {
         let item = vm.heap.item(list, i);
         let name = vm.called(f, &[item])?;
-        named.push((vm.need_name(name)?, item));
+        named.push((vm.need(Vm::need_name, name, GROUP_BY.result)?, item));
     }
     let groups = grouped(vm, named, |_, _, group| group);
     Ok(vm.set_from(&groups, 0))
@@ -231,90 +279,65 @@ pub(super) fn grouped(
     groups
 }
 
-/// The keys that `genericClosure` has seen. The first key decides the type of all others.
-enum Seen {
-    Nothing,
-    Strings(HashSet<Vec<u8>>),
-    Ints(HashSet<i64>),
-    /// In order.
-    Others(Vec<Word>),
-}
-
-impl Seen {
-    /// Whether the key is new. A key of another type is an error, because Nix compares keys with `<`.
-    fn add(&mut self, vm: &mut Vm, key: Word) -> Result<bool, Failed> {
-        if let Seen::Nothing = self {
-            *self = if vm.heap.is_string(key) {
-                Seen::Strings(HashSet::new())
-            } else if vm.heap.as_int(key).is_some() {
-                Seen::Ints(HashSet::new())
-            } else {
-                Seen::Others(Vec::new())
-            };
-        }
-        match self {
-            Seen::Strings(known) if vm.heap.is_string(key) => Ok(known.insert(vm.text_of(key).to_vec())),
-            Seen::Ints(known) if let Some(i) = vm.heap.as_int(key) => Ok(known.insert(i)),
-            Seen::Others(known) => add_in_order(vm, known, key),
-            Seen::Ints(known) => {
-                let mut others: Vec<i64> = known.iter().copied().collect();
-                others.sort_unstable();
-                let mut others: Vec<Word> = others.into_iter().map(|i| vm.heap.int(i)).collect();
-                let is_new = add_in_order(vm, &mut others, key);
-                *self = Seen::Others(others);
-                is_new
-            }
-            Seen::Strings(known) => {
-                let text = vm.heap.string(known.iter().min().map_or(b"", |text| text), 0);
-                vm.less(key, text).map(|_| false)
-            }
-            Seen::Nothing => unreachable!(),
-        }
-    }
-}
-
-fn add_in_order(vm: &mut Vm, known: &mut Vec<Word>, key: Word) -> Result<bool, Failed> {
-    let (mut low, mut high) = (0, known.len());
-    while low < high {
-        let middle = (low + high) / 2;
-        // Nix compares the new key with an old one first. The message shows this.
-        if vm.less(key, known[middle])? { high = middle } else { low = middle + 1 }
-    }
-    let is_new = low == 0 || vm.less(known[low - 1], key)?;
-    if is_new {
-        known.insert(low, key);
-    }
-    Ok(is_new)
-}
-
 fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
-    let args = vm.need_set(vm.arg(a, 0))?;
-    let start = vm.need_attr(args, sym::START_SET)?;
-    let start = vm.need_list(start)?;
+    let args = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.genericClosure")?;
+    let start = vm.attr_for(args, sym::START_SET, "in the attrset passed as argument to builtins.genericClosure")?;
+    let why = "while evaluating the 'startSet' attribute passed as argument to builtins.genericClosure";
+    let start = vm.list_for(start, why)?;
     if start == EMPTY_LIST {
         return Ok(start);
     }
-    let f = vm.need_attr(args, sym::OPERATOR)?;
-    let f = vm.need_function(f)?;
+    let f = vm.attr_for(args, sym::OPERATOR, "in the attrset passed as argument to builtins.genericClosure")?;
+    let why = "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure";
+    let f = vm.need(Vm::need_function, f, why)?;
     let mut waiting: VecDeque<Word> = vm.heap.items(start).expect("a list").iter().copied().collect();
-    let (mut found, mut seen) = (Vec::new(), Seen::Nothing);
+    let (mut found, mut keys) = (Vec::new(), Keys::default());
     while let Some(element) = waiting.pop_front() {
-        let set = vm.need_set(element)?;
-        let key = vm.need_attr(set, sym::KEY)?;
+        let Ok(key) = vm.need_set(element).and_then(|set| vm.need_attr(set, sym::KEY)) else {
+            return Err(about_element(vm, "in genericClosure element ", element));
+        };
         let key = vm.forced(key)?;
-        if !seen.add(vm, key)? {
-            continue;
+        match keys.add(vm, key) {
+            Ok(true) => found.push(element),
+            Ok(false) => continue,
+            Err(Failed) => return Err(bad_key(vm, &keys, key, element, &found)),
         }
-        found.push(element);
-        let next = vm.called(f, &[element])?;
-        let next = vm.need_list(next)?;
-        for i in 0..vm.length(next) {
-            let element = vm.heap.item(next, i);
-            vm.forced(element)?;
-            waiting.push_back(element);
+        if add_next(vm, f, element, &mut waiting).is_err() {
+            return Err(about_element(vm, "while calling operator on genericClosure element ", element));
         }
     }
     Ok(vm.heap.list(&found))
+}
+
+fn add_next(vm: &mut Vm, f: Word, element: Word, waiting: &mut VecDeque<Word>) -> Result<(), Failed> {
+    let next = vm.called(f, &[element])?;
+    let why = "while evaluating the return value of the `operator` passed to builtins.genericClosure";
+    let next = vm.list_for(next, why)?;
+    for i in 0..vm.length(next) {
+        let element = vm.heap.item(next, i);
+        vm.forced(element)?;
+        waiting.push_back(element);
+    }
+    Ok(())
+}
+
+#[cold]
+fn about_element(vm: &mut Vm, text: &str, element: Word) -> Failed {
+    let msg = Msg::new(text).bytes(&vm.show(element));
+    vm.trace(msg, None);
+    Failed
+}
+
+/// Says which element has the key that `key` cannot be compared with.
+#[cold]
+fn bad_key(vm: &mut Vm, keys: &Keys, key: Word, element: Word, found: &[Word]) -> Failed {
+    match vm.aside(|vm| keys.first_bad(vm, key)) {
+        Some(other) => {
+            about_element(vm, "with element ", found[other]);
+            about_element(vm, "while comparing element ", element)
+        }
+        None => about_element(vm, "while checking key of element ", element),
+    }
 }
 
 #[cfg(test)]

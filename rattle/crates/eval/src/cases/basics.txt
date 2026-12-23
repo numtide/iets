@@ -1,0 +1,183 @@
+> map builtins.typeOf [ 1 1.5 "a" /a null true [ ] { } (x: x) map (map 1) ]
+= [ "int" "float" "string" "path" "null" "bool" "list" "set" "lambda" "lambda" "lambda" ]
+> builtins.typeOf (throw "x")
+! x
+> map isNull [ null 1 ]
+= [ true false ]
+> map builtins.isFunction [ (x: x) map (map 1) { __functor = 1; } 1 ]
+= [ true true true false false ]
+> map builtins.isInt [ 1 1.0 "1" ]
+= [ true false false ]
+> map builtins.isFloat [ 1 1.0 "1" ]
+= [ false true false ]
+> map builtins.isString [ "a" /a { outPath = "a"; } ]
+= [ true false false ]
+> map builtins.isBool [ true false null ]
+= [ true true false ]
+> map builtins.isPath [ /a "/a" ]
+= [ true false ]
+> map builtins.isAttrs [ { } [ ] null ]
+= [ true false false ]
+> map builtins.isList [ { } [ ] null ]
+= [ false true false ]
+> builtins.isList (throw "x")
+! x
+> builtins.seq (throw "first") (throw "second")
+! first
+> builtins.seq 1 2
+= 2
+> builtins.seq { a = throw "x"; } 2
+= 2
+> builtins.deepSeq { a = [ (throw "x") ]; } 2
+! x
+> let a = { inherit a; b = 1; }; in builtins.deepSeq a 2
+= 2
+> builtins.deepSeq (x: throw "x") 2
+= 2
+> builtins.tryEval 1
+= { success = true; value = 1; }
+> builtins.tryEval (throw "x")
+= { success = false; value = false; }
+> builtins.tryEval (assert false; 1)
+= { success = false; value = false; }
+> builtins.tryEval (assert 1 == 2; 1)
+= { success = false; value = false; }
+> builtins.tryEval { a = throw "x"; }
+! x
+> builtins.tryEval (abort "x")
+! evaluation aborted with the following error message: 'x'
+> builtins.tryEval (1 + "a")
+! cannot add a string to an integer
+> builtins.tryEval { }.a
+! attribute 'a' missing
+> builtins.tryEval (builtins.head [ ])
+! 'builtins.head' called on an empty list
+> builtins.tryEval (builtins.deepSeq [ (throw "x") ] 1)
+= { success = false; value = false; }
+> builtins.tryEval (builtins.seq (throw (builtins.head [ ])) 1)
+! 'builtins.head' called on an empty list
+> let t = throw "x"; in [ (builtins.tryEval t).success (builtins.tryEval t).success ]
+= [ false false ]
+> throw "a"
+! a
+> throw "a\nb"
+! a
+! b
+> throw "a\tb"
+! a   b
+> throw ""
+> throw (ctx "a")
+! a
+> throw 1
+… while evaluating the error message passed to builtin.throw
+! cannot coerce an integer to a string: 1
+> throw { }
+… while evaluating the error message passed to builtin.throw
+! cannot coerce a set to a string: { }
+> throw { outPath = "a"; }
+! a
+> throw { __toString = self: "a"; }
+! a
+> throw [ "a" ]
+… while evaluating the error message passed to builtin.throw
+! cannot coerce a list to a string: [ "a" ]
+> throw (throw "x")
+! x
+> abort "a"
+! evaluation aborted with the following error message: 'a'
+> abort 1
+… while evaluating the error message passed to builtins.abort
+! cannot coerce an integer to a string: 1
+> abort { outPath = "a"; }
+! evaluation aborted with the following error message: 'a'
+> abort (abort "x")
+! evaluation aborted with the following error message: 'x'
+> builtins.addErrorContext "context" 1
+= 1
+> builtins.addErrorContext (throw "unused") 1
+= 1
+> builtins.addErrorContext "context" (throw "x")
+… context
+! x
+> builtins.addErrorContext { outPath = "a"; } (throw "x")
+… a
+! x
+> builtins.addErrorContext "context" (abort "x")
+… context
+! evaluation aborted with the following error message: 'x'
+> builtins.trace "a" 1
+= 1
+~ trace: a
+> builtins.trace "a\nb\tc" 1
+= 1
+~ trace: a
+~ b       c
+> builtins.trace 1 2
+= 2
+~ trace: 1
+> builtins.trace { a = 1; b = [ 1 (1 + 1) ]; c = "a\nb"; } 2
+= 2
+~ trace: { a = 1; b = «thunk»; c = "a\nb"; }
+> builtins.trace (throw "x") 2
+! x
+> builtins.trace "a" (throw "x")
+~ trace: a
+! x
+> builtins.trace "a" (builtins.trace "b" 1)
+= 1
+~ trace: a
+~ trace: b
+> builtins.traceVerbose "a" 1
+= 1
+> builtins.traceVerbose (throw "x") 1
+= 1
+> builtins.warn "a" 1
+= 1
+~ evaluation warning: a
+> builtins.warn "a\nb" 1
+= 1
+~ evaluation warning: a
+~                     b
+> builtins.warn "\na\nb" 1
+= 1
+~ evaluation warning:
+~ a
+~ b
+> builtins.warn "a\n\nb\n" 1
+= 1
+~ evaluation warning: a
+~ 
+~                     b
+> builtins.warn "a \n b" 1
+= 1
+~ evaluation warning: a
+~                      b
+> builtins.warn "" 1
+= 1
+~ 
+> builtins.warn "\n" 1
+= 1
+~ evaluation warning:
+> builtins.warn "a\tb\n\tc" 1
+= 1
+~ evaluation warning: a   b
+~                        c
+> builtins.warn 1 2
+… while evaluating the first argument; the message passed to builtins.warn
+! expected a string but found an integer: 1
+> builtins.warn (throw "x") 2
+… while evaluating the first argument; the message passed to builtins.warn
+! x
+> builtins.warn { outPath = "a"; } 2
+… while evaluating the first argument; the message passed to builtins.warn
+! expected a string but found a set: { outPath = "a"; }
+> builtins.warn "a" (throw "x")
+~ evaluation warning: a
+! x
+> builtins.warn (ctx "a") 1
+= 1
+~ evaluation warning: a
+> builtins.break 1
+= 1
+> builtins.break (throw "x")
+! x

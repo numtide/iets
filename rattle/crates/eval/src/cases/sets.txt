@@ -1,0 +1,202 @@
+> builtins.attrNames { b = 1; a = 2; "é" = 1; B = throw "x"; "" = 1; }
+= [ "" "B" "a" "b" "é" ]
+> builtins.attrNames { }
+= [ ]
+> builtins.attrNames 1
+… while evaluating the argument passed to builtins.attrNames
+! expected a set but found an integer: 1
+> builtins.attrNames (throw "x")
+! x
+> builtins.attrValues { b = 1; a = 2; }
+= [ 2 1 ]
+> builtins.attrValues { }
+= [ ]
+> builtins.attrValues [ ]
+… while evaluating the argument passed to builtins.attrValues
+! expected a set but found a list: [ ]
+> builtins.getAttr "a" { a = 1; }
+= 1
+> builtins.getAttr "a" { }
+… in the attribute set under consideration
+! attribute 'a' missing
+> builtins.getAttr 1 { }
+… while evaluating the first argument passed to builtins.getAttr
+! expected a string but found an integer: 1
+> builtins.getAttr "a" 1
+… while evaluating the second argument passed to builtins.getAttr
+! expected a set but found an integer: 1
+> builtins.getAttr (ctx "a") { a = 1; }
+… while evaluating the first argument passed to builtins.getAttr
+! the string 'a' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.getAttr (throw "first") (throw "second")
+… while evaluating the first argument passed to builtins.getAttr
+! first
+> builtins.getAttr "a" (throw "second")
+! second
+> builtins.getAttr "a" { a = throw "x"; }
+! x
+> builtins.hasAttr "a" { a = throw "x"; }
+= true
+> builtins.hasAttr "a" { }
+= false
+> builtins.hasAttr 1 { }
+… while evaluating the first argument passed to builtins.hasAttr
+! expected a string but found an integer: 1
+> builtins.hasAttr "a" [ ]
+… while evaluating the second argument passed to builtins.hasAttr
+! expected a set but found a list: [ ]
+> builtins.hasAttr (ctx "a") { a = 1; }
+… while evaluating the first argument passed to builtins.hasAttr
+! the string 'a' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.unsafeGetAttrPos "a" { }
+= null
+> builtins.unsafeGetAttrPos 1 { }
+… while evaluating the first argument passed to builtins.unsafeGetAttrPos
+! expected a string but found an integer: 1
+> builtins.unsafeGetAttrPos "a" 1
+… while evaluating the second argument passed to builtins.unsafeGetAttrPos
+! expected a set but found an integer: 1
+> removeAttrs { a = 1; b = 2; c = 3; } [ "c" "x" "a" "c" ]
+= { b = 2; }
+> removeAttrs { a = 1; } [ ]
+= { a = 1; }
+> removeAttrs { } [ "a" ]
+= { }
+> removeAttrs { a = 1; } [ 1 ]
+… while evaluating the values of the second argument passed to builtins.removeAttrs
+! expected a string but found an integer: 1
+> removeAttrs { a = 1; } [ (ctx "a") ]
+… while evaluating the values of the second argument passed to builtins.removeAttrs
+! the string 'a' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> removeAttrs { a = 1; } "a"
+… while evaluating the second argument passed to builtins.removeAttrs
+! expected a list but found a string: "a"
+> removeAttrs 1 (throw "second")
+… while evaluating the first argument passed to builtins.removeAttrs
+! expected a set but found an integer: 1
+> removeAttrs { a = 1; } [ (throw "x") ]
+… while evaluating the values of the second argument passed to builtins.removeAttrs
+! x
+> builtins.listToAttrs [ { name = "a"; value = 1; } { name = "a"; value = 2; } { name = "b"; value = 3; } ]
+= { a = 1; b = 3; }
+> builtins.listToAttrs [ { name = "a"; value = 1; } { name = "a"; } ]
+= { a = 1; }
+> builtins.listToAttrs [ { name = "b"; value = 1; } { name = "a"; } ]
+… in a {name=...; value=...;} pair
+! attribute 'value' missing
+> builtins.listToAttrs [ ]
+= { }
+> builtins.listToAttrs [ { name = "a"; } ]
+… in a {name=...; value=...;} pair
+! attribute 'value' missing
+> builtins.listToAttrs [ { value = "a"; } ]
+… in a {name=...; value=...;} pair
+! attribute 'name' missing
+> builtins.listToAttrs [ { name = "a"; } { value = 1; } ]
+… in a {name=...; value=...;} pair
+! attribute 'name' missing
+> builtins.listToAttrs [ { name = 1; value = 1; } ]
+… while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs
+! expected a string but found an integer: 1
+> builtins.listToAttrs [ { name = ctx "a"; value = 1; } ]
+… while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs
+! the string 'a' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.listToAttrs [ { name = throw "x"; value = 1; } ]
+… while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs
+! x
+> builtins.listToAttrs [ 1 ]
+… while evaluating an element of the list passed to builtins.listToAttrs
+! expected a set but found an integer: 1
+> builtins.listToAttrs [ (throw "x") ]
+! x
+> builtins.listToAttrs { }
+… while evaluating the argument passed to builtins.listToAttrs
+! expected a list but found a set: { }
+> builtins.attrNames (builtins.listToAttrs [ { name = "a"; value = throw "x"; } ])
+= [ "a" ]
+> builtins.intersectAttrs { a = 1; b = 2; } { b = 3; c = 4; d = 5; }
+= { b = 3; }
+> builtins.intersectAttrs { a = 1; b = 2; c = 3; } { b = 3; }
+= { b = 3; }
+> builtins.intersectAttrs { } { a = throw "x"; }
+= { }
+> builtins.intersectAttrs { a = throw "x"; } { a = 1; }
+= { a = 1; }
+> builtins.intersectAttrs 1 (throw "second")
+… while evaluating the first argument passed to builtins.intersectAttrs
+! expected a set but found an integer: 1
+> builtins.intersectAttrs { } 1
+… while evaluating the second argument passed to builtins.intersectAttrs
+! expected a set but found an integer: 1
+> builtins.catAttrs "a" [ { a = 1; } { } { a = 2; } ]
+= [ 1 2 ]
+> builtins.catAttrs "a" [ ]
+= [ ]
+> builtins.catAttrs "a" [ 1 ]
+… while evaluating an element in the list passed as second argument to builtins.catAttrs
+! expected a set but found an integer: 1
+> builtins.catAttrs "a" [ (throw "x") ]
+! x
+> builtins.catAttrs 1 [ ]
+… while evaluating the first argument passed to builtins.catAttrs
+! expected a string but found an integer: 1
+> builtins.catAttrs (ctx "a") [ ]
+… while evaluating the first argument passed to builtins.catAttrs
+! the string 'a' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.catAttrs "a" { }
+… while evaluating the second argument passed to builtins.catAttrs
+! expected a list but found a set: { }
+> builtins.length (builtins.catAttrs "a" [ { a = throw "x"; } ])
+= 1
+> builtins.mapAttrs (n: v: n + v) { a = "1"; b = "2"; }
+= { a = "a1"; b = "b2"; }
+> builtins.mapAttrs (n: v: n + v) 1
+… while evaluating the second argument passed to builtins.mapAttrs
+! expected a set but found an integer: 1
+> builtins.mapAttrs (throw "first") (throw "second")
+! second
+> builtins.mapAttrs 1 { }
+= { }
+> builtins.mapAttrs 1 { a = 1; }
+! attempt to call something which is not a function but an integer: 1
+> builtins.attrNames (builtins.mapAttrs 1 { a = 1; })
+= [ "a" ]
+> builtins.mapAttrs (n: 1) { a = 1; }
+! attempt to call something which is not a function but an integer: 1
+> builtins.zipAttrsWith (n: vs: vs) [ { a = 1; } { b = 2; a = 3; } ]
+= { a = [ 1 3 ]; b = [ 2 ]; }
+> builtins.zipAttrsWith (n: vs: vs) [ ]
+= { }
+> builtins.zipAttrsWith (n: vs: vs) [ 1 ]
+… while evaluating a value of the list passed as second argument to builtins.zipAttrsWith
+! expected a set but found an integer: 1
+> builtins.zipAttrsWith (n: vs: vs) [ (throw "x") ]
+! x
+> builtins.zipAttrsWith (n: vs: vs) 1
+… while evaluating the second argument passed to builtins.zipAttrsWith
+! expected a list but found an integer: 1
+> builtins.zipAttrsWith 1 (throw "second")
+… while evaluating the first argument passed to builtins.zipAttrsWith
+! expected a function but found an integer: 1
+> builtins.attrNames (builtins.zipAttrsWith (n: throw "x") [ { a = throw "y"; } ])
+= [ "a" ]
+> let s = { a = 1; }; in [ s (removeAttrs s [ ]) ]
+= [ { a = 1; } { a = 1; } ]
+> builtins.functionArgs ({ b ? 1, a, ... }: a)
+= { a = false; b = true; }
+> builtins.functionArgs ({ }: 1)
+= { }
+> builtins.functionArgs ({ a, b ? throw "x" }@c: a)
+= { a = false; b = true; }
+> builtins.functionArgs (x: x)
+= { }
+> builtins.functionArgs map
+= { }
+> builtins.functionArgs (map (x: x))
+= { }
+> builtins.functionArgs 1
+! 'functionArgs' requires a function
+> builtins.functionArgs { __functor = self: { a }: a; }
+! 'functionArgs' requires a function
+> builtins.functionArgs (throw "x")
+! x

@@ -25,32 +25,44 @@ builtins! {
 }
 
 fn attr_names(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.need_set(vm.arg(a, 0))?;
+    let set = vm.set_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.attrNames")?;
     Ok(vm.names_by_name(set))
 }
 
 fn attr_values(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.need_set(vm.arg(a, 0))?;
+    let set = vm.set_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.attrValues")?;
     Ok(vm.values_by_name(set))
 }
 
-fn name_and_set(vm: &mut Vm, a: Args) -> Result<(Sym, Word), Failed> {
-    let name = vm.need_name(vm.arg(a, 0))?;
-    Ok((name, vm.need_set(vm.arg(a, 1))?))
+fn name_and_set(vm: &mut Vm, a: Args, why: [&str; 2]) -> Result<(Sym, Word), Failed> {
+    let name = vm.need(Vm::need_name, vm.arg(a, 0), why[0])?;
+    Ok((name, vm.set_for(vm.arg(a, 1), why[1])?))
 }
 
 fn get_attr(vm: &mut Vm, a: Args) -> Answer {
-    let (name, set) = name_and_set(vm, a)?;
-    vm.need_attr(set, name)
+    let why = [
+        "while evaluating the first argument passed to builtins.getAttr",
+        "while evaluating the second argument passed to builtins.getAttr",
+    ];
+    let (name, set) = name_and_set(vm, a, why)?;
+    vm.attr_for(set, name, "in the attribute set under consideration")
 }
 
 fn has_attr(vm: &mut Vm, a: Args) -> Answer {
-    let (name, set) = name_and_set(vm, a)?;
+    let why = [
+        "while evaluating the first argument passed to builtins.hasAttr",
+        "while evaluating the second argument passed to builtins.hasAttr",
+    ];
+    let (name, set) = name_and_set(vm, a, why)?;
     Ok(bool_word(vm.get(set, name).is_some()))
 }
 
 fn unsafe_get_attr_pos(vm: &mut Vm, a: Args) -> Answer {
-    let (name, set) = name_and_set(vm, a)?;
+    let why = [
+        "while evaluating the first argument passed to builtins.unsafeGetAttrPos",
+        "while evaluating the second argument passed to builtins.unsafeGetAttrPos",
+    ];
+    let (name, set) = name_and_set(vm, a, why)?;
     if vm.get(set, name).is_none() {
         return Ok(NULL);
     }
@@ -69,12 +81,13 @@ impl Vm {
 }
 
 fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.need_set(vm.arg(a, 0))?;
-    let names = vm.need_list(vm.arg(a, 1))?;
+    let set = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.removeAttrs")?;
+    let names = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.removeAttrs")?;
     let shape = vm.shape_of(set);
     let mut removed = Vec::with_capacity(vm.length(names));
     for i in 0..vm.length(names) {
-        let name = vm.need_name(vm.heap.item(names, i))?;
+        let why = "while evaluating the values of the second argument passed to builtins.removeAttrs";
+        let name = vm.need(Vm::need_name, vm.heap.item(names, i), why)?;
         removed.extend(vm.shapes.find(shape, name));
     }
     removed.sort_unstable();
@@ -85,8 +98,8 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let left = vm.need_set(vm.arg(a, 0))?;
-    let right = vm.need_set(vm.arg(a, 1))?;
+    let left = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.intersectAttrs")?;
+    let right = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.intersectAttrs")?;
     let shape = vm.shape_of(left);
     let mut entries = Vec::new();
     if vm.set_size(left) < vm.set_size(right) {
@@ -107,29 +120,35 @@ fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn cat_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let name = vm.need_name(vm.arg(a, 0))?;
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let why = "while evaluating the first argument passed to builtins.catAttrs";
+    let name = vm.need(Vm::need_name, vm.arg(a, 0), why)?;
+    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.catAttrs")?;
     let mut found = Vec::new();
     for i in 0..vm.length(list) {
-        let set = vm.need_set(vm.heap.item(list, i))?;
+        let why = "while evaluating an element in the list passed as second argument to builtins.catAttrs";
+        let set = vm.set_for(vm.heap.item(list, i), why)?;
         found.extend(vm.get(set, name));
     }
     Ok(vm.heap.list(&found))
 }
 
 fn map_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.need_set(vm.arg(a, 1))?;
+    let set = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.mapAttrs")?;
     Ok(vm.mapped(vm.arg(a, 0), set))
 }
 
+const PAIR: &str = "in a {name=...; value=...;} pair";
+
 fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.need_list(vm.arg(a, 0))?;
+    let list = vm.list_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.listToAttrs")?;
     let mut named = Vec::with_capacity(vm.length(list));
     let mut origins = None;
     for i in 0..vm.length(list) {
-        let entry = vm.need_set(vm.heap.item(list, i))?;
-        let name = vm.need_attr(entry, sym::NAME)?;
-        let name = vm.need_name(name)?;
+        let why = "while evaluating an element of the list passed to builtins.listToAttrs";
+        let entry = vm.set_for(vm.heap.item(list, i), why)?;
+        let name = vm.attr_for(entry, sym::NAME, PAIR)?;
+        let why = "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs";
+        let name = vm.need(Vm::need_name, name, why)?;
         named.push((name, i as u32, vm.get(entry, sym::VALUE).unwrap_or(HOLE)));
         let origin = vm.origin_of(entry);
         origins = Some(if origins.is_none_or(|known| known == origin) { origin } else { NONE });
@@ -138,7 +157,8 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
     named.dedup_by_key(|entry| entry.0);
     // Of a double name, only the first entry needs a value.
     if named.iter().any(|entry| entry.2 == HOLE) {
-        return Err(vm.missing_attribute(sym::VALUE));
+        let failed = vm.missing_attribute(sym::VALUE);
+        return vm.explain(Err(failed), PAIR);
     }
     let origin = match origins {
         None | Some(0) => 0,
@@ -150,11 +170,13 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
-    let f = vm.need_function(vm.arg(a, 0))?;
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let why = "while evaluating the first argument passed to builtins.zipAttrsWith";
+    let f = vm.need(Vm::need_function, vm.arg(a, 0), why)?;
+    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.zipAttrsWith")?;
     let mut named = Vec::new();
     for i in 0..vm.length(list) {
-        let set = vm.need_set(vm.heap.item(list, i))?;
+        let why = "while evaluating a value of the list passed as second argument to builtins.zipAttrsWith";
+        let set = vm.set_for(vm.heap.item(list, i), why)?;
         let shape = vm.shape_of(set);
         let first = named.len();
         named.extend(vm.shapes.names(shape).iter().map(|&name| (name, NULL)));

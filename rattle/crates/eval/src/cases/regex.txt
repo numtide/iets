@@ -1,0 +1,305 @@
+> builtins.match "a(b)?(c)" "ac"
+= [ null "c" ]
+> builtins.match "a" "b"
+= null
+> builtins.match "" ""
+= [ ]
+> builtins.match "(a|ab)(c|bcd)(d*)" "abcd"
+= [ "a" "bcd" "" ]
+> builtins.match "(a*)*" "aa"
+= [ "" ]
+> builtins.match "(a*)+" "aa"
+= [ "" ]
+> builtins.match "(a|b)*" "abab"
+= [ "b" ]
+> builtins.match "((a)|(b))*" "ab"
+= [ "b" "a" "b" ]
+> builtins.match "(a?){3}" "aa"
+= [ "" ]
+> builtins.match "(a){2,}" "aaa"
+= [ "a" ]
+> builtins.match "x{0}" ""
+= [ ]
+> builtins.match "(x{0})" ""
+= [ "" ]
+> builtins.match "a{1" "a"
+! invalid regular expression 'a{1'
+> builtins.match "a{,1}" "a"
+! invalid regular expression 'a{,1}'
+> builtins.match "a{2,1}" "a"
+! invalid regular expression 'a{2,1}'
+> builtins.match "a{}" "a"
+! invalid regular expression 'a{}'
+> builtins.match "a{1}{2}" "aa"
+= [ ]
+> builtins.match "a{ 1}" "a"
+! invalid regular expression 'a{ 1}'
+> builtins.match "a{2147483648}" "a"
+! invalid regular expression 'a{2147483648}'
+> builtins.match "a}" "a}"
+= [ ]
+> builtins.match "a]" "a]"
+= [ ]
+> builtins.match "{" "{"
+! invalid regular expression '{'
+> builtins.match "(" "b"
+! invalid regular expression '('
+> builtins.match ")" ")"
+! invalid regular expression ')'
+> builtins.match "a)" "a)"
+! invalid regular expression 'a)'
+> builtins.match "()" ""
+= [ "" ]
+> builtins.match "(|a)" "a"
+= [ "a" ]
+> builtins.match "|" ""
+= [ ]
+> builtins.match "a||b" ""
+= [ ]
+> builtins.match "*" "*"
+! invalid regular expression '*'
+> builtins.match "(*)" "*"
+! invalid regular expression '(*)'
+> builtins.match "a|*b" "b"
+! invalid regular expression 'a|*b'
+> builtins.match "+a" "a"
+! invalid regular expression '+a'
+> builtins.match "?a" "a"
+! invalid regular expression '?a'
+> builtins.match "^*" ""
+! invalid regular expression '^*'
+> builtins.match "$*" ""
+! invalid regular expression '$*'
+> builtins.match "^a$" "a"
+= [ ]
+> builtins.match "a^b" "a^b"
+= null
+> builtins.match "a$b" "a$b"
+= null
+> builtins.match "(^a)" "a"
+= [ "a" ]
+> builtins.match "(^)*" ""
+= [ "" ]
+> builtins.match "a.c" "a\nc"
+= [ ]
+> builtins.match "." "é"
+= null
+> builtins.match ".." "é"
+= [ ]
+> builtins.match "[é]" "é"
+= null
+> builtins.match "[é]*" "é"
+= [ ]
+> builtins.match "[^a]*" "é\n"
+= [ ]
+> builtins.match "\\." "."
+= [ ]
+> builtins.match "\\" "."
+! invalid regular expression '\'
+> builtins.match "\\n" "n"
+! invalid regular expression '\n'
+> builtins.match "\\d" "1"
+! invalid regular expression '\d'
+> builtins.match "\\-" "-"
+! invalid regular expression '\-'
+> builtins.match "\\/" "/"
+! invalid regular expression '\/'
+> builtins.match "\\]" "]"
+! invalid regular expression '\]'
+> builtins.match "\\}" "}"
+! invalid regular expression '\}'
+> builtins.match "\\{\\|\\(\\)\\*\\+\\?\\[\\\\\\^\\$" "{|()*+?[\\^$"
+= [ ]
+> builtins.match "(a)\\1" "aa"
+! invalid regular expression '(a)\1'
+> builtins.match "\\\"" "\""
+! invalid regular expression '\"'
+> builtins.match "\\b" "b"
+! invalid regular expression '\b'
+> builtins.match "[" "["
+! invalid regular expression '['
+> builtins.match "[]" "]"
+! invalid regular expression '[]'
+> builtins.match "[]]" "]"
+= [ ]
+> builtins.match "[^]]" "a"
+= [ ]
+> builtins.match "[^]" "a"
+! invalid regular expression '[^]'
+> builtins.match "[]-a]" "^"
+= [ ]
+> builtins.match "[a-]" "-"
+= [ ]
+> builtins.match "[-a]" "-"
+= [ ]
+> builtins.match "[--a]" "a"
+= [ ]
+> builtins.match "[a-c-e]" "d"
+! invalid regular expression '[a-c-e]'
+> builtins.match "[a--]" "-"
+! invalid regular expression '[a--]'
+> builtins.match "[+--]" ","
+= [ ]
+> builtins.match "[a-\\]" "-"
+! invalid regular expression '[a-\]'
+> builtins.match "[\\n]" "n"
+= [ ]
+> builtins.match "[\\n]" "\\"
+= [ ]
+> builtins.match "[\\]" "\\"
+= [ ]
+> builtins.match "[b-a]" "a"
+! invalid regular expression '[b-a]'
+> builtins.match "[a-a]" "a"
+= [ ]
+> builtins.match "[a-é]" "b"
+! invalid regular expression '[a-é]'
+> builtins.match "[é-é]" "é"
+= null
+> builtins.match "[[:alpha:]]" "a"
+= [ ]
+> builtins.match "[[:ALPHA:]]" "a"
+= [ ]
+> builtins.match "[[:Digit:]]+" "12"
+= [ ]
+> builtins.match "[[:foo:]]" "a"
+! invalid regular expression '[[:foo:]]'
+> builtins.match "[[:alpha:]" "a"
+! invalid regular expression '[[:alpha:]'
+> builtins.match "[[:alpha]]" "a"
+! invalid regular expression '[[:alpha]]'
+> builtins.match "[:alpha:]" "a"
+= [ ]
+> builtins.match "[[:alpha:]-z]" "-"
+! invalid regular expression '[[:alpha:]-z]'
+> builtins.match "[[:w:]]+" "a_1"
+= [ ]
+> builtins.match "[[:d:][:s:]]+" "1 2"
+= [ ]
+> builtins.match "[^[:space:]]+" "ab"
+= [ ]
+> builtins.match "[[.a.]]" "a"
+= [ ]
+> builtins.match "[[.hyphen.]]" "-"
+= [ ]
+> builtins.match "[[.space.]]" " "
+= [ ]
+> builtins.match "[[.SPACE.]]" " "
+! invalid regular expression '[[.SPACE.]]'
+> builtins.match "[[.zero.]-9]" "5"
+= [ ]
+> builtins.match "[a-[.z.]]" "c"
+! invalid regular expression '[a-[.z.]]'
+> builtins.match "[[.ab.]]" "a"
+! invalid regular expression '[[.ab.]]'
+> builtins.match "[[.a.]" "a"
+! invalid regular expression '[[.a.]'
+> builtins.match "[[=a=]]" "A"
+= [ ]
+> builtins.match "[[=ab=]]" "A"
+! invalid regular expression '[[=ab=]]'
+> builtins.match "[[==]]" "A"
+! invalid regular expression '[[==]]'
+> builtins.match "[[]" "["
+= [ ]
+> builtins.match "[[a]" "a"
+= [ ]
+> builtins.match "[a[:digit:]b]+" "a1b"
+= [ ]
+> builtins.match "(.*)\\.nix" "a.b.nix"
+= [ "a.b" ]
+> builtins.match "[^/]+/([^/]+)/(.*)" "a/b/c/d"
+= [ "b" "c/d" ]
+> builtins.match "(a)|b" "b"
+= [ null ]
+> builtins.match "a{99993}" "a"
+= null
+> builtins.match "a{99994}" "a"
+! memory limit exceeded by regular expression 'a{99994}'
+> builtins.match "(a){24998}" "a"
+! memory limit exceeded by regular expression '(a){24998}'
+> builtins.match "a{99999}\\" "a"
+! invalid regular expression 'a{99999}\'
+> builtins.match (builtins.concatStringsSep "" (builtins.genList (_: "|") 33332)) "a"
+= null
+> builtins.stringLength (builtins.head (builtins.match "(.*)" (builtins.concatStringsSep "" (builtins.genList (_: "ab") 5000))))
+= 10000
+> builtins.match (ctx "a/b") "a"
+… while evaluating the first argument passed to builtins.match
+! the string 'a/b' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.match "/nix.*" (ctx "a/b")
+= null
+> builtins.match "/nix/(.*)" (ctx "a/b")
+= null
+> builtins.match "(" (throw "second")
+! invalid regular expression '('
+> builtins.match (throw "first") (throw "second")
+… while evaluating the first argument passed to builtins.match
+! first
+> builtins.match 1 "a"
+… while evaluating the first argument passed to builtins.match
+! expected a string but found an integer: 1
+> builtins.match "a" 1
+… while evaluating the second argument passed to builtins.match
+! expected a string but found an integer: 1
+> builtins.match "a" /a
+… while evaluating the second argument passed to builtins.match
+! expected a string but found a path: /a
+> builtins.match "a" null
+… while evaluating the second argument passed to builtins.match
+! expected a string but found null: null
+> builtins.split "(b)" "abc"
+= [ "a" [ "b" ] "c" ]
+> builtins.split "" "ab"
+= [ "" [ ] "a" [ ] "b" [ ] "" ]
+> builtins.split "" ""
+= [ "" [ ] "" ]
+> builtins.split "x" "ab"
+= [ "ab" ]
+> builtins.split "x" ""
+= [ "" ]
+> builtins.split "b*" "abc"
+= [ "" [ ] "a" [ ] "" [ ] "c" [ ] "" ]
+> builtins.split "a*" "aab"
+= [ "" [ ] "" [ ] "b" [ ] "" ]
+> builtins.split "(a*)(b?)" "aabxab"
+= [ "" [ "aa" "b" ] "" [ "" "" ] "x" [ "a" "b" ] "" [ "" "" ] "" ]
+> builtins.split "a|ab|abc" "abcd"
+= [ "" [ ] "d" ]
+> builtins.split "^a" "aaa"
+= [ "" [ ] "aa" ]
+> builtins.split "a$" "aaa"
+= [ "aa" [ ] "" ]
+> builtins.split "^" "ab"
+= [ "" [ ] "ab" ]
+> builtins.split "$" "ab"
+= [ "ab" [ ] "" ]
+> builtins.split "(^a|b)" "aabb"
+= [ "" [ "a" ] "a" [ "b" ] "" [ "b" ] "" ]
+> builtins.split "[[:space:]]+" " a  b "
+= [ "" [ ] "a" [ ] "b" [ ] "" ]
+> builtins.split "(a)|(b)" "xaybz"
+= [ "x" [ "a" null ] "y" [ null "b" ] "z" ]
+> builtins.split "é" "aéb"
+= [ "a" [ ] "b" ]
+> builtins.split "[ab]*?" "aab"
+= [ "" [ ] "" [ ] "" ]
+> builtins.split "\n" "a\nb\n"
+= [ "a" [ ] "b" [ ] "" ]
+> map builtins.typeOf (builtins.split "/" (ctx "a/b"))
+= [ "string" "list" "string" ]
+> map builtins.hasContext [ (builtins.head (builtins.split "x" (ctx "a/b"))) (builtins.head (builtins.split "/" (ctx "a/b"))) ]
+= [ true false ]
+> builtins.split "(" (throw "second")
+! invalid regular expression '('
+> builtins.split "a" 1
+… while evaluating the second argument passed to builtins.split
+! expected a string but found an integer: 1
+> builtins.split 1 "a"
+… while evaluating the first argument passed to builtins.split
+! expected a string but found an integer: 1
+> builtins.split (ctx "a/b") "a"
+… while evaluating the first argument passed to builtins.split
+! the string 'a/b' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.split "a{99999}" "a"
+! memory limit exceeded by regular expression 'a{99999}'

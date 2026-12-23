@@ -181,6 +181,9 @@ pub const fn operation(op: u32, a: u32) -> u32 {
     op | a << 8
 }
 
+/// The largest `a`.
+pub const MAX_ARG: u32 = (1 << 24) - 1;
+
 pub const MAX_LOCAL_SLOT: u32 = 0xFFFF;
 pub const MAX_LOCAL_DEPTH: u32 = 0xFF;
 

@@ -25,6 +25,7 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
 use crate::error::{Error, Result};
+use crate::fetch::credential;
 use crate::fetch::roots::roots;
 
 use proto::nix_remote_client::NixRemoteClient;
@@ -212,6 +213,14 @@ impl Client {
                 )));
             }
             h.push(("authorization", format!("Bearer {token}")));
+        } else if !self.cfg.insecure
+            && self.cfg.client_cert.is_none()
+            && let Some(login) = credential::login("grpc", &self.cfg.authority)
+        {
+            h.push((
+                "authorization",
+                login.header(|token| format!("Bearer {token}")),
+            ));
         }
         Ok(h)
     }

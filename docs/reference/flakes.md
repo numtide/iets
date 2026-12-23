@@ -177,6 +177,10 @@ bzip2, and reads a zip. The URL is the one Nix builds:
 | `sourcehut` | `https://<host>/<owner>/<repo>/archive/<rev>.tar.gz` |
 | `tarball` | the lock's `url`, verbatim |
 
+The `host` of a forge must match Nix's pattern `[a-zA-Z0-9.-]*`. A host
+with a port, a user, a path or a control character is an error, before
+iets asks a helper or sends a request.
+
 ### `access-tokens`
 
 The token comes from `access-tokens` in nix.conf, matched as Nix matches

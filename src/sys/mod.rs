@@ -94,6 +94,14 @@ pub(crate) fn internal_string(p: &Path) -> String {
     String::from_utf8(path_to_internal(p)).expect("utf-8 path")
 }
 
+/// `p` as one word of a `sh -c` line, for a test. A backslash is an escape
+/// in `sh`, and the `sh` of Git for Windows also reads `C:/a/b`.
+#[cfg(test)]
+pub(crate) fn shell_word(p: &Path) -> String {
+    let p = p.display().to_string().replace('\\', "/");
+    format!("'{}'", p.replace('\'', r"'\''"))
+}
+
 /// The target of a link, or `None` for a missing entry or a non-link.
 pub(crate) fn link_target(path: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let at = native_path(path);

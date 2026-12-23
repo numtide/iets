@@ -221,7 +221,7 @@ For example:
 
 | Header | Value |
 |:---|:---|
-| `authorization` | `Bearer <token>` from `token-file`, read fresh for each call, so a rotating projected volume or a CI refresher works |
+| `authorization` | `Bearer <token>` from `token-file`, read fresh for each call, so a rotating projected volume or a CI refresher works. Without `token-file` and a client certificate, what `credential-helper` gives for `grpc` and `host:port` (`docs/reference/settings.md`): `Bearer <password>`, or `<authtype> <credential>` when the helper answers with those. An `insecure` builder is never asked for |
 | `x-nix-system` | on every call, so an upload and the build that follows land on the same cluster. A `BuildDerivation` overrides it with the derivation's own `platform` |
 | `x-nix-worker` | on a `BuildDerivation`: the address the scheduler assigned, which the balancer routes to |
 | `x-nix-features` | on a `BuildDerivation`: the derivation's `requiredSystemFeatures`, comma separated |

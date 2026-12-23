@@ -250,9 +250,19 @@ impl Vm {
         }
         self.ranks.keep_names(text.file, reading.made);
         if !reading.skips_are_right {
-            self.checks.exact_files.push(text.file);
+            self.note_exact(text.file);
         }
         Ok(())
+    }
+
+    fn note_exact(&mut self, file: FileId) {
+        let _lock = self.checks.lock();
+        self.checks.exact_files.push(file);
+    }
+
+    fn set_late_error(&mut self, error: Option<(FileId, SyntaxError)>) {
+        let _lock = self.checks.lock();
+        self.checks.error = error;
     }
 
     pub(crate) fn dialect(&mut self) -> Dialect {
@@ -289,15 +299,24 @@ impl Vm {
         if messages::is_muted() {
             return false;
         }
-        if !self.checks.waiting.is_empty() || !self.checks.tickets.is_empty() {
+        let has_jobs = {
+            let _lock = self.checks.lock();
+            !self.checks.waiting.is_empty() || !self.checks.tickets.is_empty()
+        };
+        if has_jobs {
             self.collect_findings();
         }
         self.checks.error.is_none() && !self.has_wrong_code()
     }
 
     fn collect_findings(&mut self) {
-        self.checks.finish();
-        for Finding { text, reading } in std::mem::take(&mut self.checks.findings) {
+        let findings = {
+            // It waits with the lock. The pool needs no lock, and a helper with a new file can wait, too.
+            let _lock = self.checks.lock();
+            self.checks.finish();
+            std::mem::take(&mut self.checks.findings)
+        };
+        for Finding { text, reading } in findings {
             if self.checks.error.is_some() {
                 break;
             }
@@ -307,9 +326,12 @@ impl Vm {
             self.print_warnings(text.file, &reading.warnings);
             match reading.result {
                 // With several threads, only a new start gives the right one.
-                Err(error) if !self.knows_order() => self.checks.error = Some((text.file, error)),
-                Err(_) => self.checks.error = Some((text.file, self.error_of(&text))),
-                Ok(()) if !reading.skips_are_right => self.checks.exact_files.push(text.file),
+                Err(error) if !self.knows_order() => self.set_late_error(Some((text.file, error))),
+                Err(_) => {
+                    let error = self.error_of(&text);
+                    self.set_late_error(Some((text.file, error)));
+                }
+                Ok(()) if !reading.skips_are_right => self.note_exact(text.file),
                 Ok(()) => {}
             }
         }
@@ -318,13 +340,14 @@ impl Vm {
     /// As `finish_checks`, for a failure that does not end the evaluation.
     pub(crate) fn finish_some_checks(&mut self) -> Result<(), Failed> {
         let result = self.finish_checks();
-        self.checks.error = None;
+        self.set_late_error(None);
         result
     }
 
     /// As `finish_checks`, at the end of a run.
     pub fn end_checks(&mut self) -> Result<(), Failed> {
         self.finish_checks()?;
+        let _lock = self.checks.lock();
         if let Some(passed) = &mut self.checks.passed {
             passed.write();
         }

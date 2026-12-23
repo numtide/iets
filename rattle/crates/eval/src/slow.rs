@@ -150,7 +150,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn add_waiting(&mut self, pc: u32, fp: Word, thunk: Option<BodyId>) {
         let pc = pc & !IN_BUILTIN;
-        if pc != Code::RETURN {
+        if pc != Code::RETURN && self.needs_details() {
             let end = end_of_waiting(&self.code, pc);
             let frame = ActiveFrame(at(fp));
             let is_caught = self.is_caught();
@@ -173,17 +173,20 @@ impl Vm {
         }
     }
 
-    /// Whether nobody sees the current error: a `tryEval` will catch it, or this is the first of two passes.
+    /// Whether nobody sees the current error, because a `tryEval` will catch it.
     fn is_caught(&mut self) -> bool {
-        if par::is_on() {
-            return true;
-        }
         if let Some(is_caught) = self.error.is_caught {
             return is_caught;
         }
         let is_caught = self.error.current.class.is_caught() && self.has_try();
         self.error.is_caught = Some(is_caught);
         is_caught
+    }
+
+    /// With several threads, the second pass makes the details of an error. A caught one has no second pass, and its details can
+    /// print something.
+    fn needs_details(&mut self) -> bool {
+        !par::is_on() || self.is_caught()
     }
 
     /// The result can be a cell. It is forced, and `pc` runs then.
@@ -509,7 +512,7 @@ impl Vm {
             (*regs.cs).pc = Code::RETURN;
             let operator = self.depth.failed.take();
             let pc = operator.unwrap_or(regs.pc.addr() as u32);
-            if pc != Code::RETURN {
+            if pc != Code::RETURN && self.needs_details() {
                 let is_caught = self.is_caught();
                 self.add_details(end_of(&self.code, pc), ActiveFrame(regs.fp), Waiting::Not, is_caught);
                 self.error.add(operator.map_or(Step::At(pc), Step::Call));
@@ -529,7 +532,8 @@ impl Vm {
                     (*regs.cs).pc = Code::RETURN;
                 }
                 if is_thunk(top.kind) && par::is_on() {
-                    self.fail_shared(top.kind);
+                    let body = self.fail_shared(top.kind);
+                    self.add_waiting(top.pc, top.fp, body);
                     continue;
                 }
                 if is_thunk(top.kind) {
@@ -591,14 +595,18 @@ impl Vm {
         }
     }
 
-    /// Writes the current error to a thunk that this thread runs, or gives the thunk back.
-    unsafe fn fail_shared(&mut self, thunk: Word) {
+    /// Writes the current error to a thunk that this thread runs, or gives the thunk back. The result is the body that failed.
+    unsafe fn fail_shared(&mut self, thunk: Word) -> Option<BodyId> {
+        let state = unsafe { par::read(at(thunk)) };
+        let waiting = if par::is_busy(state) { par::unclaimed(state) } else { state };
         if self.is_helper() {
-            return self.release_own(thunk);
+            self.release_own(thunk);
+        } else {
+            let failed = both(state::FAILED, self.error.keep());
+            let before = unsafe { par::swap_both(at(thunk), failed) };
+            self.note_failure(thunk, before);
         }
-        let failed = both(state::FAILED, self.error.keep());
-        let before = unsafe { par::swap_both(at(thunk), failed) };
-        self.note_failure(thunk, before);
+        (waiting & 3 == state::CODE).then_some(waiting >> 2)
     }
 
     /// The value of the code of a thunk. The frame lies in the heap or below `machine.sp`.

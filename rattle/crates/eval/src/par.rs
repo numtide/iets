@@ -13,7 +13,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::heap::state;
 use crate::vm::Vm;
@@ -84,7 +84,11 @@ pub fn is_on() -> bool {
     unsafe { *ON.at() }
 }
 
+/// Whether a helper has a handle of a shared table. Before that, the main thread needs no lock.
+static HAS_HELPERS: AtomicBool = AtomicBool::new(false);
+
 fn set_on(is_on: bool) {
+    HAS_HELPERS.store(false, Ordering::Relaxed);
     unsafe { *ON.at() = is_on }
 }
 
@@ -244,6 +248,7 @@ impl<T> Shared<T> {
 
     /// The handle of a helper thread.
     pub fn again(&self, helper: u32) -> Shared<T> {
+        HAS_HELPERS.store(true, Ordering::Relaxed);
         Shared { at: self.at, me: helper }
     }
 
@@ -283,6 +288,7 @@ impl<T> Deref for Shared<T> {
 impl<T> DerefMut for Shared<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
+        debug_assert!(!HAS_HELPERS.load(Ordering::Relaxed) || self.is_locked_here(), "a write without the lock");
         unsafe { &mut (*self.at).table }
     }
 }

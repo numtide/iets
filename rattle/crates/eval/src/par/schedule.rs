@@ -446,10 +446,14 @@ impl Team {
     /// Ends all helpers. After this, there is one thread.
     pub fn end(&mut self) {
         self.wait_idle();
-        for number in 1..=self.turns.helpers.len() {
+        let helpers = {
+            let _lock = self.turns.lock();
+            std::mem::take(&mut self.turns.helpers)
+        };
+        for number in 1..=helpers.len() {
             self.signs.parkers[number].wake();
         }
-        for (i, helper) in std::mem::take(&mut self.turns.helpers).into_iter().enumerate() {
+        for (i, helper) in helpers.into_iter().enumerate() {
             if !self.turns.is_lost(i as u32 + 1) {
                 let _ = helper.join();
             }

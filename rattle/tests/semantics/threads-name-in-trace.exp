@@ -1,0 +1,9 @@
+exit 1
+out: 
+trace: n1
+trace: n2
+trace: n1
+trace: n2
+trace: n1
+trace: n2
+last error: cannot add a string to an integer

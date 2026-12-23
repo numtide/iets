@@ -9,7 +9,7 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
 
 | Script | What it compares |
 |---|---|
-| `semantics/run.sh check BIN [NAME..]` | 256 small programs: values, traces, the last error |
+| `semantics/run.sh check BIN [NAME..]` | 258 small programs: values, traces, the last error |
 | `lang.sh BIN nix` | the language tests of Nix 2.36.0, with positions and traces |
 | `lang.sh BIN iets` | the language tests of iets; Nix runs beside BIN |
 | `fuzz/run.sh hunt SEED COUNT` | random programs; Nix runs beside our evaluator. See `fuzz/README.md` |

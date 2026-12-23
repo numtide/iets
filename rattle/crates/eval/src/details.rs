@@ -384,7 +384,8 @@ impl Vm {
                 // The set can be a selection in parentheses.
                 let inner = names.len() - known;
                 if has_dynamic && self.is_shown(at) {
-                    self.names_again(failure, selection.names.get(inner..found.len()).unwrap_or_default());
+                    let names = selection.names.get(inner..found.len()).unwrap_or_default();
+                    self.with_new_texts(!failure.is_caught, |vm| vm.names_again(failure, names));
                 }
                 let trace = self.error.new_trace(Trace { msg: Msg::from(found.join(&b'.')), at, always: false });
                 let taker = selection.names[found.len() - 1].taker;
@@ -435,7 +436,10 @@ impl Vm {
         let (original, end) = (operations[first].pc, operations[end].pc);
         let words = (original..end).step_by(4).map(|pc| self.code.word(pc));
         let words: Vec<u32> = words.chain([op::RET]).collect();
-        let body = self.code.push_body(&words, Body::THUNK);
+        let body = {
+            let _lock = self.code.lock();
+            self.code.push_body(&words, Body::THUNK)
+        };
         self.slow.copied.push(Copied { copy: self.code.body(body).pc, original, length: end - original });
         self.evaluated_in(body, failure.frame_at(first))
     }

@@ -1,28 +1,31 @@
 //! Lines on stderr, as the logger of Nix writes them.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use super::width::first_char;
 
 const ESCAPE: u8 = 0x1b;
 
-static IS_MUTED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static IS_MUTED: Cell<bool> = const { Cell::new(false) };
+}
 
-/// Drops the lines of `run`. This is for something that Nix does not evaluate at this time, or that the program evaluates a
-/// second time. No other thread evaluates now.
+/// Drops the lines of `run` in this thread. This is for something that Nix does not evaluate at this time, or that the program
+/// evaluates a second time.
 pub fn quietly<T>(run: impl FnOnce() -> T) -> T {
-    let was_muted = IS_MUTED.swap(true, Relaxed);
+    let was_muted = IS_MUTED.replace(true);
     let result = run();
-    IS_MUTED.store(was_muted, Relaxed);
+    IS_MUTED.set(was_muted);
     result
 }
 
 pub(crate) fn is_muted() -> bool {
-    IS_MUTED.load(Relaxed)
+    IS_MUTED.get()
 }
 
 /// `Verbosity` in N/../libutil/include/nix/util/logging.hh.
@@ -78,7 +81,7 @@ pub fn start_again() {
 
 /// Writes whole lines. Nobody can use an error of this write.
 pub fn write(message: &[u8]) {
-    if IS_MUTED.load(Relaxed) {
+    if is_muted() {
         return;
     }
     let mut hasher = DefaultHasher::new();

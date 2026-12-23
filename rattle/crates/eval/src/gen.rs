@@ -13,7 +13,7 @@ use crate::error::Msg;
 use crate::heap::{Heap, header};
 use crate::lex::{Lexer, class, is_class};
 use crate::origin::Origins;
-use crate::par;
+use crate::par::{self, Guard};
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
 use crate::shape::Shapes;
@@ -215,7 +215,7 @@ impl Vm {
         let mut tree = self.parser.tree.take().expect("one compile at a time");
         // The other threads do not wait for the parser.
         let parsed = self.parse_unit(&unit, &mut tree);
-        let _lock = self.code.lock();
+        let _lock = self.lock_compiler();
         let has_room = self.has_room_for_unit();
         let made = parsed.and(has_room).and_then(|()| match self.code_of_late(late) {
             Some(pc) => Ok(pc),
@@ -257,7 +257,7 @@ impl Vm {
 
     /// Compiles a unit again, calls `look` with the ends of the tables before the new code, then drops this code.
     pub(crate) fn compile_again(&mut self, number: u32, look: impl FnOnce(&mut Vm, &Ends)) -> UnitSource {
-        let _lock = self.code.lock();
+        let _lock = self.lock_compiler();
         let unit = self.code.units[number as usize];
         let now = self.code.ends();
         let trail = Some(Box::new(Trail::new(number, &unit, &now)));
@@ -290,6 +290,11 @@ impl Vm {
         let pc = self.code.body(body).pc;
         let is_constant = self.code.word(pc) & 0xFF == op::K && self.code.word(pc + 8) & 0xFF == op::RET;
         if is_constant { Some(self.code.word(pc + 4)).filter(|&value| value != EMPTY_SET) } else { None }
+    }
+
+    /// For the tables of the code and for the state of the generator, which all threads share.
+    fn lock_compiler(&self) -> (Guard, Guard) {
+        (self.code.lock(), self.generator.lock())
     }
 
     fn generate(

@@ -74,7 +74,10 @@ impl Vm {
             start = open + 1;
         }
         let Assert { file: number, scope, level, .. } = assert;
-        let left = self.files.add_start(file, left.text);
+        let left = {
+            let _lock = self.files.lock();
+            self.files.add_start(file, left.text)
+        };
         let right = operator + "==".len() as u32;
         (
             Late { file: left, start, end: operator, scope, level, body: NONE, name: NONE },
@@ -89,7 +92,10 @@ impl Vm {
     }
 
     fn evaluated(&mut self, frame: Word, late: Late) -> Result<Word, Failed> {
-        let body = self.code.push_late(late);
+        let body = {
+            let _lock = self.code.lock();
+            self.code.push_late(late)
+        };
         let thunk = self.heap.thunk(body, frame);
         self.forced(thunk)
     }

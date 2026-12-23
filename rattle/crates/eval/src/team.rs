@@ -32,6 +32,8 @@ pub struct Par {
     pub(crate) stopped: bool,
     needs_order: bool,
     is_second: bool,
+    /// The first pass did not come to the texts of what runs now.
+    has_new_texts: bool,
     caught: u32,
     failed: Vec<Failure>,
     /// How many walks through a set are active whose order is not that of Nix.
@@ -77,6 +79,7 @@ impl Par {
             stopped: false,
             needs_order: false,
             is_second: false,
+            has_new_texts: false,
             caught: 0,
             failed: Vec::new(),
             unordered: 0,
@@ -348,15 +351,27 @@ impl Vm {
     /// Whether the evaluation can write a text to stderr now. All texts come through here. If this thread is stopped after a
     /// `false`, the text comes later: from the main thread, or after a new start.
     pub(crate) fn may_print(&mut self) -> bool {
+        if self.par.is_second {
+            // The first pass has written all texts up to the error.
+            self.par.needs_order |= self.par.has_new_texts;
+            return false;
+        }
         if self.is_helper() {
             self.stop();
             return false;
         }
-        // The first pass has written all texts up to the error.
-        if self.par.is_second || self.par.stopped || !self.can_speak() {
+        if self.par.stopped || !self.can_speak() {
             return false;
         }
         self.par.unordered == 0 || self.need_order().is_ok()
+    }
+
+    /// Runs something that only the last pass does. If it writes a text, the program starts again with one thread.
+    pub(crate) fn with_new_texts<T>(&mut self, are_new: bool, run: impl FnOnce(&mut Vm) -> T) -> T {
+        let before = std::mem::replace(&mut self.par.has_new_texts, are_new);
+        let result = run(self);
+        self.par.has_new_texts = before;
+        result
     }
 
     /// Prepares the second pass, after an error of the first one. The caller evaluates the same cells again. If this gives

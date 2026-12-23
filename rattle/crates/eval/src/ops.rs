@@ -67,8 +67,13 @@ impl Vm {
     /// Runs a native function that can call itself. Too many levels are an error, as they are for Nix.
     #[inline(always)]
     pub fn nested<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
+        self.nested_at(Place::Unknown, f)
+    }
+
+    #[inline(always)]
+    fn nested_at<T>(&mut self, at: Place, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
         if self.machine.nested > self.machine.max_calls || self.machine.native_depth >= MAX_NATIVE_DEPTH {
-            return Err(self.too_deep());
+            return Err(self.too_deep(at));
         }
         self.machine.nested += 1;
         self.machine.native_depth += 1;
@@ -79,8 +84,10 @@ impl Vm {
     }
 
     #[cold]
-    fn too_deep(&mut self) -> Failed {
-        self.failed(Class::Recursion, TOO_MANY_CALLS)
+    fn too_deep(&mut self, at: Place) -> Failed {
+        self.fail(Class::Recursion, TOO_MANY_CALLS);
+        self.error.current.at = at;
+        Failed
     }
 
     /// `force` for a function that returns a `Result`.
@@ -607,22 +614,18 @@ impl Vm {
 
     fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {
         let applied = self.applied_function(cell);
-        let v = self.forced(cell).inspect_err(|_| {
-            if let Some(body) = applied {
-                self.error.set_step(Step::Function(body));
-            }
-        })?;
-        let is_set = self.is_set(v);
-        if !(is_set || self.heap.is_list(v)) || !seen.insert(v) {
-            return Ok(());
-        }
-        self.nested(|vm| {
-            if is_set {
+        self.nested_at(applied.map_or(Place::Unknown, Place::Function), |vm| {
+            let v = vm.forced(cell).inspect_err(|_| {
+                if let Some(body) = applied {
+                    vm.error.set_step(Step::Function(body));
+                }
+            })?;
+            if vm.is_set(v) && seen.insert(v) {
                 for i in 0..vm.set_size(v) {
                     let cell = vm.slot(v, i);
                     vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))?;
                 }
-            } else {
+            } else if vm.heap.is_list(v) && seen.insert(v) {
                 for i in 0..vm.length(v) {
                     let result = vm.deep_new(vm.heap.item(v, i), seen);
                     if result.is_err() {

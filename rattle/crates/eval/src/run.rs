@@ -711,8 +711,8 @@ impl Vm {
                                                 break;
                                             }
                                         }
-                                        push_return!(then, old_sp);
                                         write_pair(new, body.header, frame);
+                                        push_return!(then, old_sp);
                                         sp = new_sp;
                                         fp = new;
                                         pc = code::at(body.pc);

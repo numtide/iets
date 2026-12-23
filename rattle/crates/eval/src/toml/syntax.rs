@@ -7,8 +7,12 @@ pub enum Scan {
     Byte(u8),
     OneOf(&'static str),
     Range(u8, u8),
-    /// The bytes with `true`. It has no name, so it can only be where it does not fail or in `Named`.
+    /// One of the bytes with `true`. It has no name, so it must be in `Named`.
     Class(&'static [bool; 256]),
+    /// One or more of these bytes. It has no name, too.
+    Word(&'static [bool; 256]),
+    /// Any number of these bytes and of the part, for long texts.
+    Mixed(&'static [bool; 256], &'static Scan),
     Text(&'static str),
     NotAscii,
     All(&'static [Scan]),
@@ -47,7 +51,7 @@ const SIGN: Scan = Maybe(&OneOf("+-"));
 pub const SPACE: Scan = AtLeast(0, &OneOf(" \t"));
 pub const NEWLINE: Scan = Either(&[Byte(b'\n'), Text("\r\n")]);
 pub const EMPTY_LINE: Scan = All(&[SPACE, NEWLINE]);
-pub const COMMENT: Scan = All(&[Byte(b'#'), AtLeast(0, &Either(&[Class(&COMMENT_BYTES), NotAscii]))]);
+pub const COMMENT: Scan = All(&[Byte(b'#'), Mixed(&COMMENT_BYTES, &NotAscii)]);
 pub const COMMENT_LINE: Scan = All(&[COMMENT, NEWLINE]);
 
 pub const BOOLEAN: Scan = Either(&[Text("true"), Text("false")]);
@@ -85,34 +89,36 @@ const ESCAPE: Scan = All(&[
     Byte(b'\\'),
     Either(&[OneOf("\"\\bfnrt"), All(&[Byte(b'u'), Times(4, &HEX_DIGIT)]), All(&[Byte(b'U'), Times(8, &HEX_DIGIT)])]),
 ]);
-const BASIC_CHARACTER: Scan = Either(&[Class(&BASIC_BYTES), NotAscii, ESCAPE]);
-pub const BASIC_STRING: Scan = All(&[Byte(b'"'), AtLeast(0, &BASIC_CHARACTER), Byte(b'"')]);
+pub const BASIC_STRING: Scan = All(&[Byte(b'"'), Mixed(&BASIC_BYTES, &Either(&[NotAscii, ESCAPE])), Byte(b'"')]);
 pub const ESCAPED_NEWLINE: Scan = All(&[Byte(b'\\'), SPACE, NEWLINE, AtLeast(0, &Either(&[OneOf(" \t"), NEWLINE]))]);
-const BASIC_LINES: Scan = Either(&[Class(&BASIC_BYTES), NotAscii, ESCAPE, NEWLINE, ESCAPED_NEWLINE]);
+const BASIC_LINE_PARTS: Scan = Either(&[NotAscii, ESCAPE, NEWLINE, ESCAPED_NEWLINE]);
+const BASIC_LINES: Scan = Mixed(&BASIC_BYTES, &BASIC_LINE_PARTS);
+const BASIC_LINE_PART: Scan = Either(&[Class(&BASIC_BYTES), BASIC_LINE_PARTS]);
 const BASIC_QUOTES: Scan = Either(&[Text("\"\""), Byte(b'"')]);
 pub const LONG_BASIC_STRING: Scan = All(&[
     Text("\"\"\""),
     Maybe(&NEWLINE),
-    AtLeast(0, &BASIC_LINES),
-    AtLeast(0, &All(&[BASIC_QUOTES, AtLeast(1, &BASIC_LINES)])),
+    BASIC_LINES,
+    AtLeast(0, &All(&[BASIC_QUOTES, BASIC_LINE_PART, BASIC_LINES])),
     Text("\"\"\""),
     Maybe(&BASIC_QUOTES),
 ]);
 
-pub const LITERAL_STRING: Scan =
-    All(&[Byte(b'\''), AtLeast(0, &Either(&[Class(&LITERAL_BYTES), NotAscii])), Byte(b'\'')]);
-const LITERAL_LINES: Scan = Either(&[Class(&LITERAL_BYTES), NotAscii, NEWLINE]);
+pub const LITERAL_STRING: Scan = All(&[Byte(b'\''), Mixed(&LITERAL_BYTES, &NotAscii), Byte(b'\'')]);
+const LITERAL_LINE_PARTS: Scan = Either(&[NotAscii, NEWLINE]);
+const LITERAL_LINES: Scan = Mixed(&LITERAL_BYTES, &LITERAL_LINE_PARTS);
+const LITERAL_LINE_PART: Scan = Either(&[Class(&LITERAL_BYTES), LITERAL_LINE_PARTS]);
 const LITERAL_QUOTES: Scan = Either(&[Text("''"), Byte(b'\'')]);
 pub const LONG_LITERAL_STRING: Scan = All(&[
     Text("'''"),
     Maybe(&NEWLINE),
-    AtLeast(0, &LITERAL_LINES),
-    AtLeast(0, &All(&[LITERAL_QUOTES, AtLeast(1, &LITERAL_LINES)])),
+    LITERAL_LINES,
+    AtLeast(0, &All(&[LITERAL_QUOTES, LITERAL_LINE_PART, LITERAL_LINES])),
     Text("'''"),
     Maybe(&LITERAL_QUOTES),
 ]);
 
-pub const BARE_KEY: Scan = AtLeast(1, &Named("alpha [a-zA-Z], digit [0-9], -, or _", &Class(&KEY_BYTES)));
+pub const BARE_KEY: Scan = Named("alpha [a-zA-Z], digit [0-9], -, or _", &Word(&KEY_BYTES));
 const SIMPLE_KEY: Scan = Either(&[BARE_KEY, BASIC_STRING, LITERAL_STRING]);
 pub const DOT: Scan = All(&[SPACE, Byte(b'.'), SPACE]);
 const KEY: Scan =
@@ -131,6 +137,16 @@ impl Scan {
             OneOf(set) => skip_byte(text, at, |b| set.as_bytes().contains(&b)),
             Range(from, to) => skip_byte(text, at, |b| (*from..=*to).contains(&b)),
             Class(class) => skip_byte(text, at, |b| class[b as usize]),
+            Word(class) => {
+                *at += count_bytes(&text[start..], class);
+                *at > start
+            }
+            Mixed(class, part) => loop {
+                *at += count_bytes(&text[*at..], class);
+                if !part.scan(text, at) {
+                    return true;
+                }
+            },
             Text(word) => {
                 let is_match = text[start..].starts_with(word.as_bytes());
                 *at += if is_match { word.len() } else { 0 };
@@ -178,10 +194,14 @@ impl Scan {
                 let is_wrong = (0..*count).any(|_| !part.scan(text, at));
                 if is_wrong { part.expected(text, at) } else { String::new() }
             }
-            Class(_) | Maybe(_) => String::new(),
+            Class(_) | Word(_) | Mixed(..) | Maybe(_) => String::new(),
             Named(name, _) => name.to_string(),
         }
     }
+}
+
+fn count_bytes(text: &[u8], class: &[bool; 256]) -> usize {
+    text.iter().position(|&c| !class[c as usize]).unwrap_or(text.len())
 }
 
 fn skip_byte(text: &[u8], at: &mut usize, is_match: impl Fn(u8) -> bool) -> bool {

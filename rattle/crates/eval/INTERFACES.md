@@ -89,7 +89,7 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 307 M, minimal 3179 M, server 4177 M, plasma 6421 M (`workloads.sh` counts with `--check off`).
+hello 295 M, minimal 3131 M, server 4118 M, plasma 6350 M (`workloads.sh` counts with `--check off`).
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
 
@@ -103,7 +103,7 @@ A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/ni
 sources of the check are in the version, so a change of them needs no other step. `--check helpers` does not use the cache.
 Files with a warning, files outside the store and `scopedImport` are checked in each run. A file counts as a store file
 only if it has the time 1, as a link in the store can lead to a file that changes. Instructions with an empty and a warm
-cache: hello 347 M and 307 M, minimal 3754 M and 3179 M, server 4770 M and 4178 M, plasma 7051 M and 6423 M.
+cache: hello 335 M and 295 M, minimal 3705 M and 3132 M, server 4710 M and 4119 M, plasma 6979 M and 6351 M.
 
 Nix visits attributes in the order of their symbols. Only `--check all` gives symbols this order, because the check of a
 file interns its names. Without it, `==` of sets can meet another error first (DESIGN.md section 12).

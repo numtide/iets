@@ -542,6 +542,15 @@ pub fn read(text: &[u8], dialect: Dialect, syms: &mut Syms, base: &[Sym]) -> Rea
     Reading { warnings: parser.warnings, result, skips_are_right: parser.tokens.skips_are_right }
 }
 
+/// The symbols of Nix before it reads the first file. Of two free names in a set, Nix reports the older symbol.
+pub fn first_symbols() -> Syms {
+    let mut syms = Syms::new();
+    for name in include_str!("cases/first_names.txt").lines() {
+        syms.intern(name.as_bytes());
+    }
+    syms
+}
+
 /// The error of a text that is not in the grammar. Settings cannot forbid something here.
 #[cold]
 pub fn grammar_error(text: &[u8]) -> SyntaxError {

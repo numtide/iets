@@ -8,7 +8,7 @@ disagree, Nix is right.
 | Team | Files in `src/` |
 |---|---|
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
-| B | `lex` `strings` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
+| B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `origin` `pos` |
 | D | `run` `slow` `ops` `error` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `xml` `version` |
@@ -72,13 +72,16 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 304 M, minimal 3272 M, server 4207 M, plasma 6182 M.
+hello 296 M, minimal 3249 M, server 4189 M, plasma 6193 M (`workloads.sh` counts with `--check off`).
 
 ## Checks of a file
 
 `import` does not wait for the check of a file. So the text can have an error that the evaluator does not know yet.
 `Vm::checked` waits after the evaluation. **Call `vm.finish_checks()?` before you write to a store or start a program.**
 `--check all` checks at the import, and gives symbols their numbers in the order of Nix.
+
+Nix visits attributes in the order of their symbols, and `cases/first_names.txt` has its first ones. `sym.rs` and the
+builtins do not use this order yet. So `trace` and `deepSeq` can visit a set in another order than Nix.
 
 `Vm::show_file` and `Vm::show_text` make the output of `nix-instantiate --parse`.
 

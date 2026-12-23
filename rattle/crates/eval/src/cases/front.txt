@@ -1758,3 +1758,40 @@
   (with { }; (a)."${b}".c or (d))
 > with {}; a."b${c}"
   (with { }; (a)."${("b" + c)}")
+> with {}; [ <a> or ]
+  warning at 1:12
+  (with { }; [ (((__findFile __nixPath "a") or)) ])
+> with {}; (f a) or
+  (with { }; ((f a) or))
+> with {}; f <a> or b
+  warning at 1:12
+  (with { }; (f ((__findFile __nixPath "a") or) b))
+> with {}; (f a or) b
+  warning at 1:13
+  (with { }; (f (a or) b))
+> with {}; ((f a) or b) c
+  (with { }; ((f a) or b c))
+> with {}; ((f a) or) b
+  (with { }; ((f a) or b))
+> with {}; (a - b) or
+  (with { }; ((__sub a b) or))
+> with {}; (-a) or c
+  (with { }; ((__sub 0 a) or c))
+> with {}; (a <= b) or c
+  (with { }; ((! (__lessThan b a)) or c))
+> with {}; (a.b or c) or
+  (with { }; ((a).b or (c) or))
+> { a = { inherit a x; }; }
+  error: undefined variable 'x' @ 1:19
+> { inherit x elem; }
+  error: undefined variable 'elem' @ 1:13
+> { inherit zz outputsList strict; }
+  error: undefined variable 'strict' @ 1:26
+> { inherit foldl' elem head; }
+  error: undefined variable 'head' @ 1:23
+> { inherit a commonAttrs mapAttrs b; }
+  error: undefined variable 'mapAttrs' @ 1:25
+> rec { b = a1; x = a2; }
+  error: undefined variable 'a2' @ 1:19
+> { a = b1; map = b2; add = b3; }
+  error: undefined variable 'b2' @ 1:17

@@ -4,7 +4,7 @@ use crate::check::CheckMode;
 use crate::error::Failed;
 use crate::parse::{Binding, BindingKind, DYNAMIC, Formal, Node, NodeId, NodeKind, Tree, parse_to_show};
 use crate::print::{short_float, write_name, write_string};
-use crate::sym::Syms;
+use crate::sym::{self, Syms};
 use crate::vm::Vm;
 use crate::word::{FileId, NONE, Sym};
 
@@ -165,8 +165,13 @@ impl Show<'_> {
         let node = self.tree.node(n);
         match node.kind {
             NodeKind::Call => {
-                self.open_call(node.a);
                 let count = self.tree.extra[node.b as usize];
+                if self.is_old_or(node) {
+                    self.text("(");
+                    self.node(node.a);
+                } else {
+                    self.open_call(node.a);
+                }
                 for i in 1..=count {
                     self.text(" ");
                     self.node(self.tree.extra[(node.b + i) as usize]);
@@ -189,6 +194,12 @@ impl Show<'_> {
                 self.node(n);
             }
         }
+    }
+
+    /// `a or`. Its grammar rule makes a new call in any case.
+    fn is_old_or(&self, call: Node) -> bool {
+        let argument = self.tree.node(self.tree.extra[call.b as usize + 1]);
+        argument.kind == NodeKind::Var && argument.a == sym::OR
     }
 
     fn operator_call(&mut self, function: &str, left: NodeId, right: NodeId) {

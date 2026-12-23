@@ -85,7 +85,7 @@ impl Shared {
     }
 
     fn read_exactly(&self, text: &Text) -> Reading {
-        let mut syms = Syms::new();
+        let mut syms = exact::first_symbols();
         let names = self.globals.iter().chain(&text.extra);
         let base: Vec<Sym> = names.map(|name| syms.intern(name)).collect();
         exact::read(text.bytes, self.dialect, &mut syms, &base)
@@ -174,7 +174,11 @@ impl Vm {
         let base: Vec<Sym> = shared.global_symbols.iter().chain(extra).copied().collect();
         let reading = exact::read(text.bytes, shared.dialect, &mut self.syms, &base);
         self.print_warnings(text.file, &reading.warnings);
-        reading.result.map_err(|error| self.fail_syntax(text.file, error))?;
+        if reading.result.is_err() {
+            // The symbols of the evaluator are not in the order of Nix, so they can give another free name.
+            let error = shared.read_exactly(&text).result.err();
+            return Err(self.fail_syntax(text.file, error.expect("the same text has an error again")));
+        }
         if !reading.skips_are_right {
             self.checks.exact_files.push(text.file);
         }

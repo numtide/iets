@@ -36,7 +36,7 @@ ask() { parallel 100 'for name; do "$NIX" $EXTRA --parse "$name" > "${name%.nix}
 
 suite() {
   mkdir -p "$work/suite"
-  cp "$NIX_SOURCE"/tests/functional/lang/parse-{okay,fail}-*.nix "$work/suite/"
+  install -m 644 "$NIX_SOURCE"/tests/functional/lang/parse-{okay,fail}-*.nix "$work/suite/"
   printf '%s\n' "$work"/suite/*.nix | ask
   "$bin" compare "$work"/suite/*.nix
 }

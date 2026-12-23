@@ -70,7 +70,7 @@ impl Probe {
     }
 
     fn read_exactly(&self, text: &[u8]) -> Reading {
-        let mut syms = Syms::new();
+        let mut syms = exact::first_symbols();
         let base: Vec<Sym> = self.globals.iter().map(|name| syms.intern(name)).collect();
         exact::read(text, self.dialect, &mut syms, &base)
     }

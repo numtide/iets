@@ -29,7 +29,7 @@ const GLOBALS: [&str; 15] = [
 
 /// The answer in the form of the file.
 fn answer(text: &[u8]) -> String {
-    let mut syms = Syms::new();
+    let mut syms = exact::first_symbols();
     let base: Vec<Sym> = GLOBALS.iter().map(|name| syms.intern(name.as_bytes())).collect();
     let reading = exact::read(text, Dialect::default(), &mut syms, &base);
     let mut out = String::new();

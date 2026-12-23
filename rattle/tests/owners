@@ -8,6 +8,7 @@ C ^(value|stderr) cli/.*let (x|l) =
 D ^exit cli/.*(max-call-depth|n - 1)
 E ^\S+ cli/.*(abort-on-warn|ABORT_ON_WARN)
 F ^(value|exit|message) cli/.*(\./text|\./absent|derivation \{|<nix/|--find-file|a=dir|nix/)
+E ^(place|message) cli/.*--json.*(--strict|add 1|__toString)
 D ^place cli/
 D ^message cli/.*assert
 

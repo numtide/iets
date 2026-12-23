@@ -79,6 +79,8 @@ pub(crate) struct Machine {
     pub sp: *mut u32,
     pub cs: *mut Record,
     pub first_record: *mut Record,
+    /// `max-call-depth` of Nix.
+    pub max_calls: usize,
     /// At this height of the control stack, `Vm::check_depth` counts the calls.
     pub limit: *mut Record,
     /// How many `run` and other recursive native functions are active.
@@ -87,9 +89,12 @@ pub(crate) struct Machine {
     pub nested: usize,
 }
 
-/// A level of `max-call-depth` has at most two native levels: one that compares or prints, and one that forces a part of it.
-/// Each one can use 50 KB, because the stack of the evaluator has 1 GiB.
-pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * crate::slow::MAX_CALLS as u32;
+/// A call has at most two native levels: one that compares or prints, and one that forces a part of it. Each one can use
+/// 50 KB, because the stack of the evaluator has 1 GiB.
+pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * MAX_CALLS;
+
+/// The default of `max-call-depth`.
+const MAX_CALLS: u32 = 10_000;
 
 impl Machine {
     pub fn new(heap: &Heap) -> Machine {
@@ -98,7 +103,8 @@ impl Machine {
             sp: at(0),
             cs: records,
             first_record: records,
-            limit: unsafe { records.add(crate::slow::MAX_CALLS) },
+            max_calls: MAX_CALLS as usize,
+            limit: records.wrapping_add(MAX_CALLS as usize),
             native_depth: 0,
             nested: 0,
         }

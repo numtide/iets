@@ -7,7 +7,6 @@ use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::run::MAX_NATIVE_DEPTH;
-use crate::slow::MAX_CALLS;
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -68,7 +67,7 @@ impl Vm {
     /// Runs a native function that can call itself. Too many levels are an error, as they are for Nix.
     #[inline(always)]
     pub fn nested<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
-        if self.machine.nested > MAX_CALLS || self.machine.native_depth >= MAX_NATIVE_DEPTH {
+        if self.machine.nested > self.machine.max_calls || self.machine.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.too_deep());
         }
         self.machine.nested += 1;

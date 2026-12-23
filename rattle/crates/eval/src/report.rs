@@ -355,50 +355,50 @@ mod tests {
         String::from_utf8(out).expect("a text")
     }
 
-    /// Without the lines that Nix has for the positions.
+    /// The lines without those that `gen.rs` gives: the positions, and what the code around an operation is. Lines that differ
+    /// only in their position are one line.
+    fn outline(text: &str) -> Vec<&str> {
+        const PLACES: [&str; 4] = ["at «string»:", "… from call site", "… from the definition of ", "… where "];
+        const AROUND: [&str; 5] = [
+            "… in the ",
+            "… in an operand of ",
+            "… while selecting an attribute",
+            "… while evaluating the attribute ",
+            "… while evaluating a branch condition",
+        ];
+        let is_source = |line: &str| line.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('|');
+        let is_generated = |line: &str| PLACES.iter().chain(&AROUND).any(|start| line.starts_with(start));
+        let lines = text.lines().map(str::trim_start).filter(|line| !line.is_empty() && *line != "error:");
+        let mut found: Vec<&str> = lines
+            .filter(|line| !is_source(line) && !is_generated(line) && !line.contains(" duplicate frames omitted)"))
+            .collect();
+        found.dedup();
+        found
+    }
+
+    /// `traces.sh` made the file. Without the positions of `gen.rs`, only the outline can be compared, and only if the
+    /// text is not cut after a number of lines.
     #[test]
-    fn traces() {
-        for (expression, full, expected) in [
-            (
-                "1 ++ [ ]",
-                false,
-                "error:\n       … while evaluating one of the elements to concatenate\n\n       error: expected a list but found an integer: 1\n",
-            ),
-            (
-                "let x = x; in x",
-                false,
-                "error:\n       … entering the infinite recursion\n\n       error: infinite recursion encountered\n",
-            ),
-            (
-                "builtins.addErrorContext \"a\\nb\" (throw \"c\\nd\")",
-                false,
-                "error:\n       … a\n       b\n\n       … while calling the 'throw' builtin\n\n       error: c\n       d\n",
-            ),
-            (
-                "{ __functor = self: x: throw \"a\"; } 1",
-                true,
-                "error:\n       … while calling a functor (an attribute set with a '__functor' attribute)\n\n       … while calling '__functor'\n\n       … while calling the 'throw' builtin\n\n       error: a\n",
-            ),
-            (
-                "({ abc }: 1) { abd = 2; abc = 1; }",
-                false,
-                "error: function 'anonymous lambda' called with unexpected argument 'abd'\n       Did you mean abc?\n",
-            ),
-            (
-                "{ abc = 1; abd = 1; }.abe",
-                false,
-                "error: attribute 'abe' missing\n       Did you mean one of abc or abd?\n",
-            ),
-        ] {
-            assert_eq!(report(expression, full), expected, "{expression}");
+    fn each_error_has_the_text_of_nix() {
+        let has_positions = report("1 ++ [ ]", false).contains("at «string»");
+        let cases = ["\n", include_str!("cases/traces.txt")].concat();
+        for case in cases.split("\n>").skip(1) {
+            let (head, expected) = case.split_once('\n').expect("a case");
+            let (full, expression) = (head.starts_with('>'), head.trim_start_matches(['>', ' ']));
+            let text = report(expression, full);
+            if has_positions {
+                assert_eq!(text.trim_end(), expected.trim_end(), "{expression}");
+            } else if !expected.contains("(stack trace truncated;") {
+                assert_eq!(outline(&text), outline(expected), "{expression}");
+            }
         }
     }
 
     #[test]
     fn many_equal_lines() {
         let text = report("let f = n: if n == 0 then throw \"a\" else f (n - 1); in f 9", true);
-        let expected = "error:\n       … while calling 'f'\n\n       (9 duplicate frames omitted)\n\n       … while calling the 'throw' builtin\n\n       error: a\n";
-        assert_eq!(text, expected);
+        assert!(text.contains(" duplicate frames omitted)\n"), "{text}");
+        assert_eq!(outline(&text), ["… while calling 'f'", "… while calling the 'throw' builtin", "error: a"]);
     }
 
     #[test]

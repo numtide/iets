@@ -14,9 +14,6 @@ use crate::word::*;
 /// In a plan: the name takes its default, which is this constant.
 const CONSTANT: u32 = 1 << 31;
 
-/// `max-call-depth` of Nix.
-pub(crate) const MAX_CALLS: usize = 10_000;
-
 /// How Nix prints a position that is not known.
 const NO_PLACE: &str = "«none»:0";
 const SELECTED_NAME: &str = "while evaluating an attribute name";
@@ -517,6 +514,12 @@ impl Vm {
         self.add_note(note);
     }
 
+    /// Sets `max-call-depth`. This is for before the evaluation.
+    pub fn set_max_calls(&mut self, calls: u32) {
+        self.machine.max_calls = calls as usize;
+        self.machine.limit = self.machine.first_record.wrapping_add(calls as usize);
+    }
+
     /// Counts the calls that are active as Nix does, or fewer. False if there are too many.
     #[cold]
     #[inline(never)]
@@ -524,7 +527,8 @@ impl Vm {
         let first = self.machine.first_record;
         let records = unsafe { std::slice::from_raw_parts(first, cs.offset_from_unsigned(first)) };
         let calls = self.machine.nested + records.iter().filter(|record| self.is_call(record)).count();
-        if calls > MAX_CALLS + 1 {
+        let most = self.machine.max_calls + 1;
+        if calls > most {
             self.fail_here(Class::Recursion, TOO_MANY_CALLS);
             let last = unsafe { &mut *cs.sub(1) };
             if last.kind == record::RETURN {
@@ -534,7 +538,7 @@ impl Vm {
             return false;
         }
         // Each call adds at least one record, so nothing can be missed until then.
-        self.machine.limit = unsafe { cs.add(MAX_CALLS + 2 - calls) };
+        self.machine.limit = cs.wrapping_add(most + 1 - calls);
         true
     }
 
@@ -762,7 +766,7 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{eval, eval_deep};
+    use crate::testing::{eval, eval_deep, vm};
 
     const TOO_MANY: &str = "error: stack overflow; max-call-depth exceeded";
 
@@ -819,6 +823,18 @@ mod tests {
             ("let f = n: [ (f n) ]; in f 0 == f 0", TOO_MANY),
         ] {
             assert_eq!(eval_deep(expression), expected, "{expression}");
+        }
+    }
+
+    #[test]
+    fn a_small_limit_of_calls() {
+        let (_lock, mut vm) = vm();
+        vm.set_max_calls(50);
+        for (depth, is_fine) in [(49, true), (52, false), (49, true), (5000, false), (1, true)] {
+            for body in ["if n < 1 then 0 else 1 + f (n - 1)", "if n < 1 then 0 else f (n - 1)"] {
+                let value = vm.eval_text(format!("let f = n: {body}; in f {}", depth - 1).as_bytes(), b"/");
+                assert_eq!(vm.deep(value).is_ok(), is_fine, "{depth} {body}");
+            }
         }
     }
 

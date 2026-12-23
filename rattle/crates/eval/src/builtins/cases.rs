@@ -25,7 +25,7 @@ fn complete(expression: &str) -> String {
     if expression.starts_with("random ") {
         format!("let random = {RANDOM}; in {expression}")
     } else {
-        format!("{PRELUDE} {expression}")
+        format!("{} {expression}", PRELUDE.trim_end())
     }
 }
 

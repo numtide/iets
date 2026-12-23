@@ -56,6 +56,7 @@ part lang-nix "$tests/lang.sh" "$bin" nix
 part lang-iets "$tests/lang.sh" "$bin" iets
 part cli "$tests/cli/run.sh" check "$bin"
 part review "$tests/review/run.sh" check "$bin"
+part caches env CASES=caches "$tests/review/run.sh" check "$bin"
 part workloads "$tests/workloads.sh" "$bin"
 part nixpkgs "$tests/nixpkgs.sh" sample "$bin"
 finish; bad=$?

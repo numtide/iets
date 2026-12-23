@@ -1,0 +1,17 @@
+# Settings and rules that decide which files of a commit fetchGit gives. The cache has only the whole commit.
+. $files/git.sh; commit 'sub/ export-ignore'; shown HEAD; shown; shown HEAD
+. $files/git.sh; commit '/sub/ export-ignore' '*.txt export-ignore' 'other/b.txt -export-ignore'; shown HEAD; shown
+. $files/git.sh; commit 'sub/* export-ignore'; shown HEAD; shown
+. $files/git.sh; commit '[attr]x export-ignore' 'sub x' 'a x=1' 'a.txt export-ignore=true'; shown HEAD; shown
+. $files/git.sh; ln -s sub r/link; commit 'link/ export-ignore'; shown HEAD; shown
+. $files/git.sh; commit; shown HEAD; echo 'a export-ignore' >r/.git/info/attributes; shown HEAD; shown; rm r/.git/info/attributes; shown HEAD
+. $files/git.sh; commit; shown HEAD; echo 'sub/ export-ignore' >rules; git -C r config core.attributesFile "$PWD/rules"; shown HEAD; shown; git -C r config --unset core.attributesFile; shown HEAD
+. $files/git.sh; commit; commit 'a export-ignore'; commit 'a.txt export-ignore'; shown HEAD; shown HEAD~1; shown HEAD~2; shown
+. $files/git.sh; commit 'a export-ignore'; echo 'sub export-ignore' >r/.gitattributes; shown HEAD; shown; git -C r add -A; shown HEAD; shown
+. $files/git.sh; commit; echo 'b.txt export-ignore' >r/sub/.gitattributes; shown HEAD; shown
+. $files/git.sh; commit 'sub/ export-ignore'; rm -r r/sub; shown HEAD
+. $files/git.sh; commit 'sub/ export-ignore' 'a.txt export-ignore'; nix_copy https://example.org/r; URL=https://example.org/r shown HEAD
+. $files/git.sh; commit '* text=auto'; commit 'sub/* -text'; shown HEAD; shown HEAD~1; shown
+# A tree in the cache that is not the first one.
+. $files/git.sh; commit; shown HEAD; for f in $XDG_CACHE_HOME/nixeval/git/*; do rm -rf $f/sub; done; shown HEAD
+. $files/git.sh; commit; e="builtins.readFile \"\${builtins.fetchGit { url = ./r; rev = \"$(git -C r rev-parse HEAD)\"; }}/a\""; nix --eval -E "$e"; { for f in $XDG_CACHE_HOME/nixeval/git/*/a; do echo other >$f; done; } 2>/dev/null; nix --eval -E "$e"

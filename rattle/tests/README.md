@@ -14,6 +14,7 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
 | `lang.sh BIN iets` | the language tests of iets; Nix runs beside BIN |
 | `fuzz/run.sh hunt SEED COUNT` | random programs; Nix runs beside our evaluator. See `fuzz/README.md` |
 | `cli/run.sh check BIN [REGEX]` | command lines, settings, printer, JSON, XML, exit status |
+| `review/run.sh check BIN [REGEX]` | problems of a review; `CASES=caches` is for what the caches keep, such as Git trees |
 | `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs against recorded results |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `nixpkgs.sh BIN [SET]` | `drvPath` of all names of nixpkgs (20 s), or of a set such as `python3Packages` |

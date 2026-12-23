@@ -7,6 +7,7 @@ use crate::details::{Waiting, end_of};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
 use crate::run::{Found, Next, Record, Regs, args_at, outer_frame, record};
+use crate::source::SELECTING;
 use crate::sym;
 use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
@@ -42,6 +43,10 @@ impl ActiveFrame {
     /// The cell of a local, from its descriptor.
     pub fn local(self, code: &Code, descriptor: u32) -> Word {
         unsafe { *place_of_local(code, descriptor, self.0) }
+    }
+
+    pub fn outer(self, depth: u32) -> ActiveFrame {
+        ActiveFrame(unsafe { outer_frame(self.0, depth) })
     }
 }
 
@@ -103,8 +108,21 @@ impl Vm {
         } else {
             self.fail_here(Class::Recursion, "infinite recursion encountered");
             self.error.cycle = thunk;
+            if let Some(used) = self.with_that_waits(thunk, pc, fp) {
+                self.error.current.at = Place::Used(used);
+            }
         }
         self.add_waiting(pc, fp, None);
+    }
+
+    /// The address of the descriptor, if a `WVAR` at `pc` waits for this set.
+    fn with_that_waits(&self, thunk: Word, pc: u32, fp: Word) -> Option<u32> {
+        let word = self.code.word(pc);
+        if word & 0xFF != op::WVAR {
+            return None;
+        }
+        let mut sets = (0..word >> 8).map(|i| pc + 8 + 4 * i);
+        sets.find(|&set| ActiveFrame(at(fp)).local(&self.code, self.code.word(set)) == thunk)
     }
 
     /// Adds the step for what goes on at `pc` when it has its value. A return gives the value to the next record, which is
@@ -134,6 +152,14 @@ impl Vm {
         let frame = unsafe { self.in_heap(frame.0) };
         let count = self.code.word(pc) >> 8;
         (1..=count).map(|i| unsafe { self.build(self.code.word(pc + 4 * i), frame) }.0).collect()
+    }
+
+    /// Runs something again whose messages came already.
+    pub(crate) fn quietly<T>(&mut self, run: impl FnOnce(&mut Vm) -> T) -> T {
+        let is_quiet = std::mem::replace(&mut self.error.is_quiet, true);
+        let result = run(self);
+        self.error.is_quiet = is_quiet;
+        result
     }
 
     /// The value of a call that ran before the current error, which nobody catches.
@@ -470,6 +496,9 @@ impl Vm {
             loop {
                 regs.cs = regs.cs.sub(1);
                 let top = *regs.cs;
+                if matches!(top.kind & 0xFF, record::TRY | record::CONTEXT) && !is_thunk(top.kind) {
+                    self.error.forget_caller();
+                }
                 regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
                 (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
                 if is_thunk(top.kind) {
@@ -632,7 +661,7 @@ impl Vm {
     #[inline(never)]
     fn fail_selection(&mut self, value: Word) -> Word {
         self.fail_type("a set", value);
-        self.trace_at("while selecting an attribute", Place::Caller);
+        self.trace_at(SELECTING, Place::Caller);
         ERR
     }
 
@@ -742,7 +771,8 @@ impl Vm {
                 let Some(set) = self.heap.done(*place) else { return (Found::Unforced, *place) };
                 if !self.is_set(set) {
                     self.fail_type("a set", set);
-                    self.trace("while evaluating the first subexpression of a with expression", None);
+                    let used = Place::Used(pc.addr() as u32 + 8 + 4 * i);
+                    self.trace_at("while evaluating the first subexpression of a with expression", used);
                     return (Found::Nothing, ERR);
                 }
                 if let Some(cell) = self.get(set, name) {

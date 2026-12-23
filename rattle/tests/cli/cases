@@ -213,6 +213,14 @@ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 
 nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
 nix --eval --strict --show-trace -E 'let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a'
 nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")'
+nix --eval --strict -E 'let f = x: { a = { b = x; }; }; in (f { }).a.b.c'
+nix --eval --strict -E 'let x.a = { }; y.a = { }; f = c: (if c then x else y).a.c; in f true'
+nix --eval --strict -E '(builtins.trace "t" { a = { }; }).a.b'
+nix --eval --strict -E 'with { a.b = { }; }; a.b.c'
+nix --eval --strict -E 'let s.a = { }; f = x: x.a.b or (let y.b = throw "x"; in with { q = 1; }; y.b + 1); in f s'
+nix --eval --strict -E 'let c = with c; { a = 1; }.b or d; in c'
+nix --eval --strict -E 'let c = builtins.addErrorContext "x" c; in c'
+nix --eval --strict -E 'with 1; a'
 nix --eval --strict -E 'let l = map (x: builtins.trace l 1) [ 1 ]; in l'
 # The command line
 nix --foo

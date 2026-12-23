@@ -38,14 +38,18 @@ pub struct DynamicName {
 
 pub const DYNAMIC_NAME: char = '\0';
 
+/// The trace for the expression that a selection starts with.
+pub(crate) const SELECTING: &str = "while selecting an attribute";
+
 /// The positions of one body.
 #[derive(Clone, Default, Debug)]
 pub struct BodySource {
     pub body: BodyId,
     /// The word offset of each operation, and its position.
     pub marks: Vec<(u32, Byte)>,
-    /// The word offset of each operation with a dynamic name, and the position of the expression of the name.
-    pub names: Vec<(u32, Byte)>,
+    /// The positions of what operations use: for the word offset of an operation with a dynamic name, the expression of the
+    /// name, and for a descriptor of `WVAR` the `with`.
+    pub used: Vec<(u32, Byte)>,
     /// The inner ones come first.
     pub within: Vec<Within>,
     /// For a function: the start of `a: …` for each argument that this body takes.
@@ -98,7 +102,7 @@ pub(crate) struct Trail {
     lit_shift: u32,
     /// Of the bodies that are not complete. The offsets count from the start of `Gen::words`.
     marks: Vec<(u32, Byte)>,
-    dynamic_names: Vec<(u32, Byte)>,
+    used: Vec<(u32, Byte)>,
     within: Vec<Within>,
 }
 
@@ -109,7 +113,7 @@ impl Trail {
             body_shift: unit.body.wrapping_sub(now.body),
             lit_shift: unit.lit.wrapping_sub(now.lit),
             marks: Vec::new(),
-            dynamic_names: Vec::new(),
+            used: Vec::new(),
             within: Vec::new(),
         }
     }
@@ -118,8 +122,8 @@ impl Trail {
         self.marks.push((offset as u32, byte));
     }
 
-    pub fn dynamic_name(&mut self, offset: usize, byte: Byte) {
-        self.dynamic_names.push((offset as u32, byte));
+    pub fn used(&mut self, offset: usize, byte: Byte) {
+        self.used.push((offset as u32, byte));
     }
 
     pub fn within(&mut self, first: usize, end: usize, text: String, byte: Byte, names: Vec<DynamicName>) {
@@ -135,14 +139,14 @@ impl Trail {
     pub fn end_known(&mut self, start: usize, body: BodyId, arguments: Vec<Byte>, formals: Vec<Byte>) {
         let start = start as u32;
         let marks = split_from(&mut self.marks, start);
-        let names = split_from(&mut self.dynamic_names, start);
+        let used = split_from(&mut self.used, start);
         let first = self.within.iter().rposition(|within| within.first < start).map_or(0, |last| last + 1);
         let mut within = self.within.split_off(first);
         for within in &mut within {
             (within.first, within.end) = (within.first - start, within.end - start);
             within.names.iter_mut().for_each(|name| name.offset -= start);
         }
-        self.found.bodies.push(BodySource { body, marks, names, within, arguments, formals });
+        self.found.bodies.push(BodySource { body, marks, used, within, arguments, formals });
     }
 
     pub fn name(&mut self, literal: LitId, name: Sym, byte: Byte) {
@@ -491,7 +495,7 @@ mod tests {
         for (text, operation, expected) in cases {
             let (_lock, mut vm) = vm();
             let pc = compile(&mut vm, text, operation);
-            assert_eq!(vm.dynamic_name_pos(pc).map(|at| &text[at.byte as usize..]), expected, "{text}");
+            assert_eq!(vm.used_pos(pc).map(|at| &text[at.byte as usize..]), expected, "{text}");
         }
     }
 }

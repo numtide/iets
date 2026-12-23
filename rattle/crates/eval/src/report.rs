@@ -187,6 +187,7 @@ impl Lines {
             Place::Unknown | Place::Caller | Place::Operand => None,
             Place::Source(position) => Some(position),
             Place::Code(pc) => vm.code_pos(pc),
+            Place::Used(pc) => vm.used_pos(pc),
             Place::Function(body) => vm.function_pos(body),
             Place::Argument(body, i) => vm.argument_pos(body, i),
             Place::Attribute(origin, name) => vm.attr_place(origin, name),
@@ -277,7 +278,7 @@ impl Lines {
 
     fn place_named(&mut self, vm: &mut Vm, pc: u32) {
         if !self.named.is_empty() {
-            let at = vm.dynamic_name_pos(pc);
+            let at = vm.used_pos(pc);
             self.named.drain(..).for_each(|line| self.lines[line].at = at);
         }
     }

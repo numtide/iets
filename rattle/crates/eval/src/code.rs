@@ -273,6 +273,8 @@ pub struct Scope {
     /// The names are `scope_names[first..end]`. `NONE` marks a `with`; then `end` is the slot of its set.
     pub first: u32,
     pub end: u32,
+    /// The byte of the `with` in the text.
+    pub at: u32,
 }
 
 /// A set pattern. Slot 0 of the frame is the argument, and slot `i + 1` has the name `names[i]`.
@@ -377,7 +379,7 @@ impl Code {
             names: Vec::new(),
         };
         code.push_words(&[operation(op::RET, 0)]);
-        code.scopes.push(Scope { parent: 0, level: 0, first: 0, end: 0 });
+        code.scopes.push(Scope { parent: 0, level: 0, first: 0, end: 0, at: 0 });
         code
     }
 

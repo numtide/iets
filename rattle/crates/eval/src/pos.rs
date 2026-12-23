@@ -3,7 +3,7 @@
 use crate::error::Msg;
 use crate::lex::line_end;
 use crate::skip::skip_group;
-use crate::source::{BodySource, DYNAMIC_NAME, Within};
+use crate::source::{BodySource, DYNAMIC_NAME, SELECTING, Within};
 use crate::vm::Vm;
 use crate::word::{BodyId, FileId, NONE};
 
@@ -63,12 +63,19 @@ impl Vm {
         self.code_pos(pc.checked_sub(4)?)
     }
 
-    /// The position of the expression that gave the name to the selection at an address, such as `x` in `a.${x}`. An error
-    /// about this name has this position.
-    pub fn dynamic_name_pos(&mut self, pc: u32) -> Option<Pos> {
+    /// The position of what an operation uses: the expression that gave the name to the selection at an address, such as `x` in
+    /// `a.${x}`, or the `with` of the descriptor at an address. An error about it has this position.
+    pub fn used_pos(&mut self, pc: u32) -> Option<Pos> {
         let (file, source, offset) = self.source_at(pc)?;
-        let at = source.names.binary_search_by_key(&offset, |name| name.0).ok()?;
-        Some(source.names[at].1).filter(|&byte| byte != NONE).map(|byte| Pos { file, byte })
+        let at = source.used.binary_search_by_key(&offset, |used| used.0).ok()?;
+        Some(source.used[at].1).filter(|&byte| byte != NONE).map(|byte| Pos { file, byte })
+    }
+
+    /// The address of the code of the expression that a selection starts with. This code ends before the address `end`.
+    pub(crate) fn start_of_selection(&mut self, end: u32) -> Option<u32> {
+        let (_, source, offset) = self.source_at(end)?;
+        let start = source.within.iter().find(|within| within.end == offset && within.text == SELECTING)?;
+        Some(end - 4 * (offset - start.first))
     }
 
     /// The traces that Nix adds to an error of the operation at an address, the inner ones first. They tell about the

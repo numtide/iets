@@ -85,6 +85,8 @@ pub enum Place {
     /// The address of an operation.
     Code(u32),
     Source(Pos),
+    /// What an operation uses. See `Vm::used_pos`.
+    Used(u32),
     /// The head of the function with this body.
     Function(BodyId),
     /// The function that takes this argument of the body.
@@ -180,6 +182,10 @@ pub struct Errors {
     pub(crate) cycle: Word,
     /// Whether a `tryEval` will catch the current error. `None` if nobody looked.
     pub(crate) is_caught: Option<bool>,
+    /// How many starts of selections ran again. See `MAX_AGAIN`.
+    pub(crate) again: u32,
+    /// Whether `trace` and `warn` print nothing.
+    pub(crate) is_quiet: bool,
 }
 
 /// An error that waits while something else runs.
@@ -203,6 +209,8 @@ impl Errors {
             kept: (0, 0),
             cycle: NONE,
             is_caught: None,
+            again: 0,
+            is_quiet: false,
         }
     }
 
@@ -227,6 +235,13 @@ impl Errors {
 
     fn keep_steps(&mut self) {
         self.kept = (self.links.len(), self.traces.len());
+    }
+
+    /// A builtin waits for what failed. If it needs its own value, the error has no position.
+    pub(crate) fn forget_caller(&mut self) {
+        if self.current.class == Class::Recursion && self.current.at == Place::Caller && self.last == NONE {
+            self.current.at = Place::Unknown;
+        }
     }
 
     /// Says where the current error is, if nobody did.

@@ -1686,6 +1686,110 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval --strict -E 'let f = x: { a = { b = x; }; }; in (f { }).a.b.c'
+! error:
+!        … while evaluating the attribute 'a.b.c'
+!          at «string»:1:36:
+!             1| let f = x: { a = { b = x; }; }; in (f { }).a.b.c
+!              |                                    ^
+! 
+!        … from the definition of 'a.b'
+!          at «string»:1:20:
+!             1| let f = x: { a = { b = x; }; }; in (f { }).a.b.c
+!              |                    ^
+! 
+!        error: attribute 'c' missing
+= 1
+$ nix --eval --strict -E 'let x.a = { }; y.a = { }; f = c: (if c then x else y).a.c; in f true'
+! error:
+!        … while evaluating the attribute 'a.c'
+!          at «string»:1:34:
+!             1| let x.a = { }; y.a = { }; f = c: (if c then x else y).a.c; in f true
+!              |                                  ^
+! 
+!        … from the definition of 'a'
+!          at «string»:1:5:
+!             1| let x.a = { }; y.a = { }; f = c: (if c then x else y).a.c; in f true
+!              |     ^
+! 
+!        error: attribute 'c' missing
+= 1
+$ nix --eval --strict -E '(builtins.trace "t" { a = { }; }).a.b'
+! trace: t
+! error:
+!        … while evaluating the attribute 'a.b'
+!          at «string»:1:1:
+!             1| (builtins.trace "t" { a = { }; }).a.b
+!              | ^
+! 
+!        … from the definition of 'a'
+!          at «string»:1:23:
+!             1| (builtins.trace "t" { a = { }; }).a.b
+!              |                       ^
+! 
+!        error: attribute 'b' missing
+= 1
+$ nix --eval --strict -E 'with { a.b = { }; }; a.b.c'
+! error:
+!        … while evaluating the attribute 'b.c'
+!          at «string»:1:22:
+!             1| with { a.b = { }; }; a.b.c
+!              |                      ^
+! 
+!        … from the definition of 'b'
+!          at «string»:1:8:
+!             1| with { a.b = { }; }; a.b.c
+!              |        ^
+! 
+!        error: attribute 'c' missing
+= 1
+$ nix --eval --strict -E 'let s.a = { }; f = x: x.a.b or (let y.b = throw "x"; in with { q = 1; }; y.b + 1); in f s'
+! error:
+!        … while evaluating the attribute 'a.b'
+!          at «string»:1:23:
+!             1| let s.a = { }; f = x: x.a.b or (let y.b = throw "x"; in with { q = 1; }; y.b + 1); in f s
+!              |                       ^
+! 
+!        … from the definition of 'a'
+!          at «string»:1:5:
+!             1| let s.a = { }; f = x: x.a.b or (let y.b = throw "x"; in with { q = 1; }; y.b + 1); in f s
+!              |     ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1
+$ nix --eval --strict -E 'let c = with c; { a = 1; }.b or d; in c'
+! error:
+!        … entering the infinite recursion
+! 
+!        … while evaluating the attribute 'b'
+!          at «string»:1:17:
+!             1| let c = with c; { a = 1; }.b or d; in c
+!              |                 ^
+! 
+!        error: infinite recursion encountered
+!        at «string»:1:9:
+!             1| let c = with c; { a = 1; }.b or d; in c
+!              |         ^
+= 1
+$ nix --eval --strict -E 'let c = builtins.addErrorContext "x" c; in c'
+! error:
+!        … entering the infinite recursion
+! 
+!        … x
+! 
+!        error: infinite recursion encountered
+= 1
+$ nix --eval --strict -E 'with 1; a'
+! error:
+!        … while evaluating the first subexpression of a with expression
+!          at «string»:1:1:
+!             1| with 1; a
+!              | ^
+! 
+!        error: expected a set but found an integer: 1
+= 1
 $ nix --eval --strict -E 'let l = map (x: builtins.trace l 1) [ 1 ]; in l'
 > [ 1 ]
 ! trace: [ «thunk» ]

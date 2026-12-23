@@ -32,6 +32,8 @@ struct Comparison {
     literals: Vec<u32>,
     /// The slot that is compared now.
     at: u32,
+    /// The last slot whose earlier literals are evaluated, so that the next printer need not look for them again.
+    settled: u32,
 }
 
 /// How deep a comparison looks for values that are there already. It is a limit for the work that is done twice.
@@ -321,7 +323,7 @@ impl Vm {
         if literals.is_empty() {
             return self.slots_eq_in_order(a, b, shape, &slots, false);
         }
-        self.ops.running.push(Comparison { a, b, shape, literals, at: NONE });
+        self.ops.running.push(Comparison { a, b, shape, literals, at: NONE, settled: NONE });
         let result = self.slots_eq_in_order(a, b, shape, &slots, true);
         let mut comparison = self.ops.running.pop().expect("this comparison");
         if result == Ok(true) {
@@ -365,13 +367,17 @@ impl Vm {
     /// Evaluates the literals that Nix has evaluated when it comes to the slot `at`. They are equal, so nothing can fail.
     #[cold]
     fn evaluate_literals(&mut self, comparison: &mut Comparison) {
-        let &mut Comparison { a, b, shape, at, .. } = comparison;
+        let &mut Comparison { a, b, shape, at, settled, .. } = comparison;
+        if at == settled {
+            return;
+        }
         let slots: Vec<u32> = comparison.literals.iter().copied().chain([at]).collect();
         let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
         let mut order = self.in_order(names);
         while let Some(next) = self.next_made(&mut order) {
             let i = slots[next as usize];
             if i == at {
+                comparison.settled = at;
                 return;
             }
             let (x, y) = (self.slot(a, i), self.slot(b, i));

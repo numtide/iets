@@ -34,6 +34,7 @@ fn run_with(file: &str, strict: bool, env: &Env, flags: &[&str]) -> Out {
     a.strict = strict;
     a.no_tracing_cache = true;
     a.no_ir_cache = true;
+    a.no_wasm_cache = true;
     let mut it = flags.iter();
     while let Some(f) = it.next() {
         match *f {

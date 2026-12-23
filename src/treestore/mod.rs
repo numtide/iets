@@ -119,6 +119,15 @@ impl StoredTree {
         }
     }
 
+    /// The size of the regular member at `rel`, from the index: nothing is
+    /// read. `None` for any other member.
+    pub fn file_size(&self, rel: &[u8]) -> Option<u64> {
+        match self.tree.resolve(rel, true) {
+            Some(Node::File { at, .. }) => Some(at.size()),
+            _ => None,
+        }
+    }
+
     /// A regular member's whole contents, in one `pread` into one buffer: no
     /// `open`, no copy through a staging buffer, so a read of a member costs
     /// less than a read of the same file under `/nix/store`. `EISDIR` for a

@@ -96,7 +96,13 @@ pub fn root(override_dir: Option<&str>) -> Option<PathBuf> {
     if let Some(d) = override_dir {
         return Some(PathBuf::from(d));
     }
-    let session = Session::current();
+    session_root(&Session::current())
+}
+
+/// [`root`] with no override, from the settings and environment of
+/// `session` rather than this thread's: an evaluator's session need not be
+/// the one entered.
+pub fn session_root(session: &Session) -> Option<PathBuf> {
     if let Some(d) = session.cache_dir() {
         return Some(d.clone());
     }
@@ -889,6 +895,8 @@ pub fn stores(cache_dir: Option<&str>) -> Vec<(PathBuf, Shape)> {
         v.push((r.join("refs"), Shape::Objects));
         v.push((r.join("revs"), Shape::Objects));
         v.push((r.join("valid-paths"), Shape::Objects));
+        #[cfg(not(target_os = "wasi"))]
+        v.push((r.join("wasm-memo"), Shape::ShardedFiles));
     }
     v
 }

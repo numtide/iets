@@ -227,7 +227,7 @@ impl Part {
     /// All that is left, for one thread that goes on alone.
     pub fn take_rest(self, room: usize) -> Option<(usize, usize)> {
         let start = self.next().swap(room, Ordering::Relaxed);
-        (start + 2 * GUARD_BYTES <= room).then_some((self.first() + start, self.first() + room))
+        (start < room).then_some((self.first() + start, self.first() + room))
     }
 
     fn first(self) -> usize {

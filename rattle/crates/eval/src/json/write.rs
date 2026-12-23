@@ -321,6 +321,7 @@ impl Vm {
         };
         let done = answer.and_then(Done::from_bytes).unwrap_or(Done { next: first, is_stuck: true, text: Vec::new() });
         to.out.extend_from_slice(&done.text);
+        self.par.has_forgotten |= done.next > first;
         if done.is_stuck {
             // The next part comes here. If it is small, a new copy would take more time than it saves memory.
             to.share.limit = self.heap.bytes() + to.share.step / 8;

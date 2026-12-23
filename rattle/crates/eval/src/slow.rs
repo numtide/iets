@@ -124,6 +124,11 @@ impl Vm {
             if let Some(used) = self.with_that_waits(thunk, pc, fp) {
                 self.error.current.at = Place::Used(used);
             }
+            let caller = unsafe { *cs.sub(1) };
+            if pc == Code::RETURN && caller.kind == record::PATTERN {
+                let (body, _) = self.heap.lambda(caller.pc).expect("a function");
+                self.error.current.at = Place::Function(body);
+            }
         }
         (self.machine.sp, self.machine.cs) = (sp, cs);
         unsafe { (*cs).pc = Code::RETURN };

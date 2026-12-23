@@ -1,0 +1,24 @@
+! error:
+!        … while evaluating the attribute 'b'
+!          at /pwd/rec-blackhole-setpattern-second.nix:2:7:
+!             1| # --strict | the second argument needs itself, and the function that gets it has a set pattern
+!             2| rec { b = ((x: ({ }: b)) b b); }
+!              |       ^
+!             3|
+! 
+!        … entering the infinite recursion
+! 
+!        … from call site
+!          at /pwd/rec-blackhole-setpattern-second.nix:2:12:
+!             1| # --strict | the second argument needs itself, and the function that gets it has a set pattern
+!             2| rec { b = ((x: ({ }: b)) b b); }
+!              |            ^
+!             3|
+! 
+!        error: infinite recursion encountered
+!        at /pwd/rec-blackhole-setpattern-second.nix:2:17:
+!             1| # --strict | the second argument needs itself, and the function that gets it has a set pattern
+!             2| rec { b = ((x: ({ }: b)) b b); }
+!              |                 ^
+!             3|
+= 1

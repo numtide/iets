@@ -46,6 +46,8 @@ pub struct Par {
     doubts: u32,
     /// A helper did not evaluate the text of an `addErrorContext`, which can print something.
     pub(crate) has_skipped: bool,
+    /// A copy of the process has evaluated a part of the result. So a cell can have no value here, and one in Nix.
+    pub(crate) has_forgotten: bool,
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
 }
@@ -89,6 +91,7 @@ impl Par {
             is_in_doubt: false,
             doubts: 0,
             has_skipped: false,
+            has_forgotten: false,
             offered: 0,
         }
     }
@@ -287,7 +290,7 @@ impl Vm {
     /// For something that only a sequential evaluation does right. `Err` ends this evaluation.
     #[cold]
     pub fn need_order(&mut self) -> Result<(), Failed> {
-        if self.knows_order() {
+        if self.knows_order() && !self.par.needs_order {
             return Ok(());
         }
         self.note_order();
@@ -298,6 +301,11 @@ impl Vm {
     /// As `need_order`, at the end of the evaluation.
     pub(crate) fn note_order(&mut self) {
         self.par.needs_order = true;
+    }
+
+    /// Whether an error can have other traces than in Nix, because a copy of the process has seen what came before.
+    pub fn has_forgotten(&self) -> bool {
+        self.par.has_forgotten
     }
 
     /// Whether a cell has a value that is perhaps from the first pass, so Nix perhaps does not have it yet. Nobody reads the

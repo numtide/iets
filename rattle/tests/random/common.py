@@ -42,7 +42,8 @@ def environment(folder):
 
 def run(command, folder, variables=None, text=None):
     """Runs a command in a folder. `counts` has the sums of the file NIXEVAL_COUNTS."""
-    counts_file = f"{folder}/counts.{os.getpid()}.{random.getrandbits(48)}"
+    # Not in the folder: a program can read all of it, and a second time after a new start.
+    counts_file = f"{tempfile.gettempdir()}/counts.{os.getpid()}.{random.getrandbits(48)}"
     env = environment(folder) | {"NIXEVAL_COUNTS": counts_file} | (variables or {})
     try:
         process = subprocess.run(
@@ -152,13 +153,17 @@ class Report:
 
     def finish(self, what, used):
         """The exit status: 1 for a difference, 2 if a setting had no effect. The file ../known has lines "STATE random/TOOL": this
-        tool finds these differences from Nix also without a setting."""
+        tool finds these differences from Nix also without a setting. The file ../starts has lines "random/TOOL/WAY"."""
         print(f"{what}. " + ", ".join(f"{name}: {number}" for name, number in sorted(self.states.items())))
         tool = os.path.basename(sys.argv[0]).removesuffix(".py")
         known = {
             f"{WITHOUT_SETTINGS.get(tool, 'plain')} {line.split()[0]}"
             for line in open(f"{TESTS}/known")
             if line.split()[1:] == [f"random/{tool}"]
+        } | {
+            f"{line.strip().rsplit('/')[-1]} again"
+            for line in open(f"{TESTS}/starts")
+            if line.startswith(f"random/{tool}/")
         }
         bad = [name for name in self.states if name.split()[-1] in WRONG + ("place", "order", "again")]
         status = int(any(name not in known for name in bad))

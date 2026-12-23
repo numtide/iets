@@ -239,6 +239,9 @@ impl Show {
             vm.note_order();
         }
         let Some(v) = vm.known_value(cell) else {
+            if vm.has_forgotten() {
+                vm.note_order();
+            }
             let is_busy = vm.heap.pending(cell) == Pending::Busy && !vm.needed_itself(cell);
             return self.text(if is_busy { CYCLE } else { "«thunk»" });
         };

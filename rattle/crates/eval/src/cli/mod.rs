@@ -55,16 +55,17 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
         let start = Evaluation::new(command, options.clone(), stdin.clone(), written);
         let mut evaluation = start.map_err(|error| cannot("start the evaluator", error))?;
         let mut result = evaluation.run();
-        if result.is_err() && par::is_on() && reason_to_start(&evaluation.vm, &options).is_none() {
+        if result.is_err() && par::is_on() && reason_to_start(&evaluation.vm, &options, false).is_none() {
             counts::note("# second pass");
             result = messages::quietly(|| evaluation.run_alone(stdin.clone()));
         }
         counts::note_work(&evaluation.vm);
         let class = evaluation.vm.error.current.class;
-        if let Some(why) = reason_to_start(&evaluation.vm, &options) {
+        if let Some(why) = reason_to_start(&evaluation.vm, &options, result.is_err()) {
             counts::note(&format!("again {why}"));
             let has_late_error = evaluation.vm.has_late_error();
             options.threads = par::Settings::with_threads(1);
+            options.heap_step = usize::MAX;
             options.late &= !evaluation.vm.has_wrong_code();
             if has_late_error {
                 options.check = CheckMode::All;
@@ -90,12 +91,12 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
 }
 
 /// Why the results of this evaluation are of no use, in one word.
-fn reason_to_start(vm: &Vm, options: &Options) -> Option<&'static str> {
+fn reason_to_start(vm: &Vm, options: &Options, has_failed: bool) -> Option<&'static str> {
     if vm.has_wrong_code() {
         Some("code")
     } else if vm.has_late_error() && options.check != CheckMode::All {
         Some("error")
-    } else if vm.needs_order() {
+    } else if vm.needs_order() || has_failed && vm.has_forgotten() {
         Some("order")
     } else {
         None

@@ -202,6 +202,13 @@ nix --eval --strict --show-trace -E 'let v = map (builtins.seq 1) [ (throw "x") 
 nix --eval --strict --show-trace -E 'let f = x: y: throw "x"; in (f 1) 2'
 nix --eval --strict --show-trace -E 'let a = throw "x"; b = { inherit (a) c; }; in b.c'
 nix --eval --strict --show-trace -E 'let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t'
+nix --eval --strict --show-trace -E 'let s = { ab = throw "x"; }; f = k: s.${k + "b"}; in f "a"'
+nix --eval --strict --show-trace -E 'let s = { a = 1; }; in s.${"b" + "c"}'
+nix --eval --strict --show-trace -E 'let s.a = { }; f = k: s.a.${"a" + k}.b or (throw "x"); in f "c"'
+nix --eval --strict --show-trace -E 'let s.a.b = { }; in s.a.b.c or (1 + throw "x")'
+nix --eval --strict --show-trace -E 'let s.a = 1; in s.${1 + 1}'
+nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 1)'
+nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
 nix --eval --strict -E 'let l = map (x: builtins.trace l 1) [ 1 ]; in l'
 # The command line
 nix --foo
@@ -284,6 +291,7 @@ nix --eval --strict -E 'builtins.flakeRefToString { }'
 nix --eval --strict -E 'builtins.flakeRefToString { type = "path"; path = "/a"; }'
 nix --eval --strict -E 'builtins.tryEval (builtins.getFlake (throw "x"))'
 nix --eval --extra-experimental-features fetch-tree -E 'builtins.fetchTree "github:a/b"'
+NIX_REMOTE='dummy://?read-only=false' nix --eval --read-write-mode --option allow-import-from-derivation false -E 'import (derivation { name = "a"; system = "x86_64-linux"; builder = "/bin/sh"; })'
 nix --eval -E '1 |> (x: x)'
 nix --eval -E '1 |> (x: x)' --extra-experimental-features pipe-operators
 nix --eval -E 'builtins.warn "x" 1'

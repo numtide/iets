@@ -43,6 +43,10 @@ pub struct Options {
     pub trace_verbose: bool,
     /// `builtins.warn` fails after its text.
     pub abort_on_warn: bool,
+    /// `allow-import-from-derivation = false`: the evaluation cannot read the outputs of derivations.
+    pub refuse_outputs: bool,
+    /// `trace-import-from-derivation`
+    pub trace_outputs: bool,
     /// The nested calls that are allowed.
     pub max_call_depth: u32,
     /// `lint-url-literals`, `lint-short-path-literals` and `lint-absolute-path-literals`.
@@ -66,6 +70,8 @@ impl Default for Options {
             read_only: true,
             trace_verbose: false,
             abort_on_warn: false,
+            refuse_outputs: false,
+            trace_outputs: false,
             max_call_depth: 10_000,
             lint_urls: Lint::Ignore,
             lint_short_paths: Lint::Ignore,

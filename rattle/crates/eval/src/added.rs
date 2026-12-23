@@ -498,15 +498,38 @@ impl Vm {
 
     /// Makes sure that the store objects of a context are there. If one is not valid, the result is its path.
     pub fn realise(&mut self, context: CtxId) -> Result<Result<(), Vec<u8>>, Failed> {
+        let mut outputs = Vec::new();
         for elem in self.ctxs.elems(context).to_vec() {
             let path = self.syms.text(elem.item).to_vec();
             if elem.tag & 3 == tag::OUTPUT {
-                self.need_output(elem.item, elem.tag >> 2)?;
+                outputs.push((elem.item, elem.tag >> 2));
             } else if !self.is_added(elem.item) && !self.is_made(elem.item) && sys::lstat(&path).is_err() {
                 return Ok(Err(path));
             }
         }
+        self.check_outputs(&outputs)?;
+        for (drv, output) in outputs {
+            self.need_output(drv, output)?;
+        }
         Ok(Ok(()))
+    }
+
+    /// Only the first output has a message.
+    fn check_outputs(&mut self, outputs: &[(Sym, Sym)]) -> Result<(), Failed> {
+        if !self.options.refuse_outputs && !self.options.trace_outputs {
+            return Ok(());
+        }
+        let names = outputs.iter().map(|&(drv, output)| (self.syms.text(drv), self.syms.text(output)));
+        let Some((drv, output)) = names.min() else { return Ok(()) };
+        let shown = String::from_utf8_lossy(&[drv, b"^", output].concat()).into_owned();
+        if self.options.refuse_outputs {
+            let msg = format!(
+                "cannot build '{shown}' during evaluation because the option 'allow-import-from-derivation' is disabled"
+            );
+            return Err(self.failed(Class::Eval, msg));
+        }
+        self.warn(&format!("built '{shown}' during evaluation due to an import from derivation"));
+        Ok(())
     }
 
     /// Nix builds the output here. This evaluator can only use what is there already.

@@ -28,7 +28,7 @@ impl Vm {
     /// The error as Nix prints it. `full` is `--show-trace`.
     pub fn report(&mut self, out: &mut Vec<u8>, full: bool) {
         let mut lines =
-            Lines { full, lines: vec![], waiting: vec![], after_operand: vec![], definitions: vec![], names: vec![] };
+            Lines { full, lines: vec![], waiting: vec![], named: vec![], definitions: vec![], names: vec![] };
         let error = self.error.current.clone();
         lines.add(self, error.msg.as_bytes(), error.at);
         for step in self.error.steps() {
@@ -173,8 +173,8 @@ struct Lines {
     lines: Vec<Line>,
     /// The lines whose place is the next operation.
     waiting: Vec<usize>,
-    /// The lines whose place is the operation before that one.
-    after_operand: Vec<usize>,
+    /// The lines whose place is the dynamic name that the operation takes.
+    named: Vec<usize>,
     /// From `Step::Defined`, for the next operation: of the inner selections first.
     definitions: Vec<u32>,
     /// From `Step::Name`, for the next operation.
@@ -194,7 +194,7 @@ impl Lines {
         };
         match at {
             Place::Caller => self.waiting.push(self.lines.len()),
-            Place::Operand => self.after_operand.push(self.lines.len()),
+            Place::Operand => self.named.push(self.lines.len()),
             _ => {}
         }
         self.lines.push(Line { text: text.to_vec(), at: position, always: false });
@@ -270,15 +270,15 @@ impl Lines {
             .map(|definition| definition.at);
         let at = of_value.or_else(|| vm.code_pos(pc));
         self.place_waiting(at);
-        self.place_operand(vm, pc);
+        self.place_named(vm, pc);
         self.add_around(vm, &around, definitions);
         self.add_function(vm, pc);
     }
 
-    fn place_operand(&mut self, vm: &mut Vm, pc: u32) {
-        if !self.after_operand.is_empty() {
-            let at = operation_before(&vm.code, pc).and_then(|pc| vm.code_pos(pc));
-            self.after_operand.drain(..).for_each(|line| self.lines[line].at = at);
+    fn place_named(&mut self, vm: &mut Vm, pc: u32) {
+        if !self.named.is_empty() {
+            let at = vm.dynamic_name_pos(pc);
+            self.named.drain(..).for_each(|line| self.lines[line].at = at);
         }
     }
 

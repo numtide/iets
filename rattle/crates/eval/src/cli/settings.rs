@@ -109,6 +109,8 @@ pub struct Settings {
     pub show_trace: bool,
     trace_verbose: bool,
     abort_on_warn: bool,
+    refuse_outputs: bool,
+    trace_outputs: bool,
     max_call_depth: Option<u32>,
     lints: [Option<Lint>; 3],
     features: Vec<String>,
@@ -262,6 +264,8 @@ impl Settings {
             "show-trace" => self.show_trace = on,
             "trace-verbose" => self.trace_verbose = on,
             "abort-on-warn" => self.abort_on_warn = on,
+            "allow-import-from-derivation" => self.refuse_outputs = !on,
+            "trace-import-from-derivation" => self.trace_outputs = on,
             "warn-short-path-literals" => {
                 let level = if on { "warn" } else { "ignore" };
                 warn(&format!("'{name}' is deprecated, use 'lint-short-path-literals = {level}' instead"));
@@ -317,6 +321,8 @@ impl Settings {
         options.pure = self.pure;
         options.trace_verbose = self.trace_verbose;
         options.abort_on_warn = self.abort_on_warn;
+        options.refuse_outputs = self.refuse_outputs;
+        options.trace_outputs = self.trace_outputs;
         options.max_call_depth = self.max_call_depth.unwrap_or(options.max_call_depth);
         let [urls, short_paths, absolute_paths] = self.lints;
         options.lint_urls = urls.unwrap_or(Lint::Ignore);

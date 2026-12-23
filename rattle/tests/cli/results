@@ -1489,6 +1489,161 @@ $ nix --eval --strict --show-trace -E 'let s = builtins.mapAttrs (n: v: if v == 
 !             1| let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t
 !              |                                                              ^
 = 1
+$ nix --eval --strict --show-trace -E 'let s = { ab = throw "x"; }; f = k: s.${k + "b"}; in f "a"'
+! error:
+!        … from call site
+!          at «string»:1:54:
+!             1| let s = { ab = throw "x"; }; f = k: s.${k + "b"}; in f "a"
+!              |                                                      ^
+! 
+!        … while calling 'f'
+!          at «string»:1:34:
+!             1| let s = { ab = throw "x"; }; f = k: s.${k + "b"}; in f "a"
+!              |                                  ^
+! 
+!        … while evaluating the attribute 'ab'
+!          at «string»:1:37:
+!             1| let s = { ab = throw "x"; }; f = k: s.${k + "b"}; in f "a"
+!              |                                     ^
+! 
+!        … from the definition of 'ab'
+!          at «string»:1:11:
+!             1| let s = { ab = throw "x"; }; f = k: s.${k + "b"}; in f "a"
+!              |           ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:16:
+!             1| let s = { ab = throw "x"; }; f = k: s.${k + "b"}; in f "a"
+!              |                ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let s = { a = 1; }; in s.${"b" + "c"}'
+! error:
+!        … while evaluating the attribute 'bc'
+!          at «string»:1:24:
+!             1| let s = { a = 1; }; in s.${"b" + "c"}
+!              |                        ^
+! 
+!        error: attribute 'bc' missing
+!        Did you mean a?
+= 1
+$ nix --eval --strict --show-trace -E 'let s.a = { }; f = k: s.a.${"a" + k}.b or (throw "x"); in f "c"'
+! error:
+!        … from call site
+!          at «string»:1:59:
+!             1| let s.a = { }; f = k: s.a.${"a" + k}.b or (throw "x"); in f "c"
+!              |                                                           ^
+! 
+!        … while calling 'f'
+!          at «string»:1:20:
+!             1| let s.a = { }; f = k: s.a.${"a" + k}.b or (throw "x"); in f "c"
+!              |                    ^
+! 
+!        … while evaluating the attribute 'a.ac.b'
+!          at «string»:1:23:
+!             1| let s.a = { }; f = k: s.a.${"a" + k}.b or (throw "x"); in f "c"
+!              |                       ^
+! 
+!        … from the definition of 'a'
+!          at «string»:1:5:
+!             1| let s.a = { }; f = k: s.a.${"a" + k}.b or (throw "x"); in f "c"
+!              |     ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:44:
+!             1| let s.a = { }; f = k: s.a.${"a" + k}.b or (throw "x"); in f "c"
+!              |                                            ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let s.a.b = { }; in s.a.b.c or (1 + throw "x")'
+! error:
+!        … while evaluating the attribute 'a.b.c'
+!          at «string»:1:21:
+!             1| let s.a.b = { }; in s.a.b.c or (1 + throw "x")
+!              |                     ^
+! 
+!        … from the definition of 'a.b'
+!          at «string»:1:5:
+!             1| let s.a.b = { }; in s.a.b.c or (1 + throw "x")
+!              |     ^
+! 
+!        … in an operand of '+'
+!          at «string»:1:37:
+!             1| let s.a.b = { }; in s.a.b.c or (1 + throw "x")
+!              |                                     ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:37:
+!             1| let s.a.b = { }; in s.a.b.c or (1 + throw "x")
+!              |                                     ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let s.a = 1; in s.${1 + 1}'
+! error:
+!        … while evaluating the attribute '"${(1 + 1)}"'
+!          at «string»:1:17:
+!             1| let s.a = 1; in s.${1 + 1}
+!              |                 ^
+! 
+!        … while evaluating an attribute name
+!          at «string»:1:23:
+!             1| let s.a = 1; in s.${1 + 1}
+!              |                       ^
+! 
+!        error: expected a string but found an integer: 2
+!        at «string»:1:23:
+!             1| let s.a = 1; in s.${1 + 1}
+!              |                       ^
+= 1
+$ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 1)'
+! error:
+!        … from call site
+!          at «string»:1:38:
+!             1| let s.a = 1; f = k: s ? a.${k}.b; in f (x: 1)
+!              |                                      ^
+! 
+!        … while calling 'f'
+!          at «string»:1:18:
+!             1| let s.a = 1; f = k: s ? a.${k}.b; in f (x: 1)
+!              |                  ^
+! 
+!        … while evaluating an attribute name
+!          at «string»:1:29:
+!             1| let s.a = 1; f = k: s ? a.${k}.b; in f (x: 1)
+!              |                             ^
+! 
+!        error: expected a string but found a function: «lambda @ «string»:1:41»
+!        at «string»:1:29:
+!             1| let s.a = 1; f = k: s ? a.${k}.b; in f (x: 1)
+!              |                             ^
+= 1
+$ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
+! error:
+!        … from call site
+!          at «string»:1:51:
+!             1| let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1
+!              |                                                   ^
+! 
+!        … while calling 'f'
+!          at «string»:1:18:
+!             1| let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1
+!              |                  ^
+! 
+!        … while evaluating the attribute '"${(/pwd/conf/nix.conf)}"'
+!          at «string»:1:21:
+!             1| let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1
+!              |                     ^
+! 
+!        … while evaluating an attribute name
+!          at «string»:1:26:
+!             1| let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1
+!              |                          ^
+! 
+!        error: the string '/nix/store/y458pwq78m24wk9ff52f3y5x8ghx9cix-nix.conf' is not allowed to refer to a store path (such as '/nix/store/y458pwq78m24wk9ff52f3y5x8ghx9cix-nix.conf')
+= 1
 $ nix --eval --strict -E 'let l = map (x: builtins.trace l 1) [ 1 ]; in l'
 > [ 1 ]
 ! trace: [ «thunk» ]
@@ -1851,6 +2006,17 @@ $ nix --eval --extra-experimental-features fetch-tree -E 'builtins.fetchTree "gi
 !              | ^
 ! 
 !        error: passing a string argument to 'fetchTree' requires the 'flakes' experimental feature
+= 1
+$ NIX_REMOTE='dummy://?read-only=false' nix --eval --read-write-mode --option allow-import-from-derivation false -E 'import (derivation { name = "a"; system = "x86_64-linux"; builder = "/bin/sh"; })'
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import (derivation { name = "a"; system = "x86_64-linux"; builder = "/bin/sh"; })
+!              | ^
+! 
+!        … while realising the context of path '/nix/store/f37kxm5wf98b2s839zaiybv38zil0s40-a'
+! 
+!        error: cannot build '/nix/store/7g5giqf764p3y3zv7a8rqsy9sqqq5kw4-a.drv^out' during evaluation because the option 'allow-import-from-derivation' is disabled
 = 1
 $ nix --eval -E '1 |> (x: x)'
 ! error: experimental Nix feature 'pipe-operators' is disabled; add '--extra-experimental-features pipe-operators' to enable it

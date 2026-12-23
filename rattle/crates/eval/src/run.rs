@@ -390,7 +390,8 @@ impl Vm {
                                 next = Next::Force;
                                 continue;
                             }
-                            self.fail_forced(acc, cs, pc.addr() as u32, word_of(fp));
+                            save!();
+                            self.fail_forced(acc, pc.addr() as u32, word_of(fp));
                             pc = code::at(Code::RETURN);
                             next = Next::Fail;
                         } else {

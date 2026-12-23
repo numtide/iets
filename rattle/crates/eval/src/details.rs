@@ -4,7 +4,7 @@
 //! where the selection starts. It works while the frame of the operation is there, so `Vm::unwind` calls it.
 
 use crate::builtins::{BUILTINS, Builtin, Last};
-use crate::code::{Code, OPERATIONS, desc, op};
+use crate::code::{Code, OPERATIONS, Operation, desc, op};
 use crate::error::{Msg, Place, Step, Trace};
 use crate::slow::ActiveFrame;
 use crate::vm::Vm;
@@ -50,8 +50,8 @@ enum Start {
 
 enum Name {
     Known(Sym),
-    /// The operation that takes the name, and the expression of the name.
-    Dynamic(u32, Selection),
+    /// The code of the name, from the first address to the operation that takes the name.
+    Dynamic(u32, u32),
 }
 
 /// The code of `a.b.${c}`, or a part of it from the start.
@@ -70,7 +70,48 @@ fn takes_name(kind: u32) -> bool {
     matches!(kind, op::SELD | op::SELDC | op::SELDOR | op::SELDCOR)
 }
 
-/// The selection up to the last one of these operations. `None` if a dynamic name is more than a selection.
+/// How many words an operation takes from the operand stack, and how many it adds.
+fn stack_effect(code: &Code, pc: u32) -> (u32, u32) {
+    let word = code.word(pc);
+    let Operation { takes, adds, .. } = OPERATIONS[(word & 0xFF) as usize];
+    let parts = if matches!(word & 0xFF, op::CATS | op::CATP) { word >> 8 } else { 0 };
+    (takes as u32 + parts, adds as u32)
+}
+
+/// The index after the `PUSH` whose word is on top at the end of these operations.
+fn after_push(code: &Code, operations: &[u32]) -> Option<usize> {
+    let mut wanted = 1;
+    for (i, &pc) in operations.iter().enumerate().rev() {
+        let (takes, adds) = stack_effect(code, pc);
+        if wanted <= adds {
+            return (kind(code, pc) == op::PUSH).then_some(i + 1);
+        }
+        wanted = wanted - adds + takes;
+    }
+    None
+}
+
+/// The operation that takes the word that was pushed before `pc`.
+fn taker(code: &Code, mut pc: u32) -> Option<u32> {
+    let mut words = 1;
+    while kind(code, pc) != op::RET {
+        let (takes, adds) = stack_effect(code, pc);
+        if takes >= words {
+            return Some(pc);
+        }
+        words = words - takes + adds;
+        pc = end_of(code, pc);
+    }
+    None
+}
+
+/// The code of the default of a selection that has this operation.
+fn default_of(code: &Code, pc: u32) -> Option<u32> {
+    let has_default = matches!(kind(code, pc), op::SELOR | op::SELCOR | op::SELDOR | op::SELDCOR);
+    has_default.then(|| pc + 4 * (code.word(pc) >> 8))
+}
+
+/// The selection up to the last one of these operations.
 fn selection(code: &Code, operations: &[u32]) -> Option<Selection> {
     let (mut names, mut rest) = (Vec::new(), operations);
     loop {
@@ -83,13 +124,9 @@ fn selection(code: &Code, operations: &[u32]) -> Option<Selection> {
                 continue;
             }
             kind if takes_name(kind) => {
-                let name = selection(code, before)?;
-                let (&push, outer) = before[..name.before].split_last()?;
-                if self::kind(code, push) != op::PUSH {
-                    return None;
-                }
-                names.push(Name::Dynamic(last, name));
-                rest = outer;
+                let first = after_push(code, before)?;
+                names.push(Name::Dynamic(*before.get(first)?, last));
+                rest = &before[..first - 1];
                 continue;
             }
             op::K => Start::Value(code.word(last + 4)),
@@ -116,19 +153,10 @@ fn later_names(code: &Code, mut pc: u32) -> Vec<Name> {
         match kind(code, pc) {
             op::SEL | op::SELC | op::SELOR | op::SELCOR => {}
             op::PUSH => {
-                let mut operations = Vec::new();
-                pc = end_of(code, pc);
-                while !takes_name(kind(code, pc)) {
-                    if matches!(kind(code, pc), op::PUSH | op::RET) {
-                        return names;
-                    }
-                    operations.push(pc);
-                    pc = end_of(code, pc);
-                }
-                match selection(code, &operations) {
-                    Some(name) if name.before == 0 => names.push(Name::Dynamic(pc, name)),
-                    _ => return names,
-                }
+                let first = end_of(code, pc);
+                let Some(operation) = taker(code, first).filter(|&pc| takes_name(kind(code, pc))) else { return names };
+                names.push(Name::Dynamic(first, operation));
+                pc = operation;
             }
             _ => return names,
         }
@@ -167,15 +195,12 @@ impl Vm {
         while let Some(mut selection) = selection(&self.code, rest) {
             // The name itself can be what is wrong.
             if waiting == Waiting::Not
-                && let Some(Name::Dynamic(_, name)) = selection.names.last()
-                && self.value_of_name(name, frame).is_none()
+                && let Some(&Name::Dynamic(first, end)) = selection.names.last()
+                && self.value_of_name(first, end, frame).is_none()
             {
                 selection.names.pop();
             }
-            if let Some((path, at)) = self.definition(&selection, frame, waiting) {
-                let trace = self.error.new_trace(Trace { msg: Msg::from(path.join(&b'.')), at, always: false });
-                self.error.add(Step::Defined(trace));
-            }
+            self.add_definition(&selection, frame, waiting);
             // The operation can be in the expression of a dynamic name. Its set is a selection, too.
             let Some((&push, outer)) = rest[..selection.before].split_last() else { break };
             if kind(&self.code, push) != op::PUSH {
@@ -185,20 +210,29 @@ impl Vm {
         }
         let names = later_names(&self.code, end);
         self.add_names(&names, frame);
-        for i in 0..before.len() {
-            self.add_absent_name(&operations[..=i], last, frame);
+        self.add_absent(&operations, frame);
+    }
+
+    /// Adds the steps for the selections whose default has the last operation, the inner ones first.
+    fn add_absent(&mut self, operations: &[u32], frame: ActiveFrame) {
+        let Some((&failed, before)) = operations.split_last() else { return };
+        let mut seen = None;
+        for i in (0..before.len()).rev() {
+            let default = default_of(&self.code, before[i]).filter(|&default| default <= failed);
+            if default.is_none() || default == seen {
+                continue;
+            }
+            seen = default;
+            if let Some(selection) = selection(&self.code, &before[..=i]) {
+                self.add_definition(&selection, frame, Waiting::Not);
+            }
         }
     }
 
-    /// Adds the step for the dynamic name that the last of these operations did not find, if `failed` is in the default.
-    fn add_absent_name(&mut self, operations: &[u32], failed: u32, frame: ActiveFrame) {
-        let Some(&end) = operations.last() else { return };
-        let word = self.code.word(end);
-        if matches!(word & 0xFF, op::SELDOR | op::SELDCOR)
-            && end + 4 * (word >> 8) <= failed
-            && let Some(name) = selection(&self.code, operations).and_then(|mut selection| selection.names.pop())
-        {
-            self.add_names(&[name], frame);
+    fn add_definition(&mut self, selection: &Selection, frame: ActiveFrame, waiting: Waiting) {
+        if let Some((path, at)) = self.definition(selection, frame, waiting) {
+            let trace = self.error.new_trace(Trace { msg: Msg::from(path.join(&b'.')), at, always: false });
+            self.error.add(Step::Defined(trace));
         }
     }
 
@@ -220,12 +254,12 @@ impl Vm {
 
     /// Adds the steps for the values of dynamic names. The result has all names whose value is known.
     fn add_names(&mut self, names: &[Name], frame: ActiveFrame) -> Vec<Option<Sym>> {
-        let value = |name: &Name| match name {
-            &Name::Known(name) => Some(name),
-            Name::Dynamic(pc, name) => {
-                let name = self.value_of_name(name, frame)?;
+        let value = |name: &Name| match *name {
+            Name::Known(name) => Some(name),
+            Name::Dynamic(first, end) => {
+                let name = self.value_of_name(first, end, frame)?;
                 let msg = Msg::from(self.quoted_name(name));
-                let trace = self.error.new_trace(Trace { msg, at: Place::Code(*pc), always: false });
+                let trace = self.error.new_trace(Trace { msg, at: Place::Code(end), always: false });
                 self.error.add(Step::Name(trace));
                 Some(name)
             }
@@ -233,10 +267,12 @@ impl Vm {
         names.iter().map(value).collect()
     }
 
-    fn value_of_name(&mut self, name: &Selection, frame: ActiveFrame) -> Option<Sym> {
-        let Selected { cell, path, .. } = self.last_attribute(name, frame)?;
-        let value = self.heap.done(cell).filter(|_| path.len() == name.names.len());
-        let value = value.filter(|&value| self.heap.is_string(value))?;
+    /// Nix, too, evaluates a name again to show it.
+    fn value_of_name(&mut self, first: u32, end: u32, frame: ActiveFrame) -> Option<Sym> {
+        let value = self.run_again(first, end, frame)?;
+        if !self.heap.is_string(value) || self.heap.context(value) != 0 {
+            return None;
+        }
         Some(self.syms.intern(&self.text_of(value).to_vec()))
     }
 

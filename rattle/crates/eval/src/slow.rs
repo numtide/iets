@@ -1,7 +1,7 @@
 //! The rare work of the loop in `run.rs`: unusual calls and returns, set patterns, errors, and selections without a cache.
 
 use crate::builtins::{BUILTINS, Last};
-use crate::code::{self, Code, cache, desc};
+use crate::code::{self, Body, Code, cache, desc, op, operation};
 use crate::details::{Waiting, end_of};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
@@ -95,7 +95,7 @@ impl Vm {
     /// A thunk that has failed, or one that needs its own value. `pc` and `fp` tell what waits for it.
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn fail_forced(&mut self, thunk: Word, cs: *mut Record, pc: u32, fp: Word) {
+    pub(crate) unsafe fn fail_forced(&mut self, thunk: Word, pc: u32, fp: Word) {
         let (state, number) = unsafe { read_pair(at(thunk)) };
         if state == state::FAILED {
             self.error.repeat(number);
@@ -103,19 +103,33 @@ impl Vm {
             self.fail_here(Class::Recursion, "infinite recursion encountered");
             self.error.cycle = thunk;
         }
-        self.add_waiting(cs, pc, fp, None);
+        self.add_waiting(pc, fp, None);
     }
 
     /// Adds the step for what goes on at `pc` when it has its value. A return gives the value to the next record, which is
     /// what waits then. `thunk` is the body of what it waited for, if this is known.
     #[cold]
     #[inline(never)]
-    fn add_waiting(&mut self, cs: *mut Record, pc: u32, fp: Word, thunk: Option<BodyId>) {
-        if pc != Code::RETURN && !self.is_caught(cs) {
+    fn add_waiting(&mut self, pc: u32, fp: Word, thunk: Option<BodyId>) {
+        if pc != Code::RETURN && !self.is_caught(self.machine.cs) {
             let frame = ActiveFrame(at(fp));
             self.add_details(pc, frame, Waiting::For(thunk));
         }
         self.add_caller(pc);
+    }
+
+    /// The value of the code from `first` up to `end`, for an error that nobody catches. `machine` has the place of `frame`.
+    pub(crate) fn run_again(&mut self, first: u32, end: u32, frame: ActiveFrame) -> Option<Word> {
+        let mut words: Vec<u32> = (first..end).step_by(4).map(|pc| self.code.word(pc)).collect();
+        words.push(operation(op::RET, 0));
+        let body = self.code.push_body(&words, Body::THUNK);
+        let waiting = self.error.set_aside();
+        let frame = word_of(unsafe { self.in_heap(frame.0) });
+        let thunk = self.heap.thunk(body, frame);
+        let value = self.forced(thunk).ok();
+        self.error.resume(waiting);
+        self.error.is_caught = Some(false);
+        value
     }
 
     /// Adds the step for the call of a builtin.
@@ -435,6 +449,7 @@ impl Vm {
             let pc = regs.pc.addr() as u32;
             if pc != Code::RETURN {
                 if !self.is_caught(regs.cs) {
+                    (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
                     self.add_details(end_of(&self.code, pc), ActiveFrame(regs.fp), Waiting::Not);
                 }
                 self.error.add(Step::At(pc));
@@ -443,6 +458,7 @@ impl Vm {
                 regs.cs = regs.cs.sub(1);
                 let top = *regs.cs;
                 regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
+                (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
                 if is_thunk(top.kind) {
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion");
@@ -456,7 +472,7 @@ impl Vm {
                         self.add_result(function, (state & !state::BUSY_APPLY) >> 2);
                     }
                     write_pair(at(top.kind), state::FAILED, self.error.keep());
-                    self.add_waiting(regs.cs, top.pc, top.fp, body);
+                    self.add_waiting(top.pc, top.fp, body);
                     continue;
                 }
                 match top.kind & 0xFF {
@@ -466,7 +482,7 @@ impl Vm {
                         regs.pc = std::ptr::null();
                         return Next::Run;
                     }
-                    record::RETURN => self.add_waiting(regs.cs, top.pc, top.fp, None),
+                    record::RETURN => self.add_waiting(top.pc, top.fp, None),
                     record::BUILTIN => {
                         self.error.add(Step::Argument(top.kind >> 8));
                         self.add_caller(top.pc);
@@ -479,8 +495,6 @@ impl Vm {
                     }
                     record::TRY => self.trace_at(calling_builtin("tryEval"), Place::Caller),
                     record::CONTEXT => {
-                        self.machine.sp = regs.sp;
-                        self.machine.cs = regs.cs;
                         self.add_context(top.pc);
                     }
                     record::FUNCTOR => {

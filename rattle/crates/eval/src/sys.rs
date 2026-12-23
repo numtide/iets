@@ -31,6 +31,11 @@ const HEAP_TEXT: &str = "error: evaluator heap is full\n";
 /// The largest allocation that cannot jump over a guard.
 pub const LARGE_WORDS: usize = GUARD_BYTES / 4;
 
+/// A limited address space has this for the areas with a fixed size, for the program and for `malloc`.
+const FIXED_BYTES: usize = 3 << 29;
+/// With this much more, each table and the native stack get the room that they want.
+const ENOUGH_BYTES: usize = 13 << 29;
+
 /// How much room an area wants, and which part of a limited address space it can have. The tables of `code.rs` and the
 /// native stack need the rest.
 struct Room {
@@ -46,7 +51,7 @@ impl Room {
     /// Reserves `before` bytes at `at`, or anywhere if that is 0, and then as much of the room as the system gives. Returns
     /// the address and the bytes of the room.
     fn reserve(&self, at: usize, before: usize) -> Result<(usize, usize)> {
-        let limit = address_limit().unwrap_or(usize::MAX) / self.share;
+        let limit = free_bytes().unwrap_or(usize::MAX) / self.share;
         let least = self.bytes / 64;
         let mut bytes = self.bytes;
         while bytes > limit && bytes > least {
@@ -62,7 +67,12 @@ impl Room {
     }
 }
 
-/// The value of `ulimit -v` in bytes.
+/// The value of `ulimit -v` in bytes, without the fixed part.
+fn free_bytes() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    LIMIT.get_or_init(address_limit).map(|limit| limit.saturating_sub(FIXED_BYTES))
+}
+
 fn address_limit() -> Option<usize> {
     if cfg!(miri) {
         return None;
@@ -70,6 +80,11 @@ fn address_limit() -> Option<usize> {
     let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
     let line = limits.lines().find_map(|line| line.strip_prefix("Max address space"))?;
     line.split_whitespace().next()?.parse().ok()
+}
+
+/// How many of the `bytes` for a table or a stack fit. They are at most 1 GiB.
+pub fn room_for(bytes: usize) -> usize {
+    free_bytes().map_or(bytes, |free| bytes * free.min(ENOUGH_BYTES) / ENOUGH_BYTES)
 }
 
 static IN_USE: AtomicBool = AtomicBool::new(false);

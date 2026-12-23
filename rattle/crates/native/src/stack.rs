@@ -19,7 +19,10 @@ pub fn with_stack<T: Send + 'static>(mut bytes: usize, f: impl FnOnce() -> T + S
         };
         match Builder::new().stack_size(bytes).spawn(body) {
             Ok(thread) => return thread.join().unwrap(),
-            Err(error) if bytes <= 1 << 20 => panic!("can't start a thread: {error}"),
+            Err(error) if bytes <= 1 << 20 => {
+                eprintln!("error: cannot start a thread: {error}");
+                std::process::exit(1)
+            }
             Err(_) => bytes /= 2,
         }
     }

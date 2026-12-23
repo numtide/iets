@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # limits.sh BIN   checks that each full area ends the program with a text and exit 1
 # With 8 GB of address space, the objects have 1 GB and the thunks have 512 MB, so a full heap is cheap.
+# It also checks that the evaluator works with a small address space, and without helper threads.
 set -uo pipefail
 bin=$(realpath "$1")
 code=0
 
 run() {
-  systemd-run --user --scope -q --expand-environment=no -p MemoryMax=6G -p MemorySwapMax=0 nice -n 15 timeout 60 \
+  systemd-run --user --scope -q --expand-environment=no -p TasksMax="${threads:-100}" -p MemoryMax=6G -p MemorySwapMax=0 nice -n 15 timeout 60 \
     bash -c 'ulimit -v "$0"; exec "$@"' "$1" "$bin" --eval --strict -E "$2" 2>&1
 }
 
-# expect NAME LIMIT EXIT TEXT EXPRESSION   LIMIT is for `ulimit -v`
+# expect NAME LIMIT EXIT TEXT EXPRESSION   LIMIT is for `ulimit -v`, and $threads is the limit for processes and threads
 expect() {
   local got status
   got=$(run "$2" "$5")
@@ -36,4 +37,22 @@ expect "large sets" 8000000 1 "$full" \
   "let set = n: builtins.listToAttrs (map (i: { name = \"n\${toString i}\"; value = n; }) ($numbers 1000)); in builtins.foldl' (n: x: n + builtins.length (builtins.attrNames (set x))) 0 ($numbers 100000)"
 expect "names of a set that grows" 8000000 0 100000 \
   "builtins.length (builtins.attrNames (builtins.foldl' (set: i: if i / 2 * 2 == i then set // { \"n\${toString i}\" = i; } else { \"n\${toString i}\" = i; } // set) { } ($numbers 100000)))"
+for limit in 3000000 4000000 5000000 6000000; do
+  expect "$limit KB of address space" $limit 0 1000000 "builtins.length (builtins.fromJSON (builtins.toJSON ($numbers 1000000)))"
+  expect "a full heap in $limit KB" $limit 1 "$full" "builtins.length ($numbers 1000000000)"
+done
+# `timeout` is one of them.
+large=$(mktemp --suffix=.nix) bad=$(mktemp --suffix=.nix)
+{ echo '{ a = 1; b = ['; yes '(x: x)' | head -20000; echo ']; }'; } > "$large"
+sed 's/; }$/; c = nobody; }/' "$large" > "$bad"
+threads=3 expect "no helper threads" unlimited 0 1 "(import $large).a"
+threads=3 expect "an error without helper threads" unlimited 1 "error: undefined variable 'nobody'
+       at $bad:20002:8:
+        20001| (x: x)
+        20002| ]; c = nobody; }
+             |        ^
+        20003|" "(import $bad).a"
+threads=2 expect "no thread at all" unlimited 1 \
+  "error: cannot start a thread: Resource temporarily unavailable (os error 11)" "1"
+rm -f "$large" "$bad"
 exit $code

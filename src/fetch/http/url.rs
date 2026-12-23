@@ -73,6 +73,27 @@ impl Url {
         format!("{}/{path}", self.for_request().trim_end_matches('/'))
     }
 
+    /// `reference` against this URL (RFC 3986 section 5.2), as libcurl
+    /// resolves a redirect.
+    pub fn join(&self, reference: &str) -> Result<Url, String> {
+        let u = self.0.join(reference).map_err(|e| e.to_string())?;
+        if u.host_str().is_none() && u.scheme() != "file" {
+            return Err("no host".into());
+        }
+        Ok(Url(u))
+    }
+
+    /// [`Url::join`] with this URL as a directory, as
+    /// http-binary-cache-store.cc:makeRequest resolves a narinfo's `URL`.
+    pub fn join_below(&self, reference: &str) -> Result<Url, String> {
+        let mut dir = self.clone();
+        if !dir.0.path().ends_with('/') {
+            let path = format!("{}/", dir.0.path());
+            dir.0.set_path(&path);
+        }
+        dir.join(reference)
+    }
+
     /// Without the userinfo, for anything iets keeps.
     pub fn for_disk(&self) -> String {
         let u = &self.0;
@@ -98,6 +119,7 @@ impl Debug for Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
     #[test]
     fn a_url_needs_a_scheme_and_a_host() {
@@ -106,6 +128,38 @@ mod tests {
         let u = Url::parse("file:/nix/cache").unwrap();
         assert_eq!((u.scheme(), u.host()), ("file", ""));
         assert_eq!(u.below("a.narinfo"), "file:///nix/cache/a.narinfo");
+    }
+
+    /// Relative-reference examples from RFC 3986 sections 5.4.1-5.4.2, plus
+    /// significant empty path segments. An empty path is `/` in an http URL.
+    #[rstest]
+    #[case("https://g/a/../b//c?q=/../d#frag", "https://g/b//c?q=/../d#frag")]
+    #[case("//g", "http://g/")]
+    #[case("?y", "http://a/b/c/d;p?y")]
+    #[case("#s", "http://a/b/c/d;p?q#s")]
+    #[case("../..", "http://a/")]
+    #[case("../../../g", "http://a/g")]
+    #[case("g.", "http://a/b/c/g.")]
+    #[case("g//h", "http://a/b/c/g//h")]
+    #[case("g//../h", "http://a/b/c/g/h")]
+    #[case("//g?y#s", "http://g/?y#s")]
+    fn relative_reference_examples(#[case] reference: &str, #[case] want: &str) {
+        let base = Url::parse("http://a/b/c/d;p?q").unwrap();
+        assert_eq!(base.join(reference).unwrap().for_request(), want);
+    }
+
+    #[test]
+    fn a_cache_is_a_directory() {
+        let cache = Url::parse("https://u:p@cache.example/sub").unwrap();
+        let nar = |r: &str| cache.join_below(r).unwrap().for_request().to_owned();
+        assert_eq!(nar("nar/x.nar"), "https://u:p@cache.example/sub/nar/x.nar");
+        assert_eq!(nar("//nars.example/x.nar"), "https://nars.example/x.nar");
+        assert_eq!(nar("file:/tmp/x.nar"), "file:///tmp/x.nar");
+        assert_eq!(nar("HTTP://cdn.example/x.nar"), "http://cdn.example/x.nar");
+        let local = Url::parse("file:///cache/sub").unwrap();
+        let nar = local.join_below("nar//x.").unwrap();
+        assert_eq!(nar.for_request(), "file:///cache/sub/nar//x.");
+        assert_eq!(cache.join_below("g:h").unwrap_err(), "no host");
     }
 
     #[test]

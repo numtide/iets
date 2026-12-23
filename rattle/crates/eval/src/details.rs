@@ -17,7 +17,7 @@ use crate::word::*;
 
 /// The operation that ends at this address, or the one that starts there if it runs again after a force.
 pub(crate) fn operation_before(code: &Code, end: u32) -> Option<u32> {
-    if code.word(end) & 0xFF == op::WVAR {
+    if runs_again(code, end) {
         return Some(end);
     }
     let last = *operations_until(code, end)?.last()?;
@@ -33,6 +33,16 @@ fn operations_until(code: &Code, end: u32) -> Option<Vec<u32>> {
         pc = end_of(code, pc);
     }
     Some(found)
+}
+
+/// The address after the operation that waits for a force and goes on at `pc`.
+pub(crate) fn end_of_waiting(code: &Code, pc: u32) -> u32 {
+    if runs_again(code, pc) { end_of(code, pc) } else { pc }
+}
+
+/// Whether the operation at `pc` runs again after its force. No other one goes on at such an address.
+fn runs_again(code: &Code, pc: u32) -> bool {
+    code.word(pc) & 0xFF == op::WVAR
 }
 
 /// The address after an operation.

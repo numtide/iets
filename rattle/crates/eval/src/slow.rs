@@ -2,7 +2,7 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Code, cache, desc};
-use crate::details::{Copied, Waiting, end_of};
+use crate::details::{Copied, Waiting, end_of, end_of_waiting};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
 use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
@@ -124,9 +124,10 @@ impl Vm {
     #[inline(never)]
     fn add_waiting(&mut self, pc: u32, fp: Word, thunk: Option<BodyId>) {
         if pc != Code::RETURN {
+            let end = end_of_waiting(&self.code, pc);
             let frame = ActiveFrame(at(fp));
             let is_caught = self.is_caught();
-            self.add_details(pc, frame, Waiting::For(thunk), is_caught);
+            self.add_details(end, frame, Waiting::For(thunk), is_caught);
         }
         self.add_caller(pc);
     }

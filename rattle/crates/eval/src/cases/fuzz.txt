@@ -274,3 +274,17 @@ Programs that `tests/fuzz` found, or made smaller by hand.
 ! stack overflow; max-call-depth exceeded
 > let f = n: if n == 0 then [ ] else [ (f (n - 1)) ]; g = n: if n == 0 then 0 else (x: x) (g (n - 1)); in [ (f 3300 == f 3300) (g 4998) ]
 = [ true 0 ]
+> with { }.${builtins.trace "a" "a"} or (throw "z"); [ foo ]
+~ trace: a
+~ trace: a
+! z
+> with { a = throw "z"; }.${builtins.trace "a" "a"}; [ { a.b = 1; }.${builtins.trace "b" "a"}.${foo} ]
+~ trace: b
+~ trace: a
+~ trace: a
+~ trace: a
+~ trace: b
+~ trace: b
+… from the definition of 'a'
+… from the definition of 'a'
+! z

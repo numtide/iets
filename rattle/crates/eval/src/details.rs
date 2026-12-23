@@ -395,7 +395,7 @@ impl Vm {
         for &taker in path.iter().filter(|_| has_dynamic) {
             let Operation { pc, kind, .. } = failure.operations.0[taker];
             if takes_name(kind)
-                && let Some(value) = self.name_again(failure, taker)
+                && let Some(value) = self.with_new_texts(!failure.is_caught, |vm| vm.name_again(failure, taker))
             {
                 let trace = Trace { msg: Msg::from(self.quoted_name(value)), at: Place::Code(pc), always: false };
                 let trace = self.error.new_trace(trace);

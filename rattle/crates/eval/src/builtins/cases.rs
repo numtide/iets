@@ -1,7 +1,7 @@
 //! Compares results with those of Nix. `src/cases/run.sh` records them. It also compares what this test does not: the
 //! traces and the warnings.
 
-use crate::testing::eval_as;
+use crate::testing::{eval_as_program, many};
 use crate::vm::Options;
 
 const FILES: [(&str, &str); 17] = [
@@ -55,23 +55,32 @@ fn is_same(result: &str, expected: &str) -> bool {
 
 #[test]
 fn recorded_results() {
-    // As the program: a test thread has a small stack.
-    native::stack::with_stack(1 << 30, || check(&FILES));
+    check_with(1);
 }
 
-fn check(files: &[(&str, &str)]) {
+#[test]
+fn recorded_results_with_threads() {
+    check_with(4);
+}
+
+fn check_with(threads: u32) {
+    // As the program: a test thread has a small stack.
+    native::stack::with_stack(1 << 30, move || check(&FILES, threads));
+}
+
+fn check(files: &[(&str, &str)], threads: u32) {
     let mut wrong = Vec::new();
     for (file, text) in files {
         for case in format!("\n{text}").split("\n> ").skip(1) {
             let (expression, result) = case.split_once('\n').unwrap_or((case, ""));
-            let mut options = Options::default();
+            let mut options = Options { threads: many(threads), ..Options::default() };
             for (mark, feature) in [("#timestamps", "parse-toml-timestamps"), ("#flakes", "flakes")] {
                 if expression.contains(mark) {
                     options.features.push(feature.to_string());
                 }
             }
             let strict = !expression.contains("#lazy");
-            let result = (expected(result), eval_as(options, &complete(expression), strict));
+            let result = (expected(result), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

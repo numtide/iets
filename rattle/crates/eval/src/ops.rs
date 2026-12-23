@@ -404,7 +404,8 @@ impl Vm {
     /// Whether all these pairs are equal, for two sets of the same names if `equal`. The order of Nix is not known. Nix ends at the
     /// first pair that differs, so `false` is right only if none of the others fails.
     fn pairs_eq(&mut self, pairs: Vec<(Word, Word)>, mut equal: bool) -> Result<bool, Failed> {
-        self.unordered(pairs.len(), |vm| {
+        // A name that only one set has ends the comparison, too.
+        self.unordered(pairs.len() + !equal as usize, |vm| {
             let was_in_doubt = vm.par.is_in_doubt;
             for (x, y) in pairs {
                 vm.par.is_in_doubt |= !equal;

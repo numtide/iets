@@ -47,10 +47,16 @@ pub fn eval_as(options: Options, expression: &str, strict: bool) -> String {
     eval_and_count(options, expression, strict).0
 }
 
-/// As `eval`, with several threads, as the program does it.
+/// As `eval`, with several threads.
 pub fn eval_with_threads(count: u32, expression: &str) -> String {
-    let (text, needs_order) = eval_and_count(Options { threads: many(count), ..Options::default() }, expression, true);
-    if needs_order { eval(expression) } else { text }
+    eval_as_program(Options { threads: many(count), ..Options::default() }, expression, true)
+}
+
+/// It starts again with one thread, if it must.
+pub fn eval_as_program(options: Options, expression: &str, strict: bool) -> String {
+    let alone = Options { threads: Settings::with_threads(1), ..options.clone() };
+    let (text, needs_order) = eval_and_count(options, expression, strict);
+    if needs_order { eval_as(alone, expression, strict) } else { text }
 }
 
 /// Settings that make each cell with work a task for a helper.
@@ -64,7 +70,7 @@ pub fn eval_and_count(options: Options, expression: &str, strict: bool) -> (Stri
     let (_lock, mut vm) = vm_with(options);
     let value = vm.eval_text(expression.as_bytes(), b"/");
     let mut text = printed(&mut vm, value, strict);
-    if text.is_err() && par::is_on() && vm.go_alone() {
+    if text.is_err() && value != ERR && par::is_on() && vm.go_alone() {
         text = printed(&mut vm, value, strict);
     }
     par::wait_idle(&mut vm);

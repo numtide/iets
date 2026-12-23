@@ -173,16 +173,10 @@ fn append_context(vm: &mut Vm, a: Args) -> Answer {
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
     let more = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
     let mut elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
-    let shape = vm.shape_of(more);
     vm.name_of(b"allOutputs");
-    let order = vm.slot_order(shape);
-    vm.unordered(order.len(), |vm| {
-        order.into_iter().try_for_each(|i| {
-            let path = vm.shapes.names(shape)[i as usize];
-            let info = vm.slot(more, i);
-            let at = Place::Attribute(vm.origin_of(more), path);
-            add_elems(vm, path, info, at, &mut elems)
-        })
+    vm.see_in_order(more, |vm, path, info| {
+        let at = Place::Attribute(vm.origin_of(more), path);
+        add_elems(vm, path, info, at, &mut elems)
     })?;
     Ok(with_context(vm, text, elems))
 }

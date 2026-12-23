@@ -54,6 +54,7 @@ else
   bin=$(full_path "$1")
 fi
 part semantics "$tests/semantics/run.sh" check "$bin"
+part recorded "$tests/recorded.sh" "$bin"
 part lang-nix "$tests/lang.sh" "$bin" nix
 part lang-iets "$tests/lang.sh" "$bin" iets
 part cli "$tests/cli/run.sh" check "$bin"

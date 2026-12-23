@@ -2,12 +2,13 @@
 //!
 //! - `Set`: a shape and its slots.
 //! - `Mapped`: the result of `mapAttrs`. A slot is `HOLE` until somebody reads it.
-//! - `Overlay`: `left // right` of large sets. Its names and its slots are only made if somebody needs all of them.
+//! - `Overlay`: `a // b` of large sets. It has the two sides as layers. Its names and its slots are only made if somebody
+//!   needs all of them.
 //!
 //! All functions take a value word that is a set, if they do not say something else.
 
 use crate::heap::{SLOTS, at, header, kind_at, word_of, write_pair};
-use crate::shape::{FROM_RIGHT, PlanId, merge_names};
+use crate::shape::{PlanId, Run};
 use crate::table::pair;
 use crate::vm::Vm;
 use crate::word::*;
@@ -16,14 +17,17 @@ use crate::word::*;
 const OVERLAY_NAMES: u32 = 256;
 /// The shape word of an overlay whose names nobody needed yet.
 const NO_SHAPE: u32 = 0xFFFF_FFFE;
-/// A search in an overlay goes through all its layers, so a chain of them gets no deeper than this.
-const MAX_DEPTH: u32 = 64;
+/// A search goes through all layers. One layer more, and two neighbours become one.
+const MAX_LAYERS: usize = 32;
 
 // The words of an overlay.
-const LEFT: usize = 2;
-const RIGHT: usize = 3;
-const FLAT: usize = 4;
-const BOUND: usize = 5;
+/// One layer with all names, or 0. The other layers do not count then.
+const FLAT: usize = 2;
+/// The number of names, or more.
+const BOUND: usize = 3;
+const COUNT: usize = 4;
+/// Each layer is a `Set` or a `Mapped`. A later one wins.
+const LAYERS: usize = 5;
 
 #[derive(Clone, Copy)]
 struct Found {
@@ -54,26 +58,40 @@ fn found_at(overlay: Word, name: Sym) -> usize {
     (mixed >> 8) % FOUND
 }
 
-#[inline(always)]
-unsafe fn is_overlay(s: Word) -> bool {
-    s != EMPTY_SET && unsafe { kind_at(at(s)) } == Kind::Overlay as u32
-}
-
-/// A set that is no overlay: an overlay with a flat set acts as that one.
-#[inline(always)]
-unsafe fn settled(s: Word) -> Word {
-    unsafe { if is_overlay(s) && *at(s).add(FLAT) != 0 { *at(s).add(FLAT) } else { s } }
-}
-
 impl Vm {
     #[inline(always)]
     pub fn is_set(&self, w: Word) -> bool {
         const SETS: u32 = 1 << Kind::Set as u32 | 1 << Kind::Mapped as u32 | 1 << Kind::Overlay as u32;
-        if is_obj(w) { SETS >> unsafe { kind_at(at(w)) } & 1 != 0 } else { w == EMPTY_SET }
+        if is_obj(w) { SETS >> unsafe { kind_at(self.heap.object(w)) } & 1 != 0 } else { w == EMPTY_SET }
     }
 
     pub fn origin_of(&self, s: Word) -> OriginId {
-        if s == EMPTY_SET { 0 } else { unsafe { *at(s) >> 8 } }
+        if s == EMPTY_SET { 0 } else { unsafe { *self.heap.object(s) >> 8 } }
+    }
+
+    #[inline(always)]
+    fn is_overlay(&self, s: Word) -> bool {
+        self.heap.is_kind(s, Kind::Overlay)
+    }
+
+    /// The shape word of a set that is not empty. It can be `NO_SHAPE`.
+    #[inline(always)]
+    pub(crate) fn shape_word(&self, s: Word) -> u32 {
+        unsafe { *self.heap.object(s).add(1) }
+    }
+
+    /// The layers of a set that is not empty. One that is no overlay is its own only layer.
+    fn layers<'s>(&'s self, s: &'s Word) -> &'s [Word] {
+        if !self.is_overlay(*s) {
+            return std::slice::from_ref(s);
+        }
+        unsafe {
+            let object = at(*s);
+            if *object.add(FLAT) != 0 {
+                return std::slice::from_raw_parts(object.add(FLAT), 1);
+            }
+            std::slice::from_raw_parts(object.add(LAYERS), *object.add(COUNT) as usize)
+        }
     }
 
     /// The names. For an overlay, this merges the names of both sides.
@@ -82,7 +100,7 @@ impl Vm {
         if s == EMPTY_SET {
             return crate::shape::EMPTY;
         }
-        let shape = unsafe { *at(s).add(1) };
+        let shape = self.shape_word(s);
         if shape == NO_SHAPE { self.overlay_shape(s) } else { shape }
     }
 
@@ -98,24 +116,27 @@ impl Vm {
         if s == EMPTY_SET {
             return None;
         }
-        unsafe {
-            if is_overlay(s) {
-                return self.overlay_get(s, y);
-            }
-            let slot = self.shapes.find(*at(s).add(1), y)?;
-            Some(self.read_slot(s, slot))
+        if self.is_overlay(s) {
+            return self.overlay_get(s, y);
         }
+        let slot = self.shapes.find(self.shape_word(s), y)?;
+        Some(unsafe { self.read_slot(s, slot) })
     }
 
     /// The cell word at an index of the shape.
     pub fn slot(&mut self, s: Word, i: u32) -> Word {
-        let s = unsafe { settled(s) };
-        if unsafe { is_overlay(s) } {
-            let shape = self.shape_of(s);
-            let name = self.shapes.names(shape)[i as usize];
-            return self.overlay_get(s, name).expect("a name of the shape");
+        let shape = self.shape_of(s);
+        assert!(i < self.shapes.size(shape));
+        if self.is_overlay(s) { self.overlay_slot(s, i) } else { unsafe { self.read_slot(s, i) } }
+    }
+
+    #[inline(never)]
+    fn overlay_slot(&mut self, s: Word, i: u32) -> Word {
+        if let [flat] = *self.layers(&s) {
+            return unsafe { self.read_slot(flat, i) };
         }
-        unsafe { self.read_slot(s, i) }
+        let name = self.shapes.names(self.shape_word(s))[i as usize];
+        self.overlay_get(s, name).expect("a name of the shape")
     }
 
     /// The k-th name in byte order, and its cell. `shape` is `shape_of(s)`.
@@ -132,7 +153,7 @@ impl Vm {
         }
         unsafe {
             let slots = self.all_slots(s);
-            let n = self.shapes.size(*at(s).add(1));
+            let n = self.shapes.size(self.shape_word(s));
             std::slice::from_raw_parts(slots, n as usize)
         }
     }
@@ -140,7 +161,7 @@ impl Vm {
     #[inline(always)]
     unsafe fn read_slot(&mut self, s: Word, i: u32) -> Word {
         unsafe {
-            debug_assert!(!is_overlay(s) && i < self.shapes.size(*at(s).add(1)));
+            debug_assert!(!self.is_overlay(s) && i < self.shapes.size(self.shape_word(s)));
             let cell = *at(s).add(SLOTS + i as usize);
             if cell == HOLE { self.fill_hole(s, i) } else { cell }
         }
@@ -150,7 +171,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) unsafe fn all_slots(&mut self, s: Word) -> *const Word {
         unsafe {
-            if kind_at(at(s)) == Kind::Set as u32 {
+            if kind_at(self.heap.object(s)) == Kind::Set as u32 {
                 return at(s).add(SLOTS);
             }
             self.fill_all(s)
@@ -160,9 +181,9 @@ impl Vm {
     #[inline(never)]
     unsafe fn fill_all(&mut self, s: Word) -> *const Word {
         unsafe {
-            if is_overlay(s) {
+            if self.is_overlay(s) {
                 let flat = self.flatten(s);
-                return at(flat).add(SLOTS);
+                return self.all_slots(flat);
             }
             for i in 0..self.shapes.size(*at(s).add(1)) {
                 self.read_slot(s, i);
@@ -233,8 +254,8 @@ impl Vm {
 
     /// Changes a cell of a set that nobody has seen yet.
     pub(crate) fn fill_slot(&mut self, s: Word, name: Sym, cell: Word) {
-        let shape = self.shape_of(s);
-        let slot = self.shapes.find(shape, name).expect("a name of the set");
+        assert!(self.heap.is_kind(s, Kind::Set));
+        let slot = self.shapes.find(self.shape_word(s), name).expect("a name of the set");
         unsafe { *at(s).add(SLOTS + slot as usize) = cell };
     }
 
@@ -316,36 +337,38 @@ impl Vm {
             return a;
         }
         unsafe {
-            let (a, b) = (settled(a), settled(b));
+            // Sets that make an overlay have no plan.
+            match self.shapes.known_plan(self.shape_word(a), self.shape_word(b)) {
+                Some(plan) => self.update_by_plan(plan, a, b),
+                None => self.update_first(a, b),
+            }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn update_first(&mut self, a: Word, b: Word) -> Word {
+        unsafe {
             if self.bound(a) + self.bound(b) >= OVERLAY_NAMES {
                 return self.overlay(a, b);
             }
-            let plan = self.shapes.merge(*at(a).add(1), *at(b).add(1));
+            let (left, right) = (self.shape_of(a), self.shape_of(b));
+            let plan = self.shapes.merge(left, right);
             self.update_by_plan(plan, a, b)
         }
     }
 
-    /// Neither side is empty or an overlay.
+    /// Neither side is empty.
     #[inline(always)]
     unsafe fn update_by_plan(&mut self, plan: PlanId, a: Word, b: Word) -> Word {
         unsafe {
             let origin = self.update_origin(plan, a, b);
             let (left, right) = (self.all_slots(a), self.all_slots(b));
-            let (shape, entries) = {
+            let (shape, n) = {
                 let plan = self.shapes.plan_mut(plan);
-                (plan.shape, plan.entries)
+                (plan.shape, plan.size as usize)
             };
-            let n = self.shapes.size(shape) as usize;
             let object = self.alloc_set(shape, n, origin);
-            let slots = object.add(SLOTS);
-            for i in 0..n {
-                let entry = *entries.add(i);
-                *slots.add(i) = if entry & FROM_RIGHT == 0 {
-                    *left.add(entry as usize)
-                } else {
-                    *right.add((entry & !FROM_RIGHT) as usize)
-                };
-            }
+            copy_runs(self.shapes.plan_mut(plan).runs(), left, right, object.add(SLOTS));
             word_of(object)
         }
     }
@@ -353,7 +376,7 @@ impl Vm {
     /// The same two literals meet again and again, so a plan keeps the last answer.
     #[inline(always)]
     unsafe fn update_origin(&mut self, plan: PlanId, a: Word, b: Word) -> OriginId {
-        let (left, right) = unsafe { (*at(a) >> 8, *at(b) >> 8) };
+        let (left, right) = (self.origin_of(a), self.origin_of(b));
         if left | right == 0 {
             return 0;
         }
@@ -361,88 +384,125 @@ impl Vm {
         if (last.0, last.1) == (left, right) {
             return last.2;
         }
-        let origin = self.origins.pair(left, right, unsafe { *at(b).add(1) });
+        let origin = self.origins.pair(left, right, self.shape_word(b));
         self.shapes.plan_mut(plan).origins = (left, right, origin);
         origin
     }
 
-    /// An upper bound for the number of names. `s` is settled and not empty.
-    #[inline(always)]
-    unsafe fn bound(&self, s: Word) -> u32 {
-        unsafe { if is_overlay(s) { *at(s).add(BOUND) & 0xFF_FFFF } else { self.shapes.size(*at(s).add(1)) } }
+    /// The number of names of a set that is not empty, or more.
+    fn bound(&self, s: Word) -> u32 {
+        if self.is_overlay(s) { unsafe { *at(s).add(BOUND) } } else { self.shapes.size(self.shape_word(s)) }
     }
 
-    unsafe fn depth(&self, s: Word) -> u32 {
-        unsafe { if is_overlay(s) { *at(s).add(BOUND) >> 24 } else { 0 } }
-    }
-
-    /// Layers grow by a factor, so a loop that adds one name at a time writes O(n log n) slots and not O(n * n).
+    /// `a // b` for large sets.
     #[inline(never)]
-    unsafe fn overlay(&mut self, mut a: Word, mut b: Word) -> Word {
-        unsafe {
-            loop {
-                if is_overlay(a) {
-                    let right = settled(*at(a).add(RIGHT));
-                    if self.bound(right) <= 2 * self.bound(b) {
-                        b = self.merge_flat(right, b);
-                        a = settled(*at(a).add(LEFT));
-                        continue;
-                    }
-                }
-                if is_overlay(b) {
-                    let left = settled(*at(b).add(LEFT));
-                    if self.bound(left) <= 2 * self.bound(a) {
-                        a = self.merge_flat(a, left);
-                        b = settled(*at(b).add(RIGHT));
-                        continue;
-                    }
-                }
-                break;
-            }
-            let depth = 1 + self.depth(a).max(self.depth(b));
-            if depth > MAX_DEPTH {
-                return self.merge_flat(a, b);
-            }
-            self.new_overlay(a, b, depth)
-        }
-    }
-
-    unsafe fn new_overlay(&mut self, a: Word, b: Word, depth: u32) -> Word {
-        crate::count!(self.heap.counts.overlays);
-        unsafe {
-            let bound = (self.bound(a) + self.bound(b)).min(0xFF_FFFF);
-            let shape = if (*at(a) >> 8) | (*at(b) >> 8) == 0 { NONE } else { self.shape_of(b) };
-            let origin = if shape == NONE { 0 } else { self.origins.pair(*at(a) >> 8, *at(b) >> 8, shape) };
-            let object = self.heap.alloc(6);
-            write_pair(object, header(Kind::Overlay, origin), NO_SHAPE);
-            *object.add(LEFT) = a;
-            *object.add(RIGHT) = b;
-            *object.add(FLAT) = 0;
-            *object.add(BOUND) = bound | depth << 24;
-            word_of(object)
-        }
-    }
-
-    /// `a // b` as a `Set`, without a plan.
-    unsafe fn merge_flat(&mut self, a: Word, b: Word) -> Word {
-        unsafe {
-            let (left_shape, right_shape) = (self.shape_of(a), self.shape_of(b));
-            let (left, right) = (self.all_slots(a), self.all_slots(b));
-            let shape = self.shapes.union(left_shape, right_shape);
-            let origin = match (*at(a) >> 8, *at(b) >> 8) {
-                (0, 0) => 0,
-                (x, y) => self.origins.pair(x, y, right_shape),
-            };
-            let object = self.alloc_set(shape, self.shapes.size(shape) as usize, origin);
-            let mut slot = object.add(SLOTS);
-            merge_names(self.shapes.names(left_shape), self.shapes.names(right_shape), |_, entry| {
-                *slot = if entry & FROM_RIGHT == 0 {
-                    *left.add(entry as usize)
+    unsafe fn overlay(&mut self, a: Word, b: Word) -> Word {
+        let origin = self.overlay_origin(a, b);
+        // `from_a` layers at the start are those of `a`, and `from_b` layers at the end are those of `b`.
+        let mut layers = if a == b { Vec::new() } else { self.layers(&a).to_vec() };
+        let mut from_a = layers.len();
+        layers.extend_from_slice(self.layers(&b));
+        let mut from_b = layers.len() - from_a;
+        while layers.len() > MAX_LAYERS {
+            let i = self.best_pair(&layers);
+            unsafe {
+                let merged = self.merge_layers(layers[i], layers[i + 1]);
+                layers[i] = merged;
+                layers.remove(i + 1);
+                // A side keeps a merge of its own layers, so the next `//` with it does not merge them again.
+                if i + 1 < from_a {
+                    self.replace_two_layers(a, i, merged);
+                    from_a -= 1;
+                } else if i + from_b > layers.len() {
+                    let after = layers.len() - i - 1;
+                    self.replace_two_layers(b, self.layers(&b).len() - after - 2, merged);
+                    from_b -= 1;
                 } else {
-                    *right.add((entry & !FROM_RIGHT) as usize)
-                };
-                slot = slot.add(1);
-            });
+                    // Now only this layer lies between those of `a` and those of `b`.
+                    (from_a, from_b) = (i, layers.len() - i - 1);
+                }
+            }
+        }
+        self.new_overlay(&layers, origin)
+    }
+
+    /// The first of the two neighbours that should become one.
+    ///
+    /// A merge with a much smaller neighbour copies many cells to get rid of a few, so it counts more than what it copies. In
+    /// a loop that adds one name at a time, on any side, each cell is then copied a few times, and never n times.
+    fn best_pair(&self, layers: &[Word]) -> usize {
+        let cost = |&i: &usize| {
+            let (x, y) = (self.bound(layers[i]) as u64, self.bound(layers[i + 1]) as u64);
+            (x + y) * x.max(y) / x.min(y)
+        };
+        (0..layers.len() - 1).min_by_key(cost).expect("two layers")
+    }
+
+    /// Puts `merged` in the place of the layers `i` and `i + 1` of an overlay.
+    unsafe fn replace_two_layers(&mut self, s: Word, i: usize, merged: Word) {
+        unsafe {
+            let object = self.heap.object(s);
+            let count = *object.add(COUNT) as usize;
+            debug_assert!(self.is_overlay(s) && *object.add(FLAT) == 0 && i + 1 < count);
+            *object.add(LAYERS + i) = merged;
+            for next in i + 2..count {
+                *object.add(LAYERS + next - 1) = *object.add(LAYERS + next);
+            }
+            *object.add(COUNT) = count as u32 - 1;
+        }
+    }
+
+    fn new_overlay(&mut self, layers: &[Word], origin: OriginId) -> Word {
+        crate::count!(self.heap.counts.overlays);
+        let bound = layers.iter().map(|&layer| self.bound(layer)).fold(0, u32::saturating_add);
+        let object = self.heap.alloc(LAYERS + layers.len());
+        unsafe {
+            write_pair(object, header(Kind::Overlay, origin), NO_SHAPE);
+            *object.add(FLAT) = 0;
+            *object.add(BOUND) = bound;
+            *object.add(COUNT) = layers.len() as u32;
+            for (i, &layer) in layers.iter().enumerate() {
+                *object.add(LAYERS + i) = layer;
+            }
+        }
+        word_of(object)
+    }
+
+    /// `b` can have no shape yet, so this takes the layers of `b` one at a time.
+    fn overlay_origin(&mut self, a: Word, b: Word) -> OriginId {
+        let mut origin = self.origin_of(a);
+        if origin | self.origin_of(b) == 0 {
+            return 0;
+        }
+        for i in 0..self.layers(&b).len() {
+            origin = self.origin_over(origin, self.layers(&b)[i]);
+        }
+        origin
+    }
+
+    /// The origin of a set with the origin `below` and a layer on top of it.
+    fn origin_over(&mut self, below: OriginId, layer: Word) -> OriginId {
+        match self.origin_of(layer) {
+            0 if below == 0 => 0,
+            origin => self.origins.pair(below, origin, self.shape_word(layer)),
+        }
+    }
+
+    unsafe fn merge_layers(&mut self, a: Word, b: Word) -> Word {
+        let origin = self.origin_over(self.origin_of(a), b);
+        unsafe { self.flat_set(&[a, b], origin) }
+    }
+
+    /// The `Set` with the cells of all layers.
+    unsafe fn flat_set(&mut self, layers: &[Word], origin: OriginId) -> Word {
+        unsafe {
+            let shapes: Vec<ShapeId> = layers.iter().map(|&layer| self.shape_word(layer)).collect();
+            let cells: Vec<*const Word> = layers.iter().map(|&layer| self.all_slots(layer)).collect();
+            let shape = self.shapes.union(&shapes);
+            let object = self.alloc_set(shape, self.shapes.size(shape) as usize, origin);
+            for (part, cells) in shapes.into_iter().zip(cells) {
+                place_layer(self.shapes.names(shape), self.shapes.names(part), cells, object.add(SLOTS));
+            }
             word_of(object)
         }
     }
@@ -461,163 +521,381 @@ impl Vm {
         if leaf == ERR { None } else { Some(unsafe { self.read_slot(leaf, slot) }) }
     }
 
-    /// The last set below `s` that has the name.
-    fn search(&self, mut s: Word, y: Sym) -> Option<(Word, u32)> {
-        unsafe {
-            loop {
-                s = settled(s);
-                if !is_overlay(s) {
-                    return self.shapes.find(*at(s).add(1), y).map(|slot| (s, slot));
-                }
-                if let Some(found) = self.search(*at(s).add(RIGHT), y) {
-                    return Some(found);
-                }
-                s = *at(s).add(LEFT);
-            }
-        }
+    /// The last layer that has the name.
+    fn search(&self, s: Word, y: Sym) -> Option<(Word, u32)> {
+        let find = |&layer: &Word| self.shapes.find(self.shape_word(layer), y).map(|slot| (layer, slot));
+        self.layers(&s).iter().rev().find_map(find)
     }
 
     #[inline(never)]
     fn overlay_shape(&mut self, s: Word) -> ShapeId {
+        let shapes: Vec<ShapeId> = self.layers(&s).iter().map(|&layer| self.shape_word(layer)).collect();
+        let shape = self.shapes.union(&shapes);
         unsafe {
-            let flat = settled(s);
-            let shape = if flat != s {
-                *at(flat).add(1)
-            } else {
-                let left = self.shape_of(*at(s).add(LEFT));
-                let right = self.shape_of(*at(s).add(RIGHT));
-                self.shapes.union(left, right)
-            };
             *at(s).add(1) = shape;
-            shape
+            *at(s).add(BOUND) = self.shapes.size(shape);
         }
+        shape
     }
 
-    /// Makes all slots of an overlay, as a `Set` that it keeps.
+    /// Makes one layer of an overlay, and keeps it.
     #[inline(never)]
-    fn flatten(&mut self, s: Word) -> Word {
+    unsafe fn flatten(&mut self, s: Word) -> Word {
+        self.shape_of(s);
+        let layers = self.layers(&s).to_vec();
         unsafe {
-            if settled(s) != s {
-                return settled(s);
-            }
-            let mut layers = Vec::new();
-            self.collect_layers(s, &mut layers);
-            while layers.len() > 1 {
-                layers = layers.chunks(2).map(merge_layers).collect();
-            }
-            let flat = self.set_from(&layers[0], self.origin_of(s));
-            *at(s).add(1) = *at(flat).add(1);
+            let flat = match *layers {
+                [only] => only,
+                _ => self.flat_set(&layers, self.origin_of(s)),
+            };
             *at(s).add(FLAT) = flat;
             flat
         }
     }
+}
 
-    unsafe fn collect_layers(&mut self, s: Word, layers: &mut Vec<Vec<(Sym, Word)>>) {
-        unsafe {
-            let s = settled(s);
-            if is_overlay(s) {
-                self.collect_layers(*at(s).add(LEFT), layers);
-                self.collect_layers(*at(s).add(RIGHT), layers);
-                return;
+/// Copies whole lanes of 8 words. What is too much gets its value from the next run, or lies after the end of the new object,
+/// where nothing is yet.
+#[inline(always)]
+unsafe fn copy_runs(runs: &[Run], left: *const Word, right: *const Word, mut to: *mut Word) {
+    type Lane = std::mem::MaybeUninit<[Word; 8]>;
+    unsafe {
+        for &run in runs {
+            let from = if run.is_right() { right } else { left }.add(run.first());
+            let count = run.count();
+            let mut done = 0;
+            loop {
+                (to.add(done) as *mut Lane).write_unaligned((from.add(done) as *const Lane).read_unaligned());
+                done += 8;
+                if done >= count {
+                    break;
+                }
             }
-            let slots = self.all_slots(s);
-            let names = self.shapes.names(*at(s).add(1));
-            layers.push(names.iter().enumerate().map(|(i, &name)| (name, *slots.add(i))).collect());
+            to = to.add(count);
         }
     }
 }
 
-/// One or two layers as one.
-fn merge_layers(layers: &[Vec<(Sym, Word)>]) -> Vec<(Sym, Word)> {
-    let [a, b] = layers else { return layers[0].clone() };
-    let mut both = Vec::with_capacity(a.len() + b.len());
-    let mut i = 0;
-    for &entry in b {
-        while i < a.len() && a[i].0 < entry.0 {
-            both.push(a[i]);
-            i += 1;
+/// Writes the cells of a layer to the slots of its names. `all` has these names and others.
+unsafe fn place_layer(all: &[Sym], names: &[Sym], cells: *const Word, slots: *mut Word) {
+    // Each step of a search costs as much as a few steps of the walk.
+    let is_small = names.len() * 32 < all.len();
+    let mut slot = 0;
+    for (i, &name) in names.iter().enumerate() {
+        if is_small {
+            slot += all[slot..].partition_point(|&other| other < name);
+        } else {
+            while all[slot] != name {
+                slot += 1;
+            }
         }
-        if i < a.len() && a[i].0 == entry.0 {
-            i += 1;
-        }
-        both.push(entry);
+        unsafe { *slots.add(slot) = *cells.add(i) };
+        slot += 1;
     }
-    both.extend_from_slice(&a[i..]);
-    both
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Random, vm};
+    use crate::heap::state;
+    use crate::testing::{Random, check_heap, eval, vm};
     use std::collections::BTreeMap;
 
-    type Model = BTreeMap<Sym, Word>;
+    /// The index of an expected cell in `Models::cells`.
+    type Id = usize;
+    type Model = BTreeMap<Sym, Id>;
 
-    fn check(vm: &mut Vm, set: Word, model: &Model, random: &mut Random) {
-        for _ in 0..8 {
-            let y = random.below(700);
-            assert_eq!(vm.get(set, y), model.get(&y).copied());
+    struct Cell {
+        /// `None`: nobody has read this cell of a mapped set yet.
+        word: Option<Word>,
+        /// For a mapped set: the function, the name, and the cell of the source.
+        made_by: Option<(Word, Sym, Id)>,
+    }
+
+    /// Sets, and for each one what it must have.
+    struct Models {
+        vm: Vm,
+        random: Random,
+        /// These names have another order by bytes than by number.
+        names: Vec<Sym>,
+        cells: Vec<Cell>,
+        known: Vec<(Word, Model)>,
+    }
+
+    const KNOWN: usize = 60;
+
+    impl Models {
+        fn new(mut vm: Vm, seed: u64, names: u32) -> Models {
+            let names = (0..names).map(|i| vm.syms.intern(format!("n{}", i * 7919 % names).as_bytes())).collect();
+            let known = vec![(EMPTY_SET, Model::new())];
+            Models { vm, random: Random::new(seed), names, cells: Vec::new(), known }
         }
-        match random.below(3) {
-            0 => {
-                let shape = vm.shape_of(set);
-                assert!(vm.shapes.names(shape).iter().eq(model.keys()));
-                for (i, (_, &cell)) in model.iter().enumerate() {
-                    assert_eq!(vm.slot(set, i as u32), cell);
+
+        fn below(&mut self, end: usize) -> usize {
+            self.random.below(end as u32) as usize
+        }
+
+        fn name(&mut self) -> Sym {
+            let i = self.below(self.names.len());
+            self.names[i]
+        }
+
+        fn new_cell(&mut self) -> Id {
+            let number = self.vm.heap.int(self.cells.len() as i64);
+            let word = if self.below(2) == 0 { number } else { self.vm.heap.app(FIRST_BUILTIN, &[number]) };
+            self.cells.push(Cell { word: Some(word), made_by: None });
+            self.cells.len() - 1
+        }
+
+        fn word(&self, id: Id) -> Word {
+            self.cells[id].word.expect("a cell that was made")
+        }
+
+        /// `word` was read where `id` is expected.
+        fn same(&mut self, id: Id, word: Word) {
+            let Some((f, name, source)) = self.cells[id].made_by.filter(|_| self.cells[id].word.is_none()) else {
+                return assert_eq!(self.word(id), word);
+            };
+            self.cells[id].word = Some(word);
+            assert!(is_thunk(word));
+            let object = at(word);
+            let words = unsafe { [0, 1, 2, 3].map(|i| *object.add(i)) };
+            assert_eq!(words[..3], [2 << 2 | state::APPLY, f, sym_word(name)]);
+            self.same(source, words[3]);
+        }
+
+        fn pick(&mut self) -> (Word, Model) {
+            let i = self.below(self.known.len());
+            self.known[i].clone()
+        }
+
+        fn new_set(&mut self, sizes: &[usize]) -> (Word, Model) {
+            let most = sizes[self.below(sizes.len())];
+            let mut model = Model::new();
+            for _ in 0..self.below(most) {
+                let name = self.name();
+                model.insert(name, self.new_cell());
+            }
+            let mut entries: Vec<(Sym, Word)> = model.iter().map(|(&name, &id)| (name, self.word(id))).collect();
+            if self.below(2) == 0 {
+                return (self.vm.set_from(&entries, 0), model);
+            }
+            entries.reverse();
+            (self.vm.set_of(&mut entries, 0), model)
+        }
+
+        fn mapped(&mut self) -> (Word, Model) {
+            let (source, model) = self.pick();
+            let f = FIRST_BUILTIN + self.random.below(100);
+            let set = self.vm.mapped(f, source);
+            let mapped = model.into_iter().map(|(name, id)| {
+                self.cells.push(Cell { word: None, made_by: Some((f, name, id)) });
+                (name, self.cells.len() - 1)
+            });
+            (set, mapped.collect())
+        }
+
+        fn update(&mut self) -> (Word, Model) {
+            let (a, mut model) = self.pick();
+            let (b, right) = self.pick();
+            model.extend(right);
+            (self.vm.update(a, b), model)
+        }
+
+        /// Adds small sets on one side or on both.
+        fn grown(&mut self) -> (Word, Model) {
+            let (mut set, mut model) = self.pick();
+            let sides = self.below(3);
+            for _ in 0..self.below(40) {
+                let (small, mut added) = self.new_set(&[2, 2, 5, 20, 80]);
+                if sides == 0 || sides == 1 && self.below(2) == 0 {
+                    set = self.vm.update(small, set);
+                    added.extend(model);
+                    model = added;
+                } else {
+                    set = self.vm.update(set, small);
+                    model.extend(added);
                 }
             }
-            1 => assert!(vm.slots(set).iter().eq(model.values())),
-            _ => {}
+            (set, model)
+        }
+
+        fn selected(&mut self) -> (Word, Model) {
+            let (set, mut model) = self.pick();
+            let kept = self.below(9);
+            let slots: Vec<u32> = (0..model.len() as u32).filter(|_| self.below(8) < kept).collect();
+            let mut slot = 0;
+            model.retain(|_, _| {
+                slot += 1;
+                slots.binary_search(&(slot - 1)).is_ok()
+            });
+            (self.vm.selected(set, &slots, 0), model)
+        }
+
+        fn step(&mut self) {
+            let (set, model) = match self.below(16) {
+                0..3 => self.new_set(&[1, 3, 20, 100, 300, 600]),
+                3..5 => self.mapped(),
+                5..7 => self.grown(),
+                7 => self.selected(),
+                _ => self.update(),
+            };
+            self.known.push((set, model));
+            if self.known.len() > KNOWN {
+                let i = self.below(KNOWN);
+                self.known.swap_remove(i);
+            }
+            let (set, model) = self.pick();
+            self.check(set, &model);
+        }
+
+        fn check(&mut self, set: Word, model: &Model) {
+            for _ in 0..4 {
+                let name = self.name();
+                let cell = self.vm.get(set, name);
+                assert_eq!(cell.is_some(), model.contains_key(&name));
+                if let Some(cell) = cell {
+                    self.same(model[&name], cell);
+                }
+            }
+            match self.below(16) {
+                0 => {
+                    let shape = self.vm.shape_of(set);
+                    assert!(self.vm.shapes.names(shape).iter().eq(model.keys()));
+                    for (i, &id) in model.values().enumerate() {
+                        let cell = self.vm.slot(set, i as u32);
+                        self.same(id, cell);
+                    }
+                }
+                1 => {
+                    let slots = self.vm.slots(set).to_vec();
+                    self.all_same(model.values().copied(), &slots);
+                }
+                2 => self.check_by_name(set, model),
+                3 => assert_eq!(self.vm.set_size(set) as usize, model.len()),
+                _ => {}
+            }
+        }
+
+        fn all_same(&mut self, ids: impl ExactSizeIterator<Item = Id>, cells: &[Word]) {
+            assert_eq!(ids.len(), cells.len());
+            for (id, &cell) in ids.zip(cells) {
+                self.same(id, cell);
+            }
+        }
+
+        fn check_by_name(&mut self, set: Word, model: &Model) {
+            let mut sorted: Vec<(Sym, Id)> = model.iter().map(|(&name, &id)| (name, id)).collect();
+            sorted.sort_by_key(|entry| self.vm.syms.text(entry.0).to_vec());
+            let names = self.vm.names_by_name(set);
+            let names = self.vm.heap.items(names).unwrap();
+            assert!(names.iter().copied().eq(sorted.iter().map(|entry| sym_word(entry.0))));
+            let shape = self.vm.shape_of(set);
+            for (k, &(name, id)) in sorted.iter().enumerate() {
+                let found = self.vm.nth_by_name(set, shape, k as u32);
+                assert_eq!(found.0, name);
+                self.same(id, found.1);
+            }
+            let cells = self.vm.values_by_name(set);
+            let cells = self.vm.heap.items(cells).unwrap().to_vec();
+            self.all_same(sorted.iter().map(|entry| entry.1), &cells);
         }
     }
 
-    /// `update` on sets of all sizes, against a map.
+    /// A debug build of rustc is slow.
+    const STEPS: u32 = match (cfg!(miri), cfg!(debug_assertions) && !cfg!(feature = "rattle")) {
+        (true, _) => 40,
+        (_, true) => 5_000,
+        _ => 100_000,
+    };
+
+    /// Random operations on sets of all forms and sizes.
     #[test]
-    fn update_is_like_a_map() {
-        let (_lock, mut vm) = vm();
-        let mut random = Random::new(7);
-        let mut known: Vec<(Word, Model)> = vec![(EMPTY_SET, Model::new())];
-        for step in 0..20_000 {
-            if step % 3 == 0 {
-                let size = [1, 3, 20, 200, 500][random.below(5) as usize];
-                let model: Model = (0..random.below(size)).map(|_| (random.below(700), small(&mut random))).collect();
-                let sorted: Vec<(Sym, Word)> = model.iter().map(|(&y, &w)| (y, w)).collect();
-                known.push((vm.set_from(&sorted, 0), model));
-            } else {
-                let (a, b) = (random.below(known.len() as u32), random.below(known.len() as u32));
-                let ((a, left), (b, right)) = (&known[a as usize], &known[b as usize]);
-                let mut model = left.clone();
-                model.extend(right);
-                let set = vm.update(*a, *b);
-                check(&mut vm, set, &model, &mut random);
-                known.push((set, model));
-            }
-            if known.len() > 60 {
-                known.swap_remove(random.below(60) as usize);
+    fn sets_are_like_maps() {
+        let (_lock, vm) = vm();
+        let (steps, names) = (STEPS, if cfg!(miri) { 400 } else { 700 });
+        let mut models = Models::new(vm, 7, names);
+        for step in 0..steps {
+            models.step();
+            if step % (steps / 4) == 0 {
+                check_heap(&models.vm);
             }
         }
+        check_heap(&models.vm);
     }
 
-    fn small(random: &mut Random) -> Word {
-        small_int_word(random.below(1000) as i64).unwrap()
+    /// Few names, so nearly all sets are small and most plans are known.
+    #[test]
+    fn small_sets_are_like_maps() {
+        let (_lock, vm) = vm();
+        let mut models = Models::new(vm, 8, 12);
+        for _ in 0..STEPS {
+            models.step();
+        }
+        check_heap(&models.vm);
     }
 
-    /// Adds 100,000 names one at a time, on the right and on the left.
+    /// The bytes of the heap and of the shapes that `make` takes.
+    fn cost(vm: &mut Vm, make: impl FnOnce(&mut Vm)) -> usize {
+        let bytes = |vm: &Vm| vm.heap.used().0 + vm.shapes.bytes();
+        let before = bytes(vm);
+        make(vm);
+        bytes(vm) - before
+    }
+
+    const MANY: u32 = if cfg!(miri) { 330 } else { 100_000 };
+
+    /// A set with `MANY` names from a loop that adds one name at a time.
+    fn grow(vm: &mut Vm, on_the_left: impl Fn(u32) -> bool) -> Word {
+        let mut set = EMPTY_SET;
+        for i in 0..MANY {
+            let one = vm.single(i * 7919 % MANY, small_int_word(i as i64).unwrap(), 0);
+            set = if on_the_left(i) { vm.update(one, set) } else { vm.update(set, one) };
+        }
+        set
+    }
+
     #[test]
     fn a_growing_set_stays_small() {
         let (_lock, mut vm) = vm();
-        for left in [false, true] {
-            let before = vm.heap.used().0;
-            let mut set = EMPTY_SET;
-            for i in 0..100_000 {
-                let one = vm.single(i * 7919 % 100_003, i, 0);
-                set = if left { vm.update(one, set) } else { vm.update(set, one) };
-            }
-            assert_eq!(vm.get(set, 7919 * 5), Some(5));
-            assert_eq!(vm.set_size(set), 100_000);
-            assert!(vm.heap.used().0 - before < 60 << 20);
+        let sides: [fn(u32) -> bool; 4] = [|_| false, |_| true, |i| i % 2 == 0, |i| i / 100 % 2 == 0];
+        for on_the_left in sides {
+            let cost = cost(&mut vm, |vm| {
+                let set = grow(vm, on_the_left);
+                for i in [0, 5, MANY - 1] {
+                    assert_eq!(vm.get(set, i * 7919 % MANY), small_int_word(i as i64));
+                }
+                assert_eq!(vm.get(set, MANY), None);
+                assert_eq!(vm.set_size(set), MANY);
+                assert_eq!(vm.slots(set).len(), MANY as usize);
+            });
+            // One set of this size has 4 bytes for each cell and 4 for each name.
+            assert!(cfg!(miri) || cost < 100 * 8 * MANY as usize, "{cost}");
         }
+        check_heap(&vm);
+    }
+
+    /// All these sets come from the same one, so a merge must not happen again for each of them.
+    #[test]
+    fn a_large_set_with_many_users() {
+        let (_lock, mut vm) = vm();
+        for size in [MANY, MANY - 1, MANY / 3] {
+            let mut large = EMPTY_SET;
+            for i in 0..size {
+                let one = vm.single(i, TRUE, 0);
+                large = vm.update(large, one);
+            }
+            let users = MANY / 10;
+            let cost = cost(&mut vm, |vm| {
+                for i in 0..users {
+                    let one = vm.single(MANY + i, FALSE, 0);
+                    let user = if i % 2 == 0 { vm.update(large, one) } else { vm.update(one, large) };
+                    assert_eq!((vm.get(user, MANY + i), vm.get(user, 0)), (Some(FALSE), Some(TRUE)));
+                }
+            });
+            assert!(cfg!(miri) || cost < 40 * 8 * MANY as usize, "{cost}");
+        }
+        check_heap(&vm);
     }
 
     #[test]
@@ -631,5 +909,51 @@ mod tests {
         assert_eq!(vm.slots(mapped)[1], cell);
         assert_eq!(vm.get(mapped, 4), None);
         assert_eq!(vm.mapped(FIRST_BUILTIN, EMPTY_SET), EMPTY_SET);
+    }
+
+    /// Nix can see whether two sets are the same one.
+    #[test]
+    fn which_sets_are_new_ones() {
+        let (_lock, mut vm) = vm();
+        for size in [3, 1000] {
+            let entries: Vec<(Sym, Word)> = (0..size).map(|name| (name, TRUE)).collect();
+            let set = vm.set_from(&entries, 0);
+            assert_eq!(vm.update(set, EMPTY_SET), set);
+            assert_eq!(vm.update(EMPTY_SET, set), set);
+            assert_ne!(vm.update(set, set), set);
+            let all: Vec<u32> = (0..size).collect();
+            assert_ne!(vm.selected(set, &all, 0), set);
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "wrong cell")]
+    fn the_check_finds_a_hole() {
+        let (_lock, mut vm) = vm();
+        vm.set_from(&[(3, TRUE), (5, HOLE)], 0);
+        check_heap(&vm);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "no object starts")]
+    fn a_debug_build_finds_a_wrong_word() {
+        let (_lock, mut vm) = vm();
+        let set = vm.set_from(&[(3, TRUE), (5, TRUE)], 0);
+        vm.get(set + 1, 3);
+    }
+
+    /// Nix 2.36.0 gives the same checksums.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes many minutes")]
+    fn sets_are_like_those_of_nix() {
+        let all = "all: check: builtins.foldl' (n: x: let y = n * 31 + x; in y - y / 1000003 * 1000003) all";
+        let numbers = "map (x: if x == null then 2000 else if x == true then 1 else if x == false then 0 else x) check";
+        let make = include_str!("sets.nix");
+        let sum = |seed: u32| {
+            eval(&format!("builtins.foldl' ({all} ({numbers})) 0 (({make}) {{ steps = 300; seed = {seed}; }})"))
+        };
+        assert_eq!([1, 2, 3].map(sum), ["19802", "714443", "695285"]);
     }
 }

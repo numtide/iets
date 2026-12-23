@@ -3,6 +3,7 @@
 use std::io::{Error, Result};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use native::files::{AFTER, HERE};
@@ -10,14 +11,13 @@ use native::files::{AFTER, HERE};
 use crate::word::BASE;
 
 /// The operand stack, the code, the objects, then the thunks. All of the first two parts has addresses of 32 bits.
-pub const HEAP_BYTES: usize = 24 << 30;
 pub const STACK_BYTES: usize = 64 << 20;
 pub const CODE_START: usize = BASE + STACK_BYTES;
 pub const CODE_BYTES: usize = 1 << 30;
 /// The offset of the first object.
 pub const OBJECT_START: usize = STACK_BYTES + CODE_BYTES;
-/// The offset of the first thunk.
-pub const OBJECT_BYTES: usize = 16 << 30;
+/// The offset of the first thunk. A word says how far a thunk is from `BASE`, so a small heap has the same offset.
+pub const THUNK_START: usize = 16 << 30;
 /// An access here ends the process with a text, so the hot paths need no check of their own.
 const GUARD_BYTES: usize = 64 << 20;
 const STACK_GUARD_BYTES: usize = 2 << 20;
@@ -30,29 +30,86 @@ const HEAP_TEXT: &str = "error: evaluator heap is full\n";
 /// The largest allocation that cannot jump over a guard.
 pub const LARGE_WORDS: usize = GUARD_BYTES / 4;
 
-static RESERVED: AtomicBool = AtomicBool::new(false);
+/// How much room an area wants, and which part of a limited address space it can have. The tables of `code.rs` and the
+/// native stack need the rest.
+struct Room {
+    bytes: usize,
+    share: usize,
+}
+
+const OBJECTS: Room = Room { bytes: THUNK_START - OBJECT_START, share: 5 };
+const THUNKS: Room = Room { bytes: 8 << 30, share: 10 };
+const TEXTS: Room = Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8 };
+
+impl Room {
+    /// Reserves `before` bytes at `at`, or anywhere if that is 0, and then as much of the room as the system gives. Returns
+    /// the address and the bytes of the room.
+    fn reserve(&self, at: usize, before: usize) -> Result<(usize, usize)> {
+        let limit = address_limit().unwrap_or(usize::MAX) / self.share;
+        let least = self.bytes / 64;
+        let mut bytes = self.bytes;
+        while bytes > limit && bytes > least {
+            bytes /= 2;
+        }
+        loop {
+            match memory::reserve(at, before + bytes, true) {
+                Ok(start) => return Ok((start.addr(), bytes)),
+                Err(error) if bytes <= least => return Err(error),
+                Err(_) => bytes /= 2,
+            }
+        }
+    }
+}
+
+/// The value of `ulimit -v` in bytes.
+fn address_limit() -> Option<usize> {
+    if cfg!(miri) {
+        return None;
+    }
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    let line = limits.lines().find_map(|line| line.strip_prefix("Max address space"))?;
+    line.split_whitespace().next()?.parse().ok()
+}
+
 static IN_USE: AtomicBool = AtomicBool::new(false);
 
 /// The memory of one heap. The address is fixed, so a process has one at a time.
 pub struct Region {
-    control: *mut u8,
+    areas: Areas,
+}
+
+#[derive(Clone, Copy)]
+struct Areas {
+    /// The address of the control stack.
+    control: usize,
+    /// The bytes for objects and for thunks, without the guards.
+    objects: usize,
+    thunks: usize,
 }
 
 impl Region {
     pub fn new() -> Result<Region> {
+        // The areas stay reserved for the next evaluator, and an error stays, too.
+        static AREAS: OnceLock<std::result::Result<Areas, i32>> = OnceLock::new();
         if IN_USE.swap(true, Ordering::AcqRel) {
             return Err(Error::other("another evaluator uses the heap"));
         }
-        if !RESERVED.swap(true, Ordering::AcqRel) {
-            reserve_heap()?;
-        }
-        let control = native::vm::reserve(0, CONTROL_BYTES, false)?;
-        guard(control.addr() + CONTROL_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
-        Ok(Region { control })
+        let areas = AREAS.get_or_init(|| reserve_areas().map_err(|error| error.raw_os_error().unwrap_or(0)));
+        areas.map(|areas| Region { areas }).map_err(Error::from_raw_os_error)
     }
 
     pub fn control_stack(&self) -> *mut u8 {
-        self.control
+        pointer(self.areas.control)
+    }
+
+    /// The address after the last object that fits.
+    pub fn object_end(&self) -> usize {
+        BASE + OBJECT_START + self.areas.objects
+    }
+
+    /// The address after the last thunk that fits.
+    pub fn thunk_end(&self) -> usize {
+        BASE + THUNK_START + self.areas.thunks
     }
 }
 
@@ -60,31 +117,92 @@ impl Drop for Region {
     fn drop(&mut self) {
         // Guards stay as they are: only the pages between them are given back.
         let parts = [
+            (self.areas.control, CONTROL_BYTES - STACK_GUARD_BYTES),
             (BASE, STACK_BYTES - STACK_GUARD_BYTES),
-            (CODE_START, OBJECT_BYTES - STACK_BYTES - GUARD_BYTES),
-            (BASE + OBJECT_BYTES, HEAP_BYTES - OBJECT_BYTES - GUARD_BYTES),
+            (CODE_START, CODE_BYTES + self.areas.objects),
+            (BASE + THUNK_START, self.areas.thunks),
         ];
         for (at, bytes) in parts {
-            unsafe { native::vm::discard(std::ptr::without_provenance(at), bytes) }.expect("madvise");
+            unsafe { memory::discard(at, bytes) }.expect("madvise");
         }
         IN_USE.store(false, Ordering::Release);
     }
 }
 
-fn reserve_heap() -> Result<()> {
-    native::vm::reserve(BASE, STACK_BYTES, false)?;
-    native::vm::reserve(BASE + STACK_BYTES, HEAP_BYTES - STACK_BYTES, true)?;
+fn reserve_areas() -> Result<Areas> {
+    let control = memory::reserve(0, CONTROL_BYTES, false)?.addr();
+    memory::reserve(BASE, STACK_BYTES, false)?;
+    let (_, objects) = OBJECTS.reserve(CODE_START, CODE_BYTES)?;
+    let (_, thunks) = THUNKS.reserve(BASE + THUNK_START, 0)?;
+    let areas = Areas { control, objects: objects - GUARD_BYTES, thunks: thunks - GUARD_BYTES };
+    guard(control + CONTROL_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
     guard(BASE + STACK_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
-    guard(BASE + OBJECT_BYTES - GUARD_BYTES, GUARD_BYTES, HEAP_TEXT)?;
-    guard(BASE + HEAP_BYTES - GUARD_BYTES, GUARD_BYTES, HEAP_TEXT)
+    guard(BASE + OBJECT_START + areas.objects, GUARD_BYTES, HEAP_TEXT)?;
+    guard(BASE + THUNK_START + areas.thunks, GUARD_BYTES, HEAP_TEXT)?;
+    Ok(areas)
 }
 
 fn guard(at: usize, bytes: usize, text: &'static str) -> Result<()> {
     if cfg!(test) {
         // There is room for 8 guards, and one test process can make many heaps.
-        return unsafe { native::vm::protect(std::ptr::without_provenance(at), bytes) };
+        return unsafe { memory::protect(at, bytes) };
     }
     unsafe { native::fault::guard(std::ptr::without_provenance(at), bytes, text) }
+}
+
+#[cfg(not(miri))]
+mod memory {
+    use native::vm;
+    use std::io::Result;
+    use std::ptr::without_provenance;
+
+    pub use vm::reserve;
+
+    pub unsafe fn discard(at: usize, bytes: usize) -> Result<()> {
+        unsafe { vm::discard(without_provenance(at), bytes) }
+    }
+
+    pub unsafe fn protect(at: usize, bytes: usize) -> Result<()> {
+        unsafe { vm::protect(without_provenance(at), bytes) }
+    }
+}
+
+/// Miri has no `mmap`. Its first addresses are low, so one large allocation has the fixed address of the heap inside.
+#[cfg(miri)]
+mod memory {
+    use super::{BASE, THUNK_START, THUNKS};
+    use std::alloc::{Layout, alloc};
+    use std::io::Result;
+    use std::sync::Once;
+
+    pub fn reserve(at: usize, bytes: usize, _huge_pages: bool) -> Result<*mut u8> {
+        static HEAP: Once = Once::new();
+        HEAP.call_once(|| assert!(allocate(BASE + THUNK_START + THUNKS.bytes) <= BASE));
+        Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
+    }
+
+    // With a larger alignment than 16, Miri writes zeros to all of these gigabytes.
+    fn allocate(bytes: usize) -> usize {
+        unsafe { alloc(Layout::from_size_align(bytes, 16).unwrap()) }.expose_provenance()
+    }
+
+    pub unsafe fn discard(_at: usize, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+
+    pub unsafe fn protect(_at: usize, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A pointer to an address of a region. All numbers become pointers here: Rattle cannot see through a cast from a number, and
+/// rustc needs one, because it knows nothing of the region.
+#[inline(always)]
+pub(crate) fn pointer(address: usize) -> *mut u8 {
+    #[cfg(feature = "rattle")]
+    return std::ptr::without_provenance_mut(address);
+    #[cfg(not(feature = "rattle"))]
+    return address as *mut u8;
 }
 
 /// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this.
@@ -100,7 +218,6 @@ pub struct Texts {
     end: usize,
 }
 
-const TEXT_BYTES: usize = 8 << 30;
 /// Files up to this size are read, because a map of a small file costs more than its copy.
 const LARGE_FILE: usize = 128 << 10;
 /// A copy by the kernel to such an address is fast.
@@ -108,8 +225,8 @@ const TEXT_ALIGN: usize = 64;
 
 impl Texts {
     pub fn new() -> Result<Texts> {
-        let start = native::vm::reserve(0, TEXT_BYTES, true)?.addr();
-        Ok(Texts { next: start, end: start + TEXT_BYTES })
+        let (start, bytes) = TEXTS.reserve(0, 0)?;
+        Ok(Texts { next: start, end: start + bytes })
     }
 
     fn room(&mut self, bytes: usize) -> &'static mut [u8] {
@@ -117,7 +234,7 @@ impl Texts {
             exit_full("text area");
         }
         // The region is never given back, and `advance` keeps the next caller away from these bytes.
-        unsafe { std::slice::from_raw_parts_mut(std::ptr::without_provenance_mut(self.next), bytes) }
+        unsafe { std::slice::from_raw_parts_mut(pointer(self.next), bytes) }
     }
 
     fn advance(&mut self, bytes: usize) {

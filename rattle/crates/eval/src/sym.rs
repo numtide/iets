@@ -127,13 +127,45 @@ pub fn hash(bytes: &[u8]) -> u32 {
     (state >> 16) as u32
 }
 
+/// A text of at most `SHORT` bytes: its length and two words that hold all its bytes, some of them twice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Short {
+    first: u64,
+    last: u64,
+    size: u32,
+}
+
+const SHORT: usize = 16;
+
+impl Short {
+    #[inline(always)]
+    fn new(bytes: &[u8]) -> Short {
+        let size = bytes.len() as u32;
+        if let (Some(first), Some(last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+            return Short { first: u64::from_le_bytes(*first), last: u64::from_le_bytes(*last), size };
+        }
+        Short { first: if bytes.is_empty() { 0 } else { tail(bytes, bytes) }, last: 0, size }
+    }
+
+    #[inline(always)]
+    fn hash(self) -> u32 {
+        let state = (self.first ^ self.last.rotate_left(29)).wrapping_add(self.size as u64).wrapping_mul(SPREAD);
+        (state >> 32) as u32
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Span {
     start: u32,
     end: u32,
 }
 
+/// The number of short names that `Syms` can find without its large table. It is a power of two.
+const RECENT: usize = 256;
+
 pub struct Syms {
+    /// The last short names, by their hash.
+    recent: Vec<(Short, Sym)>,
     /// `hash << 32 | symbol + 1`, or 0.
     slots: Vec<u64>,
     spans: Vec<Span>,
@@ -142,8 +174,14 @@ pub struct Syms {
 
 impl Syms {
     pub fn new() -> Syms {
-        let mut syms =
-            Syms { slots: vec![0; 1 << 17], spans: Vec::with_capacity(1 << 16), text: Vec::with_capacity(1 << 20) };
+        // No text has this size.
+        let unused = (Short { first: 0, last: 0, size: u32::MAX }, 0);
+        let mut syms = Syms {
+            recent: vec![unused; RECENT],
+            slots: vec![0; 1 << 17],
+            spans: Vec::with_capacity(1 << 16),
+            text: Vec::with_capacity(1 << 20),
+        };
         for (number, text) in FIXED.iter().enumerate() {
             assert_eq!(syms.intern(text.as_bytes()), number as Sym);
         }
@@ -167,7 +205,23 @@ impl Syms {
 
     #[inline]
     pub fn intern(&mut self, bytes: &[u8]) -> Sym {
-        let hash = hash(bytes);
+        if bytes.len() > SHORT {
+            return self.intern_hashed(bytes, hash(bytes));
+        }
+        let short = Short::new(bytes);
+        let hash = short.hash();
+        let place = hash as usize % RECENT;
+        let (known, symbol) = self.recent[place];
+        if known == short {
+            return symbol;
+        }
+        let symbol = self.intern_hashed(bytes, hash);
+        self.recent[place] = (short, symbol);
+        symbol
+    }
+
+    #[inline(never)]
+    fn intern_hashed(&mut self, bytes: &[u8], hash: u32) -> Sym {
         let mask = self.slots.len() - 1;
         let mut at = hash as usize;
         loop {
@@ -193,7 +247,7 @@ impl Syms {
         self.text.extend_from_slice(bytes);
         self.spans.push(Span { start, end: self.text.len() as u32 });
         self.slots[slot] = (hash as u64) << 32 | (symbol + 1) as u64;
-        if self.spans.len() * 2 > self.slots.len() {
+        if self.spans.len() * 4 > self.slots.len() * 3 {
             self.grow();
         }
         symbol
@@ -222,7 +276,7 @@ mod tests {
     #[test]
     fn one_number_for_each_text() {
         let mut syms = Syms::new();
-        let names: Vec<String> = (0..200_000).map(|i| format!("name-{i}")).collect();
+        let names: Vec<String> = (0..if cfg!(miri) { 200 } else { 200_000 }).map(|i| format!("name-{i}")).collect();
         let numbers: Vec<Sym> = names.iter().map(|name| syms.intern(name.as_bytes())).collect();
         for (name, &number) in names.iter().zip(&numbers) {
             assert_eq!(syms.intern(name.as_bytes()), number);
@@ -231,6 +285,17 @@ mod tests {
         assert_eq!(syms.intern(b"outPath"), OUT_PATH);
         assert_eq!(syms.text(EPSILON), b"");
         assert_eq!(syms.text(INHERIT), b"inherit");
+    }
+
+    #[test]
+    fn short_texts_with_the_same_bytes() {
+        let mut syms = Syms::new();
+        let texts: Vec<Vec<u8>> = (0..20).flat_map(|n| [vec![0; n], vec![b'a'; n], (0..n as u8).collect()]).collect();
+        let numbers: Vec<Sym> = texts.iter().map(|text| syms.intern(text)).collect();
+        for (text, &number) in texts.iter().zip(&numbers) {
+            assert_eq!(syms.text(number), text);
+            assert_eq!(syms.intern(text), number);
+        }
     }
 
     #[test]

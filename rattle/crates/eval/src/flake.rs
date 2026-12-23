@@ -81,7 +81,7 @@ impl Vm {
     /// The value of `FLAKE#ATTRIBUTE` on the command line of `nix eval`.
     pub fn eval_installable(&mut self, installable: &str) -> Answer {
         let mut reference = parse(installable, true).map_err(|why| self.fail_reference(why))?;
-        self.set_local_folder(&mut reference)?;
+        self.set_local_folder(installable, &mut reference)?;
         let flake = self.flake_of(&reference)?;
         let outputs = self.need_attr(flake, sym::OUTPUTS)?;
         let system = String::from_utf8_lossy(&self.options.system).into_owned();
@@ -95,13 +95,13 @@ impl Vm {
                 return self.forced(cell);
             }
         }
-        let place = text_attr(&reference.input, "path").unwrap_or("");
-        let msg = format!("flake 'path:{place}' does not provide attribute {}", choices(&paths));
+        let place = reference.text();
+        let msg = format!("flake '{place}' does not provide attribute {}", choices(&paths));
         Err(self.failed(Class::Eval, msg))
     }
 
     /// Makes a path on the command line absolute. One without a scheme can also be a folder in a flake.
-    fn set_local_folder(&mut self, reference: &mut Reference) -> Result<(), Failed> {
+    fn set_local_folder(&mut self, installable: &str, reference: &mut Reference) -> Result<(), Failed> {
         let Some(path) = text_attr(&reference.input, "path") else { return Ok(()) };
         let here = sys::current_dir().unwrap_or_else(|_| b"/".to_vec());
         let mut path =
@@ -117,7 +117,16 @@ impl Vm {
             let mut folder = &path[..];
             while folder != b"/" {
                 if exists(folder, b".git") {
-                    return Err(self.unsupported("a flake in a Git repository; use 'path:FOLDER'"));
+                    let dir = String::from_utf8_lossy(&path[folder.len()..]).into_owned();
+                    let dir = Some(dir.trim_start_matches('/')).filter(|dir| !dir.is_empty());
+                    if dir.is_some() && !reference.dir.is_empty() {
+                        let msg = format!("flake URL '{installable}' has an inconsistent 'dir' parameter");
+                        return Err(self.failed(Class::Eval, msg));
+                    }
+                    let dir = dir.unwrap_or(&reference.dir).to_string();
+                    let is_shallow = exists(folder, b".git/shallow");
+                    reference.set_repository(&String::from_utf8_lossy(folder), &dir, is_shallow);
+                    return Ok(());
                 }
                 folder = parent(folder);
             }
@@ -181,10 +190,12 @@ impl Vm {
 
     fn flake_of(&mut self, reference: &Reference) -> Answer {
         let shown = || to_text(reference.input.clone()).unwrap_or_default();
-        if text_attr(&reference.input, "type") != Some("path") {
-            return Err(self.unsupported(&format!("the flake '{}', because it is not a local folder", shown())));
-        }
-        let (store_path, input) = match self.local_tree(&reference.input) {
+        let tree = match text_attr(&reference.input, "type") {
+            Some("path") => self.local_tree(&reference.input),
+            Some("git") => self.git_tree(&reference.input),
+            _ => return Err(self.unsupported(&format!("the flake '{}', because it is not a local folder", shown()))),
+        };
+        let (store_path, input) = match tree {
             Ok(tree) => tree,
             Err(Failed) => {
                 self.trace(format!("while fetching the input '{}'", shown()), None);
@@ -218,6 +229,9 @@ impl Vm {
 
         let store_path = self.syms.intern(&root.store_path);
         let mut source_info = self.tree_entries(store_path, &root.input);
+        if text_attr(&root.input, "type") == Some("git") {
+            self.add_count(&root.input, &mut source_info);
+        }
         let source_info = self.set_of(&mut source_info, 0);
         let [source_info_name, dir_name] = [&b"sourceInfo"[..], b"dir"].map(|name| self.syms.intern(name));
         let dir = self.heap.string(&root.dir, 0);

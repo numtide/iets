@@ -43,6 +43,7 @@ fn text(text: &str) -> Attr {
     Attr::Text(text.to_string())
 }
 
+#[derive(Default)]
 pub struct Reference {
     pub input: Attrs,
     /// The folder of the flake in its source tree, or an empty text.
@@ -51,6 +52,30 @@ pub struct Reference {
     pub fragment: String,
     /// It is a path without a scheme.
     pub bare: bool,
+    /// The parameters of such a path.
+    query: BTreeMap<String, String>,
+}
+
+impl Reference {
+    /// Puts a local Git repository in place of a path. The flake is in the folder `dir` of it.
+    pub fn set_repository(&mut self, root: &str, dir: &str, is_shallow: bool) {
+        self.dir = dir.to_string();
+        let mut url = Url::new("git+file", root.split('/').map(String::from).collect());
+        url.authority = Some(String::new());
+        url.query = std::mem::take(&mut self.query);
+        if is_shallow {
+            url.query.insert("shallow".into(), "1".into());
+        }
+        self.input = git_input(url);
+    }
+
+    pub fn text(&self) -> String {
+        let mut input = self.input.clone();
+        if !self.dir.is_empty() {
+            input.insert("dir".into(), Attr::Text(self.dir.clone()));
+        }
+        to_text(input).unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
@@ -348,19 +373,19 @@ pub fn parse(reference: &str, is_flake: bool) -> Result<Reference> {
     if is_indirect(place) {
         let parts: Vec<&str> = place.split('/').filter(|part| !part.is_empty()).collect();
         let input = indirect_input(&parts, place)?;
-        return Ok(Reference { input, dir: String::new(), fragment: decode(fragment)?, bare: false });
+        return Ok(Reference { input, dir: String::new(), fragment: decode(fragment)?, ..Reference::default() });
     }
     if !reference.split_once(':').is_some_and(|parts| is_scheme(parts.0)) {
         let (path, query) = place.split_once('?').unwrap_or((place, ""));
         let mut query = decode_query(query)?;
         let dir = query.remove("dir").unwrap_or_default();
         let input = path_input(without_double_slashes(path), &query);
-        return Ok(Reference { input, dir, fragment: decode(fragment)?, bare: true });
+        return Ok(Reference { input, dir, fragment: decode(fragment)?, bare: true, query });
     }
     let mut url = Url::parse(reference)?;
     let dir = url.query.remove("dir").unwrap_or_default();
     let fragment = std::mem::take(&mut url.fragment);
-    Ok(Reference { input: input_of_url(url, is_flake)?, dir, fragment, bare: false })
+    Ok(Reference { input: input_of_url(url, is_flake)?, dir, fragment, ..Reference::default() })
 }
 
 /// As `parse`, for a caller without a base folder and without a use for a fragment.
@@ -395,6 +420,12 @@ pub fn fixed_git_url(url: &str) -> Result<String> {
     let mut fixed = Url::new("file", url.split('/').map(String::from).collect());
     fixed.authority = url.starts_with('/').then(String::new);
     Ok(fixed.text())
+}
+
+/// The path of a `file` URL.
+pub fn path_of_url(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok().filter(|url| url.scheme == "file")?;
+    Some(url.path.join("/"))
 }
 
 /// Old versions of Nix keep `dir` in the URL of an input, too.

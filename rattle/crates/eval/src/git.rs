@@ -19,8 +19,20 @@ use crate::sys;
 pub struct Repository {
     /// `--git-dir=…`
     place: Vec<u8>,
+    /// Where the files are that belong to it.
+    folder: Option<Vec<u8>>,
     /// The folder for trees and for the files of one call.
     cache: Vec<u8>,
+}
+
+/// The state of the folder that belongs to a repository. `WorkdirInfo` in git-utils.hh.
+pub struct WorkTree {
+    pub head: Option<String>,
+    /// Some tracked file is not as in the head.
+    pub is_dirty: bool,
+    pub has_submodules: bool,
+    /// The files that are tracked and exist, and the folders above them. Each path starts with a slash.
+    pub files: HashSet<Vec<u8>>,
 }
 
 /// A line of `git ls-tree`.
@@ -28,6 +40,21 @@ struct Entry {
     mode: Vec<u8>,
     id: Vec<u8>,
     path: Vec<u8>,
+}
+
+impl Entry {
+    /// The lines `MODE TYPE ID\tPATH` of `ls-tree`, or `MODE ID STAGE\tPATH` of `ls-files`.
+    fn list(text: &[u8]) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        for line in text.split(|&c| c == 0).filter(|line| !line.is_empty()) {
+            let (head, path) = line.split_at(line.iter().position(|&c| c == b'\t').ok_or(wrong("ls-tree"))?);
+            let words: Vec<&[u8]> = head.split(|&c| c == b' ').collect();
+            let &[mode, middle, last] = &words[..] else { return Err(wrong("ls-tree")) };
+            let id = if middle.len() > last.len() { middle } else { last };
+            entries.push(Entry { mode: mode.to_vec(), id: id.to_vec(), path: path[1..].to_vec() });
+        }
+        Ok(entries)
+    }
 }
 
 fn path_of(path: &[u8]) -> &Path {
@@ -66,7 +93,12 @@ pub fn own_cache() -> Vec<u8> {
 
 impl Repository {
     pub fn new(git_folder: &[u8], cache: Vec<u8>) -> Repository {
-        Repository { place: [b"--git-dir=", git_folder].concat(), cache }
+        Repository { place: [b"--git-dir=", git_folder].concat(), folder: None, cache }
+    }
+
+    /// The repository `.git` in a folder.
+    pub fn of_folder(folder: &[u8], cache: Vec<u8>) -> Repository {
+        Repository { folder: Some(folder.to_vec()), ..Repository::new(&joined(folder, b".git"), cache) }
     }
 
     /// A name that no other process uses.
@@ -79,7 +111,14 @@ impl Repository {
         let (list, output) = (self.own_file("in"), self.own_file("out"));
         fs::create_dir_all(path_of(&self.cache))?;
         fs::write(path_of(&list), input)?;
-        let mut words = vec![&b"git"[..], b"--no-replace-objects", &self.place];
+        // A repository can name a program for `core.fsmonitor`.
+        let options = [&b"--no-replace-objects"[..], b"--no-optional-locks", b"-c", b"core.fsmonitor=false"];
+        let mut words = vec![&b"git"[..]];
+        words.extend(options);
+        if let Some(folder) = &self.folder {
+            words.extend([&b"-C"[..], folder]);
+        }
+        words.push(&self.place);
         words.extend(args.iter().map(|arg| arg.as_bytes()));
         let status = run(&words, Some(&list), &output);
         let text = sys::read_file(&output);
@@ -108,6 +147,44 @@ impl Repository {
         self.number(&["rev-list", "--count", revision])
     }
 
+    /// The commit that a name stands for.
+    pub fn resolve(&self, name: &str) -> Option<String> {
+        let commit = self.ask(&["rev-parse", "--quiet", "--verify", &format!("{name}^{{commit}}")], b"").ok()?;
+        Some(String::from_utf8_lossy(&commit).trim().to_string())
+    }
+
+    /// `leave_out` is as for `tree`.
+    pub fn work_tree(&self, leave_out: bool) -> Result<WorkTree> {
+        let changes =
+            ["status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=all", "--no-renames"];
+        let changes = self.ask(&changes, b"")?;
+        let changes = || changes.split(|&c| c == 0).filter(|line| line.len() > 3);
+        let is_deleted = |line: &&[u8]| line[..2].contains(&b'D');
+        let deleted: HashSet<&[u8]> = changes().filter(is_deleted).map(|line| &line[3..]).collect();
+        let index = self.ask(&["ls-files", "-z", "--stage"], b"")?;
+        let index = Entry::list(&index)?;
+        let mut files = HashSet::new();
+        for entry in index.iter().filter(|entry| !deleted.contains(&entry.path[..])) {
+            let ends = entry.path.iter().enumerate().filter(|&(_, &c)| c == b'/').map(|(at, _)| at);
+            for end in ends.chain([entry.path.len()]) {
+                if !files.contains(&entry.path[..end]) {
+                    files.insert(entry.path[..end].to_vec());
+                }
+            }
+        }
+        if leave_out {
+            let paths: Vec<&[u8]> = files.iter().map(|path| &path[..]).collect();
+            let hidden = self.hidden("--cached", &paths)?;
+            files.retain(|path| !is_below(&hidden, path));
+        }
+        Ok(WorkTree {
+            head: self.resolve("HEAD"),
+            is_dirty: changes().next().is_some(),
+            has_submodules: index.iter().any(|entry| entry.mode == b"160000"),
+            files: files.iter().map(|path| [b"/", &path[..]].concat()).collect(),
+        })
+    }
+
     pub fn is_shallow(&self) -> bool {
         self.ask(&["rev-parse", "--is-shallow-repository"], b"").is_ok_and(|answer| answer.starts_with(b"true"))
     }
@@ -118,14 +195,7 @@ impl Repository {
 
     fn entries(&self, revision: &str) -> Result<Vec<Entry>> {
         let text = self.ask(&["ls-tree", "-r", "-t", "-z", "--full-tree", revision], b"")?;
-        let mut entries = Vec::new();
-        for line in text.split(|&c| c == 0).filter(|line| !line.is_empty()) {
-            let (head, path) = line.split_at(line.iter().position(|&c| c == b'\t').ok_or(wrong("ls-tree"))?);
-            let words: Vec<&[u8]> = head.split(|&c| c == b' ').collect();
-            let &[mode, _, id] = &words[..] else { return Err(wrong("ls-tree")) };
-            entries.push(Entry { mode: mode.to_vec(), id: id.to_vec(), path: path[1..].to_vec() });
-        }
-        Ok(entries)
+        Entry::list(&text)
     }
 
     /// The folder with the files of a commit. With `leave_out`, it has no file with the attribute `export-ignore`.
@@ -149,7 +219,8 @@ impl Repository {
     fn write_tree(&self, revision: &str, leave_out: bool, to: &Path) -> Result<()> {
         let mut entries = self.entries(revision)?;
         if leave_out {
-            let hidden = self.hidden(revision, &entries)?;
+            let paths: Vec<&[u8]> = entries.iter().map(|entry| &entry.path[..]).collect();
+            let hidden = self.hidden(&format!("--source={revision}"), &paths)?;
             entries.retain(|entry| !is_below(&hidden, &entry.path));
         }
         let is_file = |entry: &&Entry| !matches!(&entry.mode[..], b"040000" | b"160000");
@@ -174,15 +245,14 @@ impl Repository {
         Ok(())
     }
 
-    /// The paths with the attribute `export-ignore`.
-    fn hidden(&self, revision: &str, entries: &[Entry]) -> Result<HashSet<Vec<u8>>> {
-        let has_attributes = |entry: &Entry| entry.path.rsplit(|&c| c == b'/').next() == Some(b".gitattributes");
-        if !entries.iter().any(has_attributes) {
+    /// The paths with the attribute `export-ignore`. `source` says where the files `.gitattributes` are.
+    fn hidden(&self, source: &str, paths: &[&[u8]]) -> Result<HashSet<Vec<u8>>> {
+        let has_attributes = |path: &&[u8]| path.rsplit(|&c| c == b'/').next() == Some(b".gitattributes");
+        if !paths.iter().any(has_attributes) {
             return Ok(HashSet::new());
         }
-        let paths: Vec<&[u8]> = entries.iter().flat_map(|entry| [&entry.path[..], b"\0"]).collect();
-        let source = format!("--source={revision}");
-        let answer = self.ask(&["check-attr", &source, "-z", "--stdin", "export-ignore"], &paths.concat())?;
+        let paths: Vec<&[u8]> = paths.iter().flat_map(|&path| [path, b"\0"]).collect();
+        let answer = self.ask(&["check-attr", source, "-z", "--stdin", "export-ignore"], &paths.concat())?;
         let words: Vec<&[u8]> = answer.split(|&c| c == 0).collect();
         Ok(words.chunks_exact(3).filter(|answer| answer[2] == b"set").map(|answer| answer[0].to_vec()).collect())
     }
@@ -217,23 +287,74 @@ mod tests {
         commit refs/heads/main\ncommitter t <t@example.org> 1704164646 +0000\ndata 3\ntwo\nM 100644 :2 a\n\
         M 100755 :1 x\nM 120000 :4 link\nM 100644 :3 .gitattributes\nM 100644 :1 sub/hidden\nM 100644 :1 sub/shown\n\n";
 
+    /// A new folder with a repository in `source`. It goes away with its value.
+    struct Folder(Vec<u8>);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let folder = std::env::temp_dir().join(format!("nixeval-{name}-{}", std::process::id()));
+            let folder = Folder(folder.as_os_str().as_bytes().to_vec());
+            fs::create_dir_all(path_of(&folder.place("source"))).unwrap();
+            fs::write(path_of(&folder.place("history")), HISTORY).unwrap();
+            folder.git(&[b"init", b"-b", b"main"], None);
+            folder.git(&[b"fast-import"], Some(&folder.place("history")));
+            folder.git(&[b"reset", b"--hard", b"main"], None);
+            folder
+        }
+
+        fn place(&self, name: &str) -> Vec<u8> {
+            joined(&self.0, name.as_bytes())
+        }
+
+        fn git(&self, args: &[&[u8]], input: Option<&[u8]>) {
+            let source = self.place("source");
+            let args = [&[&b"git"[..], b"-C", &source], args].concat();
+            assert_eq!(run(&args, input, &self.place("output")).unwrap(), 0);
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(path_of(&self.0));
+        }
+    }
+
+    fn sorted(tree: WorkTree) -> Vec<String> {
+        let mut files: Vec<String> = tree.files.iter().map(|file| String::from_utf8_lossy(file).into_owned()).collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn reads_the_state_of_a_folder() {
+        let folder = Folder::new("work-tree");
+        let repository = Repository::of_folder(&folder.place("source"), folder.place("cache"));
+        let all = ["/.gitattributes", "/a", "/link", "/sub", "/sub/hidden", "/sub/shown", "/x"];
+        let write = |file: &str| fs::write(path_of(&folder.place("source")).join(file), "new").unwrap();
+        write("unknown");
+        let tree = repository.work_tree(false).unwrap();
+        assert_eq!((tree.head.clone(), tree.is_dirty), (repository.resolve("main"), false));
+        assert_eq!(sorted(tree), all);
+        let shown: Vec<&str> = all.into_iter().filter(|&file| file != "/sub/hidden").collect();
+        assert_eq!(sorted(repository.work_tree(true).unwrap()), shown);
+
+        fs::remove_file(path_of(&folder.place("source/a"))).unwrap();
+        write("new");
+        folder.git(&[b"add", b"new"], None);
+        let tree = repository.work_tree(false).unwrap();
+        assert!(tree.is_dirty && !tree.has_submodules);
+        assert_eq!(sorted(tree), ["/.gitattributes", "/link", "/new", "/sub", "/sub/hidden", "/sub/shown", "/x"]);
+    }
+
     #[test]
     fn reads_commits() {
-        let folder = std::env::temp_dir().join(format!("nixeval-git-{}", std::process::id()));
-        let place = |name: &str| joined(folder.as_os_str().as_bytes(), name.as_bytes());
-        let git = |args: &[&[u8]], input: Option<&[u8]>| {
-            let source = [b"--git-dir=", &place("source")[..]].concat();
-            assert_eq!(run(&[&[b"git", &source[..]], args].concat(), input, &place("output")).unwrap(), 0);
-        };
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(path_of(&place("history")), HISTORY).unwrap();
-        git(&[b"init", b"--bare"], None);
-        git(&[b"fast-import"], Some(&place("history")));
-        git(&[b"rev-parse", b"main"], None);
-        let revision = String::from_utf8(sys::read_file(&place("output")).unwrap()).unwrap();
-        let revision = revision.trim();
+        let folder = Folder::new("commits");
+        let place = |name: &str| folder.place(name);
+        let revision = Repository::new(&place("source/.git"), place("cache")).resolve("main").unwrap();
+        let revision = &revision[..];
 
-        let repository = Repository::new(&place("source"), place("cache"));
+        let repository = Repository::new(&place("source/.git"), place("cache"));
+        assert_eq!(repository.resolve("nope"), None);
         assert!(repository.has(revision) && !repository.has("0000000000000000000000000000000000000000"));
         assert_eq!((repository.count_of(revision).unwrap(), repository.is_shallow()), (2, false));
         assert_eq!(repository.time_of(revision).unwrap(), 1_704_164_646);
@@ -247,6 +368,5 @@ mod tests {
             assert_eq!(sys::lstat(&joined(&tree, b"sub/hidden")).is_err(), leave_out);
         }
         assert_eq!(sys::read_dir(&place("cache")).unwrap().len(), 2);
-        fs::remove_dir_all(&folder).unwrap();
     }
 }

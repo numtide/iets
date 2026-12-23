@@ -4,6 +4,7 @@
 
 use super::Answer;
 use super::reference::{Attr, Attrs, Refused, parse, text_attr, to_text};
+use crate::added::{Kept, is_kept};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::files::{base_name, joined};
@@ -81,22 +82,27 @@ impl Vm {
             return Err(self.failed(Class::Io, msg));
         }
         let mut input = reference.clone();
-        let (store_path, newest) = self.hashed_tree(path, &mut input)?;
+        let (store_path, newest) = self.hashed_tree(path, None, &mut input)?;
         let newest = if is_source { 0 } else { newest.max(0) as u64 };
         input.entry("lastModified".into()).or_insert(Attr::Int(newest));
         Ok((store_path, input))
     }
 
     /// The store path of a folder that is an input, and the time of its last change.
-    pub(super) fn hashed_tree(&mut self, folder: Vec<u8>, input: &mut Attrs) -> Result<(Vec<u8>, i64), Failed> {
+    pub(super) fn hashed_tree(
+        &mut self,
+        folder: Vec<u8>,
+        kept: Kept,
+        input: &mut Attrs,
+    ) -> Result<(Vec<u8>, i64), Failed> {
         let mut buffer = Vec::new();
-        let tree = nar_hash(Algo::Sha256, &folder, &mut buffer, &mut |_, _| Ok(true));
+        let tree = nar_hash(Algo::Sha256, &folder, &mut buffer, &mut |file, _| Ok(is_kept(&kept, file)));
         let tree = tree.map_err(|error| self.fail_nar(error))?;
         self.check_nar_hash(input, &tree.digest)?;
         input.insert("narHash".into(), sri(&tree.digest));
         let name = text_attr(input, "name").unwrap_or("source");
         let store_path = self.fixed_path(name.as_bytes(), Method::Nar, &tree.digest, 0)?;
-        self.mount(&store_path, folder);
+        self.mount(&store_path, folder, kept);
         Ok((store_path, tree.newest))
     }
 
@@ -176,8 +182,8 @@ impl Vm {
         let path = self.fixed_path(name.as_bytes(), Method::Nar, &digest, 0)?;
         if !self.is_mounted(&path) {
             match find_object(&path) {
-                Some(place) => self.mount(&path, place),
-                None if text_attr(input, "type") == Some("git") => drop(self.commit_tree(input)?),
+                Some(place) => self.mount(&path, place, None),
+                None if text_attr(input, "type") == Some("git") => drop(self.git_tree(input)?),
                 None => return Err(self.fail_download(&shown(input), &path)),
             }
         }
@@ -207,7 +213,7 @@ impl Vm {
         }
         let is_git = text_attr(&input, "type") == Some("git");
         if is_git && text_attr(&input, "narHash").is_none() {
-            let (path, input) = self.commit_tree(&input)?;
+            let (path, input) = self.git_tree(&input)?;
             let path = self.syms.intern(&path);
             let mut entries = self.tree_entries(path, &input);
             self.add_count(&input, &mut entries);
@@ -305,7 +311,7 @@ impl Vm {
         let path = self.fixed_path(&name, method, &digest, 0)?;
         if !self.is_mounted(&path) {
             let Some(place) = find_object(&path) else { return Err(self.fail_download(&shown, &path)) };
-            self.mount(&path, place);
+            self.mount(&path, place, None);
         }
         let item = self.syms.intern(&path);
         let context = self.ctxs.one(Elem { item, tag: tag::PATH });

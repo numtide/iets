@@ -18,7 +18,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 /// The files of a tree that a filter kept, as paths that start with the slash of its root.
-type Kept = Option<Rc<HashSet<Vec<u8>>>>;
+pub(crate) type Kept = Option<Rc<HashSet<Vec<u8>>>>;
 
 enum Object {
     Text { text: &'static [u8], references: CtxId },
@@ -59,7 +59,7 @@ pub struct Adding<'n> {
 /// The limit of Nix for a chain of links.
 const MAX_LINKS: usize = 1024;
 
-fn is_kept(kept: &Kept, rest: &[u8]) -> bool {
+pub(crate) fn is_kept(kept: &Kept, rest: &[u8]) -> bool {
     kept.as_ref().is_none_or(|kept| rest.is_empty() || kept.contains(rest))
 }
 
@@ -361,10 +361,10 @@ impl Vm {
         self.files.added.objects.entry(path.to_vec()).or_insert(object);
     }
 
-    /// Says that a store path has the files of a folder.
-    pub(crate) fn mount(&mut self, path: &[u8], source: Vec<u8>) {
+    /// Says that a store path has the files of a folder, or those of them that are `kept`.
+    pub(crate) fn mount(&mut self, path: &[u8], source: Vec<u8>, kept: Kept) {
         self.files.added.mounts.insert(path.to_vec());
-        self.keep_object(path, Object::Tree { source, kept: None, references: 0 });
+        self.keep_object(path, Object::Tree { source, kept, references: 0 });
     }
 
     pub(crate) fn is_mounted(&self, path: &[u8]) -> bool {

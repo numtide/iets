@@ -168,8 +168,8 @@ impl Vm {
 
     fn read_attributes(&mut self, attrs: Word, draft: &mut Draft) -> Result<(), Failed> {
         if let Err(NameError(why)) = check_name(&draft.name) {
-            let msg = format!("invalid derivation name: {why}. Please pass a different 'name'.");
-            return Err(self.failed(Class::Eval, msg));
+            let msg = Msg::new("invalid derivation name: ").bytes(why.as_bytes());
+            return Err(self.failed(Class::Eval, msg.text(". Please pass a different 'name'.")));
         }
         draft.structured = self.flag(attrs, sym::STRUCTURED_ATTRS, "`__structuredAttrs`")?;
         draft.ignore_nulls = self.flag(attrs, sym::IGNORE_NULLS, "`__ignoreNulls`")?;

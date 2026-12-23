@@ -1,6 +1,6 @@
 //! Whole files: read into one buffer or into memory of the caller, or mapped.
 
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 
 unsafe extern "C" {
     fn native_read_file(dir: i32, path: *const u8, length: usize, to: *mut u8, room: usize) -> i64;
@@ -16,7 +16,8 @@ pub const AFTER: usize = 32;
 
 const PAGE: usize = 4096;
 
-/// Reads a file to the start of `to`, and gives its size. If that is over the length of `to`, the file isn't there.
+/// Reads a regular file to the start of `to`, and gives its size. If that is over the length of `to`, the file isn't there.
+/// Any other file gives the error of a folder. `UnexpectedEof` says that the file is shorter than its status says.
 ///
 /// Zen 4 copies to the start of a page twice as fast as to most addresses, and 7 times as fast as to one that isn't a
 /// multiple of 16.
@@ -47,7 +48,7 @@ impl FileReader {
     }
 }
 
-/// Maps a large file for the rest of the process. It has to be regular and not empty. `vm::discard` gives its memory back,
+/// Maps a large file for the rest of the process. It has to be not empty. `vm::discard` gives its memory back,
 /// and the next access reads the file again.
 ///
 /// # Safety
@@ -58,8 +59,14 @@ pub unsafe fn map(dir: i32, path: &[u8]) -> Result<&'static [u8]> {
     Ok(unsafe { std::slice::from_raw_parts(std::ptr::without_provenance(at), size) })
 }
 
+const NO_DATA: i64 = -61;
+
 fn check(result: i64) -> Result<usize> {
-    if result < 0 { Err(Error::from_raw_os_error(-result as i32)) } else { Ok(result as usize) }
+    match result {
+        NO_DATA => Err(ErrorKind::UnexpectedEof.into()),
+        ..0 => Err(Error::from_raw_os_error(-result as i32)),
+        _ => Ok(result as usize),
+    }
 }
 
 #[cfg(test)]
@@ -70,9 +77,8 @@ mod tests {
     fn reads_what_std_reads() {
         let mut reader = FileReader::new();
         let own = std::env::current_exe().unwrap();
-        for path in [own.to_str().unwrap(), "/dev/null"] {
-            assert!(reader.read(HERE, path.as_bytes()).unwrap() == std::fs::read(path).unwrap(), "{path}");
-        }
+        let path = own.to_str().unwrap();
+        assert!(reader.read(HERE, path.as_bytes()).unwrap() == std::fs::read(path).unwrap(), "{path}");
     }
 
     /// The status of such a file has no size, and Nix reads as many bytes as the status says.
@@ -82,6 +88,13 @@ mod tests {
         for path in ["/proc/self/cmdline", "/proc/filesystems"] {
             assert_eq!(reader.read(HERE, path.as_bytes()).unwrap(), b"", "{path}");
         }
+    }
+
+    /// `/sys/kernel/uevent_seqnum` is shorter than the page that its status gives.
+    #[test]
+    fn a_short_file_is_an_error() {
+        let error = FileReader::new().read(HERE, b"/sys/kernel/uevent_seqnum").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -100,7 +113,7 @@ mod tests {
     #[test]
     fn gives_the_error_of_the_system() {
         let mut reader = FileReader::new();
-        for (path, error) in [("/", 21), ("/none", 2), ("/a\0b", 22)] {
+        for (path, error) in [("/", 21), ("/dev/null", 21), ("/dev/zero", 21), ("/none", 2), ("/a\0b", 22)] {
             assert_eq!(reader.read(HERE, path.as_bytes()).unwrap_err().raw_os_error(), Some(error));
         }
         assert_eq!(unsafe { map(HERE, b"/none") }.unwrap_err().raw_os_error(), Some(2));

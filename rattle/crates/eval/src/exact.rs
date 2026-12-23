@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use crate::error::Msg;
 use crate::grammar::*;
 use crate::lex::{Dialect, Lexer, Tok, parse_float, parse_integer};
-use crate::parse::SyntaxError;
+use crate::parse::{MAX_FORMALS, SyntaxError};
 use crate::print::write_name;
 use crate::skip::find_marks;
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, text_end, unescaped};
@@ -985,6 +985,10 @@ impl<'t> Exact<'t> {
         if let Some((name, at)) = double {
             let msg = Msg::new("duplicate formal function argument '").bytes(self.syms.text(name)).text("'");
             return Err(error_at(at, msg));
+        }
+        if formals.len() > MAX_FORMALS {
+            let msg = format!("too many formal arguments, implementation supports at most {MAX_FORMALS}");
+            return Err(error_at(start, msg));
         }
         Ok(self.add(Node::Lambda { formals, arg, body }))
     }

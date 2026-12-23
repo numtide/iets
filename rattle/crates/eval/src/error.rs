@@ -22,6 +22,8 @@ pub enum Class {
     Overflow,
     Syntax,
     Io,
+    /// A path that pure evaluation may not read. `pathExists` catches it.
+    Forbidden,
     /// Nix takes it for a wrong command line, and says how to get help.
     Usage,
     /// A part of this evaluator that does not exist yet.

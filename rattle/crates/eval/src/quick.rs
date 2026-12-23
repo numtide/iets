@@ -3,6 +3,7 @@
 //! It makes no tree and no message. It says "no error", or that it is not sure. Then `exact.rs` reads the text again.
 
 use crate::lex::{Dialect, Lexer, Tok, Token, parse_float, parse_integer};
+use crate::parse::MAX_FORMALS;
 use crate::skip::{find_marks, plain_end, skip_value};
 use crate::strings::unescaped;
 use crate::sym::{self, Syms};
@@ -442,6 +443,9 @@ impl Reader<'_> {
             self.advance();
         }
         self.want(Tok::Colon)?;
+        if self.state.formals.len() - mark > MAX_FORMALS {
+            return Err(Unsure);
+        }
         self.state.new_list();
         for i in mark..self.state.formals.len() {
             if self.state.is_double(self.state.formals[i]) {

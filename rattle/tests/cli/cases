@@ -282,3 +282,30 @@ NIX_CONFIG='system' nix --eval -E 1
 NIX_USER_CONF_FILES=$PWD/conf/nix.conf:$PWD/conf/more.conf nix --eval -E 'builtins.currentSystem'
 NIX_USER_CONF_FILES=$PWD/conf/nix.conf NIX_CONF_DIR=$PWD/wrong3 nix --eval -E 1
 NIX_STORE_DIR=/x/store nix --eval -E 'builtins.storeDir'
+# Files that are no regular files, loops of links, and files without permission.
+nix --eval -E 'import /dev/null'
+nix --eval -E 'builtins.readFile /dev/null'
+nix --eval -E 'builtins.hashFile "sha256" /dev/zero'
+nix --eval -E 'builtins.path { path = /dev/null; recursive = false; }'
+nix --eval -E 'builtins.readFileType /dev/zero'
+nix --eval /dev/null
+nix --eval -E 'builtins.readFile ./loop'
+nix --eval -E 'builtins.readDir ./loop'
+nix --eval -E 'builtins.readFile ./loop/x'
+nix --eval -E 'import ./loop'
+nix --eval -E '[ (builtins.pathExists ./loop) (builtins.readFileType ./loop) ]'
+nix --eval --strict -E '[ (builtins.pathExists ./loop) (builtins.readFileType ./loop) ]'
+nix --eval -E 'builtins.pathExists ./loop/x'
+nix --eval -E 'builtins.pathExists ((toString ./loop) + "/")'
+nix --eval -E '"${./loop}"'
+nix --eval -E 'builtins.readFile /sys/kernel/uevent_seqnum'
+nix --eval -E 'import /sys/kernel/uevent_seqnum'
+nix --eval -E '"${/sys/kernel/uevent_seqnum}"'
+nix --eval -E 'builtins.readFile /proc/self/cmdline'
+(umask 777; f=$(mktemp /tmp/nixeval-case.XXXXXX); nix --eval -E "builtins.readFile $f"; nix --eval -E "import $f"; nix --eval -E "\"\${$f}\""; nix --eval -E "builtins.pathExists $f"; rm -f "$f") 2>&1 | sed 's/case\.[^:'"'"' ]*/case/'
+(f=$(mktemp -d /tmp/nixeval-case.XXXXXX); chmod 0 "$f"; nix --eval -E "builtins.readDir $f"; nix --eval -E "builtins.readFile $f/x"; nix --eval -E "import $f"; nix --eval -E "builtins.pathExists $f/x"; nix --eval -E "\"\${$f}\""; rmdir "$f") 2>&1 | sed 's/case\.[^/"'"'"' :]*/case/g'
+nix --eval -E 'builtins.appendContext "a" { "/nix/x" = { }; }'
+nix --eval -E "$(printf 'builtins.toFile "\351b" ""')"
+nix --eval -E "$(printf 'builtins.toFile "a\351b" ""')"
+nix --eval -E "$(printf 'derivation { name = "\351 b"; system = "a"; builder = "b"; }')"
+for n in 65535 65536; do echo "{ $(seq -s, -f 'a%.0f' $n) }: 1" | nix --eval - 2>&1 | cut -c1-80; done

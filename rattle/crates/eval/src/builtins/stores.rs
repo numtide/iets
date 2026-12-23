@@ -187,7 +187,7 @@ fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem
     let text = vm.syms.text(path);
     let is_drv = text.ends_with(b".drv");
     if !spath::is_store_path(&vm.options.store_dir, text) {
-        let msg = Msg::new("context key '").bytes(text).text("' is not a store path");
+        let msg = Msg::new("context key '").bytes(&vm.quoted_name(path)).text("' is not a store path");
         let failed = vm.failed(Class::Eval, msg);
         vm.error.set_place(at);
         return Err(failed);

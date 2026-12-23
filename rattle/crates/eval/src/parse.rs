@@ -137,6 +137,9 @@ pub struct Source {
     pub next: u32,
 }
 
+/// More names in a set pattern are an error of Nix.
+pub const MAX_FORMALS: usize = 0xFFFF;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Formal {
     pub name: Sym,

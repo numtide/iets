@@ -1533,3 +1533,232 @@ $ NIX_USER_CONF_FILES=$PWD/conf/nix.conf NIX_CONF_DIR=$PWD/wrong3 nix --eval -E 
 $ NIX_STORE_DIR=/x/store nix --eval -E 'builtins.storeDir'
 > "/x/store"
 = 0
+$ nix --eval -E 'import /dev/null'
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import /dev/null
+!              | ^
+! 
+!        error: file '/dev/null' is not a regular file
+= 1
+$ nix --eval -E 'builtins.readFile /dev/null'
+! error:
+!        … while calling the 'readFile' builtin
+!          at «string»:1:1:
+!             1| builtins.readFile /dev/null
+!              | ^
+! 
+!        error: file '/dev/null' is not a regular file
+= 1
+$ nix --eval -E 'builtins.hashFile "sha256" /dev/zero'
+! error:
+!        … while calling the 'hashFile' builtin
+!          at «string»:1:1:
+!             1| builtins.hashFile "sha256" /dev/zero
+!              | ^
+! 
+!        error: file '/dev/zero' is not a regular file
+= 1
+$ nix --eval -E 'builtins.path { path = /dev/null; recursive = false; }'
+! error:
+!        … while calling the 'path' builtin
+!          at «string»:1:1:
+!             1| builtins.path { path = /dev/null; recursive = false; }
+!              | ^
+! 
+!        … while adding path '/dev/null'
+! 
+!        error: file '/dev/null' is not a regular file
+= 1
+$ nix --eval -E 'builtins.readFileType /dev/zero'
+> "unknown"
+= 0
+$ nix --eval /dev/null
+! error: file '/dev/null' is not a regular file
+= 1
+$ nix --eval -E 'builtins.readFile ./loop'
+! error:
+!        … while calling the 'readFile' builtin
+!          at «string»:1:1:
+!             1| builtins.readFile ./loop
+!              | ^
+! 
+!        … while realising the context of path '/pwd/loop'
+! 
+!        error: infinite symlink recursion in path '/pwd/loop'
+= 1
+$ nix --eval -E 'builtins.readDir ./loop'
+! error:
+!        … while calling the 'readDir' builtin
+!          at «string»:1:1:
+!             1| builtins.readDir ./loop
+!              | ^
+! 
+!        … while realising the context of path '/pwd/loop'
+! 
+!        error: infinite symlink recursion in path '/pwd/loop'
+= 1
+$ nix --eval -E 'builtins.readFile ./loop/x'
+! error:
+!        … while calling the 'readFile' builtin
+!          at «string»:1:1:
+!             1| builtins.readFile ./loop/x
+!              | ^
+! 
+!        … while realising the context of path '/pwd/loop/x'
+! 
+!        error: infinite symlink recursion in path '/pwd/loop/x'
+= 1
+$ nix --eval -E 'import ./loop'
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import ./loop
+!              | ^
+! 
+!        error: too many symbolic links encountered while traversing the path '/pwd/loop'
+= 1
+$ nix --eval -E '[ (builtins.pathExists ./loop) (builtins.readFileType ./loop) ]'
+> [ <CODE> <CODE> ]
+= 0
+$ nix --eval --strict -E '[ (builtins.pathExists ./loop) (builtins.readFileType ./loop) ]'
+> [ true "symlink" ]
+= 0
+$ nix --eval -E 'builtins.pathExists ./loop/x'
+! error:
+!        … while calling the 'pathExists' builtin
+!          at «string»:1:1:
+!             1| builtins.pathExists ./loop/x
+!              | ^
+! 
+!        error: infinite symlink recursion in path '/pwd/loop/x'
+= 1
+$ nix --eval -E 'builtins.pathExists ((toString ./loop) + "/")'
+! error:
+!        … while calling the 'pathExists' builtin
+!          at «string»:1:1:
+!             1| builtins.pathExists ((toString ./loop) + "/")
+!              | ^
+! 
+!        error: infinite symlink recursion in path '/pwd/loop'
+= 1
+$ nix --eval -E '"${./loop}"'
+> "/nix/store/qwrx7yws7y9xqxb0ywa42iwffbjjvk70-loop"
+= 0
+$ nix --eval -E 'builtins.readFile /sys/kernel/uevent_seqnum'
+! error:
+!        … while calling the 'readFile' builtin
+!          at «string»:1:1:
+!             1| builtins.readFile /sys/kernel/uevent_seqnum
+!              | ^
+! 
+!        error: unexpected end-of-file reading from "/sys/kernel/uevent_seqnum"
+= 1
+$ nix --eval -E 'import /sys/kernel/uevent_seqnum'
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import /sys/kernel/uevent_seqnum
+!              | ^
+! 
+!        error: unexpected end-of-file reading from "/sys/kernel/uevent_seqnum"
+= 1
+$ nix --eval -E '"${/sys/kernel/uevent_seqnum}"'
+! error: unexpected end-of-file reading from "/sys/kernel/uevent_seqnum"
+= 1
+$ nix --eval -E 'builtins.readFile /proc/self/cmdline'
+> ""
+= 0
+$ (umask 777; f=$(mktemp /tmp/nixeval-case.XXXXXX); nix --eval -E "builtins.readFile $f"; nix --eval -E "import $f"; nix --eval -E "\"\${$f}\""; nix --eval -E "builtins.pathExists $f"; rm -f "$f") 2>&1 | sed 's/case\.[^:'"'"' ]*/case/'
+> error:
+>        … while calling the 'readFile' builtin
+>          at «string»:1:1:
+>             1| builtins.readFile /tmp/nixeval-case
+>              | ^
+> 
+>        error: opening '/tmp/nixeval-case': Permission denied
+> error:
+>        … while calling the 'import' builtin
+>          at «string»:1:1:
+>             1| import /tmp/nixeval-case
+>              | ^
+> 
+>        error: opening '/tmp/nixeval-case': Permission denied
+> error: opening '/tmp/nixeval-case': Permission denied
+> true
+= 0
+$ (f=$(mktemp -d /tmp/nixeval-case.XXXXXX); chmod 0 "$f"; nix --eval -E "builtins.readDir $f"; nix --eval -E "builtins.readFile $f/x"; nix --eval -E "import $f"; nix --eval -E "builtins.pathExists $f/x"; nix --eval -E "\"\${$f}\""; rmdir "$f") 2>&1 | sed 's/case\.[^/"'"'"' :]*/case/g'
+> error:
+>        … while calling the 'readDir' builtin
+>          at «string»:1:1:
+>             1| builtins.readDir /tmp/nixeval-case
+>              | ^
+> 
+>        error: opening directory '/tmp/nixeval-case': Permission denied
+> error:
+>        … while calling the 'readFile' builtin
+>          at «string»:1:1:
+>             1| builtins.readFile /tmp/nixeval-case/x
+>              | ^
+> 
+>        … while realising the context of path '/tmp/nixeval-case/x'
+> 
+>        error: getting status of "/tmp/nixeval-case/x": Permission denied
+> error:
+>        … while calling the 'import' builtin
+>          at «string»:1:1:
+>             1| import /tmp/nixeval-case
+>              | ^
+> 
+>        error: getting status of "/tmp/nixeval-case/default.nix": Permission denied
+> error:
+>        … while calling the 'pathExists' builtin
+>          at «string»:1:1:
+>             1| builtins.pathExists /tmp/nixeval-case/x
+>              | ^
+> 
+>        error: getting status of "/tmp/nixeval-case/x": Permission denied
+> error: opening directory '/tmp/nixeval-case': Permission denied
+= 0
+$ nix --eval -E 'builtins.appendContext "a" { "/nix/x" = { }; }'
+! error:
+!        … while calling the 'appendContext' builtin
+!          at «string»:1:1:
+!             1| builtins.appendContext "a" { "/nix/x" = { }; }
+!              | ^
+! 
+!        error: context key '"/nix/x"' is not a store path
+!        at «string»:1:30:
+!             1| builtins.appendContext "a" { "/nix/x" = { }; }
+!              |                              ^
+= 1
+$ nix --eval -E "$(printf 'builtins.toFile "\351b" ""')"
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "�b" ""
+!              | ^
+! 
+!        error: path 'y1wq4whyhjaqmr44rq4vfpaf52fhmaf7-�b' is not a valid store path: name '�b' contains illegal character '�'
+= 1
+$ nix --eval -E "$(printf 'builtins.toFile "a\351b" ""')"
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "a�b" ""
+!              | ^
+! 
+!        error: path '8xvrdfm16p3bp68b6kxbqh6rigil1ff9-a�b' is not a valid store path: name 'a�b' contains illegal character '�'
+= 1
+$ nix --eval -E "$(printf 'derivation { name = "\351 b"; system = "a"; builder = "b"; }')"
+> { all = <CODE>; builder = "b"; drvAttrs = { builder = "b"; name = "� b"; system = "a"; }; drvPath = <CODE>; name = "� b"; out = «repeated»; outPath = <CODE>; outputName = "out"; system = "a"; type = "derivation"; }
+= 0
+$ for n in 65535 65536; do echo "{ $(seq -s, -f 'a%.0f' $n) }: 1" | nix --eval - 2>&1 | cut -c1-80; done
+> <LAMBDA>
+> error: too many formal arguments, implementation supports at most 65535
+>        at «stdin»:1:1:
+>             1| { a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,
+>              | ^
+>             2|
+= 0

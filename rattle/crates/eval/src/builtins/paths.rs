@@ -117,9 +117,10 @@ fn path_exists(vm: &mut Vm, a: Args) -> Answer {
     let ends_as_folder = |text: &[u8]| text.ends_with(b"/") || text.ends_with(b"/.");
     let must_be_folder = vm.heap.is_string(value) && ends_as_folder(vm.text_of(value));
     let path = vm.need_file_path(value)?;
-    let resolved = vm.resolved(&path, must_be_folder);
-    if resolved.is_err() || !resolved.is_ok_and(|path| vm.is_allowed(&path)) {
-        return Ok(FALSE);
+    match vm.resolved(&path, must_be_folder) {
+        Ok(path) if vm.is_allowed(&path) => {}
+        Err(Failed) if vm.error.current.class != Class::Forbidden => return Err(Failed),
+        _ => return Ok(FALSE),
     }
     let kind = vm.file_kind(&path, must_be_folder)?;
     Ok(bool_word(kind.is_some_and(|kind| !must_be_folder || kind == FileKind::Dir)))

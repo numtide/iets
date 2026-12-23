@@ -110,9 +110,7 @@ impl<'c> Evaluation<'c> {
     }
 
     fn cannot_open(&mut self, path: &[u8], error: std::io::Error) -> Failed {
-        let text = error.to_string();
-        let reason = text.split(" (os error").next().unwrap_or_default();
-        self.vm.failed(Class::Io, Msg::new("opening file \"").bytes(path).text("\": ").text(reason))
+        self.vm.failed(Class::Io, Msg::new("opening file \"").bytes(path).text("\": ").text(&sys::reason(&error)))
     }
 
     fn parse(&mut self) -> Result<(), Failed> {

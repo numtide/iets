@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 
 use native::pool::{Pool, Ticket};
 
-use crate::error::{Failed, Msg};
+use crate::error::{Class, Failed, Msg};
 use crate::exact::{self, Reading, Warning};
 use crate::lex::Dialect;
 use crate::parse::SyntaxError;
 use crate::pos::{Pos, line_col};
 use crate::quick::Quick;
 use crate::sym::Syms;
+use crate::sys::MAX_SOURCE;
 use crate::vm::{Options, Vm};
 use crate::word::{FileId, Sym};
 
@@ -139,6 +140,9 @@ pub fn check(t: &[u8], y: &mut Syms, names: &[Sym]) -> Result<(), SyntaxError> {
 impl Vm {
     /// Checks a file that is about to be compiled, or gives it to a helper.
     pub fn check_file(&mut self, f: FileId, extra: &[Sym]) -> Result<(), Failed> {
+        if self.files.text(f).len() > MAX_SOURCE {
+            return Err(self.failed(Class::Syntax, "the text of an expression is too large"));
+        }
         if self.options.check == CheckMode::Off {
             return Ok(());
         }

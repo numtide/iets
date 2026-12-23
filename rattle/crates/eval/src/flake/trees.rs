@@ -84,9 +84,7 @@ impl Vm {
         let is_source = spath::is_store_path(&self.options.store_dir, &path)
             && spath::name_part(&self.options.store_dir, &path) == b"source";
         if let Err(error) = sys::lstat(&path) {
-            let reason = error.to_string();
-            let reason = reason.split(" (os error").next().unwrap_or_default();
-            let msg = Msg::new("opening file \"").bytes(&path).text("\": ").text(reason);
+            let msg = Msg::new("opening file \"").bytes(&path).text("\": ").text(&sys::reason(&error));
             return Err(self.failed(Class::Io, msg));
         }
         let mut input = reference.clone();
@@ -353,10 +351,8 @@ impl Vm {
         let name = name.filter(|name| !name.is_empty()).unwrap_or(usual_name.to_vec());
         let shown = String::from_utf8_lossy(&url).into_owned();
         if let Err(NameError(why)) = check_name(&name) {
-            let msg = format!(
-                "invalid store path name when fetching URL '{shown}': {why}. \
-                 Please {repair} so that it can create a valid store path."
-            );
+            let msg = Msg::new("invalid store path name when fetching URL '").bytes(&url).text("': ").bytes(why.as_bytes());
+            let msg = msg.text(&format!(". Please {repair} so that it can create a valid store path."));
             return Err(self.failed(Class::Eval, msg));
         }
         let Some(digest) = digest else {

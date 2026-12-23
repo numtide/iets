@@ -1,7 +1,8 @@
 //! A thin layer over the crate `native` and the file system.
 
-use std::io::{Error, Read, Result};
+use std::io::{Error, ErrorKind, Read, Result};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,6 +221,8 @@ pub struct Texts {
 
 /// Files up to this size are read, because a map of a small file costs more than its copy.
 const LARGE_FILE: usize = 128 << 10;
+/// The places in a source have 32 bits, and Nix cannot read such a source, too.
+pub const MAX_SOURCE: usize = 1 << 31;
 /// A copy by the kernel to such an address is fast.
 const TEXT_ALIGN: usize = 64;
 
@@ -241,15 +244,24 @@ impl Texts {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
     }
 
-    /// Reads a small file, or maps a large one. Nobody may change the file while the process runs.
-    pub fn read(&mut self, path: &[u8]) -> Result<&'static [u8]> {
-        let room = self.room(LARGE_FILE);
-        let size = native::files::read_into(HERE, path, room)?;
-        if size > LARGE_FILE {
-            return unsafe { native::files::map(HERE, path) };
+    /// Reads a file, or maps a large one if `stays` says that nobody changes it while the process runs.
+    pub fn read(&mut self, path: &[u8], stays: bool) -> Result<&'static [u8]> {
+        let mut limit = LARGE_FILE;
+        loop {
+            let room = self.room(limit);
+            let size = native::files::read_into(HERE, path, room)?;
+            if size <= limit {
+                self.advance(size);
+                return Ok(&room[..size]);
+            }
+            if size > MAX_SOURCE {
+                return Err(ErrorKind::FileTooLarge.into());
+            }
+            if stays {
+                return unsafe { native::files::map(HERE, path) };
+            }
+            limit = size;
         }
-        self.advance(size);
-        Ok(&room[..size])
     }
 
     pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
@@ -300,14 +312,28 @@ pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
     std::fs::read(path_of(path))
 }
 
-/// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`.
+const O_NONBLOCK: i32 = 0o4000;
+const EISDIR: i32 = 21;
+
+/// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
+/// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path_of(path))?;
+    // The open of a pipe must not wait for a writer.
+    let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(path))?;
     let about = file.metadata()?;
-    let size = if about.is_file() { about.len() } else { u64::MAX };
-    let mut text = Vec::with_capacity(about.len() as usize + 1);
-    file.take(size).read_to_end(&mut text)?;
-    Ok(text)
+    if !about.is_file() {
+        return Err(Error::from_raw_os_error(EISDIR));
+    }
+    let mut text = Vec::new();
+    text.try_reserve_exact(about.len() as usize + 1)?;
+    file.take(about.len()).read_to_end(&mut text)?;
+    if (text.len() as u64) < about.len() { Err(ErrorKind::UnexpectedEof.into()) } else { Ok(text) }
+}
+
+/// The text of an error without the number that Rust adds.
+pub fn reason(error: &Error) -> String {
+    let text = error.to_string();
+    text.split(" (os error").next().unwrap_or_default().to_string()
 }
 
 pub fn read_link(path: &[u8]) -> Result<Vec<u8>> {

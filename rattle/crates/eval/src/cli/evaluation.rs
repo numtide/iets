@@ -15,6 +15,11 @@ use crate::cli::args::{AutoArg, Command, Format, Task};
 use crate::cli::select::{auto_call, select};
 use crate::cli::settings::is_url;
 
+/// Whether an input of `eval` is a flake, as iets decides it.
+fn is_flake(input: &[u8]) -> bool {
+    input.contains(&b'#') || input.starts_with(b"path:") || input.starts_with(b"git+")
+}
+
 pub struct Evaluation<'c> {
     pub vm: Vm,
     command: &'c Command,
@@ -122,11 +127,21 @@ impl<'c> Evaluation<'c> {
             let path = self.find_file(name)?;
             return Ok(self.vm.import(&path));
         }
+        if self.command.is_eval && is_flake(input) {
+            return self.flake(input);
+        }
         if is_url(input) {
             return Err(self.vm.unsupported("a file from an URL"));
         }
         let dir = if input.starts_with(b"/") { b"/" } else { &self.here[..] };
         Ok(self.vm.import(&joined(dir, input)))
+    }
+
+    /// The value of `FLAKE#ATTRIBUTE`.
+    ///
+    /// STAND-IN (team F): `self.vm.eval_installable(&String::from_utf8_lossy(input))`.
+    fn flake(&mut self, _input: &[u8]) -> Result<Word, Failed> {
+        Err(self.vm.unsupported("a flake on the command line"))
     }
 
     fn find_file(&mut self, name: &[u8]) -> Result<Vec<u8>, Failed> {
@@ -198,7 +213,8 @@ impl<'c> Evaluation<'c> {
             }
             Format::Raw => {
                 let result = self.vm.coerce(value, Coerce::COPY, out, &mut context);
-                self.vm.explain(result, "while generating the nix-instantiate output")?;
+                let output = if self.command.is_eval { "eval command" } else { "nix-instantiate" };
+                self.vm.explain(result, &format!("while generating the {output} output"))?;
             }
             Format::Xml => self.vm.print_xml(value, Xml { strict, location }, out, &mut context)?,
         }

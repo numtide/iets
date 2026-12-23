@@ -9,6 +9,7 @@ use crate::cli::settings::{Kind, Settings, kind_of, number, warn};
 pub const USAGE: &str = "usage: nixeval --eval [OPTION...] [FILE...]
        nixeval --eval [OPTION...] -E EXPRESSION...
        nixeval --find-file [-I ENTRY]... NAME...
+       nixeval eval [OPTION...] FILE | FLAKE#ATTRIBUTE | -E EXPRESSION
 
 Evaluates files or expressions as nix-instantiate of Nix 2.36.0 does, and writes nothing to a store.
 A FILE can be '-' for the standard input, or '<name>'. The default is ./default.nix.
@@ -30,6 +31,10 @@ Only here:
   --check helpers|all|off  find the errors of a file on other threads, at its import, or not at all
   --no-late                make all code of a file at once
   --stats                  counters on the standard error output
+
+'nixeval eval' is as 'iets eval': the evaluation is pure, and --json implies --strict. Its other options:
+  -f, --file FILE          the same as FILE
+  --impure                 allow an expression to read the clock, the environment and all files
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +69,8 @@ pub struct Command {
     pub strict: bool,
     pub location: bool,
     pub from_stdin: bool,
+    /// The command is `eval`, as in iets, and an input can be an attribute of a flake.
+    pub is_eval: bool,
     /// `inputs` has expressions, not files.
     pub from_args: bool,
     pub inputs: Vec<Vec<u8>>,
@@ -107,6 +114,7 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
         strict: false,
         location: true,
         from_stdin: false,
+        is_eval: false,
         from_args: false,
         inputs: Vec::new(),
         attributes: Vec::new(),
@@ -119,9 +127,19 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
         check: None,
     };
     let mut reader = Reader { left: args.into(), command, read_write: false };
+    if reader.left.front().is_some_and(|first| first == b"eval") {
+        reader.left.pop_front();
+        reader.start_eval()?;
+    }
     reader.read()?;
     let Reader { mut command, read_write, .. } = reader;
     command.read_only = !read_write;
+    if command.is_eval {
+        command.strict |= command.format == Format::Json;
+        if command.inputs.is_empty() {
+            return wrong("nothing to evaluate: give -E EXPRESSION or a FILE".to_string());
+        }
+    }
     if command.inputs.is_empty() && !command.from_stdin && !command.from_args && command.task != Task::FindFile {
         command.inputs.push(b"./default.nix".to_vec());
     }
@@ -129,6 +147,13 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
 }
 
 impl Reader {
+    fn start_eval(&mut self) -> Parsed<()> {
+        self.command.is_eval = true;
+        self.command.task = Task::Eval;
+        self.set("pure-eval", "true")?;
+        self.set("extra-experimental-features", "nix-command flakes")
+    }
+
     fn read(&mut self) -> Parsed<()> {
         while let Some(mut arg) = self.left.pop_front() {
             if arg.first() != Some(&b'-') {
@@ -140,7 +165,11 @@ impl Reader {
             if flag == "--" {
                 return self.read_inputs();
             }
-            if !(self.own_flag(&flag)? || self.common_flag(&flag)? || self.eval_flag(&flag)?) {
+            if !(self.iets_flag(&flag)?
+                || self.own_flag(&flag)?
+                || self.common_flag(&flag)?
+                || self.eval_flag(&flag)?)
+            {
                 return wrong(format!("unrecognised flag '{flag}'"));
             }
         }
@@ -195,6 +224,24 @@ impl Reader {
 
     fn text(&mut self, flag: &str) -> Parsed<String> {
         self.value(flag).map(|value| String::from_utf8_lossy(&value).into_owned())
+    }
+
+    /// Flags of `iets eval` that nix-instantiate does not have, or has with another meaning.
+    fn iets_flag(&mut self, flag: &str) -> Parsed<bool> {
+        if !self.command.is_eval {
+            return Ok(false);
+        }
+        match flag {
+            "-E" | "--expr" | "-f" | "--file" => {
+                self.command.from_args = matches!(flag, "-E" | "--expr");
+                self.command.inputs = vec![self.value(flag)?];
+            }
+            // There is no cache, and one thread evaluates.
+            "--no-cache" | "--no-ir-cache" | "--no-tracing-cache" => {}
+            "--workers" | "--cache-dir" => drop(self.value(flag)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Flags that Nix does not have.
@@ -339,6 +386,18 @@ mod tests {
         assert!(command.settings.show_trace && !command.settings.pure);
         assert_eq!(command.inputs, [b"./default.nix"]);
         assert_eq!(command.task, Task::Eval);
+    }
+
+    #[test]
+    fn the_command_of_iets() {
+        let command = parsed(&["eval", "--json", "-E", "1", "--workers", "4"]).unwrap();
+        assert!(command.from_args && command.strict && command.settings.pure);
+        assert_eq!((command.task, command.inputs), (Task::Eval, vec![b"1".to_vec()]));
+        let command = parsed(&["eval", "--impure", "-f", "a.nix", "-A", "b"]).unwrap();
+        assert!(!command.from_args && !command.strict && !command.settings.pure);
+        assert_eq!((command.inputs, command.attributes), (vec![b"a.nix".to_vec()], vec![b"b".to_vec()]));
+        assert_eq!(problem(&["eval"]), "nothing to evaluate: give -E EXPRESSION or a FILE");
+        assert_eq!(problem(&["--workers", "4"]), "unrecognised flag '--workers'");
     }
 
     #[test]

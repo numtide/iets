@@ -11,8 +11,10 @@ other teams is not in it. After a merge, make the list again:
 - All 28,967 names of nixpkgs, without the hashes: 4 differ. `botanEsdm`, `esdm` and `sapling` need TOML (team E).
   `nixpkgs-manual` needs positions (team C).
 - The unit tests are good with both compilers.
-- Team G has no failing case of its own. In a test copy with the first commits of teams C and D, all cases of `cli` for
-  attribute paths, `--arg`, XML and lazy JSON were good, except those that need real hashes.
+- No failing case has its cause in the code of team G, as far as we know. To check this, we made a test copy with the first
+  commits of teams C and D. 80 of the 94 `cli` cases for JSON, XML, `--raw`, `-A` and `--arg` were good there. The other 14
+  need real hashes and copies to the store (7, team F), errors of `Vm::json` (6, team E), or a message of the parser (1, team B).
+- `owners` gives a case to a team by its name and state. Nobody looked at each case, so the cause can be in another module.
 
 ## Work for a merge
 
@@ -26,6 +28,7 @@ other teams is not in it. After a merge, make the list again:
 | E | `Options::abort_on_warn` is for `builtins.warn` |
 | E | `Vm::xml` can be `self.print_xml(v, Xml { strict: true, location: false }, out, c)` |
 | E | An error of `Vm::json` needs the traces "while evaluating attribute" and "while evaluating list element" |
+| F | `nixeval eval FLAKE#ATTRIBUTE`: the function `flake` in `cli/evaluation.rs` must call `eval_installable`. The options are ready |
 | F | An entry of the search path such as `-I a=dir` is relative to the current folder |
 | F | `<nix/x>` is a path in a tree of its own: `toString` gives `/x`, and `readDir`, `readFile` and `pathExists` work on it |
 
@@ -392,5 +395,5 @@ other teams is not in it. After a merge, make the list again:
 | nixos-server | 7,565 M | 4,241 M | 0.561 | 600 MB | 315 MB |
 | nixos-plasma | 10,918 M | 6,250 M | 0.572 | 789 MB | 445 MB |
 
-The first version needed 0.5 % (hello) to 0.8 % (server) fewer instructions. The compiler inlines other functions now, such as
-`remove_attrs`. No code of the evaluation changed.
+The first version needed fewer instructions: 0.5 % (hello) and 0.8 % (server). In the profile, the compiler inlines other
+functions now, such as `remove_attrs`. That is the probable cause, but we did not prove it.

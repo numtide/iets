@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: function 'anonymous lambda' called without required argument 'b'

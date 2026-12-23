@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: expected an integer but found a string: "x"

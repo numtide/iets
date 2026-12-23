@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: cannot coerce a function to a string: «lambda f @ DIR/drv-coerce-fail.nix:2:60»

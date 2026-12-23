@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: integer overflow in dividing -9223372036854775808 / -1

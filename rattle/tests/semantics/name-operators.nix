@@ -1,0 +1,2 @@
+# --strict | operators look up __sub and so on in the lexical scope
+[ (let __sub = a: b: "sub"; in [ (1 - 2) (-3) ]) (let __lessThan = a: b: true; in [ (1 < 2) (1 > 2) (1 <= 2) (1 >= 2) ]) (let __mul = a: b: "mul"; __div = a: b: "div"; __add = a: b: "add"; in [ (1 * 2) (1 / 2) (1 + 2) ]) (with { __sub = a: b: 7; }; 1 - 2) (let __findFile = p: n: n; __nixPath = 1; in <foo/bar>) (let __concatLists = 1; __toString = 2; in [ 1 ] ++ [ 2 ]) ]

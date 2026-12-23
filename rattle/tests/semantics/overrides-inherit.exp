@@ -1,0 +1,2 @@
+exit 0
+out: { __overrides = { x = 5; }; x = 5; y = 5; }

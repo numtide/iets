@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: files created by builtins.toFile may not reference derivations, but b references !out!nzvhjdd45mdh8mkqm4vz4hdqsjrvkm8j-d.drv

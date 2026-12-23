@@ -1,0 +1,14 @@
+# used by pos-*.nix
+rec {
+  a = 1;
+  b.c = 2;
+  b.d = 3;
+  inherit (rec { x = 1; y = 2; }) x
+    y;
+  "q r" = 5;
+  ${"dyn"} = 6;
+  ${"d" + "y"} = 7;
+  f = { m, n ? 1, ... }: m;
+  g = x@{ k }: k;
+	tab = 8;
+}

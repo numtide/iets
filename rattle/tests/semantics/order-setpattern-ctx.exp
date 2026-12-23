@@ -1,0 +1,4 @@
+exit 0
+out: [ 1 1 1 { } ]
+trace: a
+trace: b

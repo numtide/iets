@@ -1,0 +1,2 @@
+exit 0
+out: [ "   1\n   2\n    a\n   b 1\n   2\nc" "  a\n  b\n" ]

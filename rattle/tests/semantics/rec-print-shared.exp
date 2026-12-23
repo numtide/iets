@@ -1,0 +1,2 @@
+exit 0
+out: { a = { x = 1; }; b = «repeated»; c = [ «repeated» «repeated» ]; }

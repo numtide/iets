@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: input string 'a␀b' cannot be represented as Nix string because it contains null bytes

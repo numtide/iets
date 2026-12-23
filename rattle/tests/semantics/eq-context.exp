@@ -1,0 +1,2 @@
+exit 0
+out: [ true true 1 ]

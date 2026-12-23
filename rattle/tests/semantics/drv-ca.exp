@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: experimental Nix feature 'ca-derivations' is disabled; add '--extra-experimental-features ca-derivations' to enable it

@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: cannot add a set to an integer

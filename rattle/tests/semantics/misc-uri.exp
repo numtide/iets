@@ -1,0 +1,2 @@
+exit 0
+out: [ "http://example.org/a?b=c&d" "x:x" ]

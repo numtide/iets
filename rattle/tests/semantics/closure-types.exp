@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: cannot compare a string with an integer; values are "a" and 1

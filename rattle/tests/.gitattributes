@@ -1,0 +1,2 @@
+# The cases hold CR LF and bytes that are not UTF-8.
+semantics/** -text

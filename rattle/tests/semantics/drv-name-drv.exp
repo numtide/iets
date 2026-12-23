@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: derivation names are allowed to end in '.drv' only if they produce a single derivation file

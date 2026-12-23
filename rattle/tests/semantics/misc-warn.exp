@@ -1,0 +1,3 @@
+exit 0
+out: [ 1 2 ]
+evaluation warning: w

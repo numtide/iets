@@ -1,0 +1,2 @@
+# --strict | two inputs that are fixed-output with the same path but different builders: the modulo text merges them
+let f = b: derivation { name = "f"; system = "x"; builder = b; outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }; d = l: let r = derivation { name = "d"; system = "x"; builder = "b"; inherit l; }; in [ r.drvPath r.outPath ]; in [ (d [ (f "b1") (f "b2") ]) (d [ (f "b1") (f "b1") ]) (d [ (f "b2") (f "b1") ]) ]

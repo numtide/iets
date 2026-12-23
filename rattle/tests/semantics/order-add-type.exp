@@ -1,0 +1,3 @@
+exit 1
+out: 
+last error: cannot coerce a Boolean to a string: true

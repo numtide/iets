@@ -1,0 +1,9 @@
+exit 0
+out: [ [ { key = 1; } { key = 2; } { key = 4; } { key = 3; } { key = 8; } { key = 5; } { key = 6; } ] [ { key = 1; } ] [ ] [ { key = [ 1 "a" ]; } { key = [ 1 "b" ]; } ] ]
+trace: op1
+trace: op2
+trace: op4
+trace: op3
+trace: op8
+trace: op5
+trace: op6

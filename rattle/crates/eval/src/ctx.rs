@@ -1,5 +1,7 @@
 //! String contexts: which store paths a string refers to. The empty context has number 0.
 
+use std::collections::HashSet;
+
 use crate::table::{NumberMap, Numbers, Table, pair};
 use crate::word::{CtxId, Sym};
 
@@ -22,14 +24,20 @@ pub struct Elem {
 }
 
 #[derive(Clone, Copy)]
-struct Span {
-    start: u32,
-    end: u32,
-    hash: u32,
+enum Context {
+    /// Some of `Ctxs::elems`.
+    Known { start: u32, end: u32, hash: u32 },
+    /// A large union that nobody has read. It has `most` elements at most, and a known part of it has `known`.
+    Union { a: CtxId, b: CtxId, most: u32, known: u32 },
+    /// A union that is known now.
+    Same(CtxId),
 }
 
+/// A larger union waits until somebody reads it. So a text of many parts does not make a list for each part.
+const LONG: u32 = 64;
+
 pub struct Ctxs {
-    spans: Table<Span>,
+    all: Table<Context>,
     elems: Table<Elem>,
     /// The contexts by their elements.
     index: Numbers,
@@ -93,7 +101,7 @@ fn merge(a: &[Elem], b: &[Elem]) -> Vec<Elem> {
 impl Ctxs {
     pub fn new() -> Ctxs {
         let mut ctxs = Ctxs {
-            spans: Table::growing(1 << 10),
+            all: Table::growing(1 << 10),
             elems: Table::growing(1 << 10),
             index: Numbers::new(1 << 12),
             single: NumberMap::new(1 << 12),
@@ -106,13 +114,21 @@ impl Ctxs {
     /// `elems` is sorted, without double elements.
     fn intern(&mut self, elems: &[Elem]) -> CtxId {
         let hash = hash(elems);
-        let is_it = |context| self.spans.get(context).hash == hash && self.elems(context) == elems;
+        let is_it = |context| match self.all.get(context) {
+            Context::Known { start, end, hash: other } => {
+                other == hash && &self.elems.all()[start as usize..end as usize] == elems
+            }
+            _ => false,
+        };
         match self.index.find(hash, is_it) {
             Ok(context) => context,
             Err(slot) => {
                 let start = self.elems.extend(elems);
-                let context = self.spans.push(Span { start, end: self.elems.len(), hash });
-                self.index.add(slot, context, |context| self.spans.get(context).hash);
+                let context = self.all.push(Context::Known { start, end: self.elems.len(), hash });
+                self.index.add(slot, context, |context| match self.all.get(context) {
+                    Context::Known { hash, .. } => hash,
+                    _ => unreachable!("only known contexts are in the index"),
+                });
                 context
             }
         }
@@ -149,8 +165,12 @@ impl Ctxs {
         contexts.push(union.first);
         contexts.sort_unstable();
         contexts.dedup();
-        let elems = contexts.iter().flat_map(|&context| self.elems(context)).copied().collect();
-        self.from_elems(elems)
+        // A text that grows has one long context, and this one can wait.
+        let (at, _) = contexts.iter().enumerate().max_by_key(|&(_, &context)| self.most(context)).expect("a context");
+        let longest = contexts.swap_remove(at);
+        let elems = contexts.iter().flat_map(|&context| self.parts(context)).collect();
+        let others = self.from_elems(elems);
+        self.join(longest, others)
     }
 
     #[inline(always)]
@@ -170,20 +190,85 @@ impl Ctxs {
         if let Some(context) = self.joined.get(key) {
             return context;
         }
-        let union = merge(self.elems(a), self.elems(b));
-        let context = self.intern(&union);
+        let context = match (self.known(a), self.known(b)) {
+            (Some(x), Some(y)) if x.len() + y.len() <= LONG as usize => {
+                let union = merge(x, y);
+                self.intern(&union)
+            }
+            _ => self.join_long(a, b),
+        };
         self.joined.insert(key, context);
         context
     }
 
     pub fn bytes(&self) -> usize {
-        let lists = self.spans.bytes() + self.elems.bytes() + self.index.bytes();
+        let lists = self.all.bytes() + self.elems.bytes() + self.index.bytes();
         lists + self.single.bytes() + self.joined.bytes()
     }
 
-    pub fn elems(&self, c: CtxId) -> &[Elem] {
-        let span = self.spans.get(c);
-        &self.elems.all()[span.start as usize..span.end as usize]
+    pub fn elems(&mut self, c: CtxId) -> &[Elem] {
+        let c = self.settled(c);
+        self.known(c).expect("a known context")
+    }
+
+    fn join_long(&mut self, a: CtxId, b: CtxId) -> CtxId {
+        let (long, other) = if self.most(a) >= self.most(b) { (a, b) } else { (b, a) };
+        if let (Some(all), Some(some)) = (self.known(long), self.known(other))
+            && some.iter().all(|elem| all.binary_search(elem).is_ok())
+        {
+            return long;
+        }
+        let (most, known) = (self.most(a) + self.most(b), self.size_known(a).max(self.size_known(b)).max(LONG));
+        let context = self.all.push(Context::Union { a, b, most, known });
+        // The known part doubles each time. So all lists together stay small, and double elements do not add up.
+        if most > 2 * known { self.settled(context) } else { context }
+    }
+
+    /// The number of elements at most.
+    fn most(&self, c: CtxId) -> u32 {
+        match self.all.get(c) {
+            Context::Known { start, end, .. } => end - start,
+            Context::Union { most, .. } => most,
+            Context::Same(c) => self.most(c),
+        }
+    }
+
+    fn size_known(&self, c: CtxId) -> u32 {
+        if let Context::Union { known, .. } = self.all.get(c) { known } else { self.most(c) }
+    }
+
+    fn known(&self, c: CtxId) -> Option<&[Elem]> {
+        match self.all.get(c) {
+            Context::Known { start, end, .. } => Some(&self.elems.all()[start as usize..end as usize]),
+            Context::Union { .. } => None,
+            Context::Same(c) => self.known(c),
+        }
+    }
+
+    /// The one number that all equal contexts share.
+    pub fn settled(&mut self, c: CtxId) -> CtxId {
+        match self.all.get(c) {
+            Context::Known { .. } => c,
+            Context::Same(same) => same,
+            Context::Union { .. } => {
+                let same = self.from_elems(self.parts(c));
+                self.all.set(c, Context::Same(same));
+                same
+            }
+        }
+    }
+
+    /// The elements of all known parts of a union.
+    fn parts(&self, c: CtxId) -> Vec<Elem> {
+        let (mut waiting, mut seen, mut elems) = (vec![c], HashSet::new(), Vec::new());
+        while let Some(c) = waiting.pop() {
+            if let Context::Union { a, b, .. } = self.all.get(c) {
+                waiting.extend([a, b].into_iter().filter(|&part| seen.insert(part)));
+            } else {
+                elems.extend_from_slice(self.known(c).expect("a known context"));
+            }
+        }
+        elems
     }
 }
 
@@ -206,13 +291,30 @@ mod tests {
     }
 
     #[test]
+    fn long_unions_of_the_same_parts_are_equal() {
+        let mut ctxs = Ctxs::new();
+        let elem = |i: u32| Elem { item: i * 7 % 1000, tag: tag::PATH };
+        let ones: Vec<CtxId> = (0..300).map(|i| ctxs.one(elem(i))).collect();
+        let up = ones.iter().fold(0, |all, &one| ctxs.join(all, one));
+        let down = ones.iter().rev().fold(0, |all, &one| ctxs.join(one, all));
+        let both = ctxs.join(up, down);
+        assert_eq!(ctxs.settled(up), ctxs.settled(down));
+        assert_eq!(ctxs.settled(up), ctxs.settled(both));
+        let count = ctxs.all.len();
+        let again = (0..100_000).fold(both, |all, i| ctxs.join(all, ones[i % 300]));
+        assert_eq!(ctxs.settled(again), ctxs.settled(up));
+        assert!(ctxs.all.len() < count + 2000);
+    }
+
+    #[test]
     fn many_contexts_keep_their_numbers() {
         let mut ctxs = Ctxs::new();
         let elem = |i: u32| Elem { item: i / 3, tag: i % 3 };
         let ones: Vec<CtxId> = (0..10_000).map(|i| ctxs.one(elem(i))).collect();
         let all = ones.iter().fold(0, |all, &one| ctxs.join(all, one));
         assert_eq!(ctxs.elems(all), (0..10_000).map(elem).collect::<Vec<_>>());
-        assert_eq!(ctxs.from_elems((0..10_000).rev().map(elem).collect()), all);
+        assert_eq!(ctxs.from_elems((0..10_000).rev().map(elem).collect()), ctxs.settled(all));
+        assert!(ctxs.elems.len() < 50_000);
         assert_eq!(ctxs.one(elem(7)), ones[7]);
     }
 }

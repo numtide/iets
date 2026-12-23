@@ -5,6 +5,7 @@
 //!
 //! The same text and the same scope must give the same code, because `recompile` depends on it.
 
+use crate::code::desc::Desc;
 use crate::code::*;
 use crate::depth::MAX_OPERATORS;
 use crate::dynamic_function::NAMED_LATER;
@@ -41,6 +42,9 @@ mod entry {
 pub(crate) fn slot_of_name(entry: u64) -> Option<(u32, u32)> {
     if entry & entry::CONSTANT != 0 { None } else { Some(((entry >> 32) as u32, entry as u32 >> 1)) }
 }
+
+/// A literal with this many names makes its cells when somebody reads them. Of the packages in Nixpkgs, few are read.
+const LARGE_LITERAL: u32 = 1024;
 
 /// At most this many arguments go to one frame, for `a: b: c: …`.
 const MAX_ARITY: u16 = 6;
@@ -255,6 +259,11 @@ impl Vm {
         };
         let made = parsed.and_then(|()| self.with_gen(&tree, unit, trail, |r#gen| r#gen.unit(unit.late)));
         self.generator.tree = Some(tree);
+        if unit.late == NONE
+            && let Some(map) = self.files.map_of(unit.file)
+        {
+            map.let_go();
+        }
         made
     }
 
@@ -604,7 +613,7 @@ impl Gen<'_> {
             }
             index
         });
-        desc::make(desc::CONST, index)
+        desc::constant(index)
     }
 
     fn local_desc(&mut self, at: Local) -> u32 {
@@ -612,7 +621,7 @@ impl Gen<'_> {
         if at.slot <= MAX_LOCAL_SLOT && depth <= desc::MAX_LOCAL_DEPTH {
             return desc::local(at.slot, depth);
         }
-        desc::make(desc::WIDE_LOCAL, self.code.descs.extend(&[at.slot, depth]))
+        desc::wide_local(self.code.descs.extend(&[at.slot, depth]))
     }
 
     /// How to fill a slot, an argument or an item with the value of a node. This is `maybeThunk` of Nix.
@@ -627,7 +636,7 @@ impl Gen<'_> {
         let node = self.tree.node(n);
         if node.kind == NodeKind::Late {
             let known = self.only_name(node).and_then(|only| self.ready_name(only));
-            return Ok(known.unwrap_or_else(|| desc::make(desc::THUNK, self.late(node, name))));
+            return Ok(known.unwrap_or_else(|| desc::thunk(self.late(node, name))));
         }
         let known = match node.kind {
             NodeKind::Set => None,
@@ -638,7 +647,7 @@ impl Gen<'_> {
         if let Some(descriptor) = known {
             return Ok(descriptor);
         }
-        Ok(desc::make(desc::THUNK, self.thunk(n, name)?))
+        Ok(desc::thunk(self.thunk(n, name)?))
     }
 
     /// As `named_desc`, for a name of a `let`, a `rec` or a set pattern whose slots are not filled yet.
@@ -657,7 +666,7 @@ impl Gen<'_> {
             self.emit(op::ALIAS, at.slot);
             self.words.extend_from_slice(&[name, other]);
             self.emit(op::RET, 0);
-            return Ok(desc::make(desc::THUNK, self.finish(start)));
+            return Ok(desc::thunk(self.finish(start)));
         }
         self.named_desc(n, function_name)
     }
@@ -793,18 +802,30 @@ impl Gen<'_> {
         Ok((Body { arity: 1, form, ..Body::THUNK }, lambda.body))
     }
 
-    /// Whether the first operation of a body surely keeps its frame. Such a frame starts in the heap, so nobody copies it.
+    /// Whether a body surely keeps its frame before the first jump. Such a frame starts in the heap, so nobody copies it.
     fn captures_frame(&self, start: usize) -> bool {
-        let keeps = |&descriptor: &u32| matches!(descriptor & 7, desc::THUNK | desc::FUNCTION);
-        let (op, a) = (self.words[start] & 0xFF, (self.words[start] >> 8) as usize);
-        match op {
-            op::SETS => self.words[start + 2..][..a].iter().any(keeps),
-            op::LIST => self.words[start + 1..][..a].iter().any(keeps),
-            op::SET => {
-                let lit = self.code.lits.get(a as u32);
-                self.code.descs.all()[lit.desc as usize..][..lit.n as usize].iter().any(keeps)
+        let keeps = |&descriptor: &u32| matches!(desc::read(descriptor), Desc::Thunk(_) | Desc::Function(_));
+        let mut at = start;
+        loop {
+            let (word, a) = (self.words[at], (self.words[at] >> 8) as usize);
+            let operation = &OPERATIONS[(word & 0xFF) as usize];
+            let list = at + 1 + operation.operands.len();
+            let next = if operation.list { list + a } else { list };
+            let is_kept = match word & 0xFF {
+                op::ENTER | op::LSET => true,
+                op::MK | op::ADYN => keeps(&self.words[at + 1]),
+                op::SET => {
+                    let lit = self.code.lits.get(a as u32);
+                    self.code.descs.all()[lit.desc as usize..][..lit.n as usize].iter().any(keeps)
+                }
+                // The last argument can run at once, without a thunk.
+                op::CALL => self.words[list..next - 1].iter().any(keeps),
+                _ => operation.list && self.words[list..next].iter().any(keeps),
+            };
+            if is_kept || operation.arg == Arg::Jump || Code::ends_run(word) {
+                return is_kept;
             }
-            _ => false,
+            at = next;
         }
     }
 
@@ -837,9 +858,7 @@ impl Gen<'_> {
     fn set(&mut self, node: Node, tail: bool) -> Result<()> {
         let set = self.tree.sets[node.a as usize];
         if !set.recursive && !self.needs_slots(node.a) {
-            let literal = self.literal(node.a)?;
-            self.note_set(literal, node);
-            self.emit(op::SET, literal);
+            self.literal_set(node)?;
             self.dynamic_names(node.a)?;
         } else {
             self.framed(tail, node.at, |this| {
@@ -849,9 +868,7 @@ impl Gen<'_> {
                     this.note_set(literal, node);
                 } else {
                     this.fill_sources(node.a)?;
-                    let literal = this.literal(node.a)?;
-                    this.note_set(literal, node);
-                    this.emit(op::SET, literal);
+                    this.literal_set(node)?;
                 }
                 this.dynamic_names(node.a)?;
                 this.close_scope(mark);
@@ -861,6 +878,14 @@ impl Gen<'_> {
         if tail {
             self.emit(op::RET, 0);
         }
+        Ok(())
+    }
+
+    fn literal_set(&mut self, node: Node) -> Result<()> {
+        let literal = self.literal(node.a)?;
+        self.note_set(literal, node);
+        let is_large = self.code.lits.get(literal).n >= LARGE_LITERAL;
+        self.emit(if is_large { op::LSET } else { op::SET }, literal);
         Ok(())
     }
 
@@ -930,7 +955,7 @@ impl Gen<'_> {
         self.emit_named(op::SEL, name);
         self.emit(op::RET, 0);
         self.within_selection(selection, &[name], &[], at);
-        desc::make(desc::THUNK, self.finish(start))
+        desc::thunk(self.finish(start))
     }
 
     /// `ends` are the offsets of the operations that take the dynamic names.
@@ -1055,16 +1080,16 @@ impl Gen<'_> {
 
     fn note_binding(&mut self, descriptor: u32, name: Sym, at: u32) {
         if let Some(trail) = &mut self.trail
-            && descriptor & 7 == desc::THUNK
+            && let Desc::Thunk(body) = desc::read(descriptor)
         {
-            trail.binding(descriptor >> 3, name, at);
+            trail.binding(body, name, at);
         }
     }
 
     fn thunk_desc(&mut self, n: NodeId, name: Sym) -> Result<u32> {
         let node = self.tree.node(n);
         let body = if node.kind == NodeKind::Late { self.late(node, name) } else { self.thunk(n, name)? };
-        Ok(desc::make(desc::THUNK, body))
+        Ok(desc::thunk(body))
     }
 
     /// A late value has no node, so this looks at its first words. `{ a` can start a set pattern.
@@ -1196,7 +1221,7 @@ impl Gen<'_> {
         let body = self.function(node, name)?;
         self.at = node.at;
         self.emit(op::MK, 0);
-        self.operand(desc::make(desc::FUNCTION, body));
+        self.operand(desc::function(body));
         self.end(tail)
     }
 
@@ -1367,7 +1392,7 @@ impl Gen<'_> {
         self.emit(op::K, 0);
         self.operand(word);
         self.emit(op::RET, 0);
-        desc::make(desc::THUNK, self.finish(start))
+        desc::thunk(self.finish(start))
     }
 
     fn call(&mut self, node: Node) -> Result<()> {
@@ -1414,7 +1439,7 @@ impl Gen<'_> {
         let start = self.words.len();
         self.variable(Node { kind: NodeKind::Var, at, a: name, b: 0 })?;
         self.emit(op::RET, 0);
-        Ok(desc::make(desc::THUNK, self.finish(start)))
+        Ok(desc::thunk(self.finish(start)))
     }
 
     /// The right side comes first, as in `ExprOpUpdate::evalForUpdate` of N/eval.cc. An error about a side that is no set has
@@ -1897,12 +1922,20 @@ mod tests {
         }
     }
 
+    /// A literal that makes its cells late.
+    fn large() -> String {
+        let names: String = (0..2000).map(|i| format!("n{i} = x + {i}; ")).collect();
+        let parts = "s.n7 (s // { n7 = 0; }).n7 (s ? n1999) (length (attrValues s)) (length (attrNames s))";
+        format!("with builtins; let f = x: {{ {names}}}; s = f 1; in [ {parts} (mapAttrs (n: v: v) s).n8 ]")
+    }
+
     #[test]
     fn each_operation_runs() {
         for (expression, expected) in CASES {
             assert_eq!(eval(expression), expected, "{expression}");
         }
         assert_eq!(eval(&deep()), "7");
+        assert_eq!(eval(&large()), "[ 8 0 true 2000 2000 9 ]");
     }
 
     #[test]
@@ -1911,7 +1944,7 @@ mod tests {
         // The code of a late value replaces its `LATE`, so nobody may need `b`.
         let list = "1 ".repeat(100);
         let long = format!("{{ a = [ {list} ]; b = [ {list} ]; }}.a");
-        for text in CASES.map(|case| case.0.to_string()).into_iter().chain([deep(), long]) {
+        for text in CASES.map(|case| case.0.to_string()).into_iter().chain([deep(), large(), long]) {
             let value = vm.eval_text(text.as_bytes(), b"/");
             assert!(vm.deep(value).is_ok(), "{text}");
         }

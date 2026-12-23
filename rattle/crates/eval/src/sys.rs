@@ -1,6 +1,7 @@
 //! A thin layer over the crate `native` and the file system.
 
 use std::io::{Error, ErrorKind, Read, Result};
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,6 +12,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use native::files::{AFTER, HERE};
 
 use crate::word::BASE;
+
+/// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. The data of the program ends
+/// at about `0x1070_0000`, because the allocator of Rattle has a table of 256 MB there.
+const TABLES: usize = 0x1800_0000;
+/// The distance between two of them, and how large each one can be.
+const TABLE_STEP: usize = 1 << 28;
+const TABLE_BYTES: [usize; 5] = [1 << 28, 1 << 28, 1 << 28, 1 << 28, 1 << 26];
+const _: () = assert!(TABLES + 4 * TABLE_STEP + TABLE_BYTES[4] <= BASE);
+
+/// The address and the room of each table.
+fn table_areas() -> impl Iterator<Item = (usize, usize)> {
+    (0..TABLE_BYTES.len()).map(|number| (TABLES + number * TABLE_STEP, room_for(TABLE_BYTES[number])))
+}
 
 /// The operand stack, the code, the objects, then the thunks. All of the first two parts has addresses of 32 bits.
 pub const STACK_BYTES: usize = 64 << 20;
@@ -139,7 +153,7 @@ impl Drop for Region {
             (CODE_START, CODE_BYTES + self.areas.objects),
             (BASE + THUNK_START, self.areas.thunks),
         ];
-        for (at, bytes) in parts {
+        for (at, bytes) in parts.into_iter().chain(table_areas()) {
             unsafe { memory::discard(at, bytes) }.expect("madvise");
         }
         IN_USE.store(false, Ordering::Release);
@@ -148,6 +162,9 @@ impl Drop for Region {
 
 fn reserve_areas() -> Result<Areas> {
     let control = memory::reserve(0, CONTROL_BYTES, false)?.addr();
+    for (at, bytes) in table_areas() {
+        memory::reserve(at, bytes, false)?;
+    }
     memory::reserve(BASE, STACK_BYTES, false)?;
     let (_, objects) = OBJECTS.reserve(CODE_START, CODE_BYTES)?;
     let (_, thunks) = THUNKS.reserve(BASE + THUNK_START, 0)?;
@@ -187,14 +204,14 @@ mod memory {
 /// Miri has no `mmap`. Its first addresses are low, so one large allocation has the fixed address of the heap inside.
 #[cfg(miri)]
 mod memory {
-    use super::{BASE, THUNK_START, THUNKS};
+    use super::{BASE, TABLES, THUNK_START, THUNKS};
     use std::alloc::{Layout, alloc};
     use std::io::Result;
     use std::sync::Once;
 
     pub fn reserve(at: usize, bytes: usize, _huge_pages: bool) -> Result<*mut u8> {
         static HEAP: Once = Once::new();
-        HEAP.call_once(|| assert!(allocate(BASE + THUNK_START + THUNKS.bytes) <= BASE));
+        HEAP.call_once(|| assert!(allocate(BASE + THUNK_START + THUNKS.bytes) <= TABLES));
         Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
     }
 
@@ -254,6 +271,92 @@ pub struct Texts {
     end: usize,
 }
 
+/// As `Table` of `table.rs`, but at a fixed address, so the run loop needs no load for it. `Region` keeps the memory.
+pub struct FixedTable<T, const NUMBER: usize> {
+    len: u32,
+    room: u32,
+    what: &'static str,
+    entry: PhantomData<T>,
+}
+
+impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
+    pub fn new(what: &'static str) -> FixedTable<T, NUMBER> {
+        let room = room_for(TABLE_BYTES[NUMBER]) / size_of::<T>();
+        FixedTable { len: 0, room: room as u32, what, entry: PhantomData }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.len as usize * size_of::<T>()
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn start(&self) -> *const T {
+        pointer(TABLES + NUMBER * TABLE_STEP) as *const T
+    }
+
+    #[inline(always)]
+    pub fn get(&self, at: u32) -> T {
+        self.all()[at as usize]
+    }
+
+    pub fn set(&mut self, at: u32, entry: T) {
+        self.all_mut()[at as usize] = entry;
+    }
+
+    #[inline(always)]
+    pub fn all(&self) -> &[T] {
+        // SAFETY: `extend` wrote the first `len` entries.
+        unsafe { std::slice::from_raw_parts(self.start(), self.len as usize) }
+    }
+
+    fn all_mut(&mut self) -> &mut [T] {
+        // SAFETY: as in `all`.
+        unsafe { std::slice::from_raw_parts_mut(self.start() as *mut T, self.len as usize) }
+    }
+
+    /// Returns the index of the entry.
+    #[inline]
+    pub fn push(&mut self, entry: T) -> u32 {
+        self.extend(&[entry])
+    }
+
+    /// Returns the index of the first entry.
+    pub fn extend(&mut self, entries: &[T]) -> u32 {
+        let first = self.len;
+        if entries.len() > (self.room - first) as usize {
+            exit_full(self.what);
+        }
+        // SAFETY: there is room, and nobody has a reference to it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(entries.as_ptr(), self.start().cast_mut().add(first as usize), entries.len())
+        };
+        self.len += entries.len() as u32;
+        first
+    }
+
+    /// Drops the entries from `len` on.
+    pub fn truncate(&mut self, len: u32) {
+        self.len = self.len.min(len);
+    }
+}
+
+/// A large file whose text is mapped.
+#[derive(Clone, Copy)]
+pub struct FileMap(&'static [u8]);
+
+impl FileMap {
+    /// Gives the memory back. A later read gets the bytes from the file again.
+    pub fn let_go(self) {
+        // SAFETY: only `Texts::map_of` makes this, of a map that nobody writes.
+        unsafe { memory::discard(self.0.as_ptr().addr(), self.0.len()) }.expect("madvise");
+    }
+}
+
 /// Files up to this size are read, because a map of a small file costs more than its copy.
 const LARGE_FILE: usize = 128 << 10;
 /// The places in a source have 32 bits, and Nix cannot read such a source, too.
@@ -307,9 +410,10 @@ impl Texts {
         }
     }
 
-    /// Whether `read` mapped the file of this text.
-    pub fn is_mapped(&self, text: &[u8]) -> bool {
-        text.len() > LARGE_FILE && !(self.start..self.next).contains(&text.as_ptr().addr())
+    /// The map of a text from `read`, if the file is mapped.
+    pub fn map_of(&self, text: &'static [u8]) -> Option<FileMap> {
+        let is_mapped = text.len() > LARGE_FILE && !(self.start..self.next).contains(&text.as_ptr().addr());
+        is_mapped.then_some(FileMap(text))
     }
 
     pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
@@ -318,12 +422,6 @@ impl Texts {
         self.advance(text.len());
         room
     }
-}
-
-/// Takes the pages of a mapped file from this process. The next access gets them again from the file cache of the system.
-pub fn drop_pages(mapped: &'static [u8]) {
-    let first = mapped.as_ptr().addr();
-    let _ = unsafe { memory::discard(first, mapped.len()) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -430,4 +528,22 @@ pub fn current_dir() -> Result<Vec<u8>> {
 /// Seconds since 1970.
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_file_can_give_its_memory_back() {
+        let path = std::env::current_exe().unwrap().into_os_string().into_vec();
+        let expected = read_file(&path).unwrap();
+        let mut texts = Texts::new().unwrap();
+        let (text, _) = texts.read(&path, true).unwrap();
+        assert!(text == expected);
+        texts.map_of(text).expect("a map").let_go();
+        assert!(text == expected);
+        let small = texts.keep(b"small");
+        assert!(texts.map_of(small).is_none());
+    }
 }

@@ -1,13 +1,13 @@
 //! Sets. A set has one of three forms:
 //!
 //! - `Set`: a shape and its slots.
-//! - `Mapped`: the result of `mapAttrs`. A slot is `HOLE` until somebody reads it.
+//! - `Mapped`: the result of `mapAttrs`, or a large literal. A slot is `HOLE` until somebody reads it.
 //! - `Overlay`: `a // b` of large sets. It has the two sides as layers. Its names and its slots are only made if somebody
 //!   needs all of them.
 //!
 //! All functions take a value word that is a set, if they do not say something else.
 
-use crate::heap::{SLOTS, at, header, kind_at, word_of, write_pair};
+use crate::heap::{SLOTS, at, copy_words, header, kind_at, word_of, write_pair};
 use crate::shape::{PlanId, Run};
 use crate::table::pair;
 use crate::vm::Vm;
@@ -42,13 +42,17 @@ struct Found {
 pub struct SetState {
     /// The last searches in overlays.
     found: Vec<Found>,
+    /// Empty lists with room.
+    names: Vec<Sym>,
+    runs: Vec<Run>,
 }
 
 const FOUND: usize = 4096;
 
 impl SetState {
     pub fn new() -> SetState {
-        SetState { found: vec![Found { overlay: 0, name: 0, leaf: ERR, slot: 0 }; FOUND] }
+        let nothing = Found { overlay: 0, name: 0, leaf: ERR, slot: 0 };
+        SetState { found: vec![nothing; FOUND], names: Vec::new(), runs: Vec::new() }
     }
 }
 
@@ -62,7 +66,7 @@ impl Vm {
     #[inline(always)]
     pub fn is_set(&self, w: Word) -> bool {
         const SETS: u32 = 1 << Kind::Set as u32 | 1 << Kind::Mapped as u32 | 1 << Kind::Overlay as u32;
-        if is_obj(w) { SETS >> unsafe { kind_at(self.heap.object(w)) } & 1 != 0 } else { w == EMPTY_SET }
+        if is_obj(w) { SETS.wrapping_shr(unsafe { kind_at(self.heap.object(w)) }) & 1 != 0 } else { w == EMPTY_SET }
     }
 
     pub fn origin_of(&self, s: Word) -> OriginId {
@@ -185,14 +189,36 @@ impl Vm {
                 let flat = self.flatten(s);
                 return self.all_slots(flat);
             }
-            for i in 0..self.shapes.size(*at(s).add(1)) {
-                self.read_slot(s, i);
+            let slots = at(s).add(SLOTS);
+            let shape = self.shapes.shape(self.shape_word(s));
+            let (names, n) = (shape.names, shape.n as usize);
+            let (f, source) = (*slots.add(n), *slots.add(n + 1));
+            if self.heap.is_kind(f, Kind::Frame) {
+                for i in 0..n {
+                    if *slots.add(i) == HOLE {
+                        *slots.add(i) = self.literal_cell(source, f, i);
+                    }
+                }
+                return slots;
             }
-            at(s).add(SLOTS)
+            let values = self.all_slots(source);
+            for i in 0..n {
+                if *slots.add(i) == HOLE {
+                    *slots.add(i) = self.heap.app(f, &[sym_word(*names.add(i)), *values.add(i)]);
+                }
+            }
+            slots
         }
     }
 
-    /// Makes the cell `f name value` of a mapped set.
+    /// The cell of a large literal at a slot.
+    #[inline(always)]
+    unsafe fn literal_cell(&mut self, literal: LitId, frame: Word, i: usize) -> Word {
+        let first = self.code.lits.get(literal).desc;
+        unsafe { self.build(self.code.descs.get(first + i as u32), at(frame)).0 }
+    }
+
+    /// Makes a cell of a set of the kind `Mapped`: `f name value`, or what the literal has there.
     #[inline(never)]
     unsafe fn fill_hole(&mut self, s: Word, i: u32) -> Word {
         unsafe {
@@ -200,9 +226,13 @@ impl Vm {
             let shape = *object.add(1);
             let after = object.add(SLOTS + self.shapes.size(shape) as usize);
             let (f, source) = (*after, *after.add(1));
-            let name = self.shapes.names(shape)[i as usize];
-            let value = self.slot(source, i);
-            let cell = self.heap.app(f, &[sym_word(name), value]);
+            let cell = if self.heap.is_kind(f, Kind::Frame) {
+                self.literal_cell(source, f, i as usize)
+            } else {
+                let name = self.shapes.names(shape)[i as usize];
+                let value = self.slot(source, i);
+                self.heap.app(f, &[sym_word(name), value])
+            };
             *object.add(SLOTS + i as usize) = cell;
             cell
         }
@@ -237,8 +267,9 @@ impl Vm {
 
     /// `sorted` is in the order of symbol numbers, without double names.
     pub fn set_from(&mut self, sorted: &[(Sym, Word)], o: OriginId) -> Word {
-        let names: Vec<Sym> = sorted.iter().map(|entry| entry.0).collect();
-        let shape = self.shapes.intern(&names);
+        self.sets.names.clear();
+        self.sets.names.extend(sorted.iter().map(|entry| entry.0));
+        let shape = self.shapes.intern(&self.sets.names);
         self.new_set(shape, o, |slots| {
             for (slot, entry) in slots.iter_mut().zip(sorted) {
                 *slot = entry.1;
@@ -308,21 +339,74 @@ impl Vm {
         }
     }
 
+    /// `removeAttrs s list`, if `without` had this shape and this list before.
+    #[inline]
+    pub fn without_again(&mut self, s: Word, list: Word) -> Option<Word> {
+        let from = self.shape_of(s);
+        let plan = self.shapes.known_removal(from, list)?;
+        let shape = self.shapes.plan(plan).0;
+        Some(self.part(s, shape, |vm| vm.shapes.plan(plan).1))
+    }
+
+    /// The set without the names at some slots, which are in ascending order. They are those of a list.
+    pub fn without(&mut self, s: Word, list: Word, removed: &[u32]) -> Word {
+        let from = self.shape_of(s);
+        let size = self.shapes.size(from);
+        if size > Run::MAX_NAMES || (size - removed.len() as u32) * 4 < size {
+            let mut next = removed.iter().copied().peekable();
+            let kept: Vec<u32> = (0..size).filter(|&slot| next.next_if_eq(&slot).is_none()).collect();
+            return self.selected(s, &kept, self.origin_of(s));
+        }
+        let (mut names, mut runs) = (std::mem::take(&mut self.sets.names), std::mem::take(&mut self.sets.runs));
+        let shape = self.shapes.without(from, removed, &mut names, &mut runs);
+        self.shapes.keep_removal(from, list, shape, &runs);
+        let made = self.part(s, shape, |_| &runs);
+        (self.sets.names, self.sets.runs) = (names, runs);
+        made
+    }
+
+    /// The set with the slots of `s` in some runs, which have the names of `shape`.
+    #[inline(always)]
+    fn part<'r>(&'r mut self, s: Word, shape: ShapeId, runs: impl FnOnce(&'r Vm) -> &'r [Run]) -> Word {
+        let size = self.shapes.size(shape) as usize;
+        if size == 0 {
+            return EMPTY_SET;
+        }
+        unsafe {
+            let from = self.all_slots(s);
+            let object = self.alloc_set(shape, size, self.origin_of(s));
+            copy_runs(runs(self), from, from, object.add(SLOTS));
+            word_of(object)
+        }
+    }
+
     /// `mapAttrs f s`. It forces nothing.
     pub fn mapped(&mut self, f: Word, s: Word) -> Word {
         if s == EMPTY_SET {
             return s;
         }
         let shape = self.shape_of(s);
+        self.with_holes(shape, 0, f, s)
+    }
+
+    /// The set of a large literal. `frame` is in the heap.
+    #[inline(never)]
+    pub(crate) fn large_literal(&mut self, literal: LitId, frame: Word) -> Word {
+        let lit = self.code.lits.get(literal);
+        self.with_holes(lit.shape, lit.origin, frame, literal)
+    }
+
+    #[inline(always)]
+    fn with_holes(&mut self, shape: ShapeId, origin: OriginId, f: Word, source: Word) -> Word {
         let n = self.shapes.size(shape) as usize;
         let object = self.heap.alloc(SLOTS + n + 2);
         unsafe {
-            write_pair(object, header(Kind::Mapped, 0), shape);
+            write_pair(object, header(Kind::Mapped, origin), shape);
             for i in 0..n {
                 *object.add(SLOTS + i) = HOLE;
             }
             *object.add(SLOTS + n) = f;
-            *object.add(SLOTS + n + 1) = s;
+            *object.add(SLOTS + n + 1) = source;
         }
         word_of(object)
     }
@@ -554,24 +638,14 @@ impl Vm {
     }
 }
 
-/// Copies whole lanes of 8 words. What is too much gets its value from the next run, or lies after the end of the new object,
-/// where nothing is yet.
+/// What `copy_words` writes too much gets its value from the next run, or lies after the end of the new object.
 #[inline(always)]
 unsafe fn copy_runs(runs: &[Run], left: *const Word, right: *const Word, mut to: *mut Word) {
-    type Lane = std::mem::MaybeUninit<[Word; 8]>;
     unsafe {
         for &run in runs {
             let from = if run.is_right() { right } else { left }.add(run.first());
-            let count = run.count();
-            let mut done = 0;
-            loop {
-                (to.add(done) as *mut Lane).write_unaligned((from.add(done) as *const Lane).read_unaligned());
-                done += 8;
-                if done >= count {
-                    break;
-                }
-            }
-            to = to.add(count);
+            copy_words(from, to, run.count());
+            to = to.add(run.count());
         }
     }
 }

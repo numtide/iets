@@ -6,6 +6,7 @@ use crate::code::{op, part};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
+use crate::lanes::append;
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::run::MAX_NATIVE_DEPTH;
@@ -150,10 +151,11 @@ impl Vm {
     /// `force` for a function that returns a `Result`.
     #[inline(always)]
     pub fn forced(&mut self, cell: Word) -> Result<Word, Failed> {
-        match self.force(cell) {
-            ERR => Err(Failed),
-            value => Ok(value),
-        }
+        let value = match self.heap.done(cell) {
+            Some(value) => value,
+            None => self.force(cell),
+        };
+        if value == ERR { Err(Failed) } else { Ok(value) }
     }
 
     /// `call` for a function that returns a `Result`.
@@ -315,7 +317,7 @@ impl Vm {
             }
             pc = self.compile_at_first_use(number);
         }
-        let is_literal = pc != 0 && matches!(self.code.word(pc) & 0xFF, op::SET | op::LIST) && {
+        let is_literal = pc != 0 && matches!(self.code.word(pc) & 0xFF, op::SET | op::LSET | op::LIST) && {
             let size = 1 + self.code.decode(pc).2.len() as u32;
             self.code.word(pc + 4 * size) == op::RET
         };
@@ -730,7 +732,7 @@ impl Vm {
         c: &mut Union,
     ) -> Result<(), Failed> {
         if let Some((text, context)) = self.heap.done(v).and_then(|v| self.heap.str(&self.syms, v)) {
-            out.extend_from_slice(text);
+            append(text, out);
             c.add(context);
             return Ok(());
         }
@@ -745,12 +747,12 @@ impl Vm {
     pub(crate) fn path_text(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         let path = self.heap.as_path(v).expect("a path");
         if !copy {
-            out.extend_from_slice(plain_path(path));
+            append(plain_path(path), out);
             return Ok(());
         }
         let path = path.to_vec();
         let (copy, context) = self.copy_to_store(&path)?;
-        out.extend_from_slice(self.syms.text(copy));
+        append(self.syms.text(copy), out);
         c.add(context);
         Ok(())
     }
@@ -765,7 +767,7 @@ impl Vm {
         c: &mut Union,
     ) -> Result<(), Failed> {
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
-            out.extend_from_slice(text);
+            append(text, out);
             c.add(context);
             return Ok(());
         }

@@ -15,7 +15,7 @@ use crate::pos::Pos;
 use crate::print::write_path;
 use crate::spath::{self, Method};
 use crate::sym;
-use crate::sys::{self, FileKind, Texts};
+use crate::sys::{self, FileKind, FileMap, Texts};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -86,13 +86,13 @@ impl Files {
         self.file(f).text
     }
 
-    pub fn len(&self) -> usize {
-        self.files.len()
+    /// See `FileMap::let_go`.
+    pub(crate) fn map_of(&self, f: FileId) -> Option<FileMap> {
+        self.texts.map_of(self.text(f))
     }
 
-    /// Whether the text is a file that is mapped to memory.
-    pub fn is_mapped(&self, f: FileId) -> bool {
-        self.texts.is_mapped(self.text(f))
+    pub fn len(&self) -> usize {
+        self.files.len()
     }
 
     pub(crate) fn keep_text(&mut self, text: &[u8]) -> &'static [u8] {

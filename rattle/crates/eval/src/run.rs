@@ -11,7 +11,7 @@
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::{Class, Step, TOO_MANY_CALLS};
-use crate::heap::{Heap, SLOTS, at, header, read_pair, state, word_of, write_pair};
+use crate::heap::{Heap, SLOTS, at, copy_words, header, read_pair, state, word_of, write_pair};
 use crate::sys::{CODE_START, pointer};
 use crate::vm::Vm;
 use crate::word::*;
@@ -144,7 +144,7 @@ impl Vm {
     /// Argument `i` of a builtin.
     #[inline(always)]
     pub fn arg(&self, a: Args, i: u32) -> Word {
-        let place = at(0).wrapping_add((a.0 + i) as usize);
+        let place = at(0).wrapping_add(a.0.wrapping_add(i) as usize);
         debug_assert!(place < self.machine.sp);
         unsafe { *place }
     }
@@ -167,7 +167,7 @@ impl Vm {
 
     #[inline(always)]
     fn leave(&mut self, result: Word, sp: *mut u32, cs: *mut Record) -> Word {
-        self.machine.native_depth -= 1;
+        self.machine.native_depth = self.machine.native_depth.wrapping_sub(1);
         self.machine.sp = sp;
         self.machine.cs = cs;
         result
@@ -183,6 +183,19 @@ impl Vm {
         if header as u8 == Kind::Pap as u8 { Some(header >> 8) } else { None }
     }
 
+    /// The body and the frame of a function. For any other word, a body without a parameter.
+    #[inline(always)]
+    unsafe fn function(&self, w: Word) -> (Body, Word) {
+        if !is_obj(w) {
+            return (Body::THUNK, 0);
+        }
+        let (header, frame) = unsafe { read_pair(at(w)) };
+        if header as u8 != Kind::Lambda as u8 {
+            return (Body::THUNK, 0);
+        }
+        (unsafe { self.body_at(header >> 8) }, frame)
+    }
+
     /// Room for the frame of a body, and the new `sp`.
     #[inline(always)]
     pub(crate) unsafe fn new_frame(&mut self, header: u32, in_heap: bool, sp: *mut u32) -> (*mut u32, *mut u32) {
@@ -191,7 +204,7 @@ impl Vm {
         if in_heap {
             return (self.heap.alloc(words), sp);
         }
-        let frame = sp.map_addr(|address| (address + 7) & !7);
+        let frame = sp.map_addr(|address| address.wrapping_add(7) & !7);
         (frame, unsafe { frame.add(words) })
     }
 
@@ -202,7 +215,7 @@ impl Vm {
         unsafe {
             let words = SLOTS + (*frame >> 8) as usize;
             let copy = self.heap.alloc(words);
-            std::ptr::copy_nonoverlapping(frame, copy, words);
+            copy_words(frame, copy, words);
             copy
         }
     }
@@ -211,23 +224,22 @@ impl Vm {
     #[inline(always)]
     pub(crate) unsafe fn build(&mut self, descriptor: u32, frame: *mut u32) -> (Word, *mut u32) {
         unsafe {
-            let payload = descriptor >> 3;
-            match descriptor & 7 {
-                desc::LOCAL => {
-                    let holder = outer_frame(frame, payload >> 16);
-                    (*holder.add(SLOTS + (payload & 0xFFFF) as usize), frame)
-                }
-                desc::CONST => (*self.code.consts.start().add(payload as usize), frame),
-                desc::THUNK => {
-                    let frame = self.in_heap(frame);
-                    (self.heap.thunk(payload, word_of(frame)), frame)
-                }
-                desc::FUNCTION => {
-                    let frame = self.in_heap(frame);
-                    (self.heap.new_lambda(payload, word_of(frame)), frame)
-                }
-                _ => (self.wide_local(descriptor, frame), frame),
+            if desc::is_thunk(descriptor) {
+                let frame = self.in_heap(frame);
+                return (self.heap.new_thunk(descriptor, word_of(frame)), frame);
             }
+            if descriptor & 3 == desc::LOCAL {
+                let holder = outer_frame(frame, (descriptor & 0xFFFF) >> 2);
+                return (*holder.add(SLOTS + (descriptor >> 16) as usize), frame);
+            }
+            if descriptor & 3 == desc::CONST {
+                return (*self.code.consts.start().add((descriptor >> 2) as usize), frame);
+            }
+            if descriptor as u8 == desc::FUNCTION as u8 {
+                let frame = self.in_heap(frame);
+                return (self.heap.new_lambda(descriptor, word_of(frame)), frame);
+            }
+            (self.wide_local(descriptor, frame), frame)
         }
     }
 
@@ -258,37 +270,12 @@ impl Vm {
             }
             macro_rules! push_record {
                 ($kind:expr, $pc:expr, $fp:expr, $sp:expr) => {
-                    *cs = Record { kind: $kind, pc: $pc, fp: $fp, sp: $sp.addr() as u32 };
+                    (*cs).kind = $kind;
+                    (*cs).pc = $pc;
+                    (*cs).fp = $fp;
+                    (*cs).sp = $sp.addr() as u32;
                     cs = cs.add(1);
                 };
-            }
-            // Pushes the record of a call. `sp` is without its arguments.
-            macro_rules! push_return {
-                ($then:expr, $sp:expr) => {
-                    push_record!(record::RETURN, ($then).addr() as u32, word_of(fp), $sp);
-                    if cs >= self.machine.limit && !self.check_depth(cs) {
-                        leave_to!(Next::Fail);
-                    }
-                };
-            }
-            // An operator that Nix counts as a call.
-            macro_rules! check_operator {
-                () => {
-                    if cs >= self.machine.limit && !self.check_operator(cs, pc.addr() as u32) {
-                        leave_to!(Next::Fail);
-                    }
-                };
-            }
-            macro_rules! leave_to {
-                ($next:expr) => {
-                    leave_to!($next, 0)
-                };
-                // `count` always gets a value here, so that the loop does not keep it.
-                ($next:expr, $count:expr) => {{
-                    next = $next;
-                    count = $count;
-                    break;
-                }};
             }
             macro_rules! build {
                 ($descriptor:expr) => {{
@@ -297,61 +284,26 @@ impl Vm {
                     word
                 }};
             }
-            // Continues with the code of a thunk whose state is `CODE`.
-            macro_rules! run_thunk {
-                ($thunk:expr, $state:expr, $frame:expr, $then:expr) => {{
-                    push_record!(acc, ($then).addr() as u32, word_of(fp), sp);
-                    *$thunk = $state ^ (state::CODE ^ state::BUSY);
-                    fp = at($frame);
-                    pc = code::at(self.body_at($state >> 2).pc);
-                    continue;
-                }};
-            }
-            // `acc = force(acc)`, then continues at `then`.
-            macro_rules! force {
-                ($then:expr) => {
-                    if is_thunk(acc) {
-                        let thunk = at(acc);
-                        let (state, second) = read_pair(thunk);
-                        if state & 3 == state::DONE {
-                            acc = second;
-                        } else if state & 3 == state::CODE {
-                            run_thunk!(thunk, state, second, $then);
-                        } else {
-                            pc = $then;
-                            leave_to!(Next::Force);
-                        }
-                    }
-                };
-            }
-            // `acc = force(*place)`. The place gets the value, if Nix cannot see the difference.
-            macro_rules! force_place {
-                ($place:expr, $then:expr) => {
-                    acc = *$place;
-                    if is_thunk(acc) {
-                        let thunk = at(acc);
-                        let (state, second) = read_pair(thunk);
-                        if state == state::DONE {
-                            acc = second;
-                            *$place = second;
-                        } else if state & 3 == state::DONE {
-                            acc = second;
-                        } else if state & 3 == state::CODE {
-                            run_thunk!(thunk, state, second, $then);
-                        } else {
-                            pc = $then;
-                            leave_to!(Next::Force);
-                        }
-                    }
-                };
-            }
-            // The object in `acc`, if it is a set with the shape of the cache.
-            macro_rules! cached_set {
-                ($cache:expr) => {{
+            // The set in `acc`, and the slot of a name or `NONE`, if a cache has it.
+            macro_rules! known_slot {
+                ($name:expr, $cache:expr) => {{
                     if is_obj(acc) {
                         let object = at(acc);
                         let (header, shape) = read_pair(object);
-                        if header as u8 == Kind::Set as u8 && shape == $cache as u32 { Some(object) } else { None }
+                        let last = self.cache_at($cache);
+                        if header as u8 != Kind::Set as u8 {
+                            None
+                        } else if shape == last as u32 {
+                            Some((object, (last >> 32) as u32))
+                        } else {
+                            let slot = self.shapes.recent(shape, $name);
+                            if let Some(slot) = slot {
+                                *(self.code.caches.start().add($cache as usize) as *mut u64) = code::cache(shape, slot);
+                                Some((object, slot))
+                            } else {
+                                None
+                            }
+                        }
                     } else {
                         None
                     }
@@ -368,29 +320,23 @@ impl Vm {
                     *sp
                 }};
             }
-            // Starts a function with a set pattern. `cell` is the cell of the argument or `HOLE`.
-            macro_rules! bind_pattern {
-                ($function:expr, $cell:expr, $argument:expr) => {
-                    let frame = self.bind_pattern($function, $cell, $argument, sp);
-                    if frame.is_null() {
-                        pc = code::at(Code::RETURN);
-                        leave_to!(Next::Fail);
+
+            // Starts a function without a pattern that takes exactly `count` arguments. Else, the result is false.
+            macro_rules! enter {
+                ($function:expr, $arguments:expr) => {{
+                    let (body, frame) = self.function($function);
+                    let fits = body.arity as u32 == count && body.form == NONE;
+                    if fits {
+                        let (new, new_sp) = self.new_frame(body.header, body.in_heap != 0, sp);
+                        write_pair(new, body.header, frame);
+                        copy_words($arguments, new.add(SLOTS), count as usize);
+                        sp = new_sp;
+                        fp = new;
+                        pc = code::at(body.pc);
+                        next = Next::Run;
                     }
-                    if frame.addr() < CODE_START {
-                        sp = frame.add(SLOTS + (*frame >> 8) as usize);
-                    }
-                    fp = frame;
-                    pc = code::at(self.body_at(*at($function) >> 8).pc);
-                };
-            }
-            // `acc` = the result of a function that returns `ERR` for a failure.
-            macro_rules! try_acc {
-                ($value:expr) => {
-                    acc = $value;
-                    if acc == ERR {
-                        leave_to!(Next::Fail);
-                    }
-                };
+                    fits
+                }};
             }
 
             (*cs).kind = record::NATIVE | (next as u32) << 8;
@@ -418,22 +364,24 @@ impl Vm {
                             } else {
                                 // Nix does not mark an application that runs, so one that needs itself starts again.
                                 *thunk = state & !3 | state::BUSY | state::BUSY_APPLY;
-                                pc = code::at(Code::RETURN);
                                 acc = second;
                                 count = (state & !state::BUSY_APPLY) >> 2;
-                                for i in 0..count as usize {
-                                    *sp.add(i) = *thunk.add(SLOTS + i);
-                                }
-                                sp = sp.add(count as usize);
-                                next = Next::Apply;
+                                let arguments = thunk.add(SLOTS);
                                 if cs >= self.machine.limit && !self.check_depth(cs) {
+                                    pc = code::at(Code::RETURN);
                                     next = Next::Fail;
+                                } else if !enter!(acc, arguments) {
+                                    pc = code::at(Code::RETURN);
+                                    std::ptr::copy_nonoverlapping(arguments, sp, count as usize);
+                                    sp = sp.add(count as usize);
+                                    next = Next::Apply;
                                 }
                             }
                         }
                     }
                 }
                 if next == Next::Apply
+                    && !enter!(acc, sp.sub(count as usize))
                     && let Some(mut function) = self.heap.done(acc)
                 {
                     if let Some(held) = self.held_count(function) {
@@ -452,7 +400,12 @@ impl Vm {
                             acc = self.heap.partial(function, std::slice::from_raw_parts(args, count as usize));
                         } else {
                             if count > arity {
-                                push_record!(record::MORE | (count - arity) << 8, 0, 0, args.add(arity as usize));
+                                push_record!(
+                                    record::MORE | count.wrapping_sub(arity) << 8,
+                                    0,
+                                    0,
+                                    args.add(arity as usize)
+                                );
                             }
                             if body.form != NONE {
                                 acc = *args;
@@ -481,502 +434,671 @@ impl Vm {
                         continue;
                     }
                 }
-                loop {
-                    let word = *pc;
-                    let a = word >> 8;
-                    match word & 0xFF {
-                        op::RET => {
-                            // Half of all returns come to another return.
-                            let mut top = cs;
-                            let unusual = loop {
-                                top = top.sub(1);
-                                let record = *top;
-                                if is_thunk(record.kind) {
-                                    let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
-                                    write_pair(at(record.kind), done, acc);
-                                } else if record.kind != record::RETURN {
-                                    break Some(record);
+                // A label is visible only for the macros inside of its loop.
+                'code: loop {
+                    macro_rules! leave_to {
+                        ($next:expr) => {
+                            leave_to!($next, 0)
+                        };
+                        // `count` always gets a value here, so that the loop does not keep it.
+                        ($next:expr, $count:expr) => {{
+                            next = $next;
+                            count = $count;
+                            break 'code;
+                        }};
+                    }
+                    // Pushes the record of a call. `sp` is without its arguments.
+                    macro_rules! push_return {
+                        ($then:expr, $sp:expr) => {
+                            push_record!(record::RETURN, ($then).addr() as u32, word_of(fp), $sp);
+                            if cs >= self.machine.limit && !self.check_depth(cs) {
+                                leave_to!(Next::Fail);
+                            }
+                        };
+                    }
+                    // An operator that Nix counts as a call.
+                    macro_rules! check_operator {
+                        () => {
+                            if cs >= self.machine.limit && !self.check_operator(cs, pc.addr() as u32) {
+                                leave_to!(Next::Fail);
+                            }
+                        };
+                    }
+                    // Continues with the code of a thunk whose state is `CODE`.
+                    macro_rules! run_thunk {
+                        ($thunk:expr, $state:expr, $frame:expr, $then:expr) => {{
+                            push_record!(acc, ($then).addr() as u32, word_of(fp), sp);
+                            *$thunk = $state ^ (state::CODE ^ state::BUSY);
+                            fp = at($frame);
+                            pc = code::at(self.body_at($state >> 2).pc);
+                            continue 'code;
+                        }};
+                    }
+                    // `acc = force(acc)`, then continues at `then`.
+                    macro_rules! force {
+                        ($then:expr) => {
+                            if is_thunk(acc) {
+                                let thunk = at(acc);
+                                let (state, second) = read_pair(thunk);
+                                if state & 3 == state::DONE {
+                                    acc = second;
+                                } else if state & 3 == state::CODE {
+                                    run_thunk!(thunk, state, second, $then);
+                                } else {
+                                    pc = $then;
+                                    leave_to!(Next::Force);
                                 }
-                                let then = code::at(record.pc);
-                                if *then != op::RET {
-                                    pc = then;
-                                    fp = at(record.fp);
-                                    sp = record.stack();
-                                    break None;
+                            }
+                        };
+                    }
+                    // `acc = force(*place)`. The place gets the value, if Nix cannot see the difference.
+                    macro_rules! force_place {
+                        ($place:expr, $then:expr) => {
+                            acc = *$place;
+                            if is_thunk(acc) {
+                                let thunk = at(acc);
+                                let (state, second) = read_pair(thunk);
+                                if state == state::DONE {
+                                    acc = second;
+                                    *$place = second;
+                                } else if state & 3 == state::DONE {
+                                    acc = second;
+                                } else if state & 3 == state::CODE {
+                                    run_thunk!(thunk, state, second, $then);
+                                } else {
+                                    pc = $then;
+                                    leave_to!(Next::Force);
                                 }
+                            }
+                        };
+                    }
+                    // `acc` = the result of a function that returns `ERR` for a failure.
+                    macro_rules! try_acc {
+                        ($value:expr) => {
+                            acc = $value;
+                            if acc == ERR {
+                                leave_to!(Next::Fail);
+                            }
+                        };
+                    }
+                    // Starts a function with a set pattern. `cell` is the cell of the argument or `HOLE`.
+                    macro_rules! bind_pattern {
+                        ($function:expr, $cell:expr, $argument:expr) => {
+                            let frame = self.bind_pattern($function, $cell, $argument, sp);
+                            if frame.is_null() {
+                                pc = code::at(Code::RETURN);
+                                leave_to!(Next::Fail);
+                            }
+                            if frame.addr() < CODE_START {
+                                sp = frame.add(SLOTS + (*frame >> 8) as usize);
+                            }
+                            fp = frame;
+                            pc = code::at(self.body_at(*at($function) >> 8).pc);
+                        };
+                    }
+                    crate::count!(
+                        *self.heap.counts.operations.entry(self.code.operations_at(pc.addr() as u32)).or_default()
+                    );
+                    'returns: {
+                        // For an operation that often is the last one of its body.
+                        macro_rules! return_or_continue {
+                            ($next:expr) => {
+                                if $next == code::operation(op::RET, 0) {
+                                    break 'returns;
+                                }
+                                continue 'code;
                             };
-                            cs = top;
-                            let Some(record) = unusual else { continue };
-                            let more = record.kind >> 8;
-                            match record.kind & 0xFF {
-                                record::NATIVE => {
-                                    return self.leave(acc, record.stack(), cs);
+                        }
+                        'calls: {
+                            match *(pc as *const u8) as u32 {
+                                op::RET => break 'returns,
+                                op::CALL => break 'calls,
+                                op::K => {
+                                    let next = *pc.add(2);
+                                    acc = *pc.add(1);
+                                    pc = pc.add(2);
+                                    force!(pc);
+                                    return_or_continue!(next);
                                 }
-                                record::BUILTIN => {
-                                    let builtin = BUILTINS.get_unchecked(more as usize);
-                                    pc = code::at(record.pc & !IN_BUILTIN);
-                                    fp = at(record.fp);
-                                    sp = record.stack();
-                                    let end = sp.add(builtin.arity as usize);
-                                    *end.sub(1) = acc;
-                                    self.machine.sp = end;
-                                    self.machine.cs = cs;
-                                    acc = (builtin.f)(self, args_at(sp));
-                                    if acc == ERR {
-                                        self.add_waiting(record.pc, record.fp, None);
-                                        pc = code::at(Code::RETURN);
-                                        leave_to!(Next::Fail);
+                                op::LOC => {
+                                    let a = *pc >> 8;
+                                    let place = fp.add(SLOTS + a as usize);
+                                    pc = pc.add(1);
+                                    force_place!(place, pc);
+                                }
+                                op::ALIAS => {
+                                    let place = fp.add(SLOTS + (*pc >> 8) as usize);
+                                    self.aliases.note((*cs.sub(1)).kind, *place, pc.addr() as u32);
+                                    pc = pc.add(3);
+                                    force_place!(place, pc);
+                                }
+                                op::LOCD => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let place = outer_frame(fp, word >> 24).add(SLOTS + (a & 0xFFFF) as usize);
+                                    pc = pc.add(1);
+                                    force_place!(place, pc);
+                                }
+                                op::WIDE => {
+                                    let place = outer_frame(fp, *pc.add(2)).add(SLOTS + *pc.add(1) as usize);
+                                    pc = pc.add(3);
+                                    force_place!(place, pc);
+                                }
+                                op::LSEL => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let place = outer_frame(fp, word >> 24).add(SLOTS + (a & 0xFFFF) as usize);
+                                    pc = pc.add(1);
+                                    force_place!(place, pc);
+                                    if let Some((object, slot)) = known_slot!(*pc.add(1), *pc.add(2))
+                                        && slot != NONE
+                                    {
+                                        pc = pc.add(3);
+                                        force_place!(object.add(SLOTS + slot as usize), pc);
                                     }
+                                }
+                                op::SEL => {
+                                    if let Some((object, slot)) = known_slot!(*pc.add(1), *pc.add(2))
+                                        && slot != NONE
+                                    {
+                                        pc = pc.add(3);
+                                        force_place!(object.add(SLOTS + slot as usize), pc);
+                                        continue 'code;
+                                    }
+                                    try_acc!(self.select(acc, *pc.add(1), *pc.add(2)));
+                                    pc = pc.add(3);
                                     force!(pc);
                                 }
-                                record::MORE => {
-                                    sp = record.stack().add(more as usize);
-                                    leave_to!(Next::Apply, more);
-                                }
-                                record::MARK => {
-                                    (*top).kind = self.remove_mark();
-                                    cs = top.add(1);
-                                }
-                                record::PATTERN => {
-                                    sp = record.stack();
-                                    bind_pattern!(record.pc, record.fp, acc);
-                                }
-                                kind => {
-                                    sp = record.stack();
-                                    if kind == record::TRY {
-                                        acc = self.try_result(true, record.pc);
-                                    }
-                                }
-                            }
-                        }
-                        op::K => {
-                            acc = *pc.add(1);
-                            pc = pc.add(2);
-                            force!(pc);
-                        }
-                        op::LOC => {
-                            let place = fp.add(SLOTS + a as usize);
-                            pc = pc.add(1);
-                            force_place!(place, pc);
-                        }
-                        op::ALIAS => {
-                            let place = fp.add(SLOTS + a as usize);
-                            self.aliases.note((*cs.sub(1)).kind, *place, pc.addr() as u32);
-                            pc = pc.add(3);
-                            force_place!(place, pc);
-                        }
-                        op::LOCD => {
-                            let place = outer_frame(fp, word >> 24).add(SLOTS + (a & 0xFFFF) as usize);
-                            pc = pc.add(1);
-                            force_place!(place, pc);
-                        }
-                        op::WIDE => {
-                            let place = outer_frame(fp, *pc.add(2)).add(SLOTS + *pc.add(1) as usize);
-                            pc = pc.add(3);
-                            force_place!(place, pc);
-                        }
-                        op::LSEL => {
-                            let place = outer_frame(fp, word >> 24).add(SLOTS + (a & 0xFFFF) as usize);
-                            pc = pc.add(1);
-                            force_place!(place, pc);
-                            let cache = self.cache_at(*pc.add(2));
-                            if let Some(object) = cached_set!(cache)
-                                && (cache >> 32) as u32 != NONE
-                            {
-                                pc = pc.add(3);
-                                force_place!(object.add(SLOTS + (cache >> 32) as usize), pc);
-                            }
-                        }
-                        op::SEL => {
-                            let cache = self.cache_at(*pc.add(2));
-                            if let Some(object) = cached_set!(cache) {
-                                pc = pc.add(3);
-                                force_place!(object.add(SLOTS + (cache >> 32) as usize), pc);
-                                continue;
-                            }
-                            try_acc!(self.select(acc, *pc.add(1), *pc.add(2)));
-                            pc = pc.add(3);
-                            force!(pc);
-                        }
-                        op::SELOR => {
-                            let cache = self.cache_at(*pc.add(2));
-                            if let Some(object) = cached_set!(cache) {
-                                if (cache >> 32) as u32 == NONE {
-                                    pc = pc.add(a as usize);
-                                    continue;
-                                }
-                                pc = pc.add(3);
-                                force_place!(object.add(SLOTS + (cache >> 32) as usize), pc);
-                                continue;
-                            }
-                            let found = self.find(acc, *pc.add(1), *pc.add(2));
-                            if found == ERR {
-                                pc = pc.add(a as usize);
-                                continue;
-                            }
-                            acc = found;
-                            pc = pc.add(3);
-                            force!(pc);
-                        }
-                        op::SELC => {
-                            try_acc!(self.select(acc, *pc.add(1), *pc.add(2)));
-                            pc = pc.add(3);
-                        }
-                        op::SELCOR => {
-                            let found = self.find(acc, *pc.add(1), *pc.add(2));
-                            if found == ERR {
-                                pc = pc.add(a as usize);
-                                continue;
-                            }
-                            acc = found;
-                            pc = pc.add(3);
-                        }
-                        op::SELD | op::SELDC => {
-                            let set = pop!();
-                            save!();
-                            try_acc!(self.select_dynamic(set, acc));
-                            pc = pc.add(1);
-                            if word & 0xFF == op::SELD {
-                                force!(pc);
-                            }
-                        }
-                        op::SELDOR | op::SELDCOR => {
-                            let set = pop!();
-                            save!();
-                            try_acc!(self.find_dynamic(set, acc));
-                            if acc == HOLE {
-                                pc = pc.add(a as usize);
-                                continue;
-                            }
-                            pc = pc.add(1);
-                            if word & 0xFF == op::SELDOR {
-                                force!(pc);
-                            }
-                        }
-                        op::JHAS | op::JNHAS => {
-                            let cache = self.cache_at(*pc.add(2));
-                            let has = if cached_set!(cache).is_some() {
-                                (cache >> 32) as u32 != NONE
-                            } else {
-                                self.find(acc, *pc.add(1), *pc.add(2)) != ERR
-                            };
-                            jump_if!(has == (word & 0xFF == op::JHAS), a, 3);
-                        }
-                        op::JHASD => {
-                            let set = pop!();
-                            save!();
-                            try_acc!(self.find_dynamic(set, acc));
-                            jump_if!(acc != HOLE, a, 1);
-                        }
-                        op::CHKS => {
-                            if !self.is_set(acc) {
-                                self.fail_type("a set", acc);
-                                leave_to!(Next::Fail);
-                            }
-                            pc = pc.add(1);
-                        }
-                        op::JMP => pc = pc.add(a as usize),
-                        op::JF | op::JT => {
-                            if acc != TRUE && acc != FALSE {
-                                self.fail_condition(acc);
-                                leave_to!(Next::Fail);
-                            }
-                            jump_if!((acc == TRUE) == (word & 0xFF == op::JT), a, 1);
-                        }
-                        op::JEQK | op::JNEK => {
-                            let constant = *pc.add(1);
-                            let equal = acc == constant || is_obj(acc) && self.equals_constant(acc, constant);
-                            jump_if!(equal == (word & 0xFF == op::JEQK), a, 2);
-                        }
-                        op::JEQ | op::JNE => {
-                            let left = pop!();
-                            save!();
-                            let Ok(equal) = self.value_eq(left, acc) else {
-                                self.error.set_step(Step::Operand);
-                                leave_to!(Next::Fail);
-                            };
-                            jump_if!(equal == (word & 0xFF == op::JEQ), a, 1);
-                        }
-                        op::JLT | op::JNLT => {
-                            let left = pop!();
-                            check_operator!();
-                            let less = if is_small_int(left) && is_small_int(acc) {
-                                ((left << 3) as i32) < ((acc << 3) as i32)
-                            } else {
-                                save!();
-                                let Ok(less) = self.less(left, acc) else { leave_to!(Next::Fail) };
-                                less
-                            };
-                            jump_if!(less == (word & 0xFF == op::JLT), a, 2);
-                        }
-                        op::PUSH => {
-                            *sp = acc;
-                            sp = sp.add(1);
-                            pc = pc.add(1);
-                        }
-                        op::PUSHK => {
-                            *sp = *pc.add(1);
-                            sp = sp.add(1);
-                            pc = pc.add(2);
-                        }
-                        op::PUSHS => {
-                            if !self.heap.is_string(acc) {
-                                save!();
-                                try_acc!(self.string_part(acc, a));
-                            }
-                            *sp = acc;
-                            sp = sp.add(1);
-                            pc = pc.add(1);
-                        }
-                        op::CALL => {
-                            let descs = pc.add(1);
-                            let then = descs.add(a as usize);
-                            if is_obj(acc) {
-                                let (head, frame) = read_pair(at(acc));
-                                let body = if head as u8 == Kind::Lambda as u8 {
-                                    self.body_at(head >> 8)
-                                } else {
-                                    Body::THUNK
-                                };
-                                if body.arity as u32 == a {
-                                    if body.form == NONE {
-                                        let old_sp = sp;
-                                        let (new, new_sp) = self.new_frame(body.header, body.in_heap != 0, sp);
-                                        let mut i = 0;
-                                        loop {
-                                            *new.add(SLOTS + i) = build!(*descs.add(i));
-                                            i += 1;
-                                            if i == a as usize {
-                                                break;
-                                            }
+                                op::SELOR => {
+                                    let a = *pc >> 8;
+                                    if let Some((object, slot)) = known_slot!(*pc.add(1), *pc.add(2)) {
+                                        if slot == NONE {
+                                            pc = pc.add(a as usize);
+                                            continue 'code;
                                         }
-                                        write_pair(new, body.header, frame);
-                                        push_return!(then, old_sp);
-                                        sp = new_sp;
-                                        fp = new;
-                                        pc = code::at(body.pc);
-                                        continue;
+                                        pc = pc.add(3);
+                                        force_place!(object.add(SLOTS + slot as usize), pc);
+                                        continue 'code;
                                     }
-                                    // The argument of a set pattern is forced first.
-                                    let function = acc;
-                                    let descriptor = *descs;
-                                    if descriptor & 7 == desc::THUNK {
-                                        push_return!(then, sp);
-                                        push_record!(record::PATTERN, function, HOLE, sp);
-                                        pc = code::at(self.body_at(descriptor >> 3).pc);
-                                        continue;
+                                    let found = self.find(acc, *pc.add(1), *pc.add(2));
+                                    if found == ERR {
+                                        pc = pc.add(a as usize);
+                                        continue 'code;
                                     }
-                                    acc = build!(descriptor);
-                                    push_return!(then, sp);
-                                    if let Some(argument) = self.heap.done(acc) {
-                                        bind_pattern!(function, acc, argument);
+                                    acc = found;
+                                    pc = pc.add(3);
+                                    force!(pc);
+                                }
+                                op::SELC => {
+                                    try_acc!(self.select(acc, *pc.add(1), *pc.add(2)));
+                                    pc = pc.add(3);
+                                }
+                                op::SELCOR => {
+                                    let a = *pc >> 8;
+                                    let found = self.find(acc, *pc.add(1), *pc.add(2));
+                                    if found == ERR {
+                                        pc = pc.add(a as usize);
+                                        continue 'code;
+                                    }
+                                    acc = found;
+                                    pc = pc.add(3);
+                                }
+                                op::SELD | op::SELDC => {
+                                    let word = *pc;
+                                    let set = pop!();
+                                    save!();
+                                    try_acc!(self.select_dynamic(set, acc));
+                                    pc = pc.add(1);
+                                    if word & 0xFF == op::SELD {
+                                        force!(pc);
+                                    }
+                                }
+                                op::SELDOR | op::SELDCOR => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let set = pop!();
+                                    save!();
+                                    try_acc!(self.find_dynamic(set, acc));
+                                    if acc == HOLE {
+                                        pc = pc.add(a as usize);
+                                        continue 'code;
+                                    }
+                                    pc = pc.add(1);
+                                    if word & 0xFF == op::SELDOR {
+                                        force!(pc);
+                                    }
+                                }
+                                op::JHAS | op::JNHAS => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let has = if let Some((_, slot)) = known_slot!(*pc.add(1), *pc.add(2)) {
+                                        slot != NONE
                                     } else {
-                                        push_record!(record::PATTERN, function, acc, sp);
+                                        self.find(acc, *pc.add(1), *pc.add(2)) != ERR
+                                    };
+                                    jump_if!(has == (word & 0xFF == op::JHAS), a, 3);
+                                }
+                                op::JHASD => {
+                                    let a = *pc >> 8;
+                                    let set = pop!();
+                                    save!();
+                                    try_acc!(self.find_dynamic(set, acc));
+                                    jump_if!(acc != HOLE, a, 1);
+                                }
+                                op::CHKS => {
+                                    if !self.is_set(acc) {
+                                        self.fail_type("a set", acc);
+                                        leave_to!(Next::Fail);
+                                    }
+                                    pc = pc.add(1);
+                                }
+                                op::JMP => pc = pc.add((*pc >> 8) as usize),
+                                op::JF | op::JT => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    if acc != TRUE && acc != FALSE {
+                                        self.fail_condition(acc);
+                                        leave_to!(Next::Fail);
+                                    }
+                                    jump_if!((acc == TRUE) == (word & 0xFF == op::JT), a, 1);
+                                }
+                                op::JEQK | op::JNEK => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let constant = *pc.add(1);
+                                    let equal = acc == constant || is_obj(acc) && self.equals_constant(acc, constant);
+                                    jump_if!(equal == (word & 0xFF == op::JEQK), a, 2);
+                                }
+                                op::JEQ | op::JNE => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let left = pop!();
+                                    save!();
+                                    let Ok(equal) = self.value_eq(left, acc) else {
+                                        self.error.set_step(Step::Operand);
+                                        leave_to!(Next::Fail);
+                                    };
+                                    jump_if!(equal == (word & 0xFF == op::JEQ), a, 1);
+                                }
+                                op::JLT | op::JNLT => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let left = pop!();
+                                    check_operator!();
+                                    let less = if is_small_int(left) && is_small_int(acc) {
+                                        ((left << 3) as i32) < ((acc << 3) as i32)
+                                    } else {
+                                        save!();
+                                        let Ok(less) = self.less(left, acc) else { leave_to!(Next::Fail) };
+                                        less
+                                    };
+                                    jump_if!(less == (word & 0xFF == op::JLT), a, 2);
+                                }
+                                op::PUSH => {
+                                    *sp = acc;
+                                    sp = sp.add(1);
+                                    pc = pc.add(1);
+                                }
+                                op::PUSHK => {
+                                    *sp = *pc.add(1);
+                                    sp = sp.add(1);
+                                    pc = pc.add(2);
+                                }
+                                op::PUSHS => {
+                                    let a = *pc >> 8;
+                                    if !self.heap.is_string(acc) {
+                                        save!();
+                                        try_acc!(self.string_part(acc, a));
+                                    }
+                                    *sp = acc;
+                                    sp = sp.add(1);
+                                    pc = pc.add(1);
+                                }
+                                op::SETS => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let first = SLOTS + *pc.add(1) as usize;
+                                    let descs = pc.add(2);
+                                    for i in 0..a as usize {
+                                        let word = build!(*descs.add(i));
+                                        *fp.add(first + i) = word;
+                                    }
+                                    pc = descs.add(a as usize);
+                                }
+                                op::ENTER => {
+                                    let a = *pc >> 8;
+                                    fp = self.in_heap(fp);
+                                    let header = header(Kind::Frame, a & code::MAX_FRAME);
+                                    let (new, new_sp) = self.new_frame(header, a > code::MAX_FRAME, sp);
+                                    write_pair(new, header, word_of(fp));
+                                    sp = new_sp;
+                                    fp = new;
+                                    pc = pc.add(1);
+                                }
+                                op::LEAVE => {
+                                    fp = at(*fp.add(1));
+                                    pc = pc.add(1);
+                                }
+                                op::SET => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let lit = *self.code.lits.start().add(a as usize);
+                                    let object = self.alloc_set(lit.shape, lit.n as usize, lit.origin);
+                                    let descs = self.code.descs.start().add(lit.desc as usize);
+                                    for i in 0..lit.n as usize {
+                                        let word = build!(*descs.add(i));
+                                        *object.add(SLOTS + i) = word;
+                                    }
+                                    acc = if lit.n == 0 { EMPTY_SET } else { word_of(object) };
+                                    let next = *pc.add(1);
+                                    pc = pc.add(1);
+                                    return_or_continue!(next);
+                                }
+                                op::LSET => {
+                                    let a = *pc >> 8;
+                                    fp = self.in_heap(fp);
+                                    acc = self.large_literal(a, word_of(fp));
+                                    pc = pc.add(1);
+                                }
+                                op::LIST => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let (list, items) = self.heap.new_list(a as usize);
+                                    let descs = pc.add(1);
+                                    for i in 0..a as usize {
+                                        let word = build!(*descs.add(i));
+                                        *items.add(i) = word;
+                                    }
+                                    acc = list;
+                                    pc = descs.add(a as usize);
+                                    let next = *pc;
+                                    return_or_continue!(next);
+                                }
+                                op::ADYN => {
+                                    let a = *pc >> 8;
+                                    let set = pop!();
+                                    try_acc!(self.check_dynamic(set, acc));
+                                    if acc == NULL {
+                                        acc = set;
+                                    } else {
+                                        let cell = build!(*pc.add(1));
+                                        acc = self.add_dynamic(set, acc, cell, a);
+                                    }
+                                    pc = pc.add(2);
+                                }
+                                op::MK => {
+                                    let next = *pc.add(2);
+                                    acc = build!(*pc.add(1));
+                                    pc = pc.add(2);
+                                    return_or_continue!(next);
+                                }
+                                op::WVAR => {
+                                    let a = *pc >> 8;
+                                    let (found, cell) = self.find_in_withs(pc, fp);
+                                    match found {
+                                        Found::Cell => {
+                                            acc = cell;
+                                            pc = pc.add(2 + a as usize);
+                                            force!(pc);
+                                        }
+                                        // The set of a `with` is not forced yet. Then this operation runs again.
+                                        Found::Unforced => {
+                                            acc = cell;
+                                            leave_to!(Next::Force);
+                                        }
+                                        Found::Nothing => leave_to!(Next::Fail),
+                                    }
+                                }
+                                op::UPD => {
+                                    let right = pop!();
+                                    if !self.is_set(acc) {
+                                        self.fail_type("a set", acc);
+                                        leave_to!(Next::Fail);
+                                    }
+                                    acc = self.update(acc, right);
+                                    let next = *pc.add(1);
+                                    pc = pc.add(1);
+                                    return_or_continue!(next);
+                                }
+                                op::LCAT => {
+                                    let left = pop!();
+                                    try_acc!(self.concat_two_lists(left, acc));
+                                    pc = pc.add(1);
+                                }
+                                op::CATS | op::CATP => {
+                                    let word = *pc;
+                                    let a = word >> 8;
+                                    let parts = sp.sub(a as usize);
+                                    let slice = std::slice::from_raw_parts(parts, a as usize);
+                                    try_acc!(if word & 0xFF == op::CATS {
+                                        self.join_strings(slice)
+                                    } else {
+                                        self.join_path(slice)
+                                    });
+                                    sp = parts;
+                                    pc = pc.add(1);
+                                }
+                                op::ADD => {
+                                    let left = pop!();
+                                    if is_small_int(left) && is_small_int(acc) {
+                                        acc = self.heap.int(small_int(left) + small_int(acc));
+                                    } else {
+                                        save!();
+                                        try_acc!(self.add(left, acc));
+                                    }
+                                    pc = pc.add(1);
+                                }
+                                op::SUB => {
+                                    let left = pop!();
+                                    check_operator!();
+                                    if is_small_int(left) && is_small_int(acc) {
+                                        acc = self.heap.int(small_int(left) - small_int(acc));
+                                    } else {
+                                        save!();
+                                        try_acc!(self.subtract(left, acc));
+                                    }
+                                    pc = pc.add(1);
+                                }
+                                op::MUL => {
+                                    let left = pop!();
+                                    check_operator!();
+                                    try_acc!(self.multiply(left, acc));
+                                    pc = pc.add(1);
+                                }
+                                op::DIV => {
+                                    let left = pop!();
+                                    check_operator!();
+                                    try_acc!(self.divide(left, acc));
+                                    pc = pc.add(1);
+                                }
+                                op::FAIL => {
+                                    let a = *pc >> 8;
+                                    save!();
+                                    self.fail_assert(a, fp);
+                                    leave_to!(Next::Fail);
+                                }
+                                op::LATE => {
+                                    let a = *pc >> 8;
+                                    let address = self.compile_at_first_use(a);
+                                    if address == 0 {
+                                        leave_to!(Next::Fail);
+                                    }
+                                    pc = code::at(address);
+                                }
+                                op::OVERRIDE => {
+                                    let a = *pc >> 8;
+                                    try_acc!(self.override_names(a, acc, fp));
+                                    pc = pc.add(1);
+                                }
+                                // The verifier checks each body in a debug build.
+                                _ => std::hint::unreachable_unchecked(),
+                            }
+                            continue 'code;
+                        }
+                        let a = *pc >> 8;
+                        let descs = pc.add(1);
+                        let then = descs.add(a as usize);
+                        if is_obj(acc) {
+                            let (head, frame) = read_pair(at(acc));
+                            let body =
+                                if head as u8 == Kind::Lambda as u8 { self.body_at(head >> 8) } else { Body::THUNK };
+                            if body.arity as u32 == a {
+                                if body.form == NONE {
+                                    let old_sp = sp;
+                                    let (new, new_sp) = self.new_frame(body.header, body.in_heap != 0, sp);
+                                    let mut i = 0;
+                                    loop {
+                                        *new.add(SLOTS).add(i) = build!(*descs.add(i));
+                                        i += 1;
+                                        if i == a as usize {
+                                            break;
+                                        }
+                                    }
+                                    write_pair(new, body.header, frame);
+                                    push_return!(then, old_sp);
+                                    sp = new_sp;
+                                    fp = new;
+                                    pc = code::at(body.pc);
+                                    continue 'code;
+                                }
+                                // The argument of a set pattern is forced first.
+                                let function = acc;
+                                let descriptor = *descs;
+                                if desc::is_thunk(descriptor) {
+                                    push_return!(then, sp);
+                                    push_record!(record::PATTERN, function, HOLE, sp);
+                                    pc = code::at(self.body_at(descriptor >> 2).pc);
+                                    continue 'code;
+                                }
+                                acc = build!(descriptor);
+                                push_return!(then, sp);
+                                if let Some(argument) = self.heap.done(acc) {
+                                    bind_pattern!(function, acc, argument);
+                                } else {
+                                    push_record!(record::PATTERN, function, acc, sp);
+                                    pc = code::at(Code::RETURN);
+                                    leave_to!(Next::Force);
+                                }
+                                continue 'code;
+                            }
+                        } else if is_builtin(acc) {
+                            let number = acc - FIRST_BUILTIN;
+                            let builtin = BUILTINS.get_unchecked(number as usize);
+                            if builtin.arity as u32 == a && matches!(builtin.last, Last::Cell | Last::Value) {
+                                let args = sp;
+                                let last = (a as usize).wrapping_sub(1);
+                                for i in 0..last {
+                                    *args.add(i) = build!(*descs.add(i));
+                                }
+                                let descriptor = *descs.add(last);
+                                if builtin.last == Last::Value {
+                                    let is_new = desc::is_thunk(descriptor);
+                                    if !is_new {
+                                        acc = build!(descriptor);
+                                        if let Some(value) = self.heap.done(acc) {
+                                            acc = value;
+                                        }
+                                    }
+                                    if is_new || is_thunk(acc) {
+                                        let kind = record::BUILTIN | number << 8;
+                                        push_record!(kind, then.addr() as u32 | IN_BUILTIN, word_of(fp), args);
+                                        sp = args.add(last);
+                                        if is_new {
+                                            pc = code::at(self.body_at(descriptor >> 2).pc);
+                                            continue 'code;
+                                        }
                                         pc = code::at(Code::RETURN);
                                         leave_to!(Next::Force);
                                     }
-                                    continue;
+                                } else {
+                                    acc = build!(descriptor);
                                 }
-                            } else if is_builtin(acc) {
-                                let number = acc - FIRST_BUILTIN;
-                                let builtin = BUILTINS.get_unchecked(number as usize);
-                                if builtin.arity as u32 == a && matches!(builtin.last, Last::Cell | Last::Value) {
-                                    let args = sp;
-                                    let last = a as usize - 1;
-                                    for i in 0..last {
-                                        *args.add(i) = build!(*descs.add(i));
-                                    }
-                                    let descriptor = *descs.add(last);
-                                    if builtin.last == Last::Value {
-                                        let is_new = descriptor & 7 == desc::THUNK;
-                                        if !is_new {
-                                            acc = build!(descriptor);
-                                            if let Some(value) = self.heap.done(acc) {
-                                                acc = value;
-                                            }
-                                        }
-                                        if is_new || is_thunk(acc) {
-                                            let kind = record::BUILTIN | number << 8;
-                                            push_record!(kind, then.addr() as u32 | IN_BUILTIN, word_of(fp), args);
-                                            sp = args.add(last);
-                                            if is_new {
-                                                pc = code::at(self.body_at(descriptor >> 3).pc);
-                                                continue;
-                                            }
-                                            pc = code::at(Code::RETURN);
-                                            leave_to!(Next::Force);
-                                        }
-                                    } else {
-                                        acc = build!(descriptor);
-                                    }
-                                    *args.add(last) = acc;
-                                    self.machine.sp = args.add(last + 1);
-                                    self.machine.cs = cs;
-                                    (*cs).pc = pc.addr() as u32 | IN_BUILTIN;
-                                    try_acc!((builtin.f)(self, args_at(args)));
-                                    pc = then;
-                                    force!(pc);
-                                    continue;
-                                }
-                            }
-                            let args = sp;
-                            for i in 0..a as usize {
-                                *args.add(i) = build!(*descs.add(i));
-                            }
-                            push_return!(then, args);
-                            sp = args.add(a as usize);
-                            leave_to!(Next::Apply, a);
-                        }
-                        op::SETS => {
-                            let first = SLOTS + *pc.add(1) as usize;
-                            let descs = pc.add(2);
-                            for i in 0..a as usize {
-                                let word = build!(*descs.add(i));
-                                *fp.add(first + i) = word;
-                            }
-                            pc = descs.add(a as usize);
-                        }
-                        op::ENTER => {
-                            fp = self.in_heap(fp);
-                            let header = header(Kind::Frame, a & code::MAX_FRAME);
-                            let (new, new_sp) = self.new_frame(header, a > code::MAX_FRAME, sp);
-                            write_pair(new, header, word_of(fp));
-                            sp = new_sp;
-                            fp = new;
-                            pc = pc.add(1);
-                        }
-                        op::LEAVE => {
-                            fp = at(*fp.add(1));
-                            pc = pc.add(1);
-                        }
-                        op::SET => {
-                            let lit = *self.code.lits.start().add(a as usize);
-                            let object = self.alloc_set(lit.shape, lit.n as usize, lit.origin);
-                            let descs = self.code.descs.start().add(lit.desc as usize);
-                            for i in 0..lit.n as usize {
-                                let word = build!(*descs.add(i));
-                                *object.add(SLOTS + i) = word;
-                            }
-                            acc = if lit.n == 0 { EMPTY_SET } else { word_of(object) };
-                            pc = pc.add(1);
-                        }
-                        op::LIST => {
-                            let (list, items) = self.heap.new_list(a as usize);
-                            let descs = pc.add(1);
-                            for i in 0..a as usize {
-                                let word = build!(*descs.add(i));
-                                *items.add(i) = word;
-                            }
-                            acc = list;
-                            pc = descs.add(a as usize);
-                        }
-                        op::ADYN => {
-                            let set = pop!();
-                            try_acc!(self.check_dynamic(set, acc));
-                            if acc == NULL {
-                                acc = set;
-                            } else {
-                                let cell = build!(*pc.add(1));
-                                acc = self.add_dynamic(set, acc, cell, a);
-                            }
-                            pc = pc.add(2);
-                        }
-                        op::MK => {
-                            acc = build!(*pc.add(1));
-                            pc = pc.add(2);
-                        }
-                        op::WVAR => {
-                            let (found, cell) = self.find_in_withs(pc, fp);
-                            match found {
-                                Found::Cell => {
-                                    acc = cell;
-                                    pc = pc.add(2 + a as usize);
-                                    force!(pc);
-                                }
-                                // The set of a `with` is not forced yet. Then this operation runs again.
-                                Found::Unforced => {
-                                    acc = cell;
-                                    leave_to!(Next::Force);
-                                }
-                                Found::Nothing => leave_to!(Next::Fail),
+                                *args.add(last) = acc;
+                                self.machine.sp = args.add(last + 1);
+                                self.machine.cs = cs;
+                                (*cs).pc = pc.addr() as u32 | IN_BUILTIN;
+                                try_acc!((builtin.f)(self, args_at(args)));
+                                pc = then;
+                                let next = *pc;
+                                force!(pc);
+                                return_or_continue!(next);
                             }
                         }
-                        op::UPD => {
-                            let right = pop!();
-                            if !self.is_set(acc) {
-                                self.fail_type("a set", acc);
+                        let args = sp;
+                        for i in 0..a as usize {
+                            *args.add(i) = build!(*descs.add(i));
+                        }
+                        push_return!(then, args);
+                        sp = args.add(a as usize);
+                        leave_to!(Next::Apply, a);
+                    }
+                    // Half of all returns come to another return. Each field is a load of its own, because `push_record` wrote it so.
+                    let mut top = cs;
+                    let is_unusual = loop {
+                        top = top.sub(1);
+                        let kind = (*top).kind;
+                        if is_thunk(kind) {
+                            let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
+                            write_pair(at(kind), done, acc);
+                        } else if kind != record::RETURN {
+                            break true;
+                        }
+                        let then = code::at((*top).pc);
+                        if *then != op::RET {
+                            pc = then;
+                            fp = at((*top).fp);
+                            sp = pointer((*top).sp as usize) as *mut u32;
+                            break false;
+                        }
+                    };
+                    cs = top;
+                    if !is_unusual {
+                        continue 'code;
+                    }
+                    let record = *top;
+                    let more = record.kind >> 8;
+                    match record.kind & 0xFF {
+                        record::NATIVE => {
+                            return self.leave(acc, record.stack(), cs);
+                        }
+                        record::BUILTIN => {
+                            let builtin = BUILTINS.get_unchecked(more as usize);
+                            pc = code::at(record.pc & !IN_BUILTIN);
+                            fp = at(record.fp);
+                            sp = record.stack();
+                            let end = sp.add(builtin.arity as usize);
+                            *end.sub(1) = acc;
+                            self.machine.sp = end;
+                            self.machine.cs = cs;
+                            acc = (builtin.f)(self, args_at(sp));
+                            if acc == ERR {
+                                self.add_waiting(record.pc, record.fp, None);
+                                pc = code::at(Code::RETURN);
                                 leave_to!(Next::Fail);
                             }
-                            acc = self.update(acc, right);
-                            pc = pc.add(1);
+                            force!(pc);
                         }
-                        op::LCAT => {
-                            let left = pop!();
-                            try_acc!(self.concat_two_lists(left, acc));
-                            pc = pc.add(1);
+                        record::MORE => {
+                            pc = code::at(Code::RETURN);
+                            sp = record.stack().add(more as usize);
+                            leave_to!(Next::Apply, more);
                         }
-                        op::CATS | op::CATP => {
-                            let parts = sp.sub(a as usize);
-                            let slice = std::slice::from_raw_parts(parts, a as usize);
-                            try_acc!(if word & 0xFF == op::CATS {
-                                self.join_strings(slice)
-                            } else {
-                                self.join_path(slice)
-                            });
-                            sp = parts;
-                            pc = pc.add(1);
+                        record::MARK => {
+                            (*top).kind = self.remove_mark();
+                            pc = code::at(Code::RETURN);
+                            cs = top.add(1);
                         }
-                        op::ADD => {
-                            let left = pop!();
-                            if is_small_int(left) && is_small_int(acc) {
-                                acc = self.heap.int(small_int(left) + small_int(acc));
-                            } else {
-                                save!();
-                                try_acc!(self.add(left, acc));
+                        record::PATTERN => {
+                            sp = record.stack();
+                            bind_pattern!(record.pc, record.fp, acc);
+                        }
+                        kind => {
+                            pc = code::at(Code::RETURN);
+                            sp = record.stack();
+                            if kind == record::TRY {
+                                acc = self.try_result(true, record.pc);
                             }
-                            pc = pc.add(1);
                         }
-                        op::SUB => {
-                            let left = pop!();
-                            check_operator!();
-                            if is_small_int(left) && is_small_int(acc) {
-                                acc = self.heap.int(small_int(left) - small_int(acc));
-                            } else {
-                                save!();
-                                try_acc!(self.subtract(left, acc));
-                            }
-                            pc = pc.add(1);
-                        }
-                        op::MUL => {
-                            let left = pop!();
-                            check_operator!();
-                            try_acc!(self.multiply(left, acc));
-                            pc = pc.add(1);
-                        }
-                        op::DIV => {
-                            let left = pop!();
-                            check_operator!();
-                            try_acc!(self.divide(left, acc));
-                            pc = pc.add(1);
-                        }
-                        op::FAIL => {
-                            save!();
-                            self.fail_assert(a, fp);
-                            leave_to!(Next::Fail);
-                        }
-                        op::LATE => {
-                            let address = self.compile_at_first_use(a);
-                            if address == 0 {
-                                leave_to!(Next::Fail);
-                            }
-                            pc = code::at(address);
-                        }
-                        op::OVERRIDE => {
-                            try_acc!(self.override_names(a, acc, fp));
-                            pc = pc.add(1);
-                        }
-                        // The verifier checks each body in a debug build.
-                        _ => std::hint::unreachable_unchecked(),
                     }
                 }
             }
@@ -993,7 +1115,7 @@ pub(crate) enum Found {
 
 #[inline(always)]
 pub(crate) fn args_at(sp: *mut u32) -> Args {
-    Args(((sp.addr() - BASE) / 4) as u32)
+    Args((sp.addr().wrapping_sub(BASE) / 4) as u32)
 }
 
 #[inline(always)]

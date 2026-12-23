@@ -249,7 +249,7 @@ fn not_a_derivation(vm: &mut Vm, what: &str, path: Sym, at: Place) -> Failed {
 
 impl Vm {
     /// The elements of a context in the order of Nix: paths, whole derivations, outputs.
-    pub(crate) fn sorted_context(&self, context: CtxId) -> Vec<Elem> {
+    pub(crate) fn sorted_context(&mut self, context: CtxId) -> Vec<Elem> {
         let mut elems = self.ctxs.elems(context).to_vec();
         elems.sort_by_cached_key(|elem| {
             let kind = elem.tag & 3;

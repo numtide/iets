@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::lanes::eq8;
 use crate::sym::Syms;
 use crate::table::{NumberMap, Numbers, Table, pair};
-use crate::word::{NONE, OriginId, ShapeId, Sym};
+use crate::word::{NONE, OriginId, ShapeId, Sym, Word};
 
 pub type PlanId = u32;
 
@@ -37,12 +37,8 @@ impl Run {
     /// Each side of a plan has at most this many names.
     pub const MAX_NAMES: u32 = 0x7FFF;
 
-    fn new(right: bool, slot: u32) -> Run {
-        Run(slot | 1 << 16 | if right { FROM_RIGHT } else { 0 })
-    }
-
-    fn is_before(self, next: Run) -> bool {
-        self.is_right() == next.is_right() && self.first() + self.count() == next.first()
+    fn new(right: bool, first: u32, count: u32) -> Run {
+        Run(first | count << 16 | if right { FROM_RIGHT } else { 0 })
     }
 
     #[inline(always)]
@@ -115,6 +111,21 @@ impl Arena {
     }
 }
 
+/// The answer of a search: `pair(shape, name)`, and the slot or `NONE`.
+#[derive(Clone, Copy)]
+struct Recent {
+    key: u64,
+    slot: u32,
+}
+
+const RECENT: usize = 4096;
+
+#[inline(always)]
+fn recent_at(s: ShapeId, y: Sym) -> usize {
+    let mixed = (s as usize).wrapping_mul(0x9E37_79B1) ^ (y as usize).wrapping_mul(0x85EB_CA77);
+    (mixed >> 8) % RECENT
+}
+
 pub struct Shapes {
     shapes: Table<Shape>,
     /// The shapes by their names.
@@ -122,10 +133,16 @@ pub struct Shapes {
     orders: Table<u32>,
     plans: Table<Plan>,
     plan_of: NumberMap,
+    /// The plan of a shape without the names of a list.
+    removal_of: NumberMap,
+    /// Shapes and lists that met once.
+    removed: Vec<u64>,
     /// The shapes of the layers of an overlay, and the shape with all their names.
     union_of: HashMap<Box<[ShapeId]>, ShapeId>,
     /// The shape with only this name.
     single: NumberMap,
+    /// The last searches.
+    recent: Box<[Recent; RECENT]>,
     arena: Arena,
 }
 
@@ -158,8 +175,11 @@ impl Shapes {
             orders: Table::growing(1 << 12),
             plans: Table::growing(1 << 13),
             plan_of: NumberMap::new(1 << 14),
+            removal_of: NumberMap::new(1 << 10),
+            removed: vec![u64::MAX; 1 << 10],
             union_of: HashMap::new(),
             single: NumberMap::new(1 << 12),
+            recent: Box::new([Recent { key: u64::MAX, slot: NONE }; RECENT]),
             arena: Arena { chunks: Vec::new() },
         };
         shapes.intern(&[]);
@@ -239,6 +259,27 @@ impl Shapes {
         if found != 0 { Some(found.trailing_zeros()) } else { None }
     }
 
+    /// The slot of a name, or `NONE`, if this is one of the last searches.
+    #[inline(always)]
+    pub(crate) fn recent(&self, s: ShapeId, y: Sym) -> Option<u32> {
+        let recent = &self.recent[recent_at(s, y)];
+        if recent.key == pair(s, y) { Some(recent.slot) } else { None }
+    }
+
+    /// As `find`, but it remembers the answer.
+    #[inline(always)]
+    pub(crate) fn find_again(&mut self, s: ShapeId, y: Sym) -> Option<u32> {
+        let slot = match self.recent(s, y) {
+            Some(slot) => slot,
+            None => {
+                let slot = self.find(s, y).unwrap_or(NONE);
+                self.recent[recent_at(s, y)] = Recent { key: pair(s, y), slot };
+                slot
+            }
+        };
+        if slot == NONE { None } else { Some(slot) }
+    }
+
     /// The slots in byte order of the names.
     pub fn order(&mut self, s: ShapeId, y: &Syms) -> &[u32] {
         if self.shape(s).order == NONE {
@@ -286,28 +327,71 @@ impl Shapes {
 
     #[inline(never)]
     fn make_plan(&mut self, a: ShapeId, b: ShapeId) -> PlanId {
-        let mut names = Vec::new();
-        let mut runs: Vec<Run> = Vec::new();
         assert!(self.size(a).max(self.size(b)) <= Run::MAX_NAMES);
-        merge_names(self.names(a), self.names(b), |name, right, slot| {
-            names.push(name);
-            let next = Run::new(right, slot);
+        let (a_names, b_names) = (self.names(a), self.names(b));
+        let mut names = Vec::with_capacity(a_names.len() + b_names.len());
+        let mut runs: Vec<Run> = Vec::with_capacity(8);
+        merge_names(a_names, b_names, |part, right, first| {
+            names.extend_from_slice(part);
             match runs.last_mut() {
-                Some(last) if last.is_before(next) => last.0 += 1 << 16,
-                _ => runs.push(next),
+                Some(last) if last.is_right() == right => last.0 += (part.len() as u32) << 16,
+                _ => runs.push(Run::new(right, first as u32, part.len() as u32)),
             }
         });
         let shape = self.intern(&names);
-        let words: Vec<u32> = runs.iter().map(|run| run.0).collect();
-        let plan = self.plans.push(Plan {
-            runs: self.arena.add(&words) as *const Run,
-            run_count: words.len() as u32,
-            size: names.len() as u32,
-            shape,
-            origins: (0, 0, 0),
-        });
+        let plan = self.add_plan(shape, &runs);
         self.plan_of.insert(pair(a, b), plan);
         plan
+    }
+
+    fn add_plan(&mut self, shape: ShapeId, runs: &[Run]) -> PlanId {
+        let words: Vec<u32> = runs.iter().map(|run| run.0).collect();
+        self.plans.push(Plan {
+            runs: self.arena.add(&words) as *const Run,
+            run_count: words.len() as u32,
+            size: self.size(shape),
+            shape,
+            origins: (0, 0, 0),
+        })
+    }
+
+    /// The shape without the names at some slots, which are in ascending order. `runs` gets the slots that stay.
+    pub(crate) fn without(
+        &mut self,
+        s: ShapeId,
+        removed: &[u32],
+        names: &mut Vec<Sym>,
+        runs: &mut Vec<Run>,
+    ) -> ShapeId {
+        names.clear();
+        runs.clear();
+        let all = self.names(s);
+        let mut first = 0;
+        for end in removed.iter().copied().chain([all.len() as u32]) {
+            if first < end {
+                names.extend_from_slice(&all[first as usize..end as usize]);
+                runs.push(Run(first | (end - first) << 16));
+            }
+            first = end + 1;
+        }
+        self.intern(names)
+    }
+
+    /// The plan for a set with this shape without the names of a list, if they met before.
+    #[inline(always)]
+    pub(crate) fn known_removal(&self, s: ShapeId, list: Word) -> Option<PlanId> {
+        self.removal_of.get(pair(s, list))
+    }
+
+    /// Keeps a plan if this shape and this list meet for the second time. Most lists are new each time.
+    pub(crate) fn keep_removal(&mut self, s: ShapeId, list: Word, shape: ShapeId, runs: &[Run]) {
+        let at = recent_at(s, list) % self.removed.len();
+        if self.removed[at] != pair(s, list) {
+            self.removed[at] = pair(s, list);
+            return;
+        }
+        let plan = self.add_plan(shape, runs);
+        self.removal_of.insert(pair(s, list), plan);
     }
 
     /// The plan for `a // b`, if this pair met before.
@@ -337,8 +421,7 @@ impl Shapes {
         parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
         while parts.len() > 1 {
             let (a, b) = (parts.pop().unwrap(), parts.pop().unwrap());
-            let mut both = Vec::with_capacity(a.len() + b.len());
-            merge_names(&a, &b, |name, _, _| both.push(name));
+            let both = union_of_names(&a, &b);
             let place = parts.partition_point(|part| part.len() > both.len());
             parts.insert(place, both);
         }
@@ -348,43 +431,82 @@ impl Shapes {
     }
 }
 
-/// Gives each name of two sorted lists once, whether it is in the right list, and its slot there or in the left one.
-fn merge_names(a: &[Sym], b: &[Sym], mut each: impl FnMut(Sym, bool, u32)) {
+/// The names of two sorted lists.
+fn union_of_names(a: &[Sym], b: &[Sym]) -> Vec<Sym> {
+    let mut both = Vec::with_capacity(a.len() + b.len());
+    merge_names(a, b, |names, _, _| both.extend_from_slice(names));
+    both
+}
+
+/// Gives the names of two sorted lists in order: a part of one list, whether it is the right one, and the slot of its first
+/// name. The right list gives a name that both have. Names of one file have numbers that follow each other, so the parts
+/// are long.
+fn merge_names(a: &[Sym], b: &[Sym], mut each: impl FnMut(&[Sym], bool, usize)) {
     let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        if j == b.len() || i < a.len() && a[i] < b[j] {
-            each(a[i], false, i as u32);
-            i += 1;
-        } else {
-            if i < a.len() && a[i] == b[j] {
-                i += 1;
-            }
-            each(b[j], true, j as u32);
-            j += 1;
+    while i < a.len() && j < b.len() {
+        let end = i + count_below(&a[i..], b[j]);
+        if i < end {
+            each(&a[i..end], false, i);
+            i = end;
+        }
+        let same = a[i..].iter().zip(&b[j..]).take_while(|(x, y)| x == y).count();
+        i += same;
+        let more = if i < a.len() { count_below(&b[j + same..], a[i]) } else { b.len() - j - same };
+        let end = j + same + more;
+        if j < end {
+            each(&b[j..end], true, j);
+            j = end;
         }
     }
+    if i < a.len() {
+        each(&a[i..], false, i);
+    }
+    if j < b.len() {
+        each(&b[j..], true, j);
+    }
+}
+
+/// How many names of a sorted list are below `limit`. It is fast for a small number.
+#[inline(always)]
+fn count_below(names: &[Sym], limit: Sym) -> usize {
+    let mut end = 1;
+    while end <= names.len() && names[end - 1] < limit {
+        end *= 2;
+    }
+    let first = end / 2;
+    first + names[first..names.len().min(end)].partition_point(|&name| name < limit)
 }
 
 #[inline(never)]
 fn find_large(shape: &Shape, y: Sym) -> Option<u32> {
-    let lanes = unsafe { std::slice::from_raw_parts(shape.names as *const [Sym; 8], shape.n.div_ceil(8) as usize) };
-    let found = |lane: usize| {
-        let equal = eq8(&lanes[lane], y);
-        if equal != 0 { Some(lane as u32 * 8 + equal.trailing_zeros()) } else { None }
-    };
-    if lanes.len() <= 6 {
-        return (0..lanes.len()).find_map(found);
-    }
-    // The first lane whose last name is not below `y`. The last lane ends with `NONE` or the largest name.
-    let (mut first, mut count) = (0, lanes.len());
-    while count > 1 {
-        let half = count / 2;
-        if lanes[first + half - 1][7] < y {
-            first += half;
+    let lanes = shape.names as *const [Sym; 8];
+    let mut count = shape.n.div_ceil(8) as usize;
+    // SAFETY: `count` lanes start at `lanes`, and `first` and the `count` lanes after it stay in this range.
+    unsafe {
+        let mut first = lanes;
+        if count <= 6 {
+            let end = lanes.add(count);
+            while first != end {
+                let equal = eq8(&*first, y);
+                if equal != 0 {
+                    return Some((first.addr() - lanes.addr()) as u32 / 4 + equal.trailing_zeros());
+                }
+                first = first.add(1);
+            }
+            return None;
         }
-        count -= half;
+        // The first lane whose last name is not below `y`. The last lane ends with `NONE` or the largest name.
+        while count > 1 {
+            let half = count / 2;
+            let next = first.add(half);
+            if (*next.sub(1))[7] < y {
+                first = next;
+            }
+            count -= half;
+        }
+        let equal = eq8(&*first, y);
+        if equal != 0 { Some((first.addr() - lanes.addr()) as u32 / 4 + equal.trailing_zeros()) } else { None }
     }
-    found(first)
 }
 
 #[cfg(test)]
@@ -430,6 +552,17 @@ mod tests {
         assert_eq!(shapes.union(&[a, b]), shape);
         assert_eq!(shapes.union(&[b, a, b]), shape);
         assert_eq!(shapes.merge(a, b), plan);
+    }
+
+    #[test]
+    fn union_of_a_short_and_a_long_list() {
+        let long: Vec<Sym> = (0..100).map(|i| i * 3 + 10).collect();
+        for short in [&[][..], &[1], &[10], &[13, 14, 15, 16], &[307, 308, 400], &[1, 2, 100, 101, 102, 307]] {
+            let mut expected: Vec<Sym> = long.iter().chain(short).copied().collect();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(union_of_names(short, &long), expected);
+        }
     }
 
     #[test]

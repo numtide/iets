@@ -13,7 +13,7 @@
 //! | `Big` | 0 | 0 | `i64`, outside of the range of small integers |
 //! | `Pap` | argument count | function word | arguments |
 //! | `Frame` | slot count | outer frame word | slots |
-//! | `Mapped` | 0 | shape | slots, function cell, source set |
+//! | `Mapped` | origin | shape | slots, then function cell and source set, or frame and literal |
 //! | `Overlay` | origin | shape or `NO_SHAPE` | flat set or 0, sum of the sizes, layer count, layers |
 //!
 //! A thunk has a state word, and at +1 the value, the frame, the function cell or the error number. See `state`.
@@ -84,7 +84,10 @@ pub(crate) unsafe fn kind_at(p: *mut u32) -> u32 {
 /// Writes two words at once.
 #[inline(always)]
 pub(crate) unsafe fn write_pair(p: *mut u32, low: u32, high: u32) {
-    unsafe { (p as *mut u64).write((high as u64) << 32 | low as u64) }
+    unsafe {
+        *p = low;
+        *p.add(1) = high;
+    }
 }
 
 #[inline(always)]
@@ -93,9 +96,25 @@ pub(crate) unsafe fn read_pair(p: *mut u32) -> (u32, u32) {
     (both as u32, (both >> 32) as u32)
 }
 
+/// Copies `count` words, and at most 7 words more. So the words after them must be free: in an object that is new, or on the
+/// operand stack.
+#[inline(always)]
+pub(crate) unsafe fn copy_words(from: *const Word, to: *mut Word, count: usize) {
+    type Lane = std::mem::MaybeUninit<[Word; 8]>;
+    // Most copies are short. As a simple loop, this would become a call of the general copy.
+    unsafe {
+        (to as *mut Lane).write_unaligned((from as *const Lane).read_unaligned());
+        if count > 8 {
+            std::ptr::copy_nonoverlapping(from.add(8), to.add(8), count - 8);
+        }
+    }
+}
+
 /// Counters for the `stats` feature.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Counts {
+    /// How often each run of three operations in the code started. See `Code::operations_at`.
+    pub operations: std::collections::BTreeMap<[u8; 3], u64>,
     pub thunks: u64,
     pub applications: u64,
     pub sets: u64,
@@ -241,15 +260,22 @@ impl Heap {
         }
     }
 
-    #[inline(always)]
+    /// A thunk that nobody has forced.
     pub fn thunk(&mut self, body: BodyId, frame: Word) -> Word {
+        self.new_thunk(body << 2 | state::CODE, frame)
+    }
+
+    /// `state` is `body << 2 | CODE`.
+    #[inline(always)]
+    pub fn new_thunk(&mut self, state: u32, frame: Word) -> Word {
+        debug_assert!(state & 3 == state::CODE);
         crate::count!(self.counts.thunks);
         let thunk = self.tp;
         unsafe {
             self.tp = thunk.add(2);
-            write_pair(thunk, body << 2 | state::CODE, frame);
+            write_pair(thunk, state, frame);
         }
-        self.new_thunk(thunk)
+        self.thunk_word(thunk)
     }
 
     /// A thunk that applies `f` to `args`.
@@ -264,7 +290,7 @@ impl Heap {
                 *thunk.add(2 + i) = arg;
             }
         }
-        self.new_thunk(thunk)
+        self.thunk_word(thunk)
     }
 
     /// The function and the arguments of a call that is not done.
@@ -279,7 +305,7 @@ impl Heap {
     }
 
     #[inline(always)]
-    fn new_thunk(&mut self, thunk: *mut u32) -> Word {
+    fn thunk_word(&mut self, thunk: *mut u32) -> Word {
         if cfg!(debug_assertions) {
             debug_assert!(self.tp.addr() <= self.region.thunk_end());
             self.thunks.add(word_of(thunk));
@@ -592,6 +618,20 @@ impl Heap {
         self.items(list).expect("a list")[i]
     }
 
+    /// Puts the value of a thunk in its place in a list. `==` can tell a builtin function in a thunk from one without.
+    pub fn shorten_item(&mut self, list: Word, i: usize) {
+        let cell = self.item(list, i);
+        if is_thunk(cell)
+            && let Some(value) = self.done(cell)
+            && !is_obj(value)
+            && !is_builtin(value)
+        {
+            let object = at(list);
+            // SAFETY: `item` found an item at this place, and nobody holds a reference to the items here.
+            unsafe { *object.add(if *object >> 8 == LONG_LIST { 2 } else { 1 } + i) = value };
+        }
+    }
+
     /// A list of `n > 0` items that the caller fills.
     #[inline(always)]
     pub(crate) fn new_list(&mut self, n: usize) -> (Word, *mut Word) {
@@ -647,10 +687,12 @@ impl Heap {
         Some((header >> 8, frame))
     }
 
+    /// `header` is `header(Kind::Lambda, body)`.
     #[inline(always)]
-    pub(crate) fn new_lambda(&mut self, body: BodyId, frame: Word) -> Word {
+    pub(crate) fn new_lambda(&mut self, header: u32, frame: Word) -> Word {
+        debug_assert!(header as u8 == Kind::Lambda as u8);
         let object = self.alloc(2);
-        unsafe { write_pair(object, header(Kind::Lambda, body), frame) };
+        unsafe { write_pair(object, header, frame) };
         word_of(object)
     }
 
@@ -687,7 +729,7 @@ impl Heap {
     pub fn keeps_cell(&self, w: Word) -> bool {
         if is_obj(w) {
             const PLAIN: u32 = 1 << Kind::Str as u32 | 1 << Kind::Path as u32 | 1 << Kind::Big as u32;
-            return PLAIN >> unsafe { kind_at(self.object(w)) } & 1 == 0;
+            return PLAIN.wrapping_shr(unsafe { kind_at(self.object(w)) }) & 1 == 0;
         }
         is_builtin(w)
     }
@@ -782,6 +824,27 @@ mod tests {
     }
 
     #[test]
+    fn equal_long_texts_are_one_object() {
+        let (_lock, mut heap) = heap();
+        const SIZE: usize = 256;
+        let text: Vec<u8> = (0..SIZE).map(|i| i as u8).collect();
+        let first = heap.string(&text, 7);
+        let end = heap.hp;
+        assert_eq!(heap.string_with(SIZE, 7, |room| room.copy_from_slice(&text)), first);
+        assert_eq!(heap.hp, end);
+        assert_ne!(heap.string(&text, 8), first);
+        assert_ne!(heap.string_from_set(&text, 7), first);
+        // Each change is seen, also in a byte that the hash does not read.
+        for at in [0, 9, 200, SIZE - 1] {
+            let mut other = text.clone();
+            other[at] ^= 1;
+            let word = heap.string(&other, 7);
+            assert_ne!(word, first);
+            assert_eq!(heap.text_of_object(word), other);
+        }
+    }
+
+    #[test]
     fn lists_of_all_sizes() {
         let (_lock, mut heap) = heap();
         assert_eq!(heap.list(&[]), EMPTY_LIST);
@@ -804,12 +867,12 @@ mod tests {
     #[test]
     fn functions_and_thunks() {
         let (_lock, mut heap) = heap();
-        let lambda = heap.new_lambda(77, 5);
+        let lambda = heap.new_lambda(header(Kind::Lambda, 77), 5);
         assert_eq!(heap.lambda(lambda), Some((77, 5)));
         let partial = heap.partial(lambda, &[1, 2, 3]);
         assert_eq!(heap.as_partial(partial), Some((lambda, &[1, 2, 3][..])));
         assert!(heap.is_function(partial) && heap.is_function(FIRST_BUILTIN) && !heap.is_function(NULL));
-        let thunk = heap.thunk(3, 4);
+        let thunk = heap.new_thunk(3 << 2 | state::CODE, 4);
         assert!(is_thunk(thunk) && heap.done(thunk).is_none());
         assert_eq!(heap.done(TRUE), Some(TRUE));
     }

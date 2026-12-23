@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use crate::builtins::messages::quietly;
 use crate::builtins::{BUILTINS, Last};
-use crate::code::{Arg, Body, Code, OPERATIONS, desc, length_of, op};
+use crate::code::{Arg, Body, Code, MAX_LOCAL_SLOT, OPERATIONS, desc, length_of, op};
 use crate::error::{Failed, Msg, Place, Step, Trace};
 use crate::pos::Pos;
 use crate::report::SELECTION;
@@ -186,7 +186,7 @@ impl Operations {
                 }
                 _ if self.0.get(i + 1).is_some_and(|next| next.is_target) => Start::Unknown,
                 op::K => Start::Value(code.word(pc + 4)),
-                op::LOC => Start::Local(desc::local(a, 0)),
+                op::LOC if a <= MAX_LOCAL_SLOT => Start::Local(desc::local(a, 0)),
                 op::LOCD | op::LSEL => Start::Local(desc::local(a & 0xFFFF, a >> 16)),
                 op::WVAR => Start::With(pc),
                 _ => Start::Unknown,

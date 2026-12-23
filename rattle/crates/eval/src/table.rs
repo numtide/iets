@@ -30,6 +30,12 @@ impl Entry {
     }
 }
 
+/// 32 well mixed bits.
+#[inline(always)]
+pub fn spread(key: u64) -> u64 {
+    key.wrapping_mul(SPREAD) >> 32
+}
+
 /// An open-address hash table. A key can be any number but `u64::MAX`.
 pub struct NumberMap {
     entries: Vec<Entry>,
@@ -45,7 +51,7 @@ impl NumberMap {
 
     #[inline(always)]
     fn start(&self, key: u64) -> usize {
-        (key.wrapping_mul(SPREAD) >> 32) as usize & (self.entries.len() - 1)
+        spread(key) as usize & (self.entries.len() - 1)
     }
 
     #[inline(always)]
@@ -120,7 +126,7 @@ impl NumberMap {
     }
 }
 
-/// Finds the numbers of things by their hashes. The caller keeps the things, and gives them the numbers 0, 1, 2 and so on.
+/// Finds the numbers of things by their hashes. The caller keeps the things, and gives them growing numbers.
 pub struct Numbers {
     /// Number + 1, or 0. At most half of them are in use.
     slots: Vec<u32>,
@@ -152,12 +158,13 @@ impl Numbers {
         self.slots[slot] = number + 1;
         if (number as usize + 1) * 2 > self.slots.len() {
             let doubled = filled(self.slots.len() * 2, 0);
-            give_back(std::mem::replace(&mut self.slots, doubled));
-            for number in 0..=number {
-                if let Err(slot) = self.find(hash_of(number), |_| false) {
-                    self.slots[slot] = number + 1;
+            let old = std::mem::replace(&mut self.slots, doubled);
+            for &used in old.iter().filter(|&&used| used != 0) {
+                if let Err(slot) = self.find(hash_of(used - 1), |_| false) {
+                    self.slots[slot] = used;
                 }
             }
+            give_back(old);
         }
     }
 

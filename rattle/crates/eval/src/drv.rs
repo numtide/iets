@@ -11,7 +11,9 @@ use std::hash::{BuildHasher, Hasher as _};
 use crate::builtins::messages::Level;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
+use crate::escape::{escape_from, write_escaped};
 use crate::hash::Algo;
+use crate::lanes::append;
 use crate::ops::Coerce;
 use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
@@ -21,7 +23,6 @@ use crate::word::*;
 
 use known::Known;
 use options::{BUILDER_RPC, is_option};
-use text::{escape_from, write_escaped};
 
 /// The fields of `Vm` for this module.
 #[derive(Default)]
@@ -440,7 +441,7 @@ impl Vm {
         }
         let flags = [draft.structured, draft.content_addressed, draft.impure, draft.submits_outputs];
         let flags = flags.iter().fold(0, |all, &flag| all << 1 | flag as u64);
-        let mut key = Key(self.drvs.seed, (draft.context as u64) << 32 | flags);
+        let mut key = Key(self.drvs.seed, (self.ctxs.settled(draft.context) as u64) << 32 | flags);
         for text in [&draft.name, &draft.args, &draft.env] {
             key.add(text);
         }
@@ -578,15 +579,15 @@ impl Vm {
 const ENTRY_START_OF_JSON: usize = 12;
 
 fn write_entry_start(name: &[u8], env: &mut Vec<u8>) {
-    env.extend_from_slice(b",(\"");
+    append(b",(\"", env);
     write_escaped(name, env);
-    env.extend_from_slice(b"\",\"");
+    append(b"\",\"", env);
 }
 
 /// Ends the entry whose text starts at `start`.
 fn end_entry(name: Sym, start: usize, draft: &mut Draft) {
     escape_from(&mut draft.env, start);
-    draft.env.extend_from_slice(b"\")");
+    append(b"\")", &mut draft.env);
     draft.entries.push((name, draft.env.len() as u32));
 }
 

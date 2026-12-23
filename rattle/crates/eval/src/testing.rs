@@ -155,6 +155,11 @@ impl Check<'_> {
             ensure(slot == HOLE || self.cell(slot).is_ok(), "wrong cell")?;
         }
         let source = words[3 + n];
+        if self.vm.heap.kind(words[2 + n]) == Some(Kind::Frame) {
+            let lit = self.vm.code.lits.get(source);
+            self.frame(words[2 + n])?;
+            return ensure(lit.shape == words[1] && lit.origin == words[0] >> 8, "another literal");
+        }
         self.cell(words[2 + n])?;
         ensure(source != EMPTY_SET && self.vm.is_set(source), "the source is no set")?;
         ensure(self.vm.shape_word(source) == words[1], "the source has other names")

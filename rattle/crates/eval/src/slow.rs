@@ -1,6 +1,7 @@
 //! The rare work of the loop in `run.rs`: unusual calls and returns, set patterns, errors, and selections without a cache.
 
 use crate::builtins::{BUILTINS, Last};
+use crate::code::desc::Desc;
 use crate::code::{self, Code, cache, desc, op};
 use crate::ctx::Union;
 use crate::details::{Copied, Waiting, end_of, end_of_waiting};
@@ -57,11 +58,10 @@ impl ActiveFrame {
 }
 
 unsafe fn place_of_local(code: &Code, descriptor: u32, fp: *mut u32) -> *mut u32 {
-    let payload = descriptor >> 3;
-    let (slot, depth) = if descriptor & 7 == desc::WIDE_LOCAL {
-        (code.descs.get(payload), code.descs.get(payload + 1))
-    } else {
-        (payload & 0xFFFF, payload >> 16)
+    let (slot, depth) = match desc::read(descriptor) {
+        Desc::Local { slot, depth } => (slot, depth),
+        Desc::WideLocal(index) => (code.descs.get(index), code.descs.get(index + 1)),
+        _ => unreachable!("a descriptor of a local"),
     };
     unsafe { outer_frame(fp, depth).add(SLOTS + slot as usize) }
 }
@@ -390,8 +390,10 @@ impl Vm {
             if slot == NONE && default == NONE {
                 return Err(self.fail_missing(form, shape, function));
             }
-            let is_constant = slot == NONE && default & 7 == desc::CONST;
-            plan.push(if is_constant { CONSTANT | default >> 3 } else { slot });
+            plan.push(match desc::read(default) {
+                Desc::Constant(index) if slot == NONE => CONSTANT | index,
+                _ => slot,
+            });
         }
         if !pattern.ellipsis {
             let unexpected = self.shapes.names(shape).iter().any(|name| pattern.names.binary_search(name).is_err());
@@ -712,7 +714,7 @@ impl Vm {
             return self.get(set, name).unwrap_or(ERR);
         }
         let shape = self.shape_of(set);
-        let slot = self.shapes.find(shape, name);
+        let slot = self.shapes.find_again(shape, name);
         if slot.is_some() || keep_absent {
             self.code.caches.set(cache_index, cache(shape, slot.unwrap_or(NONE)));
         }

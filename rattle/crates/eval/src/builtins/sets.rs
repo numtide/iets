@@ -102,6 +102,9 @@ fn column_of_position(vm: &mut Vm, a: Args) -> Answer {
 fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     let set = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.removeAttrs")?;
     let names = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.removeAttrs")?;
+    if let Some(made) = vm.without_again(set, names) {
+        return Ok(made);
+    }
     let shape = vm.shape_of(set);
     let mut removed = Vec::with_capacity(vm.length(names));
     for i in 0..vm.length(names) {
@@ -114,9 +117,7 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     }
     removed.sort_unstable();
     removed.dedup();
-    let mut next = removed.iter().copied().peekable();
-    let kept: Vec<u32> = (0..vm.set_size(set)).filter(|&slot| next.next_if_eq(&slot).is_none()).collect();
-    Ok(vm.selected(set, &kept, vm.origin_of(set)))
+    Ok(vm.without(set, names, &removed))
 }
 
 fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {

@@ -17,8 +17,8 @@ use crate::passed::{Passed, hashed};
 use crate::pos::{Pos, line_col};
 use crate::quick::Quick;
 use crate::sym::Syms;
+use crate::sys::FileMap;
 use crate::sys::MAX_SOURCE;
-use crate::sys::drop_pages;
 use crate::vm::{Options, Vm};
 use crate::word::{FileId, Sym};
 
@@ -71,9 +71,9 @@ struct Shared {
 struct Text {
     file: FileId,
     bytes: &'static [u8],
+    map: Option<FileMap>,
     /// The names of `scopedImport`.
     extra: Vec<Vec<u8>>,
-    is_mapped: bool,
 }
 
 struct Job {
@@ -91,7 +91,13 @@ impl Shared {
     fn are_fine(&self, texts: &[Text]) -> Vec<bool> {
         let idle = self.idle.lock().unwrap().pop();
         let mut quick = idle.unwrap_or_else(|| Quick::new(self.globals.iter().map(Vec::as_slice)));
-        let answers = texts.iter().map(|text| quick.check(text.bytes, self.dialect, &text.extra)).collect();
+        let mut check = |text: &Text| {
+            let is_fine = quick.check(text.bytes, self.dialect, &text.extra);
+            // After this, the evaluator needs small parts of a large file at most.
+            text.map.into_iter().for_each(FileMap::let_go);
+            is_fine
+        };
+        let answers = texts.iter().map(&mut check).collect();
         self.idle.lock().unwrap().push(quick);
         answers
     }
@@ -117,7 +123,6 @@ impl Shared {
 
 fn work(job: Job) -> Vec<Finding> {
     let answers = job.shared.are_fine(&job.texts);
-    let mapped: Vec<&'static [u8]> = job.texts.iter().filter(|text| text.is_mapped).map(|text| text.bytes).collect();
     let unsure = job.texts.into_iter().zip(answers).filter(|(_, is_fine)| !is_fine);
     let findings = unsure
         .map(|(text, _)| {
@@ -125,8 +130,6 @@ fn work(job: Job) -> Vec<Finding> {
             Finding { text, reading }
         })
         .collect();
-    // After this, the evaluator needs small parts of a large file at most.
-    mapped.into_iter().for_each(drop_pages);
     findings
 }
 
@@ -185,8 +188,9 @@ impl Vm {
         }
         let shared = self.shared_for_checks();
         let bytes = self.files.text(f);
+        let map = self.files.map_of(f);
         let extra_texts = extra.iter().map(|&name| self.syms.text(name).to_vec()).collect();
-        let text = Text { file: f, bytes, extra: extra_texts, is_mapped: self.files.is_mapped(f) };
+        let text = Text { file: f, bytes, map, extra: extra_texts };
         if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }

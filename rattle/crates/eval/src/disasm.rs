@@ -1,5 +1,6 @@
 //! Code as text, for people.
 
+use crate::code::desc::Desc;
 use crate::code::*;
 use crate::vm::Vm;
 use crate::word::*;
@@ -92,13 +93,13 @@ impl Vm {
     }
 
     fn show_desc(&self, descriptor: u32) -> String {
-        let (code, payload) = (&self.code, descriptor >> 3);
-        match descriptor & 7 {
-            desc::LOCAL => show_place(payload & 0xFFFF, payload >> 16),
-            desc::CONST => self.show_word(code.consts.get(payload)),
-            desc::THUNK => format!("thunk:{payload}"),
-            desc::FUNCTION => format!("function:{payload}"),
-            _ => show_place(code.descs.get(payload), code.descs.get(payload + 1)),
+        let code = &self.code;
+        match desc::read(descriptor) {
+            Desc::Local { slot, depth } => show_place(slot, depth),
+            Desc::WideLocal(index) => show_place(code.descs.get(index), code.descs.get(index + 1)),
+            Desc::Constant(index) => self.show_word(code.consts.get(index)),
+            Desc::Thunk(body) => format!("thunk:{body}"),
+            Desc::Function(body) => format!("function:{body}"),
         }
     }
 

@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use crate::code::desc::Desc;
 use crate::code::*;
 use crate::r#gen::slot_of_name;
 use crate::shape::Shapes;
@@ -262,18 +263,22 @@ impl Verifier<'_, '_> {
     }
 
     fn descriptor(&mut self, descriptor: u32) -> Check {
-        let (code, kind, payload) = (self.code, descriptor & 7, descriptor >> 3);
-        match kind {
-            desc::LOCAL => self.read(payload & 0xFFFF, payload >> 16),
-            desc::WIDE_LOCAL => self.read(code.descs.get(payload), code.descs.get(payload + 1)),
-            desc::CONST => ensure(payload < code.consts.len(), "no such constant"),
-            desc::THUNK | desc::FUNCTION => {
-                ensure(payload < code.bodies.len(), "no such body")?;
-                ensure((code.body(payload).arity != 0) == (kind == desc::FUNCTION), "a body of the other kind")?;
-                self.made.push(payload);
+        let code = self.code;
+        let made = desc::read(descriptor);
+        match made {
+            Desc::Local { slot, depth } => self.read(slot, depth),
+            Desc::WideLocal(index) if descriptor & 0xFF == desc::WIDE_LOCAL => {
+                self.read(code.descs.get(index), code.descs.get(index + 1))
+            }
+            Desc::WideLocal(_) => Err(format!("bad descriptor {descriptor:#x}")),
+            Desc::Constant(index) => ensure(index < code.consts.len(), "no such constant"),
+            Desc::Thunk(body) | Desc::Function(body) => {
+                ensure(body < code.bodies.len(), "no such body")?;
+                let is_function = matches!(made, Desc::Function(_));
+                ensure((code.body(body).arity != 0) == is_function, "a body of the other kind")?;
+                self.made.push(body);
                 Ok(())
             }
-            _ => Err(format!("bad descriptor {descriptor:#x}")),
         }
     }
 
@@ -344,7 +349,7 @@ fn ensure(holds: bool, error: &str) -> Check {
 }
 
 fn is_local(descriptor: &u32) -> bool {
-    matches!(descriptor & 7, desc::LOCAL | desc::WIDE_LOCAL)
+    matches!(desc::read(*descriptor), Desc::Local { .. } | Desc::WideLocal(_))
 }
 
 fn join(mut a: State, b: State) -> Result<State, String> {

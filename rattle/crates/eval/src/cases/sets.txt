@@ -60,6 +60,8 @@
 = { b = 2; }
 > removeAttrs { a = 1; } [ ]
 = { a = 1; }
+> let f = s: removeAttrs s l; l = [ "d" "a" "zz" "b" "a" "c" ]; in [ (f { a = 1; x = 2; b = 3; }) (f { b = 3; x = 5; a = 1; }) (f { a = 1; }) (f { a = 2; }) (f (builtins.mapAttrs (n: v: n + v) { a = "1"; x = "2"; b = "3"; })) ]
+= [ { x = 2; } { x = 5; } { } { } { x = "x2"; } ]
 > removeAttrs { } [ "a" ]
 = { }
 > removeAttrs { a = 1; } [ 1 ]
@@ -199,4 +201,13 @@
 > builtins.functionArgs { __functor = self: { a }: a; }
 ! 'functionArgs' requires a function
 > builtins.functionArgs (throw "x")
+! x
+> removeAttrs { } [ (throw "x") ]
+… while evaluating the values of the second argument passed to builtins.removeAttrs
+! x
+> removeAttrs { } [ 1 ]
+… while evaluating the values of the second argument passed to builtins.removeAttrs
+! expected a string but found an integer: 1
+> let list = [ "a" (throw "x") ]; in [ (removeAttrs { } [ "a" ]) (removeAttrs { } list) ]
+… while evaluating the values of the second argument passed to builtins.removeAttrs
 ! x

@@ -109,6 +109,8 @@ pub struct Team {
     tasks: Shared<VecDeque<Task>>,
     /// See `is_new_walk`.
     walked: Shared<HashSet<Word>>,
+    /// See `note_caught`.
+    caught: Shared<HashSet<Word>>,
     signs: Shared<Signs>,
 }
 
@@ -202,6 +204,7 @@ impl Team {
             turns: Shared::new(turns),
             tasks: Shared::new(VecDeque::new()),
             walked: Shared::new(HashSet::new()),
+            caught: Shared::new(HashSet::new()),
             signs: Shared::new(signs),
         }
     }
@@ -213,6 +216,7 @@ impl Team {
             turns: self.turns.again(helper),
             tasks: self.tasks.again(helper),
             walked: self.walked.again(helper),
+            caught: self.caught.again(helper),
             signs: self.signs.again(helper),
         }
     }
@@ -281,6 +285,17 @@ impl Team {
     pub fn is_new_walk(&mut self, value: Word) -> bool {
         let _lock = self.walked.lock();
         self.walked.insert(value)
+    }
+
+    /// Remembers a thunk whose error a `tryEval` catches. If the thunk fails again, Nix shows the traces of the first time, too.
+    pub fn note_caught(&mut self, thunk: Word) {
+        let _lock = self.caught.lock();
+        self.caught.insert(thunk);
+    }
+
+    pub fn was_caught(&self, thunk: Word) -> bool {
+        let _lock = self.caught.lock();
+        self.caught.contains(&thunk)
     }
 
     /// Some cells of the oldest task.

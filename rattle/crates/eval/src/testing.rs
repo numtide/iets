@@ -55,7 +55,7 @@ pub fn many(count: u32) -> Settings {
 }
 
 /// The second value is `needs_order`: whether the text is of no use.
-fn eval_and_count(options: Options, expression: &str) -> (String, bool) {
+pub fn eval_and_count(options: Options, expression: &str) -> (String, bool) {
     let has_threads = options.threads.most > 1;
     let (_lock, mut vm) = vm_with(options);
     let value = vm.eval_text(expression.as_bytes(), b"/");

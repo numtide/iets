@@ -401,7 +401,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{eval, eval_deep, eval_with_threads, many, vm_with};
+    use crate::testing::{eval, eval_and_count, eval_deep, eval_with_threads, many, vm_with};
     use crate::vm::Options;
 
     /// `work i` takes long enough for a helper to start.
@@ -471,6 +471,17 @@ mod tests {
         let expected = eval_deep(deep);
         let threads = native::stack::with_stack(1 << 30, move || eval_with_threads(4, deep));
         assert_eq!(threads, expected);
+    }
+
+    #[test]
+    fn a_caught_error_that_comes_again_needs_the_order() {
+        let options = || Options { threads: many(4), ..Options::default() };
+        let start = "let bad = builtins.toJSON (throw \"x\"); try = builtins.tryEval (builtins.getEnv bad); in";
+        // The second pass keeps the list, and with it `try`.
+        let again = format!("{start} [ (if try.success then 1 else builtins.stringLength bad) ]");
+        assert_eq!(eval_and_count(options(), &again), ("error: x".into(), true));
+        let other = format!("{start} [ (if try.success then 1 else throw \"y\") ]");
+        assert_eq!(eval_and_count(options(), &other), ("error: y".into(), false));
     }
 
     #[test]

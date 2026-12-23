@@ -537,6 +537,9 @@ impl Vm {
                     continue;
                 }
                 if is_thunk(top.kind) {
+                    if !self.is_caught() && self.par.team.was_caught(top.kind) {
+                        self.note_order();
+                    }
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion", Place::Unknown);
                     }
@@ -599,6 +602,9 @@ impl Vm {
     unsafe fn fail_shared(&mut self, thunk: Word) -> Option<BodyId> {
         let state = unsafe { par::read(at(thunk)) };
         let waiting = if par::is_busy(state) { par::unclaimed(state) } else { state };
+        if self.is_caught() {
+            self.par.team.note_caught(thunk);
+        }
         if self.is_helper() {
             self.release_own(thunk);
         } else {

@@ -4,6 +4,7 @@ use super::lists::grouped;
 use super::{Answer, Args, BUILTINS, builtins};
 use crate::error::{Failed, Place};
 use crate::origin::OriginEntry;
+use crate::par::How;
 use crate::sym;
 use crate::table::pair;
 use crate::vm::Vm;
@@ -147,6 +148,7 @@ fn cat_attrs(vm: &mut Vm, a: Args) -> Answer {
     let name = vm.need(Vm::need_name, vm.arg(a, 0), why)?;
     let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.catAttrs")?;
     let mut found = Vec::new();
+    vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
         let why = "while evaluating an element in the list passed as second argument to builtins.catAttrs";
         let set = vm.set_for(vm.heap.item(list, i), why)?;
@@ -166,6 +168,7 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
     let list = vm.list_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.listToAttrs")?;
     let mut named = Vec::with_capacity(vm.length(list));
     let mut origins = None;
+    vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
         let why = "while evaluating an element of the list passed to builtins.listToAttrs";
         let entry = vm.set_for(vm.heap.item(list, i), why)?;
@@ -198,6 +201,7 @@ fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
     let f = vm.need(Vm::need_function, vm.arg(a, 0), why)?;
     let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.zipAttrsWith")?;
     let mut named = Vec::new();
+    vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
         let why = "while evaluating a value of the list passed as second argument to builtins.zipAttrsWith";
         let set = vm.set_for(vm.heap.item(list, i), why)?;

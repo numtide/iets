@@ -5,6 +5,7 @@ mod evaluation;
 mod select;
 mod settings;
 mod stats;
+mod threads;
 
 use std::io::Write;
 
@@ -13,9 +14,11 @@ use evaluation::Evaluation;
 use nixeval::builtins::messages::{self, log};
 use nixeval::check::CheckMode;
 use nixeval::error::Class;
+use nixeval::par;
 use nixeval::sys;
-use nixeval::vm::Options;
+use nixeval::vm::{Options, Vm};
 use settings::{Settings, directory};
+use threads::{note_start, threads};
 
 /// `arguments` starts with the name of the program. The result is the exit status.
 pub fn run(mut arguments: Vec<Vec<u8>>) -> i32 {
@@ -50,15 +53,21 @@ fn execute(command: &Command, program: &str) -> Result<(), Vec<u8>> {
     loop {
         let start = Evaluation::new(command, options.clone(), stdin.clone(), written);
         let mut evaluation = start.map_err(|error| cannot("start the evaluator", error))?;
-        let result = evaluation.run();
+        let mut result = evaluation.run();
+        if result.is_err() && par::is_on() && reason_to_start(&evaluation.vm, &options).is_none() {
+            note_start("second pass");
+            result = messages::quietly(|| evaluation.run_alone(stdin.clone()));
+        }
         let class = evaluation.vm.error.current.class;
-        let has_late_error = options.check != CheckMode::All && evaluation.vm.has_late_error();
-        if evaluation.vm.has_wrong_code() || has_late_error {
+        if let Some(why) = reason_to_start(&evaluation.vm, &options) {
+            note_start(why);
+            let has_late_error = evaluation.vm.has_late_error();
+            options.threads = par::Settings::with_threads(1);
             options.late &= !evaluation.vm.has_wrong_code();
             if has_late_error {
                 options.check = CheckMode::All;
             }
-            written = evaluation.written;
+            written = evaluation.printed();
             messages::start_again();
             continue;
         }
@@ -66,6 +75,7 @@ fn execute(command: &Command, program: &str) -> Result<(), Vec<u8>> {
             eprint!("{}", stats::text(&mut evaluation.vm));
         }
         let is_usage = class == Class::Usage;
+        par::wait_idle(&mut evaluation.vm);
         // Nobody needs the memory again, so do not spend time on each table.
         std::mem::forget(evaluation);
         return result.map_err(|mut report| {
@@ -74,6 +84,19 @@ fn execute(command: &Command, program: &str) -> Result<(), Vec<u8>> {
             }
             report
         });
+    }
+}
+
+/// Why the results of this evaluation are of no use.
+fn reason_to_start(vm: &Vm, options: &Options) -> Option<&'static str> {
+    if vm.has_wrong_code() {
+        Some("new start: wrong code")
+    } else if vm.has_late_error() && options.check != CheckMode::All {
+        Some("new start: late error")
+    } else if vm.needs_order() {
+        Some("new start: order")
+    } else {
+        None
     }
 }
 
@@ -95,5 +118,6 @@ fn options(command: &Command) -> Options {
         ..default
     };
     command.settings.fill(&mut options, &command.include);
+    options.threads = threads(command, &options);
     options
 }

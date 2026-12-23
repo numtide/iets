@@ -195,6 +195,10 @@ struct Lines {
 
 fn position_of(vm: &mut Vm, at: Place) -> Option<Pos> {
     match at {
+        Place::Early => {
+            vm.note_order();
+            None
+        }
         Place::Unknown | Place::Caller | Place::PlacedCaller | Place::Operand => None,
         Place::Source(position) => Some(position),
         Place::Code(pc) => vm.code_pos(pc),

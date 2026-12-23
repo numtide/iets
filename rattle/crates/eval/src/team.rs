@@ -18,6 +18,8 @@ pub(crate) const HELPER_NATIVE_DEPTH: u32 = 4000;
 /// How often a `tryEval` of a helper can catch an error in one task. A helper gives a thunk that failed back, so the thunk runs
 /// again each time.
 const MOST_CAUGHT: u32 = 200;
+/// See `Vm::count_doubt`.
+const MOST_DOUBTS: u32 = 10_000;
 
 /// The fields of `Vm` for this module.
 pub struct Par {
@@ -32,6 +34,12 @@ pub struct Par {
     failed: Vec<Failure>,
     /// How many walks through a set are active whose order is not that of Nix.
     unordered: u32,
+    /// Nix perhaps does not evaluate what this thread evaluates now, because it knows the result before.
+    pub(crate) is_in_doubt: bool,
+    /// How many comparisons were in doubt.
+    doubts: u32,
+    /// A helper did not evaluate the text of an `addErrorContext`, which can print something.
+    pub(crate) has_skipped: bool,
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
 }
@@ -70,13 +78,16 @@ impl Par {
             caught: 0,
             failed: Vec::new(),
             unordered: 0,
+            is_in_doubt: false,
+            doubts: 0,
+            has_skipped: false,
             offered: 0,
         }
     }
 
     pub(crate) fn start_task(&mut self) {
-        self.stopped = false;
-        self.caught = 0;
+        (self.stopped, self.is_in_doubt, self.has_skipped) = (false, false, false);
+        (self.caught, self.unordered) = (0, 0);
     }
 }
 
@@ -248,7 +259,7 @@ impl Vm {
     /// Counts an error that `tryEval` is about to catch.
     pub(crate) fn may_catch(&mut self) -> bool {
         self.par.caught += self.is_helper() as u32;
-        if self.par.caught > MOST_CAUGHT {
+        if self.par.caught > MOST_CAUGHT || self.par.has_skipped {
             self.stop();
         }
         !self.par.stopped
@@ -267,27 +278,35 @@ impl Vm {
 
     /// For something that only a sequential evaluation does right. `Err` ends this evaluation.
     #[cold]
-    pub(crate) fn need_order(&mut self) -> Result<(), Failed> {
+    pub fn need_order(&mut self) -> Result<(), Failed> {
         if self.knows_order() {
             return Ok(());
         }
-        self.par.needs_order = true;
+        self.note_order();
         self.stop();
         Err(Failed)
     }
 
-    /// As `need_order`, for the text of a value that shows which parts of it have no value yet. Nobody reads the text of an
-    /// error in the first pass.
-    pub(crate) fn need_order_for_text(&mut self) {
-        if self.par.is_second {
-            let _ = self.need_order();
-        }
+    /// As `need_order`, at the end of the evaluation.
+    pub(crate) fn note_order(&mut self) {
+        self.par.needs_order = true;
     }
 
-    /// Calls a function that goes through a set in any order. Its result does not depend on the order, but its error does.
+    /// Whether a cell has a value that is perhaps from the first pass, so Nix perhaps does not have it yet. Nobody reads the
+    /// texts of the first pass itself.
+    pub(crate) fn is_early(&self, cell: Word) -> bool {
+        self.par.is_second && is_thunk(cell) && self.heap.done(cell).is_some()
+    }
+
+    /// Calls a function that goes through so many cells of a set in any order. Its result does not depend on the order, but its
+    /// error does.
     #[inline(always)]
-    pub(crate) fn unordered<T>(&mut self, walk: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
-        if self.knows_order() {
+    pub(crate) fn unordered<T>(
+        &mut self,
+        count: usize,
+        walk: impl FnOnce(&mut Vm) -> Result<T, Failed>,
+    ) -> Result<T, Failed> {
+        if count < 2 || self.knows_order() {
             return walk(self);
         }
         self.par.unordered += 1;
@@ -299,14 +318,20 @@ impl Vm {
         result
     }
 
-    /// For something that only the main thread does.
+    /// A comparison of values that contain themselves has no end if nobody knows that Nix ends it.
+    pub(crate) fn count_doubt(&mut self) -> Result<(), Failed> {
+        self.par.doubts += self.par.is_in_doubt as u32;
+        if self.par.doubts > MOST_DOUBTS { self.need_order() } else { Ok(()) }
+    }
+
+    /// For something that only the main thread does, because it reads other places or gives warnings from places that have no `Vm`.
     #[inline]
     pub(crate) fn need_main(&mut self) -> Result<(), Failed> {
         if self.is_helper() {
             self.stop();
             return Err(Failed);
         }
-        Ok(())
+        if self.par.unordered > 0 { self.need_order() } else { Ok(()) }
     }
 
     /// Whether the evaluation can write a text to stderr now. All texts come through here. If this thread is stopped after a
@@ -317,7 +342,7 @@ impl Vm {
             return false;
         }
         // The first pass has written all texts up to the error.
-        if self.par.is_second || !self.can_speak() {
+        if self.par.is_second || self.par.stopped || !self.can_speak() {
             return false;
         }
         self.par.unordered == 0 || self.need_order().is_ok()

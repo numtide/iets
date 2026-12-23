@@ -220,12 +220,19 @@ pub struct Area {
 }
 
 /// Addresses in one of the two areas.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Space {
     next: usize,
     /// After this address, a thread looks for more room. It is some way before the end.
     limit: usize,
     end: usize,
+}
+
+impl Default for Space {
+    /// It has no room, and `next` lies after its limit.
+    fn default() -> Space {
+        Space { next: 8, limit: 0, end: 0 }
+    }
 }
 
 impl Space {
@@ -385,7 +392,7 @@ impl Heap {
 
     /// Bytes of objects and of thunks. With several threads, these are the bytes of all parts that a thread took.
     pub fn used(&self) -> (usize, usize) {
-        let rest = (self.object_end - self.hp.addr(), self.thunk_end - self.tp.addr());
+        let rest = (self.object_end.saturating_sub(self.hp.addr()), self.thunk_end.saturating_sub(self.tp.addr()));
         (Part::Objects.taken() - rest.0, Part::Thunks.taken() - rest.1)
     }
 
@@ -795,7 +802,9 @@ impl Heap {
     /// Puts the value of a thunk in its place in a list. `==` can tell a builtin function in a thunk from one without.
     pub fn shorten_item(&mut self, list: Word, i: usize) {
         let cell = self.item(list, i);
-        if is_thunk(cell)
+        // Another thread can read the list now.
+        if !par::is_on()
+            && is_thunk(cell)
             && let Some(value) = self.done(cell)
             && !is_obj(value)
             && !is_builtin(value)

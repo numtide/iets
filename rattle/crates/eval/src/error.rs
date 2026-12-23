@@ -117,6 +117,8 @@ pub enum Place {
     PlacedCaller,
     /// The operation before that one. It gave the value in `acc`.
     Operand,
+    /// In the second of two passes: only a new start shows whether Nix knows the place.
+    Early,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

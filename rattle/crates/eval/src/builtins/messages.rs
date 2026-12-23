@@ -12,8 +12,9 @@ const ESCAPE: u8 = 0x1b;
 
 static IS_MUTED: AtomicBool = AtomicBool::new(false);
 
-/// Drops the lines of `run`. This is for something that Nix does not evaluate at this time.
-pub(crate) fn quietly<T>(run: impl FnOnce() -> T) -> T {
+/// Drops the lines of `run`. This is for something that Nix does not evaluate at this time, or that the program evaluates a
+/// second time. No other thread evaluates now.
+pub fn quietly<T>(run: impl FnOnce() -> T) -> T {
     let was_muted = IS_MUTED.swap(true, Relaxed);
     let result = run();
     IS_MUTED.store(was_muted, Relaxed);
@@ -77,6 +78,9 @@ pub fn start_again() {
 
 /// Writes whole lines. Nobody can use an error of this write.
 pub fn write(message: &[u8]) {
+    if IS_MUTED.load(Relaxed) {
+        return;
+    }
     let mut hasher = DefaultHasher::new();
     message.hash(&mut hasher);
     let hash = hasher.finish();
@@ -97,9 +101,6 @@ pub fn log_warning(text: &[u8]) {
 
 /// Writes `text` and the end of the line.
 pub fn log(text: &[u8]) {
-    if IS_MUTED.load(Relaxed) {
-        return;
-    }
     let mut line = filtered(text);
     line.push(b'\n');
     write(&line);

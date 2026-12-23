@@ -234,6 +234,10 @@ impl Show {
             return;
         }
         let cell = vm.shared_cell(cell);
+        if depth > 0 && vm.is_early(cell) {
+            // The text shows whether the cell has a value.
+            vm.note_order();
+        }
         let Some(v) = vm.known_value(cell) else {
             let is_busy = vm.heap.pending(cell) == Pending::Busy && !vm.needed_itself(cell);
             return self.text(if is_busy { CYCLE } else { "«thunk»" });

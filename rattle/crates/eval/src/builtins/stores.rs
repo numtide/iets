@@ -23,18 +23,18 @@ builtins! {
     "__appendContext" 2 Cell append_context;
     "__unsafeDiscardOutputDependency" 1 Value discard_output_dependency;
     "__addDrvOutputDependencies" 1 Value add_output_dependencies;
-    "__fetchurl" 1 Value |vm: &mut Vm, a| vm.fetch_file(vm.arg(a, 0), Method::Flat);
-    "fetchTarball" 1 Value |vm: &mut Vm, a| vm.fetch_file(vm.arg(a, 0), Method::Nar);
-    "fetchGit" 1 Value |vm: &mut Vm, a| vm.fetch_git(vm.arg(a, 0));
-    "fetchTree" 1 Value |vm: &mut Vm, a| vm.fetch_tree(vm.arg(a, 0));
-    "unknownTreeAttribute" 1 Value |vm: &mut Vm, a| vm.unknown_tree_attribute(vm.arg(a, 0));
-    "countRevisions" 2 Cell |vm: &mut Vm, a| vm.count_revisions(vm.arg(a, 0), vm.arg(a, 1));
-    "fetchFinalTree" 1 Value |vm: &mut Vm, a| vm.fetch_final_tree(vm.arg(a, 0));
+    "__fetchurl" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_file(vm.arg(a, 0), Method::Flat) };
+    "fetchTarball" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_file(vm.arg(a, 0), Method::Nar) };
+    "fetchGit" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_git(vm.arg(a, 0)) };
+    "fetchTree" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_tree(vm.arg(a, 0)) };
+    "unknownTreeAttribute" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.unknown_tree_attribute(vm.arg(a, 0)) };
+    "countRevisions" 2 Cell |vm: &mut Vm, a| { vm.need_main()?; vm.count_revisions(vm.arg(a, 0), vm.arg(a, 1)) };
+    "fetchFinalTree" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_final_tree(vm.arg(a, 0)) };
     "fetchMercurial" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("fetchMercurial"));
     "__fetchClosure" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("builtins.fetchClosure"));
-    "__getFlake" 1 Cell |vm: &mut Vm, a| vm.get_flake(vm.arg(a, 0));
-    "__parseFlakeRef" 1 Cell |vm: &mut Vm, a| vm.parse_flake_ref(vm.arg(a, 0));
-    "__flakeRefToString" 1 Cell |vm: &mut Vm, a| vm.flake_ref_to_string(vm.arg(a, 0));
+    "__getFlake" 1 Cell |vm: &mut Vm, a| { vm.need_main()?; vm.get_flake(vm.arg(a, 0)) };
+    "__parseFlakeRef" 1 Cell |vm: &mut Vm, a| { vm.need_main()?; vm.parse_flake_ref(vm.arg(a, 0)) };
+    "__flakeRefToString" 1 Cell |vm: &mut Vm, a| { vm.need_main()?; vm.flake_ref_to_string(vm.arg(a, 0)) };
 }
 
 fn derivation_strict(vm: &mut Vm, a: Args) -> Answer {
@@ -175,12 +175,15 @@ fn append_context(vm: &mut Vm, a: Args) -> Answer {
     let mut elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
     let shape = vm.shape_of(more);
     vm.name_of(b"allOutputs");
-    for i in vm.slot_order(shape) {
-        let path = vm.shapes.names(shape)[i as usize];
-        let info = vm.slot(more, i);
-        let at = Place::Attribute(vm.origin_of(more), path);
-        add_elems(vm, path, info, at, &mut elems)?;
-    }
+    let order = vm.slot_order(shape);
+    vm.unordered(order.len(), |vm| {
+        order.into_iter().try_for_each(|i| {
+            let path = vm.shapes.names(shape)[i as usize];
+            let info = vm.slot(more, i);
+            let at = Place::Attribute(vm.origin_of(more), path);
+            add_elems(vm, path, info, at, &mut elems)
+        })
+    })?;
     Ok(with_context(vm, text, elems))
 }
 

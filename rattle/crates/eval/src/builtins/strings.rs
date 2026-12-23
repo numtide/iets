@@ -5,6 +5,7 @@ use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
 use crate::lanes::append;
 use crate::ops::Coerce;
+use crate::par::How;
 use crate::regex::{self, Regex};
 use crate::sym;
 use crate::version;
@@ -85,6 +86,7 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let mut contexts = Union::default();
     contexts.add(vm.heap.context(separator));
     let mut text = Vec::new();
+    vm.offer_items(list, How::Text);
     for i in 0..vm.length(list) {
         if i > 0 {
             append(vm.text_of(separator), &mut text);

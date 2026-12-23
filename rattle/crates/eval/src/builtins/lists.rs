@@ -7,6 +7,7 @@ use super::peeksort::peeksort;
 use super::{Answer, Args, BUILTINS, builtins};
 use crate::error::{Class, Failed, Msg};
 use crate::lanes::equal_or_not_immediate;
+use crate::par::How;
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -97,9 +98,10 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
         vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.filter")?;
     let n = vm.length(list);
     let mut kept = Vec::with_capacity(n);
+    let calls = vm.calls(f, list);
     for i in 0..n {
         let item = vm.heap.item(list, i);
-        let result = vm.called(f, &[item])?;
+        let result = vm.do_call(&calls, i)?;
         let why = "while evaluating the return value of the filtering function passed to builtins.filter";
         if vm.need(Vm::need_bool, result, why)? {
             kept.push(item);
@@ -158,6 +160,7 @@ fn others_before(items: &[Word], word: Word) -> usize {
 fn concat_lists(vm: &mut Vm, a: Args) -> Answer {
     let list = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.concatLists")?;
     let mut lists = Vec::with_capacity(vm.length(list));
+    vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
         let why = "while evaluating a value of the list passed to builtins.concatLists";
         lists.push(vm.list_for(vm.heap.item(list, i), why)?);
@@ -178,8 +181,9 @@ fn joined(vm: &mut Vm, lists: &[Word]) -> Word {
 fn concat_map(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &CONCAT_MAP)?;
     let mut lists = Vec::with_capacity(vm.length(list));
+    let calls = vm.calls(f, list);
     for i in 0..vm.length(list) {
-        let result = vm.called(f, &[vm.heap.item(list, i)])?;
+        let result = vm.do_call(&calls, i)?;
         let result = vm.forced(result)?;
         if !vm.heap.is_list(result) {
             vm.fail_type("a list", result);
@@ -263,6 +267,7 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
         return Ok(list);
     }
     let f = vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.sort")?;
+    vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
         vm.forced(vm.heap.item(list, i))?;
     }
@@ -286,10 +291,11 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
 fn partition(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &PARTITION)?;
     let (mut right, mut wrong) = (Vec::new(), Vec::new());
+    let calls = vm.calls(f, list);
     for i in 0..vm.length(list) {
         let item = vm.heap.item(list, i);
         vm.forced(item)?;
-        let result = vm.called(f, &[item])?;
+        let result = vm.do_call(&calls, i)?;
         if vm.need(Vm::need_bool, result, PARTITION.result)? { right.push(item) } else { wrong.push(item) }
     }
     let entries = [(sym::RIGHT, vm.heap.list(&right)), (sym::WRONG, vm.heap.list(&wrong))];
@@ -299,9 +305,10 @@ fn partition(vm: &mut Vm, a: Args) -> Answer {
 fn group_by(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &GROUP_BY)?;
     let mut named = Vec::with_capacity(vm.length(list));
+    let calls = vm.calls(f, list);
     for i in 0..vm.length(list) {
         let item = vm.heap.item(list, i);
-        let name = vm.called(f, &[item])?;
+        let name = vm.do_call(&calls, i)?;
         named.push((vm.need(Vm::need_name, name, GROUP_BY.result)?, item));
     }
     let groups = grouped(vm, named, |_, _, group| group);

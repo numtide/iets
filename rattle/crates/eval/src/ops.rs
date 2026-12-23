@@ -7,6 +7,7 @@ use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
 use crate::lanes::append;
+use crate::par::{self, How};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::sym;
@@ -249,6 +250,14 @@ impl Vm {
         if self.set_size(a) != self.set_size(b) || self.is_known_to_differ(a, b, KNOWN_LEVELS) {
             return Ok(false);
         }
+        if !self.knows_order() {
+            let pairs = (0..self.set_size(a)).filter_map(|i| {
+                let (name, x) = (self.shapes.names(left)[i as usize], self.slot(a, i));
+                self.get(b, name).map(|y| (x, y))
+            });
+            let pairs = pairs.collect();
+            return self.pairs_eq(pairs, false);
+        }
         let mut left_order = self.in_order(self.shapes.names(left).to_vec());
         let mut right_order = self.in_order(self.shapes.names(right).to_vec());
         while let (Some(i), Some(j)) = (self.next_made(&mut left_order), self.next_made(&mut right_order)) {
@@ -288,6 +297,10 @@ impl Vm {
         if !are_open {
             return Ok(slots.is_empty());
         }
+        if !self.knows_order() {
+            let pairs = slots.iter().map(|&i| (self.slot(a, i), self.slot(b, i))).collect();
+            return self.pairs_eq(pairs, true);
+        }
         let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
         let mut order = self.in_order(names);
         while let Some(next) = self.next_made(&mut order) {
@@ -298,6 +311,21 @@ impl Vm {
             }
         }
         Ok(true)
+    }
+
+    /// Whether all these pairs are equal, for two sets of the same names if `equal`. The order of Nix is not known. Nix ends at the
+    /// first pair that differs, so `false` is right only if none of the others fails.
+    fn pairs_eq(&mut self, pairs: Vec<(Word, Word)>, mut equal: bool) -> Result<bool, Failed> {
+        self.unordered(pairs.len(), |vm| {
+            let was_in_doubt = vm.par.is_in_doubt;
+            for (x, y) in pairs {
+                vm.par.is_in_doubt |= !equal;
+                vm.count_doubt()?;
+                equal &= vm.cell_eq(x, y)?;
+            }
+            vm.par.is_in_doubt = was_in_doubt;
+            Ok(equal)
+        })
     }
 
     /// The value of a cell, if it is there or if it surely needs no other value: `[ x ]` or `{ a = x; }`.
@@ -659,7 +687,7 @@ impl Vm {
         why: &str,
         at: Place,
     ) -> Result<T, Failed> {
-        if result.is_err() {
+        if result.is_err() && !par::is_on() {
             self.place_call_at(at);
             self.error.place_wrong_type(at);
             self.trace_at(why, at);
@@ -669,6 +697,9 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_part(&mut self, set: Word, name: Sym, text: impl Into<Msg>) -> Failed {
+        if par::is_on() {
+            return Failed;
+        }
         let at = self.attr_place(self.origin_of(set), name);
         self.trace(text, at);
         Failed
@@ -804,6 +835,7 @@ impl Vm {
         c: &mut Union,
     ) -> Result<(), Failed> {
         let n = self.length(list);
+        self.offer_items(list, How::Text);
         for i in 0..n {
             let item = self.heap.item(list, i);
             let of_item = Line { text: "while evaluating one element of the list", ..line };
@@ -875,11 +907,16 @@ impl Vm {
         self.nested_at(at, |vm| {
             let v = vm.forced_call(cell)?;
             if vm.is_set(v) && seen.insert(v) {
-                for i in vm.deep_order(v) {
-                    let cell = vm.slot(v, i);
-                    vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))?;
-                }
+                let order = vm.deep_order(v);
+                vm.offer_slots(v, How::Deep);
+                vm.unordered(order.len(), |vm| {
+                    order.into_iter().try_for_each(|i| {
+                        let cell = vm.slot(v, i);
+                        vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))
+                    })
+                })?;
             } else if vm.heap.is_list(v) && seen.insert(v) {
+                vm.offer_items(v, How::Deep);
                 for i in 0..vm.length(v) {
                     let result = vm.deep_new(vm.heap.item(v, i), seen);
                     if result.is_err() {
@@ -908,6 +945,9 @@ impl Vm {
 
     #[cold]
     fn trace_attribute(&mut self, set: Word, i: u32) -> Failed {
+        if par::is_on() {
+            return Failed;
+        }
         let shape = self.shape_of(set);
         let name = self.shapes.names(shape)[i as usize];
         let at = self.attr_place(self.origin_of(set), name);

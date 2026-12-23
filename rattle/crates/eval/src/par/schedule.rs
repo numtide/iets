@@ -97,8 +97,6 @@ struct Signs {
     ready: AtomicU32,
     /// All helpers end their tasks.
     stop: AtomicU32,
-    /// All helpers end.
-    quit: AtomicU32,
 }
 
 /// The handle of one thread. Thread 0 frees the rest.
@@ -187,7 +185,6 @@ impl Team {
             room: AtomicU32::new(0),
             ready: AtomicU32::new(0),
             stop: AtomicU32::new(0),
-            quit: AtomicU32::new(0),
         };
         super::set_on(settings.most > 1);
         Team {
@@ -353,7 +350,8 @@ impl Team {
         {
             let _lock = self.turns.lock();
             let turns = &mut *self.turns;
-            for thread in 0..turns.helpers.len() + 1 {
+            // `helpers` does not have a new thread at once.
+            for thread in 0..MAX_THREADS {
                 if turns.waits[thread] == thunk {
                     turns.waits[thread] = 0;
                     if thread == 0 { turns.ready.push_front(0) } else { turns.ready.push_back(thread as u32) }
@@ -400,7 +398,6 @@ impl Team {
     /// Ends all helpers. After this, there is one thread.
     pub fn end(&mut self) {
         self.wait_idle();
-        self.signs.quit.store(1, Ordering::SeqCst);
         for number in 1..=self.turns.helpers.len() {
             self.signs.parkers[number].wake();
         }

@@ -74,7 +74,13 @@ impl Vm {
             return Place::Unknown;
         }
         let (state, function) = unsafe { read_thunk::<true>(at(cell)) };
-        let function = self.heap.done(function).filter(|_| state & 3 == state::APPLY);
+        if state & 3 != state::APPLY {
+            return Place::Unknown;
+        }
+        if self.is_early(function) {
+            return Place::Early;
+        }
+        let function = self.heap.done(function);
         function.map_or(Place::Unknown, |function| self.place_of_value(function))
     }
 
@@ -573,7 +579,7 @@ impl Vm {
                         return Next::Run;
                     }
                     record::TRY => self.trace_at(calling_builtin("tryEval"), Place::Caller),
-                    record::CONTEXT if self.is_helper() => {}
+                    record::CONTEXT if self.is_helper() => self.par.has_skipped = true,
                     record::CONTEXT => {
                         self.add_context(top.pc);
                     }

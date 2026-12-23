@@ -1686,6 +1686,41 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval --strict --show-trace -E '(derivationStrict { name = "a"; builder = "b"; system = "s"; outputHash = ""; outputHashAlgo = "md5"; }).lib'
+! warning: found empty hash, assuming 'md5-AAAAAAAAAAAAAAAAAAAAAA=='
+! error:
+!        … while evaluating the attribute 'lib'
+!          at «string»:1:1:
+!             1| (derivationStrict { name = "a"; builder = "b"; system = "s"; outputHash = ""; outputHashAlgo = "md5"; }).lib
+!              | ^
+! 
+!        error: attribute 'lib' missing
+= 1
+$ nix --eval --strict --xml --show-trace -E '{ b = [ (map ({ a }: a) [ 1 ]) ]; }'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <attrs>
+>     <attr column="3" line="1" name="b">
+>       <list>
+>         <list>
+>         </list>
+>       </list>
+>     </attr>
+>   </attrs>
+> </expr>
+! error:
+!        … from call site
+!          at «string»:1:3:
+!             1| { b = [ (map ({ a }: a) [ 1 ]) ]; }
+!              |   ^
+! 
+!        … while evaluating the value passed for the lambda argument
+!          at «string»:1:15:
+!             1| { b = [ (map ({ a }: a) [ 1 ]) ]; }
+!              |               ^
+! 
+!        error: expected a set but found an integer: 1
+= 1
 $ nix --eval --strict -E '(derivation { name = "n"; system = "x"; builder = "b"; __structuredAttrs = true; exportReferencesGraph = [ "r" "" ]; }).drvPath'
 > "/nix/store/0n1cnp7v2w2znzw10qni3jpa3mrycrsr-n.drv"
 ! warning: 'exportReferencesGraph' in structured attrs is not a JSON object, ignoring

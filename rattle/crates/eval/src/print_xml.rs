@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::ctx::Union;
-use crate::error::{Class, Failed};
+use crate::error::{self, Class, Failed};
 use crate::lex::{class, is_class};
 use crate::pos::Pos;
 use crate::print::{short_float, write_path};
@@ -31,7 +31,8 @@ impl Vm {
     /// Adds a value as XML, and its context to `c`. After an error, `out` has the elements before it, all closed.
     pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         out.extend_from_slice(b"<?xml version='1.0' encoding='utf-8'?>\n");
-        let mut writer = Writer { vm: self, how, out, contexts: c, depth: 0, level: 0, seen: HashSet::new() };
+        let at = error::Place::Unknown;
+        let mut writer = Writer { vm: self, how, out, contexts: c, depth: 0, level: 0, at, seen: HashSet::new() };
         writer.element("expr", &[], |writer| writer.value(v))
     }
 }
@@ -48,6 +49,8 @@ struct Writer<'a> {
     depth: usize,
     /// The values that this one is in.
     level: u32,
+    /// The innermost attribute that has the value.
+    at: error::Place,
     /// The `drvPath` of each derivation that has its attributes in the output.
     seen: HashSet<Vec<u8>>,
 }
@@ -113,7 +116,7 @@ impl Writer<'_> {
 
     /// `None` for a thunk, if nobody asks for all parts.
     fn known(&mut self, cell: Word) -> Result<Option<Word>, Failed> {
-        if self.how.strict { self.vm.forced(cell).map(Some) } else { Ok(self.vm.known_value(cell)) }
+        if self.how.strict { self.vm.forced_at(cell, self.at).map(Some) } else { Ok(self.vm.known_value(cell)) }
     }
 
     fn nested(&mut self, cell: Word) -> Result<(), Failed> {
@@ -173,13 +176,16 @@ impl Writer<'_> {
     /// The text of an attribute that is an evaluated string.
     fn text_attribute(&mut self, set: Word, name: Sym) -> Result<Option<Vec<u8>>, Failed> {
         let Some(cell) = self.vm.get(set, name) else { return Ok(None) };
+        let around = std::mem::replace(&mut self.at, error::Place::Attribute(self.vm.origin_of(set), name));
         let value = self.known(cell)?;
+        self.at = around;
         Ok(value.filter(|&v| self.vm.heap.is_string(v)).map(|v| self.vm.text_of(v).to_vec()))
     }
 
     fn attributes(&mut self, set: Word) -> Result<(), Failed> {
         let shape = self.vm.shape_of(set);
         let origin = self.vm.origin_of(set);
+        let around = self.at;
         for k in 0..self.vm.set_size(set) {
             let (name, cell) = self.vm.nth_by_name(set, shape, k);
             let place = if self.how.location { self.vm.attr_place(origin, name) } else { None };
@@ -188,8 +194,10 @@ impl Writer<'_> {
             let mut attributes = place.attributes();
             attributes.push(("name", &text));
             attributes.sort_unstable();
+            self.at = error::Place::Attribute(origin, name);
             self.element("attr", &attributes, |writer| writer.nested(cell))?;
         }
+        self.at = around;
         Ok(())
     }
 

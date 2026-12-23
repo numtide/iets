@@ -213,6 +213,8 @@ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 
 nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
 nix --eval --strict --show-trace -E 'let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a'
 nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")'
+nix --eval --strict --show-trace -E '(derivationStrict { name = "a"; builder = "b"; system = "s"; outputHash = ""; outputHashAlgo = "md5"; }).lib'
+nix --eval --strict --xml --show-trace -E '{ b = [ (map ({ a }: a) [ 1 ]) ]; }'
 nix --eval --strict -E '(derivation { name = "n"; system = "x"; builder = "b"; __structuredAttrs = true; exportReferencesGraph = [ "r" "" ]; }).drvPath'
 nix --eval --strict -E '(derivation { name = "n"; system = "x"; builder = "b"; __structuredAttrs = true; outputChecks.out.maxSize = "a"; }).drvPath'
 nix --eval --json -E '{ a = /no/such/file; b = 1 + 1; }'

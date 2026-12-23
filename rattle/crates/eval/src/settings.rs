@@ -27,6 +27,8 @@ impl Vm {
 
     /// A warning without a position.
     pub fn warn(&mut self, text: &str) {
-        warn(text);
+        if !self.error.is_quiet {
+            warn(text);
+        }
     }
 }

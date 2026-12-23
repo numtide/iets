@@ -362,7 +362,9 @@ impl Vm {
     fn warn_about(&mut self, draft: &Draft, key: Sym, text: &str) {
         let at = self.attr_place(self.origin_of(draft.attrs), key);
         let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
-        self.warn_while(doing.as_bytes(), text.as_bytes(), at);
+        if !self.error.is_quiet {
+            self.warn_while(doing.as_bytes(), text.as_bytes(), at);
+        }
     }
 
     fn output_method(&mut self, mode: &[u8], name: &[u8]) -> Result<Method, Failed> {

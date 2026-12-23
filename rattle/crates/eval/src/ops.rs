@@ -663,11 +663,12 @@ impl Vm {
     /// `forceValue(v, v.determinePos(noPos))` in Nix.
     pub fn forced_call(&mut self, cell: Word) -> Result<Word, Failed> {
         let at = self.place_of_call(cell);
-        self.forced(cell).inspect_err(|_| {
-            if at != Place::Unknown {
-                self.error.set_step(Step::Applied(at));
-            }
-        })
+        self.forced_at(cell, at)
+    }
+
+    /// As `forced`. If the cell is a call, its place is `at`.
+    pub(crate) fn forced_at(&mut self, cell: Word, at: Place) -> Result<Word, Failed> {
+        self.forced(cell).inspect_err(|_| self.error.set_step(Step::Applied(at)))
     }
 
     fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {

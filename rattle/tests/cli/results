@@ -1686,6 +1686,24 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval -E '1 || [ (let a_name_that_is_so_long_that_the_parser_skips_it = 1; in { a = "b"; }) ]'
+! error:
+!        … in the left operand of '||'
+! 
+!        error: expected a Boolean but found an integer: 1
+= 1
+$ nix --eval -E 'true && [ ("a text that is so long that the parser skips the group" + "b") ]'
+! error:
+!        … in the right operand of '&&'
+!          at «string»:1:69:
+!             1| true && [ ("a text that is so long that the parser skips the group" + "b") ]
+!              |                                                                     ^
+! 
+!        error: expected a Boolean but found a list: [ «thunk» ]
+!        at «string»:1:69:
+!             1| true && [ ("a text that is so long that the parser skips the group" + "b") ]
+!              |                                                                     ^
+= 1
 $ nix --eval -E 'let late = [ { a = unknown; } ]; in builtins.trace "never" 1'
 ! error: undefined variable 'unknown'
 !        at «string»:1:20:

@@ -5,7 +5,7 @@
 //! dropped then, because it is equal to the old one. A debug build compares both after each compile.
 
 use crate::code::*;
-use crate::parse::{DYNAMIC, NodeKind, Tree};
+use crate::parse::{DYNAMIC, NodeKind, Tree, parse_at};
 use crate::pos::Pos;
 use crate::print::write_name;
 use crate::skip::skip_group;
@@ -192,6 +192,11 @@ pub(crate) fn position_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
     match node.kind {
         NodeKind::Int | NodeKind::Float | NodeKind::Text | NodeKind::LongText | NodeKind::Path | NodeKind::Let => NONE,
         NodeKind::Not | NodeKind::Has => position_of(tree, text, node.a),
+        NodeKind::Late => {
+            let mut late = Tree::new();
+            let read = parse_at(text, node.a, node.b, &mut Syms::new(), b"", &mut late);
+            read.map_or(NONE, |()| position_of(&late, text, late.root))
+        }
         NodeKind::List if node.b == 0 => NONE,
         NodeKind::List => position_of(tree, text, tree.extra[node.a as usize]),
         // The first part of the string, not the quote. An indented string has the position of its start.

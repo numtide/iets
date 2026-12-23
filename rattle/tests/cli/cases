@@ -213,6 +213,8 @@ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 
 nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
 nix --eval --strict --show-trace -E 'let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a'
 nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")'
+nix --eval -E '1 || [ (let a_name_that_is_so_long_that_the_parser_skips_it = 1; in { a = "b"; }) ]'
+nix --eval -E 'true && [ ("a text that is so long that the parser skips the group" + "b") ]'
 nix --eval -E 'let late = [ { a = unknown; } ]; in builtins.trace "never" 1'
 nix --eval -E 'builtins.trace "one" (builtins.trace "two" (import ./fails/unknown.nix))'
 nix --eval -E 'builtins.trace "after the warning" ((x: x) or 1)'

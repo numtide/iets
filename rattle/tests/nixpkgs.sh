@@ -86,9 +86,7 @@ reference() {
 
 # whole BIN DIR/PREFIX
 whole() {
-  local without
-  without=$(awk -F'\t' '$2 ~ /^error:/ {printf "\"%s\" ", $1}' "$(reference "")")
-  part "$1" "" "without = [ $without ];" "$2.err" >"$2.out"
+  part "$1" "" "without = [ $(names_that_fail) ];" "$2.err" >"$2.out"
   echo $? >"$2.code"
 }
 

@@ -17,7 +17,7 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
 | `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs against recorded results |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `nixpkgs.sh BIN [SET]` | `drvPath` of all names of nixpkgs (20 s), or of a set such as `python3Packages` |
-| `random-programs.py SEED COUNT BIN..` | random programs about scopes and frames; Nix runs beside each BIN |
+| `random/programs.py SEED COUNT BIN..` | random programs about scopes and frames; Nix runs beside each BIN |
 | `bench.sh BIN [WORKLOAD..]` | instructions, cycles, time and memory against the baseline |
 
 The states of a case: `ok`; `place` (the right message, but other positions or traces); `stderr` (the right value, but other
@@ -28,7 +28,7 @@ warnings); `message` (another message); `value`; `exit` (fails and must not, or 
 - `WAS=FOLDER quick.sh` names the cases that were good in an earlier run.
 - `LOOSE=1` ignores the hash of a store path in `nixpkgs.sh`.
 
-`random-programs.py` needs Python: `nix shell nixpkgs#python3 -c tests/random-programs.py 1 5000 BIN:all`. With `:all`, only
+`random/programs.py` needs Python: `nix shell nixpkgs#python3 -c tests/random/programs.py 1 5000 BIN:all`. With `:all`, only
 `place` is a normal difference. Without it, a program with two errors can show another one of them (DESIGN.md, section 12).
 
 `sanitize.sh` looks for memory errors: `sanitize.sh thread` builds a program with ThreadSanitizer for `quick.sh`, and

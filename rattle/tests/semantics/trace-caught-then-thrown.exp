@@ -1,0 +1,19 @@
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while calling the 'seq' builtin
+!          at /pwd/trace-caught-then-thrown.nix:2:48:
+!             1| # --strict | an error that was caught keeps the traces of its first evaluation when it is thrown again
+!             2| let s = throw "again"; in [ (builtins.tryEval (builtins.seq 1 s)).success s ]
+!              |                                                ^
+!             3|
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/trace-caught-then-thrown.nix:2:9:
+!             1| # --strict | an error that was caught keeps the traces of its first evaluation when it is thrown again
+!             2| let s = throw "again"; in [ (builtins.tryEval (builtins.seq 1 s)).success s ]
+!              |         ^
+!             3|
+! 
+!        error: again
+= 1

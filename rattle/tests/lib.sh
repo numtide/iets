@@ -51,6 +51,9 @@ with_options() {
   echo "$script"
 }
 
+# The names at the top of nixpkgs that Nix cannot evaluate, in quotes. `nixpkgs.sh BIN` makes the file.
+names_that_fail() { awk -F'\t' '$2 ~ /^error:/ {printf "\"%s\" ", $1}' "$REFS/$(basename "$(nixpkgs_path)").tsv"; }
+
 # split N ITEM...    prints lines of at most N items, for xargs -L 1
 split() { local n=$1; shift; printf '%s\n' "$@" | xargs -n "$n"; }
 

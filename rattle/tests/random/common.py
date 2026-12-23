@@ -1,0 +1,225 @@
+"""Shared by the tools for random programs: how to run a program, to compare it with Nix, and to make it small."""
+import collections
+import concurrent.futures
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+NIX = os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate")
+JOBS = int(os.environ.get("JOBS", "5"))
+TESTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIMIT = 30
+
+# These differences are wrong results. The others are the order of texts, positions, and work that was done again.
+WRONG = ("crash", "exit", "value", "message", "stderr", "test")
+
+Result = collections.namedtuple("Result", "code out err counts")
+
+
+def environment(folder):
+    """No setting of the user, and a cache that is empty."""
+    names = {name: os.environ[name] for name in ("PATH", "TMPDIR", "NIXEVAL_SOURCES") if name in os.environ}
+    return names | {
+        "HOME": "/fake-home", "NIX_REMOTE": "dummy://", "NIX_STATE_DIR": "/var/empty", "NIX_CONF_DIR": "/var/empty",
+        "NIX_USER_CONF_FILES": "/dev/null", "NIX_PATH": "", "NO_COLOR": "1", "LC_ALL": "C", "XDG_CACHE_HOME": f"{folder}/cache",
+    }
+
+
+def run(command, folder, variables=None, text=None):
+    """Runs a command in a folder. `counts` has the sums of the file NIXEVAL_COUNTS."""
+    counts_file = f"{folder}/counts.{os.getpid()}.{random.getrandbits(48)}"
+    env = environment(folder) | {"NIXEVAL_COUNTS": counts_file} | (variables or {})
+    try:
+        process = subprocess.run(
+            ["timeout", "-s", "KILL", str(LIMIT), *command], input=text, env=env, cwd=folder, capture_output=True, check=False)
+    finally:
+        counts = read_counts(counts_file)
+    code = process.returncode if process.returncode >= 0 else 128 - process.returncode
+    return Result(code, process.stdout.decode(errors="replace"), process.stderr.decode(errors="replace"), counts)
+
+
+def read_counts(path):
+    counts = collections.Counter()
+    if os.path.exists(path):
+        for line in open(path):
+            key, _, value = line.strip().partition(" ")
+            if value.isdigit():
+                counts[key] += int(value)
+            elif key == "again":
+                counts["again"] += 1
+        os.remove(path)
+    return counts
+
+
+def last_error(text):
+    lines = [line.strip() for line in text.splitlines() if line.strip().startswith("error:")]
+    return lines[-1] if lines else text[-200:]
+
+
+def state(expected, found):
+    """As `state` in ../lib.sh. `order` is for the same texts in another order."""
+    if found.code >= 124:
+        return "crash"
+    if expected.code >= 124:
+        return "unknown"
+    if expected.code != found.code:
+        return "exit"
+    if expected.out != found.out:
+        return "value"
+    if expected.err == found.err:
+        return "ok"
+    if expected.code == 0:
+        return "order" if sorted(expected.err.splitlines()) == sorted(found.err.splitlines()) else "stderr"
+    if last_error(expected.err) != last_error(found.err):
+        return "message"
+    return "place"
+
+
+class Way:
+    """A line of a file such as ../ways/ways: a name, settings, and what NIXEVAL_COUNTS has to show."""
+
+    def __init__(self, line):
+        self.name, *words = line.split()
+        self.settings = [word for word in words if "=" in word]
+        self.needs = [word.split(">") for word in words if ">" in word]
+
+    def variables(self, seed):
+        """{1..50} becomes a number of this range, which depends on the seed only."""
+        numbers = random.Random(f"{self.name} {seed}")
+        pick = lambda match: str(numbers.randint(int(match[1]), int(match[2])))
+        return dict(re.sub(r"\{(\d+)\.\.(\d+)\}", pick, setting).split("=", 1) for setting in self.settings)
+
+
+def ways(path=None):
+    path = path or os.environ.get("WAYS", f"{TESTS}/ways/ways")
+    return [Way(line) for line in open(path) if line.strip() and not line.startswith("#")]
+
+
+class Folder:
+    """A folder for one program, which ends with it."""
+
+    def __enter__(self):
+        self.path = tempfile.mkdtemp(prefix="random-")
+        return self.path
+
+    def __exit__(self, *_):
+        subprocess.run(["chmod", "-R", "u+w", self.path], check=False)
+        shutil.rmtree(self.path, ignore_errors=True)
+
+
+def first_difference(one, other):
+    """The first line of the output of `one` that is another one in `other`."""
+    texts = [f"status {result.code}\n{result.out}\n{result.err}".split("\n") for result in (one, other)]
+    for line, partner in zip(*texts):
+        if line != partner:
+            at = next((i for i, (a, b) in enumerate(zip(line, partner)) if a != b), 0)
+            return line[max(0, at - 80):]
+    return "(the end)"
+
+
+class Report:
+    """Counts states, and prints the first programs of each kind of difference."""
+
+    def __init__(self, most=3):
+        self.states = collections.Counter()
+        self.sums = collections.defaultdict(collections.Counter)
+        self.most = most
+
+    def add(self, name, way, seed, expected, found):
+        self.states[f"{way} {name}"] += 1
+        self.sums[way].update(found.counts)
+        if name not in WRONG + ("place", "order", "again") or self.states[f"{way} {name}"] > self.most:
+            return
+        print(f"{name} {way}: program {seed}")
+        print(f"  Nix: {first_difference(expected, found):.200}\n  now: {first_difference(found, expected):.200}")
+        sys.stdout.flush()
+
+    def finish(self, what, used):
+        """The exit status: 1 for a difference, 2 if a setting had no effect."""
+        print(f"{what}. " + ", ".join(f"{name}: {number}" for name, number in sorted(self.states.items())))
+        status = int(any(name.split()[-1] in WRONG + ("place", "order", "again") for name in self.states))
+        for way in used:
+            for key, least in way.needs:
+                if self.sums[way.name][key] <= int(least):
+                    print(f"unused {way.name}: {key} {self.sums[way.name][key]}")
+                    status = 2
+        return status
+
+
+def in_parallel(function, items):
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        yield from pool.map(function, items)
+
+
+# A program as a tree. The generators put marks around each expression; `strip` takes them out.
+OPEN, MIDDLE, CLOSE = "\x01", "\x02", "\x03"
+
+
+def mark(number, text):
+    return f"{OPEN}{number}{MIDDLE}{text}{CLOSE}"
+
+
+def strip(text):
+    return re.sub(f"{OPEN}\\d+{MIDDLE}|{CLOSE}", "", text)
+
+
+def spans(text):
+    """(start, end, number) of each marked expression, the outer ones first."""
+    found, stack = [], []
+    for match in re.finditer(f"{OPEN}(\\d+){MIDDLE}|{CLOSE}", text):
+        if match[0] == CLOSE:
+            start, number = stack.pop()
+            found.append((start, match.end(), number))
+        else:
+            stack.append((match.start(), int(match[1])))
+    return sorted(found, key=lambda span: span[0] - span[1])
+
+
+def without_lines(text, is_bad):
+    """The generators write each definition and each item on a line of its own."""
+    lines = text.split("\n")
+    size = max(1, len(lines) // 2)
+    while size >= 1:
+        at = 0
+        while at < len(lines):
+            candidate = lines[:at] + lines[at + size:]
+            if is_bad(strip("\n".join(candidate))):
+                lines = candidate
+            else:
+                at += size
+        size //= 2
+    return "\n".join(lines)
+
+
+def reduce(text, simple, is_bad, steps=400):
+    """Leaves out lines, and then replaces expressions by simple ones or by a part of them with the same type, while the program
+    stays bad. `simple(number)` gives (type, texts) for an expression."""
+    text = without_lines(text, is_bad)
+    done = False
+    while not done and steps > 0:
+        done = True
+        for start, end, number in spans(text):
+            type_, texts = simple(number)
+            inner = [text[start + a:start + b] for a, b, other in spans(text[start:end])[1:] if simple(other)[0] == type_]
+            for other in [*texts, *inner[:4]]:
+                if len(strip(other)) >= len(strip(text[start:end])):
+                    continue
+                steps -= 1
+                candidate = text[:start] + other + text[end:]
+                if is_bad(strip(candidate)):
+                    text, done = candidate, False
+                    break
+            if not done or steps <= 0:
+                break
+    return strip(without_lines(text, is_bad))
+
+
+def main(run_main):
+    try:
+        sys.exit(run_main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -36,6 +36,11 @@ impl Lines {
     }
 }
 
+/// As `Lines::line_col`, for one position in a text. A byte after the end is the end.
+pub fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
+    Lines::new(text).line_col(byte.min(text.len() as u32))
+}
+
 impl Vm {
     /// The positions of the body that has a code address, and the word offset of the address.
     fn source_at(&mut self, pc: u32) -> Option<(FileId, &BodySource, u32)> {
@@ -111,11 +116,10 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
-    use super::Lines;
+    use super::line_col;
 
     fn all(text: &[u8]) -> Vec<(u32, u32)> {
-        let lines = Lines::new(text);
-        (0..=text.len() as u32).map(|byte| lines.line_col(byte)).collect()
+        (0..=text.len() as u32).map(|byte| line_col(text, byte)).collect()
     }
 
     #[test]

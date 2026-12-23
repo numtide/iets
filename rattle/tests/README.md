@@ -7,10 +7,25 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
     quick.sh [BIN]          all quick suites, in about 10 seconds. Without BIN, it builds the program and runs the unit tests, too
     gate.sh [PART..]        all that has to be right before a merge, one line for each part
     bench.sh BIN            time, instructions and memory of BIN and of iets, with one worker and with the default, cold and warm
+    scaling.sh BIN          the same against the number of threads, 1 to 32. QUICK=yes needs about one minute
     status.sh FILE.states.. the cases that fail, by team and state
 
 `gate.sh` and `quick.sh` are good if each case is `ok` or has the state that the file `known` has for it. A part that could not
 run is `not run`, which is not good.
+
+## Speed against the number of threads
+
+`scaling.sh BIN [WORKLOAD..]` runs BIN and iets with 1, 2, 3, 4, 6, 8, 12, 16, 24 and 32 threads in alternation. First it proves
+that the setting works: it counts the threads that run at the same time, and stops if there are more than N, or only one. The
+last lines give the best number of threads and the part of the work that is not parallel (Amdahl's law, up to 8 threads). The
+workload `systems` is 16 NixOS hosts in one set, and there BIN also runs with copies of the process, if it can make them.
+
+- `QUICK=yes` is the short form, and `gate.sh scaling` runs it. It is information, never good or `BAD`.
+- `PLACE=packed` fills one L3 cache after the other. Without it, the system places the threads.
+- `RECORD=yes COMMIT=c2301133` writes the numbers of a commit to `scaling.csv`. `scaling.sh commits` lists the commits, and
+  `scaling.sh compare OLD NEW` shows two side by side. Look at the rows of iets first: they show how equal the conditions were.
+- `MORE='before=BIN2' ONLY='rattle;before'` compares two builds in one alternation. That is better than the history for a small
+  difference, because other programs disturb both in the same way.
 
 ## Suites of `quick.sh`
 

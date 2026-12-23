@@ -234,6 +234,10 @@ impl Vm {
         if let Some(value) = self.heap.done(cell) {
             return Some(value);
         }
+        self.evaluate_compared();
+        if let Some(value) = self.heap.done(cell) {
+            return Some(value);
+        }
         let body = self.heap.waiting_body(cell)?;
         let late = self.code.late_of(body)?;
         if self.code.word(self.code.body(body).pc) & 0xFF == op::LATE {

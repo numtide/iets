@@ -16,7 +16,23 @@ use crate::word::*;
 
 /// The fields of `Vm` for this module.
 #[derive(Default)]
-pub struct OpsState {}
+pub struct OpsState {
+    /// How many copies of literals `known_eq` made.
+    literals: u32,
+    /// The comparisons that run now, if they left out equal literals.
+    running: Vec<Comparison>,
+}
+
+/// A comparison of two sets with the same names.
+struct Comparison {
+    a: Word,
+    b: Word,
+    shape: ShapeId,
+    /// The slots with equal literals. Nix evaluates each one before it comes to a later name.
+    literals: Vec<u32>,
+    /// The slot that is compared now.
+    at: u32,
+}
 
 /// How deep a comparison looks for values that are there already. It is a limit for the work that is done twice.
 const KNOWN_LEVELS: u32 = 3;
@@ -244,7 +260,10 @@ impl Vm {
         if left == right {
             return self.slots_eq(a, b, left);
         }
-        if self.set_size(a) != self.set_size(b) || self.is_known_to_differ(a, b, KNOWN_LEVELS) {
+        let literals = self.ops.literals;
+        if self.set_size(a) != self.set_size(b)
+            || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.literals == literals
+        {
             return Ok(false);
         }
         let mut left_order = self.in_order(self.shapes.names(left).to_vec());
@@ -273,23 +292,59 @@ impl Vm {
 
     /// The comparison of two sets with the same names. The order counts only if more than one step can fail or can end it.
     fn slots_eq(&mut self, a: Word, b: Word, shape: ShapeId) -> Result<bool, Failed> {
-        // The slots that do not surely have equal values.
-        let (mut slots, mut are_open) = (Vec::new(), false);
+        // The slots that do not surely have equal values, and those that have equal literals.
+        let (mut slots, mut literals, mut are_open) = (Vec::new(), Vec::new(), false);
+        let first = self.ops.literals;
         for i in 0..self.shapes.size(shape) {
             let (x, y) = (self.slot(a, i), self.slot(b, i));
+            let before = self.ops.literals;
             let known = self.known_eq(x, y, KNOWN_LEVELS);
             are_open |= known.is_none();
             if known != Some(true) {
                 slots.push(i);
+            } else if self.ops.literals != before {
+                literals.push(i);
             }
         }
-        if !are_open {
+        if !are_open && self.ops.literals == first {
             return Ok(slots.is_empty());
         }
+        if literals.is_empty() {
+            return self.slots_eq_in_order(a, b, shape, &slots, false);
+        }
+        self.ops.running.push(Comparison { a, b, shape, literals, at: NONE });
+        let result = self.slots_eq_in_order(a, b, shape, &slots, true);
+        let mut comparison = self.ops.running.pop().expect("this comparison");
+        if result == Ok(true) {
+            for &i in &comparison.literals {
+                let (x, y) = (self.slot(a, i), self.slot(b, i));
+                self.cell_eq(x, y)?;
+            }
+            return result;
+        }
+        let waiting = result.is_err().then(|| self.error.set_aside());
+        self.evaluate_literals(&mut comparison);
+        if let Some(waiting) = waiting {
+            self.error.resume(waiting);
+        }
+        result
+    }
+
+    fn slots_eq_in_order(
+        &mut self,
+        a: Word,
+        b: Word,
+        shape: ShapeId,
+        slots: &[u32],
+        is_noted: bool,
+    ) -> Result<bool, Failed> {
         let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
         let mut order = self.in_order(names);
         while let Some(next) = self.next_made(&mut order) {
             let i = slots[next as usize];
+            if is_noted {
+                self.ops.running.last_mut().expect("this comparison").at = i;
+            }
             let (x, y) = (self.slot(a, i), self.slot(b, i));
             if !self.cell_eq(x, y)? {
                 return Ok(false);
@@ -298,7 +353,40 @@ impl Vm {
         Ok(true)
     }
 
-    /// The value of a cell, if it is there or if it surely needs no other value: `[ x ]` or `{ a = x; }`.
+    /// Evaluates the literals that Nix has evaluated when it comes to the slot `at`. They are equal, so nothing can fail.
+    #[cold]
+    fn evaluate_literals(&mut self, comparison: &mut Comparison) {
+        let &mut Comparison { a, b, shape, at, .. } = comparison;
+        let slots: Vec<u32> = comparison.literals.iter().copied().chain([at]).collect();
+        let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
+        let mut order = self.in_order(names);
+        while let Some(next) = self.next_made(&mut order) {
+            let i = slots[next as usize];
+            if i == at {
+                return;
+            }
+            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            let _ = self.cell_eq(x, y);
+            comparison.literals.retain(|&slot| slot != i);
+        }
+    }
+
+    /// A printer is about to show a thunk. In Nix it can have a value, because a comparison that runs came past it.
+    #[inline(always)]
+    pub(crate) fn evaluate_compared(&mut self) {
+        if !self.ops.running.is_empty() {
+            self.evaluate_all_compared();
+        }
+    }
+
+    #[cold]
+    fn evaluate_all_compared(&mut self) {
+        let mut running = std::mem::take(&mut self.ops.running);
+        running.iter_mut().for_each(|comparison| self.evaluate_literals(comparison));
+        self.ops.running = running;
+    }
+
+    /// The value of a cell, if it is there, or a copy of it if it surely needs no other value: `[ x ]` or `{ a = x; }`.
     fn sure_value(&mut self, cell: Word) -> Option<Word> {
         match self.heap.done(cell) {
             None => self.value_of_literal(cell),
@@ -306,6 +394,7 @@ impl Vm {
         }
     }
 
+    /// Nix may end the comparison before it comes to this cell, and a printer shows that. So the cell stays as it is.
     #[inline(never)]
     fn value_of_literal(&mut self, cell: Word) -> Option<Word> {
         let mut pc = self.code.body(self.heap.waiting_body(cell)?).pc;
@@ -321,7 +410,12 @@ impl Vm {
             let size = 1 + self.code.decode(pc).2.len() as u32;
             self.code.word(pc + 4 * size) == op::RET
         };
-        if is_literal { self.forced(cell).ok() } else { None }
+        if !is_literal {
+            return None;
+        }
+        self.ops.literals = self.ops.literals.wrapping_add(1);
+        let copy = self.heap.copy_of_waiting(cell);
+        self.forced(copy).ok()
     }
 
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# sanitize.sh thread           builds the program with ThreadSanitizer and prints its path. Give that to `quick.sh`
+# sanitize.sh miri [TEST..]    runs unit tests of the evaluator under Miri, each in its own process. Default: all of them
+# NIGHTLY is the folder of a nightly Rust with `rust-src` and `miri`. Its first use downloads the crates of the standard library.
+# The result of a Miri test is `ok`, `call` (it needs a C function or a socket, which Miri does not have), `time` or `BAD`.
+set -eu
+. "$(dirname "$0")/lib.sh"
+root=$(dirname "$tests")
+target=x86_64-unknown-linux-gnu
+export NIGHTLY=${NIGHTLY:-/nix/store/gk8bh6d9yq1123yvpzvcaikl3llc5k7z-rust-nightly-complete-with-components-2026-12-22}
+export OUT=${OUT:-$root/.build} LIMIT=${LIMIT:-1500}
+
+nightly() { nix develop "$root/.." -c bash -c 'PATH=$NIGHTLY/bin:$PATH; "$@"' - "$@"; }
+
+build_for_threads() {
+  # The standard library has to be a part of it: its locks tell which thread waits for which.
+  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=$OUT/thread nightly cargo build --release -Zbuild-std --target $target \
+    --config profile.release.lto=false >&2
+  echo "$OUT/thread/$target/release/nixeval"
+  echo 'Set TSAN_OPTIONS="exitcode=0 log_path=FOLDER/race". Each race makes a file there.' >&2
+}
+
+run_miri_test() {
+  local text=$OUT/miri/${1//::/.}.txt code=0 state=ok
+  timeout "$LIMIT" cargo miri test -q -p nixeval --lib -- --exact "$1" >"$text" 2>&1 || code=$?
+  if [ $code = 124 ]; then state=time
+  elif grep -aqE "can't call foreign function|domain 0x1 is unsupported" "$text"; then state=call
+  elif ! grep -q '^test result: ok. 1 passed' "$text"; then state=BAD; fi
+  echo "$state $1"
+}
+export -f run_miri_test
+
+run_miri() {
+  export CARGO_TARGET_DIR=$OUT/miri/target MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-disable-isolation -Zmiri-ignore-leaks"
+  mkdir -p "$OUT/miri"
+  cd "$root"
+  [ $# != 0 ] || set -- $(nightly cargo miri test -q -p nixeval --lib -- --list 2>/dev/null | sed -n 's/: test$//p')
+  printf '%s\n' "$@" | nightly xargs -P "$JOBS" -I{} bash -c 'run_miri_test {}' | tee "$OUT/miri/results"
+  summary "$OUT/miri/results"
+  ! grep -q ^BAD "$OUT/miri/results"
+}
+
+case ${1:-} in
+  thread) build_for_threads ;;
+  miri) shift; run_miri "$@" ;;
+  *) sed -n '2,5s/^# //p' "$0"; exit 2 ;;
+esac

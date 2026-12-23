@@ -3,20 +3,36 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 
 extern char **environ;
 
-int native_run(char *const argv[], const char *input, const char *output) {
+static size_t count(char *const list[]) {
+  size_t length = 0;
+  while (list[length]) length++;
+  return length;
+}
+
+/* The program gets the variables of this process whose names do not start with `hidden`, and `extra`: NAME=VALUE. */
+int native_run(char *const argv[], const char *hidden, char *const extra[], const char *input, const char *output) {
+  size_t used = count(extra);
+  char **variables = malloc((used + count(environ) + 1) * sizeof *variables);
+  if (!variables) return -ENOMEM;
+  memcpy(variables, extra, used * sizeof *variables);
+  for (char **old = environ; *old; old++)
+    if (strncmp(*old, hidden, strlen(hidden))) variables[used++] = *old;
+  variables[used] = NULL;
   posix_spawn_file_actions_t files;
   int error = posix_spawn_file_actions_init(&files);
-  if (error) return -error;
-  error = posix_spawn_file_actions_addopen(&files, 0, input, O_RDONLY, 0);
+  if (!error) error = posix_spawn_file_actions_addopen(&files, 0, input, O_RDONLY, 0);
   if (!error) error = posix_spawn_file_actions_addopen(&files, 1, output, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (!error) error = posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0);
   pid_t child;
-  if (!error) error = posix_spawnp(&child, argv[0], &files, NULL, argv, environ);
+  if (!error) error = posix_spawnp(&child, argv[0], &files, NULL, argv, variables);
   posix_spawn_file_actions_destroy(&files);
+  free(variables);
   if (error) return -error;
   int status;
   while (waitpid(child, &status, 0) < 0)

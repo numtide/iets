@@ -1,7 +1,7 @@
 //! Source files: import, search path, copies to the store.
 
 use std::collections::HashMap;
-use std::io::Result as IoResult;
+use std::io::{ErrorKind, Result as IoResult};
 
 use crate::added::{Added, Adding, Located};
 use crate::builtins::messages::Level;
@@ -12,7 +12,7 @@ use crate::ops::Coerce;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
 use crate::print::write_path;
-use crate::spath::Method;
+use crate::spath::{self, Method};
 use crate::sym;
 use crate::sys::{self, FileKind, Texts};
 use crate::vm::Vm;
@@ -34,7 +34,7 @@ pub struct File {
 /// The limit of Nix for a chain of links.
 const MAX_LINKS: usize = 1024;
 
-/// `fail_io` puts the path in double quotes after this text, as Nix does.
+/// What a function did when the system gave an error. Nix writes the path in double quotes here.
 pub(crate) const STATUS: &str = "getting status of";
 
 /// The fields of `Vm` for this module.
@@ -255,10 +255,17 @@ impl Vm {
 
     pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
         let text = match self.access(path, true)? {
-            Located::Disk(real) => match self.files.texts.read(&real) {
-                Ok(text) => text,
-                Err(error) => return Err(self.fail_read("opening", path, error)),
-            },
+            Located::Disk(real) => {
+                let stays = spath::split(&self.options.store_dir, &real).is_some();
+                match self.files.texts.read(&real, stays) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        // An import has no trace for an error in the links.
+                        self.resolved(path, true)?;
+                        return Err(self.fail_read("opening", path, error));
+                    }
+                }
+            }
             Located::Text(text) => text,
             Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
         };
@@ -272,11 +279,12 @@ impl Vm {
 
     #[cold]
     pub(crate) fn fail_io(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
-        let text = error.to_string();
-        let reason = text.split(" (os error").next().unwrap_or_default();
+        if error.kind() == ErrorKind::UnexpectedEof {
+            return self.failed(Class::Io, Msg::new("unexpected end-of-file reading from \"").bytes(path).text("\""));
+        }
         let quote = if doing == STATUS { "\"" } else { "'" };
-        let msg = Msg::new(doing).text(" ").text(quote).bytes(path).text(quote).text(": ").text(reason);
-        self.failed(Class::Io, msg)
+        let msg = Msg::new(doing).text(" ").text(quote).bytes(path).text(quote).text(": ");
+        self.failed(Class::Io, msg.text(&sys::reason(&error)))
     }
 
     /// The path of `<name>`. `search` is a value that is a list of sets with `prefix` and `path`.

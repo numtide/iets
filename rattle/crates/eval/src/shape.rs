@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use crate::lanes::eq8;
 use crate::sym::Syms;
+use crate::sys::exit_full;
 use crate::table::{NumberMap, pair};
 use crate::word::{NONE, OriginId, ShapeId, Sym};
 
@@ -286,6 +287,9 @@ impl Shapes {
             .map(|(slot, &name)| (first_bytes(y.text(name)), name, slot as u32))
             .collect();
         order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| y.text(a.1).cmp(y.text(b.1))));
+        if self.orders.len() + order.len() >= NONE as usize {
+            exit_full("table of name orders");
+        }
         self.shapes[s as usize].order = self.orders.len() as u32;
         self.orders.extend(order.iter().map(|entry| entry.2));
     }

@@ -1,5 +1,7 @@
 //! Two containers: a hash table with number keys, and a list that never moves.
 
+use crate::sys::{exit_full, room_for};
+
 const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 const UNUSED: u64 = u64::MAX;
 
@@ -95,8 +97,14 @@ pub struct Table<T> {
 }
 
 impl<T: Copy> Table<T> {
+    /// `room` is the largest number of entries. There is less if the address space has a limit.
     pub fn new(what: &'static str, room: usize) -> Table<T> {
-        Table { entries: Vec::with_capacity(room), what }
+        let mut entries = Vec::new();
+        let mut fits = room_for(room * size_of::<T>()) / size_of::<T>();
+        while entries.try_reserve_exact(fits).is_err() {
+            fits /= 2;
+        }
+        Table { entries, what }
     }
 
     #[inline(always)]
@@ -146,7 +154,7 @@ impl<T: Copy> Table<T> {
     #[inline(always)]
     fn make_sure(&self, more: usize) {
         if self.entries.capacity() - self.entries.len() < more {
-            crate::sys::exit_full(self.what);
+            exit_full(self.what);
         }
     }
 }

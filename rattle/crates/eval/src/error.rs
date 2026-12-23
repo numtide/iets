@@ -23,6 +23,8 @@ pub enum Class {
     Overflow,
     Syntax,
     Io,
+    /// A path that pure evaluation may not read. `pathExists` catches it.
+    Forbidden,
     /// Nix takes it for a wrong command line, and says how to get help.
     Usage,
     /// An exception of a library that Nix uses. Nix adds no traces to it.

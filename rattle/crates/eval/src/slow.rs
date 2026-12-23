@@ -501,7 +501,7 @@ impl Vm {
                 if matches!(top.kind & 0xFF, record::TRY | record::CONTEXT) && !is_thunk(top.kind) {
                     self.error.forget_caller();
                 }
-                regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
+                regs.sp = top.stack();
                 (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
                 if top.kind & 0xFF != record::NATIVE {
                     (*regs.cs).pc = Code::RETURN;

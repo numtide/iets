@@ -17,6 +17,7 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
 | `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs against recorded results |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `nixpkgs.sh BIN [SET]` | `drvPath` of all names of nixpkgs (20 s), or of a set such as `python3Packages` |
+| `random-programs.py SEED COUNT BIN..` | random programs about scopes and frames; Nix runs beside each BIN |
 | `bench.sh BIN [WORKLOAD..]` | instructions, cycles, time and memory against the baseline |
 
 The states of a case: `ok`; `place` (the right message, but other positions or traces); `stderr` (the right value, but other
@@ -26,6 +27,13 @@ warnings); `message` (another message); `value`; `exit` (fails and must not, or 
 - `SHOW=1` prints the differences in `lang.sh` and `cli/run.sh`. The others print them always.
 - `WAS=FOLDER quick.sh` names the cases that were good in an earlier run.
 - `LOOSE=1` ignores the hash of a store path in `nixpkgs.sh`.
+
+`random-programs.py` needs Python: `nix shell nixpkgs#python3 -c tests/random-programs.py 1 5000 BIN:all`. With `:all`, only
+`place` is a normal difference. Without it, a program with two errors can show another one of them (DESIGN.md, section 12).
+
+`sanitize.sh` looks for memory errors: `sanitize.sh thread` builds a program with ThreadSanitizer for `quick.sh`, and
+`sanitize.sh miri [TEST..]` runs unit tests under Miri. AddressSanitizer uses the address of the heap for itself, so it needs a
+copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.
 
 To add a case, record it from Nix: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`, `workloads.sh record NIX NAME`.
 Never record from this program. `owners` says which team repairs a case.

@@ -189,7 +189,7 @@ impl Vm {
         }
         let msg = Msg::new("access to absolute path '").bytes(path);
         let msg = msg.text("' is forbidden in pure evaluation mode (use '--impure' to override)");
-        Err(self.failed(Class::Io, msg))
+        Err(self.failed(Class::Forbidden, msg))
     }
 
     /// Lets pure evaluation read a store object.
@@ -205,25 +205,26 @@ impl Vm {
         if path == b"/" {
             return Ok(path.to_vec());
         }
-        let folder = self.resolved_folder(parent(path))?;
-        self.walk(folder, base_name(path), last)
+        let folder = self.resolved_folder(parent(path), path)?;
+        self.walk(folder, base_name(path), last, path)
     }
 
-    fn resolved_folder(&mut self, folder: &[u8]) -> Result<Vec<u8>, Failed> {
+    /// `whole` is the path in messages.
+    fn resolved_folder(&mut self, folder: &[u8], whole: &[u8]) -> Result<Vec<u8>, Failed> {
         if folder == b"/" {
             return Ok(folder.to_vec());
         }
         if let Some(found) = self.files.added.folders.get(folder) {
             return Ok(found.clone());
         }
-        let above = self.resolved_folder(parent(folder))?;
-        let found = self.walk(above, base_name(folder), true)?;
+        let above = self.resolved_folder(parent(folder), whole)?;
+        let found = self.walk(above, base_name(folder), true, whole)?;
         self.files.added.folders.insert(folder.to_vec(), found.clone());
         Ok(found)
     }
 
     /// Goes from a folder without links along `rest`, and follows each link. With `last`, the last part can be one, too.
-    fn walk(&mut self, mut path: Vec<u8>, rest: &[u8], last: bool) -> Result<Vec<u8>, Failed> {
+    fn walk(&mut self, mut path: Vec<u8>, rest: &[u8], last: bool, whole: &[u8]) -> Result<Vec<u8>, Failed> {
         let mut parts: Vec<Vec<u8>> = parts_reversed(rest);
         let mut links = 0;
         while let Some(part) = parts.pop() {
@@ -234,7 +235,7 @@ impl Vm {
             if let Some(target) = self.link_target(&path)? {
                 links += 1;
                 if links > MAX_LINKS {
-                    let msg = Msg::new("infinite symlink recursion in path '").bytes(&path).text("'");
+                    let msg = Msg::new("infinite symlink recursion in path '").bytes(whole).text("'");
                     return Err(self.failed(Class::Io, msg));
                 }
                 path = if target.starts_with(b"/") { b"/".to_vec() } else { parent(&path).to_vec() };
@@ -280,7 +281,11 @@ impl Vm {
         match found {
             Ok(kind) => Ok(Some(kind)),
             Err(error) if is_missing(&error) => Ok(None),
-            Err(error) => Err(self.fail_io(STATUS, path, error)),
+            Err(error) => {
+                // A loop of links has an error of its own.
+                self.resolved(path, follow)?;
+                Err(self.fail_io(STATUS, path, error))
+            }
         }
     }
 
@@ -336,7 +341,10 @@ impl Vm {
 
     #[cold]
     pub(crate) fn fail_read(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
-        let path = self.resolved(path, true).unwrap_or_else(|Failed| path.to_vec());
+        let Ok(path) = self.resolved(path, true) else {
+            self.trace(Msg::new("while realising the context of path '").bytes(path).text("'"), None);
+            return Failed;
+        };
         let msg = match error.raw_os_error() {
             Some(EISDIR) => Msg::new("file '").bytes(&path).text("' is not a regular file"),
             Some(ENOTDIR) if sys::stat(&path).is_ok() => Msg::new("'").bytes(&path).text("' is not a directory"),

@@ -10,31 +10,32 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Nix refuses each file that isn't regular with one text, so all of them get the error of a folder. */
 static int open_file(int dir, const char *path, size_t length, struct stat *about) {
   char name[PATH_MAX];
   if (length >= sizeof name) return -ENAMETOOLONG;
   if (memchr(path, 0, length)) return -EINVAL;
   memcpy(name, path, length);
   name[length] = 0;
-  int file = openat(dir < 0 ? AT_FDCWD : dir, name, O_RDONLY | O_CLOEXEC);
+  /* An open of a pipe waits for a writer without O_NONBLOCK. */
+  int file = openat(dir < 0 ? AT_FDCWD : dir, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (file < 0) return -errno;
-  if (!fstat(file, about)) return file;
-  int error = errno;
+  int error = fstat(file, about) ? errno : S_ISREG(about->st_mode) ? 0 : EISDIR;
+  if (!error) return file;
   close(file);
   return -error;
 }
 
-/* A regular file has `expected` bytes. For others that is SIZE_MAX, and only a read of 0 bytes ends them. */
-static int64_t read_all(int file, uint8_t *to, size_t room, size_t expected) {
+/* The error is ENODATA if the file has fewer bytes than its status says. */
+static int64_t read_all(int file, uint8_t *to, size_t size) {
   size_t have = 0;
-  while (have < expected && have < room) {
-    ssize_t got = read(file, to + have, room - have);
+  while (have < size) {
+    ssize_t got = read(file, to + have, size - have);
     if (got < 0 && errno == EINTR) continue;
-    if (got < 0) return -errno;
-    if (got == 0) return have;
+    if (got <= 0) return got ? -errno : -ENODATA;
     have += got;
   }
-  return have < expected ? room + 1 : have;
+  return have;
 }
 
 /* Nix takes the size from the status, so a file in /proc is empty. Returns the size. If that is over `room`, the caller asks again with more room, or maps the file. */
@@ -42,13 +43,13 @@ int64_t native_read_file(int dir, const char *path, size_t length, uint8_t *to, 
   struct stat about;
   int file = open_file(dir, path, length, &about);
   if (file < 0) return file;
-  size_t size = S_ISREG(about.st_mode) ? (size_t)about.st_size : SIZE_MAX;
-  int64_t result = size != SIZE_MAX && size > room ? (int64_t)size : read_all(file, to, room, size);
+  size_t size = about.st_size;
+  int64_t result = size > room ? (int64_t)size : read_all(file, to, size);
   close(file);
   return result;
 }
 
-/* Maps a regular file that isn't empty, with at least `after` readable zeros after its end, and returns its address. */
+/* Maps a file that isn't empty, with at least `after` readable zeros after its end, and returns its address. */
 int64_t native_map_file(int dir, const char *path, size_t length, size_t after, size_t *size) {
   struct stat about;
   int file = open_file(dir, path, length, &about), flags = MAP_PRIVATE | MAP_POPULATE;

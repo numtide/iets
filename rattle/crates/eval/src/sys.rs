@@ -1,7 +1,8 @@
 //! A thin layer over the crate `native` and the file system.
 
-use std::io::{Error, Read, Result};
+use std::io::{Error, ErrorKind, Read, Result};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,11 @@ const HEAP_TEXT: &str = "error: evaluator heap is full\n";
 /// The largest allocation that cannot jump over a guard.
 pub const LARGE_WORDS: usize = GUARD_BYTES / 4;
 
+/// A limited address space has this for the areas with a fixed size, for the program and for `malloc`.
+const FIXED_BYTES: usize = 3 << 29;
+/// With this much more, each table and the native stack get the room that they want.
+const ENOUGH_BYTES: usize = 13 << 29;
+
 /// How much room an area wants, and which part of a limited address space it can have. The tables of `code.rs` and the
 /// native stack need the rest.
 struct Room {
@@ -45,7 +51,7 @@ impl Room {
     /// Reserves `before` bytes at `at`, or anywhere if that is 0, and then as much of the room as the system gives. Returns
     /// the address and the bytes of the room.
     fn reserve(&self, at: usize, before: usize) -> Result<(usize, usize)> {
-        let limit = address_limit().unwrap_or(usize::MAX) / self.share;
+        let limit = free_bytes().unwrap_or(usize::MAX) / self.share;
         let least = self.bytes / 64;
         let mut bytes = self.bytes;
         while bytes > limit && bytes > least {
@@ -61,7 +67,12 @@ impl Room {
     }
 }
 
-/// The value of `ulimit -v` in bytes.
+/// The value of `ulimit -v` in bytes, without the fixed part.
+fn free_bytes() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    LIMIT.get_or_init(address_limit).map(|limit| limit.saturating_sub(FIXED_BYTES))
+}
+
 fn address_limit() -> Option<usize> {
     if cfg!(miri) {
         return None;
@@ -69,6 +80,11 @@ fn address_limit() -> Option<usize> {
     let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
     let line = limits.lines().find_map(|line| line.strip_prefix("Max address space"))?;
     line.split_whitespace().next()?.parse().ok()
+}
+
+/// How many of the `bytes` for a table or a stack fit. They are at most 1 GiB.
+pub fn room_for(bytes: usize) -> usize {
+    free_bytes().map_or(bytes, |free| bytes * free.min(ENOUGH_BYTES) / ENOUGH_BYTES)
 }
 
 static IN_USE: AtomicBool = AtomicBool::new(false);
@@ -220,6 +236,8 @@ pub struct Texts {
 
 /// Files up to this size are read, because a map of a small file costs more than its copy.
 const LARGE_FILE: usize = 128 << 10;
+/// The places in a source have 32 bits, and Nix cannot read such a source, too.
+pub const MAX_SOURCE: usize = 1 << 31;
 /// A copy by the kernel to such an address is fast.
 const TEXT_ALIGN: usize = 64;
 
@@ -241,15 +259,24 @@ impl Texts {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
     }
 
-    /// Reads a small file, or maps a large one. Nobody may change the file while the process runs.
-    pub fn read(&mut self, path: &[u8]) -> Result<&'static [u8]> {
-        let room = self.room(LARGE_FILE);
-        let size = native::files::read_into(HERE, path, room)?;
-        if size > LARGE_FILE {
-            return unsafe { native::files::map(HERE, path) };
+    /// Reads a file, or maps a large one if `stays` says that nobody changes it while the process runs.
+    pub fn read(&mut self, path: &[u8], stays: bool) -> Result<&'static [u8]> {
+        let mut limit = LARGE_FILE;
+        loop {
+            let room = self.room(limit);
+            let size = native::files::read_into(HERE, path, room)?;
+            if size <= limit {
+                self.advance(size);
+                return Ok(&room[..size]);
+            }
+            if size > MAX_SOURCE {
+                return Err(ErrorKind::FileTooLarge.into());
+            }
+            if stays {
+                return unsafe { native::files::map(HERE, path) };
+            }
+            limit = size;
         }
-        self.advance(size);
-        Ok(&room[..size])
     }
 
     pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
@@ -300,14 +327,28 @@ pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
     std::fs::read(path_of(path))
 }
 
-/// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`.
+const O_NONBLOCK: i32 = 0o4000;
+const EISDIR: i32 = 21;
+
+/// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
+/// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path_of(path))?;
+    // The open of a pipe must not wait for a writer.
+    let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(path))?;
     let about = file.metadata()?;
-    let size = if about.is_file() { about.len() } else { u64::MAX };
-    let mut text = Vec::with_capacity(about.len() as usize + 1);
-    file.take(size).read_to_end(&mut text)?;
-    Ok(text)
+    if !about.is_file() {
+        return Err(Error::from_raw_os_error(EISDIR));
+    }
+    let mut text = Vec::new();
+    text.try_reserve_exact(about.len() as usize + 1)?;
+    file.take(about.len()).read_to_end(&mut text)?;
+    if (text.len() as u64) < about.len() { Err(ErrorKind::UnexpectedEof.into()) } else { Ok(text) }
+}
+
+/// The text of an error without the number that Rust adds.
+pub fn reason(error: &Error) -> String {
+    let text = error.to_string();
+    text.split(" (os error").next().unwrap_or_default().to_string()
 }
 
 pub fn read_link(path: &[u8]) -> Result<Vec<u8>> {

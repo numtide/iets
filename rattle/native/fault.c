@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 static const char stack_text[] = "error: stack overflow (possible infinite recursion)\n";
+static const char file_text[] = "error: a file that the evaluator uses became shorter, or its disk has an error\n";
 static const char trap_text[] = "error: out of stack or table space\n";
 
 /* The guard below a stack: Rattle's has this size, and Linux keeps this gap below the first thread's stack. */
@@ -29,6 +30,7 @@ static void on_fault(int number, siginfo_t *info, void *context) {
     if (at - guards[i].at < guards[i].bytes) end(guards[i].text, guards[i].size);
   }
   if (at - (stack - STACK_GUARD) < 2 * STACK_GUARD) end(stack_text, sizeof stack_text - 1);
+  if (number == SIGBUS) end(file_text, sizeof file_text - 1);
   dprintf(2, "error: invalid memory access at 0x%zx, from the code at 0x%zx\n", (size_t)at, (size_t)registers[REG_RIP]);
   signal(number, SIG_DFL); /* The access runs again, and then ends the process. */
 }

@@ -1,20 +1,29 @@
 //! Commits of Git repositories that are on this computer. The program `git` reads them, as Nix needs it for a fetch.
 //!
 //! The source in Nix is git.cc in libfetchers. A tree is written to a folder of the user's cache at its first use.
+//!
+//! Each use of a tree renews the time of its folder, at most once a day. When a new tree is written, those that nobody used for
+//! two weeks go away, and files that an ended process left there, too.
 
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Error, Result};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Error, Result, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
-use native::program::run;
+use native::program::{Environment, run};
 
 use crate::files::joined;
 use crate::hash::{Algo, hash, write_nix32};
 use crate::sys;
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const UNUSED: Duration = Duration::from_secs(14 * DAY.as_secs());
 
 pub struct Repository {
     /// `--git-dir=…`
@@ -23,6 +32,8 @@ pub struct Repository {
     folder: Option<Vec<u8>>,
     /// The folder for trees and for the files of one call.
     cache: Vec<u8>,
+    /// A random number for the names of files. Two containers can have the same cache, and the same number of a process.
+    number: u64,
 }
 
 /// The state of the folder that belongs to a repository. `WorkdirInfo` in git-utils.hh.
@@ -93,7 +104,8 @@ pub fn own_cache() -> Vec<u8> {
 
 impl Repository {
     pub fn new(git_folder: &[u8], cache: Vec<u8>) -> Repository {
-        Repository { place: [b"--git-dir=", git_folder].concat(), folder: None, cache }
+        let number = RandomState::new().build_hasher().finish();
+        Repository { place: [b"--git-dir=", git_folder].concat(), folder: None, cache, number }
     }
 
     /// The repository `.git` in a folder.
@@ -103,15 +115,19 @@ impl Repository {
 
     /// A name that no other process uses.
     fn own_file(&self, name: &str) -> Vec<u8> {
-        joined(&self.cache, format!(".{}.{name}", std::process::id()).as_bytes())
+        joined(&self.cache, format!(".{}.{name}", self.number).as_bytes())
     }
 
     /// What `git` writes. `input` is the text for it.
     fn ask(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+        self.ask_with(&[], args, input)
+    }
+
+    /// As `ask`, with these settings of `git`. A repository can name programs in its own settings, and Nix runs none of them.
+    fn ask_with(&self, settings: &[(Vec<u8>, &str)], args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         let (list, output) = (self.own_file("in"), self.own_file("out"));
         fs::create_dir_all(path_of(&self.cache))?;
         fs::write(path_of(&list), input)?;
-        // A repository can name a program for `core.fsmonitor`.
         let options = [&b"--no-replace-objects"[..], b"--no-optional-locks", b"-c", b"core.fsmonitor=false"];
         let mut words = vec![&b"git"[..]];
         words.extend(options);
@@ -120,12 +136,29 @@ impl Repository {
         }
         words.push(&self.place);
         words.extend(args.iter().map(|arg| arg.as_bytes()));
-        let status = run(&words, Some(&list), &output);
+        let mut variables = settings_as_variables(settings);
+        // Otherwise, `git` starts the program for the transport if an object is missing.
+        variables.push(b"GIT_NO_LAZY_FETCH=1".to_vec());
+        let variables: Vec<&[u8]> = variables.iter().map(Vec::as_slice).collect();
+        // Nix does not read these variables. `git` sets some of them for its hooks, such as the path of the index.
+        let environment = Environment { hidden: b"GIT_", extra: &variables };
+        let status = run(&words, environment, Some(&list), &output);
         let text = sys::read_file(&output);
         for file in [list, output] {
             let _ = fs::remove_file(path_of(&file));
         }
         if status? == 0 { text } else { Err(wrong(args[0])) }
+    }
+
+    /// Settings that turn off the filters for the content of files.
+    fn no_filters(&self) -> Vec<(Vec<u8>, &'static str)> {
+        // It is an error if there are none.
+        let keys = self.ask(&["config", "--name-only", "-z", "--get-regexp", "^filter[.]"], b"").unwrap_or_default();
+        let filter_of = |key: &[u8]| Some(key[..key.iter().rposition(|&c| c == b'.')?].to_vec());
+        let filters: HashSet<Vec<u8>> = keys.split(|&c| c == 0).filter_map(filter_of).collect();
+        let settings = [(&b".clean"[..], ""), (b".process", ""), (b".required", "false")];
+        let of_filter = |filter: &Vec<u8>| settings.map(|(name, value)| ([&filter[..], name].concat(), value));
+        filters.iter().flat_map(of_filter).collect()
     }
 
     fn number(&self, args: &[&str]) -> Result<u64> {
@@ -157,7 +190,7 @@ impl Repository {
     pub fn work_tree(&self, leave_out: bool) -> Result<WorkTree> {
         let changes =
             ["status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=all", "--no-renames"];
-        let changes = self.ask(&changes, b"")?;
+        let changes = self.ask_with(&self.no_filters(), &changes, b"")?;
         let changes = || changes.split(|&c| c == 0).filter(|line| line.len() > 3);
         let is_deleted = |line: &&[u8]| line[..2].contains(&b'D');
         let deleted: HashSet<&[u8]> = changes().filter(is_deleted).map(|line| &line[3..]).collect();
@@ -202,7 +235,7 @@ impl Repository {
     pub fn tree(&self, revision: &str, leave_out: bool) -> Result<Vec<u8>> {
         let name = if leave_out { format!("{revision}-exported") } else { revision.to_string() };
         let folder = joined(&self.cache, name.as_bytes());
-        if sys::lstat(&folder).is_ok() {
+        if renew(path_of(&folder)) {
             return Ok(folder);
         }
         let new = self.own_file("tree");
@@ -213,7 +246,34 @@ impl Repository {
             // Another process can be the first one.
             sys::lstat(&folder).map_err(|_| error)?;
         }
+        self.clean();
         Ok(folder)
+    }
+
+    /// Removes old files from the cache. An error here changes no result.
+    fn clean(&self) {
+        let Ok(files) = fs::read_dir(path_of(&self.cache)) else { return };
+        for file in files.flatten() {
+            if let Some(limit) = time_to_keep(file.file_name().as_bytes()) {
+                self.remove_old(&file.path(), limit);
+            }
+        }
+    }
+
+    fn remove_old(&self, file: &Path, limit: Duration) {
+        let new = self.own_file("old");
+        let new = path_of(&new);
+        if !is_older(file, limit) || fs::rename(file, new).is_err() {
+            return;
+        }
+        // Another process can have renewed the tree before the rename.
+        let _ = if !is_older(new, limit) {
+            fs::rename(new, file)
+        } else if new.is_dir() {
+            fs::remove_dir_all(new)
+        } else {
+            fs::remove_file(new)
+        };
     }
 
     fn write_tree(&self, revision: &str, leave_out: bool, to: &Path) -> Result<()> {
@@ -228,14 +288,18 @@ impl Repository {
         let answer = self.ask(&["cat-file", "--batch"], &ids.concat())?;
         let mut rest = &answer[..];
         fs::create_dir_all(to)?;
+        // The names in a tree can be anything. Each step makes a new file, so no path leads through a link of the tree.
         for entry in &entries {
+            if entry.path.split(|&c| c == b'/').any(|name| matches!(name, b"" | b"." | b"..")) {
+                return Err(Error::other(format!("a file has the name '{}'", String::from_utf8_lossy(&entry.path))));
+            }
             let path = to.join(path_of(&entry.path));
             match &entry.mode[..] {
                 // Nix shows a submodule as an empty folder.
-                b"040000" | b"160000" => fs::create_dir_all(&path)?,
+                b"040000" | b"160000" => fs::create_dir(&path)?,
                 b"120000" => std::os::unix::fs::symlink(path_of(next_object(&mut rest)?), &path)?,
                 mode => {
-                    fs::write(&path, next_object(&mut rest)?)?;
+                    fs::File::create_new(&path)?.write_all(next_object(&mut rest)?)?;
                     if mode == b"100755" {
                         fs::set_permissions(&path, PermissionsExt::from_mode(0o755))?;
                     }
@@ -256,6 +320,40 @@ impl Repository {
         let words: Vec<&[u8]> = answer.split(|&c| c == 0).collect();
         Ok(words.chunks_exact(3).filter(|answer| answer[2] == b"set").map(|answer| answer[0].to_vec()).collect())
     }
+}
+
+/// How long a file of the cache stays after its last use. A file with another name belongs to somebody else.
+fn time_to_keep(name: &[u8]) -> Option<Duration> {
+    let tree = name.strip_suffix(b"-exported").unwrap_or(name);
+    if matches!(tree.len(), 40 | 64) && tree.iter().all(u8::is_ascii_hexdigit) {
+        return Some(UNUSED);
+    }
+    let mut parts = name.strip_prefix(b".")?.split(|&c| c == b'.');
+    let is_number = parts.next()?.iter().all(u8::is_ascii_digit);
+    (is_number && matches!(parts.next()?, b"in" | b"out" | b"tree" | b"old") && parts.next().is_none()).then_some(DAY)
+}
+
+fn is_older(file: &Path, limit: Duration) -> bool {
+    let time = fs::symlink_metadata(file).and_then(|about| about.modified());
+    time.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > limit))
+}
+
+/// Whether the tree exists. It counts as used now.
+fn renew(folder: &Path) -> bool {
+    if is_older(folder, DAY) {
+        let _ = fs::File::open(folder).and_then(|folder| folder.set_modified(SystemTime::now()));
+    }
+    folder.is_dir()
+}
+
+/// Settings of `git` for its environment. `-c` has no way to write a name with an equals sign.
+fn settings_as_variables(settings: &[(Vec<u8>, &str)]) -> Vec<Vec<u8>> {
+    let mut variables = vec![format!("GIT_CONFIG_COUNT={}", settings.len()).into_bytes()];
+    for (i, (name, value)) in settings.iter().enumerate() {
+        variables.push([format!("GIT_CONFIG_KEY_{i}=").as_bytes(), name].concat());
+        variables.push(format!("GIT_CONFIG_VALUE_{i}={value}").into_bytes());
+    }
+    variables
 }
 
 /// Whether a path or a folder above it is in the set.
@@ -309,7 +407,29 @@ mod tests {
         fn git(&self, args: &[&[u8]], input: Option<&[u8]>) {
             let source = self.place("source");
             let args = [&[&b"git"[..], b"-C", &source], args].concat();
-            assert_eq!(run(&args, input, &self.place("output")).unwrap(), 0);
+            let environment = Environment { hidden: b"GIT_", extra: &[] };
+            assert_eq!(run(&args, environment, input, &self.place("output")).unwrap(), 0);
+        }
+
+        /// Adds an object to the repository, and gives its number.
+        fn object(&self, kind: &[u8], bytes: &[u8]) -> String {
+            fs::write(path_of(&self.place("object")), bytes).unwrap();
+            let args = [&b"hash-object"[..], b"-w", b"-t", kind, b"--literally", b"--stdin"];
+            self.git(&args, Some(&self.place("object")));
+            String::from_utf8(sys::read_file(&self.place("output")).unwrap()).unwrap().trim().to_string()
+        }
+
+        /// A tree with entries `MODE NAME`, and the numbers of their objects.
+        fn tree(&self, entries: &[(&str, &str)]) -> String {
+            let digit = |c: u8| (c as char).to_digit(16).unwrap() as u8;
+            let bytes = |id: &str| id.as_bytes().chunks(2).map(|c| digit(c[0]) << 4 | digit(c[1])).collect::<Vec<u8>>();
+            let entries = entries.iter().flat_map(|(entry, id)| [entry.as_bytes(), b"\0", &bytes(id)].concat());
+            self.object(b"tree", &entries.collect::<Vec<u8>>())
+        }
+
+        fn commit(&self, tree: &str) -> String {
+            let person = "t <t@example.org> 1704164645 +0000";
+            self.object(b"commit", format!("tree {tree}\nauthor {person}\ncommitter {person}\n\nx\n").as_bytes())
         }
     }
 
@@ -344,6 +464,93 @@ mod tests {
         let tree = repository.work_tree(false).unwrap();
         assert!(tree.is_dirty && !tree.has_submodules);
         assert_eq!(sorted(tree), ["/.gitattributes", "/link", "/new", "/sub", "/sub/hidden", "/sub/shown", "/x"]);
+    }
+
+    #[test]
+    fn runs_no_program_of_a_repository() {
+        let folder = Folder::new("programs");
+        let mark = String::from_utf8(folder.place("mark")).unwrap();
+        for (name, value) in [
+            ("filter.a.process", format!("touch {mark}")),
+            ("filter.a.required", "true".to_string()),
+            ("filter.b=c.clean", format!("touch {mark}; cat")),
+            ("core.fsmonitor", format!("touch {mark}")),
+            ("extensions.partialClone", "origin".to_string()),
+            ("remote.origin.promisor", "true".to_string()),
+            ("remote.origin.url", format!("ext::touch {mark}")),
+            ("protocol.ext.allow", "always".to_string()),
+        ] {
+            folder.git(&[b"config", name.as_bytes(), value.as_bytes()], None);
+        }
+        fs::write(path_of(&folder.place("source/.git/info/attributes")), "a filter=a\nx filter=b=c\n").unwrap();
+        // The status compares the content if the times are other ones.
+        for file in ["source/a", "source/x"] {
+            let path = folder.place(file);
+            fs::copy(path_of(&path), path_of(&folder.place("copy"))).unwrap();
+            fs::rename(path_of(&folder.place("copy")), path_of(&path)).unwrap();
+        }
+        let repository = Repository::of_folder(&folder.place("source"), folder.place("cache"));
+        assert!(!repository.work_tree(true).unwrap().is_dirty);
+        assert!(!repository.has("0000000000000000000000000000000000000001"));
+        assert!(sys::lstat(mark.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn old_trees_go_away() {
+        let folder = Folder::new("old");
+        let repository = Repository::new(&folder.place("source/.git"), folder.place("cache"));
+        let trees = ["a", "b", "c"].map(|name| {
+            let file = folder.object(b"blob", name.as_bytes());
+            folder.commit(&folder.tree(&[(&format!("100644 {name}"), &file)]))
+        });
+        let cache = folder.place("cache");
+        let make_older = |name: &str, days: u64| {
+            let file = fs::File::open(path_of(&joined(&cache, name.as_bytes()))).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(days * DAY.as_secs())).unwrap();
+        };
+        let names = || {
+            let mut names: Vec<_> = sys::read_dir(&cache).unwrap().into_iter().map(|file| file.0).collect();
+            names.sort();
+            names.into_iter().map(|name| String::from_utf8(name).unwrap()).collect::<Vec<_>>()
+        };
+        for tree in &trees[..2] {
+            repository.tree(tree, false).unwrap();
+        }
+        for name in ["other", ".1.other", "0123.tree", ".7.in", ".8.out"] {
+            fs::write(path_of(&joined(&cache, name.as_bytes())), "").unwrap();
+        }
+        fs::create_dir_all(path_of(&joined(&cache, b".9.tree/sub"))).unwrap();
+        for name in ["other", ".1.other", "0123.tree", ".7.in", ".9.tree", &trees[0], &trees[1]] {
+            make_older(name, 15);
+        }
+        // This use renews its time.
+        repository.tree(&trees[1], false).unwrap();
+        assert_eq!(names().len(), 8);
+        repository.tree(&trees[2], false).unwrap();
+        let mut kept = vec!["other", ".1.other", "0123.tree", ".8.out", &trees[1], &trees[2]];
+        kept.sort();
+        assert_eq!(names(), kept);
+    }
+
+    #[test]
+    fn a_tree_makes_no_file_outside_of_its_folder() {
+        let folder = Folder::new("names");
+        let repository = Repository::new(&folder.place("source/.git"), folder.place("cache"));
+        let file = &folder.object(b"blob", b"x")[..];
+        let link = &folder.object(b"blob", &folder.0)[..];
+        let link_to_file = &folder.object(b"blob", &folder.place("outside"))[..];
+        let inner = &folder.tree(&[("100644 outside", file)])[..];
+        for tree in [
+            folder.tree(&[("40000 ..", inner)]),
+            folder.tree(&[("100644 ../outside", file)]),
+            folder.tree(&[("120000 a", link), ("40000 a", inner)]),
+            folder.tree(&[("120000 a", link_to_file), ("100644 a", file)]),
+        ] {
+            assert!(repository.tree(&folder.commit(&tree), false).is_err());
+        }
+        assert!(sys::lstat(&folder.place("outside")).is_err() && sys::lstat(&folder.place("cache/outside")).is_err());
+        let good = folder.commit(&folder.tree(&[("40000 .git", inner), ("120000 a", link)]));
+        assert_eq!(sys::read_dir(&repository.tree(&good, false).unwrap()).unwrap().len(), 2);
     }
 
     #[test]

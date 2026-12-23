@@ -164,6 +164,8 @@ struct Gen<'v> {
     /// How many operators are around the next operation of this body, of those that `depth.rs` counts.
     operators: u32,
     error: Option<SyntaxError>,
+    /// An operation got a number above `MAX_ARG`, so nobody may run this code.
+    is_too_large: bool,
 }
 
 impl Vm {
@@ -298,8 +300,9 @@ impl Vm {
             trail,
             operators: 0,
             error: None,
+            is_too_large: false,
         };
-        let made = make(&mut r#gen);
+        let made = make(&mut r#gen).and_then(|made| r#gen.check_size().map(|()| made));
         let Gen { words, error, trail, .. } = r#gen;
         self.generator.words = words;
         match made {
@@ -374,6 +377,9 @@ impl GenState {
 /// What Nix says about an error in a part of a string, a path or a sum, and about a part that is no text.
 const IN_PART: &str = "in an operand of '+'";
 
+/// The items that one `LIST` makes. Tests have a small number, so that they see a list of some parts.
+const MAX_LIST_PART: usize = if cfg!(test) { 100 } else { MAX_ARG as usize };
+
 /// The start of each function whose argument a body takes, and of each name of its set pattern.
 fn function_positions(tree: &Tree, mut node: Node, arity: u16) -> (Vec<u32>, Vec<u32>) {
     let mut arguments = Vec::new();
@@ -405,7 +411,7 @@ impl Gen<'_> {
 
     #[inline(always)]
     fn emit(&mut self, op: u32, a: u32) {
-        debug_assert!(a < 1 << 24);
+        self.is_too_large |= a > MAX_ARG;
         self.mark();
         self.words.push(operation(op, a));
     }
@@ -455,7 +461,7 @@ impl Gen<'_> {
     fn land(&mut self, jumps: Vec<usize>) {
         for jump in jumps {
             let distance = self.words.len() - jump;
-            assert!(distance < 1 << 24, "a jump that is too long");
+            self.is_too_large |= distance > MAX_ARG as usize;
             self.words[jump] |= (distance as u32) << 8;
         }
     }
@@ -723,6 +729,10 @@ impl Gen<'_> {
             self.code.names.push((number, name));
         }
         Ok(number)
+    }
+
+    fn check_size(&mut self) -> Result<()> {
+        if self.is_too_large { Err(self.fail(NONE, "this expression is too large for the evaluator")) } else { Ok(()) }
     }
 
     fn check_frame(&mut self, slots: u32, at: u32) -> Result<()> {
@@ -1222,8 +1232,7 @@ impl Gen<'_> {
             NodeKind::List => {
                 let mut items = Vec::with_capacity(node.b as usize);
                 self.items(node, &mut items)?;
-                self.emit(op::LIST, node.b);
-                self.words.extend_from_slice(&items);
+                self.list(&items);
             }
             NodeKind::Assert => {
                 let mut passed = Vec::new();
@@ -1276,6 +1285,21 @@ impl Gen<'_> {
             _ => return self.condition(n, tail),
         }
         self.end(tail)
+    }
+
+    fn list(&mut self, items: &[u32]) {
+        let (first, rest) = items.split_at(items.len().min(MAX_LIST_PART));
+        self.list_part(first);
+        for part in rest.chunks(MAX_LIST_PART) {
+            self.emit(op::PUSH, 0);
+            self.list_part(part);
+            self.emit(op::LCAT, 0);
+        }
+    }
+
+    fn list_part(&mut self, items: &[u32]) {
+        self.emit(op::LIST, items.len() as u32);
+        self.words.extend_from_slice(items);
     }
 
     #[inline(always)]
@@ -1857,6 +1881,16 @@ mod tests {
         text += "x";
         (0..300).for_each(|_| text += ") 0");
         format!("({text}) 7")
+    }
+
+    #[test]
+    fn large_list() {
+        for n in [99, 100, 101, 200, 201, 350] {
+            let items: String = (0..n).map(|i| format!("(f {i}) ")).collect();
+            let text =
+                format!("let f = x: x + 1; l = [ {items}]; in [ (builtins.length l) (l == builtins.genList f {n}) ]");
+            assert_eq!(eval(&text), format!("[ {n} true ]"));
+        }
     }
 
     #[test]

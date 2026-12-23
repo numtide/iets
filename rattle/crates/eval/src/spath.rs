@@ -4,10 +4,11 @@
 
 use native::sha256::sha256;
 
+use crate::error::Msg;
 use crate::hash::{Algo, Digest, is_nix32, write_base16, write_nix32};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct NameError(pub String);
+pub struct NameError(pub Msg);
 
 const MAX_NAME: usize = 211;
 /// The digits before the name.
@@ -71,11 +72,12 @@ pub fn store_path_in(dir: &[u8], kind: &[u8], inner: &Digest, name: &[u8]) -> Re
     path.extend_from_slice(name);
     match check_name(name) {
         Ok(()) => Ok(path),
-        Err(NameError(why)) => {
-            let base = String::from_utf8_lossy(&path[dir.len() + 1..]).into_owned();
-            Err(NameError(format!("path '{base}' is not a valid store path: {why}")))
-        }
+        Err(NameError(why)) => Err(invalid_path(&path[dir.len() + 1..], &why)),
     }
+}
+
+fn invalid_path(base: &[u8], why: &Msg) -> NameError {
+    NameError(Msg::new("path '").bytes(base).text("' is not a valid store path: ").bytes(why.as_bytes()))
 }
 
 /// `compressHash` to the size for a store path.
@@ -101,15 +103,15 @@ pub fn fixed_path(
     if digest.algo == Algo::Sha256 && method == Method::Nar {
         return store_path_in(dir, &kind_with_references(b"source", references), digest, name);
     }
-    let shown = String::from_utf8_lossy(name);
     if method == Method::Git && !matches!(digest.algo, Algo::Sha1 | Algo::Sha256) {
         let algo = digest.algo.name();
-        return Err(NameError(format!("Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: {algo}")));
+        let msg = format!("Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: {algo}");
+        return Err(NameError(msg.into()));
     }
     if !references.is_empty() {
-        return Err(NameError(format!(
-            "fixed output derivation '{shown}' is not allowed to refer to other store paths.\nYou may need to use the \
-             'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+        return Err(NameError(Msg::new("fixed output derivation '").bytes(name).text(
+            "' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation \
+             attribute, see the manual for more details.",
         )));
     }
     let seed = format!("fixed:out:{}{}:{}:", method.prefix(), digest.algo.name(), digest.base16());
@@ -144,29 +146,29 @@ pub fn placeholder_of(digest: &[u8; 32]) -> Vec<u8> {
 
 /// The rules for the name of a store path, `checkName` in path.cc.
 pub fn check_name(name: &[u8]) -> Result<(), NameError> {
-    let shown = || String::from_utf8_lossy(name);
+    let error = |why: &str| Err(NameError(Msg::new("name '").bytes(name).text("' ").text(why)));
     if name.is_empty() {
-        return Err(NameError("name must not be empty".to_string()));
+        return Err(NameError("name must not be empty".into()));
     }
     if name.len() > MAX_NAME {
-        return Err(NameError(format!("name '{}' must be no longer than {MAX_NAME} characters", shown())));
+        return error(&format!("must be no longer than {MAX_NAME} characters"));
     }
     if name[0] == b'.' {
         let dots = if name.get(1) == Some(&b'.') { 2 } else { 1 };
         if name.len() == dots {
-            return Err(NameError(format!("name '{}' is not valid", shown())));
+            return error("is not valid");
         }
         if name[dots] == b'-' {
-            return Err(NameError(format!(
-                "name '{}' is not valid: first dash-separated component must not be '{}'",
-                shown(),
-                &".."[..dots]
-            )));
+            let why = format!("is not valid: first dash-separated component must not be '{}'", &".."[..dots]);
+            return error(&why);
         }
     }
     let is_valid = |c: u8| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c);
     match name.iter().find(|&&c| !is_valid(c)) {
-        Some(&c) => Err(NameError(format!("name '{}' contains illegal character '{}'", shown(), c as char))),
+        Some(&c) => {
+            let msg = Msg::new("name '").bytes(name).text("' contains illegal character '").bytes(&[c]).text("'");
+            Err(NameError(msg))
+        }
         None => Ok(()),
     }
 }
@@ -183,29 +185,28 @@ pub fn split<'p>(dir: &[u8], path: &'p [u8]) -> Option<(&'p [u8], &'p [u8])> {
 
 /// The store object of a path in the store, or why there is none. `toStorePath` in Nix.
 pub fn object_of<'p>(dir: &[u8], path: &'p [u8]) -> Result<&'p [u8], NameError> {
-    let shown = String::from_utf8_lossy;
+    let error = |before: &str, shown: &[u8], after: &str| Err(NameError(Msg::new(before).bytes(shown).text(after)));
     let base = path.strip_prefix(dir).and_then(|rest| rest.strip_prefix(b"/"));
     let Some(base) = base.filter(|base| !base.is_empty()) else {
-        return Err(NameError(format!("path '{}' is not in the Nix store", shown(path))));
+        return error("path '", path, "' is not in the Nix store");
     };
     let base = base.split(|&c| c == b'/').next().unwrap_or_default();
     if base.is_empty() {
-        return Err(NameError(format!("path \"{}\" is not in the Nix store", shown(dir))));
+        return error("path \"", dir, "\" is not in the Nix store");
     }
     let Some((hash, name)) = base.split_at_checked(HASH_DIGITS).filter(|(_, name)| !name.is_empty()) else {
-        return Err(NameError(format!("'{}' is too short to be a valid store path basename", shown(base))));
+        return error("'", base, "' is too short to be a valid store path basename");
     };
     if let Some(&c) = hash.iter().find(|&&c| !is_nix32(c)) {
-        let msg = format!("store path basename '{}' contains illegal base-32 character '{}'", shown(base), c as char);
-        return Err(NameError(msg));
+        let msg = Msg::new("store path basename '").bytes(base).text("' contains illegal base-32 character '");
+        return Err(NameError(msg.bytes(&[c]).text("'")));
     }
     let Some(name) = name.strip_prefix(b"-") else {
-        let why = "can't name a store path because the hash part is not followed by a '-'";
-        return Err(NameError(format!("'{}' {why}", shown(base))));
+        return error("'", base, "' can't name a store path because the hash part is not followed by a '-'");
     };
     match check_name(name) {
         Ok(()) => Ok(&path[..dir.len() + 1 + base.len()]),
-        Err(NameError(why)) => Err(NameError(format!("path '{}' is not a valid store path: {why}", shown(base)))),
+        Err(NameError(why)) => Err(invalid_path(base, &why)),
     }
 }
 

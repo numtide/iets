@@ -356,11 +356,9 @@ impl Vm {
     }
 
     /// Whether the store has the object. With `--readonly-mode`, it does not get a derivation of this evaluation.
-    ///
-    /// A path can be there before its object is complete, because a builder writes to it. Only the daemon knows.
-    pub(crate) fn is_valid(&mut self, path: Sym) -> Result<bool, Failed> {
+    pub(crate) fn is_valid(&self, path: Sym) -> bool {
         let is_new = self.is_added(path) || !self.options.read_only && self.is_made(path);
-        Ok(is_new || self.references_if_valid(&self.syms.text(path).to_vec())?.is_some())
+        is_new || sys::lstat(self.syms.text(path)).is_ok()
     }
 
     /// Whether this evaluation made the store object.
@@ -544,7 +542,7 @@ impl Vm {
         let references = match self.ask_daemon(path) {
             Ok(references) => references,
             Err(error) => {
-                let msg = Msg::new("cannot ask the Nix daemon about '").bytes(path);
+                let msg = Msg::new("cannot ask the Nix daemon for the references of '").bytes(path);
                 return Err(self.failed(Class::Unsupported, msg.text(&format!("': {error}"))));
             }
         };
@@ -574,10 +572,8 @@ impl Vm {
     /// Makes sure that the store objects of a context are there. If one is not valid, the result is its path.
     pub fn realise(&mut self, context: CtxId) -> Result<Result<(), Vec<u8>>, Failed> {
         let elems = self.sorted_context(context);
-        for elem in &elems {
-            if !self.is_valid(elem.item)? {
-                return Ok(Err(self.syms.text(elem.item).to_vec()));
-            }
+        if let Some(missing) = elems.iter().find(|elem| !self.is_valid(elem.item)) {
+            return Ok(Err(self.syms.text(missing.item).to_vec()));
         }
         let outputs = elems.iter().filter(|elem| elem.tag & 3 == tag::OUTPUT);
         let outputs: Vec<(Sym, Sym)> = outputs.map(|elem| (elem.item, elem.tag >> 2)).collect();
@@ -609,7 +605,7 @@ impl Vm {
     /// Nix builds the output here. This evaluator can only use what is there already.
     fn need_output(&mut self, drv: Sym, output: Sym) -> Result<(), Failed> {
         let path = self.output_text(drv, output)?;
-        if self.references_if_valid(&path)?.is_some() {
+        if sys::lstat(&path).is_ok() {
             if self.options.pure {
                 let path = self.syms.intern(&path);
                 for path in self.closure(vec![path])? {

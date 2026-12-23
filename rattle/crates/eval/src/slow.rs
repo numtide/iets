@@ -519,13 +519,28 @@ impl Vm {
         self.machine.limit = self.machine.first_record.wrapping_add(calls as usize);
     }
 
-    /// Counts the calls that are active as Nix does, or fewer. False if there are too many.
+    /// Counts the calls that are active as Nix does, or fewer.
+    fn active_calls(&self, cs: *mut Record) -> usize {
+        let first = self.machine.first_record;
+        let records = unsafe { std::slice::from_raw_parts(first, cs.offset_from_unsigned(first)) };
+        self.machine.nested + records.iter().filter(|record| self.is_call(record)).count()
+    }
+
+    /// Whether one more level of a native function is possible.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn may_nest(&mut self) -> bool {
+        let cs = self.machine.cs;
+        let Some(free) = self.machine.max_calls.checked_sub(self.active_calls(cs)) else { return false };
+        self.machine.limit = cs.wrapping_add(free + 2);
+        true
+    }
+
+    /// False if there are too many calls.
     #[cold]
     #[inline(never)]
     pub(crate) fn check_depth(&mut self, cs: *mut Record) -> bool {
-        let first = self.machine.first_record;
-        let records = unsafe { std::slice::from_raw_parts(first, cs.offset_from_unsigned(first)) };
-        let calls = self.machine.nested + records.iter().filter(|record| self.is_call(record)).count();
+        let calls = self.active_calls(cs);
         let most = self.machine.max_calls + 1;
         if calls > most {
             self.fail_here(Class::Recursion, TOO_MANY_CALLS);

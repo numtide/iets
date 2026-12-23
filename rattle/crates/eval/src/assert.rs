@@ -2,7 +2,7 @@
 //! `ExprAssert::eval` and `assertEqValues` in N/eval.cc.
 
 use crate::code::{Assert, Late};
-use crate::error::{Class, Failed, Msg, Place};
+use crate::error::{Class, Failed, Msg, Place, Step};
 use crate::files::File;
 use crate::lex::Lexer;
 use crate::parse::{NodeKind, Tree, parse_at};
@@ -100,7 +100,8 @@ impl Vm {
     }
 
     fn assert_equal_here(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
-        let (a, b) = (self.forced(x)?, self.forced(y)?);
+        let forced = |vm: &mut Vm, cell| vm.forced(cell).inspect_err(|_| vm.error.set_step(Step::Operand));
+        let (a, b) = (forced(self, x)?, forced(self, y)?);
         if is_thunk(x) && x == y {
             return Ok(());
         }

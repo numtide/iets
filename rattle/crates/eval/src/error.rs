@@ -141,6 +141,8 @@ pub enum Step {
     /// The function that takes this argument of the body made the call that failed. This is so if Nix forces a call that
     /// nobody waited for.
     Function(BodyId, u32),
+    /// A native function waited for a part of an operand. The next operation is the operator.
+    Operand,
     /// Something without a position waited for what failed.
     Native,
 }

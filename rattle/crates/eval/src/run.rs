@@ -10,7 +10,7 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
-use crate::error::{Class, TOO_MANY_CALLS};
+use crate::error::{Class, Step, TOO_MANY_CALLS};
 use crate::heap::{Heap, SLOTS, at, header, read_pair, state, word_of, write_pair};
 use crate::sys::CODE_START;
 use crate::vm::Vm;
@@ -81,7 +81,7 @@ pub(crate) struct Machine {
     pub first_record: *mut Record,
     /// `max-call-depth` of Nix.
     pub max_calls: usize,
-    /// At this height of the control stack, `Vm::check_depth` counts the calls.
+    /// At this height of the control stack, the calls are counted. Each level of `nested` makes it one lower.
     pub limit: *mut Record,
     /// How many `run` and other recursive native functions are active.
     pub native_depth: u32,
@@ -404,6 +404,9 @@ impl Vm {
                                 }
                                 sp = sp.add(count as usize);
                                 next = Next::Apply;
+                                if cs >= self.machine.limit && !self.check_depth(cs) {
+                                    next = Next::Fail;
+                                }
                             }
                         }
                     }
@@ -656,7 +659,10 @@ impl Vm {
                         op::JEQ | op::JNE => {
                             let left = pop!();
                             save!();
-                            let Ok(equal) = self.value_eq(left, acc) else { leave_to!(Next::Fail) };
+                            let Ok(equal) = self.value_eq(left, acc) else {
+                                self.error.set_step(Step::Operand);
+                                leave_to!(Next::Fail);
+                            };
                             jump_if!(equal == (word & 0xFF == op::JEQ), a, 1);
                         }
                         op::JLT | op::JNLT => {

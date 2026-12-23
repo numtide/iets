@@ -233,6 +233,7 @@ impl Lines {
                 let at = vm.argument_pos(body, i);
                 self.place_waiting(at);
             }
+            Step::Operand => {}
             Step::Native => self.place_waiting(None),
         }
     }
@@ -327,7 +328,7 @@ fn write_source(text: &[u8], line: usize, column: usize, out: &mut Vec<u8>) {
 
 /// A line ends with a line feed, a carriage return, or both.
 fn source_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut rest = Some(text);
+    let mut rest = Some(text).filter(|text| !text.is_empty());
     std::iter::from_fn(move || {
         let text = rest?;
         let end = text.iter().position(|&c| matches!(c, b'\r' | b'\n')).unwrap_or(text.len());

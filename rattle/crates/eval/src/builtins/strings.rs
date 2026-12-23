@@ -214,7 +214,7 @@ type Writer = fn(&mut Vm, Word, &mut Vec<u8>, &mut CtxId) -> Result<(), Failed>;
 
 fn written(vm: &mut Vm, a: Args, write: Writer) -> Answer {
     let (mut text, mut context) = (Vec::new(), 0);
-    write(vm, vm.arg(a, 0), &mut text, &mut context)?;
+    vm.nested(|vm| write(vm, vm.arg(a, 0), &mut text, &mut context))?;
     Ok(vm.heap.string(&text, context))
 }
 

@@ -87,13 +87,16 @@ impl Vm {
         at: Place,
         f: impl FnOnce(&mut Vm) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
-        if self.machine.nested > self.machine.max_calls || self.machine.native_depth >= MAX_NATIVE_DEPTH {
+        let is_near = self.machine.cs.wrapping_add(1) >= self.machine.limit;
+        if is_near && !self.may_nest() || self.machine.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.too_deep(at));
         }
         self.machine.nested += 1;
+        self.machine.limit = self.machine.limit.wrapping_sub(1);
         self.machine.native_depth += 1;
         let result = f(self);
         self.machine.native_depth -= 1;
+        self.machine.limit = self.machine.limit.wrapping_add(1);
         self.machine.nested -= 1;
         result
     }
@@ -455,12 +458,18 @@ impl Vm {
     /// Says that the attribute of the set made the call that failed.
     #[cold]
     pub(crate) fn place_call(&mut self, set: Word, name: Sym) {
-        if let Some(at) = self.attr_place(self.origin_of(set), name) {
+        self.place_call_at(Place::Attribute(self.origin_of(set), name));
+    }
+
+    #[cold]
+    pub(crate) fn place_call_at(&mut self, at: Place) {
+        if let Place::Attribute(origin, name) = at
+            && let Some(at) = self.attr_place(origin, name)
+        {
             self.error.set_step(Step::Attribute(at));
         }
     }
 
-    /// Adds a line that has the position of an attribute.
     /// The reason for a failure with the value of an attribute. Nix gives its place, also for a wrong type.
     pub(crate) fn explain_attribute<T>(
         &mut self,

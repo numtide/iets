@@ -326,3 +326,8 @@ sed -i 's/inputs = {/inputs = { self.submodules = false;/' f/flake.nix; echo '{ 
 mkdir l0; echo 5 > l0/a; for ((i = 1; i <= 60; i++)); do ln -s l$((i - 1)) l$i; done; ln -s l30 last; echo '[ (builtins.readFile ./last/a) (builtins.readDir ./last) (builtins.baseNameOf (toString ./last)) "${./last/a}" ]' > x.nix
 ---
 rm last; ln -s l60 last; echo 6 > l0/a
+
+[git-no-reference fails] a branch that comes later
+repository r; echo a > r/a; commit r; echo "(builtins.fetchGit { url = \"file://$PWD/r\"; ref = \"later\"; }).rev" > x.nix; store=yes
+---
+git -C r branch later

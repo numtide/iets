@@ -53,6 +53,10 @@ case $command in
     cat "${reports[@]}" >"$work/report.txt"
     grep -h '^seed' "${sums[@]}"
     # The lines "COUNT KIND" of all jobs, added up.
-    grep -h '^  ' "${sums[@]}" | awk '{n = $1; $1 = ""; sum[$0] += n} END {for (kind in sum) printf "%5d %s\n", sum[kind], kind}' | sort -rn
+    { grep -h '^  ' "${sums[@]}" || true; } | awk '{n = $1; $1 = ""; sum[$0] += n} END {for (kind in sum) printf "%5d %s\n", sum[kind], kind}' | sort -rn
+    # A job that ends early has compared only a part.
+    ran=$(grep -h '^seed' "${sums[@]}" | awk '{sum += $4 + $6 + $8} END {print sum + 0}')
+    echo "$ran of $((count * JOBS)) programs ran, $(grep -h '^seed' "${sums[@]}" | awk '{sum += $(NF - 1)} END {print sum + 0}') different"
+    [ "$ran" = $((count * JOBS)) ] && [ "$ran" -gt 0 ] || code=2
     exit $code ;;
 esac

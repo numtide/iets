@@ -229,6 +229,8 @@ def simple(seed, types):
 def evaluate(seed, text, binary, used, repeat):
     """(result of Nix, [(way, result), ..])"""
     flags = [["--strict"], ["--strict", "--json"], ["--strict", "--xml"]][seed % 3]  # as `has_json`
+    if seed % 2:
+        flags = [*flags, "--show-trace"]
     with common.Folder() as folder:
         with open(f"{folder}/program.nix", "w") as file:
             file.write(text)

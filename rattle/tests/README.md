@@ -1,41 +1,95 @@
 # Tests against Nix 2.36.0
 
 Each expected result comes from Nix 2.36.0, or from its test suite. The scripts need the paths in `lib.sh`; `RATTLE_HOME`
-(default `~/tmp/rattle`) has the baseline binary, the path of nixpkgs and the path of `perf`.
+(default `~/tmp/rattle`) has the baseline binary, the path of nixpkgs and the path of `perf`. The random tools need Python:
+`nix shell nixpkgs#python3`.
 
-    quick.sh                    builds the program, then runs all of this in about half a minute
-    quick.sh BIN                the same for a program that exists, without the unit tests
-    status.sh FILE.states..     the cases that fail, by team and state
+    quick.sh [BIN]          all quick suites, in about 10 seconds. Without BIN, it builds the program and runs the unit tests, too
+    gate.sh [PART..]        all that has to be right before a merge, one line for each part
+    bench.sh BIN            time, instructions and memory of BIN and of iets, with one worker and with the default, cold and warm
+    status.sh FILE.states.. the cases that fail, by team and state
+
+`gate.sh` and `quick.sh` are good if each case is `ok` or has the state that the file `known` has for it. A part that could not
+run is `not run`, which is not good.
+
+## Suites of `quick.sh`
 
 | Script | What it compares |
 |---|---|
-| `semantics/run.sh check BIN [NAME..]` | 246 small programs: values, traces, the last error |
-| `lang.sh BIN nix` | the language tests of Nix 2.36.0, with positions and traces |
-| `lang.sh BIN iets` | the language tests of iets; Nix runs beside BIN |
-| `fuzz/run.sh hunt SEED COUNT` | random programs; Nix runs beside our evaluator. See `fuzz/README.md` |
-| `cli/run.sh check BIN [REGEX]` | command lines, settings, printer, JSON, XML, exit status |
-| `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs against recorded results |
+| `semantics/run.sh check BIN [NAME..]` | small programs: all output with `--show-trace` |
+| `lang.sh BIN nix` | the language tests of Nix 2.36.0 |
+| `lang.sh BIN iets` | the language tests of iets. Nix runs once, and its results stay in `$REFS` |
+| `cli/run.sh check BIN [REGEX]` | command lines, settings, printer, JSON, XML, exit status, and the form `eval` with a flake |
+| `builtins.sh BIN` | the cases about builtins in `../crates/eval/src/cases` |
+| `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs, with their warnings |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
-| `nixpkgs.sh BIN [SET]` | `drvPath` of all names of nixpkgs (20 s), or of a set such as `python3Packages` |
-| `random/programs.py SEED COUNT BIN..` | random programs about scopes and frames; Nix runs beside each BIN |
-| `bench.sh BIN [WORKLOAD..]` | instructions, cycles, time and memory against the baseline |
+| `ways/run.sh check BIN [NAME..]` | programs for threads, copies and a collector, in each way of `ways/ways` |
+| `edits/run.sh BIN [REGEX]` | programs before and after a change of a file, a link, a variable, a repository or the cache |
 
-The states of a case: `ok`; `place` (the right message, but other positions or traces); `stderr` (the right value, but other
-warnings); `message` (another message); `value`; `exit` (fails and must not, or the reverse); `crash`.
+## Slow tests
+
+| Script | What it compares |
+|---|---|
+| `nixpkgs.sh all BIN` | all of nixpkgs in one process: the JSON byte by byte, and all warnings |
+| `nixpkgs.sh BIN [SET]` | each name of nixpkgs, or of a set such as `python3Packages` |
+| `hosts.sh BIN` | the systems of private flakes. Its report has only numbers |
+| `random/programs.py SEED COUNT BIN..` | programs about scopes and frames |
+| `random/items.py SEED COUNT BIN` | programs with many items that share values, in each way: random borders of a collector, too |
+| `random/packages.py SEED COUNT BIN` | errors and texts in packages of nixpkgs, in each way |
+| `random/edits.py SEED COUNT BIN` | random projects with random edits, one after the other with one cache |
+| `random/edits.py nixos SEED COUNT BIN` | random edits of a NixOS configuration, against an empty cache and against Nix |
+| `random/faults.py SEED COUNT` | nothing: it puts faults into the source, and the suites have to find them |
+| `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
+| `sanitize.sh thread`, `sanitize.sh miri [TEST..]` | a build with ThreadSanitizer for `quick.sh`, and unit tests under Miri |
+
+`random/items.py reduce SEED WAY BIN` makes the program of a difference small. AddressSanitizer uses the address of the heap for
+itself, so it needs a copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.
+
+## States of a case
+
+| State | Meaning |
+|---|---|
+| `ok` | all output and the exit status are those of Nix |
+| `crash` | a signal, or no end in the limit of time |
+| `exit`, `value`, `message` | another exit status, another value, another last error |
+| `stderr` | the right value with other warnings or traces |
+| `order` | the right value, and the same warnings in another order |
+| `place` | the right error with another position or trace |
+| `again` | all is right, but the evaluation started again |
+| `memory`, `idle`, `unused` | all is right, but it needs too much memory, used no helper, or a setting had no effect |
+| `unknown` | Nix has no result in the limit of time, so nothing is compared |
+| `test` | the case is wrong: it does not prove what it says |
+
+## What the evaluator has to count
+
+`NIXEVAL_COUNTS=FILE` makes the evaluator add lines to a file at its end, also after an error. The suites need these:
+
+| Line | Meaning |
+|---|---|
+| `threads N` | the number of threads |
+| `tasks N` | tasks that helper threads did |
+| `again REASON` | the evaluation started again. REASON is one word, such as `error`, `order` or `code` |
+| `copies N` | parts of the output that a copy of the process made |
+| `collections N` | runs of the collector |
+| `kept N` | results that came from an earlier run |
+
+A line that starts with `#` is for people. Without these counts, a setting that has no effect any more looks good. So a line of
+`ways/ways` can need `tasks>1000`, and `NEED='kept>20'` is for `edits/run.sh` and `random/edits.py`.
+
+## Settings
 
 - `STATES=FILE` gives one line for each case: the state, the suite and the name. `quick.sh` makes these files.
 - `SHOW=1` prints the differences in `lang.sh` and `cli/run.sh`. The others print them always.
-- `WAS=FOLDER quick.sh` names the cases that were good in an earlier run.
-- `LOOSE=1` ignores the hash of a store path in `nixpkgs.sh`.
+- `WAS=FOLDER quick.sh` names the cases that were good in an earlier run. `PARTS="cli edits" quick.sh BIN` runs only these.
+- `OPTIONS="--check all" quick.sh BIN` puts options in front of the arguments of each evaluation.
+- `NIXEVAL_THREADS=8 quick.sh BIN` and other settings of the evaluator go to each evaluation.
+- `SLOW=1 ways/run.sh` adds the programs that need much time. `WAYS=FILE` is another file of ways.
+- `FIRST` and `NEXT` are options for the first run of a case with edits and for the others; `@` is the folder of the cache.
+- `REFS=FOLDER` keeps the results of Nix that take long. `LOOSE=1` ignores the hash of a store path in `nixpkgs.sh`.
 
-`random/programs.py` needs Python: `nix shell nixpkgs#python3 -c tests/random/programs.py 1 5000 BIN:all`. With `:all`, only
-`place` is a normal difference. Without it, a program with two errors can show another one of them (DESIGN.md, section 12).
+## A new case
 
-`sanitize.sh` looks for memory errors: `sanitize.sh thread` builds a program with ThreadSanitizer for `quick.sh`, and
-`sanitize.sh miri [TEST..]` runs unit tests under Miri. AddressSanitizer uses the address of the heap for itself, so it needs a
-copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.
-
-- `NIXEVAL_HEAP_STEP=0 quick.sh BIN` tests `--json` with a copy of the process for each attribute and item.
-
-To add a case, record it from Nix: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`, `workloads.sh record NIX NAME`.
-Never record from this program. `owners` says which team repairs a case.
+Record it from Nix, never from this program: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`,
+`ways/run.sh record NIX NAME`, `workloads.sh record NIX NAME`. A case in `edits/cases` needs no record, because Nix runs beside
+BIN. Look at the result: a case that ends in an error by mistake proves nothing. A new line in `known` needs a reason in
+`STATUS.md`.

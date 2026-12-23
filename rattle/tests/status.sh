@@ -10,7 +10,7 @@ sort -- "$@" | awk -v owners="$tests/owners" -v most="${MOST:-100}" '
       team[++rules] = substr(line, 1, 1); rule[rules] = substr(line, 3)
       gsub(/\\S/, "[^ ]", rule[rules])
     }
-    states = "crash exit value bad message stderr place"
+    states = "crash exit value bad message stderr order again place unknown memory idle unused test"
     count = split(states, order, " ")
   }
   {

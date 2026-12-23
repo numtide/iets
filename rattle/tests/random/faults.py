@@ -3,7 +3,7 @@
 faults.py again FILE [COMMAND..]   only the missed faults of an earlier output, for new tests and the same source
 faults.py show SEED                prints one fault
 
-COMMAND is a test; BIN in it stands for the program with the fault. The default is ../quick.sh BIN, with its cheapest part first. FILES=PATTERN chooses the
+COMMAND is a test; BIN in it stands for the program with the fault. The default is ../quick.sh BIN, with its cheapest part first. FILES=PATTERN,.. chooses the
 source files, SOURCE=FOLDER another rattle folder, TIME=180 is the limit of a test, and JOBS=2 tests run at the same time.
 `missed` faults are the result: read each one. Some of them change only the speed or the memory, and the others are holes in
 the tests.
@@ -24,6 +24,8 @@ import tempfile
 TESTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.abspath(os.environ.get("SOURCE", os.path.dirname(TESTS)))
 FILES = os.environ.get("FILES", "crates/*/src/**/*.rs")
+# These are tools for unit tests.
+NOT_THE_PROGRAM = ("testing.rs", "fronttest.rs", "verify.rs")
 
 OTHER_PARTS = "semantics lang-nix lang-iets cli builtins ways edits nixpkgs"
 
@@ -62,7 +64,9 @@ def faults_of(line):
 def fault(seed):
     """(file, line number, old line, new line)"""
     choice = random.Random(seed)
-    files = sorted(os.path.relpath(path, SOURCE) for path in glob.glob(f"{SOURCE}/{FILES}", recursive=True))
+    files = [path for pattern in FILES.split(",") for path in glob.glob(f"{SOURCE}/{pattern}", recursive=True)]
+    files = sorted({os.path.relpath(path, SOURCE) for path in files})
+    files = [path for path in files if os.path.basename(path) not in NOT_THE_PROGRAM]
     texts = {path: open(f"{SOURCE}/{path}").read() for path in files}
     # A file has faults in proportion to its size.
     lines = [(path, number, line) for path in files for number, line in code_lines(texts[path]) if any(faults_of(line))]

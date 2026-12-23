@@ -16,17 +16,24 @@ root=$(dirname "$tests")
 export OUT=${OUT:-$root/.build} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target} THREADS=${THREADS:-6}
 GATE=${GATE:-$OUT/gate}
 SEED=${SEED:-$(git -C "$root" rev-list --count HEAD)}
-rattle_bin=${BIN:-$OUT/nixeval_cli.o3}
+rattle_bin=$OUT/nixeval_cli.o3
+[ -z "${BIN:-}" ] || rattle_bin=$(full_path "$BIN")
 rustc_bin=$CARGO_TARGET_DIR/release/nixeval
 mkdir -p "$GATE"
 
 parts=(build units quick quick-rustc order one-thread four-threads eight-threads small-tasks slow nixpkgs hosts
-  repeat-server repeat-nixpkgs instructions scopes items packages edits systems fuzz)
+  repeat-server repeat-nixpkgs instructions limits scopes items packages edits systems fuzz)
 # These run only if you name them.
 others=(races)
 
 not_run() { echo "$*"; exit 3; }
-quick() { QUICK=$GATE/$1 "$tests/quick.sh" "$2"; }
+quick() {
+  local bad code
+  QUICK=$GATE/$1 "$tests/quick.sh" "$2" | tee "$GATE/$1.lines"; code=${PIPESTATUS[0]}
+  bad=$(awk '$2 == "BAD" {printf " %s", $1}' "$GATE/$1.lines")
+  echo "$(cat "$GATE/$1"/*.states | wc -l) cases.${bad:+ BAD:$bad}"
+  return "$code"
+}
 python() { "$(python_path)" "$@"; }
 
 part_build() {
@@ -39,11 +46,17 @@ part_quick() { quick quick "$rattle_bin"; }
 part_quick-rustc() { [ -z "${BIN:-}" ] || not_run "BIN is given"; quick quick-rustc "$rustc_bin"; }
 part_order() { OPTIONS="--check all" quick order "$rattle_bin"; }
 
+# workload NAME COMMAND..
+workload() {
+  local name=$1; shift
+  (cd "$tests/../../bench/workloads" && NIX_PATH=nixpkgs=$(nixpkgs_path) NIX_REMOTE=dummy:// "$@" --eval --strict --json "$name.nix")
+}
+
 # has_threads N    a suite with a setting that does nothing proves nothing
 has_threads() {
   local counts=$GATE/threads.counts
   rm -f "$counts"
-  NIXEVAL_THREADS=$1 NIXEVAL_COUNTS=$counts "$tests/workloads.sh" "$rattle_bin" nixos-server >/dev/null
+  NIXEVAL_THREADS=$1 NIXEVAL_COUNTS=$counts workload nixos-server "$rattle_bin" >/dev/null
   [ "$(count tasks "$counts")" -gt 0 ] || not_run "NIXEVAL_THREADS=$1 starts no task"
 }
 part_one-thread() { has_threads 2; NIXEVAL_THREADS=1 quick one-thread "$rattle_bin"; }
@@ -62,7 +75,10 @@ part_slow() {
 }
 
 part_nixpkgs() { "$tests/nixpkgs.sh" all "$rattle_bin"; }
-part_hosts() { "$tests/hosts.sh" "$rattle_bin"; local code=$?; [ $code != 2 ] || exit 3; return $code; }
+part_hosts() {
+  [ -s "${TARGETS:-$RATTLE_HOME/targets}/hosts.list" ] || not_run "there are no private flakes"
+  "$tests/hosts.sh" "$rattle_bin"
+}
 
 # repeat TIMES COMMAND..    each run writes one state
 repeat() {
@@ -78,8 +94,7 @@ part_repeat-nixpkgs() { has_threads 16; NIXEVAL_THREADS=16 repeat 10 "$tests/nix
 # instructions BIN WORKLOAD    the smallest number of 5 runs, with one thread
 instructions() {
   for _ in 1 2 3 4 5; do
-    (cd "$tests/../../bench/workloads" && NIX_PATH=nixpkgs=$(nixpkgs_path) NIX_REMOTE=dummy:// NIXEVAL_THREADS=1 \
-      "$(perf_path)" stat -x, -e instructions:u "$1" --eval --strict --json "$2.nix" 2>&1 >/dev/null | awk -F, '/instructions/ {print $1}')
+    NIXEVAL_THREADS=1 workload "$2" "$(perf_path)" stat -x, -e instructions:u "$1" 2>&1 >/dev/null | awk -F, '/instructions/ {print $1}'
   done | sort -n | head -1
 }
 part_instructions() {
@@ -94,6 +109,14 @@ part_instructions() {
   done
   echo "one thread: at most $worst % more instructions, the limit is ${MORE:-0.5} %"
   awk -v worst="$worst" -v limit="${MORE:-0.5}" 'BEGIN {exit worst > limit}'
+}
+
+# Full areas of memory, and a system that gives no threads
+part_limits() {
+  "$root/crates/eval/limits.sh" "$rattle_bin" >"$GATE/limits.lines"; local code=$?
+  cat "$GATE/limits.lines"
+  echo "$(grep -c ': same$' "$GATE/limits.lines") of $(wc -l <"$GATE/limits.lines") lines are the same"
+  return $code
 }
 
 part_scopes() { python "$tests/random/programs.py" "$SEED" 3000 "$rattle_bin" "$rattle_bin:all"; }

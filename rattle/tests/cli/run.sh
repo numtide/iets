@@ -22,10 +22,13 @@ nix_eval() {
   return $code
 }
 
+# A case that goes to another folder does not change the next one.
+case_of() { (eval "$1"); }
+
 check() {
   local dir=$1 name=$2 state
   NIX_CASE=$name awk 'index($0, "$ ") == 1 {on = $0 == "$ " ENVIRON["NIX_CASE"]} on' "$tests/cli/results" >"$dir/want"
-  NIXEVAL_COUNTS=$dir/got.counts recorded eval "$name" >"$dir/got"
+  NIXEVAL_COUNTS=$dir/got.counts recorded case_of "$name" >"$dir/got"
   unpack "$dir/want" "$dir/want"
   unpack "$dir/got" "$dir/got"
   state=$(state "$dir")
@@ -42,7 +45,7 @@ if [ "$mode" = batch ]; then
 fi
 numbers=$(grep -nE -e "${1:-.}" ../cases | grep -v ':#' | cut -d: -f1)
 if [ "$mode" = record ]; then
-  while IFS= read -r line; do [[ $line = '#'* ]] || { echo "\$ $line"; recorded eval "$line"; }; done <../cases >../results
+  while IFS= read -r line; do [[ $line = '#'* ]] || { echo "\$ $line"; recorded case_of "$line"; }; done <../cases >../results
   exit
 fi
 export STATES=${STATES:-$SCRATCH/states}

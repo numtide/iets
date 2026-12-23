@@ -17,6 +17,9 @@ LIMIT = 30
 # These differences are wrong results. The others are the order of texts, positions, and work that was done again.
 WRONG = ("crash", "exit", "value", "message", "stderr", "test")
 
+# The way of a tool that has no way `plain`
+WITHOUT_SETTINGS = {"edits": "edits"}
+
 Result = collections.namedtuple("Result", "code out err counts")
 
 
@@ -139,9 +142,13 @@ class Report:
         sys.stdout.flush()
 
     def finish(self, what, used):
-        """The exit status: 1 for a difference, 2 if a setting had no effect."""
+        """The exit status: 1 for a difference, 2 if a setting had no effect. The file ../known has lines "STATE random/TOOL": this
+        tool finds these differences from Nix also without a setting."""
         print(f"{what}. " + ", ".join(f"{name}: {number}" for name, number in sorted(self.states.items())))
-        status = int(any(name.split()[-1] in WRONG + ("place", "order", "again") for name in self.states))
+        tool = os.path.basename(sys.argv[0]).removesuffix(".py")
+        known = {f"{WITHOUT_SETTINGS.get(tool, 'plain')} {line.split()[0]}" for line in open(f"{TESTS}/known") if line.split()[1:] == [f"random/{tool}"]}
+        bad = [name for name in self.states if name.split()[-1] in WRONG + ("place", "order", "again")]
+        status = int(any(name not in known for name in bad))
         for way in used:
             for key, least in way.needs:
                 if self.sums[way.name][key] <= int(least):

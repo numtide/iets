@@ -16,6 +16,6 @@ let
     else if builtins.isList value then builtins.concatLists (map strings value)
     else if builtins.isAttrs value then builtins.attrNames value ++ builtins.concatLists (map strings (builtins.attrValues value))
     else [ ];
-  others = [ (toString 1) (toString ./.) (builtins.readFile ./no-context.nix) (builtins.typeOf 1) (builtins.hashString "md5" "") (builtins.toJSON 1) ];
+  others = [ (toString 1) (toString ./.) (builtins.readFile ./no-context.nix) (builtins.readFile ./no-context.data) (builtins.typeOf 1) (builtins.hashString "md5" "") (builtins.toJSON 1) ];
 in
 map (text: builtins.getContext text) (strings [ toml json others ])

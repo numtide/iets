@@ -1301,3 +1301,79 @@ impl Gen<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::code::OPERATIONS;
+    use crate::testing::{eval, vm};
+
+    /// Together they need each operation of `code.rs`.
+    const CASES: [(&str, &str); 24] = [
+        ("let a = 1; f = x: a + x; in f 2", "3"),
+        ("let s = { a.b = 1; }; in (x: x.a.b) s", "1"),
+        ("let s = { a = 1; }; in [ (s.b or 2) ((x: x.a or 3) s) ]", "[ 2 1 ]"),
+        ("let s = { a.b = 1; }; f = m: n: [ s.a.${n} s.${m}.${n} (s.${m}.${n} or 2) ]; in f \"a\" \"b\"", "[ 1 1 1 ]"),
+        ("let s = { a.b = 1; }; n = \"c\"; in s.a.${n} or (s.${n}.${n} or 5)", "5"),
+        ("let s = { a = 1; }; n = \"b\"; in [ (s ? a) (s ? b) (s ? ${n}) (!(s ? a)) ]", "[ true false false false ]"),
+        (
+            "let f = s: if s ? a then 1 else if !(s ? b) then 2 else 3; in [ (f { a = 1; }) (f { }) (f { b = 1; }) ]",
+            "[ 1 2 3 ]",
+        ),
+        (
+            "let f = a: b: if a && b then 1 else if a || b then 2 else 3; in [ (f true true) (f true false) (f false false) ]",
+            "[ 1 2 3 ]",
+        ),
+        (
+            "let f = x: if x == null then 1 else if x != \"a\" then 2 else 3; in [ (f null) (f 1) (f \"a\") ]",
+            "[ 1 2 3 ]",
+        ),
+        ("let f = a: b: if a == b then 1 else if a != 4 && a != b then 2 else 3; in [ (f 1 1) (f 1 2) ]", "[ 1 2 ]"),
+        ("let f = a: b: if a < b then 1 else if a <= b then 2 else 3; in [ (f 1 2) (f 2 2) (f 3 2) ]", "[ 1 2 3 ]"),
+        ("let f = a: b: [ (a + b) (a - b) (a * b) (a / b) (-a) ]; in f 7 2", "[ 9 5 14 3 -7 ]"),
+        ("let f = a: \"x${a}y\" + a; in f \"1\"", "\"x1y1\""),
+        ("let f = a: /. + \"/b/${a}\"; in [ (f \"c\") (/b/${\"c\"}/d) ]", "[ /b/c /b/c/d ]"),
+        ("let f = a: b: a // b // { c = 3; }; in f { a = 1; } { a = 2; }", "{ a = 2; c = 3; }"),
+        ("let f = a: b: a ++ b ++ [ 3 ]; in f [ 1 ] [ 2 ]", "[ 1 2 3 ]"),
+        ("let f = n: { a = 1; ${n} = 2; ${null} = 3; }; in f \"b\"", "{ a = 1; b = 2; }"),
+        ("let f = s: with s; let g = y: a + y; in g 1; in f { a = 1; }", "2"),
+        ("let f = x: (let y = x + 1; in y * 2) + 1; in f 1", "5"),
+        ("let f = x: assert x > 1; x; in f 2", "2"),
+        ("let f = x: { a = y: x; }; in (f 1).a 2", "1"),
+        ("(x: y: z: if x then (a: a) else y) false (b: b + 1) 0 4", "5"),
+        ("rec { a = b; b = 1; __overrides = { b = 2; }; }.a", "2"),
+        ("let f = x: x; in f (rec { a = 1; c = a; }).c", "1"),
+    ];
+
+    /// A variable so many frames up that its depth does not fit in `LOCD`.
+    fn deep() -> String {
+        let mut text = "x: ".to_string();
+        (0..300).for_each(|i| text += &format!("(y{i}: "));
+        text += "x";
+        (0..300).for_each(|_| text += ") 0");
+        format!("({text}) 7")
+    }
+
+    #[test]
+    fn each_operation_runs() {
+        for (expression, expected) in CASES {
+            assert_eq!(eval(expression), expected, "{expression}");
+        }
+        assert_eq!(eval(&deep()), "7");
+    }
+
+    #[test]
+    fn each_operation_is_made() {
+        let (_lock, mut vm) = vm();
+        // The code of a late value replaces its `LATE`, so nobody may need `b`.
+        let list = "1 ".repeat(100);
+        let long = format!("{{ a = [ {list} ]; b = [ {list} ]; }}.a");
+        for text in CASES.map(|case| case.0.to_string()).into_iter().chain([deep(), long]) {
+            let value = vm.eval_text(text.as_bytes(), b"/");
+            assert!(vm.deep(value).is_ok(), "{text}");
+        }
+        let code: String = (0..vm.code.bodies.len()).map(|body| vm.code.show(body, &vm.syms)).collect();
+        let made = |name: &str| code.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
+        let absent: Vec<&str> = OPERATIONS.iter().map(|operation| operation.name).filter(|name| !made(name)).collect();
+        assert_eq!(absent, [""; 0]);
+    }
+}

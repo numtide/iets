@@ -3,6 +3,7 @@
 #
 #   good      the part has compared its results with those of Nix, and all are right or in the file `known`
 #   BAD       it has not. $GATE/PART.txt has the output
+#   info      numbers without a limit. They do not change the exit status
 #   not run   it could not run, and DETAIL says why. That is not good: the exit status is 2. For BAD it is 1
 #
 # BIN=PROGRAM       test this program, without a build and without unit tests
@@ -23,10 +24,11 @@ mkdir -p "$GATE"
 
 parts=(build units quick quick-rustc order one-thread four-threads eight-threads small-tasks slow nixpkgs hosts
   repeat-server repeat-nixpkgs instructions limits scopes items threads tables packages edits systems fuzz fuzz-state)
-# These run only if you name them. `races` takes 5 minutes. A change of data that several threads use needs it.
-others=(races)
+# These run only if you name them. A change of data that several threads use needs `races`, which takes 5 minutes.
+others=(races scaling)
 
 not_run() { echo "$*"; exit 3; }
+info() { echo "$*"; exit 4; }
 quick() {
   local bad code
   QUICK=$GATE/$1 "$tests/quick.sh" "$2" | tee "$GATE/$1.lines"; code=${PIPESTATUS[0]}
@@ -149,6 +151,13 @@ part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 part_fuzz-state() { STATE=1 "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 part_races() { "$tests/sanitize.sh" thread; }
 
+# The time against the number of threads
+part_scaling() {
+  QUICK=yes "$tests/scaling.sh" "$rattle_bin" 2>&1 | tee "$GATE/scaling.lines"
+  [ "${PIPESTATUS[0]}" = 0 ] || not_run "scaling.sh fails: $(tail -1 "$GATE/scaling.lines")"
+  info "$(tail -1 "$GATE/scaling.lines")"
+}
+
 [ $# != 0 ] || set -- "${parts[@]}"
 for name; do
   [[ " ${parts[*]} ${others[*]} " = *" $name "* ]] || { echo "there is no part $name. The parts: ${parts[*]} ${others[*]}"; exit 2; }
@@ -159,6 +168,7 @@ for name; do
   (ulimit -c 0; "part_$name") >"$GATE/$name.txt" 2>&1
   case $? in
     0) state=good ;;
+    4) state=info ;;
     3) state="not run"; [ $status != 0 ] || status=2 ;;
     *) state=BAD; status=1 ;;
   esac

@@ -84,44 +84,52 @@ These stay:
 
 ## Several threads
 
-This part is from the branch `rattle-A` on 2026-12-23. The tables above and below are from the state before it, with one thread.
-By default, 4 threads evaluate one result, and 8 a set of many results. Equal means: the same bytes as Nix.
+This part is from the branch `rattle-A` on 2026-12-23, after its merge with the repairs. The tables above and below are from the
+state before it, with one thread. By default, 4 threads evaluate one result, and 8 a set of many results. Equal means: the same
+bytes as Nix.
 
 | Test | Threads | Result |
 |---|---|---|
-| `quick.sh`, each cell a task (`NIXEVAL_START=0 NIXEVAL_BATCH=1`) | 8; 16 | 4 and 2 runs: as with one thread |
-| `quick.sh` with the defaults | 1; 4 | 1 and 4 runs: as with one thread |
+| `quick.sh`, each cell a task (`NIXEVAL_START=0 NIXEVAL_BATCH=1`) | 2; 8; 16 | as with one thread |
+| `quick.sh` with the defaults | 1; 4 | as with one thread |
 | `quick.sh` with ThreadSanitizer, each cell a task | 8 | as with one thread, 0 races |
+| `fuzz/dense.py`, 100,000 programs; 4,000 with ThreadSanitizer | 2, 3, 8 | as with one thread; 0 races |
+| the longer programs of `fuzz`, 40,000 | 8 | as with one thread |
+| 520 programs about nixpkgs, each with an error | 4, 6 | as with one thread |
 | nixos-server | 16 | 100 of 100 runs equal |
 | nixpkgs, all names at the top, `--json` | 16 | 10 of 10 runs equal, also the messages |
 | the same | 1, 4, 8 | equal |
 | private hosts, one process each | 1, 4, 8 | 37 of 37 |
 | private hosts, 29 in one process | 1, 4, 8, 16 | the same result |
 
-- **New starts.** No workload and no name of nixpkgs starts again with one thread. In the small tests, 113 runs do: they print
-  or trace a set with cells that have no value yet. A warning below `deepSeq` of a large set does it, too.
-- **Errors.** The second pass costs less than 1 % on nixos-server.
+- **New starts.** No workload, no private host and no name of nixpkgs starts again with one thread. In the small tests, 304
+  runs do: they print or trace a set with cells that have no value yet, or they have an error in a set whose order counts. A
+  warning below `deepSeq` of a large set does it, too.
+- **Errors.** A `throw` after nixos-server costs the second pass: 275 ms against 273 ms (the best of 15 runs, 4 threads).
 - **Call depth.** With several threads, a recursion that ends just below `max-call-depth` can give a value where Nix has the
   overflow, because a helper computed a part of it at a lower depth.
 - **Memory.** A helper can work on a value that nobody needs in the end. In the worst test, with strings that double, this takes
   14 GB where one thread takes 0.9 GB. If the heap is full, the helper stops, and the main thread goes on.
 - **Memory of `--json`.** With several threads, there are no copies of the process. So the 29 hosts need 6.7 GB and not 1.7 GB.
 
-`wall.py`, 10 rounds, 16 processors, a load of 8 to 13 from other programs, no cache, medians:
+`wall.py`, 10 rounds, 16 processors, a load of 6 to 17 from other programs, no cache, medians:
 
 | | nixpkgs-hello | nixos-minimal | nixos-server | nixos-plasma |
 |---|---|---|---|---|
-| iets, 1 worker | 67 ms, 103 MB | 642 ms, 561 MB | 822 ms, 656 MB | 1,454 ms, 782 MB |
-| Rattle, 1 thread | 50 ms, 32 MB | 405 ms, 221 MB | 548 ms, 269 MB | 1,056 ms, 376 MB |
-| iets, 4 workers | 47 ms, 155 MB | 247 ms, 650 MB | 336 ms, 751 MB | 565 ms, 954 MB |
-| Rattle, 4 threads | 45 ms, 66 MB | 193 ms, 319 MB | 282 ms, 346 MB | 445 ms, 512 MB |
+| iets, 1 worker | 70 ms, 103 MB | 723 ms, 561 MB | 848 ms, 656 MB | 1,236 ms, 783 MB |
+| Rattle, 1 thread | 53 ms, 32 MB | 453 ms, 222 MB | 542 ms, 270 MB | 837 ms, 379 MB |
+| iets, 4 workers | 51 ms, 154 MB | 296 ms, 653 MB | 344 ms, 759 MB | 446 ms, 949 MB |
+| Rattle, 4 threads | 48 ms, 68 MB | 231 ms, 294 MB | 312 ms, 346 MB | 349 ms, 511 MB |
+
+15 rounds of nixos-server alone, a load of 8 to 17: 280 ms with 4 threads (the best run: 268 ms), and 546 ms with one. The state
+before the threads needs 538 ms.
 
 | | 1 thread | 4 | 8 | 16 |
 |---|---|---|---|---|
-| nixpkgs, all names at the top, `--json` | 21.5 s, 3.8 GB | 4.6 s, 5.6 GB | 2.7 s, 5.7 GB | 2.2 to 2.9 s, 5.8 GB |
-| 29 private hosts, `--json` | 14.0 s, 1.7 GB | 5.5 s, 6.7 GB | 4.1 s, 6.7 GB | 3.5 s, 6.8 GB |
+| nixpkgs, all names at the top, `--json` | 21.4 s, 3.8 GB | 4.5 s, 5.6 GB | 2.5 s, 5.7 GB | 2.0 s, 5.8 GB |
+| 29 private hosts, `--json` | 11.3 s, 1.7 GB | 4.2 s, 6.7 GB | 3.6 s, 6.7 GB | 3.8 s, 6.8 GB |
 
-With one thread, nixos-server needs 2 % more instructions than before the threads, and the same time (578 ms, 15 rounds).
+With one thread, the instructions are 2.0 to 2.4 % more than before the threads.
 
 ## Wide inputs
 

@@ -485,11 +485,33 @@ pub fn hash_placeholder(output_name: &str) -> String {
 }
 
 /// Renders a placeholder hash as a slash followed by its Nix32 digits.
-pub(crate) fn render_placeholder(h: &Hash) -> String {
+pub fn render_placeholder(h: &Hash) -> String {
     let mut s = String::with_capacity(1 + hash::nix32_encoded_len(HashAlgo::Sha256.size()));
     s.push('/');
     hash::nix32_encode_into(&mut s, h.bytes());
     s
+}
+
+/// Mirrors downstream-placeholder.cc:DownstreamPlaceholder::unknownCaOutput:
+/// what stands for an output path that only the build of `drv_path` gives.
+pub fn unknown_ca_output(drv_path: &StorePath, drv_name: &str, output: &str) -> Hash {
+    let clear = format!(
+        "nix-upstream-output:{}:{}",
+        drv_path.hash_part(),
+        output_path_name(drv_name, output)
+    );
+    hash_bytes(HashAlgo::Sha256, clear.as_bytes())
+}
+
+/// Mirrors downstream-placeholder.cc:DownstreamPlaceholder::unknownDerivation:
+/// an output of a derivation that is itself the output of one.
+pub fn unknown_derivation(parent: &Hash, output: &str) -> Hash {
+    let clear = format!(
+        "nix-computed-output:{}:{}",
+        compress_hash(parent, 20).to_nix32(),
+        output
+    );
+    hash_bytes(HashAlgo::Sha256, clear.as_bytes())
 }
 
 #[cfg(test)]

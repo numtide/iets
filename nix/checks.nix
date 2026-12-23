@@ -56,7 +56,7 @@ in
       IETS_TEST_NIX_EVAL_JOBS = lib.getExe nix-eval-jobs;
     }
     // lib.optionalAttrs stdenv.hostPlatform.isLinux {
-      IETS_TEST_NIX_GRPC_DAEMON = "${import ./nix-grpc-store.nix { inherit pkgs; }}/bin/nix-grpc-daemon";
+      IETS_TEST_NIX_GRPC_DAEMON = "${import ./nix-grpc-store.nix { inherit pkgs nix; }}/bin/nix-grpc-daemon";
     }
   );
   stats2 = craneLib.cargoNextest (

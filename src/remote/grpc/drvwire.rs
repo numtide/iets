@@ -94,8 +94,9 @@ pub struct BuildResult {
     pub stop_time: u64,
     pub cpu_user_us: Option<u64>,
     pub cpu_system_us: Option<u64>,
-    /// Output name to store path, from `builtOutputs`.
-    pub built_outputs: BTreeMap<String, String>,
+    /// Output name to store path, from `builtOutputs`: the one place a
+    /// floating content-addressed output gets its path.
+    pub built_outputs: BTreeMap<String, StorePath>,
 }
 
 impl BuildResult {
@@ -126,11 +127,12 @@ impl BuildResult {
             let name = key
                 .split_once('!')
                 .map_or(key.clone(), |(_, n)| n.to_string());
+            // `StorePath::to_string()` on the C++ side: the base name
             let path = serde_json::from_str::<serde_json::Value>(&json)
                 .ok()
-                .and_then(|v| {
-                    v.get("outPath")
-                        .and_then(|p| p.as_str().map(str::to_string))
+                .and_then(|v| match v.get("outPath")?.as_str()? {
+                    p if p.starts_with('/') => StorePath::parse(p).ok(),
+                    p => StorePath::from_base_name(p).ok(),
                 });
             if let Some(path) = path {
                 res.built_outputs.insert(name, path);
@@ -232,8 +234,7 @@ pub fn basic_input_srcs(
         for o in &node.outputs {
             let Some(p) = output_of(dep, o) else {
                 return Err(Error::Plan(format!(
-                    "'{drv_path}': input '{dep}!{o}' has no statically known path; \
-                     the build farm needs statically known input and output paths"
+                    "'{drv_path}': input '{dep}!{o}' has no path before its build"
                 )));
             };
             srcs.insert(p);
@@ -322,11 +323,17 @@ mod tests {
         write_u64(&mut bytes, 1).unwrap(); // cpuUser present
         write_u64(&mut bytes, 12345).unwrap();
         write_u64(&mut bytes, 0).unwrap(); // cpuSystem absent
-        write_u64(&mut bytes, 1).unwrap(); // one built output
+        write_u64(&mut bytes, 2).unwrap(); // two built outputs
+        write_str(&mut bytes, b"sha256:0000!dev").unwrap();
+        write_str(
+            &mut bytes,
+            br#"{"id":"sha256:0000!dev","outPath":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-foo-dev"}"#,
+        )
+        .unwrap();
         write_str(&mut bytes, b"sha256:0000!out").unwrap();
         write_str(
             &mut bytes,
-            br#"{"id":"sha256:0000!out","outPath":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo"}"#,
+            br#"{"id":"sha256:0000!out","outPath":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo"}"#,
         )
         .unwrap();
 
@@ -336,10 +343,12 @@ mod tests {
         assert_eq!(res.stop_time, 1042);
         assert_eq!(res.cpu_user_us, Some(12345));
         assert_eq!(res.cpu_system_us, None);
-        assert_eq!(
-            res.built_outputs.get("out").map(String::as_str),
-            Some("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo")
-        );
+        let built: Vec<_> = (res.built_outputs.iter())
+            .map(|(name, path)| (name.as_str(), path.base_name()))
+            .collect();
+        let dev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-foo-dev";
+        let out = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo";
+        assert_eq!(built, [("dev", dev), ("out", out)]);
     }
 
     #[test]

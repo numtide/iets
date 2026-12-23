@@ -25,11 +25,11 @@ use crate::store::drv::{
     Derivation, DerivationOutput, DrvError, DrvHashCache, InputNode, finalize_with_inputs,
     hash_derivation_modulo, hash_derivation_modulo_with, load_derivation_from_store,
 };
-use crate::store::hash::{Hash, HashAlgo, hash_bytes};
+use crate::store::hash::{Hash, HashAlgo};
 use crate::store::json::check_structured_attrs;
 use crate::store::path::{
-    DRV_EXTENSION, IngestionMethod, StorePath, check_name, hash_placeholder, output_path_name,
-    render_placeholder,
+    DRV_EXTENSION, IngestionMethod, StorePath, check_name, hash_placeholder, render_placeholder,
+    unknown_ca_output, unknown_derivation,
 };
 use crate::syntax::symbol::{FxBuild, Sym};
 use crate::trace::{self, Trace};
@@ -1045,27 +1045,6 @@ fn output_string(
             output,
         }],
     ))
-}
-
-/// Mirrors downstream-placeholder.cc:DownstreamPlaceholder::unknownCaOutput.
-fn unknown_ca_output(drv_path: &StorePath, drv_name: &str, output: &str) -> Hash {
-    let clear = format!(
-        "nix-upstream-output:{}:{}",
-        drv_path.hash_part(),
-        output_path_name(drv_name, output)
-    );
-    hash_bytes(HashAlgo::Sha256, clear.as_bytes())
-}
-
-/// Mirrors downstream-placeholder.cc:DownstreamPlaceholder::unknownDerivation:
-/// an output of a derivation that is itself the output of one.
-fn unknown_derivation(parent: &Hash, output: &str) -> Hash {
-    let clear = format!(
-        "nix-computed-output:{}:{}",
-        crate::store::hash::compress_hash(parent, 20).to_nix32(),
-        output
-    );
-    hash_bytes(HashAlgo::Sha256, clear.as_bytes())
 }
 
 pub(crate) fn downstream_placeholder(drv_path: &StorePath, drv_name: &str, output: &str) -> String {

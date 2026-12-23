@@ -434,6 +434,7 @@ pub const ACT_BUILDS: u64 = 104;
 pub const ACT_BUILD: u64 = 105;
 pub const ACT_SUBSTITUTE: u64 = 108;
 pub const ACT_QUERY_PATH_INFO: u64 = 109;
+pub const ACT_BUILD_WAITING: u64 = 111;
 pub const ACT_FETCH_TREE: u64 = 112;
 pub const RES_BUILD_LOG_LINE: u64 = 101;
 pub const RES_SET_PHASE: u64 = 104;

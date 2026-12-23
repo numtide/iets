@@ -263,6 +263,47 @@ iets never opens the worker-protocol tunnel (`Connect`), which a farm
 endpoint refuses with `UNIMPLEMENTED`. That is why `nix` needs
 `--eval-store auto` there and iets doesn't.
 
+### Outputs without a path before the build
+
+A floating content-addressed output (`__contentAddressed = true`) gets its
+path from the build. The output of a derivation that reads one, a deferred
+output, gets its path once its inputs have theirs. The farm needs
+`ca-derivations` for both, so iets adds that feature to the `Want`, as Nix
+does (`getRequiredSystemFeatures`).
+
+- Step 4 has no path to ask for. Such a derivation always goes to the farm
+  when a derivation to build needs it, or when it is a root. A worker that
+  holds its outputs answers `AlreadyValid` and names them.
+- A derivation that reads such an output goes to the farm resolved, as
+  Nix's build hook gets it (`tryResolve`). iets puts the paths that the
+  builds gave in the place of the input derivations and of their
+  placeholders, and computes the deferred output paths. The result is a
+  new `.drv`. iets sends the `Want` and the `BuildDerivation` for that
+  one. The worker does not have it, answers `NOT_FOUND`, and gets it
+  through the upload of step 3. Before that upload, iets asks the worker
+  to substitute the inputs that another worker built (`QueryValidPaths`
+  with `substitute`).
+- A resolved derivation can name its outputs. iets then asks the farm for
+  the ones that the batch reads (`QueryValidPaths`, with `substitute` when
+  the derivation allows substitutes). If the farm holds them, iets sends
+  no `Want`: the scheduler would wait for a worker with the features of
+  the derivation.
+- Two derivations that resolve to the same `.drv` cost one build.
+- A derivation with paths for all its inputs and outputs is not resolved.
+  It goes to the farm as it is.
+
+A dynamic derivation is the output of another derivation, its producer
+(`builtins.outputOf`). iets builds the producer first. Then it reads the
+`.drv` files that the producer made from the farm (`QueryPathInfos`,
+`FetchNars`), checks their outputs as in step 4 and builds what is
+missing. A derivation that reads a dynamic derivation waits until all
+other builds of the batch that are not behind it are done. A derivation
+that reads an output that the dynamic derivation does not have fails, and
+the other derivations of the batch are built. A producer that
+sends its results to the store by itself declares the system feature
+`builder-rpc-v0`. iets passes that feature to the scheduler as any other
+feature.
+
 For a standalone `nix-grpc-daemon`, use `--proxy-socket` to let nix-daemon
 substitute outputs from its configured caches. With an explicit
 `--proxy-store local?root=…`, Nix 2.36 checks local validity only, even
@@ -326,3 +367,6 @@ when its metadata changed (`docs/explanation/caching.md`).
 - Over `grpc://`, ^C does not cancel the build on the server.
 - A flat fixed-output source (`builtins.path { recursive = false; }`) has
   no recorded origin, so the daemon must substitute it.
+- A `grpc://` build of a floating content-addressed derivation costs a
+  `Want` and a `BuildDerivation` each time, also when the farm holds its
+  outputs. The farm has no call that gives the outputs of a derivation.

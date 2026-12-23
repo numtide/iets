@@ -1,10 +1,44 @@
 //! Tables while a document is read, and the rules for what can be added to them.
 
+use super::cxx_map;
 use super::problem::{Problem, Source};
+use crate::sym::Syms;
 use crate::word::*;
 use std::collections::BTreeMap;
 
-pub type Table = BTreeMap<Sym, Item>;
+/// The items have numbers in the order in which they came.
+pub struct Table(BTreeMap<Sym, (u32, Item)>);
+
+impl Table {
+    pub fn new() -> Table {
+        Table(BTreeMap::new())
+    }
+
+    fn get(&self, key: Sym) -> Option<&Item> {
+        self.0.get(&key).map(|(_, item)| item)
+    }
+
+    fn get_or_add(&mut self, key: Sym, item: impl FnOnce() -> Item) -> &mut Item {
+        let number = self.0.len() as u32;
+        &mut self.0.entry(key).or_insert_with(|| (number, item())).1
+    }
+
+    /// The items in the order in which Nix takes them.
+    pub fn into_items(self, syms: &Syms) -> Vec<(Sym, Item)> {
+        let mut hashes = vec![0; self.0.len()];
+        for (&name, &(number, _)) in &self.0 {
+            hashes[number as usize] = cxx_map::hash(syms.text(name));
+        }
+        let mut places = vec![0; hashes.len()];
+        for (place, number) in cxx_map::order(&hashes).into_iter().enumerate() {
+            places[number as usize] = place;
+        }
+        let mut items: Vec<_> = self.0.into_iter().collect();
+        items.sort_unstable_by_key(|(_, (number, _))| places[*number as usize]);
+        items.into_iter().map(|(name, (_, item))| (name, item)).collect()
+    }
+}
+
 pub type Parsed<T> = Result<T, Box<Problem>>;
 
 /// A part of the source: start and end.
@@ -83,7 +117,7 @@ impl Adding<'_> {
 
     fn enter<'a>(&self, table: &'a mut Table, key: Sym) -> Parsed<&'a mut Table> {
         let is_key = self.what == Addition::Key;
-        let item = table.entry(key).or_insert_with(|| {
+        let item = table.get_or_add(key, || {
             let kind = if is_key { TableKind::Dotted } else { TableKind::Implicit };
             Item { content: Content::Table(kind, Table::new()), region: self.region }
         });
@@ -125,14 +159,14 @@ impl Adding<'_> {
     }
 
     fn add_value<'a>(&self, table: &'a mut Table, key: Sym, item: Item) -> Parsed<&'a mut Item> {
-        if let Some(old) = table.get(&key) {
+        if let Some(old) = table.get(key) {
             return Err(self.problem(NO_INSERT, "inserting this", old, "but value already exists"));
         }
-        Ok(table.entry(key).or_insert(item))
+        Ok(table.get_or_add(key, || item))
     }
 
     fn add_table<'a>(&self, table: &'a mut Table, key: Sym, item: Item) -> Parsed<&'a mut Item> {
-        let found = table.entry(key).or_insert_with(|| Item {
+        let found = table.get_or_add(key, || Item {
             content: Content::Table(TableKind::Implicit, Table::new()),
             region: self.region,
         });
@@ -145,8 +179,7 @@ impl Adding<'_> {
     }
 
     fn add_table_item<'a>(&self, table: &'a mut Table, key: Sym, item: Item) -> Parsed<&'a mut Item> {
-        let found =
-            table.entry(key).or_insert_with(|| Item { content: Content::TableArray(Vec::new()), region: self.region });
+        let found = table.get_or_add(key, || Item { content: Content::TableArray(Vec::new()), region: self.region });
         let problem = match &found.content {
             Content::TableArray(_) => None,
             Content::Array(items) if has_only_tables(items) => Some(self.problem(

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use nixeval::builtins::messages;
+use nixeval::store::{Reference, Refused};
 use nixeval::sys;
 use nixeval::vm::{Lint, Options};
 
@@ -128,6 +129,8 @@ pub struct Settings {
     features: Vec<String>,
     system: Option<String>,
     eval_system: String,
+    /// If this is `None`, `$NIX_REMOTE` counts.
+    store: Option<String>,
     /// The entries of the search path: `PATH` or `PREFIX=PATH`.
     nix_path: Vec<Vec<u8>>,
     /// Names in configuration files that Nix does not know.
@@ -231,7 +234,11 @@ impl Settings {
             settings.apply(&text, b"NIX_CONFIG")?;
         }
         if let Some(path) = sys::env(b"NIX_PATH") {
-            settings.nix_path = split_search_path(&path);
+            // Nix joins the entries with spaces and splits them as a setting. So a space ends an entry, and no entry is empty.
+            let words = |entry: Vec<u8>| -> Vec<Vec<u8>> {
+                entry.split(|c| b" \t\n\r".contains(c)).filter(|word| !word.is_empty()).map(<[u8]>::to_vec).collect()
+            };
+            settings.nix_path = split_search_path(&path).into_iter().flat_map(words).collect();
         }
         Ok(settings)
     }
@@ -315,6 +322,7 @@ impl Settings {
         match name {
             "system" => self.system = Some(value.to_string()),
             "eval-system" => self.eval_system = value.to_string(),
+            "store" => self.store = Some(value.to_string()),
             "max-jobs" if value != "auto" && value.parse::<u32>().is_err() => {
                 let text = "configuration setting 'max-jobs' should be 'auto' or an integer";
                 return Err(Problem::Invalid(text.to_string()));
@@ -350,6 +358,20 @@ impl Settings {
             }
             _ => {}
         }
+    }
+
+    /// Nix opens both stores, but it asks only the one for the evaluation.
+    pub fn store(&self, eval_store: Option<&str>) -> Result<Reference, Stop> {
+        let variable = || sys::env(b"NIX_REMOTE").map(|value| String::from_utf8_lossy(&value).into_owned());
+        let store = self.store.clone().or_else(variable).unwrap_or("auto".to_string());
+        let parse = |text: &str| {
+            Reference::parse(text).map_err(|refused| match refused {
+                Refused::Usage(text) => Stop::Usage(text),
+                Refused::Failure(text) => Stop::Failure(text),
+            })
+        };
+        let store = parse(&store)?;
+        eval_store.map_or(Ok(store), parse)
     }
 
     /// `include` has the values of `-I`.

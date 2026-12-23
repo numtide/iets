@@ -142,13 +142,14 @@ impl Vm {
 
     #[inline(always)]
     unsafe fn start(&mut self, acc: Word, count: u32, next: Next) -> Word {
-        unsafe {
-            if par::is_on() { self.run::<true>(acc, count, next) } else { self.run::<false>(acc, count, next) }
-        }
+        unsafe { if par::is_on() { self.run::<true>(acc, count, next) } else { self.run::<false>(acc, count, next) } }
     }
 
     /// The value of `f` applied to `args`, or `ERR`. `f` can be a cell.
     pub fn call(&mut self, f: Word, args: &[Word]) -> Word {
+        if self.machine.cs >= self.machine.limit && !self.may_nest() {
+            return self.fail_native_call();
+        }
         unsafe {
             for (i, &arg) in args.iter().enumerate() {
                 *self.machine.sp.add(i) = arg;
@@ -908,7 +909,7 @@ impl Vm {
                                     let set = pop!();
                                     try_acc!(self.check_dynamic(set, acc));
                                     if acc == NULL {
-                                        acc = set;
+                                        acc = if set == EMPTY_SET { self.new_empty_set() } else { set };
                                     } else {
                                         let cell = build!(*pc.add(1));
                                         acc = self.add_dynamic(set, acc, cell, a);

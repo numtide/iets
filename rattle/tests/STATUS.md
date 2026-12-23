@@ -1,14 +1,48 @@
 # Status
 
 This is the state of `rattle-port` on 2026-12-23, after the merge of the branches V1, V2, V3 (correct results), S1, S2 and S3
-(memory, checks, speed). The oracle is Nix 2.36.0. "Rattle" is `tools/build.sh o3`, "profile" is the same with a profile
-(`tools/README.md`), and "debug" is `cargo build`, which verifies each unit of code. `README.md` explains the suites.
+(memory, checks, speed), and of the repairs R1 and R2 after a review (below). The oracle is Nix 2.36.0. "Rattle" is
+`tools/build.sh o3`, "profile" is the same with a profile (`tools/README.md`), and "debug" is `cargo build`, which verifies
+each unit of code. `README.md` explains the suites.
+
+## The review of 1bc7b3a6
+
+An independent review read the merge and compared it with Nix again. These problems are repaired, and `review/` has cases for
+them (78, recorded from Nix; the old program fails 50). `caches/` has 20 for the caches and the stores, and the old program
+fails 15:
+
+| What was wrong | Now |
+|---|---|
+| `==`, `!=` and `elem` evaluated literals that Nix leaves alone. Output that is not strict showed it | The comparison takes a copy, and the cell stays a thunk |
+| The check cache could keep a file with an error as good, if the text of `addErrorContext` imports it | It keeps only files whose check is complete and found nothing. Old cache files are not read again |
+| The names from `fromTOML` had another order. It can change a value: `==` stops at the first difference | The order of the hash table of the C++ library. Source trees and flakes have the order of Nix, too |
+| A NixOS system needed a daemon at a fixed socket | The store that Nix would ask: see "Stores" |
+| A name of `scopedImport` without a value was wrong as an operand: `k - 1` was an error or a crash | As in Nix |
+| `NIX_PATH` with an empty part or a space gave other entries | Split as in Nix |
+| A printer looked through all literals of a running comparison for each thunk: quadratic | Once |
+| Four messages: accessors of paths, `readFile /.`, `getFlake` with a path, an endless `__toString` | As in Nix |
+
+The endless `__toString` was more than a message: `toString`, `throw`, `elem` and eight other builtins counted one call less
+than Nix. So a recursion through them ended with a value where Nix has the overflow.
+
+These stay:
+
+- **The heap has a limit.** One process never frees memory, and it has 16 GiB for objects and 8 GiB for thunks. A long loop
+  ends with "evaluator heap is full" where Nix gives a value with 0.5 GB. An example is the sum of 80,000 texts with
+  `foldl'`.
+- **Copies of the process repeat work.** A value that many parts of a `--json` share is computed again in each copy, if it
+  needs more than 512 MiB of heap: 27 s against 1.2 s without copies in the example of the review. A part that writes a
+  message runs twice. `NIXEVAL_HEAP_STEP=100000` turns the copies off.
+- **A second import of a file with an error.** Nix throws the same error again, with the traces of the first import, too.
+  Here, only the new traces come.
 
 ## Results
 
 | Suite | Cases | Rattle | profile | debug |
 |---|---|---|---|---|
 | semantics | 246 | 246 | 246 | 246 |
+| review | 78 | 78 | | 78 |
+| caches | 20 | 20 | | 20 |
 | language tests of Nix | 493 | 493 | 493 | 493 |
 | language tests of iets | 364 | 363 | 363 | 363 |
 | command line | 435 | 435 | 435 | 435 |
@@ -18,15 +52,17 @@ This is the state of `rattle-port` on 2026-12-23, after the merge of the branche
 | nixpkgs, 12 package sets | 85,912 | 85,912 | 85,912 | |
 | private hosts, one process each | 37 | 37 | 37 | |
 | private hosts, all of a repository in one process | 36 | 36 | 36 | 7 of 7 |
-| builtins with traces, `src/cases/run.sh` | 1,315 | 1,315 | 1,315 | |
+| builtins with traces, `src/cases/run.sh` | 1,377 | 1,377 | 1,315 of 1,315 | |
 | `limits.sh` | 20 | 20 | 20 | |
 | `front.sh suite` | 55 | 55 | | |
 | `front.sh trees` | 45,800 | 45,800 | | |
 
-- The first six rows are the same with `--check helpers`, `all` and `cached`. With Rattle and with the profile, they are also
-  the same with a copy of the process for each attribute (`NIXEVAL_HEAP_STEP=0`).
+- The rows from "semantics" to "workloads" are the same with `--check helpers`, `all` and `cached`. With Rattle and with the
+  profile, they are also the same with a copy of the process for each attribute (`NIXEVAL_HEAP_STEP=0`).
+- After the merge of R1 and R2, these ran again: with Rattle all rows from "semantics" to "nixpkgs, all names" and the 37
+  private hosts, and with debug all rows from "semantics" to "nixpkgs, sample". The rest is from before that merge.
 - The one case that fails is `eval-fail-regex-backtracking`. It has no result to compare: Nix does not end in 5 s.
-- Unit tests: 186 passed with Rattle and 189 with rustc, 0 failed. One test is ignored: it needs nixpkgs.
+- Unit tests: 193 passed with Rattle and 196 with rustc, 0 failed. One test is ignored: it needs nixpkgs.
 - Random programs, `fuzz/run.sh`: 620,000 with 8 new seeds. Two differed. One is repaired. The other was a trace line that
   only the test program for many programs lost; the command line is right. The last 200,000 ran on this state: 0 different.
 - Random programs, `random-programs.py`: 30,000, each with two modes. One differed: how often a value that contains itself is
@@ -35,7 +71,15 @@ This is the state of `rattle-port` on 2026-12-23, after the merge of the branche
 - The package sets are python3Packages, perlPackages, kdePackages, linuxPackages, haskellPackages, rPackages, vimPlugins,
   emacsPackages, ocamlPackages, texlivePackages, rubyPackages and luaPackages. A name is equal if its `drvPath` or its error
   is equal.
-- The private hosts are compared by their `drvPath`. Their names and results are not in this repository.
+- The private hosts are compared by their `drvPath`. Their names and results are not in this repository. **They need
+  `NIXEVAL_SOURCES`**: folders with the source trees that the flakes lock, each with its name in the store. This program
+  downloads nothing, so without the variable 0 of the 37 hosts evaluate. Three hosts also need a copy of the Git cache of
+  Nix.
+- Random programs after the merge of R1 and R2, `fuzz/run.sh`: 740,000 with 10 new seeds, 430,000 of them without `--strict`
+  (`STATE=1`). Six differed. Four are at the limit of the call depth (see "Known differences"), and two are the text of an
+  error of `parseFlakeRef` and `flakeRefToString`. 40,000 also compared the traces: 69 had other ones. The last 340,000 ran
+  on this state.
+- Random TOML documents, `random-tables.py`: 2,000 with 3.6 million names, and 60 with large tables, 0 different.
 - ThreadSanitizer, AddressSanitizer and Miri found nothing in V3, before the merge of S1, S2 and S3. They did not run again.
 
 ## Several threads
@@ -113,20 +157,24 @@ is from V2, before the merges. Only the first row ran again (`drvPath`).
 
 ## Known differences
 
-No wrong value is known, except at the last level of the call depth.
+The review found wrong values that no test had noticed, so do not read this list as complete. These are known:
 
-- **Call depth.** At exactly the limit, a value or another error can come where Nix has the overflow: 2 of 40,000 random
-  programs with `max-call-depth = 30`, and none with 1000. The last call of a builtin that calls nothing is not counted.
+- **Call depth.** At exactly the limit, a value or another error can come where Nix has the overflow: 60 of 20,000 random
+  programs with `max-call-depth = 7`, and none of 20,000 with 30. The last call of a builtin that calls nothing is not counted.
 - **«repeated».** A list or set that contains itself can be shown one level deeper or less deep, in a trace, an error or a
   deep force. 5 of 200,000 programs.
 - **Late check.** Without `--check all`, a `trace` can print a line before the syntax error of an imported file (DECISIONS.md,
   point 1). A program that never ends does not report such an error. If the end of a value was not clear, the evaluation
   starts again, and each `trace` prints a second time (V3 found this; it did not occur in the tests).
+- **An error a second time.** If a value fails in `tryEval` and then again, the second trace has no lines "while calling the
+  'X' builtin" from the first time.
+- **Many links.** `readFile` of a file behind more than 40 links fails, as in Linux. Nix follows 1,024.
 - **Positions.** 21 of 5,878 errors of random programs have another position or trace. Nearly all are overflows of the stack.
-- The order of names in `fromTOML` and `fetchTree` comes from a hash table of C++ in Nix. Only errors and traces show it.
+- The order of names in `fromTOML` is that of Nix with the C++ library of GCC on 64 bits. With another library, such as on
+  macOS, Nix itself has another order.
 - `-vv` has no lines "hashing" and "copying": in Nix they depend on a cache. `-vvv` writes no more than `-vv`.
 - Lines that `git` itself writes can differ.
-- With `NIX_REMOTE=dummy://`, Nix says "is not valid" for a path that it would add. This program reads the file.
+- A flake whose lock file is not complete gives no warning "not writing modified lock file".
 - A FIFO gives an error at once; Nix waits for a writer.
 - With `ulimit -s 64`, the Rattle build ends with status 133 before `main`. It starts with `ulimit -v 2800000`, but not with
   2500000. Nix starts with 2000000.
@@ -136,14 +184,41 @@ No wrong value is known, except at the last level of the call depth.
 
 These give an error that starts with "not supported yet": downloads (also `fetchTarball` and `fetchurl` without a known hash,
 and flakes that are not local), builds during the evaluation, the fetch of a Mercurial repository, `fetchClosure`, `outputOf`,
-submodules and LFS of Git, Git URLs of the form `host:path`, `restrict-eval`, and `nix-instantiate` without `--eval`, `--parse`
+submodules and LFS of Git, Git URLs of the form `host:path`, repositories without a work tree, rules for `export-ignore`
+that `git` and libgit2 can read differently, `restrict-eval`, and `nix-instantiate` without `--eval`, `--parse`
 or `--find-file`. A flake with inputs needs a complete `flake.lock`: this program never makes one. An entry of `NIX_PATH` that
 is a URL is ignored with the warning that Nix writes when a download fails.
+
+## Stores
+
+`--store` comes before the setting `store`, and this before `NIX_REMOTE`. Without them it is `auto`. The first question opens
+the store.
+
+- `auto`: the database in the state folder, if this user can write there. Else the daemon, if its socket exists.
+- `daemon` and `unix://PATH`, with `NIX_DAEMON_SOCKET_PATH` and `NIX_STATE_DIR`: the daemon.
+- `local`: this program reads the SQLite file itself, also while others write to it. Nix writes to it at the start. So
+  `local` works here for a user without the right to write, where Nix stops with "Permission denied".
+- `dummy://`: a store without objects.
+- Other stores (`ssh`, `http`, `file`, `s3`, `local-overlay`) give "not supported yet" at the first question.
+
+A store with an error, or without a daemon, gives a text from `readFile` no references, as in Nix. All other questions fail
+with the message of Nix. So a NixOS system evaluates without a daemon with `dummy://`, and also with `daemon`.
+
+An error in the address of a store, such as a relative path or an unknown word after `?`, is not seen. Nix stops, or warns.
+
+The SQLite reader takes no lock. It reads again if a file changed meanwhile, and it sees this from the size and the time. 84
+reads beside a program that wrote 1,040 paths were right.
+
+The files of a store with another `root` are not found. A socket path with more than 107 bytes is an error here.
 
 ## Speed
 
 The machine has 32 processors and was quiet: a load of 2 to 7, most of it from these runs. The baseline is
-`iets-rust-c3427aca`. Its default is 4 workers. "Cold" is without any cache. "Warm" has the check cache here, and the compiled files (`ir`) in iets.
+`iets-rust-c3427aca`. Its default is 4 workers. "Cold" is without any cache. "Warm" has the check cache here, and the
+compiled files (`ir`) in iets.
+
+The tables are from before the review. The repairs cost at most 0.4 % more instructions, and 0.9 % with a warm check
+cache (below). `wall.py` and `bench.sh` use `NIX_REMOTE=dummy://`. Since the repairs, such a run asks no daemon, so its wall time is about 20 ms shorter on NixOS.
 
 These numbers are from before the threads: this program evaluates with one thread here, and only the check of files has helper
 threads. Then iets with 4 workers needs less time: 0.5 to 0.6 times on NixOS systems. See "Several threads" for now.
@@ -162,6 +237,19 @@ threads. Then iets with 4 workers needs less time: 0.5 to 0.6 times on NixOS sys
 | profile, warm | 42 ms, 42, 30 MB | 338 ms, 318, 214 MB | 452 ms, 430, 263 MB | 715 ms, 692, 371 MB |
 
 - The first run with an empty check cache, which also writes it, is as fast as one without a cache.
+- **"Warm" in this table is not what a user of iets sees.** By default, iets also keeps the results of an evaluation. A
+  second run of the same program then needs almost no time, and this program has nothing like that. 10 rounds, medians, a
+  load of 13 to 21:
+
+| | nixpkgs-hello | nixos-minimal | nixos-server | nixos-plasma |
+|---|---|---|---|---|
+| iets as shipped, empty cache | 70 ms | 479 ms | 584 ms | 710 ms |
+| iets as shipped, second run | 6 ms | 8 ms | 15 ms | 16 ms |
+| iets as shipped, third run | 5 ms | 7 ms | 14 ms | 15 ms |
+| iets, only the compiled files | 35 ms | 200 ms | 273 ms | 362 ms |
+| Rattle, check cache, `dummy://` | 48 ms | 351 ms | 474 ms | 743 ms |
+| Rattle, check cache, daemon | 46 ms | 370 ms | 494 ms | 761 ms |
+
 - With more than one core, the check cache saves processor time, but almost no wall time: the checks run beside the evaluation.
 
 `bench.sh`, 8 rounds, one core, iets with 1 worker. The ratios are this program to iets with the same kind of cache.
@@ -194,9 +282,15 @@ All hosts of a private repository in one process, `--json`, medians of 3 runs, n
   less. So use it for a release and for a comparison with other programs, not for each commit.
 - nixos-server has 17,700 page faults (iets: 2,300), but only 7,400 of them are traps. I think that the rest are the pages
   that `MADV_POPULATE_WRITE` prepares. Both programs use huge pages. The system time is 0.08 s here and 0.10 s in iets.
-- About 20 ms of each NixOS run wait for the Nix daemon. A text of nixpkgs has parts that look like hashes of store
-  paths, so `readFile` asks for the references of nixpkgs.
-- nixos-plasma pays about 900 M instructions for the exact order of names. Without that order, one case of `==` had a wrong value.
+- About 20 ms of each NixOS run wait for the Nix daemon, if there is one. A text of nixpkgs has parts that look like hashes
+  of store paths, so `readFile` asks for the references of nixpkgs. With `NIX_REMOTE=local`, I measured no wait.
+- Instructions before and after the repairs, `--check off`: hello 291.8 and 292.8 M, minimal 2,948.0 and 2,957.8 M, server
+  3,819.1 and 3,833.5 M, plasma 6,386.9 and 6,409.9 M. With a warm check cache: hello 291.9 and 294.5 M, minimal 2,949.0
+  and 2,977.0 M, server 3,819.8 and 3,853.2 M, plasma 6,388.0 and 6,431.1 M. The rest there is the hash of each text. On
+  nixos-server without the check, 4.2 M come from the comparisons and the order of names from TOML, 3.3 M from the level that Nix has for the text of a set, and 1.5 M from the check at
+  each call that native code makes.
+- nixos-plasma pays about 900 M instructions for the exact order of names. Without that order, one case of `==` had a wrong
+  value.
 
 ## Next steps
 
@@ -205,7 +299,7 @@ These come from this merge:
 
 1. The order of names: evaluate first, and look for the order only after an error, a message or a `false`. I guess that this
    saves 10 % on nixos-plasma.
-2. Ask the daemon on the helper thread, before the result is needed.
+2. Ask the daemon on the helper thread, before the result is needed. Or read its database, which needs no wait. Nix asks the
+   daemon, so this needs a decision.
 3. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.
 4. Run the sanitizers again on this state.
-5. Old files of the check cache stay in `$XDG_CACHE_HOME/nixeval`. Each is smaller than 1 MB, and nothing deletes them.

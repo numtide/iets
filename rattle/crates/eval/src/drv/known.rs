@@ -231,9 +231,11 @@ impl Vm {
         }
         let elems = self.sorted_context(context);
         let (whole, mut elems): (Vec<Elem>, Vec<Elem>) = elems.into_iter().partition(|elem| elem.tag == tag::WHOLE);
-        if let Some(absent) = whole.iter().map(|elem| elem.item).find(|&drv| !self.is_valid(drv)) {
-            let msg = Msg::new("path '").bytes(self.syms.text(absent)).text("' is not valid");
-            return Err(self.failed(Class::Eval, msg));
+        for elem in &whole {
+            if !self.is_valid(elem.item)? {
+                let msg = Msg::new("path '").bytes(self.syms.text(elem.item)).text("' is not valid");
+                return Err(self.failed(Class::Eval, msg));
+            }
         }
         for item in self.closure(whole.iter().map(|elem| elem.item).collect())? {
             elems.push(Elem { item, tag: tag::PATH });

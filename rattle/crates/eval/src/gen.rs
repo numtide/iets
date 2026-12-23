@@ -279,6 +279,10 @@ impl Vm {
         if let Some(value) = self.heap.done(cell) {
             return Some(value);
         }
+        self.evaluate_compared();
+        if let Some(value) = self.heap.done(cell) {
+            return Some(value);
+        }
         let body = self.heap.waiting_body(cell)?;
         let late = {
             let _lock = self.code.lock();
@@ -289,7 +293,11 @@ impl Vm {
         }
         let pc = self.code.body(body).pc;
         let is_constant = self.code.word(pc) & 0xFF == op::K && self.code.word(pc + 8) & 0xFF == op::RET;
-        if is_constant { Some(self.code.word(pc + 4)).filter(|&value| value != EMPTY_SET) } else { None }
+        if is_constant {
+            Some(self.code.word(pc + 4)).filter(|&value| value != EMPTY_SET && !is_thunk(value))
+        } else {
+            None
+        }
     }
 
     /// For the tables of the code and for the state of the generator, which all threads share.
@@ -1217,7 +1225,8 @@ impl Gen<'_> {
     }
 
     fn push_constant(&mut self, n: NodeId) -> bool {
-        let Some(word) = self.constant(self.tree.node(n)) else { return false };
+        // A name of `scopedImport` can have a cell without a value. `PUSHK` does not force it, and `K` does.
+        let Some(word) = self.constant(self.tree.node(n)).filter(|&word| !is_thunk(word)) else { return false };
         self.emit(op::PUSHK, 0);
         self.operand(word);
         true

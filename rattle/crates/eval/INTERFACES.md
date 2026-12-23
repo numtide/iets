@@ -12,7 +12,7 @@ disagree, Nix is right.
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
-| F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `daemon` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
+| F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
 | Threads | `par` `par/schedule` `team` `offer` `cli/threads`, and `../native/src/park.rs` |
 
@@ -146,6 +146,9 @@ Symbols here have not the order of Nix. If the order of the names has an influen
 value is forced first), go through `vm.slot_order(shape)`. If Nix makes a symbol from a text while it evaluates, take it
 with `vm.name_of(text)` or `vm.need_name(cell)`, not with `syms.intern`. See `rank.rs`.
 
+Two orders are not those of the evaluation. `toml/cxx_map.rs` copies the hash table that gives Nix the names of `fromTOML`. And
+`TREE_NAMES` in `flake/trees.rs` is the order in which Nix makes the names of a source tree: use `tree_set` for such a set.
+
 `let a = b; b = …; in` can have one cell or two in Nix, and this order decides it. If the identity of a cell has an
 influence on a result, compare `vm.shared_cell(cell)`. See `alias.rs`.
 
@@ -182,10 +185,23 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ../../tests/semantics/run.sh check BIN                    258 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 300 M, minimal 3020 M, server 3911 M, plasma 6630 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are
+hello 300 M, minimal 3022 M, server 3913 M, plasma 6550 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are
 searches for the order of names (`rank.rs`): `==` of gem sets needs it, and hackage-packages.nix is 16.7 MB long.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
+
+## The store
+
+`Files::added` has the objects of this evaluation, and `store.rs` asks the store that the settings name: a daemon, a database
+(`sqlite.rs` only reads it) or none. It opens at the first question. An object is valid if the store says so: a file at its
+path is no proof. Use these functions of `added.rs`:
+
+- `is_valid(path)` where Nix calls `isValidPath`, and `is_stored(path)` for objects that are older than this evaluation. An
+  error of the store is an error of the evaluation.
+- `references_for_reading(path)` for a text that `readFile` or `path` takes from the store. An error of the store gives no
+  references.
+
+A trouble that Nix does not have, such as a store of another kind, is `Trouble::Own`. It is an error at each question.
 
 ## Checks of a file
 
@@ -193,11 +209,17 @@ searches for the order of names (`rank.rs`): `==` of gem sets needs it, and hack
 `Vm::checked` waits after the evaluation. **Call `vm.finish_checks()?` before you write to a store or start a program.**
 `--check all` checks at the import, and gives symbols their numbers in the order of Nix.
 
-A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/nixeval/check-v*` has a hash of its path. The
-sources of the check are in the version, so a change of them needs no other step. `--check helpers` does not use the cache.
+Only `Checked::good` in `check.rs` leads to the cache. `work` puts a file there after its whole check, if this found nothing. So
+a finding that nobody reads cannot make a file good.
+
+A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/nixeval/check-v*` has a hash of its text. A
+path is not enough: another store, or a later build, can have another text there. The sources of the check are in the
+version, so a change of them needs no other step. When it writes, the cache deletes its files that did not
+change for two weeks. `--check helpers` does not use the cache.
+
 Files with a warning, files outside the store and `scopedImport` are checked in each run. A file counts as a store file
 only if it has the time 1, as a link in the store can lead to a file that changes. Instructions with an empty and a warm
-cache, with one thread: hello 340 M and 300 M, minimal 3593 M and 3020 M, server 4500 M and 3911 M, plasma 7258 M and 6630 M.
+cache, with one thread: hello 341 M and 301 M, minimal 3615 M and 3041 M, server 4524 M and 3933 M, plasma 7200 M and 6571 M.
 
 The order of names does not depend on the checks: `rank.rs` finds it in each mode when an operation needs it. Only the
 order of messages does: without `--check all`, a `trace` can print a line before the syntax error of an imported file.

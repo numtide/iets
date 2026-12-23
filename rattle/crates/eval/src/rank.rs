@@ -13,11 +13,12 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::error::Failed;
 use crate::exact;
 use crate::sym::{self, Syms};
 use crate::table::NumberMap;
 use crate::vm::Vm;
-use crate::word::{FileId, ShapeId, Sym};
+use crate::word::{FileId, ShapeId, Sym, Word};
 use crate::words::{Filter, each_name};
 
 /// The names that Nix has before it reads the first file.
@@ -210,6 +211,22 @@ impl Vm {
             sorted.push(slots[i as usize]);
         }
         sorted
+    }
+
+    /// Calls `see` with each name of a set and its cell, in the order of Nix, up to the first error.
+    pub(crate) fn see_in_order(
+        &mut self,
+        set: Word,
+        mut see: impl FnMut(&mut Vm, Sym, Word) -> Result<(), Failed>,
+    ) -> Result<(), Failed> {
+        let shape = self.shape_of(set);
+        let slots = self.slot_order(shape);
+        self.unordered(slots.len(), |vm| {
+            slots.into_iter().try_for_each(|slot| {
+                let (name, cell) = (vm.shapes.names(shape)[slot as usize], vm.slot(set, slot));
+                see(vm, name, cell)
+            })
+        })
     }
 
     /// The name that Nix made first.

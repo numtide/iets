@@ -1,0 +1,90 @@
+# `==`, `!=` and `elem` evaluate no value that comes after the end of the comparison. The output without --strict shows it.
+nix --eval -E 'let s = { zz = 1; foo = [ 1 ]; }; in if s == { zz = 2; foo = [ 1 ]; } then 1 else s'
+nix --eval -E 'let s = { foo = [ 1 ]; zz = 1; }; in if s == { zz = 2; foo = [ 1 ]; } then 1 else s'
+nix --eval -E 'let s = { zz = 1; foo = [ 1 ]; }; in builtins.seq (s != { zz = 2; foo = [ 1 ]; }) s'
+nix --eval -E 'let s = { zz = 1; foo = [ 1 ]; }; in builtins.seq (builtins.elem s [ { zz = 2; foo = [ 1 ]; } ]) s'
+nix --eval -E 'let s = { zz = 1; foo = [ 1 ]; }; in builtins.seq (s == { zz = 1; foo = [ 1 ]; }) s'
+nix --eval -E 'let s = { zz = 1; foo = [ 1 ]; }; t = { foo = [ 1 ]; zz = 1; }; in builtins.seq (builtins.elem s [ { zz = 2; foo = [ 1 ]; } t ]) [ s t ]'
+nix --eval --json -E 'let s = { zz = 1; foo = [ 1 ]; }; in builtins.seq (s == { zz = 2; foo = [ 1 ]; }) s'
+nix --eval --json -E 'let s = { zz = 1; foo = [ 1 ]; }; in builtins.seq (s == { zz = 1; foo = [ 1 ]; }) s'
+nix --eval --xml -E 'let s = { zz = 1; foo = [ 1 ]; }; in builtins.seq (s == { zz = 2; foo = [ 1 ]; }) s'
+nix --eval -E 'let s = { zz = 1; foo = [ ]; bar = { }; }; in builtins.seq (s == { zz = 2; foo = [ ]; bar = { }; }) s'
+# A comparison that runs has evaluated the literals before its place, and no others.
+nix --eval -E 'let s = { a = builtins.trace s 1; foo.b = 1; }; in s == s'
+nix --eval -E 'let s = { a = builtins.trace s 1; foo.b = 1; }; in s == { a = 1; foo.b = 1; }'
+nix --eval -E 'let s = { foo.b = 1; a = builtins.trace s 1; bar = [ 2 ]; }; in s == { a = 1; foo.b = 1; bar = [ 2 ]; }'
+nix --eval -E 'let s = { foo.b = 1; a = builtins.trace s 1; bar = [ 2 ]; }; in builtins.seq (s == { a = 2; foo.b = 1; bar = [ 2 ]; }) s'
+nix --eval -E 'let s = { x = { foo.b = 1; a = builtins.trace s 1; bar = [ 2 ]; }; l = [ 3 ]; k = [ 4 ]; }; in builtins.seq (s == { k = [ 4 ]; x = { a = 1; foo.b = 1; bar = [ 2 ]; }; l = [ 3 ]; }) s'
+nix --eval -E 'let s = { foo.b = 1; a = throw "x"; bar = [ 2 ]; }; in builtins.seq (builtins.tryEval (s == { a = 2; foo.b = 1; bar = [ 2 ]; })) { inherit (s) foo bar; all = [ s ]; }'
+nix --eval -E 'let s = { foo.b = 1; a = "x" + s; bar = [ 2 ]; }; in s == { a = 2; foo.b = 1; bar = [ 2 ]; }'
+nix --eval -E 'let s = { foo.b = 1; a = builtins.foldl'\'' (x: y: x) 1 s; bar = [ 2 ]; }; in s == { a = 2; foo.b = 1; bar = [ 2 ]; }'
+nix --eval -E 'let s = { foo.b = 1; a = builtins.warn (toString (s ? a)) 1; bar = [ 2 ]; }; in builtins.seq (s == { a = 2; foo.b = 1; bar = [ 2 ]; }) s'
+# Literals in literals, in lists, and in sets with other names.
+nix --eval -E 'let s = { a = 1; foo = { x = [ { y = [ 1 ]; } ]; }; }; in builtins.seq (s == { a = 1; foo = { x = [ { y = [ 1 ]; } ]; }; }) s'
+nix --eval -E 'let s = { a = 1; foo = { x = [ { y = [ 1 ]; } ]; }; }; in builtins.seq (s == { a = 1; foo = { x = [ { y = [ 2 ]; } ]; }; }) s'
+nix --eval -E 'let s = { foo = { p = [ 1 ]; x = [ { y = [ 1 ]; } [ 3 ] ]; q = [ 1 ]; }; }; in builtins.seq (s == { foo = { q = [ 1 ]; x = [ { y = [ 2 ]; } [ 3 ] ]; p = [ 1 ]; }; }) s.foo'
+nix --eval -E 'let s = [ [ 1 ] [ 2 ] [ 3 ] ]; in builtins.seq (s == [ [ 1 ] [ 4 ] [ 3 ] ]) s'
+nix --eval -E 'let s = [ [ 1 ] [ 2 ] [ 3 ] ]; in builtins.seq (s < [ [ 1 ] [ 4 ] [ 3 ] ]) s'
+nix --eval -E 'let s = { a = [ 1 ]; b = [ 2 ]; }; in builtins.seq (s == { a = [ 1 ]; c = [ 2 ]; }) s'
+nix --eval -E 'let s = { b = [ 2 ]; a = [ 1 ]; }; in builtins.seq (s == { a = [ 1 ]; c = [ 2 ]; }) s'
+nix --eval -E 'let s = { b = [ 2 ]; a = [ 1 ]; }; in builtins.seq (s == { a = [ 1 ]; b = [ 2 ]; c = 1; }) s'
+nix --eval -E 'let l = [ 1 ]; s = { b = l; a = l; z = 1; }; in builtins.seq (s == { z = 1; a = [ 1 ]; b = [ 1 ]; }) [ s l ]'
+nix --eval -E 'let s = { type = "derivation"; outPath = [ 1 ]; foo = [ 2 ]; }; in builtins.seq (s == { type = "derivation"; outPath = [ 1 ]; foo = [ 3 ]; }) s'
+nix --eval -E 'let s = { foo = [ (x: x) ]; bar = [ 1 ]; }; in builtins.seq (s == s) s'
+nix --eval -E 'let f = x: x; s = { foo = [ f ]; bar = [ 1 ]; }; in builtins.seq (s == { foo = [ f ]; bar = [ 1 ]; }) [ (s == { foo = [ f ]; bar = [ 1 ]; }) s ]'
+nix --eval -E 'let s = { zz = 1; foo = [ 1 ]; }; in assert s == { zz = 2; foo = [ 1 ]; }; 1'
+nix --eval -E 'let s = { foo = [ 1 ]; zz = 1; }; in assert s == { zz = 2; foo = [ 1 ]; }; 1'
+# A file with an error never counts as good, whatever happens to the error. Each command has a new cache folder.
+own_store late-error.nix other-late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-error.nix).a"; nix --eval -E "(import ${store}other-late-error.nix).a"; nix --eval -E "builtins.addErrorContext \"\${toString (import ${store}late-error.nix).a} \${toString (import ${store}other-late-error.nix).a}\" (throw \"x\")"; done
+own_store late-error.nix other-late-error.nix; for i in 1 2; do nix --eval -E "builtins.tryEval (builtins.addErrorContext (toString (import ${store}late-error.nix).a) (throw \"x\"))"; nix --eval -E "(import ${store}late-error.nix).a"; done
+own_store late-error.nix other-late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}other-late-error.nix).a + (import ${store}late-error.nix).a"; nix --eval -E "(import ${store}late-error.nix).a"; done
+own_store late-warning.nix late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-warning.nix).a + (import ${store}late-error.nix).a"; nix --eval -E "(import ${store}late-warning.nix).a"; done
+own_store late-warning.nix late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-error.nix).a + (import ${store}late-warning.nix).a"; nix --eval -E "(import ${store}late-warning.nix).a"; done
+# The text of addErrorContext can fail, and the evaluation goes on. The same file fails again at its next import.
+# (The second error of a file also has the traces of the first one in Nix. STATUS.md has this difference.)
+nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\"))).success (import $files/late-error.nix).a ]" 2>&1 | grep -v "stack trace truncated" | uniq
+nix --eval --strict -E "let e = import $files/late-error.nix; in [ (builtins.tryEval (builtins.addErrorContext (toString e.a) (throw \"x\"))).success e.a ]"
+nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext \"\${toString (import $files/late-error.nix).a} \${toString (import $files/other-late-error.nix).a}\" (throw \"x\"))).success (import $files/other-late-error.nix).a ]"
+nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\"))).success 1 ]"
+nix --eval -E "builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\")"
+nix --eval -E "builtins.trace \"a\" (builtins.addErrorContext (toString (import $files/late-error.nix).a) (builtins.trace \"b\" (throw \"x\")))"
+# The names of a table have the order of the hash table in the C++ library, and those of a source tree a fixed order.
+nix --eval --strict -E 'let t = builtins.fromTOML "zz=1\nbb=2\ncc=3\n"; u = n: builtins.mapAttrs (m: v: if n == m then throw "x" else 7) t; in map (n: (builtins.tryEval (t == u n)).success) [ "zz" "bb" "cc" ]'
+nix --eval -E "import $files/show-order.nix (builtins.fromTOML (builtins.readFile $files/order.toml))"
+nix --eval -E "map (n: import $files/show-order.nix (builtins.fromTOML (builtins.concatStringsSep \"\\n\" (builtins.genList (i: \"key\${toString (n * i)} = 1\") n)))) [ 13 14 29 30 60 ]" --strict
+nix --eval -E 'builtins.fromTOML "a = 1\nb = \"\\u0000b\"\nc = \"\\u0000c\"\nd = \"\\u0000d\""'
+nix --eval -E 'builtins.fromTOML "\"\\u0000a\" = 1\n\"\\u0000b\" = 1\n\"\\u0000c\" = 1"'
+nix --eval -E 'builtins.fromTOML "a = 1979-05-27\nb = \"\\u0000b\""'; nix --eval -E 'builtins.fromTOML "c = 1979-05-27\nb = \"\\u0000b\""'
+nix --eval -E "let t = builtins.fromTOML \"zz = 1979-05-27\\nyy = 07:32:00\\nxx = { value = 1, _type = 2 }\"; in import $files/show-order.nix t" --extra-experimental-features parse-toml-timestamps
+nix --eval -E 'let e = builtins.tryEval (builtins.fromTOML "zz = 1\nbb = 2\nzz = 3"); in e' 2>&1 | head -3
+own_tree; nix --eval --extra-experimental-features 'flakes fetch-tree' -E "import $files/show-order.nix (builtins.fetchTree { type = \"path\"; path = \"$PWD/tree\"; })"
+own_tree; nix --eval -E "import $files/show-order.nix (builtins.fetchGit $PWD/repository)" 2>&1 | grep -v dirty
+own_tree; nix --eval --extra-experimental-features 'flakes fetch-tree' -E "let f = builtins.getFlake \"path:$PWD/tree\"; in import $files/show-order.nix (removeAttrs f [ \"value\" \"outputs\" ])"
+# What a store says about its paths. `dummy://` has none, and nobody listens at the socket.
+own_store with-hash; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval --strict -E "builtins.getContext (builtins.readFile ${store}with-hash)"; done
+own_store with-hash; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""; done
+own_store with-hash; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "builtins.path { name = \"a\"; path = \"\${builtins.storePath ${store}with-hash}\"; }"; done
+own_store with-hash; NIX_REMOTE=unix:///nope nix --eval --strict -E "[ (builtins.getContext (builtins.readFile ${store}with-hash)) (builtins.readFile (builtins.storePath ${store}with-hash)) ]"
+own_store a.drv; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "(import ${store}a.drv).name"; done
+own_store a.drv; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "(derivation { name = \"a\"; system = \"b\"; builder = \"c\"; x = builtins.appendContext \"\" { \"${store}a.drv\".allOutputs = true; }; }).drvPath"; done
+own_store a.drv with-hash; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "builtins.readFile (builtins.appendContext \"${store}with-hash\" { \"${store}a.drv\".outputs = [ \"out\" ]; })"; done
+own_store with-hash; NIX_REMOTE=foo:// nix --eval --store unix:///nope -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""; NIX_REMOTE=foo:// nix --eval --store unix:///nope --eval-store dummy:// -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""
+own_store with-hash; unset NIX_REMOTE; NIX_STATE_DIR=$PWD/state nix --eval -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""; NIX_CONFIG="store = daemon?state=/nope" nix --eval -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""; NIX_DAEMON_SOCKET_PATH=/nope nix --eval --store daemon -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""
+nix --eval -E 1 --store foo://; nix --eval -E 1 --store 'x y'; nix --eval -E 1 --store dummy://a; nix --eval -E 1 --store local:a; nix --eval -E 1 --eval-store foo://; nix --eval -E 1 --store foo:// --eval-store dummy://
+nix --eval -E 'let d = derivation { name = "a"; system = "b"; builder = "c"; }; in builtins.readFile d.drvPath'
+nix --eval --strict -E "let p = path: builtins.path { inherit path; name = \"a\"; sha256 = builtins.hashFile \"sha256\" $files/a.drv; recursive = false; }; in [ (p $files/a.drv) (p $files/with-hash) ]"
+# The text of messages about paths and flakes.
+for e in 'assert ./a == <nix/fetchurl.nix>; 1' 'assert [ <nix/fetchurl.nix> ] == [ ./a ]; 1' 'assert <nix/a> == <nix/b>; 1' 'assert ./a == ./b; 1'; do nix --eval -E "$e"; done
+for e in 'builtins.readFile /.' 'builtins.readFile "/"' 'builtins.readFile /tmp' 'builtins.hashFile "sha256" /.' 'builtins.path { path = /.; recursive = false; name = "a"; }'; do nix --eval -E "$e"; done
+mkdir empty wrong good; echo '{ a = 1; }' >wrong/flake.nix; echo '{ outputs = _: { }; }' >good/flake.nix; ln -s good link; for e in ./empty ./none ./wrong ./good ./link /. '<nix/fetchurl.nix>'; do nix --eval --extra-experimental-features flakes -E "builtins.getFlake $e"; done
+own_tree; cp $files/bad-lock.json tree/flake.lock; touch -d @1000000000 tree/* tree; mkdir old; cp tree/flake.nix old; echo '{ "version": 4 }' >old/flake.lock; for e in ./tree '"path:${toString ./tree}"' ./old; do nix --eval --show-trace --extra-experimental-features flakes -E "builtins.getFlake $e"; done
+# What counts as a call.
+for e in 'toString { __toString = s: s; }' '"${{ __toString = s: s; }}"' 'let a = { __toString = s: toString s; }; in toString a' 'let a = { __toString = s: [ s ]; }; in toString a' 'let a = { outPath = a; }; in toString a'; do nix --eval --show-trace -E "$e"; done
+for e in 'toString X' 'builtins.stringLength X' 'builtins.toJSON X' 'builtins.toXML X' 'builtins.elem X [ "a" ]' 'throw X' 'baseNameOf X' 'builtins.unsafeDiscardStringContext X' 'dirOf X' 'builtins.length [ X ]' '"${X}"'; do for n in 19 20 30; do nix --eval --option max-call-depth 60 -E "let f = n: if n == 0 then \"a\" else ${e//X/(f (n - 1))}; in f $n" 2>&1 | tail -2; done; done
+for n in 59 60; do nix --eval --option max-call-depth 60 -E "let s = builtins.foldl' (a: i: { __toString = _: a; }) 1 (builtins.genList (i: i) $n); in toString s"; done
+nix --eval --xml -E 'let v = { a = v; }; in v' >/dev/null; nix --eval --xml -E 'let v = [ v ]; in v' >/dev/null; nix --eval -E 'let v = { a = [ v ]; }; in builtins.toXML v'
+# A name of `scopedImport` whose value is not evaluated yet, as an operand.
+echo '[ (k - 1) (1 - k) (k * 2) (k / 2) (k + 1) (1 + k) (k < 4) (k == 3) (-k) (5 - k - k) (l ++ l) (s // { b = k; }) (if t then k else 0) (!t) "${n}${n}" (n + n) ((x: k - x) 1) ({ x ? k - 1 }: x) s.${n} ]' >x.nix; for f in "" --strict; do nix --eval $f -E 'builtins.scopedImport { k = { a = 3; }.a; l = map (x: x) [ 1 ]; s = { x = { a = 7; }; }.x; t = 1 == 1; n = { x = "a"; }.x; } ./x.nix'; done
+for e in 'k - 1' '1 - k' 'k * k' '-k' 'k < 1' '1 < k' 'k ++ [ ]' 'k + 1' '"${k}"' '[ (k - 1) k ]'; do echo "$e" >x.nix; nix --eval --strict --show-trace -E 'builtins.scopedImport { k = throw "no"; } ./x.nix'; nix --eval -E 'builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix'; done
+# Nix joins the entries of NIX_PATH with spaces and splits them again.
+mkdir dir; for p in :a=dir::b=dir: : 'a=dir b=dir' ' a=dir' 'x y:c=dir'; do for e in __nixPath '<a>' '<c>'; do NIX_PATH=$p nix --eval --strict -E "$e"; done; done

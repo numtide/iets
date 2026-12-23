@@ -40,12 +40,16 @@ pub fn eval(expression: &str) -> String {
 }
 
 pub fn eval_with(options: Options, expression: &str) -> String {
-    eval_and_count(options, expression).0
+    eval_as(options, expression, true)
+}
+
+pub fn eval_as(options: Options, expression: &str, strict: bool) -> String {
+    eval_and_count(options, expression, strict).0
 }
 
 /// As `eval`, with several threads, as the program does it.
 pub fn eval_with_threads(count: u32, expression: &str) -> String {
-    let (text, needs_order) = eval_and_count(Options { threads: many(count), ..Options::default() }, expression);
+    let (text, needs_order) = eval_and_count(Options { threads: many(count), ..Options::default() }, expression, true);
     if needs_order { eval(expression) } else { text }
 }
 
@@ -55,16 +59,16 @@ pub fn many(count: u32) -> Settings {
 }
 
 /// The second value is `needs_order`: whether the text is of no use.
-pub fn eval_and_count(options: Options, expression: &str) -> (String, bool) {
+pub fn eval_and_count(options: Options, expression: &str, strict: bool) -> (String, bool) {
     let has_threads = options.threads.most > 1;
     let (_lock, mut vm) = vm_with(options);
     let value = vm.eval_text(expression.as_bytes(), b"/");
-    let mut printed = print_strictly(&mut vm, value);
-    if printed.is_err() && par::is_on() && vm.go_alone() {
-        printed = print_strictly(&mut vm, value);
+    let mut text = printed(&mut vm, value, strict);
+    if text.is_err() && par::is_on() && vm.go_alone() {
+        text = printed(&mut vm, value, strict);
     }
     par::wait_idle(&mut vm);
-    let out = printed.unwrap_or_else(|Failed| [b"error: ", vm.error.current.msg.as_bytes()].concat());
+    let out = text.unwrap_or_else(|Failed| [b"error: ", vm.error.current.msg.as_bytes()].concat());
     // Each thread knows only its own objects.
     if !has_threads {
         check_heap(&vm);
@@ -72,10 +76,12 @@ pub fn eval_and_count(options: Options, expression: &str) -> (String, bool) {
     (String::from_utf8_lossy(&out).into_owned(), vm.needs_order())
 }
 
-fn print_strictly(vm: &mut Vm, cell: Word) -> Result<Vec<u8>, Failed> {
+fn printed(vm: &mut Vm, cell: Word, strict: bool) -> Result<Vec<u8>, Failed> {
     let mut out = Vec::new();
     let value = vm.forced(cell)?;
-    vm.deep(value)?;
+    if strict {
+        vm.deep(value)?;
+    }
     vm.print(value, &mut out)?;
     Ok(out)
 }

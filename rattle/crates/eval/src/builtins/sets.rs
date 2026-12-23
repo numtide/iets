@@ -140,6 +140,9 @@ fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {
             }
         }
     }
+    if entries.is_empty() && vm.set_size(left).min(vm.set_size(right)) > 0 {
+        return Ok(vm.new_empty_set());
+    }
     Ok(vm.set_from(&entries, vm.origin_of(right)))
 }
 

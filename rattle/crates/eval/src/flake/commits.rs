@@ -190,9 +190,12 @@ impl Vm {
         if has_flag(input, "submodules") && repository.has_file(revision, ".gitmodules") {
             return Err(self.unsupported(&format!("the submodules of '{}'", shown(input))));
         }
-        let found = repository.tree(revision, has_flag(input, "exportIgnore"));
-        let found = found.and_then(|folder| Ok((folder, repository.time_of(revision)?)));
-        let (folder, time) = match found {
+        let found = repository.tree(revision).and_then(|tree| {
+            let leave_out = has_flag(input, "exportIgnore");
+            let kept = if leave_out { repository.exported(revision, &tree)? } else { None };
+            Ok((tree, kept, repository.time_of(revision)?))
+        });
+        let (tree, kept, time) = match found {
             Ok(found) => found,
             Err(error) => {
                 let msg = format!("cannot read the commit '{revision}' of '{}': {error}", shown(input));
@@ -201,7 +204,10 @@ impl Vm {
         };
         let mut input = input.clone();
         input.entry("lastModified".into()).or_insert(Attr::Int(time));
-        let (store_path, _) = self.hashed_tree(folder, None, &mut input)?;
+        let store_path = match kept {
+            None => self.known_tree(tree.folder, None, &tree.digest, &mut input)?,
+            kept => self.hashed_tree(tree.folder, kept.map(Arc::new), &mut input)?.0,
+        };
         Ok((store_path, input))
     }
 
@@ -247,12 +253,12 @@ impl Vm {
         let short_revision = self.heap.string(&[b'0'; 7], 0);
         let count = self.heap.int(0);
         for (name, value) in [("rev", revision), ("shortRev", short_revision), ("revCount", count)] {
-            let name = self.name_of(name.as_bytes());
+            let name = self.syms.intern(name.as_bytes());
             if !entries.iter().any(|entry| entry.0 == name) {
                 entries.push((name, value));
             }
         }
-        Ok(self.set_of(&mut entries, 0))
+        Ok(self.tree_set(&mut entries))
     }
 
     fn git_argument(&mut self, cell: Word) -> Result<Attrs, Failed> {

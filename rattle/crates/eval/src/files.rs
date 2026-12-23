@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::added::{Added, Adding, Located};
 use crate::builtins::messages::Level;
+use crate::check::CheckMode;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::internal::{self, plain_path};
 use crate::ops::Coerce;
 use crate::par;
 use crate::parse::{SyntaxError, canonical_path};
-use crate::passed::hashed;
 use crate::pos::Pos;
 use crate::print::write_path;
 use crate::spath::{self, Method};
@@ -33,7 +33,7 @@ pub struct File {
     pub text: &'static [u8],
     /// The text in messages. `text` can be only its start.
     pub whole: &'static [u8],
-    /// A hash of the path and the size of a file in the store, or 0. No such file changes.
+    /// For a file in the store: a hash of its text, or 0 if nobody needs it.
     pub stored: u64,
     /// See `FileMap::let_go`.
     pub(crate) map: Option<FileMap>,
@@ -135,6 +135,30 @@ pub fn parent(path: &[u8]) -> &[u8] {
         None | Some(0) => b"/",
         Some(end) => &path[..end],
     }
+}
+
+/// It reads all of the text, so it takes 32 bytes at a time.
+fn hash_of_text(text: &[u8]) -> u64 {
+    const KEYS: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xD6E8_FEB8_6659_FD93, 0xA076_1D64_78BD_642F, 0xE703_7ED1_A0B4_28DB];
+    let mixed = |a: u64, b: u64| {
+        let product = a as u128 * b as u128;
+        product as u64 ^ (product >> 64) as u64
+    };
+    let mut sums = [text.len() as u64 ^ KEYS[2], KEYS[3]];
+    let mut add = |part: &[u8; 32]| {
+        let words = part.as_chunks::<8>().0;
+        let word = |i: usize| u64::from_le_bytes(words[i]);
+        sums = [
+            mixed(word(0) ^ KEYS[0], word(1) ^ sums[0]).wrapping_add(word(0)),
+            mixed(word(2) ^ KEYS[1], word(3) ^ sums[1]).wrapping_add(word(2)),
+        ];
+    };
+    let (parts, rest) = text.as_chunks::<32>();
+    parts.iter().for_each(&mut add);
+    let mut last = [0; 32];
+    last[..rest.len()].copy_from_slice(rest);
+    add(&last);
+    mixed(sums[0] ^ KEYS[0], sums[1] ^ KEYS[1])
 }
 
 /// The text after the last slash.
@@ -306,10 +330,11 @@ impl Vm {
     pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
         let (text, stored) = match self.access(path, true)? {
             Located::Disk(real) => {
-                let stays = spath::split(&self.options.store_dir, &real).is_some();
-                match self.read_text(&real, stays) {
-                    Ok(read) if stays && read.is_stored => {
-                        let stored = hashed(read.text.len() as u64, &real);
+                let in_store = spath::split(&self.options.store_dir, &real).is_some();
+                match self.read_text(&real, in_store) {
+                    // The path and the size say too little: another store, or a later build, can have other bytes there.
+                    Ok(read) if read.is_stored && self.options.check == CheckMode::Cached => {
+                        let stored = hash_of_text(read.text);
                         (read, stored)
                     }
                     Ok(read) => (read, 0),
@@ -500,6 +525,22 @@ mod tests {
         assert_eq!(rest("nixpkgs", "nixpkgs/lib"), Some(&b"lib"[..]));
         assert_eq!(rest("nixpkgs", "nixpkgs2"), None);
         assert_eq!(rest("", "a/b"), Some(&b"a/b"[..]));
+    }
+
+    #[test]
+    fn each_byte_of_a_text_counts() {
+        let text: Vec<u8> = (1..=100).collect();
+        let mut hashes: Vec<u64> = (0..=text.len()).map(|end| hash_of_text(&text[..end])).collect();
+        hashes.extend((1..70).map(|size| hash_of_text(&vec![0; size])));
+        for (at, bit) in (0..text.len()).flat_map(|at| [(at, 1), (at, 128)]) {
+            let mut other = text.clone();
+            other[at] ^= bit;
+            hashes.push(hash_of_text(&other));
+        }
+        let count = hashes.len();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), count);
     }
 
     #[test]

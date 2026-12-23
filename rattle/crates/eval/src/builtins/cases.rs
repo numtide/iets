@@ -1,10 +1,10 @@
 //! Compares results with those of Nix. `src/cases/run.sh` records them. It also compares what this test does not: the
 //! traces and the warnings.
 
-use crate::testing::eval_with;
+use crate::testing::eval_as;
 use crate::vm::Options;
 
-const FILES: [(&str, &str); 14] = [
+const FILES: [(&str, &str); 17] = [
     ("basics", include_str!("../cases/basics.txt")),
     ("numbers", include_str!("../cases/numbers.txt")),
     ("lists", include_str!("../cases/lists.txt")),
@@ -19,6 +19,9 @@ const FILES: [(&str, &str); 14] = [
     ("fuzz", include_str!("../cases/fuzz.txt")),
     ("order", include_str!("../cases/order.txt")),
     ("flakes", include_str!("../cases/flakes.txt")),
+    ("state", include_str!("../cases/state.txt")),
+    ("argument_order", include_str!("../cases/argument_order.txt")),
+    ("toml_order", include_str!("../cases/toml_order.txt")),
 ];
 
 const PRELUDE: &str = include_str!("../cases/prelude.txt");
@@ -67,7 +70,8 @@ fn check(files: &[(&str, &str)]) {
                     options.features.push(feature.to_string());
                 }
             }
-            let result = (expected(result), eval_with(options, &complete(expression)));
+            let strict = !expression.contains("#lazy");
+            let result = (expected(result), eval_as(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

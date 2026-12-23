@@ -1,0 +1,7 @@
+The names of a TOML table have the order of `std::unordered_map`, and Nix makes them after it has read the whole text.
+> let f = n: { name = n + ""; value = throw n; }; in builtins.seq (builtins.fromTOML "q1 = 1\nq2 = 1") (builtins.deepSeq (builtins.listToAttrs [ (f "q1") (f "q2") ]) 1)
+! q2
+> let f = n: { name = n + ""; value = throw n; }; in builtins.seq (builtins.fromTOML "q2 = 1\nq1 = 1") (builtins.deepSeq (builtins.listToAttrs [ (f "q1") (f "q2") ]) 1)
+! q1
+> let f = n: { name = n + ""; value = throw n; }; in builtins.seq (builtins.fromTOML "[q3]\nq2 = 1\n[q1]\nq4 = 1") (builtins.deepSeq (builtins.listToAttrs [ (f "q1") (f "q2") (f "q3") (f "q4") ]) 1)
+! q1

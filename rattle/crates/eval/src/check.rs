@@ -43,7 +43,7 @@ const MAX_HELPERS: usize = 4;
 #[derive(Default)]
 pub struct Checks {
     shared: Option<Arc<Shared>>,
-    pool: Option<Pool<Job, Vec<Finding>>>,
+    pool: Option<Pool<Job, Checked>>,
     /// In the order of the imports.
     tickets: Vec<Ticket>,
     waiting: Vec<Text>,
@@ -55,6 +55,8 @@ pub struct Checks {
     error: Option<(FileId, SyntaxError)>,
     /// Only with `Cached`.
     passed: Option<Passed>,
+    /// The keys of the texts that passed in this run.
+    good: Vec<u64>,
 }
 
 /// What each check needs.
@@ -75,6 +77,8 @@ struct Text {
     map: Option<FileMap>,
     /// The names of `scopedImport`.
     extra: Vec<Vec<u8>>,
+    /// For `passed`, if it may have this text.
+    key: Option<u64>,
 }
 
 struct Job {
@@ -82,10 +86,18 @@ struct Job {
     texts: Vec<Text>,
 }
 
-/// A text that `quick.rs` was not sure about.
+/// A text that has an error, a warning or a wrong end.
 struct Finding {
     text: Text,
     reading: Reading,
+}
+
+/// The answer for a job. A key is in `good` only if the whole check of its text found nothing. So a finding that nobody
+/// reads cannot put a file into the cache.
+#[derive(Default)]
+struct Checked {
+    good: Vec<u64>,
+    findings: Vec<Finding>,
 }
 
 impl Shared {
@@ -122,15 +134,20 @@ impl Shared {
     }
 }
 
-fn work(job: Job) -> Vec<Finding> {
+fn work(job: Job) -> Checked {
     let answers = job.shared.are_fine(&job.texts);
-    let unsure = job.texts.into_iter().zip(answers).filter(|(_, is_fine)| !is_fine);
-    unsure
-        .map(|(text, _)| {
+    let mut checked = Checked::default();
+    for (text, is_fine) in job.texts.into_iter().zip(answers) {
+        if !is_fine {
             let reading = job.shared.read_exactly(&text, &mut exact::first_symbols());
-            Finding { text, reading }
-        })
-        .collect()
+            if !reading.is_clean() {
+                checked.findings.push(Finding { text, reading });
+                continue;
+            }
+        }
+        checked.good.extend(text.key);
+    }
+    checked
 }
 
 impl Checks {
@@ -158,11 +175,17 @@ impl Checks {
     fn finish(&mut self) {
         let Some(shared) = self.shared.clone() else { return };
         // This thread has nothing else to do, so it does the last job itself.
-        let last = if self.waiting.is_empty() { Vec::new() } else { work(self.take_job(&shared)) };
+        let last = if self.waiting.is_empty() { Checked::default() } else { work(self.take_job(&shared)) };
         for ticket in std::mem::take(&mut self.tickets) {
-            self.findings.extend(self.pool.as_mut().expect("a ticket comes from the pool").wait(ticket));
+            let checked = self.pool.as_mut().expect("a ticket comes from the pool").wait(ticket);
+            self.keep(checked);
         }
-        self.findings.extend(last);
+        self.keep(last);
+    }
+
+    fn keep(&mut self, checked: Checked) {
+        self.good.extend(checked.good);
+        self.findings.extend(checked.findings);
     }
 }
 
@@ -190,12 +213,13 @@ impl Vm {
         let shared = self.shared_for_checks();
         let File { text: bytes, map, .. } = self.files.file(f);
         let extra_texts = extra.iter().map(|&name| self.syms.text(name).to_vec()).collect();
-        let text = Text { file: f, bytes, map, extra: extra_texts };
+        let key = if extra.is_empty() { self.passed_key(f, shared.seed) } else { None };
+        let text = Text { file: f, bytes, map, extra: extra_texts, key };
         if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }
         let _lock = self.checks.lock();
-        if extra.is_empty() && self.has_passed(f, shared.seed) {
+        if key.is_some_and(|key| self.has_passed(key)) {
             return Ok(());
         }
         self.checks.waiting_bytes += bytes.len();
@@ -225,19 +249,14 @@ impl Vm {
         shared
     }
 
-    /// Whether this text passed in an earlier run. If not, `end_checks` tells the next run that it passed now.
-    fn has_passed(&mut self, file: FileId, seed: u64) -> bool {
+    fn passed_key(&self, file: FileId, seed: u64) -> Option<u64> {
         let stored = self.files.file(file).stored;
-        if self.options.check != CheckMode::Cached || stored == 0 {
-            return false;
-        }
-        let passed = self.checks.passed.get_or_insert_with(|| Passed::open(&own_folder()));
-        let key = stored ^ seed;
-        let has_passed = passed.has(key);
-        if !has_passed {
-            passed.add(key);
-        }
-        has_passed
+        (self.options.check == CheckMode::Cached && stored != 0).then_some(stored ^ seed)
+    }
+
+    /// Whether this text passed in an earlier run.
+    fn has_passed(&mut self, key: u64) -> bool {
+        self.checks.passed.get_or_insert_with(|| Passed::open(&own_folder())).has(key)
     }
 
     fn check_now(&mut self, text: Text, extra: &[Sym], shared: &Shared) -> Result<(), Failed> {
@@ -320,9 +339,6 @@ impl Vm {
             if self.checks.error.is_some() {
                 break;
             }
-            if !reading.is_clean() {
-                self.forget(text.file);
-            }
             self.print_warnings(text.file, &reading.warnings);
             match reading.result {
                 // With several threads, only a new start gives the right one.
@@ -337,30 +353,15 @@ impl Vm {
         }
     }
 
-    /// As `finish_checks`, for a failure that does not end the evaluation.
-    pub(crate) fn finish_some_checks(&mut self) -> Result<(), Failed> {
-        let result = self.finish_checks();
-        self.set_late_error(None);
-        result
-    }
-
-    /// As `finish_checks`, at the end of a run.
+    /// As `finish_checks`, at the end of a run. It tells the next runs which files passed.
     pub fn end_checks(&mut self) -> Result<(), Failed> {
         self.finish_checks()?;
         let _lock = self.checks.lock();
-        if let Some(passed) = &mut self.checks.passed {
-            passed.write();
+        let checks = &mut *self.checks;
+        if let Some(passed) = &mut checks.passed {
+            passed.write(&checks.good);
         }
         Ok(())
-    }
-
-    /// The next run has to check this file again.
-    fn forget(&mut self, file: FileId) {
-        let _lock = self.checks.lock();
-        let checks = &mut *self.checks;
-        if let (Some(passed), Some(shared)) = (&mut checks.passed, &checks.shared) {
-            passed.remove(self.files.file(file).stored ^ shared.seed);
-        }
     }
 
     /// Whether a value that the parser skipped has another end, so the evaluation is of no use. Only the end of the checks shows it.
@@ -509,15 +510,32 @@ mod tests {
         }
         for time in [2, 1] {
             assert_eq!(import_from_store(CheckMode::Cached, good, time), Ok(()));
-            // Only this test changes a store file, to see whether a check happens.
-            let answer = if time == 1 { Ok(()) } else { Err(Failed) };
-            assert_eq!(import_from_store(CheckMode::Cached, bad, 1), answer);
+            // The key of the cache is the text, so another text with the same path, size and time is checked.
+            assert_eq!(import_from_store(CheckMode::Cached, bad, time), Err(Failed));
         }
-        assert_eq!(import_from_store(CheckMode::Cached, bad, 2), Err(Failed));
         for mode in MODES {
             assert_eq!(import_from_store(mode, bad, 1), Err(Failed));
         }
         std::fs::remove_dir_all(std::env::temp_dir().join(format!("check-{}", std::process::id()))).unwrap();
+    }
+
+    #[test]
+    fn only_a_text_without_findings_is_good() {
+        let (_lock, mut vm) = vm_with(Options::default());
+        let shared = vm.shared_for_checks();
+        let texts = ["x", "1", "[ (x: x) or ]", "[ 1 ]", "{ a = 1; a = 2; }"];
+        let text = |(text, key): (&'static str, u64)| Text {
+            file: 0,
+            bytes: text.as_bytes(),
+            map: None,
+            extra: Vec::new(),
+            key: Some(key),
+        };
+        let checked = work(Job { shared, texts: texts.into_iter().zip(0..).map(text).collect() });
+        assert_eq!(checked.good, [1, 3]);
+        assert_eq!(checked.findings.len(), 3);
+        let reading = Reading { warnings: Vec::new(), result: Ok(()), skips_are_right: false, made: Vec::new() };
+        assert!(!reading.is_clean());
     }
 
     #[test]

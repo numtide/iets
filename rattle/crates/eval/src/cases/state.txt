@@ -1,0 +1,17 @@
+What an operation leaves in its operands, and whether two results are one object.
+> let f = _: derivationStrict { name = "a"; builder = "b"; system = "s"; }; in [ (f 1) (f 2) ]
+= [ { drvPath = "/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv"; out = "/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a"; } { drvPath = "/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv"; out = "/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a"; } ]
+> let f = _: derivationStrict { name = "a"; builder = "b"; system = "s"; }; a = f 1; b = f 2; in builtins.seq a (builtins.seq b (builtins.trace [ a b a ] 1))
+= 1
+~ trace: [ { drvPath = "/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv"; out = "/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a"; } { drvPath = "/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv"; out = "/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a"; } «repeated» ]
+> let f = _: derivationStrict { name = "a"; builder = "b"; system = "s"; }; in map (x: x == f 3) [ (f 1) (f 2) ]
+= [ true true ]
+> let empty = map (f: builtins.seq f.a f.a) [ { a = removeAttrs { x = 1; } [ "x" ]; } { a = removeAttrs { } [ "x" ]; } { a = builtins.intersectAttrs { a = 1; } { b = 1; }; } { a = builtins.intersectAttrs { } { b = 1; }; } { a = { ${null} = 1; }; } { a = { }; } ]; in builtins.deepSeq empty (builtins.trace (empty ++ empty) empty)
+= [ { } { } { } { } { } { } ]
+~ trace: [ { } { } { } «repeated» { } «repeated» «repeated» «repeated» «repeated» «repeated» «repeated» «repeated» ]
+> let e = removeAttrs { x = 1; } [ "x" ]; a = { b = 1; }; r = [ (e // a) (a // e) (e // e) (e // { }) ({ } // e) (builtins.mapAttrs (n: v: v) e) (removeAttrs e [ "x" ]) (e == { }) (({ x ? 1, ... }: x) e) (e ? a) (builtins.attrNames e) (builtins.toJSON e) (builtins.intersectAttrs e a) (rec { __overrides = e; b = 1; }) (builtins.zipAttrsWith (n: v: v) [ e a ]) ]; in builtins.deepSeq r (builtins.trace [ a e r ] r)
+= [ { b = 1; } «repeated» { } { } { } { } { } true 1 false [ ] "{}" { } { __overrides = { }; b = 1; } { b = [ 1 ]; } ]
+~ trace: [ { b = 1; } { } [ «repeated» «repeated» «repeated» { } «repeated» «repeated» «repeated» true 1 false [ ] "{}" «repeated» { __overrides = «repeated»; b = 1; } { b = [ 1 ]; } ] ]
+> let e = { ${null} = 1; ${"a"} = 2; ${if true then null else "b"} = 3; }; in builtins.seq e (builtins.trace [ e e ] 1)
+= 1
+~ trace: [ { a = 2; } «repeated» ]

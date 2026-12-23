@@ -3,10 +3,21 @@
 use std::io::{Error, ErrorKind, Result};
 
 unsafe extern "C" {
-    fn native_read_file(
-        dir: i32, path: *const u8, length: usize, to: *mut u8, room: usize, changed: &mut i64,
-    ) -> i64;
+    fn native_read_file(dir: i32, path: *const u8, length: usize, to: *mut u8, room: usize, changed: &mut i64) -> i64;
     fn native_map_file(dir: i32, path: *const u8, length: usize, after: usize, size: &mut usize) -> i64;
+    fn access(path: *const u8, mode: i32) -> i32;
+    fn geteuid() -> u32;
+}
+
+/// Whether this user can read and write a file or a folder.
+pub fn is_writable(path: &[u8]) -> bool {
+    let path = [path, b"\0"].concat();
+    // R_OK and W_OK
+    unsafe { access(path.as_ptr(), 4 | 2) == 0 }
+}
+
+pub fn is_root() -> bool {
+    unsafe { geteuid() == 0 }
 }
 
 /// The folder for paths that start at the working directory. Any other number is an open folder's: a path that starts there

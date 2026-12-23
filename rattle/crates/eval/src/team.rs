@@ -479,9 +479,9 @@ mod tests {
         let start = "let bad = builtins.toJSON (throw \"x\"); try = builtins.tryEval (builtins.getEnv bad); in";
         // The second pass keeps the list, and with it `try`.
         let again = format!("{start} [ (if try.success then 1 else builtins.stringLength bad) ]");
-        assert_eq!(eval_and_count(options(), &again), ("error: x".into(), true));
+        assert_eq!(eval_and_count(options(), &again, true), ("error: x".into(), true));
         let other = format!("{start} [ (if try.success then 1 else throw \"y\") ]");
-        assert_eq!(eval_and_count(options(), &other), ("error: y".into(), false));
+        assert_eq!(eval_and_count(options(), &other, true), ("error: y".into(), false));
     }
 
     #[test]

@@ -24,8 +24,9 @@ use threads::{note_start, threads};
 pub fn run(mut arguments: Vec<Vec<u8>>) -> i32 {
     let program = String::from_utf8_lossy(&arguments.remove(0)).into_owned();
     let command = Settings::from_system().and_then(|settings| args::read(arguments, settings));
+    let command = command.and_then(|command| options(&command).map(|options| (command, options)));
     let result = match command {
-        Ok(command) => execute(&command, &program),
+        Ok((command, options)) => execute(&command, options, &program),
         Err(Stop::Help) => print(args::USAGE),
         Err(Stop::Version) => print(&format!("{} (Nix) 2.36.0\n", program.rsplit('/').next().unwrap_or_default())),
         Err(Stop::Usage(text)) => Err([format!("error: {text}\n"), help_text(&program)].concat().into_bytes()),
@@ -45,10 +46,9 @@ fn print(text: &str) -> Result<(), Vec<u8>> {
 }
 
 /// The error is a report for the user.
-fn execute(command: &Command, program: &str) -> Result<(), Vec<u8>> {
+fn execute(command: &Command, mut options: Options, program: &str) -> Result<(), Vec<u8>> {
     let cannot = |what: &str, error: std::io::Error| format!("error: cannot {what}: {error}\n").into_bytes();
     let stdin = evaluation::read_stdin(command).map_err(|error| cannot("read the standard input", error))?;
-    let mut options = options(command);
     let mut written = 0;
     loop {
         let start = Evaluation::new(command, options.clone(), stdin.clone(), written);
@@ -107,7 +107,7 @@ fn heap_step() -> Option<usize> {
     String::from_utf8(sys::env(HEAP_STEP)?).ok()?.parse::<usize>().ok()?.checked_mul(1 << 20)
 }
 
-fn options(command: &Command) -> Options {
+fn options(command: &Command) -> Result<Options, Stop> {
     let default = Options::default();
     let mut options = Options {
         late: command.late,
@@ -115,9 +115,10 @@ fn options(command: &Command) -> Options {
         read_only: command.read_only,
         heap_step: heap_step().unwrap_or(default.heap_step),
         store_dir: directory(b"NIX_STORE_DIR", &directory(b"NIX_STORE", &default.store_dir)),
+        store: command.settings.store(command.eval_store.as_deref())?,
         ..default
     };
     command.settings.fill(&mut options, &command.include);
     options.threads = threads(command, &options);
-    options
+    Ok(options)
 }

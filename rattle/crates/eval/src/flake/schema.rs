@@ -446,7 +446,13 @@ impl Vm {
         let names = self.shapes.names(shape).to_vec();
         let names = (tree.sets[root.a as usize].dynamic > 0).then_some(&names[..]);
         let mut reader = Reader { tree: &tree, file, dir: source.dir, names, flake, scopes: Vec::new(), is_own: false };
-        reader.read(self, root.a)
+        let schema = reader.read(self, root.a)?;
+        // `readFlake` makes these names, also if the file does not have them.
+        let of_inputs: &[&[u8]] = if schema.inputs.is_empty() { &[] } else { &[b"url", b"flake", b"follows"] };
+        for name in [&b"inputs"[..]].iter().chain(of_inputs).chain(&[&b"outputs"[..], b"nixConfig"]) {
+            self.name_of(name);
+        }
+        Ok(schema)
     }
 
     /// `FlakeRef::fromAttrs`

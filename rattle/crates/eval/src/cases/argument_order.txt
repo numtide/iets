@@ -1,0 +1,62 @@
+The order in which a builtin reads the attributes of its argument. It is the order in which Nix made the names, too.
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.path { path = ./.; a = 1; z = 1; }
+! unsupported argument 'z' to 'builtins.path'
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ a, z }: 1) ]; in builtins.path { path = ./.; z = 1; a = 1; }
+! unsupported argument 'a' to 'builtins.path'
+> builtins.path { sha256 = throw "sha256"; recursive = throw "recursive"; name = "a"; }
+… while evaluating the `sha256` attribute passed to builtins.path
+! sha256
+> builtins.path { recursive = throw "recursive"; sha256 = throw "sha256"; name = throw "name"; }
+… while evaluating the `name` attribute passed to builtins.path
+! name
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ (sha256: 1) ]; in builtins.path { recursive = throw "recursive"; sha256 = throw "sha256"; }
+… while evaluating the `sha256` attribute passed to builtins.path
+! sha256
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in fetchTarball { url = "a"; a = 1; z = 1; }
+! unsupported argument 'z' to 'fetchTarball'
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ sha256, url }: 1) ]; in fetchTarball { url = throw "url"; sha256 = throw "sha256"; }
+… while evaluating the sha256 of the content we should fetch
+! sha256
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ sha256, url }: 1) ]; in builtins.fetchurl { name = throw "name"; url = throw "url"; sha256 = throw "sha256"; }
+… while evaluating the name of the content we should fetch
+! name
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.fetchGit { url = "file:///nope"; a = null; z = null; }
+! argument 'z' to 'fetchGit' is null while a string, Boolean or integer is expected
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.fetchGit { url = "file:///nope"; a = throw "a"; z = throw "z"; }
+! z
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.appendContext "" { a = 1; z = 1; }
+! context key 'z' is not a store path
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.appendContext "" { "/nix/store/00000000000000000000000000000000-a" = { a = 1; z = 1; }; a = 1; z = 1; }
+! context key 'z' is not a store path
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.removeAttrs { a = 1; z = throw "z"; } [ "x" (throw "list") ]
+… while evaluating the values of the second argument passed to builtins.removeAttrs
+! list
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.zipAttrsWith (n: v: throw n) [ { a = 1; z = 1; } ]
+! z
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.deepSeq (builtins.mapAttrs (n: v: throw n) { a = 1; z = 1; }) 1
+! z
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.toJSON (builtins.mapAttrs (n: v: throw n) { a = 1; z = 1; })
+… while evaluating attribute 'a'
+! a
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in derivationStrict { name = "a"; builder = "b"; system = "s"; a = throw "a"; z = throw "z"; }
+… while evaluating derivation 'a'
+… while evaluating attribute 'a' of derivation 'a'
+! a
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in toString { a = 1; outPath = throw "outPath"; __toString = throw "__toString"; }
+! __toString
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ (value: 1) ]; in builtins.listToAttrs [ { name = throw "name"; value = throw "value"; } ]
+… while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs
+! name
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.unsafeGetAttrPos (throw "name") (throw "set")
+… while evaluating the first argument passed to builtins.unsafeGetAttrPos
+! name
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in builtins.genericClosure { operator = throw "operator"; startSet = throw "startSet"; }
+! startSet
+> let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in rec { a = throw "a"; z = throw "z"; __overrides = { a = throw "a2"; z = throw "z2"; }; }
+! z2
+> let v0 = { ${"q" + ""} = throw "q"; w = throw "w"; }; in builtins.seq v0 (builtins.flakeRefToString v0) #flakes
+! w
+> let v0 = { ${"q" + ""} = { }; w = { }; }; in builtins.seq v0 (builtins.flakeRefToString v0) #flakes
+! flake reference attribute sets may only contain integers, Booleans, and strings, but attribute 'w' is a set
+> let v0 = { ${"q" + ""} = throw "q"; w = throw "w"; type = "path"; }; in builtins.seq v0 (builtins.fetchTree v0) #flakes
+! w

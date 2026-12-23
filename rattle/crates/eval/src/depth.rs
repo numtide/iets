@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 
+use crate::builtins::BUILTINS;
 use crate::code::{length_of, op};
 use crate::details::operation_before;
 use crate::run::{IN_BUILTIN, Next, Record, record};
@@ -23,6 +24,20 @@ pub(crate) const MAX_OPERATORS: u32 = 6;
 const MOST: usize = 2 + MAX_OPERATORS as usize;
 /// The count starts after the last mark. This many records without a mark are not too slow.
 const FEW: usize = 64;
+
+/// Builtins with `Last::Value` where Nix has one more level when it forces the argument.
+const NESTING: [&str; 10] = [
+    "abort",
+    "throw",
+    "toString",
+    "baseNameOf",
+    "__toJSON",
+    "__toXML",
+    "__stringLength",
+    "__unsafeDiscardStringContext",
+    "__unsafeDiscardOutputDependency",
+    "__addDrvOutputDependencies",
+];
 
 struct Mark {
     /// The index of its record.
@@ -181,7 +196,9 @@ impl Vm {
         let waiting = if is_thunk(record.kind) {
             self.calls_waiting_at(record.pc, true)
         } else if matches!(record.kind & 0xFF, record::RETURN | record::NATIVE | record::BUILTIN) {
-            (record.pc & IN_BUILTIN) as usize + self.operators_around(record.pc & !IN_BUILTIN)
+            let is_nested = record.kind as u8 == record::BUILTIN as u8
+                && NESTING.contains(&BUILTINS[(record.kind >> 8) as usize].name);
+            is_nested as usize + (record.pc & IN_BUILTIN) as usize + self.operators_around(record.pc & !IN_BUILTIN)
         } else {
             0
         };

@@ -6,14 +6,15 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::builtins::messages;
 use crate::ctx::{Elem, tag};
-use crate::daemon::Daemon;
 use crate::error::{Class, Failed, Msg};
 use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path, plain_path};
 use crate::nar::{NarError, nar_hash, nar_hash_of_files, nar_hash_of_text};
 use crate::spath::{self, HASH_DIGITS, Method};
+use crate::store::{Store, Trouble};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
 use crate::word::*;
@@ -39,6 +40,16 @@ enum Object {
     },
 }
 
+impl Object {
+    fn references(&self) -> CtxId {
+        match self {
+            Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. } => {
+                *references
+            }
+        }
+    }
+}
+
 /// The lock of `Files` is for this, too.
 pub struct Added {
     /// By their store paths.
@@ -49,7 +60,8 @@ pub struct Added {
     allowed: HashSet<Vec<u8>>,
     /// The references of objects on the disk. It is `None` for an object that is not valid.
     stored: HashMap<Vec<u8>, Option<CtxId>>,
-    daemon: Mutex<Option<Daemon>>,
+    /// Behind a lock of its own, as an answer can take 20 ms.
+    store: Mutex<Store>,
     /// Folders without the links in them.
     folders: HashMap<Vec<u8>, Vec<u8>>,
 }
@@ -93,7 +105,7 @@ impl Added {
             mounts: HashSet::new(),
             allowed: HashSet::new(),
             stored: HashMap::new(),
-            daemon: Mutex::default(),
+            store: Mutex::default(),
             folders: HashMap::new(),
         }
     }
@@ -115,16 +127,6 @@ impl Added {
                 Located::Disk([&source[..], rest].concat().into())
             }
             Some(_) => Located::Nothing,
-        }
-    }
-
-    /// What is known about the references of an object. The inner `None` says that there is no such object.
-    fn known_references(&self, path: &[u8]) -> Option<Option<CtxId>> {
-        match self.objects.get(path) {
-            Some(
-                Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. },
-            ) => Some(Some(*references)),
-            None => self.stored.get(path).copied(),
         }
     }
 
@@ -373,6 +375,7 @@ impl Vm {
             return Failed;
         };
         let msg = match error.raw_os_error() {
+            Some(EISDIR) if path == b"/" => Msg::new("'/' is not a regular file"),
             Some(EISDIR) => Msg::new("file '").bytes(&path).text("' is not a regular file"),
             Some(ENOTDIR) if sys::stat(&path).is_ok() => Msg::new("'").bytes(&path).text("' is not a directory"),
             _ if is_missing(&error) => return self.fail_no_path(&path),
@@ -383,9 +386,18 @@ impl Vm {
     }
 
     /// Whether the store has the object. With `--readonly-mode`, it does not get a derivation of this evaluation.
-    pub(crate) fn is_valid(&self, path: Sym) -> bool {
+    pub(crate) fn is_valid(&mut self, path: Sym) -> Result<bool, Failed> {
         let is_new = self.is_added(path) || !self.options.read_only && self.is_made(path);
-        is_new || sys::lstat(self.syms.text(path)).is_ok()
+        Ok(is_new || self.is_stored(path)?)
+    }
+
+    /// Whether the store had the object before this evaluation.
+    pub(crate) fn is_stored(&mut self, path: Sym) -> Result<bool, Failed> {
+        let path = self.syms.text(path).to_vec();
+        match self.stored_references(&path) {
+            Ok(references) => Ok(references.is_some()),
+            Err(trouble) => Err(self.fail_store(&path, trouble)),
+        }
     }
 
     /// Whether this evaluation made the store object.
@@ -549,9 +561,10 @@ impl Vm {
     /// The references of a store object that is no derivation. It must be valid.
     pub(crate) fn references_of_file(&mut self, path: Sym) -> Result<CtxId, Failed> {
         let path = self.syms.text(path).to_vec();
-        match self.references_if_valid(&path)? {
-            Some(references) => Ok(references),
-            None => Err(self.fail_not_valid(&path)),
+        match self.references_if_valid(&path) {
+            Ok(Some(references)) => Ok(references),
+            Ok(None) => Err(self.fail_not_valid(&path)),
+            Err(trouble) => Err(self.fail_store(&path, trouble)),
         }
     }
 
@@ -561,22 +574,47 @@ impl Vm {
     }
 
     /// The references as a context, or `None` if there is no such object.
-    pub fn references_if_valid(&mut self, path: &[u8]) -> Result<Option<CtxId>, Failed> {
+    fn references_if_valid(&mut self, path: &[u8]) -> Result<Option<CtxId>, Trouble> {
         let known = {
             let _lock = self.files.lock();
-            self.files.added.known_references(path)
+            self.files.added.objects.get(path).map(Object::references)
         };
-        if let Some(references) = known {
-            return Ok(references);
+        match known {
+            Some(references) => Ok(Some(references)),
+            None => self.stored_references(path),
         }
-        let references = match self.ask_daemon(path) {
-            Ok(references) => references,
-            Err(error) => {
-                let msg = Msg::new("cannot ask the Nix daemon for the references of '").bytes(path);
-                return Err(self.failed(Class::Unsupported, msg.text(&format!("': {error}"))));
-            }
+    }
+
+    /// Of an object that this evaluation reads. Nix takes no references if its store has an error.
+    pub(crate) fn references_for_reading(&mut self, path: &[u8]) -> Result<CtxId, Failed> {
+        match self.references_if_valid(path) {
+            Ok(references) => Ok(references.unwrap_or(0)),
+            Err(Trouble::Same(_)) => Ok(0),
+            Err(trouble) => Err(self.fail_store(path, trouble)),
+        }
+    }
+
+    fn stored_references(&mut self, path: &[u8]) -> Result<Option<CtxId>, Trouble> {
+        let known = {
+            let _lock = self.files.lock();
+            self.files.added.stored.get(path).copied()
         };
-        let references = references.map(|paths| {
+        if let Some(stored) = known {
+            return Ok(stored);
+        }
+        let mut said = Vec::new();
+        let answer = {
+            let mut store = self.files.added.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store.references(&self.options.store, path, &mut said)
+        };
+        if !said.is_empty() {
+            if self.may_print() {
+                said.iter().for_each(|text| messages::log(text));
+            } else if self.is_helper() {
+                return Err(Trouble::Own("the main thread asks again, for the texts".to_string()));
+            }
+        }
+        let references = answer?.map(|paths| {
             let elem = |path: &Vec<u8>| Elem { item: self.syms.intern(path), tag: tag::PATH };
             let elems = paths.iter().map(elem).collect();
             self.ctxs.from_elems(elems)
@@ -586,27 +624,28 @@ impl Vm {
         Ok(references)
     }
 
-    fn ask_daemon(&self, path: &[u8]) -> std::io::Result<Option<Vec<Vec<u8>>>> {
-        // Without the file there is no valid object, so the daemon need not run.
-        if sys::lstat(path).is_err() {
-            return Ok(None);
+    #[cold]
+    fn fail_store(&mut self, path: &[u8], trouble: Trouble) -> Failed {
+        // Only the first question gets the first error.
+        if self.need_order().is_err() {
+            return Failed;
         }
-        // An answer can take 20 ms, so the other threads have the lock of the files at this time.
-        let mut kept = self.files.added.daemon.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut daemon = match kept.take() {
-            Some(daemon) => daemon,
-            None => Daemon::connect()?,
-        };
-        let references = daemon.references(path)?;
-        *kept = Some(daemon);
-        Ok(references)
+        match trouble {
+            Trouble::Same(text) => self.failed(Class::Io, text),
+            Trouble::Own(text) => {
+                let msg = Msg::new("cannot ask the store for '").bytes(path).text("': ").text(&text);
+                self.failed(Class::Unsupported, msg)
+            }
+        }
     }
 
     /// Makes sure that the store objects of a context are there. If one is not valid, the result is its path.
     pub fn realise(&mut self, context: CtxId) -> Result<Result<(), Vec<u8>>, Failed> {
         let elems = self.sorted_context(context);
-        if let Some(missing) = elems.iter().find(|elem| !self.is_valid(elem.item)) {
-            return Ok(Err(self.syms.text(missing.item).to_vec()));
+        for elem in &elems {
+            if !self.is_valid(elem.item)? {
+                return Ok(Err(self.syms.text(elem.item).to_vec()));
+            }
         }
         let outputs = elems.iter().filter(|elem| elem.tag & 3 == tag::OUTPUT);
         let outputs: Vec<(Sym, Sym)> = outputs.map(|elem| (elem.item, elem.tag >> 2)).collect();
@@ -638,9 +677,9 @@ impl Vm {
     /// Nix builds the output here. This evaluator can only use what is there already.
     fn need_output(&mut self, drv: Sym, output: Sym) -> Result<(), Failed> {
         let path = self.output_text(drv, output)?;
-        if sys::lstat(&path).is_ok() {
+        let path = self.syms.intern(&path);
+        if self.is_stored(path)? {
             if self.options.pure {
-                let path = self.syms.intern(&path);
                 for path in self.closure(vec![path])? {
                     self.allow(&self.syms.text(path).to_vec());
                 }
@@ -660,7 +699,7 @@ impl Vm {
         }
         let path = self.resolved(path, true)?;
         let Some((object, _)) = spath::split(&self.options.store_dir, &path) else { return Ok(0) };
-        let references = self.references_if_valid(object)?.unwrap_or(0);
+        let references = self.references_for_reading(object)?;
         let elems = self.ctxs.elems(references).iter();
         let is_there =
             |elem: &&Elem| hashes.contains(spath::hash_part(&self.options.store_dir, self.syms.text(elem.item)));

@@ -10,13 +10,13 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
 use crate::builtins::messages::Level;
-use crate::par::How;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::escape::{escape_from, write_escaped};
 use crate::hash::Algo;
 use crate::lanes::append;
 use crate::ops::Coerce;
+use crate::par::How;
 use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
 use crate::table::clear_buffer;
@@ -220,7 +220,7 @@ impl Vm {
         let content = if self.is_name_known(name_key.value()) { self.content_key(attrs) } else { None };
         if let Some(made) = content.and_then(|key| self.made_before(key)) {
             self.tell_made(name, made);
-            return Ok(made);
+            return Ok(self.copy_of_result(made));
         }
         let mut draft = self.drafts.spare.pop().unwrap_or_default();
         draft.reset();
@@ -476,6 +476,12 @@ impl Vm {
         Ok(())
     }
 
+    /// A printer shows whether two results are the same set.
+    fn copy_of_result(&mut self, made: Word) -> Word {
+        let (slots, shape) = (self.slots(made).to_vec(), self.shape_of(made));
+        self.new_set(shape, 0, |copy| copy.copy_from_slice(&slots))
+    }
+
     fn tell_made(&mut self, name: Word, made: Word) {
         self.tell(Level::Chatty, |vm| {
             let path = vm.get(made, sym::DRV_PATH).map_or(ERR, |path| vm.force(path));
@@ -693,7 +699,8 @@ mod tests {
     fn a_name_that_comes_again() {
         let eval = |use_it: &str| {
             let first = "x = derivationStrict { name = \"x\"; builder = \"b\"; system = \"s\"; }";
-            let make = "make = args: (derivationStrict ({ name = \"x\"; builder = \"b\"; system = \"s\"; } // args)).drvPath";
+            let make =
+                "make = args: (derivationStrict ({ name = \"x\"; builder = \"b\"; system = \"s\"; } // args)).drvPath";
             eval(&format!("let {first}; {make}; in builtins.seq x.drvPath ({use_it})"))
         };
         for (a, b, is_equal) in [

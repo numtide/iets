@@ -1,5 +1,6 @@
 //! `builtins.fromTOML`
 
+mod cxx_map;
 mod parse;
 mod problem;
 mod syntax;
@@ -52,15 +53,17 @@ impl Vm {
     }
 
     fn toml_table(&mut self, table: Table) -> Result<Word, Failed> {
-        let mut entries = Vec::with_capacity(table.len());
-        for (name, item) in table {
+        let items = table.into_items(&self.syms);
+        let mut entries = Vec::with_capacity(items.len());
+        for (name, item) in items {
             if self.syms.text(name).contains(&0) {
                 let name = self.syms.text(name).to_vec();
                 return Err(self.fail_nul_in_toml(&name));
             }
+            self.ranks.note(name);
             entries.push((name, self.toml_value(item.content)?));
         }
-        Ok(self.set_from(&entries, 0))
+        Ok(self.set_of(&mut entries, 0))
     }
 
     fn toml_time(&mut self, text: &str) -> Result<Word, Failed> {

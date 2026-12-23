@@ -63,6 +63,19 @@ pub(super) fn shown(input: &Attrs) -> String {
     to_text(input.clone()).unwrap_or_default()
 }
 
+/// The names of a source tree, in the order in which `emitTreeAttrs` makes them.
+const TREE_NAMES: [&str; 9] = [
+    "narHash",
+    "submodules",
+    "rev",
+    "shortRev",
+    "revCount",
+    "dirtyRev",
+    "dirtyShortRev",
+    "lastModified",
+    "lastModifiedDate",
+];
+
 /// The attributes that Nix gets from the source and not from the reference.
 fn unknown_attributes(input: &Attrs) -> &'static [&'static str] {
     match text_attr(input, "type") {
@@ -112,12 +125,23 @@ impl Vm {
         let mut buffer = Vec::new();
         let tree = nar_hash(Algo::Sha256, &folder, &mut buffer, &mut |file, _| Ok(is_kept(&kept, file)));
         let tree = tree.map_err(|error| self.fail_nar(error))?;
-        self.check_nar_hash(input, &tree.digest)?;
-        input.insert("narHash".into(), sri(&tree.digest));
+        Ok((self.known_tree(folder, kept, &tree.digest, input)?, tree.newest))
+    }
+
+    /// The store path of a folder that is an input. `digest` is the hash of its files.
+    pub(super) fn known_tree(
+        &mut self,
+        folder: Vec<u8>,
+        kept: Kept,
+        digest: &Digest,
+        input: &mut Attrs,
+    ) -> Result<Vec<u8>, Failed> {
+        self.check_nar_hash(input, digest)?;
+        input.insert("narHash".into(), sri(digest));
         let name = text_attr(input, "name").unwrap_or("source");
-        let store_path = self.fixed_path(name.as_bytes(), Method::Nar, &tree.digest, 0)?;
+        let store_path = self.fixed_path(name.as_bytes(), Method::Nar, digest, 0)?;
         self.mount(&store_path, folder, kept);
-        Ok((store_path, tree.newest))
+        Ok(store_path)
     }
 
     fn check_nar_hash(&mut self, reference: &Attrs, found: &Digest) -> Result<(), Failed> {
@@ -171,7 +195,7 @@ impl Vm {
         self.check_is_locked(&input, "fetchTree")?;
         let path = self.stored_tree(&input)?;
         let mut entries = self.tree_entries(path, &input);
-        Ok(self.set_of(&mut entries, 0))
+        Ok(self.tree_set(&mut entries))
     }
 
     pub(super) fn check_is_locked(&mut self, input: &Attrs, function: &str) -> Result<(), Failed> {
@@ -248,7 +272,7 @@ impl Vm {
             let (path, input) = self.source_tree(&input)?;
             let path = self.syms.intern(&path);
             let mut entries = self.tree_entries(path, &input);
-            return Ok(self.set_of(&mut entries, 0));
+            return Ok(self.tree_set(&mut entries));
         }
         let is_git = text_attr(&input, "type") == Some("git");
         if is_git && text_attr(&input, "narHash").is_none() {
@@ -256,7 +280,7 @@ impl Vm {
             let path = self.syms.intern(&path);
             let mut entries = self.tree_entries(path, &input);
             self.add_count(&input, &mut entries);
-            return Ok(self.set_of(&mut entries, 0));
+            return Ok(self.tree_set(&mut entries));
         }
         let path = self.stored_tree(&input)?;
         let mut entries = self.tree_entries(path, &input);
@@ -265,13 +289,13 @@ impl Vm {
         }
         let fail = self.internal_builtin("unknownTreeAttribute");
         for name in unknown_attributes(&input) {
-            let name_sym = self.name_of(name.as_bytes());
+            let name_sym = self.syms.intern(name.as_bytes());
             if !entries.iter().any(|entry| entry.0 == name_sym) {
                 let what = self.heap.string(format!("the '{name}' of the input '{}'", shown(&input)).as_bytes(), 0);
                 entries.push((name_sym, self.heap.app(fail, &[what])));
             }
         }
-        Ok(self.set_of(&mut entries, 0))
+        Ok(self.tree_set(&mut entries))
     }
 
     fn tree_argument(&mut self, set: Word) -> Result<Attrs, Failed> {
@@ -328,25 +352,23 @@ impl Vm {
         let (mut url, mut digest, mut name) = (None, None, None);
         let is_set = self.is_set(value);
         if is_set {
-            let shape = self.shape_of(value);
-            for i in 0..self.set_size(value) {
-                let argument = self.shapes.names(shape)[i as usize];
-                let cell = self.slot(value, i);
+            self.see_in_order(value, |vm, argument, cell| {
                 let known = [&b"url"[..], b"sha256", b"name"];
-                let Some(which) = known.iter().position(|&known| known == self.syms.text(argument)) else {
-                    let msg = Msg::new("unsupported argument '").bytes(self.syms.text(argument));
-                    return Err(self.failed(Class::Eval, msg.text(&format!("' to '{function}'"))));
+                let Some(which) = known.iter().position(|&known| known == vm.syms.text(argument)) else {
+                    let msg = Msg::new("unsupported argument '").bytes(vm.syms.text(argument));
+                    return Err(vm.failed(Class::Eval, msg.text(&format!("' to '{function}'"))));
                 };
-                let text = self.need_plain_text(cell);
+                let text = vm.need_plain_text(cell);
                 let what = ["url we", "sha256 of the content we", "name of the content we"][which];
-                let at = Place::Attribute(self.origin_of(value), argument);
-                let text = self.explain_attribute(text, &format!("while evaluating the {what} should fetch"), at)?;
+                let at = Place::Attribute(vm.origin_of(value), argument);
+                let text = vm.explain_attribute(text, &format!("while evaluating the {what} should fetch"), at)?;
                 match which {
                     0 => url = Some(text),
-                    1 => digest = Some(self.parse_hash_or_empty(&text, Some(Algo::Sha256))?),
+                    1 => digest = Some(vm.parse_hash_or_empty(&text, Some(Algo::Sha256))?),
                     _ => name = Some(text),
                 }
-            }
+                Ok(())
+            })?;
         } else {
             let text = self.need_plain_text(value);
             url = Some(self.explain(text, "while evaluating the url we should fetch")?);
@@ -397,12 +419,12 @@ impl Vm {
         Ok(self.heap.string(&path, context))
     }
 
-    /// `emitTreeAttrs`
+    /// `emitTreeAttrs`. `tree_set` makes the set.
     pub(super) fn tree_entries(&mut self, store_path: Sym, input: &Attrs) -> Vec<(Sym, Word)> {
         let context = self.ctxs.one(Elem { item: store_path, tag: tag::PATH });
         let path = self.syms.text(store_path).to_vec();
         let mut entries = vec![(sym::OUT_PATH, self.heap.string(&path, context))];
-        let mut add = |vm: &mut Vm, name: &str, value: Word| entries.push((vm.name_of(name.as_bytes()), value));
+        let mut add = |vm: &mut Vm, name: &str, value: Word| entries.push((vm.syms.intern(name.as_bytes()), value));
         if text_attr(input, "type") == Some("git") {
             add(self, "submodules", bool_word(input.get("submodules") == Some(&Attr::Flag(true))));
         }
@@ -427,5 +449,14 @@ impl Vm {
             }
         }
         entries
+    }
+    pub(super) fn tree_set(&mut self, entries: &mut [(Sym, Word)]) -> Word {
+        for name in TREE_NAMES {
+            let name = self.syms.intern(name.as_bytes());
+            if entries.iter().any(|entry| entry.0 == name) {
+                self.ranks.note(name);
+            }
+        }
+        self.set_of(entries, 0)
     }
 }

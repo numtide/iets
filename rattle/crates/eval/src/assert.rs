@@ -4,6 +4,7 @@
 use crate::code::{Assert, Late};
 use crate::error::{Class, Failed, Msg, Place, Step};
 use crate::files::File;
+use crate::internal::inner_path;
 use crate::lex::Lexer;
 use crate::parse::{NodeKind, Tree, parse_at_to_show};
 use crate::pos::Pos;
@@ -124,7 +125,14 @@ impl Vm {
             "a list" => self.assert_equal_lists(x, y, at),
             "a function" => Err(self.failed(Class::Assert, FUNCTIONS)),
             _ if self.value_eq(a, b)? => Ok(()),
-            _ => Err(self.differ_as(a, b, kind.strip_prefix("a ").unwrap_or(kind))),
+            _ => {
+                let mut msg = self.unequal_values(a, b, kind.strip_prefix("a ").unwrap_or(kind));
+                let is_inner = |vm: &Vm, v| vm.heap.as_path(v).map(|path| inner_path(path).is_some());
+                if is_inner(self, a) != is_inner(self, b) {
+                    msg = msg.text(" because their accessors are different");
+                }
+                Err(self.failed(Class::Assert, msg))
+            }
         }
     }
 
@@ -218,11 +226,10 @@ impl Vm {
         self.failed(Class::Assert, msg)
     }
 
-    fn differ_as(&mut self, a: Word, b: Word, kind: &str) -> Failed {
+    fn unequal_values(&mut self, a: Word, b: Word, kind: &str) -> Msg {
         let kind = if kind == "Boolean" { "boolean" } else { kind };
         let msg = Msg::new(kind).text(" '").bytes(&self.show(a)).text("' is not equal to ");
-        let msg = msg.text(kind).text(" '").bytes(&self.show(b)).text("'");
-        self.failed(Class::Assert, msg)
+        msg.text(kind).text(" '").bytes(&self.show(b)).text("'")
     }
 }
 

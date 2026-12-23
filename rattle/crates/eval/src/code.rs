@@ -437,6 +437,17 @@ impl Code {
         self.push_body(&[operation(op::LATE, number)], Body::THUNK)
     }
 
+    /// The memory of the tables beside the code.
+    pub fn table_bytes(&self) -> usize {
+        let forms = self.forms.iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
+        let lists = self.units.len() * size_of::<Unit>()
+            + self.asserts.len() * size_of::<Assert>()
+            + self.names.len() * size_of::<(BodyId, Sym)>();
+        let code = self.bodies.bytes() + self.descs.bytes() + self.lits.bytes() + self.caches.bytes();
+        let scopes = self.consts.bytes() + self.scopes.bytes() + self.scope_names.bytes() + self.lates.bytes();
+        forms.sum::<usize>() + lists + code + scopes
+    }
+
     /// The number of the unit that a code address belongs to.
     pub fn unit_of(&self, pc: u32) -> Option<u32> {
         self.last_unit(|unit| unit.pc <= pc)

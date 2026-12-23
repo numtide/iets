@@ -6,6 +6,7 @@ use crate::lex::{Dialect, Lexer, Tok, Token, parse_float, parse_integer};
 use crate::skip::{find_marks, plain_end, skip_value};
 use crate::strings::unescaped;
 use crate::sym::{self, Syms};
+use crate::table::clear_buffer;
 use crate::word::{NONE, Sym};
 
 /// The parser uses native recursion, and a helper thread has a stack of 2 MiB.
@@ -77,7 +78,7 @@ pub struct Quick {
 impl Quick {
     /// `globals` are the names that are defined in each file.
     pub fn new<'n>(globals: impl Iterator<Item = &'n [u8]>) -> Quick {
-        let mut syms = Syms::new();
+        let mut syms = Syms::small();
         let globals = globals.map(|name| syms.intern(name)).collect();
         let mut quick = Quick {
             syms,
@@ -111,14 +112,15 @@ impl Quick {
         let lexer = Lexer::new(text, 0);
         let mut reader = Reader { lexer, token, dialect, withs: 0, depth: 0, marks: &marks, state: self };
         let is_fine = reader.file().is_ok();
+        clear_buffer(&mut marks);
         self.marks = marks;
         extra.iter().for_each(|&name| self.undefine(name));
         if !is_fine {
             self.forget_scopes();
         }
-        self.entries.clear();
-        self.paths.clear();
-        self.sets.clear();
+        clear_buffer(&mut self.entries);
+        clear_buffer(&mut self.paths);
+        clear_buffer(&mut self.sets);
         is_fine
     }
 

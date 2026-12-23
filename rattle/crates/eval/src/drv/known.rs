@@ -42,6 +42,11 @@ impl Default for Known {
 }
 
 impl Known {
+    pub fn bytes(&self) -> usize {
+        let record = |record: &Record| size_of::<Record>() + record.outputs.capacity() * size_of::<(Sym, Word)>();
+        self.index.bytes() + self.records.iter().map(record).sum::<usize>()
+    }
+
     pub fn get(&self, drv: Sym) -> Option<&Record> {
         Some(&self.records[self.index.get(drv as u64)? as usize])
     }

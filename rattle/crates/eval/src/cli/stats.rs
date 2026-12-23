@@ -21,7 +21,7 @@ pub fn text(vm: &mut Vm) -> String {
         ("derivation-bytes", vm.drvs.bytes as usize),
     ];
     let mut text = String::new();
-    for (name, value) in counters {
+    for (name, value) in counters.into_iter().chain(vm.table_bytes()) {
         let _ = writeln!(text, "{name} {value}");
     }
     event_counters(vm, &mut text);

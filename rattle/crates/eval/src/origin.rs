@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use crate::pos::{Lines, Pos};
 use crate::sym;
 use crate::sys::exit_full;
+use crate::table::Table;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -31,7 +32,7 @@ const MAX_ORIGINS: usize = 1 << 24;
 
 /// The fields of `Vm` for this module.
 pub struct Origins {
-    entries: Vec<OriginEntry>,
+    entries: Table<OriginEntry>,
     /// Of the entries that an operation can make again.
     known: HashMap<OriginEntry, OriginId>,
     /// By file.
@@ -41,18 +42,23 @@ pub struct Origins {
 impl Default for Origins {
     fn default() -> Origins {
         // Nobody reads entry 0.
-        let entries = vec![OriginEntry::Lit(NONE)];
+        let mut entries = Table::growing(1 << 12);
+        entries.push(OriginEntry::Lit(NONE));
         Origins { entries, known: HashMap::new(), lines: RefCell::default() }
     }
 }
 
 impl Origins {
+    pub fn bytes(&self) -> usize {
+        let known = self.known.capacity() * size_of::<(OriginEntry, OriginId)>();
+        self.entries.bytes() + known
+    }
+
     fn push(&mut self, entry: OriginEntry) -> OriginId {
-        if self.entries.len() == MAX_ORIGINS {
+        if self.entries.len() as usize == MAX_ORIGINS {
             exit_full("table of positions");
         }
-        self.entries.push(entry);
-        self.entries.len() as u32 - 1
+        self.entries.push(entry)
     }
 
     fn intern(&mut self, entry: OriginEntry) -> OriginId {
@@ -122,7 +128,7 @@ impl Vm {
     /// The part of a source that has a name: a `Lit`, `Dynamic` or `Formals`, and the name there.
     fn written(&mut self, mut origin: OriginId, mut name: Sym) -> Option<(OriginEntry, Sym)> {
         while origin != 0 {
-            let entry = self.origins.entries[origin as usize];
+            let entry = self.origins.entries.get(origin);
             match entry {
                 OriginEntry::Lit(literal) => {
                     let shape = self.code.lits.get(literal).shape;

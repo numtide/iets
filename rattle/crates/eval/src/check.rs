@@ -15,6 +15,7 @@ use crate::parse::SyntaxError;
 use crate::pos::{Pos, line_col};
 use crate::quick::Quick;
 use crate::sym::Syms;
+use crate::sys::drop_pages;
 use crate::vm::{Options, Vm};
 use crate::word::{FileId, Sym};
 
@@ -62,6 +63,7 @@ struct Text {
     bytes: &'static [u8],
     /// The names of `scopedImport`.
     extra: Vec<Vec<u8>>,
+    is_mapped: bool,
 }
 
 struct Job {
@@ -95,7 +97,11 @@ impl Shared {
 fn work(job: Job) -> Vec<Finding> {
     let answers = job.shared.are_fine(&job.texts);
     let unsure = job.texts.iter().zip(answers).filter(|(_, is_fine)| !is_fine);
-    unsure.map(|(text, _)| Finding { file: text.file, reading: job.shared.read_exactly(text) }).collect()
+    let findings =
+        unsure.map(|(text, _)| Finding { file: text.file, reading: job.shared.read_exactly(text) }).collect();
+    // After this, the evaluator needs small parts of a large file at most.
+    job.texts.iter().filter(|text| text.is_mapped).for_each(|text| drop_pages(text.bytes));
+    findings
 }
 
 impl Checks {
@@ -144,7 +150,8 @@ impl Vm {
         }
         let shared = self.shared_for_checks();
         let bytes = self.files.text(f);
-        let text = Text { file: f, bytes, extra: extra.iter().map(|&name| self.syms.text(name).to_vec()).collect() };
+        let extra_texts = extra.iter().map(|&name| self.syms.text(name).to_vec()).collect();
+        let text = Text { file: f, bytes, extra: extra_texts, is_mapped: self.files.is_mapped(f) };
         if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }

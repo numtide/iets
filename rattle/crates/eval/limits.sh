@@ -34,6 +34,7 @@ expect "a text that doubles" 8000000 1 "$full" \
   "builtins.stringLength (builtins.foldl' (s: x: s + s) \"abcdefgh\" ($numbers 40))"
 expect "large sets" 8000000 1 "$full" \
   "let set = n: builtins.listToAttrs (map (i: { name = \"n\${toString i}\"; value = n; }) ($numbers 1000)); in builtins.foldl' (n: x: n + builtins.length (builtins.attrNames (set x))) 0 ($numbers 100000)"
-expect "names of a set that grows" 8000000 0 100000 \
-  "builtins.length (builtins.attrNames (builtins.foldl' (set: i: if i / 2 * 2 == i then set // { \"n\${toString i}\" = i; } else { \"n\${toString i}\" = i; } // set) { } ($numbers 100000)))"
+names="builtins.length (builtins.attrNames (builtins.foldl' (set: i: if i / 2 * 2 == i then set // { \"n\${toString i}\" = i; } else { \"n\${toString i}\" = i; } // set) { } ($numbers 100000)))"
+expect "names of a set that grows" 8000000 0 100000 "$names"
+expect "the same with half of the space" 4000000 0 100000 "$names"
 exit $code

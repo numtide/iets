@@ -15,7 +15,7 @@ use crate::pos::{Lines, Pos};
 use crate::shape::Shapes;
 use crate::source::{DynamicName, Trail, UnitSource, interpolation_of, position_of, selection_text, start_of};
 use crate::sym::{self, Syms};
-use crate::table::{NumberMap, pair};
+use crate::table::{NumberMap, Table, pair};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -46,7 +46,7 @@ const MAX_STACK_FRAME: u32 = 0xFFFF;
 /// The fields of `Vm` for this module.
 pub struct GenState {
     /// By symbol.
-    names: Vec<u64>,
+    names: Table<u64>,
     /// The index in `Code::consts` of a word.
     consts: NumberMap,
     tree: Option<Box<Tree>>,
@@ -66,7 +66,7 @@ pub struct GenState {
 impl GenState {
     pub fn new(code: &Code) -> GenState {
         GenState {
-            names: Vec::new(),
+            names: Table::growing(1 << 14),
             consts: NumberMap::new(1 << 14),
             tree: Some(Box::new(Tree::new())),
             words: Vec::new(),
@@ -79,6 +79,10 @@ impl GenState {
         }
     }
 
+    pub fn bytes(&self) -> usize {
+        self.names.bytes() + self.consts.bytes()
+    }
+
     /// Defines a name for all files.
     pub fn define(&mut self, name: Sym, value: Word) {
         self.make_room(name as usize + 1);
@@ -88,12 +92,12 @@ impl GenState {
     /// The names that `define` got, by symbol.
     pub fn global_names(&self) -> impl Iterator<Item = Sym> + '_ {
         let is_global = |entry: &u64| entry & entry::BUILTIN != 0 && entry & entry::CONSTANT != 0;
-        self.names.iter().enumerate().filter(move |(_, entry)| is_global(entry)).map(|(name, _)| name as Sym)
+        self.names.all().iter().enumerate().filter(move |(_, entry)| is_global(entry)).map(|(name, _)| name as Sym)
     }
 
     fn make_room(&mut self, symbols: usize) {
-        if self.names.len() < symbols {
-            self.names.resize(symbols + 1024, entry::UNKNOWN);
+        if (self.names.len() as usize) < symbols {
+            self.names.fill_up(symbols + 1024, entry::UNKNOWN);
         }
     }
 }

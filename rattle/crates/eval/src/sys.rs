@@ -1,6 +1,7 @@
 //! A thin layer over the crate `native` and the file system.
 
 use std::io::{Error, Read, Result};
+use std::mem::MaybeUninit;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -212,8 +213,38 @@ pub fn exit_full(what: &str) -> ! {
     std::process::exit(1)
 }
 
+/// The part of its room that a table of `table.rs` can reserve. All tables together have about 4 GB of room.
+pub fn table_room(entries: usize) -> usize {
+    const ALL: usize = 4 << 30;
+    static SHIFT: OnceLock<u32> = OnceLock::new();
+    let shift = SHIFT.get_or_init(|| {
+        let share = address_limit().unwrap_or(usize::MAX) / 8;
+        ALL.div_ceil(share.max(ALL >> 6)).next_power_of_two().ilog2()
+    });
+    entries >> shift
+}
+
+/// Takes the memory for all pages of this part at once.
+pub fn populate(at: *const u8, bytes: usize) {
+    if cfg!(not(miri)) && bytes >= 8 << 10 {
+        native::vm::populate(at, bytes);
+    }
+}
+
+/// Gives the whole pages of this part back to the system. They stay usable.
+pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
+    let (start, bytes) = (unused.as_ptr().addr(), unused.len() * size_of::<T>());
+    let first = start.next_multiple_of(4096);
+    let end = (start + bytes) / 4096 * 4096;
+    if first < end && bytes >= 64 << 10 {
+        // Nothing reads what was there. If the system refuses, the pages stay.
+        let _ = unsafe { memory::discard(first, end - first) };
+    }
+}
+
 /// Texts that stay for the rest of the process. Each one has `AFTER` readable bytes after its end.
 pub struct Texts {
+    start: usize,
     next: usize,
     end: usize,
 }
@@ -226,7 +257,11 @@ const TEXT_ALIGN: usize = 64;
 impl Texts {
     pub fn new() -> Result<Texts> {
         let (start, bytes) = TEXTS.reserve(0, 0)?;
-        Ok(Texts { next: start, end: start + bytes })
+        Ok(Texts { start, next: start, end: start + bytes })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.next - self.start
     }
 
     fn room(&mut self, bytes: usize) -> &'static mut [u8] {
@@ -252,12 +287,23 @@ impl Texts {
         Ok(&room[..size])
     }
 
+    /// Whether `read` mapped the file of this text.
+    pub fn is_mapped(&self, text: &[u8]) -> bool {
+        text.len() > LARGE_FILE && !(self.start..self.next).contains(&text.as_ptr().addr())
+    }
+
     pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
         let room = self.room(text.len());
         room.copy_from_slice(text);
         self.advance(text.len());
         room
     }
+}
+
+/// Takes the pages of a mapped file from this process. The next access gets them again from the file cache of the system.
+pub fn drop_pages(mapped: &'static [u8]) {
+    let first = mapped.as_ptr().addr();
+    let _ = unsafe { memory::discard(first, mapped.len()) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

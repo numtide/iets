@@ -15,6 +15,7 @@ use crate::json::write_string;
 use crate::ops::Coerce;
 use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
+use crate::table::clear_buffer;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -77,7 +78,7 @@ struct Draft {
 impl Draft {
     fn reset(&mut self) {
         for text in [&mut self.name, &mut self.env, &mut self.args, &mut self.json, &mut self.options] {
-            text.clear();
+            clear_buffer(text);
         }
         self.builder.clear();
         self.system.clear();
@@ -106,6 +107,13 @@ enum Outputs {
     Floating { algo: String, hash: &'static str },
     /// They follow from the text, if no input is deferred.
     Deferred,
+}
+
+impl Drvs {
+    /// The memory for what stays of each derivation.
+    pub fn table_bytes(&self) -> usize {
+        self.known.bytes() + self.made.capacity() * size_of::<(u128, Word)>()
+    }
 }
 
 const FOLD: u64 = 0x9E37_79B9_7F4A_7C15;

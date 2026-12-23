@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn native_reserve(at: usize, bytes: usize, huge_pages: i32) -> i64;
     fn native_discard(at: usize, bytes: usize) -> i32;
     fn native_protect(at: usize, bytes: usize) -> i32;
+    fn native_populate(at: usize, bytes: usize);
 }
 
 /// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory.
@@ -21,6 +22,12 @@ pub fn reserve(at: usize, bytes: usize, huge_pages: bool) -> Result<*mut u8> {
 /// They are the caller's region, and nobody needs what was written there.
 pub unsafe fn discard(at: *const u8, bytes: usize) -> Result<()> {
     check(unsafe { native_discard(at.addr(), bytes) })
+}
+
+/// Takes the memory for the whole pages of this part in one call, which is cheaper than a fault for each page. It changes no
+/// byte.
+pub fn populate(at: *const u8, bytes: usize) {
+    unsafe { native_populate(at.addr(), bytes) }
 }
 
 /// Makes each access to these pages a fault. `fault::guard` gives that fault a text.

@@ -3,6 +3,7 @@
 //! The first numbers are the fixed list of Nix, in its order, because Nix compares and forces sets in the order of its
 //! symbol numbers.
 
+use crate::table::{Table, filled, give_back};
 use crate::word::Sym;
 
 macro_rules! fixed_symbols {
@@ -168,19 +169,28 @@ pub struct Syms {
     recent: Vec<(Short, Sym)>,
     /// `hash << 32 | symbol + 1`, or 0.
     slots: Vec<u64>,
-    spans: Vec<Span>,
-    text: Vec<u8>,
+    spans: Table<Span>,
+    text: Table<u8>,
 }
 
 impl Syms {
     pub fn new() -> Syms {
+        Syms::with_slots(1 << 17)
+    }
+
+    /// For a part of the names.
+    pub fn small() -> Syms {
+        Syms::with_slots(1 << 13)
+    }
+
+    fn with_slots(slots: usize) -> Syms {
         // No text has this size.
         let unused = (Short { first: 0, last: 0, size: u32::MAX }, 0);
         let mut syms = Syms {
             recent: vec![unused; RECENT],
-            slots: vec![0; 1 << 17],
-            spans: Vec::with_capacity(1 << 16),
-            text: Vec::with_capacity(1 << 20),
+            slots: filled(slots, 0),
+            spans: Table::growing(slots / 2),
+            text: Table::growing(slots * 8),
         };
         for (number, text) in FIXED.iter().enumerate() {
             assert_eq!(syms.intern(text.as_bytes()), number as Sym);
@@ -189,13 +199,17 @@ impl Syms {
     }
 
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.spans.len() as usize
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.slots.len() * size_of::<u64>() + self.spans.bytes() + self.text.bytes()
     }
 
     #[inline]
     pub fn text(&self, s: Sym) -> &[u8] {
-        let span = self.spans[s as usize];
-        &self.text[span.start as usize..span.end as usize]
+        let span = self.spans.get(s);
+        &self.text.all()[span.start as usize..span.end as usize]
     }
 
     /// The text for a message.
@@ -256,25 +270,24 @@ impl Syms {
     #[cold]
     #[inline(never)]
     fn add(&mut self, bytes: &[u8], hash: u32, slot: usize) -> Sym {
-        let symbol = self.spans.len() as u32;
-        if symbol >> 28 != 0 || self.text.len() + bytes.len() > u32::MAX as usize {
+        let symbol = self.spans.len();
+        if symbol >> 28 != 0 || self.text.all().len() + bytes.len() > u32::MAX as usize {
             crate::sys::exit_full("symbol table");
         }
-        let start = self.text.len() as u32;
-        self.text.extend_from_slice(bytes);
-        self.spans.push(Span { start, end: self.text.len() as u32 });
+        let start = self.text.extend(bytes);
+        self.spans.push(Span { start, end: self.text.len() });
         self.slots[slot] = (hash as u64) << 32 | (symbol + 1) as u64;
-        if self.spans.len() * 4 > self.slots.len() * 3 {
+        if self.len() * 4 > self.slots.len() * 3 {
             self.grow();
         }
         symbol
     }
 
     fn grow(&mut self) {
-        let doubled = vec![0; self.slots.len() * 2];
+        let doubled = filled(self.slots.len() * 2, 0);
         let old = std::mem::replace(&mut self.slots, doubled);
         let mask = self.slots.len() - 1;
-        for slot in old {
+        for &slot in &old {
             if slot != 0 {
                 let mut at = (slot >> 32) as usize;
                 while self.slots[at & mask] != 0 {
@@ -283,6 +296,7 @@ impl Syms {
                 self.slots[at & mask] = slot;
             }
         }
+        give_back(old);
     }
 }
 

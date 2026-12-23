@@ -60,6 +60,11 @@ impl Files {
         })
     }
 
+    /// The memory for small files, and for the paths of all files.
+    pub fn text_bytes(&self) -> usize {
+        self.texts.bytes()
+    }
+
     #[inline(always)]
     pub fn file(&self, f: FileId) -> File {
         self.files[f as usize]
@@ -71,6 +76,11 @@ impl Files {
 
     pub fn len(&self) -> usize {
         self.files.len()
+    }
+
+    /// Whether the text is a file that is mapped to memory.
+    pub fn is_mapped(&self, f: FileId) -> bool {
+        self.texts.is_mapped(self.text(f))
     }
 
     pub(crate) fn keep_text(&mut self, text: &[u8]) -> &'static [u8] {

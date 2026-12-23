@@ -38,6 +38,10 @@ let
     pnameSuffix = "-test-crates";
     inherit (withDev) cargoArtifacts;
     buildPhaseCargoCommand = "cargo test --locked --workspace --exclude iets --features iets-core/testkit --no-run";
+    installPhaseCommand = ''
+      mkdir -p "$out"
+      pwd -P > "$out/source-root"
+    '';
   });
 in
 {
@@ -45,7 +49,6 @@ in
   test = craneLib.cargoNextest (
     withDev
     // {
-      cargoArtifacts = testCrates;
       # nix runs the private daemon of tests/e2e
       # ssh-keygen checks the signed commits of the fetchGit tests
       nativeCheckInputs = [
@@ -65,6 +68,15 @@ in
     }
     // lib.optionalAttrs stdenv.hostPlatform.isLinux {
       IETS_TEST_NIX_GRPC_DAEMON = "${import ./nix-grpc-store.nix { inherit pkgs nix; }}/bin/nix-grpc-daemon";
+      # Tests embed absolute fixture paths. Linux sandboxes normally share
+      # /build/source, while Darwin uses a fresh directory for every build.
+      # Choose the artifacts before Crane restores them in postPatch.
+      cargoArtifacts = testCrates;
+      prePatch = ''
+        if [[ $(<"$cargoArtifacts/source-root") != "$(pwd -P)" ]]; then
+          cargoArtifacts=${withDev.cargoArtifacts}
+        fi
+      '';
     }
   );
   stats2 = craneLib.cargoNextest (

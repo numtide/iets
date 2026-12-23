@@ -65,6 +65,7 @@ for a printer.
 - `code_pos(pc)`: the operation that has the word at `pc`. `code_pos_before(pc)`: the operation that waits for a value.
 - `code_traces(pc)`: the lines that Nix adds for the expressions around the operation, from the inside out. An arithmetic
   operation that adds "while calling the 'sub' builtin" itself has the same line here. Print it once.
+- `dynamic_name_pos(pc)`: the expression of the name in a selection such as `a.${x}`. An error about the name is there.
 - `function_pos(b)`: the function that runs. `argument_pos(b, i)`: a function that has `i` arguments already.
 - `attr_pos(origin, name)`: for `unsafeGetAttrPos`, only in files. `attr_place(origin, name)`: for messages, also in `-E`.
 - `known_value(cell)`: the value that a printer shows. It is more than `heap.done(cell)`: a long string can be late code

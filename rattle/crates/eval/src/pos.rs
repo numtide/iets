@@ -2,8 +2,9 @@
 
 use crate::error::Msg;
 use crate::lex::line_end;
+use crate::source::BodySource;
 use crate::vm::Vm;
-use crate::word::{BodyId, FileId};
+use crate::word::{BodyId, FileId, NONE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Pos {
@@ -36,12 +37,17 @@ impl Lines {
 }
 
 impl Vm {
+    /// The positions of the body that has a code address, and the word offset of the address.
+    fn source_at(&mut self, pc: u32) -> Option<(FileId, &BodySource, u32)> {
+        let body = self.code.body_of(pc)?;
+        let offset = (pc - self.code.body(body).pc) / 4;
+        self.body_source(body).map(|(file, source)| (file, source, offset))
+    }
+
     /// The source position of the operation that has the word at a code address. For an error, this is the operation that
     /// failed. `None` if Nix has no position for it.
     pub fn code_pos(&mut self, pc: u32) -> Option<Pos> {
-        let body = self.code.body_of(pc)?;
-        let offset = (pc - self.code.body(body).pc) / 4;
-        let (file, source) = self.body_source(body)?;
+        let (file, source, offset) = self.source_at(pc)?;
         source.at(offset).map(|byte| Pos { file, byte })
     }
 
@@ -51,16 +57,22 @@ impl Vm {
         self.code_pos(pc.checked_sub(4)?)
     }
 
+    /// The position of the expression that gave the name to the selection at an address, such as `x` in `a.${x}`. An error
+    /// about this name has this position.
+    pub fn dynamic_name_pos(&mut self, pc: u32) -> Option<Pos> {
+        let (file, source, offset) = self.source_at(pc)?;
+        let at = source.names.binary_search_by_key(&offset, |name| name.0).ok()?;
+        Some(source.names[at].1).filter(|&byte| byte != NONE).map(|byte| Pos { file, byte })
+    }
+
     /// The traces that Nix adds to an error of the operation at an address, the inner ones first. They tell about the
     /// expressions of its body that have it inside, such as "in the left operand of '=='".
     pub fn code_traces(&mut self, pc: u32) -> Vec<(Msg, Option<Pos>)> {
-        let Some(body) = self.code.body_of(pc) else { return Vec::new() };
-        let offset = (pc - self.code.body(body).pc) / 4;
-        let Some((file, source)) = self.body_source(body) else { return Vec::new() };
+        let Some((file, source, offset)) = self.source_at(pc) else { return Vec::new() };
         let around = source.within.iter().filter(|within| (within.first..within.end).contains(&offset));
         around
             .map(|within| {
-                let pos = if within.byte == crate::word::NONE { None } else { Some(Pos { file, byte: within.byte }) };
+                let pos = if within.byte == NONE { None } else { Some(Pos { file, byte: within.byte }) };
                 (Msg::new(&within.text), pos)
             })
             .collect()

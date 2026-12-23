@@ -29,6 +29,8 @@ pub struct BodySource {
     pub body: BodyId,
     /// The word offset of each operation, and its position.
     pub marks: Vec<(u32, Byte)>,
+    /// The word offset of each operation with a dynamic name, and the position of the expression of the name.
+    pub names: Vec<(u32, Byte)>,
     /// The inner ones come first.
     pub within: Vec<Within>,
     /// For a function: the start of `a: …` for each argument that this body takes.
@@ -74,6 +76,7 @@ pub(crate) struct Trail {
     lit_shift: u32,
     /// Of the bodies that are not complete. The offsets count from the start of `Gen::words`.
     marks: Vec<(u32, Byte)>,
+    dynamic_names: Vec<(u32, Byte)>,
     within: Vec<Within>,
 }
 
@@ -84,12 +87,17 @@ impl Trail {
             body_shift: unit.body.wrapping_sub(now.body),
             lit_shift: unit.lit.wrapping_sub(now.lit),
             marks: Vec::new(),
+            dynamic_names: Vec::new(),
             within: Vec::new(),
         }
     }
 
     pub fn mark(&mut self, offset: usize, byte: Byte) {
         self.marks.push((offset as u32, byte));
+    }
+
+    pub fn dynamic_name(&mut self, offset: usize, byte: Byte) {
+        self.dynamic_names.push((offset as u32, byte));
     }
 
     pub fn within(&mut self, first: usize, end: usize, text: String, byte: Byte) {
@@ -104,12 +112,12 @@ impl Trail {
     /// As `end_body`, with the old number of the body.
     pub fn end_known(&mut self, start: usize, body: BodyId, arguments: Vec<Byte>, formals: Vec<Byte>) {
         let start = start as u32;
-        let mut marks = self.marks.split_off(self.marks.partition_point(|mark| mark.0 < start));
-        marks.iter_mut().for_each(|mark| mark.0 -= start);
+        let marks = split_from(&mut self.marks, start);
+        let names = split_from(&mut self.dynamic_names, start);
         let first = self.within.iter().rposition(|within| within.first < start).map_or(0, |last| last + 1);
         let mut within = self.within.split_off(first);
         within.iter_mut().for_each(|within| (within.first, within.end) = (within.first - start, within.end - start));
-        self.found.bodies.push(BodySource { body, marks, within, arguments, formals });
+        self.found.bodies.push(BodySource { body, marks, names, within, arguments, formals });
     }
 
     pub fn name(&mut self, literal: LitId, name: Sym, byte: Byte) {
@@ -121,6 +129,13 @@ impl Trail {
         self.found.names.sort_unstable();
         self.found
     }
+}
+
+/// Removes the entries from offset `start` on. They count from there then.
+fn split_from(entries: &mut Vec<(u32, Byte)>, start: u32) -> Vec<(u32, Byte)> {
+    let mut rest = entries.split_off(entries.partition_point(|entry| entry.0 < start));
+    rest.iter_mut().for_each(|entry| entry.0 -= start);
+    rest
 }
 
 /// `Expr::getPos` of N/nixexpr.hh. Literals and `let` have no position there.
@@ -344,25 +359,31 @@ pub(crate) fn selection_text(syms: &Syms, names: &[u32]) -> String {
 #[cfg(test)]
 mod tests {
     use crate::testing::vm;
+    use crate::vm::Vm;
 
-    /// The first operation with this name: the source from its position, and the traces around it.
-    fn found(text: &str, operation: &str) -> (String, Vec<String>) {
-        let (_lock, mut vm) = vm();
+    /// The address of the first operation with this name.
+    fn compile(vm: &mut Vm, text: &str, operation: &str) -> u32 {
         vm.options.late = false;
         vm.eval_text(text.as_bytes(), b"/");
         let unit = vm.code.units.len() as u32 - 1;
-        let bodies: Vec<_> = vm.code.bodies_of(unit).collect();
-        for body in bodies {
+        for body in vm.code.bodies_of(unit) {
             let shown = vm.show_body(body);
             let mut lines = shown.lines().map(|line| line.split_whitespace());
-            let Some(mut line) = lines.find(|line| line.clone().nth(1) == Some(operation)) else { continue };
-            let offset: u32 = line.next().and_then(|offset| offset.parse().ok()).expect("an offset");
-            let pc = vm.code.body(body).pc + 4 * offset;
-            let source = vm.code_pos(pc).map_or("", |at| &text[at.byte as usize..]).to_string();
-            let texts = vm.code_traces(pc).into_iter();
-            return (source, texts.map(|(text, _)| String::from_utf8_lossy(text.as_bytes()).into_owned()).collect());
+            if let Some(mut line) = lines.find(|line| line.clone().nth(1) == Some(operation)) {
+                let offset: u32 = line.next().and_then(|offset| offset.parse().ok()).expect("an offset");
+                return vm.code.body(body).pc + 4 * offset;
+            }
         }
         panic!("no {operation} in {text}");
+    }
+
+    /// The source from the position of an operation, and the traces around it.
+    fn found(text: &str, operation: &str) -> (String, Vec<String>) {
+        let (_lock, mut vm) = vm();
+        let pc = compile(&mut vm, text, operation);
+        let source = vm.code_pos(pc).map_or("", |at| &text[at.byte as usize..]).to_string();
+        let texts = vm.code_traces(pc).into_iter();
+        (source, texts.map(|(text, _)| String::from_utf8_lossy(text.as_bytes()).into_owned()).collect())
     }
 
     /// The positions and the traces of `nix-instantiate --show-trace`.
@@ -413,5 +434,20 @@ mod tests {
         let (body, _) = vm.heap.lambda(plain).expect("a function");
         assert_eq!(vm.function_pos(body).map(|at| at.byte), Some(14));
         assert_eq!(vm.argument_pos(body, 1).map(|at| at.byte), Some(11));
+    }
+
+    #[test]
+    fn names_of_selections() {
+        let cases = [
+            ("x: y: { }.a.${x}", "SELD", Some("x}")),
+            ("x: y: { }.${x + y} or 1", "SELDOR", Some("+ y} or 1")),
+            ("x: y: y ? a.${x.b}", "JHASD", Some("x.b}")),
+            ("x: y: y ? a.${1}", "JHASD", None),
+        ];
+        for (text, operation, expected) in cases {
+            let (_lock, mut vm) = vm();
+            let pc = compile(&mut vm, text, operation);
+            assert_eq!(vm.dynamic_name_pos(pc).map(|at| &text[at.byte as usize..]), expected, "{text}");
+        }
     }
 }

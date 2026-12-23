@@ -1465,10 +1465,15 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// Pushes the set in `acc`, then `acc` = the name.
+    /// Pushes the set in `acc`, then `acc` = the name for the next operation.
     fn dynamic_part(&mut self, name: u32) -> Result<()> {
         self.emit(op::PUSH, 0);
-        self.expr(name & !DYNAMIC, false)
+        self.expr(name & !DYNAMIC, false)?;
+        let at = self.position(name & !DYNAMIC);
+        if let Some(trail) = &mut self.trail {
+            trail.dynamic_name(self.words.len(), at);
+        }
+        Ok(())
     }
 
     // Conditions.

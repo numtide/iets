@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::builtins::BUILTINS;
 use crate::builtins::messages::{filtered, log};
 use crate::details::operation_before;
-use crate::error::{CALL_SITE, Msg, Place, Step, Trace, argument_text, calling_builtin};
+use crate::error::{CALL_SITE, Class, Msg, Place, Step, Trace, argument_text, calling_builtin};
 use crate::internal;
 use crate::pos::{Around, Pos};
 use crate::vm::Vm;
@@ -36,7 +36,8 @@ impl Vm {
         }
         let mut lines = lines.lines.into_iter();
         let error_line = lines.next().expect("the error");
-        let traces: Vec<Line> = lines.rev().filter(|line| !line.text.is_empty()).collect();
+        let has_traces = error.class != Class::Library;
+        let traces: Vec<Line> = lines.rev().filter(|line| has_traces && !line.text.is_empty()).collect();
 
         let mut text = Vec::new();
         if !traces.is_empty() {

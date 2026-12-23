@@ -1686,6 +1686,13 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval --strict -E '(derivation { name = "n"; system = "x"; builder = "b"; __structuredAttrs = true; exportReferencesGraph = [ "r" "" ]; }).drvPath'
+> "/nix/store/0n1cnp7v2w2znzw10qni3jpa3mrycrsr-n.drv"
+! warning: 'exportReferencesGraph' in structured attrs is not a JSON object, ignoring
+= 0
+$ nix --eval --strict -E '(derivation { name = "n"; system = "x"; builder = "b"; __structuredAttrs = true; outputChecks.out.maxSize = "a"; }).drvPath'
+! error: [json.exception.type_error.302] type must be number, but is string
+= 1
 $ nix --eval --json -E '{ a = /no/such/file; b = 1 + 1; }'
 ! error:
 !        … while evaluating attribute 'a'

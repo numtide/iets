@@ -2,12 +2,10 @@
 
 use std::collections::HashSet;
 
-use crate::ctx::Union;
-use crate::error::{Class, Failed, Msg, Place};
+use crate::error::{Class, Failed, Place};
 use crate::heap::Pending;
 use crate::internal::inner_path;
 use crate::lex::{class, is_class};
-use crate::pos::Pos;
 use crate::run::MAX_NATIVE_DEPTH;
 use crate::sym;
 use crate::vm::Vm;

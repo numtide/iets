@@ -1,6 +1,10 @@
 //! The options for the builder. Nix reads them when it makes a derivation, and refuses the wrong ones.
 //! The source is `derivationOptionsFromStructuredAttrs` in N/../libstore/derivation-options.cc.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
 use super::known::Inputs;
 use super::{Draft, words};
 use crate::ctx::Union;
@@ -58,24 +62,40 @@ impl Vm {
         }
     }
 
+    /// A derivation that is not in the store yet has its options read again, to write it.
+    pub(super) fn check_written(&mut self, draft: &Draft, inputs: &Inputs, made: Word) -> Checked {
+        if self.options.read_only || draft.options.is_empty() && draft.graph.is_none() {
+            return Ok(());
+        }
+        let path = self.member_named(made, "drvPath").map(|path| self.text_of(path).to_vec()).unwrap_or_default();
+        if Path::new(OsStr::from_bytes(&path)).exists() {
+            return Ok(());
+        }
+        let read = self.read_options(draft, inputs).map(drop);
+        self.explain(read, &format!("while checking derivation '{}'", String::from_utf8_lossy(&path)))
+    }
+
     pub(super) fn check_options(&mut self, draft: &Draft, inputs: &Inputs) -> Checked {
-        let needs_rpc = if draft.options.is_empty() {
-            if let Some(graph) = &draft.graph {
-                Reader { vm: self, values: EMPTY_SET, inputs }.graph_of_words(graph)?;
-            }
-            draft.needs_rpc
-        } else {
-            let values = self.from_any_json(&draft.options);
-            let mut reader = Reader { vm: self, values, inputs };
-            reader.check()?;
-            reader.has_system_feature(BUILDER_RPC)
-        };
-        if needs_rpc {
+        if self.read_options(draft, inputs)? {
             let msg = "derivation uses the 'builder-rpc-v0' feature, which may only be used with content-addressing \
                        derivations";
             return Err(self.failed(Class::Eval, msg));
         }
         Ok(())
+    }
+
+    /// Whether the builder needs the feature `BUILDER_RPC`.
+    fn read_options(&mut self, draft: &Draft, inputs: &Inputs) -> Result<bool, Failed> {
+        if draft.options.is_empty() {
+            if let Some(graph) = &draft.graph {
+                Reader { vm: self, values: EMPTY_SET, inputs }.graph_of_words(graph)?;
+            }
+            return Ok(draft.needs_rpc);
+        }
+        let values = self.from_any_json(&draft.options);
+        let mut reader = Reader { vm: self, values, inputs };
+        reader.check()?;
+        Ok(reader.has_system_feature(BUILDER_RPC))
     }
 }
 
@@ -88,7 +108,11 @@ impl Reader<'_> {
         })?;
         self.option("exportReferencesGraph", |reader, value| match reader.vm.json_type(value) {
             "object" => reader.each_value(value, |reader, _, paths| reader.graph_paths(paths)),
-            _ => Ok(()),
+            _ => {
+                reader.vm.drvs.warnings += 1;
+                reader.vm.warn("'exportReferencesGraph' in structured attrs is not a JSON object, ignoring");
+                Ok(())
+            }
         })?;
         for (name, kind) in [
             ("__sandboxProfile", "string"),
@@ -164,7 +188,7 @@ impl Reader<'_> {
                 let kind = reader.member(checks, name).map_or("number", |size| reader.vm.json_type(size));
                 if kind != "number" {
                     let msg = format!("[json.exception.type_error.302] type must be number, but is {kind}");
-                    return Err(reader.vm.failed(Class::Eval, msg));
+                    return Err(reader.vm.failed(Class::Library, msg));
                 }
             }
             for name in ["allowedReferences", "disallowedReferences", "allowedRequisites", "disallowedRequisites"] {

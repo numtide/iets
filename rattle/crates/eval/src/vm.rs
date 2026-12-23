@@ -38,7 +38,7 @@ pub struct Options {
     pub check: CheckMode,
     /// `--pure-eval`
     pub pure: bool,
-    /// `--readonly-mode`: compute store paths, but write nothing to the store.
+    /// Nix would write nothing to its store. If it does, it checks each derivation again. This evaluator never writes.
     pub read_only: bool,
     pub trace_verbose: bool,
     /// `builtins.warn` fails after its text.

@@ -24,6 +24,8 @@ pub enum Class {
     Io,
     /// Nix takes it for a wrong command line, and says how to get help.
     Usage,
+    /// An exception of a library that Nix uses. Nix adds no traces to it.
+    Library,
     /// A part of this evaluator that does not exist yet.
     Unsupported,
 }

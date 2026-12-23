@@ -35,6 +35,8 @@ pub struct Drvs {
     spare: Vec<Draft>,
     texts: [Vec<u8>; 2],
     seed: u64,
+    /// How many warnings there were about options.
+    warnings: u64,
 }
 
 /// A derivation while its attributes are read.
@@ -404,9 +406,10 @@ impl Vm {
         if let Some(&made) = self.drvs.made.get(&key) {
             return Ok(made);
         }
+        let warnings = self.drvs.warnings;
         let made = self.new_derivation(draft)?;
-        // A second one must give the warning about its hash again.
-        if draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
+        // A second one must give the warnings about its hash and its options again.
+        if warnings == self.drvs.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
             self.drvs.made.insert(key, made);
         }
         Ok(made)
@@ -444,11 +447,12 @@ impl Vm {
         let inputs = self.inputs_of(draft.context)?;
         self.check_draft(draft)?;
         let outputs = self.outputs_of(draft)?;
-        // Nix does not read the options of the other kinds.
+        // Nix does not read the options of the other kinds here.
         if matches!(outputs, Outputs::Deferred) {
             self.check_options(draft, &inputs)?;
         }
         let made = self.write_derivation(draft, &inputs, outputs)?;
+        self.check_written(draft, &inputs, made)?;
         self.drvs.count += 1;
         Ok(made)
     }

@@ -78,6 +78,7 @@ pub struct Command {
     pub auto_args: BTreeMap<Vec<u8>, AutoArg>,
     pub include: Vec<Vec<u8>>,
     pub settings: Settings,
+    /// See `Options::read_only`.
     pub read_only: bool,
     pub stats: bool,
     pub late: bool,
@@ -121,7 +122,7 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
         auto_args: BTreeMap::new(),
         include: Vec::new(),
         settings,
-        read_only: true,
+        read_only: false,
         stats: false,
         late: true,
         check: None,
@@ -133,7 +134,7 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
     }
     reader.read()?;
     let Reader { mut command, read_write, .. } = reader;
-    command.read_only = !read_write;
+    command.read_only |= command.task == Task::Eval && !read_write;
     if command.is_eval {
         command.strict |= command.format == Format::Json;
         if command.inputs.is_empty() {
@@ -266,7 +267,8 @@ impl Reader {
     fn common_flag(&mut self, flag: &str) -> Parsed<bool> {
         match flag {
             "-v" | "--verbose" | "--quiet" | "--debug" | "-Q" | "--no-build-output" | "-K" | "-k"
-            | "--readonly-mode" | "--no-gc-warning" => {}
+            | "--no-gc-warning" => {}
+            "--readonly-mode" => self.command.read_only = true,
             "--log-format" | "--eval-store" => drop(self.value(flag)?),
             "-j" => {
                 let value = self.text(flag)?;
@@ -336,7 +338,8 @@ impl Reader {
             "--xml" => command.format = Format::Xml,
             "--no-location" => command.location = false,
             "--read-write-mode" => self.read_write = true,
-            "--dry-run" | "--indirect" => {}
+            "--dry-run" => command.read_only = true,
+            "--indirect" => {}
             "-A" | "--attr" => {
                 let path = self.old_value(flag)?;
                 self.command.attributes.push(path);

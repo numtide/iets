@@ -60,13 +60,13 @@ impl Vm {
         if self.is_set(set) { self.get(set, name) } else { None }
     }
 
-    fn member_named(&mut self, set: Word, name: &str) -> Option<Word> {
+    pub(crate) fn member_named(&mut self, set: Word, name: &str) -> Option<Word> {
         let name = self.syms.intern(name.as_bytes());
         self.member(set, name)
     }
 
     /// The names and cells of a set.
-    fn entries(&mut self, set: Word) -> Vec<(Sym, Word)> {
+    pub(crate) fn entries(&mut self, set: Word) -> Vec<(Sym, Word)> {
         let shape = self.shape_of(set);
         let names = self.shapes.names(shape).to_vec();
         names.into_iter().zip(self.slots(set).iter().copied()).collect()

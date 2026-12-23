@@ -181,6 +181,34 @@ pub fn split<'p>(dir: &[u8], path: &'p [u8]) -> Option<(&'p [u8], &'p [u8])> {
     is_valid.then(|| path.split_at(path.len() - base.len() + end))
 }
 
+/// The store object of a path in the store, or why there is none. `toStorePath` in Nix.
+pub fn object_of<'p>(dir: &[u8], path: &'p [u8]) -> Result<&'p [u8], NameError> {
+    let shown = String::from_utf8_lossy;
+    let base = path.strip_prefix(dir).and_then(|rest| rest.strip_prefix(b"/"));
+    let Some(base) = base.filter(|base| !base.is_empty()) else {
+        return Err(NameError(format!("path '{}' is not in the Nix store", shown(path))));
+    };
+    let base = base.split(|&c| c == b'/').next().unwrap_or_default();
+    if base.is_empty() {
+        return Err(NameError(format!("path \"{}\" is not in the Nix store", shown(dir))));
+    }
+    let Some((hash, name)) = base.split_at_checked(HASH_DIGITS).filter(|(_, name)| !name.is_empty()) else {
+        return Err(NameError(format!("'{}' is too short to be a valid store path basename", shown(base))));
+    };
+    if let Some(&c) = hash.iter().find(|&&c| !is_nix32(c)) {
+        let msg = format!("store path basename '{}' contains illegal base-32 character '{}'", shown(base), c as char);
+        return Err(NameError(msg));
+    }
+    let Some(name) = name.strip_prefix(b"-") else {
+        let why = "can't name a store path because the hash part is not followed by a '-'";
+        return Err(NameError(format!("'{}' {why}", shown(base))));
+    };
+    match check_name(name) {
+        Ok(()) => Ok(&path[..dir.len() + 1 + base.len()]),
+        Err(NameError(why)) => Err(NameError(format!("path '{}' is not a valid store path: {why}", shown(base)))),
+    }
+}
+
 /// Whether a path is that of a store object, and not one below it.
 pub fn is_store_path(dir: &[u8], path: &[u8]) -> bool {
     split(dir, path).is_some_and(|(_, rest)| rest.is_empty())

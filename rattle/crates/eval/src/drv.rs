@@ -1,6 +1,7 @@
 //! `derivationStrict`: from a set of attributes to a derivation. The source is N/primops.cc, `derivationStrictInternal`.
 
 mod known;
+mod options;
 mod read;
 mod text;
 
@@ -18,6 +19,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 use known::Known;
+use options::{BUILDER_RPC, is_option};
 use text::{escape_from, write_escaped};
 
 /// The fields of `Vm` for this module.
@@ -47,6 +49,10 @@ struct Draft {
     args: Vec<u8>,
     /// The attributes for `__structuredAttrs`.
     json: Vec<u8>,
+    /// Those of them that are options for the builder.
+    options: Vec<u8>,
+    /// `exportReferencesGraph` without `__structuredAttrs`
+    graph: Option<Vec<u8>>,
     /// With the characters of an ATerm.
     builder: Vec<u8>,
     system: Vec<u8>,
@@ -62,16 +68,18 @@ struct Draft {
     impure: bool,
     /// The builder registers its outputs itself, so it needs no variables for them.
     submits_outputs: bool,
-    /// Some option of the builder has rules of its own.
-    has_options: bool,
+    /// It has the system feature for that. Structured attributes do not say it here.
+    needs_rpc: bool,
 }
 
 impl Draft {
     fn reset(&mut self) {
-        for text in [&mut self.name, &mut self.env, &mut self.args, &mut self.json, &mut self.builder, &mut self.system]
-        {
+        for text in [&mut self.name, &mut self.env, &mut self.args, &mut self.json, &mut self.options] {
             text.clear();
         }
+        self.builder.clear();
+        self.system.clear();
+        self.graph = None;
         self.entries.clear();
         self.outputs.clear();
         (self.context, self.output_hash, self.algo, self.method) = (0, None, None, None);
@@ -81,7 +89,7 @@ impl Draft {
             &mut self.content_addressed,
             &mut self.impure,
             &mut self.submits_outputs,
-            &mut self.has_options,
+            &mut self.needs_rpc,
         ] {
             *flag = false;
         }
@@ -172,6 +180,9 @@ impl Vm {
         }
         if draft.structured {
             draft.json.push(b'}');
+            if !draft.options.is_empty() {
+                draft.options.push(b'}');
+            }
             let start = draft.env.len();
             write_entry_start(b"__json", &mut draft.env);
             draft.env.extend_from_slice(&draft.json);
@@ -238,9 +249,11 @@ impl Vm {
                 let names = words(&draft.env[start..]).map(|name| self.syms.intern(name)).collect();
                 self.set_outputs(names, &mut draft.outputs)?;
             }
-            sym::REQUIRED_SYSTEM_FEATURES if self.has_feature("dynamic-derivations") => {
-                draft.submits_outputs = words(&draft.env[start..]).any(|name| name == b"builder-rpc-v0");
+            sym::REQUIRED_SYSTEM_FEATURES => {
+                draft.needs_rpc = words(&draft.env[start..]).any(|name| name == BUILDER_RPC);
+                draft.submits_outputs = draft.needs_rpc && self.has_feature("dynamic-derivations");
             }
+            _ if self.syms.text(key) == b"exportReferencesGraph" => draft.graph = Some(draft.env[start..].to_vec()),
             _ => {}
         }
         end_entry(key, start, draft);
@@ -257,22 +270,32 @@ impl Vm {
             "setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. \
              Set '__structuredAttrs = true' instead.",
         );
-        if self.from_json(&draft.env[start..]) == ERR {
-            let why = std::mem::take(&mut self.error.current.msg);
+        let read = self.from_json(&draft.env[start..]);
+        if read == ERR || !self.is_set(read) {
+            let why = match read {
+                ERR => std::mem::take(&mut self.error.current.msg),
+                _ => {
+                    Msg::new("[json.exception.type_error.302] type must be object, but is ").text(self.json_type(read))
+                }
+            };
             let msg = Msg::new("cannot process __json attribute: ").bytes(why.as_bytes());
             return Err(self.failed(Class::Eval, msg));
         }
-        draft.has_options = true;
+        draft.options.extend_from_slice(&draft.env[start..]);
         end_entry(sym::JSON, start, draft);
         Ok(())
     }
 
     fn read_structured(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
+        let start = draft.json.len();
         draft.json.push(if draft.json.is_empty() { b'{' } else { b',' });
         write_string(self.syms.text(key), &mut draft.json);
         draft.json.push(b':');
         self.json(cell, true, &mut draft.json, &mut draft.context)?;
-        draft.has_options = true;
+        if is_option(self.syms.text(key)) {
+            draft.options.push(if draft.options.is_empty() { b'{' } else { b',' });
+            draft.options.extend_from_slice(&draft.json[start + 1..]);
+        }
         match key {
             sym::BUILDER => {
                 let builder = self.need_string(cell)?;
@@ -395,8 +418,9 @@ impl Vm {
         let inputs = self.inputs_of(draft.context)?;
         self.check_draft(draft)?;
         let outputs = self.outputs_of(draft)?;
-        if draft.has_options {
-            self.check_options(draft)?;
+        // Nix does not read the options of the other kinds.
+        if matches!(outputs, Outputs::Deferred) {
+            self.check_options(draft, &inputs)?;
         }
         let made = self.write_derivation(draft, &inputs, outputs)?;
         self.drvs.count += 1;
@@ -447,11 +471,6 @@ impl Vm {
     #[cold]
     pub(crate) fn fail_name(&mut self, NameError(why): NameError) -> Failed {
         self.failed(Class::Eval, why)
-    }
-
-    /// The rules for the attributes that change how the builder runs.
-    fn check_options(&mut self, _draft: &Draft) -> Result<(), Failed> {
-        Ok(())
     }
 
     /// The set that `derivationStrict` returns.

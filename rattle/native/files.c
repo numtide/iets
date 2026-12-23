@@ -24,7 +24,7 @@ static int open_file(int dir, const char *path, size_t length, struct stat *abou
   return -error;
 }
 
-/* A regular file has `expected` bytes. For others, as in /proc, that is SIZE_MAX, and only a read of 0 bytes ends them. */
+/* A regular file has `expected` bytes. For others that is SIZE_MAX, and only a read of 0 bytes ends them. */
 static int64_t read_all(int file, uint8_t *to, size_t room, size_t expected) {
   size_t have = 0;
   while (have < expected && have < room) {
@@ -37,12 +37,12 @@ static int64_t read_all(int file, uint8_t *to, size_t room, size_t expected) {
   return have < expected ? room + 1 : have;
 }
 
-/* Returns the size. If that is over `room`, the caller asks again with more room, or maps the file. */
+/* Nix takes the size from the status, so a file in /proc is empty. Returns the size. If that is over `room`, the caller asks again with more room, or maps the file. */
 int64_t native_read_file(int dir, const char *path, size_t length, uint8_t *to, size_t room) {
   struct stat about;
   int file = open_file(dir, path, length, &about);
   if (file < 0) return file;
-  size_t size = S_ISREG(about.st_mode) && about.st_size ? (size_t)about.st_size : SIZE_MAX;
+  size_t size = S_ISREG(about.st_mode) ? (size_t)about.st_size : SIZE_MAX;
   int64_t result = size != SIZE_MAX && size > room ? (int64_t)size : read_all(file, to, room, size);
   close(file);
   return result;

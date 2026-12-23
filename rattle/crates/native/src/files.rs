@@ -70,8 +70,17 @@ mod tests {
     fn reads_what_std_reads() {
         let mut reader = FileReader::new();
         let own = std::env::current_exe().unwrap();
-        for path in [own.to_str().unwrap(), "/proc/self/cmdline", "/dev/null", "/proc/filesystems"] {
+        for path in [own.to_str().unwrap(), "/dev/null"] {
             assert!(reader.read(HERE, path.as_bytes()).unwrap() == std::fs::read(path).unwrap(), "{path}");
+        }
+    }
+
+    /// The status of such a file has no size, and Nix reads as many bytes as the status says.
+    #[test]
+    fn files_without_a_size_are_empty() {
+        let mut reader = FileReader::new();
+        for path in ["/proc/self/cmdline", "/proc/filesystems"] {
+            assert_eq!(reader.read(HERE, path.as_bytes()).unwrap(), b"", "{path}");
         }
     }
 

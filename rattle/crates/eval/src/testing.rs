@@ -41,8 +41,8 @@ pub fn eval_with(options: Options, expression: &str) -> String {
     let (_lock, mut vm) = vm_with(options);
     let mut out = Vec::new();
     let value = vm.eval_text(expression.as_bytes(), b"/");
-    let printed = vm.deep(value).and_then(|()| {
-        let value = vm.force(value);
+    let printed = vm.forced(value).and_then(|value| {
+        vm.deep(value)?;
         vm.print(value, &mut out)
     });
     if printed.is_err() {

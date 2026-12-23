@@ -6,6 +6,7 @@
 
 use crate::builtins::BUILTINS;
 use crate::pos::Pos;
+use crate::print::write_path;
 use crate::vm::Vm;
 use crate::word::{BodyId, ERR, NONE, OriginId, Sym, Word};
 
@@ -24,6 +25,8 @@ pub enum Class {
     Io,
     /// Nix takes it for a wrong command line, and says how to get help.
     Usage,
+    /// Nix does not know this exception of a library, so it adds no traces.
+    Foreign,
     /// A part of this evaluator that does not exist yet.
     Unsupported,
 }
@@ -51,6 +54,12 @@ impl Msg {
 
     pub fn bytes(mut self, bytes: &[u8]) -> Msg {
         self.0.extend_from_slice(bytes);
+        self
+    }
+
+    /// A path as the user wrote it.
+    pub fn path(mut self, path: &[u8]) -> Msg {
+        write_path(path, &mut self.0);
         self
     }
 
@@ -130,6 +139,8 @@ pub enum Step {
     Name(u32),
     /// The operation at this address failed.
     At(u32),
+    /// The operator at this address did not start, because there are too many calls.
+    Call(u32),
     /// The operation that ends at this address waited for what failed.
     Before(u32),
     /// The last argument of this builtin failed, before its function ran.
@@ -305,6 +316,9 @@ impl Errors {
 
     /// The steps of the current error. The first one is the nearest to the error.
     pub fn steps(&self) -> Vec<Step> {
+        if self.current.class == Class::Foreign {
+            return Vec::new();
+        }
         let mut steps = Vec::new();
         let mut next = self.last;
         while next != NONE {
@@ -385,7 +399,7 @@ impl Vm {
 
     pub(crate) fn missing_attribute(&mut self, name: Sym) -> Failed {
         let msg = Msg::new("attribute '").bytes(&self.quoted_name(name)).text("' missing");
-        self.failed(Class::Eval, msg)
+        self.failed(Class::Type, msg)
     }
 
     /// The error of a selection. It names what is there and has nearly the same name.
@@ -393,6 +407,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn fail_missing_in(&mut self, set: Word, name: Sym) -> Word {
         let Failed = self.missing_attribute(name);
+        self.error.current.class = Class::Eval;
         let shape = self.shape_of(set);
         let names = self.shapes.names(shape).iter().map(|&other| self.syms.text(other));
         self.error.current.similar = similar_names(self.syms.text(name), names);

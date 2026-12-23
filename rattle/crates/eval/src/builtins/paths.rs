@@ -77,7 +77,8 @@ impl Vm {
     fn drv_at(&mut self, path: &[u8]) -> Option<Sym> {
         let is_drv = path.ends_with(b".drv") && spath::is_store_path(&self.options.store_dir, path);
         let drv = is_drv.then(|| self.syms.intern(path))?;
-        (self.is_made(drv) || !self.is_added(drv) && sys::lstat(path).is_ok()).then_some(drv)
+        let is_made = !self.options.read_only && self.is_made(drv);
+        (is_made || !self.is_added(drv) && sys::lstat(path).is_ok()).then_some(drv)
     }
 
     fn import_drv(&mut self, drv: Sym) -> Answer {
@@ -130,7 +131,7 @@ fn read_file(vm: &mut Vm, a: Args) -> Answer {
     let text = vm.file_text(&path)?;
     if text.contains(&0) {
         let path = vm.resolved(&path, true)?;
-        let msg = Msg::new("the contents of the file '").bytes(&path).text("' cannot be represented as a Nix string");
+        let msg = Msg::new("the contents of the file '").path(&path).text("' cannot be represented as a Nix string");
         return Err(vm.failed(Class::Eval, msg));
     }
     let context = vm.context_of_text(&path, &text)?;
@@ -153,7 +154,10 @@ fn read_dir(vm: &mut Vm, a: Args) -> Answer {
         let kind = vm.word_of_kind(kind);
         entries.push((vm.syms.intern(&name), kind));
     }
-    Ok(vm.set_of(&mut entries, 0))
+    let set = vm.set_of(&mut entries, 0);
+    let shape = vm.shape_of(set);
+    vm.ranks.note_folder(shape);
+    Ok(set)
 }
 
 fn base_name_of(vm: &mut Vm, a: Args) -> Answer {
@@ -262,7 +266,7 @@ impl Vm {
         match self.added_path(path, args) {
             Ok(added) => Ok(self.string_of_path(added)),
             Err(Failed) => {
-                self.trace(Msg::new("while adding path '").bytes(path).text("'"), None);
+                self.trace(Msg::new("while adding path '").path(path).text("'"), None);
                 Err(Failed)
             }
         }
@@ -292,7 +296,7 @@ impl Vm {
         let adding = Adding { name: &args.name, method: args.method, filter: args.filter, references };
         let added = self.add_tree(&resolved, adding)?;
         if expected.is_some_and(|expected| expected != added) {
-            let msg = Msg::new("store path mismatch in (possibly filtered) path added from '").bytes(path).text("'");
+            let msg = Msg::new("store path mismatch in (possibly filtered) path added from '").path(path).text("'");
             return Err(self.failed(Class::Eval, msg));
         }
         Ok(added)
@@ -319,7 +323,7 @@ fn to_file(vm: &mut Vm, a: Args) -> Answer {
     let text =
         vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.toFile")?;
     let references = vm.heap.context(text);
-    if let Some(&elem) = vm.ctxs.elems(references).iter().find(|elem| elem.tag != tag::PATH) {
+    if let Some(&elem) = vm.sorted_context(references).iter().find(|elem| elem.tag != tag::PATH) {
         let msg = Msg::new("files created by builtins.toFile may not reference derivations, but ").bytes(&name);
         let msg = msg.text(" references ").bytes(&encoded_elem(vm, elem));
         return Err(vm.failed(Class::Eval, msg));
@@ -347,6 +351,9 @@ fn store_path(vm: &mut Vm, a: Args) -> Answer {
     let dir = vm.options.store_dir.clone();
     if !spath::is_store_path(&dir, &path) {
         path = vm.resolved(&path, true)?;
+    }
+    if path.strip_prefix(&dir[..]).is_none_or(|rest| !rest.starts_with(b"/")) {
+        return Err(vm.failed(Class::Eval, Msg::new("path '").path(&path).text("' is not in the Nix store")));
     }
     let object = spath::object_of(&dir, &path).map_err(|error| vm.fail_name(error))?;
     let item = vm.syms.intern(object);

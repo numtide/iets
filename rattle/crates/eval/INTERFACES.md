@@ -10,7 +10,7 @@ disagree, Nix is right.
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
-| D | `run` `slow` `ops` `error` `assert` `details` `report` |
+| D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `daemon` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
@@ -56,6 +56,15 @@ The code that the generator makes must depend only on the text and the scope, or
 
 Do not pass a pointer to `pc`, `sp`, `cs` or `acc` to a function: they must stay in
 registers. A copy of them through memory makes the processor wait at each call.
+
+## The order of a set
+
+Symbols here have not the order of Nix. If the order of the names has an influence on a result (an error, a trace, which
+value is forced first), go through `vm.slot_order(shape)`. If Nix makes a symbol from a text while it evaluates, take it
+with `vm.name_of(text)` or `vm.need_name(cell)`, not with `syms.intern`. See `rank.rs`.
+
+`let a = b; b = …; in` can have one cell or two in Nix, and this order decides it. If the identity of a cell has an
+influence on a result, compare `vm.shared_cell(cell)`. See `alias.rs`.
 
 ## Positions
 
@@ -116,12 +125,13 @@ dynamic names.
   "from call site" has no position.
 - `need_*` and `coerce_for` take the reason of Nix. Nix adds the reason of a string to each failure, but the reason of a
   list, a set or a coercion only to a wrong type.
-- `nested` counts a native level as a call, as `callDepth` of Nix does. A native function that calls itself must use it.
+- `nested` counts a native level as a call. Use it exactly where Nix has `addCallDepth`, but not for the call of a builtin,
+  which is counted already. A native function that calls itself and has no `addCallDepth` in Nix uses `recursive`.
 
 ## What is not done
 
 These give the error "not supported yet", with exit status 1:
 
 - downloads, also of flakes and of `fetchTarball` without a known hash; `fetchMercurial`, `fetchClosure`, `outputOf`
-- submodules, LFS and signatures of Git repositories
+- submodules, LFS and signatures of Git repositories; Git URLs of the form `host:path`
 - `restrict-eval`, and `nix-instantiate` without `--eval`, `--parse` or `--find-file`

@@ -7,7 +7,7 @@
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
 use crate::sys::{CODE_BYTES, CODE_START, exit_full};
-use crate::table::Table;
+use crate::table::{NumberMap, Table};
 use crate::word::*;
 
 /// What the upper 24 bits of an operation word are.
@@ -27,6 +27,8 @@ pub enum Arg {
     Part,
     /// The origin of a dynamic name.
     Origin,
+    /// How many words both operands have. They end at the operation.
+    Length,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,6 +40,8 @@ pub enum Operand {
     Desc,
     Slot,
     Depth,
+    /// As `Arg::Length`.
+    Length,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +54,13 @@ pub struct Operation {
     /// How many words it takes from the operand stack, and how many it adds. `CATS` and `CATP` take `a` words more.
     pub takes: u8,
     pub adds: u8,
+}
+
+impl Operation {
+    /// How many words the operation `word` takes from the operand stack.
+    pub(crate) fn takes_of(&self, word: u32) -> u32 {
+        self.takes as u32 + if matches!(word & 0xFF, op::CATS | op::CATP) { word >> 8 } else { 0 }
+    }
 }
 
 macro_rules! operations {
@@ -83,6 +94,9 @@ operations! {
     K(None, Word) 0 0,
     /// `acc = force(slot)` of this frame.
     LOC(Slot) 0 0,
+    /// As `LOC`, for a name that has only another name of the same `let`, `rec` or set pattern as its value. The first name is
+    /// that of the thunk that runs, the second one that of the slot. See `alias.rs`.
+    ALIAS(Slot, Name, Name) 0 0,
     /// The same, some frames up.
     LOCD(Local) 0 0,
     /// The same for a slot or a depth that does not fit in `LOCD`.
@@ -122,8 +136,8 @@ operations! {
     JEQ(Jump) 1 0,
     JNE(Jump) 1 0,
     /// Jumps if `top < acc`.
-    JLT(Jump) 1 0,
-    JNLT(Jump) 1 0,
+    JLT(Jump, Length) 1 0,
+    JNLT(Jump, Length) 1 0,
     PUSH(None) 0 1,
     PUSHK(None, Word) 0 1,
     /// Coerces `acc` to a part of a string, path or sum, then pushes it. See `part`.
@@ -156,9 +170,9 @@ operations! {
     CATP(Count) 0 0,
     /// `top + acc`. `top` comes from `PUSHS` with `part::FIRST`, or it is a constant.
     ADD(None) 1 0,
-    SUB(None) 1 0,
-    MUL(None) 1 0,
-    DIV(None) 1 0,
+    SUB(Length) 1 0,
+    MUL(Length) 1 0,
+    DIV(Length) 1 0,
     /// Fails with "assertion … failed".
     FAIL(Assert) 0 0,
     /// Makes the code of a late body, then continues there.
@@ -166,6 +180,13 @@ operations! {
     /// `acc` is `__overrides` of a `rec`, forced. Writes its values to the slots of the literal, whose descriptors are all
     /// `LOCAL`. `acc` = the set of the literal `// __overrides`.
     OVERRIDE(Literal) 0 0,
+}
+
+/// The words of an operation, from its first one.
+#[inline]
+pub(crate) fn length_of(word: u32) -> u32 {
+    let operation = OPERATIONS[(word & 0xFF) as usize];
+    1 + operation.operands.len() as u32 + if operation.list { word >> 8 } else { 0 }
 }
 
 /// The bits in `PUSHS`.
@@ -299,6 +320,8 @@ pub struct Unit {
     pub scope: u32,
     /// Whether the parser could leave long values out.
     pub leaves_out: bool,
+    /// Whether a dynamic name in a selection can call a function.
+    pub calls_for_names: bool,
 }
 
 /// The number of entries in each table.
@@ -353,6 +376,8 @@ pub struct Code {
     pub asserts: Vec<Assert>,
     /// By body number, only for functions with a name.
     pub names: Vec<(BodyId, Sym)>,
+    /// The last name of each function that is the value of a dynamic name, by the body of its thunk.
+    pub(crate) later_names: NumberMap,
 }
 
 impl Code {
@@ -375,6 +400,7 @@ impl Code {
             units: Vec::new(),
             asserts: Vec::new(),
             names: Vec::new(),
+            later_names: NumberMap::new(1 << 8),
         };
         code.push_words(&[operation(op::RET, 0)]);
         code.scopes.push(Scope { parent: 0, level: 0, first: 0, end: 0 });
@@ -466,12 +492,6 @@ impl Code {
         let start = self.units[unit as usize].pc;
         let found = self.bodies_of(unit).filter(|&body| (start..=pc).contains(&self.body(body).pc));
         found.max_by_key(|&body| self.body(body).pc)
-    }
-
-    /// The name of a function, as errors show it. `x: { a }: b` has two functions with one name.
-    pub fn name_of(&self, b: BodyId) -> Option<Sym> {
-        let at = self.names.binary_search_by_key(&b, |entry| entry.0).ok()?;
-        Some(self.names[at].1)
     }
 
     pub fn ends(&self) -> Ends {

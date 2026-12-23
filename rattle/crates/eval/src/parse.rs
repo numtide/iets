@@ -395,6 +395,17 @@ pub fn parse_at(
     run(Lexer::new(t, start as usize), y, dir, true, false, out, |token| token.at == end)
 }
 
+/// As `parse_at`, but the parts of a string stay apart, as in the messages of Nix.
+pub fn parse_at_to_show(
+    t: &[u8],
+    (start, end): (u32, u32),
+    y: &mut Syms,
+    dir: &[u8],
+    out: &mut Tree,
+) -> std::result::Result<(), SyntaxError> {
+    run(Lexer::new(t, start as usize), y, dir, true, true, out, |token| token.at == end)
+}
+
 fn run(
     lexer: Lexer,
     syms: &mut Syms,

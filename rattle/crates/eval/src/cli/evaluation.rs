@@ -104,7 +104,7 @@ impl<'c> Evaluation<'c> {
                     Err(error) => return Err(self.cannot_open(path, error)),
                 },
             };
-            entries.push((self.vm.syms.intern(name), cell));
+            entries.push((self.vm.name_of(name), cell));
         }
         Ok(self.vm.set_of(&mut entries, 0))
     }
@@ -223,7 +223,12 @@ impl<'c> Evaluation<'c> {
                 out.push(b'\n');
             }
             Format::Json => {
-                self.vm.print_json(value, strict, out, &mut context)?;
+                // `nix eval` prints a path as it is. `nix-instantiate` copies it to the store.
+                if !self.command.is_eval {
+                    self.vm.print_json(value, strict, out, &mut context)?;
+                } else if let Some(problem) = self.vm.json_or_problem(value, false, out, &mut context)? {
+                    return Err(self.vm.failed(Class::Foreign, problem));
+                }
                 out.push(b'\n');
             }
             Format::Raw => {

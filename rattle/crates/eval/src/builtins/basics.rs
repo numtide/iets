@@ -45,14 +45,14 @@ fn break_(vm: &mut Vm, a: Args) -> Answer {
 
 fn abort(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the error message passed to builtins.abort";
-    let text = vm.text_for(vm.arg(a, 0), Coerce::PLAIN, why)?;
+    let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
     let msg = Msg::new("evaluation aborted with the following error message: '").bytes(vm.text_of(text)).text("'");
     Err(vm.failed(Class::Abort, msg))
 }
 
 fn throw(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the error message passed to builtin.throw";
-    let text = vm.text_for(vm.arg(a, 0), Coerce::PLAIN, why)?;
+    let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
     Err(vm.failed(Class::Throw, vm.text_of(text).to_vec()))
 }
 
@@ -62,13 +62,14 @@ fn seq(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn deep_seq(vm: &mut Vm, a: Args) -> Answer {
-    vm.nested(|vm| vm.deep(vm.arg(a, 0)))?;
+    vm.deep(vm.arg(a, 0))?;
     Ok(vm.arg(a, 1))
 }
 
 fn trace(vm: &mut Vm, a: Args) -> Answer {
-    let value = vm.forced(vm.arg(a, 0))?;
-    let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(value) };
+    let cell = vm.arg(a, 0);
+    let value = vm.forced(cell)?;
+    let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(cell) };
     messages::log(&[b"trace: ", &text[..]].concat());
     Ok(vm.arg(a, 1))
 }
@@ -124,7 +125,7 @@ fn function_args(vm: &mut Vm, a: Args) -> Answer {
 /// For `Last::Try`: `{ success = …; value = …; }`
 impl Vm {
     pub(crate) fn try_result(&mut self, success: bool, value: Word) -> Word {
-        let success_name = self.syms.intern(b"success");
+        let success_name = self.name_of(b"success");
         let mut names = [(sym::VALUE, value), (success_name, bool_word(success))];
         self.set_of(&mut names, 0)
     }

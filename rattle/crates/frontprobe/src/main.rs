@@ -2,6 +2,7 @@
 
 mod fuzz;
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::time::Instant;
 
@@ -10,6 +11,7 @@ use nixeval::lex::{Dialect, Lexer, Tok};
 use nixeval::parse::{SyntaxError, Tree, parse, parse_to_show};
 use nixeval::pos::line_col;
 use nixeval::quick::Quick;
+use nixeval::rank::name_at;
 use nixeval::show::show;
 use nixeval::sym::Syms;
 use nixeval::word::{NONE, Sym};
@@ -69,14 +71,15 @@ impl Probe {
         std::io::stdout().write_all(&out).expect("standard output");
     }
 
-    fn read_exactly(&self, text: &[u8]) -> Reading {
+    fn read_exactly(&self, text: &[u8]) -> (Reading, Syms) {
         let mut syms = exact::first_symbols();
         let base: Vec<Sym> = self.globals.iter().map(|name| syms.intern(name)).collect();
-        exact::read(text, self.dialect, &mut syms, &base)
+        let reading = exact::read(text, self.dialect, &mut syms, &base);
+        (reading, syms)
     }
 
     fn report(&mut self, text: &[u8], dir: &[u8], with_tree: bool, out: &mut Vec<u8>) {
-        let Reading { warnings, result, .. } = self.read_exactly(text);
+        let (Reading { warnings, result, .. }, _) = self.read_exactly(text);
         for warning in warnings {
             let (Warning::OldOr { start: at, .. } | Warning::Lint { at, .. }) = warning;
             let (line, column) = line_col(text, at);
@@ -120,13 +123,19 @@ impl Probe {
         self.quick.compare_skips = true;
         for path in files {
             let text = std::fs::read(path).expect("a file");
-            let Reading { warnings, result, skips_are_right } = self.read_exactly(&text);
+            let (Reading { warnings, result, skips_are_right, made }, syms) = self.read_exactly(&text);
             let is_fine = warnings.is_empty() && result.is_ok();
             let mut tree = Tree::new();
             let parsed = parse_to_show(&text, &mut Syms::new(), b"/", &mut tree);
             let wrong = self.quick.skips.wrong;
             match (self.quick.check(&text, self.dialect, &[]), is_fine) {
-                (true, true) => {}
+                (true, true) => {
+                    let mut seen = HashSet::new();
+                    let made = made.into_iter().filter(|&name| seen.insert(name)).map(|name| syms.text(name).to_vec());
+                    if !made.eq(self.quick.made.iter().map(|found| name_at(&text, found.at).into_owned())) {
+                        println!("{path}: quick.rs and exact.rs do not make the names in the same order");
+                    }
+                }
                 (true, false) => println!("{path}: quick.rs accepts it, exact.rs does not"),
                 (false, true) => {
                     println!("{path}: too hard for quick.rs");

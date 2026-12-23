@@ -6,11 +6,10 @@ use std::io::Result as IoResult;
 use crate::added::{Added, Adding, Located};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
-use crate::internal;
+use crate::internal::{self, plain_path};
 use crate::ops::Coerce;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
-use crate::print::write_path;
 use crate::spath::Method;
 use crate::sym;
 use crate::sys::{self, FileKind, Texts};
@@ -33,6 +32,9 @@ pub struct File {
 /// The limit of Nix for a chain of links.
 const MAX_LINKS: usize = 1024;
 
+/// `fail_io` puts the path in double quotes after this text, as Nix does.
+pub(crate) const STATUS: &str = "getting status of";
+
 /// The fields of `Vm` for this module.
 pub struct Files {
     texts: Texts,
@@ -48,6 +50,11 @@ pub struct Files {
 }
 
 impl Files {
+    /// Nix has no line for a definition in `derivation-internal.nix`.
+    pub(crate) fn is_derivation_file(&self, f: FileId) -> bool {
+        self.file(f).shown == internal::find(internal::DERIVATION).expect("a file").shown
+    }
+
     pub fn new() -> IoResult<Files> {
         Ok(Files {
             texts: Texts::new()?,
@@ -220,24 +227,26 @@ impl Vm {
         let text = match self.access(path, true)? {
             Located::Disk(real) => match self.files.texts.read(&real) {
                 Ok(text) => text,
-                Err(error) => return Err(self.fail_read("reading file", path, error)),
+                Err(error) => return Err(self.fail_read("opening", path, error)),
             },
             Located::Text(text) => text,
-            Located::Names(_) | Located::Nothing => return Err(self.fail_no_path(path)),
+            Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
         };
         Ok(self.files.add(path, parent(path), text))
     }
 
     #[cold]
     pub(crate) fn fail_no_path(&mut self, path: &[u8]) -> Failed {
-        let mut shown = Vec::new();
-        write_path(path, &mut shown);
-        self.failed(Class::Io, Msg::new("path '").bytes(&shown).text("' does not exist"))
+        self.failed(Class::Io, Msg::new("path '").path(path).text("' does not exist"))
     }
 
     #[cold]
     pub(crate) fn fail_io(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
-        self.failed(Class::Io, Msg::new(doing).text(" '").bytes(path).text(&format!("': {error}")))
+        let text = error.to_string();
+        let reason = text.split(" (os error").next().unwrap_or_default();
+        let quote = if doing == STATUS { "\"" } else { "'" };
+        let msg = Msg::new(doing).text(" ").text(quote).bytes(path).text(quote).text(": ").text(reason);
+        self.failed(Class::Io, msg)
     }
 
     /// The path of `<name>`. `search` is a value that is a list of sets with `prefix` and `path`.
@@ -349,7 +358,7 @@ fn absolute(path: &[u8]) -> Vec<u8> {
 
 /// The name of a store path for a copy of a file.
 pub fn store_name(path: &[u8]) -> &[u8] {
-    if path == b"/" { b"source" } else { base_name(path) }
+    if plain_path(path) == b"/" { b"source" } else { base_name(path) }
 }
 
 /// `isPseudoUrl` of Nix

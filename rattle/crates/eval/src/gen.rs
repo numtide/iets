@@ -6,6 +6,8 @@
 //! The same text and the same scope must give the same code, because `recompile` depends on it.
 
 use crate::code::*;
+use crate::depth::MAX_OPERATORS;
+use crate::dynamic_function::NAMED_LATER;
 use crate::error::Msg;
 use crate::heap::{Heap, header};
 use crate::lex::{Lexer, class, is_class};
@@ -60,7 +62,7 @@ pub struct GenState {
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
     /// The positions of the unit that somebody asked for last.
-    pub(crate) source: Option<UnitSource>,
+    pub(crate) known_units: Vec<UnitSource>,
 }
 
 impl GenState {
@@ -75,7 +77,7 @@ impl GenState {
             withs: Vec::new(),
             sources: Vec::new(),
             first: code.ends(),
-            source: None,
+            known_units: Vec::new(),
         }
     }
 
@@ -156,6 +158,8 @@ struct Gen<'v> {
     at: u32,
     /// `None` when it makes new code.
     trail: Option<Box<Trail>>,
+    /// How many operators are around the next operation of this body, of those that `depth.rs` counts.
+    operators: u32,
     error: Option<SyntaxError>,
 }
 
@@ -183,7 +187,8 @@ impl Vm {
         leaves_out: bool,
     ) -> std::result::Result<u32, SyntaxError> {
         let first = self.code.ends();
-        let unit = Unit { pc: first.pc, body: first.body, lit: first.lit, file, late, scope, leaves_out };
+        let Ends { pc, body, lit, .. } = first;
+        let unit = Unit { pc, body, lit, file, late, scope, leaves_out, calls_for_names: false };
         self.code.units.push(unit);
         let made = self.generate(&unit, None)?.0;
         if cfg!(debug_assertions) {
@@ -288,6 +293,7 @@ impl Vm {
             has_frame: false,
             at: NONE,
             trail,
+            operators: 0,
             error: None,
         };
         let made = make(&mut r#gen);
@@ -485,8 +491,10 @@ impl Gen<'_> {
     fn thunk(&mut self, n: NodeId, name: Sym) -> Result<BodyId> {
         let start = self.words.len();
         let had_frame = std::mem::replace(&mut self.has_frame, false);
+        let operators = std::mem::take(&mut self.operators);
         self.named_expr(n, name, true)?;
         self.has_frame = had_frame;
+        self.operators = operators;
         Ok(self.finish(start))
     }
 
@@ -610,6 +618,7 @@ impl Gen<'_> {
         }
         let known = match node.kind {
             NodeKind::Set => None,
+            NodeKind::Text | NodeKind::LongText if node.b == JOINED => None,
             NodeKind::Var => self.ready_name(node.a),
             _ => self.constant(node).map(|word| self.const_desc(word)),
         };
@@ -617,6 +626,27 @@ impl Gen<'_> {
             return Ok(descriptor);
         }
         Ok(desc::make(desc::THUNK, self.thunk(n, name)?))
+    }
+
+    /// As `named_desc`, for a name of a `let`, a `rec` or a set pattern whose slots are not filled yet.
+    fn new_name_desc(&mut self, n: NodeId, name: Sym, function_name: Sym) -> Result<u32> {
+        let node = self.tree.node(n);
+        let other = match node.kind {
+            NodeKind::Var => Some(node.a),
+            NodeKind::Late => self.only_name(node),
+            _ => None,
+        };
+        if let Some(other) = other
+            && let Meaning::Local { at, ready: false } = self.meaning(other)
+        {
+            let start = self.words.len();
+            self.at = node.at;
+            self.emit(op::ALIAS, at.slot);
+            self.words.extend_from_slice(&[name, other]);
+            self.emit(op::RET, 0);
+            return Ok(desc::make(desc::THUNK, self.finish(start)));
+        }
+        self.named_desc(n, function_name)
     }
 
     /// The value of a name that needs no thunk.
@@ -665,6 +695,7 @@ impl Gen<'_> {
     fn function(&mut self, node: Node, name: Sym) -> Result<BodyId> {
         let start = self.words.len();
         let had_frame = std::mem::replace(&mut self.has_frame, true);
+        let operators = std::mem::take(&mut self.operators);
         let mark = self.open_mark();
         self.level += 1;
         self.frames.push(Frame { slots: 0 });
@@ -678,6 +709,7 @@ impl Gen<'_> {
         body.in_heap = (slots > MAX_STACK_FRAME || self.captures_frame(start)) as u16;
         self.level -= 1;
         self.has_frame = had_frame;
+        self.operators = operators;
         self.close_scope(mark);
         let number = self.finish_function(start, body);
         if let Some(trail) = &mut self.trail {
@@ -729,7 +761,13 @@ impl Gen<'_> {
         self.open_scope(mark);
         let mut defaults = Vec::with_capacity(formals.len());
         for formal in formals {
-            defaults.push(if formal.default == NONE { NONE } else { self.desc(formal.default)? });
+            defaults.push(if formal.default == NONE {
+                NONE
+            } else {
+                self.new_name_desc(formal.default, formal.name, NONE)?
+            });
+        }
+        for formal in formals {
             self.set_ready(formal.name);
         }
         let names = formals.iter().map(|formal| formal.name).collect();
@@ -938,7 +976,7 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// Gives each name of a `rec` or a `let` a slot, and fills the slots in the order of the symbols, as Nix does.
+    /// Gives each name of a `rec` or a `let` a slot, and fills the slots.
     ///
     /// `__overrides` can change a slot, so with it, no other slot may have a copy of a value.
     fn recursive_names(&mut self, set: u32, is_set: bool, all_thunks: bool) -> Result<Vec<(Sym, u32)>> {
@@ -968,13 +1006,15 @@ impl Gen<'_> {
                 BindingKind::Inherited => outer,
                 BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
                 BindingKind::Plain if all_thunks => self.thunk_desc(binding.value, binding.name)?,
-                BindingKind::Plain => self.named_desc(binding.value, binding.name)?,
+                BindingKind::Plain => self.new_name_desc(binding.value, binding.name, binding.name)?,
             };
             if is_set {
                 self.note_binding(descriptor, binding.name, binding.at);
             }
             descs.push(descriptor);
-            self.set_ready(binding.name);
+        }
+        for &(name, _) in &slots {
+            self.set_ready(name);
         }
         self.emit(op::SETS, descs.len() as u32);
         self.operand(slots[0].1);
@@ -996,6 +1036,30 @@ impl Gen<'_> {
         Ok(desc::make(desc::THUNK, body))
     }
 
+    /// A late value has no node, so this looks at its first words. `{ a` can start a set pattern.
+    fn may_be_function(&self, node: Node) -> bool {
+        if node.kind != NodeKind::Late {
+            return node.kind == NodeKind::Lambda;
+        }
+        let mut lexer = Lexer::new(self.text, node.a as usize);
+        lexer.skip_space();
+        let is_open = lexer.byte(lexer.next) == b'{';
+        lexer.next += is_open as usize;
+        lexer.skip_space();
+        let start = lexer.next;
+        lexer.next = lexer.run(start, class::ID);
+        let has_name = lexer.next > start;
+        lexer.skip_space();
+        match lexer.byte(lexer.next) {
+            b'(' => !is_open && !has_name,
+            b':' | b'@' => !is_open && has_name,
+            b',' | b'?' => is_open && has_name,
+            b'}' => is_open,
+            b'.' => is_open && !has_name,
+            _ => false,
+        }
+    }
+
     /// Adds the dynamic names to the set in `acc`, in the order of the source.
     fn dynamic_names(&mut self, set: u32) -> Result<()> {
         if self.tree.sets[set as usize].dynamic == 0 {
@@ -1005,10 +1069,11 @@ impl Gen<'_> {
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC != 0) {
             self.emit(op::PUSH, 0);
             self.expr(binding.name & !DYNAMIC, false)?;
-            let value = self.desc(binding.value)?;
+            let value = self.named_desc(binding.value, NAMED_LATER)?;
             self.at = binding.at;
             let at = Pos { file: self.file, byte: binding.at };
-            let origin = if self.trail.is_none() { self.origins.dynamic(at) } else { 0 };
+            let may_be_function = self.may_be_function(tree.node(binding.value));
+            let origin = if self.trail.is_none() { self.origins.dynamic(at, may_be_function) } else { 0 };
             self.emit(op::ADYN, origin);
             self.operand(value);
         }
@@ -1346,35 +1411,53 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Code for the operands of an operator that Nix counts as a call. The result is their length.
+    fn operands(&mut self, make: impl FnOnce(&mut Self) -> Result<()>) -> Result<u32> {
+        let first = self.words.len();
+        self.operators += 1;
+        make(self)?;
+        self.operators -= 1;
+        Ok((self.words.len() - first) as u32)
+    }
+
+    /// Whether an operator must be a call: it is another function, or there are too many operators around it.
+    fn is_call(&self, operator: Sym) -> bool {
+        self.operators == MAX_OPERATORS || self.is_changed(operator)
+    }
+
     fn arithmetic(&mut self, node: Node) -> Result<()> {
         let (name, op, text) = match node.kind {
             NodeKind::Sub => (sym::SUB, op::SUB, "while calling the 'sub' builtin"),
             NodeKind::Mul => (sym::MUL, op::MUL, "while calling the 'mul' builtin"),
             _ => (sym::DIV, op::DIV, "while calling the 'div' builtin"),
         };
-        if self.is_changed(name) {
+        if self.is_call(name) {
             return self.call_operator(name, node.at, |this| Ok(vec![this.desc(node.a)?, this.desc(node.b)?]));
         }
         let first = self.words.len();
-        self.push_argument(node.a)?;
-        self.argument(node.b)?;
+        let length = self.operands(|this| {
+            this.push_argument(node.a)?;
+            this.argument(node.b)
+        })?;
         self.at = node.at;
-        self.emit(op, 0);
+        self.emit(op, length);
         self.within(first, text, node.at);
         Ok(())
     }
 
     fn negate(&mut self, node: Node) -> Result<()> {
         let zero = small_int_word(0).expect("a small integer");
-        if self.is_changed(sym::SUB) {
+        if self.is_call(sym::SUB) {
             return self.call_operator(sym::SUB, node.at, |this| Ok(vec![this.const_desc(zero), this.desc(node.a)?]));
         }
         let first = self.words.len();
-        self.emit(op::PUSHK, 0);
-        self.operand(zero);
-        self.argument(node.a)?;
+        let length = self.operands(|this| {
+            this.emit(op::PUSHK, 0);
+            this.operand(zero);
+            this.argument(node.a)
+        })?;
         self.at = node.at;
-        self.emit(op::SUB, 0);
+        self.emit(op::SUB, length);
         self.within(first, "while calling the 'sub' builtin", node.at);
         Ok(())
     }
@@ -1492,13 +1575,26 @@ impl Gen<'_> {
         Ok(())
     }
 
+    fn has_call(&self, mut at: usize) -> bool {
+        while let Some(&word) = self.words.get(at) {
+            if word & 0xFF == op::CALL {
+                return true;
+            }
+            at += length_of(word) as usize;
+        }
+        false
+    }
+
     /// Pushes the set in `acc`, then `acc` = the name for the next operation.
     fn dynamic_part(&mut self, name: u32) -> Result<()> {
         self.emit(op::PUSH, 0);
+        let first = self.words.len();
         self.expr(name & !DYNAMIC, false)?;
         let at = self.position(name & !DYNAMIC);
         if let Some(trail) = &mut self.trail {
             trail.dynamic_name(self.words.len(), at);
+        } else if self.has_call(first) {
+            self.code.units.last_mut().expect("this unit").calls_for_names = true;
         }
         Ok(())
     }
@@ -1613,16 +1709,19 @@ impl Gen<'_> {
         when: bool,
         jumps: &mut Vec<usize>,
     ) -> Result<()> {
-        if self.is_changed(sym::LESS_THAN) {
+        if self.is_call(sym::LESS_THAN) {
             self.call_operator(sym::LESS_THAN, at, |this| Ok(vec![this.desc(left)?, this.desc(right)?]))?;
             self.emit_jump(if when { op::JT } else { op::JF }, jumps);
             return Ok(());
         }
         let first = self.words.len();
-        self.push_argument(left)?;
-        self.argument(right)?;
+        let length = self.operands(|this| {
+            this.push_argument(left)?;
+            this.argument(right)
+        })?;
         self.at = at;
         self.emit_jump(if when { op::JLT } else { op::JNLT }, jumps);
+        self.operand(length);
         self.within(first, "while calling the 'lessThan' builtin", at);
         Ok(())
     }
@@ -1682,8 +1781,9 @@ mod tests {
     use crate::testing::{eval, vm};
 
     /// Together they need each operation of `code.rs`.
-    const CASES: [(&str, &str); 24] = [
+    const CASES: [(&str, &str); 25] = [
         ("let a = 1; f = x: a + x; in f 2", "3"),
+        ("let a = b; b = c; c = 1; in [ a b ]", "[ 1 1 ]"),
         ("let s = { a.b = 1; }; in (x: x.a.b) s", "1"),
         ("let s = { a = 1; }; in [ (s.b or 2) ((x: x.a or 3) s) ]", "[ 2 1 ]"),
         ("let s = { a.b = 1; }; f = m: n: [ s.a.${n} s.${m}.${n} (s.${m}.${n} or 2) ]; in f \"a\" \"b\"", "[ 1 1 1 ]"),

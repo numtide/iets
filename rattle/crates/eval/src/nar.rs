@@ -8,7 +8,9 @@ use std::path::Path;
 use native::files::{FileReader, HERE, read_into};
 use native::sha256::Sha256;
 
-use crate::error::{Class, Failed, Msg};
+use crate::added::is_missing;
+use crate::error::{Class, Failed};
+use crate::files::STATUS;
 use crate::hash::{Algo, Digest, Hasher};
 use crate::sys::FileKind;
 use crate::vm::Vm;
@@ -56,6 +58,22 @@ pub fn nar_hash_of_text(algo: Algo, text: &[u8]) -> Digest {
     for word in [MAGIC, b"(", b"type", b"regular", b"contents", text, b")"] {
         dump.text(word);
     }
+    dump.finish().digest
+}
+
+/// The hash of a folder that has only files. The names are in order.
+pub fn nar_hash_of_files(algo: Algo, names: &[&[u8]], texts: &[&[u8]]) -> Digest {
+    let mut keep = |_: &[u8], _| Ok(true);
+    let mut buffer = Vec::new();
+    let mut dump = Dump::new(algo, b"", &mut buffer, &mut keep);
+    let start: [&[u8]; 4] = [MAGIC, b"(", b"type", b"directory"];
+    start.iter().for_each(|word| dump.text(word));
+    for (name, text) in names.iter().zip(texts) {
+        let start: [&[u8]; 6] = [b"entry", b"(", b"name", name, b"node", b"("];
+        let file: [&[u8]; 6] = [b"type", b"regular", b"contents", text, b")", b")"];
+        start.iter().chain(&file).for_each(|word| dump.text(word));
+    }
+    dump.text(b")");
     dump.finish().digest
 }
 
@@ -143,7 +161,7 @@ impl<'k, 'f> Dump<'k, 'f> {
 
     fn node(&mut self, depth: usize) -> Result<(), NarError> {
         let path = Path::new(std::ffi::OsStr::from_bytes(&self.path));
-        let meta = std::fs::symlink_metadata(path).map_err(self.io("getting status of"))?;
+        let meta = std::fs::symlink_metadata(path).map_err(self.io(STATUS))?;
         self.newest = self.newest.max(meta.mtime());
         self.text(b"(");
         self.text(b"type");
@@ -180,14 +198,14 @@ impl<'k, 'f> Dump<'k, 'f> {
         self.need_room(8 + SMALL_FILE + 8);
         let start = self.used + 8;
         let size = read_into(HERE, &self.path, &mut self.buffer[start..start + SMALL_FILE]);
-        let size = size.map_err(self.io("reading file"))?;
+        let size = size.map_err(self.io("opening"))?;
         self.put(&(size as u64).to_le_bytes());
         if size <= SMALL_FILE {
             self.used += size;
         } else {
             self.flush();
             let mut reader = self.large.take().unwrap_or_else(FileReader::new);
-            let text = reader.read(HERE, &self.path).map_err(self.io("reading file"))?;
+            let text = reader.read(HERE, &self.path).map_err(self.io("opening"))?;
             if text.len() != size {
                 return Err(NarError::Msg(format!("file '{}' changed while it was read", self.shown_path())));
             }
@@ -203,7 +221,7 @@ impl<'k, 'f> Dump<'k, 'f> {
             let path = self.shown_path();
             return Err(NarError::Msg(format!("path '{path}' exceeds maximum NAR directory depth of {MAX_DEPTH}")));
         }
-        let mut entries = crate::sys::read_dir(&self.path).map_err(self.io("reading directory"))?;
+        let mut entries = crate::sys::read_dir(&self.path).map_err(self.io("opening directory"))?;
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let folder = self.path.len();
         for (name, kind) in entries {
@@ -238,10 +256,8 @@ impl Vm {
         match error {
             NarError::Failed => Failed,
             NarError::Msg(msg) => self.failed(Class::Io, msg),
-            NarError::Io(_, path, error) if error.kind() == std::io::ErrorKind::NotFound => self.fail_no_path(&path),
-            NarError::Io(doing, path, error) => {
-                self.failed(Class::Io, Msg::new(doing).text(" '").bytes(&path).text(&format!("': {error}")))
-            }
+            NarError::Io(_, path, error) if is_missing(&error) => self.fail_no_path(&path),
+            NarError::Io(doing, path, error) => self.fail_io(doing, &path, error),
         }
     }
 }

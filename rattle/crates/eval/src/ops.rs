@@ -16,6 +16,9 @@ use crate::word::*;
 #[derive(Default)]
 pub struct OpsState {}
 
+/// How deep a comparison looks for values that are there already. It is a limit for the work that is done twice.
+const KNOWN_LEVELS: u32 = 3;
+
 /// The options of `coerceToString` in N/eval.cc.
 #[derive(Clone, Copy, Debug)]
 pub struct Coerce {
@@ -60,6 +63,20 @@ pub struct Peeled {
 struct Line {
     text: &'static str,
     at: Place,
+    /// The cell of the value, or 0 for a copy.
+    cell: Word,
+}
+
+impl Line {
+    /// The line for what `peeled` found in `set`.
+    fn of(self, set: Word, found: Peeled) -> Line {
+        let cell = match found.called {
+            true => 0,
+            false if found.value == set => self.cell,
+            false => found.value,
+        };
+        Line { cell, ..self }
+    }
 }
 
 /// What Nix says about an operand that is not a number.
@@ -87,18 +104,39 @@ impl Vm {
         at: Place,
         f: impl FnOnce(&mut Vm) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
-        let is_near = self.machine.cs.wrapping_add(1) >= self.machine.limit;
-        if is_near && !self.may_nest() || self.machine.native_depth >= MAX_NATIVE_DEPTH {
-            return Err(self.too_deep(at));
+        self.start_call(at)?;
+        let result = f(self);
+        self.end_call();
+        result
+    }
+
+    /// As `nested`, for something that is a part of a call for Nix.
+    pub(crate) fn recursive<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
+        if self.machine.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.too_deep(Place::Unknown));
         }
-        self.machine.nested += 1;
-        self.machine.limit = self.machine.limit.wrapping_sub(1);
         self.machine.native_depth += 1;
         let result = f(self);
         self.machine.native_depth -= 1;
-        self.machine.limit = self.machine.limit.wrapping_add(1);
-        self.machine.nested -= 1;
         result
+    }
+
+    /// The start of a native call. After it, there must be an `end_call`.
+    #[inline(always)]
+    pub(crate) fn start_call(&mut self, at: Place) -> Result<(), Failed> {
+        let is_near = self.machine.cs >= self.machine.limit;
+        if is_near && !self.may_nest() || self.machine.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.too_deep(at));
+        }
+        self.machine.limit = self.machine.limit.wrapping_sub(1);
+        self.machine.native_depth += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn end_call(&mut self) {
+        self.machine.native_depth -= 1;
+        self.machine.limit = self.machine.limit.wrapping_add(1);
     }
 
     #[cold]
@@ -139,29 +177,39 @@ impl Vm {
 
     #[inline(never)]
     fn objects_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
-        if self.heap.is_string(a) {
-            return Ok(self.heap.is_string(b) && self.text_of(a) == self.text_of(b));
-        }
-        if let (Some(x), Some(y)) = (self.heap.as_int(a), self.heap.as_int(b)) {
-            return Ok(x == y);
-        }
-        if let (Some(x), Some(y)) = (self.heap.as_number(a), self.heap.as_number(b)) {
-            return Ok(x == y);
-        }
         if self.heap.is_list(a) && self.heap.is_list(b) {
             return self.lists_eq(a, b);
         }
         if self.is_set(a) && self.is_set(b) {
             return self.sets_eq(a, b);
         }
-        Ok(self.heap.as_path(a).is_some() && self.heap.as_path(a) == self.heap.as_path(b))
+        Ok(self.objects_eq_simply(a, b))
+    }
+
+    /// For values that are not both lists or both sets.
+    fn objects_eq_simply(&self, a: Word, b: Word) -> bool {
+        if self.heap.is_string(a) {
+            return self.heap.is_string(b) && self.text_of(a) == self.text_of(b);
+        }
+        if let (Some(x), Some(y)) = (self.heap.as_int(a), self.heap.as_int(b)) {
+            return x == y;
+        }
+        if let (Some(x), Some(y)) = (self.heap.as_number(a), self.heap.as_number(b)) {
+            return x == y;
+        }
+        self.heap.as_path(a).is_some() && self.heap.as_path(a) == self.heap.as_path(b)
     }
 
     /// `==` for two elements. Here the same cell is equal to itself, also with a function or a NaN in it.
     pub fn cell_eq(&mut self, x: Word, y: Word) -> Result<bool, Failed> {
-        let a = self.forced(x)?;
-        let b = self.forced(y)?;
-        if x == y { Ok(true) } else { self.value_eq(a, b) }
+        self.nested(|vm| {
+            let a = vm.forced(x)?;
+            let b = vm.forced(y)?;
+            if x == y || a == b && vm.heap.keeps_cell(a) && vm.is_one_cell(x, y) {
+                return Ok(true);
+            }
+            if is_obj(a) || is_obj(b) { vm.objects_eq(a, b) } else { Ok(a == b && !is_builtin(a)) }
+        })
     }
 
     fn lists_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
@@ -184,23 +232,114 @@ impl Vm {
         {
             return self.cell_eq(x, y);
         }
-        let shape = self.shape_of(a);
-        let same_names = shape == self.shape_of(b);
-        if !same_names && self.set_size(a) != self.set_size(b) {
+        let (left, right) = (self.shape_of(a), self.shape_of(b));
+        if left == right {
+            return self.slots_eq(a, b, left);
+        }
+        if self.set_size(a) != self.set_size(b) || self.is_known_to_differ(a, b, KNOWN_LEVELS) {
             return Ok(false);
         }
-        // Nix forces the values before the first name that is different.
-        for i in 0..self.set_size(a) {
-            let other = self.shape_of(b);
-            if !same_names && self.shapes.names(shape)[i as usize] != self.shapes.names(other)[i as usize] {
+        let (left_order, right_order) = (self.slot_order(left), self.slot_order(right));
+        for (&i, &j) in left_order.iter().zip(&*right_order) {
+            // Nix forces the values before the first name that is different.
+            if self.shapes.names(left)[i as usize] != self.shapes.names(right)[j as usize] {
                 return Ok(false);
             }
+            let (x, y) = (self.slot(a, i), self.slot(b, j));
+            if !self.cell_eq(x, y)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// For two sets with as many names, but not the same ones: whether no value can fail before Nix finds that.
+    fn is_known_to_differ(&mut self, a: Word, b: Word, levels: u32) -> bool {
+        let shape = self.shape_of(a);
+        (0..self.shapes.size(shape)).all(|i| {
+            let (name, x) = (self.shapes.names(shape)[i as usize], self.slot(a, i));
+            self.get(b, name).is_none_or(|y| self.known_eq(x, y, levels).is_some())
+        })
+    }
+
+    /// The comparison of two sets with the same names. The order counts only if more than one step can fail or can end it.
+    fn slots_eq(&mut self, a: Word, b: Word, shape: ShapeId) -> Result<bool, Failed> {
+        let (mut open, mut is_equal) = (Vec::new(), true);
+        for i in 0..self.shapes.size(shape) {
+            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            match self.known_eq(x, y, KNOWN_LEVELS) {
+                Some(is_same) => is_equal &= is_same,
+                None => open.push(i),
+            }
+        }
+        if open.is_empty() {
+            return Ok(is_equal);
+        }
+        if open.len() > 1 || !is_equal {
+            open = self.slot_order(shape).to_vec();
+        }
+        for i in open {
             let (x, y) = (self.slot(a, i), self.slot(b, i));
             if !self.cell_eq(x, y)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
+    fn known_eq(&mut self, x: Word, y: Word, levels: u32) -> Option<bool> {
+        let (a, b) = (self.heap.done(x)?, self.heap.done(y)?);
+        if x == y || a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y) {
+            return Some(true);
+        }
+        if !is_obj(a) && !is_obj(b) {
+            return Some(a == b && !is_builtin(a));
+        }
+        if self.heap.is_list(a) && self.heap.is_list(b) {
+            return self.known_lists_eq(a, b, levels.checked_sub(1)?);
+        }
+        if self.is_set(a) && self.is_set(b) {
+            return self.known_sets_eq(a, b, levels.checked_sub(1)?);
+        }
+        Some(self.objects_eq_simply(a, b))
+    }
+
+    fn known_lists_eq(&mut self, a: Word, b: Word, levels: u32) -> Option<bool> {
+        let n = self.length(a);
+        if n != self.length(b) {
+            return Some(false);
+        }
+        for i in 0..n {
+            if !self.known_eq(self.heap.item(a, i), self.heap.item(b, i), levels)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn known_sets_eq(&mut self, a: Word, b: Word, levels: u32) -> Option<bool> {
+        for set in [a, b] {
+            if let Some(kind) = self.get(set, sym::TYPE)
+                && self
+                    .heap
+                    .done(kind)
+                    .is_none_or(|kind| self.heap.is_string(kind) && self.text_of(kind) == b"derivation")
+            {
+                return None;
+            }
+        }
+        let shape = self.shape_of(a);
+        if shape != self.shape_of(b) {
+            let differ = self.set_size(a) != self.set_size(b) || self.is_known_to_differ(a, b, levels);
+            return differ.then_some(false);
+        }
+        let mut is_equal = true;
+        for i in 0..self.shapes.size(shape) {
+            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            is_equal &= self.known_eq(x, y, levels)?;
+        }
+        Some(is_equal)
     }
 
     /// Whether the `type` of a value is `"derivation"`.
@@ -235,10 +374,11 @@ impl Vm {
             return Ok(self.text_of(a) < self.text_of(b));
         }
         if let (Some(x), Some(y)) = (self.heap.as_path(a), self.heap.as_path(b)) {
-            return Ok(x < y);
+            // Nix does not compare the trees.
+            return Ok(plain_path(x) < plain_path(y));
         }
         if self.heap.is_list(a) && self.heap.is_list(b) {
-            return self.nested(|vm| vm.list_less(a, b));
+            return self.recursive(|vm| vm.list_less(a, b));
         }
         Err(self.fail_compare(a, b))
     }
@@ -267,7 +407,7 @@ impl Vm {
         let msg = Msg::new("cannot compare ").bytes(&self.type_text(a)).text(" with ").bytes(&self.type_text(b));
         let msg =
             msg.text(if same_type { "; values of that type are incomparable (values are " } else { "; values are " });
-        let msg = msg.bytes(&self.show(a)).text(" and ").bytes(&self.show(b));
+        let msg = msg.bytes(&self.show_cell(a)).text(" and ").bytes(&self.show_cell(b));
         self.failed(Class::Eval, if same_type { msg.text(")") } else { msg })
     }
 
@@ -313,7 +453,7 @@ impl Vm {
         let is_bad = |v: Word| if any_float { self.heap.as_number(v).is_none() } else { self.heap.as_int(v).is_none() };
         let is_divisor = op == Arith::Div && self.heap.as_number(b).is_none();
         let (bad, which) = if !is_divisor && is_bad(a) { (a, "first") } else { (b, "second") };
-        self.fail_type(if any_float || is_divisor { "a float" } else { "an integer" }, bad);
+        self.fail_cell_type(if any_float || is_divisor { "a float" } else { "an integer" }, bad);
         self.trace(operand_text(op, which, any_float), None);
         ERR
     }
@@ -380,7 +520,7 @@ impl Vm {
             return v;
         }
         let how = if flags & part::COPY != 0 { Coerce::COPY } else { Coerce::PLAIN };
-        let line = Line { text: "while evaluating a path segment", at: Place::Caller };
+        let line = Line { text: "while evaluating a path segment", at: Place::Caller, cell: 0 };
         match self.coerced_with(v, how, line) {
             Ok(text) if first => {
                 let context = self.heap.context(text);
@@ -409,8 +549,9 @@ impl Vm {
         if parts.iter().any(|&part| self.heap.context(part) != 0) {
             return self.fail_here(Class::Eval, "a string that refers to a store path cannot be appended to a path");
         }
-        let bytes: Vec<u8> = parts.iter().flat_map(|&part| self.text_of(part)).copied().collect();
-        self.heap.path(&canonical_path(plain_path(&bytes)))
+        let mut bytes = plain_path(self.text_of(parts[0])).to_vec();
+        parts[1..].iter().for_each(|&part| bytes.extend_from_slice(self.text_of(part)));
+        self.heap.path(&canonical_path(&bytes))
     }
 
     /// Gives what a set stands for where a string is needed to `then`: the result of `__toString`, or `outPath`. An error in
@@ -498,21 +639,30 @@ impl Vm {
 
     /// As `coerced`. `what` is the line that Nix adds for a value that has no text.
     pub fn coerced_for(&mut self, v: Word, how: Coerce, what: &'static str) -> Result<Word, Failed> {
-        self.coerced_with(v, how, Line { text: what, at: Place::Unknown })
+        self.coerced_with(v, how, Line { text: what, at: Place::Unknown, cell: 0 })
     }
 
     fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
-        let v = self.forced(v)?;
-        if self.heap.is_string(v) {
+        let is_copy = line.at == Place::Caller;
+        let cell = if is_copy { 0 } else { v };
+        if let Some(v) = self.heap.done(v).filter(|&v| self.heap.is_string(v)) {
             return Ok(v);
         }
-        self.peeled(v, line.at, &mut |vm, Peeled { value: inner, .. }| {
-            if vm.heap.is_string(inner) {
-                return Ok(inner);
+        self.nested(|vm| {
+            let v = vm.forced(v)?;
+            if vm.heap.is_string(v) {
+                return Ok(v);
             }
-            let (mut text, mut context) = (Vec::new(), 0);
-            vm.coerce_value(inner, how, line, &mut text, &mut context)?;
-            Ok(vm.heap.string(&text, context))
+            vm.peeled(v, line.at, &mut |vm, peeled| {
+                let inner = peeled.value;
+                if vm.heap.is_string(inner) {
+                    return Ok(inner);
+                }
+                let (mut text, mut context) = (Vec::new(), 0);
+                let line = Line { cell, ..line };
+                vm.coerce_value(inner, how, line.of(v, peeled), &mut text, &mut context)?;
+                Ok(vm.heap.string(&text, context))
+            })
         })
     }
 
@@ -530,7 +680,7 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut CtxId,
     ) -> Result<(), Failed> {
-        self.coerce_with(v, how, Line { text: what, at: Place::Unknown }, out, c)
+        self.coerce_with(v, how, Line { text: what, at: Place::Unknown, cell: 0 }, out, c)
     }
 
     fn coerce_with(
@@ -541,13 +691,30 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut CtxId,
     ) -> Result<(), Failed> {
-        let v = self.forced(v)?;
-        if let Some((text, context)) = self.heap.str(&self.syms, v) {
+        if let Some((text, context)) = self.heap.done(v).and_then(|v| self.heap.str(&self.syms, v)) {
             out.extend_from_slice(text);
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
-        self.nested(|vm| vm.peeled(v, line.at, &mut |vm, inner| vm.coerce_value(inner.value, how, line, out, c)))
+        let line = Line { cell: v, ..line };
+        self.nested(|vm| {
+            let v = vm.forced(v)?;
+            vm.peeled(v, line.at, &mut |vm, inner| vm.coerce_value(inner.value, how, line.of(v, inner), out, c))
+        })
+    }
+
+    /// Adds the text of a value that is a path, or of its copy in the store.
+    pub(crate) fn path_text(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        let path = self.heap.as_path(v).expect("a path");
+        if !copy {
+            out.extend_from_slice(plain_path(path));
+            return Ok(());
+        }
+        let path = path.to_vec();
+        let (copy, context) = self.copy_to_store(&path)?;
+        out.extend_from_slice(self.syms.text(copy));
+        *c = self.ctxs.join(*c, context);
+        Ok(())
     }
 
     /// `v` is a value. It is no set with a text.
@@ -564,16 +731,8 @@ impl Vm {
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
-        if let Some(path) = self.heap.as_path(v) {
-            if !how.copy {
-                out.extend_from_slice(plain_path(path));
-                return Ok(());
-            }
-            let path = path.to_vec();
-            let (copy, context) = self.copy_to_store(&path)?;
-            out.extend_from_slice(self.syms.text(copy));
-            *c = self.ctxs.join(*c, context);
-            return Ok(());
+        if self.heap.as_path(v).is_some() {
+            return self.path_text(v, how.copy, out, c);
         }
         if how.more && self.heap.is_list(v) {
             return self.coerce_items(v, how, line, out, c);
@@ -621,7 +780,8 @@ impl Vm {
 
     #[cold]
     fn fail_coerce(&mut self, v: Word, line: Line) -> Failed {
-        let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").bytes(&self.show(v));
+        let shown = if line.cell == 0 { self.show(v) } else { self.show_cell(line.cell) };
+        let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").bytes(&shown);
         self.fail(Class::Type, msg);
         self.trace_at(line.text, line.at);
         Failed
@@ -665,7 +825,7 @@ impl Vm {
                 }
             })?;
             if vm.is_set(v) && seen.insert(v) {
-                for i in 0..vm.set_size(v) {
+                for i in vm.deep_order(v) {
                     let cell = vm.slot(v, i);
                     vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))?;
                 }
@@ -680,6 +840,20 @@ impl Vm {
             }
             Ok(())
         })
+    }
+
+    /// The slots of a set in the order in which Nix forces them. It counts only if more than one can fail.
+    fn deep_order(&mut self, set: Word) -> Vec<u32> {
+        let shape = self.shape_of(set);
+        let size = self.shapes.size(shape);
+        let open: Vec<u32> = (0..size).filter(|&i| !self.is_deep(set, i)).collect();
+        if open.len() < 2 { open } else { self.slot_order(shape).to_vec() }
+    }
+
+    /// Whether `deep` has surely nothing to do for the cell.
+    fn is_deep(&mut self, set: Word, i: u32) -> bool {
+        let cell = self.slot(set, i);
+        self.heap.done(cell).is_some_and(|v| !self.is_set(v) && !self.heap.is_list(v))
     }
 
     #[cold]
@@ -740,7 +914,21 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn fail_type(&mut self, expected: &str, v: Word) -> Word {
-        let msg = Msg::new("expected ").text(expected).text(" but found ").bytes(&self.describe(v));
+        let found = self.describe(v);
+        self.fail_found(expected, found)
+    }
+
+    /// As `fail_type`, for a value that is not a copy. See `show_cell`.
+    #[cold]
+    #[inline(never)]
+    pub fn fail_cell_type(&mut self, expected: &str, cell: Word) -> Word {
+        let v = self.heap.done(cell).expect("a value");
+        let found = [self.type_text(v), b": ".to_vec(), self.show_cell(cell)].concat();
+        self.fail_found(expected, found)
+    }
+
+    fn fail_found(&mut self, expected: &str, found: Vec<u8>) -> Word {
+        let msg = Msg::new("expected ").text(expected).text(" but found ").bytes(&found);
         self.fail(Class::Type, msg)
     }
 }

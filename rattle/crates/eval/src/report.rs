@@ -6,7 +6,6 @@ use crate::builtins::BUILTINS;
 use crate::builtins::messages::log;
 use crate::details::operation_before;
 use crate::error::{CALL_SITE, Msg, Place, Step, Trace, argument_text, calling_builtin};
-use crate::internal;
 use crate::pos::Pos;
 use crate::vm::Vm;
 use crate::word::BodyId;
@@ -18,7 +17,7 @@ struct Line {
     always: bool,
 }
 
-const SELECTION: &[u8] = b"while evaluating the attribute '";
+pub(crate) const SELECTION: &[u8] = b"while evaluating the attribute '";
 /// Without `--show-trace`, Nix stops when it has printed more lines than this. A position counts as a line.
 const SHORT_TRACE: usize = 3;
 /// So many lines that were printed before are printed again. More of them become one line.
@@ -27,14 +26,7 @@ const FEW_LINES: usize = 5;
 impl Vm {
     /// The error as Nix prints it. `full` is `--show-trace`.
     pub fn report(&mut self, out: &mut Vec<u8>, full: bool) {
-        let mut lines =
-            Lines { full, lines: vec![], waiting: vec![], after_operand: vec![], definitions: vec![], names: vec![] };
-        let error = self.error.current.clone();
-        lines.add(self, error.msg.as_bytes(), error.at);
-        for step in self.error.steps() {
-            lines.step(self, step);
-        }
-        let mut lines = lines.lines.into_iter();
+        let mut lines = self.error_lines(full).into_iter();
         let error_line = lines.next().expect("the error");
         let traces: Vec<Line> = lines.rev().filter(|line| !line.text.is_empty()).collect();
 
@@ -46,8 +38,25 @@ impl Vm {
         text.extend_from_slice(&error_line.text);
         text.push(b'\n');
         self.write_place(error_line.at, "", &mut text);
-        write_similar(&error.similar, &mut text);
+        write_similar(&self.error.current.similar, &mut text);
         indent("error: ", &text, out);
+    }
+
+    /// The error, then its trace from the inside out.
+    fn error_lines(&mut self, full: bool) -> Vec<Line> {
+        let mut lines =
+            Lines { full, lines: vec![], waiting: vec![], after_operand: vec![], definitions: vec![], names: vec![] };
+        let error = self.error.current.clone();
+        lines.add(self, error.msg.as_bytes(), error.at);
+        for step in self.error.steps() {
+            lines.step(self, step);
+        }
+        lines.lines
+    }
+
+    /// The position of the current error.
+    pub(crate) fn place_of_error(&mut self) -> Option<Pos> {
+        self.error_lines(false).swap_remove(0).at
     }
 
     /// A warning with the lines around its position.
@@ -158,12 +167,8 @@ fn find_definition(vm: &mut Vm, index: u32, path: &[u8]) -> Option<Definition> {
     while !path.starts_with(found) {
         found = &found[found.iter().position(|&c| c == b'.')? + 1..];
     }
-    let at = match at {
-        Place::Attribute(origin, name) => vm.attr_place(origin, name)?,
-        Place::Binding(body, name) => vm.binding_pos(body, name)?,
-        _ => return None,
-    };
-    let is_silent = vm.files.file(at.file).shown == internal::find(internal::DERIVATION).expect("a file").shown;
+    let at = vm.place_of_definition(at)?;
+    let is_silent = vm.files.is_derivation_file(at.file);
     Some(Definition { path: found.to_vec(), at, is_whole: found.len() == path.len(), is_silent })
 }
 
@@ -217,9 +222,11 @@ impl Lines {
                     self.names.push((pc, msg));
                 }
             }
-            Step::At(pc) => self.operation(vm, pc),
+            Step::At(pc) => self.operation(vm, pc, 0),
+            // The first line around an operator is that of its call.
+            Step::Call(pc) => self.operation(vm, pc, 1),
             Step::Before(end) => match operation_before(&vm.code, end) {
-                Some(pc) => self.operation(vm, pc),
+                Some(pc) => self.operation(vm, pc, 0),
                 None => self.place_waiting(None),
             },
             Step::Argument(builtin) => {
@@ -255,8 +262,9 @@ impl Lines {
         }
     }
 
-    fn operation(&mut self, vm: &mut Vm, pc: u32) {
-        let around = vm.code_traces(pc, &std::mem::take(&mut self.names));
+    fn operation(&mut self, vm: &mut Vm, pc: u32, not_started: usize) {
+        let mut around = vm.code_traces(pc, &std::mem::take(&mut self.names));
+        around.drain(..not_started);
         let selected =
             around.iter().filter_map(|(text, _)| text.as_bytes().strip_prefix(SELECTION)?.strip_suffix(b"'"));
         let definitions: Vec<_> = selected.map(|path| self.definition(vm, path)).collect();

@@ -3,9 +3,11 @@
 //! The functions of a module are in `impl Vm` blocks in its file. A module changes its own fields, and calls functions for
 //! the fields of others.
 
+use crate::alias::Aliases;
 use crate::check::{CheckMode, Checks};
 use crate::code::Code;
 use crate::ctx::Ctxs;
+use crate::depth::Depth;
 use crate::drv::Drvs;
 use crate::error::Errors;
 use crate::files::Files;
@@ -15,6 +17,7 @@ use crate::heap::Heap;
 use crate::ops::OpsState;
 use crate::origin::Origins;
 use crate::print::PrintState;
+use crate::rank::Ranks;
 use crate::regex::Regexes;
 use crate::run::Machine;
 use crate::set::SetState;
@@ -94,6 +97,9 @@ pub struct Vm {
     pub ctxs: Ctxs,
     pub files: Files,
     pub checks: Checks,
+    pub(crate) ranks: Ranks,
+    pub(crate) aliases: Aliases,
+    pub(crate) depth: Depth,
     pub drvs: Drvs,
     pub flakes: Flakes,
     pub regexes: Regexes,
@@ -125,6 +131,9 @@ impl Vm {
             ctxs: Ctxs::new(),
             files: Files::new()?,
             checks: Checks::default(),
+            ranks: Ranks::new(),
+            aliases: Aliases::default(),
+            depth: Depth::default(),
             drvs: Drvs::default(),
             flakes: Flakes::default(),
             regexes: Regexes::default(),

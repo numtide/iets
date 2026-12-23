@@ -106,8 +106,11 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     let mut removed = Vec::with_capacity(vm.length(names));
     for i in 0..vm.length(names) {
         let why = "while evaluating the values of the second argument passed to builtins.removeAttrs";
-        let name = vm.need(Vm::need_name, vm.heap.item(names, i), why)?;
-        removed.extend(vm.shapes.find(shape, name));
+        let name = vm.need(Vm::need_symbol, vm.heap.item(names, i), why)?;
+        match vm.shapes.find(shape, name) {
+            Some(slot) => removed.push(slot),
+            None => vm.ranks.note(name),
+        }
     }
     removed.sort_unstable();
     removed.dedup();

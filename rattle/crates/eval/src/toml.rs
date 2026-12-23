@@ -68,7 +68,7 @@ impl Vm {
             return Err(self.fail_toml(b"Dates and times are not supported"));
         }
         let mut entries = [("_type", "timestamp"), ("value", text)]
-            .map(|(name, text)| (self.syms.intern(name.as_bytes()), self.heap.string(text.as_bytes(), 0)));
+            .map(|(name, text)| (self.name_of(name.as_bytes()), self.heap.string(text.as_bytes(), 0)));
         Ok(self.set_of(&mut entries, 0))
     }
 

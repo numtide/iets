@@ -89,6 +89,7 @@ impl Vm {
 
     /// `seen` has the sets by object, and the lists by cell.
     fn print_new(&mut self, cell: Word, seen: &mut HashSet<Word>, out: &mut Vec<u8>) -> Result<(), Failed> {
+        let cell = self.shared_cell(cell);
         let Some(v) = self.known_value(cell) else {
             let is_busy = self.heap.pending(cell) == Pending::Busy;
             out.extend_from_slice(if is_busy { CYCLE } else { "<CODE>" }.as_bytes());
@@ -194,6 +195,7 @@ impl Vm {
     /// Fails for the first thunk that the JSON of the value needs. `home` is the attribute that the value is in:
     /// the origin of its set, and its name.
     fn need_evaluated(&mut self, cell: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
+        let cell = self.shared_cell(cell);
         let Some(v) = self.known_value(cell) else {
             let what = if self.heap.pending(cell) == Pending::Failed { "an error" } else { "a thunk" };
             let failed = self.failed(Class::Type, format!("cannot convert {what} to JSON"));
@@ -248,17 +250,22 @@ impl Vm {
     }
 
     /// A value for `trace`, without limits.
-    pub fn show_all(&mut self, v: Word) -> Vec<u8> {
-        self.show_with(v, usize::MAX, usize::MAX)
+    pub fn show_all(&mut self, cell: Word) -> Vec<u8> {
+        self.show_with(cell, usize::MAX, usize::MAX, if is_thunk(cell) { 0 } else { cell })
     }
 
     /// A value for an error message: `errorPrintOptions` in N/include/nix/expr/print-options.hh, without colors.
     pub fn show(&mut self, v: Word) -> Vec<u8> {
-        self.show_with(v, 10, 1024)
+        self.show_with(v, 10, 1024, 0)
     }
 
-    fn show_with(&mut self, v: Word, items: usize, bytes: usize) -> Vec<u8> {
-        let mut show = Show { seen: HashSet::new(), names: 0, elements: 0, items, bytes, out: Vec::new() };
+    /// The same for a value that nobody copied from its cell. A list in itself shows this.
+    pub fn show_cell(&mut self, cell: Word) -> Vec<u8> {
+        self.show_with(cell, 10, 1024, if is_thunk(cell) { 0 } else { cell })
+    }
+
+    fn show_with(&mut self, v: Word, items: usize, bytes: usize, own: Word) -> Vec<u8> {
+        let mut show = Show { seen: HashSet::new(), own, names: 0, elements: 0, items, bytes, out: Vec::new() };
         show.cell(self, v, 0);
         show.out
     }
@@ -267,6 +274,8 @@ impl Vm {
 /// `Printer` in N/print.cc, for options without `prettyIndent`: only `nix eval` and the REPL have it.
 struct Show {
     seen: HashSet<Word>,
+    /// The list at the start, if its cell is not known. It is not a copy, so a cell with this list in it is that cell.
+    own: Word,
     /// How many names and elements are printed.
     names: usize,
     elements: usize,
@@ -292,6 +301,7 @@ impl Show {
             vm.fail(Class::Recursion, "stack overflow; max-call-depth exceeded");
             return;
         }
+        let cell = vm.shared_cell(cell);
         let Some(v) = vm.known_value(cell) else {
             return self.text(if vm.heap.pending(cell) == Pending::Busy { CYCLE } else { "«thunk»" });
         };
@@ -352,7 +362,8 @@ impl Show {
 
     fn list(&mut self, vm: &mut Vm, cell: Word, list: Word, depth: usize) {
         let n = vm.length(list);
-        if n != 0 && !self.seen.insert(cell) {
+        let is_own = list == self.own && is_thunk(cell);
+        if n != 0 && (is_own || !self.seen.insert(cell)) {
             return self.text(REPEATED);
         }
         if depth >= self.items {

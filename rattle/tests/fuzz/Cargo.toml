@@ -1,0 +1,19 @@
+[package]
+name = "fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fuzz"
+path = "src/main.rs"
+
+# tools/build.sh makes it, too, with Rattle.
+[[bin]]
+name = "batch"
+path = "batch/main.rs"
+
+[dependencies]
+nixeval = { path = "../../crates/eval" }
+native = { path = "../../crates/native" }

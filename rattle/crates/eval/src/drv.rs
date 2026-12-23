@@ -51,6 +51,8 @@ struct Draft {
     args: Vec<u8>,
     /// The attributes for `__structuredAttrs`.
     json: Vec<u8>,
+    /// The message of the JSON library about them.
+    json_problem: Option<String>,
     /// Those of them that are options for the builder.
     options: Vec<u8>,
     /// `exportReferencesGraph` without `__structuredAttrs`
@@ -72,6 +74,8 @@ struct Draft {
     submits_outputs: bool,
     /// It has the system feature for that. Structured attributes do not say it here.
     needs_rpc: bool,
+    /// An equal one must give the warning about its options again.
+    warns: bool,
 }
 
 impl Draft {
@@ -81,7 +85,7 @@ impl Draft {
         }
         self.builder.clear();
         self.system.clear();
-        self.graph = None;
+        (self.graph, self.json_problem) = (None, None);
         self.entries.clear();
         self.outputs.clear();
         (self.context, self.output_hash, self.algo, self.method) = (0, None, None, None);
@@ -92,6 +96,7 @@ impl Draft {
             &mut self.impure,
             &mut self.submits_outputs,
             &mut self.needs_rpc,
+            &mut self.warns,
         ] {
             *flag = false;
         }
@@ -139,7 +144,7 @@ impl Key {
 impl Vm {
     /// `attrs` is a value.
     pub fn derivation_strict(&mut self, attrs: Word) -> Word {
-        self.nested(|vm| vm.make_derivation(attrs)).unwrap_or(ERR)
+        self.make_derivation(attrs).unwrap_or(ERR)
     }
 
     fn make_derivation(&mut self, attrs: Word) -> Result<Word, Failed> {
@@ -296,7 +301,8 @@ impl Vm {
         draft.json.push(if draft.json.is_empty() { b'{' } else { b',' });
         write_string(self.syms.text(key), &mut draft.json);
         draft.json.push(b':');
-        self.json(cell, true, &mut draft.json, &mut draft.context)?;
+        let problem = self.json_or_problem(cell, true, &mut draft.json, &mut draft.context)?;
+        draft.json_problem = draft.json_problem.take().or(problem);
         if is_option(self.syms.text(key)) {
             draft.options.push(if draft.options.is_empty() { b'{' } else { b',' });
             draft.options.extend_from_slice(&draft.json[start + 1..]);
@@ -319,7 +325,7 @@ impl Vm {
             }
             sym::OUTPUTS => {
                 let list = self.need_list(cell)?;
-                let names = (0..self.length(list)).map(|i| self.need_name(self.heap.item(list, i)));
+                let names = (0..self.length(list)).map(|i| self.need_symbol(self.heap.item(list, i)));
                 let names = names.collect::<Result<_, _>>()?;
                 self.set_outputs(names, &mut draft.outputs)?;
             }
@@ -401,7 +407,7 @@ impl Vm {
         }
         let made = self.new_derivation(draft)?;
         // A second one must give the warning about its hash again.
-        if draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
+        if !draft.warns && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
             self.drvs.made.insert(key, made);
         }
         Ok(made)
@@ -442,6 +448,9 @@ impl Vm {
         // Nix does not read the options of the other kinds.
         if matches!(outputs, Outputs::Deferred) {
             self.check_options(draft, &inputs)?;
+        }
+        if let Some(problem) = draft.json_problem.take() {
+            return Err(self.failed(Class::Foreign, problem));
         }
         let made = self.write_derivation(draft, &inputs, outputs)?;
         self.drvs.count += 1;
@@ -500,6 +509,7 @@ impl Vm {
         let mut entries = Vec::with_capacity(outputs.len() + 1);
         let path = self.heap.slice(&self.syms, sym_word(drv), 0..self.syms.text(drv).len(), whole);
         entries.push((sym::DRV_PATH, path));
+        outputs.iter().for_each(|output| self.ranks.note(output.0));
         entries.extend_from_slice(outputs);
         self.set_of(&mut entries, 0)
     }
@@ -524,6 +534,7 @@ impl Vm {
         let names = self.heap.list_of(outputs.len(), |_, i| sym_word(outputs[i].0));
         let name = self.heap.string(&name, 0);
         let mut entries = vec![(sym::DRV_PATH, path), (sym::NAME, name), (sym::OUTPUTS, names)];
+        outputs.iter().for_each(|output| self.ranks.note(output.0));
         entries.extend_from_slice(&outputs);
         Ok(self.set_of(&mut entries, 0))
     }
@@ -587,19 +598,20 @@ mod tests {
 
     #[test]
     fn made_derivations_can_be_read() {
+        let writing = || Options { read_only: false, ..Options::default() };
         let of = |use_it: &str| {
             format!("let d = derivation {{ name = \"x\"; builder = \"b\"; system = \"s\"; }}; in {use_it}")
         };
         let text = r#"Derive([("out","/nix/store/gwwjwi08fyrbrz2d8zkfvy65nzzq2czp-x","","")],[],[],"s","b",[],[("builder","b"),("name","x"),("out","/nix/store/gwwjwi08fyrbrz2d8zkfvy65nzzq2czp-x"),("system","s")])"#;
         let read = of("builtins.readFile d.drvPath");
-        assert_eq!(eval(&read), format!("{text:?}"));
+        assert_eq!(eval_with(writing(), &read), format!("{text:?}"));
         let imported = of("let i = import d.drvPath; in i.outPath == d.outPath && i.drvPath == d.drvPath");
-        assert_eq!(eval(&imported), "true");
+        assert_eq!(eval_with(writing(), &imported), "true");
         assert_eq!(
-            eval(&of("(import d.drvPath).name + builtins.substring 0 6 (builtins.readFile d.drvPath)")),
+            eval_with(writing(), &of("(import d.drvPath).name + builtins.substring 0 6 (builtins.readFile d.drvPath)")),
             "\"xDerive\""
         );
-        let pure = || Options { pure: true, ..Options::default() };
+        let pure = || Options { pure: true, ..writing() };
         assert_eq!(eval_with(pure(), &imported), "true");
         assert!(eval_with(pure(), &read).contains("-x.drv' is forbidden in pure evaluation mode"));
     }

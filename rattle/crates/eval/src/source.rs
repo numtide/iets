@@ -205,13 +205,18 @@ pub(crate) fn interpolation_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
 }
 
 impl Vm {
-    /// The positions of the code of a unit. The last answer is kept.
+    /// The positions of the code of a unit. The last answers are kept.
     pub(crate) fn source_of(&mut self, unit: u32) -> &UnitSource {
-        if self.generator.source.as_ref().is_none_or(|source| source.unit != unit) {
+        const KEPT: usize = 16;
+        let known = &self.generator.known_units;
+        let at = known.iter().position(|source| source.unit == unit).unwrap_or_else(|| {
             let source = self.compile_again(unit, |_, _| {});
-            self.generator.source = Some(source);
-        }
-        self.generator.source.as_ref().expect("a source")
+            let known = &mut self.generator.known_units;
+            known.truncate(KEPT - 1);
+            known.insert(0, source);
+            0
+        });
+        &self.generator.known_units[at]
     }
 
     /// The positions of a body, and the unit that has it.
@@ -347,7 +352,7 @@ impl Compare<'_> {
         let (a, b) = (code.body(self.first.body + i), code.body(self.second.body + i));
         same("body", (a.header, a.arity, a.in_heap), (b.header, b.arity, b.in_heap))?;
         same("start of a body", a.pc - self.first.pc, b.pc - self.second.pc)?;
-        same("name", code.name_of(self.first.body + i), code.name_of(self.second.body + i))?;
+        same("name", code.first_name_of(self.first.body + i), code.first_name_of(self.second.body + i))?;
         if a.form == NONE || b.form == NONE {
             return same("form", a.form, b.form);
         }

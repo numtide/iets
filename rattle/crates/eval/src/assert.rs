@@ -5,7 +5,7 @@ use crate::code::{Assert, Late};
 use crate::error::{Class, Failed, Msg, Place, Step};
 use crate::files::File;
 use crate::lex::Lexer;
-use crate::parse::{NodeKind, Tree, parse_at};
+use crate::parse::{NodeKind, Tree, parse_at_to_show};
 use crate::pos::Pos;
 use crate::skip::{skip_group, skip_value};
 use crate::sym;
@@ -55,9 +55,9 @@ impl Vm {
         text.out
     }
 
-    fn tree_of(&mut self, file: File, (start, end): Span) -> Option<Tree> {
+    fn tree_of(&mut self, file: File, part: Span) -> Option<Tree> {
         let mut tree = Tree::new();
-        parse_at(file.text, start, end, &mut self.syms, file.dir, &mut tree).ok().map(|()| tree)
+        parse_at_to_show(file.text, part, &mut self.syms, file.dir, &mut tree).ok().map(|()| tree)
     }
 
     /// Both sides of an `==` at `operator`. The tree has no parentheses, so this function looks for those around the whole.
@@ -102,30 +102,32 @@ impl Vm {
     fn assert_equal_here(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
         let forced = |vm: &mut Vm, cell| vm.forced(cell).inspect_err(|_| vm.error.set_step(Step::Operand));
         let (a, b) = (forced(self, x)?, forced(self, y)?);
-        if is_thunk(x) && x == y {
+        let is_one_cell = x == y || a == b && self.is_one_cell(x, y);
+        if is_one_cell && (is_thunk(x) || is_thunk(y)) {
             return Ok(());
         }
         if self.heap.as_number(a).is_some() && self.heap.as_number(b).is_some() {
-            return if self.value_eq(a, b)? { Ok(()) } else { Err(self.differ(a, b, " with value '")) };
+            return if self.value_eq(a, b)? { Ok(()) } else { Err(self.differ(x, y, " with value '")) };
         }
         let kind = self.type_name(a);
         if kind != self.type_name(b) {
-            return Err(self.differ(a, b, " of value '"));
+            return Err(self.differ(x, y, " of value '"));
         }
         match kind {
             "a set" => self.assert_equal_sets(a, b, at),
-            "a list" => self.assert_equal_lists(a, b, at),
+            "a list" => self.assert_equal_lists(x, y, at),
             "a function" => Err(self.failed(Class::Assert, FUNCTIONS)),
             _ if self.value_eq(a, b)? => Ok(()),
             _ => Err(self.differ_as(a, b, kind.strip_prefix("a ").unwrap_or(kind))),
         }
     }
 
-    fn assert_equal_lists(&mut self, a: Word, b: Word, at: Place) -> Result<(), Failed> {
+    fn assert_equal_lists(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
+        let (a, b) = self.values_of(x, y);
         let (n, m) = (self.length(a), self.length(b));
         if n != m {
             let sizes = format!("list of size '{n}' is not equal to list of size '{m}', left hand side is '");
-            let msg = Msg::from(sizes).bytes(&self.show(a)).text("', right hand side is '").bytes(&self.show(b));
+            let msg = Msg::from(sizes).bytes(&self.show(x)).text("', right hand side is '").bytes(&self.show(y));
             return Err(self.failed(Class::Assert, msg.text("'")));
         }
         for i in 0..n {
@@ -149,12 +151,13 @@ impl Vm {
             return Err(self.failed(Class::Assert, msg));
         }
         let (left, right) = (self.shape_of(a), self.shape_of(b));
-        for i in 0..self.set_size(a) {
-            let (name, other) = (self.shapes.names(left)[i as usize], self.shapes.names(right)[i as usize]);
+        let (left_order, right_order) = (self.slot_order(left), self.slot_order(right));
+        for (&i, &j) in left_order.iter().zip(&*right_order) {
+            let (name, other) = (self.shapes.names(left)[i as usize], self.shapes.names(right)[j as usize]);
             if name != other {
                 return Err(self.differ_in_name(a, b, name, other));
             }
-            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            let (x, y) = (self.slot(a, i), self.slot(b, j));
             let result = self.assert_equal(x, y, at);
             if result.is_err() {
                 self.trace_compared(a, b, name, at);
@@ -194,10 +197,16 @@ impl Vm {
         self.failed(Class::Assert, msg)
     }
 
+    fn values_of(&self, x: Word, y: Word) -> (Word, Word) {
+        let value = |cell| self.heap.done(cell).expect("a value");
+        (value(x), value(y))
+    }
+
     /// `before` stands between a type and its value.
-    fn differ(&mut self, a: Word, b: Word, before: &str) -> Failed {
-        let msg = Msg::from(self.type_text(a)).text(before).bytes(&self.show(a)).text("' is not equal to ");
-        let msg = msg.bytes(&self.type_text(b)).text(before).bytes(&self.show(b)).text("'");
+    fn differ(&mut self, x: Word, y: Word, before: &str) -> Failed {
+        let (a, b) = self.values_of(x, y);
+        let msg = Msg::from(self.type_text(a)).text(before).bytes(&self.show(x)).text("' is not equal to ");
+        let msg = msg.bytes(&self.type_text(b)).text(before).bytes(&self.show(y)).text("'");
         self.failed(Class::Assert, msg)
     }
 

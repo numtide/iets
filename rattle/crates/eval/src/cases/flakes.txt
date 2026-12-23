@@ -1,0 +1,182 @@
+> builtins.parseFlakeRef "github:a/b/c?rev=0123456789012345678901234567890123456789" #flakes
+! input {"owner":"a","ref":"c","repo":"b","rev":"0123456789012345678901234567890123456789","type":"github"} contains both a commit hash ('0123456789012345678901234567890123456789') and a branch/tag name ('c')
+> builtins.parseFlakeRef "nixpkgs/c/0123456789012345678901234567890123456789" #flakes
+= { id = "nixpkgs"; ref = "c"; rev = "0123456789012345678901234567890123456789"; type = "indirect"; }
+> builtins.parseFlakeRef "github:a/b?ref=../x" #flakes
+! input {"owner":"a","ref":"../x","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?host=a%20b" #flakes
+! input {"host":"a b","owner":"a","repo":"b","type":"github"} contains an invalid instance host
+> builtins.parseFlakeRef "file+git://a/b" #flakes
+! input 'file+git://a/b' is unsupported; did you mean 'git+file' instead of 'file+git'?
+> builtins.parseFlakeRef "x+y://a/b?c=d#e" #flakes
+! input 'x+y://a/b?c=d' is unsupported
+> builtins.parseFlakeRef "x+y://a/b?c=d" #flakes
+! input 'x+y://a/b?c=d' is unsupported
+> builtins.parseFlakeRef "a:b%20c" #flakes
+! input 'a:b%20c' is unsupported
+> builtins.parseFlakeRef "a:b c" #flakes
+! flake reference 'a:b c' is not an absolute path
+> builtins.parseFlakeRef "a:b%zz" #flakes
+! flake reference 'a:b%zz' is not an absolute path
+> builtins.parseFlakeRef "a:b?c d" #flakes
+~ warning: dubious URI query 'c%20d' is missing equal sign '=', ignoring
+! input 'a:b' is unsupported
+> builtins.parseFlakeRef "a:b?c=d e" #flakes
+! input 'a:b?c=d%20e' is unsupported
+> builtins.parseFlakeRef "a:b?c=^" #flakes
+! invalid URI query 'c=^': leftover
+> builtins.parseFlakeRef "a:b#x^" #flakes
+! input 'a:b' is unsupported
+> builtins.parseFlakeRef "/a:b c" #flakes
+= { path = "/a:b c"; type = "path"; }
+> builtins.parseFlakeRef "/a?b=c d" #flakes
+! path URL 'path:///a?b=c%20d' has unsupported parameter 'b'
+> builtins.parseFlakeRef "a:b|c" #flakes
+! flake reference 'a:b|c' is not an absolute path
+> builtins.parseFlakeRef "a:[b]" #flakes
+! flake reference 'a:[b]' is not an absolute path
+> builtins.parseFlakeRef "github:a/b?ref=c%20d" #flakes
+! input {"owner":"a","ref":"c d","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?ref=c d" #flakes
+! input {"owner":"a","ref":"c d","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?rev=1" #flakes
+! hash '1' has wrong length for hash algorithm 'sha1'
+> builtins.parseFlakeRef "github:a/b?rev=sha256:1" #flakes
+! hash 'sha256:1' should have type 'sha1'
+> builtins.parseFlakeRef "github:a/b?rev=sha1:1" #flakes
+! hash '1' has wrong length for hash algorithm 'sha1'
+> builtins.parseFlakeRef "github:a/b?rev=sha1-1" #flakes
+! invalid SRI hash '1', length 0 != expected length 20
+> builtins.parseFlakeRef "github:a/b?rev=sha1:0123456789012345678901234567890123456789" #flakes
+= { owner = "a"; repo = "b"; rev = "sha1:0123456789012345678901234567890123456789"; type = "github"; }
+> builtins.parseFlakeRef "github:a/b?rev=" #flakes
+! hash '' has wrong length for hash algorithm 'sha1'
+> builtins.parseFlakeRef "github:a/b?ref=" #flakes
+! input {"owner":"a","ref":"","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?ref=@" #flakes
+! input {"owner":"a","ref":"@","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?ref=-a" #flakes
+! input {"owner":"a","ref":"-a","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?ref=-A" #flakes
+! input {"owner":"a","ref":"-A","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?ref=-" #flakes
+! input {"owner":"a","ref":"-","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?ref=A.lock" #flakes
+! input {"owner":"a","ref":"A.lock","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?ref=-a/b" #flakes
+= { owner = "a"; ref = "-a/b"; repo = "b"; type = "github"; }
+> builtins.parseFlakeRef "github:a/b?ref=refs/heads/-a" #flakes
+= { owner = "a"; ref = "refs/heads/-a"; repo = "b"; type = "github"; }
+> builtins.parseFlakeRef "github:a/b?ref=a_B" #flakes
+= { owner = "a"; ref = "a_B"; repo = "b"; type = "github"; }
+> builtins.parseFlakeRef "github:a/b?ref=a." #flakes
+! input {"owner":"a","ref":"a.","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b?ref=a%7Fb" #flakes
+! input {"owner":"a","ref":"ab","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b/refs/heads/a..b" #flakes
+! input {"owner":"a","ref":"refs/heads/a..b","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.parseFlakeRef "github:a/b/é" #flakes
+! flake reference 'github:a/b/é' is not an absolute path
+> builtins.parseFlakeRef "github:a/b?ref=%C3%A9" #flakes
+= { owner = "a"; ref = "é"; repo = "b"; type = "github"; }
+> builtins.parseFlakeRef "git+https://a.b/c?ref=a..b" #flakes
+! invalid Git branch/tag name 'a..b'
+> builtins.parseFlakeRef "git+https://a.b/c?ref=a&rev=b" #flakes
+= { ref = "a"; rev = "b"; type = "git"; url = "https://a.b/c"; }
+> builtins.parseFlakeRef "git:/a?ref=a" #flakes
+= { ref = "a"; type = "git"; url = "git:/a"; }
+> builtins.parseFlakeRef "nixpkgs/a..b" #flakes
+! in flake URL 'flake:nixpkgs/a..b', 'a..b' is not a commit hash or branch/tag name
+> builtins.parseFlakeRef "nixpkgs/a." #flakes
+! in flake URL 'flake:nixpkgs/a.', 'a.' is not a commit hash or branch/tag name
+> builtins.parseFlakeRef "nixpkgs/a../0123456789012345678901234567890123456789" #flakes
+! in flake URL 'flake:nixpkgs/a../0123456789012345678901234567890123456789', 'a..' is not a branch/tag name
+> builtins.parseFlakeRef "nixpkgs/a/0123456789012345678901234567890123456789" #flakes
+= { id = "nixpkgs"; ref = "a"; rev = "0123456789012345678901234567890123456789"; type = "indirect"; }
+> builtins.parseFlakeRef "nixpkgs/0123456789012345678901234567890123456789" #flakes
+= { id = "nixpkgs"; rev = "0123456789012345678901234567890123456789"; type = "indirect"; }
+> builtins.parseFlakeRef "nixpkgs/0123456789012345678901234567890123456789/a" #flakes
+! in flake URL 'flake:nixpkgs/0123456789012345678901234567890123456789/a', 'a' is not a commit hash
+> builtins.parseFlakeRef "nixpkgs/a/b" #flakes
+! in flake URL 'flake:nixpkgs/a/b', 'b' is not a commit hash
+> builtins.parseFlakeRef "nixpkgs/a/b/c" #flakes
+! GitHub URL 'flake:nixpkgs/a/b/c' is invalid
+> builtins.parseFlakeRef "nixpkgs//a" #flakes
+! flake reference 'nixpkgs//a' is not an absolute path
+> builtins.parseFlakeRef "flake:nixpkgs/a..b" #flakes
+! in flake URL 'flake:nixpkgs/a..b', 'a..b' is not a commit hash or branch/tag name
+> builtins.parseFlakeRef "flake:nixpkgs/a.b/c" #flakes
+! in flake URL 'flake:nixpkgs/a.b/c', 'c' is not a commit hash
+> builtins.parseFlakeRef "flake:9" #flakes
+! '9' is not a valid flake ID
+> builtins.parseFlakeRef "flake:9/a..b" #flakes
+! in flake URL 'flake:9/a..b', 'a..b' is not a commit hash or branch/tag name
+> builtins.parseFlakeRef "flake:n.p/a" #flakes
+! 'n.p' is not a valid flake ID
+> builtins.parseFlakeRef "flake:nixpkgs?a=b" #flakes
+= { id = "nixpkgs"; type = "indirect"; }
+> builtins.parseFlakeRef "flake:nixpkgs/a%20b" #flakes
+! in flake URL 'flake:nixpkgs/a%20b', 'a b' is not a commit hash or branch/tag name
+> builtins.parseFlakeRef "flake:" #flakes
+! GitHub URL 'flake:' is invalid
+> builtins.parseFlakeRef "github:a" #flakes
+! URL 'github:a' is invalid
+> builtins.parseFlakeRef "github:" #flakes
+! URL 'github:' is invalid
+> builtins.parseFlakeRef "/a?c=^" #flakes
+! invalid URI query 'c=^': leftover
+> builtins.parseFlakeRef "/a?c=%zz" #flakes
+! invalid URI query 'c=%zz': leftover
+> builtins.parseFlakeRef "/a?c=é" #flakes
+! invalid URI query 'c=é': leftover
+> builtins.parseFlakeRef "/a?c=d&e[=x" #flakes
+! path URL 'path:///a?c=d&e%5B=x' has unsupported parameter 'c'
+> builtins.parseFlakeRef "/a?c=x|y" #flakes
+! invalid URI query 'c=x|y': leftover
+> builtins.parseFlakeRef "/a?^&c=d" #flakes
+! invalid URI query '^&c=d': leftover
+> builtins.parseFlakeRef "/a?c&d=e" #flakes
+~ warning: dubious URI query 'c' is missing equal sign '=', ignoring
+! path URL 'path:///a?d=e' has unsupported parameter 'd'
+> builtins.parseFlakeRef "/a#^" #flakes
+! unexpected fragment '^' in flake reference '/a#^'
+> builtins.parseFlakeRef "/a#b c" #flakes
+! unexpected fragment 'b c' in flake reference '/a#b c'
+> builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; ref = "c"; rev = "d"; } #flakes
+! input {"owner":"a","ref":"c","repo":"b","rev":"d","type":"github"} contains both a commit hash ('d') and a branch/tag name ('c')
+> builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; ref = "a..b"; } #flakes
+! input {"owner":"a","ref":"a..b","repo":"b","type":"github"} contains an invalid branch/tag name
+> builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; rev = "sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; } #flakes
+! hash 'sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' should have type 'sha1'
+> builtins.flakeRefToString { type = "indirect"; id = "9"; } #flakes
+! '9' is not a valid flake ID
+> builtins.flakeRefToString { type = "indirect"; id = "a"; ref = "a..b"; } #flakes
+= "flake:a/a..b"
+> builtins.flakeRefToString { type = "indirect"; id = "a"; rev = "a"; } #flakes
+! hash 'a' has wrong length for hash algorithm 'sha1'
+> builtins.flakeRefToString { type = "git"; url = "https://a.b/c"; ref = "a..b"; } #flakes
+! invalid Git branch/tag name 'a..b'
+> builtins.flakeRefToString { type = "git"; url = "https://a.b/c"; rev = "a"; } #flakes
+! hash 'a' has wrong length for hash algorithm 'sha1'
+> builtins.flakeRefToString { type = "git"; url = "/a b"; } #flakes
+= "git+file:///a%20b"
+> builtins.flakeRefToString { type = "git"; url = "a/b"; } #flakes
+! 'a/b' doesn't have a scheme
+> builtins.flakeRefToString { type = "git"; url = "git+https://a/b"; } #flakes
+= "git+https://a/b"
+> builtins.flakeRefToString { type = "x"; } #flakes
+! cannot show unsupported input '{"type":"x"}'
+> builtins.flakeRefToString {  } #flakes
+! 'type' attribute to specify input scheme is required but not provided
+> builtins.flakeRefToString { type = 1; } #flakes
+! input attribute 'type' is not a string {"type":1}
+> builtins.flakeRefToString { type = "tarball"; url = "a b"; } #flakes
+! 'a b' is not a valid URL: leftover
+> builtins.flakeRefToString { type = "tarball"; url = "a:%zz"; } #flakes
+! 'a:%zz' is not a valid URL: mismatch
+> builtins.flakeRefToString { type = "tarball"; url = "https://a.b/c d"; } #flakes
+! 'https://a.b/c d' is not a valid URL: leftover
+> builtins.flakeRefToString { type = "tarball"; url = "https://a.b/c?d=e f"; } #flakes
+! 'https://a.b/c?d=e f' is not a valid URL: leftover
+> builtins.flakeRefToString { type = "tarball"; url = "https://a.b/c#d"; } #flakes
+= "https://a.b/c#d"

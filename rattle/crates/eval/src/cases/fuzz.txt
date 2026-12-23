@@ -1,0 +1,317 @@
+Programs that `tests/fuzz` found, or made smaller by hand.
+> builtins.splitVersion (derivation { name = "a"; system = "s"; builder = "b"; }).drvPath
+… while evaluating the first argument passed to builtins.splitVersion
+! the string '/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv' is not allowed to refer to a store path (such as '/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv (deep)')
+> throw /absent
+! path '/absent' does not exist
+> abort /absent
+! path '/absent' does not exist
+> "${/dev/null/x}"
+! path '/dev/null/x' does not exist
+> derivation { name = "a"; system = "s"; builder = "b"; args = [ (derivation { name = "b"; system = "s"; builder = "b"; }).drvPath ]; }
+… while selecting an attribute /          at «nix-internal»/derivation-internal.nix:49:17:
+… while evaluating derivation 'a'
+! path '/nix/store/43l5jp3jv2clivff5nd6hnirrrrw7ksk-b.drv' is not valid
+> let d = name: derivation { inherit name; system = "s"; builder = "b"; }; in builtins.getAttr "${d "a"} ${builtins.toFile "x" ""}" { }
+… while evaluating the first argument passed to builtins.getAttr
+! the string '/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a /nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x' is not allowed to refer to a store path (such as '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x')
+> let d = name: derivation { inherit name; system = "s"; builder = "b"; }; in builtins.getAttr "${d "a"} ${(d "b").drvPath}" { }
+… while evaluating the first argument passed to builtins.getAttr
+! the string '/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a /nix/store/43l5jp3jv2clivff5nd6hnirrrrw7ksk-b.drv' is not allowed to refer to a store path (such as '/nix/store/43l5jp3jv2clivff5nd6hnirrrrw7ksk-b.drv (deep)')
+> let d = name: derivation { inherit name; system = "s"; builder = "b"; }; in builtins.toFile "x" "${d "a"} ${(d "b").drvPath}"
+! files created by builtins.toFile may not reference derivations, but x references =43l5jp3jv2clivff5nd6hnirrrrw7ksk-b.drv
+> builtins.readFile "${derivation { name = "a"; system = "s"; builder = "b"; }} ${builtins.toFile "x" ""}"
+… while realising the context of path '/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a /nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x'
+! path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x' is not valid
+> builtins.readFile /proc/1/environ
+! opening '/proc/1/environ': Permission denied
+> builtins.readDir /proc/1/fd
+! opening directory '/proc/1/fd': Permission denied
+> builtins.readFile (builtins.toFile "x" "")
+… while realising the context of path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x'
+! path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x' is not valid
+> builtins.pathExists (builtins.toFile "x" "")
+… while realising the context of path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x'
+! path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x' is not valid
+> builtins.readFile (builtins.unsafeDiscardStringContext (builtins.toFile "x" "an unusual text"))
+! path '/nix/store/jzmmyvg4arsn8cj67d1jwpn2k6i2akjw-x' does not exist
+> builtins.pathExists (builtins.unsafeDiscardStringContext (builtins.toFile "x" "an unusual text"))
+= false
+> import (derivation { name = "a"; system = "s"; builder = "b"; })
+… while realising the context of path '/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a'
+! path '/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv' is not valid
+> derivation { name = "a"; system = "s"; builder = "b"; __structuredAttrs = true; a = builtins.substring 0 1 "é"; z = 1; }
+! [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+> derivation { name = "a"; system = "s"; builder = "b"; __structuredAttrs = true; a = builtins.substring 0 1 "é"; z = throw "z"; }
+… while selecting an attribute /          at «nix-internal»/derivation-internal.nix:49:17:
+… while evaluating derivation 'a'
+… while evaluating attribute 'z' of derivation 'a'
+! z
+> builtins.trace [ ''a''$b'' ''a'' ''a$b'' ''a''\nb'' ''a'''b'' ] 1
+= 1
+~ trace: [ «thunk» "a" "a$b" «thunk» «thunk» ]
+> builtins.trace { a = ''''' ''; b = "x"; c = '' ''; } 1
+= 1
+~ trace: { a = «thunk»; b = "x"; c = ""; }
+> let a = ''a''$b''; in builtins.trace [ a ] (builtins.seq a (builtins.trace [ a ] 1))
+= 1
+~ trace: [ «thunk» ]
+~ trace: [ "a$b" ]
+> builtins.listToAttrs (let v = [ v 1 ]; in v)
+… while evaluating an element of the list passed to builtins.listToAttrs
+! expected a set but found a list: [ «repeated» 1 ]
+> let l = [ l ]; in l.b
+… while selecting an attribute
+! expected a set but found a list: [ [ «repeated» ] ]
+> let l = [ l ]; in l < 1
+! cannot compare a list with an integer; values are [ «repeated» ] and 1
+> let l = [ l ]; in l * 1
+… while evaluating the first argument of the multiplication
+! expected an integer but found a list: [ «repeated» ]
+> let l = [ l ]; in throw l
+… while evaluating the error message passed to builtin.throw
+! cannot coerce a list to a string: [ «repeated» ]
+> let l = [ l ]; in throw { outPath = l; }
+… while using the `outPath` attribute
+… while evaluating the error message passed to builtin.throw
+! cannot coerce a list to a string: [ «repeated» ]
+> let l = [ l ]; in throw { __toString = _: l; }
+… while using the result of the `__toString` attribute
+… while evaluating the error message passed to builtin.throw
+! cannot coerce a list to a string: [ [ «repeated» ] ]
+> let l = [ l ]; in "${l}"
+… while evaluating a path segment
+! cannot coerce a list to a string: [ [ «repeated» ] ]
+> let l = [ l ]; in ({ a }: a) l
+… while evaluating the value passed for the lambda argument
+! expected a set but found a list: [ «repeated» ]
+> let l = [ l ]; in with l; a
+… while evaluating the first subexpression of a with expression
+! expected a set but found a list: [ «repeated» ]
+> let l = [ l ]; in builtins.trace l 1
+= 1
+~ trace: [ «repeated» ]
+> assert (let l = [ l ]; in l) == 1; 1
+… while evaluating the condition of the assertion '((let l = [ (l) ]; in l) == 1)'
+! a list of value '[ [ «repeated» ] ]' is not equal to an integer of value '1'
+> let s = { a = s; b = [ s ]; }; in builtins.toXML s
+! stack overflow; max-call-depth exceeded
+> let f = x: f (x + 1); in f 1
+! stack overflow; max-call-depth exceeded
+> let f = x: 1 + f x; in f 1
+… in an operand of '+'
+! stack overflow; max-call-depth exceeded
+> let x = builtins.genList (i: builtins.elemAt x i) 1; in x
+! stack overflow; max-call-depth exceeded
+> let l = map (x: builtins.trace l x) [ 1 2 ]; in l
+= [ 1 2 ]
+~ trace: [ «thunk» «thunk» ]
+~ trace: [ 1 «thunk» ]
+> let s = builtins.mapAttrs (n: v: builtins.trace s v) { a = 1; }; in s
+= { a = 1; }
+~ trace: { a = «thunk»; }
+> let f = x: builtins.head (map f [ x ]); in f 1
+! stack overflow; max-call-depth exceeded
+> builtins.trace (let v = [ v 1 ]; in v) 1
+= 1
+~ trace: [ [ «repeated» 1 ] 1 ]
+> let a = b; b = 1; in builtins.trace [ a b ] a
+= 1
+~ trace: [ «thunk» 1 ]
+> let b = a; a = 1; in builtins.trace [ a b ] a
+= 1
+~ trace: [ 1 «thunk» ]
+> let a = b; b = x: x; in [ a ] == [ b ]
+= false
+> let b = a; a = x: x; in [ a ] == [ b ]
+= false
+> ({ dd ? cc, cc }: [ cc ] == [ dd ]) { cc = x: x; }
+= true
+> ({ cc, dd ? cc }: [ cc ] == [ dd ]) { cc = x: x; }
+= true
+> ({ first ? second, second }: [ first ] == [ second ]) { second = x: x; }
+= true
+> rec { b = { z = throw "x"; }; a = b; r = [ a ] == [ b ]; }.r
+= true
+> let l = [ m ]; m = l; in builtins.trace l 1
+= 1
+~ trace: [ «repeated» ]
+> let c = d; b = c; a = b; d = x: x; in [ ([ a ] == [ b ]) ([ b ] == [ c ]) ([ c ] == [ d ]) ([ a ] == [ d ]) ]
+= [ true true false false ]
+> let d = c; c = b; b = a; a = x: x; in [ ([ a ] == [ b ]) ([ b ] == [ c ]) ([ c ] == [ d ]) ([ a ] == [ d ]) ]
+= [ false false false false ]
+> let one = 1; two = three; three = one; four = three; five = six; six = [ ]; in builtins.trace [ one two three four five six ] 1
+= 1
+~ trace: [ 1 «thunk» 1 1 «thunk» [ ] ]
+> let two' = three'; three' = one'; four' = three'; one' = x: x; in [ ([ one' ] == [ two' ]) ([ two' ] == [ three' ]) ([ three' ] == [ four' ]) ([ one' ] == [ four' ]) ([ one' ] == [ three' ]) ]
+= [ false false true false false ]
+> let three' = one'; two' = three'; one' = x: x; in assert [ two' ] == [ three' ]; assert [ one' ] == [ three' ]; 1
+… while evaluating the condition of the assertion '([ (one') ] == [ (three') ])'
+… while comparing list element 0
+! distinct functions and immediate comparisons of identical functions compare as unequal
+> let g = f; f = x: x; in [ (builtins.elem f [ g ]) (builtins.elem g [ f ]) (builtins.elem g [ g ]) ]
+= [ false false true ]
+> let a = (b); b = x: x; in { inherit a; } == { a = b; }
+= false
+> { b = 1; }.b.c
+… from the definition of 'b'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> { a.b = 1; }.a.b.c
+… from the definition of 'a.b'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> (rec { b = 1; }).b.c
+… from the definition of 'b'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> { b.c = 1; }.b.c.d
+… from the definition of 'b.c'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> { a = { }; }.${builtins.trace "x" "a"}.b
+~ trace: x
+~ trace: x
+~ trace: x
+… from the definition of 'a'
+! attribute 'b' missing
+> { a = { }; }.${builtins.trace "x" "a"}.b.${builtins.trace "y" "c"}
+~ trace: x
+~ trace: x
+~ trace: x
+~ trace: y
+… from the definition of 'a'
+! attribute 'b' missing
+> { a.b = 1; }.a.${builtins.trace "x" "b"}.c
+~ trace: x
+~ trace: x
+~ trace: x
+… from the definition of 'a.b'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> { a.b = throw "z"; }.${builtins.trace "x" "a"}.${builtins.trace "y" "b"}
+~ trace: x
+~ trace: y
+~ trace: x
+~ trace: y
+~ trace: x
+~ trace: y
+… from the definition of 'a.b'
+! z
+> let s = { }; t = { }; in s.${t.${builtins.trace "x" "x"}}
+~ trace: x
+~ trace: x
+~ trace: x
+~ trace: x
+! attribute 'x' missing
+> let s = { }; t = { }; in s.${builtins.trace "a" "a"}.${t.${builtins.trace "x" "x"}}
+~ trace: a
+~ trace: a
+~ trace: x
+~ trace: x
+! attribute 'a' missing
+> let s.a.b = 1; in ((s.${"a"}).${"b" + ""}).c or (throw "x")
+! x
+> let s = { a = { }; }; in s.a.b or (throw "z")
+… from the definition of 'a'
+! z
+> assert !(''a'''b'' != 1); 1
+! assertion '(! (("a" + "''" + "b") != 1))' failed
+> let s = { ${"a"} = x: x; }; in builtins.trace s.a 1
+= 1
+~ trace: «lambda a @ «string»:1:140»
+> let k = "a"; s = { ${k} = x: { a, b ? 1 }: x; }; in builtins.trace s.a (builtins.trace (s.a 1) (s.a 1 { }))
+~ trace: «lambda a @ «string»:1:147»
+~ trace: «lambda a @ «string»:1:150»
+! function 'a' called without required argument 'a'
+> let f = k: { ${k} = x: x; }; a = f "a"; b = f "b"; in builtins.seq a (builtins.trace a.a (builtins.trace b.b (builtins.trace a.a 1)))
+= 1
+~ trace: «lambda a @ «string»:1:141»
+~ trace: «lambda b @ «string»:1:141»
+~ trace: «lambda b @ «string»:1:141»
+> let f = a: b: { ${a} = x: y: { b, ... }: x; ${b} = { x }: x; ${a + b} = y: let z = 1; in z: z; }; s = f "a" "b"; in builtins.trace [ s.a s.b s.ab (s.a 1) (s.a 1 2) (s.ab 1) ] (builtins.trace (s.a 1) (builtins.trace (s.a 1 2) (builtins.trace s.ab 1)))
+= 1
+~ trace: [ «thunk» «thunk» «thunk» «thunk» «thunk» «thunk» ]
+~ trace: «lambda a @ «string»:1:147»
+~ trace: «lambda a @ «string»:1:150»
+~ trace: «lambda ab @ «string»:1:193»
+> let f = k: { ${k} = { first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, thirteenth, fourteenth, fifteenth }: [ first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 ]; }; a = f "a"; b = f "b"; in builtins.seq a (builtins.trace a.a (builtins.trace b.b (a.a { })))
+~ trace: «lambda a @ «string»:1:141»
+~ trace: «lambda b @ «string»:1:141»
+! function 'b' called without required argument 'first'
+> let f = k: { ${k} = x: { first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, thirteenth, fourteenth, fifteenth }: [ first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 ]; }; a = f "a"; b = f "b"; in builtins.seq a (builtins.trace (a.a 1) (builtins.seq b (builtins.trace a.a (a.a 1 { }))))
+~ trace: «lambda a @ «string»:1:144»
+~ trace: «lambda b @ «string»:1:141»
+! function 'b' called without required argument 'first'
+> let f = n: if n == 0 then 0 else 1 - f (n - 1); in f 4999
+= 1
+> let f = n: if n == 0 then 0 else 1 - f (n - 1); in f 5000
+… while evaluating a branch condition
+… in the left operand of '=='
+! stack overflow; max-call-depth exceeded
+> let f = n: if n == 0 then 0 else -(2 * (f (n - 1) / 3)); in f 2499
+= 0
+> let f = n: if n == 0 then 0 else -(2 * (f (n - 1) / 3)); in f 2500
+… while evaluating a branch condition
+… in the left operand of '=='
+! stack overflow; max-call-depth exceeded
+> let f = n: if n == 0 then 0 else 1-(1-(1-(1-(1-(1-(1-(1-(1-(f (n - 1)))))))))); in f 999
+= 1
+> let f = n: if n == 0 then 0 else 1-(1-(1-(1-(1-(1-(1-(1-(1-(f (n - 1)))))))))); in f 1000
+… while evaluating a branch condition
+… in the left operand of '=='
+! stack overflow; max-call-depth exceeded
+> let f = n: if n == 0 then 0 else builtins.foldl' (a: b: f (n - 1)) 0 [ 1 ]; in f 3333
+= 0
+> let f = n: if n == 0 then 0 else builtins.foldl' (a: b: f (n - 1)) 0 [ 1 ]; in f 3334
+! stack overflow; max-call-depth exceeded
+> (builtins.foldl' (acc: x: { v = acc.v - x; }) { v = 0; } (builtins.genList (x: x) 12000)).v
+… from the definition of 'v'
+! stack overflow; max-call-depth exceeded
+> let c = n: (builtins.foldl' (acc: x: { v = acc.v + x; }) { v = 0; } (builtins.genList (x: x) n)).v; f = n: if n == 0 then 0 else (x: x) (f (n - 1)); in builtins.seq (c 9000) (f 4999)
+= 0
+> let c = n: (builtins.foldl' (acc: x: { v = acc.v + x; }) { v = 0; } (builtins.genList (x: x) n)).v; f = n: if n == 0 then 0 else (x: x) (f (n - 1)); in builtins.seq (c 9000) (f 5001)
+! stack overflow; max-call-depth exceeded
+> let f = n: if n == 0 then [ ] else [ (f (n - 1)) ]; g = n: if n == 0 then 0 else (x: x) (g (n - 1)); in [ (f 3300 == f 3300) (g 4998) ]
+= [ true 0 ]
+> with { }.${builtins.trace "a" "a"} or (throw "z"); [ foo ]
+~ trace: a
+~ trace: a
+! z
+> with { a = throw "z"; }.${builtins.trace "a" "a"}; [ { a.b = 1; }.${builtins.trace "b" "a"}.${foo} ]
+~ trace: b
+~ trace: a
+~ trace: a
+~ trace: a
+~ trace: b
+~ trace: b
+… from the definition of 'a'
+… from the definition of 'a'
+! z
+> let a = { name = "a"; system = "x"; builder = "a"; __structuredAttrs = true; exportReferencesGraph = 1; }; in [ (derivation a).drvPath (derivation a).drvPath ]
+= [ "/nix/store/4p8lr4z5bqqb8ki3icnfwlkz75bwlf8f-a.drv" "/nix/store/4p8lr4z5bqqb8ki3icnfwlkz75bwlf8f-a.drv" ]
+~ warning: 'exportReferencesGraph' in structured attrs is not a JSON object, ignoring
+~ warning: 'exportReferencesGraph' in structured attrs is not a JSON object, ignoring
+> builtins.storePath (builtins.findFile [ ] "nix/fetchurl.nix")
+! path '<nix/fetchurl.nix>' is not in the Nix store
+> [ "${dirOf <nix/fetchurl.nix>}" (builtins.path { path = dirOf <nix/fetchurl.nix>; filter = a: b: builtins.trace [ a b ] false; }) ]
+= [ "/nix/store/6yqd80yf7hmz379if50z10blsll27l84-source" "/nix/store/0ccnxa25whszw7mgbgyzdm4nqc0zwnm8-source" ]
+~ trace: [ "/fetchurl.nix" "regular" ]
+> builtins.path { path = dirOf <nix/fetchurl.nix>; recursive = false; }
+… while adding path '<nix/>'
+! file '<nix/>' is not a regular file
+> builtins.readFile <nix/x>
+! file '<nix/x>' does not exist
+> builtins.readFile (dirOf <nix/fetchurl.nix>)
+! file '<nix/>' is not a regular file
+> builtins.readDir <nix/fetchurl.nix>
+! file '<nix/fetchurl.nix>' is not a directory
+> import (dirOf <nix/fetchurl.nix>)
+! file '<nix/default.nix>' does not exist
+> builtins.path { path = <nix/x>; recursive = false; }
+… while adding path '<nix/x>'
+! file '<nix/x>' does not exist
+> [ (/a < <nix/x>) (<nix/x> < /y) (<nix/x> < /x) (<nix/x> == /x) (builtins.sort builtins.lessThan [ /z <nix/x> /a ]) ]
+= [ true true false false [ /a <nix/x> /z ] ]
+> [ (dirOf <nix/x> + "z") (<nix/x> + "z") (<nix/x> + "/../z") (<nix/x> + "" == /x) ]
+= [ /z /xz /z true ]

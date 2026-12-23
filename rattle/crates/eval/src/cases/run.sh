@@ -15,12 +15,12 @@ export CASE_ENV=value
 here=$(dirname "$0")
 prelude=$(cat "$here/prelude.txt")
 random=$(cat "$here/random.nix")
-features="parse-toml-timestamps"
 
 evaluate() {
   local flags=(--eval --strict --readonly-mode --show-trace) expression=$1 error start=$prelude
   [[ $expression != random\ * ]] || start="let random = $random; in"
-  [[ $expression != *"#timestamps"* ]] || flags+=(--extra-experimental-features "$features")
+  [[ $expression != *"#timestamps"* ]] || flags+=(--extra-experimental-features parse-toml-timestamps)
+  [[ $expression != *"#flakes"* ]] || flags+=(--extra-experimental-features flakes)
   error=$(mktemp)
   timeout 60 "$bin" "${flags[@]}" -E "$start $expression" 2> "$error" | sed 's/^/= /' || true
   sed 's/\x1b\[[0-9;]*m//g' "$error" | normalize

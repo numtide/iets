@@ -4,7 +4,7 @@
 use crate::testing::eval_with;
 use crate::vm::Options;
 
-const FILES: [(&str, &str); 11] = [
+const FILES: [(&str, &str); 14] = [
     ("basics", include_str!("../cases/basics.txt")),
     ("numbers", include_str!("../cases/numbers.txt")),
     ("lists", include_str!("../cases/lists.txt")),
@@ -16,6 +16,9 @@ const FILES: [(&str, &str); 11] = [
     ("random", include_str!("../cases/random.txt")),
     ("versions", include_str!("../cases/versions.txt")),
     ("xml", include_str!("../cases/xml.txt")),
+    ("fuzz", include_str!("../cases/fuzz.txt")),
+    ("order", include_str!("../cases/order.txt")),
+    ("flakes", include_str!("../cases/flakes.txt")),
 ];
 
 const PRELUDE: &str = include_str!("../cases/prelude.txt");
@@ -49,7 +52,8 @@ fn is_same(result: &str, expected: &str) -> bool {
 
 #[test]
 fn recorded_results() {
-    check(&FILES);
+    // As the program: a test thread has a small stack.
+    native::stack::with_stack(1 << 30, || check(&FILES));
 }
 
 fn check(files: &[(&str, &str)]) {
@@ -58,8 +62,10 @@ fn check(files: &[(&str, &str)]) {
         for case in format!("\n{text}").split("\n> ").skip(1) {
             let (expression, result) = case.split_once('\n').unwrap_or((case, ""));
             let mut options = Options::default();
-            if expression.contains("#timestamps") {
-                options.features.push("parse-toml-timestamps".to_string());
+            for (mark, feature) in [("#timestamps", "parse-toml-timestamps"), ("#flakes", "flakes")] {
+                if expression.contains(mark) {
+                    options.features.push(feature.to_string());
+                }
             }
             let result = (expected(result), eval_with(options, &complete(expression)));
             if !is_same(&result.1, &result.0) {

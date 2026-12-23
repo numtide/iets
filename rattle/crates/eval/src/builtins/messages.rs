@@ -1,11 +1,25 @@
 //! Lines on stderr, as the logger of Nix writes them.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const ESCAPE: u8 = 0x1b;
 
+static IS_MUTED: AtomicBool = AtomicBool::new(false);
+
+/// Drops the lines of `run`. This is for something that Nix does not evaluate at this time.
+pub(crate) fn quietly<T>(run: impl FnOnce() -> T) -> T {
+    let was_muted = IS_MUTED.swap(true, Relaxed);
+    let result = run();
+    IS_MUTED.store(was_muted, Relaxed);
+    result
+}
+
 /// Writes `text` and the end of the line. Nobody can use an error of this write.
 pub fn log(text: &[u8]) {
+    if IS_MUTED.load(Relaxed) {
+        return;
+    }
     let mut line = filtered(text);
     line.push(b'\n');
     let _ = std::io::stderr().write_all(&line);

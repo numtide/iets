@@ -68,7 +68,7 @@ fn hash_file(vm: &mut Vm, a: Args) -> Answer {
 
 fn convert_hash(vm: &mut Vm, a: Args) -> Answer {
     let args = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.convertHash")?;
-    let [hash, algo, format] = [&b"hash"[..], b"hashAlgo", b"toHashFormat"].map(|name| vm.syms.intern(name));
+    let [hash, algo, format] = [&b"hash"[..], b"hashAlgo", b"toHashFormat"].map(|name| vm.name_of(name));
     let hash = vm.attr_for(args, hash, "while locating the attribute 'hash'")?;
     let hash = vm.need(Vm::need_plain_text, hash, "while evaluating the attribute 'hash'")?;
     let algo = match vm.get(args, algo) {
@@ -143,7 +143,7 @@ fn add_output_dependencies(vm: &mut Vm, a: Args) -> Answer {
 fn get_context(vm: &mut Vm, a: Args) -> Answer {
     let text = vm.need(Vm::need_string, vm.arg(a, 0), "while evaluating the argument passed to builtins.getContext")?;
     let elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
-    let all_outputs = vm.syms.intern(b"allOutputs");
+    let all_outputs = vm.name_of(b"allOutputs");
     let mut entries = Vec::new();
     // The elements are in the order of the paths, so those of one path lie together.
     for elems in elems.chunk_by(|x, y| x.item == y.item) {
@@ -162,6 +162,7 @@ fn get_context(vm: &mut Vm, a: Args) -> Answer {
             let outputs = vm.heap.list_of(outputs.len(), |_, i| sym_word(outputs[i]));
             info.push((sym::OUTPUTS, outputs));
         }
+        vm.ranks.note(elems[0].item);
         entries.push((elems[0].item, vm.set_of(&mut info, 0)));
     }
     Ok(vm.set_of(&mut entries, 0))
@@ -173,7 +174,8 @@ fn append_context(vm: &mut Vm, a: Args) -> Answer {
     let more = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
     let mut elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
     let shape = vm.shape_of(more);
-    for i in 0..vm.set_size(more) {
+    vm.name_of(b"allOutputs");
+    for &i in &*vm.slot_order(shape) {
         let path = vm.shapes.names(shape)[i as usize];
         let info = vm.slot(more, i);
         let at = Place::Attribute(vm.origin_of(more), path);
@@ -187,21 +189,22 @@ fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem
     let text = vm.syms.text(path);
     let is_drv = text.ends_with(b".drv");
     if !spath::is_store_path(&vm.options.store_dir, text) {
-        let msg = Msg::new("context key '").bytes(text).text("' is not a store path");
+        let msg = Msg::new("context key '").bytes(&vm.quoted_name(path)).text("' is not a store path");
         let failed = vm.failed(Class::Eval, msg);
         vm.error.set_place(at);
         return Err(failed);
     }
+    let cell = info;
     let info = vm.forced(info)?;
     if !vm.is_set(info) {
-        vm.fail_type("a set", info);
+        vm.fail_cell_type("a set", cell);
         vm.trace_at("while evaluating the value of a string context", at);
         return Err(Failed);
     }
     if has_flag(vm, info, sym::PATH)? {
         elems.push(Elem { item: path, tag: tag::PATH });
     }
-    let all_outputs = vm.syms.intern(b"allOutputs");
+    let all_outputs = vm.name_of(b"allOutputs");
     if has_flag(vm, info, all_outputs)? {
         if !is_drv {
             return Err(not_a_derivation(vm, "all-outputs", path, at));
@@ -210,9 +213,10 @@ fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem
     }
     if let Some(outputs) = vm.get(info, sym::OUTPUTS) {
         let of_outputs = Place::Attribute(vm.origin_of(info), sym::OUTPUTS);
+        let cell = outputs;
         let outputs = vm.forced(outputs)?;
         if !vm.heap.is_list(outputs) {
-            vm.fail_type("a list", outputs);
+            vm.fail_cell_type("a list", cell);
             vm.trace_at("while evaluating the `outputs` attribute of a string context", of_outputs);
             return Err(Failed);
         }
@@ -220,7 +224,7 @@ fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem
             return Err(not_a_derivation(vm, "derivation output", path, at));
         }
         for i in 0..vm.length(outputs) {
-            let output = vm.need_name(vm.heap.item(outputs, i));
+            let output = vm.need_symbol(vm.heap.item(outputs, i));
             let why = "while evaluating an output name within a string context";
             let output = vm.explain_attribute(output, why, of_outputs)?;
             elems.push(Elem { item: path, tag: tag::OUTPUT | output << 2 });
@@ -237,19 +241,30 @@ fn has_flag(vm: &mut Vm, info: Word, name: Sym) -> Result<bool, Failed> {
 }
 
 fn not_a_derivation(vm: &mut Vm, what: &str, path: Sym, at: Place) -> Failed {
-    let msg = Msg::new(&format!("tried to add {what} context of ")).bytes(vm.syms.text(path));
+    let msg = Msg::new(&format!("tried to add {what} context of ")).bytes(&vm.quoted_name(path));
     let failed = vm.failed(Class::Eval, msg.text(", which is not a derivation, to a string"));
     vm.error.set_place(at);
     failed
 }
 
 impl Vm {
+    /// The elements of a context in the order of Nix: paths, whole derivations, outputs.
+    pub(crate) fn sorted_context(&self, context: CtxId) -> Vec<Elem> {
+        let mut elems = self.ctxs.elems(context).to_vec();
+        elems.sort_by_cached_key(|elem| {
+            let kind = elem.tag & 3;
+            let output = if kind == tag::OUTPUT { self.syms.text(elem.tag >> 2) } else { b"" };
+            (kind, self.syms.text(elem.item), output)
+        });
+        elems
+    }
+
     /// An element of a context as an error message shows it.
     pub fn show_context_elem(&self, elem: Elem) -> Vec<u8> {
         let path = self.syms.text(elem.item);
         match elem.tag & 3 {
             tag::OUTPUT => [path, b"^", self.syms.text(elem.tag >> 2)].concat(),
-            tag::WHOLE => [path, b"^*"].concat(),
+            tag::WHOLE => [path, b" (deep)"].concat(),
             _ => path.to_vec(),
         }
     }

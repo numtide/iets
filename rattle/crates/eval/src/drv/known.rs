@@ -174,7 +174,7 @@ impl Vm {
             }
         }
         let context = self.ctxs.from_elems(elems);
-        let modulo = self.nested(|vm| vm.modulo_of(&text, &read, context))?;
+        let modulo = self.recursive(|vm| vm.modulo_of(&text, &read, context))?;
         let mut outputs = Vec::with_capacity(read.outputs.len());
         for output in &read.outputs {
             let name = self.syms.intern(output.name);
@@ -223,8 +223,12 @@ impl Vm {
         if self.ctxs.elems(context).iter().all(|elem| elem.tag != tag::WHOLE) {
             return Ok(context);
         }
-        let elems = self.ctxs.elems(context).to_vec();
+        let elems = self.sorted_context(context);
         let (whole, mut elems): (Vec<Elem>, Vec<Elem>) = elems.into_iter().partition(|elem| elem.tag == tag::WHOLE);
+        if let Some(absent) = whole.iter().map(|elem| elem.item).find(|&drv| !self.is_valid(drv)) {
+            let msg = Msg::new("path '").bytes(self.syms.text(absent)).text("' is not valid");
+            return Err(self.failed(Class::Eval, msg));
+        }
         for item in self.closure(whole.iter().map(|elem| elem.item).collect())? {
             elems.push(Elem { item, tag: tag::PATH });
             if self.syms.text(item).ends_with(b".drv") {

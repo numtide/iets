@@ -1,0 +1,103 @@
+The order of the names of a set. Nix forces, compares and reports them in the order in which it made their symbols.
+> ({ b, a }: 1) { }
+! function 'anonymous lambda' called without required argument 'b'
+> let a = 1; in ({ b, a }: a) { }
+! function 'anonymous lambda' called without required argument 'a'
+> let x = { a = 1; }; in ({ b, a }: 1) { }
+! function 'anonymous lambda' called without required argument 'a'
+> ({ b ? { a = 1; }, a, c }: 1) { }
+! function 'anonymous lambda' called without required argument 'a'
+> ({ b }: 1) { b = 1; d = 1; c = 1; }
+! function 'anonymous lambda' called with unexpected argument 'd'
+> let c = 1; in ({ b }: 1) { b = 1; d = c; c = 1; }
+! function 'anonymous lambda' called with unexpected argument 'c'
+> ({ b }@d: 1) { b = 1; c = 1; d = 1; }
+! function 'anonymous lambda' called with unexpected argument 'd'
+> ({ b }: 1) { b = 1; "if" = 1; a = 1; }
+! function 'anonymous lambda' called with unexpected argument '"if"'
+> ({ b }: 1) { b = 1; a = 1; "if" = 1; }
+! function 'anonymous lambda' called with unexpected argument 'a'
+> let k = "if"; in ({ b }: 1) { b = 1; a = 1; "if" = 1; }
+! function 'anonymous lambda' called with unexpected argument 'a'
+> ({ b }: 1) { b = 1; self = 1; "" = 1; }
+! function 'anonymous lambda' called with unexpected argument 'self'
+> { b = 1; a = throw "a"; } == { b = 2; a = 1; }
+= false
+> { a = throw "a"; b = 1; } == { b = 2; a = 1; }
+! a
+> let b = 1; in { a = throw "a"; b = 1; } == { b = 2; a = 1; }
+= false
+> { b = 1; a = throw "a"; } == { c = 1; a = 1; }
+= false
+> { a = throw "a"; b = 1; } == { c = 1; a = 1; }
+! a
+> { b = throw "b"; a = throw "a"; } == { a = 1; b = 1; }
+! b
+> { a = { d = throw "d"; c = 1; }; b = 1; } == { a = { c = 2; d = 1; }; b = 2; }
+! d
+> { b = [ 1 { c = 1; } ]; a = [ (throw "a") ]; } == { b = [ 1 { c = 2; } ]; a = [ ]; }
+= false
+> { b = 1; a = builtins.abort "a"; } == { a = 1; b = 2; }
+= false
+> builtins.deepSeq { b = throw "b"; a = throw "a"; } 1
+! b
+> let a = 1; in builtins.deepSeq { b = throw "b"; a = throw "a"; } 1
+! a
+> builtins.deepSeq { b.c = throw "b"; a = throw "a"; } 1
+! b
+> builtins.deepSeq { value = throw "value"; success = throw "success"; key = throw "key"; } 1
+! value
+> assert { b = 1; a = 1; } == { b = 2; a = 2; }; 1
+… while evaluating the condition of the assertion '({ a = 1; b = 1; } == { a = 2; b = 2; })'
+… while comparing attribute 'b'
+… where left hand side is
+… where right hand side is
+! an integer with value '1' is not equal to an integer with value '2'
+> assert { a = 1; b = 1; } == { b = 2; a = 2; }; 1
+… while evaluating the condition of the assertion '({ a = 1; b = 1; } == { a = 2; b = 2; })'
+… while comparing attribute 'a'
+… where left hand side is
+… where right hand side is
+! an integer with value '1' is not equal to an integer with value '2'
+> assert { a = 1; d = 1; } == { c = 1; a = 1; }; 1
+… while evaluating the condition of the assertion '({ a = 1; d = 1; } == { a = 1; c = 1; })'
+! attribute name 'd' is contained in '{ a = 1; d = 1; }', but not in '{ a = 1; c = 1; }'
+> assert { d = 1; a = 1; } == { c = 1; a = 1; }; 1
+… while evaluating the condition of the assertion '({ a = 1; d = 1; } == { a = 1; c = 1; })'
+! attribute name 'd' is contained in '{ a = 1; d = 1; }', but not in '{ a = 1; c = 1; }'
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq (builtins.listToAttrs [ (f "q2") (f "q1") ]) 1
+! q2
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq (builtins.hasAttr ("q" + "1") { }) (builtins.deepSeq (builtins.listToAttrs [ (f "q2") (f "q1") ]) 1)
+! q1
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq [ (builtins.fromJSON "{\"q1\":{\"q3\":1},\"q2\":1}") (builtins.listToAttrs [ (f "q2") (f "q3") (f "q1") ]) ] 1
+! q1
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq [ (builtins.tryEval 1) (builtins.listToAttrs [ (f "q1") (f "succes" ) ]) ] 1
+! q1
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq [ (builtins.parseDrvName "a-1") (builtins.listToAttrs [ (f "q1") (f ("ver" + "sion")) ]) ] 1
+! version
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq [ (builtins.getContext "") (builtins.listToAttrs [ (f "q1") (f ("all" + "Outputs")) ]) ] 1
+! allOutputs
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq [ (builtins.groupBy (n: "q${toString n}") [ 3 1 2 ]) (builtins.listToAttrs [ (f "q1") (f "q2") (f "q3") ]) ] 1
+! q3
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq [ ({ q3 = 1; }.${"q" + "2"} or 1) (builtins.listToAttrs [ (f "q1") (f "q2") (f "q3") ]) ] 1
+! q3
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq [ (removeAttrs { } [ "q2" ]) (builtins.listToAttrs [ (f "q1") (f "q2") ]) ] 1
+! q2
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq [ (builtins.catAttrs "q2" [ ]) (builtins.listToAttrs [ (f "q1") (f "q2") ]) ] 1
+! q2
+> let f = n: { name = n + ""; value = throw n; }; in builtins.deepSeq (builtins.listToAttrs [ (f "q1") (f "q2") { name = "q2"; value = 1; } ]) 1
+! q1
+> let l = [ (x: x) (_: throw "used") ]; in { b = { inherit l; }; a = 1; } == { b = { inherit l; }; a = 2; }
+= false
+> let s = { b = s; a = 1; }; t = { b = t; a = 2; }; in s == t
+! stack overflow; max-call-depth exceeded
+> let s = { a = 1; b = s; }; t = { a = 2; b = t; }; in s == t
+= false
+> builtins.appendContext "" { "/nix/store/x" = { }; "/nix/y" = { }; }
+! context key '"/nix/store/x"' is not a store path
+> builtins.appendContext "" { "/nix/y" = { }; "/nix/store/x" = { }; }
+! context key '"/nix/y"' is not a store path
+> builtins.appendContext "" { "/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a".allOutputs = true; }
+! tried to add all-outputs context of "/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a", which is not a derivation, to a string
+> builtins.appendContext "" { "/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a".outputs = [ "out" ]; }
+! tried to add derivation output context of "/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a", which is not a derivation, to a string

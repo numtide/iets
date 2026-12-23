@@ -44,6 +44,8 @@ pub(crate) mod record {
     pub const CONTEXT: u32 = 6;
     /// A step of a call through `__functor`. `pc` = the set.
     pub const FUNCTOR: u32 = 7;
+    /// Another record, whose kind is in the last mark of `depth.rs`.
+    pub const MARK: u32 = 8;
 }
 
 #[derive(Clone, Copy)]
@@ -81,12 +83,10 @@ pub(crate) struct Machine {
     pub first_record: *mut Record,
     /// `max-call-depth` of Nix.
     pub max_calls: usize,
-    /// At this height of the control stack, the calls are counted. Each level of `nested` makes it one lower.
+    /// At this height of the control stack, the calls are counted. See `depth.rs`. Each level of `nested` makes it one lower.
     pub limit: *mut Record,
     /// How many `run` and other recursive native functions are active.
     pub native_depth: u32,
-    /// How many of them are not `run`. Nix counts them as calls.
-    pub nested: usize,
 }
 
 /// A call has at most two native levels: one that compares or prints, and one that forces a part of it. Each one can use
@@ -96,6 +96,10 @@ pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * MAX_CALLS;
 /// The default of `max-call-depth`.
 const MAX_CALLS: u32 = 10_000;
 
+/// A bit in `Record::pc` of a builtin whose call has no other record. The first record after the top one has a `pc`, too: it
+/// tells where native code runs, and `run` leaves it as it is.
+pub(crate) const IN_BUILTIN: u32 = 1;
+
 impl Machine {
     pub fn new(heap: &Heap) -> Machine {
         let records = heap.region.control_stack() as *mut Record;
@@ -104,9 +108,8 @@ impl Machine {
             cs: records,
             first_record: records,
             max_calls: MAX_CALLS as usize,
-            limit: records.wrapping_add(MAX_CALLS as usize),
+            limit: records,
             native_depth: 0,
-            nested: 0,
         }
     }
 }
@@ -243,6 +246,7 @@ impl Vm {
                 () => {
                     self.machine.sp = sp;
                     self.machine.cs = cs;
+                    (*cs).pc = pc.addr() as u32;
                 };
             }
             macro_rules! push_record {
@@ -256,6 +260,14 @@ impl Vm {
                 ($then:expr, $sp:expr) => {
                     push_record!(record::RETURN, ($then).addr() as u32, word_of(fp), $sp);
                     if cs >= self.machine.limit && !self.check_depth(cs) {
+                        leave_to!(Next::Fail);
+                    }
+                };
+            }
+            // An operator that Nix counts as a call.
+            macro_rules! check_operator {
+                () => {
+                    if cs >= self.machine.limit && !self.check_operator(cs, pc.addr() as u32) {
                         leave_to!(Next::Fail);
                     }
                 };
@@ -374,7 +386,9 @@ impl Vm {
                 };
             }
 
-            push_record!(record::NATIVE | (next as u32) << 8, 0, 0, sp);
+            (*cs).kind = record::NATIVE | (next as u32) << 8;
+            (*cs).sp = sp.addr() as u32;
+            cs = cs.add(1);
             sp = sp.add(count as usize);
             loop {
                 if next == Next::Force {
@@ -384,8 +398,8 @@ impl Vm {
                         let (state, second) = read_pair(thunk);
                         if state & 3 == state::DONE {
                             acc = second;
-                        } else if state & 3 == state::BUSY {
-                            self.fail_forced(acc, cs, pc.addr() as u32, word_of(fp));
+                        } else if state & (3 | state::BUSY_APPLY) == state::BUSY {
+                            self.fail_forced(acc, (sp, cs), pc.addr() as u32, word_of(fp));
                             pc = code::at(Code::RETURN);
                             next = Next::Fail;
                         } else {
@@ -395,10 +409,11 @@ impl Vm {
                                 fp = at(second);
                                 pc = code::at(self.body_at(state >> 2).pc);
                             } else {
-                                *thunk = state ^ (state::APPLY ^ state::BUSY) | state::BUSY_APPLY;
+                                // Nix does not mark an application that runs, so one that needs itself starts again.
+                                *thunk = state & !3 | state::BUSY | state::BUSY_APPLY;
                                 pc = code::at(Code::RETURN);
                                 acc = second;
-                                count = state >> 2;
+                                count = (state & !state::BUSY_APPLY) >> 2;
                                 for i in 0..count as usize {
                                     *sp.add(i) = *thunk.add(SLOTS + i);
                                 }
@@ -492,7 +507,7 @@ impl Vm {
                                 }
                                 record::BUILTIN => {
                                     let builtin = BUILTINS.get_unchecked(more as usize);
-                                    pc = code::at(record.pc);
+                                    pc = code::at(record.pc & !IN_BUILTIN);
                                     fp = at(record.fp);
                                     sp = std::ptr::without_provenance_mut(record.sp as usize);
                                     let end = sp.add(builtin.arity as usize);
@@ -510,6 +525,10 @@ impl Vm {
                                 record::MORE => {
                                     sp = std::ptr::without_provenance_mut::<u32>(record.sp as usize).add(more as usize);
                                     leave_to!(Next::Apply, more);
+                                }
+                                record::MARK => {
+                                    (*top).kind = self.remove_mark();
+                                    cs = top.add(1);
                                 }
                                 record::PATTERN => {
                                     sp = std::ptr::without_provenance_mut(record.sp as usize);
@@ -531,6 +550,12 @@ impl Vm {
                         op::LOC => {
                             let place = fp.add(SLOTS + a as usize);
                             pc = pc.add(1);
+                            force_place!(place, pc);
+                        }
+                        op::ALIAS => {
+                            let place = fp.add(SLOTS + a as usize);
+                            self.aliases.note((*cs.sub(1)).kind, *place, pc.addr() as u32);
+                            pc = pc.add(3);
                             force_place!(place, pc);
                         }
                         op::LOCD => {
@@ -667,6 +692,7 @@ impl Vm {
                         }
                         op::JLT | op::JNLT => {
                             let left = pop!();
+                            check_operator!();
                             let less = if is_small_int(left) && is_small_int(acc) {
                                 ((left << 3) as i32) < ((acc << 3) as i32)
                             } else {
@@ -674,7 +700,7 @@ impl Vm {
                                 let Ok(less) = self.less(left, acc) else { leave_to!(Next::Fail) };
                                 less
                             };
-                            jump_if!(less == (word & 0xFF == op::JLT), a, 1);
+                            jump_if!(less == (word & 0xFF == op::JLT), a, 2);
                         }
                         op::PUSH => {
                             *sp = acc;
@@ -764,7 +790,7 @@ impl Vm {
                                         }
                                         if is_new || is_thunk(acc) {
                                             let kind = record::BUILTIN | number << 8;
-                                            push_record!(kind, then.addr() as u32, word_of(fp), args);
+                                            push_record!(kind, then.addr() as u32 | IN_BUILTIN, word_of(fp), args);
                                             sp = args.add(last);
                                             if is_new {
                                                 pc = code::at(self.body_at(descriptor >> 3).pc);
@@ -779,6 +805,7 @@ impl Vm {
                                     *args.add(last) = acc;
                                     self.machine.sp = args.add(last + 1);
                                     self.machine.cs = cs;
+                                    (*cs).pc = pc.addr() as u32 | IN_BUILTIN;
                                     try_acc!((builtin.f)(self, args_at(args)));
                                     pc = then;
                                     force!(pc);
@@ -892,28 +919,36 @@ impl Vm {
                             sp = parts;
                             pc = pc.add(1);
                         }
-                        op::ADD | op::SUB => {
+                        op::ADD => {
                             let left = pop!();
                             if is_small_int(left) && is_small_int(acc) {
-                                let (x, y) = (small_int(left), small_int(acc));
-                                acc = self.heap.int(if word & 0xFF == op::ADD { x + y } else { x - y });
+                                acc = self.heap.int(small_int(left) + small_int(acc));
                             } else {
                                 save!();
-                                try_acc!(if word & 0xFF == op::ADD {
-                                    self.add(left, acc)
-                                } else {
-                                    self.subtract(left, acc)
-                                });
+                                try_acc!(self.add(left, acc));
+                            }
+                            pc = pc.add(1);
+                        }
+                        op::SUB => {
+                            let left = pop!();
+                            check_operator!();
+                            if is_small_int(left) && is_small_int(acc) {
+                                acc = self.heap.int(small_int(left) - small_int(acc));
+                            } else {
+                                save!();
+                                try_acc!(self.subtract(left, acc));
                             }
                             pc = pc.add(1);
                         }
                         op::MUL => {
                             let left = pop!();
+                            check_operator!();
                             try_acc!(self.multiply(left, acc));
                             pc = pc.add(1);
                         }
                         op::DIV => {
                             let left = pop!();
+                            check_operator!();
                             try_acc!(self.divide(left, acc));
                             pc = pc.add(1);
                         }

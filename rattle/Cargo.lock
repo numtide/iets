@@ -27,6 +27,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz"
+version = "0.1.0"
+dependencies = [
+ "native",
+ "nixeval",
+]
+
+[[package]]
 name = "native"
 version = "0.1.0"
 dependencies = [

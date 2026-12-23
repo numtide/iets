@@ -1,0 +1,77 @@
+//! Names that share one cell in Nix.
+//!
+//! In `let a = b; b = x: x; in` Nix fills the slots in the order of its symbols. If it fills the slot of `b` first, `a` gets
+//! the cell of `b`. If not, `a` gets a new cell. `[ a ] == [ b ]` and a printer show the difference. The compiler does not
+//! know this order (see `rank.rs`), so `a` always gets a thunk, whose code is `ALIAS`. `Vm::shared_cell` finds the cell that
+//! Nix has.
+
+use std::collections::HashMap;
+
+use crate::code::op;
+use crate::vm::Vm;
+use crate::word::*;
+
+/// A thunk with `ALIAS` that ran.
+#[derive(Clone, Copy)]
+struct Alias {
+    /// What the slot of the other name had.
+    target: Word,
+    pc: u32,
+}
+
+/// The fields of `Vm` for this module.
+#[derive(Default)]
+pub struct Aliases {
+    /// The thunks that are not in `known`.
+    new: Vec<(Word, Alias)>,
+    known: HashMap<Word, Alias>,
+}
+
+impl Aliases {
+    /// `pc` is the `ALIAS` that runs for `thunk`.
+    pub(crate) fn note(&mut self, thunk: Word, target: Word, pc: u32) {
+        self.new.push((thunk, Alias { target, pc }));
+    }
+
+    fn find(&mut self, thunk: Word) -> Option<Alias> {
+        self.known.extend(self.new.drain(..));
+        self.known.get(&thunk).copied()
+    }
+}
+
+impl Vm {
+    /// The cell that Nix has in the place of this one.
+    pub(crate) fn shared_cell(&mut self, mut cell: Word) -> Word {
+        while let Some(Alias { target, pc }) = self.alias_of(cell) {
+            let (name, other) = (self.code.word(pc + 4), self.code.word(pc + 8));
+            if name == other || self.first_made(&[name, other]) != Some(other) {
+                break;
+            }
+            cell = target;
+        }
+        cell
+    }
+
+    /// Whether `thunk` waits at `pc` for the other name, and Nix has no thunk there. Then the error is where `thunk` is needed.
+    pub(crate) fn is_extra_step(&mut self, thunk: Word, pc: u32) -> bool {
+        self.alias_of(thunk).is_some_and(|alias| alias.pc + 12 == pc) && self.shared_cell(thunk) != thunk
+    }
+
+    fn alias_of(&mut self, cell: Word) -> Option<Alias> {
+        if !is_thunk(cell) {
+            return None;
+        }
+        let Some(body) = self.heap.waiting_body(cell) else { return self.aliases.find(cell) };
+        let pc = self.code.body(body).pc;
+        let word = self.code.word(pc);
+        let is_alias = word & 0xFF == op::ALIAS;
+        is_alias.then(|| Alias { target: self.heap.slot_of_waiting(cell, word >> 8), pc })
+    }
+
+    /// Whether Nix has the same cell in both places. The values of both cells are there, and they are the same word.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_one_cell(&mut self, x: Word, y: Word) -> bool {
+        self.shared_cell(x) == self.shared_cell(y)
+    }
+}

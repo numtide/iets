@@ -74,7 +74,8 @@ want_live() {
   local name=$1 dir=$2 code
   limited 5 "$name" "$NIX_ORACLE" >"$dir/raw.out" 2>"$dir/raw.err"; code=$?
   if [ $code = 1 ] && [[ $name = eval-okay-* ]]; then
-    # Some cases read a store path that they made.
+    # Some cases read a store path that they made. Then both programs get this flag.
+    echo --read-write-mode >"$dir/want.mode"
     NIX_REMOTE=$dir/store STORE_MODE=--read-write-mode limited 5 "$name" "$NIX_ORACLE" >"$dir/raw.out" 2>"$dir/raw.err"; code=$?
     chmod -R u+w "$dir/store"; rm -rf "$dir/store"
   fi
@@ -105,7 +106,7 @@ batch() {
   for name; do
     rm -f "$dir"/want.*
     if [ "$suite" = nix ]; then want_recorded "$name" "$dir"; else want_live "$name" "$dir"; fi
-    limited 10 "$name" "$bin" >"$dir/raw.out" 2>"$dir/raw.err"; code=$?
+    STORE_MODE=$(cat "$dir/want.mode" 2>/dev/null) limited 10 "$name" "$bin" >"$dir/raw.out" 2>"$dir/raw.err"; code=$?
     normal "$dir/raw.out" >"$dir/got.out"
     normal "$dir/raw.err" >"$dir/got.err"
     postprocess "$name" "$dir/got"

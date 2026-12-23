@@ -3,14 +3,17 @@
 //! `INTERFACES.md` in this folder tells which module does what.
 
 pub mod added;
+mod alias;
 mod assert;
 pub mod builtins;
 pub mod check;
 pub mod code;
 pub mod ctx;
 pub mod daemon;
+mod depth;
 mod details;
 mod disasm;
+mod dynamic_function;
 pub mod drv;
 pub mod error;
 pub mod exact;
@@ -44,6 +47,7 @@ pub mod parse;
 pub mod pos;
 pub mod print;
 pub mod quick;
+pub mod rank;
 pub mod print_xml;
 pub mod regex;
 mod report;

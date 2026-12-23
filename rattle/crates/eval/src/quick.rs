@@ -3,6 +3,7 @@
 //! It makes no tree and no message. It says "no error", or that it is not sure. Then `exact.rs` reads the text again.
 
 use crate::lex::{Dialect, Lexer, Tok, Token, parse_float, parse_integer};
+use crate::rank::Found;
 use crate::skip::{find_marks, plain_end, skip_value};
 use crate::strings::unescaped;
 use crate::sym::{self, Syms};
@@ -56,6 +57,11 @@ pub struct Quick {
     defined: Vec<u32>,
     /// By symbol: the number of the last list of names that had it.
     seen_in: Vec<u32>,
+    /// By symbol: the number of the last text that had it, and its hash or 0.
+    made_in: Vec<(u32, u32)>,
+    texts: u32,
+    /// The names of the last text, in the order in which Nix makes their symbols.
+    pub made: Vec<Found>,
     lists: u32,
     /// Used names that no scope around them defines yet. An outer `let` or `rec` can still do it.
     free: Vec<Sym>,
@@ -84,6 +90,9 @@ impl Quick {
             globals,
             defined: Vec::new(),
             seen_in: Vec::new(),
+            made_in: Vec::new(),
+            texts: 0,
+            made: Vec::new(),
             lists: 0,
             free: Vec::new(),
             free_outside: Vec::new(),
@@ -104,6 +113,8 @@ impl Quick {
     /// `extra` has the names of `scopedImport`.
     pub fn check(&mut self, text: &[u8], dialect: Dialect, extra: &[Vec<u8>]) -> bool {
         let extra: Vec<Sym> = extra.iter().map(|name| self.syms.intern(name)).collect();
+        self.texts += 1;
+        self.made.clear();
         extra.iter().for_each(|&name| self.define(name));
         let mut marks = std::mem::take(&mut self.marks);
         find_marks(text, &mut marks);
@@ -120,6 +131,22 @@ impl Quick {
         self.paths.clear();
         self.sets.clear();
         is_fine
+    }
+
+    /// Nix makes the symbol of a name now, if it has none.
+    #[inline(always)]
+    fn make(&mut self, name: Sym, at: u32) {
+        if name as usize >= self.made_in.len() {
+            self.make_room();
+        }
+        let (text, hash) = &mut self.made_in[name as usize];
+        if *text != self.texts {
+            *text = self.texts;
+            if *hash == 0 {
+                *hash = sym::hash(self.syms.text(name));
+            }
+            self.made.push(Found { at, hash: *hash });
+        }
     }
 
     fn forget_scopes(&mut self) {
@@ -157,6 +184,7 @@ impl Quick {
         let room = self.syms.len() * 2;
         self.defined.resize(room, 0);
         self.seen_in.resize(room, 0);
+        self.made_in.resize(room, (0, 0));
     }
 
     fn new_list(&mut self) {
@@ -330,7 +358,7 @@ impl Reader<'_> {
         let kind = self.token.kind;
         match kind {
             Tok::Id => return self.function_or_operators(),
-            Tok::BraceOpen if self.is_pattern() => self.pattern_function(NONE)?,
+            Tok::BraceOpen if self.is_pattern() => self.pattern_function(None)?,
             Tok::If => {
                 self.advance();
                 self.expr()?;
@@ -376,7 +404,7 @@ impl Reader<'_> {
             return self.pipes();
         }
         let saved = (self.lexer, self.token);
-        let arg = self.token.sym;
+        let (arg, at) = (self.token.sym, self.token.at);
         self.advance();
         match self.token.kind {
             Tok::Colon => {
@@ -384,11 +412,12 @@ impl Reader<'_> {
                 self.state.define(arg);
                 self.expr()?;
                 self.state.undefine(arg);
+                self.state.make(arg, at);
                 Ok(OTHER)
             }
             Tok::At => {
                 self.advance();
-                self.pattern_function(arg)?;
+                self.pattern_function(Some((arg, at)))?;
                 Ok(OTHER)
             }
             _ => {
@@ -424,10 +453,10 @@ impl Reader<'_> {
         matches!(self.token.kind, Tok::Colon | Tok::At)
     }
 
-    /// From the `{` of a set pattern. `arg` is the name before it, or `NONE`.
-    fn pattern_function(&mut self, arg: Sym) -> Result<()> {
+    /// From the `{` of a set pattern. `arg` is the name before it, and its place.
+    fn pattern_function(&mut self, mut arg: Option<(Sym, u32)>) -> Result<()> {
         let (mark, free) = (self.state.formals.len(), self.state.free.len());
-        if arg != NONE {
+        if let Some((arg, _)) = arg {
             self.add_formal(arg);
         }
         self.bracket(Tok::BraceOpen)?;
@@ -435,10 +464,11 @@ impl Reader<'_> {
         self.bracket(Tok::BraceClose)?;
         if self.token.kind == Tok::At {
             self.advance();
-            if arg != NONE || self.token.kind != Tok::Id || self.is_or() {
+            if arg.is_some() || self.token.kind != Tok::Id || self.is_or() {
                 return Err(Unsure);
             }
             self.add_formal(self.token.sym);
+            arg = Some((self.token.sym, self.token.at));
             self.advance();
         }
         self.want(Tok::Colon)?;
@@ -453,6 +483,9 @@ impl Reader<'_> {
         self.expr()?;
         for i in mark..self.state.formals.len() {
             self.state.undefine(self.state.formals[i]);
+        }
+        if let Some((arg, at)) = arg {
+            self.state.make(arg, at);
         }
         self.state.formals.truncate(mark);
         Ok(())
@@ -473,12 +506,14 @@ impl Reader<'_> {
             if self.token.kind != Tok::Id || self.is_or() {
                 return Err(Unsure);
             }
-            self.add_formal(self.token.sym);
+            let Token { sym: name, at, .. } = self.token;
+            self.add_formal(name);
             self.advance();
             if self.token.kind == Tok::Question {
                 self.advance();
                 self.expr()?;
             }
+            self.state.make(name, at);
             if self.token.kind != Tok::Comma {
                 return Ok(());
             }
@@ -628,7 +663,8 @@ impl Reader<'_> {
     fn attribute_name(&mut self) -> Result<Sym> {
         match self.token.kind {
             Tok::Id => {
-                let name = self.token.sym;
+                let Token { sym: name, at, .. } = self.token;
+                self.state.make(name, at);
                 self.advance();
                 Ok(name)
             }
@@ -646,11 +682,12 @@ impl Reader<'_> {
     }
 
     fn quoted_name(&mut self) -> Result<Sym> {
-        let start = self.lexer.next;
+        let (at, start) = (self.token.at, self.lexer.next);
         let end = plain_end(self.lexer.text, start);
         if self.lexer.byte(end) == b'"' {
             let name = self.state.syms.intern(&self.lexer.text[start..end]);
-            self.mark(self.token.at)?;
+            self.state.make(name, at);
+            self.mark(at)?;
             self.mark(end as u32)?;
             self.lexer.next = end + 1;
             self.advance();
@@ -661,7 +698,9 @@ impl Reader<'_> {
             return Ok(DYNAMIC);
         }
         let (name, _) = unescaped(&self.lexer.text[start..close]);
-        Ok(self.state.syms.intern(&name))
+        let name = self.state.syms.intern(&name);
+        self.state.make(name, at);
+        Ok(name)
     }
 
     fn simple(&mut self) -> Result<Kind> {
@@ -673,6 +712,7 @@ impl Reader<'_> {
                 }
                 if sym != sym::CUR_POS {
                     self.use_name(sym);
+                    self.state.make(sym, at);
                 }
             }
             Tok::Int if parse_integer(&self.lexer.text[at as usize..end as usize]).is_none() => return Err(Unsure),

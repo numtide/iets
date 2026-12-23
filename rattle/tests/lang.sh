@@ -48,8 +48,9 @@ run() {
   esac
 }
 
-# limited SECONDS NAME PROGRAM    Nix looks at a signal only between two steps, so it needs a hard end.
-limited() { timeout -k 1 "$1" bash -c 'run "$1" "$2"' - "$2" "$3"; }
+# limited SECONDS NAME PROGRAM    Nix looks at a signal only between two steps, so it needs a hard end. TERM would end only
+# the shell, and `-k` does nothing after that: Nix would run without an end.
+limited() { timeout -s KILL "$1" bash -c 'run "$1" "$2"' - "$2" "$3"; }
 export -f instantiate flags_of run
 
 normal() { sed "s!$PWD!/pwd!g" "$1" | tr -d '\0'; }

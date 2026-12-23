@@ -309,13 +309,15 @@ impl<'a> Reader<'a> {
         if !is_known {
             return Ok(Some(Declared::Unknown));
         }
-        let read = parse(&url, is_flake).and_then(|reference| without_fragment(&url, reference));
-        let Reference { mut input, dir, .. } = match read {
+        let read = parse(&url, is_flake).and_then(|mut reference| reference.take_parameters().map(|()| reference));
+        let mut reference = match read {
             Ok(reference) => reference,
             Err(Refused::Unsupported(_)) => return Ok(Some(Declared::Unknown)),
             Err(why) => return Err(vm.fail_reference(why)),
         };
-        vm.read_input(&mut input)?;
+        vm.read_input(&mut reference.input)?;
+        let reference = without_fragment(&url, reference).map_err(|why| vm.fail_reference(why))?;
+        let Reference { mut input, dir, .. } = reference;
         if !dir.is_empty() {
             input.insert("dir".into(), Attr::Text(dir));
         }

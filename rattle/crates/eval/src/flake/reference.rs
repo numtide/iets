@@ -414,7 +414,7 @@ fn path_input(path: String, query: &BTreeMap<String, String>, url: Option<&Url>)
         Some(url) => url.text(),
         None => {
             let url = Url::new("path", parts_of_path(&path));
-            Url { authority: Some(String::new()), query: query.clone(), ..url }.text()
+            Url { authority: path.starts_with('/').then(String::new), query: query.clone(), ..url }.text()
         }
     };
     let mut input = Attrs::from([("type".into(), text("path")), ("path".into(), Attr::Text(path.clone()))]);

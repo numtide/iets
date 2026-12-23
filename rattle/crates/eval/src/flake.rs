@@ -520,6 +520,7 @@ mod tests {
             ("{ inputs.x.follows = \"a b\"; OUT }", "invalid flake input attribute path element 'a b'"),
             ("{ inputs.x = { url = \"path:/a\"; foo = 1; }; OUT }", "unexpected flake input attribute 'foo', at"),
             ("{ inputs.x = { type = \"git\"; url = \"a\"; }; OUT }", "'a' doesn't have a scheme"),
+            ("{ inputs.x.url = \"./a?foo=1\"; OUT }", "path URL 'path:./a?foo=1' has unsupported parameter 'foo'"),
             ("{ inputs.self.foo = 1; OUT }", "flake 'self' attribute 'foo' is not supported"),
             ("{ nixConfig.a = \"a\" + \"b\"; OUT }", "flake configuration setting 'a' is a thunk"),
             ("{ foo = 1; OUT }", "has an unsupported attribute 'foo', at"),

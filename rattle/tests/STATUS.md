@@ -387,6 +387,8 @@ other teams is not in it. After a merge, make the list again:
 ## Speed
 
 `bench.sh`, 6 rounds, against the baseline binary. The machine had load, so there are no cycles and no times.
+The results of the two programs differ: this version has stand-ins for SHA-256 and for copies to the store. The final numbers
+will be higher. Measure again after the merge.
 
 | Workload | Instructions, old | new | new / old | Peak RSS, old | new |
 |---|---|---|---|---|---|

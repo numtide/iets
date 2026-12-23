@@ -3,12 +3,11 @@
 use std::rc::Rc;
 
 use super::Answer;
-use super::reference::{Attr, Attrs, fixed_git_url, path_of_url, text_attr};
+use super::reference::{Attr, Attrs, path_of_url, text_attr};
 use super::trees::shown;
 use crate::error::{Class, Failed, Msg};
 use crate::files::{absolute, joined};
 use crate::git::{Repository, nix_copy, own_cache};
-use crate::hash::Algo;
 use crate::sym;
 use crate::sys;
 use crate::vm::Vm;
@@ -65,7 +64,8 @@ impl Vm {
     pub(crate) fn need_folder(&mut self, input: &Attrs) -> Result<(), Failed> {
         match text_attr(input, "url").and_then(path_of_url) {
             Some(path) if sys::lstat(path.as_bytes()).is_err() => {
-                let msg = Msg::new("Git repository \"").bytes(&absolute(path.as_bytes())).text("\" does not exist.");
+                let path = if path.starts_with('/') { path.into_bytes() } else { absolute(path.as_bytes()) };
+                let msg = Msg::new("Git repository \"").bytes(&path).text("\" does not exist.");
                 Err(self.failed(Class::Eval, msg))
             }
             _ => Ok(()),
@@ -265,14 +265,9 @@ impl Vm {
             Attrs::from([("url".into(), Attr::Text(String::from_utf8_lossy(self.text_of(url)).into_owned()))])
         };
         input.insert("type".into(), Attr::Text("git".into()));
-        self.check_input(&input)?;
-        let Some(url) = text_attr(&input, "url") else {
-            return Err(self.failed(Class::Eval, "input attribute 'url' is missing"));
-        };
-        let url = fixed_git_url(url).map_err(|why| self.fail_reference(why))?;
-        input.insert("url".into(), Attr::Text(url));
+        self.check_input(&mut input)?;
         if let Some(revision) = text_attr(&input, "rev") {
-            let revision = self.parse_hash(revision.to_string().as_bytes(), Some(Algo::Sha1))?.base16();
+            let revision = self.parse_revision(revision.to_string().as_bytes())?.base16();
             input.insert("rev".into(), Attr::Text(revision));
         }
         if !has_flag(&input, "submodules") {

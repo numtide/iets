@@ -3,12 +3,14 @@
 //! The root is a folder on the disk. An input is a store object that must be there already.
 
 mod commits;
+mod input;
 mod lock;
 mod reference;
 mod trees;
 
 use reference::{Attr, Attrs, Reference, parse, parse_absolute, text_attr, to_text, without_fragment};
 
+use lock::Values;
 use trees::is_locked;
 
 use crate::error::{Class, Failed, Msg};
@@ -82,6 +84,7 @@ impl Vm {
     /// The value of `FLAKE#ATTRIBUTE` on the command line of `nix eval`.
     pub fn eval_installable(&mut self, installable: &str) -> Answer {
         let mut reference = parse(installable, true).map_err(|why| self.fail_reference(why))?;
+        self.read_input(&mut reference.input)?;
         self.set_local_folder(installable, &mut reference)?;
         let flake = self.flake_of(&reference)?;
         let outputs = self.need_attr(flake, sym::OUTPUTS)?;
@@ -163,6 +166,7 @@ impl Vm {
         let text = self.explain(text, "while evaluating the argument passed to builtins.getFlake")?;
         let text = String::from_utf8_lossy(&text).into_owned();
         let reference = self.absolute_reference(&text)?;
+        self.text_of_input(reference.input.clone())?;
         if self.options.pure && !is_locked(&reference.input) {
             let msg = format!(
                 "cannot call 'getFlake' on unlocked flake reference '{text}', at «none»:0 (use --impure to override)"
@@ -284,22 +288,23 @@ impl Vm {
     }
 
     fn absolute_reference(&mut self, text: &str) -> Result<Reference, Failed> {
-        let reference = parse_absolute(text).map_err(|why| self.fail_reference(why))?;
+        let mut reference = parse_absolute(text).map_err(|why| self.fail_reference(why))?;
         self.need_input_feature(&reference.input)?;
+        self.read_input(&mut reference.input)?;
         without_fragment(text, reference).map_err(|why| self.fail_reference(why))
     }
 
     /// `builtins.flakeRefToString`
     pub(crate) fn flake_ref_to_string(&mut self, cell: Word) -> Answer {
         let set = self.set_for(cell, "while evaluating the argument passed to builtins.flakeRefToString")?;
-        let attrs = match self.attrs_of(set, false)? {
+        let mut attrs = match self.attrs_of(set, Values::NoPaths)? {
             Ok(attrs) => attrs,
             Err(name) => return Err(self.bad_flake_ref_attribute(set, &name)),
         };
-        let mut input = attrs.clone();
-        input.remove("dir");
-        self.check_input(&input)?;
-        let text = to_text(attrs).map_err(|why| self.fail_reference(why))?;
+        let dir = attrs.remove("dir");
+        self.check_input(&mut attrs)?;
+        attrs.extend(dir.map(|dir| ("dir".into(), dir)));
+        let text = self.text_of_input(attrs)?;
         Ok(self.heap.string(text.as_bytes(), 0))
     }
 

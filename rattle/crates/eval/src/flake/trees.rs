@@ -4,7 +4,9 @@
 
 use super::Answer;
 use super::commits::Tree;
-use super::reference::{Attr, Attrs, Refused, check_attributes, check_url, parse, text_attr, to_text};
+use super::input::{flag_attr, need};
+use super::lock::Values;
+use super::reference::{Attr, Attrs, Refused, check_url, parse, text_attr, to_text};
 use crate::added::{Kept, is_kept};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
@@ -18,7 +20,7 @@ use crate::sys;
 use crate::vm::Vm;
 use crate::word::*;
 
-fn sri(digest: &Digest) -> Attr {
+pub(super) fn sri(digest: &Digest) -> Attr {
     Attr::Text(digest.text(Format::Sri))
 }
 
@@ -131,39 +133,20 @@ impl Vm {
         Err(self.failed(Class::Eval, msg))
     }
 
-    /// An empty hash is a hash of zeros.
-    fn nar_hash_of(&mut self, input: &Attrs) -> Result<Option<Digest>, Failed> {
+    pub(super) fn nar_hash_of(&mut self, input: &Attrs) -> Result<Option<Digest>, Failed> {
         match text_attr(input, "narHash") {
             None => Ok(None),
-            Some("") => Ok(Some(Digest::zero(Algo::Sha256))),
-            Some(hash) => self.parse_hash(hash.as_bytes(), Some(Algo::Sha256)).map(Some),
+            Some(hash) => self.parse_nar_hash(hash.as_bytes()).map(Some),
         }
     }
 
     /// The attributes of an input that is an argument.
     pub(super) fn input_of(&mut self, set: Word, function: &str) -> Result<Attrs, Failed> {
-        match self.attrs_of(set, true)? {
+        let values = if function == "fetchGit" { Values::ForGit } else { Values::Paths };
+        match self.attrs_of(set, values)? {
             Ok(input) => Ok(input),
             Err(name) => Err(self.bad_input_attribute(set, &name, function)),
         }
-    }
-
-    /// Only some kinds of input need the feature `flakes`.
-    pub(super) fn need_input_feature(&mut self, input: &Attrs) -> Result<(), Failed> {
-        match text_attr(input, "type") {
-            Some("path" | "indirect" | "github" | "gitlab" | "sourcehut") => self.need_feature("flakes", ""),
-            _ => Ok(()),
-        }
-    }
-
-    pub(super) fn check_input(&mut self, input: &Attrs) -> Result<(), Failed> {
-        self.need_input_feature(input)?;
-        check_attributes(input).map_err(|why| self.fail_reference(why))?;
-        let verified = ["verifyCommit", "keytype", "publicKey", "publicKeys"];
-        if text_attr(input, "type") == Some("git") && verified.iter().any(|&name| input.contains_key(name)) {
-            self.need_feature("verified-fetches", "")?;
-        }
-        Ok(())
     }
 
     #[cold]
@@ -258,8 +241,11 @@ impl Vm {
         self.check_is_locked(&input, "fetchTree")?;
         if text_attr(&input, "type") == Some("path") {
             if !text_attr(&input, "path").is_some_and(|path| path.starts_with('/')) {
-                let msg = format!("cannot fetch input '{}' because it uses a relative path", shown(&input));
-                return Err(self.failed(Class::Eval, msg));
+                let shown = shown(&input);
+                let failed =
+                    self.failed(Class::Eval, format!("cannot fetch input '{shown}' because it uses a relative path"));
+                self.trace(format!("while fetching the input '{shown}'"), None);
+                return Err(failed);
             }
             let (path, input) = self.source_tree(&input)?;
             let path = self.syms.intern(&path);
@@ -300,12 +286,14 @@ impl Vm {
         if input.contains_key("name") {
             return Err(self.failed(Class::Eval, "argument 'name' isn’t supported in call to 'fetchTree'"));
         }
-        self.check_input(&input)?;
-        if let Err(Refused::Wrong(why)) = to_text(input.clone()) {
-            return Err(self.failed(Class::Eval, why));
-        }
+        self.check_input(&mut input)?;
         if text_attr(&input, "type") == Some("git") {
             input.entry("shallow".into()).or_insert(Attr::Flag(true));
+        }
+        let shown = self.text_of_input(input.clone())?;
+        if flag_attr(&input, "__final").map_err(|why| self.fail_reference(why))? {
+            let msg = format!("input '{shown}' is not allowed to use the '__final' attribute");
+            return Err(self.failed(Class::Eval, msg));
         }
         Ok(input)
     }
@@ -319,7 +307,11 @@ impl Vm {
         }
         let url = String::from_utf8_lossy(self.text_of(url)).into_owned();
         match parse(&url, true) {
-            Ok(reference) if reference.dir.is_empty() && !reference.bare => Ok(reference.input),
+            Ok(mut reference) if reference.dir.is_empty() && !reference.bare => {
+                self.read_input(&mut reference.input)?;
+                self.text_of_input(reference.input.clone())?;
+                Ok(reference.input)
+            }
             Ok(_) => Err(self.unsupported(&format!("the input '{url}'"))),
             Err(Refused::Wrong(msg)) => Err(self.failed(Class::Eval, Msg::new(&msg))),
             Err(Refused::Unsupported(what)) => Err(self.unsupported(&what)),

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use super::input::{check_repository, check_values, flag_attr, is_branch_name, is_flake_id, need, read_text};
 use crate::hash::revision_digest;
 use crate::json::write_string;
 use crate::settings::warn;
@@ -26,9 +27,9 @@ pub enum Refused {
     Unsupported(String),
 }
 
-type Result<T> = std::result::Result<T, Refused>;
+pub type Result<T> = std::result::Result<T, Refused>;
 
-fn wrong<T>(msg: String) -> Result<T> {
+pub fn wrong<T>(msg: String) -> Result<T> {
     Err(Refused::Wrong(msg))
 }
 
@@ -77,7 +78,7 @@ impl Reference {
     pub fn take_parameters(&mut self) -> Result<()> {
         if self.bare {
             let path = text_attr(&self.input, "path").unwrap_or_default().to_string();
-            self.input = path_input(path, &std::mem::take(&mut self.query), Some(""))?;
+            self.input = path_input(path, &std::mem::take(&mut self.query), None)?;
         }
         Ok(())
     }
@@ -92,7 +93,7 @@ impl Reference {
 }
 
 #[derive(Default)]
-struct Url {
+pub struct Url {
     scheme: String,
     /// `USER@HOST:PORT`
     authority: Option<String>,
@@ -207,7 +208,7 @@ fn problem_in_url(url: &str) -> Option<&'static str> {
     problem_in_authority(authority)
         .or_else(|| problem_in_part(path, ":@/", "mismatch"))
         .or_else(|| problem_in_part(query, ":@/?", "leftover"))
-        .or_else(|| problem_in_part(fragment, ":@/?", "mismatch"))
+        .or_else(|| problem_in_part(fragment, ":@/?#", "mismatch"))
 }
 
 impl Url {
@@ -231,7 +232,7 @@ impl Url {
         Url::parse(&fixed)
     }
 
-    fn parse(url: &str) -> Result<Url> {
+    pub fn parse(url: &str) -> Result<Url> {
         if let Some(problem) = problem_in_url(url) {
             return wrong(format!("'{url}' is not a valid URL: {problem}"));
         }
@@ -248,7 +249,8 @@ impl Url {
             None => (None, rest),
         };
         let is_file = split_scheme(scheme).1 == "file";
-        if let Some(authority) = authority.as_ref().filter(|authority| is_file && !authority.is_empty()) {
+        let has_host = |authority: &&String| !host_of(authority).is_empty();
+        if let Some(authority) = authority.as_ref().filter(has_host).filter(|_| is_file) {
             return wrong(format!("file:// URL '{url}' has unexpected authority '{authority}'"));
         }
         if is_file && path.is_empty() {
@@ -293,7 +295,12 @@ impl Url {
     }
 }
 
-/// An authority with characters that need no code, and with its port as Nix writes it.
+/// The host and the port of an authority.
+fn host_of(authority: &str) -> &str {
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+}
+
+/// An authority as Nix writes it.
 fn checked_authority(authority: &str) -> Result<String> {
     let (user, host_and_port) = authority.rsplit_once('@').map_or((None, authority), |(user, rest)| (Some(user), rest));
     let host_len = host_and_port.find(']').map_or(0, |end| end + 1);
@@ -304,12 +311,43 @@ fn checked_authority(authority: &str) -> Result<String> {
     if number == 0 && !port.is_empty() {
         return wrong(format!("port '{port}' is invalid"));
     }
-    if !authority.bytes().all(|c| is_unreserved(c) || b":@[]".contains(&c)) {
-        return unsupported(format!("URL authority '{authority}'"));
+    let mut out = String::new();
+    if let Some(user) = user {
+        for (i, part) in user.splitn(2, ':').enumerate() {
+            out.push_str(if i == 0 { "" } else { ":" });
+            encode(&decode(part)?, "", &mut out);
+        }
+        out.push('@');
     }
-    let user = user.map(|user| format!("{user}@")).unwrap_or_default();
-    let port = if number == 0 { String::new() } else { format!(":{number}") };
-    Ok(format!("{user}{host}{port}"))
+    encode(&decode(host)?, if host.starts_with('[') { "[]:" } else { "" }, &mut out);
+    if number > 0 {
+        let _ = write!(out, ":{number}");
+    }
+    Ok(out)
+}
+
+/// The path of the URL for a path. A slash at the end counts twice. `pathToUrlPath`
+fn parts_of_path(path: &str) -> Vec<String> {
+    let mut parts: Vec<String> = path.split('/').filter(|part| !part.is_empty()).map(String::from).collect();
+    let ends_with_slash = path.ends_with('/');
+    parts.extend((ends_with_slash && !parts.is_empty()).then(String::new));
+    parts.extend((ends_with_slash || path.is_empty()).then(String::new));
+    if path.starts_with('/') {
+        parts.insert(0, String::new());
+    }
+    parts
+}
+
+/// The path that a URL shows. `urlPathToPath`
+fn path_of_parts(parts: &[String]) -> Result<String> {
+    if let Some(part) = parts.iter().find(|part| part.contains('/')) {
+        return wrong(format!("URL path component '{part}' contains '/', which is not allowed in file names"));
+    }
+    if let Some(part) = parts.iter().find(|part| part.contains('\0')) {
+        let part = part.replace('\0', "\u{2400}");
+        return wrong(format!("URL path component '{part}' contains NUL byte which is not allowed"));
+    }
+    Ok(without_double_slashes(&parts.join("/")))
 }
 
 fn without_double_slashes(path: &str) -> String {
@@ -324,20 +362,6 @@ fn without_double_slashes(path: &str) -> String {
 
 fn is_revision(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|c| c.is_ascii_hexdigit())
-}
-
-/// `isLegalRefName` of Nix, with the rules of libgit2.
-fn is_branch_name(name: &str) -> bool {
-    let is_bad = |c: char| c <= ' ' || "~^:?[\\*\x7f".contains(c);
-    let is_part = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
-    let has_bad_part = name.contains(is_bad) || name.contains("..") || name.contains("@{");
-    let is_option = name.starts_with('-') && !name.contains('/');
-    name != "@" && !has_bad_part && !name.ends_with('.') && !is_option && name.split('/').all(is_part)
-}
-
-fn is_flake_id(id: &str) -> bool {
-    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    id.starts_with(|c: char| c.is_ascii_alphabetic()) && id.chars().all(is_id_char)
 }
 
 /// `ID[/BRANCH-OR-REVISION]`, which Nix looks up in its registry.
@@ -384,12 +408,14 @@ fn attr_of_parameter(name: &str, value: &str) -> Option<Attr> {
     }
 }
 
-/// `authority` is for the URL in an error message.
-fn path_input(path: String, query: &BTreeMap<String, String>, authority: Option<&str>) -> Result<Attrs> {
-    let shown = || {
-        let mut url = Url::new("path", path.split('/').map(String::from).collect());
-        (url.authority, url.query) = (authority.map(String::from), query.clone());
-        url.text()
+/// `url` is for an error message.
+fn path_input(path: String, query: &BTreeMap<String, String>, url: Option<&Url>) -> Result<Attrs> {
+    let shown = || match url {
+        Some(url) => url.text(),
+        None => {
+            let url = Url::new("path", parts_of_path(&path));
+            Url { authority: Some(String::new()), query: query.clone(), ..url }.text()
+        }
     };
     let mut input = Attrs::from([("type".into(), text("path")), ("path".into(), Attr::Text(path.clone()))]);
     for (name, value) in query {
@@ -448,6 +474,18 @@ fn git_input(mut url: Url) -> Attrs {
     input
 }
 
+fn mercurial_input(mut url: Url) -> Attrs {
+    let mut input = Attrs::from([("type".into(), text("hg"))]);
+    for name in ["rev", "ref"] {
+        if let Some(value) = url.query.remove(name) {
+            input.insert(name.into(), Attr::Text(value));
+        }
+    }
+    url.scheme = split_scheme(&url.scheme).1.to_string();
+    input.insert("url".into(), Attr::Text(url.text()));
+    input
+}
+
 /// GitHub, GitLab and SourceHut. `GitArchiveInputScheme` in github.cc.
 fn forge_input(url: &Url) -> Result<Attrs> {
     let parts = url.parts();
@@ -474,12 +512,13 @@ fn forge_input(url: &Url) -> Result<Attrs> {
             return wrong(format!("URL '{shown}' contains multiple {what}"));
         }
     }
-    check_version(&input)?;
+    check_repository(&input)?;
+    check_values(&mut input)?;
     Ok(input)
 }
 
 /// `attrsToJSON`
-fn json_of(input: &Attrs) -> String {
+pub fn json_of(input: &Attrs) -> String {
     let mut out = b"{".to_vec();
     for (name, value) in input {
         if out.len() > 1 {
@@ -497,107 +536,22 @@ fn json_of(input: &Attrs) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `allowedAttrs` of each input scheme.
-fn attributes_of(kind: &str) -> Option<&'static [&'static str]> {
-    Some(match kind {
-        "github" | "gitlab" | "sourcehut" => {
-            &["owner", "repo", "ref", "rev", "narHash", "lastModified", "host", "treeHash"]
-        }
-        "git" => &[
-            "url",
-            "ref",
-            "rev",
-            "shallow",
-            "submodules",
-            "lfs",
-            "exportIgnore",
-            "lastModified",
-            "revCount",
-            "narHash",
-            "allRefs",
-            "name",
-            "dirtyRev",
-            "dirtyShortRev",
-            "verifyCommit",
-            "keytype",
-            "publicKey",
-            "publicKeys",
-        ],
-        "tarball" | "file" => &["url", "narHash", "name", "unpack", "rev", "revCount", "lastModified"],
-        "path" => &["path", "rev", "revCount", "lastModified", "narHash"],
-        "indirect" => &["id", "ref", "rev", "narHash"],
-        _ => return None,
-    })
-}
-
-/// Refuses attributes that the type of an input does not have, as `Input::fromAttrs` does it.
-pub fn check_attributes(input: &Attrs) -> Result<()> {
-    let Some(kind) = text_attr(input, "type") else { return Ok(()) };
-    let Some(known) = attributes_of(kind) else { return Ok(()) };
-    match input.keys().find(|name| !["type", "__final"].contains(&&***name) && !known.contains(&&***name)) {
-        Some(name) => wrong(format!("input attribute '{name}' not supported by scheme '{kind}'")),
-        None => check_version(input),
-    }
-}
-
-/// The checks of `inputFromAttrs` for a commit.
-fn check_version(input: &Attrs) -> Result<()> {
-    let is_wrong = text_attr(input, "ref").is_some_and(|name| !is_branch_name(name));
-    match text_attr(input, "type") {
-        Some("git") if is_wrong => {
-            wrong(format!("invalid Git branch/tag name '{}'", text_attr(input, "ref").unwrap_or_default()))
-        }
-        Some("github" | "gitlab" | "sourcehut") => {
-            check_one_version(input)?;
-            let is_host_char = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
-            let has_wrong_host = text_attr(input, "host").is_some_and(|host| !host.chars().all(is_host_char));
-            let what = match (is_wrong, has_wrong_host) {
-                (true, _) => "branch/tag name",
-                (_, true) => "instance host",
-                _ => return Ok(()),
-            };
-            wrong(format!("input {} contains an invalid {what}", json_of(input)))
-        }
-        Some("indirect") => match text_attr(input, "id") {
-            Some(id) if !is_flake_id(id) => wrong(format!("'{id}' is not a valid flake ID")),
-            _ => Ok(()),
-        },
-        _ => Ok(()),
-    }
-}
-
-fn check_one_version(input: &Attrs) -> Result<()> {
-    match (text_attr(input, "ref"), text_attr(input, "rev")) {
-        (Some(branch), Some(revision)) => {
-            let input = json_of(input);
-            wrong(format!(
-                "input {input} contains both a commit hash ('{revision}') and a branch/tag name ('{branch}')"
-            ))
-        }
-        _ => Ok(()),
-    }
-}
-
 fn input_of_url(url: Url, is_flake: bool) -> Result<Attrs> {
     let (application, transport) = split_scheme(&url.scheme);
     match (application, transport) {
         (None | Some("file" | "tarball"), "file" | "http" | "https") => Ok(curl_input(url, is_flake)),
-        (Some("git"), _) | (None, "git") => {
-            let input = git_input(url);
-            check_version(&input)?;
-            Ok(input)
-        }
+        (Some("git"), _) | (None, "git") => Ok(git_input(url)),
         (None, "github" | "gitlab" | "sourcehut") => forge_input(&url),
         (None, "flake") => indirect_input(&url.parts(), &url.text()),
         (None, "path") => {
-            let path = without_double_slashes(&url.path.join("/"));
             let authority = url.authority.as_deref();
-            if let Some(host) = authority.filter(|host| !host.is_empty()) {
+            if let Some(host) = authority.filter(|authority| !host_of(authority).is_empty()) {
                 return wrong(format!("path URL '{}' should not have an authority ('{host}')", url.text()));
             }
-            path_input(if path.is_empty() { "/".to_string() } else { path }, &url.query, authority)
+            let path = path_of_parts(&url.path)?;
+            path_input(if path.is_empty() { "/".to_string() } else { path }, &url.query, Some(&url))
         }
-        (Some("hg"), _) => unsupported(format!("flake reference scheme '{}'", url.scheme)),
+        (Some("hg"), "http" | "https" | "ssh" | "file") => Ok(mercurial_input(url)),
         (Some("file"), "git") => {
             wrong(format!("input '{}' is unsupported; did you mean 'git+file' instead of 'file+git'?", url.text()))
         }
@@ -611,7 +565,8 @@ pub fn parse(reference: &str, is_flake: bool) -> Result<Reference> {
     let fragment_problem = problem_in_part(&fixed_query(fragment).replace('^', "%5E"), ":@/?", "mismatch");
     if is_indirect(place) && fragment_problem.is_none() {
         let parts: Vec<&str> = place.split('/').filter(|part| !part.is_empty()).collect();
-        let input = indirect_input(&parts, &format!("flake:{place}"))?;
+        let shown = Url::new("flake", place.split('/').map(String::from).collect()).text();
+        let input = indirect_input(&parts, &shown)?;
         return Ok(Reference { input, dir: String::new(), fragment: decode(fragment)?, ..Reference::default() });
     }
     let url = Url::parse_leniently(reference);
@@ -694,7 +649,7 @@ fn ssh_url(short: &str) -> Result<String> {
 /// `fixGitURL` of Nix: a path becomes an URL, and `git+` goes.
 pub fn fixed_git_url(url: &str) -> Result<String> {
     if url.starts_with('/') {
-        let mut fixed = Url::new("file", url.split('/').map(String::from).collect());
+        let mut fixed = Url::new("file", parts_of_path(url));
         fixed.authority = Some(String::new());
         return Ok(fixed.text());
     }
@@ -731,15 +686,8 @@ pub fn without_dir_parameter(input: &mut Attrs) {
     }
 }
 
-fn need(input: &Attrs, name: &str) -> Result<String> {
-    match text_attr(input, name) {
-        Some(text) => Ok(text.to_string()),
-        None => wrong(format!("input attribute '{name}' is missing")),
-    }
-}
-
 fn path_url(input: &Attrs) -> Result<Url> {
-    let mut url = Url::new("path", need(input, "path")?.split('/').map(String::from).collect());
+    let mut url = Url::new("path", parts_of_path(&need(input, "path")?));
     for (name, value) in input {
         if !["path", "type", "__final"].contains(&&**name) {
             let value = match value {
@@ -770,6 +718,18 @@ fn git_url(input: &Attrs) -> Result<Url> {
     Ok(url)
 }
 
+fn mercurial_url(input: &Attrs) -> Result<Url> {
+    let mut url = Url::parse(&need(input, "url")?)?;
+    url.scheme = format!("hg+{}", url.scheme);
+    if let Some(value) = text_attr(input, "rev") {
+        url.query.insert("rev".into(), revision(value));
+    }
+    if let Some(value) = text_attr(input, "ref") {
+        url.query.insert("ref".into(), value.to_string());
+    }
+    Ok(url)
+}
+
 /// `Input::getRev` and `gitRev` of Nix: the revision can be a hash in any form.
 fn revision(text: &str) -> String {
     revision_digest(text.as_bytes()).map_or(text.to_lowercase(), |digest| digest.base16())
@@ -786,10 +746,10 @@ fn url_of_input(input: &Attrs) -> Result<Url> {
         "tarball" | "file" => Url::parse(&need(input, "url")?)?,
         "indirect" => Url::new("flake", vec![need(input, "id")?]),
         _ if is_forge => {
-            check_one_version(input)?;
+            check_repository(input)?;
             Url::new(kind, vec![need(input, "owner")?, need(input, "repo")?])
         }
-        "hg" => return unsupported(format!("flake reference type '{kind}'")),
+        "hg" => return mercurial_url(input),
         _ => return wrong(format!("cannot show unsupported input '{}'", json_of(input))),
     };
     if is_forge || kind == "indirect" {
@@ -799,9 +759,6 @@ fn url_of_input(input: &Attrs) -> Result<Url> {
     if kind != "indirect"
         && let Some(hash) = text_attr(input, "narHash")
     {
-        if !hash.is_empty() && !hash.contains('-') {
-            return wrong(format!("hash '{hash}' is not SRI"));
-        }
         // An empty hash is a hash of zeros.
         let zeros = || format!("sha256-{}=", "A".repeat(43));
         url.query.insert("narHash".into(), if hash.is_empty() { zeros() } else { hash.to_string() });
@@ -859,6 +816,7 @@ mod tests {
             ("https://u:p@x.org:80/a%2f?b=c+d", "https://u:p@x.org:80/a%2F?b=c%2Bd"),
             ("tarball+http://x.org/a?b c=1", "http://x.org/a?b%20c=1"),
             ("https://[::1]/a", "https://[::1]/a"),
+            ("hg+https://x.org/a?ref=b", "hg+https://x.org/a?ref=b"),
         ] {
             assert_eq!(there_and_back(reference), expected, "{reference}");
         }
@@ -886,9 +844,6 @@ mod tests {
             ["./foo", "github:a", "github:a/b#x", "nixpkgs/a/b/c", "/a#%zz", "github:a/b/c?ref=d", "foo:bar"]
         {
             assert!(matches!(parsed(reference), Err(Refused::Wrong(_))), "{reference}");
-        }
-        for reference in ["hg+https://x.org/a"] {
-            assert!(matches!(parsed(reference), Err(Refused::Unsupported(_))), "{reference}");
         }
     }
 

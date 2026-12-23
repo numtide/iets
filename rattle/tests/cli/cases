@@ -213,6 +213,14 @@ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 
 nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
 nix --eval --strict --show-trace -E 'let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a'
 nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")'
+nix --eval --strict -E 'map builtins.flakeRefToString [ { type = "git"; url = "/a//b c/"; } { type = "git"; url = "h.org:/a"; rev = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; } { type = "hg"; url = "https://h.org/a"; ref = "b"; } { type = "path"; path = "/a/"; } { type = "file"; url = "https://h.org/a"; narHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"; } ]' --option extra-experimental-features flakes
+nix --eval -E 'builtins.flakeRefToString { type = "git"; url = "https://h.org/a"; rev = "1"; }'
+nix --eval -E 'builtins.flakeRefToString { type = "tarball"; url = "https://h.org/a"; narHash = "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk="; }'
+nix --eval -E 'builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; lastModified = "1"; }' --option extra-experimental-features flakes
+nix --eval -E 'builtins.parseFlakeRef "github:a/b?rev=1"' --option extra-experimental-features flakes
+nix --eval -E 'builtins.parseFlakeRef "path:%2F/a"' --option extra-experimental-features flakes
+nix --eval -E 'builtins.fetchTree { type = "path"; path = "a"; }' --option extra-experimental-features flakes
+nix --eval -E 'builtins.fetchGit { url = "./a"; revCount = -1; }'
 nix --eval --strict -E 'map builtins.parseFlakeRef [ "https://[::1]:80/a?b c=1" "nixpkgs/a/0123456789012345678901234567890123456789" "github:a/b/v1.0/x" "git+ssh://git@h.org/a?ref=%C3%A9" ]' --option extra-experimental-features flakes
 nix --eval -E 'builtins.parseFlakeRef "https://h.org/a?b=c{"'
 nix --eval -E 'builtins.parseFlakeRef "https://h.org/{"'

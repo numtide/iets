@@ -48,6 +48,15 @@ fn normal(mut original: Attrs) -> Attrs {
     original
 }
 
+/// Which values the attributes of a reference can have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Values {
+    NoPaths,
+    Paths,
+    /// Nix changes the URL when it reads it, before it reads the other attributes.
+    ForGit,
+}
+
 impl Vm {
     #[cold]
     fn fail_lock(&mut self, why: &str) -> Failed {
@@ -72,8 +81,9 @@ impl Vm {
         names.into_iter().zip(self.slots(set).iter().copied()).collect()
     }
 
-    /// The attributes of a reference, with `paths` also those that are a path, or the name of one that cannot be a part of a reference.
-    pub(super) fn attrs_of(&mut self, set: Word, paths: bool) -> Result<Result<Attrs, String>, Failed> {
+    /// The attributes of a reference, or the name of one that cannot be a part of a reference.
+    pub(super) fn attrs_of(&mut self, set: Word, values: Values) -> Result<Result<Attrs, String>, Failed> {
+        let paths = values != Values::NoPaths;
         let mut attrs = Attrs::new();
         for (name, cell) in self.entries(set) {
             let name = shown(self.syms.text(name));
@@ -87,6 +97,12 @@ impl Vm {
                     _ if paths && self.heap.as_path(value).is_some() => Attr::Text(shown(self.text_of(value))),
                     _ => return Ok(Err(name)),
                 },
+            };
+            let attr = match attr {
+                Attr::Text(url) if values == Values::ForGit && name == "url" => {
+                    Attr::Text(fixed_git_url(&url).map_err(|why| self.fail_reference(why))?)
+                }
+                attr => attr,
             };
             attrs.insert(name, attr);
         }
@@ -146,7 +162,7 @@ impl Vm {
         let Some(locked) = self.member_named(node, "locked").filter(|&locked| self.is_set(locked)) else {
             return Ok(false);
         };
-        let Ok(locked) = self.attrs_of(locked, false)? else { return Ok(false) };
+        let Ok(locked) = self.attrs_of(locked, Values::NoPaths)? else { return Ok(false) };
         let is_relative = text_attr(&locked, "path").is_some_and(|path| !path.starts_with('/'));
         Ok(match text_attr(&locked, "type") {
             Some("path") if is_relative => true,
@@ -260,7 +276,8 @@ impl Vm {
                 let Some(found) = self.member_named(node, "original").filter(|&found| self.is_set(found)) else {
                     return Ok(expected);
                 };
-                let is_same = self.attrs_of(found, false)?.is_ok_and(|found| normal(found) == normal(original));
+                let is_same =
+                    self.attrs_of(found, Values::NoPaths)?.is_ok_and(|found| normal(found) == normal(original));
                 Ok(if is_same { None } else { expected })
             }
         }
@@ -294,6 +311,7 @@ impl Vm {
         let url = shown(self.text_of(url));
         match parse(&url, is_flake) {
             Ok(mut reference) => {
+                self.read_input(&mut reference.input)?;
                 if !reference.dir.is_empty() {
                     reference.input.insert("dir".into(), Attr::Text(reference.dir));
                 }
@@ -312,17 +330,17 @@ impl Vm {
             }
         }
         let reference = self.set_of(&mut reference, 0);
-        let Ok(mut attrs) = self.attrs_of(reference, false)? else { return Ok(Declared::Unknown) };
+        let Ok(mut attrs) = self.attrs_of(reference, Values::NoPaths)? else { return Ok(Declared::Unknown) };
         if text_attr(&attrs, "dir") == Some("") {
             attrs.remove("dir");
         }
         let url = text_attr(&attrs, "url").unwrap_or("").to_string();
-        if text_attr(&attrs, "type") == Some("git") {
-            match fixed_git_url(&url) {
-                Ok(url) => drop(attrs.insert("url".into(), Attr::Text(url))),
-                Err(_) => return Ok(Declared::Unknown),
-            }
+        let dir = attrs.remove("dir");
+        if self.check_input(&mut attrs).is_err() {
+            self.trace("while evaluating flake input", None);
+            return Err(Failed);
         }
+        attrs.extend(dir.map(|dir| ("dir".into(), dir)));
         Ok(Declared::Reference(url, attrs))
     }
 

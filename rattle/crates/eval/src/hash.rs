@@ -353,6 +353,33 @@ impl Vm {
         algo.and_then(|algo| read_digest(rest, algo, is_sri)).map_err(|msg| self.failed(Class::Eval, msg))
     }
 
+    /// The digest of a revision of a repository. It is a SHA-1 if it does not say what it is. `Input::getRev`
+    pub fn parse_revision(&mut self, text: &[u8]) -> Result<Digest, Failed> {
+        if let Some((name, rest, is_sri)) = split_prefix(text) {
+            let algo = self.need_algo(name)?;
+            if let Ok(digest) = read_digest(rest, algo, is_sri) {
+                return Ok(digest);
+            }
+        }
+        self.parse_hash(text, Some(Algo::Sha1))
+    }
+
+    /// The digest of a `narHash`. An empty text is a digest of zeros. `Input::getNarHash`
+    pub fn parse_nar_hash(&mut self, text: &[u8]) -> Result<Digest, Failed> {
+        if text.is_empty() {
+            return Ok(Digest::zero(Algo::Sha256));
+        }
+        let Some(at) = text.iter().position(|&c| c == b'-') else {
+            return Err(self.failed(Class::Eval, Msg::new("hash '").bytes(text).text("' is not SRI")));
+        };
+        let algo = self.need_algo(&text[..at])?;
+        let digest = read_digest(&text[at + 1..], algo, true).map_err(|msg| self.failed(Class::Eval, msg))?;
+        if algo != Algo::Sha256 {
+            return Err(self.failed(Class::Usage, "narHash must use SHA-256"));
+        }
+        Ok(digest)
+    }
+
     /// As `parse_hash`, but an empty text is a digest of zeros, with a warning.
     pub fn parse_hash_or_empty(&mut self, text: &[u8], algo: Option<Algo>) -> Result<Digest, Failed> {
         if !text.is_empty() {

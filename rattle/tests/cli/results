@@ -1686,6 +1686,75 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval --strict -E 'map builtins.flakeRefToString [ { type = "git"; url = "/a//b c/"; } { type = "git"; url = "h.org:/a"; rev = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; } { type = "hg"; url = "https://h.org/a"; ref = "b"; } { type = "path"; path = "/a/"; } { type = "file"; url = "https://h.org/a"; narHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"; } ]' --option extra-experimental-features flakes
+> [ "git+file:///a/b%20c//" "git+ssh://h.org/a?rev=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" "hg+https://h.org/a?ref=b" "path:/a//" "https://h.org/a?narHash=sha256-47DEQpj8HBSa%2B/TImW%2B5JCeuQeRkm5NMpJWZG3hSuFU%3D" ]
+= 0
+$ nix --eval -E 'builtins.flakeRefToString { type = "git"; url = "https://h.org/a"; rev = "1"; }'
+! error:
+!        … while calling the 'flakeRefToString' builtin
+!          at «string»:1:1:
+!             1| builtins.flakeRefToString { type = "git"; url = "https://h.org/a"; rev = "1"; }
+!              | ^
+! 
+!        error: hash '1' has wrong length for hash algorithm 'sha1'
+= 1
+$ nix --eval -E 'builtins.flakeRefToString { type = "tarball"; url = "https://h.org/a"; narHash = "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk="; }'
+! error:
+!        … while calling the 'flakeRefToString' builtin
+!          at «string»:1:1:
+!             1| builtins.flakeRefToString { type = "tarball"; url = "https://h.org/a"; narHash = "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk="; }
+!              | ^
+! 
+!        error: narHash must use SHA-256
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 'builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; lastModified = "1"; }' --option extra-experimental-features flakes
+! error:
+!        … while calling the 'flakeRefToString' builtin
+!          at «string»:1:1:
+!             1| builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; lastModified = "1"; }
+!              | ^
+! 
+!        error: input attribute 'lastModified' is not an integer
+= 1
+$ nix --eval -E 'builtins.parseFlakeRef "github:a/b?rev=1"' --option extra-experimental-features flakes
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "github:a/b?rev=1"
+!              | ^
+! 
+!        error: hash '1' has wrong length for hash algorithm 'sha1'
+= 1
+$ nix --eval -E 'builtins.parseFlakeRef "path:%2F/a"' --option extra-experimental-features flakes
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "path:%2F/a"
+!              | ^
+! 
+!        error: URL path component '/' contains '/', which is not allowed in file names
+= 1
+$ nix --eval -E 'builtins.fetchTree { type = "path"; path = "a"; }' --option extra-experimental-features flakes
+! error:
+!        … while calling the 'fetchTree' builtin
+!          at «string»:1:1:
+!             1| builtins.fetchTree { type = "path"; path = "a"; }
+!              | ^
+! 
+!        … while fetching the input 'path:a'
+! 
+!        error: creating directory "/fake-home/.cache/nix/fetcher-locks": Permission denied
+= 1
+$ nix --eval -E 'builtins.fetchGit { url = "./a"; revCount = -1; }'
+! error:
+!        … while calling the 'fetchGit' builtin
+!          at «string»:1:1:
+!             1| builtins.fetchGit { url = "./a"; revCount = -1; }
+!              | ^
+! 
+!        error: './a' doesn't have a scheme
+= 1
 $ nix --eval --strict -E 'map builtins.parseFlakeRef [ "https://[::1]:80/a?b c=1" "nixpkgs/a/0123456789012345678901234567890123456789" "github:a/b/v1.0/x" "git+ssh://git@h.org/a?ref=%C3%A9" ]' --option extra-experimental-features flakes
 > [ { type = "tarball"; url = "https://[::1]:80/a?b%20c=1"; } { id = "nixpkgs"; ref = "a"; rev = "0123456789012345678901234567890123456789"; type = "indirect"; } { owner = "a"; ref = "v1.0/x"; repo = "b"; type = "github"; } { ref = "é"; type = "git"; url = "ssh://git@h.org/a"; } ]
 = 0

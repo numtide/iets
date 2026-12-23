@@ -125,6 +125,7 @@ if [ "${2:-}" = batch ]; then
   exit
 fi
 export STATES=${STATES:-$SCRATCH/states}
+rm -f "$SCRATCH/counts.edits"
 : >"$STATES"
 numbers=$(grep '^\[' "$tests/edits/cases" | grep -nE -e "${2:-.}" | cut -d: -f1)
 printf '%s\n' $numbers | xargs -P "$JOBS" -I{} "$tests/edits/run.sh" "$bin" batch {}

@@ -268,6 +268,7 @@ impl Team {
     }
 
     pub fn taken(&self) -> u64 {
+        let _lock = self.queue.lock();
         self.queue.taken
     }
 

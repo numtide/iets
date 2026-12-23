@@ -89,6 +89,8 @@ for name; do [ -z "${SLOW:-}" ] && has "$name" slow || names+=("$name"); done
 export STATES=${STATES:-$SCRATCH/states}
 : >"$STATES"
 runs=0
+# `gate.sh` runs this script several times in one folder.
+rm -f "$SCRATCH"/counts.*
 while read -r way settings; do
   need=$(grep -o '[a-z]*>[0-9]*' <<<"$settings")
   settings=$(sed 's/ *[a-z]*>[0-9]*//' <<<"$settings")

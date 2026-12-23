@@ -50,7 +50,11 @@ part_units() {
 }
 part_quick() { quick quick "$rattle_bin"; }
 part_quick-rustc() { [ -z "${BIN:-}" ] || not_run "BIN is given"; quick quick-rustc "$rustc_bin"; }
-part_order() { OPTIONS="--check all" quick order "$rattle_bin"; }
+part_order() {
+  # This option needs the order of one thread.
+  grep '^plain' "$tests/ways/ways" >"$GATE/order.ways"
+  WAYS=$GATE/order.ways OPTIONS="--check all" quick order "$rattle_bin"
+}
 
 # workload NAME COMMAND..
 workload() {

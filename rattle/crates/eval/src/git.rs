@@ -1,16 +1,18 @@
 //! Commits of Git repositories that are on this computer. The program `git` reads them, as Nix needs it for a fetch.
 //!
-//! The source in Nix is git.cc in libfetchers. A tree is written to a folder of the user's cache at its first use.
+//! The source in Nix is git.cc in libfetchers. A tree is written to a folder of the user's cache at its first use. The name of
+//! the folder has the commit and the hash of the files, which each use checks. What else a result depends on, such as the
+//! attributes in the settings of `git`, is not in the cache.
 //!
 //! Each use of a tree renews the time of its folder, at most once a day. When a new tree is written, those that nobody used for
 //! two weeks go away, and files that an ended process left there, too.
 
-use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Error, Result, Write};
+use std::io::{Error, ErrorKind, Result, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -18,8 +20,10 @@ use std::time::{Duration, SystemTime};
 
 use native::program::{Environment, run};
 
-use crate::files::joined;
-use crate::hash::{Algo, hash, write_nix32};
+use crate::added::is_missing;
+use crate::files::{base_name, joined, parent};
+use crate::hash::{Algo, Digest, Format, hash, is_nix32, write_nix32};
+use crate::nar::{NarError, nar_hash};
 use crate::sys;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -45,6 +49,42 @@ pub struct WorkTree {
     /// The files that are tracked and exist, and the folders above them. Each path starts with a slash.
     pub files: HashSet<Vec<u8>>,
 }
+
+/// The files of a commit.
+pub struct Tree {
+    pub folder: Vec<u8>,
+    /// The hash of all files.
+    pub digest: Digest,
+    /// The paths in the folder. Each starts with a slash.
+    files: Vec<Vec<u8>>,
+}
+
+impl Tree {
+    fn read(folder: Vec<u8>) -> Result<Tree> {
+        let mut files = Vec::new();
+        let mut see = |file: &[u8], _| {
+            files.push(file.to_vec());
+            Ok(true)
+        };
+        let read = nar_hash(Algo::Sha256, &folder, &mut Vec::new(), &mut see).map_err(|error| match error {
+            NarError::Io(_, _, error) => error,
+            NarError::Msg(why) => Error::other(why),
+            NarError::Failed => unreachable!("the filter keeps all"),
+        })?;
+        Ok(Tree { folder, digest: read.digest, files })
+    }
+
+    /// Its name in the cache.
+    fn name(&self, revision: &str) -> Vec<u8> {
+        format!("{revision}-{}", self.digest.text(Format::Nix32)).into_bytes()
+    }
+}
+
+/// The texts of the files `.gitattributes`, by their paths.
+type Attributes = BTreeMap<Vec<u8>, Vec<u8>>;
+
+const ATTRIBUTES: &[u8] = b".gitattributes";
+const EXPORT_IGNORE: &[u8] = b"export-ignore";
 
 /// A line of `git ls-tree`.
 struct Entry {
@@ -191,7 +231,7 @@ impl Repository {
         Some(String::from_utf8_lossy(&commit).trim().to_string())
     }
 
-    /// `leave_out` is as for `tree`.
+    /// With `leave_out`, `files` has none with the attribute `export-ignore`.
     pub fn work_tree(&self, leave_out: bool) -> Result<WorkTree> {
         let changes =
             ["status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=all", "--no-renames"];
@@ -212,7 +252,7 @@ impl Repository {
         }
         if leave_out {
             let paths: Vec<&[u8]> = files.iter().map(|path| &path[..]).collect();
-            let hidden = self.hidden("--cached", &paths)?;
+            let hidden = self.hidden(None, &paths)?;
             files.retain(|path| !is_below(&hidden, path));
         }
         Ok(WorkTree {
@@ -236,23 +276,51 @@ impl Repository {
         Entry::list(&text)
     }
 
-    /// The folder with the files of a commit. With `leave_out`, it has no file with the attribute `export-ignore`.
-    pub fn tree(&self, revision: &str, leave_out: bool) -> Result<Vec<u8>> {
-        let name = if leave_out { format!("{revision}-exported") } else { revision.to_string() };
-        let folder = joined(&self.cache, name.as_bytes());
-        if renew(path_of(&folder)) {
-            return Ok(folder);
+    /// The files of a commit, in a folder of the cache.
+    pub fn tree(&self, revision: &str) -> Result<Tree> {
+        if let Some(tree) = self.known_tree(revision) {
+            return Ok(tree);
         }
         let new = self.own_file("tree");
-        let written = self.write_tree(revision, leave_out, path_of(&new));
-        let written = written.and_then(|()| fs::rename(path_of(&new), path_of(&folder)));
-        if let Err(error) = written {
+        let made = self.write_tree(revision, path_of(&new)).and_then(|()| {
+            let tree = Tree::read(new.clone())?;
+            let folder = joined(&self.cache, &tree.name(revision));
+            fs::rename(path_of(&new), path_of(&folder))?;
+            Ok(Tree { folder, ..tree })
+        });
+        let made = made.or_else(|error| {
             let _ = fs::remove_dir_all(path_of(&new));
             // Another process can be the first one.
-            sys::lstat(&folder).map_err(|_| error)?;
-        }
+            self.known_tree(revision).ok_or(error)
+        });
         self.clean();
-        Ok(folder)
+        made
+    }
+
+    /// The tree of the commit in the cache. One whose files are not the first ones goes away.
+    fn known_tree(&self, revision: &str) -> Option<Tree> {
+        for (name, _) in sys::read_dir(&self.cache).ok()? {
+            let hash = name.strip_prefix(revision.as_bytes()).and_then(|rest| rest.strip_prefix(b"-"));
+            if !hash.is_some_and(is_nix32_text) {
+                continue;
+            }
+            let folder = joined(&self.cache, &name);
+            renew(path_of(&folder));
+            match Tree::read(folder.clone()) {
+                Ok(tree) if tree.name(revision) == name => return Some(tree),
+                _ => self.remove(path_of(&folder), None),
+            }
+        }
+        None
+    }
+
+    /// The files of a commit that have no attribute `export-ignore`, as paths that start with a slash. It is `None` if all are
+    /// so.
+    pub fn exported(&self, revision: &str, tree: &Tree) -> Result<Option<HashSet<Vec<u8>>>> {
+        let paths: Vec<&[u8]> = tree.files.iter().filter_map(|path| path.strip_prefix(b"/")).collect();
+        let hidden = self.hidden(Some((revision, tree)), &paths)?;
+        let kept = || paths.iter().filter(|path| !is_below(&hidden, path)).map(|path| [b"/", *path].concat()).collect();
+        Ok((!hidden.is_empty()).then(kept))
     }
 
     /// Removes old files from the cache. An error here changes no result.
@@ -260,19 +328,21 @@ impl Repository {
         let Ok(files) = fs::read_dir(path_of(&self.cache)) else { return };
         for file in files.flatten() {
             if let Some(limit) = time_to_keep(file.file_name().as_bytes()) {
-                self.remove_old(&file.path(), limit);
+                self.remove(&file.path(), Some(limit));
             }
         }
     }
 
-    fn remove_old(&self, file: &Path, limit: Duration) {
+    /// Removes a file or a folder. With a limit, it must be older.
+    fn remove(&self, file: &Path, limit: Option<Duration>) {
         let new = self.own_file("old");
         let new = path_of(&new);
-        if !is_older(file, limit) || fs::rename(file, new).is_err() {
+        let is_wanted = |file: &Path| limit.is_none_or(|limit| is_older(file, limit));
+        if !is_wanted(file) || fs::rename(file, new).is_err() {
             return;
         }
         // Another process can have renewed the tree before the rename.
-        let _ = if !is_older(new, limit) {
+        let _ = if !is_wanted(new) {
             fs::rename(new, file)
         } else if new.is_dir() {
             fs::remove_dir_all(new)
@@ -281,13 +351,8 @@ impl Repository {
         };
     }
 
-    fn write_tree(&self, revision: &str, leave_out: bool, to: &Path) -> Result<()> {
-        let mut entries = self.entries(revision)?;
-        if leave_out {
-            let paths: Vec<&[u8]> = entries.iter().map(|entry| &entry.path[..]).collect();
-            let hidden = self.hidden(&format!("--source={revision}"), &paths)?;
-            entries.retain(|entry| !is_below(&hidden, &entry.path));
-        }
+    fn write_tree(&self, revision: &str, to: &Path) -> Result<()> {
+        let entries = self.entries(revision)?;
         let is_file = |entry: &&Entry| !matches!(&entry.mode[..], b"040000" | b"160000");
         let ids: Vec<&[u8]> = entries.iter().filter(is_file).flat_map(|entry| [&entry.id[..], b"\n"]).collect();
         let answer = self.ask(&["cat-file", "--batch"], &ids.concat())?;
@@ -314,23 +379,129 @@ impl Repository {
         Ok(())
     }
 
-    /// The paths with the attribute `export-ignore`. `source` says where the files `.gitattributes` are.
-    fn hidden(&self, source: &str, paths: &[&[u8]]) -> Result<HashSet<Vec<u8>>> {
-        let has_attributes = |path: &&[u8]| path.rsplit(|&c| c == b'/').next() == Some(b".gitattributes");
-        if !paths.iter().any(has_attributes) {
+    /// The paths with the attribute `export-ignore`, of a commit or of the index.
+    ///
+    /// Nix asks libgit2, which has other rules than `git`: for a commit, it also reads the files `.gitattributes` of the work
+    /// tree and of the index. A pattern that ends with a slash is only for the folders of the work tree. It is an error if
+    /// `git` cannot tell what libgit2 says.
+    fn hidden(&self, commit: Option<(&str, &Tree)>, paths: &[&[u8]]) -> Result<HashSet<Vec<u8>>> {
+        let mut sources: Vec<(Option<String>, Attributes)> = Vec::new();
+        if let Some((revision, tree)) = commit {
+            let files = paths.iter().filter(|path| base_name(path) == ATTRIBUTES);
+            let texts =
+                files.map(|&path| Ok((path.to_vec(), text_of(&joined(&tree.folder, path))?.unwrap_or_default())));
+            sources.push((Some(format!("--source={revision}")), texts.collect::<Result<_>>()?));
+        }
+        if let Some(folder) = &self.folder {
+            if commit.is_some() {
+                sources.push((None, attributes_in(folder, paths)?));
+            }
+            sources.push((Some("--cached".to_string()), self.attributes_of_index()?));
+        }
+        let more = self.shared_attributes()?;
+        let all = sources.iter().flat_map(|source| source.1.values()).chain(&more);
+        let lines: Vec<&[u8]> =
+            all.flat_map(|text| text.split(|&c| c == b'\n')).filter(|line| has(line, EXPORT_IGNORE)).collect();
+        if lines.is_empty() {
             return Ok(HashSet::new());
         }
-        let paths: Vec<&[u8]> = paths.iter().flat_map(|&path| [path, b"\0"]).collect();
-        let answer = self.ask(&["check-attr", source, "-z", "--stdin", "export-ignore"], &paths.concat())?;
-        let words: Vec<&[u8]> = answer.split(|&c| c == 0).collect();
-        Ok(words.chunks_exact(3).filter(|answer| answer[2] == b"set").map(|answer| answer[0].to_vec()).collect())
+        let is_strange = |line: &&[u8]| matches!(line.trim_ascii_start(), [b'"' | b'!', ..]);
+        // The first source with a rule for a file decides. If no rule takes the attribute away, each source can add files.
+        let can_take_away = |line: &&[u8]| {
+            has(line, b"[attr]")
+                || [&b"-export-ignore"[..], b"!export-ignore", b"export-ignore="].iter().any(|word| has(line, word))
+        };
+        let differ = sources.iter().any(|source| source.1 != sources[0].1);
+        let is_gone = |path: &[u8]| self.folder.as_ref().is_some_and(|folder| !is_folder(folder, parent(path)));
+        let is_gone = |(path, text): (&Vec<u8>, &Vec<u8>)| has(text, EXPORT_IGNORE) && is_gone(path);
+        if lines.iter().any(is_strange) || differ && lines.iter().any(can_take_away) || sources[0].1.iter().any(is_gone)
+        {
+            return Err(Error::other("not supported yet: these rules for the attribute 'export-ignore'"));
+        }
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path);
+            let is_folder = self.folder.as_ref().is_some_and(|folder| is_folder(folder, path));
+            input.extend_from_slice(if is_folder { b"/\0" } else { b"\0" });
+        }
+        let mut hidden = HashSet::new();
+        for (source, _) in &sources {
+            let mut args = vec!["check-attr", "-z", "--stdin"];
+            args.extend(source.as_deref());
+            args.push("export-ignore");
+            let answer = self.ask(&args, &input)?;
+            let words: Vec<&[u8]> = answer.split(|&c| c == 0).collect();
+            let set = words.chunks_exact(3).filter(|answer| answer[2] == b"set");
+            hidden.extend(set.map(|answer| answer[0].strip_suffix(b"/").unwrap_or(answer[0]).to_vec()));
+        }
+        Ok(hidden)
     }
+
+    fn attributes_of_index(&self) -> Result<Attributes> {
+        let files = self.ask(&["ls-files", "-z", "--stage", "--", ":(top,glob)**/.gitattributes"], b"")?;
+        let files = Entry::list(&files)?;
+        if files.is_empty() {
+            return Ok(Attributes::new());
+        }
+        let ids: Vec<&[u8]> = files.iter().flat_map(|file| [&file.id[..], b"\n"]).collect();
+        let answer = self.ask(&["cat-file", "--batch"], &ids.concat())?;
+        let mut rest = &answer[..];
+        files.into_iter().map(|file| Ok((file.path, next_object(&mut rest)?.to_vec()))).collect()
+    }
+
+    /// The texts with attributes that belong to no commit.
+    fn shared_attributes(&self) -> Result<Vec<Vec<u8>>> {
+        let mut files = vec![self.ask(&["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"], b"")?];
+        // It is an error if there is no such setting.
+        match self.ask(&["config", "--type=path", "--get", "core.attributesFile"], b"") {
+            Ok(file) => files.push(file),
+            Err(_) => files.push(joined(&user_folder(b"XDG_CONFIG_HOME", b".config"), b"git/attributes")),
+        }
+        let texts = files.iter().map(|file| text_of(file.strip_suffix(b"\n").unwrap_or(file)));
+        Ok(texts.collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+    }
+}
+
+/// The files `.gitattributes` in a folder and in those folders below it that have one of the paths.
+fn attributes_in(folder: &[u8], paths: &[&[u8]]) -> Result<Attributes> {
+    let parents: HashSet<&[u8]> = paths.iter().map(|path| parent(path)).collect();
+    let mut found = Attributes::new();
+    for parent in parents {
+        let path = if parent == b"/" { ATTRIBUTES.to_vec() } else { joined(parent, ATTRIBUTES) };
+        if let Some(text) = text_of(&joined(folder, &path))? {
+            found.insert(path, text);
+        }
+    }
+    Ok(found)
+}
+
+/// The text of a file, or `None` if there is no such file.
+fn text_of(path: &[u8]) -> Result<Option<Vec<u8>>> {
+    match sys::read_file(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if is_missing(&error) || error.kind() == ErrorKind::IsADirectory => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_folder(folder: &[u8], path: &[u8]) -> bool {
+    path_of(&joined(folder, path)).is_dir()
+}
+
+fn has(text: &[u8], word: &[u8]) -> bool {
+    text.windows(word.len()).any(|part| part == word)
+}
+
+fn is_nix32_text(text: &[u8]) -> bool {
+    text.len() == 52 && text.iter().all(|&c| is_nix32(c))
 }
 
 /// How long a file of the cache stays after its last use. A file with another name belongs to somebody else.
 fn time_to_keep(name: &[u8]) -> Option<Duration> {
-    let tree = name.strip_suffix(b"-exported").unwrap_or(name);
-    if matches!(tree.len(), 40 | 64) && tree.iter().all(u8::is_ascii_hexdigit) {
+    let (tree, rest) = name.split_at(name.iter().position(|&c| c == b'-').unwrap_or(name.len()));
+    // The first two are the names from an older version.
+    let is_tree = matches!(rest, b"" | b"-exported") || rest.strip_prefix(b"-").is_some_and(is_nix32_text);
+    if is_tree && matches!(tree.len(), 40 | 64) && tree.iter().all(u8::is_ascii_hexdigit) {
         return Some(UNUSED);
     }
     let mut parts = name.strip_prefix(b".")?.split(|&c| c == b'.');
@@ -343,12 +514,11 @@ fn is_older(file: &Path, limit: Duration) -> bool {
     time.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > limit))
 }
 
-/// Whether the tree exists. It counts as used now.
-fn renew(folder: &Path) -> bool {
+/// The tree counts as used now.
+fn renew(folder: &Path) {
     if is_older(folder, DAY) {
         let _ = fs::File::open(folder).and_then(|folder| folder.set_modified(SystemTime::now()));
     }
-    folder.is_dir()
 }
 
 /// Settings of `git` for its environment. `-c` has no way to write a name with an equals sign.
@@ -518,21 +688,23 @@ mod tests {
             names.sort();
             names.into_iter().map(|name| String::from_utf8(name).unwrap()).collect::<Vec<_>>()
         };
-        for tree in &trees[..2] {
-            repository.tree(tree, false).unwrap();
-        }
+        let known = [0, 1].map(|i| {
+            let tree = repository.tree(&trees[i]).unwrap();
+            String::from_utf8(base_name(&tree.folder).to_vec()).unwrap()
+        });
         for name in ["other", ".1.other", "0123.tree", ".7.in", ".8.out"] {
             fs::write(path_of(&joined(&cache, name.as_bytes())), "").unwrap();
         }
         fs::create_dir_all(path_of(&joined(&cache, b".9.tree/sub"))).unwrap();
-        for name in ["other", ".1.other", "0123.tree", ".7.in", ".9.tree", &trees[0], &trees[1]] {
+        for name in ["other", ".1.other", "0123.tree", ".7.in", ".9.tree", &known[0], &known[1]] {
             make_older(name, 15);
         }
         // This use renews its time.
-        repository.tree(&trees[1], false).unwrap();
+        repository.tree(&trees[1]).unwrap();
         assert_eq!(names().len(), 8);
-        repository.tree(&trees[2], false).unwrap();
-        let mut kept = vec!["other", ".1.other", "0123.tree", ".8.out", &trees[1], &trees[2]];
+        let last = repository.tree(&trees[2]).unwrap();
+        let last = String::from_utf8(base_name(&last.folder).to_vec()).unwrap();
+        let mut kept = vec!["other", ".1.other", "0123.tree", ".8.out", &known[1], &last];
         kept.sort();
         assert_eq!(names(), kept);
     }
@@ -551,11 +723,11 @@ mod tests {
             folder.tree(&[("120000 a", link), ("40000 a", inner)]),
             folder.tree(&[("120000 a", link_to_file), ("100644 a", file)]),
         ] {
-            assert!(repository.tree(&folder.commit(&tree), false).is_err());
+            assert!(repository.tree(&folder.commit(&tree)).is_err());
         }
         assert!(sys::lstat(&folder.place("outside")).is_err() && sys::lstat(&folder.place("cache/outside")).is_err());
         let good = folder.commit(&folder.tree(&[("40000 .git", inner), ("120000 a", link)]));
-        assert_eq!(sys::read_dir(&repository.tree(&good, false).unwrap()).unwrap().len(), 2);
+        assert_eq!(sys::read_dir(&repository.tree(&good).unwrap().folder).unwrap().len(), 2);
     }
 
     #[test]
@@ -571,14 +743,19 @@ mod tests {
         assert_eq!((repository.count_of(revision).unwrap(), repository.is_shallow()), (2, false));
         assert_eq!(repository.time_of(revision).unwrap(), 1_704_164_646);
         assert!(repository.has_file(revision, "sub/shown") && !repository.has_file(revision, "sub/other"));
-        for leave_out in [false, true, true] {
-            let tree = repository.tree(revision, leave_out).unwrap();
-            assert_eq!(sys::read_file(&joined(&tree, b"a")).unwrap(), b"two\n");
-            assert_eq!(sys::read_link(&joined(&tree, b"link")).unwrap(), b"a");
-            assert_eq!(sys::lstat(&joined(&tree, b"x")).unwrap(), sys::FileKind::Regular { executable: true });
-            assert_eq!(sys::lstat(&joined(&tree, b"sub/shown")).unwrap(), sys::FileKind::Regular { executable: false });
-            assert_eq!(sys::lstat(&joined(&tree, b"sub/hidden")).is_err(), leave_out);
+        for _ in 0..2 {
+            let tree = repository.tree(revision).unwrap();
+            let file = |name: &str| joined(&tree.folder, name.as_bytes());
+            assert_eq!(sys::read_file(&file("a")).unwrap(), b"two\n");
+            assert_eq!(sys::read_link(&file("link")).unwrap(), b"a");
+            assert_eq!(sys::lstat(&file("x")).unwrap(), sys::FileKind::Regular { executable: true });
+            assert_eq!(sys::lstat(&file("sub/hidden")).unwrap(), sys::FileKind::Regular { executable: false });
+            let mut kept: Vec<Vec<u8>> = repository.exported(revision, &tree).unwrap().unwrap().into_iter().collect();
+            kept.sort();
+            assert_eq!(kept, [&b"/.gitattributes"[..], b"/a", b"/link", b"/sub", b"/sub/shown", b"/x"]);
+            // Another file in the cache is not a file of the commit. The next use sees it.
+            fs::write(path_of(&file("a")), b"other").unwrap();
         }
-        assert_eq!(sys::read_dir(&place("cache")).unwrap().len(), 2);
+        assert_eq!(sys::read_dir(&place("cache")).unwrap().len(), 1);
     }
 }

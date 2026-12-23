@@ -638,7 +638,8 @@ impl Vm {
         if sum == ERR {
             self.error.set_place(Place::Caller);
         }
-        sum
+        // Nix adds both sides to a zero, so the sum of two negative zeros is a positive one.
+        if self.heap.as_float(sum) == Some(0.0) { self.heap.float(0.0) } else { sum }
     }
 
     // Texts.

@@ -477,11 +477,9 @@ mod tests {
         }
         for time in [2, 1] {
             assert_eq!(import_from_store(CheckMode::Cached, good, time), Ok(()));
-            // Only this test changes a store file, to see whether a check happens.
-            let answer = if time == 1 { Ok(()) } else { Err(Failed) };
-            assert_eq!(import_from_store(CheckMode::Cached, bad, 1), answer);
+            // The key of the cache is the text, so another text with the same path, size and time is checked.
+            assert_eq!(import_from_store(CheckMode::Cached, bad, time), Err(Failed));
         }
-        assert_eq!(import_from_store(CheckMode::Cached, bad, 2), Err(Failed));
         for mode in MODES {
             assert_eq!(import_from_store(mode, bad, 1), Err(Failed));
         }

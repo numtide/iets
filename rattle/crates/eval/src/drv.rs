@@ -411,12 +411,14 @@ impl Vm {
         Ok(())
     }
 
-    /// The result set for a draft. Equal drafts have one result.
+    /// The result set for a draft. Equal drafts have equal results.
     fn finished(&mut self, draft: &mut Draft) -> Result<Word, Failed> {
         let key = self.key_of(draft);
         if let Some(&made) = self.drvs.made.get(&key) {
             self.tell_made(draft, made);
-            return Ok(made);
+            // A printer shows whether two results are the same set.
+            let (slots, shape) = (self.slots(made).to_vec(), self.shape_of(made));
+            return Ok(self.new_set(shape, 0, |copy| copy.copy_from_slice(&slots)));
         }
         let warnings = self.drvs.warnings;
         let made = self.new_derivation(draft)?;

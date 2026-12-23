@@ -55,7 +55,7 @@ pub const FLOATS: [&str; 16] = [
 ];
 
 /// In the form of the source of `"…"`.
-pub const TEXTS: [&str; 30] = [
+pub const TEXTS: [&str; 31] = [
     "",
     "a",
     "b",
@@ -86,6 +86,7 @@ pub const TEXTS: [&str; 30] = [
     "A",
     "{ }",
     "0",
+    "a text that is so long that the evaluator does not make a symbol from it before somebody reads it",
 ];
 
 /// In the form of the source of `''…''`.

@@ -121,6 +121,11 @@ pub fn signatures(text: &'static str) -> Vec<Signature> {
         .collect()
 }
 
+/// A type as in the table of the builtins.
+pub fn read_type(text: &'static str) -> Type {
+    Reader { words: text.split_whitespace().collect(), at: 0 }.function()
+}
+
 struct Reader {
     words: Vec<&'static str>,
     at: usize,

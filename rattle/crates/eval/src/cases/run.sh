@@ -6,7 +6,7 @@
 #   = the value, as --eval --strict prints it        ~ a line of stderr that is not part of an error
 #   ! the message of the error                       … a trace of the error, without its position
 # The traces of the evaluator itself (calls, attributes, list elements) are left out. prelude.txt has the definition of `ctx`.
-# In an expression that starts with "random ", this name is the function of random.nix.
+# An expression with "#lazy" is printed without --strict. In an expression that starts with "random ", this name is the function of random.nix.
 set -euo pipefail
 mode=$1 bin=$2
 shift 2
@@ -19,6 +19,7 @@ random=$(cat "$here/random.nix")
 evaluate() {
   local flags=(--eval --strict --readonly-mode --show-trace) expression=$1 error start=$prelude
   [[ $expression != random\ * ]] || start="let random = $random; in"
+  [[ $expression != *"#lazy"* ]] || flags=(--eval --readonly-mode --show-trace)
   [[ $expression != *"#timestamps"* ]] || flags+=(--extra-experimental-features parse-toml-timestamps)
   [[ $expression != *"#flakes"* ]] || flags+=(--extra-experimental-features flakes)
   error=$(mktemp)

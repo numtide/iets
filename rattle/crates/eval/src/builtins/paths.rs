@@ -215,10 +215,7 @@ fn path(vm: &mut Vm, a: Args) -> Answer {
     let args = vm.set_for(vm.arg(a, 0), "while evaluating the argument passed to 'builtins.path'")?;
     let mut read =
         PathArgs { path: None, context: 0, name: Vec::new(), filter: NONE, method: Method::Nar, expected: None };
-    let shape = vm.shape_of(args);
-    for i in 0..vm.set_size(args) {
-        let name = vm.shapes.names(shape)[i as usize];
-        let cell = vm.slot(args, i);
+    for (name, cell) in vm.entries_in_order(args) {
         let at = Place::Attribute(vm.origin_of(args), name);
         read_path_arg(vm, name, cell, at, &mut read)?;
     }

@@ -115,7 +115,10 @@ impl Writer {
     }
 
     fn space(&mut self) {
-        let spaces = ["\n", "\n  ", "  ", "\t", "\r\n", " /* ) */ ", " # ''\n", " # } ]\n", "\n\n", " /* ${ \" */ "];
+        // The evaluator compiles a long value later than a short one.
+        const LONG: &str = " # a value that is as long as this comment gets its code when somebody needs it, but Nix does not do this\n";
+        let spaces =
+            ["\n", "\n  ", "  ", "\t", "\r\n", " /* ) */ ", " # ''\n", " # } ]\n", "\n\n", " /* ${ \" */ ", LONG];
         let random = self.random.as_mut();
         let space = random.and_then(|random| random.percent(12).then(|| *random.pick(&spaces)));
         self.out.push_str(space.unwrap_or(" "));

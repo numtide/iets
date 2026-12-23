@@ -549,14 +549,14 @@ $ nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toStrin
 >        … while evaluating list element at index 1
 > 
 >        … while selecting an attribute
->          at «string»:1:164:
+>          at «string»:1:133:
 >             1| [ (builtins.tryEval (builtins.addErrorContext (toString (import /files/late-error.nix).a) (throw "x"))).success (import /files/late-error.nix).a ]
->              |                                                                                                                                                                    ^
+>              |                                                                                                                                     ^
 > 
 >        … while calling the 'import' builtin
->          at «string»:1:164:
+>          at «string»:1:133:
 >             1| [ (builtins.tryEval (builtins.addErrorContext (toString (import /files/late-error.nix).a) (throw "x"))).success (import /files/late-error.nix).a ]
->              |                                                                                                                                                                    ^
+>              |                                                                                                                                     ^
 > 
 >        error: attribute 'c' already defined at /files/late-error.nix:25:7
 >        at /files/late-error.nix:25:14:
@@ -570,14 +570,14 @@ $ nix --eval --strict -E "let e = import $files/late-error.nix; in [ (builtins.t
 !        … while evaluating list element at index 1
 ! 
 !        … while selecting an attribute
-!          at «string»:1:175:
+!          at «string»:1:144:
 !             1| let e = import /files/late-error.nix; in [ (builtins.tryEval (builtins.addErrorContext (toString e.a) (throw "x"))).success e.a ]
-!              |                                                                                                                                                                               ^
+!              |                                                                                                                                                ^
 ! 
 !        … while calling the 'toString' builtin
-!          at «string»:1:139:
+!          at «string»:1:108:
 !             1| let e = import /files/late-error.nix; in [ (builtins.tryEval (builtins.addErrorContext (toString e.a) (throw "x"))).success e.a ]
-!              |                                                                                                                                           ^
+!              |                                                                                                            ^
 ! 
 !        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
 ! 
@@ -593,14 +593,14 @@ $ nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext \"\${toS
 !        … while evaluating list element at index 1
 ! 
 !        … while selecting an attribute
-!          at «string»:1:268:
+!          at «string»:1:206:
 !             1| [ (builtins.tryEval (builtins.addErrorContext "${toString (import /files/late-error.nix).a} ${toString (import /files/other-late-error.nix).a}" (throw "x"))).success (import /files/other-late-error.nix).a ]
-!              |                                                                                                                                                                                                                                                                            ^
+!              |                                                                                                                                                                                                              ^
 ! 
 !        … while calling the 'import' builtin
-!          at «string»:1:268:
+!          at «string»:1:206:
 !             1| [ (builtins.tryEval (builtins.addErrorContext "${toString (import /files/late-error.nix).a} ${toString (import /files/other-late-error.nix).a}" (throw "x"))).success (import /files/other-late-error.nix).a ]
-!              |                                                                                                                                                                                                                                                                            ^
+!              |                                                                                                                                                                                                              ^
 ! 
 !        error: undefined variable 'd'
 !        at /files/other-late-error.nix:25:5:
@@ -622,9 +622,9 @@ $ nix --eval -E "builtins.addErrorContext (toString (import $files/late-error.ni
 !            26|   ];
 ! 
 !        … while calling the 'throw' builtin
-!          at «string»:1:121:
+!          at «string»:1:90:
 !             1| builtins.addErrorContext (toString (import /files/late-error.nix).a) (throw "x")
-!              |                                                                                                                         ^
+!              |                                                                                          ^
 ! 
 !        error: x
 = 1

@@ -125,12 +125,23 @@ impl Vm {
         let mut buffer = Vec::new();
         let tree = nar_hash(Algo::Sha256, &folder, &mut buffer, &mut |file, _| Ok(is_kept(&kept, file)));
         let tree = tree.map_err(|error| self.fail_nar(error))?;
-        self.check_nar_hash(input, &tree.digest)?;
-        input.insert("narHash".into(), sri(&tree.digest));
+        Ok((self.known_tree(folder, kept, &tree.digest, input)?, tree.newest))
+    }
+
+    /// The store path of a folder that is an input. `digest` is the hash of its files.
+    pub(super) fn known_tree(
+        &mut self,
+        folder: Vec<u8>,
+        kept: Kept,
+        digest: &Digest,
+        input: &mut Attrs,
+    ) -> Result<Vec<u8>, Failed> {
+        self.check_nar_hash(input, digest)?;
+        input.insert("narHash".into(), sri(digest));
         let name = text_attr(input, "name").unwrap_or("source");
-        let store_path = self.fixed_path(name.as_bytes(), Method::Nar, &tree.digest, 0)?;
+        let store_path = self.fixed_path(name.as_bytes(), Method::Nar, digest, 0)?;
         self.mount(&store_path, folder, kept);
-        Ok((store_path, tree.newest))
+        Ok(store_path)
     }
 
     fn check_nar_hash(&mut self, reference: &Attrs, found: &Digest) -> Result<(), Failed> {
@@ -341,10 +352,7 @@ impl Vm {
         let (mut url, mut digest, mut name) = (None, None, None);
         let is_set = self.is_set(value);
         if is_set {
-            let shape = self.shape_of(value);
-            for i in 0..self.set_size(value) {
-                let argument = self.shapes.names(shape)[i as usize];
-                let cell = self.slot(value, i);
+            for (argument, cell) in self.entries_in_order(value) {
                 let known = [&b"url"[..], b"sha256", b"name"];
                 let Some(which) = known.iter().position(|&known| known == self.syms.text(argument)) else {
                     let msg = Msg::new("unsupported argument '").bytes(self.syms.text(argument));

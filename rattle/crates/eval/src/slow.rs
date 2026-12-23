@@ -11,6 +11,9 @@ use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
 use crate::word::*;
 
+/// In a plan: the name takes its default, which is this constant.
+const CONSTANT: u32 = 1 << 31;
+
 /// `max-call-depth` of Nix.
 pub(crate) const MAX_CALLS: usize = 10_000;
 
@@ -25,7 +28,7 @@ const BAD_CONTEXT: &str =
 pub(crate) struct SlowState {
     /// By form and shape: the number of a plan.
     plan_of: NumberMap,
-    /// For each name of the pattern: its slot in the argument, or `NONE` if it takes the default.
+    /// For each name of the pattern: its slot in the argument, `CONSTANT | index`, or `NONE` for any other default.
     plans: Vec<Box<[u32]>>,
 }
 
@@ -72,14 +75,13 @@ impl Vm {
     /// must return `acc`.
     #[inline(always)]
     pub(crate) unsafe fn transfer(&mut self, mut regs: Regs) -> Regs {
-        loop {
-            crate::count!(self.heap.counts.steps[regs.next as usize]);
-            regs.next = match regs.next {
-                Next::Run | Next::Force => return regs,
-                Next::Apply => unsafe { self.apply(&mut regs) },
-                Next::Fail => unsafe { self.unwind(&mut regs) },
-            };
-        }
+        crate::count!(self.heap.counts.steps[regs.next as usize]);
+        regs.next = match regs.next {
+            Next::Apply => unsafe { self.apply(&mut regs) },
+            Next::Fail => unsafe { self.unwind(&mut regs) },
+            next => next,
+        };
+        regs
     }
 
     #[inline(always)]
@@ -160,25 +162,14 @@ impl Vm {
     unsafe fn apply(&mut self, regs: &mut Regs) -> Next {
         unsafe {
             self.return_next(regs);
-            if let Some(value) = self.heap.done(regs.acc) {
-                regs.acc = value;
-            } else {
+            if self.heap.done(regs.acc).is_none() {
                 let args = regs.sp.sub(regs.count as usize);
                 self.push_record(regs, record::MORE | regs.count << 8, 0, 0, args);
                 return Next::Force;
             }
             let function = regs.acc;
-            if let Some((number, frame)) = self.heap.lambda(function) {
-                return self.apply_lambda(regs, number, frame);
-            }
             if is_builtin(function) {
                 return self.apply_builtin(regs, function - FIRST_BUILTIN);
-            }
-            if let Some((inner, held)) = self.heap.as_partial(function) {
-                let held = std::slice::from_raw_parts(held.as_ptr(), held.len());
-                self.insert_args(regs, held);
-                regs.acc = inner;
-                return Next::Apply;
             }
             if self.is_set(function)
                 && let Some(functor) = self.get(function, sym::FUNCTOR)
@@ -205,21 +196,25 @@ impl Vm {
             if regs.cs >= self.machine.limit && !self.check_depth(regs.cs) {
                 return Next::Fail;
             }
-            self.insert_args(regs, &[set]);
+            let args = regs.sp.sub(regs.count as usize);
+            std::ptr::copy(args, args.add(1), regs.count as usize);
+            *args = set;
+            regs.sp = regs.sp.add(1);
+            regs.count += 1;
             regs.acc = functor;
             Next::Apply
         }
     }
 
-    /// Puts words before the arguments.
-    unsafe fn insert_args(&mut self, regs: &mut Regs, words: &[Word]) {
+    /// Puts the arguments of a partial application before the `count` words at `args`. The result is its function.
+    #[inline(never)]
+    pub(crate) unsafe fn insert_held(&self, partial: Word, args: *mut u32, count: u32) -> Word {
+        let (function, held) = self.heap.as_partial(partial).expect("a partial application");
         unsafe {
-            let args = regs.sp.sub(regs.count as usize);
-            std::ptr::copy(args, args.add(words.len()), regs.count as usize);
-            std::ptr::copy_nonoverlapping(words.as_ptr(), args, words.len());
-            regs.sp = regs.sp.add(words.len());
-            regs.count += words.len() as u32;
+            std::ptr::copy(args, args.add(held.len()), count as usize);
+            std::ptr::copy_nonoverlapping(held.as_ptr(), args, held.len());
         }
+        function
     }
 
     /// Compares the number of arguments with the arity. The result has the first argument, if there are enough.
@@ -239,27 +234,6 @@ impl Vm {
                 self.push_record(regs, record::MORE | rest << 8, 0, 0, args.add(arity as usize));
             }
             Some(args)
-        }
-    }
-
-    unsafe fn apply_lambda(&mut self, regs: &mut Regs, number: BodyId, frame: Word) -> Next {
-        unsafe {
-            let body = self.code.body(number);
-            let Some(args) = self.take_args(regs, body.arity as u32) else { return Next::Run };
-            if body.form != NONE {
-                self.push_record(regs, record::PATTERN, regs.acc, *args, regs.sp);
-                regs.acc = *args;
-                return Next::Force;
-            }
-            let (new, sp) = self.new_frame(body.header, body.in_heap != 0, regs.sp);
-            write_pair(new, body.header, frame);
-            for i in 0..body.arity as usize {
-                *new.add(SLOTS + i) = *args.add(i);
-            }
-            regs.sp = sp;
-            regs.fp = new;
-            regs.pc = code::at(body.pc);
-            Next::Run
         }
     }
 
@@ -356,11 +330,13 @@ impl Vm {
             let slots = self.all_slots(set);
             let mut has_defaults = false;
             for (i, &slot) in self.slow.plans[plan as usize].iter().enumerate() {
-                *to.add(i) = if slot == NONE {
+                *to.add(i) = if slot < CONSTANT {
+                    *slots.add(slot as usize)
+                } else if slot == NONE {
                     has_defaults = true;
                     HOLE
                 } else {
-                    *slots.add(slot as usize)
+                    *self.code.consts.start().add((slot - CONSTANT) as usize)
                 };
             }
             Ok(has_defaults)
@@ -377,7 +353,8 @@ impl Vm {
             if slot == NONE && default == NONE {
                 return Err(self.fail_missing(name, function));
             }
-            plan.push(slot);
+            let is_constant = slot == NONE && default & 7 == desc::CONST;
+            plan.push(if is_constant { CONSTANT | default >> 3 } else { slot });
         }
         if !pattern.ellipsis {
             let unexpected = self.shapes.names(shape).iter().find(|name| pattern.names.binary_search(name).is_err());

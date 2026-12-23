@@ -4349,3 +4349,198 @@ $ nix --eval --strict -E 'map (n: builtins.unsafeGetAttrPos n (builtins.parseFla
 $ nix --eval --strict -E 'map (s: map (n: builtins.unsafeGetAttrPos n s) (builtins.attrNames s)) [ (builtins.fromJSON "{ \"a\": 1 }") (builtins.fromTOML "b = 1") (builtins.readDir ./dir) (builtins.tryEval 1) (builtins.parseDrvName "a-1") (builtins.mapAttrs (n: v: v) { c = 1; }) (builtins.functionArgs ({ a }: a)) (builtins.zipAttrsWith (n: v: v) [ { d = 1; } ]) (builtins.groupBy (x: x) [ "e" ]) (builtins.partition (x: true) [ ]) ]'
 > [ [ null ] [ null ] [ null ] [ null null ] [ null null ] [ null ] [ null ] [ null ] [ null ] [ null null ] ]
 = 0
+$ nix --eval -E 'builtins.toFile "." ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "." ""
+!              | ^
+! 
+!        error: path 'khp6hm2aap1d9ycahxnmwqr7gnvwbikg-.' is not a valid store path: name '.' is not valid
+= 1
+$ nix --eval -E 'builtins.toFile ".." ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile ".." ""
+!              | ^
+! 
+!        error: path 'yc27spr25pmak3i9djrn9028qxdiyf84-..' is not a valid store path: name '..' is not valid
+= 1
+$ nix --eval -E 'builtins.toFile ".-" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile ".-" ""
+!              | ^
+! 
+!        error: path 'am719cfmg4xy2lzk5hkpvyihzq9bfhdz-.-' is not a valid store path: name '.-' is not valid: first dash-separated component must not be '.'
+= 1
+$ nix --eval -E 'builtins.toFile "..-" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "..-" ""
+!              | ^
+! 
+!        error: path '40jr0izqh1rkcvwz66nbw4sfd20syxrk-..-' is not a valid store path: name '..-' is not valid: first dash-separated component must not be '..'
+= 1
+$ nix --eval -E 'builtins.toFile ".-a" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile ".-a" ""
+!              | ^
+! 
+!        error: path '5gpv15j2hawxl2wrjl6ap4jnkbn5gblk-.-a' is not a valid store path: name '.-a' is not valid: first dash-separated component must not be '.'
+= 1
+$ nix --eval -E 'builtins.toFile "..-a" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "..-a" ""
+!              | ^
+! 
+!        error: path 'axlzxq777lnqlqilgar4r77ly3vbl6iq-..-a' is not a valid store path: name '..-a' is not valid: first dash-separated component must not be '..'
+= 1
+$ nix --eval -E 'builtins.toFile ".a" ""'
+> "/nix/store/1widj4nzdpw1mcgwkzip7zwpbhydzq50-.a"
+= 0
+$ nix --eval -E 'builtins.toFile "..a" ""'
+> "/nix/store/sg0w90kg9hf65kgzp7ai0a0r7a9c1nr7-..a"
+= 0
+$ nix --eval -E 'builtins.toFile "..." ""'
+> "/nix/store/9n2r69dfv5qmm66r6d06mx80ckddcpsg-..."
+= 0
+$ nix --eval -E 'builtins.toFile "a b" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "a b" ""
+!              | ^
+! 
+!        error: path 'sk64w0fn0hk63yrgvwpzkh853xfndyn1-a b' is not a valid store path: name 'a b' contains illegal character ' '
+= 1
+$ nix --eval -E 'builtins.toFile "" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "" ""
+!              | ^
+! 
+!        error: path '9ip48nkc9rfy0a4yaw98lp6gipqlib1a-' is not a valid store path: name must not be empty
+= 1
+$ nix --eval -E 'builtins.toFile "a/b" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "a/b" ""
+!              | ^
+! 
+!        error: path 'b97z7648kyd38hd8qynycqsm2pyqrir3-a/b' is not a valid store path: name 'a/b' contains illegal character '/'
+= 1
+$ nix --eval -E 'builtins.toFile "-" ""'
+> "/nix/store/4gm0vbl77q4lks6l63nq161p5b7xlr9w--"
+= 0
+$ nix --eval -E 'builtins.toFile "_" ""'
+> "/nix/store/ns4m300h0j9bjyzw9qr1v56xhd50kzdh-_"
+= 0
+$ nix --eval -E 'builtins.toFile "?a" ""'
+> "/nix/store/2il6b53rmynvrmsi1v6q16l7685nhk3f-?a"
+= 0
+$ nix --eval -E 'builtins.toFile "=" ""'
+> "/nix/store/g8wn65v8hy225g23qnjlcnb00ma1w91c-="
+= 0
+$ nix --eval -E 'builtins.toFile "+a" ""'
+> "/nix/store/p8c67klvfnzjk0rms5sxqj85bkx5y3fn-+a"
+= 0
+$ nix --eval -E 'builtins.toFile "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ""'
+> "/nix/store/7hnihrfgzzigydwlnki7lix2q25rd4aq-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+= 0
+$ nix --eval -E 'builtins.toFile "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ""
+!              | ^
+! 
+!        error: path 'c5bpiiplsxp0c4gj5y481qvkw354pnnp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' is not a valid store path: name 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' must be no longer than 211 characters
+= 1
+$ nix --eval -E 'builtins.toFile "é" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "é" ""
+!              | ^
+! 
+!        error: path '6pz79ihxm8lrdqhr5mkhrl01rr1hmdwm-é' is not a valid store path: name 'é' contains illegal character '�'
+= 1
+$ nix --eval -E 'builtins.toFile "a\nb" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "a\nb" ""
+!              | ^
+! 
+!        error: path 'kxrxxy53grqs9cnjc9cp4c2vfrd2p0dd-a
+!        b' is not a valid store path: name 'a
+!        b' contains illegal character '
+!        '
+= 1
+$ nix --eval -E 'builtins.toFile "~" ""'
+! error:
+!        … while calling the 'toFile' builtin
+!          at «string»:1:1:
+!             1| builtins.toFile "~" ""
+!              | ^
+! 
+!        error: path 'h9f02zmyxnx6zwf7gd0h6k3q7sq2w772-~' is not a valid store path: name '~' contains illegal character '~'
+= 1
+$ nix --eval --strict -E '[ (builtins.split "(|a)" "aab") (builtins.match "(|a)" "aab") ]'
+> [ [ "" [ "a" ] "" [ "a" ] "" [ "" ] "b" [ "" ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "a*" "baac") (builtins.match "a*" "baac") ]'
+> [ [ "" [ ] "b" [ ] "" [ ] "c" [ ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "" "ab") (builtins.match "" "ab") ]'
+> [ [ "" [ ] "a" [ ] "b" [ ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "(a*)(b?)" "aabxb") (builtins.match "(a*)(b?)" "aabxb") ]'
+> [ [ "" [ "aa" "b" ] "" [ "" "" ] "x" [ "" "b" ] "" [ "" "" ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "x*" "axxb") (builtins.match "x*" "axxb") ]'
+> [ [ "" [ ] "a" [ ] "" [ ] "b" [ ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "^" "ab") (builtins.match "^" "ab") ]'
+> [ [ "" [ ] "ab" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "$" "ab") (builtins.match "$" "ab") ]'
+> [ [ "ab" [ ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "(^|b)" "abab") (builtins.match "(^|b)" "abab") ]'
+> [ [ "" [ "" ] "a" [ "b" ] "a" [ "b" ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "b|" "abb") (builtins.match "b|" "abb") ]'
+> [ [ "" [ ] "a" [ ] "" [ ] "" [ ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "[[:space:]]*" " a  b ") (builtins.match "[[:space:]]*" " a  b ") ]'
+> [ [ "" [ ] "" [ ] "a" [ ] "" [ ] "b" [ ] "" [ ] "" ] null ]
+= 0
+$ nix --eval --strict -E '[ (builtins.split "(a|ab)(c|bcd)*" "abcd") (builtins.match "(a|ab)(c|bcd)*" "abcd") ]'
+> [ [ "" [ "a" "bcd" ] "" ] [ "a" "bcd" ] ]
+= 0
+$ NIX_PATH=a=dir:b=https://h.org/x:c=dir nix --eval --strict -E 'map (e: e.prefix) __nixPath'
+> [ "a" "b" "c" ]
+= 0
+$ NIX_PATH=dir:https://h.org/x nix --eval --strict -E 'map (e: e.path) __nixPath'
+> [ "dir" "https://h.org/x" ]
+= 0
+$ NIX_PATH=:a=dir::b=dir: nix --eval --strict -E '__nixPath'
+> [ { path = "dir"; prefix = "a"; } { path = "dir"; prefix = "b"; } ]
+= 0
+$ NIX_PATH=https://h.org nix --eval --strict -E '__nixPath'
+> [ { path = "https://h.org"; prefix = ""; } ]
+= 0
+$ NIX_PATH=a=b=dir nix --eval --strict -E '__nixPath'
+> [ { path = "b=dir"; prefix = "a"; } ]
+= 0

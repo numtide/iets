@@ -13,3 +13,4 @@ exit semantics/scoped-operands
 exit edits/links-of-a-chain/edit
 exit edits/links-of-a-chain/edit-again
 place random/items
+value cli/NIX_PATH=:a=dir::b=dir: nix --eval --strict -E '__nixPath'

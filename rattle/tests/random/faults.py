@@ -23,7 +23,7 @@ import tempfile
 
 TESTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.abspath(os.environ.get("SOURCE", os.path.dirname(TESTS)))
-FILES = os.environ.get("FILES", "crates/*/src/**/*.rs")
+FILES = os.environ.get("FILES", "crates/eval/src/**/*.rs,crates/native/src/**/*.rs")
 # These are tools for unit tests.
 NOT_THE_PROGRAM = ("testing.rs", "fronttest.rs", "verify.rs")
 

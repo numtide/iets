@@ -12,7 +12,7 @@ use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::{Class, Step, TOO_MANY_CALLS};
 use crate::heap::{Heap, SLOTS, at, header, read_pair, state, word_of, write_pair};
-use crate::sys::CODE_START;
+use crate::sys::{CODE_START, pointer};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -25,6 +25,13 @@ pub(crate) struct Record {
     pub fp: Word,
     /// The address.
     pub sp: u32,
+}
+
+impl Record {
+    #[inline(always)]
+    pub fn stack(self) -> *mut u32 {
+        pointer(self.sp as usize) as *mut u32
+    }
 }
 
 pub(crate) mod record {
@@ -479,7 +486,7 @@ impl Vm {
                                 if *then != op::RET {
                                     pc = then;
                                     fp = at(record.fp);
-                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    sp = record.stack();
                                     break None;
                                 }
                             };
@@ -488,13 +495,13 @@ impl Vm {
                             let more = record.kind >> 8;
                             match record.kind & 0xFF {
                                 record::NATIVE => {
-                                    return self.leave(acc, std::ptr::without_provenance_mut(record.sp as usize), cs);
+                                    return self.leave(acc, record.stack(), cs);
                                 }
                                 record::BUILTIN => {
                                     let builtin = BUILTINS.get_unchecked(more as usize);
                                     pc = code::at(record.pc);
                                     fp = at(record.fp);
-                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    sp = record.stack();
                                     let end = sp.add(builtin.arity as usize);
                                     *end.sub(1) = acc;
                                     self.machine.sp = end;
@@ -508,15 +515,15 @@ impl Vm {
                                     force!(pc);
                                 }
                                 record::MORE => {
-                                    sp = std::ptr::without_provenance_mut::<u32>(record.sp as usize).add(more as usize);
+                                    sp = record.stack().add(more as usize);
                                     leave_to!(Next::Apply, more);
                                 }
                                 record::PATTERN => {
-                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    sp = record.stack();
                                     bind_pattern!(record.pc, record.fp, acc);
                                 }
                                 kind => {
-                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    sp = record.stack();
                                     if kind == record::TRY {
                                         acc = self.try_result(true, record.pc);
                                     }

@@ -442,7 +442,7 @@ impl Vm {
             loop {
                 regs.cs = regs.cs.sub(1);
                 let top = *regs.cs;
-                regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
+                regs.sp = top.stack();
                 if is_thunk(top.kind) {
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion");

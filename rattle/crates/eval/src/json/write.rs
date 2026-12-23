@@ -23,8 +23,10 @@ impl Writer<'_> {
         let start = self.out.len() + 1;
         let is_ascii = write_string(text, self.out);
         if !is_ascii && self.problem.is_none() {
-            let problem = |error| (utf8_problem(text, error), start + len_before_problem(text, error));
-            self.problem = std::str::from_utf8(text).err().map(problem);
+            self.problem = std::str::from_utf8(text).err().map(|error| {
+                let problem = format!("[json.exception.type_error.316] {}", utf8_problem(text, error));
+                (problem, start + len_before_problem(text, error))
+            });
         }
     }
 }
@@ -79,12 +81,32 @@ impl Vm {
         self.json_with(v, true, at, Writer { out, contexts: c, problem: None, strict })
     }
 
+    /// Adds an attribute of a derivation, as `json` with a copy. `problem` gets what the JSON library says about the first text
+    /// that is not UTF-8. Nix writes the texts only after it has the whole derivation.
+    pub(crate) fn json_attribute(
+        &mut self,
+        name: Sym,
+        value: Word,
+        out: &mut Vec<u8>,
+        c: &mut Union,
+        problem: &mut Option<String>,
+    ) -> Result<(), Failed> {
+        let mut writer = Writer { out, contexts: c, problem: None, strict: true };
+        writer.string(self.syms.text(name));
+        writer.out.push(b':');
+        self.write_json(value, true, Place::Unknown, &mut writer)?;
+        if problem.is_none() {
+            *problem = writer.problem.map(|(text, _)| text);
+        }
+        Ok(())
+    }
+
     fn json_with(&mut self, v: Word, copy: bool, at: Place, mut writer: Writer) -> Result<(), Failed> {
         let start = writer.out.len();
         self.write_json(v, copy, at, &mut writer).inspect_err(|_| writer.out.truncate(start))?;
         let Some((text, end)) = writer.problem else { return Ok(()) };
         writer.out.truncate(end);
-        Err(self.failed(Class::Eval, format!("JSON serialization error: [json.exception.type_error.316] {text}")))
+        Err(self.failed(Class::Eval, format!("JSON serialization error: {text}")))
     }
 
     /// `at` is the attribute that has the value.

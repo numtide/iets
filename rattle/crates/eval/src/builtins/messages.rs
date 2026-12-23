@@ -5,6 +5,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::sync::Mutex;
 
+use super::width::first_char;
+
 const ESCAPE: u8 = 0x1b;
 
 /// The messages of this command, as hashes. The program can evaluate a command a second time.
@@ -66,8 +68,7 @@ fn without_space_at_end(text: &[u8]) -> &[u8] {
     &text[..end]
 }
 
-/// Without escape sequences, and with spaces for tabs. The columns count from the start of the text, not of the line, and a wide
-/// character counts as one column, which is not so for Nix.
+/// Without escape sequences, and with spaces for tabs. The columns count from the start of the text, not of the line.
 pub(crate) fn filtered(text: &[u8]) -> Vec<u8> {
     let (mut out, mut column, mut at) = (Vec::with_capacity(text.len() + 1), 0, 0);
     while let Some(&c) = text.get(at) {
@@ -83,9 +84,11 @@ pub(crate) fn filtered(text: &[u8]) -> Vec<u8> {
             }
             b'\r' | 7 => {}
             _ => {
-                out.push(c);
-                let is_inside = c & 0xc0 == 0x80;
-                column += !(c.is_ascii_control() || is_inside) as usize;
+                let (columns, len) = first_char(&text[at..]);
+                out.extend_from_slice(&text[at..at + len]);
+                column += columns;
+                at += len;
+                continue;
             }
         }
         at += 1;

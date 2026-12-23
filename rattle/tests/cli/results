@@ -1686,6 +1686,51 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval -E '(derivation { name = "a"; system = "x"; builder = "b"; __structuredAttrs = true; b = builtins.substring 0 1 "é"; }).drvPath'
+! error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+= 1
+$ nix --eval -E '(derivation { name = "a"; system = "x"; builder = "b"; __structuredAttrs = true; ${builtins.substring 0 1 "é"} = 1; }).drvPath'
+! error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+= 1
+$ nix --eval -E 'builtins.parseFlakeRef "github:a/b?ref=d&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "github:a/b?ref=d&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+!              | ^
+! 
+!        error: input {"owner":"a","ref":"d","repo":"b","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"github"} contains both a commit hash ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa') and a branch/tag name ('d')
+= 1
+$ nix --eval -E 'builtins.parseFlakeRef "path:/a/b#c"'
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "path:/a/b#c"
+!              | ^
+! 
+!        error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it
+= 1
+$ nix --eval -E 'builtins.trace "é	1 日本	2 ❌	3 a​	4" 1'
+> 1
+! trace: é        1 日本  2 ❌    3 a​     4
+= 0
+$ nix --eval --show-trace -E 'builtins.fetchurl { url = 1; }'
+! error:
+!        … while calling the 'fetchurl' builtin
+!          at «string»:1:1:
+!             1| builtins.fetchurl { url = 1; }
+!              | ^
+! 
+!        … while evaluating the url we should fetch
+!          at «string»:1:21:
+!             1| builtins.fetchurl { url = 1; }
+!              |                     ^
+! 
+!        error: expected a string but found an integer: 1
+!        at «string»:1:21:
+!             1| builtins.fetchurl { url = 1; }
+!              |                     ^
+= 1
 $ nix --eval --show-trace -E 'import fails/plus.nix'
 ! error:
 !        … while calling the 'import' builtin

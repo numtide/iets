@@ -7,7 +7,7 @@ use super::commits::Tree;
 use super::reference::{Attr, Attrs, Refused, check_attributes, parse, text_attr, to_text};
 use crate::added::{Kept, is_kept};
 use crate::ctx::{Elem, tag};
-use crate::error::{Class, Failed, Msg};
+use crate::error::{Class, Failed, Msg, Place};
 use crate::files::{base_name, joined};
 use crate::hash::{Algo, Digest, Format};
 use crate::nar::nar_hash;
@@ -224,7 +224,7 @@ impl Vm {
     }
 
     /// The checks of `downloadTarball_` in tarball.cc for a file.
-    fn check_local_archive(&mut self, url: &str) -> Result<(), Failed> {
+    pub(super) fn check_local_archive(&mut self, url: &str) -> Result<(), Failed> {
         let Some(path) = url.strip_prefix("file:") else { return Ok(()) };
         let path = path.strip_prefix("//").unwrap_or(path);
         let msg = if !path.starts_with('/') {
@@ -343,7 +343,8 @@ impl Vm {
                 };
                 let text = self.need_plain_text(cell);
                 let what = ["url we", "sha256 of the content we", "name of the content we"][which];
-                let text = self.explain(text, &format!("while evaluating the {what} should fetch"))?;
+                let at = Place::Attribute(self.origin_of(value), argument);
+                let text = self.explain_attribute(text, &format!("while evaluating the {what} should fetch"), at)?;
                 match which {
                     0 => url = Some(text),
                     1 => digest = Some(self.parse_hash_or_empty(&text, Some(Algo::Sha256))?),

@@ -7,7 +7,7 @@ mod lock;
 mod reference;
 mod trees;
 
-use reference::{Attr, Attrs, Reference, parse, parse_absolute, text_attr, to_text};
+use reference::{Attr, Attrs, Reference, parse, parse_absolute, text_attr, to_text, without_fragment};
 
 use trees::is_locked;
 
@@ -190,8 +190,11 @@ impl Vm {
 
     fn flake_of(&mut self, reference: &Reference) -> Answer {
         if !matches!(text_attr(&reference.input, "type"), Some("path" | "git")) {
-            self.need_feature("flakes", "")?;
             let shown = to_text(reference.input.clone()).unwrap_or_default();
+            if text_attr(&reference.input, "type") == Some("tarball") {
+                self.check_local_archive(&shown)?;
+            }
+            self.need_feature("flakes", "")?;
             return Err(self.unsupported(&format!("the flake '{shown}', because it is not a local folder")));
         }
         self.need_folder(&reference.input)?;
@@ -281,7 +284,7 @@ impl Vm {
     fn absolute_reference(&mut self, text: &str) -> Result<Reference, Failed> {
         let reference = parse_absolute(text).map_err(|why| self.fail_reference(why))?;
         self.need_input_feature(&reference.input)?;
-        Ok(reference)
+        without_fragment(text, reference).map_err(|why| self.fail_reference(why))
     }
 
     /// `builtins.flakeRefToString`

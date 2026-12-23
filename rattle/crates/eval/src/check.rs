@@ -177,10 +177,8 @@ impl Vm {
         let base: Vec<Sym> = shared.global_symbols.iter().chain(extra).copied().collect();
         let reading = exact::read(text.bytes, shared.dialect, &mut self.syms, &base);
         self.print_warnings(text.file, &reading.warnings);
-        if reading.result.is_err() {
-            // The symbols of the evaluator are not in the order of Nix, so they can give another free name.
-            let error = shared.read_exactly(&text).result.err();
-            return Err(self.fail_syntax(text.file, error.expect("the same text has an error again")));
+        if let Err(error) = reading.result {
+            return Err(self.fail_syntax(text.file, error));
         }
         if !reading.skips_are_right {
             self.checks.exact_files.push(text.file);
@@ -226,7 +224,7 @@ impl Vm {
     fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
         let file = self.files.file(file);
         let text = text_of_old_or(file.shown, file.text, start, end);
-        messages::write(text.as_bytes());
+        messages::log(text.as_bytes().trim_ascii_end());
     }
 }
 

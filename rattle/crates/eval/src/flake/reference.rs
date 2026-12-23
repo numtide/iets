@@ -372,7 +372,7 @@ fn forge_input(url: &Url) -> Result<Attrs> {
             return wrong(format!("URL '{shown}' contains multiple {what}"));
         }
     }
-    check_one_version(&input, &format!("input '{shown}'"))?;
+    check_one_version(&input)?;
     Ok(input)
 }
 
@@ -438,10 +438,13 @@ pub fn check_attributes(input: &Attrs) -> Result<()> {
     }
 }
 
-fn check_one_version(input: &Attrs, what: &str) -> Result<()> {
+fn check_one_version(input: &Attrs) -> Result<()> {
     match (text_attr(input, "ref"), text_attr(input, "rev")) {
         (Some(branch), Some(revision)) => {
-            wrong(format!("{what} contains both a commit hash ('{revision}') and a branch/tag name ('{branch}')"))
+            let input = json_of(input);
+            wrong(format!(
+                "input {input} contains both a commit hash ('{revision}') and a branch/tag name ('{branch}')"
+            ))
         }
         _ => Ok(()),
     }
@@ -488,16 +491,21 @@ pub fn parse(reference: &str, is_flake: bool) -> Result<Reference> {
     Ok(Reference { input: input_of_url(url, is_flake)?, dir, fragment, ..Reference::default() })
 }
 
-/// As `parse`, for a caller without a base folder and without a use for a fragment.
+/// As `parse`, for a caller without a base folder.
 pub fn parse_absolute(reference: &str) -> Result<Reference> {
     let mut parsed = parse(reference, true)?;
     if parsed.bare && !text_attr(&parsed.input, "path").is_some_and(|path| path.starts_with('/')) {
         return wrong(format!("flake reference '{reference}' is not an absolute path"));
     }
+    parsed.take_parameters()?;
+    Ok(parsed)
+}
+
+/// For a caller without a use for a fragment.
+pub fn without_fragment(reference: &str, parsed: Reference) -> Result<Reference> {
     if !parsed.fragment.is_empty() {
         return wrong(format!("unexpected fragment '{}' in flake reference '{reference}'", parsed.fragment));
     }
-    parsed.take_parameters()?;
     Ok(parsed)
 }
 
@@ -595,7 +603,7 @@ fn url_of_input(input: &Attrs) -> Result<Url> {
         "tarball" | "file" => Url::parse(&need(input, "url")?)?,
         "indirect" => Url::new("flake", vec![need(input, "id")?]),
         _ if is_forge => {
-            check_one_version(input, &format!("input {}", json_of(input)))?;
+            check_one_version(input)?;
             Url::new(kind, vec![need(input, "owner")?, need(input, "repo")?])
         }
         "hg" => return unsupported(format!("flake reference type '{kind}'")),
@@ -637,10 +645,14 @@ pub fn to_text(mut input: Attrs) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn parsed(reference: &str) -> Result<Reference> {
+        without_fragment(reference, parse_absolute(reference)?)
+    }
+
     const REV: &str = "0123456789012345678901234567890123456789";
 
     fn there_and_back(reference: &str) -> String {
-        let parsed = parse_absolute(reference).unwrap();
+        let parsed = parsed(reference).unwrap();
         let mut input = parsed.input;
         input.insert("dir".into(), Attr::Text(parsed.dir));
         to_text(input).unwrap()
@@ -670,8 +682,7 @@ mod tests {
 
     #[test]
     fn parts_of_references() {
-        let get =
-            |reference: &str, name: &str| text_attr(&parse_absolute(reference).unwrap().input, name).map(String::from);
+        let get = |reference: &str, name: &str| text_attr(&parsed(reference).unwrap().input, name).map(String::from);
         assert_eq!(get("github:a/b/x/y", "ref").as_deref(), Some("x/y"));
         assert_eq!(get(&format!("github:a/b/{REV}"), "rev").as_deref(), Some(REV));
         assert_eq!(get("git+ssh://git@x.org:022/a.git?shallow=1", "url").as_deref(), Some("ssh://git@x.org:22/a.git"));
@@ -690,10 +701,10 @@ mod tests {
         for reference in
             ["./foo", "github:a", "github:a/b#x", "nixpkgs/a/b/c", "/a#%zz", "github:a/b/c?ref=d", "foo:bar"]
         {
-            assert!(matches!(parse_absolute(reference), Err(Refused::Wrong(_))), "{reference}");
+            assert!(matches!(parsed(reference), Err(Refused::Wrong(_))), "{reference}");
         }
         for reference in ["hg+https://x.org/a", "https://[::1]/a"] {
-            assert!(matches!(parse_absolute(reference), Err(Refused::Unsupported(_))), "{reference}");
+            assert!(matches!(parsed(reference), Err(Refused::Unsupported(_))), "{reference}");
         }
     }
 

@@ -15,6 +15,7 @@ mod peeksort;
 mod sets;
 mod stores;
 mod strings;
+mod width;
 
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};

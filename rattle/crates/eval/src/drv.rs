@@ -11,7 +11,6 @@ use std::hash::{BuildHasher, Hasher as _};
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::hash::Algo;
-use crate::json::write_string;
 use crate::ops::Coerce;
 use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
@@ -53,6 +52,8 @@ struct Draft {
     args: Vec<u8>,
     /// The attributes for `__structuredAttrs`.
     json: Vec<u8>,
+    /// A text in them that JSON cannot have.
+    json_problem: Option<String>,
     /// Those of them that are options for the builder.
     options: Vec<u8>,
     /// `exportReferencesGraph` without `__structuredAttrs`
@@ -85,7 +86,7 @@ impl Draft {
         }
         self.builder.clear();
         self.system.clear();
-        self.graph = None;
+        (self.json_problem, self.graph) = (None, None);
         self.entries.clear();
         self.outputs.clear();
         self.contexts.clear();
@@ -301,9 +302,7 @@ impl Vm {
     fn read_structured(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         let start = draft.json.len();
         draft.json.push(if draft.json.is_empty() { b'{' } else { b',' });
-        write_string(self.syms.text(key), &mut draft.json);
-        draft.json.push(b':');
-        self.json(cell, true, &mut draft.json, &mut draft.contexts)?;
+        self.json_attribute(key, cell, &mut draft.json, &mut draft.contexts, &mut draft.json_problem)?;
         if is_option(self.syms.text(key)) {
             draft.options.push(if draft.options.is_empty() { b'{' } else { b',' });
             draft.options.extend_from_slice(&draft.json[start + 1..]);
@@ -452,6 +451,9 @@ impl Vm {
         // Nix does not read the options of the other kinds here.
         if matches!(outputs, Outputs::Deferred) {
             self.check_options(draft, &inputs)?;
+        }
+        if let Some(problem) = draft.json_problem.take() {
+            return Err(self.failed(Class::Library, problem));
         }
         let made = self.write_derivation(draft, &inputs, outputs)?;
         self.check_written(draft, &inputs, made)?;

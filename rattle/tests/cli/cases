@@ -213,6 +213,12 @@ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 
 nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
 nix --eval --strict --show-trace -E 'let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a'
 nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")'
+nix --eval -E '(derivation { name = "a"; system = "x"; builder = "b"; __structuredAttrs = true; b = builtins.substring 0 1 "é"; }).drvPath'
+nix --eval -E '(derivation { name = "a"; system = "x"; builder = "b"; __structuredAttrs = true; ${builtins.substring 0 1 "é"} = 1; }).drvPath'
+nix --eval -E 'builtins.parseFlakeRef "github:a/b?ref=d&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+nix --eval -E 'builtins.parseFlakeRef "path:/a/b#c"'
+nix --eval -E 'builtins.trace "é	1 日本	2 ❌	3 a​	4" 1'
+nix --eval --show-trace -E 'builtins.fetchurl { url = 1; }'
 nix --eval --show-trace -E 'import fails/plus.nix'
 nix --eval --show-trace -E 'import ./fails/plus.nix'
 nix --eval --show-trace fails/plus.nix

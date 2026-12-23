@@ -202,14 +202,22 @@ impl Vm {
     #[inline(always)]
     pub fn list_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
-        self.need(Vm::need_list, value, why)
+        if self.heap.is_list(value) {
+            return Ok(value);
+        }
+        let failed = self.wrong_type("a list", cell);
+        self.explain(Err(failed), why)
     }
 
     /// As for a list.
     #[inline(always)]
     pub fn set_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
-        self.need(Vm::need_set, value, why)
+        if self.is_set(value) {
+            return Ok(value);
+        }
+        let failed = self.wrong_type("a set", cell);
+        self.explain(Err(failed), why)
     }
 
     /// The string for a value. Nix gives the reason only for a value that has no text.
@@ -247,13 +255,13 @@ impl Vm {
     #[inline(always)]
     pub fn need_set(&mut self, cell: Word) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
-        if self.is_set(value) { Ok(value) } else { Err(self.wrong_type("a set", value)) }
+        if self.is_set(value) { Ok(value) } else { Err(self.wrong_type("a set", cell)) }
     }
 
     #[inline(always)]
     pub fn need_list(&mut self, cell: Word) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
-        if self.heap.is_list(value) { Ok(value) } else { Err(self.wrong_type("a list", value)) }
+        if self.heap.is_list(value) { Ok(value) } else { Err(self.wrong_type("a list", cell)) }
     }
 
     #[inline(always)]
@@ -261,7 +269,7 @@ impl Vm {
         match self.forced(cell)? {
             TRUE => Ok(true),
             FALSE => Ok(false),
-            value => Err(self.wrong_type("a Boolean", value)),
+            _ => Err(self.wrong_type("a Boolean", cell)),
         }
     }
 
@@ -270,7 +278,7 @@ impl Vm {
         let value = self.forced(cell)?;
         match self.heap.as_int(value) {
             Some(i) => Ok(i),
-            None => Err(self.wrong_type("an integer", value)),
+            None => Err(self.wrong_type("an integer", cell)),
         }
     }
 
@@ -281,7 +289,7 @@ impl Vm {
         if self.heap.is_function(value) || self.is_set(value) && self.get(value, sym::FUNCTOR).is_some() {
             Ok(value)
         } else {
-            Err(self.wrong_type("a function", value))
+            Err(self.wrong_type("a function", cell))
         }
     }
 
@@ -289,7 +297,7 @@ impl Vm {
     #[inline(always)]
     pub fn need_string(&mut self, cell: Word) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
-        if self.heap.is_string(value) { Ok(value) } else { Err(self.wrong_type("a string", value)) }
+        if self.heap.is_string(value) { Ok(value) } else { Err(self.wrong_type("a string", cell)) }
     }
 
     /// The value of a string without context.
@@ -332,8 +340,8 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn wrong_type(&mut self, expected: &str, value: Word) -> Failed {
-        self.fail_type(expected, value);
+    fn wrong_type(&mut self, expected: &str, cell: Word) -> Failed {
+        self.fail_cell_type(expected, cell);
         Failed
     }
 

@@ -267,7 +267,7 @@ impl Vm {
             let (header, outer) = read_pair(at(function));
             let body = self.code.body(header >> 8);
             if !self.is_set(argument) {
-                self.fail_argument(argument, function);
+                self.fail_argument(if cell == HOLE { argument } else { cell }, cell == HOLE, function);
                 return std::ptr::null_mut();
             }
             let (frame, _) = self.new_frame(body.header, body.in_heap != 0, sp);
@@ -393,9 +393,13 @@ impl Vm {
     }
 
     #[cold]
-    fn fail_argument(&mut self, argument: Word, function: Word) {
+    fn fail_argument(&mut self, argument: Word, is_copy: bool, function: Word) {
         let (body, _) = self.heap.lambda(function).expect("a function");
-        self.fail_type("a set", argument);
+        if is_copy {
+            self.fail_type("a set", argument);
+        } else {
+            self.fail_cell_type("a set", argument);
+        }
         self.trace_at("while evaluating the value passed for the lambda argument", Place::Function(body));
         self.trace_at(CALL_SITE, Place::Caller);
     }
@@ -721,7 +725,7 @@ impl Vm {
                 let place = place_of_local(&self.code, *pc.add(2 + i as usize), fp);
                 let Some(set) = self.heap.done(*place) else { return (Found::Unforced, *place) };
                 if !self.is_set(set) {
-                    self.fail_type("a set", set);
+                    self.fail_cell_type("a set", *place);
                     self.trace("while evaluating the first subexpression of a with expression", None);
                     return (Found::Nothing, ERR);
                 }

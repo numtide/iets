@@ -36,7 +36,7 @@ pub mod state {
     pub const APPLY: u32 = 3;
     /// Done with a value whose identity Nix can see, so a slot keeps the thunk word.
     pub const DONE_CELL: u32 = 4;
-    /// Marks a busy application: `BUSY_APPLY | n << 2 | BUSY`.
+    /// Marks an application that runs: `BUSY_APPLY | n << 2 | BUSY`.
     pub const BUSY_APPLY: u32 = 1 << 31;
     /// Then the number of the error. A body number has 24 bits, so no busy thunk looks like this.
     pub const FAILED: u32 = 0x4000_0002;
@@ -46,6 +46,7 @@ pub mod state {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pending {
     Code,
+    /// Also one that runs now. Nix does not mark it.
     Application,
     /// It needs its own value.
     Busy,
@@ -268,8 +269,8 @@ impl Heap {
         debug_assert!(self.done(cell).is_none());
         match unsafe { read_pair(at(cell)) }.0 {
             state::FAILED => Pending::Failed,
-            state if state & 3 == state::BUSY => Pending::Busy,
-            state if state & 3 == state::APPLY => Pending::Application,
+            state if state & (3 | state::BUSY_APPLY) == state::BUSY => Pending::Busy,
+            state if state & 3 != state::CODE => Pending::Application,
             _ => Pending::Code,
         }
     }

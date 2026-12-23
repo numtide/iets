@@ -384,7 +384,7 @@ impl Vm {
                         let (state, second) = read_pair(thunk);
                         if state & 3 == state::DONE {
                             acc = second;
-                        } else if state & 3 == state::BUSY {
+                        } else if state & (3 | state::BUSY_APPLY) == state::BUSY {
                             self.fail_forced(acc, cs, pc.addr() as u32, word_of(fp));
                             pc = code::at(Code::RETURN);
                             next = Next::Fail;
@@ -395,10 +395,11 @@ impl Vm {
                                 fp = at(second);
                                 pc = code::at(self.body_at(state >> 2).pc);
                             } else {
-                                *thunk = state ^ (state::APPLY ^ state::BUSY) | state::BUSY_APPLY;
+                                // Nix does not mark an application that runs, so one that needs itself starts again.
+                                *thunk = state & !3 | state::BUSY | state::BUSY_APPLY;
                                 pc = code::at(Code::RETURN);
                                 acc = second;
-                                count = state >> 2;
+                                count = (state & !state::BUSY_APPLY) >> 2;
                                 for i in 0..count as usize {
                                     *sp.add(i) = *thunk.add(SLOTS + i);
                                 }

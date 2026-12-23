@@ -249,16 +249,21 @@ impl Vm {
 
     /// A value for `trace`, without limits.
     pub fn show_all(&mut self, v: Word) -> Vec<u8> {
-        self.show_with(v, usize::MAX, usize::MAX)
+        self.show_with(v, usize::MAX, usize::MAX, v)
     }
 
     /// A value for an error message: `errorPrintOptions` in N/include/nix/expr/print-options.hh, without colors.
     pub fn show(&mut self, v: Word) -> Vec<u8> {
-        self.show_with(v, 10, 1024)
+        self.show_with(v, 10, 1024, 0)
     }
 
-    fn show_with(&mut self, v: Word, items: usize, bytes: usize) -> Vec<u8> {
-        let mut show = Show { seen: HashSet::new(), names: 0, elements: 0, items, bytes, out: Vec::new() };
+    /// The same for a value that nobody copied from its cell. A list in itself shows this.
+    pub fn show_cell(&mut self, cell: Word) -> Vec<u8> {
+        self.show_with(cell, 10, 1024, cell)
+    }
+
+    fn show_with(&mut self, v: Word, items: usize, bytes: usize, own: Word) -> Vec<u8> {
+        let mut show = Show { seen: HashSet::new(), own, names: 0, elements: 0, items, bytes, out: Vec::new() };
         show.cell(self, v, 0);
         show.out
     }
@@ -267,6 +272,8 @@ impl Vm {
 /// `Printer` in N/print.cc, for options without `prettyIndent`: only `nix eval` and the REPL have it.
 struct Show {
     seen: HashSet<Word>,
+    /// The list at the start, if its cell is not known. It is not a copy, so a cell with this list in it is that cell.
+    own: Word,
     /// How many names and elements are printed.
     names: usize,
     elements: usize,
@@ -352,7 +359,8 @@ impl Show {
 
     fn list(&mut self, vm: &mut Vm, cell: Word, list: Word, depth: usize) {
         let n = vm.length(list);
-        if n != 0 && !self.seen.insert(cell) {
+        let is_own = list == self.own && is_thunk(cell);
+        if n != 0 && (is_own || !self.seen.insert(cell)) {
             return self.text(REPEATED);
         }
         if depth >= self.items {

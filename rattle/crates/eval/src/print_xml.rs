@@ -2,11 +2,10 @@
 
 use std::collections::HashSet;
 
-use crate::error::{Class, Failed};
+use crate::error::{self, Failed};
 use crate::lex::{class, is_class};
 use crate::pos::Pos;
 use crate::print::{short_float, write_path};
-use crate::run::MAX_NATIVE_DEPTH;
 use crate::skip::skip_group;
 use crate::sym;
 use crate::vm::Vm;
@@ -30,7 +29,7 @@ impl Vm {
     /// Adds a value as XML, and its context to `c`. After an error, `out` has the elements before it, all closed.
     pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
         out.extend_from_slice(b"<?xml version='1.0' encoding='utf-8'?>\n");
-        let mut writer = Writer { vm: self, how, out, context: c, depth: 0, level: 0, seen: HashSet::new() };
+        let mut writer = Writer { vm: self, how, out, context: c, depth: 0, seen: HashSet::new() };
         writer.element("expr", &[], |writer| writer.value(v))
     }
 }
@@ -45,8 +44,6 @@ struct Writer<'a> {
     context: &'a mut CtxId,
     /// The open elements.
     depth: usize,
-    /// The values that this one is in.
-    level: u32,
     /// The `drvPath` of each derivation that has its attributes in the output.
     seen: HashSet<Vec<u8>>,
 }
@@ -87,7 +84,15 @@ impl Writer<'_> {
         result
     }
 
+    /// One call in the count of `max-call-depth`.
     fn value(&mut self, cell: Word) -> Result<(), Failed> {
+        self.vm.start_call(error::Place::Unknown)?;
+        let result = self.value_here(cell);
+        self.vm.end_call();
+        result
+    }
+
+    fn value_here(&mut self, cell: Word) -> Result<(), Failed> {
         let Some(v) = self.known(cell)? else {
             self.empty("unevaluated", &[]);
             return Ok(());
@@ -98,7 +103,7 @@ impl Writer<'_> {
         if self.vm.heap.is_list(v) {
             return self.element("list", &[], |writer| {
                 for i in 0..writer.vm.length(v) {
-                    writer.nested(writer.vm.heap.item(v, i))?;
+                    writer.value(writer.vm.heap.item(v, i))?;
                 }
                 Ok(())
             });
@@ -113,16 +118,6 @@ impl Writer<'_> {
     /// `None` for a thunk, if nobody asks for all parts.
     fn known(&mut self, cell: Word) -> Result<Option<Word>, Failed> {
         if self.how.strict { self.vm.forced(cell).map(Some) } else { Ok(self.vm.known_value(cell)) }
-    }
-
-    fn nested(&mut self, cell: Word) -> Result<(), Failed> {
-        if self.level >= MAX_NATIVE_DEPTH {
-            return Err(self.vm.failed(Class::Recursion, "stack overflow; max-call-depth exceeded"));
-        }
-        self.level += 1;
-        let result = self.value(cell);
-        self.level -= 1;
-        result
     }
 
     fn constant(&mut self, v: Word) {
@@ -187,7 +182,7 @@ impl Writer<'_> {
             let mut attributes = place.attributes();
             attributes.push(("name", &text));
             attributes.sort_unstable();
-            self.element("attr", &attributes, |writer| writer.nested(cell))?;
+            self.element("attr", &attributes, |writer| writer.value(cell))?;
         }
         Ok(())
     }

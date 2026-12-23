@@ -63,7 +63,7 @@ fn less_than(vm: &mut Vm, a: Args) -> Answer {
 fn round(vm: &mut Vm, a: Args, how: fn(f64) -> f64, why: &str) -> Answer {
     let value = vm.arg(a, 0);
     let Some(number) = vm.heap.as_number(value) else {
-        vm.fail_type("a float", value);
+        vm.fail_cell_type("a float", value);
         return vm.explain(Err(Failed), why);
     };
     let rounded = how(number);

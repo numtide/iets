@@ -63,6 +63,20 @@ pub struct Peeled {
 struct Line {
     text: &'static str,
     at: Place,
+    /// The cell of the value, or 0 for a copy.
+    cell: Word,
+}
+
+impl Line {
+    /// The line for what `peeled` found in `set`.
+    fn of(self, set: Word, found: Peeled) -> Line {
+        let cell = match found.called {
+            true => 0,
+            false if found.value == set => self.cell,
+            false => found.value,
+        };
+        Line { cell, ..self }
+    }
 }
 
 /// What Nix says about an operand that is not a number.
@@ -90,6 +104,15 @@ impl Vm {
         at: Place,
         f: impl FnOnce(&mut Vm) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
+        self.start_call(at)?;
+        let result = f(self);
+        self.end_call();
+        result
+    }
+
+    /// The start of a native call. After it, there must be an `end_call`.
+    #[inline(always)]
+    pub(crate) fn start_call(&mut self, at: Place) -> Result<(), Failed> {
         let is_near = self.machine.cs.wrapping_add(1) >= self.machine.limit;
         if is_near && !self.may_nest() || self.machine.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.too_deep(at));
@@ -97,11 +120,14 @@ impl Vm {
         self.machine.nested += 1;
         self.machine.limit = self.machine.limit.wrapping_sub(1);
         self.machine.native_depth += 1;
-        let result = f(self);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn end_call(&mut self) {
         self.machine.native_depth -= 1;
         self.machine.limit = self.machine.limit.wrapping_add(1);
         self.machine.nested -= 1;
-        result
     }
 
     #[cold]
@@ -366,7 +392,7 @@ impl Vm {
         let msg = Msg::new("cannot compare ").bytes(&self.type_text(a)).text(" with ").bytes(&self.type_text(b));
         let msg =
             msg.text(if same_type { "; values of that type are incomparable (values are " } else { "; values are " });
-        let msg = msg.bytes(&self.show(a)).text(" and ").bytes(&self.show(b));
+        let msg = msg.bytes(&self.show_cell(a)).text(" and ").bytes(&self.show_cell(b));
         self.failed(Class::Eval, if same_type { msg.text(")") } else { msg })
     }
 
@@ -412,7 +438,7 @@ impl Vm {
         let is_bad = |v: Word| if any_float { self.heap.as_number(v).is_none() } else { self.heap.as_int(v).is_none() };
         let is_divisor = op == Arith::Div && self.heap.as_number(b).is_none();
         let (bad, which) = if !is_divisor && is_bad(a) { (a, "first") } else { (b, "second") };
-        self.fail_type(if any_float || is_divisor { "a float" } else { "an integer" }, bad);
+        self.fail_cell_type(if any_float || is_divisor { "a float" } else { "an integer" }, bad);
         self.trace(operand_text(op, which, any_float), None);
         ERR
     }
@@ -479,7 +505,7 @@ impl Vm {
             return v;
         }
         let how = if flags & part::COPY != 0 { Coerce::COPY } else { Coerce::PLAIN };
-        let line = Line { text: "while evaluating a path segment", at: Place::Caller };
+        let line = Line { text: "while evaluating a path segment", at: Place::Caller, cell: 0 };
         match self.coerced_with(v, how, line) {
             Ok(text) if first => {
                 let context = self.heap.context(text);
@@ -597,20 +623,22 @@ impl Vm {
 
     /// As `coerced`. `what` is the line that Nix adds for a value that has no text.
     pub fn coerced_for(&mut self, v: Word, how: Coerce, what: &'static str) -> Result<Word, Failed> {
-        self.coerced_with(v, how, Line { text: what, at: Place::Unknown })
+        self.coerced_with(v, how, Line { text: what, at: Place::Unknown, cell: 0 })
     }
 
     fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
-        let v = self.forced(v)?;
+        let is_copy = line.at == Place::Caller;
+        let (line, v) = (Line { cell: if is_copy { 0 } else { v }, ..line }, self.forced(v)?);
         if self.heap.is_string(v) {
             return Ok(v);
         }
-        self.peeled(v, line.at, &mut |vm, Peeled { value: inner, .. }| {
+        self.peeled(v, line.at, &mut |vm, peeled| {
+            let inner = peeled.value;
             if vm.heap.is_string(inner) {
                 return Ok(inner);
             }
             let (mut text, mut context) = (Vec::new(), 0);
-            vm.coerce_value(inner, how, line, &mut text, &mut context)?;
+            vm.coerce_value(inner, how, line.of(v, peeled), &mut text, &mut context)?;
             Ok(vm.heap.string(&text, context))
         })
     }
@@ -629,7 +657,7 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut CtxId,
     ) -> Result<(), Failed> {
-        self.coerce_with(v, how, Line { text: what, at: Place::Unknown }, out, c)
+        self.coerce_with(v, how, Line { text: what, at: Place::Unknown, cell: 0 }, out, c)
     }
 
     fn coerce_with(
@@ -640,13 +668,15 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut CtxId,
     ) -> Result<(), Failed> {
-        let v = self.forced(v)?;
+        let (line, v) = (Line { cell: v, ..line }, self.forced(v)?);
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             out.extend_from_slice(text);
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
-        self.nested(|vm| vm.peeled(v, line.at, &mut |vm, inner| vm.coerce_value(inner.value, how, line, out, c)))
+        self.nested(|vm| {
+            vm.peeled(v, line.at, &mut |vm, inner| vm.coerce_value(inner.value, how, line.of(v, inner), out, c))
+        })
     }
 
     /// `v` is a value. It is no set with a text.
@@ -720,7 +750,8 @@ impl Vm {
 
     #[cold]
     fn fail_coerce(&mut self, v: Word, line: Line) -> Failed {
-        let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").bytes(&self.show(v));
+        let shown = if line.cell == 0 { self.show(v) } else { self.show_cell(line.cell) };
+        let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").bytes(&shown);
         self.fail(Class::Type, msg);
         self.trace_at(line.text, line.at);
         Failed
@@ -853,7 +884,21 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn fail_type(&mut self, expected: &str, v: Word) -> Word {
-        let msg = Msg::new("expected ").text(expected).text(" but found ").bytes(&self.describe(v));
+        let found = self.describe(v);
+        self.fail_found(expected, found)
+    }
+
+    /// As `fail_type`, for a value that is not a copy. See `show_cell`.
+    #[cold]
+    #[inline(never)]
+    pub fn fail_cell_type(&mut self, expected: &str, cell: Word) -> Word {
+        let v = self.heap.done(cell).expect("a value");
+        let found = [self.type_text(v), b": ".to_vec(), self.show_cell(cell)].concat();
+        self.fail_found(expected, found)
+    }
+
+    fn fail_found(&mut self, expected: &str, found: Vec<u8>) -> Word {
+        let msg = Msg::new("expected ").text(expected).text(" but found ").bytes(&found);
         self.fail(Class::Type, msg)
     }
 }

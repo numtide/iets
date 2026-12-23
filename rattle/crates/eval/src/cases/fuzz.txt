@@ -57,3 +57,58 @@ Programs that `tests/fuzz` found, or made smaller by hand.
 = 1
 ~ trace: [ «thunk» ]
 ~ trace: [ "a$b" ]
+> builtins.listToAttrs (let v = [ v 1 ]; in v)
+… while evaluating an element of the list passed to builtins.listToAttrs
+! expected a set but found a list: [ «repeated» 1 ]
+> let l = [ l ]; in l.b
+… while selecting an attribute
+! expected a set but found a list: [ [ «repeated» ] ]
+> let l = [ l ]; in l < 1
+! cannot compare a list with an integer; values are [ «repeated» ] and 1
+> let l = [ l ]; in l * 1
+… while evaluating the first argument of the multiplication
+! expected an integer but found a list: [ «repeated» ]
+> let l = [ l ]; in throw l
+… while evaluating the error message passed to builtin.throw
+! cannot coerce a list to a string: [ «repeated» ]
+> let l = [ l ]; in throw { outPath = l; }
+… while using the `outPath` attribute
+… while evaluating the error message passed to builtin.throw
+! cannot coerce a list to a string: [ «repeated» ]
+> let l = [ l ]; in throw { __toString = _: l; }
+… while using the result of the `__toString` attribute
+… while evaluating the error message passed to builtin.throw
+! cannot coerce a list to a string: [ [ «repeated» ] ]
+> let l = [ l ]; in "${l}"
+… while evaluating a path segment
+! cannot coerce a list to a string: [ [ «repeated» ] ]
+> let l = [ l ]; in ({ a }: a) l
+… while evaluating the value passed for the lambda argument
+! expected a set but found a list: [ «repeated» ]
+> let l = [ l ]; in with l; a
+… while evaluating the first subexpression of a with expression
+! expected a set but found a list: [ «repeated» ]
+> let l = [ l ]; in builtins.trace l 1
+= 1
+~ trace: [ «repeated» ]
+> assert (let l = [ l ]; in l) == 1; 1
+… while evaluating the condition of the assertion '((let l = [ (l) ]; in l) == 1)'
+! a list of value '[ [ «repeated» ] ]' is not equal to an integer of value '1'
+> let s = { a = s; b = [ s ]; }; in builtins.toXML s
+! stack overflow; max-call-depth exceeded
+> let f = x: f (x + 1); in f 1
+! stack overflow; max-call-depth exceeded
+> let f = x: 1 + f x; in f 1
+… in an operand of '+'
+! stack overflow; max-call-depth exceeded
+> let x = builtins.genList (i: builtins.elemAt x i) 1; in x
+! stack overflow; max-call-depth exceeded
+> let l = map (x: builtins.trace l x) [ 1 2 ]; in l
+= [ 1 2 ]
+~ trace: [ «thunk» «thunk» ]
+~ trace: [ 1 «thunk» ]
+> let s = builtins.mapAttrs (n: v: builtins.trace s v) { a = 1; }; in s
+= { a = 1; }
+~ trace: { a = «thunk»; }
+> let f = x: builtins.head (map f [ x ]); in f 1
+! stack overflow; max-call-depth exceeded

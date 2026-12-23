@@ -106,26 +106,27 @@ impl Vm {
             return Ok(());
         }
         if self.heap.as_number(a).is_some() && self.heap.as_number(b).is_some() {
-            return if self.value_eq(a, b)? { Ok(()) } else { Err(self.differ(a, b, " with value '")) };
+            return if self.value_eq(a, b)? { Ok(()) } else { Err(self.differ(x, y, " with value '")) };
         }
         let kind = self.type_name(a);
         if kind != self.type_name(b) {
-            return Err(self.differ(a, b, " of value '"));
+            return Err(self.differ(x, y, " of value '"));
         }
         match kind {
             "a set" => self.assert_equal_sets(a, b, at),
-            "a list" => self.assert_equal_lists(a, b, at),
+            "a list" => self.assert_equal_lists(x, y, at),
             "a function" => Err(self.failed(Class::Assert, FUNCTIONS)),
             _ if self.value_eq(a, b)? => Ok(()),
             _ => Err(self.differ_as(a, b, kind.strip_prefix("a ").unwrap_or(kind))),
         }
     }
 
-    fn assert_equal_lists(&mut self, a: Word, b: Word, at: Place) -> Result<(), Failed> {
+    fn assert_equal_lists(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
+        let (a, b) = self.values_of(x, y);
         let (n, m) = (self.length(a), self.length(b));
         if n != m {
             let sizes = format!("list of size '{n}' is not equal to list of size '{m}', left hand side is '");
-            let msg = Msg::from(sizes).bytes(&self.show(a)).text("', right hand side is '").bytes(&self.show(b));
+            let msg = Msg::from(sizes).bytes(&self.show(x)).text("', right hand side is '").bytes(&self.show(y));
             return Err(self.failed(Class::Assert, msg.text("'")));
         }
         for i in 0..n {
@@ -195,10 +196,16 @@ impl Vm {
         self.failed(Class::Assert, msg)
     }
 
+    fn values_of(&self, x: Word, y: Word) -> (Word, Word) {
+        let value = |cell| self.heap.done(cell).expect("a value");
+        (value(x), value(y))
+    }
+
     /// `before` stands between a type and its value.
-    fn differ(&mut self, a: Word, b: Word, before: &str) -> Failed {
-        let msg = Msg::from(self.type_text(a)).text(before).bytes(&self.show(a)).text("' is not equal to ");
-        let msg = msg.bytes(&self.type_text(b)).text(before).bytes(&self.show(b)).text("'");
+    fn differ(&mut self, x: Word, y: Word, before: &str) -> Failed {
+        let (a, b) = self.values_of(x, y);
+        let msg = Msg::from(self.type_text(a)).text(before).bytes(&self.show(x)).text("' is not equal to ");
+        let msg = msg.bytes(&self.type_text(b)).text(before).bytes(&self.show(y)).text("'");
         self.failed(Class::Assert, msg)
     }
 

@@ -194,9 +194,10 @@ fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem
         vm.error.set_place(at);
         return Err(failed);
     }
+    let cell = info;
     let info = vm.forced(info)?;
     if !vm.is_set(info) {
-        vm.fail_type("a set", info);
+        vm.fail_cell_type("a set", cell);
         vm.trace_at("while evaluating the value of a string context", at);
         return Err(Failed);
     }
@@ -212,9 +213,10 @@ fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem
     }
     if let Some(outputs) = vm.get(info, sym::OUTPUTS) {
         let of_outputs = Place::Attribute(vm.origin_of(info), sym::OUTPUTS);
+        let cell = outputs;
         let outputs = vm.forced(outputs)?;
         if !vm.heap.is_list(outputs) {
-            vm.fail_type("a list", outputs);
+            vm.fail_cell_type("a list", cell);
             vm.trace_at("while evaluating the `outputs` attribute of a string context", of_outputs);
             return Err(Failed);
         }

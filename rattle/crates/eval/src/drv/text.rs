@@ -7,6 +7,7 @@ use super::known::{Inputs, Modulo, Record};
 use super::{Draft, Outputs};
 use crate::error::Failed;
 use crate::hash::{Digest, write_base16};
+use crate::lanes::classes;
 use crate::spath;
 use crate::vm::Vm;
 use crate::word::*;
@@ -21,33 +22,64 @@ struct Output<'t> {
     variable: &'t [u8],
 }
 
-const fn is_special(c: u8) -> bool {
-    matches!(c, b'"' | b'\\' | b'\n' | b'\r' | b'\t')
+/// For the low and the high half of a byte: `"`, `\\` and the three white characters. See `skip::TABLES`.
+const SPECIAL: ([u8; 32], [u8; 32]) = {
+    const MARKS: [(u8, u8); 5] = [(b'\t', 1), (b'\n', 1), (b'\r', 1), (b'"', 2), (b'\\', 4)];
+    let (mut low, mut high) = ([0; 32], [0; 32]);
+    let mut i = 0;
+    while i < 2 * MARKS.len() {
+        let (byte, class) = MARKS[i / 2];
+        let half = i % 2 * 16;
+        low[half + (byte & 15) as usize] |= class;
+        high[half + (byte >> 4) as usize] |= class;
+        i += 1;
+    }
+    (low, high)
+};
+
+/// A bit for each special character in the 32 bytes from `at`.
+#[inline(always)]
+fn special_bits(text: &[u8], at: usize) -> u32 {
+    match text[at..].first_chunk::<32>() {
+        Some(lane) => classes(lane, &SPECIAL.0, &SPECIAL.1, 7),
+        None => {
+            let mut lane = [0; 32];
+            lane[..text.len() - at].copy_from_slice(&text[at..]);
+            classes(&lane, &SPECIAL.0, &SPECIAL.1, 7)
+        }
+    }
 }
 
 /// Escapes the text from `start` to the end, where it is.
 pub fn escape_from(text: &mut Vec<u8>, start: usize) {
-    let count = text[start..].iter().fold(0, |count, &c| count + is_special(c) as usize);
-    if count == 0 {
+    let mut end = text.len();
+    let mut left = (start..end).step_by(32).map(|at| special_bits(text, at).count_ones() as usize).sum::<usize>();
+    if left == 0 {
         return;
     }
-    let mut from = text.len();
-    text.resize(from + count, 0);
-    let mut to = text.len();
-    while to > from {
-        from -= 1;
-        to -= 1;
-        let c = text[from];
-        text[to] = match c {
-            b'\n' => b'n',
-            b'\r' => b'r',
-            b'\t' => b't',
-            c => c,
-        };
-        if is_special(c) {
-            to -= 1;
-            text[to] = b'\\';
+    text.resize(end + left, 0);
+    // From the last one to the first one: the text behind it moves by the number of backslashes before it.
+    let mut lane = start + (end - start - 1) / 32 * 32;
+    loop {
+        let mut bits = special_bits(&text[..end], lane);
+        while bits != 0 {
+            let at = lane + 31 - bits.leading_zeros() as usize;
+            bits &= !(1 << (at - lane));
+            text.copy_within(at + 1..end, at + 1 + left);
+            text[at + left] = match text[at] {
+                b'\n' => b'n',
+                b'\r' => b'r',
+                b'\t' => b't',
+                c => c,
+            };
+            left -= 1;
+            text[at + left] = b'\\';
+            end = at;
         }
+        if left == 0 {
+            return;
+        }
+        lane -= 32;
     }
 }
 
@@ -254,6 +286,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Random;
 
     #[test]
     fn escapes_in_place() {
@@ -261,6 +294,19 @@ mod tests {
             let mut out = b"\"keep\"".to_vec();
             write_escaped(text.as_bytes(), &mut out);
             assert_eq!(out, ["\"keep\"", expected].concat().as_bytes());
+        }
+    }
+
+    #[test]
+    fn escapes_long_texts() {
+        let mut random = Random::new(3);
+        for length in 0..200 {
+            let text: String =
+                (0..length).map(|_| char::from(b"abcdefgh\"\\\n\r\t"[random.below(13) as usize])).collect();
+            let mut out = b"keep".to_vec();
+            write_escaped(text.as_bytes(), &mut out);
+            let expected = text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+            assert_eq!(out, ["keep", &expected.replace('\r', "\\r").replace('\t', "\\t")].concat().as_bytes());
         }
     }
 }

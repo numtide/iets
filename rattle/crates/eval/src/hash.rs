@@ -110,9 +110,26 @@ impl Digest {
     }
 }
 
+/// The digits of a number to the base 16. Each byte of a word becomes one of them.
+fn eight_digits(number: u32) -> [u8; 8] {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let mut halves = number as u64;
+    halves = (halves | halves << 16) & 0x0000_ffff_0000_ffff;
+    halves = (halves | halves << 8) & 0x00ff_00ff_00ff_00ff;
+    halves = (halves | halves << 4) & 0x0f0f_0f0f_0f0f_0f0f;
+    let is_letter = (halves + 6 * ONES) >> 4 & ONES;
+    (halves + b'0' as u64 * ONES + is_letter * (b'a' - b'0' - 10) as u64).to_be_bytes()
+}
+
 pub fn write_base16(bytes: &[u8], out: &mut Vec<u8>) {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    out.extend(bytes.iter().flat_map(|&byte| [DIGITS[byte as usize >> 4], DIGITS[byte as usize & 15]]));
+    let mut groups = bytes.chunks_exact(4);
+    for group in &mut groups {
+        let number = u32::from_be_bytes(group.try_into().expect("4 bytes"));
+        out.extend_from_slice(&eight_digits(number));
+    }
+    for &byte in groups.remainder() {
+        out.extend_from_slice(&eight_digits(byte as u32)[6..]);
+    }
 }
 
 /// The digits of the base-32 numbers of Nix.

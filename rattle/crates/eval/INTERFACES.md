@@ -10,10 +10,10 @@ disagree, Nix is right.
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
-| D | `run` `slow` `ops` `error` |
-| E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `xml` `version` |
-| F | `ctx` `hash` `spath` `nar` `drv` `files` `flake` `builtins/paths` `builtins/stores` `nix/*` |
-| G | `print` `main` |
+| D | `run` `slow` `ops` `error` `assert` `details` `report` |
+| E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `version`, and `cases/*` |
+| F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `daemon` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
+| G | `print` `print_xml` `cli` `main`, and `../../tests` |
 
 `vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
 `Files` and so on), and its owner adds fields to that struct. An option goes to `Options`, one line.
@@ -89,7 +89,9 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 296 M, minimal 3249 M, server 4189 M, plasma 6193 M (`workloads.sh` counts with `--check off`).
+hello 325 M, minimal 3267 M, server 4272 M, plasma 6532 M (`workloads.sh` counts with `--check off`).
+
+`../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
 
 ## Checks of a file
 
@@ -97,17 +99,29 @@ hello 296 M, minimal 3249 M, server 4189 M, plasma 6193 M (`workloads.sh` counts
 `Vm::checked` waits after the evaluation. **Call `vm.finish_checks()?` before you write to a store or start a program.**
 `--check all` checks at the import, and gives symbols their numbers in the order of Nix.
 
-Nix visits attributes in the order of their symbols, and `cases/first_names.txt` has its first ones. `sym.rs` and the
-builtins do not use this order yet. So `trace` and `deepSeq` can visit a set in another order than Nix.
+Nix visits attributes in the order of their symbols. Only `--check all` gives symbols this order, because the check of a
+file interns its names. Without it, `==` of sets can meet another error first (DESIGN.md section 12).
 
 `Vm::show_file` and `Vm::show_text` make the output of `nix-instantiate --parse`.
 
     ./front.sh $OUT/frontprobe.o3 suite                       55 parse tests from Nix; also: trees, agree, fuzz
 
-## What is not real yet
+## Errors and traces
 
-`grep -rn 'STAND-IN\|NOT DONE' src` has the full list, with the team for each. The most important ones:
+`vm.error` keeps steps, not text: where the failure was, and what waited for it. `report.rs` makes the lines of Nix from
+them. `details.rs` adds what only the frames know at that time: the attribute that a selection had, and the values of
+dynamic names.
 
-- **Store paths and hashes are not those of Nix.** They look like real ones. Nothing is written to a store.
-- No error and no attribute has a position. `__curPos` and `unsafeGetAttrPos` give null.
-- XML, flakes and all fetchers give the error "not supported yet". `nar_hash` gives `Unsupported`, and nobody calls it.
+- A native function that forces a cell on behalf of an attribute says so with `place_call_at`. Without it, a line such as
+  "from call site" has no position.
+- `need_*` and `coerce_for` take the reason of Nix. Nix adds the reason of a string to each failure, but the reason of a
+  list, a set or a coercion only to a wrong type.
+- `nested` counts a native level as a call, as `callDepth` of Nix does. A native function that calls itself must use it.
+
+## What is not done
+
+These give the error "not supported yet", with exit status 1:
+
+- downloads, also of flakes and of `fetchTarball` without a known hash; `fetchMercurial`, `fetchClosure`, `outputOf`
+- submodules, LFS and signatures of Git repositories
+- `restrict-eval`, and `nix-instantiate` without `--eval`, `--parse` or `--find-file`

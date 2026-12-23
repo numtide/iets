@@ -60,7 +60,6 @@ if [ $# = 0 ]; then
   part rattle bash -c rattle_tests
 else
   bin=$(full_path "$1")
-  [ -x "$bin" ] || { echo "there is no program $1"; exit 2; }
 fi
 bin=$(with_options "$bin")
 part semantics "$tests/semantics/run.sh" check "$bin"
@@ -69,6 +68,7 @@ part lang-iets "$tests/lang.sh" "$bin" iets
 part cli "$tests/cli/run.sh" check "$bin"
 part builtins "$tests/builtins.sh" "$bin"
 part ways "$tests/ways/run.sh" check "$bin"
+part edits "$tests/edits/run.sh" "$bin"
 part workloads "$tests/workloads.sh" "$bin"
 part nixpkgs "$tests/nixpkgs.sh" sample "$bin"
 finish; bad=$?

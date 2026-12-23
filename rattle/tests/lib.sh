@@ -20,6 +20,7 @@ if [ -z "${SCRATCH:-}" ]; then
   export SCRATCH
   trap 'chmod -R u+w "$SCRATCH"; rm -rf "$SCRATCH"' EXIT
 fi
+trap 'exit 2' TERM
 scratch() { mktemp -d -p "$SCRATCH"; }
 
 # No setting of the user may change a result, and no answer that another build has kept in a cache.
@@ -31,7 +32,13 @@ clean_env() {
   export NIX_CONF_DIR=/var/empty NIX_USER_CONF_FILES=/dev/null NIX_PATH= NO_COLOR=1 LC_ALL=C XDG_CACHE_HOME=$SCRATCH/cache
 }
 
-full_path() { case $1 in /*) echo "$1" ;; */*) echo "$PWD/$1" ;; *) command -v "$1" ;; esac; }
+# full_path BIN    A suite without a program must stop: a case that expects an error could look good.
+full_path() {
+  local path=$1
+  case $1 in /*) ;; */*) path=$PWD/$1 ;; *) path=$(type -P "$1") ;; esac
+  if [ ! -x "$path" ]; then echo "there is no program $1" >&2; kill -TERM $$; fi
+  echo "$path"
+}
 
 # with_options BIN    BIN, or a script that runs it with $OPTIONS in front of the other arguments
 with_options() {
@@ -93,6 +100,9 @@ differences() {
     [ ! -e "$1/want.$part" ] || diff "$1/want.$part" "$1/got.$part" | cut -c1-300 | head -"${LINES_MAX:-20}"
   done
 }
+
+# count KEY FILE    the sum of the lines "KEY NUMBER" in a file of NIXEVAL_COUNTS
+count() { [ ! -e "$2" ] && echo 0 || awk -v key="$1" '$1 == key {sum += $2} END {print sum + 0}' "$2"; }
 
 # summary FILE    how many cases of each state; the first word of a line is the state
 summary() { awk '{n[$1]++} END {for (s in n) printf "%s %d  ", s, n[s]; print ""}' "$1"; }

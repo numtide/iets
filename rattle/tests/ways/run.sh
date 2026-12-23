@@ -41,8 +41,6 @@ with_peak() {
   result "$@"
 }
 
-count() { awk -v key="$1" '$1 == key {sum += $2} END {print sum + 0}' "$2" 2>/dev/null || echo 0; }
-
 summary_of_counts() { [ ! -e "$1" ] || awk '!/^#/ {sum[$1] += $2; if ($2 !~ /^[0-9]/) sum[$1] = $2} END {for (key in sum) printf "%s %s  ", key, sum[key]}' "$1"; }
 
 check() {

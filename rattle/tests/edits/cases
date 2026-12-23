@@ -1,0 +1,311 @@
+# Programs that run before and after a change of something outside. run.sh explains the form.
+# Lines before "---" make the first state. Those after it change it. The program is x.nix, if `arguments` says nothing else.
+
+[time] the time goes on
+echo $EPOCHSECONDS > start.nix
+echo 'builtins.currentTime - import ./start.nix >= 3' > x.nix
+---
+sleep 3
+
+[warning] a warning of a value that no edit changes
+echo '{ a = builtins.warn "careful" 1; b = 2; }' > x.nix
+---
+sed -i 's/b = 2/b = 3/' x.nix
+
+[trace] traces of old and of new values, in their order
+echo 'let y = import ./y.nix; z = builtins.trace "z" 5; in [ (builtins.trace y.a 1) y.b (z + y.c) z ]' > x.nix
+echo '{ a = "one"; b = builtins.trace "b" 2; c = 1; }' > y.nix
+---
+echo '{ a = "two"; b = builtins.trace "b" 2; c = 2; }' > y.nix
+
+[no-change same] nothing changes, but there is a trace
+echo 'builtins.trace "again" { a = builtins.warn "careful" 1; }' > x.nix
+---
+touch x.nix
+
+[scoped] scopedImport of a changed file
+echo 'scopedImport { k = 1; } ./y.nix' > x.nix
+echo 'k + 1' > y.nix
+---
+echo 'k + 2' > y.nix
+
+[scoped-import] a file that a scoped file imports
+echo 'let y = scopedImport { k = 1; } ./y.nix; in y.f 3' > x.nix
+echo '{ f = n: import ./z.nix + n; }' > y.nix
+echo 5 > z.nix
+---
+echo 6 > z.nix
+
+[variable] getEnv
+echo '[ (builtins.getEnv "QQ") (builtins.getEnv "RR") ]' > x.nix
+export QQ=1
+---
+export QQ=2 RR=
+
+[variable-new] a variable that did not exist
+echo 'builtins.getEnv "QQ"' > x.nix
+---
+export QQ=2
+
+[folder] readDir and pathExists
+mkdir d; echo 1 > d/a
+echo '{ r = builtins.readDir ./d; p = builtins.pathExists ./d/b; q = builtins.pathExists ./e/f/g; }' > x.nix
+---
+echo > d/b; mkdir -p e/f; echo > e/f/g
+
+[folder-kind] a file becomes a folder, and a folder becomes a link
+mkdir d d/b; echo 1 > d/a
+echo '{ r = builtins.readDir ./d; a = builtins.readFileType ./d/a; b = builtins.readFileType ./d/b; }' > x.nix
+---
+rm d/a; mkdir d/a; rmdir d/b; ln -s a d/b
+
+[link] a link to a folder leads to another one
+mkdir d1 d2; echo 1 > d1/a; echo 2 > d2/a; ln -s d1 d
+echo '{ v = import ./d/a; t = builtins.readFile ./d/a; }' > x.nix
+---
+rm d; ln -s d2 d
+
+[link-in-the-middle] the same, and the files import their neighbors
+mkdir -p r1/s r2/s; echo 'import ./b.nix' | tee r1/s/a.nix > r2/s/a.nix
+echo 1 > r1/s/b.nix; echo 2 > r2/s/b.nix; ln -s r1 r
+echo 'import ./r/s/a.nix' > x.nix
+---
+rm r; ln -s r2 r
+
+[filter] a folder with a filter, and a change of a file that stays in
+mkdir s; echo 1 > s/a; echo 2 > s/b
+echo 'builtins.path { path = ./s; name = "n"; filter = p: t: baseNameOf p != "b"; }' > x.nix
+---
+echo 3 > s/a
+
+[filter-out same] a change of a file that the filter leaves out
+mkdir s; echo 1 > s/a; echo 2 > s/b
+echo 'builtins.path { path = ./s; name = "n"; filter = p: t: baseNameOf p != "b"; }' > x.nix
+---
+echo 3 > s/b
+
+[filter-changes] the filter itself reads a file
+mkdir s; echo 1 > s/a; echo 2 > s/b; echo '"b"' > out.nix
+echo 'builtins.filterSource (p: t: baseNameOf p != import ./out.nix) ./s' > x.nix
+---
+echo '"a"' > out.nix
+
+[execute-bit] the hash of a folder has the bit for programs
+mkdir s; echo 1 > s/a
+echo '"${./s}"' > x.nix
+---
+chmod +x s/a
+
+[hash-of-file] hashFile
+mkdir s; echo 1 > s/a
+echo 'builtins.hashFile "sha256" ./s/a' > x.nix
+---
+echo 2 > s/a
+
+[search-path] NIX_PATH leads to another file
+mkdir n1 n2; echo 1 > n1/default.nix; echo 2 > n2/default.nix
+echo 'import <q>' > x.nix
+export NIX_PATH=q=$PWD/n1
+---
+export NIX_PATH=q=$PWD/n2
+
+[search-path-order] a file that was missing now comes first in NIX_PATH
+mkdir n1 n2; echo 2 > n2/q.nix
+echo 'import <q.nix>' > x.nix
+export NIX_PATH=$PWD/n1:$PWD/n2
+---
+echo 1 > n1/q.nix
+
+[folder-to-file] y/default.nix becomes y
+mkdir y; echo 1 > y/default.nix
+echo 'import ./y' > x.nix
+---
+rm -r y; echo 4 > y
+
+[positions] all positions of a file move
+echo 'let a = { q = 1; }; in { p = builtins.unsafeGetAttrPos "q" a; r = __curPos.line; z = 1; }' > x.nix
+---
+sed -i 's/^/\n\n /' x.nix
+
+[caught] an assertion about a file, inside of tryEval
+echo '{ a = (builtins.tryEval (assert (import ./y.nix) > 1; 5)).success; }' > x.nix
+echo 1 > y.nix
+---
+echo 2 > y.nix
+
+[formals] functionArgs
+echo '{ a = builtins.functionArgs (import ./y.nix); }' > x.nix
+echo '{ a, b ? 1 }: 1' > y.nix
+---
+echo '{ a, b ? 1, c ? 1 }: 1' > y.nix
+
+[new-name] a set gets one more name
+echo 'let s = import ./y.nix; in { inherit (s) a b; n = builtins.attrNames s; }' > x.nix
+echo 'rec { a = 1; b = a; }' > y.nix
+---
+echo 'rec { a = 2; b = a; c = 1; }' > y.nix
+
+[order-of-names same] a change of the order of the names, in a comparison that can fail
+echo 'let s = import ./y.nix; in { n = builtins.attrNames s; v = builtins.attrValues s; e = s == { a = 1; b = 2; }; }' > x.nix
+echo '{ b = 2; a = 1; }' > y.nix
+---
+echo '{ a = 1; b = 2; }' > y.nix
+
+[function] == of a function from a changed file
+echo 'let s = import ./y.nix; t = { inherit (s) f; }; in { e = [ s.f ] == [ t.f ]; g = s == s; v = s.f 1; h = s.k; }' > x.nix
+echo '{ f = x: x + 1; k = 1; }' > y.nix
+---
+echo '{ f = x: x + 2; k = 2; }' > y.nix
+
+[toml] a text that is not Nix
+echo 'a = 1' > c.toml
+echo 'builtins.fromTOML (builtins.readFile ./c.toml)' > x.nix
+---
+echo 'a = 2' > c.toml
+
+[same-size-and-time] a changed file with the size and the time of the old one
+echo 1 > y.nix; echo 'import ./y.nix' > x.nix
+---
+cp -p y.nix old; echo 2 > y.nix; touch -r old y.nix
+
+[replaced] a file that another one replaces, with an old time
+echo 1 > y.nix; echo 2 > z; touch -d 2001-01-01 z; echo 'import ./y.nix' > x.nix
+---
+mv z y.nix
+
+[back same] a change, and then the first text again with a new time
+echo 1 > y.nix; echo 'import ./y.nix' > x.nix
+---
+echo 2 > y.nix; echo 1 > y.nix
+
+[removed fails] a file that is gone
+echo 1 > y.nix; echo '[ (import ./y.nix) ]' > x.nix
+---
+rm y.nix
+
+[error-comes fails] an error and its position
+echo '{ a = 1; b = import ./y.nix; }' > x.nix; echo '1 + 1' > y.nix
+---
+printf '\n\n1 + "a"\n' > y.nix
+
+[error-goes fails] an error that is repaired
+echo '{ a = builtins.trace "a" 1; b = import ./y.nix; }' > x.nix; echo '1 + "a"' > y.nix
+---
+echo '1 + 1' > y.nix
+
+[error-moves fails] the same error at another line
+echo '{ a = 1; b = import ./y.nix; }' > x.nix; echo '1 + "a"' > y.nix
+---
+printf '\n\n1 + "a"\n' > y.nix
+
+[syntax-error fails] a file that is no Nix any more, in a branch that nobody needs
+echo 'let y = import ./y.nix; in if y ? a then y.a else 0' > x.nix; echo '{ a = 1; b = 2; }' > y.nix
+---
+echo '{ a = 1; b = ; }' > y.nix
+
+[arguments] another --argstr
+echo '{ a, b ? 5 }: a + toString b' > x.nix
+arguments=(--argstr a one x.nix)
+---
+arguments=(--argstr a two --arg b 6 x.nix)
+
+[format] the same program, printed in another form
+echo '{ a = "x<y"; }' > x.nix
+---
+arguments=(--xml x.nix) format=()
+
+[settings] the system of a setting
+echo '[ builtins.currentSystem ]' > x.nix
+---
+export NIX_CONFIG='system = other'
+
+[max-call-depth fails] the same program with a smaller limit
+echo 'let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 100' > x.nix
+---
+arguments=(--max-call-depth 50 x.nix)
+
+[expression] a relative path in -E
+echo 1 > y.nix; arguments=(-E 'import ./y.nix')
+---
+echo 2 > y.nix
+
+[other-folder] the same command in another folder
+mkdir a b; echo 1 > a/y.nix; echo 2 > b/y.nix; arguments=(-E 'import ./y.nix'); cd a
+---
+cd ../b
+
+[standard-input] a program that comes from a pipe
+echo 1 > y.nix; arguments=(-); input='import ./y.nix'
+---
+input='import ./y.nix + 1'
+
+[derivation] a derivation with a source, in a store that can be written
+store=yes; mkdir s; echo 1 > s/a
+echo '(derivation { name = "d"; system = "s"; builder = "b"; src = ./s; }).drvPath' > x.nix
+---
+echo 2 > s/a
+
+[git-commit] fetchGit after a new commit
+repository r; echo 1 > r/a; commit r
+echo 'let g = builtins.fetchGit ./r; in { inherit (g) rev revCount; t = builtins.readFile "${g}/a"; }' > x.nix; store=yes
+---
+echo 2 > r/a; commit r
+
+[git-dirty] fetchGit of a changed work tree
+repository r; echo 1 > r/a; commit r
+echo 'let g = builtins.fetchGit ./r; in { d = g ? dirtyRev; t = builtins.readFile "${g}/a"; n = g.narHash; }' > x.nix; store=yes
+---
+echo 2 > r/a; echo new > r/b
+
+[flake] a file of a flake. The digits of the root path change, and values depend on them
+mkdir f; cp "$files/flake.nix" f; echo 8 > f/v.nix; store=yes
+arguments=(--extra-experimental-features 'flakes nix-command' -E "(builtins.getFlake \"path:$PWD/f\").outputs")
+---
+echo 9 > f/v.nix
+
+[flake-new-file] a flake gets a file that nobody reads
+mkdir f; cp "$files/flake.nix" f; echo 8 > f/v.nix; store=yes
+arguments=(--extra-experimental-features 'flakes nix-command' -E "(builtins.getFlake \"path:$PWD/f\").outputs")
+---
+echo > f/new
+
+[flake-git] a commit in the repository of a flake
+repository f; cp "$files/flake.nix" f; echo 8 > f/v.nix; commit f; store=yes
+arguments=(--extra-experimental-features 'flakes nix-command' -E "let f = builtins.getFlake \"git+file://$PWD/f\"; in f.outputs // { inherit (f) rev; }")
+---
+echo 9 > f/v.nix; commit f
+
+[cache-cut same] all files of the cache lose their second half
+echo '{ a = import ./y.nix; b = 2; }' > x.nix; echo 1 > y.nix
+---
+for file in $(find "$CACHE" -type f); do truncate -s $(($(stat -c %s "$file") / 2)) "$file"; done
+
+[cache-empty same] all files of the cache are empty
+echo '{ a = import ./y.nix; b = 2; }' > x.nix; echo 1 > y.nix
+---
+for file in $(find "$CACHE" -type f); do : > "$file"; done
+
+[cache-damaged same] some bytes of each file of the cache are wrong
+echo '{ a = import ./y.nix; b = "text"; }' > x.nix; echo 1 > y.nix
+---
+damage 1
+
+[cache-damaged-and-edit] the same, and an edit
+echo '{ a = import ./y.nix; b = "text"; }' > x.nix; echo 1 > y.nix
+---
+damage 2; echo 2 > y.nix
+
+[cache-read-only] a cache folder that nobody can write
+echo '{ a = import ./y.nix; b = 2; }' > x.nix; echo 1 > y.nix
+---
+chmod -R a-w "$CACHE"; echo 2 > y.nix
+
+[cache-is-a-file] no folder can be made for the cache
+echo '{ a = import ./y.nix; b = 2; }' > x.nix; echo 1 > y.nix
+---
+rm -rf "$CACHE"; echo > "$CACHE"; echo 2 > y.nix
+
+[together] four programs at the same time, after an edit
+echo '{ a = import ./y.nix; b = builtins.foldl'\'' (a: b: a + b) 0 (builtins.genList (x: x) 300000); }' > x.nix; echo 1 > y.nix
+---
+echo 2 > y.nix; together=4

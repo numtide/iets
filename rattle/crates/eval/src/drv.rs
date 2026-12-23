@@ -203,7 +203,7 @@ impl Vm {
             sym::ARGS => self.read_args(cell, draft),
             sym::STRUCTURED_ATTRS if draft.structured => Ok(()),
             _ if draft.structured => self.read_structured(key, cell, draft),
-            sym::JSON => self.read_json(cell, draft),
+            sym::JSON => self.read_json_attribute(cell, draft),
             _ => self.read_variable(key, cell, draft),
         }
     }
@@ -248,7 +248,7 @@ impl Vm {
     }
 
     /// The attribute `__json`, without `__structuredAttrs`.
-    fn read_json(&mut self, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
+    fn read_json_attribute(&mut self, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         write_entry_start(b"__json", &mut draft.env);
         let start = draft.env.len();
         self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.context)?;

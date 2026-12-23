@@ -1,6 +1,7 @@
 //! A thin layer over the crate `native` and the file system.
 
 use std::io::{Error, Read, Result};
+use std::marker::PhantomData;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -224,6 +225,77 @@ pub struct Texts {
     next: usize,
     end: usize,
     maps: Vec<FileMap>,
+}
+
+/// As `Table` of `table.rs`, but at the fixed offset `AT` of the tables, so the run loop needs no load for its address. `Region` keeps the
+/// memory.
+pub struct FixedTable<T, const AT: usize> {
+    len: u32,
+    room: u32,
+    what: &'static str,
+    entry: PhantomData<T>,
+}
+
+impl<T: Copy, const AT: usize> FixedTable<T, AT> {
+    pub fn new(what: &'static str, bytes: usize) -> FixedTable<T, AT> {
+        assert!(AT + bytes <= TABLE_BYTES);
+        FixedTable { len: 0, room: (bytes / size_of::<T>()) as u32, what, entry: PhantomData }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn start(&self) -> *const T {
+        pointer(TABLES + AT) as *const T
+    }
+
+    #[inline(always)]
+    pub fn get(&self, at: u32) -> T {
+        self.all()[at as usize]
+    }
+
+    pub fn set(&mut self, at: u32, entry: T) {
+        self.all_mut()[at as usize] = entry;
+    }
+
+    #[inline(always)]
+    pub fn all(&self) -> &[T] {
+        // SAFETY: `extend` wrote the first `len` entries.
+        unsafe { std::slice::from_raw_parts(self.start(), self.len as usize) }
+    }
+
+    fn all_mut(&mut self) -> &mut [T] {
+        // SAFETY: as in `all`.
+        unsafe { std::slice::from_raw_parts_mut(self.start() as *mut T, self.len as usize) }
+    }
+
+    /// Returns the index of the entry.
+    #[inline]
+    pub fn push(&mut self, entry: T) -> u32 {
+        self.extend(&[entry])
+    }
+
+    /// Returns the index of the first entry.
+    pub fn extend(&mut self, entries: &[T]) -> u32 {
+        let first = self.len;
+        if entries.len() > (self.room - first) as usize {
+            exit_full(self.what);
+        }
+        // SAFETY: there is room, and nobody has a reference to it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(entries.as_ptr(), self.start().cast_mut().add(first as usize), entries.len())
+        };
+        self.len += entries.len() as u32;
+        first
+    }
+
+    /// Drops the entries from `len` on.
+    pub fn truncate(&mut self, len: u32) {
+        self.len = self.len.min(len);
+    }
 }
 
 /// A large file whose text is mapped.

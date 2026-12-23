@@ -6,8 +6,8 @@
 //!
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
-use crate::sys::{CODE_BYTES, CODE_START, exit_full};
-use crate::table::{FixedTable, Table};
+use crate::sys::{CODE_BYTES, CODE_START, FixedTable, exit_full};
+use crate::table::Table;
 use crate::word::*;
 
 /// What the upper 24 bits of an operation word are.

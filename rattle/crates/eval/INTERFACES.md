@@ -1,0 +1,84 @@
+# Interfaces of the evaluator
+
+The design is in `~/tmp/rattle/design`. `DECISIONS.md` comes first, then `DESIGN.md`. If Nix 2.36.0 and the design
+disagree, Nix is right.
+
+## Who owns which file
+
+| Team | Files in `src/` |
+|---|---|
+| A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
+| B | `lex` `skip` `parse` `check` |
+| C | `code` `gen` `origin` `pos` |
+| D | `run` `slow` `ops` `error` |
+| E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `xml` `version` |
+| F | `ctx` `hash` `spath` `nar` `drv` `files` `flake` `builtins/paths` `builtins/stores` `nix/*` |
+| G | `print` `main` |
+
+`vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
+`Files` and so on), and its owner adds fields to that struct. An option goes to `Options`, one line.
+
+In the file of another team, do only this: add a line to a table (a symbol, an operation, a builtin), or repair a bug with
+a test. Say both in your report.
+
+`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys`, and in no other file.
+
+## What is fixed
+
+- The words of `word.rs`, and the layouts of the objects and thunks in `heap.rs` and `set.rs`.
+- The operations in the table of `code.rs`, with their operands and what they do to the operand stack.
+- A failure is `ERR` or `Failed`, and `vm.error` has the error. Set it with `fail`, `failed`, `fail_type` or `unsupported`.
+  `Class` decides whether `tryEval` catches it. There is no unwinding.
+- Each `pub` function that DESIGN.md section 20 names. New functions are free. To change a fixed one, report it.
+- A Rust reference into the heap ends at the next call that can evaluate or allocate. Copy the word or the text first.
+- A word that native code keeps over a call needs no root: nothing moves, and nothing is freed.
+
+## Add a builtin
+
+1. Write `fn name(vm: &mut Vm, a: Args) -> Answer` in the file of its subject. Read an argument with `vm.arg(a, 0)`, then
+   `vm.need_string`, `vm.need_list` and the like. They force it, in the order of the Nix function.
+2. Add a line to `builtins!` there: `"__name" 2 Cell name;`. Use `Value` only if Nix forces the last argument first.
+3. A builtin with an experimental feature also goes to `EXPERIMENTAL` in `builtins/mod.rs`.
+
+Call a function with `vm.called(f, &[x])`. Return a cell without a force if the result is an argument.
+
+## Add an operation
+
+1. Add it to `operations!` in `code.rs`, with its operands and its use of the operand stack. The verifier and the
+   disassembler read this table.
+2. Emit it in `gen.rs`.
+3. Add an arm in `run.rs`. The last arm is `unreachable_unchecked`, so an operation without an arm is undefined behavior.
+   Rare work goes to a function in `slow.rs` with `#[cold]` or `#[inline(never)]`.
+4. Add an expression to `CASES` in `gen.rs`. A test there fails if an operation is never made.
+
+A debug build verifies each new body. Do not pass a pointer to `pc`, `sp`, `cs` or `acc` to a function: they must stay in
+registers. A copy of them through memory makes the processor wait at each call.
+
+## Add a test
+
+`testing::eval("1 + 1")` gives what `nix-instantiate --eval --strict` prints, or `error: …`. For more, use
+`let (_lock, mut vm) = vm();`. The heap has a fixed address, so the lock must live longer than the evaluator.
+Take each expected value from Nix 2.36.0, not from this program.
+
+## Checks before a commit
+
+Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
+
+    nix develop ../../.. -c cargo test                        debug build, with the verifier
+    ../../tools/build.sh test nixeval                         the same tests with rattle
+    nix develop ../../.. -c cargo build --release
+    ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
+    ./workloads.sh BIN                                        the four workloads and their instructions
+    ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
+
+The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
+hello 304 M, minimal 3272 M, server 4207 M, plasma 6182 M.
+
+## What is not real yet
+
+`grep -rn 'STAND-IN\|NOT DONE' src` has the full list, with the team for each. The most important ones:
+
+- **Store paths and hashes are not those of Nix.** They look like real ones. Nothing is written to a store.
+- `--check` works only as `off`. An error in a value that nobody uses stays unknown.
+- No error and no attribute has a position. `__curPos` and `unsafeGetAttrPos` give null.
+- XML, flakes and all fetchers give the error "not supported yet". `nar_hash` gives `Unsupported`, and nobody calls it.

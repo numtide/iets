@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use crate::code::part;
+use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
 use crate::parse::canonical_path;
@@ -397,10 +398,11 @@ impl Vm {
         if let &[part] = parts {
             return part;
         }
-        let mut context = 0;
+        let mut contexts = Union::default();
         for &part in parts {
-            context = self.ctxs.join(context, self.heap.context(part));
+            contexts.add(self.heap.context(part));
         }
+        let context = self.ctxs.union(&contexts);
         self.heap.join_texts(&self.syms, parts, context)
     }
 
@@ -512,14 +514,14 @@ impl Vm {
             if vm.heap.is_string(inner) {
                 return Ok(inner);
             }
-            let (mut text, mut context) = (Vec::new(), 0);
-            vm.coerce_value(inner, how, line, &mut text, &mut context)?;
-            Ok(vm.heap.string(&text, context))
+            let (mut text, mut contexts) = (Vec::new(), Union::default());
+            vm.coerce_value(inner, how, line, &mut text, &mut contexts)?;
+            Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
         })
     }
 
     /// Adds the text of a value or cell to `out`, and its context to `c`.
-    pub fn coerce(&mut self, v: Word, how: Coerce, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    pub fn coerce(&mut self, v: Word, how: Coerce, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         self.coerce_for(v, how, "", out, c)
     }
 
@@ -530,7 +532,7 @@ impl Vm {
         how: Coerce,
         what: &'static str,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         self.coerce_with(v, how, Line { text: what, at: Place::Unknown }, out, c)
     }
@@ -541,12 +543,12 @@ impl Vm {
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         let v = self.forced(v)?;
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             out.extend_from_slice(text);
-            *c = self.ctxs.join(*c, context);
+            c.add(context);
             return Ok(());
         }
         self.nested(|vm| vm.peeled(v, line.at, &mut |vm, inner| vm.coerce_value(inner.value, how, line, out, c)))
@@ -559,11 +561,11 @@ impl Vm {
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             out.extend_from_slice(text);
-            *c = self.ctxs.join(*c, context);
+            c.add(context);
             return Ok(());
         }
         if let Some(path) = self.heap.as_path(v) {
@@ -574,7 +576,7 @@ impl Vm {
             let path = path.to_vec();
             let (copy, context) = self.copy_to_store(&path)?;
             out.extend_from_slice(self.syms.text(copy));
-            *c = self.ctxs.join(*c, context);
+            c.add(context);
             return Ok(());
         }
         if how.more && self.heap.is_list(v) {
@@ -602,7 +604,7 @@ impl Vm {
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         let n = self.length(list);
         for i in 0..n {

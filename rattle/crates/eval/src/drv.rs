@@ -8,7 +8,7 @@ mod text;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
-use crate::ctx::{Elem, tag};
+use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::hash::Algo;
 use crate::json::write_string;
@@ -60,6 +60,8 @@ struct Draft {
     system: Vec<u8>,
     /// In the order of their texts.
     outputs: Vec<Sym>,
+    contexts: Union,
+    /// The union of `contexts`, at the end.
     context: CtxId,
     output_hash: Option<Vec<u8>>,
     algo: Option<Algo>,
@@ -84,6 +86,7 @@ impl Draft {
         self.graph = None;
         self.entries.clear();
         self.outputs.clear();
+        self.contexts.clear();
         (self.context, self.output_hash, self.algo, self.method) = (0, None, None, None);
         for flag in [
             &mut self.structured,
@@ -179,7 +182,8 @@ impl Vm {
         for k in 0..self.set_size(attrs) {
             let (key, cell) = self.nth_by_name(attrs, shape, k);
             if self.read_attribute(key, cell, draft).is_err() {
-                let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(key)).text("' of derivation '");
+                let msg =
+                    Msg::new("while evaluating attribute '").bytes(&self.quoted_name(key)).text("' of derivation '");
                 return Err(self.trace_part(attrs, key, msg.bytes(&draft.name).text("'")));
             }
         }
@@ -193,6 +197,7 @@ impl Vm {
             draft.env.extend_from_slice(&draft.json);
             end_entry(sym::JSON, start + ENTRY_START_OF_JSON, draft);
         }
+        draft.context = self.ctxs.union(&draft.contexts);
         Ok(())
     }
 
@@ -232,7 +237,7 @@ impl Vm {
             draft.args.push(b'"');
             let start = draft.args.len();
             let why = "while evaluating an element of the argument list";
-            self.coerce_for(self.heap.item(args, i), Coerce::ENV, why, &mut draft.args, &mut draft.context)?;
+            self.coerce_for(self.heap.item(args, i), Coerce::ENV, why, &mut draft.args, &mut draft.contexts)?;
             escape_from(&mut draft.args, start);
             draft.args.push(b'"');
         }
@@ -242,7 +247,7 @@ impl Vm {
     fn read_variable(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         write_entry_start(self.syms.text(key), &mut draft.env);
         let start = draft.env.len();
-        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.context)?;
+        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.contexts)?;
         match key {
             sym::BUILDER => write_escaped(&draft.env[start..], &mut draft.builder),
             sym::SYSTEM => draft.system.extend_from_slice(&draft.env[start..]),
@@ -268,7 +273,7 @@ impl Vm {
     fn read_json_attribute(&mut self, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         write_entry_start(b"__json", &mut draft.env);
         let start = draft.env.len();
-        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.context)?;
+        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.contexts)?;
         self.warn_about(
             draft,
             sym::JSON,
@@ -296,7 +301,7 @@ impl Vm {
         draft.json.push(if draft.json.is_empty() { b'{' } else { b',' });
         write_string(self.syms.text(key), &mut draft.json);
         draft.json.push(b':');
-        self.json(cell, true, &mut draft.json, &mut draft.context)?;
+        self.json(cell, true, &mut draft.json, &mut draft.contexts)?;
         if is_option(self.syms.text(key)) {
             draft.options.push(if draft.options.is_empty() { b'{' } else { b',' });
             draft.options.extend_from_slice(&draft.json[start + 1..]);
@@ -304,7 +309,7 @@ impl Vm {
         match key {
             sym::BUILDER => {
                 let builder = self.need_string(cell)?;
-                draft.context = self.ctxs.join(draft.context, self.heap.context(builder));
+                draft.contexts.add(self.heap.context(builder));
                 write_escaped(self.text_of(builder), &mut draft.builder);
             }
             sym::SYSTEM => draft.system = self.need_plain_text(cell)?,
@@ -327,7 +332,7 @@ impl Vm {
                 let list = self.need_list(cell)?;
                 for i in 0..self.length(list) {
                     let name = self.need_string(self.heap.item(list, i))?;
-                    draft.context = self.ctxs.join(draft.context, self.heap.context(name));
+                    draft.contexts.add(self.heap.context(name));
                     if self.text_of(name) == b"builder-rpc-v0" {
                         draft.submits_outputs = true;
                         break;

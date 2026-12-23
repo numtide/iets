@@ -162,15 +162,19 @@ impl Vm {
 
     #[cold]
     fn bad_input_attribute(&mut self, set: Word, name: &str, function: &str) -> Failed {
-        let name_sym = self.syms.intern(name.as_bytes());
-        let value = self.get(set, name_sym).unwrap_or(NULL);
+        let name = self.syms.intern(name.as_bytes());
+        let shown = self.quoted_name(name);
+        let value = self.get(set, name).unwrap_or(NULL);
         let value = self.force(value);
         if let Some(number) = self.heap.as_int(value) {
-            let msg = format!("negative value given for '{function}' argument '{name}': {number}");
-            return self.failed(Class::Eval, msg);
+            let msg = Msg::new(&format!("negative value given for '{function}' argument '")).bytes(&shown);
+            return self.failed(Class::Eval, msg.text(&format!("': {number}")));
         }
-        let msg = Msg::new(&format!("argument '{name}' to '{function}' is ")).bytes(&self.type_text(value));
-        self.failed(Class::Type, msg.text(" while a string, Boolean or integer is expected"))
+        let msg = Msg::new("argument '").bytes(&shown).text(&format!("' to '{function}' is "));
+        self.failed(
+            Class::Type,
+            msg.bytes(&self.type_text(value)).text(" while a string, Boolean or integer is expected"),
+        )
     }
 
     /// The source tree of a node in the lock file. `prim_fetchFinalTree`

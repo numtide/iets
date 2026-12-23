@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::ctx::Union;
 use crate::error::{Class, Failed};
 use crate::lex::{class, is_class};
 use crate::pos::Pos;
@@ -23,14 +24,14 @@ pub struct Xml {
 
 impl Vm {
     /// `builtins.toXML`
-    pub fn xml(&mut self, v: Word, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    pub fn xml(&mut self, v: Word, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         self.print_xml(v, Xml { strict: true, location: false }, out, c)
     }
 
     /// Adds a value as XML, and its context to `c`. After an error, `out` has the elements before it, all closed.
-    pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         out.extend_from_slice(b"<?xml version='1.0' encoding='utf-8'?>\n");
-        let mut writer = Writer { vm: self, how, out, context: c, depth: 0, level: 0, seen: HashSet::new() };
+        let mut writer = Writer { vm: self, how, out, contexts: c, depth: 0, level: 0, seen: HashSet::new() };
         writer.element("expr", &[], |writer| writer.value(v))
     }
 }
@@ -42,7 +43,7 @@ struct Writer<'a> {
     vm: &'a mut Vm,
     how: Xml,
     out: &'a mut Vec<u8>,
-    context: &'a mut CtxId,
+    contexts: &'a mut Union,
     /// The open elements.
     depth: usize,
     /// The values that this one is in.
@@ -133,7 +134,7 @@ impl Writer<'_> {
             _ => {
                 let heap = &self.vm.heap;
                 if let Some((text, context)) = heap.str(&self.vm.syms, v) {
-                    *self.context = self.vm.ctxs.join(*self.context, context);
+                    self.contexts.add(context);
                     ("string", text.to_vec())
                 } else if let Some(path) = heap.as_path(v) {
                     let mut text = Vec::new();
@@ -315,7 +316,7 @@ mod tests {
         let (_lock, mut vm) = vm();
         let value = vm.eval_text(expression.as_bytes(), b"/");
         let (value, mut out) = (vm.force(value), Vec::new());
-        let result = vm.print_xml(value, how, &mut out, &mut 0);
+        let result = vm.print_xml(value, how, &mut out, &mut Union::default());
         let text = String::from_utf8(out).unwrap();
         (text.lines().skip(2).map(str::trim_start).collect(), result.is_ok())
     }

@@ -1,6 +1,7 @@
 //! `builtins.toJSON`
 
 use super::float_text;
+use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
 use crate::ops::{Coerce, Peeled};
 use crate::vm::Vm;
@@ -8,7 +9,7 @@ use crate::word::*;
 
 struct Writer<'w> {
     out: &'w mut Vec<u8>,
-    context: &'w mut CtxId,
+    contexts: &'w mut Union,
     /// About the first string that is not UTF-8. Nix writes the text only after it has all values.
     problem: Option<String>,
 }
@@ -34,8 +35,8 @@ fn utf8_problem(text: &[u8], error: std::str::Utf8Error) -> String {
 
 impl Vm {
     /// Adds a value or cell as JSON to `out`, and its context to `c`. With `copy`, a path goes to the store.
-    pub fn json(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
-        let mut writer = Writer { out, context: c, problem: None };
+    pub fn json(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
+        let mut writer = Writer { out, contexts: c, problem: None };
         self.write_json(v, copy, Place::Unknown, &mut writer)?;
         match writer.problem {
             None => Ok(()),
@@ -55,7 +56,7 @@ impl Vm {
         let v = self.forced(cell).inspect_err(|_| self.place_call_at(at))?;
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             to.string(text);
-            *to.context = self.ctxs.join(*to.context, context);
+            to.contexts.add(context);
             return Ok(());
         }
         if self.is_set(v) {
@@ -66,7 +67,7 @@ impl Vm {
         }
         if self.heap.as_path(v).is_some() {
             let mut path = Vec::new();
-            self.coerce(v, if copy { Coerce::COPY } else { Coerce::PLAIN }, &mut path, to.context)?;
+            self.coerce(v, if copy { Coerce::COPY } else { Coerce::PLAIN }, &mut path, to.contexts)?;
             to.string(&path);
             return Ok(());
         }

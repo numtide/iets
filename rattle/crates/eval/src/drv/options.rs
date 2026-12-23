@@ -3,6 +3,7 @@
 
 use super::known::Inputs;
 use super::{Draft, words};
+use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
 use crate::spath;
 use crate::vm::Vm;
@@ -127,7 +128,7 @@ impl Reader<'_> {
             return Ok(());
         }
         let mut shown = Vec::new();
-        self.vm.json(value, false, &mut shown, &mut 0)?;
+        self.vm.json(value, false, &mut shown, &mut Union::default())?;
         let msg = format!("Expected JSON value to be of type '{kind}' but it is of type '{found}': ");
         Err(self.vm.failed(Class::Eval, Msg::new(&msg).bytes(&shown)))
     }

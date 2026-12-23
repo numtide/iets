@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 
+use nixeval::ctx::Union;
 use nixeval::error::{Class, Failed, Msg};
 use nixeval::files::joined;
 use nixeval::internal::inner_path;
@@ -213,7 +214,7 @@ impl<'c> Evaluation<'c> {
 
     fn format(&mut self, value: Word, out: &mut Vec<u8>) -> Result<(), Failed> {
         let Command { strict, location, .. } = *self.command;
-        let mut context = 0;
+        let mut contexts = Union::default();
         match self.command.format {
             Format::Nix => {
                 if strict {
@@ -223,7 +224,7 @@ impl<'c> Evaluation<'c> {
                 out.push(b'\n');
             }
             Format::Json => {
-                self.vm.print_json(value, strict, out, &mut context)?;
+                self.vm.print_json(value, strict, out, &mut contexts)?;
                 out.push(b'\n');
             }
             Format::Raw => {
@@ -231,9 +232,9 @@ impl<'c> Evaluation<'c> {
                     true => "while generating the eval command output",
                     false => "while generating the nix-instantiate output",
                 };
-                self.vm.coerce_for(value, Coerce::COPY, what, out, &mut context)?;
+                self.vm.coerce_for(value, Coerce::COPY, what, out, &mut contexts)?;
             }
-            Format::Xml => self.vm.print_xml(value, Xml { strict, location }, out, &mut context)?,
+            Format::Xml => self.vm.print_xml(value, Xml { strict, location }, out, &mut contexts)?,
         }
         Ok(())
     }

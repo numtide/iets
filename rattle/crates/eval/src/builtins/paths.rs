@@ -3,7 +3,7 @@
 use super::strings::result;
 use super::{Answer, Args, builtins};
 use crate::added::Adding;
-use crate::ctx::{Elem, tag};
+use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::files::{base_name, parent, store_name};
 use crate::hash::{Algo, Digest};
@@ -44,14 +44,14 @@ impl Vm {
         if let Some(path) = self.heap.as_path(value) {
             return Ok((canonical_path(path), 0));
         }
-        let (mut text, mut context) = (Vec::new(), 0);
-        self.coerce_for(value, Coerce::PLAIN, why, &mut text, &mut context)?;
+        let (mut text, mut contexts) = (Vec::new(), Union::default());
+        self.coerce_for(value, Coerce::PLAIN, why, &mut text, &mut contexts)?;
         if text.first() != Some(&b'/') {
             let msg = Msg::new("string '").bytes(&text).text("' doesn't represent an absolute path");
             let failed = self.failed(Class::Eval, msg);
             return self.explain(Err(failed), why);
         }
-        Ok((canonical_path(&text), context))
+        Ok((canonical_path(&text), self.ctxs.union(&contexts)))
     }
 }
 
@@ -157,13 +157,13 @@ fn read_dir(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn base_name_of(vm: &mut Vm, a: Args) -> Answer {
-    let (mut text, mut context) = (Vec::new(), 0);
+    let (mut text, mut contexts) = (Vec::new(), Union::default());
     let why = "while evaluating the first argument passed to builtins.baseNameOf";
-    vm.coerce_for(vm.arg(a, 0), Coerce::PLAIN, why, &mut text, &mut context)?;
+    vm.coerce_for(vm.arg(a, 0), Coerce::PLAIN, why, &mut text, &mut contexts)?;
     if text.len() > 1 && text.ends_with(b"/") {
         text.pop();
     }
-    Ok(vm.heap.string(base_name(&text), context))
+    Ok(vm.heap.string(base_name(&text), vm.ctxs.union(&contexts)))
 }
 
 fn dir_of(vm: &mut Vm, a: Args) -> Answer {
@@ -173,11 +173,11 @@ fn dir_of(vm: &mut Vm, a: Args) -> Answer {
         let folder = if inner_path(path).is_some() { path_in_tree(folder) } else { folder.to_vec() };
         return Ok(vm.heap.path(&folder));
     }
-    let (mut text, mut context) = (Vec::new(), 0);
+    let (mut text, mut contexts) = (Vec::new(), Union::default());
     let why = "while evaluating the first argument passed to 'builtins.dirOf'";
-    vm.coerce_for(value, Coerce::PLAIN, why, &mut text, &mut context)?;
+    vm.coerce_for(value, Coerce::PLAIN, why, &mut text, &mut contexts)?;
     let folder = if text.contains(&b'/') { parent(&text) } else { b"." };
-    Ok(vm.heap.string(folder, context))
+    Ok(vm.heap.string(folder, vm.ctxs.union(&contexts)))
 }
 
 fn to_path(vm: &mut Vm, a: Args) -> Answer {

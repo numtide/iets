@@ -16,10 +16,11 @@ mod sets;
 mod stores;
 mod strings;
 
+use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
-pub use crate::run::Args;
 use crate::internal;
 use crate::ops::Coerce;
+pub use crate::run::Args;
 use crate::sym;
 use crate::sys;
 use crate::vm::Vm;
@@ -225,7 +226,7 @@ impl Vm {
         how: Coerce,
         why: &'static str,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         self.coerce_for(cell, how, why, out, c)
     }

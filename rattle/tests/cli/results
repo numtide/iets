@@ -2028,6 +2028,56 @@ $ nix --eval --strict -E 'builtins.flakeRefToString { }'
 ! 
 !        error: 'type' attribute to specify input scheme is required but not provided
 = 1
+$ nix --eval -E 'builtins.appendContext "a" { "b.c" = { path = true; }; }'
+! error:
+!        … while calling the 'appendContext' builtin
+!          at «string»:1:1:
+!             1| builtins.appendContext "a" { "b.c" = { path = true; }; }
+!              | ^
+! 
+!        error: context key '"b.c"' is not a store path
+!        at «string»:1:30:
+!             1| builtins.appendContext "a" { "b.c" = { path = true; }; }
+!              |                              ^
+= 1
+$ nix --eval -E '(derivation { name = "x"; system = "s"; builder = "b"; "a.b" = throw "x"; }).drvPath'
+! error:
+!        … while evaluating the attribute 'drvPath'
+!          at «string»:1:1:
+!             1| (derivation { name = "x"; system = "s"; builder = "b"; "a.b" = throw "x"; }).drvPath
+!              | ^
+! 
+!        … while selecting an attribute
+!          at «nix-internal»/derivation-internal.nix:50:17:
+!            49|       outPath = strict.${outputName};
+!            50|       drvPath = strict.drvPath;
+!              |                 ^
+!            51|       type = "derivation";
+! 
+!        … while evaluating derivation 'x'
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1
+$ nix --eval -E 'builtins.flakeRefToString { type = "path"; path = "x"; "a.b" = -1; }'
+! error:
+!        … while calling the 'flakeRefToString' builtin
+!          at «string»:1:1:
+!             1| builtins.flakeRefToString { type = "path"; path = "x"; "a.b" = -1; }
+!              | ^
+! 
+!        error: negative value given for flake ref attr "a.b": -1
+= 1
+$ nix --eval -E 'builtins.fetchGit { url = /a; "a.b" = { }; }'
+! error:
+!        … while calling the 'fetchGit' builtin
+!          at «string»:1:1:
+!             1| builtins.fetchGit { url = /a; "a.b" = { }; }
+!              | ^
+! 
+!        error: argument '"a.b"' to 'fetchGit' is a set while a string, Boolean or integer is expected
+= 1
 $ nix --eval --strict -E 'builtins.flakeRefToString { type = "path"; path = "/a"; }'
 ! error:
 !        … while calling the 'flakeRefToString' builtin

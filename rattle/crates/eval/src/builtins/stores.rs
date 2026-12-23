@@ -187,7 +187,7 @@ fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem
     let text = vm.syms.text(path);
     let is_drv = text.ends_with(b".drv");
     if !spath::is_store_path(&vm.options.store_dir, text) {
-        let msg = Msg::new("context key '").bytes(text).text("' is not a store path");
+        let msg = Msg::new("context key '").bytes(&vm.quoted_name(path)).text("' is not a store path");
         let failed = vm.failed(Class::Eval, msg);
         vm.error.set_place(at);
         return Err(failed);
@@ -237,7 +237,7 @@ fn has_flag(vm: &mut Vm, info: Word, name: Sym) -> Result<bool, Failed> {
 }
 
 fn not_a_derivation(vm: &mut Vm, what: &str, path: Sym, at: Place) -> Failed {
-    let msg = Msg::new(&format!("tried to add {what} context of ")).bytes(vm.syms.text(path));
+    let msg = Msg::new(&format!("tried to add {what} context of ")).bytes(&vm.quoted_name(path));
     let failed = vm.failed(Class::Eval, msg.text(", which is not a derivation, to a string"));
     vm.error.set_place(at);
     failed

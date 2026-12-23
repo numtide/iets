@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
 use crate::heap::Pending;
 use crate::internal::inner_path;
@@ -184,7 +185,7 @@ impl Vm {
 
     /// Adds a value as `--json` prints it, and its context to `c`. Without `strict`, a value that is not evaluated is an error.
     /// A path goes to the store.
-    pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         if !strict {
             self.need_evaluated(v, None)?;
         }

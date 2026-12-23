@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Result as IoResult;
 
 use crate::added::{Added, Adding, Located};
-use crate::ctx::{Elem, tag};
+use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::internal;
 use crate::ops::Coerce;
@@ -277,9 +277,10 @@ impl Vm {
             None => Vec::new(),
         };
         let path = self.attr_for(entry, sym::PATH, "in an element of the __nixPath")?;
-        let (mut text, mut context) = (Vec::new(), 0);
+        let (mut text, mut contexts) = (Vec::new(), Union::default());
         let why = "while evaluating the `path` attribute of an element of the list passed to builtins.findFile";
-        self.coerce_for(path, Coerce::PLAIN, why, &mut text, &mut context)?;
+        self.coerce_for(path, Coerce::PLAIN, why, &mut text, &mut contexts)?;
+        let context = self.ctxs.union(&contexts);
         if let Err(missing) = self.realise(context)? {
             let msg = Msg::new("cannot find '").bytes(&text).text("', since path '").bytes(base_name(&missing));
             return Err(self.failed(Class::Eval, msg.text("' is not valid")));

@@ -1,6 +1,7 @@
 //! Strings and the formats that are strings.
 
 use super::{Answer, Args, builtins};
+use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
 use crate::ops::Coerce;
 use crate::regex::{self, Regex};
@@ -80,16 +81,17 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let why =
         "while evaluating the second argument (the list of strings to concat) passed to builtins.concatStringsSep";
     let list = vm.list_for(vm.arg(a, 1), why)?;
-    let mut context = vm.heap.context(separator);
+    let mut contexts = Union::default();
+    contexts.add(vm.heap.context(separator));
     let mut text = Vec::new();
     for i in 0..vm.length(list) {
         if i > 0 {
             text.extend_from_slice(vm.text_of(separator));
         }
         let why = "while evaluating one element of the list of strings to concat passed to builtins.concatStringsSep";
-        vm.add_text_for(vm.heap.item(list, i), Coerce::COPY, why, &mut text, &mut context)?;
+        vm.add_text_for(vm.heap.item(list, i), Coerce::COPY, why, &mut text, &mut contexts)?;
     }
-    Ok(vm.heap.string(&text, context))
+    Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
 }
 
 fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
@@ -108,7 +110,8 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     }
     let why = "while evaluating the third argument passed to builtins.replaceStrings";
     let text = vm.need(Vm::need_string, vm.arg(a, 2), why)?;
-    let mut context = vm.heap.context(text);
+    let mut contexts = Union::default();
+    contexts.add(vm.heap.context(text));
     let source = vm.text_of(text).to_vec();
     let mut used = vec![false; n];
     let mut out = Vec::with_capacity(source.len());
@@ -121,7 +124,7 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
             let why = "while evaluating one of the replacement strings passed to builtins.replaceStrings";
             let new = vm.need(Vm::need_string, vm.heap.item(to, i), why)?;
             if !used[i] {
-                context = vm.ctxs.join(context, vm.heap.context(new));
+                contexts.add(vm.heap.context(new));
                 used[i] = true;
             }
             out.extend_from_slice(vm.text_of(new));
@@ -133,7 +136,7 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
         }
         at += step;
     }
-    Ok(vm.heap.string(&out, context))
+    Ok(vm.heap.string(&out, vm.ctxs.union(&contexts)))
 }
 
 fn compiled(vm: &mut Vm, expression: Word, why: &str) -> Result<Rc<Regex>, Failed> {
@@ -210,12 +213,12 @@ fn split_version(vm: &mut Vm, a: Args) -> Answer {
     Ok(vm.heap.list(&parts))
 }
 
-type Writer = fn(&mut Vm, Word, &mut Vec<u8>, &mut CtxId) -> Result<(), Failed>;
+type Writer = fn(&mut Vm, Word, &mut Vec<u8>, &mut Union) -> Result<(), Failed>;
 
 fn written(vm: &mut Vm, a: Args, write: Writer) -> Answer {
-    let (mut text, mut context) = (Vec::new(), 0);
-    vm.nested(|vm| write(vm, vm.arg(a, 0), &mut text, &mut context))?;
-    Ok(vm.heap.string(&text, context))
+    let (mut text, mut contexts) = (Vec::new(), Union::default());
+    vm.nested(|vm| write(vm, vm.arg(a, 0), &mut text, &mut contexts))?;
+    Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
 }
 
 fn to_json(vm: &mut Vm, a: Args) -> Answer {

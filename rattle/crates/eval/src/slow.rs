@@ -2,6 +2,7 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, cache, desc, op, operation};
+use crate::ctx::Union;
 use crate::details::{Waiting, end_of};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
@@ -535,9 +536,9 @@ impl Vm {
     /// Adds the text of `addErrorContext` to the error.
     fn add_context(&mut self, text: Word) {
         let waiting = self.error.set_aside();
-        let (mut bytes, mut context) = (Vec::new(), 0);
+        let (mut bytes, mut contexts) = (Vec::new(), Union::default());
         let how = crate::ops::Coerce { more: false, copy: false, canon: true };
-        let note = match self.coerce(text, how, &mut bytes, &mut context) {
+        let note = match self.coerce(text, how, &mut bytes, &mut contexts) {
             Ok(()) => Msg::from(bytes),
             Err(Failed) => Msg::new(BAD_CONTEXT).bytes(self.error.current.msg.as_bytes()),
         };

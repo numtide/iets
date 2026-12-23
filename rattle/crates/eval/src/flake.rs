@@ -299,16 +299,18 @@ impl Vm {
 
     #[cold]
     fn bad_flake_ref_attribute(&mut self, set: Word, name: &str) -> Failed {
-        let name_sym = self.syms.intern(name.as_bytes());
-        let value = self.get(set, name_sym).unwrap_or(NULL);
+        let name = self.syms.intern(name.as_bytes());
+        let shown = self.quoted_name(name);
+        let value = self.get(set, name).unwrap_or(NULL);
         let value = self.force(value);
         if let Some(number) = self.heap.as_int(value) {
-            let msg = format!("negative value given for flake ref attr {name}: {number}");
-            return self.failed(Class::Eval, msg);
+            let msg = Msg::new("negative value given for flake ref attr ").bytes(&shown);
+            return self.failed(Class::Eval, msg.text(&format!(": {number}")));
         }
-        let msg =
-            Msg::new("flake reference attribute sets may only contain integers, Booleans, and strings, but attribute ");
-        let msg = msg.text(&format!("'{name}' is ")).bytes(&self.type_text(value));
+        let msg = Msg::new(
+            "flake reference attribute sets may only contain integers, Booleans, and strings, but attribute '",
+        );
+        let msg = msg.bytes(&shown).text("' is ").bytes(&self.type_text(value));
         self.failed(Class::Eval, msg)
     }
 }

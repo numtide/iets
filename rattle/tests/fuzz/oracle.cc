@@ -75,17 +75,21 @@ static void evaluate(Programs & programs, const std::string & program, std::ostr
     }
 }
 
-static void answer(Programs & programs, size_t number)
+// Whether the next program can use the same evaluator. Ours starts again after a file with an error, and only the order of the
+// names in a set can show this. So both start again then.
+static bool answer(Programs & programs, size_t number)
 {
+    std::string kind;
     std::ostringstream out;
     try {
         evaluate(programs, programs.texts[number], out);
         std::cout << "= " << number << "\n" << out.str();
     } catch (BaseError & e) {
         auto message = filterANSIEscapes(e.info().msg.str(), true);
+        kind = className(e);
         std::ostringstream report;
         showErrorInfo(report, e.info(), true);
-        std::cout << "! " << number << " " << className(e) << " " << message.size() << "\n"
+        std::cout << "! " << number << " " << kind << " " << message.size() << "\n"
                   << message << filterANSIEscapes(report.str(), true);
     } catch (std::bad_alloc &) {
         std::cout << "? " << number << " slow";
@@ -95,6 +99,7 @@ static void answer(Programs & programs, size_t number)
     }
     std::cout << '\0' << std::flush;
     std::cerr << '\0' << std::flush;
+    return kind != "Syntax" && kind != "Undefined";
 }
 
 static void limit(int resource, rlim_t value)
@@ -102,6 +107,9 @@ static void limit(int resource, rlim_t value)
     rlimit both{value, value};
     setrlimit(resource, &both);
 }
+
+// The exit code of a child that wants no more programs.
+constexpr int LAST = 3;
 
 // The programs that a child did not reach go to the next one.
 static size_t runGroup(Programs & programs, size_t start, size_t end, int seconds)
@@ -114,9 +122,11 @@ static size_t runGroup(Programs & programs, size_t start, size_t end, int second
         limit(RLIMIT_CPU, seconds);
         limit(RLIMIT_DATA, 200ul << 30);
         for (size_t i = start; i < end; i++) {
-            answer(programs, i);
+            bool isKept = answer(programs, i);
             if (write(pipes[1], "x", 1) != 1)
                 _exit(1);
+            if (!isKept)
+                _exit(LAST);
         }
         _exit(0);
     }
@@ -128,7 +138,7 @@ static size_t runGroup(Programs & programs, size_t start, size_t end, int second
     close(pipes[0]);
     int status;
     waitpid(pid, &status, 0);
-    if (done < end) {
+    if (done < end && !(WIFEXITED(status) && WEXITSTATUS(status) == LAST)) {
         int signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
         std::cout << "? " << done << " " << (signal == SIGKILL || signal == SIGXCPU ? "slow" : "crash") << '\0' << std::flush;
         std::cerr << '\0' << std::flush;
@@ -169,5 +179,5 @@ int main(int argc, char ** argv)
     size_t group = std::stoul(argv[2]);
     int seconds = std::stoi(argv[3]);
     for (size_t at = 0; at < programs.texts.size();)
-        at = runGroup(programs, at, std::min(programs.texts.size(), at + group), seconds);
+        at = runGroup(programs, at, std::min(programs.texts.size(), (at / group + 1) * group), seconds);
 }

@@ -42,8 +42,9 @@ fn run(text: &[u8], group: usize, first: usize, check: CheckMode) {
             vm = new(false);
             record = answer(&mut vm, number, program, dir.as_bytes());
         }
-        // A file with a wrong text stays an error for all that comes later.
-        if !is_wrong && vm.finish_checks().is_ok() {
+        // A file with a wrong text stays an error for all that comes later. `oracle.cc` has the same rule.
+        let is_kept = !matches!(vm.error.current.class, Class::Syntax | Class::Undefined) || record[0] == b'=';
+        if !is_wrong && is_kept && vm.finish_checks().is_ok() {
             kept = Some(vm);
         }
         record.push(0);

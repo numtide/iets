@@ -15,9 +15,11 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
 | `fuzz/run.sh hunt SEED COUNT` | random programs; Nix runs beside our evaluator. See `fuzz/README.md` |
 | `cli/run.sh check BIN [REGEX]` | command lines, settings, printer, JSON, XML, exit status |
 | `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs against recorded results |
+| `review/run.sh check BIN [REGEX]` | the problems that a review found: 75 shell commands with their complete output |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `nixpkgs.sh BIN [SET]` | `drvPath` of all names of nixpkgs (20 s), or of a set such as `python3Packages` |
 | `random-programs.py SEED COUNT BIN..` | random programs about scopes and frames; Nix runs beside each BIN |
+| `random-tables.py SEED COUNT BIN` | random TOML documents: the order of the names. `BIG=1` makes large tables |
 | `bench.sh BIN [WORKLOAD..]` | instructions, cycles, time and memory on one core against the baseline |
 | `wall.py ROUNDS WORKLOADS BIN..` | time and memory with all cores: iets with 1 and 4 workers, and each BIN |
 
@@ -41,5 +43,6 @@ copy with another `BASE` in `word.rs`, and with a full address for each `pc` and
 `bench.sh` measures without a cache, or with a warm one: `CHECK=cached FILES=yes bench.sh BIN`. `wall.py` measures both, and an
 empty cache, too. Always report iets with one worker and with its default of four.
 
-To add a case, record it from Nix: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`, `workloads.sh record NIX NAME`.
+To add a case, record it from Nix: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`, `workloads.sh record NIX NAME`,
+`review/run.sh record NIX`.
 Never record from this program. `owners` says which team repairs a case.

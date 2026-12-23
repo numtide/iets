@@ -12,7 +12,7 @@ disagree, Nix is right.
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
-| F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `daemon` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
+| F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
 
 `vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
@@ -71,6 +71,9 @@ Symbols here have not the order of Nix. If the order of the names has an influen
 value is forced first), go through `vm.slot_order(shape)`. If Nix makes a symbol from a text while it evaluates, take it
 with `vm.name_of(text)` or `vm.need_name(cell)`, not with `syms.intern`. See `rank.rs`.
 
+Two orders are not those of the evaluation. `toml/cxx_map.rs` copies the hash table that gives Nix the names of `fromTOML`. And
+`TREE_NAMES` in `flake/trees.rs` is the order in which Nix makes the names of a source tree: use `tree_set` for such a set.
+
 `let a = b; b = …; in` can have one cell or two in Nix, and this order decides it. If the identity of a cell has an
 influence on a result, compare `vm.shared_cell(cell)`. See `alias.rs`.
 
@@ -106,16 +109,32 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 292 M, minimal 2950 M, server 3820 M, plasma 6386 M (`workloads.sh` counts with `--check off`). About 900 M of plasma are
+hello 292 M, minimal 2953 M, server 3828 M, plasma 6400 M (`workloads.sh` counts with `--check off`). About 900 M of plasma are
 searches for the order of names (`rank.rs`): `==` of gem sets needs it, and hackage-packages.nix is 16.7 MB long.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
+
+## The store
+
+`Files::added` has the objects of this evaluation, and `store.rs` asks the store that the settings name: a daemon, a database
+(`sqlite.rs` only reads it) or none. It opens at the first question. An object is valid if the store says so: a file at its
+path is no proof. Use these functions of `added.rs`:
+
+- `is_valid(path)` where Nix calls `isValidPath`, and `is_stored(path)` for objects that are older than this evaluation. An
+  error of the store is an error of the evaluation.
+- `references_for_reading(path)` for a text that `readFile` or `path` takes from the store. An error of the store gives no
+  references.
+
+A trouble that Nix does not have, such as a store of another kind, is `Trouble::Own`. It is an error at each question.
 
 ## Checks of a file
 
 `import` does not wait for the check of a file. So the text can have an error that the evaluator does not know yet.
 `Vm::checked` waits after the evaluation. **Call `vm.finish_checks()?` before you write to a store or start a program.**
 `--check all` checks at the import, and gives symbols their numbers in the order of Nix.
+
+Only `Checked::good` in `check.rs` leads to the cache. `work` puts a file there after its whole check, if this found nothing. So
+a finding that nobody reads cannot make a file good.
 
 A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/nixeval/check-v*` has a hash of its path. The
 sources of the check are in the version, so a change of them needs no other step. `--check helpers` does not use the cache.

@@ -224,6 +224,9 @@ fn tls() -> Result<Arc<rustls::ClientConfig>> {
         return Ok(cfg.clone());
     }
     let roots = rustls::RootCertStore::from_iter(roots::roots()?.iter().cloned());
+    // rustls deprecates ring for its lack of post-quantum key exchange; the
+    // alternative, aws-lc, needs a C library.
+    #[allow(deprecated)]
     let mut cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();

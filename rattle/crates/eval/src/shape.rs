@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::lanes::eq8;
 use crate::sym::Syms;
-use crate::table::{NumberMap, Table, filled, give_back, pair};
+use crate::table::{NumberMap, Numbers, Table, pair};
 use crate::word::{NONE, OriginId, ShapeId, Sym};
 
 pub type PlanId = u32;
@@ -117,8 +117,8 @@ impl Arena {
 
 pub struct Shapes {
     shapes: Table<Shape>,
-    /// Shape number + 1, or 0.
-    slots: Vec<u32>,
+    /// The shapes by their names.
+    index: Numbers,
     orders: Table<u32>,
     plans: Table<Plan>,
     plan_of: NumberMap,
@@ -154,7 +154,7 @@ impl Shapes {
     pub fn new() -> Shapes {
         let mut shapes = Shapes {
             shapes: Table::growing(1 << 15),
-            slots: filled(if cfg!(miri) { 1 << 4 } else { 1 << 16 }, 0),
+            index: Numbers::new(if cfg!(miri) { 1 << 4 } else { 1 << 16 }),
             orders: Table::growing(1 << 12),
             plans: Table::growing(1 << 13),
             plan_of: NumberMap::new(1 << 14),
@@ -178,7 +178,7 @@ impl Shapes {
     /// The memory of the tables to find them.
     pub fn index_bytes(&self) -> usize {
         let unions = self.union_of.keys().map(|shapes| shapes.len() * 4 + size_of::<(Box<[ShapeId]>, ShapeId)>());
-        let lists = self.slots.len() * 4 + self.orders.bytes();
+        let lists = self.index.bytes() + self.orders.bytes();
         lists + self.plan_of.bytes() + self.single.bytes() + unions.sum::<usize>()
     }
 
@@ -203,39 +203,19 @@ impl Shapes {
     pub fn intern(&mut self, sorted: &[Sym]) -> ShapeId {
         debug_assert!(sorted.is_sorted_by(|a, b| a < b));
         let hash = hash_names(sorted);
-        let mask = self.slots.len() - 1;
-        let mut at = hash as usize;
-        while self.slots[at & mask] != 0 {
-            let found = self.slots[at & mask] - 1;
-            if self.shape(found).hash == hash && self.names(found) == sorted {
-                return found;
-            }
-            at += 1;
+        let is_it = |shape| self.shape(shape).hash == hash && self.names(shape) == sorted;
+        match self.index.find(hash, is_it) {
+            Ok(shape) => shape,
+            Err(slot) => self.add(sorted, hash, slot),
         }
-        self.add(sorted, hash, at & mask)
     }
 
     #[cold]
     fn add(&mut self, sorted: &[Sym], hash: u32, slot: usize) -> ShapeId {
         let names = self.arena.add(sorted);
         let number = self.shapes.push(Shape { names, n: sorted.len() as u32, hash, order: NONE, pad: 0 });
-        self.slots[slot] = number + 1;
-        if self.len() * 2 > self.slots.len() {
-            self.grow();
-        }
+        self.index.add(slot, number, |shape| self.shapes.get(shape).hash);
         number
-    }
-
-    fn grow(&mut self) {
-        let mask = self.slots.len() * 2 - 1;
-        give_back(std::mem::replace(&mut self.slots, filled(mask + 1, 0)));
-        for (number, shape) in self.shapes.all().iter().enumerate() {
-            let mut at = shape.hash as usize;
-            while self.slots[at & mask] != 0 {
-                at += 1;
-            }
-            self.slots[at & mask] = number as u32 + 1;
-        }
     }
 
     /// The shape with only this name.

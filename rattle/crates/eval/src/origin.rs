@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use crate::pos::{Lines, Pos};
 use crate::sym;
 use crate::sys::exit_full;
-use crate::table::Table;
+use crate::table::{Numbers, Table, pair};
 use crate::vm::Vm;
 use crate::word::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OriginEntry {
     /// The names of a literal.
     Lit(LitId),
@@ -28,13 +28,27 @@ pub enum OriginEntry {
     Formals(BodyId),
 }
 
+impl OriginEntry {
+    fn hash(self) -> u32 {
+        let (key, more) = match self {
+            OriginEntry::Lit(literal) => (pair(1, literal), 0),
+            OriginEntry::Pair { left, right, right_shape } => (pair(left, right), right_shape + 6),
+            OriginEntry::Dynamic(pos) => (pair(pos.file, pos.byte), 2),
+            OriginEntry::Value(origin) => (pair(3, origin), 0),
+            OriginEntry::Each(list) => (pair(4, list), 0),
+            OriginEntry::Formals(body) => (pair(5, body), 0),
+        };
+        let mixed = (key.rotate_left(29) ^ more as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mixed >> 32) as u32
+    }
+}
+
 const MAX_ORIGINS: usize = 1 << 24;
 
 /// The fields of `Vm` for this module.
 pub struct Origins {
     entries: Table<OriginEntry>,
-    /// Of the entries that an operation can make again.
-    known: HashMap<OriginEntry, OriginId>,
+    index: Numbers,
     /// By file.
     pub(crate) lines: RefCell<HashMap<FileId, Lines>>,
 }
@@ -42,42 +56,38 @@ pub struct Origins {
 impl Default for Origins {
     fn default() -> Origins {
         // Nobody reads entry 0.
-        let mut entries = Table::growing(1 << 12);
-        entries.push(OriginEntry::Lit(NONE));
-        Origins { entries, known: HashMap::new(), lines: RefCell::default() }
+        let mut origins =
+            Origins { entries: Table::growing(1 << 12), index: Numbers::new(1 << 13), lines: RefCell::default() };
+        origins.intern(OriginEntry::Lit(NONE));
+        origins
     }
 }
 
 impl Origins {
     pub fn bytes(&self) -> usize {
-        let known = self.known.capacity() * size_of::<(OriginEntry, OriginId)>();
-        self.entries.bytes() + known
-    }
-
-    fn push(&mut self, entry: OriginEntry) -> OriginId {
-        if self.entries.len() as usize == MAX_ORIGINS {
-            exit_full("table of positions");
-        }
-        self.entries.push(entry)
+        self.entries.bytes() + self.index.bytes()
     }
 
     fn intern(&mut self, entry: OriginEntry) -> OriginId {
-        if let Some(&known) = self.known.get(&entry) {
-            return known;
+        match self.index.find(entry.hash(), |number| self.entries.get(number) == entry) {
+            Ok(number) => number,
+            Err(slot) => {
+                if self.entries.len() as usize == MAX_ORIGINS {
+                    exit_full("table of positions");
+                }
+                let number = self.entries.push(entry);
+                self.index.add(slot, number, |number| self.entries.get(number).hash());
+                number
+            }
         }
-        let number = self.push(entry);
-        self.known.insert(entry, number);
-        number
     }
 
-    /// Call it one time for each literal.
     pub fn literal(&mut self, literal: LitId) -> OriginId {
-        self.push(OriginEntry::Lit(literal))
+        self.intern(OriginEntry::Lit(literal))
     }
 
-    /// Call it one time for each dynamic name in the source.
     pub fn dynamic(&mut self, at: Pos) -> OriginId {
-        self.push(OriginEntry::Dynamic(at))
+        self.intern(OriginEntry::Dynamic(at))
     }
 
     /// At least one side is not 0.

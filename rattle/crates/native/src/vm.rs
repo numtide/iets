@@ -24,7 +24,7 @@ pub unsafe fn discard(at: *const u8, bytes: usize) -> Result<()> {
     check(unsafe { native_discard(at.addr(), bytes) })
 }
 
-/// Takes the memory for the whole pages of this part in one call, which is cheaper than a fault for each page. It changes no
+/// Takes the memory for the pages of this part in one call, which is cheaper than a fault for each page. It changes no
 /// byte.
 pub fn populate(at: *const u8, bytes: usize) {
     unsafe { native_populate(at.addr(), bytes) }

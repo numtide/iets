@@ -30,7 +30,7 @@ pub fn text(vm: &mut Vm) -> String {
 
 /// Each one has a unit of code of its own.
 fn late_values_made(vm: &Vm) -> usize {
-    vm.code.units.iter().filter(|unit| unit.late != nixeval::word::NONE).count()
+    vm.code.units.all().iter().filter(|unit| unit.late != nixeval::word::NONE).count()
 }
 
 #[cfg(not(feature = "stats"))]

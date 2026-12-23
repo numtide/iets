@@ -231,7 +231,7 @@ impl Vm {
 
     /// Compares the last unit with the code that a second compile gives.
     pub(crate) fn check_second_compile(&mut self) {
-        let number = self.code.units.len() as u32 - 1;
+        let number = self.code.units.len() - 1;
         let unit = self.code.units[number as usize];
         self.compile_again(number, |vm, second| {
             if let Err(error) = vm.compare_units(&unit, second) {
@@ -401,7 +401,7 @@ mod tests {
     fn compile(vm: &mut Vm, text: &str, operation: &str) -> u32 {
         vm.options.late = false;
         vm.eval_text(text.as_bytes(), b"/");
-        let unit = vm.code.units.len() as u32 - 1;
+        let unit = vm.code.units.len() - 1;
         for body in vm.code.bodies_of(unit) {
             let shown = vm.show_body(body);
             let mut lines = shown.lines().map(|line| line.split_whitespace());

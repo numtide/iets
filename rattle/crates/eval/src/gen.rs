@@ -309,7 +309,7 @@ impl Vm {
 
     /// `made` is the result of `compile_unit`.
     fn check_unit(&mut self, made: u32) {
-        let number = self.code.units.len() as u32 - 1;
+        let number = self.code.units.len() - 1;
         let late = self.code.units[number as usize].late;
         let root = if late == NONE { made } else { self.code.lates.get(late).body };
         if let Err((body, error)) = self.code.verify_unit(number, root, &self.shapes) {
@@ -1146,7 +1146,7 @@ impl Gen<'_> {
                 self.at = node.at;
                 let assert = Assert { file: self.file, at: node.at, scope: self.scope, level: self.level };
                 self.code.asserts.push(assert);
-                self.emit(op::FAIL, self.code.asserts.len() as u32 - 1);
+                self.emit(op::FAIL, self.code.asserts.len() - 1);
                 self.land(passed);
                 return self.expr(node.b, tail);
             }

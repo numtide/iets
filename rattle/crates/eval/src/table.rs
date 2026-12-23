@@ -118,6 +118,52 @@ impl NumberMap {
     }
 }
 
+/// Finds the numbers of things by their hashes. The caller keeps the things, and gives them the numbers 0, 1, 2 and so on.
+pub struct Numbers {
+    /// Number + 1, or 0. At most half of them are in use.
+    slots: Vec<u32>,
+}
+
+impl Numbers {
+    /// `capacity` is a power of two.
+    pub fn new(capacity: usize) -> Numbers {
+        assert!(capacity.is_power_of_two());
+        Numbers { slots: filled(capacity, 0) }
+    }
+
+    /// The number of a thing, or the free slot for it.
+    #[inline(always)]
+    pub fn find(&self, hash: u32, is_it: impl Fn(u32) -> bool) -> Result<u32, usize> {
+        let mask = self.slots.len() - 1;
+        let mut at = hash as usize & mask;
+        while self.slots[at] != 0 {
+            if is_it(self.slots[at] - 1) {
+                return Ok(self.slots[at] - 1);
+            }
+            at = (at + 1) & mask;
+        }
+        Err(at)
+    }
+
+    /// Adds the newest number to the free slot that `find` gave. `hash_of` gives the hashes of all numbers again.
+    pub fn add(&mut self, slot: usize, number: u32, hash_of: impl Fn(u32) -> u32) {
+        self.slots[slot] = number + 1;
+        if (number as usize + 1) * 2 > self.slots.len() {
+            let doubled = filled(self.slots.len() * 2, 0);
+            give_back(std::mem::replace(&mut self.slots, doubled));
+            for number in 0..=number {
+                if let Err(slot) = self.find(hash_of(number), |_| false) {
+                    self.slots[slot] = number + 1;
+                }
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.slots.len() * size_of::<u32>()
+    }
+}
+
 /// A new list of equal entries, for a hash table: all its memory is in use from the start.
 pub fn filled<T: Copy>(count: usize, entry: T) -> Vec<T> {
     let mut entries = Vec::with_capacity(count);

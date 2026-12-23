@@ -349,10 +349,10 @@ pub struct Code {
     pub scope_names: Table<(Sym, u64)>,
     pub lates: Table<Late>,
     pub forms: Vec<Form>,
-    pub units: Vec<Unit>,
-    pub asserts: Vec<Assert>,
+    pub units: Table<Unit>,
+    pub asserts: Table<Assert>,
     /// By body number, only for functions with a name.
-    pub names: Vec<(BodyId, Sym)>,
+    pub names: Table<(BodyId, Sym)>,
 }
 
 impl Code {
@@ -372,9 +372,9 @@ impl Code {
             scope_names: Table::new("table of names", 1 << 26),
             lates: Table::new("table of late values", 1 << 24),
             forms: Vec::new(),
-            units: Vec::new(),
-            asserts: Vec::new(),
-            names: Vec::new(),
+            units: Table::growing(1 << 8),
+            asserts: Table::growing(1 << 8),
+            names: Table::growing(1 << 8),
         };
         code.push_words(&[operation(op::RET, 0)]);
         code.scopes.push(Scope { parent: 0, level: 0, first: 0, end: 0 });
@@ -440,9 +440,7 @@ impl Code {
     /// The memory of the tables beside the code.
     pub fn table_bytes(&self) -> usize {
         let forms = self.forms.iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
-        let lists = self.units.len() * size_of::<Unit>()
-            + self.asserts.len() * size_of::<Assert>()
-            + self.names.len() * size_of::<(BodyId, Sym)>();
+        let lists = self.units.bytes() + self.asserts.bytes() + self.names.bytes();
         let code = self.bodies.bytes() + self.descs.bytes() + self.lits.bytes() + self.caches.bytes();
         let scopes = self.consts.bytes() + self.scopes.bytes() + self.scope_names.bytes() + self.lates.bytes();
         forms.sum::<usize>() + lists + code + scopes
@@ -455,13 +453,13 @@ impl Code {
 
     /// The last unit that starts before something. `is_before` is false from some unit on.
     pub(crate) fn last_unit(&self, is_before: impl Fn(&Unit) -> bool) -> Option<u32> {
-        (self.units.partition_point(is_before) as u32).checked_sub(1)
+        (self.units.all().partition_point(is_before) as u32).checked_sub(1)
     }
 
     /// The bodies of a unit. The body of a late value comes last.
     pub(crate) fn bodies_of(&self, unit: u32) -> impl Iterator<Item = BodyId> {
         let Unit { body, late, .. } = self.units[unit as usize];
-        let end = self.units.get(unit as usize + 1).map_or(self.bodies.len(), |next| next.body);
+        let end = self.units.all().get(unit as usize + 1).map_or(self.bodies.len(), |next| next.body);
         let own = if late == NONE { None } else { Some(self.lates.get(late).body) };
         (body..end).chain(own)
     }
@@ -481,7 +479,7 @@ impl Code {
 
     /// The name of a function, as errors show it. `x: { a }: b` has two functions with one name.
     pub fn name_of(&self, b: BodyId) -> Option<Sym> {
-        let at = self.names.binary_search_by_key(&b, |entry| entry.0).ok()?;
+        let at = self.names.all().binary_search_by_key(&b, |entry| entry.0).ok()?;
         Some(self.names[at].1)
     }
 
@@ -497,8 +495,8 @@ impl Code {
             scope_name: self.scope_names.len(),
             late: self.lates.len(),
             form: self.forms.len() as u32,
-            assert: self.asserts.len() as u32,
-            name: self.names.len() as u32,
+            assert: self.asserts.len(),
+            name: self.names.len(),
         }
     }
 
@@ -514,8 +512,8 @@ impl Code {
         self.scope_names.truncate(ends.scope_name);
         self.lates.truncate(ends.late);
         self.forms.truncate(ends.form as usize);
-        self.asserts.truncate(ends.assert as usize);
-        self.names.truncate(ends.name as usize);
+        self.asserts.truncate(ends.assert);
+        self.names.truncate(ends.name);
     }
 
     /// The code of a body in words. The number of words of the last operation is not checked.

@@ -1,70 +1,242 @@
-//! Store paths.
+//! Store paths. The rules are in N/../libstore/store-dir-config.cc and path.cc.
+//!
+//! A path is its whole text, such as `/nix/store/HASH-NAME`. References are such texts, too, sorted and each one once.
 
-use crate::hash::Digest;
-use crate::sym;
+use native::sha256::sha256;
+
+use crate::hash::{Algo, Digest, is_nix32, write_base16, write_nix32};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NameError(pub String);
 
-/// The digits of the base-32 numbers of Nix.
-pub const DIGITS: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 const MAX_NAME: usize = 211;
+/// The digits before the name.
+pub const HASH_DIGITS: usize = 32;
+const HASH_BYTES: usize = 20;
+/// Where Nix puts its store if nobody says something else.
+const USUAL_DIR: &[u8] = b"/nix/store";
 
-/// `kind` is `output:out`, `source`, `text:…` or the like.
-///
-/// STAND-IN (team F): the digits are not the real ones.
-pub fn store_path(_kind: &[u8], inner: &Digest, name: &[u8]) -> Result<Vec<u8>, NameError> {
-    check_name(name)?;
-    Ok(stand_in(name, inner.as_bytes()))
+/// How the bytes of a store object become one hash. `ContentAddressMethod` in Nix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Flat,
+    Nar,
+    Text,
+    Git,
 }
 
-/// The rules for the name of a store path, `checkName` in N/../libstore/path.cc.
-pub fn check_name(name: &[u8]) -> Result<(), NameError> {
+impl Method {
+    pub fn parse(name: &[u8]) -> Option<Method> {
+        Some(match name {
+            b"flat" => Method::Flat,
+            b"nar" | b"recursive" => Method::Nar,
+            b"text" => Method::Text,
+            b"git" => Method::Git,
+            _ => return None,
+        })
+    }
+
+    /// What comes before the name of the hash algorithm.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Method::Flat => "",
+            Method::Nar => "r:",
+            Method::Text => "text:",
+            Method::Git => "git:",
+        }
+    }
+}
+
+/// `kind` is `output:out`, `source`, `text:…` or the like. The store is in the usual folder.
+pub fn store_path(kind: &[u8], inner: &Digest, name: &[u8]) -> Result<Vec<u8>, NameError> {
+    store_path_in(USUAL_DIR, kind, inner, name)
+}
+
+pub fn store_path_in(dir: &[u8], kind: &[u8], inner: &Digest, name: &[u8]) -> Result<Vec<u8>, NameError> {
+    let mut seed = Vec::with_capacity(kind.len() + dir.len() + name.len() + 80);
+    seed.extend_from_slice(kind);
+    seed.push(b':');
+    seed.extend_from_slice(inner.algo.name().as_bytes());
+    seed.push(b':');
+    write_base16(inner.as_bytes(), &mut seed);
+    for part in [dir, name] {
+        seed.push(b':');
+        seed.extend_from_slice(part);
+    }
+    let mut path = Vec::with_capacity(dir.len() + name.len() + HASH_DIGITS + 2);
+    path.extend_from_slice(dir);
+    path.push(b'/');
+    write_nix32(&folded(&sha256(&seed)), &mut path);
+    path.push(b'-');
+    path.extend_from_slice(name);
+    match check_name(name) {
+        Ok(()) => Ok(path),
+        Err(NameError(why)) => {
+            let base = String::from_utf8_lossy(&path[dir.len() + 1..]).into_owned();
+            Err(NameError(format!("path '{base}' is not a valid store path: {why}")))
+        }
+    }
+}
+
+/// `compressHash` to the size for a store path.
+pub fn folded(digest: &[u8; 32]) -> [u8; HASH_BYTES] {
+    let mut short = [0; HASH_BYTES];
+    for (i, byte) in digest.iter().enumerate() {
+        short[i % HASH_BYTES] ^= byte;
+    }
+    short
+}
+
+/// The path of an object that is known by the hash of its content.
+pub fn fixed_path(
+    dir: &[u8],
+    method: Method,
+    digest: &Digest,
+    name: &[u8],
+    references: &[&[u8]],
+) -> Result<Vec<u8>, NameError> {
+    if method == Method::Text {
+        return store_path_in(dir, &kind_with_references(b"text", references), digest, name);
+    }
+    if digest.algo == Algo::Sha256 && method == Method::Nar {
+        return store_path_in(dir, &kind_with_references(b"source", references), digest, name);
+    }
     let shown = String::from_utf8_lossy(name);
+    if method == Method::Git && !matches!(digest.algo, Algo::Sha1 | Algo::Sha256) {
+        let algo = digest.algo.name();
+        return Err(NameError(format!(
+            "Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: {algo}"
+        )));
+    }
+    if !references.is_empty() {
+        return Err(NameError(format!(
+            "fixed output derivation '{shown}' is not allowed to refer to other store paths.\nYou may need to use the \
+             'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+        )));
+    }
+    let seed = format!("fixed:out:{}{}:{}:", method.prefix(), digest.algo.name(), digest.base16());
+    store_path_in(dir, b"output:out", &Digest::of_sha256(sha256(seed.as_bytes())), name)
+}
+
+fn kind_with_references(kind: &[u8], references: &[&[u8]]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(kind.len() + references.iter().map(|path| path.len() + 1).sum::<usize>());
+    text.extend_from_slice(kind);
+    for path in references {
+        text.push(b':');
+        text.extend_from_slice(path);
+    }
+    text
+}
+
+/// The name of the store path for an output.
+pub fn output_name(name: &[u8], output: &[u8]) -> Vec<u8> {
+    if output == b"out" { name.to_vec() } else { [name, b"-", output].concat() }
+}
+
+/// What `builtins.placeholder` gives: it stands for the path of an output while nobody knows it.
+pub fn placeholder(output: &[u8]) -> Vec<u8> {
+    placeholder_of(&sha256(&[b"nix-output:", output].concat()))
+}
+
+pub fn placeholder_of(digest: &[u8; 32]) -> Vec<u8> {
+    let mut text = vec![b'/'];
+    write_nix32(digest, &mut text);
+    text
+}
+
+/// The rules for the name of a store path, `checkName` in path.cc.
+pub fn check_name(name: &[u8]) -> Result<(), NameError> {
+    let shown = || String::from_utf8_lossy(name);
     if name.is_empty() {
         return Err(NameError("name must not be empty".to_string()));
     }
     if name.len() > MAX_NAME {
-        return Err(NameError(format!("name '{shown}' must be no longer than {MAX_NAME} characters")));
+        return Err(NameError(format!("name '{}' must be no longer than {MAX_NAME} characters", shown())));
     }
     if name[0] == b'.' {
-        let dashed = |dots: usize| name.len() == dots || name.get(dots) == Some(&b'-');
-        if dashed(1) || name.get(1) == Some(&b'.') && dashed(2) {
-            return Err(NameError(format!("name '{shown}' is not valid")));
+        let dots = if name.get(1) == Some(&b'.') { 2 } else { 1 };
+        if name.len() == dots {
+            return Err(NameError(format!("name '{}' is not valid", shown())));
+        }
+        if name[dots] == b'-' {
+            return Err(NameError(format!(
+                "name '{}' is not valid: first dash-separated component must not be '{}'",
+                shown(),
+                &".."[..dots]
+            )));
         }
     }
     let is_valid = |c: u8| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c);
     match name.iter().find(|&&c| !is_valid(c)) {
-        Some(&c) => Err(NameError(format!("name '{shown}' contains illegal character '{}'", c as char))),
+        Some(&c) => Err(NameError(format!("name '{}' contains illegal character '{}'", shown(), c as char))),
         None => Ok(()),
     }
 }
 
-/// A path that depends on `seed` only.
-pub(crate) fn stand_in(name: &[u8], seed: &[u8]) -> Vec<u8> {
-    let mut path = b"/nix/store/".to_vec();
-    let mut state = sym::hash(seed) as u64 ^ (seed.len() as u64) << 32;
-    for i in 0..32 {
-        state = state.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (state >> 31) ^ i;
-        path.push(DIGITS[(state >> 40) as usize & 31]);
-    }
-    path.push(b'-');
-    path.extend_from_slice(name);
-    path
+/// Splits a path below the store into the path of its object and what comes after that: nothing, or a slash and more.
+/// It is `None` if the path is not in the store, or if its first part cannot be a store path.
+pub fn split<'p>(dir: &[u8], path: &'p [u8]) -> Option<(&'p [u8], &'p [u8])> {
+    let base = path.strip_prefix(dir)?.strip_prefix(b"/")?;
+    let end = base.iter().position(|&c| c == b'/').unwrap_or(base.len());
+    let (hash, name) = base[..end].split_at_checked(HASH_DIGITS)?;
+    let is_valid = hash.iter().all(|&c| is_nix32(c)) && check_name(name.strip_prefix(b"-")?).is_ok();
+    is_valid.then(|| path.split_at(path.len() - base.len() + end))
+}
+
+/// Whether a path is that of a store object, and not one below it.
+pub fn is_store_path(dir: &[u8], path: &[u8]) -> bool {
+    split(dir, path).is_some_and(|(_, rest)| rest.is_empty())
+}
+
+/// The digits of a store path.
+pub fn hash_part<'p>(dir: &[u8], path: &'p [u8]) -> &'p [u8] {
+    &path[dir.len() + 1..][..HASH_DIGITS]
+}
+
+/// The name of a store path.
+pub fn name_part<'p>(dir: &[u8], path: &'p [u8]) -> &'p [u8] {
+    &path[dir.len() + HASH_DIGITS + 2..]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::hash;
+
+    const DIR: &[u8] = b"/nix/store";
 
     #[test]
     fn names() {
-        for name in ["a", "hello-2.12.3", ".x", "..a", "a+b?=_"] {
+        for name in ["a", "hello-2.12.3", ".x", "..a", "a+b?=_", "..."] {
             assert_eq!(check_name(name.as_bytes()), Ok(()), "{name}");
         }
         for name in ["", ".", "..", ".-a", "..-a", "a/b", "a b"] {
             assert!(check_name(name.as_bytes()).is_err(), "{name}");
         }
         assert!(check_name(&[b'a'; 212]).is_err());
+    }
+
+    /// `builtins.toFile`, `builtins.path` of a file, and `placeholder` of Nix 2.36.0.
+    #[test]
+    fn paths_of_nix() {
+        let text = |path: Result<Vec<u8>, NameError>| String::from_utf8(path.unwrap()).unwrap();
+        let hello = hash(Algo::Sha256, b"hello");
+        assert_eq!(text(fixed_path(DIR, Method::Text, &hello, b"t", &[])), "/nix/store/vqpn17r03lqabwk0wksgpbgy620zwfd4-t");
+        let referring = fixed_path(DIR, Method::Text, &hello, b"t", &[b"/nix/store/00000000000000000000000000000000-a"]);
+        assert_eq!(text(referring), "/nix/store/jj8cr6fj5hl1bysigmllvsn44lxkcqi2-t");
+        assert_eq!(text(fixed_path(DIR, Method::Flat, &hello, b"t", &[])), "/nix/store/wqvj4d4j05sccqmj253vhca384czn7bk-t");
+        assert_eq!(text(Ok(placeholder(b"out"))), "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9");
+    }
+
+    #[test]
+    fn parts() {
+        let path = b"/nix/store/00000000000000000000000000000000-a.b/c/d";
+        let (object, rest) = split(DIR, path).unwrap();
+        assert_eq!((rest, name_part(DIR, object)), (&b"/c/d"[..], &b"a.b"[..]));
+        assert_eq!(hash_part(DIR, object), [b'0'; 32]);
+        assert!(is_store_path(DIR, object) && !is_store_path(DIR, path));
+        for path in ["/nix/store", "/nix/store/x", "/nix/storex/00000000000000000000000000000000-a", "/etc"] {
+            assert_eq!(split(DIR, path.as_bytes()), None, "{path}");
+        }
     }
 }

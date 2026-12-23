@@ -68,7 +68,7 @@ fn read_args(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match &*arg {
-            "--eval" | "--readonly-mode" => {}
+            "--eval" | "--readonly-mode" | "--read-write-mode" => {}
             "--strict" => command.strict = true,
             "--json" => command.format = Format::Json,
             "--raw" => command.format = Format::Raw,

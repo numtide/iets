@@ -3,8 +3,9 @@
 use super::{Answer, Args, builtins};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg};
-use crate::hash::{self, Algo};
+use crate::hash;
 use crate::ops::Coerce;
+use crate::spath;
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -37,44 +38,44 @@ fn derivation_strict(vm: &mut Vm, a: Args) -> Answer {
     super::strings::result(vm.derivation_strict(vm.arg(a, 0)))
 }
 
-/// STAND-IN (team F): the hash is not the real one.
 fn placeholder(vm: &mut Vm, a: Args) -> Answer {
     let output = vm.need_plain_text(vm.arg(a, 0))?;
-    let digits = hash::stand_in(&output, 52);
-    let text: Vec<u8> =
-        std::iter::once(b'/').chain(digits.iter().map(|&digit| b"0123456789abcdef"[digit as usize])).collect();
-    Ok(vm.heap.string(&text, 0))
-}
-
-fn algorithm(vm: &mut Vm, cell: Word) -> Result<Algo, Failed> {
-    let name = vm.need_plain_text(cell)?;
-    Algo::parse(&name).ok_or_else(|| {
-        let msg = Msg::new("unknown hash algorithm '").bytes(&name).text("'");
-        vm.failed(Class::Eval, msg)
-    })
+    Ok(vm.heap.string(&spath::placeholder(&output), 0))
 }
 
 fn hash_string(vm: &mut Vm, a: Args) -> Answer {
-    let algo = algorithm(vm, vm.arg(a, 0))?;
+    let algo = vm.need_plain_text(vm.arg(a, 0))?;
+    let algo = vm.need_algo(&algo)?;
     let text = vm.need_string(vm.arg(a, 1))?;
     let digest = hash::hash(algo, vm.text_of(text));
     Ok(vm.heap.string(digest.base16().as_bytes(), 0))
 }
 
-/// STAND-IN (team F): it hashes the path, because the hash is not the real one.
 fn hash_file(vm: &mut Vm, a: Args) -> Answer {
-    let algo = algorithm(vm, vm.arg(a, 0))?;
-    let (path, _) = vm.need_path(vm.arg(a, 1))?;
-    let digest = hash::hash(algo, &path);
+    let algo = vm.need_plain_text(vm.arg(a, 0))?;
+    let algo = vm.need_algo(&algo)?;
+    let path = vm.need_file_path(vm.arg(a, 1))?;
+    let digest = hash::hash(algo, &vm.file_text(&path)?);
     Ok(vm.heap.string(digest.base16().as_bytes(), 0))
 }
 
-/// STAND-IN (team F): the hash stays as it is.
 fn convert_hash(vm: &mut Vm, a: Args) -> Answer {
     let args = vm.need_set(vm.arg(a, 0))?;
-    let name = vm.syms.intern(b"hash");
-    let hash = vm.need_attr(args, name)?;
-    vm.need_plain_string(hash)
+    let [hash, algo, format] = [&b"hash"[..], b"hashAlgo", b"toHashFormat"].map(|name| vm.syms.intern(name));
+    let hash = vm.need_attr(args, hash)?;
+    let hash = vm.need_plain_text(hash)?;
+    let algo = match vm.get(args, algo) {
+        Some(algo) => {
+            let algo = vm.need_plain_text(algo)?;
+            Some(vm.need_algo(&algo)?)
+        }
+        None => None,
+    };
+    let format = vm.need_attr(args, format)?;
+    let format = vm.need_plain_text(format)?;
+    let format = vm.need_hash_format(&format)?;
+    let digest = vm.parse_hash(&hash, algo)?;
+    Ok(vm.heap.string(digest.text(format).as_bytes(), 0))
 }
 
 /// The argument as a string, and its context.
@@ -173,8 +174,7 @@ fn append_context(vm: &mut Vm, a: Args) -> Answer {
 fn add_elems(vm: &mut Vm, path: Sym, info: Word, elems: &mut Vec<Elem>) -> Result<(), Failed> {
     let text = vm.syms.text(path);
     let is_drv = text.ends_with(b".drv");
-    let is_store_path = text.strip_prefix(&vm.options.store_dir[..]).is_some_and(|rest| rest.starts_with(b"/"));
-    if !is_store_path {
+    if !spath::is_store_path(&vm.options.store_dir, text) {
         let msg = Msg::new("context key '").bytes(text).text("' is not a store path");
         return Err(vm.failed(Class::Eval, msg));
     }
@@ -229,21 +229,21 @@ mod tests {
 
     #[test]
     fn contexts() {
-        let context = "{ \"/nix/store/a.drv\" = { outputs = [ \"b\" \"a\" ]; path = true; }; }";
+        let context = "{ \"/nix/store/00000000000000000000000000000000-a.drv\" = { outputs = [ \"b\" \"a\" ]; path = true; }; }";
         let text = format!("(builtins.appendContext \"x\" {context})");
         for (expression, expected) in [
             (
                 format!("builtins.getContext \"${{{text}}}y\""),
-                "{ \"/nix/store/a.drv\" = { outputs = [ \"a\" \"b\" ]; path = true; }; }",
+                "{ \"/nix/store/00000000000000000000000000000000-a.drv\" = { outputs = [ \"a\" \"b\" ]; path = true; }; }",
             ),
             (format!("builtins.hasContext {text}"), "true"),
             (format!("builtins.hasContext (builtins.unsafeDiscardStringContext {text})"), "false"),
             (format!("builtins.getContext (builtins.substring 0 0 {text}) == {context}"), "false"),
             (
                 "builtins.getContext (builtins.addDrvOutputDependencies (builtins.appendContext \"\" { \
-                 \"/nix/store/a.drv\".path = true; }))"
+                 \"/nix/store/00000000000000000000000000000000-a.drv\".path = true; }))"
                     .to_string(),
-                "{ \"/nix/store/a.drv\" = { allOutputs = true; }; }",
+                "{ \"/nix/store/00000000000000000000000000000000-a.drv\" = { allOutputs = true; }; }",
             ),
             (format!("{{ ${{{text}}} = 1; }}"), "error: the string 'x' is not allowed to refer to a store path"),
         ] {

@@ -2,10 +2,12 @@
 //!
 //! `INTERFACES.md` in this folder tells which module does what.
 
+pub mod added;
 pub mod builtins;
 pub mod check;
 pub mod code;
 pub mod ctx;
+pub mod daemon;
 pub mod drv;
 pub mod error;
 pub mod files;
@@ -30,6 +32,7 @@ pub mod print;
 pub mod regex;
 pub mod run;
 pub mod set;
+pub mod settings;
 pub mod shape;
 pub mod skip;
 pub mod slow;

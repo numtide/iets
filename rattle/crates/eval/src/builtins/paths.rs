@@ -3,11 +3,13 @@
 use super::strings::result;
 use super::{Answer, Args, builtins};
 use crate::error::{Class, Failed, Msg};
-use crate::files::{base_name, joined, parent};
+use crate::added::Adding;
+use crate::ctx::{Elem, tag};
+use crate::files::{base_name, parent, store_name};
+use crate::hash::{Algo, Digest};
 use crate::ops::Coerce;
 use crate::parse::canonical_path;
-use crate::spath::stand_in;
-use crate::sym;
+use crate::spath::{self, Method};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
 use crate::word::*;
@@ -32,8 +34,6 @@ builtins! {
 
 impl Vm {
     /// `coerceToPath` in N/eval.cc.
-    ///
-    /// STAND-IN (team F): a path in the context that is not built yet is an error for Nix only if somebody needs its files.
     pub fn need_path(&mut self, cell: Word) -> Result<(Vec<u8>, CtxId), Failed> {
         let (mut text, mut context) = (Vec::new(), 0);
         self.coerce(cell, Coerce::PLAIN, &mut text, &mut context)?;
@@ -45,13 +45,51 @@ impl Vm {
     }
 }
 
+impl Vm {
+    /// A path whose file the caller will read. `realisePath` in N/primops.cc.
+    pub fn need_file_path(&mut self, cell: Word) -> Result<Vec<u8>, Failed> {
+        let (path, context) = self.need_path(cell)?;
+        if context != 0 {
+            let result = match self.realise(context) {
+                Ok(Err(missing)) => Err(self.fail_not_valid(&missing)),
+                Ok(Ok(())) => Ok(()),
+                Err(failed) => Err(failed),
+            };
+            if result.is_err() {
+                self.trace(Msg::new("while realising the context of path '").bytes(&path).text("'"), None);
+                return Err(Failed);
+            }
+        }
+        Ok(path)
+    }
+
+    /// The derivation of a path that is the file of one.
+    fn drv_at(&mut self, path: &[u8]) -> Option<Sym> {
+        let is_drv = path.ends_with(b".drv") && spath::is_store_path(&self.options.store_dir, path);
+        let drv = is_drv.then(|| self.syms.intern(path))?;
+        (!self.is_added(drv) && (self.is_made(drv) || sys::lstat(path).is_ok())).then_some(drv)
+    }
+
+    fn import_drv(&mut self, drv: Sym) -> Answer {
+        let set = self.imported_drv(drv)?;
+        let to_derivation = self.import(b"/__corepkgs__/imported-drv-to-derivation.nix");
+        self.called(to_derivation, &[set])
+    }
+}
+
 fn import(vm: &mut Vm, a: Args) -> Answer {
-    let (path, _) = vm.need_path(vm.arg(a, 0))?;
+    let path = vm.need_file_path(vm.arg(a, 0))?;
+    if let Some(drv) = vm.drv_at(&path) {
+        return vm.import_drv(drv);
+    }
     result(vm.import(&path))
 }
 
 fn scoped_import(vm: &mut Vm, a: Args) -> Answer {
-    let (path, _) = vm.need_path(vm.arg(a, 1))?;
+    let path = vm.need_file_path(vm.arg(a, 1))?;
+    if let Some(drv) = vm.drv_at(&path) {
+        return vm.import_drv(drv);
+    }
     let scope = vm.need_set(vm.arg(a, 0))?;
     vm.import_with(scope, &path)
 }
@@ -66,61 +104,42 @@ fn path_exists(vm: &mut Vm, a: Args) -> Answer {
     let value = vm.arg(a, 0);
     let ends_as_folder = |text: &[u8]| text.ends_with(b"/") || text.ends_with(b"/.");
     let must_be_folder = vm.heap.is_string(value) && ends_as_folder(vm.text_of(value));
-    let (path, _) = vm.need_path(value)?;
-    let exists = if must_be_folder {
-        sys::stat(&path).is_ok_and(|kind| kind == FileKind::Dir)
-    } else {
-        sys::lstat(&path).is_ok()
-    };
-    Ok(bool_word(exists))
+    let path = vm.need_file_path(value)?;
+    let resolved = vm.resolved(&path, must_be_folder);
+    if resolved.is_err() || !resolved.is_ok_and(|path| vm.is_allowed(&path)) {
+        return Ok(FALSE);
+    }
+    let kind = vm.file_kind(&path, must_be_folder)?;
+    Ok(bool_word(kind.is_some_and(|kind| !must_be_folder || kind == FileKind::Dir)))
 }
 
-/// STAND-IN (team F): the text of a store file has no context here.
 fn read_file(vm: &mut Vm, a: Args) -> Answer {
-    let (path, _) = vm.need_path(vm.arg(a, 0))?;
-    let text = match sys::read_file(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(vm.fail_no_path(&path)),
-        Err(error) => return Err(vm.fail_io("reading file", &path, error)),
-    };
+    let path = vm.need_file_path(vm.arg(a, 0))?;
+    let text = vm.file_text(&path)?;
     if text.contains(&0) {
+        let path = vm.resolved(&path, true)?;
         let msg = Msg::new("the contents of the file '").bytes(&path).text("' cannot be represented as a Nix string");
         return Err(vm.failed(Class::Eval, msg));
     }
-    Ok(vm.heap.string(&text, 0))
-}
-
-/// Gives the string for a kind of file.
-fn kind_words(vm: &mut Vm) -> impl Fn(FileKind) -> Word + use<> {
-    let names: [&[u8]; 4] = [b"regular", b"directory", b"symlink", b"unknown"];
-    let words = names.map(|name| sym_word(vm.syms.intern(name)));
-    move |kind| match kind {
-        FileKind::Regular { .. } => words[0],
-        FileKind::Dir => words[1],
-        FileKind::Link => words[2],
-        FileKind::Other => words[3],
-    }
+    let context = vm.context_of_text(&path, &text)?;
+    Ok(vm.heap.string(&text, context))
 }
 
 fn read_file_type(vm: &mut Vm, a: Args) -> Answer {
-    let (path, _) = vm.need_path(vm.arg(a, 0))?;
-    match sys::lstat(&path) {
-        Ok(kind) => Ok(kind_words(vm)(kind)),
-        Err(_) => Err(vm.fail_no_path(&path)),
+    let path = vm.need_file_path(vm.arg(a, 0))?;
+    match vm.file_kind(&path, false)? {
+        Some(kind) => Ok(vm.word_of_kind(kind)),
+        None => Err(vm.fail_no_path(&path)),
     }
 }
 
 fn read_dir(vm: &mut Vm, a: Args) -> Answer {
-    let (path, _) = vm.need_path(vm.arg(a, 0))?;
-    let files = match sys::read_dir(&path) {
-        Ok(files) => files,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(vm.fail_no_path(&path)),
-        Err(error) => return Err(vm.fail_io("reading directory", &path, error)),
-    };
-    let word_of_kind = kind_words(vm);
+    let path = vm.need_file_path(vm.arg(a, 0))?;
+    let files = vm.folder_files(&path)?;
     let mut entries = Vec::with_capacity(files.len());
     for (name, kind) in files {
-        entries.push((vm.syms.intern(&name), word_of_kind(kind)));
+        let kind = vm.word_of_kind(kind);
+        entries.push((vm.syms.intern(&name), kind));
     }
     Ok(vm.set_of(&mut entries, 0))
 }
@@ -151,37 +170,151 @@ fn to_path(vm: &mut Vm, a: Args) -> Answer {
     Ok(vm.heap.string(&path, context))
 }
 
-/// STAND-IN (team F): it reads `path` and `name`, and neither calls `filter` nor looks at `recursive` and `sha256`.
+/// The arguments of `builtins.path`.
+struct PathArgs {
+    path: Option<Vec<u8>>,
+    context: CtxId,
+    name: Vec<u8>,
+    filter: Word,
+    method: Method,
+    expected: Option<Digest>,
+}
+
 fn path(vm: &mut Vm, a: Args) -> Answer {
     let args = vm.need_set(vm.arg(a, 0))?;
-    let path = vm.need_attr(args, sym::PATH)?;
-    let (path, _) = vm.need_path(path)?;
-    let name = match vm.get(args, sym::NAME) {
-        Some(name) => vm.need_plain_text(name)?,
-        None => base_name(&path).to_vec(),
+    let mut read =
+        PathArgs { path: None, context: 0, name: Vec::new(), filter: NONE, method: Method::Nar, expected: None };
+    let shape = vm.shape_of(args);
+    for i in 0..vm.set_size(args) {
+        let name = vm.shapes.names(shape)[i as usize];
+        let cell = vm.slot(args, i);
+        read_path_arg(vm, name, cell, &mut read)?;
+    }
+    let Some(path) = &read.path else {
+        let msg = "missing required 'path' attribute in the first argument to 'builtins.path'";
+        return Err(vm.failed(Class::Eval, msg));
     };
-    Ok(vm.heap.string(&stand_in(&name, &path), 0))
+    if read.name.is_empty() {
+        read.name = store_name(path).to_vec();
+    }
+    vm.add_path(&path.clone(), &read)
 }
 
-/// STAND-IN (team F): it does not call the filter.
+fn read_path_arg(vm: &mut Vm, name: Sym, cell: Word, args: &mut PathArgs) -> Result<(), Failed> {
+    match vm.syms.text(name) {
+        b"path" => {
+            let (path, context) = vm.need_path(cell)?;
+            (args.path, args.context) = (Some(path), context);
+        }
+        b"name" => args.name = vm.need_plain_text(cell)?,
+        b"filter" => args.filter = vm.need_function(cell)?,
+        b"recursive" => args.method = if vm.need_bool(cell)? { Method::Nar } else { Method::Flat },
+        b"sha256" => {
+            let hash = vm.need_plain_text(cell)?;
+            args.expected = Some(vm.parse_hash_or_empty(&hash, Some(Algo::Sha256))?);
+        }
+        name => {
+            let msg = Msg::new("unsupported argument '").bytes(name).text("' to 'builtins.path'");
+            return Err(vm.failed(Class::Eval, msg));
+        }
+    }
+    Ok(())
+}
+
+impl Vm {
+    /// `addPath` in N/primops.cc
+    fn add_path(&mut self, path: &[u8], args: &PathArgs) -> Answer {
+        match self.added_path(path, args) {
+            Ok(added) => Ok(self.string_of_path(added)),
+            Err(Failed) => {
+                self.trace(Msg::new("while adding path '").bytes(path).text("'"), None);
+                Err(Failed)
+            }
+        }
+    }
+
+    fn added_path(&mut self, path: &[u8], args: &PathArgs) -> Result<Sym, Failed> {
+        let mut references = 0;
+        if args.context != 0
+            && let Some((object, _)) = spath::split(&self.options.store_dir, path)
+        {
+            if let Err(missing) = self.realise(args.context)? {
+                return Err(self.fail_not_valid(&missing));
+            }
+            references = self.references_if_valid(object)?.unwrap_or(0);
+        }
+        let mut expected = None;
+        if let Some(digest) = &args.expected {
+            let found = self.fixed_path(&args.name, args.method, digest, references)?;
+            let item = self.syms.intern(&found);
+            if self.is_added(item) || sys::lstat(&found).is_ok() {
+                self.allow(&found);
+                return Ok(item);
+            }
+            expected = Some(item);
+        }
+        let resolved = self.resolved(path, true)?;
+        let adding = Adding { name: &args.name, method: args.method, filter: args.filter, references };
+        let added = self.add_tree(&resolved, adding)?;
+        if expected.is_some_and(|expected| expected != added) {
+            let msg = Msg::new("store path mismatch in (possibly filtered) path added from '").bytes(path).text("'");
+            return Err(self.failed(Class::Eval, msg));
+        }
+        Ok(added)
+    }
+
+    fn string_of_path(&mut self, path: Sym) -> Word {
+        let context = self.ctxs.one(Elem { item: path, tag: tag::PATH });
+        self.heap.slice(&self.syms, sym_word(path), 0..self.syms.text(path).len(), context)
+    }
+}
+
 fn filter_source(vm: &mut Vm, a: Args) -> Answer {
-    let (path, _) = vm.need_path(vm.arg(a, 1))?;
-    vm.need_function(vm.arg(a, 0))?;
-    Ok(vm.heap.string(&stand_in(base_name(&path), &path), 0))
+    let (path, context) = vm.need_path(vm.arg(a, 1))?;
+    let filter = vm.need_function(vm.arg(a, 0))?;
+    let name = store_name(&path).to_vec();
+    vm.add_path(&path, &PathArgs { path: None, context, name, filter, method: Method::Nar, expected: None })
 }
 
-/// STAND-IN (team F): it writes nothing, and the path is not the real one.
 fn to_file(vm: &mut Vm, a: Args) -> Answer {
     let name = vm.need_plain_text(vm.arg(a, 0))?;
     let text = vm.need_string(vm.arg(a, 1))?;
-    let path = stand_in(&name, vm.text_of(text));
-    Ok(vm.heap.string(&path, 0))
+    let references = vm.heap.context(text);
+    if let Some(&elem) = vm.ctxs.elems(references).iter().find(|elem| elem.tag != tag::PATH) {
+        let msg = Msg::new("files created by builtins.toFile may not reference derivations, but ").bytes(&name);
+        let msg = msg.text(" references ").bytes(&encoded_elem(vm, elem));
+        return Err(vm.failed(Class::Eval, msg));
+    }
+    let path = vm.add_text(&name, &vm.text_of(text).to_vec(), references)?;
+    Ok(vm.string_of_path(path))
 }
 
-/// STAND-IN (team F): it checks nothing.
+/// `NixStringContextElem::to_string` of Nix
+fn encoded_elem(vm: &Vm, elem: Elem) -> Vec<u8> {
+    let name = base_name(vm.syms.text(elem.item));
+    match elem.tag & 3 {
+        tag::OUTPUT => [b"!", vm.syms.text(elem.tag >> 2), b"!", name].concat(),
+        tag::WHOLE => [b"=", name].concat(),
+        _ => name.to_vec(),
+    }
+}
+
 fn store_path(vm: &mut Vm, a: Args) -> Answer {
-    let (path, context) = vm.need_path(vm.arg(a, 0))?;
-    Ok(vm.heap.string(&joined(&path, b""), context))
+    if vm.options.pure {
+        return Err(vm.failed(Class::Eval, "'builtins.storePath' is not allowed in pure evaluation mode"));
+    }
+    let (mut path, context) = vm.need_path(vm.arg(a, 0))?;
+    let dir = vm.options.store_dir.clone();
+    if !spath::is_store_path(&dir, &path) {
+        path = vm.resolved(&path, true)?;
+    }
+    let Some((object, _)) = spath::split(&dir, &path) else {
+        return Err(vm.failed(Class::Eval, Msg::new("path '").bytes(&path).text("' is not in the Nix store")));
+    };
+    let item = vm.syms.intern(object);
+    let own = vm.ctxs.one(Elem { item, tag: tag::PATH });
+    let context = vm.ctxs.join(context, own);
+    Ok(vm.heap.string(&path, context))
 }
 
 fn get_env(vm: &mut Vm, a: Args) -> Answer {

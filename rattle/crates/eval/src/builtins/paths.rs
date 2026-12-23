@@ -242,8 +242,8 @@ fn read_path_arg(vm: &mut Vm, name: Sym, cell: Word, at: Place, args: &mut PathA
             let hash = vm.explain_attribute(hash, &of_path("`sha256` attribute"), at)?;
             args.expected = Some(vm.parse_hash_or_empty(&hash, Some(Algo::Sha256))?);
         }
-        name => {
-            let msg = Msg::new("unsupported argument '").bytes(name).text("' to 'builtins.path'");
+        _ => {
+            let msg = Msg::new("unsupported argument '").bytes(&vm.quoted_name(name)).text("' to 'builtins.path'");
             let failed = vm.failed(Class::Eval, msg);
             vm.error.set_place(at);
             return Err(failed);

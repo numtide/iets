@@ -40,7 +40,7 @@ pub fn select(vm: &mut Vm, root: Word, path: &[u8], args: Word) -> Result<Word, 
             Some(index) => element(vm, value, index, path)?,
             None => attribute(vm, value, part, path)?,
         };
-        value = vm.forced(cell)?;
+        value = vm.forced_call(cell)?;
     }
     Ok(value)
 }

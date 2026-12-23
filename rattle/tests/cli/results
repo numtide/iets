@@ -393,6 +393,61 @@ $ nix --eval -E '{ a = { x ? 5 }: { b = x; }; }' -A a
 $ nix --eval -E '{ a = x: { b = x; }; }' -A a.b
 ! error: the expression selected by the selection path 'a.b' should be a set but is a function
 = 1
+$ nix --eval --show-trace -E 'let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }' -A a.2
+! error:
+!        … from call site
+!          at «string»:1:9:
+!             1| let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }
+!              |         ^
+! 
+!        … while calling 'f'
+!          at «string»:1:9:
+!             1| let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }
+!              |         ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:16:
+!             1| let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }
+!              |                ^
+! 
+!        error: a
+= 1
+$ nix --eval -E 'let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }' -A a.1
+! error:
+!        … from call site
+!          at «string»:1:9:
+!             1| let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }
+!              |         ^
+! 
+!        error: function 'f' called without required argument 'x'
+!        at «string»:1:9:
+!             1| let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }
+!              |         ^
+= 1
+$ nix --eval --show-trace -E 'let f = builtins.mapAttrs (n: v: if v ? c then v.c else f v); in { a = f { b.c = throw "x"; }; }' -A a.b
+! error:
+!        … while calling anonymous lambda
+!          at «string»:1:31:
+!             1| let f = builtins.mapAttrs (n: v: if v ? c then v.c else f v); in { a = f { b.c = throw "x"; }; }
+!              |                               ^
+! 
+!        … while evaluating the attribute 'c'
+!          at «string»:1:48:
+!             1| let f = builtins.mapAttrs (n: v: if v ? c then v.c else f v); in { a = f { b.c = throw "x"; }; }
+!              |                                                ^
+! 
+!        … from the definition of 'c'
+!          at «string»:1:76:
+!             1| let f = builtins.mapAttrs (n: v: if v ? c then v.c else f v); in { a = f { b.c = throw "x"; }; }
+!              |                                                                            ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:82:
+!             1| let f = builtins.mapAttrs (n: v: if v ? c then v.c else f v); in { a = f { b.c = throw "x"; }; }
+!              |                                                                                  ^
+! 
+!        error: x
+= 1
 $ nix --eval -E '{ x ? 1 }: x' --arg x 2
 > 2
 = 0
@@ -667,6 +722,50 @@ $ nix --eval --json --strict
 !             1| { x ? 1 }: { inherit x; here = ./.; }
 !              | ^
 !             2|
+= 1
+$ nix --eval --json -E '{ "=a" = { "b c" = 1; }; }'
+! error:
+!        … while evaluating attribute '"=a"'
+!          at «string»:1:3:
+!             1| { "=a" = { "b c" = 1; }; }
+!              |   ^
+! 
+!        error: cannot convert a thunk to JSON
+!        at «string»:1:3:
+!             1| { "=a" = { "b c" = 1; }; }
+!              |   ^
+= 1
+$ nix --eval --json --strict -E '{ "=a" = { "b c" = throw "x"; }; }'
+! error:
+!        … while evaluating attribute '"=a"'
+!          at «string»:1:3:
+!             1| { "=a" = { "b c" = throw "x"; }; }
+!              |   ^
+! 
+!        … while evaluating attribute '"b c"'
+!          at «string»:1:12:
+!             1| { "=a" = { "b c" = throw "x"; }; }
+!              |            ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1
+$ nix --eval -E 'builtins.toJSON { "if" = throw "x"; }'
+! error:
+!        … while calling the 'toJSON' builtin
+!          at «string»:1:1:
+!             1| builtins.toJSON { "if" = throw "x"; }
+!              | ^
+! 
+!        … while evaluating attribute '"if"'
+!          at «string»:1:19:
+!             1| builtins.toJSON { "if" = throw "x"; }
+!              |                   ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
 = 1
 $ nix --eval --raw -E '"a\nb"'
 > a
@@ -1097,6 +1196,44 @@ $ nix --eval --show-trace -E 'builtins.addErrorContext "ctx" (throw "x")'
 $ nix --eval -E 'builtins.tryEval (throw "x")'
 > { success = false; value = false; }
 = 0
+$ nix --eval -E '{ "b c" = 1; }."b d"'
+! error:
+!        … while evaluating the attribute '"b d"'
+!          at «string»:1:1:
+!             1| { "b c" = 1; }."b d"
+!              | ^
+! 
+!        error: attribute '"b d"' missing
+!        Did you mean b c?
+= 1
+$ nix --eval -E 'let a = { "if" = { "b c" = throw "x"; }; }; b = "b c"; in a."if".${b}'
+! error:
+!        … while evaluating the attribute '"if"."b c"'
+!          at «string»:1:59:
+!             1| let a = { "if" = { "b c" = throw "x"; }; }; b = "b c"; in a."if".${b}
+!              |                                                           ^
+! 
+!        … from the definition of '"if"."b c"'
+!          at «string»:1:20:
+!             1| let a = { "if" = { "b c" = throw "x"; }; }; b = "b c"; in a."if".${b}
+!              |                    ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1
+$ nix --eval -E 'builtins.path { path = ./.; "b c" = 1; }'
+! error:
+!        … while calling the 'path' builtin
+!          at «string»:1:1:
+!             1| builtins.path { path = ./.; "b c" = 1; }
+!              | ^
+! 
+!        error: unsupported argument '"b c"' to 'builtins.path'
+!        at «string»:1:29:
+!             1| builtins.path { path = ./.; "b c" = 1; }
+!              |                             ^
+= 1
 $ nix --foo
 ! error: unrecognised flag '--foo'
 ! Try 'nix-instantiate --help' for more information.

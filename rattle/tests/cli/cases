@@ -101,6 +101,9 @@ nix --eval -E '{ a = { x }: { b = x; }; }' -A a.b
 nix --eval -E '{ a = { x }: { b = x; }; }' -A a.b --arg x 7
 nix --eval -E '{ a = { x ? 5 }: { b = x; }; }' -A a
 nix --eval -E '{ a = x: { b = x; }; }' -A a.b
+nix --eval --show-trace -E 'let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }' -A a.2
+nix --eval -E 'let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }' -A a.1
+nix --eval --show-trace -E 'let f = builtins.mapAttrs (n: v: if v ? c then v.c else f v); in { a = f { b.c = throw "x"; }; }' -A a.b
 # Arguments for functions
 nix --eval -E '{ x ? 1 }: x' --arg x 2
 nix --eval -E '{ x ? 1 }: x' --argstr x 2
@@ -144,6 +147,9 @@ nix --eval --json --strict -E ./text
 nix --eval --json --strict -E ./absent
 nix --eval --json --strict -E '[ "${./text}" ./dir ./link ]'
 nix --eval --json --strict
+nix --eval --json -E '{ "=a" = { "b c" = 1; }; }'
+nix --eval --json --strict -E '{ "=a" = { "b c" = throw "x"; }; }'
+nix --eval -E 'builtins.toJSON { "if" = throw "x"; }'
 # Raw
 nix --eval --raw -E '"a\nb"'
 nix --eval --raw -E ./text
@@ -183,6 +189,9 @@ nix --eval -E '{ a = 1; a = 2; }'
 nix --eval -E 'builtins.addErrorContext "ctx" (throw "x")'
 nix --eval --show-trace -E 'builtins.addErrorContext "ctx" (throw "x")'
 nix --eval -E 'builtins.tryEval (throw "x")'
+nix --eval -E '{ "b c" = 1; }."b d"'
+nix --eval -E 'let a = { "if" = { "b c" = throw "x"; }; }; b = "b c"; in a."if".${b}'
+nix --eval -E 'builtins.path { path = ./.; "b c" = 1; }'
 # The command line
 nix --foo
 nix --eval --foo -E 1

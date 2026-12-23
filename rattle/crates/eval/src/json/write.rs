@@ -125,7 +125,7 @@ impl Vm {
             to.out.push(b':');
             let at = Place::Attribute(self.origin_of(v), name);
             if self.write_json(cell, copy, at, to).is_err() {
-                let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(name)).text("'");
+                let msg = Msg::new("while evaluating attribute '").bytes(&self.quoted_name(name)).text("'");
                 self.trace_at(msg, at);
                 return Err(Failed);
             }

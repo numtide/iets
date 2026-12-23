@@ -7,6 +7,7 @@
 use crate::code::*;
 use crate::parse::{DYNAMIC, NodeKind, Tree};
 use crate::pos::Pos;
+use crate::print::write_name;
 use crate::skip::skip_group;
 use crate::sym::Syms;
 use crate::vm::Vm;
@@ -388,7 +389,14 @@ impl Compare<'_> {
 
 /// The text of a trace about `a.b.c`.
 pub(crate) fn selection_text(syms: &Syms, names: &[u32]) -> String {
-    let show = |&name: &u32| if name & DYNAMIC != 0 { DYNAMIC_NAME.to_string() } else { syms.show(name) };
+    let show = |&name: &u32| {
+        if name & DYNAMIC != 0 {
+            return DYNAMIC_NAME.to_string();
+        }
+        let mut text = Vec::new();
+        write_name(syms.text(name), &mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    };
     format!("while evaluating the attribute '{}'", names.iter().map(show).collect::<Vec<_>>().join("."))
 }
 

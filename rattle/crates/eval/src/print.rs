@@ -239,7 +239,7 @@ impl Vm {
             let home = Some((self.origin_of(set), name));
             if let Err(Failed) = self.need_evaluated(cell, home) {
                 let at = self.place_of(home);
-                let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(name)).text("'");
+                let msg = Msg::new("while evaluating attribute '").bytes(&self.quoted_name(name)).text("'");
                 self.trace(msg, at);
                 return Err(Failed);
             }

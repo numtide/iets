@@ -11,5 +11,9 @@
   `PLACES=1` compares the positions and traces of errors, too.
 - `src/reduce.rs` makes the program of a difference small. The report has two programs for each kind of difference.
 
+The report counts «repeated» apart. In `let l = [ l ]; in …`, the cell of `l` holds a copy of the list. So the text of the
+list is `[ [ «repeated» ] ]` if Nix has the copy (`l + 1`), and `[ «repeated» ]` if it has the cell (`throw l`). Our
+evaluator does not always know which one Nix has when a builtin made the cell. Only a trace or an error shows this.
+
 A repair needs a case in `../../crates/eval/src/cases/fuzz.txt`, or in `../semantics` if it needs a file. The expected result
 comes from Nix.

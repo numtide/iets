@@ -115,7 +115,7 @@ impl Hunt {
 
     /// Whether there is a difference.
     fn run(&mut self, seed: u64, first: u64, count: u64) -> bool {
-        let (mut values, mut errors, mut unknown) = (0, 0, 0);
+        let (mut values, mut errors, mut unknown, mut repeated) = (0, 0, 0, 0);
         let mut at = first;
         while at < first + count {
             let round = ROUND.min((first + count - at) as usize);
@@ -130,6 +130,7 @@ impl Hunt {
                 let Some(difference) = compare(&theirs[i], &own[i]) else {
                     continue;
                 };
+                repeated += (difference == Difference::Repeated) as usize;
                 if self.is_wanted(difference) {
                     self.examine(seed, at + i as u64, &texts[i], difference, &theirs[i], &own[i]);
                 }
@@ -138,7 +139,7 @@ impl Hunt {
         }
         let found: usize = self.kinds.values().sum();
         println!(
-            "seed {seed}, {first}+{count}: {values} values, {errors} errors, {unknown} without an answer, {found} different"
+            "seed {seed}, {first}+{count}: {values} values, {errors} errors, {unknown} without an answer, {repeated} «repeated», {found} different"
         );
         let mut kinds: Vec<_> = self.kinds.iter().collect();
         kinds.sort_by_key(|(_, count)| std::cmp::Reverse(**count));

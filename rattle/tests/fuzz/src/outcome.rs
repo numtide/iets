@@ -37,6 +37,8 @@ pub enum Difference {
     Message,
     Lines,
     Place,
+    /// Only whether the text of a list that contains itself starts with a copy of it. The README has the reason.
+    Repeated,
     /// One of them gave no answer.
     Unknown,
 }
@@ -162,7 +164,54 @@ pub fn compare(theirs: &Answer, own: &Answer) -> Option<Difference> {
         }
         _ => Difference::Exit,
     };
-    if found != Difference::Lines || words(&theirs.lines) != words(&own.lines) { Some(found) } else { None }
+    if found == Difference::Lines && words(&theirs.lines) == words(&own.lines) {
+        return None;
+    }
+    let is_text = matches!(found, Difference::Lines | Difference::Message);
+    Some(if is_text && plain(theirs) == plain(own) { Difference::Repeated } else { found })
+}
+
+/// The texts of an answer, with one level less for each list that contains itself.
+fn plain(answer: &Answer) -> (String, String) {
+    let message = match &answer.outcome {
+        Outcome::Error { message, .. } => message,
+        _ => &Vec::new(),
+    };
+    (without_copies(message), without_copies(&answer.lines))
+}
+
+/// `[ [ «repeated» 1 ] 1 ]` becomes `[ «repeated» 1 ]`.
+fn without_copies(text: &[u8]) -> String {
+    const REPEATED: &str = "«repeated»";
+    let mut text = words(text).iter().map(|word| String::from_utf8_lossy(word)).collect::<Vec<_>>().join(" ");
+    let mut from = 0;
+    while let Some(at) = text[from..].find(REPEATED).map(|at| from + at) {
+        if let Some(list) = list_around(&text, at) {
+            let list = text[list].to_string();
+            text = text.replace(&list.replace(REPEATED, &list), &list);
+        }
+        from = at + REPEATED.len();
+        from = (from..=text.len()).find(|&at| text.is_char_boundary(at)).unwrap_or(text.len());
+    }
+    text
+}
+
+/// The innermost list that has the byte `at`.
+fn list_around(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    let mut open = Vec::new();
+    for (i, c) in text.bytes().enumerate() {
+        match c {
+            b'[' => open.push(i),
+            b']' => {
+                let start = open.pop()?;
+                if start < at && at < i {
+                    return Some(start..i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Only the program turns tabs into spaces, and the space at the end of a line is not the same.
@@ -201,4 +250,21 @@ fn without_colors(text: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_of_a_list() {
+        for (text, expected) in [
+            ("a [ [ «repeated» 1 ] 1 ] b", "a [ «repeated» 1 ] b"),
+            ("[ 2 [ 2 «repeated» ] ] [ 1 ]", "[ 2 «repeated» ] [ 1 ]"),
+            ("{ a = [ [ «repeated» ] ]; b = «repeated»; }", "{ a = [ «repeated» ]; b = «repeated»; }"),
+            ("[ [ «repeated» 1 ] 2 ]", "[ [ «repeated» 1 ] 2 ]"),
+        ] {
+            assert_eq!(without_copies(text.as_bytes()), expected);
+        }
+    }
 }

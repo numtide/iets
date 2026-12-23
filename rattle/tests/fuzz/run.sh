@@ -9,7 +9,7 @@ set -euo pipefail
 root=$(dirname "$tests")
 export OUT=${OUT:-$root/.build} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target} THREADS=${THREADS:-5} JOBS=${JOBS:-5}
 work=$OUT/fuzz
-export ORACLE=$work/oracle BATCH=$OUT/batch.o3
+export ORACLE=$work/oracle BATCH=${BATCH:-$OUT/batch.o3}
 mkdir -p "$work"
 if [ "${BUILD:-1}" = 1 ]; then
   (cd "$root" && nix develop "$root/.." -c cargo build -q -j "$THREADS" -p fuzz && tools/build.sh o3 batch) >"$work/build.txt" 2>&1 ||

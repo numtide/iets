@@ -17,6 +17,7 @@
 #include "nix/flake/settings.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/store-open.hh"
+#include "nix/util/logging.hh"
 #include "nix/util/terminal.hh"
 
 #include <fstream>
@@ -145,6 +146,8 @@ int main(int argc, char ** argv)
     initLibStore(false);
     initGC();
     settings.readOnlyMode = true;
+    // Without this, an error has no lines about the calls of functions.
+    loggerSettings.showTrace = true;
 
     fetchers::Settings fetchSettings;
     EvalSettings evalSettings{settings.readOnlyMode};

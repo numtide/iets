@@ -1,0 +1,1760 @@
+> ./a//b
+  error: syntax error, unexpected end of path, expecting '${' @ 1:1
+> ./a//b/${x}
+  error: undefined variable 'x' @ 1:10
+> { "a b" = 1; "a b" = 2; }
+  error: attribute '"a b"' already defined at 1:3 @ 1:14
+> { x."a b" = 1; x."a b" = 2; }
+  error: attribute 'x."a b"' already defined at 1:3 @ 1:16
+> { if = 1; }
+  error: syntax error, unexpected 'if', expecting 'inherit' @ 1:3
+> { "if" = 1; "if" = 2; }
+  error: attribute '"if"' already defined at 1:3 @ 1:13
+> { ${''${"a"}''} = 1; a = 2; }
+  error: attribute 'a' already defined at 1:3 @ 1:22
+> let ${"a"} = 1; in a
+  (let a = 1; in a)
+> { ${a} = 1; }
+  error: undefined variable 'a' @ 1:5
+> a or b
+  error: undefined variable 'a' @ 1:1
+> [a or b]
+  warning at 1:2
+  error: undefined variable 'a' @ 1:2
+> f a or
+  warning at 1:3
+  error: undefined variable 'f' @ 1:1
+> { a = f or [1]; }
+  error: undefined variable 'f' @ 1:7
+> "a
+  error: syntax error, unexpected end of file, expecting '"' @ 1:3
+> ''a
+  error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string @ 1:4
+> 1.0e400
+  error: invalid float '1.0e400' @ 1:1
+> 5.0e-324
+  error: invalid float '5.0e-324' @ 1:1
+> 99999999999999999999
+  error: invalid integer '99999999999999999999' @ 1:1
+> { inherit ${"a"} "b" ${b}; }
+  error: dynamic attributes not allowed in inherit @ 1:22
+> "$${"
+  "$\${"
+> a.b.${"c"}.d or 1
+  error: undefined variable 'a' @ 1:1
+> -a b
+  error: undefined variable 'a' @ 1:2
+> (-a) b
+  error: undefined variable 'a' @ 1:3
+> (a < b) c
+  error: undefined variable 'a' @ 1:2
+> a.b or c d
+  error: undefined variable 'a' @ 1:1
+> { a = 1; }.a
+  ({ a = 1; }).a
+> let { body = 1; }
+  (rec { body = 1; }).body
+> x: { y, z ? 1, ... }@w: 1
+  (x: ({ y, z ? 1, ... } @ w: 1))
+> { y, z ? 1, ... }@w: w
+  ({ y, z ? 1, ... } @ w: w)
+> 1.5e3
+  1500
+> 1.0
+  1
+> 0.1
+  0.1
+> 100000000000000.0
+  1e+14
+> { inherit (a) b c; inherit d; inherit (e) f; }
+  error: undefined variable 'a' @ 1:12
+> ./a//b + 1
+  error: syntax error, unexpected end of path, expecting '${' @ 1:5
+> ./a//b ;
+  error: syntax error, unexpected end of path, expecting '${' @ 1:5
+>   ./a//b
+  error: syntax error, unexpected end of path, expecting '${' @ 1:3
+> 1 + ./a//b
+  error: syntax error, unexpected end of path, expecting '${' @ 1:5
+> ./a//b//c
+  error: syntax error, unexpected string, expecting '${' @ 1:8
+> ./a//
+  error: path has a trailing slash @ 1:5
+> ./a/
+  error: path has a trailing slash @ 1:1
+> ./a/ + 1
+  error: path has a trailing slash @ 1:5
+> ./a//b//c${x}
+  error: syntax error, unexpected string, expecting '${' @ 1:8
+> [ ./a//b ]
+  error: syntax error, unexpected end of path, expecting '${' @ 1:7
+> /a//b
+  error: syntax error, unexpected end of path, expecting '${' @ 1:1
+> (./a
+  error: syntax error, unexpected end of file, expecting ')' @ 1:2
+> ( ./a
+  error: syntax error, unexpected end of file, expecting ')' @ 1:3
+> (1 ./a
+  error: syntax error, unexpected end of file, expecting ')' @ 1:4
+> (1 + ./a # x
+  error: syntax error, unexpected end of file, expecting ')' @ 1:13
+> ({ a = ./b//c
+  error: syntax error, unexpected end of path, expecting '${' @ 1:8
+> ({ a = ./b/${x}/y
+  error: syntax error, unexpected end of file, expecting ';' @ 1:16
+> ({ a = ./b/${x}
+  error: syntax error, unexpected end of file, expecting ';' @ 1:15
+> ({ a = ./b/${x}y//z/
+  error: path has a trailing slash @ 1:18
+> "${./a
+  error: syntax error, unexpected end of file, expecting '}' @ 1:4
+> "${ ./a}
+  error: syntax error, unexpected end of file, expecting '"' @ 1:9
+> let a = 1; in # c
+  error: syntax error, unexpected end of file @ 1:18
+> /* x
+  error: syntax error, unexpected '/' @ 1:1
+> /* x */
+  error: syntax error, unexpected end of file @ 1:8
+> if
+  error: syntax error, unexpected end of file @ 1:3
+> a/b
+  /x/y/a/b
+> a/${b}
+  error: undefined variable 'b' @ 1:5
+> a//b
+  error: undefined variable 'a' @ 1:1
+> a/ b
+  error: undefined variable 'a' @ 1:1
+> a/
+  error: syntax error, unexpected end of file @ 1:3
+> a /b
+  error: undefined variable 'a' @ 1:1
+> a / b
+  error: undefined variable 'a' @ 1:1
+> a/b/c/${d}e/f${g}/h
+  error: undefined variable 'd' @ 1:9
+> a.b/c
+  /x/y/a.b/c
+> .b/c
+  /x/y/.b/c
+> ./.
+  /x/y
+> .
+  error: syntax error, unexpected '.' @ 1:1
+> ..
+  error: syntax error, unexpected '.' @ 1:1
+> <a>
+  (__findFile __nixPath "a")
+> <a/b>
+  (__findFile __nixPath "a/b")
+> <a/>
+  error: syntax error, unexpected '<' @ 1:1
+> <a//b>
+  error: syntax error, unexpected '<' @ 1:1
+> <a b>
+  error: syntax error, unexpected '<' @ 1:1
+> < a >
+  error: syntax error, unexpected '<' @ 1:1
+> a<b>c
+  error: undefined variable 'a' @ 1:1
+> http://a
+  "http://a"
+> http:/a
+  "http:/a"
+> x:x
+  "x:x"
+> x: x
+  (x: x)
+> x:1
+  "x:1"
+> x:/a
+  "x:/a"
+> x:-1
+  "x:-1"
+> a.b:c
+  "a.b:c"
+> a+b:c
+  "a+b:c"
+> a_b:c
+  error: undefined variable 'c' @ 1:5
+> a-b:c
+  "a-b:c"
+> 1a:b
+  (1 "a:b")
+> A9+-.:%/?:@&=$,-_.!~*'
+  "A9+-.:%/?:@&=$,-_.!~*'"
+> 0x1
+  error: undefined variable 'x1' @ 1:2
+> 01
+  1
+> 1.
+  1
+> .1
+  0.1
+> 1.e3
+  1000
+> 1e3
+  error: undefined variable 'e3' @ 1:2
+> 1.5e
+  error: undefined variable 'e' @ 1:4
+> .5e3
+  500
+> a.1
+  error: undefined variable 'a' @ 1:1
+> a.1.2
+  error: undefined variable 'a' @ 1:1
+> 1.2.3
+  (1.2 0.3)
+> 01.2
+  (1 0.2)
+> 00.5
+  (0 0.5)
+> a1.5
+  error: undefined variable 'a1' @ 1:1
+> 1a
+  error: undefined variable 'a' @ 1:2
+> 9223372036854775807
+  9223372036854775807
+> 9223372036854775808
+  error: invalid integer '9223372036854775808' @ 1:1
+> a'
+  error: undefined variable 'a'' @ 1:1
+> a'b
+  error: undefined variable 'a'b' @ 1:1
+> _a
+  error: undefined variable '_a' @ 1:1
+> -a
+  error: undefined variable 'a' @ 1:2
+> a-b
+  error: undefined variable 'a-b' @ 1:1
+> a - b
+  error: undefined variable 'a' @ 1:1
+> --a
+  error: undefined variable 'a' @ 1:3
+> - - a
+  error: undefined variable 'a' @ 1:5
+> !a
+  error: undefined variable 'a' @ 1:2
+> !!a
+  error: undefined variable 'a' @ 1:3
+> !a == b
+  error: undefined variable 'a' @ 1:2
+> -a * b
+  error: undefined variable 'a' @ 1:2
+> a * -b
+  error: undefined variable 'a' @ 1:1
+> a == b == c
+  error: syntax error, unexpected '==' @ 1:8
+> a < b < c
+  error: syntax error, unexpected '<' @ 1:7
+> a == b != c
+  error: syntax error, unexpected '!=' @ 1:8
+> a ? b ? c
+  error: undefined variable 'a' @ 1:1
+> a ? b.c."d".${e}
+  error: undefined variable 'a' @ 1:1
+> !a ? b
+  error: undefined variable 'a' @ 1:2
+> -a ? b
+  error: undefined variable 'a' @ 1:2
+> a ++ b ++ c
+  error: undefined variable 'a' @ 1:1
+> a // b // c
+  error: undefined variable 'a' @ 1:1
+> a + b - c
+  error: undefined variable 'a' @ 1:1
+> a - b - c
+  error: undefined variable 'a' @ 1:1
+> a -> b -> c
+  error: undefined variable 'a' @ 1:1
+> a || b && c
+  error: undefined variable 'a' @ 1:1
+> a && b || c
+  error: undefined variable 'a' @ 1:1
+> a -> b || c
+  error: undefined variable 'a' @ 1:1
+> a <= b
+  error: undefined variable 'b' @ 1:6
+> a >= b
+  error: undefined variable 'a' @ 1:1
+> (a < b) == c
+  error: undefined variable 'a' @ 1:2
+> a < b == c
+  error: undefined variable 'a' @ 1:1
+> a (b) c
+  error: undefined variable 'a' @ 1:1
+> (a b) c
+  error: undefined variable 'a' @ 1:2
+> ((a) b) c
+  error: undefined variable 'a' @ 1:3
+> (a - b) c
+  error: undefined variable 'a' @ 1:2
+> (a <= b) c
+  error: undefined variable 'b' @ 1:7
+> <x> c
+  error: undefined variable 'c' @ 1:5
+> (-a) (-b)
+  error: undefined variable 'a' @ 1:3
+> a ! b
+  error: syntax error, unexpected '!', expecting end of file @ 1:3
+> a == !b
+  error: undefined variable 'a' @ 1:1
+> a + !b
+  error: undefined variable 'a' @ 1:1
+> a ++ !b
+  error: undefined variable 'a' @ 1:1
+> a: b
+  error: undefined variable 'b' @ 1:4
+> a: b: c
+  error: undefined variable 'c' @ 1:7
+> a : b
+  error: undefined variable 'b' @ 1:5
+> a@{}: b
+  error: undefined variable 'b' @ 1:7
+> {}@a: b
+  error: undefined variable 'b' @ 1:7
+> { }: b
+  error: undefined variable 'b' @ 1:6
+> {}: b
+  error: undefined variable 'b' @ 1:5
+> {} : b
+  error: undefined variable 'b' @ 1:6
+> { a }: b
+  error: undefined variable 'b' @ 1:8
+> { a }@b: c
+  error: undefined variable 'c' @ 1:10
+> { a, }: b
+  error: undefined variable 'b' @ 1:9
+> { a, b }: c
+  error: undefined variable 'c' @ 1:11
+> { a, a }: c
+  error: duplicate formal function argument 'a' @ 1:6
+> a@{ a }: c
+  error: duplicate formal function argument 'a' @ 1:1
+> { a }@a: c
+  error: duplicate formal function argument 'a' @ 1:1
+> { ... }: c
+  error: undefined variable 'c' @ 1:10
+> { a, ... }: c
+  error: undefined variable 'c' @ 1:13
+> { a ... }: c
+  error: syntax error, unexpected '...', expecting '.' or '=' @ 1:5
+> { ..., a }: c
+  error: syntax error, unexpected ',', expecting '}' @ 1:6
+> { , }: c
+  error: syntax error, unexpected ',', expecting 'inherit' @ 1:3
+> { a ? b }: c
+  error: undefined variable 'b' @ 1:7
+> { a ? b, c ? a }: c
+  error: undefined variable 'b' @ 1:7
+> { or }: c
+  error: syntax error, unexpected '}', expecting '.' or '=' @ 1:6
+> { a ? or }: c
+  error: syntax error, unexpected 'or' @ 1:7
+> or: c
+  error: syntax error, unexpected 'or' @ 1:1
+> or@{}: c
+  error: syntax error, unexpected 'or' @ 1:1
+> {}@or: c
+  error: syntax error, unexpected 'or', expecting identifier @ 1:4
+> a@{b}@c: d
+  error: syntax error, unexpected '@', expecting ':' @ 1:6
+> {a}: {b}: a
+  ({ a }: ({ b }: a))
+> { a = 1; }
+  { a = 1; }
+> { a.b = 1; a.c = 2; }
+  { a = { b = 1; c = 2; }; }
+> { a.b = 1; a = { c = 2; }; }
+  { a = { b = 1; c = 2; }; }
+> { a = { c = 2; }; a.b = 1; }
+  { a = { b = 1; c = 2; }; }
+> { a = { c = 2; }; a = { b = 1; }; }
+  { a = { b = 1; c = 2; }; }
+> { a = rec { c = 2; }; a = { b = c; }; }
+  { a = rec { b = c; c = 2; }; }
+> { a = { c = 2; }; a = rec { b = c; }; }
+  error: undefined variable 'c' @ 1:33
+> { a = { c = 2; }; a = { c = 1; }; }
+  error: attribute 'a.c' already defined at 1:9 @ 1:25
+> { a = { c.d = 2; }; a = { c.e = 1; }; }
+  { a = { c = { d = 2; e = 1; }; }; }
+> { a = 1; a.b = 1; }
+  error: attribute 'a' already defined at 1:3 @ 1:10
+> { a.b = 1; a = 1; }
+  error: attribute 'a' already defined at 1:3 @ 1:12
+> { a = { inherit x; }; a = { inherit y; }; }
+  error: undefined variable 'x' @ 1:17
+> { a = { inherit (x) y; }; a = { inherit (z) w; }; }
+  error: undefined variable 'x' @ 1:18
+> { a = { inherit (x) y; }; a = { inherit (z) y; }; }
+  error: attribute 'a.y' already defined at 1:21 @ 1:45
+> { inherit a; a = 1; }
+  error: attribute 'a' already defined at 1:11 @ 1:14
+> { a = 1; inherit a; }
+  error: attribute 'a' already defined at 1:3 @ 1:18
+> { inherit a a; }
+  error: attribute 'a' already defined at 1:11 @ 1:13
+> { inherit a; inherit a; }
+  error: attribute 'a' already defined at 1:11 @ 1:22
+> { inherit; }
+  { }
+> { inherit (a); }
+  error: undefined variable 'a' @ 1:12
+> { inherit "a"; }
+  error: undefined variable 'a' @ 1:11
+> { inherit ${a}; }
+  error: dynamic attributes not allowed in inherit @ 1:11
+> { ${a} = 1; ${a} = 2; }
+  error: undefined variable 'a' @ 1:5
+> { ${a}.b = 1; ${a}.c = 2; }
+  error: undefined variable 'a' @ 1:5
+> { a.${b} = 1; a.${b} = 2; }
+  error: undefined variable 'b' @ 1:7
+> { "a${b}" = 1; }
+  error: undefined variable 'b' @ 1:7
+> { "a\"b" = 1; }
+  { "a\"b" = 1; }
+> { "a\${b" = 1; "a\${b" = 2; }
+  error: attribute '"a\${b"' already defined at 1:3 @ 1:16
+> { or = 1; }
+  { or = 1; }
+> { a.or = 1; }
+  { a = { or = 1; }; }
+> a.or
+  error: undefined variable 'a' @ 1:1
+> a.or or b
+  error: undefined variable 'a' @ 1:1
+> a.b or or
+  error: syntax error, unexpected 'or' @ 1:8
+> a.b or c.d or e
+  error: undefined variable 'a' @ 1:1
+> a.b or (c d)
+  error: undefined variable 'a' @ 1:1
+> a ? or
+  error: undefined variable 'a' @ 1:1
+> { inherit or; }
+  error: undefined variable 'or' @ 1:11
+> { inherit (a) or; }
+  error: undefined variable 'a' @ 1:12
+> rec { or = 1; a = or; }
+  error: syntax error, unexpected 'or' @ 1:19
+> a or
+  error: undefined variable 'a' @ 1:1
+> (a or)
+  error: undefined variable 'a' @ 1:2
+> (a or) b
+  error: undefined variable 'a' @ 1:2
+> a or.b
+  error: syntax error, unexpected '.', expecting end of file @ 1:5
+> a or b or
+  warning at 1:6
+  error: undefined variable 'a' @ 1:1
+> [ (a or) ]
+  error: undefined variable 'a' @ 1:4
+> [ a or ]
+  warning at 1:3
+  error: undefined variable 'a' @ 1:3
+> let or = 1; in or
+  error: syntax error, unexpected 'or' @ 1:16
+> let or = 1; in 1
+  (let or = 1; in 1)
+> let in 1
+  (let in 1)
+> let a = 1; a = 2; in a
+  error: attribute 'a' already defined at 1:5 @ 1:12
+> let ${a} = 1; in a
+  error: dynamic attributes not allowed in let @ 1:1
+> let a.b = 1; in a
+  (let a = { b = 1; }; in a)
+> let inherit a; in a
+  error: undefined variable 'a' @ 1:13
+> let { a = 1; }
+  (rec { a = 1; }).body
+> let { a = 1; }.a
+  ((rec { a = 1; }).body).a
+> let { }
+  (rec { }).body
+> with a; b
+  error: undefined variable 'a' @ 1:6
+> with a; b c
+  error: undefined variable 'a' @ 1:6
+> assert a; b
+  error: undefined variable 'a' @ 1:8
+> assert a; b == c
+  error: undefined variable 'a' @ 1:8
+> if a then b else c
+  error: undefined variable 'a' @ 1:4
+> if a then b
+  error: syntax error, unexpected end of file, expecting 'else' @ 1:12
+> if a then b else c d
+  error: undefined variable 'a' @ 1:4
+> 1 + if a then b else c
+  error: syntax error, unexpected 'if' @ 1:5
+> 1 + a: b
+  error: syntax error, unexpected ':', expecting end of file @ 1:6
+> a b: c
+  error: syntax error, unexpected ':', expecting end of file @ 1:4
+> [ a b ]
+  error: undefined variable 'a' @ 1:3
+> [ a.b c ]
+  error: undefined variable 'a' @ 1:3
+> [ -1 ]
+  error: syntax error, unexpected '-' @ 1:3
+> [ (-1) ]
+  [ ((__sub 0 1)) ]
+> [ a ? b ]
+  error: syntax error, unexpected '?' @ 1:5
+> [ 1 2.5 "a" ''b'' ./c <d> e:f {} [] rec {} ]
+  [ (1) (2.5) ("a") ("b") (/x/y/c) ((__findFile __nixPath "d")) ("e:f") ({ }) ([ ]) (rec { }) ]
+> [
+  error: syntax error, unexpected end of file @ 1:2
+> ]
+  error: syntax error, unexpected ']' @ 1:1
+> {
+  error: syntax error, unexpected end of file, expecting 'inherit' @ 1:2
+> }
+  error: syntax error, unexpected '}' @ 1:1
+> (
+  error: syntax error, unexpected end of file @ 1:2
+> )
+  error: syntax error, unexpected ')' @ 1:1
+> ()
+  error: syntax error, unexpected ')' @ 1:2
+> { a }
+  error: syntax error, unexpected end of file, expecting ':' or '@' @ 1:6
+> { a = }
+  error: syntax error, unexpected '}' @ 1:7
+> { a = 1 }
+  error: syntax error, unexpected '}', expecting ';' @ 1:9
+> { a 1; }
+  error: syntax error, unexpected integer, expecting '.' or '=' @ 1:5
+> { 1 = 2; }
+  error: syntax error, unexpected integer, expecting 'inherit' @ 1:3
+> { = 1; }
+  error: syntax error, unexpected '=', expecting 'inherit' @ 1:3
+> a.
+  error: syntax error, unexpected end of file, expecting identifier or 'or' or '${' or '"' @ 1:3
+> a.1b
+  error: undefined variable 'a' @ 1:1
+> a."b"
+  error: undefined variable 'a' @ 1:1
+> a.${b}
+  error: undefined variable 'a' @ 1:1
+> a.''b''
+  error: syntax error, unexpected start of an indented string, expecting identifier or 'or' or '${' or '"' @ 1:3
+> a =
+  error: syntax error, unexpected '=', expecting end of file @ 1:3
+> a = 1
+  error: syntax error, unexpected '=', expecting end of file @ 1:3
+> a ;
+  error: syntax error, unexpected ';', expecting end of file @ 1:3
+> a,b
+  error: syntax error, unexpected ',', expecting end of file @ 1:2
+> 1 2
+  (1 2)
+> 1 +
+  error: syntax error, unexpected end of file @ 1:4
+> + 1
+  error: syntax error, unexpected '+' @ 1:1
+> @
+  error: syntax error, unexpected '@' @ 1:1
+> #
+  error: syntax error, unexpected end of file @ 1:2
+> # a
+  error: syntax error, unexpected end of file @ 1:4
+> ^
+  error: syntax error, unexpected invalid token @ 1:1
+> `
+  error: syntax error, unexpected invalid token @ 1:1
+> \
+  error: syntax error, unexpected invalid token @ 1:1
+> %
+  error: syntax error, unexpected invalid token @ 1:1
+> a & b
+  error: syntax error, unexpected invalid token, expecting end of file @ 1:3
+> a | b
+  error: syntax error, unexpected invalid token, expecting end of file @ 1:3
+> a && && b
+  error: syntax error, unexpected '&&' @ 1:6
+> $
+  error: syntax error, unexpected invalid token @ 1:1
+> $a
+  error: syntax error, unexpected invalid token @ 1:1
+> ${a}
+  error: syntax error, unexpected '${' @ 1:1
+> "a" "b"
+  ("a" "b")
+> "a${
+  error: syntax error, unexpected end of file @ 1:5
+> "a${b
+  error: syntax error, unexpected end of file, expecting '}' @ 1:6
+> "a${b}
+  error: syntax error, unexpected end of file, expecting '"' @ 1:7
+> "a${b}c"
+  error: undefined variable 'b' @ 1:5
+> "${a}"
+  error: undefined variable 'a' @ 1:4
+> "${a}${b}"
+  error: undefined variable 'a' @ 1:4
+> "$a"
+  "$a"
+> "$$a"
+  "$$a"
+> "$${a}"
+  "$\${a}"
+> "\${a}"
+  "\${a}"
+> "\\${a}"
+  error: undefined variable 'a' @ 1:6
+> "a\nb\tc\rd\qe"
+  "a\nb\tc\rdqe"
+> "$"
+  "$"
+> "$$"
+  "$$"
+> "a$"
+  "a$"
+> "\"
+  error: syntax error, unexpected end of file, expecting '"' @ 1:4
+> "\
+  error: syntax error, unexpected end of file, expecting '"' @ 1:3
+> ""
+  ""
+> ''''
+  ""
+> '' ''
+  ""
+> ''  a''
+  "a"
+> ''a${b}c''
+  error: undefined variable 'b' @ 1:6
+> ''${a}''
+  error: undefined variable 'a' @ 1:5
+> ''''${a}''
+  ("$" + "{a}")
+> ''$${a}''
+  "$\${a}"
+> ''$''
+  "$"
+> '''''
+  error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string @ 1:6
+> ''''''
+  error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string @ 1:7
+> ''' a''
+  "' a"
+> ''''\n''
+  "\n"
+> ''''\a''
+  "a"
+> ''\n''
+  "\\n"
+> ''a'b''
+  "a'b"
+> ''a''b
+  error: undefined variable 'b' @ 1:6
+> a ''b''
+  error: undefined variable 'a' @ 1:1
+> 1 # x
+  1
+> /**/ 1
+  1
+> /***/ 1
+  1
+> /* a /* b */ 1
+  1
+> /** a */ 1
+  1
+> /*/ 1
+  error: syntax error, unexpected '/' @ 1:1
+> 1 /* x
+  error: syntax error, unexpected '*' @ 1:4
+> 1 */ 2
+  error: syntax error, unexpected '/' @ 1:4
+> __curPos
+  __curPos
+> __curPos.line
+  (__curPos).line
+> { __curPos = 1; }
+  { __curPos = 1; }
+> rec { a = b; b = a; }
+  rec { a = b; b = a; }
+> rec { inherit a; }
+  error: undefined variable 'a' @ 1:15
+> rec { inherit (b) a; b = a; }
+  rec { inherit (b) a; b = a; }
+> undefined
+  error: undefined variable 'undefined' @ 1:1
+> x: y
+  error: undefined variable 'y' @ 1:4
+> let a = b; in 1
+  error: undefined variable 'b' @ 1:9
+> let a = b; b = 1; in 1
+  (let a = b; b = 1; in 1)
+> with {}; b
+  (with { }; b)
+> with b; c
+  error: undefined variable 'b' @ 1:6
+> x: { y ? x, z ? y }: z
+  (x: ({ y ? x, z ? y }: z))
+> { y ? z, z ? w }: y
+  error: undefined variable 'w' @ 1:14
+> { a = x; b = y; c = x; }
+  error: undefined variable 'x' @ 1:7
+> { b = y; a = x; }
+  error: undefined variable 'y' @ 1:7
+> a |> b
+  error: experimental Nix feature 'pipe-operators' is disabled; add '--extra-experimental-features pipe-operators' to enable it @ 1:3
+> a <| b
+  error: experimental Nix feature 'pipe-operators' is disabled; add '--extra-experimental-features pipe-operators' to enable it @ 1:3
+> ''a''\${b}''
+  ("a" + "$" + "{b}")
+> ''a''\''
+  error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string @ 1:9
+> ''''\${b}''
+  ("$" + "{b}")
+> ''a''$b''
+  ("a" + "$" + "b")
+> ''a''''${b}''
+  error: undefined variable 'b' @ 1:10
+> "a\"b"
+  "a\"b"
+> "${"a"}"
+  ("a")
+> "${"a"}b"
+  ("a" + "b")
+> { ${"a" + "b"} = 1; }
+  { "${("a" + "b")}" = 1; }
+> { ${''a''} = 1; ${''a''} = 2; }
+  error: attribute 'a' already defined at 1:3 @ 1:17
+> { ${"a"}.b = 1; a.c = 2; }
+  { a = { b = 1; c = 2; }; }
+> { "${"a"}" = 1; }
+  { "${("a")}" = 1; }
+> { ${"${"a"}"} = 1; }
+  { "${("a")}" = 1; }
+> { ${("a")} = 1; a = 2; }
+  error: attribute 'a' already defined at 1:3 @ 1:17
+> { ${x:y} = 1; }
+  { "x:y" = 1; }
+> { a.b.c = 1; a.b = { d = 2; }; a = { e = 3; }; }
+  { a = { b = { c = 1; d = 2; }; e = 3; }; }
+> { a.b.c = 1; a.b.c.d = 2; }
+  error: attribute 'a.b.c' already defined at 1:3 @ 1:14
+> { a = { b = 1; }; a = { inherit (x) y; b.c = 2; }; }
+  error: attribute 'a.b' already defined at 1:9 @ 1:40
+> { a = rec { b = c; }; a.c = 1; }
+  { a = rec { b = c; c = 1; }; }
+> { a.c = 1; a = rec { b = c; }; }
+  error: undefined variable 'c' @ 1:26
+> let a.b = 1; a.c = 2; in a.b
+  (let a = { b = 1; c = 2; }; in (a).b)
+> let a = { b = 1; }; a.c = 2; in a.b
+  (let a = { b = 1; c = 2; }; in (a).b)
+> rec { a.b = c; c = a.b; }
+  rec { a = { b = c; }; c = (a).b; }
+> rec { inherit (a) b; a = c; inherit c; }
+  error: undefined variable 'c' @ 1:37
+> let { a = 1; body = a; }
+  (rec { a = 1; body = a; }).body
+> let { a = 1; body = a; } b
+  error: undefined variable 'b' @ 1:26
+> let { inherit x; body = x; }
+  error: undefined variable 'x' @ 1:15
+> { __overrides = { }; }
+  { __overrides = { }; }
+> a.b.c or d.e or f
+  error: undefined variable 'a' @ 1:1
+> a.b.c or (d e) f
+  error: undefined variable 'a' @ 1:1
+> [ a.b or c d ]
+  error: undefined variable 'a' @ 1:3
+> [ a.b or c.d or e f ]
+  error: undefined variable 'a' @ 1:3
+> f a or b
+  warning at 1:3
+  error: undefined variable 'f' @ 1:1
+> f (a or) b
+  error: undefined variable 'f' @ 1:1
+> a.b or -c
+  error: syntax error, unexpected '-' @ 1:8
+> a.or.b
+  error: undefined variable 'a' @ 1:1
+> a.or or or
+  error: syntax error, unexpected 'or' @ 1:9
+> { a, b ? a, ... }@c: { inherit a b c; }
+  ({ a, b ? a, ... } @ c: { inherit a b c; })
+> { a, b ? a, ... }@c: { d, ... }: a
+  ({ a, b ? a, ... } @ c: ({ d, ... }: a))
+> {a}: a.b.c or d
+  error: undefined variable 'd' @ 1:15
+> {a?1}:a
+  ({ a ? 1 }: a)
+> {a,...}:a
+  ({ a, ... }: a)
+> a@{b,...}:b
+  ({ b, ... } @ a: b)
+> a: a.b
+  (a: (a).b)
+> a:a
+  "a:a"
+> a: a:b
+  (a: "a:b")
+> a.b c.d e.f
+  error: undefined variable 'a' @ 1:1
+> -a.b
+  error: undefined variable 'a' @ 1:2
+> !a.b ? c
+  error: undefined variable 'a' @ 1:2
+> !a ? b.c || d
+  error: undefined variable 'a' @ 1:2
+> -a - -b
+  error: undefined variable 'a' @ 1:2
+> a - -b
+  error: undefined variable 'a' @ 1:1
+> a -b
+  error: undefined variable 'a' @ 1:1
+> a-1
+  error: undefined variable 'a-1' @ 1:1
+> a -1
+  error: undefined variable 'a' @ 1:1
+> 1-1
+  (__sub 1 1)
+> 1 -1
+  (__sub 1 1)
+> 1- 1
+  (__sub 1 1)
+> a/1
+  /x/y/a/1
+> 1/2
+  /x/y/1/2
+> 1 /2
+  (1 /2)
+> 1 / 2
+  (__div 1 2)
+> 1/ 2
+  (__div 1 2)
+> a//b//c
+  error: undefined variable 'a' @ 1:1
+> a // b // c ? d
+  error: undefined variable 'a' @ 1:1
+> a ++ b + c ++ d
+  error: undefined variable 'a' @ 1:1
+> a + b ++ c
+  error: undefined variable 'a' @ 1:1
+> a * b / c * d
+  error: undefined variable 'a' @ 1:1
+> a / b * c
+  error: undefined variable 'a' @ 1:1
+> (a + b) * (c - d)
+  error: undefined variable 'a' @ 1:2
+> a < b && c > d
+  error: undefined variable 'a' @ 1:1
+> a < b == c < d
+  error: undefined variable 'a' @ 1:1
+> a == b && c != d
+  error: undefined variable 'a' @ 1:1
+> a -> b -> c || d && e
+  error: undefined variable 'a' @ 1:1
+> (a -> b) -> c
+  error: undefined variable 'a' @ 1:2
+> assert a; with b; c
+  error: undefined variable 'a' @ 1:8
+> if a then b else if c then d else e
+  error: undefined variable 'a' @ 1:4
+> (if a then b else c) d
+  error: undefined variable 'a' @ 1:5
+> (a: b) c
+  error: undefined variable 'b' @ 1:5
+> ((a: b)) (c)
+  error: undefined variable 'b' @ 1:6
+> (with a; b) c
+  error: undefined variable 'a' @ 1:7
+> (assert a; b) c
+  error: undefined variable 'a' @ 1:9
+> (let a = 1; in a) b
+  error: undefined variable 'b' @ 1:19
+> { a = b: c; }
+  error: undefined variable 'c' @ 1:10
+> { a = b: c; d = e; }
+  error: undefined variable 'c' @ 1:10
+> [ (a: b) ]
+  error: undefined variable 'b' @ 1:7
+> <a> <b/c> <d.e/f-g+h>
+  (__findFile __nixPath "a" (__findFile __nixPath "b/c") (__findFile __nixPath "d.e/f-g+h"))
+> <a/b/>
+  error: syntax error, unexpected '<' @ 1:1
+> ./a.b_c-d+e
+  /x/y/a.b_c-d+e
+> ./a/./b/../c
+  /x/y/a/c
+> /a/../..
+  /
+> /.
+  /
+> /a/./b
+  /a/b
+> a/b${c}d/e
+  error: undefined variable 'c' @ 1:6
+> ./a${b}
+  error: undefined variable 'b' @ 1:6
+> ./${a}
+  error: undefined variable 'a' @ 1:5
+> ./${a}${b}
+  error: undefined variable 'a' @ 1:5
+> ./a/${b}/${c}/
+  error: path has a trailing slash @ 1:14
+> /${a}
+  error: undefined variable 'a' @ 1:4
+> /a${b}/
+  error: path has a trailing slash @ 1:7
+> /a${b} c
+  error: undefined variable 'b' @ 1:5
+> ./a"b"
+  (/x/y/a "b")
+> ./a''b''
+  (/x/y/a "b")
+> "${./a}b"
+  (/x/y/a + "b")
+> "a${"b${"c"}d"}e"
+  ("a" + ("b" + "c" + "d") + "e")
+> "a${{ b = "}"; }.b}c"
+  ("a" + ({ b = "}"; }).b + "c")
+> ''a${''b''}c''
+  ("a" + "b" + "c")
+> ''
+  error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string @ 1:3
+> http://a.b/c?d=e&f=g#h
+  "http://a.b/c?d=e&f=g"
+> a:b/c
+  "a:b/c"
+> a:/b
+  "a:/b"
+> a:${b}
+  error: syntax error, unexpected '}', expecting '.' or '=' @ 1:6
+> git+ssh://a@b:1/c
+  "git+ssh://a@b:1/c"
+> x:%41
+  "x:%41"
+> x:;
+  error: syntax error, unexpected ';' @ 1:3
+> x:"
+  error: syntax error, unexpected end of file, expecting '"' @ 1:4
+> 0
+  0
+> 00
+  0
+> 007
+  7
+> 0.0
+  0
+> 0.0e0
+  0
+> 0.
+  error: syntax error, unexpected end of file, expecting identifier or 'or' or '${' or '"' @ 1:3
+> .0
+  0
+> .5
+  0.5
+> 0.5.5
+  (0.5 0.5)
+> 1.0E5
+  100000
+> 1.0e+5
+  100000
+> 1.0e-5
+  1e-05
+> 1e5
+  error: undefined variable 'e5' @ 1:2
+> 1.7976931348623157e308
+  1.79769e+308
+> 1.7976931348623159e308
+  error: invalid float '1.7976931348623159e308' @ 1:1
+> 2.2250738585072014e-308
+  2.22507e-308
+> 2.2250738585072011e-308
+  error: invalid float '2.2250738585072011e-308' @ 1:1
+> 123456.789
+  123457
+> 1234567.89
+  1.23457e+06
+> 0.00001
+  1e-05
+> 0.0001
+  0.0001
+> 123456789012345678.0
+  1.23457e+17
+> 1.a
+  error: undefined variable 'a' @ 1:3
+> 1.5.a
+  (1.5).a
+> 1a.b
+  error: undefined variable 'a' @ 1:2
+> 1.5a
+  error: undefined variable 'a' @ 1:4
+> a1b2
+  error: undefined variable 'a1b2' @ 1:1
+> a-b-c
+  error: undefined variable 'a-b-c' @ 1:1
+> a'b'c
+  error: undefined variable 'a'b'c' @ 1:1
+> a' b'
+  error: undefined variable 'a'' @ 1:1
+> _
+  error: undefined variable '_' @ 1:1
+> __a
+  error: undefined variable '__a' @ 1:1
+> -
+  error: syntax error, unexpected end of file @ 1:2
+> ab-
+  error: undefined variable 'ab-' @ 1:1
+> a.b-c
+  error: undefined variable 'a' @ 1:1
+> a."1"
+  error: undefined variable 'a' @ 1:1
+> true
+  true
+> false
+  false
+> null
+  null
+> builtins.true
+  (builtins).true
+> import ./a
+  (import /x/y/a)
+> throw "a"
+  (throw "a")
+> map (a: a) []
+  (map (a: a) [ ])
+> { true = 1; }
+  { true = 1; }
+> let true = 1; in true
+  (let true = 1; in true)
+> true: true
+  (true: true)
+> { x = 1; y = x; }
+  error: undefined variable 'x' @ 1:14
+> rec { x = 1; y = x; }
+  rec { x = 1; y = x; }
+> rec { x = 1; y = { inherit x; }; }
+  rec { x = 1; y = { inherit x; }; }
+> rec { x = 1; y = rec { inherit x; }; }
+  rec { x = 1; y = rec { inherit x; }; }
+> rec { x = 1; y = rec { inherit x; x = 2; }; }
+  error: attribute 'x' already defined at 1:32 @ 1:35
+> with { }; { inherit a; }
+  (with { }; { inherit a; })
+> let a = 1; in { inherit a b; }
+  error: undefined variable 'b' @ 1:27
+> { ${a} = 1; b = c; }
+  error: undefined variable 'c' @ 1:17
+> { b = c; ${a} = 1; }
+  error: undefined variable 'c' @ 1:7
+> { inherit (b) x; a = c; }
+  error: undefined variable 'b' @ 1:12
+> x: { a ? x, b ? c }: a
+  error: undefined variable 'c' @ 1:17
+> x: with x; y: y z
+  (x: (with x; (y: (y z))))
+> (with { }; a) b
+  error: undefined variable 'b' @ 1:15
+> /* a */ 1 /* b */
+  1
+> 1 /* a *
+  error: syntax error, unexpected '*' @ 1:4
+> /* **/ 1
+  1
+> /***
+  error: syntax error, unexpected '/' @ 1:1
+> 1# a
+  1
+> { # a
+  error: syntax error, unexpected end of file, expecting 'inherit' @ 1:6
+> { /* a */ a /* b */ = /* c */ 1 /* d */ ; }
+  { a = 1; }
+> { a . b = 1; }
+  { a = { b = 1; }; }
+> a . b
+  error: undefined variable 'a' @ 1:1
+> a ./b
+  error: undefined variable 'a' @ 1:1
+> a ./b/c
+  error: undefined variable 'a' @ 1:1
+> a . ./b
+  error: syntax error, unexpected path, expecting identifier or 'or' or '${' or '"' @ 1:5
+> a.b.
+  error: syntax error, unexpected end of file, expecting identifier or 'or' or '${' or '"' @ 1:5
+> a..b
+  error: syntax error, unexpected '.', expecting identifier or 'or' or '${' or '"' @ 1:3
+> a...b
+  error: syntax error, unexpected '...', expecting end of file @ 1:2
+> { a = 1;; }
+  error: syntax error, unexpected ';', expecting 'inherit' @ 1:9
+> { ; }
+  error: syntax error, unexpected ';', expecting 'inherit' @ 1:3
+> { a; }
+  error: syntax error, unexpected ';', expecting '.' or '=' @ 1:4
+> { a.b; }
+  error: syntax error, unexpected ';', expecting '.' or '=' @ 1:6
+> { a = 1; b }
+  error: syntax error, unexpected '}', expecting '.' or '=' @ 1:12
+> { a = 1, b = 2; }
+  error: syntax error, unexpected ',', expecting ';' @ 1:8
+> { a, b }
+  error: syntax error, unexpected end of file, expecting ':' or '@' @ 1:9
+> { a, b } : c
+  error: undefined variable 'c' @ 1:12
+> { a b }: c
+  error: syntax error, unexpected identifier, expecting '.' or '=' @ 1:5
+> { a: b }
+  error: syntax error, unexpected ':', expecting '.' or '=' @ 1:4
+> { a ? }: b
+  error: syntax error, unexpected '}' @ 1:7
+> { a.b }: c
+  error: syntax error, unexpected '}', expecting '.' or '=' @ 1:7
+> { "a" }: b
+  error: syntax error, unexpected '}', expecting '.' or '=' @ 1:7
+> { ${a} }: b
+  error: syntax error, unexpected '}', expecting '.' or '=' @ 1:8
+> { a } @ b @ c: d
+  error: syntax error, unexpected '@', expecting ':' @ 1:11
+> { a } @ { b }: c
+  error: syntax error, unexpected '{', expecting identifier @ 1:9
+> a @ b: c
+  error: syntax error, unexpected identifier, expecting '{' @ 1:5
+> (a: ) b
+  error: syntax error, unexpected ')' @ 1:5
+> (a: b
+  error: syntax error, unexpected end of file, expecting ')' @ 1:6
+> [ a: b ]
+  error: syntax error, unexpected ':' @ 1:4
+> [ a, b ]
+  error: syntax error, unexpected ',' @ 1:4
+> [ a; b ]
+  error: syntax error, unexpected ';' @ 1:4
+> [ if a then b else c ]
+  error: syntax error, unexpected 'if' @ 1:3
+> [ let a = 1; in a ]
+  error: syntax error, unexpected identifier, expecting '{' @ 1:7
+> [ let { body = 1; } ]
+  [ ((rec { body = 1; }).body) ]
+> [ - a ]
+  error: syntax error, unexpected '-' @ 1:3
+> [ !a ]
+  error: syntax error, unexpected '!' @ 1:3
+> [ a + b ]
+  error: syntax error, unexpected '+' @ 1:5
+> let a = 1; b
+  error: syntax error, unexpected end of file, expecting '.' or '=' @ 1:13
+> let a = 1 in b
+  error: syntax error, unexpected 'in', expecting ';' @ 1:11
+> let a in b
+  error: syntax error, unexpected 'in', expecting '.' or '=' @ 1:7
+> let 1 in b
+  error: syntax error, unexpected integer, expecting 'in' or 'inherit' @ 1:5
+> in
+  error: syntax error, unexpected 'in' @ 1:1
+> then
+  error: syntax error, unexpected 'then' @ 1:1
+> else
+  error: syntax error, unexpected 'else' @ 1:1
+> with a b
+  error: syntax error, unexpected end of file, expecting ';' @ 1:9
+> with a;
+  error: syntax error, unexpected end of file @ 1:8
+> assert a b
+  error: syntax error, unexpected end of file, expecting ';' @ 1:11
+> assert a;
+  error: syntax error, unexpected end of file @ 1:10
+> if a b
+  error: syntax error, unexpected end of file, expecting 'then' @ 1:7
+> if a then b else
+  error: syntax error, unexpected end of file @ 1:17
+> inherit a;
+  error: syntax error, unexpected 'inherit' @ 1:1
+> rec a
+  error: syntax error, unexpected identifier, expecting '{' @ 1:5
+> rec { a = 1; }.a
+  (rec { a = 1; }).a
+> rec
+  error: syntax error, unexpected end of file, expecting '{' @ 1:4
+> a rec { }
+  error: undefined variable 'a' @ 1:1
+> a let { }
+  error: undefined variable 'a' @ 1:1
+> a if b then c else d
+  error: syntax error, unexpected 'if', expecting end of file @ 1:3
+> a assert b; c
+  error: syntax error, unexpected 'assert', expecting end of file @ 1:3
+> a with b; c
+  error: syntax error, unexpected 'with', expecting end of file @ 1:3
+> a: b, c
+  error: syntax error, unexpected ',', expecting end of file @ 1:5
+> a ? 1
+  error: syntax error, unexpected integer, expecting identifier or 'or' or '${' or '"' @ 1:5
+> a ? "b"
+  error: undefined variable 'a' @ 1:1
+> a ? ${b}
+  error: undefined variable 'a' @ 1:1
+> a ? b or c
+  error: syntax error, unexpected 'or', expecting end of file @ 1:7
+> a ? (b)
+  error: syntax error, unexpected '(', expecting identifier or 'or' or '${' or '"' @ 1:5
+> a ? b.
+  error: syntax error, unexpected end of file, expecting identifier or 'or' or '${' or '"' @ 1:7
+> !
+  error: syntax error, unexpected end of file @ 1:2
+> !!
+  error: syntax error, unexpected end of file @ 1:3
+> ! a b
+  error: undefined variable 'a' @ 1:3
+> a &&
+  error: syntax error, unexpected end of file @ 1:5
+> a || | b
+  error: syntax error, unexpected invalid token @ 1:6
+> a = b
+  error: syntax error, unexpected '=', expecting end of file @ 1:3
+> a == == b
+  error: syntax error, unexpected '==' @ 1:6
+> a <
+  error: syntax error, unexpected end of file @ 1:4
+> <
+  error: syntax error, unexpected '<' @ 1:1
+> < a
+  error: syntax error, unexpected '<' @ 1:1
+> > a
+  error: syntax error, unexpected '>' @ 1:1
+> a > > b
+  error: syntax error, unexpected '>' @ 1:5
+> a => b
+  error: syntax error, unexpected '=', expecting end of file @ 1:3
+> a - > b
+  error: syntax error, unexpected '>' @ 1:5
+> a ->
+  error: syntax error, unexpected end of file @ 1:5
+> "a" + "b"
+  ("a" + "b")
+> "a"."b"
+  ("a").b
+> "a".b
+  ("a").b
+> ''a''.b
+  ("a").b
+> 1.a.b
+  error: undefined variable 'a' @ 1:3
+> [ ].a
+  ([ ]).a
+> [ ] a
+  error: undefined variable 'a' @ 1:5
+> { } a
+  error: undefined variable 'a' @ 1:5
+> { } { }
+  ({ } { })
+> { }: { }
+  ({  }: { })
+> { }.a or b
+  error: undefined variable 'b' @ 1:10
+> ({ }).a
+  ({ }).a
+> ( { a }: a ) { a = 1; }
+  (({ a }: a) { a = 1; })
+> "\n\r\t\\\"\$\a"
+  "\n\r\t\\\"$a"
+> ''\n\r\t''
+  "\\n\\r\\t"
+> '' ''\n ''
+  "\n"
+> ''  ${a}  ''
+  error: undefined variable 'a' @ 1:7
+> '''
+  error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string @ 1:4
+> ''a''$
+  error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string @ 1:7
+> ''$
+  error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string @ 1:4
+> ''${
+  error: syntax error, unexpected end of file @ 1:5
+> ''${a
+  error: syntax error, unexpected end of file, expecting '}' @ 1:6
+> "$
+  error: syntax error, unexpected end of file, expecting '"' @ 1:3
+> "\${
+  error: syntax error, unexpected end of file, expecting '"' @ 1:5
+> "${"
+  error: syntax error, unexpected end of file, expecting '"' @ 1:5
+> "${a"
+  error: syntax error, unexpected end of file, expecting '"' @ 1:6
+> "${a} ${b"
+  error: syntax error, unexpected end of file, expecting '"' @ 1:11
+> "${a b}"
+  error: undefined variable 'a' @ 1:4
+> "${a;}"
+  error: syntax error, unexpected ';', expecting '}' @ 1:5
+> "${}"
+  error: syntax error, unexpected '}' @ 1:4
+> ''${}''
+  error: syntax error, unexpected '}' @ 1:5
+> "${{ }}"
+  ({ })
+> a.${"b"}
+  error: undefined variable 'a' @ 1:1
+> a.${"b"}.c
+  error: undefined variable 'a' @ 1:1
+> a.${b}.c or d
+  error: undefined variable 'a' @ 1:1
+> a."b${c}"
+  error: undefined variable 'a' @ 1:1
+> { ''a'' = 1; }
+  error: syntax error, unexpected start of an indented string, expecting 'inherit' @ 1:3
+> { a.''b'' = 1; }
+  error: syntax error, unexpected start of an indented string, expecting identifier or 'or' or '${' or '"' @ 1:5
+> with {}; ./a//b/${x}
+  (with { }; (/x/y/a/ + "/b/" + x))
+> with {}; { ${a} = 1; }
+  (with { }; { "${a}" = 1; })
+> with {}; a or b
+  (with { }; (a or b))
+> with {}; [a or b]
+  warning at 1:11
+  (with { }; [ ((a or)) (b) ])
+> with {}; f a or
+  warning at 1:12
+  (with { }; (f (a or)))
+> with {}; { a = f or [1]; }
+  (with { }; { a = (f or [ (1) ]); })
+> with {}; a.b.${"c"}.d or 1
+  (with { }; (a).b.c.d or (1))
+> with {}; -a b
+  (with { }; (__sub 0 (a b)))
+> with {}; (-a) b
+  (with { }; (__sub 0 a b))
+> with {}; (a < b) c
+  (with { }; (__lessThan a b c))
+> with {}; a.b or c d
+  (with { }; ((a).b or (c) d))
+> with {}; { inherit (a) b c; inherit d; inherit (e) f; }
+  (with { }; { inherit d; inherit (a) b c; inherit (e) f; })
+> with {}; a/${b}
+  (with { }; (/x/y/a/ + b))
+> with {}; a//b
+  (with { }; (a // b))
+> with {}; a/ b
+  (with { }; (__div a b))
+> with {}; a /b
+  (with { }; (a /b))
+> with {}; a / b
+  (with { }; (__div a b))
+> with {}; a/b/c/${d}e/f${g}/h
+  (with { }; (/x/y/a/b/c/ + d + "e/f" + g + "/h"))
+> with {}; a<b>c
+  (with { }; (a (__findFile __nixPath "b") c))
+> with {}; a_b:c
+  (with { }; (a_b: c))
+> with {}; 0x1
+  (with { }; (0 x1))
+> with {}; 1e3
+  (with { }; (1 e3))
+> with {}; 1.5e
+  (with { }; (1.5 e))
+> with {}; a.1
+  (with { }; (a 0.1))
+> with {}; a.1.2
+  (with { }; (a 0.1 0.2))
+> with {}; a1.5
+  (with { }; (a1 0.5))
+> with {}; 1a
+  (with { }; (1 a))
+> with {}; a'
+  (with { }; a')
+> with {}; a'b
+  (with { }; a'b)
+> with {}; _a
+  (with { }; _a)
+> with {}; -a
+  (with { }; (__sub 0 a))
+> with {}; a-b
+  (with { }; a-b)
+> with {}; a - b
+  (with { }; (__sub a b))
+> with {}; --a
+  (with { }; (__sub 0 (__sub 0 a)))
+> with {}; - - a
+  (with { }; (__sub 0 (__sub 0 a)))
+> with {}; !a
+  (with { }; (! a))
+> with {}; !!a
+  (with { }; (! (! a)))
+> with {}; !a == b
+  (with { }; ((! a) == b))
+> with {}; -a * b
+  (with { }; (__mul (__sub 0 a) b))
+> with {}; a * -b
+  (with { }; (__mul a (__sub 0 b)))
+> with {}; a ? b ? c
+  (with { }; ((((a) ? b)) ? c))
+> with {}; a ? b.c."d".${e}
+  (with { }; ((a) ? b.c.d."${e}"))
+> with {}; !a ? b
+  (with { }; (! ((a) ? b)))
+> with {}; -a ? b
+  (with { }; (((__sub 0 a)) ? b))
+> with {}; a ++ b ++ c
+  (with { }; (a ++ (b ++ c)))
+> with {}; a // b // c
+  (with { }; (a // (b // c)))
+> with {}; a + b - c
+  (with { }; (__sub (a + b) c))
+> with {}; a - b - c
+  (with { }; (__sub (__sub a b) c))
+> with {}; a -> b -> c
+  (with { }; (a -> (b -> c)))
+> with {}; a || b && c
+  (with { }; (a || (b && c)))
+> with {}; a && b || c
+  (with { }; ((a && b) || c))
+> with {}; a -> b || c
+  (with { }; (a -> (b || c)))
+> with {}; a <= b
+  (with { }; (! (__lessThan b a)))
+> with {}; a >= b
+  (with { }; (! (__lessThan a b)))
+> with {}; (a < b) == c
+  (with { }; ((__lessThan a b) == c))
+> with {}; a < b == c
+  (with { }; ((__lessThan a b) == c))
+> with {}; a (b) c
+  (with { }; (a b c))
+> with {}; (a b) c
+  (with { }; (a b c))
+> with {}; ((a) b) c
+  (with { }; (a b c))
+> with {}; (a - b) c
+  (with { }; (__sub a b c))
+> with {}; (a <= b) c
+  (with { }; ((! (__lessThan b a)) c))
+> with {}; <x> c
+  (with { }; (__findFile __nixPath "x" c))
+> with {}; (-a) (-b)
+  (with { }; (__sub 0 a (__sub 0 b)))
+> with {}; a == !b
+  (with { }; (a == (! b)))
+> with {}; a + !b
+  (with { }; (a + (! b)))
+> with {}; a ++ !b
+  (with { }; (a ++ (! b)))
+> with {}; a: b
+  (with { }; (a: b))
+> with {}; a: b: c
+  (with { }; (a: (b: c)))
+> with {}; a : b
+  (with { }; (a: b))
+> with {}; a@{}: b
+  (with { }; ({  } @ a: b))
+> with {}; {}@a: b
+  (with { }; ({  } @ a: b))
+> with {}; { }: b
+  (with { }; ({  }: b))
+> with {}; {}: b
+  (with { }; ({  }: b))
+> with {}; {} : b
+  (with { }; ({  }: b))
+> with {}; { a }: b
+  (with { }; ({ a }: b))
+> with {}; { a }@b: c
+  (with { }; ({ a } @ b: c))
+> with {}; { a, }: b
+  (with { }; ({ a }: b))
+> with {}; { a, b }: c
+  (with { }; ({ a, b }: c))
+> with {}; { ... }: c
+  (with { }; ({ ... }: c))
+> with {}; { a, ... }: c
+  (with { }; ({ a, ... }: c))
+> with {}; { a ? b }: c
+  (with { }; ({ a ? b }: c))
+> with {}; { a ? b, c ? a }: c
+  (with { }; ({ a ? b, c ? a }: c))
+> with {}; { a = { c = 2; }; a = rec { b = c; }; }
+  (with { }; { a = { b = c; c = 2; }; })
+> with {}; { a = { inherit x; }; a = { inherit y; }; }
+  (with { }; { a = { inherit x y; }; })
+> with {}; { a = { inherit (x) y; }; a = { inherit (z) w; }; }
+  (with { }; { a = { inherit (x) y; inherit (z) w; }; })
+> with {}; { inherit (a); }
+  (with { }; { })
+> with {}; { inherit "a"; }
+  (with { }; { inherit a; })
+> with {}; { ${a} = 1; ${a} = 2; }
+  (with { }; { "${a}" = 1; "${a}" = 2; })
+> with {}; { ${a}.b = 1; ${a}.c = 2; }
+  (with { }; { "${a}" = { b = 1; }; "${a}" = { c = 2; }; })
+> with {}; { a.${b} = 1; a.${b} = 2; }
+  (with { }; { a = { "${b}" = 1; "${b}" = 2; }; })
+> with {}; { "a${b}" = 1; }
+  (with { }; { "${("a" + b)}" = 1; })
+> with {}; a.or
+  (with { }; (a).or)
+> with {}; a.or or b
+  (with { }; (a).or or (b))
+> with {}; a.b or c.d or e
+  (with { }; (a).b or ((c).d or (e)))
+> with {}; a.b or (c d)
+  (with { }; (a).b or ((c d)))
+> with {}; a ? or
+  (with { }; ((a) ? or))
+> with {}; { inherit or; }
+  (with { }; { inherit or; })
+> with {}; { inherit (a) or; }
+  (with { }; { inherit (a) or; })
+> with {}; a or
+  (with { }; (a or))
+> with {}; (a or)
+  (with { }; (a or))
+> with {}; (a or) b
+  (with { }; (a or b))
+> with {}; a or b or
+  warning at 1:15
+  (with { }; (a or (b or)))
+> with {}; [ (a or) ]
+  (with { }; [ ((a or)) ])
+> with {}; [ a or ]
+  warning at 1:12
+  (with { }; [ ((a or)) ])
+> with {}; let inherit a; in a
+  (with { }; (let inherit a; in a))
+> with {}; with a; b
+  (with { }; (with a; b))
+> with {}; with a; b c
+  (with { }; (with a; (b c)))
+> with {}; assert a; b
+  (with { }; assert a; b)
+> with {}; assert a; b == c
+  (with { }; assert a; (b == c))
+> with {}; if a then b else c
+  (with { }; (if a then b else c))
+> with {}; if a then b else c d
+  (with { }; (if a then b else (c d)))
+> with {}; [ a b ]
+  (with { }; [ (a) (b) ])
+> with {}; [ a.b c ]
+  (with { }; [ ((a).b) (c) ])
+> with {}; a.1b
+  (with { }; (a 0.1 b))
+> with {}; a."b"
+  (with { }; (a).b)
+> with {}; a.${b}
+  (with { }; (a)."${b}")
+> with {}; "a${b}c"
+  (with { }; ("a" + b + "c"))
+> with {}; "${a}"
+  (with { }; (a))
+> with {}; "${a}${b}"
+  (with { }; (a + b))
+> with {}; "\\${a}"
+  (with { }; ("\\" + a))
+> with {}; ''a${b}c''
+  (with { }; ("a" + b + "c"))
+> with {}; ''${a}''
+  (with { }; (a))
+> with {}; ''a''b
+  (with { }; ("a" b))
+> with {}; a ''b''
+  (with { }; (a "b"))
+> with {}; rec { inherit a; }
+  (with { }; rec { inherit a; })
+> with {}; undefined
+  (with { }; undefined)
+> with {}; x: y
+  (with { }; (x: y))
+> with {}; let a = b; in 1
+  (with { }; (let a = b; in 1))
+> with {}; with b; c
+  (with { }; (with b; c))
+> with {}; { y ? z, z ? w }: y
+  (with { }; ({ y ? z, z ? w }: y))
+> with {}; { a = x; b = y; c = x; }
+  (with { }; { a = x; b = y; c = x; })
+> with {}; { b = y; a = x; }
+  (with { }; { a = x; b = y; })
+> with {}; ''a''''${b}''
+  (with { }; ("a" + "''" + "'" + b))
+> with {}; { a.c = 1; a = rec { b = c; }; }
+  (with { }; { a = { b = c; c = 1; }; })
+> with {}; rec { inherit (a) b; a = c; inherit c; }
+  (with { }; rec { inherit c; inherit (a) b; a = c; })
+> with {}; let { a = 1; body = a; } b
+  (with { }; ((rec { a = 1; body = a; }).body b))
+> with {}; let { inherit x; body = x; }
+  (with { }; (rec { inherit x; body = x; }).body)
+> with {}; a.b.c or d.e or f
+  (with { }; (a).b.c or ((d).e or (f)))
+> with {}; a.b.c or (d e) f
+  (with { }; ((a).b.c or ((d e)) f))
+> with {}; [ a.b or c d ]
+  (with { }; [ ((a).b or (c)) (d) ])
+> with {}; [ a.b or c.d or e f ]
+  (with { }; [ ((a).b or ((c).d or (e))) (f) ])
+> with {}; f a or b
+  warning at 1:12
+  (with { }; (f (a or) b))
+> with {}; f (a or) b
+  (with { }; (f (a or) b))
+> with {}; a.or.b
+  (with { }; (a).or.b)
+> with {}; {a}: a.b.c or d
+  (with { }; ({ a }: (a).b.c or (d)))
+> with {}; a.b c.d e.f
+  (with { }; ((a).b (c).d (e).f))
+> with {}; -a.b
+  (with { }; (__sub 0 (a).b))
+> with {}; !a.b ? c
+  (with { }; (! (((a).b) ? c)))
+> with {}; !a ? b.c || d
+  (with { }; ((! ((a) ? b.c)) || d))
+> with {}; -a - -b
+  (with { }; (__sub (__sub 0 a) (__sub 0 b)))
+> with {}; a - -b
+  (with { }; (__sub a (__sub 0 b)))
+> with {}; a -b
+  (with { }; (__sub a b))
+> with {}; a-1
+  (with { }; a-1)
+> with {}; a -1
+  (with { }; (__sub a 1))
+> with {}; a//b//c
+  (with { }; (a // (b // c)))
+> with {}; a // b // c ? d
+  (with { }; (a // (b // ((c) ? d))))
+> with {}; a ++ b + c ++ d
+  (with { }; ((a ++ b) + (c ++ d)))
+> with {}; a + b ++ c
+  (with { }; (a + (b ++ c)))
+> with {}; a * b / c * d
+  (with { }; (__mul (__div (__mul a b) c) d))
+> with {}; a / b * c
+  (with { }; (__mul (__div a b) c))
+> with {}; (a + b) * (c - d)
+  (with { }; (__mul (a + b) (__sub c d)))
+> with {}; a < b && c > d
+  (with { }; ((__lessThan a b) && (__lessThan d c)))
+> with {}; a < b == c < d
+  (with { }; ((__lessThan a b) == (__lessThan c d)))
+> with {}; a == b && c != d
+  (with { }; ((a == b) && (c != d)))
+> with {}; a -> b -> c || d && e
+  (with { }; (a -> (b -> (c || (d && e)))))
+> with {}; (a -> b) -> c
+  (with { }; ((a -> b) -> c))
+> with {}; assert a; with b; c
+  (with { }; assert a; (with b; c))
+> with {}; if a then b else if c then d else e
+  (with { }; (if a then b else (if c then d else e)))
+> with {}; (if a then b else c) d
+  (with { }; ((if a then b else c) d))
+> with {}; (a: b) c
+  (with { }; ((a: b) c))
+> with {}; ((a: b)) (c)
+  (with { }; ((a: b) c))
+> with {}; (with a; b) c
+  (with { }; ((with a; b) c))
+> with {}; (assert a; b) c
+  (with { }; (assert a; b c))
+> with {}; (let a = 1; in a) b
+  (with { }; ((let a = 1; in a) b))
+> with {}; { a = b: c; }
+  (with { }; { a = (b: c); })
+> with {}; { a = b: c; d = e; }
+  (with { }; { a = (b: c); d = e; })
+> with {}; [ (a: b) ]
+  (with { }; [ ((a: b)) ])
+> with {}; a/b${c}d/e
+  (with { }; (/x/y/a/b + c + "d/e"))
+> with {}; ./a${b}
+  (with { }; (/x/y/a + b))
+> with {}; ./${a}
+  (with { }; (/x/y/ + a))
+> with {}; ./${a}${b}
+  (with { }; (/x/y/ + a + b))
+> with {}; /${a}
+  (with { }; (/ + a))
+> with {}; /a${b} c
+  (with { }; ((/a + b) c))
+> with {}; 1e5
+  (with { }; (1 e5))
+> with {}; 1.a
+  (with { }; (1 a))
+> with {}; 1a.b
+  (with { }; (1 (a).b))
+> with {}; 1.5a
+  (with { }; (1.5 a))
+> with {}; a1b2
+  (with { }; a1b2)
+> with {}; a-b-c
+  (with { }; a-b-c)
+> with {}; a'b'c
+  (with { }; a'b'c)
+> with {}; a' b'
+  (with { }; (a' b'))
+> with {}; _
+  (with { }; _)
+> with {}; __a
+  (with { }; __a)
+> with {}; ab-
+  (with { }; ab-)
+> with {}; a.b-c
+  (with { }; (a).b-c)
+> with {}; a."1"
+  (with { }; (a)."1")
+> with {}; { x = 1; y = x; }
+  (with { }; { x = 1; y = x; })
+> with {}; let a = 1; in { inherit a b; }
+  (with { }; (let a = 1; in { inherit a b; }))
+> with {}; { ${a} = 1; b = c; }
+  (with { }; { b = c; "${a}" = 1; })
+> with {}; { b = c; ${a} = 1; }
+  (with { }; { b = c; "${a}" = 1; })
+> with {}; { inherit (b) x; a = c; }
+  (with { }; { inherit (b) x; a = c; })
+> with {}; x: { a ? x, b ? c }: a
+  (with { }; (x: ({ a ? x, b ? c }: a)))
+> with {}; (with { }; a) b
+  (with { }; ((with { }; a) b))
+> with {}; a . b
+  (with { }; (a).b)
+> with {}; a ./b
+  (with { }; (a /x/y/b))
+> with {}; a ./b/c
+  (with { }; (a /x/y/b/c))
+> with {}; { a, b } : c
+  (with { }; ({ a, b }: c))
+> with {}; a rec { }
+  (with { }; (a rec { }))
+> with {}; a let { }
+  (with { }; (a (rec { }).body))
+> with {}; a ? "b"
+  (with { }; ((a) ? b))
+> with {}; a ? ${b}
+  (with { }; ((a) ? "${b}"))
+> with {}; ! a b
+  (with { }; (! (a b)))
+> with {}; 1.a.b
+  (with { }; (1 (a).b))
+> with {}; [ ] a
+  (with { }; ([ ] a))
+> with {}; { } a
+  (with { }; ({ } a))
+> with {}; { }.a or b
+  (with { }; ({ }).a or (b))
+> with {}; ''  ${a}  ''
+  (with { }; (a + "  "))
+> with {}; "${a b}"
+  (with { }; ((a b)))
+> with {}; a.${"b"}
+  (with { }; (a).b)
+> with {}; a.${"b"}.c
+  (with { }; (a).b.c)
+> with {}; a.${b}.c or d
+  (with { }; (a)."${b}".c or (d))
+> with {}; a."b${c}"
+  (with { }; (a)."${("b" + c)}")

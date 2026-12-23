@@ -4,8 +4,9 @@
 //! So this parser does not find all errors of a text. That is the work of `check.rs`.
 
 use crate::error::Msg;
-use crate::lex::{Lexer, Tok, Token, next_of};
+use crate::lex::{Lexer, Tok, Token, parse_float, parse_integer};
 use crate::skip::{plain_end, skip_group, skip_value};
+use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, unescape};
 use crate::sym::{self, Syms};
 use crate::table::{NumberMap, pair};
 use crate::word::{NONE, Sym};
@@ -27,9 +28,9 @@ pub enum NodeKind {
     Int,
     /// Index in `floats`.
     Float,
-    /// A symbol. The text has at most `SHORT_TEXT` bytes.
+    /// A symbol. The text has at most `SHORT_TEXT` bytes. `b` can be `JOINED`.
     Text,
-    /// Index in the texts.
+    /// Index in the texts. `b` can be `JOINED`.
     LongText,
     /// Index in the texts: a full path without a slash at its end.
     Path,
@@ -91,6 +92,9 @@ pub struct Node {
     pub a: u32,
     pub b: u32,
 }
+
+/// Nix sees more than one string here, such as in `''a''$b''`. So this is no name of an attribute that Nix knows early.
+pub const JOINED: u32 = 1;
 
 /// In a path or in `Binding::name`: not a symbol but the node of a dynamic name.
 pub const DYNAMIC: u32 = 1 << 31;
@@ -157,6 +161,17 @@ pub const SHORT_TEXT: usize = 64;
 /// Shorter values are read at once.
 const LATE_VALUE: usize = 48;
 const LATE_ARGUMENT: usize = 64;
+
+#[inline(always)]
+pub fn is_late_value(start: u32, end: u32) -> bool {
+    (end - start) as usize > LATE_VALUE
+}
+
+#[inline(always)]
+pub fn is_late_argument(start: u32, end: u32) -> bool {
+    (end - start) as usize > LATE_ARGUMENT
+}
+
 /// Larger sets use a hash table to find a name.
 const SMALL_SET: u32 = 16;
 
@@ -340,7 +355,7 @@ impl Iterator for Bindings<'_> {
     }
 }
 
-/// The error is in `Parser::error`.
+/// The text is not in the grammar. `exact.rs` finds the message.
 struct Bad;
 
 type Result<T> = std::result::Result<T, Bad>;
@@ -351,13 +366,21 @@ struct Parser<'t> {
     syms: &'t mut Syms,
     dir: &'t [u8],
     late: bool,
+    /// Keep the parts of a string as Nix has them, for `show`.
+    keep_parts: bool,
     tree: &'t mut Tree,
-    error: Option<SyntaxError>,
 }
 
 /// Reads a whole file. A relative path starts at `dir`.
+///
+/// It accepts pipe operators and home paths, also if a setting forbids them: that is for `check.rs`.
 pub fn parse(t: &[u8], y: &mut Syms, dir: &[u8], late: bool, out: &mut Tree) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, 0), y, dir, late, out, |token| token.kind == Tok::Eof)
+    run(Lexer::new(t, 0), y, dir, late, false, out, |token| token.kind == Tok::Eof)
+}
+
+/// Reads a whole file for `show`.
+pub fn parse_to_show(t: &[u8], y: &mut Syms, dir: &[u8], out: &mut Tree) -> std::result::Result<(), SyntaxError> {
+    run(Lexer::new(t, 0), y, dir, false, true, out, |token| token.kind == Tok::Eof)
 }
 
 /// Reads the value from `start` to `end`, which an earlier parse did not read. Values inside of it can be late again.
@@ -369,7 +392,7 @@ pub fn parse_at(
     dir: &[u8],
     out: &mut Tree,
 ) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, start as usize), y, dir, true, out, |token| token.at == end)
+    run(Lexer::new(t, start as usize), y, dir, true, false, out, |token| token.at == end)
 }
 
 fn run(
@@ -377,22 +400,21 @@ fn run(
     syms: &mut Syms,
     dir: &[u8],
     late: bool,
+    keep_parts: bool,
     tree: &mut Tree,
     is_end: impl Fn(&Token) -> bool,
 ) -> std::result::Result<(), SyntaxError> {
     tree.clear();
     let token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
-    let mut parser = Parser { lexer, token, syms, dir, late, tree, error: None };
+    let mut parser = Parser { lexer, token, syms, dir, late, keep_parts, tree };
     parser.advance();
-    let root = parser.expr();
-    if let Ok(root) = root {
-        if is_end(&parser.token) {
-            parser.tree.root = root;
-            return Ok(());
-        }
-        let Bad = parser.unexpected("end of file");
+    if let Ok(root) = parser.expr()
+        && is_end(&parser.token)
+    {
+        parser.tree.root = root;
+        return Ok(());
     }
-    Err(parser.error.expect("an error"))
+    Err(crate::exact::grammar_error(parser.lexer.text))
 }
 
 /// How a binary operator binds: its level, the lowest level on its right side, and whether it can stand beside itself.
@@ -430,33 +452,16 @@ fn binary(token: Tok) -> Option<Binary> {
     Some(Binary { level, right, kind, chains })
 }
 
-impl Parser<'_> {
+impl<'t> Parser<'t> {
     #[inline(always)]
     fn advance(&mut self) {
         self.token = self.lexer.token(self.syms);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn fail(&mut self, byte: u32, msg: impl Into<Msg>) -> Bad {
-        self.error = Some(SyntaxError { byte, msg: msg.into(), other: None });
-        Bad
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unexpected(&mut self, wanted: &str) -> Bad {
-        let Token { at, end, .. } = self.token;
-        let found = &self.lexer.text[at as usize..end as usize];
-        let found = if found.is_empty() { &b"end of file"[..] } else { found };
-        let msg = Msg::new("syntax error, unexpected '").bytes(found).text("', expecting ").text(wanted);
-        self.fail(at, msg)
-    }
-
     #[inline(always)]
-    fn want(&mut self, kind: Tok, name: &str) -> Result<()> {
+    fn want(&mut self, kind: Tok) -> Result<()> {
         if self.token.kind != kind {
-            return Err(self.unexpected(name));
+            return Err(Bad);
         }
         self.advance();
         Ok(())
@@ -497,9 +502,9 @@ impl Parser<'_> {
             Tok::If => {
                 self.advance();
                 let condition = self.expr()?;
-                self.want(Tok::Then, "'then'")?;
+                self.want(Tok::Then)?;
                 let yes = self.expr()?;
-                self.want(Tok::Else, "'else'")?;
+                self.want(Tok::Else)?;
                 let no = self.expr()?;
                 let results = self.push_extra(&[yes, no]);
                 Ok(self.node(NodeKind::If, at, condition, results))
@@ -507,7 +512,7 @@ impl Parser<'_> {
             Tok::Assert => self.prefix(NodeKind::Assert),
             Tok::With => self.prefix(NodeKind::With),
             Tok::Let if !self.lexer.opens_old_let() => self.let_in(at),
-            _ => self.operators(0),
+            _ => self.pipes(),
         }
     }
 
@@ -516,24 +521,18 @@ impl Parser<'_> {
         let at = self.token.at;
         self.advance();
         let first = self.expr()?;
-        self.want(Tok::Semicolon, "';'")?;
+        self.want(Tok::Semicolon)?;
         let body = self.expr()?;
         Ok(self.node(kind, at, first, body))
     }
 
     fn let_in(&mut self, at: u32) -> Result<NodeId> {
-        let saved = (self.lexer, self.token);
         self.advance();
-        if self.token.kind == Tok::BraceOpen {
-            // A comment stands between `let` and `{`.
-            (self.lexer, self.token) = saved;
-            return self.operators(0);
-        }
         let set = self.bindings(Tok::In)?;
         let lit = &mut self.tree.sets[set as usize];
         lit.recursive = true;
         if lit.dynamic != 0 {
-            return Err(self.fail(at, "dynamic attributes not allowed in let"));
+            return Err(Bad);
         }
         self.advance();
         let body = self.expr()?;
@@ -544,7 +543,7 @@ impl Parser<'_> {
     fn function_or_operators(&mut self, at: u32) -> Result<NodeId> {
         let next = self.lexer.byte(self.lexer.space_end(self.lexer.next));
         if !matches!(next, b':' | b'@' | b'#' | b'/') || self.is_or() {
-            return self.operators(0);
+            return self.pipes();
         }
         let saved = (self.lexer, self.token);
         let arg = self.token.sym;
@@ -562,7 +561,7 @@ impl Parser<'_> {
             }
             _ => {
                 (self.lexer, self.token) = saved;
-                self.operators(0)
+                self.pipes()
             }
         }
     }
@@ -595,19 +594,23 @@ impl Parser<'_> {
 
     /// From the `{` of a set pattern. `arg` is the name before it, or `NONE`.
     fn pattern_function(&mut self, at: u32, mut arg: Sym) -> Result<NodeId> {
-        self.want(Tok::BraceOpen, "'{'")?;
+        self.want(Tok::BraceOpen)?;
         let (mut formals, ellipsis) = self.formals()?;
-        self.want(Tok::BraceClose, "'}'")?;
+        self.want(Tok::BraceClose)?;
         if self.token.kind == Tok::At {
             self.advance();
             if arg != NONE || self.token.kind != Tok::Id || self.is_or() {
-                return Err(self.unexpected("':'"));
+                return Err(Bad);
             }
             arg = self.token.sym;
             self.advance();
         }
-        self.want(Tok::Colon, "':'")?;
-        self.sort_formals(at, arg, &mut formals)?;
+        self.want(Tok::Colon)?;
+        formals.sort_unstable_by_key(|formal| formal.name);
+        let is_double = formals.windows(2).any(|two| two[0].name == two[1].name);
+        if is_double || formals.iter().any(|formal| formal.name == arg) {
+            return Err(Bad);
+        }
         let body = self.expr()?;
         let first = self.tree.formals.len() as u32;
         self.tree.formals.extend_from_slice(&formals);
@@ -624,7 +627,7 @@ impl Parser<'_> {
                 return Ok((formals, true));
             }
             if self.token.kind != Tok::Id || self.is_or() {
-                return Err(self.unexpected("identifier"));
+                return Err(Bad);
             }
             let Token { sym: name, at, .. } = self.token;
             self.advance();
@@ -642,13 +645,38 @@ impl Parser<'_> {
         Ok((formals, false))
     }
 
-    fn sort_formals(&mut self, at: u32, arg: Sym, formals: &mut [Formal]) -> Result<()> {
-        formals.sort_unstable_by_key(|formal| (formal.name, formal.at));
-        let double = formals.windows(2).find(|two| two[0].name == two[1].name).map(|two| (two[1].name, two[1].at));
-        let double = double.or_else(|| formals.iter().find(|formal| formal.name == arg).map(|_| (arg, at)));
-        let Some((name, at)) = double else { return Ok(()) };
-        let msg = Msg::new("duplicate formal function argument '").bytes(self.syms.text(name)).text("'");
-        Err(self.fail(at, msg))
+    /// `a |> f |> g` or `g <| f <| a`. The two kinds do not mix.
+    fn pipes(&mut self) -> Result<NodeId> {
+        let mut left = self.operators(0)?;
+        if self.token.kind == Tok::PipeFrom {
+            let at = self.token.at;
+            self.advance();
+            let argument = self.pipes_from()?;
+            return Ok(self.pipe_call(at, left, argument));
+        }
+        while self.token.kind == Tok::PipeInto {
+            let at = self.token.at;
+            self.advance();
+            let function = self.operators(0)?;
+            left = self.pipe_call(at, function, left);
+        }
+        Ok(left)
+    }
+
+    fn pipes_from(&mut self) -> Result<NodeId> {
+        let function = self.operators(0)?;
+        if self.token.kind != Tok::PipeFrom {
+            return Ok(function);
+        }
+        let at = self.token.at;
+        self.advance();
+        let argument = self.pipes_from()?;
+        Ok(self.pipe_call(at, function, argument))
+    }
+
+    fn pipe_call(&mut self, at: u32, function: NodeId, argument: NodeId) -> NodeId {
+        let arguments = self.push_extra(&[1, argument]);
+        self.node(NodeKind::Call, at, function, arguments)
     }
 
     /// An expression of operators with at least this level.
@@ -675,10 +703,7 @@ impl Parser<'_> {
                 if HAS_LEVEL < lowest {
                     return Ok(left);
                 }
-                if single == HAS_LEVEL {
-                    return Err(self.unexpected("another operator"));
-                }
-                single = HAS_LEVEL;
+                single = 0;
                 self.advance();
                 let path = self.path()?;
                 left = self.node(NodeKind::Has, at, left, path);
@@ -689,7 +714,7 @@ impl Parser<'_> {
                 return Ok(left);
             }
             if single == operator.level {
-                return Err(self.unexpected("another operator"));
+                return Err(Bad);
             }
             single = if operator.chains { 0 } else { operator.level };
             self.advance();
@@ -739,7 +764,7 @@ impl Parser<'_> {
         }
         if self.is_or() {
             // `a or` is a call with the variable `or`, for old programs.
-            let or = self.node(NodeKind::Var, self.token.at, sym::OR, 0);
+            let or = self.node(NodeKind::Var, at, sym::OR, 0);
             self.advance();
             let arguments = self.push_extra(&[1, or]);
             return Ok(self.node(NodeKind::Call, at, value, arguments));
@@ -772,15 +797,15 @@ impl Parser<'_> {
             Tok::DollarCurly => {
                 self.advance();
                 let name = self.expr()?;
-                self.want(Tok::BraceClose, "'}'")?;
+                self.want(Tok::BraceClose)?;
                 name
             }
-            _ => return Err(self.unexpected("identifier")),
+            _ => return Err(Bad),
         };
         let node = self.tree.node(name);
         Ok(match node.kind {
-            NodeKind::Text => node.a,
-            NodeKind::LongText => self.syms.intern(self.tree.text(node.a)),
+            NodeKind::Text if node.b != JOINED => node.a,
+            NodeKind::LongText if node.b != JOINED => self.syms.intern(self.tree.text(node.a)),
             _ => DYNAMIC | name,
         })
     }
@@ -788,32 +813,40 @@ impl Parser<'_> {
     fn simple(&mut self) -> Result<NodeId> {
         let Token { kind, at, end, sym } = self.token;
         match kind {
-            Tok::Id if sym == sym::OR => Err(self.unexpected("an expression")),
+            Tok::Id if sym == sym::OR => Err(Bad),
             Tok::Id => {
                 self.advance();
                 let kind = if sym == sym::CUR_POS { NodeKind::CurPos } else { NodeKind::Var };
                 Ok(self.node(kind, at, sym, 0))
             }
-            Tok::Int => self.integer(),
-            Tok::Float => self.float(),
+            Tok::Int => {
+                let value = parse_integer(self.source(at, end)).ok_or(Bad)?;
+                self.advance();
+                Ok(self.node(NodeKind::Int, at, value as u32, (value >> 32) as u32))
+            }
+            Tok::Float => {
+                let value = parse_float(self.source(at, end)).ok_or(Bad)?;
+                self.advance();
+                self.tree.floats.push(value);
+                Ok(self.node(NodeKind::Float, at, self.tree.floats.len() as u32 - 1, 0))
+            }
             Tok::Str => self.string(),
             Tok::IndStr => self.indented_string(),
             Tok::Path => self.path_literal(),
             Tok::SearchPath => {
-                let name = self.syms.intern(&self.lexer.text[at as usize + 1..end as usize - 1]);
+                let name = self.syms.intern(self.source(at + 1, end - 1));
                 self.advance();
                 Ok(self.node(NodeKind::SearchPath, at, name, 0))
             }
             Tok::Uri => {
-                let text = self.lexer.text;
-                let uri = self.text_node(at, &text[at as usize..end as usize]);
+                let uri = self.text_node(at, self.source(at, end));
                 self.advance();
                 Ok(uri)
             }
             Tok::ParenOpen => {
                 self.advance();
                 let value = self.expr()?;
-                self.want(Tok::ParenClose, "')'")?;
+                self.want(Tok::ParenClose)?;
                 Ok(value)
             }
             Tok::BracketOpen => self.list(),
@@ -836,37 +869,13 @@ impl Parser<'_> {
                 let rest = self.push_extra(&[path, NONE]);
                 Ok(self.node(NodeKind::Select, at, set, rest))
             }
-            _ => Err(self.unexpected("an expression")),
+            _ => Err(Bad),
         }
     }
 
-    fn integer(&mut self) -> Result<NodeId> {
-        let Token { at, end, .. } = self.token;
-        let digits = &self.lexer.text[at as usize..end as usize];
-        let mut value = 0i64;
-        for digit in digits {
-            match value.checked_mul(10).and_then(|value| value.checked_add((digit - b'0') as i64)) {
-                Some(next) => value = next,
-                None => return Err(self.fail(at, Msg::new("invalid integer '").bytes(digits).text("'"))),
-            }
-        }
-        self.advance();
-        Ok(self.node(NodeKind::Int, at, value as u32, (value >> 32) as u32))
-    }
-
-    fn float(&mut self) -> Result<NodeId> {
-        let Token { at, end, .. } = self.token;
-        let text = str::from_utf8(&self.lexer.text[at as usize..end as usize]).expect("digits");
-        let value: f64 = text.parse().expect("a float");
-        // `strtod` reports these with ERANGE.
-        let mantissa = text.split(['e', 'E']).next().unwrap();
-        let is_zero = mantissa.bytes().all(|c| matches!(c, b'0' | b'.'));
-        if !value.is_finite() || !value.is_normal() && !is_zero {
-            return Err(self.fail(at, format!("invalid float '{text}'")));
-        }
-        self.advance();
-        self.tree.floats.push(value);
-        Ok(self.node(NodeKind::Float, at, self.tree.floats.len() as u32 - 1, 0))
+    #[inline(always)]
+    fn source(&self, start: u32, end: u32) -> &'t [u8] {
+        &self.lexer.text[start as usize..end as usize]
     }
 
     fn list(&mut self) -> Result<NodeId> {
@@ -888,7 +897,7 @@ impl Parser<'_> {
         if self.late
             && self.token.kind == Tok::ParenOpen
             && let Some(end) = skip_group(self.lexer.text, self.token.at)
-            && (end - self.token.at) as usize > LATE_ARGUMENT
+            && is_late_argument(self.token.at, end)
             && !self.continues_selection(end as usize)
         {
             let start = self.token.at + 1;
@@ -914,7 +923,7 @@ impl Parser<'_> {
         let start = self.token.at;
         if self.late
             && let Some(end) = skip_value(self.lexer.text, start)
-            && (end - start) as usize > LATE_VALUE
+            && is_late_value(start, end)
         {
             self.lexer.next = end as usize;
             self.advance();
@@ -930,11 +939,11 @@ impl Parser<'_> {
             return Ok(());
         }
         let saved = (self.lexer, self.token);
-        self.lexer.next = node.a as usize;
+        self.lexer = Lexer::new(self.lexer.text, node.a as usize);
         self.advance();
         let value = self.expr()?;
         if self.token.at != node.b {
-            return Err(self.unexpected("';'"));
+            return Err(Bad);
         }
         self.tree.nodes[n as usize] = self.tree.node(value);
         (self.lexer, self.token) = saved;
@@ -948,7 +957,7 @@ impl Parser<'_> {
     }
 
     fn braces(&mut self) -> Result<u32> {
-        self.want(Tok::BraceOpen, "'{'")?;
+        self.want(Tok::BraceOpen)?;
         let set = self.bindings(Tok::BraceClose)?;
         self.advance();
         Ok(set)
@@ -964,9 +973,9 @@ impl Parser<'_> {
             }
             let at = self.token.at;
             let path = self.path()?;
-            self.want(Tok::Assign, "'.' or '='")?;
+            self.want(Tok::Assign)?;
             let value = self.binding_value()?;
-            self.want(Tok::Semicolon, "';'")?;
+            self.want(Tok::Semicolon)?;
             self.bind_path(set, path, value, at)?;
         }
         Ok(set)
@@ -978,23 +987,20 @@ impl Parser<'_> {
         if self.token.kind == Tok::ParenOpen {
             self.advance();
             let value = self.expr()?;
-            self.want(Tok::ParenClose, "')'")?;
+            self.want(Tok::ParenClose)?;
             source = self.tree.add_source(set, value);
         }
         while self.token.kind != Tok::Semicolon {
             let at = self.token.at;
             let name = self.attribute_name()?;
-            if name & DYNAMIC != 0 {
-                return Err(self.fail(at, "dynamic attributes not allowed in inherit"));
+            if name & DYNAMIC != 0 || self.tree.find(set, name).is_some() {
+                return Err(Bad);
             }
             let (kind, value) = if source == NONE {
                 (BindingKind::Inherited, self.node(NodeKind::Var, at, name, 0))
             } else {
                 (BindingKind::InheritedFrom, source)
             };
-            if let Some(old) = self.tree.find(set, name) {
-                return Err(self.already_defined(&[name], at, old));
-            }
             self.tree.push_binding(set, Binding { name, value, at, next: NONE, kind });
         }
         self.advance();
@@ -1007,23 +1013,18 @@ impl Parser<'_> {
         let mut set = set;
         for i in 1..count {
             let name = self.tree.extra[path as usize + i];
-            set = self.inner_set(set, name, at, path, i)?;
+            set = self.inner_set(set, name, at)?;
         }
         let name = self.tree.extra[path as usize + count];
-        let mut names = self.tree.path(path).to_vec();
-        self.add_attribute(set, Binding { name, value, at, next: NONE, kind: BindingKind::Plain }, &mut names)
+        self.add_attribute(set, Binding { name, value, at, next: NONE, kind: BindingKind::Plain })
     }
 
     /// The set that `name` has in `set`, or a new one.
-    fn inner_set(&mut self, set: u32, name: u32, at: u32, path: u32, length: usize) -> Result<u32> {
+    fn inner_set(&mut self, set: u32, name: u32, at: u32) -> Result<u32> {
         if name & DYNAMIC == 0
             && let Some(old) = self.tree.find(set, name)
         {
-            if let Some(inner) = self.set_of(old)? {
-                return Ok(inner);
-            }
-            let names = self.tree.path(path)[..length].to_vec();
-            return Err(self.already_defined(&names, at, old));
+            return self.set_of(old)?.ok_or(Bad);
         }
         let inner = self.new_set();
         let value = self.node(NodeKind::Set, at, inner, 0);
@@ -1043,49 +1044,30 @@ impl Parser<'_> {
     }
 
     /// `ParserState::addAttr`: two set literals for one name become one set, also if one of them is `rec`.
-    ///
-    /// `names` is the whole path, for the message.
-    fn add_attribute(&mut self, set: u32, binding: Binding, names: &mut Vec<u32>) -> Result<()> {
+    fn add_attribute(&mut self, set: u32, binding: Binding) -> Result<()> {
         let name = binding.name;
         let old = if name & DYNAMIC == 0 { self.tree.find(set, name) } else { None };
         let Some(old) = old else {
             self.tree.push_binding(set, binding);
             return Ok(());
         };
-        let inner = self.set_of(old)?;
-        let added = if binding.kind == BindingKind::Plain {
-            self.read_now(binding.value)?;
-            self.tree.node(binding.value)
-        } else {
-            Node { kind: NodeKind::Var, at: 0, a: 0, b: 0 }
-        };
-        let (Some(inner), NodeKind::Set) = (inner, added.kind) else {
-            return Err(self.already_defined(names, binding.at, old));
-        };
+        if binding.kind != BindingKind::Plain {
+            return Err(Bad);
+        }
+        let inner = self.set_of(old)?.ok_or(Bad)?;
+        self.read_now(binding.value)?;
+        let added = self.tree.node(binding.value);
+        if added.kind != NodeKind::Set {
+            return Err(Bad);
+        }
         self.tree.move_sources(added.a, inner);
         let mut next = self.tree.sets[added.a as usize].first;
         while next != NONE {
             let moved = self.tree.bindings[next as usize];
             next = moved.next;
-            names.push(moved.name);
-            self.add_attribute(inner, moved, names)?;
-            names.pop();
+            self.add_attribute(inner, moved)?;
         }
         Ok(())
-    }
-
-    #[cold]
-    fn already_defined(&mut self, names: &[u32], at: u32, old: u32) -> Bad {
-        let mut msg = Msg::new("attribute '");
-        for (i, &name) in names.iter().enumerate() {
-            if i > 0 {
-                msg = msg.text(".");
-            }
-            msg = if name & DYNAMIC == 0 { msg.bytes(self.syms.text(name)) } else { msg.text("\"${...}\"") };
-        }
-        let other = Some(self.tree.bindings[old as usize].at);
-        self.error = Some(SyntaxError { byte: at, msg: msg.text("' already defined"), other });
-        Bad
     }
 
     fn text_node(&mut self, at: u32, text: &[u8]) -> NodeId {
@@ -1098,25 +1080,13 @@ impl Parser<'_> {
         }
     }
 
-    /// The parts of a string, or a plain text if there is no interpolation.
-    fn join_parts(&mut self, at: u32, mut parts: Vec<NodeId>, rest: Vec<u8>, kind: NodeKind) -> NodeId {
-        if parts.is_empty() {
-            return self.text_node(at, &rest);
-        }
-        if !rest.is_empty() {
-            parts.push(self.text_node(at, &rest));
-        }
-        let first = self.push_extra(&parts);
-        self.node(kind, at, first, parts.len() as u32)
-    }
-
     /// The value in a `${…}`. `at` is the byte after the `{`. The lexer is after the `}` then.
     fn interpolated(&mut self, at: usize) -> Result<NodeId> {
         self.lexer.next = at;
         self.advance();
         let value = self.expr()?;
         if self.token.kind != Tok::BraceClose {
-            return Err(self.unexpected("'}'"));
+            return Err(Bad);
         }
         self.lexer.next = self.token.end as usize;
         Ok(value)
@@ -1159,256 +1129,140 @@ impl Parser<'_> {
                     bytes.push(b'\n');
                     next += if self.lexer.byte(next + 1) == b'\n' { 2 } else { 1 };
                 }
-                _ if next >= text.len() || text[next] == b'\\' => return Err(self.unterminated()),
-                0 => return Err(self.fail(at, "input string contains null bytes")),
-                _ => unreachable!(),
+                _ => return Err(Bad),
             }
             let end = plain_end(text, next);
             bytes.extend_from_slice(&text[next..end]);
             next = end;
         }
         self.lexer.next = next + 1;
-        let node = self.join_parts(at, parts, bytes, NodeKind::Interpolation);
+        let node = if parts.is_empty() {
+            self.text_node(at, &bytes)
+        } else {
+            if !bytes.is_empty() {
+                parts.push(self.text_node(at, &bytes));
+            }
+            self.interpolation(at, &parts)
+        };
         self.advance();
         Ok(node)
     }
 
-    #[cold]
-    fn unterminated(&mut self) -> Bad {
-        self.fail(self.lexer.text.len() as u32, "syntax error, unexpected end of file, expecting '\"'")
+    fn interpolation(&mut self, at: u32, parts: &[NodeId]) -> NodeId {
+        let first = self.push_extra(parts);
+        self.node(NodeKind::Interpolation, at, first, parts.len() as u32)
     }
 
     fn indented_string(&mut self) -> Result<NodeId> {
         let at = self.token.at;
-        let spaces_end = self.lexer.text[self.lexer.next..].iter().position(|&c| c != b' ').unwrap_or(0);
-        if self.lexer.byte(self.lexer.next + spaces_end) == b'\n' {
-            self.lexer.next += spaces_end + 1;
-        }
+        self.lexer.next = indented_start(&self.lexer, self.lexer.next);
         let pieces = self.indented_pieces()?;
-        let (parts, rest) = self.strip_indentation(at, &pieces);
-        let node = self.join_parts(at, parts, rest, NodeKind::Interpolation);
-        self.advance();
-        Ok(node)
-    }
-
-    /// The tokens between `''` and `''`, as the lexer of Nix cuts them.
-    fn indented_pieces(&mut self) -> Result<Vec<Piece>> {
-        let text = self.lexer.text;
-        let mut pieces = Vec::new();
-        let mut start = self.lexer.next;
-        let mut next = start;
-        loop {
-            next = next_of(text, next, b'\'', b'$', 0);
-            let (this, second, third) = (self.lexer.byte(next), self.lexer.byte(next + 1), self.lexer.byte(next + 2));
-            if this == 0 {
-                return Err(if next >= text.len() {
-                    self.unterminated()
-                } else {
-                    self.fail(next as u32, "input string contains null bytes")
-                });
-            }
-            // Pairs that stay a part of the plain text.
-            let is_plain_pair = match this {
-                b'$' => !matches!(second, b'{' | b'\''),
-                _ => !matches!(second, b'\'' | b'$'),
-            };
-            if is_plain_pair && next + 1 < text.len() {
-                next += 2;
-                continue;
-            }
-            if next > start {
-                pieces.push(Piece::Plain(start as u32, next as u32));
-            }
-            match (this, second, third) {
-                (b'$', b'{', _) => {
-                    pieces.push(Piece::Value(self.interpolated(next + 2)?));
-                    next = self.lexer.next;
-                }
-                (b'$', _, _) => {
-                    pieces.push(Piece::Escaped(b"$"));
-                    next += 1;
-                }
-                (_, b'\'', b'$') => {
-                    pieces.push(Piece::Escaped(b"$"));
-                    next += 3;
-                }
-                (_, b'\'', b'\'') => {
-                    pieces.push(Piece::Escaped(b"''"));
-                    next += 3;
-                }
-                (_, b'\'', b'\\') if next + 3 < text.len() => {
-                    pieces.push(Piece::Byte(unescape(text[next + 3])));
-                    next += 4;
-                }
-                (_, b'\'', _) => {
-                    self.lexer.next = next + 2;
-                    return Ok(pieces);
-                }
-                _ => {
-                    pieces.push(Piece::Escaped(b"'"));
-                    next += 1;
-                }
-            }
-            start = next;
-        }
-    }
-
-    /// `ParserState::stripIndentation`. The result is the parts of the string and the text after the last value.
-    fn strip_indentation(&mut self, at: u32, pieces: &[Piece]) -> (Vec<NodeId>, Vec<u8>) {
-        let text = self.lexer.text;
-        let indentation = common_indentation(text, pieces);
-        let mut parts = Vec::new();
-        let mut bytes = Vec::new();
-        let mut line = Line { is_start: true, dropped: 0, indentation };
-        for (i, piece) in pieces.iter().enumerate() {
-            let from = bytes.len();
-            match *piece {
-                Piece::Value(node) => {
-                    line.is_start = false;
-                    line.dropped = 0;
+        let (mut parts, mut bytes, mut count) = (Vec::new(), Vec::new(), 0);
+        strip_indentation(self.lexer.text, &pieces, |part| {
+            count += 1;
+            match part {
+                Part::Text(text) if self.keep_parts => parts.push(self.text_node(at, text)),
+                Part::Text(text) => bytes.extend_from_slice(text),
+                Part::Value(node) => {
                     if !bytes.is_empty() {
                         parts.push(self.text_node(at, &bytes));
                         bytes.clear();
                     }
                     parts.push(node);
-                    continue;
                 }
-                Piece::Plain(start, end) => line.trim(&text[start as usize..end as usize], &mut bytes),
-                Piece::Escaped(escaped) => line.trim(escaped, &mut bytes),
-                Piece::Byte(c) => line.trim(&[c], &mut bytes),
             }
-            if i + 1 == pieces.len() {
-                drop_last_spaces(&mut bytes, from);
+        });
+        let node = if parts.is_empty() {
+            let node = self.text_node(at, &bytes);
+            if count > 1 {
+                self.tree.nodes[node as usize].b = JOINED;
             }
+            node
+        } else if count == 1 && self.is_plain_text(parts[0]) {
+            parts[0]
+        } else {
+            if !bytes.is_empty() {
+                parts.push(self.text_node(at, &bytes));
+            }
+            self.interpolation(at, &parts)
+        };
+        self.advance();
+        Ok(node)
+    }
+
+    /// An `ExprString` of Nix.
+    fn is_plain_text(&self, node: NodeId) -> bool {
+        let node = self.tree.node(node);
+        matches!(node.kind, NodeKind::Text | NodeKind::LongText) && node.b != JOINED
+    }
+
+    fn indented_pieces(&mut self) -> Result<Vec<Piece>> {
+        let mut pieces = Vec::new();
+        loop {
+            let start = self.lexer.next;
+            let (token, end) = indented_token(&self.lexer, start);
+            self.lexer.next = end;
+            pieces.push(match token {
+                Indented::Plain => Piece::Plain(start as u32, end as u32),
+                Indented::Escaped(text) => Piece::Escaped(text),
+                Indented::Byte(c) => Piece::Byte(c),
+                Indented::Open => Piece::Value(self.interpolated(end)?),
+                Indented::Close => return Ok(pieces),
+                Indented::End => return Err(Bad),
+            });
         }
-        (parts, bytes)
     }
 
     fn path_literal(&mut self) -> Result<NodeId> {
         let Token { at, end, .. } = self.token;
-        let end = self.lexer.path_rest(end as usize);
-        self.lexer.next = end;
-        let text = &self.lexer.text[at as usize..end];
-        let mut full = match text[0] {
-            b'/' => Vec::new(),
-            b'~' => crate::sys::env(b"HOME").unwrap_or_default(),
-            _ => [self.dir, b"/"].concat(),
+        let text = self.source(at, end);
+        let full = match text[0] {
+            b'/' => canonical_path(text),
+            b'~' => canonical_path(&[&crate::sys::env(b"HOME").unwrap_or_default(), &text[1..]].concat()),
+            _ => canonical_path(&[self.dir, b"/", text].concat()),
         };
-        full.extend_from_slice(if text[0] == b'~' { &text[1..] } else { text });
-        let mut full = canonical_path(&full);
-        self.check_path_end(at, end)?;
-        if !self.lexer.starts_interpolation(end) {
-            let index = self.tree.add_text(&full);
-            self.advance();
-            return Ok(self.node(NodeKind::Path, at, index, 0));
+        if text.ends_with(b"/") || self.lexer.starts_interpolation(end as usize) {
+            return self.path_with_values(full);
         }
-        if text.ends_with(b"/") {
+        let index = self.tree.add_text(&full);
+        self.advance();
+        Ok(self.node(NodeKind::Path, at, index, 0))
+    }
+
+    /// A path with a value in it. `full` is its first token as a full path.
+    fn path_with_values(&mut self, mut full: Vec<u8>) -> Result<NodeId> {
+        let Token { at, end, .. } = self.token;
+        let first = self.source(at, end);
+        if first.len() > 1 && first.ends_with(b"/") {
             full.push(b'/');
         }
         let index = self.tree.add_text(&full);
         let mut parts = vec![self.node(NodeKind::RawPath, at, index, 0)];
-        while self.lexer.starts_interpolation(self.lexer.next) {
-            parts.push(self.interpolated(self.lexer.next + 2)?);
+        let mut has_value = false;
+        loop {
             let start = self.lexer.next;
-            let end = self.lexer.path_rest(start);
-            if end > start {
-                let text = self.lexer.text;
-                parts.push(self.text_node(start as u32, &text[start..end]));
-                self.lexer.next = end;
-                self.check_path_end(at, end)?;
+            if self.lexer.starts_interpolation(start) {
+                parts.push(self.interpolated(start + 2)?);
+                has_value = true;
+                continue;
             }
+            let end = self.lexer.path_part_end(start);
+            if end == start {
+                break;
+            }
+            // The grammar of Nix has one text at most before the first value, so `./a//b` is an error.
+            if !has_value && parts.len() > 1 {
+                return Err(Bad);
+            }
+            parts.push(self.text_node(start as u32, self.source(start as u32, end as u32)));
+            self.lexer.next = end;
+        }
+        if !has_value || self.lexer.text[self.lexer.next - 1] == b'/' {
+            return Err(Bad);
         }
         self.advance();
         let first = self.push_extra(&parts);
         Ok(self.node(NodeKind::InterpolatedPath, at, first, parts.len() as u32))
-    }
-
-    fn check_path_end(&mut self, start: u32, end: usize) -> Result<()> {
-        if self.lexer.text[start as usize..end].ends_with(b"/") && !self.lexer.starts_interpolation(end) {
-            return Err(self.fail(end as u32, "path has a trailing slash"));
-        }
-        Ok(())
-    }
-}
-
-/// A token inside of `''…''`.
-enum Piece {
-    /// A part of the source text. Only its spaces count as indentation.
-    Plain(u32, u32),
-    Escaped(&'static [u8]),
-    Byte(u8),
-    Value(NodeId),
-}
-
-fn common_indentation(text: &[u8], pieces: &[Piece]) -> usize {
-    let (mut lowest, mut current, mut is_start) = (usize::MAX, 0, true);
-    for piece in pieces {
-        let Piece::Plain(start, end) = *piece else {
-            if is_start {
-                is_start = false;
-                lowest = lowest.min(current);
-            }
-            continue;
-        };
-        for &c in &text[start as usize..end as usize] {
-            match c {
-                b'\n' => (is_start, current) = (true, 0),
-                b' ' if is_start => current += 1,
-                _ if is_start => {
-                    is_start = false;
-                    lowest = lowest.min(current);
-                }
-                _ => {}
-            }
-        }
-    }
-    lowest
-}
-
-struct Line {
-    /// Only spaces came since the last newline.
-    is_start: bool,
-    dropped: usize,
-    indentation: usize,
-}
-
-impl Line {
-    fn trim(&mut self, text: &[u8], out: &mut Vec<u8>) {
-        for &c in text {
-            if self.is_start {
-                if c == b' ' {
-                    self.dropped += 1;
-                    if self.dropped <= self.indentation {
-                        continue;
-                    }
-                } else {
-                    self.dropped = 0;
-                    self.is_start = c == b'\n';
-                }
-            } else if c == b'\n' {
-                self.is_start = true;
-            }
-            out.push(c);
-        }
-    }
-}
-
-/// Removes the spaces after the last newline of the last piece, if nothing else is there.
-fn drop_last_spaces(bytes: &mut Vec<u8>, from: usize) {
-    if let Some(newline) = bytes[from..].iter().rposition(|&c| c == b'\n') {
-        let line = from + newline + 1;
-        if bytes[line..].iter().all(|&c| c == b' ') {
-            bytes.truncate(line);
-        }
-    }
-}
-
-fn unescape(c: u8) -> u8 {
-    match c {
-        b'n' => b'\n',
-        b'r' => b'\r',
-        b't' => b'\t',
-        c => c,
     }
 }
 

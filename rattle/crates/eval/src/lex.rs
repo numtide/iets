@@ -41,6 +41,9 @@ pub enum Tok {
     Implies,
     Update,
     Concat,
+    /// `<|` and `|>`
+    PipeFrom,
+    PipeInto,
     Ellipsis,
     Not,
     Add,
@@ -75,6 +78,15 @@ pub struct Token {
     pub end: u32,
     /// The symbol of an identifier or a keyword.
     pub sym: Sym,
+}
+
+/// The settings of Nix that change what a text means.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Dialect {
+    /// The experimental feature `pipe-operators`.
+    pub pipes: bool,
+    /// `--pure-eval`: a path cannot start with `~`.
+    pub pure: bool,
 }
 
 pub mod class {
@@ -235,6 +247,19 @@ impl<'t> Lexer<'t> {
     pub fn run(&self, mut at: usize, class: u8) -> usize {
         while self.is(at, class) {
             at += 1;
+        }
+        at
+    }
+
+    /// The end of the next token of a path, after its first one: `{PATH}|{PATH_SEG}|{PATH_CHAR}+`
+    pub fn path_part_end(&self, start: usize) -> usize {
+        let mut at = self.run(start, class::PATH);
+        while self.byte(at) == b'/' {
+            let next = self.run(at + 1, class::PATH);
+            if next == at + 1 {
+                return next;
+            }
+            at = next;
         }
         at
     }
@@ -433,6 +458,8 @@ impl<'t> Lexer<'t> {
                 (b'-', b'>') => return (Tok::Implies, 2),
                 (b'/', b'/') => return (Tok::Update, 2),
                 (b'+', b'+') => return (Tok::Concat, 2),
+                (b'<', b'|') => return (Tok::PipeFrom, 2),
+                (b'|', b'>') => return (Tok::PipeInto, 2),
                 (b'.', b'.') if self.byte(at + 2) == b'.' => return (Tok::Ellipsis, 3),
                 _ => {}
             }
@@ -453,6 +480,8 @@ const SINGLE: [Tok; 256] = {
 
 const fn single(c: u8) -> Tok {
     match c {
+        // Nix stops at a zero byte, as if the text ends there.
+        0 => Tok::Eof,
         b'"' => Tok::Str,
         b'<' => Tok::Lt,
         b'>' => Tok::Gt,
@@ -476,6 +505,20 @@ const fn single(c: u8) -> Tok {
         b']' => Tok::BracketClose,
         _ => Tok::Unknown,
     }
+}
+
+/// `None` if it does not fit in 64 bits.
+pub fn parse_integer(digits: &[u8]) -> Option<i64> {
+    digits.iter().try_fold(0i64, |value, digit| value.checked_mul(10)?.checked_add((digit - b'0') as i64))
+}
+
+/// `None` where `strtod` reports ERANGE: too large, or not a normal number.
+pub fn parse_float(text: &[u8]) -> Option<f64> {
+    let text = str::from_utf8(text).ok()?;
+    let value: f64 = text.parse().ok()?;
+    let mantissa = text.split(['e', 'E']).next()?;
+    let is_zero = mantissa.bytes().all(|c| matches!(c, b'0' | b'.'));
+    (value.is_normal() || is_zero).then_some(value)
 }
 
 #[cfg(test)]

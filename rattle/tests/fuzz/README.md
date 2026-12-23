@@ -19,8 +19,13 @@ It counts «late check» apart, too. By default, a helper thread looks for synta
 evaluator runs (point 1 of `design/DECISIONS.md`). So a `trace` can print a line before the error comes. With `MODE=all`,
 the check comes first, and there is no such difference.
 
-`DEPTH=50` sets another `max-call-depth`. Then many programs reach the limit. With less than about 20, a value can come
-here where Nix has an error: we do not count the last call of a builtin that calls nothing.
+`GROUP=100` gives each process at most 100 programs. A new process starts at the same program in both evaluators: after a
+syntax error or an unknown name, too. Our evaluator needs a new state after such a program, and the names that a process
+knows already change the order in which it visits attributes.
+
+`DEPTH=50` sets another `max-call-depth`. Then many programs reach the limit. At exactly the limit, a value can come here
+where Nix has an error: we do not count the last call of a builtin that calls nothing. The smaller `DEPTH` is, the more
+often this occurs: 2 of 20,000 programs with 30, and nearly each difference with 7.
 
 A repair needs a case in `../../crates/eval/src/cases/fuzz.txt`, or in `../semantics` if it needs a file. The expected result
 comes from Nix.

@@ -133,5 +133,5 @@ dynamic names.
 These give the error "not supported yet", with exit status 1:
 
 - downloads, also of flakes and of `fetchTarball` without a known hash; `fetchMercurial`, `fetchClosure`, `outputOf`
-- submodules, LFS and signatures of Git repositories
+- submodules, LFS and signatures of Git repositories; Git URLs of the form `host:path`
 - `restrict-eval`, and `nix-instantiate` without `--eval`, `--parse` or `--find-file`

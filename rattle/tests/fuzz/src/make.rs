@@ -11,23 +11,25 @@ use crate::random::Random;
 use crate::tree::*;
 use crate::types::*;
 
-struct Variable {
-    name: String,
-    of: Type,
+pub struct Variable {
+    pub name: String,
+    pub of: Type,
     /// It has a place, but nobody may use it now.
-    hidden: bool,
-    from_with: bool,
+    pub hidden: bool,
+    pub from_with: bool,
 }
 
 pub struct Maker<'s> {
-    random: Random,
-    signatures: &'s [Signature],
-    scope: Vec<Variable>,
+    pub random: Random,
+    pub signatures: &'s [Signature],
+    pub scope: Vec<Variable>,
     /// How many more parts the program may have.
     budget: usize,
     /// In thousandths.
     wild: usize,
     traces: usize,
+    /// How often a part is a variable that fits, in percent.
+    pub variables: usize,
 }
 
 /// The program with this number, in the form that the evaluators take: the format, then the text.
@@ -36,7 +38,7 @@ pub fn program(seed: u64, number: u64, signatures: &[Signature]) -> (char, Tree)
     let format = *random.pick(&['s', 's', 's', 's', 's', 's', 'l', 'l', 'j', 'x']);
     let wild = *random.pick(&[0, 0, 0, 2, 10, 40, 150]);
     let budget = *random.pick(&[15, 30, 60, 120]);
-    let mut maker = Maker { random, signatures, scope: Vec::new(), budget, wild, traces: 0 };
+    let mut maker = Maker::new(random, signatures, budget, wild);
     let tree = maker.root();
     (format, tree)
 }
@@ -47,6 +49,10 @@ pub fn style(seed: u64, number: u64) -> Option<Random> {
 }
 
 impl Maker<'_> {
+    pub fn new(random: Random, signatures: &[Signature], budget: usize, wild: usize) -> Maker<'_> {
+        Maker { random, signatures, scope: Vec::new(), budget, wild, traces: 0, variables: 25 }
+    }
+
     fn root(&mut self) -> Tree {
         let of = match self.random.below(10) {
             0..=2 => list(Type::Any),
@@ -59,7 +65,7 @@ impl Maker<'_> {
 
     // Types.
 
-    fn some_type(&mut self, depth: usize) -> Type {
+    pub fn some_type(&mut self, depth: usize) -> Type {
         let deep = if depth > 0 { 1 } else { 0 };
         let weights = [1, 5, 2, 3, 6, 2, 3 * deep, 5 * deep, 2 * deep, 3 * deep, 1, 1];
         match self.random.weighted(&weights) {
@@ -81,12 +87,12 @@ impl Maker<'_> {
         }
     }
 
-    fn some_fields(&mut self, depth: usize) -> Type {
+    pub fn some_fields(&mut self, depth: usize) -> Type {
         let names = self.some_names(5);
         Type::Set(Rc::new(names.into_iter().map(|name| (name, self.some_type(depth))).collect()))
     }
 
-    fn some_names(&mut self, most: usize) -> Vec<String> {
+    pub fn some_names(&mut self, most: usize) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for _ in 0..self.random.below(most + 1) {
             let name = self.some_name();
@@ -97,7 +103,7 @@ impl Maker<'_> {
         names
     }
 
-    fn some_name(&mut self) -> String {
+    pub fn some_name(&mut self) -> String {
         let odd = self.random.percent(4);
         if odd { self.random.pick(&ODD_NAMES).to_string() } else { self.variable_name() }
     }
@@ -120,7 +126,7 @@ impl Maker<'_> {
         is_plain && !variable.hidden && !is_covered
     }
 
-    fn variable(&mut self, wanted: &Type) -> Option<Tree> {
+    pub fn variable(&mut self, wanted: &Type) -> Option<Tree> {
         let fitting: Vec<usize> =
             (0..self.scope.len()).filter(|&i| self.scope[i].of.fits(wanted) && self.is_usable(i)).collect();
         if fitting.is_empty() {
@@ -175,7 +181,7 @@ impl Maker<'_> {
         if depth == 0 || self.budget == 0 {
             return self.small(wanted);
         }
-        if self.random.percent(25)
+        if self.random.percent(self.variables)
             && let Some(variable) = self.variable(wanted)
         {
             return variable;
@@ -201,7 +207,7 @@ impl Maker<'_> {
         }
     }
 
-    fn small(&mut self, wanted: &Type) -> Tree {
+    pub fn small(&mut self, wanted: &Type) -> Tree {
         if self.random.percent(70)
             && let Some(variable) = self.variable(wanted)
         {
@@ -1055,7 +1061,7 @@ impl Maker<'_> {
         call(word(view), [big])
     }
 
-    fn function(&mut self, from: &Type, to: &Type, depth: usize) -> Tree {
+    pub fn function(&mut self, from: &Type, to: &Type, depth: usize) -> Tree {
         if let Type::Set(fields) = from
             && self.random.percent(70)
         {

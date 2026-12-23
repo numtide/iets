@@ -5,6 +5,7 @@ mod make;
 mod outcome;
 mod random;
 mod reduce;
+mod state;
 mod tree;
 mod types;
 
@@ -13,12 +14,13 @@ use std::io::Write;
 
 use outcome::{Answer, Difference, Outcome, Programs, append, compare};
 use tree::{Tree, to_text};
-use types::{PLAIN, Signature, signatures};
+use types::{PLAIN, Signature};
 
 const USAGE: &str = "usage: fuzz show SEED FIRST COUNT      prints programs
        fuzz hunt SEED FIRST COUNT      compares both evaluators, and makes the differences small
        fuzz text FILE..                compares both on the text of files
-The environment has ORACLE, BATCH, WORK (a folder), GROUP, MODE, REPORT (a file) and PLACES (1: compare traces, too).";
+The environment has ORACLE, BATCH, WORK (a folder), GROUP, MODE, REPORT (a file), PLACES (1: compare traces, too)
+and STATE (1: programs that show what an operation evaluated).";
 
 /// So many programs go to the evaluators at once.
 const ROUND: usize = 500;
@@ -53,13 +55,27 @@ fn programs() -> Programs {
     }
 }
 
+/// The program with this number, as its format and a tree.
+fn program(seed: u64, number: u64, signatures: &[Signature]) -> (char, Tree) {
+    if is_on("STATE") { state::program(seed, number, signatures) } else { make::program(seed, number, signatures) }
+}
+
+fn is_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value == "1")
+}
+
+fn signatures() -> Vec<Signature> {
+    let more = if is_on("STATE") { state::MORE } else { "" };
+    types::signatures(PLAIN).into_iter().chain(types::signatures(more)).collect()
+}
+
 fn source(seed: u64, number: u64, signatures: &[Signature]) -> String {
-    let (format, tree) = make::program(seed, number, signatures);
+    let (format, tree) = program(seed, number, signatures);
     format!("{format}{}", to_text(&tree, make::style(seed, number)))
 }
 
 fn show(seed: u64, first: u64, count: u64) {
-    let signatures = signatures(PLAIN);
+    let signatures = signatures();
     let mut out = std::io::stdout().lock();
     for number in first..first + count {
         writeln!(out, "{}", source(seed, number, &signatures)).expect("standard output");
@@ -88,6 +104,17 @@ fn both(theirs: &Answer, own: &Answer, full: bool) -> String {
     format!("  Nix: {}\n  own: {}", side(theirs), side(own))
 }
 
+/// The first words that are different, without the content of texts and numbers.
+fn first_difference(a: &[u8], b: &[u8]) -> [String; 2] {
+    let pairs = outcome::words(a).into_iter().zip(outcome::words(b));
+    let (a, b) = pairs.into_iter().find(|(a, b)| a != b).unwrap_or((b"the end", b"the end"));
+    [a, b].map(|word| match word[0] {
+        b'"' => "a text".to_string(),
+        b'0'..=b'9' | b'-' => "a number".to_string(),
+        _ => String::from_utf8_lossy(word).into_owned(),
+    })
+}
+
 struct Hunt {
     signatures: Vec<Signature>,
     programs: Programs,
@@ -104,11 +131,11 @@ impl Hunt {
         let mut alone = programs();
         alone.group = 1;
         Hunt {
-            signatures: signatures(PLAIN),
+            signatures: signatures(),
             programs: programs(),
             alone,
             report: variable("REPORT", "/dev/stdout"),
-            places: variable("PLACES", "0") == "1",
+            places: is_on("PLACES"),
             kinds: HashMap::new(),
         }
     }
@@ -161,7 +188,7 @@ impl Hunt {
         if *count > EXAMPLES {
             return;
         }
-        let (format, tree) = make::program(seed, number, &self.signatures);
+        let (format, tree) = program(seed, number, &self.signatures);
         let start = format!("{format}{}", to_text(&tree, None));
         let (a, b) = self.alone.answers(&[text.to_string(), start]);
         let again: Vec<bool> =
@@ -211,6 +238,10 @@ impl Hunt {
 
 /// Differences with the same text here have probably the same cause.
 fn kind_of(difference: Difference, theirs: &Answer, own: &Answer) -> String {
+    if let (Difference::Value, Outcome::Value(a), Outcome::Value(b)) = (difference, &theirs.outcome, &own.outcome) {
+        let [a, b] = first_difference(a, b);
+        return format!("{difference:?}: {a} | {b}");
+    }
     let side = |answer: &Answer| match &answer.outcome {
         Outcome::Value(_) => "a value".to_string(),
         Outcome::Error { class, message, .. } => {

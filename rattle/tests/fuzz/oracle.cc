@@ -1,7 +1,7 @@
 // oracle FILE GROUP SECONDS    evaluates the programs of FILE with the libraries of Nix
 //
 // The programs end with a zero byte, and the first byte of each one is the format: s = --strict, l = without it, j = --json,
-// x = --xml. GROUP programs share one evaluator, in a process of their own.
+// x = --xml, n and y = the last two without --strict. GROUP programs share one evaluator, in a process of their own.
 //
 // Standard output has a record for each program: a line "= N" for a value or "! N CLASS LENGTH" for an error, then the value,
 // or the message (LENGTH bytes) and the report with all traces. A record ends with a zero byte. Standard error has the
@@ -63,10 +63,10 @@ static void evaluate(Programs & programs, const std::string & program, std::ostr
     char format = program[0];
     state.eval(state.parseExprFromString(program.substr(1), programs.here), v);
     state.forceValue(v, v.determinePos(noPos));
-    if (format == 'x')
-        printValueAsXML(state, true, false, v, out, context, noPos);
-    else if (format == 'j')
-        printValueAsJSON(state, true, v, v.determinePos(noPos), out, context);
+    if (format == 'x' || format == 'y')
+        printValueAsXML(state, format == 'x', false, v, out, context, noPos);
+    else if (format == 'j' || format == 'n')
+        printValueAsJSON(state, format == 'j', v, v.determinePos(noPos), out, context);
     else {
         if (format == 's')
             state.forceValueDeep(v);

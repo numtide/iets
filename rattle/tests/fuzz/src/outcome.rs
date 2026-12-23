@@ -226,7 +226,7 @@ fn list_around(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
 }
 
 /// Only the program turns tabs into spaces, and the space at the end of a line is not the same.
-fn words(text: &[u8]) -> Vec<&[u8]> {
+pub fn words(text: &[u8]) -> Vec<&[u8]> {
     text.split(|c| b" \t\r\n".contains(c)).filter(|word| !word.is_empty()).collect()
 }
 

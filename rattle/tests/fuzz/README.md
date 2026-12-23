@@ -19,6 +19,10 @@ It counts «late check» apart, too. By default, a helper thread looks for synta
 evaluator runs (point 1 of `design/DECISIONS.md`). So a `trace` can print a line before the error comes. With `MODE=all`,
 the check comes first, and there is no such difference.
 
+`STATE=1` makes other programs: `let v0 = …; v1 = …; in builtins.seq (OPERATION) [ v0 v1 ]`, printed without `--strict`.
+They show what an operation evaluated in its operands, and whether two results are one object. `src/state.rs` takes each
+operator, builtin and form of the language equally often. The formats `n` and `y` are JSON and XML without `--strict`.
+
 `GROUP=100` gives each process at most 100 programs. A new process starts at the same program in both evaluators: after a
 syntax error or an unknown name, too. Our evaluator needs a new state after such a program, and the names that a process
 knows already change the order in which it visits attributes.

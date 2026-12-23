@@ -82,8 +82,10 @@ fn evaluate(vm: &mut Vm, program: &[u8], dir: &[u8], out: &mut Vec<u8>) -> Resul
     let value = vm.forced(cell)?;
     let mut contexts = Union::default();
     match program[0] {
-        b'x' => vm.print_xml(value, Xml { strict: true, location: false }, out, &mut contexts),
-        b'j' => vm.print_json(value, Place::Unknown, true, out, &mut contexts),
+        b'x' | b'y' => {
+            vm.print_xml(value, Xml { strict: program[0] == b'x', location: false }, out, &mut contexts)
+        }
+        b'j' | b'n' => vm.print_json(value, Place::Unknown, program[0] == b'j', out, &mut contexts),
         format => {
             if format == b's' {
                 vm.deep(value)?;

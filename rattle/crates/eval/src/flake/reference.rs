@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use super::input::{check_repository, check_values, flag_attr, is_branch_name, is_flake_id, need, read_text};
+use super::input::{check_repository, check_values, is_branch_name, is_flake_id, need};
 use crate::hash::revision_digest;
 use crate::json::write_string;
 use crate::settings::warn;

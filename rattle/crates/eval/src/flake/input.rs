@@ -1,7 +1,7 @@
 //! The attributes of an input. The sources in Nix are fetchers.cc, attrs.cc, and `inputFromAttrs` in each file of
 //! libfetchers.
 
-use super::reference::{Attr, Attrs, Refused, Result, Url, fixed_git_url, json_of, text_attr, to_text, wrong};
+use super::reference::{Attr, Attrs, Result, Url, fixed_git_url, json_of, text_attr, to_text, wrong};
 use super::trees::sri;
 use crate::error::Failed;
 use crate::hash::Algo;

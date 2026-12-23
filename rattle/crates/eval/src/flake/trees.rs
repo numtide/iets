@@ -4,7 +4,7 @@
 
 use super::Answer;
 use super::commits::Tree;
-use super::input::{flag_attr, need};
+use super::input::flag_attr;
 use super::lock::Values;
 use super::reference::{Attr, Attrs, Refused, check_url, parse, text_attr, to_text};
 use crate::added::{Kept, is_kept};

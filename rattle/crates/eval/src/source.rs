@@ -279,6 +279,11 @@ fn same<T: PartialEq + std::fmt::Debug>(what: &str, a: T, b: T) -> Check {
     if a == b { Ok(()) } else { Err(format!("{what}: {a:?} and {b:?}")) }
 }
 
+/// Each compile gives other numbers to the origins of dynamic names.
+fn without_origin(name: Sym) -> Sym {
+    if name == NONE || name & DYNAMIC == 0 { name } else { DYNAMIC }
+}
+
 impl Vm {
     fn compare_units(&self, unit: &Unit, second: &Ends) -> Check {
         let first = &self.generator.first;
@@ -372,7 +377,7 @@ impl Compare<'_> {
         same("body", (a.header, a.arity, a.in_heap), (b.header, b.arity, b.in_heap))?;
         same("start of a body", a.pc - self.first.pc, b.pc - self.second.pc)?;
         // The second one has no origins.
-        let name = |b| code.name_or_origin(b).map(|name| if name & DYNAMIC == 0 { name } else { DYNAMIC });
+        let name = |b| code.name_or_origin(b).map(without_origin);
         same("name", name(self.first.body + i), name(self.second.body + i))?;
         if a.form == NONE || b.form == NONE {
             return same("form", a.form, b.form);
@@ -388,7 +393,8 @@ impl Compare<'_> {
     fn late(&self, i: u32) -> Check {
         let code = &self.vm.code;
         let (a, b) = (code.lates.get(self.first.late + i), code.lates.get(self.second.late + i));
-        same("late value", (a.start, a.end, a.level, a.name), (b.start, b.end, b.level, b.name))?;
+        same("late value", (a.start, a.end, a.level), (b.start, b.end, b.level))?;
+        same("name of a late value", without_origin(a.name), without_origin(b.name))?;
         same("body", a.body - self.first.body, b.body - self.second.body)?;
         self.scope_number(a.scope, b.scope)
     }
@@ -453,6 +459,16 @@ mod tests {
         let source = vm.code_pos(pc).map_or("", |at| &text[at.byte as usize..]).to_string();
         let texts = vm.code_traces(pc, &[]).into_iter();
         (source, texts.map(|around| String::from_utf8_lossy(around.text.as_bytes()).into_owned()).collect())
+    }
+
+    /// The check after each compile must accept the origins of dynamic names.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn late_values_with_dynamic_names() {
+        let (_lock, mut vm) = vm();
+        let value = format!("{{ a = [ {} ]; }}", "x ".repeat(2000));
+        vm.eval_text(format!("x: {{ ${{x}} = {value}; b.${{x}} = {value}; }}").as_bytes(), b"/");
+        assert!(vm.code.lates.len() >= 2);
     }
 
     /// The positions and the traces of `nix-instantiate --show-trace`.

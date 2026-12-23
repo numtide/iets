@@ -112,10 +112,11 @@ impl Vm {
     /// `force` for a function that returns a `Result`.
     #[inline(always)]
     pub fn forced(&mut self, cell: Word) -> Result<Word, Failed> {
-        match self.force(cell) {
-            ERR => Err(Failed),
-            value => Ok(value),
-        }
+        let value = match self.heap.done(cell) {
+            Some(value) => value,
+            None => self.force(cell),
+        };
+        if value == ERR { Err(Failed) } else { Ok(value) }
     }
 
     /// `call` for a function that returns a `Result`.

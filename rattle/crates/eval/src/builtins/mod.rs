@@ -17,9 +17,9 @@ mod stores;
 mod strings;
 
 use crate::error::{Class, Failed, Msg};
-pub use crate::run::Args;
 use crate::internal;
 use crate::ops::Coerce;
+pub use crate::run::Args;
 use crate::sym;
 use crate::sys;
 use crate::vm::Vm;
@@ -202,6 +202,9 @@ impl Vm {
     #[inline(always)]
     pub fn list_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
+        if self.heap.is_list(value) {
+            return Ok(value);
+        }
         self.need(Vm::need_list, value, why)
     }
 
@@ -209,6 +212,9 @@ impl Vm {
     #[inline(always)]
     pub fn set_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
+        if self.is_set(value) {
+            return Ok(value);
+        }
         self.need(Vm::need_set, value, why)
     }
 

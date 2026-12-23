@@ -36,12 +36,8 @@ impl Run {
     /// Each side of a plan has at most this many names.
     pub const MAX_NAMES: u32 = 0x7FFF;
 
-    fn new(right: bool, slot: u32) -> Run {
-        Run(slot | 1 << 16 | if right { FROM_RIGHT } else { 0 })
-    }
-
-    fn is_before(self, next: Run) -> bool {
-        self.is_right() == next.is_right() && self.first() + self.count() == next.first()
+    fn new(right: bool, first: u32, count: u32) -> Run {
+        Run(first | count << 16 | if right { FROM_RIGHT } else { 0 })
     }
 
     #[inline(always)]
@@ -345,15 +341,15 @@ impl Shapes {
 
     #[inline(never)]
     fn make_plan(&mut self, a: ShapeId, b: ShapeId) -> PlanId {
-        let mut names = Vec::new();
-        let mut runs: Vec<Run> = Vec::new();
         assert!(self.size(a).max(self.size(b)) <= Run::MAX_NAMES);
-        merge_names(self.names(a), self.names(b), |name, right, slot| {
-            names.push(name);
-            let next = Run::new(right, slot);
+        let (a_names, b_names) = (self.names(a), self.names(b));
+        let mut names = Vec::with_capacity(a_names.len() + b_names.len());
+        let mut runs: Vec<Run> = Vec::with_capacity(8);
+        merge_names(a_names, b_names, |part, right, first| {
+            names.extend_from_slice(part);
             match runs.last_mut() {
-                Some(last) if last.is_before(next) => last.0 += 1 << 16,
-                _ => runs.push(next),
+                Some(last) if last.is_right() == right => last.0 += (part.len() as u32) << 16,
+                _ => runs.push(Run::new(right, first as u32, part.len() as u32)),
             }
         });
         let shape = self.intern(&names);
@@ -440,8 +436,7 @@ impl Shapes {
         parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
         while parts.len() > 1 {
             let (a, b) = (parts.pop().unwrap(), parts.pop().unwrap());
-            let mut both = Vec::with_capacity(a.len() + b.len());
-            merge_names(&a, &b, |name, _, _| both.push(name));
+            let both = union_of_names(&a, &b);
             let place = parts.partition_point(|part| part.len() > both.len());
             parts.insert(place, both);
         }
@@ -451,43 +446,82 @@ impl Shapes {
     }
 }
 
-/// Gives each name of two sorted lists once, whether it is in the right list, and its slot there or in the left one.
-fn merge_names(a: &[Sym], b: &[Sym], mut each: impl FnMut(Sym, bool, u32)) {
+/// The names of two sorted lists.
+fn union_of_names(a: &[Sym], b: &[Sym]) -> Vec<Sym> {
+    let mut both = Vec::with_capacity(a.len() + b.len());
+    merge_names(a, b, |names, _, _| both.extend_from_slice(names));
+    both
+}
+
+/// Gives the names of two sorted lists in order: a part of one list, whether it is the right one, and the slot of its first
+/// name. The right list gives a name that both have. Names of one file have numbers that follow each other, so the parts
+/// are long.
+fn merge_names(a: &[Sym], b: &[Sym], mut each: impl FnMut(&[Sym], bool, usize)) {
     let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        if j == b.len() || i < a.len() && a[i] < b[j] {
-            each(a[i], false, i as u32);
-            i += 1;
-        } else {
-            if i < a.len() && a[i] == b[j] {
-                i += 1;
-            }
-            each(b[j], true, j as u32);
-            j += 1;
+    while i < a.len() && j < b.len() {
+        let end = i + count_below(&a[i..], b[j]);
+        if i < end {
+            each(&a[i..end], false, i);
+            i = end;
+        }
+        let same = a[i..].iter().zip(&b[j..]).take_while(|(x, y)| x == y).count();
+        i += same;
+        let more = if i < a.len() { count_below(&b[j + same..], a[i]) } else { b.len() - j - same };
+        let end = j + same + more;
+        if j < end {
+            each(&b[j..end], true, j);
+            j = end;
         }
     }
+    if i < a.len() {
+        each(&a[i..], false, i);
+    }
+    if j < b.len() {
+        each(&b[j..], true, j);
+    }
+}
+
+/// How many names of a sorted list are below `limit`. It is fast for a small number.
+#[inline(always)]
+fn count_below(names: &[Sym], limit: Sym) -> usize {
+    let mut end = 1;
+    while end <= names.len() && names[end - 1] < limit {
+        end *= 2;
+    }
+    let first = end / 2;
+    first + names[first..names.len().min(end)].partition_point(|&name| name < limit)
 }
 
 #[inline(never)]
 fn find_large(shape: &Shape, y: Sym) -> Option<u32> {
-    let lanes = unsafe { std::slice::from_raw_parts(shape.names as *const [Sym; 8], shape.n.div_ceil(8) as usize) };
-    let found = |lane: usize| {
-        let equal = eq8(&lanes[lane], y);
-        if equal != 0 { Some(lane as u32 * 8 + equal.trailing_zeros()) } else { None }
-    };
-    if lanes.len() <= 6 {
-        return (0..lanes.len()).find_map(found);
-    }
-    // The first lane whose last name is not below `y`. The last lane ends with `NONE` or the largest name.
-    let (mut first, mut count) = (0, lanes.len());
-    while count > 1 {
-        let half = count / 2;
-        if lanes[first + half - 1][7] < y {
-            first += half;
+    let lanes = shape.names as *const [Sym; 8];
+    let mut count = shape.n.div_ceil(8) as usize;
+    // SAFETY: `count` lanes start at `lanes`, and `first` and the `count` lanes after it stay in this range.
+    unsafe {
+        let mut first = lanes;
+        if count <= 6 {
+            let end = lanes.add(count);
+            while first != end {
+                let equal = eq8(&*first, y);
+                if equal != 0 {
+                    return Some((first.addr() - lanes.addr()) as u32 / 4 + equal.trailing_zeros());
+                }
+                first = first.add(1);
+            }
+            return None;
         }
-        count -= half;
+        // The first lane whose last name is not below `y`. The last lane ends with `NONE` or the largest name.
+        while count > 1 {
+            let half = count / 2;
+            let next = first.add(half);
+            if (*next.sub(1))[7] < y {
+                first = next;
+            }
+            count -= half;
+        }
+        let equal = eq8(&*first, y);
+        if equal != 0 { Some((first.addr() - lanes.addr()) as u32 / 4 + equal.trailing_zeros()) } else { None }
     }
-    found(first)
 }
 
 #[cfg(test)]
@@ -533,6 +567,17 @@ mod tests {
         assert_eq!(shapes.union(&[a, b]), shape);
         assert_eq!(shapes.union(&[b, a, b]), shape);
         assert_eq!(shapes.merge(a, b), plan);
+    }
+
+    #[test]
+    fn union_of_a_short_and_a_long_list() {
+        let long: Vec<Sym> = (0..100).map(|i| i * 3 + 10).collect();
+        for short in [&[][..], &[1], &[10], &[13, 14, 15, 16], &[307, 308, 400], &[1, 2, 100, 101, 102, 307]] {
+            let mut expected: Vec<Sym> = long.iter().chain(short).copied().collect();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(union_of_names(short, &long), expected);
+        }
     }
 
     #[test]

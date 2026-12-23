@@ -189,10 +189,17 @@ impl Vm {
                 let flat = self.flatten(s);
                 return self.all_slots(flat);
             }
-            for i in 0..self.shapes.size(*at(s).add(1)) {
-                self.read_slot(s, i);
+            let slots = at(s).add(SLOTS);
+            let shape = self.shapes.shape(self.shape_word(s));
+            let (names, n) = (shape.names, shape.n as usize);
+            let (f, source) = (*slots.add(n), *slots.add(n + 1));
+            let values = self.all_slots(source);
+            for i in 0..n {
+                if *slots.add(i) == HOLE {
+                    *slots.add(i) = self.heap.app(f, &[sym_word(*names.add(i)), *values.add(i)]);
+                }
             }
-            at(s).add(SLOTS)
+            slots
         }
     }
 

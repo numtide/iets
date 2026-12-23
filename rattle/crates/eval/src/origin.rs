@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use crate::pos::{Lines, Pos};
 use crate::sym;
 use crate::sys::exit_full;
+use crate::table::{pair, spread};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -27,13 +28,28 @@ pub enum OriginEntry {
     Formals(BodyId),
 }
 
+impl OriginEntry {
+    fn hash(self) -> usize {
+        let (kind, a, b) = match self {
+            OriginEntry::Lit(literal) => (0, literal as u64, 0),
+            OriginEntry::Pair { left, right, right_shape } => (1, pair(left, right), right_shape),
+            OriginEntry::Dynamic(pos) => (2, pair(pos.file, pos.byte), 0),
+            OriginEntry::Value(origin) => (3, origin as u64, 0),
+            OriginEntry::Each(list) => (4, list as u64, 0),
+            OriginEntry::Formals(body) => (5, body as u64, 0),
+        };
+        spread(spread(a) ^ pair(kind, b)) as usize
+    }
+}
+
 const MAX_ORIGINS: usize = 1 << 24;
 
 /// The fields of `Vm` for this module.
 pub struct Origins {
     entries: Vec<OriginEntry>,
-    /// Of the entries that an operation can make again.
-    known: HashMap<OriginEntry, OriginId>,
+    /// The numbers of the entries that an operation can make again, by hash, or 0.
+    known: Vec<OriginId>,
+    count: usize,
     /// By file.
     pub(crate) lines: RefCell<HashMap<FileId, Lines>>,
 }
@@ -42,7 +58,7 @@ impl Default for Origins {
     fn default() -> Origins {
         // Nobody reads entry 0.
         let entries = vec![OriginEntry::Lit(NONE)];
-        Origins { entries, known: HashMap::new(), lines: RefCell::default() }
+        Origins { entries, known: vec![0; 1 << 12], count: 0, lines: RefCell::default() }
     }
 }
 
@@ -56,12 +72,37 @@ impl Origins {
     }
 
     fn intern(&mut self, entry: OriginEntry) -> OriginId {
-        if let Some(&known) = self.known.get(&entry) {
-            return known;
+        let mask = self.known.len() - 1;
+        let mut at = entry.hash();
+        while self.known[at & mask] != 0 {
+            let number = self.known[at & mask];
+            if self.entries[number as usize] == entry {
+                return number;
+            }
+            at += 1;
         }
         let number = self.push(entry);
-        self.known.insert(entry, number);
+        self.known[at & mask] = number;
+        self.count += 1;
+        if self.count * 2 > self.known.len() {
+            self.grow();
+        }
         number
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let doubled = vec![0; self.known.len() * 2];
+        let mask = doubled.len() - 1;
+        for number in std::mem::replace(&mut self.known, doubled) {
+            if number != 0 {
+                let mut at = self.entries[number as usize].hash();
+                while self.known[at & mask] != 0 {
+                    at += 1;
+                }
+                self.known[at & mask] = number;
+            }
+        }
     }
 
     /// Call it one time for each literal.

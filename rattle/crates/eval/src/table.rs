@@ -13,6 +13,12 @@ pub fn pair(high: u32, low: u32) -> u64 {
     (high as u64) << 32 | low as u64
 }
 
+/// 32 well mixed bits.
+#[inline(always)]
+pub fn spread(key: u64) -> u64 {
+    key.wrapping_mul(SPREAD) >> 32
+}
+
 /// An open-address hash table. A key can be any number but `u64::MAX`.
 pub struct NumberMap {
     entries: Vec<(u64, u32)>,
@@ -28,7 +34,7 @@ impl NumberMap {
 
     #[inline(always)]
     fn start(&self, key: u64) -> usize {
-        (key.wrapping_mul(SPREAD) >> 32) as usize & (self.entries.len() - 1)
+        spread(key) as usize & (self.entries.len() - 1)
     }
 
     #[inline(always)]

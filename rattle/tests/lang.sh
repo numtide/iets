@@ -68,6 +68,8 @@ want_recorded() {
 }
 
 want_live() {
+  # The folder of the user is no real one.
+  local -x XDG_CACHE_HOME=$2/cache
   local name=$1 dir=$2 code
   limited 5 "$name" "$NIX_ORACLE" >"$dir/raw.out" 2>"$dir/raw.err"; code=$?
   if [ $code = 1 ] && [[ $name = eval-okay-* ]]; then

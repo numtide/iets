@@ -2,6 +2,7 @@
 //!
 //! `INTERFACES.md` in this folder tells which module does what.
 
+mod assert;
 pub mod builtins;
 pub mod check;
 pub mod code;
@@ -28,6 +29,7 @@ pub mod parse;
 pub mod pos;
 pub mod print;
 pub mod regex;
+mod report;
 pub mod run;
 pub mod set;
 pub mod shape;
@@ -40,6 +42,7 @@ pub mod table;
 #[cfg(test)]
 mod testing;
 pub mod toml;
+mod tree_text;
 pub mod version;
 pub mod vm;
 pub mod word;

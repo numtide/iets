@@ -10,7 +10,7 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
-use crate::error::Class;
+use crate::error::{Class, TOO_MANY_CALLS};
 use crate::heap::{Heap, SLOTS, at, header, read_pair, state, word_of, write_pair};
 use crate::sys::CODE_START;
 use crate::vm::Vm;
@@ -30,7 +30,7 @@ pub(crate) struct Record {
 pub(crate) mod record {
     /// Continue at `pc` with `fp`.
     pub const RETURN: u32 = 0;
-    /// Leave `run`.
+    /// `NATIVE | next << 8`: leave `run`. `next` tells whether native code calls a function or forces a cell.
     pub const NATIVE: u32 = 1;
     /// `BUILTIN | number << 8`: `acc` is its last argument. The other ones lie at `sp`.
     pub const BUILTIN: u32 = 2;
@@ -42,6 +42,8 @@ pub(crate) mod record {
     pub const TRY: u32 = 5;
     /// `addErrorContext`. `pc` = the cell of the text.
     pub const CONTEXT: u32 = 6;
+    /// A step of a call through `__functor`. `pc` = the set.
+    pub const FUNCTOR: u32 = 7;
 }
 
 #[derive(Clone, Copy)]
@@ -82,10 +84,13 @@ pub(crate) struct Machine {
     pub limit: *mut Record,
     /// How many `run` and other recursive native functions are active.
     pub native_depth: u32,
+    /// How many of them are not `run`. Nix counts them as calls.
+    pub nested: usize,
 }
 
-/// Each native level can use 100 KB, because the stack of the evaluator has 1 GiB.
-pub(crate) const MAX_NATIVE_DEPTH: u32 = 10_000;
+/// A level of `max-call-depth` has at most two native levels: one that compares or prints, and one that forces a part of it.
+/// Each one can use 50 KB, because the stack of the evaluator has 1 GiB.
+pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * crate::slow::MAX_CALLS as u32;
 
 impl Machine {
     pub fn new(heap: &Heap) -> Machine {
@@ -96,6 +101,7 @@ impl Machine {
             first_record: records,
             limit: unsafe { records.add(crate::slow::MAX_CALLS) },
             native_depth: 0,
+            nested: 0,
         }
     }
 }
@@ -125,11 +131,11 @@ impl Vm {
     fn enter(&mut self, acc: Word, count: u32, next: Next) -> Word {
         let (sp, cs) = (self.machine.sp, self.machine.cs);
         if self.machine.native_depth >= MAX_NATIVE_DEPTH {
-            return self.fail(Class::Recursion, "stack overflow (possible infinite recursion)");
+            return self.fail(Class::Recursion, TOO_MANY_CALLS);
         }
         self.machine.native_depth += 1;
         let result = unsafe {
-            *cs = Record { kind: record::NATIVE, pc: 0, fp: 0, sp: sp.addr() as u32 };
+            *cs = Record { kind: record::NATIVE | (next as u32) << 8, pc: 0, fp: 0, sp: sp.addr() as u32 };
             let regs = Regs {
                 pc: code::at(Code::RETURN),
                 fp: at(self.heap.root_frame),
@@ -219,7 +225,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    unsafe fn in_heap(&mut self, frame: *mut u32) -> *mut u32 {
+    pub(crate) unsafe fn in_heap(&mut self, frame: *mut u32) -> *mut u32 {
         if frame.addr() < CODE_START { unsafe { self.promote(frame) } } else { frame }
     }
 
@@ -492,7 +498,7 @@ impl Vm {
                         op::JMP => pc = pc.add(a as usize),
                         op::JF | op::JT => {
                             if acc != TRUE && acc != FALSE {
-                                self.fail_type("a Boolean", acc);
+                                self.fail_condition(acc);
                                 leave_to!(Next::Fail);
                             }
                             jump_if!((acc == TRUE) == (word & 0xFF == op::JT), a, 1);
@@ -514,7 +520,7 @@ impl Vm {
                                 ((left << 3) as i32) < ((acc << 3) as i32)
                             } else {
                                 save!();
-                                let Ok(less) = self.less(left, acc) else { leave_to!(Next::Fail) };
+                                let Ok(less) = self.less_operator(left, acc) else { leave_to!(Next::Fail) };
                                 less
                             };
                             jump_if!(less == (word & 0xFF == op::JLT), a, 1);

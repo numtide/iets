@@ -71,13 +71,11 @@ impl Vm {
     /// Goes on from a state that `run` does not handle, up to the next operation. If the `pc` of the result is null, `run`
     /// must return `acc`.
     #[inline(always)]
-    pub(crate) unsafe fn transfer(&mut self, mut regs: Regs, mut next: Next) -> Regs {
+    pub(crate) unsafe fn transfer(&mut self, mut regs: Regs) -> Regs {
         loop {
-            crate::count!(self.heap.counts.steps[next as usize]);
-            next = match next {
-                Next::Run => return regs,
-                Next::Force => unsafe { self.start_force(&mut regs) },
-                Next::Return => unsafe { self.finish_record(&mut regs) },
+            crate::count!(self.heap.counts.steps[regs.next as usize]);
+            regs.next = match regs.next {
+                Next::Run | Next::Force => return regs,
                 Next::Apply => unsafe { self.apply(&mut regs) },
                 Next::Fail => unsafe { self.unwind(&mut regs) },
             };
@@ -98,52 +96,18 @@ impl Vm {
         regs.pc = code::at(Code::RETURN);
     }
 
-    unsafe fn start_force(&mut self, regs: &mut Regs) -> Next {
-        unsafe {
-            if !is_thunk(regs.acc) {
-                return Next::Run;
-            }
-            let thunk = at(regs.acc);
-            let (state, second) = read_pair(thunk);
-            match state & 3 {
-                state::DONE => {
-                    regs.acc = second;
-                    return Next::Run;
-                }
-                state::BUSY => {
-                    self.fail_forced(regs, state, second);
-                    return Next::Fail;
-                }
-                _ => {}
-            }
-            let (pc, fp) = (regs.pc.addr() as u32, word_of(regs.fp));
-            self.push_record(regs, regs.acc, pc, fp, regs.sp);
-            if state & 3 == state::CODE {
-                *thunk = state ^ (state::CODE ^ state::BUSY);
-                regs.fp = at(second);
-                regs.pc = code::at(self.code.body(state >> 2).pc);
-                return Next::Run;
-            }
-            *thunk = state ^ (state::APPLY ^ state::BUSY) | state::BUSY_APPLY;
-            regs.count = state >> 2;
-            regs.acc = second;
-            std::ptr::copy_nonoverlapping(thunk.add(2), regs.sp, regs.count as usize);
-            regs.sp = regs.sp.add(regs.count as usize);
-            Next::Apply
-        }
-    }
-
+    /// A thunk that has failed, or one that needs its own value. `pc` and `fp` tell what waits for it.
     #[cold]
     #[inline(never)]
-    fn fail_forced(&mut self, regs: &mut Regs, state: u32, number: u32) {
+    pub(crate) unsafe fn fail_forced(&mut self, thunk: Word, cs: *mut Record, pc: u32, fp: Word) {
+        let (state, number) = unsafe { read_pair(at(thunk)) };
         if state == state::FAILED {
             self.error.repeat(number);
         } else {
             self.fail_here(Class::Recursion, "infinite recursion encountered");
-            self.error.cycle = regs.acc;
+            self.error.cycle = thunk;
         }
-        self.add_waiting(regs.cs, regs.pc.addr() as u32, word_of(regs.fp));
-        self.return_next(regs);
+        self.add_waiting(cs, pc, fp);
     }
 
     /// Adds the step for what goes on at `pc` when it has its value. A return gives the value to the next record, which is
@@ -159,7 +123,7 @@ impl Vm {
     }
 
     /// Adds the step for the call of a builtin.
-    fn add_caller(&mut self, pc: u32) {
+    pub(crate) fn add_caller(&mut self, pc: u32) {
         if pc != Code::RETURN {
             self.error.add(Step::Before(pc));
         }
@@ -175,70 +139,6 @@ impl Vm {
         let is_caught = self.error.current.class.is_caught() && records.iter().any(|record| record.kind == record::TRY);
         self.error.is_caught = Some(is_caught);
         is_caught
-    }
-
-    /// Gives the value in `acc` to the record on top.
-    unsafe fn finish_record(&mut self, regs: &mut Regs) -> Next {
-        unsafe {
-            regs.cs = regs.cs.sub(1);
-            let top = *regs.cs;
-            crate::count!(
-                self.heap.counts.records
-                    [if is_thunk(top.kind) { 7 } else { (top.kind & 0xFF).min(record::CONTEXT) as usize }]
-            );
-            regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
-            if is_thunk(top.kind) {
-                let done = if self.heap.keeps_cell(regs.acc) { state::DONE_CELL } else { state::DONE };
-                write_pair(at(top.kind), done, regs.acc);
-            } else if top.kind != record::RETURN {
-                return self.finish_unusual(regs, top);
-            }
-            regs.pc = code::at(top.pc);
-            regs.fp = at(top.fp);
-            Next::Run
-        }
-    }
-
-    unsafe fn finish_unusual(&mut self, regs: &mut Regs, top: Record) -> Next {
-        unsafe {
-            match top.kind & 0xFF {
-                record::NATIVE => {
-                    regs.pc = std::ptr::null();
-                    Next::Run
-                }
-                record::BUILTIN => {
-                    let builtin = &BUILTINS[(top.kind >> 8) as usize];
-                    let args = regs.sp;
-                    *args.add(builtin.arity as usize - 1) = regs.acc;
-                    regs.pc = code::at(top.pc);
-                    regs.fp = at(top.fp);
-                    let next = self.call_builtin(regs, top.kind >> 8, args);
-                    if next == Next::Fail {
-                        self.add_caller(top.pc);
-                        self.return_next(regs);
-                    }
-                    next
-                }
-                record::MORE => {
-                    regs.count = top.kind >> 8;
-                    regs.sp = regs.sp.add(regs.count as usize);
-                    Next::Apply
-                }
-                record::PATTERN => {
-                    let next = self.bind_pattern(regs, top.pc, top.fp);
-                    if next == Next::Fail {
-                        // `pc` is still in the code of the argument.
-                        self.return_next(regs);
-                    }
-                    next
-                }
-                record::TRY => {
-                    regs.acc = self.try_result(true, top.pc);
-                    Next::Return
-                }
-                _ => Next::Return,
-            }
-        }
     }
 
     /// The result can be a cell. It is forced, and `pc` runs then.
@@ -345,7 +245,7 @@ impl Vm {
     unsafe fn apply_lambda(&mut self, regs: &mut Regs, number: BodyId, frame: Word) -> Next {
         unsafe {
             let body = self.code.body(number);
-            let Some(args) = self.take_args(regs, body.arity as u32) else { return Next::Return };
+            let Some(args) = self.take_args(regs, body.arity as u32) else { return Next::Run };
             if body.form != NONE {
                 self.push_record(regs, record::PATTERN, regs.acc, *args, regs.sp);
                 regs.acc = *args;
@@ -367,7 +267,7 @@ impl Vm {
         unsafe {
             let builtin = &BUILTINS[number as usize];
             let arity = builtin.arity as usize;
-            let Some(mut args) = self.take_args(regs, arity as u32) else { return Next::Return };
+            let Some(mut args) = self.take_args(regs, arity as u32) else { return Next::Run };
             if args.add(arity) != regs.sp {
                 // The arguments that are left must stay below `sp` when the builtin runs.
                 std::ptr::copy_nonoverlapping(args, regs.sp, arity);
@@ -392,33 +292,30 @@ impl Vm {
 
     // Set patterns.
 
-    /// Starts a function with a set pattern. `acc` is the value of the argument. `cell` is its cell or `HOLE`.
-    unsafe fn bind_pattern(&mut self, regs: &mut Regs, function: Word, cell: Word) -> Next {
+    /// The frame of a function with a set pattern, or null. `cell` is the cell of the argument or `HOLE`.
+    #[inline(never)]
+    pub(crate) unsafe fn bind_pattern(&mut self, function: Word, cell: Word, argument: Word, sp: *mut u32) -> *mut u32 {
         unsafe {
-            let (argument, first) = (regs.acc, if cell == HOLE { regs.acc } else { cell });
-            let (number, frame) = self.heap.lambda(function).expect("a function");
-            let body = self.code.body(number);
+            let (header, outer) = read_pair(at(function));
+            let body = self.code.body(header >> 8);
             if !self.is_set(argument) {
                 self.fail_argument(argument, function);
-                return Next::Fail;
+                return std::ptr::null_mut();
             }
-            let (new, sp) = self.new_frame(body.header, body.in_heap != 0, regs.sp);
-            write_pair(new, body.header, frame);
-            *new.add(SLOTS) = first;
-            regs.sp = sp;
-            regs.fp = new;
-            let names = new.add(SLOTS + 1);
+            let (frame, _) = self.new_frame(body.header, body.in_heap != 0, sp);
+            write_pair(frame, body.header, outer);
+            *frame.add(SLOTS) = if cell == HOLE { argument } else { cell };
+            let names = frame.add(SLOTS + 1);
             let result = if self.is_partial_overlay(argument, body.form) {
                 self.bind_each(argument, body.form, function, names)
             } else {
                 self.bind_by_plan(argument, body.form, function, names)
             };
-            let Ok(has_defaults) = result else { return Next::Fail };
-            if has_defaults {
-                regs.fp = self.bind_defaults(body.form, new);
+            match result {
+                Ok(false) => frame,
+                Ok(true) => self.bind_defaults(body.form, frame),
+                Err(_) => std::ptr::null_mut(),
             }
-            regs.pc = code::at(body.pc);
-            Next::Run
         }
     }
 
@@ -598,7 +495,8 @@ impl Vm {
                     record::PATTERN => self.trace_at(CALL_SITE, Place::Caller),
                     record::TRY if self.error.current.class.is_caught() => {
                         regs.acc = self.try_result(false, FALSE);
-                        return Next::Return;
+                        self.return_next(regs);
+                        return Next::Run;
                     }
                     record::TRY => self.trace_at(calling_builtin("tryEval"), Place::Caller),
                     record::CONTEXT => {

@@ -55,6 +55,7 @@ pub(crate) struct Regs {
     pub acc: Word,
     /// For `Next::Apply`: how many arguments lie below `sp`.
     pub count: u32,
+    pub next: Next,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,8 +63,6 @@ pub(crate) enum Next {
     Run,
     /// Force the cell in `acc`, then continue at `pc` with `fp`.
     Force,
-    /// Give `acc`, a value, to the record on top.
-    Return,
     /// Apply `acc`, then give the result to the record on top.
     Apply,
     /// Handle the error in `vm.error`.
@@ -136,15 +135,15 @@ impl Vm {
         self.machine.native_depth += 1;
         let result = unsafe {
             *cs = Record { kind: record::NATIVE | (next as u32) << 8, pc: 0, fp: 0, sp: sp.addr() as u32 };
-            let regs = Regs {
+            self.run(Regs {
                 pc: code::at(Code::RETURN),
                 fp: at(self.heap.root_frame),
                 sp: sp.add(count as usize),
                 cs: cs.add(1),
                 acc,
                 count,
-            };
-            self.run(regs, next)
+                next,
+            })
         };
         self.machine.native_depth -= 1;
         self.machine.sp = sp;
@@ -174,6 +173,14 @@ impl Vm {
     #[inline(always)]
     unsafe fn cache_at(&self, index: u32) -> u64 {
         unsafe { *self.code.caches.start().add(index as usize) }
+    }
+
+    /// The body of a function without a set pattern that takes exactly `count` arguments.
+    #[inline(always)]
+    unsafe fn plain_function(&self, function: Word, count: u32) -> Option<Body> {
+        let (number, _) = self.heap.lambda(function)?;
+        let body = unsafe { self.body_at(number) };
+        if body.arity as u32 == count && body.form == NONE { Some(body) } else { None }
     }
 
     /// Room for the frame of a body, and the new `sp`.
@@ -231,9 +238,9 @@ impl Vm {
 
     /// Runs code until the record of `enter` gets a value.
     #[inline(never)]
-    unsafe fn run(&mut self, regs: Regs, mut next: Next) -> Word {
+    unsafe fn run(&mut self, regs: Regs) -> Word {
         unsafe {
-            let Regs { mut pc, mut fp, mut sp, mut cs, mut acc, mut count } = regs;
+            let Regs { mut pc, mut fp, mut sp, mut cs, mut acc, mut count, mut next } = regs;
 
             macro_rules! save {
                 () => {
@@ -257,8 +264,13 @@ impl Vm {
                 };
             }
             macro_rules! leave_to {
-                ($next:expr) => {{
+                ($next:expr) => {
+                    leave_to!($next, 0)
+                };
+                // `count` always gets a value here, so that the loop does not keep it.
+                ($next:expr, $count:expr) => {{
                     next = $next;
+                    count = $count;
                     break;
                 }};
             }
@@ -340,6 +352,21 @@ impl Vm {
                     *sp
                 }};
             }
+            // Starts a function with a set pattern. `cell` is the cell of the argument or `HOLE`.
+            macro_rules! bind_pattern {
+                ($function:expr, $cell:expr, $argument:expr) => {
+                    let frame = self.bind_pattern($function, $cell, $argument, sp);
+                    if frame.is_null() {
+                        pc = code::at(Code::RETURN);
+                        leave_to!(Next::Fail);
+                    }
+                    if frame.addr() < CODE_START {
+                        sp = frame.add(SLOTS + (*frame >> 8) as usize);
+                    }
+                    fp = frame;
+                    pc = code::at(self.body_at(*at($function) >> 8).pc);
+                };
+            }
             // `acc` = the result of a function that returns `ERR` for a failure.
             macro_rules! try_acc {
                 ($value:expr) => {
@@ -351,29 +378,124 @@ impl Vm {
             }
 
             loop {
+                if next == Next::Force {
+                    next = Next::Run;
+                    if is_thunk(acc) {
+                        let thunk = at(acc);
+                        let (state, second) = read_pair(thunk);
+                        if state & 3 == state::DONE {
+                            acc = second;
+                        } else if state & 3 == state::BUSY {
+                            self.fail_forced(acc, cs, pc.addr() as u32, word_of(fp));
+                            pc = code::at(Code::RETURN);
+                            next = Next::Fail;
+                        } else {
+                            push_record!(acc, pc.addr() as u32, word_of(fp), sp);
+                            if state & 3 == state::CODE {
+                                *thunk = state ^ (state::CODE ^ state::BUSY);
+                                fp = at(second);
+                                pc = code::at(self.body_at(state >> 2).pc);
+                            } else {
+                                *thunk = state ^ (state::APPLY ^ state::BUSY) | state::BUSY_APPLY;
+                                pc = code::at(Code::RETURN);
+                                acc = second;
+                                count = state >> 2;
+                                for i in 0..count as usize {
+                                    *sp.add(i) = *thunk.add(SLOTS + i);
+                                }
+                                sp = sp.add(count as usize);
+                                next = Next::Apply;
+                            }
+                        }
+                    }
+                }
+                if next == Next::Apply
+                    && let Some(value) = self.heap.done(acc)
+                    && let Some(body) = self.plain_function(value, count)
+                {
+                    let args = sp.sub(count as usize);
+                    let (new, new_sp) = self.new_frame(body.header, body.in_heap != 0, sp);
+                    write_pair(new, body.header, *at(value).add(1));
+                    for i in 0..count as usize {
+                        *new.add(SLOTS + i) = *args.add(i);
+                    }
+                    sp = new_sp;
+                    fp = new;
+                    pc = code::at(body.pc);
+                    next = Next::Run;
+                }
                 if next != Next::Run {
-                    let regs = self.transfer(Regs { pc, fp, sp, cs, acc, count }, next);
+                    let regs = self.transfer(Regs { pc, fp, sp, cs, acc, count, next });
                     if regs.pc.is_null() {
                         return regs.acc;
                     }
-                    Regs { pc, fp, sp, cs, acc, count } = regs;
+                    Regs { pc, fp, sp, cs, acc, count, next } = regs;
+                    if next == Next::Force {
+                        continue;
+                    }
                 }
                 loop {
                     let word = *pc;
                     let a = word >> 8;
                     match word & 0xFF {
                         op::RET => {
-                            let record = *cs.sub(1);
-                            if is_thunk(record.kind) {
-                                let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
-                                write_pair(at(record.kind), done, acc);
-                            } else if record.kind != record::RETURN {
-                                leave_to!(Next::Return);
+                            // Half of all returns come to another return.
+                            let unusual = loop {
+                                let record = *cs.sub(1);
+                                if is_thunk(record.kind) {
+                                    let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
+                                    write_pair(at(record.kind), done, acc);
+                                } else if record.kind != record::RETURN {
+                                    break Some(record);
+                                }
+                                cs = cs.sub(1);
+                                pc = code::at(record.pc);
+                                if *pc != op::RET {
+                                    fp = at(record.fp);
+                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    break None;
+                                }
+                            };
+                            let Some(record) = unusual else { continue };
+                            let more = record.kind >> 8;
+                            match record.kind & 0xFF {
+                                record::NATIVE => return acc,
+                                record::BUILTIN => {
+                                    let builtin = BUILTINS.get_unchecked(more as usize);
+                                    cs = cs.sub(1);
+                                    pc = code::at(record.pc);
+                                    fp = at(record.fp);
+                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    let end = sp.add(builtin.arity as usize);
+                                    *end.sub(1) = acc;
+                                    self.machine.sp = end;
+                                    self.machine.cs = cs;
+                                    acc = (builtin.f)(self, args_at(sp));
+                                    if acc == ERR {
+                                        self.add_caller(record.pc);
+                                        pc = code::at(Code::RETURN);
+                                        leave_to!(Next::Fail);
+                                    }
+                                    force!(pc);
+                                }
+                                record::MORE => {
+                                    cs = cs.sub(1);
+                                    sp = std::ptr::without_provenance_mut::<u32>(record.sp as usize).add(more as usize);
+                                    leave_to!(Next::Apply, more);
+                                }
+                                record::PATTERN => {
+                                    cs = cs.sub(1);
+                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    bind_pattern!(record.pc, record.fp, acc);
+                                }
+                                kind => {
+                                    cs = cs.sub(1);
+                                    sp = std::ptr::without_provenance_mut(record.sp as usize);
+                                    if kind == record::TRY {
+                                        acc = self.try_result(true, record.pc);
+                                    }
+                                }
                             }
-                            cs = cs.sub(1);
-                            pc = code::at(record.pc);
-                            fp = at(record.fp);
-                            sp = std::ptr::without_provenance_mut(record.sp as usize);
                         }
                         op::K => {
                             acc = *pc.add(1);
@@ -580,13 +702,16 @@ impl Vm {
                                         push_return!(then, sp);
                                         push_record!(record::PATTERN, function, HOLE, sp);
                                         pc = code::at(self.body_at(descriptor >> 3).pc);
+                                        continue;
+                                    }
+                                    acc = build!(descriptor);
+                                    push_return!(then, sp);
+                                    if let Some(argument) = self.heap.done(acc) {
+                                        bind_pattern!(function, acc, argument);
                                     } else {
-                                        acc = build!(descriptor);
-                                        push_return!(then, sp);
                                         push_record!(record::PATTERN, function, acc, sp);
                                         pc = code::at(Code::RETURN);
-                                        force!(pc);
-                                        leave_to!(Next::Return);
+                                        leave_to!(Next::Force);
                                     }
                                     continue;
                                 }
@@ -637,8 +762,7 @@ impl Vm {
                             }
                             push_return!(then, args);
                             sp = args.add(a as usize);
-                            count = a;
-                            leave_to!(Next::Apply);
+                            leave_to!(Next::Apply, a);
                         }
                         op::SETS => {
                             let first = SLOTS + *pc.add(1) as usize;

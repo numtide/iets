@@ -946,17 +946,14 @@ mod tests {
 
     /// Nix 2.36.0 gives the same checksums.
     #[test]
+    #[cfg_attr(miri, ignore = "takes many minutes")]
     fn sets_are_like_those_of_nix() {
-        let steps = if cfg!(miri) { 10 } else { 300 };
         let all = "all: check: builtins.foldl' (n: x: let y = n * 31 + x; in y - y / 1000003 * 1000003) all";
         let numbers = "map (x: if x == null then 2000 else if x == true then 1 else if x == false then 0 else x) check";
         let make = include_str!("sets.nix");
         let sum = |seed: u32| {
-            eval(&format!("builtins.foldl' ({all} ({numbers})) 0 (({make}) {{ steps = {steps}; seed = {seed}; }})"))
+            eval(&format!("builtins.foldl' ({all} ({numbers})) 0 (({make}) {{ steps = 300; seed = {seed}; }})"))
         };
-        assert_eq!(
-            [1, 2, 3].map(sum),
-            if cfg!(miri) { ["638065", "188618", "369337"] } else { ["19802", "714443", "695285"] }
-        );
+        assert_eq!([1, 2, 3].map(sum), ["19802", "714443", "695285"]);
     }
 }

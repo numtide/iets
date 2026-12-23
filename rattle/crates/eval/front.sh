@@ -4,7 +4,7 @@
 #   suite              the parse-okay and parse-fail tests of Nix
 #   trees [EVERY]      the text of `--parse` for each .nix file of nixpkgs, or for one of EVERY files
 #   agree              the parts of the front end with each other, for each .nix file of nixpkgs
-#   fuzz SEED COUNT [--pipes]    changed files of nixpkgs and changed cases
+#   fuzz SEED COUNT [--pipes]    changed files of nixpkgs and changed cases, also with `agree`
 #   record             reads expressions, one on each line, and prints them with the answers of Nix, for src/cases/front.txt
 #
 # NIX: `nix-instantiate` 2.36.0. NIX_SOURCE: its source tree. NIXPKGS: the files. THREADS: 6.
@@ -58,6 +58,7 @@ fuzz() {
     xargs "$bin" change "$1" "$2" "$folder"
   seq -f "$folder/%.0f.nix" 0 "$last" | ask
   seq -f "$folder/%.0f.nix" 0 "$last" | xargs -n 1000 "$bin" ${3:-} compare | grep -v '^0 of' || true
+  seq -f "$folder/%.0f.nix" 0 "$last" | xargs -n 1000 "$bin" ${3:-} agree | grep -v "too hard for" || true
 }
 
 record() {

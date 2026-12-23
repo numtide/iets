@@ -31,3 +31,9 @@ pub fn classes_16(bytes: &[u8; 16], tables: &'static Tables, wanted: u8) -> u32 
         _mm_movemask_epi8(_mm_cmpeq_epi8(found, _mm_setzero_si128())) as u32 ^ 0xFFFF
     }
 }
+
+/// A bit for each byte with a class in `a`, and one for each byte with a class in `b`.
+#[inline(always)]
+pub fn two_classes(bytes: &[u8; 32], tables: &'static Tables, a: u8, b: u8) -> (u32, u32) {
+    (classes(bytes, tables, a), classes(bytes, tables, b))
+}

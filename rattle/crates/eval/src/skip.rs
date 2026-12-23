@@ -25,6 +25,12 @@ pub fn plain_end(text: &[u8], at: usize) -> usize {
     next_in(text, at, &MARKS, inside::STRING | inside::RETURN | inside::ZERO)
 }
 
+/// The next byte that has a meaning for the end of a string.
+#[inline(always)]
+pub fn string_mark(text: &[u8], at: usize) -> usize {
+    next_in(text, at, &MARKS, inside::STRING | inside::ZERO)
+}
+
 /// The next byte that has a meaning in an indented string.
 #[inline(always)]
 pub fn indented_mark(text: &[u8], at: usize) -> usize {
@@ -114,7 +120,7 @@ fn group(lexer: &Lexer, open: usize) -> Option<usize> {
 fn walk<N: Nesting>(lexer: &Lexer, start: usize, nesting: &mut N) -> Option<usize> {
     let mut mode = inside::CODE;
     let mut at = start;
-    // The last string ended here. Its closing quotes look like a part of a name.
+    // The last string or comment ended here. Its end looks like a part of a name or of a path.
     let mut floor = start;
     loop {
         at = next_in(lexer.text, at, &MARKS, mode | N::STOPS);
@@ -134,7 +140,7 @@ fn walk<N: Nesting>(lexer: &Lexer, start: usize, nesting: &mut N) -> Option<usiz
                 continue;
             }
             (inside::CODE, b'\'') => {
-                if next != b'\'' || is_in_word(lexer, floor, at) {
+                if next != b'\'' || is_in_word(lexer.text, floor, at) {
                     at = lexer.word_end(at);
                     continue;
                 }
@@ -145,7 +151,12 @@ fn walk<N: Nesting>(lexer: &Lexer, start: usize, nesting: &mut N) -> Option<usiz
                 continue;
             }
             (inside::CODE, _) => {
-                at = if next == b'*' && !is_in_word(lexer, floor, at) { comment_end(lexer.text, at)? } else { at + 1 };
+                if next == b'*' && !is_in_word(lexer.text, floor, at) {
+                    at = comment_end(lexer.text, at)?;
+                    floor = at;
+                } else {
+                    at += 1;
+                }
                 continue;
             }
             (inside::STRING, b'\\') => {
@@ -194,18 +205,18 @@ fn walk<N: Nesting>(lexer: &Lexer, start: usize, nesting: &mut N) -> Option<usiz
 
 /// Whether `at` is inside a token that starts before it: a name (`a''`), a URI (`x:/*`), but not a number or a path.
 #[inline(always)]
-fn is_in_word(lexer: &Lexer, floor: usize, at: usize) -> bool {
-    at > floor && is_class(lexer.text[at - 1], class::URI | class::ID) && token_covers(lexer, floor, at)
+pub fn is_in_word(text: &[u8], floor: usize, at: usize) -> bool {
+    at > floor && is_class(text[at - 1], class::URI | class::ID) && token_covers(text, floor, at)
 }
 
 #[cold]
 #[inline(never)]
-fn token_covers(lexer: &Lexer, floor: usize, at: usize) -> bool {
+fn token_covers(text: &[u8], floor: usize, at: usize) -> bool {
     let mut start = at;
-    while start > floor && is_class(lexer.text[start - 1], class::URI | class::ID) {
+    while start > floor && is_class(text[start - 1], class::URI | class::ID) {
         start -= 1;
     }
-    let mut lexer = Lexer::new(lexer.text, start);
+    let mut lexer = Lexer::new(text, start);
     while start < at {
         let (_, end) = lexer.scan(start);
         if end > at {

@@ -181,7 +181,7 @@ pub fn is_class(c: u8, class: u8) -> bool {
 }
 
 /// Classes for the search with 32-byte compares.
-mod wide {
+pub(crate) mod wide {
     /// `class::ID`
     pub const ID: u8 = 1 | 2 | 4 | 8 | 16;
     /// `class::SPACE`
@@ -190,7 +190,7 @@ mod wide {
     pub const STAR: u8 = 2;
 }
 
-static WORDS: Tables = tables([
+pub(crate) static WORDS: Tables = tables([
     (b"0123456789", 1),
     (b"ABCDEFGHIJKLMNOabcdefghijklmno", 2),
     (b"PQRSTUVWXYZpqrstuvwxyz", 4),
@@ -229,7 +229,7 @@ pub struct Lexer<'t> {
     /// Where the next token starts, or space before it.
     pub next: usize,
     /// No path and no URI starts before this byte. So the parts of `a.b.c` do not read the same text again.
-    plain: usize,
+    pub(crate) plain: usize,
 }
 
 impl<'t> Lexer<'t> {
@@ -382,7 +382,7 @@ impl<'t> Lexer<'t> {
     }
 
     #[inline(never)]
-    fn path_or_uri(&mut self, at: usize) -> Option<(Tok, usize)> {
+    pub(crate) fn path_or_uri(&mut self, at: usize) -> Option<(Tok, usize)> {
         let stop = if self.byte(at) == b'~' { at + 1 } else { self.run(at, class::PATH) };
         match self.byte(stop) {
             b'/' => self.path_end(stop).map(|end| (Tok::Path, end)),

@@ -125,7 +125,8 @@ impl Probe {
             let mut tree = Tree::new();
             let parsed = parse_to_show(&text, &mut Syms::new(), b"/", &mut tree);
             let wrong = self.quick.skips.wrong;
-            match (self.quick.check(&text, self.dialect, &[]), is_fine) {
+            let accepts = self.quick.check(&text, self.dialect, &[]);
+            match (accepts, is_fine) {
                 (true, true) => {}
                 (true, false) => println!("{path}: quick.rs accepts it, exact.rs does not"),
                 (false, true) => {
@@ -134,8 +135,12 @@ impl Probe {
                 }
                 (false, false) => refused += 1,
             }
-            if is_fine && (self.quick.skips.wrong > wrong || !skips_are_right) {
-                println!("{path}: skip.rs is wrong");
+            if self.quick.skips.wrong > wrong || !skips_are_right {
+                match (accepts, is_fine) {
+                    (true, _) => println!("{path}: quick.rs accepts it, but skip.rs is wrong"),
+                    (false, true) => println!("{path}: skip.rs is wrong"),
+                    (false, false) => {}
+                }
             }
             match (parsed, result) {
                 (Ok(()), Ok(())) => {}

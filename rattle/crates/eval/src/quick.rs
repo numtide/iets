@@ -1,175 +1,138 @@
 //! The fast check of a whole text: grammar, double names, free names, and the ends that `skip.rs` finds.
 //!
 //! It makes no tree and no message. It says "no error", or that it is not sure. Then `exact.rs` reads the text again.
+//!
+//! Each function starts at the place of a token and gives the place of the token after what it read. If it is not sure, it
+//! gives the end of the text, where nothing can follow. So all its callers stop there, too, without a test for errors.
 
-use crate::lex::{Dialect, Lexer, Tok, Token, parse_float, parse_integer};
-use crate::skip::{find_marks, plain_end, skip_value};
+mod names;
+mod runs;
+
+use crate::lex::{Dialect, Lexer, Tok, class, comment_end, is_class, line_end, parse_float};
+use crate::skip::{indented_mark, is_in_word, string_mark, skip_group, skip_value};
 use crate::strings::unescaped;
-use crate::sym::{self, Syms};
-use crate::word::{NONE, Sym};
+use crate::word::NONE;
+
+use names::{Key, Keyword, Name, Names};
+use runs::Runs;
 
 /// The parser uses native recursion, and a helper thread has a stack of 2 MiB.
-const MAX_DEPTH: u32 = 300;
+/// Without optimization, the frames are much larger.
+const MAX_DEPTH: u32 = if cfg!(debug_assertions) { 80 } else { 300 };
 
-/// What a caller has to know about an expression. A set literal is the index of its `Names`.
+/// In `Entry::name`: the name is not known here.
+const DYNAMIC: Name = NONE;
+
+/// What a caller has to know about an expression. A set literal is the index of its last binding, and maybe `IS_RECURSIVE`.
 type Kind = u32;
 const OTHER: Kind = NONE;
 /// A string that could be known without an evaluation, so it could be a static name.
 const TEXT: Kind = NONE - 1;
-/// `a or`, which gives a warning as an argument.
-const OLD_OR: Kind = NONE - 2;
+const NO_BINDING: u32 = (1 << 30) - 1;
+const IS_RECURSIVE: Kind = 1 << 30;
 
-/// In `Entry::name` and in a path.
-const DYNAMIC: Sym = NONE;
-
-/// A binding `name.path = value`. An inherited name has the value `OTHER`.
+/// A binding of a set literal. `a.b = value` is a binding of `a`, and its value is a set with a binding of `b`.
 #[derive(Clone, Copy)]
 struct Entry {
-    name: Sym,
-    /// The first of the names after `name`, in `paths`, and their number.
-    path: u32,
-    length: u32,
+    name: Name,
+    /// The binding before this one in the same set.
+    before: u32,
     value: Kind,
 }
 
-/// The bindings of a set literal, in `entries`.
+/// The last string or set that was a whole operand, with the parentheses around it.
 #[derive(Clone, Copy)]
-struct Names {
-    first: u32,
-    count: u32,
-    recursive: bool,
+struct Literal {
+    start: usize,
+    /// The token after it.
+    next: usize,
+    kind: Kind,
 }
+
+const NO_LITERAL: Literal = Literal { start: usize::MAX, next: usize::MAX, kind: OTHER };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Skips {
     pub right: u32,
-    /// `skip_value` was not sure, so the parser would read the value at once.
+    /// `skip.rs` was not sure, so the parser would read the text at once.
     pub unsure: u32,
     pub wrong: u32,
 }
 
-/// The tables of the check. They keep their memory, and the numbers of the names, from one text to the next.
+/// The tables of the check. They keep their memory from one text to the next.
 pub struct Quick {
-    syms: Syms,
-    globals: Vec<Sym>,
-    /// By symbol: how many scopes around this place define the name.
-    defined: Vec<u32>,
-    /// By symbol: the number of the last list of names that had it.
-    seen_in: Vec<u32>,
-    lists: u32,
-    /// Used names that no scope around them defines yet. An outer `let` or `rec` can still do it.
-    free: Vec<Sym>,
-    /// The same for `inherit x` in a scope that is still open, which looks for `x` outside of the scope.
-    free_outside: Vec<Sym>,
-    /// The bindings of the sets that are not complete.
-    open: Vec<Entry>,
-    entries: Vec<Entry>,
-    paths: Vec<Sym>,
-    sets: Vec<Names>,
-    formals: Vec<Sym>,
-    /// The brackets and quotes that `skip.rs` finds. This parser compares each one with its own.
-    marks: Vec<u32>,
-    /// For tests: compare each binding with `skip_value`, and count the results. It takes much time.
+    tables: Option<Tables>,
+    /// For tests: compare each binding and each group with the ends in `skip.rs`, and count the results. It takes much time.
     pub compare_skips: bool,
     pub skips: Skips,
+}
+
+struct Tables {
+    runs: Runs,
+    names: Names,
+    /// Used names that no scope around them defines yet. An outer `let` or `rec` can still do it.
+    free: Vec<Name>,
+    /// The same for `inherit x` in a scope that is still open, which looks for `x` outside of the scope.
+    free_outside: Vec<Name>,
+    entries: Vec<Entry>,
+    formals: Vec<Name>,
+    path: Vec<Name>,
 }
 
 impl Quick {
     /// `globals` are the names that are defined in each file.
     pub fn new<'n>(globals: impl Iterator<Item = &'n [u8]>) -> Quick {
-        let mut syms = Syms::new();
-        let globals = globals.map(|name| syms.intern(name)).collect();
-        let mut quick = Quick {
-            syms,
-            globals,
-            defined: Vec::new(),
-            seen_in: Vec::new(),
-            lists: 0,
+        let tables = Tables {
+            runs: Runs::new(),
+            names: Names::new(globals),
             free: Vec::new(),
             free_outside: Vec::new(),
-            open: Vec::new(),
             entries: Vec::new(),
-            paths: Vec::new(),
-            sets: Vec::new(),
             formals: Vec::new(),
-            marks: Vec::new(),
-            compare_skips: false,
-            skips: Skips::default(),
+            path: Vec::new(),
         };
-        quick.forget_scopes();
-        quick
+        Quick { tables: Some(tables), compare_skips: false, skips: Skips::default() }
     }
 
     /// Whether Nix accepts the text without a warning, and `skip.rs` finds the right ends in it. `false` means "not sure".
     /// `extra` has the names of `scopedImport`.
     pub fn check(&mut self, text: &[u8], dialect: Dialect, extra: &[Vec<u8>]) -> bool {
-        let extra: Vec<Sym> = extra.iter().map(|name| self.syms.intern(name)).collect();
-        extra.iter().for_each(|&name| self.define(name));
-        let mut marks = std::mem::take(&mut self.marks);
-        find_marks(text, &mut marks);
-        let token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
-        let lexer = Lexer::new(text, 0);
-        let mut reader = Reader { lexer, token, dialect, withs: 0, depth: 0, marks: &marks, state: self };
-        let is_fine = reader.file().is_ok();
-        self.marks = marks;
-        extra.iter().for_each(|&name| self.undefine(name));
-        if !is_fine {
-            self.forget_scopes();
+        let mut room = Names::room_for(text.len());
+        loop {
+            let mut tables = self.tables.take().expect("one check at a time");
+            tables.begin(text, room, extra);
+            let mut reader = Reader {
+                text,
+                dialect,
+                tables,
+                withs: 0,
+                depth: 0,
+                plain: 0,
+                floor: 0,
+                literal: NO_LITERAL,
+                skips: self.compare_skips.then_some(self.skips),
+            };
+            let is_fine = reader.file();
+            let is_full = reader.tables.names.is_full();
+            self.skips = reader.skips.unwrap_or_default();
+            self.tables = Some(reader.tables);
+            if !is_full {
+                return is_fine;
+            }
+            room *= 4;
         }
-        self.entries.clear();
-        self.paths.clear();
-        self.sets.clear();
-        is_fine
     }
+}
 
-    fn forget_scopes(&mut self) {
-        self.defined.fill(0);
+impl Tables {
+    fn begin(&mut self, text: &[u8], room: usize, extra: &[Vec<u8>]) {
+        self.runs.begin(text);
+        self.names.begin(room, extra);
         self.free.clear();
         self.free_outside.clear();
-        self.open.clear();
+        self.entries.clear();
         self.formals.clear();
-        for i in 0..self.globals.len() {
-            self.define(self.globals[i]);
-        }
-    }
-
-    #[inline(always)]
-    fn is_defined(&self, name: Sym) -> bool {
-        (name as usize) < self.defined.len() && self.defined[name as usize] != 0
-    }
-
-    #[inline(always)]
-    fn define(&mut self, name: Sym) {
-        if name as usize >= self.defined.len() {
-            self.make_room();
-        }
-        self.defined[name as usize] += 1;
-    }
-
-    #[inline(always)]
-    fn undefine(&mut self, name: Sym) {
-        self.defined[name as usize] -= 1;
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn make_room(&mut self) {
-        let room = self.syms.len() * 2;
-        self.defined.resize(room, 0);
-        self.seen_in.resize(room, 0);
-    }
-
-    fn new_list(&mut self) {
-        self.lists += 1;
-        if self.seen_in.len() < self.syms.len() {
-            self.make_room();
-        }
-    }
-
-    /// Whether the current list has the name already.
-    #[inline(always)]
-    fn is_double(&mut self, name: Sym) -> bool {
-        std::mem::replace(&mut self.seen_in[name as usize], self.lists) == self.lists
+        self.path.clear();
     }
 
     /// Drops the free names since a mark that are defined now.
@@ -185,7 +148,7 @@ impl Quick {
         let mut kept = mark;
         for i in mark..self.free.len() {
             let name = self.free[i];
-            if !self.is_defined(name) {
+            if !self.names.is_defined(name) {
                 self.free[kept] = name;
                 kept += 1;
             }
@@ -193,693 +156,985 @@ impl Quick {
         self.free.truncate(kept);
     }
 
+    #[inline(always)]
+    fn add_binding(&mut self, name: Name, before: u32, value: Kind) -> u32 {
+        self.entries.push(Entry { name, before, value });
+        self.entries.len() as u32 - 1
+    }
+
+    #[inline(always)]
+    fn has_double(&mut self, last: u32) -> bool {
+        self.names.new_list();
+        let mut has_double = false;
+        let mut at = last;
+        while at != NO_BINDING {
+            let entry = self.entries[at as usize];
+            has_double |= entry.name != DYNAMIC && self.names.is_double(entry.name);
+            at = entry.before;
+        }
+        has_double
+    }
+
+    fn push_bindings(&self, set: Kind, out: &mut Vec<Entry>) {
+        let mut at = set & !IS_RECURSIVE;
+        while at != NO_BINDING {
+            let entry = self.entries[at as usize];
+            if entry.name != DYNAMIC {
+                out.push(entry);
+            }
+            at = entry.before;
+        }
+    }
+
     /// `ParserState::addAttr` for the bindings of one set, where a name occurs more than once.
     ///
     /// Two set literals for one name become one. If one of them is `rec`, the scopes change, which is too hard for here.
     #[inline(never)]
-    fn can_merge(&self, mut items: Vec<Entry>) -> bool {
-        items.retain(|item| item.name != DYNAMIC);
-        items.sort_unstable_by_key(|item| item.name);
-        items.chunk_by(|a, b| a.name == b.name).filter(|same| same.len() > 1).all(|same| {
+    fn can_merge(&self, mut bindings: Vec<Entry>) -> bool {
+        bindings.sort_unstable_by_key(|entry| entry.name);
+        bindings.chunk_by(|a, b| a.name == b.name).filter(|same| same.len() > 1).all(|same| {
             let mut inner = Vec::new();
-            for item in same {
-                if item.length > 0 {
-                    let name = self.paths[item.path as usize];
-                    inner.push(Entry { name, path: item.path + 1, length: item.length - 1, ..*item });
-                    continue;
-                }
-                let Some(&names) = self.sets.get(item.value as usize) else { return false };
-                if names.recursive {
+            for entry in same {
+                if matches!(entry.value, OTHER | TEXT) || entry.value & IS_RECURSIVE != 0 {
                     return false;
                 }
-                inner.extend_from_slice(self.entries_of(names));
+                self.push_bindings(entry.value, &mut inner);
             }
             self.can_merge(inner)
         })
     }
-
-    fn entries_of(&self, names: Names) -> &[Entry] {
-        &self.entries[names.first as usize..][..names.count as usize]
-    }
 }
 
-/// `exact.rs` has to look at the text.
-struct Unsure;
+/// Where a token starts, and its first byte. After the last token it is the end of the text and 0.
+#[derive(Clone, Copy)]
+struct Place {
+    at: usize,
+    byte: u8,
+}
 
-type Result<T> = std::result::Result<T, Unsure>;
+struct Word {
+    key: Key,
+    end: usize,
+    next: Place,
+}
 
 struct Reader<'t> {
-    lexer: Lexer<'t>,
-    token: Token,
+    text: &'t [u8],
     dialect: Dialect,
+    tables: Tables,
     /// The number of `with` around this place. Inside of one, each name can be defined.
     withs: u32,
     depth: u32,
-    /// Those that are left.
-    marks: &'t [u32],
-    state: &'t mut Quick,
+    /// No path and no URI starts before this byte, as in `Lexer`.
+    plain: usize,
+    /// The last indented string or comment ended here. Its end looks like a part of a name.
+    floor: usize,
+    literal: Literal,
+    skips: Option<Skips>,
 }
 
-const NOT_LEVEL: u8 = 14;
-const HAS_LEVEL: u8 = 22;
-const NEGATE_LEVEL: u8 = 24;
-
-/// The level of a binary operator, the lowest level on its right side, and whether it can stand beside itself.
-#[inline(always)]
-fn binary(token: Tok) -> Option<(u8, u8, bool)> {
-    Some(match token {
-        Tok::Implies => (2, 2, true),
-        Tok::Or => (4, 5, true),
-        Tok::And => (6, 7, true),
-        Tok::Eq | Tok::Ne => (8, 9, false),
-        Tok::Lt | Tok::Gt | Tok::Le | Tok::Ge => (10, 11, false),
-        Tok::Update => (12, 12, true),
-        Tok::Add | Tok::Sub => (16, 17, true),
-        Tok::Mul | Tok::Div => (18, 19, true),
-        Tok::Concat => (20, 20, true),
-        _ => return None,
-    })
+/// What the first byte of a token says about it.
+mod start {
+    /// Nothing: the token after an operand or after a whole expression.
+    pub const END: u8 = 0;
+    pub const WORD: u8 = 1;
+    pub const STRING: u8 = 2;
+    pub const QUOTE: u8 = 3;
+    pub const SET: u8 = 4;
+    pub const LIST: u8 = 5;
+    pub const GROUP: u8 = 6;
+    /// `lex.rs` has to say it: a number, a path, or an operator.
+    pub const OTHER: u8 = 7;
+    /// One more bit, for the first byte of an operator.
+    pub const OPERATOR: u8 = 8;
 }
+
+const STARTS: [u8; 256] = {
+    let mut table = [start::END; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = match i as u8 {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => start::WORD,
+            b'"' => start::STRING,
+            b'\'' => start::QUOTE,
+            b'{' => start::SET,
+            b'[' => start::LIST,
+            b'(' => start::GROUP,
+            b'0'..=b'9' | b'.' | b'~' => start::OTHER,
+            b'+' | b'-' | b'/' | b'<' => start::OTHER | start::OPERATOR,
+            b'*' | b'=' | b'!' | b'>' | b'&' | b'|' | b'?' => start::END | start::OPERATOR,
+            _ => start::END,
+        };
+        i += 1;
+    }
+    table
+};
 
 impl Reader<'_> {
-    fn file(&mut self) -> Result<()> {
-        self.advance();
-        self.expr()?;
-        if self.token.kind != Tok::Eof || !self.state.free.is_empty() {
-            return Err(Unsure);
+    fn file(&mut self) -> bool {
+        let first = self.after(0);
+        let end = self.expr(first);
+        // A failure gives this place, too, but it also sets `depth`.
+        end.at == self.text.len() && self.depth == 0 && self.tables.free.is_empty()
+    }
+
+    /// The place that means "not sure".
+    #[cold]
+    #[inline(never)]
+    fn stop(&mut self) -> Place {
+        // Nothing sets it back to 0.
+        self.depth = 1 << 30;
+        Place { at: self.text.len(), byte: 0 }
+    }
+
+    #[inline(always)]
+    fn byte(&self, at: usize) -> u8 {
+        if at < self.text.len() { self.text[at] } else { 0 }
+    }
+
+    /// The first token from this byte on.
+    #[inline(always)]
+    fn after(&mut self, at: usize) -> Place {
+        let at = self.tables.runs.space_end(self.text, at);
+        self.token_after_space(at)
+    }
+
+    #[inline(always)]
+    fn token_after_space(&mut self, at: usize) -> Place {
+        let byte = self.byte(at);
+        // It is true for `#` and `/`, which can start a comment, and for `'` and `+`.
+        if byte & 0xF3 == b'#' { self.after_comments(at) } else { Place { at, byte } }
+    }
+
+    #[inline(never)]
+    fn after_comments(&mut self, mut at: usize) -> Place {
+        loop {
+            at = match (self.byte(at), self.byte(at + 1)) {
+                (b'#', _) => line_end(self.text, at),
+                (b'/', b'*') => match comment_end(self.text, at) {
+                    Some(end) if !is_in_word(self.text, self.floor, at) => {
+                        self.floor = end;
+                        end
+                    }
+                    _ => return self.stop(),
+                },
+                (byte, _) => return Place { at, byte },
+            };
+            at = self.tables.runs.space_end(self.text, at);
         }
-        Ok(())
     }
 
     #[inline(always)]
-    fn advance(&mut self) {
-        self.token = self.lexer.token(&mut self.state.syms);
+    fn word(&mut self, at: usize) -> Word {
+        let (end, next) = self.tables.runs.word(self.text, at);
+        let next = self.token_after_space(next);
+        Word { key: Key::new(self.text, at, end), end, next }
     }
 
     #[inline(always)]
-    fn want(&mut self, kind: Tok) -> Result<()> {
-        if self.token.kind != kind {
-            return Err(Unsure);
-        }
-        self.advance();
-        Ok(())
+    fn number(&mut self, at: usize, word: &Word) -> Name {
+        self.tables.names.number(self.text, at, word.end, word.key)
     }
 
-    /// Goes over a bracket.
+    /// Whether the word is the start of a path or a URI. `end` is its end.
     #[inline(always)]
-    fn bracket(&mut self, kind: Tok) -> Result<()> {
-        self.mark(self.token.at)?;
-        self.want(kind)
-    }
-
-    /// Compares the place of a bracket or a quote. `skip_group` is wrong in this text if they differ.
-    #[inline(always)]
-    fn mark(&mut self, at: u32) -> Result<()> {
-        let Some((&place, rest)) = self.marks.split_first() else { return Err(Unsure) };
-        self.marks = rest;
-        if place == at { Ok(()) } else { Err(Unsure) }
-    }
-
-    #[inline(always)]
-    fn is_or(&self) -> bool {
-        self.token.kind == Tok::Id && self.token.sym == sym::OR
-    }
-
-    #[inline(always)]
-    fn use_name(&mut self, name: Sym) {
-        if !self.state.is_defined(name) && self.withs == 0 {
-            self.state.free.push(name);
+    fn is_longer(&mut self, at: usize, end: usize) -> bool {
+        match self.byte(end) {
+            b'.' | b'/' | b'+' => at >= self.plain && self.is_path_or_uri(at),
+            b':' => is_class(self.byte(end + 1), class::URI) && at >= self.plain && self.is_path_or_uri(at),
+            _ => false,
         }
     }
 
+    #[inline(never)]
+    fn is_path_or_uri(&mut self, at: usize) -> bool {
+        let mut lexer = Lexer::new(self.text, at);
+        let found = lexer.path_or_uri(at).is_some();
+        self.plain = lexer.plain;
+        found
+    }
+
     #[inline(always)]
-    fn deeper(&mut self) -> Result<()> {
+    fn expr(&mut self, p: Place) -> Place {
         self.depth += 1;
-        if self.depth > MAX_DEPTH { Err(Unsure) } else { Ok(()) }
-    }
-
-    fn expr(&mut self) -> Result<Kind> {
-        self.deeper()?;
-        let kind = self.expr_here()?;
+        if self.depth > MAX_DEPTH {
+            return self.stop();
+        }
+        let next = self.expr_here(p);
         self.depth -= 1;
-        Ok(kind)
+        next
     }
 
-    #[inline(always)]
-    fn expr_here(&mut self) -> Result<Kind> {
-        let kind = self.token.kind;
-        match kind {
-            Tok::Id => return self.function_or_operators(),
-            Tok::BraceOpen if self.is_pattern() => self.pattern_function(NONE)?,
-            Tok::If => {
-                self.advance();
-                self.expr()?;
-                self.want(Tok::Then)?;
-                self.expr()?;
-                self.want(Tok::Else)?;
-                self.expr()?;
-            }
-            Tok::Assert => {
-                self.advance();
-                self.expr()?;
-                self.want(Tok::Semicolon)?;
-                self.expr()?;
-            }
-            Tok::With => {
-                self.advance();
-                self.expr()?;
-                self.want(Tok::Semicolon)?;
-                self.withs += 1;
-                self.expr()?;
-                self.withs -= 1;
-            }
-            Tok::Let if !self.lexer.opens_old_let() => {
-                self.advance();
-                let names = self.bindings(Tok::In, true)?;
-                let names = self.state.sets[names as usize];
-                if self.state.entries_of(names).iter().any(|entry| entry.name == DYNAMIC) {
-                    return Err(Unsure);
+    fn expr_here(&mut self, p: Place) -> Place {
+        let next = match STARTS[p.byte as usize] {
+            start::WORD => {
+                let word = self.word(p.at);
+                if self.is_longer(p.at, word.end) {
+                    self.operand(p)
+                } else {
+                    match (word.key.keyword(), word.next.byte) {
+                        (Keyword::No, b':') => return self.function(p.at, &word),
+                        (Keyword::No, b'@') => {
+                            let arg = self.number(p.at, &word);
+                            let open = self.after(word.next.at + 1);
+                            return if open.byte == b'{' { self.pattern_function(open, arg) } else { self.stop() };
+                        }
+                        (Keyword::No, _) => {
+                            self.use_name(p.at, &word);
+                            return self.rest_of_expr(word.next);
+                        }
+                        (Keyword::Rec, _) | (Keyword::Let, b'{') => self.operand(p),
+                        (keyword, _) => return self.keyword_expr(keyword, word.next),
+                    }
                 }
-                self.advance();
-                self.expr()?;
-                self.leave_scope(names);
             }
-            _ => return self.pipes(),
-        }
-        Ok(OTHER)
+            start::SET if self.is_pattern(p) => return self.pattern_function(p, NONE),
+            _ => self.operand(p),
+        };
+        self.operators(next)
     }
 
+    #[inline(never)]
+    fn keyword_expr(&mut self, keyword: Keyword, first: Place) -> Place {
+        match keyword {
+            Keyword::If => {
+                let then = self.expr(first);
+                let yes = self.after_keyword(then, Keyword::Then);
+                let or_else = self.expr(yes);
+                let no = self.after_keyword(or_else, Keyword::Else);
+                self.expr(no)
+            }
+            Keyword::Assert => {
+                let end = self.expr(first);
+                let body = self.past(end, b';');
+                self.expr(body)
+            }
+            Keyword::With => {
+                let end = self.expr(first);
+                let body = self.past(end, b';');
+                self.withs += 1;
+                let next = self.expr(body);
+                self.withs -= 1;
+                next
+            }
+            Keyword::Let => {
+                let (last, body) = self.bindings::<true, true>(first);
+                let next = self.expr(body);
+                self.leave_scope(last);
+                next
+            }
+            _ => self.stop(),
+        }
+    }
+
+    /// The place after a token of one byte.
     #[inline(always)]
-    fn function_or_operators(&mut self) -> Result<Kind> {
-        let next = self.lexer.byte(self.lexer.space_end(self.lexer.next));
-        if !matches!(next, b':' | b'@' | b'#' | b'/') || self.is_or() {
-            return self.pipes();
-        }
-        let saved = (self.lexer, self.token);
-        let arg = self.token.sym;
-        self.advance();
-        match self.token.kind {
-            Tok::Colon => {
-                self.advance();
-                self.state.define(arg);
-                self.expr()?;
-                self.state.undefine(arg);
-                Ok(OTHER)
-            }
-            Tok::At => {
-                self.advance();
-                self.pattern_function(arg)?;
-                Ok(OTHER)
-            }
-            _ => {
-                (self.lexer, self.token) = saved;
-                self.pipes()
+    fn past(&mut self, p: Place, byte: u8) -> Place {
+        if p.byte == byte { self.after(p.at + 1) } else { self.stop() }
+    }
+
+    fn after_keyword(&mut self, p: Place, keyword: Keyword) -> Place {
+        if STARTS[p.byte as usize] == start::WORD {
+            let word = self.word(p.at);
+            if word.key.keyword() == keyword {
+                return word.next;
             }
         }
+        self.stop()
+    }
+
+    /// `name: body`, from the name.
+    #[inline(always)]
+    fn function(&mut self, at: usize, word: &Word) -> Place {
+        let arg = self.number(at, word);
+        let body = self.after(word.next.at + 1);
+        self.tables.names.define(arg);
+        let next = self.expr(body);
+        self.tables.names.undefine(arg);
+        next
     }
 
     /// Whether the `{` starts a set pattern and not a set.
-    fn is_pattern(&mut self) -> bool {
-        let saved = (self.lexer, self.token);
-        self.advance();
-        let answer = match self.token.kind {
-            Tok::Ellipsis => true,
-            Tok::BraceClose => self.is_pattern_end(),
-            Tok::Id => {
-                self.advance();
-                match self.token.kind {
-                    Tok::Comma | Tok::Question => true,
-                    Tok::BraceClose => self.is_pattern_end(),
-                    _ => false,
+    fn is_pattern(&mut self, open: Place) -> bool {
+        let first = self.after(open.at + 1);
+        let end = match STARTS[first.byte as usize] {
+            start::WORD => {
+                let word_end = self.tables.runs.word_end(self.text, first.at);
+                let next = self.after(word_end);
+                if matches!(next.byte, b',' | b'?') {
+                    return true;
                 }
+                next
             }
-            _ => false,
+            _ if first.byte == b'.' => return true,
+            _ => first,
         };
-        (self.lexer, self.token) = saved;
-        answer
-    }
-
-    fn is_pattern_end(&mut self) -> bool {
-        self.advance();
-        matches!(self.token.kind, Tok::Colon | Tok::At)
+        end.byte == b'}' && matches!(self.after(end.at + 1).byte, b':' | b'@')
     }
 
     /// From the `{` of a set pattern. `arg` is the name before it, or `NONE`.
-    fn pattern_function(&mut self, arg: Sym) -> Result<()> {
-        let (mark, free) = (self.state.formals.len(), self.state.free.len());
+    fn pattern_function(&mut self, open: Place, arg: Name) -> Place {
+        let (mark, free) = (self.tables.formals.len(), self.tables.free.len());
         if arg != NONE {
             self.add_formal(arg);
         }
-        self.bracket(Tok::BraceOpen)?;
-        self.formals()?;
-        self.bracket(Tok::BraceClose)?;
-        if self.token.kind == Tok::At {
-            self.advance();
-            if arg != NONE || self.token.kind != Tok::Id || self.is_or() {
-                return Err(Unsure);
+        let first = self.after(open.at + 1);
+        let close = self.formals(first);
+        let mut colon = self.past(close, b'}');
+        if colon.byte == b'@' {
+            let name = self.after(colon.at + 1);
+            if arg != NONE || STARTS[name.byte as usize] != start::WORD {
+                return self.stop();
             }
-            self.add_formal(self.token.sym);
-            self.advance();
+            let word = self.word(name.at);
+            if word.key.keyword() != Keyword::No || self.is_longer(name.at, word.end) {
+                return self.stop();
+            }
+            let arg = self.number(name.at, &word);
+            self.add_formal(arg);
+            colon = word.next;
         }
-        self.want(Tok::Colon)?;
-        self.state.new_list();
-        for i in mark..self.state.formals.len() {
-            if self.state.is_double(self.state.formals[i]) {
-                return Err(Unsure);
-            }
+        let body = self.past(colon, b':');
+        let tables = &mut self.tables;
+        tables.names.new_list();
+        if tables.formals[mark..].iter().any(|&name| tables.names.is_double(name)) {
+            return self.stop();
         }
         // A default can use the names after it.
-        self.state.settle(free);
-        self.expr()?;
-        for i in mark..self.state.formals.len() {
-            self.state.undefine(self.state.formals[i]);
-        }
-        self.state.formals.truncate(mark);
-        Ok(())
+        tables.settle(free);
+        let next = self.expr(body);
+        let tables = &mut self.tables;
+        tables.formals[mark..].iter().for_each(|&name| tables.names.undefine(name));
+        tables.formals.truncate(mark);
+        next
     }
 
     #[inline(always)]
-    fn add_formal(&mut self, name: Sym) {
-        self.state.formals.push(name);
-        self.state.define(name);
+    fn add_formal(&mut self, name: Name) {
+        self.tables.formals.push(name);
+        self.tables.names.define(name);
     }
 
-    fn formals(&mut self) -> Result<()> {
-        while self.token.kind != Tok::BraceClose {
-            if self.token.kind == Tok::Ellipsis {
-                self.advance();
-                return Ok(());
+    /// The place of the `}`, if there is no error.
+    fn formals(&mut self, mut p: Place) -> Place {
+        while STARTS[p.byte as usize] == start::WORD {
+            let word = self.word(p.at);
+            if word.key.keyword() != Keyword::No {
+                return self.stop();
             }
-            if self.token.kind != Tok::Id || self.is_or() {
-                return Err(Unsure);
+            let name = self.number(p.at, &word);
+            self.add_formal(name);
+            p = word.next;
+            if p.byte == b'?' {
+                let default = self.after(p.at + 1);
+                p = self.expr(default);
             }
-            self.add_formal(self.token.sym);
-            self.advance();
-            if self.token.kind == Tok::Question {
-                self.advance();
-                self.expr()?;
+            if p.byte != b',' {
+                return p;
             }
-            if self.token.kind != Tok::Comma {
-                return Ok(());
-            }
-            self.advance();
+            p = self.after(p.at + 1);
         }
-        // `{ , }` is no pattern, but no caller comes here with it.
-        Ok(())
+        if p.byte == b'.' && self.byte(p.at + 1) == b'.' && self.byte(p.at + 2) == b'.' { self.after(p.at + 3) } else { p }
     }
 
-    fn pipes(&mut self) -> Result<Kind> {
-        let kind = self.operators(0)?;
-        let pipe = self.token.kind;
-        if !matches!(pipe, Tok::PipeFrom | Tok::PipeInto) {
-            return Ok(kind);
+    #[inline(always)]
+    fn use_name(&mut self, at: usize, word: &Word) {
+        if self.withs > 0 {
+            return;
         }
-        if !self.dialect.pipes {
-            return Err(Unsure);
+        let name = self.number(at, word);
+        if !self.tables.names.is_defined(name) {
+            self.tables.free.push(name);
         }
-        while self.token.kind == pipe {
-            self.advance();
-            self.operators(0)?;
-        }
-        Ok(OTHER)
     }
 
-    /// An expression of operators with at least this level.
-    fn operators(&mut self, lowest: u8) -> Result<Kind> {
-        let mut kind = match self.token.kind {
-            Tok::Not => self.prefix(NOT_LEVEL)?,
-            Tok::Sub => self.prefix(NEGATE_LEVEL)?,
-            _ => self.application()?,
+    /// The operators after an operand, and their operands. The levels of the operators do not matter for an error, but two
+    /// of `==` and `!=` cannot stand beside each other, and neither can two of `<`, `<=`, `>` and `>=`.
+    #[inline(always)]
+    fn operators(&mut self, p: Place) -> Place {
+        if STARTS[p.byte as usize] & start::OPERATOR == 0 { p } else { self.operators_here(p) }
+    }
+
+    #[inline(never)]
+    fn operators_here(&mut self, mut p: Place) -> Place {
+        const EQUAL: u8 = 1;
+        const LESS: u8 = 2;
+        // The operators since the last one of a lower level.
+        let mut seen = 0;
+        let mut pipe = 0;
+        loop {
+            let length = match (p.byte, self.byte(p.at + 1)) {
+                (b'-', b'>') | (b'|', b'|') | (b'&', b'&') => {
+                    seen = 0;
+                    2
+                }
+                (b'=' | b'!', b'=') => {
+                    if seen & EQUAL != 0 {
+                        return self.stop();
+                    }
+                    seen = EQUAL;
+                    2
+                }
+                (b'|', b'>') | (b'<', b'|') => {
+                    if !self.dialect.pipes || pipe != 0 && pipe != p.byte {
+                        return self.stop();
+                    }
+                    (pipe, seen) = (p.byte, 0);
+                    2
+                }
+                (b'<' | b'>', second) => {
+                    if seen & LESS != 0 {
+                        return self.stop();
+                    }
+                    seen |= LESS;
+                    1 + (second == b'=') as usize
+                }
+                (b'+', b'+') | (b'/', b'/') => 2,
+                (b'+' | b'-' | b'*' | b'/', _) => 1,
+                (b'?', _) => {
+                    let path = self.after(p.at + 1);
+                    p = self.path(path);
+                    // An argument cannot follow.
+                    if self.arguments(p).at != p.at {
+                        return self.stop();
+                    }
+                    continue;
+                }
+                _ => return p,
+            };
+            let operand = self.after(p.at + length);
+            p = self.operand(operand);
+        }
+    }
+
+    /// Prefix operators, and a value or a call.
+    fn operand(&mut self, mut p: Place) -> Place {
+        for _ in 0..MAX_DEPTH {
+            let next = self.arguments(p);
+            if next.at != p.at {
+                return next;
+            }
+            match (p.byte, self.byte(p.at + 1)) {
+                (b'!', b'=') | (b'-', b'>') => return self.stop(),
+                (b'!' | b'-', _) => p = self.after(p.at + 1),
+                _ => return self.stop(),
+            }
+        }
+        self.stop()
+    }
+
+    /// All values from here on: a function and its arguments, or the items of a list. If there is none, it gives `p`.
+    fn arguments(&mut self, mut p: Place) -> Place {
+        loop {
+            let next = match STARTS[p.byte as usize] & !start::OPERATOR {
+                start::WORD => self.word_argument(p),
+                start::STRING => self.string(p),
+                start::QUOTE => self.indented_string(p),
+                start::SET => self.set(p),
+                start::LIST => self.list(p),
+                start::GROUP => self.group(p),
+                start::OTHER => self.other(p),
+                _ => return p,
+            };
+            if next.at == p.at {
+                return p;
+            }
+            p = self.rest_of_selection(next);
+        }
+    }
+
+    #[inline(always)]
+    fn word_argument(&mut self, p: Place) -> Place {
+        let word = self.word(p.at);
+        if self.is_longer(p.at, word.end) {
+            return self.other(p);
+        }
+        match (word.key.keyword(), word.next.byte) {
+            (Keyword::No, _) => {
+                self.use_name(p.at, &word);
+                word.next
+            }
+            (Keyword::Rec, b'{') => {
+                let next = self.recursive_set(word.next);
+                self.literal.start = p.at;
+                next
+            }
+            // The old form of `let`. It is no set literal.
+            (Keyword::Let, b'{') => self.recursive_set(word.next),
+            // `a or` is a call with the variable `or`, for old programs. It can give a warning.
+            (Keyword::Or, _) => self.stop(),
+            _ => p,
+        }
+    }
+
+    /// `.a.b` and `or c` after a value, if they are there.
+    #[inline(always)]
+    fn rest_of_selection(&mut self, p: Place) -> Place {
+        if p.byte == b'.' { self.selection(p) } else { p }
+    }
+
+    fn selection(&mut self, dot: Place) -> Place {
+        if !self.is_dot(dot.at) {
+            return dot;
+        }
+        let first = self.after(dot.at + 1);
+        let p = self.path(first);
+        if p.byte == b'o' && self.is_or(p.at) {
+            let first = self.after(p.at + 2);
+            self.depth += 1;
+            if self.depth > MAX_DEPTH {
+                return self.stop();
+            }
+            let next = self.one_value(first);
+            self.depth -= 1;
+            return next;
+        }
+        p
+    }
+
+    /// What comes after the first value of an expression.
+    #[inline(always)]
+    fn rest_of_expr(&mut self, p: Place) -> Place {
+        let mut p = self.rest_of_selection(p);
+        if STARTS[p.byte as usize] & !start::OPERATOR != start::END {
+            p = self.arguments(p);
+        }
+        self.operators(p)
+    }
+
+    /// Whether this is not the start of a path or a number.
+    #[inline(always)]
+    fn is_dot(&mut self, at: usize) -> bool {
+        at < self.plain || self.token(at).0 == Tok::Dot
+    }
+
+    /// The token at a byte and its end, as `lex.rs` finds them.
+    #[inline(never)]
+    fn token(&mut self, at: usize) -> (Tok, usize) {
+        let mut lexer = Lexer::new(self.text, at);
+        lexer.plain = self.plain;
+        let found = lexer.scan(at);
+        self.plain = lexer.plain;
+        found
+    }
+
+    fn is_or(&mut self, at: usize) -> bool {
+        self.byte(at + 1) == b'r' && self.token(at) == (Tok::Id, at + 2)
+    }
+
+    /// The names after a `.` or a `?`, with the first of them at `p`.
+    fn path(&mut self, mut p: Place) -> Place {
+        loop {
+            p = self.path_name(p);
+            if p.byte != b'.' || !self.is_dot(p.at) {
+                return p;
+            }
+            p = self.after(p.at + 1);
+        }
+    }
+
+    #[inline(always)]
+    fn path_name(&mut self, p: Place) -> Place {
+        match p.byte {
+            b'"' => self.string(p),
+            b'$' => self.interpolated_name(p),
+            byte if is_class(byte, class::START) => {
+                let word = self.word(p.at);
+                let is_name = matches!(word.key.keyword(), Keyword::No | Keyword::Or);
+                if is_name && !self.is_longer(p.at, word.end) { word.next } else { self.stop() }
+            }
+            _ => self.stop(),
+        }
+    }
+
+    /// One argument of `arguments`.
+    fn one_value(&mut self, p: Place) -> Place {
+        let next = match STARTS[p.byte as usize] & !start::OPERATOR {
+            start::WORD => self.word_argument(p),
+            start::STRING => self.string(p),
+            start::QUOTE => self.indented_string(p),
+            start::SET => self.set(p),
+            start::LIST => self.list(p),
+            start::GROUP => self.group(p),
+            start::OTHER => self.other(p),
+            _ => p,
         };
-        // The level of the last operator, if it cannot stand beside another one of its level.
-        let mut single = 0;
-        loop {
-            if self.token.kind == Tok::Question {
-                if HAS_LEVEL < lowest {
-                    return Ok(kind);
-                }
-                single = 0;
-                self.advance();
-                self.path()?;
-                kind = OTHER;
-                continue;
-            }
-            let Some((level, right, chains)) = binary(self.token.kind) else { return Ok(kind) };
-            if level < lowest {
-                return Ok(kind);
-            }
-            if single == level {
-                return Err(Unsure);
-            }
-            single = if chains { 0 } else { level };
-            self.advance();
-            self.operand(right)?;
-            kind = OTHER;
+        if next.at == p.at { self.stop() } else { self.rest_of_selection(next) }
+    }
+
+    fn list(&mut self, open: Place) -> Place {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return self.stop();
         }
-    }
-
-    fn prefix(&mut self, level: u8) -> Result<Kind> {
-        self.advance();
-        self.operand(level)?;
-        Ok(OTHER)
-    }
-
-    /// `a ++ b ++ …` and `!!…a` nest without `expr`.
-    fn operand(&mut self, lowest: u8) -> Result<()> {
-        self.deeper()?;
-        self.operators(lowest)?;
+        let first = self.after(open.at + 1);
+        let end = self.arguments(first);
         self.depth -= 1;
-        Ok(())
+        self.past(end, b']')
+    }
+
+    fn group(&mut self, open: Place) -> Place {
+        let first = self.after(open.at + 1);
+        let end = self.expr(first);
+        let next = self.past(end, b')');
+        self.compare_group(open.at, end.at);
+        if self.literal.next == end.at && self.literal.start == first.at {
+            self.literal = Literal { start: open.at, next: next.at, ..self.literal };
+        }
+        next
     }
 
     #[inline(always)]
-    fn starts_argument(&self) -> bool {
-        match self.token.kind {
-            Tok::Id => self.token.sym != sym::OR,
-            Tok::Int | Tok::Float | Tok::Str | Tok::IndStr | Tok::Path | Tok::SearchPath | Tok::Uri => true,
-            Tok::Rec | Tok::Let | Tok::ParenOpen | Tok::BraceOpen | Tok::BracketOpen => true,
-            _ => false,
+    fn compare_group(&mut self, open: usize, close: usize) {
+        if self.skips.is_some() {
+            self.compare(skip_group(self.text, open as u32), close + 1);
         }
     }
 
-    fn application(&mut self) -> Result<Kind> {
-        let kind = self.selection()?;
-        if !self.starts_argument() {
-            return Ok(if kind == OLD_OR { OTHER } else { kind });
+    #[cold]
+    fn compare(&mut self, found: Option<u32>, end: usize) {
+        let Some(skips) = &mut self.skips else { return };
+        match found {
+            None => skips.unsure += 1,
+            Some(found) if found as usize == end => skips.right += 1,
+            // After an error, the end is not known.
+            Some(_) if end >= self.text.len() => {}
+            Some(_) => skips.wrong += 1,
         }
-        while self.starts_argument() {
-            self.argument()?;
+    }
+
+    fn set(&mut self, open: Place) -> Place {
+        let first = self.after(open.at + 1);
+        let (last, next) = self.bindings::<false, false>(first);
+        self.literal = Literal { start: open.at, next: next.at, kind: last };
+        next
+    }
+
+    fn recursive_set(&mut self, open: Place) -> Place {
+        let first = self.after(open.at + 1);
+        let (last, next) = self.bindings::<true, false>(first);
+        self.leave_scope(last);
+        self.literal = Literal { start: open.at, next: next.at, kind: last | IS_RECURSIVE };
+        next
+    }
+
+    fn leave_scope(&mut self, last: u32) {
+        let mut at = last;
+        while at != NO_BINDING {
+            let entry = self.tables.entries[at as usize];
+            if entry.name != DYNAMIC {
+                self.tables.names.undefine(entry.name);
+            }
+            at = entry.before;
         }
-        Ok(OTHER)
     }
 
-    /// An argument of a function or an item of a list.
-    fn argument(&mut self) -> Result<()> {
-        if self.selection()? == OLD_OR { Err(Unsure) } else { Ok(()) }
-    }
-
-    fn selection(&mut self) -> Result<Kind> {
-        let kind = self.simple()?;
-        self.after_simple(kind)
-    }
-
-    #[inline(always)]
-    fn after_simple(&mut self, kind: Kind) -> Result<Kind> {
-        if self.token.kind == Tok::Dot {
-            self.advance();
-            self.path()?;
-            if self.is_or() {
-                self.advance();
-                self.deeper()?;
-                if self.selection()? == OLD_OR {
-                    return Err(Unsure);
+    /// Bindings and the `}` or the `in` after them. The result is the last binding, and the place after the end.
+    ///
+    /// If the set is recursive, its names are defined then.
+    fn bindings<const RECURSIVE: bool, const LET: bool>(&mut self, mut p: Place) -> (u32, Place) {
+        let (free, outside) = (self.tables.free.len(), self.tables.free_outside.len());
+        let mut last = NO_BINDING;
+        let end = loop {
+            let name;
+            if is_class(p.byte, class::START) {
+                let word = self.word(p.at);
+                match word.key.keyword() {
+                    Keyword::No | Keyword::Or => {}
+                    Keyword::Inherit => {
+                        (last, p) = self.inherit::<RECURSIVE>(word.next, last);
+                        continue;
+                    }
+                    Keyword::In if LET && !self.is_longer(p.at, word.end) => break word.next,
+                    _ => return (last, self.stop()),
                 }
-                self.depth -= 1;
-            }
-            return Ok(OTHER);
-        }
-        if self.is_or() {
-            self.use_name(sym::OR);
-            self.advance();
-            return Ok(OLD_OR);
-        }
-        Ok(kind)
-    }
-
-    fn group(&mut self) -> Result<Kind> {
-        self.bracket(Tok::ParenOpen)?;
-        let kind = self.expr()?;
-        self.bracket(Tok::ParenClose)?;
-        Ok(kind)
-    }
-
-    /// The names after a `.` or a `?`.
-    fn path(&mut self) -> Result<()> {
-        loop {
-            self.attribute_name()?;
-            if self.token.kind != Tok::Dot {
-                return Ok(());
-            }
-            self.advance();
-        }
-    }
-
-    /// A symbol or `DYNAMIC`.
-    fn attribute_name(&mut self) -> Result<Sym> {
-        match self.token.kind {
-            Tok::Id => {
-                let name = self.token.sym;
-                self.advance();
-                Ok(name)
-            }
-            Tok::Str => self.quoted_name(),
-            Tok::DollarCurly => {
-                // The place of the `{`.
-                self.mark(self.token.at + 1)?;
-                self.advance();
-                let kind = self.expr()?;
-                self.bracket(Tok::BraceClose)?;
-                if kind == TEXT { Err(Unsure) } else { Ok(DYNAMIC) }
-            }
-            _ => Err(Unsure),
-        }
-    }
-
-    fn quoted_name(&mut self) -> Result<Sym> {
-        let start = self.lexer.next;
-        let end = plain_end(self.lexer.text, start);
-        if self.lexer.byte(end) == b'"' {
-            let name = self.state.syms.intern(&self.lexer.text[start..end]);
-            self.mark(self.token.at)?;
-            self.mark(end as u32)?;
-            self.lexer.next = end + 1;
-            self.advance();
-            return Ok(name);
-        }
-        let close = self.marks.get(1).map_or(start, |&place| place as usize);
-        if self.string(1)? != TEXT {
-            return Ok(DYNAMIC);
-        }
-        let (name, _) = unescaped(&self.lexer.text[start..close]);
-        Ok(self.state.syms.intern(&name))
-    }
-
-    fn simple(&mut self) -> Result<Kind> {
-        let Token { kind, at, end, sym } = self.token;
-        match kind {
-            Tok::Id => {
-                if sym == sym::OR {
-                    return Err(Unsure);
-                }
-                if sym != sym::CUR_POS {
-                    self.use_name(sym);
-                }
-            }
-            Tok::Int if parse_integer(&self.lexer.text[at as usize..end as usize]).is_none() => return Err(Unsure),
-            Tok::Float if parse_float(&self.lexer.text[at as usize..end as usize]).is_none() => return Err(Unsure),
-            Tok::Int | Tok::Float | Tok::SearchPath => {}
-            Tok::Str => return self.string(1),
-            Tok::IndStr => return self.string(2),
-            Tok::Path => return self.path_literal(),
-            Tok::Uri => {
-                self.advance();
-                return Ok(TEXT);
-            }
-            Tok::ParenOpen => return self.group(),
-            Tok::BracketOpen => {
-                self.deeper()?;
-                self.bracket(Tok::BracketOpen)?;
-                while self.token.kind != Tok::BracketClose {
-                    self.argument()?;
-                }
-                self.mark(self.token.at)?;
-                self.depth -= 1;
-            }
-            Tok::BraceOpen => return self.braces(false),
-            Tok::Rec => {
-                self.advance();
-                return self.braces(true);
-            }
-            Tok::Let => {
-                self.advance();
-                self.braces(true)?;
-                return Ok(OTHER);
-            }
-            _ => return Err(Unsure),
-        }
-        self.advance();
-        Ok(OTHER)
-    }
-
-    fn braces(&mut self, recursive: bool) -> Result<Kind> {
-        self.bracket(Tok::BraceOpen)?;
-        let names = self.bindings(Tok::BraceClose, recursive)?;
-        self.bracket(Tok::BraceClose)?;
-        if recursive {
-            self.leave_scope(self.state.sets[names as usize]);
-        }
-        Ok(names)
-    }
-
-    fn leave_scope(&mut self, names: Names) {
-        for i in names.first..names.first + names.count {
-            let name = self.state.entries[i as usize].name;
-            if name != DYNAMIC {
-                self.state.undefine(name);
-            }
-        }
-    }
-
-    /// Bindings up to `end`, which the caller reads. If the set is `recursive`, its names are defined then.
-    fn bindings(&mut self, end: Tok, recursive: bool) -> Result<Kind> {
-        let (mark, free, outside) = (self.state.open.len(), self.state.free.len(), self.state.free_outside.len());
-        while self.token.kind != end {
-            if self.token.kind == Tok::Inherit {
-                self.inherit(recursive)?;
+                name = self.number(p.at, &word);
+                p = word.next;
+            } else if p.byte == b'}' && !LET {
+                break self.after(p.at + 1);
             } else {
-                self.binding(recursive)?;
+                (name, p) = self.quoted_or_dynamic_name(p);
+                if LET && name == DYNAMIC {
+                    return (last, self.stop());
+                }
             }
-        }
-        self.state.new_list();
-        let mut has_double = false;
-        for i in mark..self.state.open.len() {
-            let name = self.state.open[i].name;
-            has_double |= name != DYNAMIC && self.state.is_double(name);
-        }
-        let state = &mut *self.state;
-        if has_double && !state.can_merge(state.open[mark..].to_vec()) {
-            return Err(Unsure);
-        }
-        let names = Names { first: state.entries.len() as u32, count: (state.open.len() - mark) as u32, recursive };
-        state.entries.extend_from_slice(&state.open[mark..]);
-        state.open.truncate(mark);
-        state.sets.push(names);
-        if recursive {
-            state.settle(free);
-            state.free.extend(state.free_outside.drain(outside..));
-        }
-        Ok(state.sets.len() as Kind - 1)
+            let path = self.tables.path.len();
+            while p.byte == b'.' {
+                p = self.after(p.at + 1);
+                let name;
+                (name, p) = self.attribute_name(p);
+                self.tables.path.push(name);
+            }
+            if p.byte != b'=' || self.tables.names.is_full() {
+                return (last, self.stop());
+            }
+            if RECURSIVE && name != DYNAMIC {
+                self.tables.names.define(name);
+            }
+            let start = self.after(p.at + 1);
+            let (mut value, next) = self.value(start);
+            p = self.past(next, b';');
+            if self.tables.path.len() > path {
+                value = self.nested(path, value);
+            }
+            last = self.tables.add_binding(name, last, value);
+        };
+        self.end_bindings::<RECURSIVE>(last, free, outside, end)
     }
 
-    fn inherit(&mut self, recursive: bool) -> Result<()> {
-        self.advance();
-        let has_source = self.token.kind == Tok::ParenOpen;
+    #[inline(always)]
+    fn end_bindings<const RECURSIVE: bool>(
+        &mut self,
+        last: u32,
+        free: usize,
+        outside: usize,
+        end: Place,
+    ) -> (u32, Place) {
+        let tables = &mut self.tables;
+        if tables.has_double(last) {
+            let mut bindings = Vec::new();
+            tables.push_bindings(last, &mut bindings);
+            if !tables.can_merge(bindings) {
+                return (last, self.stop());
+            }
+        }
+        if RECURSIVE {
+            tables.settle(free);
+            tables.free.extend(tables.free_outside.drain(outside..));
+        }
+        (last, end)
+    }
+
+    /// The value of a binding, and the token after it.
+    #[inline(always)]
+    fn value(&mut self, start: Place) -> (Kind, Place) {
+        let mark = self.tables.entries.len();
+        let next = if start.byte == b'"' { self.string_value(start) } else { self.expr(start) };
+        if self.skips.is_some() {
+            self.compare(skip_value(self.text, start.at as u32), next.at);
+        }
+        if self.literal.next == next.at && self.literal.start == start.at && self.literal.kind != TEXT {
+            return (self.literal.kind, next);
+        }
+        // Nobody can ask for the sets inside of it.
+        self.tables.entries.truncate(mark);
+        (OTHER, next)
+    }
+
+    /// An expression that starts with a string. Most often it is only the string.
+    #[inline(always)]
+    fn string_value(&mut self, open: Place) -> Place {
+        let next = self.string(open);
+        if next.byte == b';' {
+            return next;
+        }
+        self.rest_of_expr(next)
+    }
+
+    /// The set that a path of names makes around a value.
+    fn nested(&mut self, path: usize, mut value: Kind) -> Kind {
+        while self.tables.path.len() > path
+            && let Some(name) = self.tables.path.pop()
+        {
+            value = self.tables.add_binding(name, NO_BINDING, value);
+        }
+        value
+    }
+
+    fn inherit<const RECURSIVE: bool>(&mut self, mut p: Place, mut last: u32) -> (u32, Place) {
+        let has_source = p.byte == b'(';
         if has_source {
-            self.group()?;
+            p = self.group(p);
         }
-        while self.token.kind != Tok::Semicolon {
-            let name = self.attribute_name()?;
-            if name == DYNAMIC {
-                return Err(Unsure);
+        while p.byte != b';' {
+            let name;
+            (name, p) = self.attribute_name(p);
+            if name == DYNAMIC || !self.tables.names.is_sure(name) {
+                return (last, self.stop());
             }
-            if !has_source && !self.state.is_defined(name) && self.withs == 0 {
-                if recursive { &mut self.state.free_outside } else { &mut self.state.free }.push(name);
+            if !has_source && self.withs == 0 && !self.tables.names.is_defined(name) {
+                if RECURSIVE { &mut self.tables.free_outside } else { &mut self.tables.free }.push(name);
             }
-            if recursive {
-                self.state.define(name);
+            if RECURSIVE {
+                self.tables.names.define(name);
             }
-            self.state.open.push(Entry { name, path: 0, length: 0, value: OTHER });
+            last = self.tables.add_binding(name, last, OTHER);
         }
-        self.advance();
-        Ok(())
+        (last, self.after(p.at + 1))
     }
 
-    fn binding(&mut self, recursive: bool) -> Result<()> {
-        let name = self.attribute_name()?;
-        let path = self.state.paths.len() as u32;
-        while self.token.kind == Tok::Dot {
-            self.advance();
-            let name = self.attribute_name()?;
-            self.state.paths.push(name);
+    /// A name in a set. No test for a path or a URI is necessary: a `/` or a `:` cannot follow the name.
+    #[inline(always)]
+    fn attribute_name(&mut self, p: Place) -> (Name, Place) {
+        if !is_class(p.byte, class::START) {
+            return self.quoted_or_dynamic_name(p);
         }
-        let length = self.state.paths.len() as u32 - path;
-        self.want(Tok::Assign)?;
-        if recursive && name != DYNAMIC {
-            self.state.define(name);
+        let word = self.word(p.at);
+        if !matches!(word.key.keyword(), Keyword::No | Keyword::Or) {
+            return (DYNAMIC, self.stop());
         }
-        let start = self.token.at;
-        let value = self.expr()?;
-        if self.state.compare_skips {
-            let skips = &mut self.state.skips;
-            match skip_value(self.lexer.text, start) {
-                None => skips.unsure += 1,
-                Some(end) if end == self.token.at => skips.right += 1,
-                Some(_) => skips.wrong += 1,
+        (self.number(p.at, &word), word.next)
+    }
+
+    #[inline(never)]
+    fn quoted_or_dynamic_name(&mut self, p: Place) -> (Name, Place) {
+        if p.byte != b'"' {
+            return (DYNAMIC, if p.byte == b'$' { self.interpolated_name(p) } else { self.stop() });
+        }
+        let end = string_mark(self.text, p.at + 1);
+        if self.byte(end) == b'"' {
+            let key = Key::new(self.text, p.at + 1, end);
+            if !key.is_ascii() {
+                return (DYNAMIC, self.stop());
             }
+            let name = self.tables.names.number(self.text, p.at + 1, end, key);
+            return (name, self.after(end + 1));
         }
-        self.want(Tok::Semicolon)?;
-        self.state.open.push(Entry { name, path, length, value });
-        Ok(())
+        let next = self.string(p);
+        if self.literal.start != p.at {
+            return (DYNAMIC, next);
+        }
+        let Some(end) = skip_group(self.text, p.at as u32) else { return (DYNAMIC, self.stop()) };
+        let (name, _) = unescaped(&self.text[p.at + 1..end as usize - 1]);
+        match self.tables.names.number_of_escaped(&name) {
+            Some(name) => (name, next),
+            None => (DYNAMIC, self.stop()),
+        }
     }
 
-    /// The value in a `${…}`. `at` is the place of the `{`. The lexer is after the `}` then.
-    fn interpolated(&mut self, at: usize) -> Result<Kind> {
-        self.mark(at as u32)?;
-        self.lexer.next = at + 1;
-        self.advance();
-        let kind = self.expr()?;
-        self.mark(self.token.at)?;
-        if self.token.kind != Tok::BraceClose {
-            return Err(Unsure);
+    /// `${…}` as a name.
+    fn interpolated_name(&mut self, p: Place) -> Place {
+        if self.byte(p.at + 1) != b'{' {
+            return self.stop();
         }
-        self.lexer.next = self.token.end as usize;
-        Ok(kind)
+        let first = self.after(p.at + 2);
+        let end = self.expr(first);
+        // Nix sees a string here before the evaluation.
+        if self.literal.next == end.at && self.literal.start == first.at && self.literal.kind == TEXT {
+            return self.stop();
+        }
+        self.past(end, b'}')
     }
 
-    /// `"…"` or `''…''`. The walk of `find_marks` read its text, so only the values are left.
-    fn string(&mut self, quotes: usize) -> Result<Kind> {
-        self.mark(self.token.at)?;
-        let mut kind = TEXT;
+    /// The value in a `${…}` of a string or a path. `at` is the byte after the `{`. The result is the byte after the `}`.
+    #[inline(always)]
+    fn interpolated(&mut self, at: usize) -> usize {
+        let first = self.after(at);
+        let end = self.expr(first);
+        if end.byte == b'}' { end.at + 1 } else { self.stop().at }
+    }
+
+    /// `"…"`, with the steps of `skip::walk`.
+    fn string(&mut self, open: Place) -> Place {
+        let mut at = open.at + 1;
+        let mut is_text = true;
         loop {
-            let Some(&place) = self.marks.first() else { return Err(Unsure) };
-            if self.lexer.byte(place as usize) != b'{' {
-                self.marks = &self.marks[1..];
-                self.lexer.next = place as usize + quotes;
-                self.advance();
-                return Ok(kind);
+            at = string_mark(self.text, at);
+            match (self.byte(at), self.byte(at + 1)) {
+                (b'"', _) => break,
+                (b'$', b'{') => {
+                    is_text = false;
+                    at = self.interpolated(at + 2);
+                }
+                (b'\\', _) | (b'$', b'$') => at += 2,
+                (b'$', _) => at += 1,
+                _ => return self.stop(),
             }
-            if self.interpolated(place as usize)? != TEXT || quotes == 1 {
-                kind = OTHER;
+        }
+        let next = self.after(at + 1);
+        if is_text {
+            self.literal = Literal { start: open.at, next: next.at, kind: TEXT };
+        }
+        next
+    }
+
+    /// `''…''`, with the steps of `skip::walk`.
+    fn indented_string(&mut self, open: Place) -> Place {
+        if self.byte(open.at + 1) != b'\'' || is_in_word(self.text, self.floor, open.at) {
+            return self.stop();
+        }
+        let mut at = open.at + 2;
+        // Nix knows `''${"a"}''` before the evaluation, too.
+        let mut is_text = true;
+        loop {
+            at = indented_mark(self.text, at);
+            match (self.byte(at), self.byte(at + 1)) {
+                (b'$', b'{') => {
+                    let first = at + 2;
+                    at = self.interpolated(first);
+                    is_text &= self.literal.next == at - 1 && self.literal.kind == TEXT;
+                }
+                (b'$', b'$') => at += 2,
+                (b'\'', b'\'') => match self.byte(at + 2) {
+                    b'\'' | b'$' => at += 3,
+                    b'\\' => at += 4,
+                    _ => break,
+                },
+                (b'$' | b'\'', _) => at += 1,
+                _ => return self.stop(),
             }
+        }
+        self.floor = at + 2;
+        let next = self.after(at + 2);
+        if is_text {
+            self.literal = Literal { start: open.at, next: next.at, kind: TEXT };
+        }
+        next
+    }
+
+    /// A number, a path or a URI. If there is none, it gives `p`.
+    #[inline(never)]
+    fn other(&mut self, p: Place) -> Place {
+        let (token, end) = self.token(p.at);
+        let text = &self.text[p.at..end];
+        match token {
+            // More digits can be too large for 64 bits.
+            Tok::Int if text.len() <= 18 => self.after(end),
+            Tok::Float if parse_float(text).is_some() => self.after(end),
+            Tok::SearchPath => self.after(end),
+            Tok::Path => self.path_literal(p.at, end),
+            // `skip.rs` could see a string or a comment in it.
+            Tok::Uri if !text.iter().any(|c| matches!(c, b'\'' | b'*')) => {
+                let next = self.after(end);
+                self.literal = Literal { start: p.at, next: next.at, kind: TEXT };
+                next
+            }
+            Tok::Int | Tok::Float | Tok::Uri => self.stop(),
+            _ => p,
         }
     }
 
-    fn path_literal(&mut self) -> Result<Kind> {
-        let Token { at, end, .. } = self.token;
-        if self.dialect.pure && self.lexer.byte(at as usize) == b'~' {
-            return Err(Unsure);
+    fn path_literal(&mut self, at: usize, end: usize) -> Place {
+        if self.dialect.pure && self.byte(at) == b'~' {
+            return self.stop();
         }
-        let has_value = self.lexer.starts_interpolation(end as usize);
-        if has_value || self.lexer.byte(end as usize - 1) == b'/' {
-            self.path_with_values()?;
+        if self.byte(end - 1) != b'/' && !(self.byte(end) == b'$' && self.byte(end + 1) == b'{') {
+            return self.after(end);
         }
-        self.advance();
-        Ok(OTHER)
+        self.path_with_values(end)
     }
 
-    fn path_with_values(&mut self) -> Result<()> {
+    /// The rest of a path after its first token.
+    fn path_with_values(&mut self, mut at: usize) -> Place {
+        let lexer = Lexer::new(self.text, at);
         let (mut has_value, mut texts) = (false, 0);
         loop {
-            let start = self.lexer.next;
-            if self.lexer.starts_interpolation(start) {
-                self.interpolated(start + 1)?;
+            if lexer.starts_interpolation(at) {
+                at = self.interpolated(at + 2);
                 has_value = true;
                 continue;
             }
-            let end = self.lexer.path_part_end(start);
-            if end == start {
+            let end = lexer.path_part_end(at);
+            if end == at {
                 break;
             }
             texts += 1;
             // As in `Parser::path_with_values`.
             if !has_value && texts > 1 {
-                return Err(Unsure);
+                return self.stop();
             }
-            self.lexer.next = end;
+            at = end;
         }
-        if !has_value || self.lexer.text[self.lexer.next - 1] == b'/' {
-            return Err(Unsure);
-        }
-        Ok(())
+        if !has_value || self.text[at - 1] == b'/' { self.stop() } else { self.after(at) }
     }
 }

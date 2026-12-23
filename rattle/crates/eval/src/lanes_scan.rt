@@ -25,3 +25,15 @@ pub fn classes_16(bytes: &[u8; 16], tables: &'static Tables, wanted: u8) -> u32 
     let high = u8x16::from_slice(&tables.1[..16]).swizzle_dyn((bytes >> u8x16::splat(4)) & nibble);
     (low & high & u8x16::splat(wanted)).simd_ne(u8x16::splat(0)).to_bitmask() as u32
 }
+
+/// A bit for each byte with a class in `a`, and one for each byte with a class in `b`.
+#[inline(always)]
+pub fn two_classes(bytes: &[u8; 32], tables: &'static Tables, a: u8, b: u8) -> (u32, u32) {
+    let bytes = u8x32::from_array(*bytes);
+    let nibble = u8x32::splat(15);
+    let low = u8x32::from_array(tables.0).swizzle_dyn_within::<16>(bytes & nibble);
+    let high = u8x32::from_array(tables.1).swizzle_dyn_within::<16>((bytes >> u8x32::splat(4)) & nibble);
+    let (found, none) = (low & high, u8x32::splat(0));
+    let mask = |class: u8| (found & u8x32::splat(class)).simd_ne(none).to_bitmask() as u32;
+    (mask(a), mask(b))
+}

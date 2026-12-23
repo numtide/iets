@@ -176,6 +176,12 @@ pub struct Reading {
     pub made: Vec<Sym>,
 }
 
+impl Reading {
+    pub fn is_clean(&self) -> bool {
+        self.result.is_ok() && self.warnings.is_empty() && self.skips_are_right
+    }
+}
+
 type NodeId = u32;
 
 /// What the check of names needs to know about an expression.

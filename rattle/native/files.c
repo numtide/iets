@@ -38,11 +38,12 @@ static int64_t read_all(int file, uint8_t *to, size_t size) {
   return have;
 }
 
-/* Nix takes the size from the status, so a file in /proc is empty. Returns the size. If that is over `room`, the caller asks again with more room, or maps the file. */
-int64_t native_read_file(int dir, const char *path, size_t length, uint8_t *to, size_t room) {
+/* Nix takes the size from the status, so a file in /proc is empty. Returns the size. If that is over `room`, the caller asks again with more room, or maps the file. `changed` gets the time of the last change in seconds. */
+int64_t native_read_file(int dir, const char *path, size_t length, uint8_t *to, size_t room, int64_t *changed) {
   struct stat about;
   int file = open_file(dir, path, length, &about);
   if (file < 0) return file;
+  *changed = about.st_mtime;
   size_t size = about.st_size;
   int64_t result = size > room ? (int64_t)size : read_all(file, to, size);
   close(file);

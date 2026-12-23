@@ -52,7 +52,7 @@ fn execute(command: &Command, program: &str) -> Result<(), Vec<u8>> {
         let mut evaluation = start.map_err(|error| cannot("start the evaluator", error))?;
         let result = evaluation.run();
         let class = evaluation.vm.error.current.class;
-        let has_late_error = options.check == CheckMode::Helpers && evaluation.vm.has_late_error();
+        let has_late_error = options.check != CheckMode::All && evaluation.vm.has_late_error();
         if evaluation.vm.has_wrong_code() || has_late_error {
             options.late &= !evaluation.vm.has_wrong_code();
             if has_late_error {
@@ -88,7 +88,7 @@ fn options(command: &Command) -> Options {
     let default = Options::default();
     let mut options = Options {
         late: command.late,
-        check: command.check.unwrap_or(default.check),
+        check: command.check.unwrap_or(CheckMode::Cached),
         read_only: command.read_only,
         heap_step: heap_step().unwrap_or(default.heap_step),
         store_dir: directory(b"NIX_STORE_DIR", &directory(b"NIX_STORE", &default.store_dir)),

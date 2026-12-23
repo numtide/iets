@@ -11,10 +11,11 @@ use nixeval::lex::{Dialect, Lexer, Tok};
 use nixeval::parse::{SyntaxError, Tree, parse, parse_to_show};
 use nixeval::pos::line_col;
 use nixeval::quick::Quick;
-use nixeval::rank::name_at;
 use nixeval::show::show;
+use nixeval::skip::groups_are_right;
 use nixeval::sym::Syms;
 use nixeval::word::{NONE, Sym};
+use nixeval::words::each_name;
 
 const USAGE: &str = "usage: frontprobe show|check FILE..   the tree, or the error, of each file
        frontprobe answer FILE..        what Nix printed, in the form of `show`
@@ -128,14 +129,9 @@ impl Probe {
             let mut tree = Tree::new();
             let parsed = parse_to_show(&text, &mut Syms::new(), b"/", &mut tree);
             let wrong = self.quick.skips.wrong;
-            match (self.quick.check(&text, self.dialect, &[]), is_fine) {
-                (true, true) => {
-                    let mut seen = HashSet::new();
-                    let made = made.into_iter().filter(|&name| seen.insert(name)).map(|name| syms.text(name).to_vec());
-                    if !made.eq(self.quick.made.iter().map(|found| name_at(&text, found.at).into_owned())) {
-                        println!("{path}: quick.rs and exact.rs do not make the names in the same order");
-                    }
-                }
+            let accepts = self.quick.check(&text, self.dialect, &[]);
+            match (accepts, is_fine) {
+                (true, true) => {}
                 (true, false) => println!("{path}: quick.rs accepts it, exact.rs does not"),
                 (false, true) => {
                     println!("{path}: too hard for quick.rs");
@@ -143,8 +139,18 @@ impl Probe {
                 }
                 (false, false) => refused += 1,
             }
-            if is_fine && (self.quick.skips.wrong > wrong || !skips_are_right) {
-                println!("{path}: skip.rs is wrong");
+            if self.quick.skips.wrong > wrong || !skips_are_right {
+                match (accepts, is_fine) {
+                    (true, _) => println!("{path}: quick.rs accepts it, but skip.rs is wrong"),
+                    (false, true) => println!("{path}: skip.rs is wrong"),
+                    (false, false) => {}
+                }
+            }
+            if result.is_ok() && !words_are_found(&text, &made, &syms) {
+                println!("{path}: words.rs does not find a name");
+            }
+            if !groups_are_right(&text) {
+                println!("{path}: skip_group and find_marks give different ends");
             }
             match (parsed, result) {
                 (Ok(()), Ok(())) => {}
@@ -193,6 +199,13 @@ fn change(seed: u64, count: usize, dir: &str, files: &[String]) {
         let text = fuzz::change(&texts[random.below(texts.len())], &mut random);
         std::fs::write(format!("{dir}/{i}.nix"), text).expect("a folder");
     }
+}
+
+/// Whether `words.rs` finds the names that the parser of Nix makes, or says that the text is not clear.
+fn words_are_found(text: &[u8], made: &[Sym], syms: &Syms) -> bool {
+    let mut words = HashSet::new();
+    let is_clear = each_name(text, |word| _ = words.insert(word.to_vec()));
+    !is_clear || made.iter().all(|&name| words.contains(syms.text(name)))
 }
 
 fn is_free_name(error: &SyntaxError) -> bool {

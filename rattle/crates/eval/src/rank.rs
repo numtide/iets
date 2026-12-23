@@ -2,17 +2,21 @@
 //!
 //! Nix keeps a set in this order. It forces and compares the values of a set, and looks for a missing argument, in the
 //! same order. The symbols here have another order, because the parser leaves long values out. So this module keeps a log
-//! of what makes symbols in Nix, and looks for a name in it only when an operation needs the order.
+//! of what makes symbols in Nix. When an operation needs the order of some names, it looks for the first event that made one.
+//! `words.rs` says whether a file can have a name, and `exact.rs` reads only these files. The first searches look for the
+//! names in each text. After some of them, an index of all names costs less.
 
-use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
-use crate::lex::{Lexer, class, is_class};
-use crate::strings::{text_end, unescaped};
-use crate::sym::{Syms, hash};
+use crate::exact;
+use crate::sym::{self, Syms};
+use crate::table::NumberMap;
 use crate::vm::Vm;
 use crate::word::{FileId, ShapeId, Sym};
+use crate::words::{Filter, each_name};
 
 /// The names that Nix has before it reads the first file.
 pub(crate) fn first_names() -> impl Iterator<Item = &'static [u8]> {
@@ -26,43 +30,56 @@ enum Event {
     Name(Sym),
     /// `readDir` made the names of the shape, in the order of their bytes.
     Folder(ShapeId),
-    /// The import of the file that has this number in `Checks::made`.
-    File(u32),
+    /// The parser read a file.
+    File(FileId),
 }
 
-/// A name in a file: the place of its first byte or of its quote, and `sym::hash` of its text.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Found {
-    pub at: u32,
-    pub hash: u32,
-}
-
-/// The names of a file in the order in which Nix makes them.
-pub(crate) enum Made {
-    Places(FileId, Box<[Found]>),
-    /// For a file that `quick.rs` cannot read. A name can be there more than once.
-    Texts(Vec<Vec<u8>>),
-}
-
-/// The number of the event that made a name, and the number of the name in this event.
+/// The number of the event that made a name, and the number of the name in this event. The first names have the event 0,
+/// and `log[i]` has the event `i + 1`.
 type Rank = (u32, u32);
+
+/// So many events get into the index at once.
+const STEP: u32 = 64;
+
+/// The searches read so many times the bytes of all files before there is an index.
+const MAX_SEARCHES: usize = 4;
 
 /// The fields of `Vm` for this module.
 pub struct Ranks {
     log: Vec<Event>,
     /// By symbol: whether `log` has it as an `Event::Name`.
     noted: Vec<bool>,
-    /// The ranks that an operation needed before. The first names have the event 0, and that of `log[i]` is `i + 1`.
+    /// The ranks that an operation needed before.
     known: HashMap<Sym, Rank>,
-    /// The slots of a set in the order of the ranks.
-    orders: HashMap<ShapeId, Rc<[u32]>>,
+    /// The bytes of all files up to the event `searched_to`, and how many bytes the searches read.
+    size: usize,
+    searched_to: u32,
+    searched: usize,
+    /// By the hash of a name: the first event that has it, up to the event `indexed`. The event can also have another name
+    /// with the same hash, or a word that is no name.
+    first: NumberMap,
+    indexed: u32,
+    /// The events up to this one did not make the name, but `first` has one of them.
+    absent: HashMap<Sym, u32>,
+    /// The names that `exact.rs` found in a file.
+    files: HashMap<FileId, Rc<[Sym]>>,
 }
 
 impl Ranks {
     pub fn new() -> Ranks {
-        // The system gives this memory without a write.
-        let noted = vec![false; if cfg!(miri) { 1 << 10 } else { 1 << 17 }];
-        Ranks { log: Vec::with_capacity(1 << 15), noted, known: HashMap::new(), orders: HashMap::new() }
+        Ranks {
+            log: Vec::with_capacity(1 << 15),
+            // The system gives this memory without a write.
+            noted: vec![false; if cfg!(miri) { 1 << 10 } else { 1 << 17 }],
+            known: HashMap::new(),
+            size: 0,
+            searched_to: 0,
+            searched: 0,
+            first: NumberMap::new(1 << 10),
+            indexed: 0,
+            absent: HashMap::new(),
+            files: HashMap::new(),
+        }
     }
 
     /// Nix uses a text as a name now.
@@ -90,52 +107,41 @@ impl Ranks {
         self.log.push(Event::Folder(names));
     }
 
-    /// `number` counts the files of `check.rs`.
-    pub(crate) fn note_file(&mut self, number: u32) {
-        self.log.push(Event::File(number));
+    pub(crate) fn note_file(&mut self, file: FileId) {
+        self.log.push(Event::File(file));
     }
-}
 
-/// The names whose ranks a search looks for.
-struct Wanted {
-    left: HashSet<Sym>,
-    by_hash: HashMap<u32, Vec<Sym>>,
-    /// Bits of the hashes and of the symbols. Most names of the log are not here, so they cost one look.
-    hashes: Vec<bool>,
-    symbols: Vec<bool>,
-    mask: u32,
-}
+    /// `made` has the names of the file, as `exact.rs` found them.
+    pub(crate) fn keep_names(&mut self, file: FileId, mut made: Vec<Sym>) {
+        let mut seen = HashSet::new();
+        made.retain(|&name| seen.insert(name));
+        self.files.insert(file, made.into());
+    }
 
-impl Wanted {
-    fn new(names: HashSet<Sym>, syms: &Syms) -> Wanted {
-        let room = (names.len() * 16).next_power_of_two().max(1 << 10);
-        let mask = room as u32 - 1;
-        let (mut hashes, mut symbols) = (vec![false; room], vec![false; room]);
-        let mut by_hash: HashMap<u32, Vec<Sym>> = HashMap::new();
-        for &name in &names {
-            let hash = hash(syms.text(name));
-            hashes[(hash & mask) as usize] = true;
-            symbols[(name & mask) as usize] = true;
-            by_hash.entry(hash).or_default().push(name);
+    fn count_search(&mut self, event: u32, size: usize) {
+        self.searched += size;
+        if event > self.searched_to {
+            self.size += size;
+            self.searched_to = event;
         }
-        Wanted { left: names, by_hash, hashes, symbols, mask }
     }
 
-    /// Whether the search still looks for a symbol. It is not after this.
-    #[inline(always)]
-    fn take(&mut self, name: Sym) -> bool {
-        self.symbols[(name & self.mask) as usize] && self.left.remove(&name)
+    fn end(&self) -> u32 {
+        self.log.len() as u32
     }
+}
 
-    #[inline(always)]
-    fn may_have(&self, hash: u32) -> bool {
-        self.hashes[(hash & self.mask) as usize]
+fn add_first(first: &mut NumberMap, hash: u32, event: u32) {
+    if first.get(hash as u64).is_none() {
+        first.insert(hash as u64, event);
     }
+}
 
-    fn take_text(&mut self, hash: u32, text: &[u8], syms: &Syms) -> Option<Sym> {
-        let name = self.by_hash.get(&hash)?.iter().copied().find(|&name| syms.text(name) == text)?;
-        self.left.remove(&name).then_some(name)
-    }
+/// Gives some names in the order in which Nix made them, by their places in a list. See `Vm::next_made`.
+pub(crate) struct InOrder {
+    /// The first one is the last entry.
+    known: Vec<(Reverse<Rank>, u32)>,
+    unknown: Vec<(Sym, u32)>,
 }
 
 impl Vm {
@@ -146,125 +152,209 @@ impl Vm {
         name
     }
 
-    /// The slots of a set in the order of Nix.
-    pub(crate) fn slot_order(&mut self, shape: ShapeId) -> Rc<[u32]> {
-        if let Some(order) = self.ranks.orders.get(&shape) {
-            return Rc::clone(order);
-        }
-        let names = self.shapes.names(shape).to_vec();
-        self.find_ranks(&names);
-        let mut order: Vec<u32> = (0..names.len() as u32).collect();
-        order.sort_unstable_by_key(|&slot| self.ranks.known[&names[slot as usize]]);
-        let order: Rc<[u32]> = order.into();
-        self.ranks.orders.insert(shape, Rc::clone(&order));
-        order
-    }
-
-    /// The name that Nix made first.
-    pub fn first_made(&mut self, names: &[Sym]) -> Option<Sym> {
-        self.find_ranks(names);
-        names.iter().copied().min_by_key(|name| self.ranks.known[name])
-    }
-
-    fn find_ranks(&mut self, names: &[Sym]) {
+    pub(crate) fn in_order(&mut self, names: impl IntoIterator<Item = Sym>) -> InOrder {
         if self.ranks.known.is_empty() {
             let first = first_names().zip(0..).map(|(name, i)| (self.syms.intern(name), (0, i)));
             self.ranks.known.extend(first);
         }
-        let unknown: HashSet<Sym> = names.iter().copied().filter(|name| !self.ranks.known.contains_key(name)).collect();
-        if unknown.is_empty() {
-            return;
-        }
-        let mut wanted = Wanted::new(unknown, &self.syms);
-        for number in 0..self.ranks.log.len() {
-            self.find_in_event(number, &mut wanted);
-            if wanted.left.is_empty() {
-                return;
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
+        for (name, i) in names.into_iter().zip(0..) {
+            match self.ranks.known.get(&name) {
+                Some(&rank) => known.push((Reverse(rank), i)),
+                None => unknown.push((name, i)),
             }
         }
-        // Nix does not have them, or this evaluator did not note them.
-        for &name in names {
-            if wanted.left.remove(&name) {
-                self.ranks.log.push(Event::Name(name));
-                self.ranks.known.insert(name, (self.ranks.log.len() as u32, 0));
+        known.sort_unstable();
+        InOrder { known, unknown }
+    }
+
+    /// Takes the next name out of the list. It reads only as much of the log as it needs.
+    pub(crate) fn next_made(&mut self, order: &mut InOrder) -> Option<u32> {
+        if order.known.is_empty() && order.unknown.len() == 1 {
+            return order.unknown.pop().map(|(_, i)| i);
+        }
+        while !order.unknown.is_empty() {
+            let limit = order.known.last().map(|(Reverse(rank), _)| rank.0);
+            let end = limit.unwrap_or(self.ranks.end());
+            match self.next_event(end, &order.unknown) {
+                Some(event) => self.search_event(event, &order.unknown),
+                None if limit.is_none() => self.add_unknown(&order.unknown),
+                None => break,
+            }
+            self.move_known(order);
+        }
+        order.known.pop().map(|(_, i)| i)
+    }
+
+    /// The slots of a set in the order of Nix.
+    pub(crate) fn slot_order(&mut self, shape: ShapeId) -> Vec<u32> {
+        let slots: Vec<u32> = (0..self.shapes.size(shape)).collect();
+        self.slots_in_order(shape, slots)
+    }
+
+    /// Some slots of a set in the order of Nix.
+    pub(crate) fn slots_in_order(&mut self, shape: ShapeId, slots: Vec<u32>) -> Vec<u32> {
+        if slots.len() < 2 {
+            return slots;
+        }
+        let names: Vec<Sym> = slots.iter().map(|&slot| self.shapes.names(shape)[slot as usize]).collect();
+        let mut order = self.in_order(names);
+        let mut sorted = Vec::with_capacity(slots.len());
+        while let Some(i) = self.next_made(&mut order) {
+            sorted.push(slots[i as usize]);
+        }
+        sorted
+    }
+
+    /// The name that Nix made first.
+    pub fn first_made(&mut self, names: &[Sym]) -> Option<Sym> {
+        let mut order = self.in_order(names.iter().copied());
+        self.next_made(&mut order).map(|i| names[i as usize])
+    }
+
+    fn move_known(&self, order: &mut InOrder) {
+        let known = &self.ranks.known;
+        let found = order.unknown.iter().filter_map(|&(name, i)| known.get(&name).map(|&rank| (Reverse(rank), i)));
+        order.known.extend(found);
+        order.known.sort_unstable();
+        order.unknown.retain(|(name, _)| !known.contains_key(name));
+    }
+
+    /// The first event up to `end` that can have made one of the names.
+    fn next_event(&mut self, end: u32, names: &[(Sym, u32)]) -> Option<u32> {
+        if self.ranks.searched <= MAX_SEARCHES * self.ranks.size
+            && let Some(filter) = Filter::new(names.iter().map(|&(name, _)| self.syms.text(name)))
+        {
+            return self.search_texts(end, names, &filter);
+        }
+        loop {
+            match names.iter().filter_map(|&(name, _)| self.first_event(name)).min() {
+                None if self.ranks.indexed < end => self.index_events(end),
+                first => return first.filter(|&event| event <= end),
             }
         }
     }
 
-    fn find_in_event(&mut self, number: usize, wanted: &mut Wanted) {
-        let event = number as u32 + 1;
-        match self.ranks.log[number] {
-            Event::Name(name) => {
-                if wanted.take(name) {
-                    self.ranks.known.insert(name, (event, 0));
-                }
+    /// `next_event` without the index.
+    fn search_texts(&mut self, end: u32, names: &[(Sym, u32)], filter: &Filter) -> Option<u32> {
+        let wanted: HashSet<Sym> = names.iter().map(|&(name, _)| name).collect();
+        let start = names.iter().map(|(name, _)| self.ranks.absent.get(name).copied().unwrap_or(0)).min()?;
+        let found = (start + 1..=end).find(|&event| match self.ranks.log[event as usize - 1] {
+            Event::Name(name) => wanted.contains(&name),
+            Event::File(file) if !self.ranks.files.contains_key(&file) => {
+                let text = self.files.text(file);
+                self.ranks.count_search(event, text.len());
+                filter.may_have_name(text)
             }
-            Event::Folder(shape) => {
-                let found: Vec<Sym> =
-                    self.shapes.names(shape).iter().copied().filter(|&name| wanted.take(name)).collect();
-                if found.is_empty() {
-                    return;
-                }
-                self.shapes.order(shape, &self.syms);
-                let sorted = (0..self.shapes.size(shape)).map(|k| self.shapes.nth_by_name(shape, k).0).zip(0..);
-                let ranks = sorted.filter(|(name, _)| found.contains(name)).map(|(name, k)| (name, (event, k)));
-                self.ranks.known.extend(ranks);
-            }
-            Event::File(number) => match self.checks.made(number) {
-                Made::Places(file, places) => {
-                    let text = self.files.text(*file);
-                    for (&Found { at, hash }, k) in places.iter().zip(0..) {
-                        if wanted.may_have(hash)
-                            && let Some(name) = wanted.take_text(hash, &name_at(text, at), &self.syms)
-                        {
-                            self.ranks.known.insert(name, (event, k));
-                        }
-                    }
-                }
-                Made::Texts(texts) => {
-                    for (text, k) in texts.iter().zip(0..) {
-                        if let Some(name) = wanted.take_text(hash(text), text, &self.syms) {
-                            self.ranks.known.insert(name, (event, k));
-                        }
-                    }
-                }
-            },
+            _ => self.names_of_event(event).iter().any(|name| wanted.contains(name)),
+        });
+        if found.is_none() {
+            self.ranks.absent.extend(wanted.iter().map(|&name| (name, end)));
         }
+        found
+    }
+
+    /// The first event in the index that can have made the name.
+    fn first_event(&mut self, name: Sym) -> Option<u32> {
+        let first = self.ranks.first.get(sym::hash(self.syms.text(name)) as u64)?;
+        match self.ranks.absent.get(&name) {
+            Some(&absent) if first <= absent => {
+                let found = (absent + 1..=self.ranks.indexed).find(|&event| self.may_make(event, name));
+                let absent = found.map_or(self.ranks.indexed, |found| found - 1);
+                self.ranks.absent.insert(name, absent);
+                found
+            }
+            _ => Some(first),
+        }
+    }
+
+    fn may_make(&mut self, event: u32, name: Sym) -> bool {
+        match self.ranks.log[event as usize - 1] {
+            Event::File(file) => {
+                let mut has_name = false;
+                let wanted = self.syms.text(name);
+                let is_clear = each_name(self.files.text(file), |word| has_name |= word == wanted);
+                has_name || !is_clear
+            }
+            _ => self.names_of_event(event).contains(&name),
+        }
+    }
+
+    /// Puts more events into the index, but none after `end`.
+    fn index_events(&mut self, end: u32) {
+        let events: Range<u32> = self.ranks.indexed + 1..(self.ranks.indexed + STEP).min(end) + 1;
+        for event in events {
+            let first = &mut self.ranks.first;
+            if let Event::File(file) = self.ranks.log[event as usize - 1]
+                && !self.ranks.files.contains_key(&file)
+                && each_name(self.files.text(file), |word| add_first(first, sym::hash(word), event))
+            {
+                continue;
+            }
+            for &name in &*self.names_of_event(event) {
+                add_first(&mut self.ranks.first, sym::hash(self.syms.text(name)), event);
+            }
+        }
+        self.ranks.indexed = (self.ranks.indexed + STEP).min(end);
+    }
+
+    /// Nix does not have these names, or this evaluator did not note them.
+    fn add_unknown(&mut self, names: &[(Sym, u32)]) {
+        for &(name, _) in names {
+            if !self.ranks.known.contains_key(&name) {
+                self.ranks.log.push(Event::Name(name));
+                self.ranks.known.insert(name, (self.ranks.end(), 0));
+            }
+        }
+    }
+
+    /// Finds the names that the event made. No event before it made one of them.
+    fn search_event(&mut self, event: u32, names: &[(Sym, u32)]) {
+        let made: HashMap<Sym, u32> = self.names_of_event(event).iter().copied().zip(0..).collect();
+        for &(name, _) in names {
+            match made.get(&name) {
+                Some(&k) => _ = self.ranks.known.insert(name, (event, k)),
+                None => _ = self.ranks.absent.insert(name, event),
+            }
+        }
+    }
+
+    fn names_of_event(&mut self, event: u32) -> Rc<[Sym]> {
+        match self.ranks.log[event as usize - 1] {
+            Event::Name(name) => vec![name].into(),
+            Event::Folder(shape) => self.names_of_folder(shape),
+            Event::File(file) => self.names_of_file(file),
+        }
+    }
+
+    fn names_of_folder(&mut self, shape: ShapeId) -> Rc<[Sym]> {
+        self.shapes.order(shape, &self.syms);
+        (0..self.shapes.size(shape)).map(|k| self.shapes.nth_by_name(shape, k).0).collect()
+    }
+
+    fn names_of_file(&mut self, file: FileId) -> Rc<[Sym]> {
+        if let Some(names) = self.ranks.files.get(&file) {
+            return Rc::clone(names);
+        }
+        let dialect = self.dialect();
+        let made = exact::read(self.files.text(file), dialect, &mut self.syms, &[]).made;
+        self.ranks.keep_names(file, made);
+        self.names_of_file(file)
     }
 
     /// Symbols that have the order of Nix, for all names until now.
     pub(crate) fn symbols_of_nix(&mut self) -> Syms {
-        let mut syms = Syms::empty(1 << 17);
-        first_names().for_each(|name| _ = syms.intern(name));
-        for &event in &self.ranks.log {
-            match event {
-                Event::Name(name) => _ = syms.intern(self.syms.text(name)),
-                Event::Folder(shape) => {
-                    self.shapes.order(shape, &self.syms);
-                    for k in 0..self.shapes.size(shape) {
-                        syms.intern(self.syms.text(self.shapes.nth_by_name(shape, k).0));
-                    }
-                }
-                Event::File(number) => match self.checks.made(number) {
-                    Made::Places(file, places) => {
-                        let text = self.files.text(*file);
-                        places.iter().for_each(|found| _ = syms.intern(&name_at(text, found.at)));
-                    }
-                    Made::Texts(texts) => texts.iter().for_each(|text| _ = syms.intern(text)),
-                },
+        let mut ranks: HashMap<Sym, Rank> =
+            first_names().zip(0..).map(|(name, i)| (self.syms.intern(name), (0, i))).collect();
+        for event in 1..=self.ranks.end() {
+            for (&name, k) in self.names_of_event(event).iter().zip(0..) {
+                ranks.entry(name).or_insert((event, k));
             }
         }
+        let mut names: Vec<(Rank, Sym)> = ranks.iter().map(|(&name, &rank)| (rank, name)).collect();
+        names.sort_unstable();
+        let mut syms = Syms::empty(1 << 17);
+        names.iter().for_each(|&(_, name)| _ = syms.intern(self.syms.text(name)));
         syms
     }
-}
-
-/// The name that starts at the place of a `Found`.
-pub fn name_at(text: &[u8], at: u32) -> Cow<'_, [u8]> {
-    let at = at as usize;
-    if text[at] == b'"' {
-        let end = text_end(&Lexer::new(text, 0), at + 1);
-        return Cow::Owned(unescaped(&text[at + 1..end]).0);
-    }
-    let length = text[at..].iter().take_while(|&&c| is_class(c, class::ID)).count();
-    Cow::Borrowed(&text[at..at + length])
 }

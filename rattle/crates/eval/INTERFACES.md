@@ -8,7 +8,7 @@ disagree, Nix is right.
 | Team | Files in `src/` |
 |---|---|
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
-| B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `fronttest`, and `../grammar` `../front.sh` |
+| B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `version`, and `cases/*` |
@@ -101,7 +101,7 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 325 M, minimal 3267 M, server 4272 M, plasma 6532 M (`workloads.sh` counts with `--check off`).
+hello 295 M, minimal 3131 M, server 4118 M, plasma 6350 M (`workloads.sh` counts with `--check off`).
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
 
@@ -110,6 +110,12 @@ hello 325 M, minimal 3267 M, server 4272 M, plasma 6532 M (`workloads.sh` counts
 `import` does not wait for the check of a file. So the text can have an error that the evaluator does not know yet.
 `Vm::checked` waits after the evaluation. **Call `vm.finish_checks()?` before you write to a store or start a program.**
 `--check all` checks at the import, and gives symbols their numbers in the order of Nix.
+
+A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/nixeval/check-v*` has a hash of its path. The
+sources of the check are in the version, so a change of them needs no other step. `--check helpers` does not use the cache.
+Files with a warning, files outside the store and `scopedImport` are checked in each run. A file counts as a store file
+only if it has the time 1, as a link in the store can lead to a file that changes. Instructions with an empty and a warm
+cache: hello 335 M and 295 M, minimal 3705 M and 3132 M, server 4710 M and 4119 M, plasma 6979 M and 6351 M.
 
 Nix visits attributes in the order of their symbols. Only `--check all` gives symbols this order, because the check of a
 file interns its names. Without it, `==` of sets can meet another error first (DESIGN.md section 12).

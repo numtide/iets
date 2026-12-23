@@ -10,6 +10,7 @@ use crate::error::{Class, Failed, Msg, Place};
 use crate::internal::{self, plain_path};
 use crate::ops::Coerce;
 use crate::parse::{SyntaxError, canonical_path};
+use crate::passed::hashed;
 use crate::pos::Pos;
 use crate::print::write_path;
 use crate::spath::{self, Method};
@@ -29,6 +30,8 @@ pub struct File {
     pub text: &'static [u8],
     /// The text in messages. `text` can be only its start.
     pub whole: &'static [u8],
+    /// A hash of the path and the size of a file in the store, or 0. No such file changes.
+    pub stored: u64,
 }
 
 /// The limit of Nix for a chain of links.
@@ -111,7 +114,7 @@ impl Files {
                 (path, path)
             }
         };
-        self.push(File { path, shown, dir, text, whole: text })
+        self.push(File { path, shown, dir, text, whole: text, stored: 0 })
     }
 
     /// The first part of another file as a file. Its positions are positions of that file.
@@ -264,11 +267,12 @@ impl Vm {
     }
 
     pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
-        let text = match self.access(path, true)? {
+        let (text, stored) = match self.access(path, true)? {
             Located::Disk(real) => {
                 let stays = spath::split(&self.options.store_dir, &real).is_some();
                 match self.files.texts.read(&real, stays) {
-                    Ok(text) => text,
+                    Ok((text, true)) if stays => (text, hashed(text.len() as u64, &real)),
+                    Ok((text, _)) => (text, 0),
                     Err(error) => {
                         // An import has no trace for an error in the links.
                         self.resolved(path, true)?;
@@ -276,10 +280,12 @@ impl Vm {
                     }
                 }
             }
-            Located::Text(text) => text,
+            Located::Text(text) => (text, 0),
             Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
         };
-        Ok(self.files.add(path, parent(path), text))
+        let file = self.files.add(path, parent(path), text);
+        self.files.files[file as usize].stored = stored;
+        Ok(file)
     }
 
     #[cold]

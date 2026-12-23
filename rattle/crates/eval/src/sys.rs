@@ -258,6 +258,8 @@ pub struct Texts {
 const LARGE_FILE: usize = 128 << 10;
 /// The places in a source have 32 bits, and Nix cannot read such a source, too.
 pub const MAX_SOURCE: usize = 1 << 31;
+/// `mtimeStore` in N/../libstore/posix-fs-canonicalise.cc.
+const STORE_TIME: i64 = 1;
 /// A copy by the kernel to such an address is fast.
 const TEXT_ALIGN: usize = 64;
 
@@ -283,21 +285,23 @@ impl Texts {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
     }
 
-    /// Reads a file, or maps a large one if `stays` says that nobody changes it while the process runs.
-    pub fn read(&mut self, path: &[u8], stays: bool) -> Result<&'static [u8]> {
+    /// Reads a file, or maps a large one if `stays` says that nobody changes it while the process runs. It also tells whether
+    /// the file has the time that Nix gives to each file in its store.
+    pub fn read(&mut self, path: &[u8], stays: bool) -> Result<(&'static [u8], bool)> {
         let mut limit = LARGE_FILE;
         loop {
             let room = self.room(limit);
-            let size = native::files::read_into(HERE, path, room)?;
+            let (size, changed) = native::files::read_with_time(HERE, path, room)?;
+            let is_stored = changed == STORE_TIME;
             if size <= limit {
                 self.advance(size);
-                return Ok(&room[..size]);
+                return Ok((&room[..size], is_stored));
             }
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if stays {
-                return unsafe { native::files::map(HERE, path) };
+                return Ok((unsafe { native::files::map(HERE, path) }?, is_stored));
             }
             limit = size;
         }

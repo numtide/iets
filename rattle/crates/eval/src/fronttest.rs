@@ -1,16 +1,14 @@
 //! The front end against the answers of Nix in `cases/front.txt`, which `front.sh record` made.
 
-use std::collections::HashSet;
-
 use crate::exact::{self, Warning};
 use crate::lex::Dialect;
 use crate::parse::{SyntaxError, Tree, parse_to_show};
 use crate::pos::line_col;
 use crate::quick::Quick;
-use crate::rank::name_at;
 use crate::show::show;
 use crate::sym::Syms;
 use crate::word::{NONE, Sym};
+use crate::words::each_name;
 
 const GLOBALS: [&str; 15] = [
     "true",
@@ -68,21 +66,16 @@ fn place(text: &[u8], byte: u32) -> String {
     format!("{line}:{column}")
 }
 
-/// The names in the order in which Nix makes their symbols.
-fn made_exactly(text: &str) -> Vec<String> {
+/// The names that the parser of Nix makes from a text without an error, but `words.rs` does not find.
+fn names_not_found(text: &str) -> Vec<String> {
     let mut syms = exact::first_symbols();
-    let base: Vec<Sym> = GLOBALS.iter().map(|name| syms.intern(name.as_bytes())).collect();
-    let made = exact::read(text.as_bytes(), Dialect::default(), &mut syms, &base).made;
-    let mut seen = HashSet::new();
-    made.into_iter().filter(|&name| seen.insert(name)).map(|name| shown(syms.text(name))).collect()
-}
-
-fn made_quickly(quick: &Quick, text: &str) -> Vec<String> {
-    quick.made.iter().map(|found| shown(&name_at(text.as_bytes(), found.at))).collect()
-}
-
-fn shown(name: &[u8]) -> String {
-    name.escape_ascii().to_string()
+    let exact::Reading { result, mut made, .. } = exact::read(text.as_bytes(), Dialect::default(), &mut syms, &[]);
+    let mut words = Vec::new();
+    if result.is_err() || !each_name(text.as_bytes(), |word| words.push(word.to_vec())) {
+        return Vec::new();
+    }
+    made.retain(|&name| !words.iter().any(|word| word == syms.text(name)));
+    made.into_iter().map(|name| syms.text(name).escape_ascii().to_string()).collect()
 }
 
 #[test]
@@ -99,7 +92,7 @@ fn each_case_has_the_answer_of_nix() {
         let is_good = quick.check(text.as_bytes(), Dialect::default(), &[]);
         assert!(is_fine || !is_good, "{text}");
         assert!(!is_fine || quick.skips.wrong == wrong, "{text}");
-        assert!(!is_good || made_quickly(&quick, text) == made_exactly(text), "{text}");
+        assert_eq!(names_not_found(text), Vec::<String>::new(), "{text}");
     }
 }
 

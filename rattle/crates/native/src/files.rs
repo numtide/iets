@@ -3,7 +3,9 @@
 use std::io::{Error, ErrorKind, Result};
 
 unsafe extern "C" {
-    fn native_read_file(dir: i32, path: *const u8, length: usize, to: *mut u8, room: usize) -> i64;
+    fn native_read_file(
+        dir: i32, path: *const u8, length: usize, to: *mut u8, room: usize, changed: &mut i64,
+    ) -> i64;
     fn native_map_file(dir: i32, path: *const u8, length: usize, after: usize, size: &mut usize) -> i64;
 }
 
@@ -22,7 +24,14 @@ const PAGE: usize = 4096;
 /// Zen 4 copies to the start of a page twice as fast as to most addresses, and 7 times as fast as to one that isn't a
 /// multiple of 16.
 pub fn read_into(dir: i32, path: &[u8], to: &mut [u8]) -> Result<usize> {
-    check(unsafe { native_read_file(dir, path.as_ptr(), path.len(), to.as_mut_ptr(), to.len()) })
+    read_with_time(dir, path, to).map(|(size, _)| size)
+}
+
+/// As `read_into`. The second number is the time of the last change, in seconds since 1970.
+pub fn read_with_time(dir: i32, path: &[u8], to: &mut [u8]) -> Result<(usize, i64)> {
+    let mut changed = 0;
+    let size = unsafe { native_read_file(dir, path.as_ptr(), path.len(), to.as_mut_ptr(), to.len(), &mut changed) };
+    Ok((check(size)?, changed))
 }
 
 /// Holds the text of the file that it read last.

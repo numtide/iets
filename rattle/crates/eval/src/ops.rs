@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::code::part;
+use crate::code::{op, part};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
@@ -245,8 +245,9 @@ impl Vm {
         if self.set_size(a) != self.set_size(b) || self.is_known_to_differ(a, b, KNOWN_LEVELS) {
             return Ok(false);
         }
-        let (left_order, right_order) = (self.slot_order(left), self.slot_order(right));
-        for (&i, &j) in left_order.iter().zip(&*right_order) {
+        let mut left_order = self.in_order(self.shapes.names(left).to_vec());
+        let mut right_order = self.in_order(self.shapes.names(right).to_vec());
+        while let (Some(i), Some(j)) = (self.next_made(&mut left_order), self.next_made(&mut right_order)) {
             // Nix forces the values before the first name that is different.
             if self.shapes.names(left)[i as usize] != self.shapes.names(right)[j as usize] {
                 return Ok(false);
@@ -270,21 +271,23 @@ impl Vm {
 
     /// The comparison of two sets with the same names. The order counts only if more than one step can fail or can end it.
     fn slots_eq(&mut self, a: Word, b: Word, shape: ShapeId) -> Result<bool, Failed> {
-        let (mut open, mut is_equal) = (Vec::new(), true);
+        // The slots that do not surely have equal values.
+        let (mut slots, mut are_open) = (Vec::new(), false);
         for i in 0..self.shapes.size(shape) {
             let (x, y) = (self.slot(a, i), self.slot(b, i));
-            match self.known_eq(x, y, KNOWN_LEVELS) {
-                Some(is_same) => is_equal &= is_same,
-                None => open.push(i),
+            let known = self.known_eq(x, y, KNOWN_LEVELS);
+            are_open |= known.is_none();
+            if known != Some(true) {
+                slots.push(i);
             }
         }
-        if open.is_empty() {
-            return Ok(is_equal);
+        if !are_open {
+            return Ok(slots.is_empty());
         }
-        if open.len() > 1 || !is_equal {
-            open = self.slot_order(shape).to_vec();
-        }
-        for i in open {
+        let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
+        let mut order = self.in_order(names);
+        while let Some(next) = self.next_made(&mut order) {
+            let i = slots[next as usize];
             let (x, y) = (self.slot(a, i), self.slot(b, i));
             if !self.cell_eq(x, y)? {
                 return Ok(false);
@@ -293,9 +296,35 @@ impl Vm {
         Ok(true)
     }
 
+    /// The value of a cell, if it is there or if it surely needs no other value: `[ x ]` or `{ a = x; }`.
+    fn sure_value(&mut self, cell: Word) -> Option<Word> {
+        match self.heap.done(cell) {
+            None => self.value_of_literal(cell),
+            value => value,
+        }
+    }
+
+    #[inline(never)]
+    fn value_of_literal(&mut self, cell: Word) -> Option<Word> {
+        let mut pc = self.code.body(self.heap.waiting_body(cell)?).pc;
+        if self.code.word(pc) & 0xFF == op::LATE {
+            let number = self.code.word(pc) >> 8;
+            let late = self.code.lates.get(number);
+            if !matches!(self.files.text(late.file)[late.start as usize], b'{' | b'[') {
+                return None;
+            }
+            pc = self.compile_at_first_use(number);
+        }
+        let is_literal = pc != 0 && matches!(self.code.word(pc) & 0xFF, op::SET | op::LIST) && {
+            let size = 1 + self.code.decode(pc).2.len() as u32;
+            self.code.word(pc + 4 * size) == op::RET
+        };
+        if is_literal { self.forced(cell).ok() } else { None }
+    }
+
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
     fn known_eq(&mut self, x: Word, y: Word, levels: u32) -> Option<bool> {
-        let (a, b) = (self.heap.done(x)?, self.heap.done(y)?);
+        let (a, b) = (self.sure_value(x)?, self.sure_value(y)?);
         if x == y || a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y) {
             return Some(true);
         }
@@ -864,7 +893,7 @@ impl Vm {
         let shape = self.shape_of(set);
         let size = self.shapes.size(shape);
         let open: Vec<u32> = (0..size).filter(|&i| !self.is_deep(set, i)).collect();
-        if open.len() < 2 { open } else { self.slot_order(shape).to_vec() }
+        self.slots_in_order(shape, open)
     }
 
     /// Whether `deep` has surely nothing to do for the cell.

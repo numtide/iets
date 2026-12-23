@@ -29,7 +29,9 @@ A FILE can be '-' for the standard input, or '<name>'. The default is ./default.
   --option NAME VALUE      a setting of Nix, also as --NAME VALUE, --NAME or --no-NAME
 
 Only here:
-  --check helpers|all|off  find the errors of a file on other threads, at its import, or not at all
+  --check cached|helpers|all|off
+                           find the errors of a file on other threads if no earlier run did (the default), on other
+                           threads, at its import, or not at all
   --no-late                make all code of a file at once
   --stats                  counters on the standard error output
 
@@ -268,6 +270,7 @@ impl Reader {
                 self.command.check = match &*self.text(flag)? {
                     "off" => Some(CheckMode::Off),
                     "helpers" => Some(CheckMode::Helpers),
+                    "cached" => Some(CheckMode::Cached),
                     "all" => Some(CheckMode::All),
                     mode => return wrong(format!("unknown mode '{mode}' for --check")),
                 }

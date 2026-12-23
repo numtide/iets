@@ -2,7 +2,7 @@
 //!
 //! It gives the tokens outside of strings and paths. The parser reads the inside of those itself.
 
-use crate::scan::{Tables, next_in, next_not_in, tables};
+use crate::scan::{self, Tables, next_in, next_not_in, tables, two_classes};
 use crate::sym::{self, Syms};
 use crate::vm::Lint;
 use crate::word::Sym;
@@ -181,16 +181,18 @@ pub fn is_class(c: u8, class: u8) -> bool {
 }
 
 /// Classes for the search with 32-byte compares.
-mod wide {
+pub(crate) mod wide {
     /// `class::ID`
     pub const ID: u8 = 1 | 2 | 4 | 8 | 16;
     /// `class::SPACE`
     pub const SPACE: u8 = 32 | 64;
+    /// `class::PATH`, in `PATHS`
+    pub const PATH: u8 = 1 | 2 | 4 | 8 | 16;
     pub const LINE_END: u8 = 1;
     pub const STAR: u8 = 2;
 }
 
-static WORDS: Tables = tables([
+pub(crate) static WORDS: Tables = tables([
     (b"0123456789", 1),
     (b"ABCDEFGHIJKLMNOabcdefghijklmno", 2),
     (b"PQRSTUVWXYZpqrstuvwxyz", 4),
@@ -198,6 +200,14 @@ static WORDS: Tables = tables([
     (b"-'", 16),
     (b" ", 32),
     (b"\t\n\r", 64),
+]);
+
+static PATHS: Tables = tables([
+    (b"0123456789", 1),
+    (b"ABCDEFGHIJKLMNOabcdefghijklmno", 2),
+    (b"PQRSTUVWXYZpqrstuvwxyz", 4),
+    (b"_", 8),
+    (b"+-.", 16),
 ]);
 
 static COMMENTS: Tables = tables([(b"\n\r", wide::LINE_END), (b"*", wide::STAR)]);
@@ -229,7 +239,7 @@ pub struct Lexer<'t> {
     /// Where the next token starts, or space before it.
     pub next: usize,
     /// No path and no URI starts before this byte. So the parts of `a.b.c` do not read the same text again.
-    plain: usize,
+    pub(crate) plain: usize,
 }
 
 impl<'t> Lexer<'t> {
@@ -255,6 +265,12 @@ impl<'t> Lexer<'t> {
             at += 1;
         }
         at
+    }
+
+    /// The same for `class::PATH`.
+    #[inline(always)]
+    fn path_run(&self, at: usize) -> usize {
+        next_not_in(self.text, at, &PATHS, wide::PATH)
     }
 
     /// The end of a run of bytes that can continue a name.
@@ -289,20 +305,39 @@ impl<'t> Lexer<'t> {
         self.byte(at) == b'$' && self.byte(at + 1) == b'{'
     }
 
+    /// The end of the word that starts here, and the next byte after it that is no space.
+    #[inline(always)]
+    fn word(&self, at: usize) -> (usize, usize) {
+        if let Some(bytes) = self.text.get(at..).and_then(|rest| rest.first_chunk::<32>()) {
+            let (words, spaces) = two_classes(bytes, &WORDS, wide::ID, wide::SPACE);
+            let end = (!words).trailing_zeros();
+            let after = !(spaces as u64) >> end;
+            let space = after.trailing_zeros();
+            if end + space < 32 {
+                return (at.wrapping_add(end as usize), at.wrapping_add((end + space) as usize));
+            }
+        }
+        let end = self.word_end(at);
+        (end, self.space_end(end))
+    }
+
     /// The end of a run of space, without comments.
     #[inline(always)]
     pub fn space_end(&self, at: usize) -> usize {
-        next_not_in(self.text, at, &WORDS, wide::SPACE)
+        scan::space_end(self.text, at)
     }
 
     /// Skips space and comments.
     #[inline(always)]
     pub fn skip_space(&mut self) {
-        // One space between two tokens is the most common case. All bytes that start space or a comment are at most `/`.
-        if self.byte(self.next) == b' ' {
+        // One space between two tokens is common.
+        let mut first = self.byte(self.next);
+        if first == b' ' {
             self.next += 1;
+            first = self.byte(self.next);
         }
-        if self.byte(self.next) <= b'/' {
+        // It is also true for `'` and `+`, not only for `#` and `/`.
+        if first <= b' ' || first & 0xF3 == b'#' {
             self.skip_space_here();
         }
     }
@@ -329,14 +364,38 @@ impl<'t> Lexer<'t> {
         ahead.byte(ahead.next) == b'{'
     }
 
+    /// Goes over a token. A keyword is a name here.
+    pub fn skip_token(&mut self) -> Tok {
+        self.skip_space();
+        let (kind, end) = self.scan(self.next);
+        self.next = end;
+        kind
+    }
+
     pub fn token(&mut self, y: &mut Syms) -> Token {
         self.skip_space();
         let at = self.next;
-        let (kind, end) = self.scan(at);
+        let first = self.byte(at);
+        let (kind, end) = if is_class(first, class::START) {
+            let (end, next) = self.word(at);
+            match self.longer_word(at, end) {
+                Some(found) => found,
+                None => {
+                    self.next = next;
+                    return self.word_token(at, end, y);
+                }
+            }
+        } else if ALONE[first as usize] {
+            (SINGLE[first as usize], at + 1)
+        } else {
+            self.scan_other(at, first)
+        };
         self.next = end;
-        if kind != Tok::Id {
-            return Token { kind, at: at as u32, end: end as u32, sym: 0 };
-        }
+        Token { kind, at: at as u32, end: end as u32, sym: 0 }
+    }
+
+    #[inline(always)]
+    fn word_token(&self, at: usize, end: usize, y: &mut Syms) -> Token {
         let sym = y.intern(&self.text[at..end]);
         let keyword = sym.wrapping_sub(sym::FIRST_KEYWORD) as usize;
         let kind = if keyword < KEYWORDS.len() { KEYWORDS[keyword] } else { Tok::Id };
@@ -351,13 +410,14 @@ impl<'t> Lexer<'t> {
             return self.scan_other(at, first);
         }
         let end = self.word_end(at + 1);
-        if at >= self.plain
-            && matches!(self.byte(end), b'/' | b'.' | b'+' | b':')
-            && let Some(found) = self.path_or_uri(at)
-        {
-            return found;
-        }
-        (Tok::Id, end)
+        self.longer_word(at, end).unwrap_or((Tok::Id, end))
+    }
+
+    /// The path or the URI that starts with a word.
+    #[inline(always)]
+    fn longer_word(&mut self, at: usize, end: usize) -> Option<(Tok, usize)> {
+        let can_be = at >= self.plain && matches!(self.byte(end), b'/' | b'.' | b'+' | b':');
+        if can_be { self.path_or_uri(at) } else { None }
     }
 
     #[inline(never)]
@@ -382,8 +442,8 @@ impl<'t> Lexer<'t> {
     }
 
     #[inline(never)]
-    fn path_or_uri(&mut self, at: usize) -> Option<(Tok, usize)> {
-        let stop = if self.byte(at) == b'~' { at + 1 } else { self.run(at, class::PATH) };
+    pub(crate) fn path_or_uri(&mut self, at: usize) -> Option<(Tok, usize)> {
+        let stop = if self.byte(at) == b'~' { at + 1 } else { self.path_run(at) };
         match self.byte(stop) {
             b'/' => self.path_end(stop).map(|end| (Tok::Path, end)),
             b':' => self.uri_end(at).map(|end| (Tok::Uri, end)),
@@ -398,7 +458,7 @@ impl<'t> Lexer<'t> {
     fn path_end(&self, slash: usize) -> Option<usize> {
         let mut at = slash;
         while self.byte(at) == b'/' && self.is(at + 1, class::PATH) {
-            at = self.run(at + 1, class::PATH);
+            at = self.path_run(at + 1);
         }
         if self.byte(at) != b'/' {
             return Some(at);
@@ -406,7 +466,7 @@ impl<'t> Lexer<'t> {
         if at > slash || self.starts_interpolation(at + 1) { Some(at + 1) } else { None }
     }
 
-    fn uri_end(&self, at: usize) -> Option<usize> {
+    pub(crate) fn uri_end(&self, at: usize) -> Option<usize> {
         let colon = self.run(at, class::SCHEME);
         if self.is(at, class::START) && self.byte(colon) == b':' && self.is(colon + 1, class::URI) {
             Some(self.run(colon + 1, class::URI))
@@ -415,7 +475,7 @@ impl<'t> Lexer<'t> {
         }
     }
 
-    fn search_path_end(&self, at: usize) -> Option<usize> {
+    pub(crate) fn search_path_end(&self, at: usize) -> Option<usize> {
         let mut end = self.run(at + 1, class::PATH);
         if end == at + 1 {
             return None;
@@ -485,6 +545,18 @@ const SINGLE: [Tok; 256] = {
     table
 };
 
+/// The bytes that are always a token of their own.
+const ALONE: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = b";,(){}[]:@?\"";
+    let mut i = 0;
+    while i < bytes.len() {
+        table[bytes[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
 const fn single(c: u8) -> Tok {
     match c {
         // Nix stops at a zero byte, as if the text ends there.
@@ -537,6 +609,7 @@ mod tests {
     fn wide_classes_are_the_same() {
         check_class(&WORDS, wide::ID, |c| is_class(c, class::ID));
         check_class(&WORDS, wide::SPACE, |c| is_class(c, class::SPACE));
+        check_class(&PATHS, wide::PATH, |c| is_class(c, class::PATH));
         check_class(&COMMENTS, wide::LINE_END, |c| c == b'\n' || c == b'\r');
         check_class(&COMMENTS, wide::STAR, |c| c == b'*');
     }

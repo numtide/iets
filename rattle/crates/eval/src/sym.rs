@@ -162,7 +162,7 @@ struct Span {
 }
 
 /// The number of short names that `Syms` can find without its large table. It is a power of two.
-const RECENT: usize = 256;
+const RECENT: usize = 4096;
 
 pub struct Syms {
     /// The last short names, by their hash.

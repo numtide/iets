@@ -175,7 +175,7 @@ fn append_context(vm: &mut Vm, a: Args) -> Answer {
     let mut elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
     let shape = vm.shape_of(more);
     vm.name_of(b"allOutputs");
-    for &i in &*vm.slot_order(shape) {
+    for i in vm.slot_order(shape) {
         let path = vm.shapes.names(shape)[i as usize];
         let info = vm.slot(more, i);
         let at = Place::Attribute(vm.origin_of(more), path);

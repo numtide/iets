@@ -26,5 +26,7 @@ warnings); `message` (another message); `value`; `exit` (fails and must not, or 
 - `WAS=FOLDER quick.sh` names the cases that were good in an earlier run.
 - `LOOSE=1` ignores the hash of a store path in `nixpkgs.sh`.
 
+- `NIXEVAL_HEAP_STEP=0 quick.sh BIN` tests `--json` with a copy of the process for each attribute and item.
+
 To add a case, record it from Nix: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`, `workloads.sh record NIX NAME`.
 Never record from this program. `owners` says which team repairs a case.

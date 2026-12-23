@@ -290,6 +290,12 @@ impl Vm {
         unsafe { *at(s).add(SLOTS + slot as usize) = cell };
     }
 
+    /// A set without names. A printer for errors and traces shows that it is not the one that all `{ }` share. Nix makes it
+    /// where it has room for names that did not come.
+    pub(crate) fn new_empty_set(&mut self) -> Word {
+        word_of(self.alloc_set(crate::shape::EMPTY, 0, 0))
+    }
+
     /// The names in byte order, as a list of strings.
     pub fn names_by_name(&mut self, s: Word) -> Word {
         let shape = self.shape_of(s);
@@ -317,7 +323,7 @@ impl Vm {
     /// The set of the names at some indexes of the shape, which are in ascending order.
     pub fn selected(&mut self, s: Word, slots: &[u32], o: OriginId) -> Word {
         if slots.is_empty() {
-            return EMPTY_SET;
+            return if self.set_size(s) == 0 { EMPTY_SET } else { self.new_empty_set() };
         }
         let shape = self.shape_of(s);
         let names = self.shapes.names(shape);
@@ -370,7 +376,7 @@ impl Vm {
     fn part<'r>(&'r mut self, s: Word, shape: ShapeId, runs: impl FnOnce(&'r Vm) -> &'r [Run]) -> Word {
         let size = self.shapes.size(shape) as usize;
         if size == 0 {
-            return EMPTY_SET;
+            return self.selected(s, &[], 0);
         }
         unsafe {
             let from = self.all_slots(s);
@@ -382,11 +388,8 @@ impl Vm {
 
     /// `mapAttrs f s`. It forces nothing.
     pub fn mapped(&mut self, f: Word, s: Word) -> Word {
-        if s == EMPTY_SET {
-            return s;
-        }
         let shape = self.shape_of(s);
-        self.with_holes(shape, 0, f, s)
+        if shape == crate::shape::EMPTY { EMPTY_SET } else { self.with_holes(shape, 0, f, s) }
     }
 
     /// The set of a large literal. `frame` is in the heap.
@@ -418,7 +421,7 @@ impl Vm {
             return b;
         }
         if b == EMPTY_SET {
-            return a;
+            return if self.shape_word(a) == crate::shape::EMPTY { b } else { a };
         }
         unsafe {
             // Sets that make an overlay have no plan.
@@ -431,6 +434,12 @@ impl Vm {
 
     #[inline(never)]
     unsafe fn update_first(&mut self, a: Word, b: Word) -> Word {
+        // They can come from `new_empty_set`.
+        for (one, other) in [(a, b), (b, a)] {
+            if self.shape_word(one) == crate::shape::EMPTY {
+                return other;
+            }
+        }
         unsafe {
             if self.bound(a) + self.bound(b) >= OVERLAY_NAMES {
                 return self.overlay(a, b);

@@ -99,7 +99,7 @@ impl Vm {
             self.print_simple(v, out);
             return Ok(());
         }
-        let is_empty = matches!(v, EMPTY_SET | EMPTY_LIST);
+        let is_empty = v == EMPTY_LIST || is_set && self.set_size(v) == 0;
         if !is_empty && !seen.insert(if is_set { v } else { cell }) {
             out.extend_from_slice(REPEATED.as_bytes());
             return Ok(());

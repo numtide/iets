@@ -819,7 +819,7 @@ impl Vm {
                                     let set = pop!();
                                     try_acc!(self.check_dynamic(set, acc));
                                     if acc == NULL {
-                                        acc = set;
+                                        acc = if set == EMPTY_SET { self.new_empty_set() } else { set };
                                     } else {
                                         let cell = build!(*pc.add(1));
                                         acc = self.add_dynamic(set, acc, cell, a);

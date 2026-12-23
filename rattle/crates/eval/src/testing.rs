@@ -38,11 +38,17 @@ pub fn eval(expression: &str) -> String {
 }
 
 pub fn eval_with(options: Options, expression: &str) -> String {
+    eval_as(options, expression, true)
+}
+
+pub fn eval_as(options: Options, expression: &str, strict: bool) -> String {
     let (_lock, mut vm) = vm_with(options);
     let mut out = Vec::new();
     let value = vm.eval_text(expression.as_bytes(), b"/");
     let printed = vm.forced(value).and_then(|value| {
-        vm.deep(value)?;
+        if strict {
+            vm.deep(value)?;
+        }
         vm.print(value, &mut out)
     });
     if printed.is_err() {

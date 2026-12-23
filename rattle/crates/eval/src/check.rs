@@ -239,7 +239,7 @@ impl Vm {
     fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
         let file = self.files.file(file);
         let text = text_of_old_or(file.shown, file.text, start, end);
-        messages::log(text.as_bytes().trim_ascii_end());
+        messages::log_warning(text.as_bytes().trim_ascii_end());
     }
 }
 

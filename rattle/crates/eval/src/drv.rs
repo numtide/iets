@@ -8,6 +8,7 @@ mod text;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
+use crate::builtins::messages::Level;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::hash::Algo;
@@ -405,6 +406,7 @@ impl Vm {
     fn finished(&mut self, draft: &mut Draft) -> Result<Word, Failed> {
         let key = self.key_of(draft);
         if let Some(&made) = self.drvs.made.get(&key) {
+            self.tell_made(draft, made);
             return Ok(made);
         }
         let warnings = self.drvs.warnings;
@@ -413,7 +415,15 @@ impl Vm {
         if warnings == self.drvs.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
             self.drvs.made.insert(key, made);
         }
+        self.tell_made(draft, made);
         Ok(made)
+    }
+
+    fn tell_made(&mut self, draft: &Draft, made: Word) {
+        self.tell(Level::Chatty, |vm| {
+            let path = vm.get(made, sym::DRV_PATH).map_or(ERR, |path| vm.force(path));
+            [b"instantiated '", &draft.name[..], b"' -> '", vm.text_of(path), b"'"].concat()
+        });
     }
 
     fn key_of(&mut self, draft: &Draft) -> u128 {

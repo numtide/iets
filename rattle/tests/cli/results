@@ -2665,6 +2665,73 @@ $ nix --eval -E 1 --option cores 1x
 > 1
 ! warning: setting 'cores' has invalid value '1x'
 = 0
+$ nix --eval --option foo 1 -E 1 --option bar 2 --option foo 3
+> 1
+! warning: unknown setting 'bar'
+! warning: unknown setting 'foo'
+= 0
+$ nix --eval --option foo 1 -E 1 --nope
+! error: unrecognised flag '--nope'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --max-call-depth 4294967296 -E 1
+! error: setting 'max-call-depth' has invalid value '4294967296'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --option cores 4194304k --option timeout -1 --option log-lines 4294967296 -E 1
+> 1
+= 0
+$ nix --eval --option cores 4294967296 --option log-lines -1 -E 1
+> 1
+! warning: setting 'cores' has invalid value '4294967296'
+! warning: setting 'log-lines' has invalid value '-1'
+= 0
+$ nix --eval --log-format raw --log-format x -E 1
+! error: option 'log-format' has an invalid value 'x'
+= 1
+$ nix --parse --arg x '1 +' -E 1
+! error: syntax error, unexpected end of file
+!        at «string»:1:4:
+!             1| 1 +
+!              |    ^
+= 1
+$ nix --find-file --parse -I a=dir a
+> /pwd/dir
+= 0
+$ nix --eval --arg-from-file x dir -E 1
+! error: read of 65536 bytes: Is a directory
+= 1
+$ nix --eval -vv --strict -E '[ (import ./dir) (import ./dir/default.nix) (builtins.scopedImport { } ./dir) (import ./.) ]'
+> [ "dir" "dir" "dir" <LAMBDA> ]
+! evaluating file '«nix-internal»/derivation-internal.nix'
+! evaluating file '/pwd/dir/default.nix'
+! evaluating file '/pwd/dir'
+! evaluating file '/pwd/default.nix'
+= 0
+$ nix --eval -vv -E 'let d = n: derivation { inherit n; name = "a"; system = "b"; builder = "c"; }; in [ (d 1).drvPath (d 2).drvPath (d 1).drvPath ] == [ ]'
+> false
+! evaluating file '«nix-internal»/derivation-internal.nix'
+= 0
+$ nix --eval -vv -E 'let d = n: derivation { inherit n; name = "a"; system = "b"; builder = "c"; }; in builtins.map (n: (d n).drvPath) [ 1 2 1 ]' --strict
+> [ "/nix/store/hgy9vhkmz4g9g2ky9qm13j22136hryi4-a.drv" "/nix/store/ryz5bfl8kxsgdz1mrdawahasdk61b0r3-a.drv" "/nix/store/hgy9vhkmz4g9g2ky9qm13j22136hryi4-a.drv" ]
+! evaluating file '«nix-internal»/derivation-internal.nix'
+! instantiated 'a' -> '/nix/store/hgy9vhkmz4g9g2ky9qm13j22136hryi4-a.drv'
+! instantiated 'a' -> '/nix/store/ryz5bfl8kxsgdz1mrdawahasdk61b0r3-a.drv'
+! instantiated 'a' -> '/nix/store/hgy9vhkmz4g9g2ky9qm13j22136hryi4-a.drv'
+= 0
+$ nix --eval --quiet --quiet -E 'builtins.warn "a" (builtins.trace "b" 1)'
+> 1
+! evaluation warning: a
+! trace: b
+= 0
+$ nix --eval --quiet --quiet --quiet --option foo 1 -E 'builtins.warn "a" (builtins.trace "b" 1)'
+> 1
+! trace: b
+= 0
+$ nix --eval --quiet -v -v -E 1
+> 1
+! evaluating file '«nix-internal»/derivation-internal.nix'
+= 0
 $ nix --eval -E 1 --option lint-url-literals foo
 > 1
 ! warning: option 'lint-url-literals' has invalid value 'foo' (expected 'ignore', 'warn', or 'fatal')

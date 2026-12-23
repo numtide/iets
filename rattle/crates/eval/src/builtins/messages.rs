@@ -4,10 +4,44 @@ use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::width::first_char;
 
 const ESCAPE: u8 = 0x1b;
+
+/// `Verbosity` in N/../libutil/include/nix/util/logging.hh.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum Level {
+    Error,
+    Warning,
+    Notice,
+    Info,
+    Talkative,
+    Chatty,
+    Debug,
+    Vomit,
+}
+
+static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
+
+/// Whether the command wants messages of this level. It always wants those of `Level::Error`.
+pub fn shows(level: Level) -> bool {
+    level as u8 <= LEVEL.load(Ordering::Relaxed)
+}
+
+pub fn set_level(level: Level) {
+    LEVEL.store(level as u8, Ordering::Relaxed);
+}
+
+pub fn show_more() {
+    LEVEL.store((LEVEL.load(Ordering::Relaxed) + 1).min(Level::Vomit as u8), Ordering::Relaxed);
+}
+
+pub fn show_less() {
+    LEVEL.store(LEVEL.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+}
 
 /// The messages of this command, as hashes. The program can evaluate a command a second time.
 static MESSAGES: Mutex<Messages> = Mutex::new(Messages { now: Vec::new(), before: BTreeMap::new() });
@@ -40,6 +74,13 @@ pub fn write(message: &[u8]) {
     }
 }
 
+/// As `log`, for a warning.
+pub fn log_warning(text: &[u8]) {
+    if shows(Level::Warning) {
+        log(text);
+    }
+}
+
 /// Writes `text` and the end of the line.
 pub fn log(text: &[u8]) {
     let mut line = filtered(text);
@@ -52,7 +93,7 @@ pub fn warn(text: &[u8]) {
     let prefix = b"evaluation warning: ";
     let shown = without_space_at_end(text);
     if text.starts_with(b"\n") {
-        return log(&[&prefix[..prefix.len() - 1], shown].concat());
+        return log_warning(&[&prefix[..prefix.len() - 1], shown].concat());
     }
     let mut out = Vec::new();
     for (i, line) in shown.split(|&c| c == b'\n').enumerate().filter(|_| !shown.is_empty()) {
@@ -60,7 +101,7 @@ pub fn warn(text: &[u8]) {
         out.extend_from_slice(if i == 0 { b"" } else { b"\n" });
         out.extend_from_slice(without_space_at_end(&[start, line].concat()));
     }
-    log(&out);
+    log_warning(&out);
 }
 
 fn without_space_at_end(text: &[u8]) -> &[u8] {

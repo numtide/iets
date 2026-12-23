@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::Result as IoResult;
 
 use crate::added::{Added, Adding, Located};
+use crate::builtins::messages::Level;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::internal;
@@ -138,6 +139,7 @@ impl Vm {
         let cell = match self.files.imported.get(&file) {
             Some(&cell) => cell,
             None => {
+                self.tell_file(&file);
                 let f = self.read_source(&file)?;
                 let cell = self.compiled(f, &[])?;
                 self.files.imported.insert(file, cell);
@@ -167,9 +169,22 @@ impl Vm {
         let shape = self.shape_of(scope);
         let names = self.shapes.names(shape).to_vec();
         let extra: Vec<(Sym, Word)> = names.into_iter().zip(self.slots(scope).iter().copied()).collect();
+        self.tell_file(path);
         let file = self.resolve_import(path)?;
         let f = self.read_source(&file)?;
         self.compiled(f, &extra)
+    }
+
+    fn tell_file(&mut self, path: &[u8]) {
+        self.tell(Level::Talkative, |_| {
+            let mut text = b"evaluating file '".to_vec();
+            match internal::find(path) {
+                Some(file) => text.extend_from_slice(file.shown),
+                None => write_path(path, &mut text),
+            }
+            text.push(b'\'');
+            text
+        });
     }
 
     /// The cell of an expression that is not in a file. `dir` is the folder for its relative paths.
@@ -322,17 +337,14 @@ impl Vm {
             return Ok(exists);
         }
         let shown = String::from_utf8_lossy(entry);
-        let exists = if is_url(entry) {
+        if is_url(entry) {
             self.warn(&format!("Nix search path entry '{shown}' cannot be downloaded, ignoring"));
-            false
-        } else {
-            let real = self.resolved(&absolute(entry), true)?;
-            let exists = self.file_kind(&real, false)?.is_some();
-            if !exists {
-                self.warn(&format!("Nix search path entry '{shown}' does not exist, ignoring"));
-            }
-            exists
-        };
+        }
+        let real = self.resolved(&absolute(entry), true)?;
+        let exists = self.file_kind(&real, false)?.is_some();
+        if !exists {
+            self.warn(&format!("Nix search path entry '{shown}' does not exist, ignoring"));
+        }
         self.files.entries.insert(entry.to_vec(), exists);
         Ok(exists)
     }

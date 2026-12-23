@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::builtins::BUILTINS;
-use crate::builtins::messages::{filtered, log};
+use crate::builtins::messages::{filtered, log_warning};
 use crate::details::operation_before;
 use crate::error::{CALL_SITE, Class, Msg, Place, Step, Trace, argument_text, calling_builtin};
 use crate::internal;
@@ -57,7 +57,7 @@ impl Vm {
         self.write_place(at, "", &mut text);
         let mut out = Vec::new();
         indent("warning: ", &text, &mut out);
-        log(out.trim_ascii_end());
+        log_warning(out.trim_ascii_end());
     }
 
     /// A warning with one line about what the evaluator did.
@@ -66,7 +66,7 @@ impl Vm {
         self.write_place(at, "", &mut text);
         let mut out = Vec::new();
         indent("warning: ", &text, &mut out);
-        log(out.trim_ascii_end());
+        log_warning(out.trim_ascii_end());
     }
 
     /// The first one is the farthest from the error.

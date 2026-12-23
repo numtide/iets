@@ -332,6 +332,21 @@ nix --eval -E 1 -j foo
 nix --eval -E 1 --option max-jobs foo
 nix --eval -E 1 --http-connections foo
 nix --eval -E 1 --option cores 1x
+nix --eval --option foo 1 -E 1 --option bar 2 --option foo 3
+nix --eval --option foo 1 -E 1 --nope
+nix --eval --max-call-depth 4294967296 -E 1
+nix --eval --option cores 4194304k --option timeout -1 --option log-lines 4294967296 -E 1
+nix --eval --option cores 4294967296 --option log-lines -1 -E 1
+nix --eval --log-format raw --log-format x -E 1
+nix --parse --arg x '1 +' -E 1
+nix --find-file --parse -I a=dir a
+nix --eval --arg-from-file x dir -E 1
+nix --eval -vv --strict -E '[ (import ./dir) (import ./dir/default.nix) (builtins.scopedImport { } ./dir) (import ./.) ]'
+nix --eval -vv -E 'let d = n: derivation { inherit n; name = "a"; system = "b"; builder = "c"; }; in [ (d 1).drvPath (d 2).drvPath (d 1).drvPath ] == [ ]'
+nix --eval -vv -E 'let d = n: derivation { inherit n; name = "a"; system = "b"; builder = "c"; }; in builtins.map (n: (d n).drvPath) [ 1 2 1 ]' --strict
+nix --eval --quiet --quiet -E 'builtins.warn "a" (builtins.trace "b" 1)'
+nix --eval --quiet --quiet --quiet --option foo 1 -E 'builtins.warn "a" (builtins.trace "b" 1)'
+nix --eval --quiet -v -v -E 1
 nix --eval -E 1 --option lint-url-literals foo
 nix --eval -E 1 --lint-url-literals foo
 nix --eval --lint-url-literals fatal -E http://foo.bar

@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use nixeval::builtins::messages::{self, Level};
 use nixeval::check::CheckMode;
 
-use crate::cli::settings::{Kind, Settings, kind_of, number, warn};
+use crate::cli::settings::{Kind, Settings, kind_of, number};
 
 pub const USAGE: &str = "usage: nixeval --eval [OPTION...] [FILE...]
        nixeval --eval [OPTION...] -E EXPRESSION...
@@ -102,10 +103,19 @@ fn wrong<T>(text: String) -> Parsed<T> {
     Err(Stop::Usage(text))
 }
 
+fn check_log_format(format: &str) -> Parsed<()> {
+    match format {
+        "raw" | "raw-with-logs" | "internal-json" | "bar" | "bar-with-logs" => Ok(()),
+        _ => Err(Stop::Failure(format!("option 'log-format' has an invalid value '{format}'"))),
+    }
+}
+
 struct Reader {
     left: VecDeque<Vec<u8>>,
     command: Command,
     read_write: bool,
+    /// `--find-file` is stronger than the other tasks, in any order.
+    find_file: bool,
 }
 
 pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
@@ -127,14 +137,18 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
         late: true,
         check: None,
     };
-    let mut reader = Reader { left: args.into(), command, read_write: false };
+    let mut reader = Reader { left: args.into(), command, read_write: false, find_file: false };
     if reader.left.front().is_some_and(|first| first == b"eval") {
         reader.left.pop_front();
         reader.start_eval()?;
     }
     reader.read()?;
-    let Reader { mut command, read_write, .. } = reader;
-    command.read_only |= command.task == Task::Eval && !read_write;
+    reader.command.settings.warn_of_unknown();
+    let Reader { mut command, read_write, find_file, .. } = reader;
+    command.read_only |= command.task != Task::Instantiate && !read_write;
+    if find_file {
+        command.task = Task::FindFile;
+    }
     if command.is_eval {
         command.strict |= command.format == Format::Json;
         if command.inputs.is_empty() {
@@ -266,15 +280,21 @@ impl Reader {
     /// Flags of all programs of Nix, and those that change a setting.
     fn common_flag(&mut self, flag: &str) -> Parsed<bool> {
         match flag {
-            "-v" | "--verbose" | "--quiet" | "--debug" | "-Q" | "--no-build-output" | "-K" | "-k"
-            | "--no-gc-warning" => {}
+            "-v" | "--verbose" => messages::show_more(),
+            "--quiet" => messages::show_less(),
+            "--debug" => messages::set_level(Level::Debug),
+            "-Q" | "--no-build-output" | "-K" | "-k" | "--no-gc-warning" => {}
             "--readonly-mode" => self.command.read_only = true,
-            "--log-format" | "--eval-store" => drop(self.value(flag)?),
+            "--eval-store" => drop(self.value(flag)?),
+            "--log-format" => check_log_format(&self.text(flag)?)?,
             "-j" => {
                 let value = self.text(flag)?;
                 self.set("max-jobs", &value)?;
             }
-            "--cores" | "--max-silent-time" | "--timeout" => drop(number(&self.text(flag)?).map_err(Stop::Usage)?),
+            "--cores" | "--max-silent-time" | "--timeout" => {
+                let value = number(&self.text(flag)?).map_err(Stop::Usage)?;
+                self.set(&flag[2..], &value.to_string())?;
+            }
             "--override-flake" => drop(self.values::<2>(flag)?),
             "-I" | "--include" => {
                 let entry = self.value(flag)?;
@@ -284,7 +304,7 @@ impl Reader {
             "--option" => {
                 let [name, value] = self.values(flag)?.map(|value| String::from_utf8_lossy(&value).into_owned());
                 if let Err(problem) = self.command.settings.set(&name, &value) {
-                    warn(&problem.text(&name));
+                    self.command.settings.report(problem, name);
                 }
             }
             "--arg" => self.auto_arg(flag, AutoArg::Expression)?,
@@ -328,10 +348,10 @@ impl Reader {
             "--version" => return Err(Stop::Version),
             "-" => command.from_stdin = true,
             "-E" | "--expr" => command.from_args = true,
-            "--eval" | "--eval-only" if command.task != Task::Instantiate => {}
+            "--eval" | "--eval-only" if command.task == Task::Parse => {}
             "--eval" | "--eval-only" => command.task = Task::Eval,
             "--parse" | "--parse-only" => command.task = Task::Parse,
-            "--find-file" => command.task = Task::FindFile,
+            "--find-file" => self.find_file = true,
             "--strict" => command.strict = true,
             "--json" => command.format = Format::Json,
             "--raw" => command.format = Format::Raw,

@@ -69,12 +69,11 @@ impl<'c> Evaluation<'c> {
         if command.task == Task::Instantiate {
             return Err(self.vm.unsupported("nix-instantiate without --eval, --parse or --find-file"));
         }
-        if command.task == Task::Parse {
-            return self.parse();
-        }
         let args = self.auto_args()?;
-        if command.task == Task::FindFile {
-            return self.find_files();
+        match command.task {
+            Task::Parse => return self.parse(),
+            Task::FindFile => return self.find_files(),
+            _ => {}
         }
         if command.from_stdin {
             let text = std::mem::take(&mut self.stdin);
@@ -113,7 +112,11 @@ impl<'c> Evaluation<'c> {
     fn cannot_open(&mut self, path: &[u8], error: std::io::Error) -> Failed {
         let text = error.to_string();
         let reason = text.split(" (os error").next().unwrap_or_default();
-        self.vm.failed(Class::Io, Msg::new("opening file \"").bytes(path).text("\": ").text(reason))
+        let msg = match error.kind() {
+            std::io::ErrorKind::IsADirectory => Msg::new("read of 65536 bytes: "),
+            _ => Msg::new("opening file \"").bytes(path).text("\": "),
+        };
+        self.vm.failed(Class::Io, msg.text(reason))
     }
 
     fn parse(&mut self) -> Result<(), Failed> {

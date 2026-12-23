@@ -11,7 +11,7 @@ which verifies each unit of code. `README.md` explains the suites and the states
 | semantics | 246 | 245 | 246 | 245 | 245 |
 | language tests of Nix | 493 | 493 | 493 | 493 | 493 |
 | language tests of iets | 364 | 363 | 363 | 363 | 363 |
-| command line | 300 | 298 | 298 | 298 | 298 |
+| command line | 301 | 299 | 299 | 299 | 299 |
 | workloads | 11 | 11 | | | |
 | nixpkgs, sample | 725 | 725 | | | |
 | nixpkgs, all names at the top | 28,967 | 28,967 | | | |

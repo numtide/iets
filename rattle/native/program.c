@@ -15,20 +15,14 @@ static size_t count(char *const list[]) {
   return length;
 }
 
-static int has_name_of(char *const list[], const char *variable) {
-  size_t length = strcspn(variable, "=") + 1;
-  while (*list && strncmp(*list, variable, length)) list++;
-  return *list != NULL;
-}
-
-/* `extra` has more variables, NAME=VALUE. They replace those of the environment. */
-int native_run(char *const argv[], char *const extra[], const char *input, const char *output) {
+/* The program gets the variables of this process whose names do not start with `hidden`, and `extra`: NAME=VALUE. */
+int native_run(char *const argv[], const char *hidden, char *const extra[], const char *input, const char *output) {
   size_t used = count(extra);
   char **variables = malloc((used + count(environ) + 1) * sizeof *variables);
   if (!variables) return -ENOMEM;
   memcpy(variables, extra, used * sizeof *variables);
   for (char **old = environ; *old; old++)
-    if (!has_name_of(extra, *old)) variables[used++] = *old;
+    if (strncmp(*old, hidden, strlen(hidden))) variables[used++] = *old;
   variables[used] = NULL;
   posix_spawn_file_actions_t files;
   int error = posix_spawn_file_actions_init(&files);

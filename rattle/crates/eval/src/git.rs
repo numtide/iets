@@ -14,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use native::program::run_with;
+use native::program::{Environment, run};
 
 use crate::files::joined;
 use crate::hash::{Algo, hash, write_nix32};
@@ -135,7 +135,9 @@ impl Repository {
         // Otherwise, `git` starts the program for the transport if an object is missing.
         variables.push(b"GIT_NO_LAZY_FETCH=1".to_vec());
         let variables: Vec<&[u8]> = variables.iter().map(Vec::as_slice).collect();
-        let status = run_with(&variables, &words, Some(&list), &output);
+        // Nix does not read these variables. `git` sets some of them for its hooks, such as the path of the index.
+        let environment = Environment { hidden: b"GIT_", extra: &variables };
+        let status = run(&words, environment, Some(&list), &output);
         let text = sys::read_file(&output);
         for file in [list, output] {
             let _ = fs::remove_file(path_of(&file));
@@ -341,10 +343,8 @@ fn renew(folder: &Path) -> bool {
 
 /// Settings of `git` for its environment. `-c` has no way to write a name with an equals sign.
 fn settings_as_variables(settings: &[(Vec<u8>, &str)]) -> Vec<Vec<u8>> {
-    let known = sys::env(b"GIT_CONFIG_COUNT").and_then(|count| String::from_utf8(count).ok()?.parse().ok());
-    let first: usize = known.unwrap_or(0);
-    let mut variables = vec![format!("GIT_CONFIG_COUNT={}", first + settings.len()).into_bytes()];
-    for (i, (name, value)) in (first..).zip(settings) {
+    let mut variables = vec![format!("GIT_CONFIG_COUNT={}", settings.len()).into_bytes()];
+    for (i, (name, value)) in settings.iter().enumerate() {
         variables.push([format!("GIT_CONFIG_KEY_{i}=").as_bytes(), name].concat());
         variables.push(format!("GIT_CONFIG_VALUE_{i}={value}").into_bytes());
     }
@@ -372,7 +372,6 @@ fn next_object<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use native::program::run;
 
     /// Two versions of a few files, for `git fast-import`.
     const HISTORY: &str = "blob\nmark :1\ndata 4\none\n\nblob\nmark :2\ndata 4\ntwo\n\nblob\nmark :3\ndata 21\n\
@@ -403,7 +402,8 @@ mod tests {
         fn git(&self, args: &[&[u8]], input: Option<&[u8]>) {
             let source = self.place("source");
             let args = [&[&b"git"[..], b"-C", &source], args].concat();
-            assert_eq!(run(&args, input, &self.place("output")).unwrap(), 0);
+            let environment = Environment { hidden: b"GIT_", extra: &[] };
+            assert_eq!(run(&args, environment, input, &self.place("output")).unwrap(), 0);
         }
 
         /// Adds an object to the repository, and gives its number.

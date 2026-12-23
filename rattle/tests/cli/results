@@ -1762,3 +1762,10 @@ $ for n in 65535 65536; do echo "{ $(seq -s, -f 'a%.0f' $n) }: 1" | nix --eval -
 >              | ^
 >             2|
 = 0
+$ d=$(mktemp -d); git -C $d init -q; echo 1 >$d/a; git -C $d add a; for v in A=1 GIT_INDEX_FILE=/x GIT_WORK_TREE=/ GIT_OBJECT_DIRECTORY=/x GIT_DIR=/x; do env $v XDG_CACHE_HOME=$d/.git/c bash -c "$(declare -f nix); bin='$bin'; nix --eval --strict -E 'builtins.readDir (builtins.fetchGit $d)'" 2>/dev/null; done; rm -r $d
+> { a = "regular"; }
+> { a = "regular"; }
+> { a = "regular"; }
+> { a = "regular"; }
+> { a = "regular"; }
+= 0

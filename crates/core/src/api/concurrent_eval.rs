@@ -102,7 +102,7 @@ in builtins.foldl' (a: b: a + builtins.foldl' (x: y: x + y) 0 b) 0 rows"#,
         case(
             "import-shared",
             true,
-            "let f = import ../../tests/lang/eval-okay-arithmetic.nix; in map (i: f) [ 1 2 3 4 5 6 7 8 ]",
+            "let f = import ./tests/fixtures/import-shared.nix; in map (i: f) [ 1 2 3 4 5 6 7 8 ]",
         ),
         case(
             "drv",

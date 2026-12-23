@@ -196,6 +196,8 @@ pub struct Errors {
     kept: (usize, usize),
     /// The thunk that needs its own value.
     pub(crate) cycle: Word,
+    /// Set by `ask_again`, until something else happens.
+    asked: bool,
     /// Whether a `tryEval` will catch the current error. `None` if nobody looked.
     pub(crate) is_caught: Option<bool>,
     /// How many expressions ran again. See `MAX_AGAIN`.
@@ -223,6 +225,7 @@ impl Errors {
             traces: Vec::new(),
             kept: (0, 0),
             cycle: NONE,
+            asked: false,
             is_caught: None,
             again: 0,
         }
@@ -241,6 +244,7 @@ impl Errors {
         self.number = NONE;
         self.cycle = NONE;
         self.is_caught = None;
+        self.asked = false;
         self.links.truncate(self.kept.0);
         self.traces.truncate(self.kept.1);
     }
@@ -316,11 +320,28 @@ impl Errors {
     /// It starts with all steps of the first failure, also with those outside of the thunk. This is so for Nix, too: the
     /// thunk keeps the exception, which gets the other lines later.
     pub(crate) fn repeat(&mut self, number: u32) {
+        if std::mem::take(&mut self.asked) && self.number == number {
+            return;
+        }
         self.finish();
         let Raised { error, last } = &self.raised[number as usize];
         let (error, last) = (error.clone(), *last);
         self.start(error);
         self.last = last;
+    }
+
+    /// Prepares for the next question for the value of a thunk that has failed for a native function. The answer is then as
+    /// if this were the first question.
+    pub(crate) fn ask_again(&mut self) {
+        if self.number == NONE {
+            return;
+        }
+        if let Some(link) = self.links.get(self.last as usize)
+            && link.step == Step::Native
+        {
+            self.last = link.inner;
+        }
+        self.asked = true;
     }
 
     pub(crate) fn set_aside(&mut self) -> Waiting {

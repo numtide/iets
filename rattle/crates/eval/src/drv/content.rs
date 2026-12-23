@@ -1,0 +1,297 @@
+//! A key for all that a derivation depends on, without its texts. Most derivations of a large evaluation equal an older one.
+
+use super::options::BUILDER_RPC;
+use super::{FOLD, FOLD_2, Key, folded, words};
+use crate::spath::Method;
+use crate::sym;
+use crate::vm::Vm;
+use crate::word::*;
+
+/// The hashes of long strings by their words. Equal long strings mostly have one word, so nobody reads them again.
+const SLOTS: usize = 1 << 12;
+const LONG: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+pub struct Long {
+    word: Word,
+    hash: (u64, u64),
+}
+
+/// What a value looks like in the key. A string, a list and a set end before what comes next, because each has a length.
+mod mark {
+    pub const STRING: u64 = 1;
+    pub const LONG: u64 = 2;
+    pub const PATH: u64 = 3;
+    pub const LIST: u64 = 4;
+    pub const SET: u64 = 5;
+    pub const INT: u64 = 6;
+    pub const FLOAT: u64 = 7;
+    pub const CONSTANT: u64 = 8;
+    pub const SYMBOL: u64 = 9;
+}
+
+impl Key {
+    #[inline(always)]
+    fn add_number(&mut self, mark: u64, number: u64) {
+        self.0 = folded(self.0 ^ number, mark ^ FOLD);
+        self.1 = folded(self.1 ^ number, mark ^ FOLD_2).wrapping_add(self.0);
+    }
+}
+
+impl Vm {
+    /// It forces the same cells as `read_attributes`, in the same order and at the same depth. `None` means that
+    /// `read_attributes` must do the work: there is an error, a warning, or a function to call.
+    pub(super) fn content_key(&mut self, attrs: Word) -> Option<u128> {
+        let mut key = Key(self.drv_seed(), 0);
+        let structured = self.quick_flag(attrs, sym::STRUCTURED_ATTRS)?;
+        let ignore_nulls = self.quick_flag(attrs, sym::IGNORE_NULLS)?;
+        key.add_number(structured as u64, ignore_nulls as u64);
+        let shape = self.shape_of(attrs);
+        for k in 0..self.set_size(attrs) {
+            let (name, cell) = self.nth_by_name(attrs, shape, k);
+            if name == sym::IGNORE_NULLS || ignore_nulls && self.quick_forced(cell)? == NULL {
+                continue;
+            }
+            key.add_number(0, name as u64);
+            match name {
+                sym::CONTENT_ADDRESSED | sym::IMPURE => {
+                    if self.quick_forced(cell)? != FALSE {
+                        return None;
+                    }
+                }
+                sym::STRUCTURED_ATTRS if structured => {}
+                sym::JSON => return None,
+                sym::ARGS => {
+                    let args = self.quick_forced(cell)?;
+                    if !self.heap.is_list(args) {
+                        return None;
+                    }
+                    self.add_list(args, false, &mut key)?;
+                }
+                _ => {
+                    if structured && has_warning(name) {
+                        return None;
+                    }
+                    self.add_cell(cell, structured, &mut key)?;
+                    if !self.is_simple(name, cell, structured) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(key.value())
+    }
+
+    /// As `forced`, but it leaves an error as it was before somebody asked for the cell, because `read_attributes` asks again.
+    #[inline(always)]
+    fn quick_forced(&mut self, cell: Word) -> Option<Word> {
+        match self.heap.done(cell) {
+            Some(value) => Some(value),
+            None => self.quick_force(cell),
+        }
+    }
+
+    #[inline(never)]
+    fn quick_force(&mut self, cell: Word) -> Option<Word> {
+        let value = self.force(cell);
+        if value == ERR {
+            self.error.ask_again();
+            return None;
+        }
+        Some(value)
+    }
+
+    fn quick_flag(&mut self, attrs: Word, name: Sym) -> Option<bool> {
+        let Some(cell) = self.get(attrs, name) else { return Some(false) };
+        match self.quick_forced(cell)? {
+            TRUE => Some(true),
+            FALSE => Some(false),
+            _ => None,
+        }
+    }
+
+    /// False if `read_attributes` could fail for the attribute before it forces the next one, or knows more about it.
+    fn is_simple(&mut self, name: Sym, cell: Word, structured: bool) -> bool {
+        match name {
+            sym::OUTPUTS => return self.has_plain_names(cell, structured),
+            sym::REQUIRED_SYSTEM_FEATURES if structured => return self.has_no_rpc(cell),
+            sym::BUILDER | sym::SYSTEM | sym::OUTPUT_HASH if !structured => return true,
+            sym::BUILDER | sym::SYSTEM | sym::OUTPUT_HASH | sym::OUTPUT_HASH_ALGO | sym::OUTPUT_HASH_MODE => {}
+            _ => return self.syms.text(name) != b"exportReferencesGraph",
+        }
+        let Some(value) = self.heap.done(cell) else { return false };
+        let Some((text, context)) = self.heap.str(&self.syms, value) else {
+            return name == sym::OUTPUT_HASH_ALGO && !structured && value == NULL;
+        };
+        match name {
+            sym::BUILDER => true,
+            _ if context != 0 => false,
+            sym::OUTPUT_HASH_ALGO => matches!(text, b"" | b"sha256" | b"sha512" | b"sha1" | b"md5"),
+            sym::OUTPUT_HASH_MODE => matches!(Method::parse(text), Some(Method::Flat | Method::Nar)),
+            _ => true,
+        }
+    }
+
+    fn has_no_rpc(&self, cell: Word) -> bool {
+        let Some(items) = self.heap.done(cell).and_then(|list| self.heap.items(list)) else { return false };
+        items.iter().all(|&item| match self.heap.done(item).and_then(|item| self.heap.str(&self.syms, item)) {
+            Some((text, context)) => context == 0 && text != BUILDER_RPC,
+            None => false,
+        })
+    }
+
+    /// Whether the outputs are strings without contexts, and all differ.
+    fn has_plain_names(&self, cell: Word, structured: bool) -> bool {
+        let Some(value) = self.heap.done(cell) else { return false };
+        let one = [value];
+        let items = match self.heap.items(value) {
+            Some(items) => items,
+            None if structured => return false,
+            None => &one,
+        };
+        let mut seen: [&[u8]; 16] = [b""; 16];
+        let mut count = 0;
+        for &item in items {
+            let Some((text, 0)) = self.heap.done(item).and_then(|item| self.heap.str(&self.syms, item)) else {
+                return false;
+            };
+            for name in words(text) {
+                if count == seen.len() || seen[..count].contains(&name) || name == b"drvPath" {
+                    return false;
+                }
+                seen[count] = name;
+                count += 1;
+            }
+        }
+        count > 0
+    }
+
+    /// `json` is for structured attributes.
+    #[inline(always)]
+    fn add_cell(&mut self, cell: Word, json: bool, key: &mut Key) -> Option<()> {
+        match self.heap.done(cell) {
+            Some(value) if self.heap.is_string(value) => self.add_string(value, key),
+            _ => self.add_other(cell, json, key),
+        }
+    }
+
+    #[inline(never)]
+    fn add_other(&mut self, cell: Word, json: bool, key: &mut Key) -> Option<()> {
+        if json {
+            return self.quick_nested(|vm| {
+                let value = vm.quick_forced(cell)?;
+                vm.add_value(value, json, key)
+            });
+        }
+        let value = self.quick_forced(cell)?;
+        if self.heap.is_string(value) {
+            return self.add_string(value, key);
+        }
+        self.quick_nested(|vm| vm.add_value(value, json, key))
+    }
+
+    fn add_value(&mut self, value: Word, json: bool, key: &mut Key) -> Option<()> {
+        if self.heap.is_string(value) {
+            self.add_string(value, key)?;
+        } else if let Some(i) = self.heap.as_int(value) {
+            key.add_number(mark::INT, i as u64);
+        } else if self.is_set(value) {
+            self.add_set(value, json, key)?;
+        } else if self.heap.is_list(value) {
+            self.add_list(value, json, key)?;
+        } else if let Some(path) = self.heap.as_path(value) {
+            let path = path.to_vec();
+            let (copy, context) = self.copy_to_store(&path).ok()?;
+            key.add_number(mark::PATH, (context as u64) << 32 | copy as u64);
+        } else if let Some(f) = self.heap.as_float(value) {
+            key.add_number(mark::FLOAT, f.to_bits());
+        } else if matches!(value, NULL | TRUE | FALSE) {
+            key.add_number(mark::CONSTANT, value as u64);
+        } else {
+            return None;
+        }
+        Some(())
+    }
+
+    fn add_list(&mut self, list: Word, json: bool, key: &mut Key) -> Option<()> {
+        let n = self.length(list);
+        key.add_number(mark::LIST, n as u64);
+        for i in 0..n {
+            self.add_cell(self.heap.item(list, i), json, key)?;
+        }
+        Some(())
+    }
+
+    fn add_set(&mut self, set: Word, json: bool, key: &mut Key) -> Option<()> {
+        if self.get(set, sym::TO_STRING).is_some() {
+            return None;
+        }
+        if let Some(cell) = self.get(set, sym::OUT_PATH) {
+            let value = self.quick_forced(cell)?;
+            if self.heap.is_string(value) {
+                return self.add_string(value, key);
+            }
+            return if self.is_set(value) { self.quick_nested(|vm| vm.add_set(value, json, key)) } else { None };
+        }
+        if !json {
+            return None;
+        }
+        let shape = self.shape_of(set);
+        let n = self.set_size(set);
+        key.add_number(mark::SET, n as u64);
+        for k in 0..n {
+            let (name, cell) = self.nth_by_name(set, shape, k);
+            key.add_number(0, name as u64);
+            self.add_cell(cell, json, key)?;
+        }
+        Some(())
+    }
+
+    #[inline(always)]
+    fn quick_nested(&mut self, f: impl FnOnce(&mut Vm) -> Option<()>) -> Option<()> {
+        self.nested(|vm| f(vm).ok_or(crate::error::Failed)).ok()
+    }
+
+    /// `None` for a text that is not UTF-8, because JSON cannot have it. A symbol gets no check: then `read_attributes` finds
+    /// the error after all attributes have values.
+    fn add_string(&mut self, string: Word, key: &mut Key) -> Option<()> {
+        if is_symbol(string) {
+            key.add_number(mark::SYMBOL, string as u64);
+            return Some(());
+        }
+        let (text, context) = self.heap.str(&self.syms, string)?;
+        if text.len() < LONG {
+            key.add_number(mark::STRING, context as u64);
+            return add_text(text, key);
+        }
+        if self.drvs.long.is_empty() {
+            self.drvs.long.resize(SLOTS, Long::default());
+        }
+        let slot = string as usize % SLOTS;
+        if self.drvs.long[slot].word != string {
+            let mut hash = Key(self.drvs.seed, FOLD_2);
+            add_text(text, &mut hash)?;
+            self.drvs.long[slot] = Long { word: string, hash: (hash.0, hash.1) };
+        }
+        let hash = self.drvs.long[slot].hash;
+        key.add_number(mark::LONG, context as u64);
+        key.add_number(hash.0, hash.1);
+        Some(())
+    }
+}
+
+fn add_text(text: &[u8], key: &mut Key) -> Option<()> {
+    (key.add(text) || std::str::from_utf8(text).is_ok()).then_some(())
+}
+
+fn has_warning(name: Sym) -> bool {
+    matches!(
+        name,
+        sym::ALLOWED_REFERENCES
+            | sym::ALLOWED_REQUISITES
+            | sym::DISALLOWED_REFERENCES
+            | sym::DISALLOWED_REQUISITES
+            | sym::MAX_SIZE
+            | sym::MAX_CLOSURE_SIZE
+    )
+}

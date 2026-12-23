@@ -1,5 +1,6 @@
 //! `derivationStrict`: from a set of attributes to a derivation. The source is N/primops.cc, `derivationStrictInternal`.
 
+mod content;
 mod known;
 mod options;
 mod read;
@@ -31,12 +32,16 @@ pub struct Drvs {
     pub count: u64,
     pub bytes: u64,
     known: Known,
-    /// The result for a hash of all that a derivation depends on.
+    /// The result by `content_key`.
     made: HashMap<u128, Word>,
+    /// The attributes and the result of the first derivation with a name. A name that is new needs no `content_key`. When
+    /// the name comes again, the attributes go to `made`, and they are `NONE` here.
+    first: HashMap<u128, (Word, Word)>,
     /// Drafts that nobody uses, for their buffers. The attributes of a derivation can make other derivations.
     spare: Vec<Draft>,
     texts: [Vec<u8>; 2],
     seed: u64,
+    long: Vec<content::Long>,
     /// How many warnings there were about options.
     warnings: u64,
 }
@@ -136,19 +141,48 @@ fn folded(a: u64, b: u64) -> u64 {
     product as u64 ^ (product >> 64) as u64
 }
 
+/// The bytes of `rest`, which is the end of `text` and shorter than 16 bytes. Some bytes can be there twice.
+#[inline(always)]
+fn last_bytes(text: &[u8], rest: &[u8]) -> u128 {
+    if let Some(last) = text.last_chunk::<16>() {
+        return u128::from_le_bytes(*last);
+    }
+    let (first, last) = match (rest.first_chunk::<8>(), rest.last_chunk::<8>()) {
+        (Some(first), Some(last)) => (u64::from_le_bytes(*first), u64::from_le_bytes(*last)),
+        _ => match (rest.first_chunk::<4>(), rest.last_chunk::<4>()) {
+            (Some(first), Some(last)) => (u32::from_le_bytes(*first) as u64, u32::from_le_bytes(*last) as u64),
+            _ => (rest[0] as u64, (rest[rest.len() / 2] as u64) << 8 | rest[rest.len() - 1] as u64),
+        },
+    };
+    (last as u128) << 64 | first as u128
+}
+
 impl Key {
-    fn add(&mut self, text: &[u8]) {
-        let (mut a, mut b) = (self.0 ^ text.len() as u64, self.1);
-        let (pairs, rest) = text.as_chunks::<16>();
-        let mut last = [0; 16];
-        last[..rest.len()].copy_from_slice(rest);
-        for pair in pairs.iter().chain([&last]) {
-            let both = u128::from_le_bytes(*pair);
-            let (low, high) = (both as u64, (both >> 64) as u64);
-            a = folded(a ^ low, high ^ FOLD);
-            b = folded(b ^ high, low ^ FOLD_2).wrapping_add(a);
+    /// True if all bytes are ASCII.
+    fn add(&mut self, text: &[u8]) -> bool {
+        self.0 ^= text.len() as u64;
+        let mut all = 0;
+        let mut rest = text;
+        while let Some((pair, more)) = rest.split_first_chunk::<16>() {
+            all |= self.add_pair(u128::from_le_bytes(*pair));
+            rest = more;
         }
-        (self.0, self.1) = (a, b);
+        if !rest.is_empty() {
+            all |= self.add_pair(last_bytes(text, rest));
+        }
+        all & 0x8080_8080_8080_8080 == 0
+    }
+
+    #[inline(always)]
+    fn add_pair(&mut self, pair: u128) -> u64 {
+        let (low, high) = (pair as u64, (pair >> 64) as u64);
+        self.0 = folded(self.0 ^ low, high ^ FOLD);
+        self.1 = folded(self.1 ^ high, low ^ FOLD_2).wrapping_add(self.0);
+        low | high
+    }
+
+    fn value(&self) -> u128 {
+        (self.0 as u128) << 64 | self.1 as u128
     }
 }
 
@@ -170,13 +204,28 @@ impl Vm {
         let name = name.map_err(|_| {
             self.trace_part(attrs, sym::NAME, Msg::new("while evaluating the derivation attribute 'name'"))
         })?;
+        let mut name_key = Key(self.drv_seed(), 0);
+        name_key.add(self.text_of(name));
+        let content = if self.is_name_known(name_key.value()) { self.content_key(attrs) } else { None };
+        if let Some(&made) = content.and_then(|key| self.drvs.made.get(&key)) {
+            self.tell_made(name, made);
+            return Ok(made);
+        }
         let mut draft = self.drvs.spare.pop().unwrap_or_default();
         draft.reset();
         draft.attrs = attrs;
         draft.name.extend_from_slice(self.text_of(name));
-        let result = self.read_attributes(attrs, &mut draft).and_then(|()| self.finished(&mut draft));
-        if result.is_err() {
-            self.trace_always(Msg::new("while evaluating derivation '").bytes(&draft.name).text("'"));
+        let warnings = self.drvs.warnings;
+        let result = self.read_attributes(attrs, &mut draft).and_then(|()| self.new_derivation(&mut draft));
+        match result {
+            Ok(made) => {
+                // A second one must give the warnings about its hash and its options again.
+                if warnings == self.drvs.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
+                    self.keep_made(name_key.value(), content, attrs, made);
+                }
+                self.tell_made(name, made);
+            }
+            Err(Failed) => self.trace_always(Msg::new("while evaluating derivation '").bytes(&draft.name).text("'")),
         }
         self.drvs.spare.push(draft);
         result
@@ -411,41 +460,38 @@ impl Vm {
         Ok(())
     }
 
-    /// The result set for a draft. Equal drafts have one result.
-    fn finished(&mut self, draft: &mut Draft) -> Result<Word, Failed> {
-        let key = self.key_of(draft);
-        if let Some(&made) = self.drvs.made.get(&key) {
-            self.tell_made(draft, made);
-            return Ok(made);
-        }
-        let warnings = self.drvs.warnings;
-        let made = self.new_derivation(draft)?;
-        // A second one must give the warnings about its hash and its options again.
-        if warnings == self.drvs.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
-            self.drvs.made.insert(key, made);
-        }
-        self.tell_made(draft, made);
-        Ok(made)
-    }
-
-    fn tell_made(&mut self, draft: &Draft, made: Word) {
+    fn tell_made(&mut self, name: Word, made: Word) {
         self.tell(Level::Chatty, |vm| {
             let path = vm.get(made, sym::DRV_PATH).map_or(ERR, |path| vm.force(path));
-            [b"instantiated '", &draft.name[..], b"' -> '", vm.text_of(path), b"'"].concat()
+            [b"instantiated '", vm.text_of(name), b"' -> '", vm.text_of(path), b"'"].concat()
         });
     }
 
-    fn key_of(&mut self, draft: &Draft) -> u128 {
+    /// Whether a derivation with this name was made before.
+    fn is_name_known(&mut self, name: u128) -> bool {
+        let Some(&(attrs, made)) = self.drvs.first.get(&name) else { return false };
+        if attrs != NONE {
+            self.drvs.first.insert(name, (NONE, NONE));
+            if let Some(key) = self.content_key(attrs) {
+                self.drvs.made.insert(key, made);
+            }
+        }
+        true
+    }
+
+    fn keep_made(&mut self, name: u128, content: Option<u128>, attrs: Word, made: Word) {
+        if content.is_none() && !self.is_name_known(name) {
+            self.drvs.first.insert(name, (attrs, made));
+        } else if let Some(key) = content.or_else(|| self.content_key(attrs)) {
+            self.drvs.made.insert(key, made);
+        }
+    }
+
+    fn drv_seed(&mut self) -> u64 {
         if self.drvs.seed == 0 {
             self.drvs.seed = std::hash::RandomState::new().build_hasher().finish() | 1;
         }
-        let flags = [draft.structured, draft.content_addressed, draft.impure, draft.submits_outputs];
-        let flags = flags.iter().fold(0, |all, &flag| all << 1 | flag as u64);
-        let mut key = Key(self.drvs.seed, (self.ctxs.settled(draft.context) as u64) << 32 | flags);
-        for text in [&draft.name, &draft.args, &draft.env] {
-            key.add(text);
-        }
-        (key.0 as u128) << 64 | key.1 as u128
+        self.drvs.seed
     }
 
     /// The text of a derivation that this evaluation made. It is made again, because almost nobody reads it.
@@ -470,9 +516,6 @@ impl Vm {
         // Nix does not read the options of the other kinds here.
         if matches!(outputs, Outputs::Deferred) {
             self.check_options(draft, &inputs)?;
-        }
-        if let Some(problem) = draft.json_problem.take() {
-            return Err(self.failed(Class::Library, problem));
         }
         if let Some(problem) = draft.json_problem.take() {
             return Err(self.failed(Class::Library, problem));
@@ -620,6 +663,34 @@ mod tests {
             "let make = args: derivationStrict { name = \"a\"; builder = \"b\"; system = \"s\"; inherit args; }; in ";
         assert_eq!(eval(&format!("{make} make [ \"a b\" ] == make [ \"a b\" ]")), "true");
         assert_eq!(eval(&format!("{make} make [ \"a b\" ] == make [ \"a\" \"b\" ]")), "false");
+    }
+
+    #[test]
+    fn a_name_that_comes_again() {
+        let eval = |use_it: &str| {
+            let first = "x = derivationStrict { name = \"x\"; builder = \"b\"; system = \"s\"; }";
+            let make = "make = args: (derivationStrict ({ name = \"x\"; builder = \"b\"; system = \"s\"; } // args)).drvPath";
+            eval(&format!("let {first}; {make}; in builtins.seq x.drvPath ({use_it})"))
+        };
+        for (a, b, is_equal) in [
+            ("a = 1;", "a = \"1\";", true),
+            ("a = [ \"a\" \"b\" ];", "a = \"a b\";", true),
+            ("a = [ [ 1 ] 2 ];", "a = [ 1 [ 2 ] ];", true),
+            ("a = x.out;", "a = builtins.unsafeDiscardStringContext x.out;", false),
+            ("a = \"1\";", "b = \"1\";", false),
+            ("a = null; __ignoreNulls = true;", "__ignoreNulls = true;", true),
+            ("a = 1; __structuredAttrs = true;", "a = \"1\"; __structuredAttrs = true;", false),
+            ("a = { b = 1; }; __structuredAttrs = true;", "a = { c = 1; }; __structuredAttrs = true;", false),
+        ] {
+            let same = eval(&format!("make {{ {a} }} == make {{ {a} }} && make {{ {b} }} == make {{ {b} }}"));
+            assert_eq!(same, "true", "{a} {b}");
+            assert_eq!(eval(&format!("make {{ {a} }} == make {{ {b} }}")), is_equal.to_string(), "{a} {b}");
+        }
+        assert_eq!(eval("make { a = throw \"in a\"; b = throw \"in b\"; }"), "error: in a");
+        assert_eq!(
+            eval("make { outputs = [ \"out\" \"out\" ]; z = throw \"later\"; }"),
+            "error: duplicate derivation output 'out'"
+        );
     }
 
     #[test]

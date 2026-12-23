@@ -4,10 +4,12 @@
 
 use super::Answer;
 use super::commits::Tree;
-use super::reference::{Attr, Attrs, Refused, check_attributes, parse, text_attr, to_text};
+use super::input::flag_attr;
+use super::lock::Values;
+use super::reference::{Attr, Attrs, Refused, check_url, parse, text_attr, to_text};
 use crate::added::{Kept, is_kept};
 use crate::ctx::{Elem, tag};
-use crate::error::{Class, Failed, Msg};
+use crate::error::{Class, Failed, Msg, Place};
 use crate::files::{base_name, joined};
 use crate::hash::{Algo, Digest, Format};
 use crate::nar::nar_hash;
@@ -18,7 +20,7 @@ use crate::sys;
 use crate::vm::Vm;
 use crate::word::*;
 
-fn sri(digest: &Digest) -> Attr {
+pub(super) fn sri(digest: &Digest) -> Attr {
     Attr::Text(digest.text(Format::Sri))
 }
 
@@ -68,6 +70,12 @@ fn unknown_attributes(input: &Attrs) -> &'static [&'static str] {
         Some("github" | "gitlab" | "sourcehut" | "git") => &["rev", "shortRev", "lastModified", "lastModifiedDate"],
         _ => &[],
     }
+}
+
+/// The text after the last slash that has some after it. `baseNameOf` of libutil, not of the language
+fn name_of_url(url: &[u8]) -> &[u8] {
+    let end = url.iter().rposition(|&c| c != b'/').map_or(0, |last| last + 1);
+    base_name(&url[..end])
 }
 
 impl Vm {
@@ -125,43 +133,37 @@ impl Vm {
         Err(self.failed(Class::Eval, msg))
     }
 
-    /// An empty hash is a hash of zeros.
-    fn nar_hash_of(&mut self, input: &Attrs) -> Result<Option<Digest>, Failed> {
+    pub(super) fn nar_hash_of(&mut self, input: &Attrs) -> Result<Option<Digest>, Failed> {
         match text_attr(input, "narHash") {
             None => Ok(None),
-            Some("") => Ok(Some(Digest::zero(Algo::Sha256))),
-            Some(hash) => self.parse_hash(hash.as_bytes(), Some(Algo::Sha256)).map(Some),
+            Some(hash) => self.parse_nar_hash(hash.as_bytes()).map(Some),
         }
     }
 
     /// The attributes of an input that is an argument.
     pub(super) fn input_of(&mut self, set: Word, function: &str) -> Result<Attrs, Failed> {
-        match self.attrs_of(set, true)? {
+        let values = if function == "fetchGit" { Values::ForGit } else { Values::Paths };
+        match self.attrs_of(set, values)? {
             Ok(input) => Ok(input),
             Err(name) => Err(self.bad_input_attribute(set, &name, function)),
         }
     }
 
-    pub(super) fn check_input(&mut self, input: &Attrs) -> Result<(), Failed> {
-        check_attributes(input).map_err(|why| self.fail_reference(why))?;
-        let verified = ["verifyCommit", "keytype", "publicKey", "publicKeys"];
-        if text_attr(input, "type") == Some("git") && verified.iter().any(|&name| input.contains_key(name)) {
-            self.need_feature("verified-fetches", "")?;
-        }
-        Ok(())
-    }
-
     #[cold]
     fn bad_input_attribute(&mut self, set: Word, name: &str, function: &str) -> Failed {
-        let name_sym = self.syms.intern(name.as_bytes());
-        let value = self.get(set, name_sym).unwrap_or(NULL);
+        let name = self.syms.intern(name.as_bytes());
+        let shown = self.quoted_name(name);
+        let value = self.get(set, name).unwrap_or(NULL);
         let value = self.force(value);
         if let Some(number) = self.heap.as_int(value) {
-            let msg = format!("negative value given for '{function}' argument '{name}': {number}");
-            return self.failed(Class::Eval, msg);
+            let msg = Msg::new(&format!("negative value given for '{function}' argument '")).bytes(&shown);
+            return self.failed(Class::Eval, msg.text(&format!("': {number}")));
         }
-        let msg = Msg::new(&format!("argument '{name}' to '{function}' is ")).bytes(&self.type_text(value));
-        self.failed(Class::Type, msg.text(" while a string, Boolean or integer is expected"))
+        let msg = Msg::new("argument '").bytes(&shown).text(&format!("' to '{function}' is "));
+        self.failed(
+            Class::Type,
+            msg.bytes(&self.type_text(value)).text(" while a string, Boolean or integer is expected"),
+        )
     }
 
     /// The source tree of a node in the lock file. `prim_fetchFinalTree`
@@ -211,7 +213,7 @@ impl Vm {
     }
 
     /// The checks of `downloadTarball_` in tarball.cc for a file.
-    fn check_local_archive(&mut self, url: &str) -> Result<(), Failed> {
+    pub(super) fn check_local_archive(&mut self, url: &str) -> Result<(), Failed> {
         let Some(path) = url.strip_prefix("file:") else { return Ok(()) };
         let path = path.strip_prefix("//").unwrap_or(path);
         let msg = if !path.starts_with('/') {
@@ -239,8 +241,11 @@ impl Vm {
         self.check_is_locked(&input, "fetchTree")?;
         if text_attr(&input, "type") == Some("path") {
             if !text_attr(&input, "path").is_some_and(|path| path.starts_with('/')) {
-                let msg = format!("cannot fetch input '{}' because it uses a relative path", shown(&input));
-                return Err(self.failed(Class::Eval, msg));
+                let shown = shown(&input);
+                let failed =
+                    self.failed(Class::Eval, format!("cannot fetch input '{shown}' because it uses a relative path"));
+                self.trace(format!("while fetching the input '{shown}'"), None);
+                return Err(failed);
             }
             let (path, input) = self.source_tree(&input)?;
             let path = self.syms.intern(&path);
@@ -281,23 +286,32 @@ impl Vm {
         if input.contains_key("name") {
             return Err(self.failed(Class::Eval, "argument 'name' isn’t supported in call to 'fetchTree'"));
         }
-        self.check_input(&input)?;
-        if let Err(Refused::Wrong(why)) = to_text(input.clone()) {
-            return Err(self.failed(Class::Eval, why));
-        }
+        self.check_input(&mut input)?;
         if text_attr(&input, "type") == Some("git") {
             input.entry("shallow".into()).or_insert(Attr::Flag(true));
+        }
+        let shown = self.text_of_input(input.clone())?;
+        if flag_attr(&input, "__final").map_err(|why| self.fail_reference(why))? {
+            let msg = format!("input '{shown}' is not allowed to use the '__final' attribute");
+            return Err(self.failed(Class::Eval, msg));
         }
         Ok(input)
     }
 
     fn tree_url(&mut self, value: Word) -> Result<Attrs, Failed> {
-        let url = self.need_string(value);
+        let url = self.coerced(value, crate::ops::Coerce::PLAIN);
         let url = self.explain(url, "while evaluating the first argument passed to 'fetchTree'")?;
-        self.need_feature("flakes", "passing a string argument to 'fetchTree'")?;
+        if !self.has_feature("flakes") {
+            let msg = "passing a string argument to 'fetchTree' requires the 'flakes' experimental feature";
+            return Err(self.failed(Class::Eval, msg));
+        }
         let url = String::from_utf8_lossy(self.text_of(url)).into_owned();
         match parse(&url, true) {
-            Ok(reference) if reference.dir.is_empty() && !reference.bare => Ok(reference.input),
+            Ok(mut reference) if reference.dir.is_empty() && !reference.bare => {
+                self.read_input(&mut reference.input)?;
+                self.text_of_input(reference.input.clone())?;
+                Ok(reference.input)
+            }
             Ok(_) => Err(self.unsupported(&format!("the input '{url}'"))),
             Err(Refused::Wrong(msg)) => Err(self.failed(Class::Eval, Msg::new(&msg))),
             Err(Refused::Unsupported(what)) => Err(self.unsupported(&what)),
@@ -327,7 +341,8 @@ impl Vm {
                 };
                 let text = self.need_plain_text(cell);
                 let what = ["url we", "sha256 of the content we", "name of the content we"][which];
-                let text = self.explain(text, &format!("while evaluating the {what} should fetch"))?;
+                let at = Place::Attribute(self.origin_of(value), argument);
+                let text = self.explain_attribute(text, &format!("while evaluating the {what} should fetch"), at)?;
                 match which {
                     0 => url = Some(text),
                     1 => digest = Some(self.parse_hash_or_empty(&text, Some(Algo::Sha256))?),
@@ -349,7 +364,7 @@ impl Vm {
             (true, None) => format!("add a valid 'name' attribute to the argument for '{function}',"),
             _ => format!("pass an attribute set with 'url' and 'name' attributes to '{function}', "),
         };
-        let usual_name = if method == Method::Nar { b"source" } else { base_name(&url) };
+        let usual_name = if method == Method::Nar { b"source" } else { name_of_url(&url) };
         let name = name.filter(|name| !name.is_empty()).unwrap_or(usual_name.to_vec());
         let shown = String::from_utf8_lossy(&url).into_owned();
         if let Err(NameError(why)) = check_name(&name) {
@@ -365,13 +380,19 @@ impl Vm {
                 return Err(self.failed(Class::Eval, msg));
             }
             if method == Method::Nar {
+                check_url(&shown).map_err(|why| self.fail_reference(why))?;
                 self.check_local_archive(&shown)?;
             }
             return Err(self.unsupported(&format!("a download, of '{shown}'")));
         };
         let path = self.fixed_path(&name, method, &digest, 0)?;
         if !self.is_mounted(&path) {
-            let Some(place) = find_object(&path) else { return Err(self.fail_download(&shown, &path)) };
+            let Some(place) = find_object(&path) else {
+                if method == Method::Nar {
+                    check_url(&shown).map_err(|why| self.fail_reference(why))?;
+                }
+                return Err(self.fail_download(&shown, &path));
+            };
             self.mount(&path, place, None);
         }
         let item = self.syms.intern(&path);

@@ -1,11 +1,13 @@
 //! The rare work of the loop in `run.rs`: unusual calls and returns, set patterns, errors, and selections without a cache.
 
 use crate::builtins::{BUILTINS, Last};
-use crate::code::{self, Code, cache, desc};
+use crate::code::{self, Code, cache, desc, op};
+use crate::ctx::Union;
 use crate::details::{Copied, Waiting, end_of, end_of_waiting};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
 use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
+use crate::source::SELECTING;
 use crate::sym;
 use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
@@ -43,7 +45,6 @@ impl ActiveFrame {
     pub fn outer(self, count: u32) -> ActiveFrame {
         ActiveFrame(unsafe { outer_frame(self.0, count) })
     }
-
     /// The cell of a local, from its descriptor.
     pub fn local(self, code: &Code, descriptor: u32) -> Word {
         unsafe { *place_of_local(code, descriptor, self.0) }
@@ -61,14 +62,14 @@ unsafe fn place_of_local(code: &Code, descriptor: u32, fp: *mut u32) -> *mut u32
 }
 
 impl Vm {
-    /// The function of a thunk that is a call and did not run yet, and the number of its arguments before the call.
-    pub(crate) fn applied_function(&self, cell: Word) -> Option<(BodyId, u32)> {
+    /// `Value::determinePos` of Nix for a cell that is a call and did not run yet.
+    pub fn place_of_call(&mut self, cell: Word) -> Place {
         if !is_thunk(cell) {
-            return None;
+            return Place::Unknown;
         }
         let (state, function) = unsafe { read_pair(at(cell)) };
-        let function = self.heap.done(function).filter(|_| state & 3 == state::APPLY)?;
-        self.function_at(function)
+        let function = self.heap.done(function).filter(|_| state & 3 == state::APPLY);
+        function.map_or(Place::Unknown, |function| self.place_of_value(function))
     }
 
     /// Goes on from a state that `run` does not handle, up to the next operation. If the `pc` of the result is null, `run`
@@ -108,6 +109,9 @@ impl Vm {
         } else {
             self.fail_here(Class::Recursion, "infinite recursion encountered");
             self.error.cycle = thunk;
+            if let Some(used) = self.with_that_waits(thunk, pc, fp) {
+                self.error.current.at = Place::Used(used);
+            }
         }
         (self.machine.sp, self.machine.cs) = (sp, cs);
         unsafe { (*cs).pc = Code::RETURN };
@@ -118,11 +122,22 @@ impl Vm {
         }
     }
 
+    /// The address of the descriptor, if a `WVAR` at `pc` waits for this set.
+    fn with_that_waits(&self, thunk: Word, pc: u32, fp: Word) -> Option<u32> {
+        let word = self.code.word(pc);
+        if word & 0xFF != op::WVAR {
+            return None;
+        }
+        let mut sets = (0..word >> 8).map(|i| pc + 8 + 4 * i);
+        sets.find(|&set| ActiveFrame(at(fp)).local(&self.code, self.code.word(set)) == thunk)
+    }
+
     /// Adds the step for what goes on at `pc` when it has its value. A return gives the value to the next record, which is
     /// what waits then. `thunk` is the body of what it waited for, if this is known.
     #[cold]
     #[inline(never)]
-    fn add_waiting(&mut self, pc: u32, fp: Word, thunk: Option<BodyId>) {
+    pub(crate) fn add_waiting(&mut self, pc: u32, fp: Word, thunk: Option<BodyId>) {
+        let pc = pc & !IN_BUILTIN;
         if pc != Code::RETURN {
             let end = end_of_waiting(&self.code, pc);
             let frame = ActiveFrame(at(fp));
@@ -132,9 +147,15 @@ impl Vm {
         self.add_caller(pc);
     }
 
+    /// The arguments of the call operation at `pc`.
+    pub(crate) fn args_again(&mut self, pc: u32, frame: ActiveFrame) -> Vec<Word> {
+        let frame = unsafe { self.in_heap(frame.0) };
+        let count = self.code.word(pc) >> 8;
+        (1..=count).map(|i| unsafe { self.build(self.code.word(pc + 4 * i), frame) }.0).collect()
+    }
+
     /// Adds the step for the call of a builtin.
-    pub(crate) fn add_caller(&mut self, pc: u32) {
-        let pc = pc & !IN_BUILTIN;
+    fn add_caller(&mut self, pc: u32) {
         if pc != Code::RETURN {
             self.error.add(Step::Before(pc));
         }
@@ -239,7 +260,7 @@ impl Vm {
             }
             if regs.count > arity {
                 let rest = regs.count - arity;
-                self.push_record(regs, record::MORE | rest << 8, 0, 0, args.add(arity as usize));
+                self.push_record(regs, record::MORE | rest << 8, regs.acc, 0, args.add(arity as usize));
             }
             Some(args)
         }
@@ -415,7 +436,7 @@ impl Vm {
             self.fail_cell_type("a set", argument);
         }
         self.trace_at("while evaluating the value passed for the lambda argument", Place::Function(body));
-        self.trace_at(CALL_SITE, Place::Caller);
+        self.trace_at(CALL_SITE, Place::PlacedCaller);
     }
 
     #[cold]
@@ -477,6 +498,9 @@ impl Vm {
                     (*regs.cs).kind = self.remove_mark();
                 }
                 let top = *regs.cs;
+                if matches!(top.kind & 0xFF, record::TRY | record::CONTEXT) && !is_thunk(top.kind) {
+                    self.error.forget_caller();
+                }
                 regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
                 (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
                 if top.kind & 0xFF != record::NATIVE {
@@ -486,8 +510,22 @@ impl Vm {
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion", Place::Unknown);
                     }
-                    let (state, _) = read_pair(at(top.kind));
-                    let body = if state & state::BUSY_APPLY == 0 { Some(state >> 2) } else { None };
+                    let state = *at(top.kind);
+                    // An application can run a second time inside of itself, and that one failed first.
+                    let is_code = state != state::FAILED && state & state::BUSY_APPLY == 0;
+                    let body = if is_code { Some(state >> 2) } else { None };
+                    if !self.is_caught()
+                        && let Some((function, args)) = self.heap.busy_call(top.kind)
+                        && let Some(function) = self.heap.done(function)
+                    {
+                        self.add_result(function, &args);
+                    }
+                    if let Some(body) = body
+                        && !self.is_caught()
+                        && let Some(file) = self.file_of(top.kind, self.code.body(body).pc)
+                    {
+                        self.trace(Msg::new("while evaluating the file '").bytes(file).text("':"), None);
+                    }
                     write_pair(at(top.kind), state::FAILED, self.error.keep());
                     self.add_waiting(top.pc, top.fp, body);
                     continue;
@@ -502,9 +540,10 @@ impl Vm {
                     record::RETURN => self.add_waiting(top.pc, top.fp, None),
                     record::BUILTIN => {
                         self.error.add(Step::Argument(top.kind >> 8));
-                        self.add_caller(top.pc);
+                        self.add_waiting(top.pc, top.fp, None);
                     }
-                    record::PATTERN => self.trace_at(CALL_SITE, Place::Caller),
+                    record::MORE if top.pc != 0 => self.add_builtin_result(top.pc - FIRST_BUILTIN),
+                    record::PATTERN => self.trace_at(CALL_SITE, Place::PlacedCaller),
                     record::TRY if self.error.current.class.is_caught() => {
                         regs.acc = self.try_result(false, FALSE);
                         self.return_next(regs);
@@ -516,7 +555,7 @@ impl Vm {
                     }
                     record::FUNCTOR => {
                         let at = self.attr_place(self.origin_of(top.pc), sym::FUNCTOR);
-                        self.error.add(at.map_or(Step::Native, Step::Attribute));
+                        self.error.add(Step::Attribute(at));
                         self.trace_at(CALLING_FUNCTOR, Place::Caller);
                     }
                     _ => {}
@@ -547,11 +586,11 @@ impl Vm {
     /// Adds the text of `addErrorContext` to the error.
     fn add_context(&mut self, text: Word) {
         let waiting = self.error.set_aside();
-        let (mut bytes, mut context) = (Vec::new(), 0);
+        let (mut bytes, mut contexts) = (Vec::new(), Union::default());
         // Nix parses a file at its import. So an error in a file that only this text imports does not end the evaluation.
         let was_good = self.finish_checks().is_ok();
         let how = crate::ops::Coerce { more: false, copy: false, canon: true };
-        let result = self.coerce(text, how, &mut bytes, &mut context);
+        let result = self.coerce(text, how, &mut bytes, &mut contexts);
         let result = if was_good { self.finish_some_checks().and(result) } else { result };
         let (note, at) = match result {
             Ok(()) => (Msg::from(bytes), Place::Unknown),
@@ -585,8 +624,8 @@ impl Vm {
         let last = unsafe { &mut *cs.sub(1) };
         if last.kind == record::RETURN {
             // The call does not start, so its record must give no line.
+            let pc = std::mem::replace(&mut last.pc, 0);
             last.kind = record::MORE;
-            let pc = last.pc;
             self.note_failed(pc, excess - 1);
         }
         false
@@ -648,7 +687,7 @@ impl Vm {
     #[inline(never)]
     fn fail_selection(&mut self, value: Word) -> Word {
         self.fail_type("a set", value);
-        self.trace_at("while selecting an attribute", Place::Caller);
+        self.trace_at(SELECTING, Place::Caller);
         ERR
     }
 
@@ -762,7 +801,8 @@ impl Vm {
                 let Some(set) = self.heap.done(*place) else { return (Found::Unforced, *place) };
                 if !self.is_set(set) {
                     self.fail_cell_type("a set", *place);
-                    self.trace("while evaluating the first subexpression of a with expression", None);
+                    let used = Place::Used(pc.addr() as u32 + 8 + 4 * i);
+                    self.trace_at("while evaluating the first subexpression of a with expression", used);
                     return (Found::Nothing, ERR);
                 }
                 if let Some(cell) = self.get(set, name) {

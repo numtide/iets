@@ -8,7 +8,7 @@ use crate::builtins::BUILTINS;
 use crate::pos::Pos;
 use crate::print::write_path;
 use crate::vm::Vm;
-use crate::word::{BodyId, ERR, NONE, OriginId, Sym, Word};
+use crate::word::{BodyId, ERR, NONE, OriginId, ShapeId, Sym, Word};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -25,8 +25,8 @@ pub enum Class {
     Io,
     /// Nix takes it for a wrong command line, and says how to get help.
     Usage,
-    /// Nix does not know this exception of a library, so it adds no traces.
-    Foreign,
+    /// An exception of a library that Nix uses. Nix adds no traces to it.
+    Library,
     /// A part of this evaluator that does not exist yet.
     Unsupported,
 }
@@ -94,16 +94,22 @@ pub enum Place {
     /// The address of an operation.
     Code(u32),
     Source(Pos),
+    /// What an operation uses. See `Vm::used_pos`.
+    Used(u32),
     /// The head of the function with this body.
     Function(BodyId),
     /// The function that takes this argument of the body.
     Argument(BodyId, u32),
+    /// The set with this origin and shape.
+    Set(OriginId, ShapeId),
     /// The definition of a name in a set with this origin.
     Attribute(OriginId, Sym),
     /// The definition of a name whose value is a thunk with this body.
     Binding(BodyId, Sym),
     /// The operation of the next `Step::At`: the one that failed, or that called the builtin that failed.
     Caller,
+    /// The same. Without a position, Nix leaves the whole line out.
+    PlacedCaller,
     /// The operation before that one. It gave the value in `acc`.
     Operand,
 }
@@ -132,8 +138,8 @@ pub enum Step {
     /// The index in `Errors::traces`.
     Text(u32),
     /// The next step is at a selection, which had this attribute already. The index is as for `Text`, and the text is only
-    /// the path.
-    Defined(u32),
+    /// the path. The address is the operation that found the attribute.
+    Defined(u32, u32),
     /// The value of a dynamic name for the next operation. The index is as for `Text`, and the place is the operation that
     /// takes the name.
     Name(u32),
@@ -147,11 +153,10 @@ pub enum Step {
     Argument(u32),
     /// The value that this builtin gave as its result failed.
     Result(u32),
-    /// The value of the attribute that is here made the call that failed.
-    Attribute(Pos),
-    /// The function that takes this argument of the body made the call that failed. This is so if Nix forces a call that
-    /// nobody waited for.
-    Function(BodyId, u32),
+    /// The value of the attribute that is here made the call that failed. `None` if the attribute has no position.
+    Attribute(Option<Pos>),
+    /// The function that is here made the call that failed. This is so if Nix forces a call that nobody waited for.
+    Applied(Place),
     /// A native function waited for a part of an operand. The next operation is the operator.
     Operand,
     /// Something without a position waited for what failed.
@@ -191,6 +196,8 @@ pub struct Errors {
     pub(crate) cycle: Word,
     /// Whether a `tryEval` will catch the current error. `None` if nobody looked.
     pub(crate) is_caught: Option<bool>,
+    /// How many expressions ran again. See `MAX_AGAIN`.
+    pub(crate) again: u32,
 }
 
 /// An error that waits while something else runs.
@@ -199,6 +206,7 @@ pub(crate) struct Waiting {
     last: u32,
     number: u32,
     cycle: Word,
+    is_caught: Option<bool>,
 }
 
 impl Errors {
@@ -214,6 +222,7 @@ impl Errors {
             kept: (0, 0),
             cycle: NONE,
             is_caught: None,
+            again: 0,
         }
     }
 
@@ -238,6 +247,13 @@ impl Errors {
 
     fn keep_steps(&mut self) {
         self.kept = (self.links.len(), self.traces.len());
+    }
+
+    /// A builtin waits for what failed. If it needs its own value, the error has no position.
+    pub(crate) fn forget_caller(&mut self) {
+        if self.current.class == Class::Recursion && self.current.at == Place::Caller && self.last == NONE {
+            self.current.at = Place::Unknown;
+        }
     }
 
     /// Says where the current error is, if nobody did.
@@ -302,7 +318,8 @@ impl Errors {
     pub(crate) fn set_aside(&mut self) -> Waiting {
         self.finish();
         self.keep_steps();
-        Waiting { error: self.current.clone(), last: self.last, number: self.number, cycle: self.cycle }
+        let Errors { last, number, cycle, is_caught, .. } = *self;
+        Waiting { error: self.current.clone(), last, number, cycle, is_caught }
     }
 
     pub(crate) fn resume(&mut self, waiting: Waiting) {
@@ -311,12 +328,13 @@ impl Errors {
         self.last = waiting.last;
         self.number = waiting.number;
         self.cycle = waiting.cycle;
+        self.is_caught = waiting.is_caught;
         self.is_caught = None;
     }
 
     /// The steps of the current error. The first one is the nearest to the error.
     pub fn steps(&self) -> Vec<Step> {
-        if self.current.class == Class::Foreign {
+        if self.current.class == Class::Library {
             return Vec::new();
         }
         let mut steps = Vec::new();
@@ -328,6 +346,19 @@ impl Errors {
         }
         steps.reverse();
         steps
+    }
+
+    /// Whether the last step names this builtin already. For a partial application, a failure of the builtin itself and one
+    /// of its result look the same to the caller.
+    pub(crate) fn is_about_builtin(&self, builtin: u32) -> bool {
+        match self.links.get(self.last as usize).map(|link| link.step) {
+            Some(Step::Argument(number)) => number == builtin,
+            Some(Step::Text(index)) => {
+                let Trace { msg, at, .. } = self.trace(index);
+                *at == Place::Caller && msg.as_bytes() == calling_builtin(BUILTINS[builtin as usize].name).as_bytes()
+            }
+            _ => false,
+        }
     }
 
     pub fn trace(&self, index: u32) -> &Trace {

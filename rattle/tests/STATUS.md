@@ -1,6 +1,6 @@
 # Status
 
-This is the state on 2026-12-23, after the merge of the teams A to G and the repairs that the random programs asked for.
+This is the state of branch `rattle-V2` on 2026-12-23: the merge of the teams A to G, and then the comparison with wide inputs.
 The oracle is Nix 2.36.0. "Rattle" is `tools/build.sh o3`, "release" is `cargo build --release`, and "debug" is `cargo build`,
 which verifies each unit of code. `README.md` explains the suites and the states of a case.
 
@@ -8,71 +8,91 @@ which verifies each unit of code. `README.md` explains the suites and the states
 
 | Suite | Cases | Rattle | Rattle, `--check all` | release | debug |
 |---|---|---|---|---|---|
-| semantics | 246 | 246 | 246 | 246 | 246 |
+| semantics | 246 | 245 | 246 | 245 | 245 |
 | language tests of Nix | 493 | 493 | 493 | 493 | 493 |
 | language tests of iets | 364 | 363 | 363 | 363 | 363 |
-| command line | 274 | 274 | 274 | 274 | 274 |
-| workloads | 11 | 11 | | | |
-| nixpkgs, sample | 725 | 725 | | | |
+| command line | 400 | 398 | 398 | 398 | 398 |
+| workloads | 11 | 11 | 11 | 11 | 11 |
+| nixpkgs, sample | 725 | 725 | 725 | 725 | 725 |
 | nixpkgs, all names at the top | 28,967 | 28,967 | | | |
-| nixpkgs, 12 package sets | 85,912 | 85,912 | | | |
-| private hosts | 37 | 37 | | | |
-| random programs, see below | 200,000 | 200,000 | | | |
-| builtins with traces, `src/cases/run.sh` | 1,365 | 1,365 | | | |
-| `front.sh suite` | 55 | | | 55 | |
-| `front.sh trees 20` | 2,290 | | | 2,290 | |
-| `limits.sh` | 7 | 6 | | 7 | |
+| nixpkgs, 12 package sets, not run again | 85,912 | 85,912 | | | |
+| private hosts, not run again | 37 | 37 | | | |
+| builtins with traces, `src/cases/run.sh` | 1,128 | 1,128 | | | |
+| `front.sh suite` | 55 | | | | 55 |
+| `front.sh trees 20` | 2,290 | | | | 2,290 |
+| `limits.sh` | 8 | 8 | | 8 | |
 
 - Unit tests: 155 passed with Rattle and 158 with rustc (debug), 0 failed. One test is ignored: it needs nixpkgs.
 - The package sets are python3Packages, perlPackages, kdePackages, linuxPackages, haskellPackages, rPackages, vimPlugins,
   emacsPackages, ocamlPackages, texlivePackages, rubyPackages and luaPackages. A name is equal if its `drvPath` or its error
   is equal.
-- The private hosts are compared by their `drvPath`. Their names and results are not in this repository. The last run had no
-  Git cache: 34 were equal, and 3 stopped at a download. Before, with the cache, all 37 were equal.
+- The private hosts are compared by their `drvPath`. Their names and results are not in this repository.
 - The language tests compare the value, the complete text of the error with positions and traces, and the warnings.
 
 ## Cases that fail
 
 | Case | State | Cause | Team |
 |---|---|---|---|
+| semantics `eq-function-formals2` | value | Nix visits attributes in the order in which it parsed their names. We have this order only with `--check all`. DESIGN.md section 12 accepts this | B |
 | iets `eval-fail-regex-backtracking` | exit | There is no result to compare: Nix does not end in 5 s. We give a value | E |
-| `limits.sh`, "names of a set that grows" | exit | Only with Rattle: `ulimit -v 8000000` is too small for its tables, and the program ends with "out of stack or table space". 8200000 is enough. The program needs 94 MB of real memory for this case | A |
+| cli `--max-call-depth 50`, `f 60` | place | Nix calls a function for `-`, `*`, `/` and `<`, and counts it. We do not. So Nix stops one call earlier, inside `n - 1` | D |
+| cli `NIX_CONF_DIR`, `f 200` | place | The same | D |
 
-## Random programs
+## Wide inputs
 
-`fuzz/run.sh hunt` compares the value, the class and the message of an error, and the lines of `trace` and warnings.
-The last run after all repairs, with seeds that were new:
+"Same error" is a name that fails in both programs with the same message. The rest is in the last column.
 
-| Seeds | Programs | Options | different | «repeated» | late check |
-|---|---|---|---|---|---|
-| 200, 201 | 200,000 | | 0 | 7 | 22 |
-| 202 | 100,000 | `GROUP=100` | 0 | 4 | 7 |
-| 203 | 60,000 | `MODE=all` | 0 | 2 | 0 |
-| 204 | 20,000 | `DEPTH=30` | 2 | 2 | 0 |
-| 205 | 10,000 | `PLACES=1` | 128 | 0 | 2 |
+| Input | Names | Same | Same error | Different |
+|---|---|---|---|---|
+| nixpkgs x86_64-linux: `drvPath`, `outPath`, `meta` | 28,967 | 28,962 | 5 | 0 |
+| aarch64-linux | 28,967 | 28,945 | 22 | 0 |
+| aarch64-darwin | 28,967 | 28,834 | 131 | 2: the name of the program in the message |
+| x86_64-darwin, 26.05 | 27,279 | 27,158 | 121 | 0 |
+| `allowAliases = false` | 25,967 | 25,967 | 0 | 0 |
+| default configuration, `cudaSupport`, `rocmSupport` with `checkMeta` | 86,901 | 86,901 | 0 | 0 |
+| pkgsStatic | 28,969 | 24,951 | 3,937 | 81: endless recursion, noticed at another call |
+| pkgsMusl, pkgsi686Linux | 57,934 | 56,480 | 1,454 | 0 |
+| 86 systems of pkgsCross, each name of 97 | 25,714 | 24,099 | 1,611 | 4: the same |
+| the other package variants of nixpkgs, each name of 61 | 3,325 | 3,227 | 98 | 0 |
+| 23 other nixpkgs trees | 656,937 | 656,828 | 109 | 0 |
+| NixOS tests of these trees, each name of 40 | 824 | 810 | 13 | 1: a build |
+| NixOS tests | 1,429 | 1,402 | 9 | 18: 8 need a build or a download, and 10 a store that can be written |
+| other jobs of `nixos/release*.nix`, `pkgs/top-level/release*.nix`, `ci` | 78,136 | 78,129 | 7 | 0 |
+| `python`, `cross` and one of 29 jobs of `release.nix` | 4,668 | 4,662 | 6 | 0 |
+| options of the NixOS manual | 34,927 | 34,927 | 0 | 0 |
+| values of all options, 8 configurations | 135,928 | 134,635 | 1,293, 19 of them compared | 0 |
+| home-manager: tests and documents | 1,972 | 1,968 | 0 | 4: 3 builds, and 1 "is not valid" |
+| poetry2nix tests | 179 | 5 | 171 | 3: builds and downloads |
+| outputs of 161 flakes in the store | 2,220 | 1,736 | 3 | 481: downloads |
+| each `.nix` file of nixpkgs alone, `--eval --xml` | 45,800 | 45,767 | 29 | 4: 1 build, 1 message of Git, 2 without an end |
+| the same, `--parse` | 45,800 | 45,800 | | 0 |
+| the order of all files and derivations, `-vv`, nixpkgs | 28,967 | 28,967 | | 0 |
+| `lib/tests/modules.sh`, with all traces | 415 | 415 | | 0 |
 
-- `fuzz/README.md` explains «repeated» and the late check. Both change only what a program prints, never a value.
-- The two with `DEPTH=30` need exactly the last level of the call depth.
-- `PLACES=1` compares positions and traces, too. 128 of about 2,940 errors have another one. The largest groups: an error in
-  an imported file has no line about the import, and a builtin from a `with` has no line "while calling".
+- The comparison went on for a day, and each repair changed the program. The last program ran again only for the first row
+  (`drvPath`), `-vv`, the flakes and `lib/tests/modules.sh`.
+- Random programs, builtin calls, derivations, flake references and command lines gave only the differences below.
 
 ## Differences that no case shows
 
-- A recursion that needs exactly the last level of `max-call-depth` can give a value here and an error in Nix. We do not
-  count the last level of a builtin that calls nothing, of `==`, and of the text of a set with `outPath`.
-- `derivation` is a function of Nix there and a builtin here, so it needs some levels less.
-- `fromTOML` makes the names of a table in the order of a C++ hash table. We use the order in the text. Only the order of
-  errors and of `trace` can show this.
-- A Git URL in the form `host:path` is "not supported yet".
-- An unknown hash algorithm in a flake reference has no line "Try '… --help' for more information".
-- `getFlake "git+file:///absent"` has one more line, "while fetching the input".
-- A Git URL with a relative path shows this path in an error. Nix shows the complete path.
+- A recursion that needs exactly the last level of `max-call-depth` can give a value here and an error in Nix. The causes are
+  the operators above, and the last level of `==`, `<`, `toString`, `toXML` and the output.
+- A command that succeeds can write its traces and warnings in another order than Nix, without `--check all`. A command that
+  fails is evaluated again in the order of Nix, so its first error is right.
+- `==` of two sets can be false where Nix fails: Nix can force a value that throws before it finds the difference.
+- The position of a set after `removeAttrs` or `intersectAttrs` that keep all names, and of some sets with computed names.
+- A trace inside a dynamic name is not always repeated as often as in Nix.
+- `-vv` has no lines "hashing" and "copying": in Nix they depend on a cache. `-vvv` writes no more than `-vv`.
+- With `NIX_REMOTE=dummy://`, Nix says "is not valid" for a path that it would add. This program reads the file.
+- Lines that `git` itself writes, and the warning "could not read HEAD ref" for a folder that is no repository.
 
 ## Not supported
 
 These give an error that starts with "not supported yet": downloads (also `fetchTarball` and `fetchurl` without a known hash,
-and flakes that are not local), `fetchMercurial`, `fetchClosure`, `outputOf`, submodules and LFS of Git, `restrict-eval`, and
-`nix-instantiate` without `--eval`, `--parse` or `--find-file`.
+and flakes that are not local), builds during the evaluation, the fetch of a Mercurial repository, `fetchClosure`, `outputOf`,
+submodules and LFS of Git, `restrict-eval`, and `nix-instantiate` without `--eval`, `--parse` or `--find-file`.
+A flake with inputs needs a complete `flake.lock`: this program never makes one. An entry of `NIX_PATH` that is a URL is
+ignored with the warning that Nix writes when a download fails.
 
 ## Speed
 
@@ -83,29 +103,29 @@ greatest ratio of these pairs differ by at most 0.05.
 
 | Workload | | Baseline | Rattle | ratio | release | ratio |
 |---|---|---|---|---|---|---|
-| nixos-server | instructions | 7,565 M | 5,320 M | 0.703 | 5,920 M | 0.783 |
+| nixos-server | instructions | 7,564 M | 5,341 M | 0.706 | 5,934 M | 0.784 |
 | | cycles | 3,422 M | 2,337 M | 0.683 | 2,501 M | 0.731 |
 | | time | 829 ms | 623 ms | 0.752 | 659 ms | 0.798 |
-| | peak RSS | 658 MB | 317 MB | 0.481 | 310 MB | 0.471 |
+| | peak RSS | 658 MB | 314 MB | 0.477 | 307 MB | 0.467 |
 | | page faults | 2,359 | 19,366 | 8.2 | 20,156 | 8.5 |
 | | time, all cores | 843 ms | 558 ms | 0.662 | 597 ms | 0.708 |
-| nixos-plasma | instructions | 10,918 M | 7,645 M | 0.700 | 8,535 M | 0.782 |
+| nixos-plasma | instructions | 10,918 M | 7,678 M | 0.703 | 8,560 M | 0.784 |
 | | cycles | 5,132 M | 3,431 M | 0.669 | 3,772 M | 0.743 |
 | | time | 1,214 ms | 886 ms | 0.729 | 958 ms | 0.799 |
-| | peak RSS | 788 MB | 430 MB | 0.546 | 422 MB | 0.536 |
+| | peak RSS | 788 MB | 423 MB | 0.537 | 415 MB | 0.531 |
 | | page faults | 2,890 | 25,577 | 8.9 | 26,890 | 9.3 |
 | | time, all cores | 1,234 ms | 808 ms | 0.655 | 883 ms | 0.716 |
 
+- Instructions and peak RSS are new (4 rounds). The other rows are from `rattle-port`, before the work on wide inputs.
 - Page faults and "time, all cores" are medians of 10 runs that were free to use each core, at a load of about 17.
-- The table is from commit c1303856, and was not measured again. With `--check off`, the main thread alone needed 4,272 M
-  (server) and 6,532 M (plasma) instructions then. Now it is 4,290 M and 6,552 M (+0.4 % and +0.3 %): the order of the
-  names, the cells of a `let`, and the call depth.
+- With `--check off`, the main thread alone needs 4,272 M (server) and 6,532 M (plasma) instructions.
 - The peak RSS of the baseline changes between runs: 593 to 658 MB for nixos-server.
 - There is no profile build yet. DECISIONS.md 10 wants all tests to pass first.
 
 ## Next steps
 
-1. A: give the tables of the Rattle build enough address space when `ulimit -v` is small.
-2. A: use fewer page faults: 8 to 9 times those of the baseline. Try larger steps with `MAP_POPULATE`, or huge pages.
-3. F: downloads. They are the largest part that is missing.
-4. Measure again on a quiet machine, and then make the profile build.
+1. A: use fewer page faults: 8 to 9 times those of the baseline. Try larger steps with `MAP_POPULATE`, or huge pages.
+2. D: decide if `-`, `*`, `/` and `<` must count for the call depth. It needs a check in each of these operations.
+3. B: decide if a command that succeeds must write its messages in the order of Nix.
+4. F: downloads, submodules, and a lock file in memory. They are the largest part that is missing.
+5. Measure again on a quiet machine, and then make the profile build.

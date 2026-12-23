@@ -1,10 +1,13 @@
 //! Experimental features, and the warnings of the store side.
 
+use crate::builtins::messages::{self, Level};
 use crate::error::{Class, Failed};
 use crate::vm::Vm;
 
 pub(crate) fn warn(text: &str) {
-    eprintln!("warning: {text}");
+    if messages::shows(Level::Warning) {
+        messages::write(format!("warning: {text}\n").as_bytes());
+    }
 }
 
 impl Vm {
@@ -27,6 +30,15 @@ impl Vm {
 
     /// A warning without a position.
     pub fn warn(&mut self, text: &str) {
-        warn(text);
+        if self.can_speak() {
+            warn(text);
+        }
+    }
+
+    /// A message for `-v` and `-vv`.
+    pub(crate) fn tell(&mut self, level: Level, text: impl FnOnce(&mut Vm) -> Vec<u8>) {
+        if messages::shows(level) && self.can_speak() {
+            messages::log(&text(self));
+        }
     }
 }

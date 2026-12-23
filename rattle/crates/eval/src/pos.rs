@@ -1,9 +1,11 @@
 //! Positions in source files.
 
+use std::ops::Range;
+
 use crate::error::Msg;
 use crate::lex::line_end;
 use crate::skip::skip_group;
-use crate::source::{BodySource, DYNAMIC_NAME, Within};
+use crate::source::{BodySource, DYNAMIC_NAME, SELECTING, Within};
 use crate::vm::Vm;
 use crate::word::{BodyId, FileId, NONE};
 
@@ -11,6 +13,14 @@ use crate::word::{BodyId, FileId, NONE};
 pub struct Pos {
     pub file: FileId,
     pub byte: u32,
+}
+
+/// A trace of an expression that has an operation inside.
+pub struct Around {
+    pub text: Msg,
+    pub at: Option<Pos>,
+    /// The addresses of the operations of the expression.
+    pub code: Range<u32>,
 }
 
 /// The first byte of each line. A line ends with LF, CR LF or CR.
@@ -63,19 +73,33 @@ impl Vm {
         self.code_pos(pc.checked_sub(4)?)
     }
 
-    /// The position of the expression that gave the name to the selection at an address, such as `x` in `a.${x}`. An error
-    /// about this name has this position.
-    pub fn dynamic_name_pos(&mut self, pc: u32) -> Option<Pos> {
+    /// The position of what an operation uses: the expression that gave the name to the selection at an address, such as `x` in
+    /// `a.${x}`, or the `with` of the descriptor at an address. An error about it has this position.
+    pub fn used_pos(&mut self, pc: u32) -> Option<Pos> {
         let (file, source, offset) = self.source_at(pc)?;
-        let at = source.names.binary_search_by_key(&offset, |name| name.0).ok()?;
-        Some(source.names[at].1).filter(|&byte| byte != NONE).map(|byte| Pos { file, byte })
+        let at = source.used.binary_search_by_key(&offset, |used| used.0).ok()?;
+        Some(source.used[at].1).filter(|&byte| byte != NONE).map(|byte| Pos { file, byte })
+    }
+
+    /// The address where the code of the function starts for the call at the address `call`.
+    pub(crate) fn start_of_function(&mut self, call: u32) -> Option<u32> {
+        let (_, source, offset) = self.source_at(call)?;
+        let &(first, _) = source.functions.iter().find(|function| function.1 == offset)?;
+        Some(call - 4 * (offset - first))
+    }
+
+    /// The address of the code of the expression that a selection starts with. This code ends before the address `end`.
+    pub(crate) fn start_of_selection(&mut self, end: u32) -> Option<u32> {
+        let (_, source, offset) = self.source_at(end)?;
+        let start = source.within.iter().find(|within| within.end == offset && within.text == SELECTING)?;
+        Some(end - 4 * (offset - start.first))
     }
 
     /// The traces that Nix adds to an error of the operation at an address, the inner ones first. They tell about the
     /// expressions of its body that have it inside, such as "in the left operand of '=='".
     ///
     /// `known` has the values of dynamic names, by the address of the operation that takes the name.
-    pub fn code_traces(&mut self, pc: u32, known: &[(u32, Msg)]) -> Vec<(Msg, Option<Pos>)> {
+    pub fn code_traces(&mut self, pc: u32, known: &[(u32, Msg)]) -> Vec<Around> {
         let Some((file, source, offset)) = self.source_at(pc) else { return Vec::new() };
         let around = source.within.iter().filter(|within| (within.first..within.end).contains(&offset));
         let around: Vec<Within> = around.cloned().collect();
@@ -83,8 +107,9 @@ impl Vm {
         around
             .into_iter()
             .map(|within| {
-                let pos = if within.byte == NONE { None } else { Some(Pos { file, byte: within.byte }) };
-                (self.trace_text(file, &within, start, known), pos)
+                let at = if within.byte == NONE { None } else { Some(Pos { file, byte: within.byte }) };
+                let code = start + 4 * within.first..start + 4 * within.end;
+                Around { text: self.trace_text(file, &within, start, known), at, code }
             })
             .collect()
     }

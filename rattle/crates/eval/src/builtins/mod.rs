@@ -15,7 +15,9 @@ mod peeksort;
 mod sets;
 mod stores;
 mod strings;
+mod width;
 
+use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
 use crate::internal;
 use crate::ops::Coerce;
@@ -233,7 +235,7 @@ impl Vm {
         how: Coerce,
         why: &'static str,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         self.coerce_for(cell, how, why, out, c)
     }

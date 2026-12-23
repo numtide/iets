@@ -3,12 +3,11 @@
 use std::rc::Rc;
 
 use super::Answer;
-use super::reference::{Attr, Attrs, fixed_git_url, path_of_url, text_attr};
+use super::reference::{Attr, Attrs, path_of_url, text_attr};
 use super::trees::shown;
-use crate::error::{Class, Failed};
-use crate::files::joined;
+use crate::error::{Class, Failed, Msg};
+use crate::files::{absolute, joined};
 use crate::git::{Repository, nix_copy, own_cache};
-use crate::hash::Algo;
 use crate::sym;
 use crate::sys;
 use crate::vm::Vm;
@@ -48,14 +47,31 @@ fn places(input: &Attrs) -> Vec<Repository> {
 
 /// The folder on this computer that has the repository `.git`.
 fn local_folder(input: &Attrs) -> Option<Vec<u8>> {
-    let folder = path_of_url(text_attr(input, "url")?)?.into_bytes();
+    let folder = absolute(path_of_url(text_attr(input, "url")?)?.as_bytes());
     sys::lstat(&joined(&folder, b".git")).is_ok().then_some(folder)
 }
 
 /// A store path and a locked input.
 pub(super) type Tree = Result<(Vec<u8>, Attrs), Failed>;
 
+/// Whether a folder has a repository or is one.
+fn is_repository(folder: &[u8]) -> bool {
+    [&b".git"[..], b"HEAD"].iter().any(|name| sys::lstat(&joined(folder, name)).is_ok())
+}
+
 impl Vm {
+    /// A local repository must be there.
+    pub(crate) fn need_folder(&mut self, input: &Attrs) -> Result<(), Failed> {
+        match text_attr(input, "url").and_then(path_of_url) {
+            Some(path) if sys::lstat(path.as_bytes()).is_err() => {
+                let path = if path.starts_with('/') { path.into_bytes() } else { absolute(path.as_bytes()) };
+                let msg = Msg::new("Git repository \"").bytes(&path).text("\" does not exist.");
+                Err(self.failed(Class::Eval, msg))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The store path of a Git repository and its locked input.
     pub(super) fn git_tree(&mut self, input: &Attrs) -> Tree {
         let is_unknown = |entry: &(&String, &Attr)| !KNOWN.contains(&&**entry.0);
@@ -65,10 +81,23 @@ impl Vm {
         if let Some(name) = unknown {
             return Err(self.unsupported(&format!("'{name}' for a Git repository")));
         }
-        if let Some(path) = text_attr(input, "url").and_then(path_of_url)
-            && sys::lstat(path.as_bytes()).is_err()
-        {
-            return Err(self.failed(Class::Eval, format!("Git repository \"{path}\" does not exist.")));
+        let url = text_attr(input, "url").unwrap_or_default();
+        let path = path_of_url(url);
+        let has_work_tree = |path: &str| sys::lstat(&joined(&absolute(path.as_bytes()), b".git")).is_ok();
+        let is_absent = |path: &str| sys::lstat(path.as_bytes()).is_err();
+        if path.as_ref().is_some_and(|path| !path.starts_with('/') && (has_work_tree(path) || is_absent(path))) {
+            self.warn(&format!(
+                "Fetching Git repository '{url}', which uses a path relative to the current directory. This is not \
+                 supported and will stop working in a future release. See https://github.com/NixOS/nix/issues/12281 for \
+                 details."
+            ));
+        }
+        self.need_folder(input)?;
+        if has_flag(input, "exportIgnore") && has_flag(input, "submodules") {
+            return Err(self.failed(Class::Eval, "exportIgnore and submodules are not supported together yet"));
+        }
+        if path.is_some_and(|path| !is_repository(&absolute(path.as_bytes()))) {
+            return Err(self.failed(Class::Eval, format!("Failed to fetch git repository '{url}'")));
         }
         let (Some(folder), None) = (local_folder(input), text_attr(input, "rev")) else {
             return self.commit_tree(input);
@@ -82,6 +111,37 @@ impl Vm {
         let mut input = input.clone();
         input.insert("rev".into(), Attr::Text(revision));
         self.commit_tree(&input)
+    }
+
+    /// The error for a file that the store object of a Git input does not have. `locked` is the input with its commit.
+    pub(super) fn need_tracked(
+        &mut self,
+        input: &Attrs,
+        locked: &Attrs,
+        object: &[u8],
+        name: &str,
+    ) -> Result<(), Failed> {
+        if text_attr(input, "type") != Some("git") || self.file_kind(&joined(object, name.as_bytes()), false)?.is_some()
+        {
+            return Ok(());
+        }
+        let is_work_tree = ["ref", "rev"].iter().all(|&name| text_attr(input, name).is_none());
+        let Some(folder) = local_folder(input).filter(|_| is_work_tree) else {
+            let mut locked = locked.clone();
+            locked.entry("ref".into()).or_insert(Attr::Text("HEAD".into()));
+            let msg = format!("path '«{}»/{name}' does not exist", shown(&locked));
+            return Err(self.failed(Class::Eval, msg));
+        };
+        let shown = String::from_utf8_lossy(&folder).into_owned();
+        let msg = if sys::lstat(&joined(&folder, name.as_bytes())).is_ok() {
+            format!(
+                "Path '{name}' in the repository \"{shown}\" is not tracked by Git.\n\nTo make it visible to Nix, run:\n\n\
+                 git -C \"{shown}\" add -N \"{name}\""
+            )
+        } else {
+            format!("Path '{name}' does not exist in Git repository \"{shown}\".")
+        };
+        Err(self.failed(Class::Eval, msg))
     }
 
     /// The files of a folder that its repository knows. `getAccessorFromWorkdir`
@@ -208,14 +268,9 @@ impl Vm {
             Attrs::from([("url".into(), Attr::Text(String::from_utf8_lossy(self.text_of(url)).into_owned()))])
         };
         input.insert("type".into(), Attr::Text("git".into()));
-        self.check_input(&input)?;
-        let Some(url) = text_attr(&input, "url") else {
-            return Err(self.failed(Class::Eval, "input attribute 'url' is missing"));
-        };
-        let url = fixed_git_url(url).map_err(|why| self.fail_reference(why))?;
-        input.insert("url".into(), Attr::Text(url));
+        self.check_input(&mut input)?;
         if let Some(revision) = text_attr(&input, "rev") {
-            let revision = self.parse_hash(revision.to_string().as_bytes(), Some(Algo::Sha1))?.base16();
+            let revision = self.parse_revision(revision.to_string().as_bytes())?.base16();
             input.insert("rev".into(), Attr::Text(revision));
         }
         if !has_flag(&input, "submodules") {

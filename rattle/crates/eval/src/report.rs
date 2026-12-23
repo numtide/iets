@@ -3,10 +3,10 @@
 use std::collections::HashSet;
 
 use crate::builtins::BUILTINS;
-use crate::builtins::messages::log;
+use crate::builtins::messages::{filtered, log_warning};
 use crate::details::operation_before;
 use crate::error::{CALL_SITE, Msg, Place, Step, Trace, argument_text, calling_builtin};
-use crate::pos::Pos;
+use crate::pos::{Around, Pos};
 use crate::vm::Vm;
 use crate::word::BodyId;
 
@@ -45,7 +45,7 @@ impl Vm {
     /// The error, then its trace from the inside out.
     fn error_lines(&mut self, full: bool) -> Vec<Line> {
         let mut lines =
-            Lines { full, lines: vec![], waiting: vec![], after_operand: vec![], definitions: vec![], names: vec![] };
+            Lines { full, lines: vec![], waiting: vec![], named: vec![], definitions: vec![], names: vec![] };
         let error = self.error.current.clone();
         lines.add(self, error.msg.as_bytes(), error.at);
         for step in self.error.steps() {
@@ -65,7 +65,7 @@ impl Vm {
         self.write_place(at, "", &mut text);
         let mut out = Vec::new();
         indent("warning: ", &text, &mut out);
-        log(out.trim_ascii_end());
+        log_warning(out.trim_ascii_end());
     }
 
     /// A warning with one line about what the evaluator did.
@@ -74,7 +74,7 @@ impl Vm {
         self.write_place(at, "", &mut text);
         let mut out = Vec::new();
         indent("warning: ", &text, &mut out);
-        log(out.trim_ascii_end());
+        log_warning(out.trim_ascii_end());
     }
 
     /// The first one is the farthest from the error.
@@ -159,7 +159,14 @@ struct Definition {
     is_silent: bool,
 }
 
-/// The definition that `Step::Defined` tells about, if it is in the selection with this path.
+impl Around {
+    /// The whole path, if it is a selection.
+    fn path(&self) -> Option<&[u8]> {
+        self.text.as_bytes().strip_prefix(SELECTION)?.strip_suffix(b"'")
+    }
+}
+
+/// The definition that `Step::Defined` tells about, for the selection with this path.
 fn find_definition(vm: &mut Vm, index: u32, path: &[u8]) -> Option<Definition> {
     let Trace { msg, at, .. } = vm.error.trace(index).clone();
     // In `(a.b).c` there are two selections, but the walk through the sets has seen one.
@@ -176,30 +183,37 @@ fn find_definition(vm: &mut Vm, index: u32, path: &[u8]) -> Option<Definition> {
 struct Lines {
     full: bool,
     lines: Vec<Line>,
-    /// The lines whose place is the next operation.
-    waiting: Vec<usize>,
-    /// The lines whose place is the operation before that one.
-    after_operand: Vec<usize>,
+    /// The lines whose place is the next operation, and whether a line vanishes if this has no position.
+    waiting: Vec<(usize, bool)>,
+    /// The lines whose place is the dynamic name that the operation takes.
+    named: Vec<usize>,
     /// From `Step::Defined`, for the next operation: of the inner selections first.
-    definitions: Vec<u32>,
+    definitions: Vec<(u32, u32)>,
     /// From `Step::Name`, for the next operation.
     names: Vec<(u32, Msg)>,
 }
 
+fn position_of(vm: &mut Vm, at: Place) -> Option<Pos> {
+    match at {
+        Place::Unknown | Place::Caller | Place::PlacedCaller | Place::Operand => None,
+        Place::Source(position) => Some(position),
+        Place::Code(pc) => vm.code_pos(pc),
+        Place::Used(pc) => vm.used_pos(pc),
+        Place::Function(body) => vm.function_pos(body),
+        Place::Argument(body, i) => vm.argument_pos(body, i),
+        Place::Set(origin, shape) => vm.set_place(origin, shape),
+        Place::Attribute(origin, name) => vm.attr_place(origin, name),
+        Place::Binding(body, name) => vm.binding_pos(body, name),
+    }
+}
+
 impl Lines {
     fn add(&mut self, vm: &mut Vm, text: &[u8], at: Place) {
-        let position = match at {
-            Place::Unknown | Place::Caller | Place::Operand => None,
-            Place::Source(position) => Some(position),
-            Place::Code(pc) => vm.code_pos(pc),
-            Place::Function(body) => vm.function_pos(body),
-            Place::Argument(body, i) => vm.argument_pos(body, i),
-            Place::Attribute(origin, name) => vm.attr_place(origin, name),
-            Place::Binding(body, name) => vm.binding_pos(body, name),
-        };
+        let position = position_of(vm, at);
         match at {
-            Place::Caller => self.waiting.push(self.lines.len()),
-            Place::Operand => self.after_operand.push(self.lines.len()),
+            Place::Caller => self.waiting.push((self.lines.len(), false)),
+            Place::PlacedCaller => self.waiting.push((self.lines.len(), true)),
+            Place::Operand => self.named.push(self.lines.len()),
             _ => {}
         }
         self.lines.push(Line { text: text.to_vec(), at: position, always: false });
@@ -216,7 +230,7 @@ impl Lines {
                 self.place_waiting(None);
                 self.add(vm, calling_builtin(BUILTINS[builtin as usize].name).as_bytes(), Place::Caller);
             }
-            Step::Defined(index) => self.definitions.push(index),
+            Step::Defined(index, pc) => self.definitions.push((index, pc)),
             Step::Name(index) => {
                 if let Trace { msg, at: Place::Code(pc), .. } = vm.error.trace(index).clone() {
                     self.names.push((pc, msg));
@@ -235,28 +249,25 @@ impl Lines {
                 let name = BUILTINS[builtin as usize].name;
                 self.add(vm, calling_builtin(name).as_bytes(), Place::Caller);
             }
-            Step::Attribute(at) => self.place_waiting(Some(at)),
-            Step::Function(body, i) => {
-                let at = vm.argument_pos(body, i);
-                self.place_waiting(at);
-            }
+            Step::Attribute(at) => self.place_waiting(at),
+            Step::Applied(at) => self.place_waiting(position_of(vm, at)),
             Step::Operand => {}
             Step::Native => self.place_waiting(None),
         }
     }
 
-    /// The attribute that a selection had, if its place is known. `path` is the whole path of the selection.
-    fn definition(&mut self, vm: &mut Vm, path: &[u8]) -> Option<Definition> {
-        let mut found = self.definitions.iter().map(|&index| find_definition(vm, index, path));
-        let (i, definition) = found.by_ref().enumerate().find_map(|(i, found)| Some((i, found?)))?;
-        self.definitions.remove(i);
-        Some(definition)
+    /// The attribute that a selection had, if its place is known.
+    fn definition(&mut self, vm: &mut Vm, selection: &Around) -> Option<Definition> {
+        let path = selection.path()?;
+        let i = self.definitions.iter().position(|(_, pc)| selection.code.contains(pc))?;
+        let (index, _) = self.definitions.remove(i);
+        find_definition(vm, index, path)
     }
 
     fn place_waiting(&mut self, at: Option<Pos>) {
-        for line in self.waiting.drain(..) {
+        for (line, needs_place) in self.waiting.drain(..) {
             self.lines[line].at = at;
-            if at.is_none() && self.lines[line].text == CALL_SITE.as_bytes() {
+            if at.is_none() && needs_place {
                 self.lines[line].text.clear();
             }
         }
@@ -265,38 +276,34 @@ impl Lines {
     fn operation(&mut self, vm: &mut Vm, pc: u32, not_started: usize) {
         let mut around = vm.code_traces(pc, &std::mem::take(&mut self.names));
         around.drain(..not_started);
-        let selected =
-            around.iter().filter_map(|(text, _)| text.as_bytes().strip_prefix(SELECTION)?.strip_suffix(b"'"));
-        let definitions: Vec<_> = selected.map(|path| self.definition(vm, path)).collect();
+        let definitions: Vec<_> = around.iter().map(|around| self.definition(vm, around)).collect();
         self.definitions.clear();
 
         // Nix forces the last value of a selection with the position of its definition.
         let of_value = definitions
-            .first()
-            .and_then(Option::as_ref)
+            .iter()
+            .flatten()
+            .next()
             .filter(|definition| definition.is_whole)
             .map(|definition| definition.at);
         let at = of_value.or_else(|| vm.code_pos(pc));
         self.place_waiting(at);
-        self.place_operand(vm, pc);
+        self.place_named(vm, pc);
         self.add_around(vm, &around, definitions);
         self.add_function(vm, pc);
     }
 
-    fn place_operand(&mut self, vm: &mut Vm, pc: u32) {
-        if !self.after_operand.is_empty() {
-            let at = operation_before(&vm.code, pc).and_then(|pc| vm.code_pos(pc));
-            self.after_operand.drain(..).for_each(|line| self.lines[line].at = at);
+    fn place_named(&mut self, vm: &mut Vm, pc: u32) {
+        if !self.named.is_empty() {
+            let at = vm.used_pos(pc);
+            self.named.drain(..).for_each(|line| self.lines[line].at = at);
         }
     }
 
     /// Adds the lines about the expressions that have the operation inside.
-    fn add_around(&mut self, vm: &mut Vm, around: &[(Msg, Option<Pos>)], definitions: Vec<Option<Definition>>) {
-        let mut definitions = definitions.into_iter();
-        for (text, at) in around {
-            if text.as_bytes().starts_with(SELECTION)
-                && let Some(Definition { path, at, is_silent: false, .. }) = definitions.next().flatten()
-            {
+    fn add_around(&mut self, vm: &mut Vm, around: &[Around], definitions: Vec<Option<Definition>>) {
+        for (Around { text, at, .. }, definition) in around.iter().zip(definitions) {
+            if let Some(Definition { path, at, is_silent: false, .. }) = definition {
                 let text = [b"from the definition of '", &path[..], b"'"].concat();
                 self.add(vm, &text, Place::Source(at));
             }
@@ -310,7 +317,7 @@ impl Lines {
         if self.full && vm.code.body(body).arity != 0 {
             let text = [b"while calling ", &vm.function_text(body)[..]].concat();
             self.add(vm, &text, Place::Function(body));
-            self.add(vm, CALL_SITE.as_bytes(), Place::Caller);
+            self.add(vm, CALL_SITE.as_bytes(), Place::PlacedCaller);
         }
     }
 }
@@ -348,8 +355,12 @@ fn source_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// The names have a color, as in Nix. So spaces at the end of a name are not at the end of a line, until `log` removes the
+/// color.
 fn write_similar(names: &[Vec<u8>], out: &mut Vec<u8>) {
-    let Some((last, others)) = names.split_last() else { return };
+    let shown: Vec<Vec<u8>> =
+        names.iter().map(|name| [b"\x1b[35;1m", &filtered(name)[..], b"\x1b[0m"].concat()).collect();
+    let Some((last, others)) = shown.split_last() else { return };
     out.extend_from_slice(b"Did you mean ");
     if !others.is_empty() {
         out.extend_from_slice(b"one of ");
@@ -381,7 +392,7 @@ mod tests {
         vm.forced(value).and_then(|value| vm.deep(value)).expect_err("an error");
         let mut out = Vec::new();
         vm.report(&mut out, full);
-        String::from_utf8(out).expect("a text")
+        String::from_utf8(filtered(&out)).expect("a text")
     }
 
     /// The lines without those that `gen.rs` gives: the positions, and what the code around an operation is. Lines that differ

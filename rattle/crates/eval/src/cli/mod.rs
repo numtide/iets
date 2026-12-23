@@ -10,7 +10,8 @@ use std::io::Write;
 
 use args::{Command, Stop};
 use evaluation::Evaluation;
-use nixeval::builtins::messages::log;
+use nixeval::builtins::messages::{self, log};
+use nixeval::check::CheckMode;
 use nixeval::error::Class;
 use nixeval::vm::Options;
 use settings::{Settings, directory};
@@ -49,15 +50,25 @@ fn execute(command: &Command, program: &str) -> Result<(), Vec<u8>> {
         let start = Evaluation::new(command, options.clone(), stdin.clone(), written);
         let mut evaluation = start.map_err(|error| cannot("start the evaluator", error))?;
         let result = evaluation.run();
-        if evaluation.vm.has_wrong_code() {
-            options.late = false;
+        let class = evaluation.vm.error.current.class;
+        // Only the order of Nix gives the same first error. Without it, a failure is no sure result.
+        let needs_order = result.is_err()
+            && class != Class::Unsupported
+            && options.check == CheckMode::Helpers
+            && command.check.is_none();
+        if evaluation.vm.has_wrong_code() || needs_order {
+            options.late &= !evaluation.vm.has_wrong_code();
+            if needs_order {
+                options.check = CheckMode::All;
+            }
             written = evaluation.written;
+            messages::start_again();
             continue;
         }
         if command.stats {
             eprint!("{}", stats::text(&mut evaluation.vm));
         }
-        let is_usage = evaluation.vm.error.current.class == Class::Usage;
+        let is_usage = class == Class::Usage;
         // Nobody needs the memory again, so do not spend time on each table.
         std::mem::forget(evaluation);
         return result.map_err(|mut report| {

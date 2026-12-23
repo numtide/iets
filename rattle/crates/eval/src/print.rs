@@ -2,11 +2,10 @@
 
 use std::collections::HashSet;
 
-use crate::error::{Class, Failed, Msg, Place};
+use crate::error::{Class, Failed, Place};
 use crate::heap::Pending;
 use crate::internal::inner_path;
 use crate::lex::{class, is_class};
-use crate::pos::Pos;
 use crate::run::MAX_NATIVE_DEPTH;
 use crate::sym;
 use crate::vm::Vm;
@@ -172,83 +171,6 @@ impl Vm {
         (f, held)
     }
 
-    /// The body of a function, and the number of its arguments that are known.
-    pub(crate) fn function_at(&self, f: Word) -> Option<(BodyId, u32)> {
-        let (inner, held) = self.innermost(f);
-        self.heap.lambda(inner).map(|(body, _)| (body, held))
-    }
-
-    /// `Value::determinePos` of Nix for a function.
-    pub(crate) fn place_of_function(&self, f: Word) -> Place {
-        self.function_at(f).map_or(Place::Unknown, |(body, i)| Place::Argument(body, i))
-    }
-
-    /// Adds a value as `--json` prints it, and its context to `c`. Without `strict`, a value that is not evaluated is an error.
-    /// A path goes to the store.
-    pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
-        if !strict {
-            self.need_evaluated(v, None)?;
-        }
-        self.json(v, true, out, c)
-    }
-
-    /// Fails for the first thunk that the JSON of the value needs. `home` is the attribute that the value is in:
-    /// the origin of its set, and its name.
-    fn need_evaluated(&mut self, cell: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
-        let cell = self.shared_cell(cell);
-        let Some(v) = self.known_value(cell) else {
-            let what = if self.heap.pending(cell) == Pending::Failed { "an error" } else { "a thunk" };
-            let failed = self.failed(Class::Type, format!("cannot convert {what} to JSON"));
-            self.error.current.at = self.place_of(home).map_or(Place::Unknown, Place::Source);
-            return Err(failed);
-        };
-        self.nested(|vm| {
-            if vm.is_set(v) {
-                return vm.need_evaluated_set(v, home);
-            }
-            for i in 0..if vm.heap.is_list(v) { vm.length(v) } else { 0 } {
-                if let Err(Failed) = vm.need_evaluated(vm.heap.item(v, i), home) {
-                    let at = vm.place_of(home);
-                    vm.trace(format!("while evaluating list element at index {i}"), at);
-                    return Err(Failed);
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn place_of(&mut self, home: Option<(OriginId, Sym)>) -> Option<Pos> {
-        home.and_then(|(origin, name)| self.attr_place(origin, name))
-    }
-
-    fn need_evaluated_set(&mut self, set: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
-        if self.get(set, sym::TO_STRING).is_some() {
-            return Ok(());
-        }
-        if let Some(path) = self.get(set, sym::OUT_PATH) {
-            // `json` finds the same failure again, and explains it.
-            let Ok(path) = self.forced(path) else { return Ok(()) };
-            if let Err(Failed) = self.need_evaluated(path, home) {
-                let at = self.attr_place(self.origin_of(set), sym::OUT_PATH);
-                self.trace("while using the `outPath` attribute", at);
-                return Err(Failed);
-            }
-            return Ok(());
-        }
-        let shape = self.shape_of(set);
-        for k in 0..self.set_size(set) {
-            let (name, cell) = self.nth_by_name(set, shape, k);
-            let home = Some((self.origin_of(set), name));
-            if let Err(Failed) = self.need_evaluated(cell, home) {
-                let at = self.place_of(home);
-                let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(name)).text("'");
-                self.trace(msg, at);
-                return Err(Failed);
-            }
-        }
-        Ok(())
-    }
-
     /// A value for `trace`, without limits.
     pub fn show_all(&mut self, cell: Word) -> Vec<u8> {
         self.show_with(cell, usize::MAX, usize::MAX, if is_thunk(cell) { 0 } else { cell })
@@ -262,6 +184,16 @@ impl Vm {
     /// The same for a value that nobody copied from its cell. A list in itself shows this.
     pub fn show_cell(&mut self, cell: Word) -> Vec<u8> {
         self.show_with(cell, 10, 1024, if is_thunk(cell) { 0 } else { cell })
+    }
+
+    /// `Value::determinePos` of Nix for a value.
+    pub fn place_of_value(&mut self, v: Word) -> Place {
+        let (inner, held) = self.innermost(v);
+        match self.heap.lambda(inner) {
+            Some((body, _)) => Place::Argument(body, held),
+            None if self.is_set(inner) => Place::Set(self.origin_of(inner), self.shape_of(inner)),
+            None => Place::Unknown,
+        }
     }
 
     fn show_with(&mut self, v: Word, items: usize, bytes: usize, own: Word) -> Vec<u8> {

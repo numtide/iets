@@ -567,10 +567,31 @@ impl Vm {
         if let Some(missing) = elems.iter().find(|elem| !self.is_valid(elem.item)) {
             return Ok(Err(self.syms.text(missing.item).to_vec()));
         }
-        for output in elems.iter().filter(|elem| elem.tag & 3 == tag::OUTPUT) {
-            self.need_output(output.item, output.tag >> 2)?;
+        let outputs = elems.iter().filter(|elem| elem.tag & 3 == tag::OUTPUT);
+        let outputs: Vec<(Sym, Sym)> = outputs.map(|elem| (elem.item, elem.tag >> 2)).collect();
+        self.check_outputs(&outputs)?;
+        for (drv, output) in outputs {
+            self.need_output(drv, output)?;
         }
         Ok(Ok(()))
+    }
+
+    /// Only the first output has a message.
+    fn check_outputs(&mut self, outputs: &[(Sym, Sym)]) -> Result<(), Failed> {
+        if !self.options.refuse_outputs && !self.options.trace_outputs {
+            return Ok(());
+        }
+        let names = outputs.iter().map(|&(drv, output)| (self.syms.text(drv), self.syms.text(output)));
+        let Some((drv, output)) = names.min() else { return Ok(()) };
+        let shown = String::from_utf8_lossy(&[drv, b"^", output].concat()).into_owned();
+        if self.options.refuse_outputs {
+            let msg = format!(
+                "cannot build '{shown}' during evaluation because the option 'allow-import-from-derivation' is disabled"
+            );
+            return Err(self.failed(Class::Eval, msg));
+        }
+        self.warn(&format!("built '{shown}' during evaluation due to an import from derivation"));
+        Ok(())
     }
 
     /// Nix builds the output here. This evaluator can only use what is there already.

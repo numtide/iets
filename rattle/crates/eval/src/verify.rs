@@ -306,7 +306,7 @@ impl Verifier<'_, '_> {
     /// All names that the late value can use must have a filled slot.
     fn scope(&mut self, mut number: u32) -> Check {
         while number != 0 && self.unit.seen_scopes.insert(number) {
-            let Scope { parent, level, first, end } = self.code.scopes.get(number);
+            let Scope { parent, level, first, end, .. } = self.code.scopes.get(number);
             ensure(level <= self.level(), "a scope of a deeper level")?;
             let depth = |level: u32| self.level() - level;
             if first == NONE {

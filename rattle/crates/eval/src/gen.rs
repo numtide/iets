@@ -15,7 +15,9 @@ use crate::origin::Origins;
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
 use crate::shape::Shapes;
-use crate::source::{DynamicName, Trail, UnitSource, interpolation_of, position_of, selection_text, start_of};
+use crate::source::{
+    DynamicName, SELECTING, Trail, UnitSource, WHOLE_SET, interpolation_of, position_of, selection_text, start_of,
+};
 use crate::sym::{self, Syms};
 use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
@@ -57,7 +59,8 @@ pub struct GenState {
     scope: u32,
     /// Their old entries, in the order of the changes.
     outer: Vec<(Sym, u64)>,
-    withs: Vec<Local>,
+    /// The inner one last, with the byte of the `with`.
+    withs: Vec<(Local, u32)>,
     sources: Vec<SourceAt>,
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
@@ -257,7 +260,7 @@ impl Vm {
             names.iter().map(|&(name, word)| (name, entry::CONSTANT | word as u64)).collect();
         let first = self.code.scope_names.extend(&entries);
         let end = self.code.scope_names.len();
-        self.code.scopes.push(Scope { parent: 0, level: 0, first, end })
+        self.code.scopes.push(Scope { parent: 0, level: 0, first, end, at: 0 })
     }
 
     fn with_gen<T>(
@@ -342,9 +345,9 @@ impl GenState {
             chain.push(code.scopes.get(next));
             next = code.scopes.get(next).parent;
         }
-        for Scope { level, first, end, .. } in chain.into_iter().rev() {
+        for Scope { level, first, end, at, .. } in chain.into_iter().rev() {
             if first == NONE {
-                self.withs.push(Local { level, slot: end });
+                self.withs.push((Local { level, slot: end }, at));
                 continue;
             }
             for i in first..end {
@@ -533,7 +536,7 @@ impl Gen<'_> {
             self.code.scope_names.push((name, entry));
         }
         let end = self.code.scope_names.len();
-        self.scope = self.code.scopes.push(Scope { parent: self.scope, level: self.level, first, end });
+        self.scope = self.code.scopes.push(Scope { parent: self.scope, level: self.level, first, end, at: 0 });
     }
 
     fn close_scope(&mut self, mark: Mark) {
@@ -618,7 +621,7 @@ impl Gen<'_> {
         }
         let known = match node.kind {
             NodeKind::Set => None,
-            NodeKind::Text | NodeKind::LongText if node.b == JOINED => None,
+            _ if node.is_joined_text() => None,
             NodeKind::Var => self.ready_name(node.a),
             _ => self.constant(node).map(|word| self.const_desc(word)),
         };
@@ -821,16 +824,19 @@ impl Gen<'_> {
         let set = self.tree.sets[node.a as usize];
         if !set.recursive && !self.needs_slots(node.a) {
             let literal = self.literal(node.a)?;
+            self.note_set(literal, node);
             self.emit(op::SET, literal);
             self.dynamic_names(node.a)?;
         } else {
             self.framed(tail, node.at, |this| {
                 let mark = this.open_mark();
                 if set.recursive {
-                    this.recursive_set(node.a)?;
+                    let literal = this.recursive_set(node.a)?;
+                    this.note_set(literal, node);
                 } else {
                     this.fill_sources(node.a)?;
                     let literal = this.literal(node.a)?;
+                    this.note_set(literal, node);
                     this.emit(op::SET, literal);
                 }
                 this.dynamic_names(node.a)?;
@@ -896,17 +902,20 @@ impl Gen<'_> {
     /// A thunk for one name of an `inherit (e)`.
     fn inherited(&mut self, source: u32, name: Sym, at: u32) -> u32 {
         let start = self.words.len();
-        self.at = at;
+        self.at = self.tree.sources[source as usize].at;
         match self.state.sources[source as usize] {
             SourceAt::Constant(word) => {
                 self.emit(op::K, 0);
                 self.operand(word);
             }
-            SourceAt::Slot(at) => self.select_local(at),
+            SourceAt::Slot(local) => self.select_local(local),
         }
+        self.within(start, SELECTING, self.at);
+        let selection = self.words.len();
+        self.at = at;
         self.emit_named(op::SEL, name);
         self.emit(op::RET, 0);
-        self.within_selection(start, &[name], &[], at);
+        self.within_selection(selection, &[name], &[], at);
         desc::make(desc::THUNK, self.finish(start))
     }
 
@@ -959,7 +968,15 @@ impl Gen<'_> {
         self.code.lits.push(Lit { shape, n: names.len() as u32, desc, origin })
     }
 
-    fn recursive_set(&mut self, set: u32) -> Result<()> {
+    fn note_set(&mut self, literal: LitId, node: Node) {
+        if let Some(trail) = &mut self.trail
+            && self.tree.sets[node.a as usize].has_braces
+        {
+            trail.name(literal, WHOLE_SET, node.at);
+        }
+    }
+
+    fn recursive_set(&mut self, set: u32) -> Result<LitId> {
         let has_overrides = self.tree.bindings_of(set).any(|binding| binding.name == sym::OVERRIDES);
         let slots = self.recursive_names(set, true, has_overrides)?;
         let entries: Vec<(Sym, u32)> =
@@ -967,13 +984,13 @@ impl Gen<'_> {
         let literal = self.push_literal(set, &entries);
         if !has_overrides {
             self.emit(op::SET, literal);
-            return Ok(());
+            return Ok(literal);
         }
         let overrides = slots.iter().find(|entry| entry.0 == sym::OVERRIDES).expect("__overrides").1;
         self.at = NONE;
         self.load(Local { level: self.level, slot: overrides });
         self.emit(op::OVERRIDE, literal);
-        Ok(())
+        Ok(literal)
     }
 
     /// Gives each name of a `rec` or a `let` a slot, and fills the slots.
@@ -1173,8 +1190,15 @@ impl Gen<'_> {
     fn expr(&mut self, n: NodeId, tail: bool) -> Result<()> {
         let node = self.tree.node(n);
         if let Some(word) = self.constant(node) {
-            self.emit(op::K, 0);
-            self.operand(word);
+            if node.is_joined_text() {
+                // `known_value` must not see a constant here.
+                self.emit(op::MK, 0);
+                let descriptor = self.const_desc(word);
+                self.operand(descriptor);
+            } else {
+                self.emit(op::K, 0);
+                self.operand(word);
+            }
             return self.end(tail);
         }
         self.at = node.at;
@@ -1269,8 +1293,11 @@ impl Gen<'_> {
                 let withs = std::mem::take(&mut self.state.withs);
                 self.emit(op::WVAR, withs.len() as u32);
                 self.operand(node.a);
-                for &at in withs.iter().rev() {
-                    let descriptor = self.local_desc(at);
+                for &(place, byte) in withs.iter().rev() {
+                    if let Some(trail) = &mut self.trail {
+                        trail.used(self.words.len(), byte);
+                    }
+                    let descriptor = self.local_desc(place);
                     self.operand(descriptor);
                 }
                 self.state.withs = withs;
@@ -1316,7 +1343,11 @@ impl Gen<'_> {
     }
 
     fn call(&mut self, node: Node) -> Result<()> {
+        let first = self.words.len();
         self.expr(node.a, false)?;
+        if let Some(trail) = &mut self.trail {
+            trail.function(first, self.words.len());
+        }
         self.at = node.at;
         let count = self.tree.extra[node.b as usize];
         let mut args = Vec::with_capacity(count as usize);
@@ -1506,8 +1537,9 @@ impl Gen<'_> {
             this.operand(slot);
             this.operand(set);
             let mark = this.open_mark();
-            this.state.withs.push(Local { level: this.level, slot });
-            this.scope = this.code.scopes.push(Scope { parent: this.scope, level: this.level, first: NONE, end: slot });
+            this.state.withs.push((Local { level: this.level, slot }, node.at));
+            let (parent, level) = (this.scope, this.level);
+            this.scope = this.code.scopes.push(Scope { parent, level, first: NONE, end: slot, at: node.at });
             this.expr(node.b, tail)?;
             this.state.withs.pop();
             this.close_scope(mark);
@@ -1530,9 +1562,9 @@ impl Gen<'_> {
                 let first = self.words.len();
                 self.at = self.position(node.a);
                 self.select_local(at);
-                self.within(first, "while selecting an attribute", self.at);
+                self.within(first, SELECTING, self.at);
             }
-            None => self.operand_of(node.a, "while selecting an attribute")?,
+            None => self.operand_of(node.a, SELECTING)?,
         }
         let first = self.words.len();
         self.at = node.at;
@@ -1592,7 +1624,7 @@ impl Gen<'_> {
         self.expr(name & !DYNAMIC, false)?;
         let at = self.position(name & !DYNAMIC);
         if let Some(trail) = &mut self.trail {
-            trail.dynamic_name(self.words.len(), at);
+            trail.used(self.words.len(), at);
         } else if self.has_call(first) {
             self.code.units.last_mut().expect("this unit").calls_for_names = true;
         }

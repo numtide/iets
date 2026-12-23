@@ -7,8 +7,8 @@ use std::ops::Range;
 
 use crate::builtins::messages::quietly;
 use crate::builtins::{BUILTINS, Last};
-use crate::code::{Arg, Body, Code, Lit, OPERATIONS, desc, length_of, op};
-use crate::error::{Msg, Place, Step, Trace};
+use crate::code::{Arg, Body, Code, OPERATIONS, desc, length_of, op};
+use crate::error::{Failed, Msg, Place, Step, Trace};
 use crate::pos::Pos;
 use crate::report::SELECTION;
 use crate::slow::ActiveFrame;
@@ -50,26 +50,34 @@ pub(crate) fn end_of(code: &Code, pc: u32) -> u32 {
     pc + 4 * length_of(code.word(pc))
 }
 
+/// How many expressions run again for the traces of a program. In a deep recursion, each of them can take as long as the
+/// program.
+const MAX_AGAIN: u32 = 100;
+
 /// Where a selection starts.
 enum Start {
     /// The descriptor of a local.
     Local(u32),
     Value(Word),
-    Literal(LitId),
+    /// The address of a `WVAR`.
+    With(u32),
     /// Another expression, whose value is gone.
     Unknown,
 }
 
 #[derive(Clone, Copy)]
-enum Name {
-    Known(Sym),
-    /// The number of the operation that takes the name.
-    Dynamic(usize),
+struct Name {
+    /// `None` for a dynamic one.
+    known: Option<Sym>,
+    /// The number of the operation that takes it.
+    taker: usize,
 }
 
 /// The code of `a.b.${c}`, or a part of it from the start.
 struct Selection {
     start: Start,
+    /// The number of the last operation of the start.
+    at: usize,
     names: Vec<Name>,
 }
 
@@ -82,6 +90,8 @@ struct Operation {
     height: u32,
     /// The number of `ENTER` without `LEAVE`.
     level: u32,
+    /// Whether there is a jump to it, as after an `if`.
+    is_target: bool,
 }
 
 /// The operations of a body in the order of their addresses.
@@ -92,11 +102,12 @@ impl Operations {
         let mut found = Vec::new();
         let (mut pc, mut height, mut level) = (code.body(body).pc, 0, 0);
         let mut jumps: Vec<(u32, u32, u32)> = Vec::new();
+        let mut is_target = false;
         loop {
             let word = code.word(pc);
             let (kind, a) = (word & 0xFF, word >> 8);
             let operation = OPERATIONS[kind as usize];
-            found.push(Operation { pc, kind, height, level });
+            found.push(Operation { pc, kind, height, level, is_target });
             height = height - operation.takes_of(word) + operation.adds as u32;
             level = match kind {
                 op::ENTER => level + 1,
@@ -107,7 +118,9 @@ impl Operations {
                 jumps.push((pc + 4 * a, height, level));
             }
             pc = end_of(code, pc);
-            if let Some(&(_, new_height, new_level)) = jumps.iter().find(|jump| jump.0 == pc) {
+            let jump = jumps.iter().find(|jump| jump.0 == pc);
+            is_target = jump.is_some();
+            if let Some(&(_, new_height, new_level)) = jump {
                 (height, level) = (new_height, new_level);
             } else if Code::ends_run(word) {
                 return Operations(found);
@@ -162,28 +175,24 @@ impl Operations {
             let a = code.word(pc) >> 8;
             let start = match kind {
                 op::SEL | op::SELC | op::SELOR | op::SELCOR => {
-                    names.push(Name::Known(code.word(pc + 4)));
+                    names.push(Name { known: Some(code.word(pc + 4)), taker: i });
                     i = i.checked_sub(1)?;
                     continue;
                 }
                 kind if takes_name(kind) => {
-                    names.push(Name::Dynamic(i));
+                    names.push(Name { known: None, taker: i });
                     i = self.push_of(i)?.checked_sub(1)?;
                     continue;
                 }
+                _ if self.0.get(i + 1).is_some_and(|next| next.is_target) => Start::Unknown,
                 op::K => Start::Value(code.word(pc + 4)),
                 op::LOC => Start::Local(desc::local(a, 0)),
                 op::LOCD | op::LSEL => Start::Local(desc::local(a & 0xFFFF, a >> 16)),
-                op::SET => Start::Literal(a),
-                op::LEAVE => {
-                    i = i.checked_sub(1)?;
-                    let Operation { pc, kind, .. } = self.0[i];
-                    if kind == op::SET { Start::Literal(code.word(pc) >> 8) } else { Start::Unknown }
-                }
+                op::WVAR => Start::With(pc),
                 _ => Start::Unknown,
             };
             names.reverse();
-            return Some(Selection { start, names });
+            return Some(Selection { start, at: i, names });
         }
     }
 
@@ -211,10 +220,9 @@ pub(crate) enum Waiting {
     For(Option<BodyId>),
 }
 
-/// The last attribute that a selection found.
+/// The value of a selection, up to the last attribute that it found.
 struct Selected {
-    /// `None` if it is in a set that is gone.
-    cell: Option<Word>,
+    cell: Word,
     path: Vec<Vec<u8>>,
     at: Option<Place>,
 }
@@ -226,6 +234,15 @@ struct Failure {
     frame: ActiveFrame,
     /// For each selection around the operation, from the inside out: the operations that take its names.
     paths: Vec<Vec<usize>>,
+    is_caught: bool,
+}
+
+impl Failure {
+    /// The frame of another operation of the body.
+    fn frame_at(&self, operation: usize) -> ActiveFrame {
+        let level = |i: usize| self.operations.0[i].level;
+        self.frame.outer(level(self.failed).saturating_sub(level(operation)))
+    }
 }
 
 /// The code of a dynamic name that runs again.
@@ -253,7 +270,7 @@ impl Vm {
         let operations = Operations::of(&self.code, body);
         let Some(failed) = operations.ending_at(end) else { return };
         let paths = self.paths_around(body, &operations, failed, part);
-        let failure = Failure { operations, failed, frame, paths };
+        let failure = Failure { operations, failed, frame, paths, is_caught };
         if failure.operations.0[failed].kind == op::CALL && waiting != Waiting::Not {
             self.add_called_builtin(&failure);
         }
@@ -293,21 +310,61 @@ impl Vm {
 
     /// The builtin whose result the call waits for.
     fn add_called_builtin(&mut self, failure: &Failure) {
-        let Failure { operations, failed, .. } = failure;
-        let Some(last) = failed.checked_sub(1) else { return };
-        let Some(selection) = operations.selection(&self.code, last) else { return };
-        let is_quiet = |name: &Name| !matches!(name, &Name::Dynamic(taker) if !operations.is_quiet(taker));
-        if !selection.names.iter().all(is_quiet) {
+        if failure.is_caught {
             return;
         }
+        let function = self.selected_function(failure).or_else(|| self.function_again(failure));
+        if let Some(function) = function {
+            let args = self.args_again(failure.operations.0[failure.failed].pc, failure.frame);
+            self.add_result(function, &args);
+        }
+    }
+
+    /// The function of the call, if its code is a selection or a name.
+    fn selected_function(&mut self, failure: &Failure) -> Option<Word> {
+        let Failure { operations, failed, .. } = failure;
+        if operations.0[*failed].is_target {
+            return None;
+        }
+        let selection = operations.selection(&self.code, failed.checked_sub(1)?)?;
+        let is_quiet = |name: &Name| name.known.is_some() || operations.is_quiet(name.taker);
+        if matches!(selection.start, Start::Unknown) || !selection.names.iter().all(is_quiet) {
+            return None;
+        }
         let names = self.names_again(failure, &selection.names);
-        let selected = self.last_attribute(&selection.start, &names, failure.frame);
-        let function = selected.and_then(|selected| self.heap.done(selected.cell?));
-        let count = self.code.word(operations.0[*failed].pc) >> 8;
-        if let Some(number) = function.filter(|&function| is_builtin(function)).map(|function| function - FIRST_BUILTIN)
-            && BUILTINS[number as usize].arity as u32 == count
-            && matches!(BUILTINS[number as usize].last, Last::Cell | Last::Value)
-        {
+        let selected = self.last_attribute(failure, &selection, &names)?;
+        self.heap.done(selected.cell)
+    }
+
+    fn function_again(&mut self, failure: &Failure) -> Option<Word> {
+        let Failure { operations, failed, .. } = failure;
+        let first = operations.at(self.start_of_function(operations.0[*failed].pc)?)?;
+        self.again(|vm| vm.run_part(failure, first, *failed))
+    }
+
+    /// Adds the step for a failure of what a builtin gave as its result, if a call with so many arguments runs the builtin.
+    ///
+    /// A function can give the builtin that gets the other arguments. Only a new call can tell which one.
+    pub(crate) fn add_result(&mut self, function: Word, args: &[Word]) {
+        let (inner, held) = self.innermost(function);
+        let arity = match self.heap.lambda(inner) {
+            Some((body, _)) => self.code.body(body).arity as u32,
+            None if is_builtin(inner) => BUILTINS[(inner - FIRST_BUILTIN) as usize].arity as u32,
+            None => return,
+        };
+        let Some((first, others)) = args.split_at_checked((arity - held) as usize) else { return };
+        if !others.is_empty() {
+            if let Some(function) = self.again(|vm| vm.called(function, first)) {
+                self.add_result(function, others);
+            }
+        } else if is_builtin(inner) {
+            self.add_builtin_result(inner - FIRST_BUILTIN);
+        }
+    }
+
+    pub(crate) fn add_builtin_result(&mut self, number: u32) {
+        let gives_cell = matches!(BUILTINS[number as usize].last, Last::Cell | Last::Value);
+        if gives_cell && !self.error.is_about_builtin(number) {
             self.error.add(Step::Result(number));
         }
     }
@@ -321,14 +378,15 @@ impl Vm {
         let has_dynamic = path.iter().any(|&taker| takes_name(failure.operations.0[taker].kind));
         if let Some(selection) = selection {
             let names = quietly(|| self.names_again(failure, &selection.names));
-            if let Some((found, at)) = self.definition(&selection.start, &names, failure.frame, thunk) {
+            if let Some((found, at)) = self.definition(failure, &selection, &names, thunk) {
                 // The set can be a selection in parentheses.
                 let inner = names.len() - known;
                 if has_dynamic && self.is_shown(at) {
                     self.names_again(failure, selection.names.get(inner..found.len()).unwrap_or_default());
                 }
                 let trace = self.error.new_trace(Trace { msg: Msg::from(found.join(&b'.')), at, always: false });
-                self.error.add(Step::Defined(trace));
+                let taker = selection.names[found.len() - 1].taker;
+                self.error.add(Step::Defined(trace, failure.operations.0[taker].pc));
             }
         }
         for &taker in path.iter().filter(|_| has_dynamic) {
@@ -357,38 +415,50 @@ impl Vm {
     }
 
     fn names_again(&mut self, failure: &Failure, names: &[Name]) -> Vec<Option<Sym>> {
-        let again = |&name: &Name| match name {
-            Name::Known(name) => Some(name),
-            Name::Dynamic(taker) => self.name_again(failure, taker),
-        };
-        names.iter().map(again).collect()
+        names.iter().map(|name| name.known.or_else(|| self.name_again(failure, name.taker))).collect()
     }
 
     /// Runs the code of a dynamic name again. `None` if it fails.
     fn name_again(&mut self, failure: &Failure, taker: usize) -> Option<Sym> {
-        let operations = &failure.operations.0;
         let first = failure.operations.push_of(taker)? + 1;
-        let (original, end) = (operations[first].pc, operations[taker].pc);
+        let waiting = self.error.set_aside();
+        let name = self.run_part(failure, first, taker).and_then(|value| self.need_name(value));
+        self.error.resume(waiting);
+        name.ok()
+    }
+
+    /// Runs a part of the body again.
+    fn run_part(&mut self, failure: &Failure, first: usize, end: usize) -> Result<Word, Failed> {
+        let operations = &failure.operations.0;
+        let (original, end) = (operations[first].pc, operations[end].pc);
         let words = (original..end).step_by(4).map(|pc| self.code.word(pc));
         let words: Vec<u32> = words.chain([op::RET]).collect();
         let body = self.code.push_body(&words, Body::THUNK);
         self.slow.copied.push(Copied { copy: self.code.body(body).pc, original, length: end - original });
-        let frame = failure.frame.outer(operations[failure.failed].level - operations[first].level);
+        self.evaluated_in(body, failure.frame_at(first))
+    }
+
+    /// The result of something that ran before the current error. It prints nothing this time.
+    fn again(&mut self, run: impl FnOnce(&mut Vm) -> Result<Word, Failed>) -> Option<Word> {
+        if self.error.again >= MAX_AGAIN {
+            return None;
+        }
+        self.error.again += 1;
         let waiting = self.error.set_aside();
-        let name = self.evaluated_in(body, frame).and_then(|value| self.need_name(value));
+        let result = quietly(|| run(self));
         self.error.resume(waiting);
-        name.ok()
+        result.ok()
     }
 
     /// The path and the place of the last attribute that a selection had. `thunk` is the body of its value.
     fn definition(
         &mut self,
-        start: &Start,
+        failure: &Failure,
+        selection: &Selection,
         names: &[Option<Sym>],
-        frame: ActiveFrame,
         thunk: Option<BodyId>,
     ) -> Option<(Vec<Vec<u8>>, Place)> {
-        if let Some(Selected { path, at, .. }) = self.last_attribute(start, names, frame) {
+        if let Some(Selected { path, at, .. }) = self.last_attribute(failure, selection, names) {
             return at.map(|at| (path, at));
         }
         let names: Vec<Sym> = names.iter().copied().collect::<Option<_>>()?;
@@ -396,51 +466,46 @@ impl Vm {
         Some((names.into_iter().map(|name| self.quoted_name(name)).collect(), place))
     }
 
-    /// `None` if the set that has it is gone.
-    fn last_attribute(&mut self, start: &Start, names: &[Option<Sym>], frame: ActiveFrame) -> Option<Selected> {
-        let cell = match *start {
+    /// `None` if the value of the start is not known.
+    fn last_attribute(&mut self, failure: &Failure, selection: &Selection, names: &[Option<Sym>]) -> Option<Selected> {
+        let frame = failure.frame_at(selection.at);
+        let is_new = matches!(selection.start, Start::Unknown);
+        let cell = match selection.start {
             Start::Local(descriptor) => frame.local(&self.code, descriptor),
             Start::Value(value) => value,
-            Start::Literal(literal) => return self.attribute_of_literal(literal, names),
-            Start::Unknown => return None,
+            Start::With(pc) => self.found_in_with(pc, frame)?,
+            Start::Unknown => self.start_again(failure, selection.at)?,
         };
-        let mut selected = Selected { cell: Some(cell), path: Vec::new(), at: None };
-        let mut cell = cell;
+        let mut selected = Selected { cell, path: Vec::new(), at: None };
         for name in names {
             let Some(name) = *name else { return None };
-            let Some(set) = self.heap.done(cell).filter(|&value| self.is_set(value)) else { break };
+            let known = self.heap.done(selected.cell);
+            let value = if is_new && known.is_none() { self.again(|vm| vm.forced(selected.cell)) } else { known };
+            let Some(set) = value.filter(|&value| self.is_set(value)) else { break };
             let Some(found) = self.get(set, name) else { break };
-            cell = found;
-            selected.cell = Some(cell);
+            selected.cell = found;
             selected.path.push(self.quoted_name(name));
             selected.at = Some(Place::Attribute(self.origin_of(set), name));
         }
         Some(selected)
     }
 
-    fn attribute_of_literal(&mut self, literal: LitId, names: &[Option<Sym>]) -> Option<Selected> {
-        let Lit { shape, origin, desc, .. } = self.code.lits.get(literal);
-        let mut found = Selected { cell: None, path: Vec::new(), at: None };
-        let Some((name, rest)) = names.split_first() else { return Some(found) };
-        let name = (*name)?;
-        let Some(slot) = self.shapes.find(shape, name) else { return Some(found) };
-        found.path.push(self.quoted_name(name));
-        found.at = Some(Place::Attribute(origin, name));
-        if !rest.is_empty() {
-            let inner = self.attribute_of_literal(self.literal_of(self.code.descs.get(desc + slot))?, rest)?;
-            found.path.extend(inner.path);
-            found.at = inner.at.or(found.at);
-        }
-        Some(found)
+    fn found_in_with(&mut self, pc: u32, frame: ActiveFrame) -> Option<Word> {
+        let (count, name) = (self.code.word(pc) >> 8, self.code.word(pc + 4));
+        (0..count).find_map(|i| {
+            let set = self.heap.done(frame.local(&self.code, self.code.word(pc + 8 + 4 * i)))?;
+            if self.is_set(set) { self.get(set, name) } else { None }
+        })
     }
 
-    /// The set that a thunk makes, if its code has nothing else.
-    fn literal_of(&self, descriptor: u32) -> Option<LitId> {
-        if descriptor & 7 != desc::THUNK {
+    /// The value of the expression that a selection starts with. `last` is its last operation.
+    fn start_again(&mut self, failure: &Failure, last: usize) -> Option<Word> {
+        let operations = &failure.operations;
+        if failure.is_caught {
             return None;
         }
-        let pc = self.code.body(descriptor >> 3).pc;
-        let (set, end) = (self.code.word(pc), self.code.word(pc + 4));
-        (set & 0xFF == op::SET && end & 0xFF == op::RET).then_some(set >> 8)
+        let end = last + 1;
+        let first = operations.at(self.start_of_selection(operations.0.get(end)?.pc)?)?;
+        self.again(|vm| vm.run_part(failure, first, end))
     }
 }

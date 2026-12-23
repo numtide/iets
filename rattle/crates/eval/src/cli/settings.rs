@@ -1,5 +1,8 @@
 //! The settings of Nix: `nix.conf`, `$NIX_CONFIG`, `--option NAME VALUE` and `--NAME VALUE`.
 
+use std::collections::BTreeSet;
+
+use nixeval::builtins::messages;
 use nixeval::sys;
 use nixeval::vm::{Lint, Options};
 
@@ -8,7 +11,12 @@ use crate::cli::args::Stop;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Switch,
+    /// 32 bits without a sign.
     Number,
+    /// 64 bits without a sign.
+    Large,
+    /// 64 bits with a sign.
+    Signed,
     Text,
     /// `extra-NAME` adds to it.
     List,
@@ -16,7 +24,7 @@ pub enum Kind {
 
 /// All settings that `nix config show` of Nix 2.36.0 lists. Most of them change nothing here. A name that is not in this
 /// list gives a warning.
-const SETTINGS: [(Kind, &str); 4] = [
+const SETTINGS: [(Kind, &str); 6] = [
     (
         Kind::Switch,
         "abort-on-warn accept-flake-config allow-dirty allow-dirty-locks allow-import-from-derivation allow-new-privileges
@@ -32,14 +40,18 @@ const SETTINGS: [(Kind, &str); 4] = [
     ),
     (
         Kind::Number,
-        "build-hook-kill-timeout build-poll-interval connect-timeout cores download-buffer-size download-speed
-        eval-attrset-update-layer-rhs-threshold eval-profiler-frequency filetransfer-retry-attempts
-        filetransfer-retry-delay filetransfer-retry-delay-rate-limited filetransfer-retry-max-delay gc-reserved-space
-        http-connections id-count log-lines max-build-log-size max-call-depth max-free max-silent-time
-        max-substitution-jobs min-free min-free-check-interval nar-buffer-size narinfo-cache-meta-ttl
-        narinfo-cache-negative-ttl narinfo-cache-positive-ttl stalled-download-timeout start-id tarball-ttl timeout
-        warn-large-path-threshold",
+        "build-hook-kill-timeout build-poll-interval cores download-speed eval-attrset-update-layer-rhs-threshold
+        eval-profiler-frequency filetransfer-retry-attempts filetransfer-retry-delay
+        filetransfer-retry-delay-rate-limited filetransfer-retry-max-delay id-count max-call-depth
+        max-substitution-jobs narinfo-cache-meta-ttl narinfo-cache-negative-ttl narinfo-cache-positive-ttl start-id
+        tarball-ttl",
     ),
+    (
+        Kind::Large,
+        "connect-timeout download-buffer-size http-connections log-lines max-build-log-size max-free min-free
+        min-free-check-interval nar-buffer-size stalled-download-timeout warn-large-path-threshold",
+    ),
+    (Kind::Signed, "gc-reserved-space max-silent-time timeout"),
     (
         Kind::Text,
         "bash-prompt bash-prompt-prefix bash-prompt-suffix build-dir build-users-group builders commit-lock-file-summary
@@ -109,6 +121,8 @@ pub struct Settings {
     pub show_trace: bool,
     trace_verbose: bool,
     abort_on_warn: bool,
+    refuse_outputs: bool,
+    trace_outputs: bool,
     max_call_depth: Option<u32>,
     lints: [Option<Lint>; 3],
     features: Vec<String>,
@@ -117,11 +131,11 @@ pub struct Settings {
     /// The entries of the search path: `PATH` or `PREFIX=PATH`.
     nix_path: Vec<Vec<u8>>,
     /// Names in configuration files that Nix does not know.
-    unknown: Vec<String>,
+    unknown: BTreeSet<String>,
 }
 
-pub fn warn(text: &str) {
-    eprintln!("warning: {text}");
+fn warn(text: &str) {
+    messages::log_warning(format!("warning: {text}").as_bytes());
 }
 
 /// The kind of a setting, and whether the value is added.
@@ -155,8 +169,25 @@ fn switch(name: &str, value: &str) -> Result<bool, Problem> {
     }
 }
 
-/// `string2IntWithUnitPrefix` in N/../libutil/include/nix/util/util.hh, with its texts.
+/// `string2IntWithUnitPrefix` in N/../libutil/include/nix/util/util.hh, with its texts. A product that is too large loses
+/// its high bits.
 pub fn number(text: &str) -> Result<u64, String> {
+    let (digits, factor) = digits_and_factor(text)?;
+    let number: Option<u64> = digits.parse().ok();
+    number.map(|number| number.wrapping_mul(factor)).ok_or(format!("'{digits}' is not an integer"))
+}
+
+/// `number` for the type of a setting. Of a signed number, the result is its bits.
+fn number_of_kind(kind: Kind, text: &str) -> Option<u64> {
+    let (digits, factor) = digits_and_factor(text).ok()?;
+    match kind {
+        Kind::Number => digits.parse::<u32>().ok().map(|number| u64::from(number.wrapping_mul(factor as u32))),
+        Kind::Signed => digits.parse::<i64>().ok().map(|number| (number as u64).wrapping_mul(factor)),
+        _ => digits.parse::<u64>().ok().map(|number| number.wrapping_mul(factor)),
+    }
+}
+
+fn digits_and_factor(text: &str) -> Result<(&str, u64), String> {
     let unit = text.chars().last().filter(char::is_ascii_alphabetic).map(|unit| unit.to_ascii_uppercase());
     let shift = match unit {
         None => 0,
@@ -167,8 +198,7 @@ pub fn number(text: &str) -> Result<u64, String> {
         Some(unit) => return Err(format!("invalid unit specifier '{unit}'")),
     };
     let digits = if unit.is_some() { &text[..text.len() - 1] } else { text };
-    let number: Option<u64> = digits.parse().ok();
-    number.and_then(|number| number.checked_mul(1 << shift)).ok_or(format!("'{digits}' is not an integer"))
+    Ok((digits, 1 << shift))
 }
 
 fn invalid(name: &str, value: &str) -> Problem {
@@ -203,12 +233,20 @@ impl Settings {
         if let Some(path) = sys::env(b"NIX_PATH") {
             settings.nix_path = split_search_path(&path);
         }
-        settings.unknown.sort();
-        settings.unknown.dedup();
-        for name in &settings.unknown {
-            warn(&Problem::Unknown.text(name));
-        }
         Ok(settings)
+    }
+
+    /// The warning for a setting that `--option` did not change.
+    pub fn report(&mut self, problem: Problem, name: String) {
+        match problem {
+            Problem::Unknown => drop(self.unknown.insert(name)),
+            Problem::Invalid(text) => warn(&text),
+        }
+    }
+
+    /// Nix does this after the last option.
+    pub fn warn_of_unknown(&self) {
+        self.unknown.iter().for_each(|name| warn(&Problem::Unknown.text(name)));
     }
 
     /// A file that nobody can read is no error, as in Nix.
@@ -231,7 +269,7 @@ impl Settings {
                 continue;
             }
             match self.set(&name, &value) {
-                Err(Problem::Unknown) => self.unknown.push(name),
+                Err(Problem::Unknown) => drop(self.unknown.insert(name)),
                 Err(Problem::Invalid(text)) => return Err(Stop::Usage(text)),
                 Ok(()) => {}
             }
@@ -243,10 +281,10 @@ impl Settings {
         let (name, kind, add) = find(name).ok_or(Problem::Unknown)?;
         match kind {
             Kind::Switch => self.set_switch(name, switch(name, value)?),
-            Kind::Number => {
-                let number = number(value).map_err(|_| invalid(name, value))?;
+            Kind::Number | Kind::Large | Kind::Signed => {
+                let number = number_of_kind(kind, value).ok_or_else(|| invalid(name, value))?;
                 if name == "max-call-depth" {
-                    self.max_call_depth = Some(u32::try_from(number).unwrap_or(u32::MAX));
+                    self.max_call_depth = Some(number as u32);
                 }
             }
             Kind::Text => self.set_text(name, value)?,
@@ -262,6 +300,8 @@ impl Settings {
             "show-trace" => self.show_trace = on,
             "trace-verbose" => self.trace_verbose = on,
             "abort-on-warn" => self.abort_on_warn = on,
+            "allow-import-from-derivation" => self.refuse_outputs = !on,
+            "trace-import-from-derivation" => self.trace_outputs = on,
             "warn-short-path-literals" => {
                 let level = if on { "warn" } else { "ignore" };
                 warn(&format!("'{name}' is deprecated, use 'lint-short-path-literals = {level}' instead"));
@@ -317,6 +357,8 @@ impl Settings {
         options.pure = self.pure;
         options.trace_verbose = self.trace_verbose;
         options.abort_on_warn = self.abort_on_warn;
+        options.refuse_outputs = self.refuse_outputs;
+        options.trace_outputs = self.trace_outputs;
         options.max_call_depth = self.max_call_depth.unwrap_or(options.max_call_depth);
         let [urls, short_paths, absolute_paths] = self.lints;
         options.lint_urls = urls.unwrap_or(Lint::Ignore);

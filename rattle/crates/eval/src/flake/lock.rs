@@ -5,7 +5,8 @@
 
 use std::collections::HashSet;
 
-use super::reference::{Attr, Attrs, Refused, fixed_git_url, parse, text_attr, without_dir_parameter};
+use super::reference::{Attr, Attrs, Refused, fixed_git_url, text_attr, without_dir_parameter};
+use super::schema::Input;
 use crate::error::{Class, Failed, Msg};
 use crate::sym;
 use crate::vm::Vm;
@@ -22,7 +23,7 @@ pub(super) struct Lock {
 }
 
 /// What `flake.nix` says about an input.
-enum Declared {
+pub(super) enum Declared {
     /// The parts of `follows`. They are empty for the root.
     Follows(Vec<String>),
     /// How to show it, and what the lock file has as `original`.
@@ -46,6 +47,15 @@ fn normal(mut original: Attrs) -> Attrs {
     }
     without_dir_parameter(&mut original);
     original
+}
+
+/// Which values the attributes of a reference can have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Values {
+    NoPaths,
+    Paths,
+    /// Nix changes the URL when it reads it, before it reads the other attributes.
+    ForGit,
 }
 
 impl Vm {
@@ -72,8 +82,9 @@ impl Vm {
         names.into_iter().zip(self.slots(set).iter().copied()).collect()
     }
 
-    /// The attributes of a reference, with `paths` also those that are a path, or the name of one that cannot be a part of a reference.
-    pub(super) fn attrs_of(&mut self, set: Word, paths: bool) -> Result<Result<Attrs, String>, Failed> {
+    /// The attributes of a reference, or the name of one that cannot be a part of a reference.
+    pub(super) fn attrs_of(&mut self, set: Word, values: Values) -> Result<Result<Attrs, String>, Failed> {
+        let paths = values != Values::NoPaths;
         let mut attrs = Attrs::new();
         for (name, cell) in self.entries(set) {
             let name = shown(self.syms.text(name));
@@ -87,6 +98,12 @@ impl Vm {
                     _ if paths && self.heap.as_path(value).is_some() => Attr::Text(shown(self.text_of(value))),
                     _ => return Ok(Err(name)),
                 },
+            };
+            let attr = match attr {
+                Attr::Text(url) if values == Values::ForGit && name == "url" => {
+                    Attr::Text(fixed_git_url(&url).map_err(|why| self.fail_reference(why))?)
+                }
+                attr => attr,
             };
             attrs.insert(name, attr);
         }
@@ -146,7 +163,7 @@ impl Vm {
         let Some(locked) = self.member_named(node, "locked").filter(|&locked| self.is_set(locked)) else {
             return Ok(false);
         };
-        let Ok(locked) = self.attrs_of(locked, false)? else { return Ok(false) };
+        let Ok(locked) = self.attrs_of(locked, Values::NoPaths)? else { return Ok(false) };
         let is_relative = text_attr(&locked, "path").is_some_and(|path| !path.starts_with('/'));
         Ok(match text_attr(&locked, "type") {
             Some("path") if is_relative => true,
@@ -196,25 +213,14 @@ impl Vm {
     }
 
     /// The lock file must have what `flake.nix` says about the inputs of the root.
-    pub(super) fn check_inputs(&mut self, lock: &Lock, inputs: Word) -> Result<(), Failed> {
+    pub(super) fn check_inputs(&mut self, lock: &Lock, inputs: Vec<Input>) -> Result<(), Failed> {
         let root = self.member(lock.nodes, lock.root).unwrap_or(NULL);
-        self.check_inputs_of(lock, Some(root), "", inputs)
+        self.check_inputs_of(lock, root, "", inputs)
     }
 
-    /// `node` is `None` below an input that follows another one.
-    fn check_inputs_of(&mut self, lock: &Lock, node: Option<Word>, above: &str, inputs: Word) -> Result<(), Failed> {
-        for (name, cell) in self.entries(inputs) {
+    fn check_inputs_of(&mut self, lock: &Lock, node: Word, above: &str, inputs: Vec<Input>) -> Result<(), Failed> {
+        for Input { name, declared, inputs } in inputs {
             let place = format!("{above}{}", shown(self.syms.text(name)));
-            if name == sym::SELF {
-                if above.is_empty() {
-                    continue;
-                }
-                return Err(self.failed(Class::Eval, "'self' input attribute not allowed"));
-            }
-            let input = self.need_set(cell)?;
-            let declared = self.declared(&place, input)?;
-            let below = self.member_named(input, "inputs");
-            let Some(node) = node else { continue };
             let locked_inputs = self.member_named(node, "inputs").unwrap_or(NULL);
             let Some(locked) = self.member(locked_inputs, name) else {
                 // Nix only warns about an override of an input that does not exist.
@@ -226,15 +232,12 @@ impl Vm {
             if let Some(expected) = self.difference(lock, locked, declared)? {
                 return Err(self.fail_lock(&format!("input '{place}' {expected} in flake.nix")));
             }
-            if let Some(below) = below {
-                let below = self.need_set(below)?;
-                let child = if self.heap.is_string(locked) {
-                    let key = self.need_name(locked)?;
-                    self.member(lock.nodes, key)
-                } else {
-                    None
-                };
-                self.check_inputs_of(lock, child, &format!("{place}/"), below)?;
+            // An input that follows another one has no node.
+            if self.heap.is_string(locked) {
+                let key = self.need_name(locked)?;
+                if let Some(child) = self.member(lock.nodes, key) {
+                    self.check_inputs_of(lock, child, &format!("{place}/"), inputs)?;
+                }
             }
         }
         Ok(())
@@ -260,70 +263,11 @@ impl Vm {
                 let Some(found) = self.member_named(node, "original").filter(|&found| self.is_set(found)) else {
                     return Ok(expected);
                 };
-                let is_same = self.attrs_of(found, false)?.is_ok_and(|found| normal(found) == normal(original));
+                let is_same =
+                    self.attrs_of(found, Values::NoPaths)?.is_ok_and(|found| normal(found) == normal(original));
                 Ok(if is_same { None } else { expected })
             }
         }
-    }
-
-    /// `parseFlakeInput` in flake.cc
-    fn declared(&mut self, place: &str, input: Word) -> Result<Declared, Failed> {
-        let [url, follows, kind, is_flake] =
-            ["url", "follows", "type", "flake"].map(|name| self.member_named(input, name));
-        let is_flake = match is_flake {
-            Some(cell) => self.need_bool(cell)?,
-            None => true,
-        };
-        if let Some(follows) = follows {
-            if url.is_some() || kind.is_some() {
-                let msg = format!("flake input '{place}' has both a flake reference and a follows attribute");
-                return Err(self.failed(Class::Eval, msg));
-            }
-            let path = self.need_plain_text(follows)?;
-            let parts = shown(&path);
-            return Ok(Declared::Follows(parts.split('/').filter(|part| !part.is_empty()).map(String::from).collect()));
-        }
-        if kind.is_some() {
-            return self.declared_attrs(input);
-        }
-        let Some(url) = url else { return Ok(Declared::Unknown) };
-        let url = self.forced(url)?;
-        if !self.heap.is_string(url) {
-            return Ok(Declared::Unknown);
-        }
-        let url = shown(self.text_of(url));
-        match parse(&url, is_flake) {
-            Ok(mut reference) => {
-                if !reference.dir.is_empty() {
-                    reference.input.insert("dir".into(), Attr::Text(reference.dir));
-                }
-                Ok(Declared::Reference(url, reference.input))
-            }
-            Err(Refused::Unsupported(_)) => Ok(Declared::Unknown),
-            Err(Refused::Wrong(msg)) => Err(self.failed(Class::Eval, msg)),
-        }
-    }
-
-    fn declared_attrs(&mut self, input: Word) -> Result<Declared, Failed> {
-        let mut reference = Vec::new();
-        for (name, cell) in self.entries(input) {
-            if ![&b"flake"[..], b"inputs", b"follows"].contains(&self.syms.text(name)) {
-                reference.push((name, cell));
-            }
-        }
-        let reference = self.set_of(&mut reference, 0);
-        let Ok(mut attrs) = self.attrs_of(reference, false)? else { return Ok(Declared::Unknown) };
-        if text_attr(&attrs, "dir") == Some("") {
-            attrs.remove("dir");
-        }
-        let url = text_attr(&attrs, "url").unwrap_or("").to_string();
-        if text_attr(&attrs, "type") == Some("git") {
-            match fixed_git_url(&url) {
-                Ok(url) => drop(attrs.insert("url".into(), Attr::Text(url))),
-                Err(_) => return Ok(Declared::Unknown),
-            }
-        }
-        Ok(Declared::Reference(url, attrs))
     }
 
     #[cold]

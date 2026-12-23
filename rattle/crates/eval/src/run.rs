@@ -34,7 +34,7 @@ pub(crate) mod record {
     pub const NATIVE: u32 = 1;
     /// `BUILTIN | number << 8`: `acc` is its last argument. The other ones lie at `sp`.
     pub const BUILTIN: u32 = 2;
-    /// `MORE | n << 8`: apply `acc` to the `n` words at `sp`.
+    /// `MORE | n << 8`: apply `acc` to the `n` words at `sp`. `pc` = the builtin that gives `acc`, or 0.
     pub const MORE: u32 = 3;
     /// `acc` is the argument of a set pattern. `pc` = the function word. `fp` = the cell of the argument, or `HOLE`.
     pub const PATTERN: u32 = 4;
@@ -516,7 +516,7 @@ impl Vm {
                                     self.machine.cs = cs;
                                     acc = (builtin.f)(self, args_at(sp));
                                     if acc == ERR {
-                                        self.add_caller(record.pc);
+                                        self.add_waiting(record.pc, record.fp, None);
                                         pc = code::at(Code::RETURN);
                                         leave_to!(Next::Fail);
                                     }

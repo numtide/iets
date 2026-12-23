@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use crate::code::part;
+use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
 use crate::parse::canonical_path;
@@ -60,11 +61,11 @@ pub struct Peeled {
 
 /// The line that Nix adds to the error for a value that has no text.
 #[derive(Clone, Copy)]
-struct Line {
-    text: &'static str,
-    at: Place,
+pub(crate) struct Line {
+    pub text: &'static str,
+    pub at: Place,
     /// The cell of the value, or 0 for a copy.
-    cell: Word,
+    pub cell: Word,
 }
 
 impl Line {
@@ -162,6 +163,11 @@ impl Vm {
             ERR => Err(Failed),
             value => Ok(value),
         }
+    }
+
+    /// `called`, with the place of the call.
+    pub fn called_at(&mut self, f: Word, args: &[Word], at: Place) -> Result<Word, Failed> {
+        self.called(f, args).inspect_err(|_| self.error.set_step(Step::Applied(at)))
     }
 
     // Comparison.
@@ -348,7 +354,7 @@ impl Vm {
             return Ok(false);
         }
         let Some(kind) = self.get(v, sym::TYPE) else { return Ok(false) };
-        let kind = self.forced(kind)?;
+        let kind = self.forced(kind).inspect_err(|_| self.place_call(v, sym::TYPE))?;
         Ok(self.heap.is_string(kind) && self.text_of(kind) == b"derivation")
     }
 
@@ -537,10 +543,11 @@ impl Vm {
         if let &[part] = parts {
             return part;
         }
-        let mut context = 0;
+        let mut contexts = Union::default();
         for &part in parts {
-            context = self.ctxs.join(context, self.heap.context(part));
+            contexts.add(self.heap.context(part));
         }
+        let context = self.ctxs.union(&contexts);
         self.heap.join_texts(&self.syms, parts, context)
     }
 
@@ -587,6 +594,7 @@ impl Vm {
         }
         if let Some(cell) = self.get(v, sym::OUT_PATH) {
             let Ok(value) = self.forced(cell) else {
+                self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));
             };
             let at = Place::Attribute(self.origin_of(v), sym::OUT_PATH);
@@ -604,11 +612,11 @@ impl Vm {
 
     #[cold]
     pub(crate) fn place_call_at(&mut self, at: Place) {
-        if let Place::Attribute(origin, name) = at
-            && let Some(at) = self.attr_place(origin, name)
-        {
-            self.error.set_step(Step::Attribute(at));
-        }
+        let step = match at {
+            Place::Attribute(origin, name) => Step::Attribute(self.attr_place(origin, name)),
+            _ => Step::Applied(at),
+        };
+        self.error.set_step(step);
     }
 
     /// The reason for a failure with the value of an attribute. Nix gives its place, also for a wrong type.
@@ -619,6 +627,7 @@ impl Vm {
         at: Place,
     ) -> Result<T, Failed> {
         if result.is_err() {
+            self.place_call_at(at);
             self.error.place_wrong_type(at);
             self.trace_at(why, at);
         }
@@ -658,16 +667,16 @@ impl Vm {
                 if vm.heap.is_string(inner) {
                     return Ok(inner);
                 }
-                let (mut text, mut context) = (Vec::new(), 0);
+                let (mut text, mut contexts) = (Vec::new(), Union::default());
                 let line = Line { cell, ..line };
-                vm.coerce_value(inner, how, line.of(v, peeled), &mut text, &mut context)?;
-                Ok(vm.heap.string(&text, context))
+                vm.coerce_value(inner, how, line.of(v, peeled), &mut text, &mut contexts)?;
+                Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
             })
         })
     }
 
     /// Adds the text of a value or cell to `out`, and its context to `c`.
-    pub fn coerce(&mut self, v: Word, how: Coerce, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    pub fn coerce(&mut self, v: Word, how: Coerce, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         self.coerce_for(v, how, "", out, c)
     }
 
@@ -678,22 +687,22 @@ impl Vm {
         how: Coerce,
         what: &'static str,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         self.coerce_with(v, how, Line { text: what, at: Place::Unknown, cell: 0 }, out, c)
     }
 
-    fn coerce_with(
+    pub(crate) fn coerce_with(
         &mut self,
         v: Word,
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         if let Some((text, context)) = self.heap.done(v).and_then(|v| self.heap.str(&self.syms, v)) {
             out.extend_from_slice(text);
-            *c = self.ctxs.join(*c, context);
+            c.add(context);
             return Ok(());
         }
         let line = Line { cell: v, ..line };
@@ -704,7 +713,7 @@ impl Vm {
     }
 
     /// Adds the text of a value that is a path, or of its copy in the store.
-    pub(crate) fn path_text(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    pub(crate) fn path_text(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         let path = self.heap.as_path(v).expect("a path");
         if !copy {
             out.extend_from_slice(plain_path(path));
@@ -713,7 +722,7 @@ impl Vm {
         let path = path.to_vec();
         let (copy, context) = self.copy_to_store(&path)?;
         out.extend_from_slice(self.syms.text(copy));
-        *c = self.ctxs.join(*c, context);
+        c.add(context);
         Ok(())
     }
 
@@ -724,11 +733,11 @@ impl Vm {
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             out.extend_from_slice(text);
-            *c = self.ctxs.join(*c, context);
+            c.add(context);
             return Ok(());
         }
         if self.heap.as_path(v).is_some() {
@@ -759,7 +768,7 @@ impl Vm {
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
-        c: &mut CtxId,
+        c: &mut Union,
     ) -> Result<(), Failed> {
         let n = self.length(list);
         for i in 0..n {
@@ -816,14 +825,22 @@ impl Vm {
         self.deep_new(cell, &mut HashSet::new())
     }
 
+    /// As `forced`, for a cell that the program itself needs. If it is a call, the place of the call is its function:
+    /// `forceValue(v, v.determinePos(noPos))` in Nix.
+    pub fn forced_call(&mut self, cell: Word) -> Result<Word, Failed> {
+        let at = self.place_of_call(cell);
+        self.forced_at(cell, at)
+    }
+
+    /// As `forced`. If the cell is a call, its place is `at`.
+    pub fn forced_at(&mut self, cell: Word, at: Place) -> Result<Word, Failed> {
+        self.forced(cell).inspect_err(|_| self.error.set_step(Step::Applied(at)))
+    }
+
     fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {
-        let applied = self.applied_function(cell);
-        self.nested_at(applied.map_or(Place::Unknown, |(body, i)| Place::Argument(body, i)), |vm| {
-            let v = vm.forced(cell).inspect_err(|_| {
-                if let Some((body, i)) = applied {
-                    vm.error.set_step(Step::Function(body, i));
-                }
-            })?;
+        let at = self.place_of_call(cell);
+        self.nested_at(at, |vm| {
+            let v = vm.forced_call(cell)?;
             if vm.is_set(v) && seen.insert(v) {
                 for i in vm.deep_order(v) {
                     let cell = vm.slot(v, i);

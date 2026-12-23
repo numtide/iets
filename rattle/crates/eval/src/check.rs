@@ -4,11 +4,11 @@
 //! the message if it is not.
 
 use std::collections::VecDeque;
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use native::pool::{Pool, Ticket};
 
+use crate::builtins::messages;
 use crate::error::{Failed, Msg};
 use crate::exact::{self, Reading, Warning};
 use crate::lex::Dialect;
@@ -252,6 +252,25 @@ impl Vm {
     /// Waits for all helpers. The caller must do this before it prints or writes anything. An error of a check wins over an
     /// error of the evaluation.
     pub fn finish_checks(&mut self) -> Result<(), Failed> {
+        self.collect_findings();
+        match self.checks.error.clone() {
+            Some((file, error)) => Err(self.fail_syntax(file, error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the evaluation can write a message now. Nix would not come to it after an error that a helper found.
+    pub(crate) fn can_speak(&mut self) -> bool {
+        if messages::is_muted() {
+            return false;
+        }
+        if !self.checks.waiting.is_empty() || !self.checks.tickets.is_empty() {
+            self.collect_findings();
+        }
+        self.checks.error.is_none() && !self.has_wrong_code()
+    }
+
+    fn collect_findings(&mut self) {
         self.checks.finish();
         for Finding { text, reading } in std::mem::take(&mut self.checks.findings) {
             if self.checks.error.is_some() {
@@ -264,10 +283,6 @@ impl Vm {
                 Ok(()) => {}
             }
         }
-        match self.checks.error.clone() {
-            Some((file, error)) => Err(self.fail_syntax(file, error)),
-            None => Ok(()),
-        }
     }
 
     /// As `finish_checks`, for a failure that does not end the evaluation.
@@ -277,7 +292,7 @@ impl Vm {
         result
     }
 
-    /// Whether a value that the parser skipped has another end, so the evaluation is of no use. Only `finish_checks` finds it.
+    /// Whether a value that the parser skipped has another end, so the evaluation is of no use. Only the end of the checks shows it.
     pub fn has_wrong_code(&self) -> bool {
         self.options.late && self.options.check == CheckMode::Helpers && !self.checks.exact_files.is_empty()
     }
@@ -295,8 +310,7 @@ impl Vm {
     fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
         let file = self.files.file(file);
         let text = text_of_old_or(file.shown, file.text, start, end);
-        // Nobody can use an error of this write.
-        let _ = std::io::stderr().write_all(text.as_bytes());
+        messages::log_warning(text.as_bytes().trim_ascii_end());
     }
 }
 

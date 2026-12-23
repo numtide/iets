@@ -229,6 +229,17 @@ impl Heap {
         self.new_thunk(thunk)
     }
 
+    /// The function and the arguments of a call that is not done.
+    pub fn busy_call(&self, busy: Word) -> Option<(Word, Vec<Word>)> {
+        let thunk = at(busy);
+        let (state, function) = unsafe { read_pair(thunk) };
+        if state & state::BUSY_APPLY == 0 {
+            return None;
+        }
+        let count = (state & !state::BUSY_APPLY) >> 2;
+        Some((function, (0..count as usize).map(|i| unsafe { *thunk.add(2 + i) }).collect()))
+    }
+
     #[inline(always)]
     fn new_thunk(&mut self, thunk: *mut u32) -> Word {
         if cfg!(debug_assertions) {
@@ -286,6 +297,7 @@ impl Heap {
         debug_assert!(self.done(cell).is_none());
         match unsafe { read_pair(at(cell)) }.0 {
             state::FAILED => Pending::Failed,
+            state if state & state::BUSY_APPLY != 0 => Pending::Application,
             state if state & (3 | state::BUSY_APPLY) == state::BUSY => Pending::Busy,
             state if state & 3 != state::CODE => Pending::Application,
             _ => Pending::Code,

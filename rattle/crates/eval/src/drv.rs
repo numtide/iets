@@ -8,10 +8,10 @@ mod text;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
-use crate::ctx::{Elem, tag};
+use crate::builtins::messages::Level;
+use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::hash::Algo;
-use crate::json::write_string;
 use crate::ops::Coerce;
 use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
@@ -35,6 +35,8 @@ pub struct Drvs {
     spare: Vec<Draft>,
     texts: [Vec<u8>; 2],
     seed: u64,
+    /// How many warnings there were about options.
+    warnings: u64,
 }
 
 /// A derivation while its attributes are read.
@@ -51,7 +53,7 @@ struct Draft {
     args: Vec<u8>,
     /// The attributes for `__structuredAttrs`.
     json: Vec<u8>,
-    /// The message of the JSON library about them.
+    /// A text in them that JSON cannot have.
     json_problem: Option<String>,
     /// Those of them that are options for the builder.
     options: Vec<u8>,
@@ -62,6 +64,8 @@ struct Draft {
     system: Vec<u8>,
     /// In the order of their texts.
     outputs: Vec<Sym>,
+    contexts: Union,
+    /// The union of `contexts`, at the end.
     context: CtxId,
     output_hash: Option<Vec<u8>>,
     algo: Option<Algo>,
@@ -74,8 +78,6 @@ struct Draft {
     submits_outputs: bool,
     /// It has the system feature for that. Structured attributes do not say it here.
     needs_rpc: bool,
-    /// An equal one must give the warning about its options again.
-    warns: bool,
 }
 
 impl Draft {
@@ -85,9 +87,10 @@ impl Draft {
         }
         self.builder.clear();
         self.system.clear();
-        (self.graph, self.json_problem) = (None, None);
+        (self.json_problem, self.graph) = (None, None);
         self.entries.clear();
         self.outputs.clear();
+        self.contexts.clear();
         (self.context, self.output_hash, self.algo, self.method) = (0, None, None, None);
         for flag in [
             &mut self.structured,
@@ -96,7 +99,6 @@ impl Draft {
             &mut self.impure,
             &mut self.submits_outputs,
             &mut self.needs_rpc,
-            &mut self.warns,
         ] {
             *flag = false;
         }
@@ -184,7 +186,8 @@ impl Vm {
         for k in 0..self.set_size(attrs) {
             let (key, cell) = self.nth_by_name(attrs, shape, k);
             if self.read_attribute(key, cell, draft).is_err() {
-                let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(key)).text("' of derivation '");
+                let msg =
+                    Msg::new("while evaluating attribute '").bytes(&self.quoted_name(key)).text("' of derivation '");
                 return Err(self.trace_part(attrs, key, msg.bytes(&draft.name).text("'")));
             }
         }
@@ -198,6 +201,7 @@ impl Vm {
             draft.env.extend_from_slice(&draft.json);
             end_entry(sym::JSON, start + ENTRY_START_OF_JSON, draft);
         }
+        draft.context = self.ctxs.union(&draft.contexts);
         Ok(())
     }
 
@@ -237,7 +241,7 @@ impl Vm {
             draft.args.push(b'"');
             let start = draft.args.len();
             let why = "while evaluating an element of the argument list";
-            self.coerce_for(self.heap.item(args, i), Coerce::ENV, why, &mut draft.args, &mut draft.context)?;
+            self.coerce_for(self.heap.item(args, i), Coerce::ENV, why, &mut draft.args, &mut draft.contexts)?;
             escape_from(&mut draft.args, start);
             draft.args.push(b'"');
         }
@@ -247,7 +251,7 @@ impl Vm {
     fn read_variable(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         write_entry_start(self.syms.text(key), &mut draft.env);
         let start = draft.env.len();
-        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.context)?;
+        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.contexts)?;
         match key {
             sym::BUILDER => write_escaped(&draft.env[start..], &mut draft.builder),
             sym::SYSTEM => draft.system.extend_from_slice(&draft.env[start..]),
@@ -273,7 +277,7 @@ impl Vm {
     fn read_json_attribute(&mut self, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         write_entry_start(b"__json", &mut draft.env);
         let start = draft.env.len();
-        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.context)?;
+        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.contexts)?;
         self.warn_about(
             draft,
             sym::JSON,
@@ -299,10 +303,7 @@ impl Vm {
     fn read_structured(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         let start = draft.json.len();
         draft.json.push(if draft.json.is_empty() { b'{' } else { b',' });
-        write_string(self.syms.text(key), &mut draft.json);
-        draft.json.push(b':');
-        let problem = self.json_or_problem(cell, true, &mut draft.json, &mut draft.context)?;
-        draft.json_problem = draft.json_problem.take().or(problem);
+        self.json_attribute(key, cell, &mut draft.json, &mut draft.contexts, &mut draft.json_problem)?;
         if is_option(self.syms.text(key)) {
             draft.options.push(if draft.options.is_empty() { b'{' } else { b',' });
             draft.options.extend_from_slice(&draft.json[start + 1..]);
@@ -310,7 +311,7 @@ impl Vm {
         match key {
             sym::BUILDER => {
                 let builder = self.need_string(cell)?;
-                draft.context = self.ctxs.join(draft.context, self.heap.context(builder));
+                draft.contexts.add(self.heap.context(builder));
                 write_escaped(self.text_of(builder), &mut draft.builder);
             }
             sym::SYSTEM => draft.system = self.need_plain_text(cell)?,
@@ -333,7 +334,7 @@ impl Vm {
                 let list = self.need_list(cell)?;
                 for i in 0..self.length(list) {
                     let name = self.need_string(self.heap.item(list, i))?;
-                    draft.context = self.ctxs.join(draft.context, self.heap.context(name));
+                    draft.contexts.add(self.heap.context(name));
                     if self.text_of(name) == b"builder-rpc-v0" {
                         draft.submits_outputs = true;
                         break;
@@ -361,7 +362,9 @@ impl Vm {
     fn warn_about(&mut self, draft: &Draft, key: Sym, text: &str) {
         let at = self.attr_place(self.origin_of(draft.attrs), key);
         let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
-        self.warn_while(doing.as_bytes(), text.as_bytes(), at);
+        if self.can_speak() {
+            self.warn_while(doing.as_bytes(), text.as_bytes(), at);
+        }
     }
 
     fn output_method(&mut self, mode: &[u8], name: &[u8]) -> Result<Method, Failed> {
@@ -403,14 +406,24 @@ impl Vm {
     fn finished(&mut self, draft: &mut Draft) -> Result<Word, Failed> {
         let key = self.key_of(draft);
         if let Some(&made) = self.drvs.made.get(&key) {
+            self.tell_made(draft, made);
             return Ok(made);
         }
+        let warnings = self.drvs.warnings;
         let made = self.new_derivation(draft)?;
-        // A second one must give the warning about its hash again.
-        if !draft.warns && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
+        // A second one must give the warnings about its hash and its options again.
+        if warnings == self.drvs.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
             self.drvs.made.insert(key, made);
         }
+        self.tell_made(draft, made);
         Ok(made)
+    }
+
+    fn tell_made(&mut self, draft: &Draft, made: Word) {
+        self.tell(Level::Chatty, |vm| {
+            let path = vm.get(made, sym::DRV_PATH).map_or(ERR, |path| vm.force(path));
+            [b"instantiated '", &draft.name[..], b"' -> '", vm.text_of(path), b"'"].concat()
+        });
     }
 
     fn key_of(&mut self, draft: &Draft) -> u128 {
@@ -445,14 +458,18 @@ impl Vm {
         let inputs = self.inputs_of(draft.context)?;
         self.check_draft(draft)?;
         let outputs = self.outputs_of(draft)?;
-        // Nix does not read the options of the other kinds.
+        // Nix does not read the options of the other kinds here.
         if matches!(outputs, Outputs::Deferred) {
             self.check_options(draft, &inputs)?;
         }
         if let Some(problem) = draft.json_problem.take() {
-            return Err(self.failed(Class::Foreign, problem));
+            return Err(self.failed(Class::Library, problem));
+        }
+        if let Some(problem) = draft.json_problem.take() {
+            return Err(self.failed(Class::Library, problem));
         }
         let made = self.write_derivation(draft, &inputs, outputs)?;
+        self.check_written(draft, &inputs, made)?;
         self.drvs.count += 1;
         Ok(made)
     }

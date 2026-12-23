@@ -316,44 +316,6 @@ pub(crate) fn revision_digest(text: &[u8]) -> Option<Digest> {
     read_digest(digits, algo, is_sri).ok()
 }
 
-/// The digest of a text that must be a SHA-1.
-pub(crate) fn sha1_digest(text: &[u8]) -> Result<Digest, Msg> {
-    let known = Some(Algo::Sha1);
-    match split_prefix(text) {
-        Some((name, digits, is_sri)) => {
-            let algo = Algo::parse(name).ok_or_else(|| unknown_algo(name))?;
-            read_typed(text, Some(algo), digits, is_sri, known)
-        }
-        None => read_typed(text, None, text, false, known),
-    }
-}
-
-fn unknown_algo(name: &[u8]) -> Msg {
-    let known = "', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'";
-    Msg::new("unknown hash algorithm '").bytes(name).text(known)
-}
-
-/// The digest `digits` of `text`. `said` is the algorithm in the text, `known` the one from the surroundings.
-fn read_typed(
-    text: &[u8],
-    said: Option<Algo>,
-    digits: &[u8],
-    is_sri: bool,
-    known: Option<Algo>,
-) -> Result<Digest, Msg> {
-    let quoted = || Msg::new("hash '").bytes(text);
-    let algo = match (said, known) {
-        (None, None) => {
-            return Err(quoted().text("' does not include a type, nor is the type otherwise known from context"));
-        }
-        (Some(said), Some(known)) if said != known => {
-            return Err(quoted().text("' should have type '").text(known.name()).text("'"));
-        }
-        (said, known) => said.or(known).expect("one of them"),
-    };
-    read_digest(digits, algo, is_sri)
-}
-
 impl Vm {
     /// An algorithm by its name. BLAKE3 needs an experimental feature.
     pub fn find_algo(&mut self, name: &[u8]) -> Result<Option<Algo>, Failed> {
@@ -366,7 +328,10 @@ impl Vm {
 
     /// As `find_algo`, but the algorithm must exist.
     pub fn need_algo(&mut self, name: &[u8]) -> Result<Algo, Failed> {
-        self.find_algo(name)?.ok_or_else(|| self.failed(Class::Usage, unknown_algo(name)))
+        self.find_algo(name)?.ok_or_else(|| {
+            let msg = Msg::new("unknown hash algorithm '").bytes(name);
+            self.failed(Class::Usage, msg.text("', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"))
+        })
     }
 
     /// Reads a digest in any form. `algo` is what the surroundings say.
@@ -375,7 +340,44 @@ impl Vm {
             Some((prefix, rest, is_sri)) => (Some(self.need_algo(prefix)?), rest, is_sri),
             None => (None, text, false),
         };
-        read_typed(text, prefix, rest, is_sri, algo).map_err(|msg| self.failed(Class::Eval, msg))
+        let quoted = || Msg::new("hash '").bytes(text);
+        let algo = match (prefix, algo) {
+            (None, None) => {
+                Err(quoted().text("' does not include a type, nor is the type otherwise known from context"))
+            }
+            (Some(said), Some(known)) if said != known => {
+                Err(quoted().text("' should have type '").text(known.name()).text("'"))
+            }
+            (said, known) => Ok(said.or(known).expect("one of them")),
+        };
+        algo.and_then(|algo| read_digest(rest, algo, is_sri)).map_err(|msg| self.failed(Class::Eval, msg))
+    }
+
+    /// The digest of a revision of a repository. It is a SHA-1 if it does not say what it is. `Input::getRev`
+    pub fn parse_revision(&mut self, text: &[u8]) -> Result<Digest, Failed> {
+        if let Some((name, rest, is_sri)) = split_prefix(text) {
+            let algo = self.need_algo(name)?;
+            if let Ok(digest) = read_digest(rest, algo, is_sri) {
+                return Ok(digest);
+            }
+        }
+        self.parse_hash(text, Some(Algo::Sha1))
+    }
+
+    /// The digest of a `narHash`. An empty text is a digest of zeros. `Input::getNarHash`
+    pub fn parse_nar_hash(&mut self, text: &[u8]) -> Result<Digest, Failed> {
+        if text.is_empty() {
+            return Ok(Digest::zero(Algo::Sha256));
+        }
+        let Some(at) = text.iter().position(|&c| c == b'-') else {
+            return Err(self.failed(Class::Eval, Msg::new("hash '").bytes(text).text("' is not SRI")));
+        };
+        let algo = self.need_algo(&text[..at])?;
+        let digest = read_digest(&text[at + 1..], algo, true).map_err(|msg| self.failed(Class::Eval, msg))?;
+        if algo != Algo::Sha256 {
+            return Err(self.failed(Class::Usage, "narHash must use SHA-256"));
+        }
+        Ok(digest)
     }
 
     /// As `parse_hash`, but an empty text is a digest of zeros, with a warning.

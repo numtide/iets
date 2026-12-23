@@ -10,6 +10,8 @@ nix --eval '<a>' -I a=dir
 nix --eval '<a>'
 nix --eval '<a/default.nix>' -I a=dir
 nix --eval -E 1 2
+nix --eval -E '{ a = '"''"'a$'"''"'; b = '"''"'a'"''"'; c = [ '"''"'x'"''"'${y}'"''"' ]; }'
+nix --eval -E 'builtins.trace { a = '"''"'x'"''"'${y} loooooooooooooooooooooooooooooooooooong looooooooooooooooooooong'"''"'; } 1'
 nix --eval -E 1 'throw "x"' 3
 nix --eval -E
 nix --eval -E ''
@@ -101,6 +103,9 @@ nix --eval -E '{ a = { x }: { b = x; }; }' -A a.b
 nix --eval -E '{ a = { x }: { b = x; }; }' -A a.b --arg x 7
 nix --eval -E '{ a = { x ? 5 }: { b = x; }; }' -A a
 nix --eval -E '{ a = x: { b = x; }; }' -A a.b
+nix --eval --show-trace -E 'let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }' -A a.2
+nix --eval -E 'let f = { x }: throw "a"; in { a = map f [ 1 { } { x = 1; } ]; }' -A a.1
+nix --eval --show-trace -E 'let f = builtins.mapAttrs (n: v: if v ? c then v.c else f v); in { a = f { b.c = throw "x"; }; }' -A a.b
 # Arguments for functions
 nix --eval -E '{ x ? 1 }: x' --arg x 2
 nix --eval -E '{ x ? 1 }: x' --argstr x 2
@@ -144,6 +149,9 @@ nix --eval --json --strict -E ./text
 nix --eval --json --strict -E ./absent
 nix --eval --json --strict -E '[ "${./text}" ./dir ./link ]'
 nix --eval --json --strict
+nix --eval --json -E '{ "=a" = { "b c" = 1; }; }'
+nix --eval --json --strict -E '{ "=a" = { "b c" = throw "x"; }; }'
+nix --eval -E 'builtins.toJSON { "if" = throw "x"; }'
 # Raw
 nix --eval --raw -E '"a\nb"'
 nix --eval --raw -E ./text
@@ -183,6 +191,97 @@ nix --eval -E '{ a = 1; a = 2; }'
 nix --eval -E 'builtins.addErrorContext "ctx" (throw "x")'
 nix --eval --show-trace -E 'builtins.addErrorContext "ctx" (throw "x")'
 nix --eval -E 'builtins.tryEval (throw "x")'
+nix --eval -E '{ "b c" = 1; }."b d"'
+nix --eval -E 'let a = { "if" = { "b c" = throw "x"; }; }; b = "b c"; in a."if".${b}'
+nix --eval -E 'builtins.path { path = ./.; "b c" = 1; }'
+nix --eval --strict --show-trace -E 'let a = { }; f = n: a.${n} or (throw "x"); in f "b"'
+nix --eval --strict --show-trace -E 'let inherit (builtins) head; v = throw "x"; f = l: (head l).b.value ? c; in f [ { b.value = v; } ]'
+nix --eval --strict --show-trace -E 'let v = map (x: throw "x") [ 1 ]; in builtins.listToAttrs (map (name: { inherit name; }) v)'
+nix --eval --strict --show-trace -E 'let v = builtins.mapAttrs (n: x: throw "x") { outPath = 1; }; in "${v}"'
+nix --eval --strict --show-trace -E 'let f = builtins.warn "m"; s = { w = f (throw "x"); }; in s.w'
+nix --eval --strict --show-trace -E 'let g = builtins.foldl'"'"' (a: b: throw "x") 1; in g [ 1 2 ]'
+nix --eval --strict --show-trace -E 'let v = map (builtins.seq 1) [ (throw "x") ]; in 1 + builtins.head v'
+nix --eval --strict --show-trace -E 'let f = x: y: throw "x"; in (f 1) 2'
+nix --eval --strict --show-trace -E 'let a = throw "x"; b = { inherit (a) c; }; in b.c'
+nix --eval --strict --show-trace -E 'let s = builtins.mapAttrs (n: v: if v == 1 then s.b + 1 else t) { a = 1; b = 2; }; t = s.a; in t'
+nix --eval --strict --show-trace -E 'let s = { ab = throw "x"; }; f = k: s.${k + "b"}; in f "a"'
+nix --eval --strict --show-trace -E 'let s = { a = 1; }; in s.${"b" + "c"}'
+nix --eval --strict --show-trace -E 'let s.a = { }; f = k: s.a.${"a" + k}.b or (throw "x"); in f "c"'
+nix --eval --strict --show-trace -E 'let s.a.b = { }; in s.a.b.c or (1 + throw "x")'
+nix --eval --strict --show-trace -E 'let s.a = 1; in s.${1 + 1}'
+nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 1)'
+nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
+nix --eval --strict --show-trace -E 'let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a'
+nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")'
+nix --eval --strict -E 'map builtins.flakeRefToString [ { type = "git"; url = "/a//b c/"; } { type = "git"; url = "h.org:/a"; rev = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; } { type = "hg"; url = "https://h.org/a"; ref = "b"; } { type = "path"; path = "/a/"; } { type = "file"; url = "https://h.org/a"; narHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"; } ]' --option extra-experimental-features flakes
+nix --eval -E 'builtins.flakeRefToString { type = "git"; url = "https://h.org/a"; rev = "1"; }'
+nix --eval -E 'builtins.flakeRefToString { type = "tarball"; url = "https://h.org/a"; narHash = "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk="; }'
+nix --eval -E 'builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; lastModified = "1"; }' --option extra-experimental-features flakes
+nix --eval -E 'builtins.parseFlakeRef "github:a/b?rev=1"' --option extra-experimental-features flakes
+nix --eval -E 'builtins.parseFlakeRef "path:%2F/a"' --option extra-experimental-features flakes
+nix --eval -E 'builtins.fetchGit { url = "./a"; revCount = -1; }'
+nix --eval --strict -E 'map builtins.parseFlakeRef [ "https://[::1]:80/a?b c=1" "nixpkgs/a/0123456789012345678901234567890123456789" "github:a/b/v1.0/x" "git+ssh://git@h.org/a?ref=%C3%A9" ]' --option extra-experimental-features flakes
+nix --eval -E 'builtins.parseFlakeRef "https://h.org/a?b=c{"'
+nix --eval -E 'builtins.parseFlakeRef "https://h.org/{"'
+nix --eval -E 'builtins.parseFlakeRef "git+https://h.org/a?ref=a..b"'
+nix --eval -E 'builtins.parseFlakeRef "github:a/b?ref=-a"' --option extra-experimental-features flakes
+nix --eval -E 'builtins.fetchTarball "https://h.org/%zz"'
+nix --eval -E 'builtins.fetchGit "h.org"'
+nix --eval -E 'false || [ (let a_name_that_is_so_long_that_the_parser_skips_it = 1; in { a = "b"; }) ]'
+nix --eval -E 'true && [ ("a text that is so long that the parser skips the group" + "b") ]'
+nix --eval -E 'let late = [ { a = unknown; } ]; in builtins.trace "never" 1'
+nix --eval -E 'builtins.trace "one" (builtins.trace "two" (import ./fails/unknown.nix))'
+nix --eval -E 'builtins.trace "after the warning" ((x: x) or 1)'
+nix --eval -E '(derivation { name = "a"; system = "x"; builder = "b"; __structuredAttrs = true; b = builtins.substring 0 1 "é"; }).drvPath'
+nix --eval -E '(derivation { name = "a"; system = "x"; builder = "b"; __structuredAttrs = true; ${builtins.substring 0 1 "é"} = 1; }).drvPath'
+nix --eval -E 'builtins.parseFlakeRef "github:a/b?ref=d&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+nix --eval -E 'builtins.parseFlakeRef "path:/a/b#c"'
+nix --eval -E 'builtins.trace "é	1 日本	2 ❌	3 a​	4" 1'
+nix --eval --show-trace -E 'builtins.fetchurl { url = 1; }'
+nix --eval --show-trace -E 'import fails/plus.nix'
+nix --eval --show-trace -E 'import ./fails/plus.nix'
+nix --eval --show-trace fails/plus.nix
+nix --eval --show-trace -E 'builtins.trace "once" (import ./fails/unknown.nix)'
+nix --eval --strict --show-trace -E 'let a = { z = 1; b = 2; }; in { b = throw "b"; z = throw "z"; }'
+nix --eval --show-trace fails/function.nix --arg x 1
+nix --eval --show-trace fails/attribute.nix -A f --arg x 1
+nix --eval --show-trace fails/attribute.nix -A f.a --arg x 1
+nix --eval --strict --json --show-trace -E '{ x }: [ (map ({ a }: a) [ x ]) ]' --arg x 1
+nix --eval --json --strict -E '[ 1 "b" ("a" + builtins.substring 0 1 "é" + "b") ]'
+nix --eval --option extra-experimental-features flakes -E 'builtins.getFlake "git+file:///no/such/folder"'
+nix --eval --strict --show-trace -E '(derivationStrict { name = "a"; builder = "b"; system = "s"; outputHash = ""; outputHashAlgo = "md5"; }).lib'
+nix --eval --strict --xml --show-trace -E '{ b = [ (map ({ a }: a) [ 1 ]) ]; }'
+nix --eval --strict -E '(derivation { name = "n"; system = "x"; builder = "b"; __structuredAttrs = true; exportReferencesGraph = [ "r" "" ]; }).drvPath'
+nix --eval --strict -E '(derivation { name = "n"; system = "x"; builder = "b"; __structuredAttrs = true; outputChecks.out.maxSize = "a"; }).drvPath'
+nix --eval --json -E '{ a = /no/such/file; b = 1 + 1; }'
+nix --eval --json --strict -E '{ outPath = [ (throw "t") ]; }'
+nix --eval --json -E 'map (x: x) [ 1 ]'
+nix --eval --strict -E 'map { __functor = b: { a }: a; } [ { } ]'
+nix --eval --strict -E 'let f = { ${"a" + "b"} = { x }: x; }; in f.ab { }'
+nix --eval --strict --show-trace -E '(let x = 1; in builtins.seq x) (throw "t")'
+nix --eval --strict --show-trace -E '{ inherit (1 // 1) a; }'
+nix --eval --strict --show-trace -E '{ v = 3; }.v.c or ({ }.v.a 1)'
+nix --eval --strict --show-trace -E '({ b = 1; }.b).b'
+nix --eval --strict --show-trace -E '{ v = 3; }.v.c or (builtins.length { })'
+nix --eval --strict -E 'throw /no/such/file'
+nix --eval --strict -E 'builtins.tryEval (throw /no/such/file)'
+nix --eval --strict -E 'builtins.seq 1 (throw "t") 2'
+nix --eval --strict -E 'builtins.head [ (throw "t") ] 2'
+nix --eval --strict -E 'let f = f: g: f.name != g.name; in f { name = [ ]; } true'
+nix --eval --strict -E 'builtins.path { path = "a"; }'
+nix --eval --strict -E 'builtins.foldl'"'"' (r: { a }: a) 1 [ { } ]'
+nix --eval --strict -E 'let f = x: throw "x"; in builtins.mapAttrs (n: f) { type = 1; } == { }'
+nix --eval --strict -E '{ "\t" = 1; " " = 1; "\n" = 1; }.a'
+nix --eval --strict -E 'let f = f: if f ? a then f.b or (let g = f.c; in g) else throw "x"; in f { }'
+nix --eval --strict -E 'let f = x: { a = { b = x; }; }; in (f { }).a.b.c'
+nix --eval --strict -E 'let x.a = { }; y.a = { }; f = c: (if c then x else y).a.c; in f true'
+nix --eval --strict -E '(builtins.trace "t" { a = { }; }).a.b'
+nix --eval --strict -E 'with { a.b = { }; }; a.b.c'
+nix --eval --strict -E 'let s.a = { }; f = x: x.a.b or (let y.b = throw "x"; in with { q = 1; }; y.b + 1); in f s'
+nix --eval --strict -E 'let c = with c; { a = 1; }.b or d; in c'
+nix --eval --strict -E 'let c = builtins.addErrorContext "x" c; in c'
+nix --eval --strict -E 'with 1; a'
+nix --eval --strict -E 'let l = map (x: builtins.trace l 1) [ 1 ]; in l'
 # The command line
 nix --foo
 nix --eval --foo -E 1
@@ -233,6 +332,21 @@ nix --eval -E 1 -j foo
 nix --eval -E 1 --option max-jobs foo
 nix --eval -E 1 --http-connections foo
 nix --eval -E 1 --option cores 1x
+nix --eval --option foo 1 -E 1 --option bar 2 --option foo 3
+nix --eval --option foo 1 -E 1 --nope
+nix --eval --max-call-depth 4294967296 -E 1
+nix --eval --option cores 4194304k --option timeout -1 --option log-lines 4294967296 -E 1
+nix --eval --option cores 4294967296 --option log-lines -1 -E 1
+nix --eval --log-format raw --log-format x -E 1
+nix --parse --arg x '1 +' -E 1
+nix --find-file --parse -I a=dir a
+nix --eval --arg-from-file x dir -E 1
+nix --eval -vv --strict -E '[ (import ./dir) (import ./dir/default.nix) (builtins.scopedImport { } ./dir) (import ./.) ]'
+nix --eval -vv -E 'let d = n: derivation { inherit n; name = "a"; system = "b"; builder = "c"; }; in [ (d 1).drvPath (d 2).drvPath (d 1).drvPath ] == [ ]'
+nix --eval -vv -E 'let d = n: derivation { inherit n; name = "a"; system = "b"; builder = "c"; }; in builtins.map (n: (d n).drvPath) [ 1 2 1 ]' --strict
+nix --eval --quiet --quiet -E 'builtins.warn "a" (builtins.trace "b" 1)'
+nix --eval --quiet --quiet --quiet --option foo 1 -E 'builtins.warn "a" (builtins.trace "b" 1)'
+nix --eval --quiet -v -v -E 1
 nix --eval -E 1 --option lint-url-literals foo
 nix --eval -E 1 --lint-url-literals foo
 nix --eval --lint-url-literals fatal -E http://foo.bar
@@ -257,6 +371,18 @@ nix --eval -E 'builtins ? currentSystem' --pure-eval --impure
 nix --eval -E 'builtins ? getFlake' --extra-experimental-features flakes
 nix --eval -E 'builtins ? getFlake' --experimental-features 'flakes nope'
 nix --eval -E 'builtins ? fetchTree' --experimental-features flakes
+nix --eval --strict -E 'builtins.parseFlakeRef "git+https://a.b/c?dir=d"'
+nix --eval --strict -E 'builtins.parseFlakeRef "github:a/b"'
+nix --eval --strict -E 'builtins.parseFlakeRef "x:a"'
+nix --eval --strict -E 'builtins.flakeRefToString { }'
+nix --eval -E 'builtins.appendContext "a" { "b.c" = { path = true; }; }'
+nix --eval -E '(derivation { name = "x"; system = "s"; builder = "b"; "a.b" = throw "x"; }).drvPath'
+nix --eval -E 'builtins.flakeRefToString { type = "path"; path = "x"; "a.b" = -1; }'
+nix --eval -E 'builtins.fetchGit { url = /a; "a.b" = { }; }'
+nix --eval --strict -E 'builtins.flakeRefToString { type = "path"; path = "/a"; }'
+nix --eval --strict -E 'builtins.tryEval (builtins.getFlake (throw "x"))'
+nix --eval --extra-experimental-features fetch-tree -E 'builtins.fetchTree "github:a/b"'
+NIX_REMOTE='dummy://?read-only=false' nix --eval --read-write-mode --option allow-import-from-derivation false -E 'import (derivation { name = "a"; system = "x86_64-linux"; builder = "/bin/sh"; })'
 nix --eval -E '1 |> (x: x)'
 nix --eval -E '1 |> (x: x)' --extra-experimental-features pipe-operators
 nix --eval -E 'builtins.warn "x" 1'

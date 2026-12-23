@@ -4,12 +4,14 @@ use std::collections::HashMap;
 use std::io::Result as IoResult;
 
 use crate::added::{Added, Adding, Located};
-use crate::ctx::{Elem, tag};
+use crate::builtins::messages::Level;
+use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::internal::{self, plain_path};
 use crate::ops::Coerce;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
+use crate::print::write_path;
 use crate::spath::Method;
 use crate::sym;
 use crate::sys::{self, FileKind, Texts};
@@ -145,6 +147,7 @@ impl Vm {
         let cell = match self.files.imported.get(&file) {
             Some(&cell) => cell,
             None => {
+                self.tell_file(&file);
                 let f = self.read_source(&file)?;
                 let cell = self.compiled(f, &[])?;
                 self.files.imported.insert(file, cell);
@@ -155,14 +158,41 @@ impl Vm {
         Ok(cell)
     }
 
+    /// The first file of an evaluation. As in Nix, an `import` of the same file evaluates it again.
+    pub fn main_file(&mut self, path: &[u8]) -> Result<Word, Failed> {
+        let file = self.resolve_import(path)?;
+        let f = self.read_source(&file)?;
+        self.compiled(f, &[])
+    }
+
+    /// The path of the file whose value is `cell`, if `import` made it. `pc` is the address of its code.
+    pub(crate) fn file_of(&self, cell: Word, pc: u32) -> Option<&'static [u8]> {
+        let unit = &self.code.units[self.code.unit_of(pc)? as usize];
+        let file = self.files.file(unit.file);
+        (self.files.imported.get(file.path) == Some(&cell)).then_some(file.shown)
+    }
+
     /// `scopedImport`: the names of `scope` are defined in the file.
     pub fn import_with(&mut self, scope: Word, path: &[u8]) -> Result<Word, Failed> {
         let shape = self.shape_of(scope);
         let names = self.shapes.names(shape).to_vec();
         let extra: Vec<(Sym, Word)> = names.into_iter().zip(self.slots(scope).iter().copied()).collect();
+        self.tell_file(path);
         let file = self.resolve_import(path)?;
         let f = self.read_source(&file)?;
         self.compiled(f, &extra)
+    }
+
+    fn tell_file(&mut self, path: &[u8]) {
+        self.tell(Level::Talkative, |_| {
+            let mut text = b"evaluating file '".to_vec();
+            match internal::find(path) {
+                Some(file) => text.extend_from_slice(file.shown),
+                None => write_path(path, &mut text),
+            }
+            text.push(b'\'');
+            text
+        });
     }
 
     /// The cell of an expression that is not in a file. `dir` is the folder for its relative paths.
@@ -286,9 +316,10 @@ impl Vm {
             None => Vec::new(),
         };
         let path = self.attr_for(entry, sym::PATH, "in an element of the __nixPath")?;
-        let (mut text, mut context) = (Vec::new(), 0);
+        let (mut text, mut contexts) = (Vec::new(), Union::default());
         let why = "while evaluating the `path` attribute of an element of the list passed to builtins.findFile";
-        self.coerce_for(path, Coerce::PLAIN, why, &mut text, &mut context)?;
+        self.coerce_for(path, Coerce::PLAIN, why, &mut text, &mut contexts)?;
+        let context = self.ctxs.union(&contexts);
         if let Err(missing) = self.realise(context)? {
             let msg = Msg::new("cannot find '").bytes(&text).text("', since path '").bytes(base_name(&missing));
             return Err(self.failed(Class::Eval, msg.text("' is not valid")));
@@ -316,17 +347,14 @@ impl Vm {
             return Ok(exists);
         }
         let shown = String::from_utf8_lossy(entry);
-        let exists = if is_url(entry) {
+        if is_url(entry) {
             self.warn(&format!("Nix search path entry '{shown}' cannot be downloaded, ignoring"));
-            false
-        } else {
-            let real = self.resolved(&absolute(entry), true)?;
-            let exists = self.file_kind(&real, false)?.is_some();
-            if !exists {
-                self.warn(&format!("Nix search path entry '{shown}' does not exist, ignoring"));
-            }
-            exists
-        };
+        }
+        let real = self.resolved(&absolute(entry), true)?;
+        let exists = self.file_kind(&real, false)?.is_some();
+        if !exists {
+            self.warn(&format!("Nix search path entry '{shown}' does not exist, ignoring"));
+        }
         self.files.entries.insert(entry.to_vec(), exists);
         Ok(exists)
     }
@@ -351,7 +379,7 @@ impl Vm {
 pub(crate) type SearchEntry = (Vec<u8>, Vec<u8>);
 
 /// A path from the folder of the process.
-fn absolute(path: &[u8]) -> Vec<u8> {
+pub(crate) fn absolute(path: &[u8]) -> Vec<u8> {
     let here = if path.starts_with(b"/") { Vec::new() } else { sys::current_dir().unwrap_or_default() };
     joined(&here, path)
 }

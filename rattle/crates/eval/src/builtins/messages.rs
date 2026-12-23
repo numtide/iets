@@ -1,7 +1,12 @@
 //! Lines on stderr, as the logger of Nix writes them.
 
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+
+use super::width::first_char;
 
 const ESCAPE: u8 = 0x1b;
 
@@ -15,14 +20,89 @@ pub(crate) fn quietly<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Writes `text` and the end of the line. Nobody can use an error of this write.
+pub(crate) fn is_muted() -> bool {
+    IS_MUTED.load(Relaxed)
+}
+
+/// `Verbosity` in N/../libutil/include/nix/util/logging.hh.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum Level {
+    Error,
+    Warning,
+    Notice,
+    Info,
+    Talkative,
+    Chatty,
+    Debug,
+    Vomit,
+}
+
+static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
+
+/// Whether the command wants messages of this level. It always wants those of `Level::Error`.
+pub fn shows(level: Level) -> bool {
+    level as u8 <= LEVEL.load(Relaxed)
+}
+
+pub fn set_level(level: Level) {
+    LEVEL.store(level as u8, Relaxed);
+}
+
+pub fn show_more() {
+    LEVEL.store((LEVEL.load(Relaxed) + 1).min(Level::Vomit as u8), Relaxed);
+}
+
+pub fn show_less() {
+    LEVEL.store(LEVEL.load(Relaxed).saturating_sub(1), Relaxed);
+}
+
+/// The messages of this command, as hashes. The program can evaluate a command a second time.
+static MESSAGES: Mutex<Messages> = Mutex::new(Messages { now: Vec::new(), before: BTreeMap::new() });
+
+struct Messages {
+    now: Vec<u64>,
+    /// How often the evaluation before wrote each message that this one did not repeat yet.
+    before: BTreeMap<u64, u32>,
+}
+
+/// Starts another evaluation of the same command. It writes no message that the one before wrote already.
+pub fn start_again() {
+    let mut messages = MESSAGES.lock().expect("no panic while it was locked");
+    messages.before.clear();
+    for message in std::mem::take(&mut messages.now) {
+        *messages.before.entry(message).or_default() += 1;
+    }
+}
+
+/// Writes whole lines. Nobody can use an error of this write.
+pub fn write(message: &[u8]) {
+    let mut hasher = DefaultHasher::new();
+    message.hash(&mut hasher);
+    let hash = hasher.finish();
+    let mut messages = MESSAGES.lock().expect("no panic while it was locked");
+    messages.now.push(hash);
+    match messages.before.get_mut(&hash) {
+        Some(count) if *count > 0 => *count -= 1,
+        _ => drop(std::io::stderr().write_all(message)),
+    }
+}
+
+/// As `log`, for a warning.
+pub fn log_warning(text: &[u8]) {
+    if shows(Level::Warning) {
+        log(text);
+    }
+}
+
+/// Writes `text` and the end of the line.
 pub fn log(text: &[u8]) {
     if IS_MUTED.load(Relaxed) {
         return;
     }
     let mut line = filtered(text);
     line.push(b'\n');
-    let _ = std::io::stderr().write_all(&line);
+    write(&line);
 }
 
 /// A warning with the text of an expression. The lines after the first one start below its text.
@@ -30,7 +110,7 @@ pub fn warn(text: &[u8]) {
     let prefix = b"evaluation warning: ";
     let shown = without_space_at_end(text);
     if text.starts_with(b"\n") {
-        return log(&[&prefix[..prefix.len() - 1], shown].concat());
+        return log_warning(&[&prefix[..prefix.len() - 1], shown].concat());
     }
     let mut out = Vec::new();
     for (i, line) in shown.split(|&c| c == b'\n').enumerate().filter(|_| !shown.is_empty()) {
@@ -38,7 +118,7 @@ pub fn warn(text: &[u8]) {
         out.extend_from_slice(if i == 0 { b"" } else { b"\n" });
         out.extend_from_slice(without_space_at_end(&[start, line].concat()));
     }
-    log(&out);
+    log_warning(&out);
 }
 
 fn without_space_at_end(text: &[u8]) -> &[u8] {
@@ -46,9 +126,8 @@ fn without_space_at_end(text: &[u8]) -> &[u8] {
     &text[..end]
 }
 
-/// Without escape sequences, and with spaces for tabs. The columns count from the start of the text, not of the line, and a wide
-/// character counts as one column, which is not so for Nix.
-fn filtered(text: &[u8]) -> Vec<u8> {
+/// Without escape sequences, and with spaces for tabs. The columns count from the start of the text, not of the line.
+pub(crate) fn filtered(text: &[u8]) -> Vec<u8> {
     let (mut out, mut column, mut at) = (Vec::with_capacity(text.len() + 1), 0, 0);
     while let Some(&c) = text.get(at) {
         match c {
@@ -63,9 +142,11 @@ fn filtered(text: &[u8]) -> Vec<u8> {
             }
             b'\r' | 7 => {}
             _ => {
-                out.push(c);
-                let is_inside = c & 0xc0 == 0x80;
-                column += !(c.is_ascii_control() || is_inside) as usize;
+                let (columns, len) = first_char(&text[at..]);
+                out.extend_from_slice(&text[at..at + len]);
+                column += columns;
+                at += len;
+                continue;
             }
         }
         at += 1;

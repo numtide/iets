@@ -146,7 +146,8 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
         let result = vm.forced(result)?;
         if !vm.heap.is_list(result) {
             vm.fail_type("a list", result);
-            vm.trace_at(CONCAT_MAP.result, vm.place_of_function(f));
+            let at = vm.place_of_value(f);
+            vm.trace_at(CONCAT_MAP.result, at);
             return Err(Failed);
         }
         lists.push(result);

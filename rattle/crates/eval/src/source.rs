@@ -5,8 +5,9 @@
 //! dropped then, because it is equal to the old one. A debug build compares both after each compile.
 
 use crate::code::*;
-use crate::parse::{DYNAMIC, NodeKind, Tree};
+use crate::parse::{DYNAMIC, NodeKind, Tree, parse_at};
 use crate::pos::Pos;
+use crate::print::write_name;
 use crate::skip::skip_group;
 use crate::sym::Syms;
 use crate::vm::Vm;
@@ -35,7 +36,12 @@ pub struct DynamicName {
     pub byte: Byte,
 }
 
+pub const WHOLE_SET: Sym = NONE;
+
 pub const DYNAMIC_NAME: char = '\0';
+
+/// The trace for the expression that a selection starts with.
+pub(crate) const SELECTING: &str = "while selecting an attribute";
 
 /// The positions of one body.
 #[derive(Clone, Default, Debug)]
@@ -43,10 +49,13 @@ pub struct BodySource {
     pub body: BodyId,
     /// The word offset of each operation, and its position.
     pub marks: Vec<(u32, Byte)>,
-    /// The word offset of each operation with a dynamic name, and the position of the expression of the name.
-    pub names: Vec<(u32, Byte)>,
+    /// The positions of what operations use: for the word offset of an operation with a dynamic name, the expression of the
+    /// name, and for a descriptor of `WVAR` the `with`.
+    pub used: Vec<(u32, Byte)>,
     /// The inner ones come first.
     pub within: Vec<Within>,
+    /// The word offsets where the function of each call starts and ends.
+    pub functions: Vec<(u32, u32)>,
     /// For a function: the start of `a: …` for each argument that this body takes.
     pub arguments: Vec<Byte>,
     /// The names of its set pattern, in the order of `Form::names`.
@@ -59,7 +68,7 @@ pub struct UnitSource {
     unit: u32,
     /// By body number.
     bodies: Vec<BodySource>,
-    /// The names of all sets, by number of the set and symbol.
+    /// The names of all sets, by number of the set and symbol. The name `WHOLE_SET` is the set itself.
     names: Vec<(LitId, Sym, Byte)>,
     /// The names in sets that have a thunk as their value, by its body.
     bindings: Vec<(BodyId, Sym, Byte)>,
@@ -97,8 +106,9 @@ pub(crate) struct Trail {
     lit_shift: u32,
     /// Of the bodies that are not complete. The offsets count from the start of `Gen::words`.
     marks: Vec<(u32, Byte)>,
-    dynamic_names: Vec<(u32, Byte)>,
+    used: Vec<(u32, Byte)>,
     within: Vec<Within>,
+    functions: Vec<(u32, u32)>,
 }
 
 impl Trail {
@@ -108,8 +118,9 @@ impl Trail {
             body_shift: unit.body.wrapping_sub(now.body),
             lit_shift: unit.lit.wrapping_sub(now.lit),
             marks: Vec::new(),
-            dynamic_names: Vec::new(),
+            used: Vec::new(),
             within: Vec::new(),
+            functions: Vec::new(),
         }
     }
 
@@ -117,12 +128,16 @@ impl Trail {
         self.marks.push((offset as u32, byte));
     }
 
-    pub fn dynamic_name(&mut self, offset: usize, byte: Byte) {
-        self.dynamic_names.push((offset as u32, byte));
+    pub fn used(&mut self, offset: usize, byte: Byte) {
+        self.used.push((offset as u32, byte));
     }
 
     pub fn within(&mut self, first: usize, end: usize, text: String, byte: Byte, names: Vec<DynamicName>) {
         self.within.push(Within { first: first as u32, end: end as u32, text, byte, names });
+    }
+
+    pub fn function(&mut self, first: usize, end: usize) {
+        self.functions.push((first as u32, end as u32));
     }
 
     /// Ends a body that starts at word `start`. `new` is its number in this compile.
@@ -134,14 +149,17 @@ impl Trail {
     pub fn end_known(&mut self, start: usize, body: BodyId, arguments: Vec<Byte>, formals: Vec<Byte>) {
         let start = start as u32;
         let marks = split_from(&mut self.marks, start);
-        let names = split_from(&mut self.dynamic_names, start);
+        let used = split_from(&mut self.used, start);
         let first = self.within.iter().rposition(|within| within.first < start).map_or(0, |last| last + 1);
         let mut within = self.within.split_off(first);
         for within in &mut within {
             (within.first, within.end) = (within.first - start, within.end - start);
             within.names.iter_mut().for_each(|name| name.offset -= start);
         }
-        self.found.bodies.push(BodySource { body, marks, names, within, arguments, formals });
+        let first = self.functions.iter().rposition(|function| function.0 < start).map_or(0, |last| last + 1);
+        let mut functions = self.functions.split_off(first);
+        functions.iter_mut().for_each(|function| *function = (function.0 - start, function.1 - start));
+        self.found.bodies.push(BodySource { body, marks, used, within, functions, arguments, formals });
     }
 
     pub fn name(&mut self, literal: LitId, name: Sym, byte: Byte) {
@@ -173,6 +191,11 @@ pub(crate) fn position_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
     match node.kind {
         NodeKind::Int | NodeKind::Float | NodeKind::Text | NodeKind::LongText | NodeKind::Path | NodeKind::Let => NONE,
         NodeKind::Not | NodeKind::Has => position_of(tree, text, node.a),
+        NodeKind::Late => {
+            let mut late = Tree::new();
+            let read = parse_at(text, node.a, node.b, &mut Syms::new(), b"", &mut late);
+            read.map_or(NONE, |()| position_of(&late, text, late.root))
+        }
         NodeKind::List if node.b == 0 => NONE,
         NodeKind::List => position_of(tree, text, tree.extra[node.a as usize]),
         // The first part of the string, not the quote. An indented string has the position of its start.
@@ -367,7 +390,8 @@ impl Compare<'_> {
     fn late(&self, i: u32) -> Check {
         let code = &self.vm.code;
         let (a, b) = (code.lates.get(self.first.late + i), code.lates.get(self.second.late + i));
-        same("late value", (a.start, a.end, a.level, a.name), (b.start, b.end, b.level, b.name))?;
+        same("late value", (a.start, a.end, a.level), (b.start, b.end, b.level))?;
+        same("name of a late value", a.name, b.name)?;
         same("body", a.body - self.first.body, b.body - self.second.body)?;
         self.scope_number(a.scope, b.scope)
     }
@@ -393,7 +417,14 @@ impl Compare<'_> {
 
 /// The text of a trace about `a.b.c`.
 pub(crate) fn selection_text(syms: &Syms, names: &[u32]) -> String {
-    let show = |&name: &u32| if name & DYNAMIC != 0 { DYNAMIC_NAME.to_string() } else { syms.show(name) };
+    let show = |&name: &u32| {
+        if name & DYNAMIC != 0 {
+            return DYNAMIC_NAME.to_string();
+        }
+        let mut text = Vec::new();
+        write_name(syms.text(name), &mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    };
     format!("while evaluating the attribute '{}'", names.iter().map(show).collect::<Vec<_>>().join("."))
 }
 
@@ -424,7 +455,17 @@ mod tests {
         let pc = compile(&mut vm, text, operation);
         let source = vm.code_pos(pc).map_or("", |at| &text[at.byte as usize..]).to_string();
         let texts = vm.code_traces(pc, &[]).into_iter();
-        (source, texts.map(|(text, _)| String::from_utf8_lossy(text.as_bytes()).into_owned()).collect())
+        (source, texts.map(|around| String::from_utf8_lossy(around.text.as_bytes()).into_owned()).collect())
+    }
+
+    /// The check after each compile must accept the origins of dynamic names.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn late_values_with_dynamic_names() {
+        let (_lock, mut vm) = vm();
+        let value = format!("{{ a = [ {} ]; }}", "x ".repeat(2000));
+        vm.eval_text(format!("x: {{ ${{x}} = {value}; b.${{x}} = {value}; }}").as_bytes(), b"/");
+        assert!(vm.code.lates.len() >= 2);
     }
 
     /// The positions and the traces of `nix-instantiate --show-trace`.
@@ -488,7 +529,7 @@ mod tests {
         for (text, operation, expected) in cases {
             let (_lock, mut vm) = vm();
             let pc = compile(&mut vm, text, operation);
-            assert_eq!(vm.dynamic_name_pos(pc).map(|at| &text[at.byte as usize..]), expected, "{text}");
+            assert_eq!(vm.used_pos(pc).map(|at| &text[at.byte as usize..]), expected, "{text}");
         }
     }
 }

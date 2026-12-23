@@ -39,6 +39,36 @@ pub struct Ctxs {
     joined: NumberMap,
 }
 
+/// The contexts of the parts of a string. A number for the union after each part would take quadratic space.
+#[derive(Default)]
+pub struct Union {
+    first: CtxId,
+    others: Vec<CtxId>,
+}
+
+impl Union {
+    #[inline(always)]
+    pub fn add(&mut self, context: CtxId) {
+        if context != 0 && context != self.first {
+            self.add_different(context);
+        }
+    }
+
+    #[inline(never)]
+    fn add_different(&mut self, context: CtxId) {
+        if self.first == 0 {
+            self.first = context;
+        } else if self.others.last() != Some(&context) {
+            self.others.push(context);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.first = 0;
+        self.others.clear();
+    }
+}
+
 fn hash(elems: &[Elem]) -> u32 {
     let mut state = elems.len() as u64;
     for elem in elems {
@@ -86,8 +116,9 @@ impl Ctxs {
         }
         let context = self.spans.len() as CtxId;
         let start = self.elems.len() as u32;
+        let Ok(end) = u32::try_from(self.elems.len() + elems.len()) else { crate::sys::exit_full("context table") };
         self.elems.extend_from_slice(elems);
-        self.spans.push(Span { start, end: self.elems.len() as u32, hash });
+        self.spans.push(Span { start, end, hash });
         self.slots[at & mask] = context + 1;
         if self.spans.len() * 2 > self.slots.len() {
             self.grow();
@@ -121,6 +152,25 @@ impl Ctxs {
         elems.sort_unstable();
         elems.dedup();
         self.intern(&elems)
+    }
+
+    #[inline(always)]
+    pub fn union(&mut self, union: &Union) -> CtxId {
+        match union.others[..] {
+            [] => union.first,
+            [other] => self.join(union.first, other),
+            _ => self.join_all(union),
+        }
+    }
+
+    #[inline(never)]
+    fn join_all(&mut self, union: &Union) -> CtxId {
+        let mut contexts = union.others.clone();
+        contexts.push(union.first);
+        contexts.sort_unstable();
+        contexts.dedup();
+        let elems = contexts.iter().flat_map(|&context| self.elems(context)).copied().collect();
+        self.from_elems(elems)
     }
 
     #[inline(always)]

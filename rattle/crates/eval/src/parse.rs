@@ -93,8 +93,15 @@ pub struct Node {
     pub b: u32,
 }
 
-/// Nix sees more than one string here, such as in `''a''$b''`. So this is no name of an attribute that Nix knows early.
+/// Nix sees more than one string here, such as in `''a''$b''`. So this is no name of an attribute that Nix knows early, and
+/// its value is a thunk.
 pub const JOINED: u32 = 1;
+
+impl Node {
+    pub fn is_joined_text(self) -> bool {
+        matches!(self.kind, NodeKind::Text | NodeKind::LongText) && self.b == JOINED
+    }
+}
 
 /// In a path or in `Binding::name`: not a symbol but the node of a dynamic name.
 pub const DYNAMIC: u32 = 1 << 31;
@@ -126,6 +133,8 @@ pub struct SetLit {
     pub count: u32,
     pub dynamic: u32,
     pub recursive: bool,
+    /// False for the inner set of a path such as `a.b = 1`. Nix has no position for it.
+    pub has_braces: bool,
     /// The first of its `inherit (e)`, or `NONE`.
     pub sources: u32,
 }
@@ -134,6 +143,8 @@ pub struct SetLit {
 #[derive(Clone, Copy, Debug)]
 pub struct Source {
     pub value: NodeId,
+    /// The first byte after the parenthesis.
+    pub at: u32,
     pub next: u32,
 }
 
@@ -313,9 +324,9 @@ impl Tree {
         }
     }
 
-    fn add_source(&mut self, set: u32, value: NodeId) -> u32 {
+    fn add_source(&mut self, set: u32, value: NodeId, at: u32) -> u32 {
         let lit = &mut self.sets[set as usize];
-        self.sources.push(Source { value, next: lit.sources });
+        self.sources.push(Source { value, at, next: lit.sources });
         lit.sources = self.sources.len() as u32 - 1;
         lit.sources
     }
@@ -687,7 +698,18 @@ impl<'t> Parser<'t> {
 
     fn pipe_call(&mut self, at: u32, function: NodeId, argument: NodeId) -> NodeId {
         let arguments = self.push_extra(&[1, argument]);
-        self.node(NodeKind::Call, at, function, arguments)
+        self.node(NodeKind::Call, self.place_of_call(function, at), function, arguments)
+    }
+
+    /// Nix adds the arguments of a call to the call that is its function, as in `(f a) b`, also if that one comes from an
+    /// operator. So the place of the first call is the place of both.
+    fn place_of_call(&self, function: NodeId, at: u32) -> u32 {
+        let function = self.tree.node(function);
+        match function.kind {
+            NodeKind::Call | NodeKind::Negate | NodeKind::Sub | NodeKind::Mul | NodeKind::Div => function.at,
+            NodeKind::Less | NodeKind::Greater | NodeKind::SearchPath => function.at,
+            _ => at,
+        }
     }
 
     /// An expression of operators with at least this level.
@@ -756,7 +778,7 @@ impl<'t> Parser<'t> {
             self.tree.pending.push(argument);
         }
         let arguments = self.take_pending(mark, true);
-        Ok(self.node(NodeKind::Call, at, function, arguments))
+        Ok(self.node(NodeKind::Call, self.place_of_call(function, at), function, arguments))
     }
 
     fn selection(&mut self) -> Result<NodeId> {
@@ -962,14 +984,22 @@ impl<'t> Parser<'t> {
     }
 
     fn new_set(&mut self) -> u32 {
-        let empty = SetLit { first: NONE, last: NONE, count: 0, dynamic: 0, recursive: false, sources: NONE };
-        self.tree.sets.push(empty);
+        self.tree.sets.push(SetLit {
+            first: NONE,
+            last: NONE,
+            count: 0,
+            dynamic: 0,
+            recursive: false,
+            has_braces: false,
+            sources: NONE,
+        });
         self.tree.sets.len() as u32 - 1
     }
 
     fn braces(&mut self) -> Result<u32> {
         self.want(Tok::BraceOpen)?;
         let set = self.bindings(Tok::BraceClose)?;
+        self.tree.sets[set as usize].has_braces = true;
         self.advance();
         Ok(set)
     }
@@ -997,9 +1027,10 @@ impl<'t> Parser<'t> {
         let mut source = NONE;
         if self.token.kind == Tok::ParenOpen {
             self.advance();
+            let at = self.token.at;
             let value = self.expr()?;
             self.want(Tok::ParenClose)?;
-            source = self.tree.add_source(set, value);
+            source = self.tree.add_source(set, value, at);
         }
         while self.token.kind != Tok::Semicolon {
             let at = self.token.at;

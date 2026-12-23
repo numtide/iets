@@ -6,7 +6,8 @@
 use std::io::Write;
 
 use nixeval::check::CheckMode;
-use nixeval::error::{Class, Failed};
+use nixeval::ctx::Union;
+use nixeval::error::{Class, Failed, Place};
 use nixeval::print_xml::Xml;
 use nixeval::vm::{Options, Vm};
 use nixeval::word::Word;
@@ -71,7 +72,7 @@ fn answer(vm: &mut Vm, number: usize, program: &[u8], dir: &[u8]) -> Vec<u8> {
 /// The class that Nix uses. `oracle.cc` says `Eval` for all errors without a class of their own.
 fn name_of(class: Class) -> String {
     match class {
-        Class::Overflow | Class::Io | Class::Usage | Class::Foreign => "Eval".to_string(),
+        Class::Overflow | Class::Io | Class::Usage | Class::Library => "Eval".to_string(),
         class => format!("{class:?}"),
     }
 }
@@ -79,10 +80,10 @@ fn name_of(class: Class) -> String {
 fn evaluate(vm: &mut Vm, program: &[u8], dir: &[u8], out: &mut Vec<u8>) -> Result<(), Failed> {
     let cell: Word = vm.eval_text(&program[1..], dir);
     let value = vm.forced(cell)?;
-    let mut context = 0;
+    let mut contexts = Union::default();
     match program[0] {
-        b'x' => vm.print_xml(value, Xml { strict: true, location: false }, out, &mut context),
-        b'j' => vm.print_json(value, true, out, &mut context),
+        b'x' => vm.print_xml(value, Xml { strict: true, location: false }, out, &mut contexts),
+        b'j' => vm.print_json(value, Place::Unknown, true, out, &mut contexts),
         format => {
             if format == b's' {
                 vm.deep(value)?;

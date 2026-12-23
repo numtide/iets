@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::ctx::Union;
 use crate::error::{self, Failed};
 use crate::lex::{class, is_class};
 use crate::pos::Pos;
@@ -22,14 +23,15 @@ pub struct Xml {
 
 impl Vm {
     /// `builtins.toXML`
-    pub fn xml(&mut self, v: Word, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    pub fn xml(&mut self, v: Word, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         self.print_xml(v, Xml { strict: true, location: false }, out, c)
     }
 
     /// Adds a value as XML, and its context to `c`. After an error, `out` has the elements before it, all closed.
-    pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+    pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         out.extend_from_slice(b"<?xml version='1.0' encoding='utf-8'?>\n");
-        let mut writer = Writer { vm: self, how, out, context: c, depth: 0, seen: HashSet::new() };
+        let at = error::Place::Unknown;
+        let mut writer = Writer { vm: self, how, out, contexts: c, depth: 0, at, seen: HashSet::new() };
         writer.element("expr", &[], |writer| writer.value(v))
     }
 }
@@ -41,9 +43,11 @@ struct Writer<'a> {
     vm: &'a mut Vm,
     how: Xml,
     out: &'a mut Vec<u8>,
-    context: &'a mut CtxId,
+    contexts: &'a mut Union,
     /// The open elements.
     depth: usize,
+    /// The innermost attribute that has the value.
+    at: error::Place,
     /// The `drvPath` of each derivation that has its attributes in the output.
     seen: HashSet<Vec<u8>>,
 }
@@ -118,7 +122,7 @@ impl Writer<'_> {
     /// `None` for a thunk, if nobody asks for all parts.
     fn known(&mut self, cell: Word) -> Result<Option<Word>, Failed> {
         if self.how.strict {
-            return self.vm.forced(cell).map(Some);
+            return self.vm.forced_at(cell, self.at).map(Some);
         }
         let cell = self.vm.shared_cell(cell);
         Ok(self.vm.known_value(cell))
@@ -132,7 +136,7 @@ impl Writer<'_> {
             _ => {
                 let heap = &self.vm.heap;
                 if let Some((text, context)) = heap.str(&self.vm.syms, v) {
-                    *self.context = self.vm.ctxs.join(*self.context, context);
+                    self.contexts.add(context);
                     ("string", text.to_vec())
                 } else if let Some(path) = heap.as_path(v) {
                     let mut text = Vec::new();
@@ -171,13 +175,16 @@ impl Writer<'_> {
     /// The text of an attribute that is an evaluated string.
     fn text_attribute(&mut self, set: Word, name: Sym) -> Result<Option<Vec<u8>>, Failed> {
         let Some(cell) = self.vm.get(set, name) else { return Ok(None) };
+        let around = std::mem::replace(&mut self.at, error::Place::Attribute(self.vm.origin_of(set), name));
         let value = self.known(cell)?;
+        self.at = around;
         Ok(value.filter(|&v| self.vm.heap.is_string(v)).map(|v| self.vm.text_of(v).to_vec()))
     }
 
     fn attributes(&mut self, set: Word) -> Result<(), Failed> {
         let shape = self.vm.shape_of(set);
         let origin = self.vm.origin_of(set);
+        let around = self.at;
         for k in 0..self.vm.set_size(set) {
             let (name, cell) = self.vm.nth_by_name(set, shape, k);
             let place = if self.how.location { self.vm.attr_place(origin, name) } else { None };
@@ -186,8 +193,10 @@ impl Writer<'_> {
             let mut attributes = place.attributes();
             attributes.push(("name", &text));
             attributes.sort_unstable();
+            self.at = error::Place::Attribute(origin, name);
             self.element("attr", &attributes, |writer| writer.value(cell))?;
         }
+        self.at = around;
         Ok(())
     }
 
@@ -314,7 +323,7 @@ mod tests {
         let (_lock, mut vm) = vm();
         let value = vm.eval_text(expression.as_bytes(), b"/");
         let (value, mut out) = (vm.force(value), Vec::new());
-        let result = vm.print_xml(value, how, &mut out, &mut 0);
+        let result = vm.print_xml(value, how, &mut out, &mut Union::default());
         let text = String::from_utf8(out).unwrap();
         (text.lines().skip(2).map(str::trim_start).collect(), result.is_ok())
     }

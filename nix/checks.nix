@@ -31,12 +31,21 @@ let
     cargoArtifacts = craneLib.buildDepsOnly (dev // { cargoCheckExtraArgs = "--workspace --all-targets"; });
     doInstallCargoArtifacts = false;
   };
+  # A CLI edit can reuse the libraries and their test binaries. Match the
+  # testkit feature that the root package enables through its dev-dependencies.
+  testCrates = craneLib.mkCargoDerivation (dev // {
+    src = sources.testCrates;
+    pnameSuffix = "-test-crates";
+    inherit (withDev) cargoArtifacts;
+    buildPhaseCargoCommand = "cargo test --locked --workspace --exclude iets --features iets-core/testkit --no-run";
+  });
 in
 {
   bench-smoke = benchmarks.smoke;
   test = craneLib.cargoNextest (
     withDev
     // {
+      cargoArtifacts = testCrates;
       # nix runs the private daemon of tests/e2e
       # ssh-keygen checks the signed commits of the fetchGit tests
       nativeCheckInputs = [

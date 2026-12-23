@@ -49,9 +49,6 @@ pub struct SetState {
 
 const FOUND: usize = 4096;
 
-/// `removeAttrs` keeps a plan for a list with this many names. A shorter list is mostly new each time.
-const LONG_REMOVAL: usize = 4;
-
 impl SetState {
     pub fn new() -> SetState {
         let nothing = Found { overlay: 0, name: 0, leaf: ERR, slot: 0 };
@@ -338,9 +335,7 @@ impl Vm {
         }
         let (mut names, mut runs) = (std::mem::take(&mut self.sets.names), std::mem::take(&mut self.sets.runs));
         let shape = self.shapes.without(from, removed, &mut names, &mut runs);
-        if self.length(list) >= LONG_REMOVAL {
-            self.shapes.keep_removal(from, list, shape, &runs);
-        }
+        self.shapes.keep_removal(from, list, shape, &runs);
         let made = self.part(s, shape, |_| &runs);
         (self.sets.names, self.sets.runs) = (names, runs);
         made

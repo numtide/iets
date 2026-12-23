@@ -739,18 +739,30 @@ impl Gen<'_> {
         Ok((Body { arity: 1, form, ..Body::THUNK }, lambda.body))
     }
 
-    /// Whether the first operation of a body surely keeps its frame. Such a frame starts in the heap, so nobody copies it.
+    /// Whether a body surely keeps its frame before the first jump. Such a frame starts in the heap, so nobody copies it.
     fn captures_frame(&self, start: usize) -> bool {
         let keeps = |&descriptor: &u32| matches!(desc::read(descriptor), Desc::Thunk(_) | Desc::Function(_));
-        let (op, a) = (self.words[start] & 0xFF, (self.words[start] >> 8) as usize);
-        match op {
-            op::SETS => self.words[start + 2..][..a].iter().any(keeps),
-            op::LIST => self.words[start + 1..][..a].iter().any(keeps),
-            op::SET => {
-                let lit = self.code.lits.get(a as u32);
-                self.code.descs.all()[lit.desc as usize..][..lit.n as usize].iter().any(keeps)
+        let mut at = start;
+        loop {
+            let (word, a) = (self.words[at], (self.words[at] >> 8) as usize);
+            let operation = &OPERATIONS[(word & 0xFF) as usize];
+            let list = at + 1 + operation.operands.len();
+            let next = if operation.list { list + a } else { list };
+            let is_kept = match word & 0xFF {
+                op::ENTER => true,
+                op::MK | op::ADYN => keeps(&self.words[at + 1]),
+                op::SET => {
+                    let lit = self.code.lits.get(a as u32);
+                    self.code.descs.all()[lit.desc as usize..][..lit.n as usize].iter().any(keeps)
+                }
+                // The last argument can run at once, without a thunk.
+                op::CALL => self.words[list..next - 1].iter().any(keeps),
+                _ => operation.list && self.words[list..next].iter().any(keeps),
+            };
+            if is_kept || operation.arg == Arg::Jump || Code::ends_run(word) {
+                return is_kept;
             }
-            _ => false,
+            at = next;
         }
     }
 

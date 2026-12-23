@@ -1,5 +1,9 @@
 //! Two containers: a hash table with number keys, and a list that never moves.
 
+use std::marker::PhantomData;
+
+use crate::sys;
+
 const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 const UNUSED: u64 = u64::MAX;
 
@@ -148,6 +152,77 @@ impl<T: Copy> Table<T> {
         if self.entries.capacity() - self.entries.len() < more {
             crate::sys::exit_full(self.what);
         }
+    }
+}
+
+/// As `Table`, but at the fixed offset `AT` of the tables, so the run loop needs no load for its address. `Region` keeps the
+/// memory.
+pub struct FixedTable<T, const AT: usize> {
+    len: u32,
+    room: u32,
+    what: &'static str,
+    entry: PhantomData<T>,
+}
+
+impl<T: Copy, const AT: usize> FixedTable<T, AT> {
+    pub fn new(what: &'static str, bytes: usize) -> FixedTable<T, AT> {
+        assert!(AT + bytes <= sys::TABLE_BYTES);
+        FixedTable { len: 0, room: (bytes / size_of::<T>()) as u32, what, entry: PhantomData }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn start(&self) -> *const T {
+        sys::pointer(sys::TABLES + AT) as *const T
+    }
+
+    #[inline(always)]
+    pub fn get(&self, at: u32) -> T {
+        self.all()[at as usize]
+    }
+
+    pub fn set(&mut self, at: u32, entry: T) {
+        self.all_mut()[at as usize] = entry;
+    }
+
+    #[inline(always)]
+    pub fn all(&self) -> &[T] {
+        // SAFETY: `extend` wrote the first `len` entries.
+        unsafe { std::slice::from_raw_parts(self.start(), self.len as usize) }
+    }
+
+    fn all_mut(&mut self) -> &mut [T] {
+        // SAFETY: as in `all`.
+        unsafe { std::slice::from_raw_parts_mut(self.start() as *mut T, self.len as usize) }
+    }
+
+    /// Returns the index of the entry.
+    #[inline]
+    pub fn push(&mut self, entry: T) -> u32 {
+        self.extend(&[entry])
+    }
+
+    /// Returns the index of the first entry.
+    pub fn extend(&mut self, entries: &[T]) -> u32 {
+        let first = self.len;
+        if entries.len() > (self.room - first) as usize {
+            sys::exit_full(self.what);
+        }
+        // SAFETY: there is room, and nobody has a reference to it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(entries.as_ptr(), self.start().cast_mut().add(first as usize), entries.len())
+        };
+        self.len += entries.len() as u32;
+        first
+    }
+
+    /// Drops the entries from `len` on.
+    pub fn truncate(&mut self, len: u32) {
+        self.len = self.len.min(len);
     }
 }
 

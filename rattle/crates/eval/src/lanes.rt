@@ -19,8 +19,6 @@ pub fn eq8(p: &[u32; 8], y: u32) -> u32 {
 
 /// The bytes that `escape` handles at once.
 const LANE: usize = 32;
-/// `\u0000` in place of one byte.
-const MOST_NEW_BYTES: usize = 5;
 
 /// A bit for each byte below 32, each `"` and each `\\`, and a bit for each byte above 127.
 #[inline(always)]
@@ -77,10 +75,10 @@ pub fn escape(text: &mut Vec<u8>, start: usize, letters: &[u8; 256], as_numbers:
 fn expand(text: &mut Vec<u8>, first: usize, count: usize, letters: &[u8; 256], as_numbers: bool) {
     let end = text.len();
     // The text moves so far that a write of a whole lane cannot reach a byte that is not read yet.
-    let gap = count * MOST_NEW_BYTES + LANE;
+    let gap = count + LANE;
     text.reserve(gap + 2 * LANE);
-    // SAFETY: `to + LANE <= from` at the start. An escape adds at most `MOST_NEW_BYTES`, and there are `count` escapes. So this
-    // stays true, also when `from` and the lanes go up to `LANE` bytes over the end. There is room for the lane after that.
+    // SAFETY: `to + LANE <= from` at the start. An escape adds one byte at most, and there are `count` escapes. So this stays
+    // true, also when `from` and the lanes go up to `LANE` bytes over the end. There is room for the lane after that.
     unsafe {
         let bytes = text.as_mut_ptr();
         std::ptr::copy(bytes.add(first), bytes.add(first + gap), end - first);
@@ -95,21 +93,22 @@ fn expand(text: &mut Vec<u8>, first: usize, count: usize, letters: &[u8; 256], a
                 let at = lane.add(special.trailing_zeros() as usize);
                 special &= special - 1;
                 let c = *at;
+                let letter = letters[c as usize];
+                if letter == 0 && as_numbers {
+                    let rest = std::slice::from_raw_parts(from, last.addr() - from.addr()).to_vec();
+                    text.set_len(to.addr() - bytes.addr());
+                    return expand_with_numbers(&rest, text, letters);
+                }
                 copy(from, to);
                 to = to.add(at.addr() - from.addr());
                 from = at.add(1);
-                let letter = letters[c as usize];
-                if letter != 0 {
-                    (to as *mut [u8; 2]).write_unaligned([b'\\', letter]);
-                    to = to.add(2);
-                } else if as_numbers {
-                    let digit = |half: u8| b"0123456789abcdef"[half as usize & 15];
-                    (to as *mut [u8; 6]).write_unaligned([b'\\', b'u', b'0', b'0', digit(c >> 4), digit(c)]);
-                    to = to.add(6);
-                } else {
+                if letter == 0 {
                     *to = c;
                     to = to.add(1);
+                    continue;
                 }
+                (to as *mut [u8; 2]).write_unaligned([b'\\', letter]);
+                to = to.add(2);
             }
             lane = lane.add(LANE);
             copy(from, to);
@@ -117,5 +116,17 @@ fn expand(text: &mut Vec<u8>, first: usize, count: usize, letters: &[u8; 256], a
             from = lane;
         }
         text.set_len(to.addr() - bytes.addr() - (from.addr() - last.addr()));
+    }
+}
+
+/// For the rare text with a control character that has no letter.
+#[cold]
+fn expand_with_numbers(from: &[u8], to: &mut Vec<u8>, letters: &[u8; 256]) {
+    for &c in from {
+        match letters[c as usize] {
+            0 if c < b' ' => to.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
+            0 => to.push(c),
+            letter => to.extend_from_slice(&[b'\\', letter]),
+        }
     }
 }

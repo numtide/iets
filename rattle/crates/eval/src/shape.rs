@@ -140,6 +140,8 @@ pub struct Shapes {
     plan_of: NumberMap,
     /// The plan of a shape without the names of a list.
     removal_of: NumberMap,
+    /// Shapes and lists that met once.
+    removed: Vec<u64>,
     /// The shapes of the layers of an overlay, and the shape with all their names.
     union_of: HashMap<Box<[ShapeId]>, ShapeId>,
     /// The shape with only this name.
@@ -178,7 +180,8 @@ impl Shapes {
             orders: Vec::new(),
             plans: Vec::with_capacity(1 << 13),
             plan_of: NumberMap::new(1 << 14),
-            removal_of: NumberMap::new(1 << 12),
+            removal_of: NumberMap::new(1 << 10),
+            removed: vec![u64::MAX; 1 << 10],
             union_of: HashMap::new(),
             single: NumberMap::new(1 << 12),
             recent: Box::new([Recent { key: u64::MAX, slot: NONE }; RECENT]),
@@ -399,7 +402,13 @@ impl Shapes {
         self.removal_of.get(pair(s, list))
     }
 
+    /// Keeps a plan if this shape and this list meet for the second time. Most lists are new each time.
     pub(crate) fn keep_removal(&mut self, s: ShapeId, list: Word, shape: ShapeId, runs: &[Run]) {
+        let at = recent_at(s, list) % self.removed.len();
+        if self.removed[at] != pair(s, list) {
+            self.removed[at] = pair(s, list);
+            return;
+        }
         let plan = self.add_plan(shape, runs);
         self.removal_of.insert(pair(s, list), plan);
     }

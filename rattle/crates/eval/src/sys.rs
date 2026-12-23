@@ -10,6 +10,11 @@ use native::files::{AFTER, HERE};
 
 use crate::word::BASE;
 
+/// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. The data of the program ends
+/// at about `0x1070_0000`, because the allocator of Rattle has a table of 256 MB there.
+pub const TABLES: usize = 0x1800_0000;
+pub const TABLE_BYTES: usize = BASE - TABLES;
+
 /// The operand stack, the code, the objects, then the thunks. All of the first two parts has addresses of 32 bits.
 pub const STACK_BYTES: usize = 64 << 20;
 pub const CODE_START: usize = BASE + STACK_BYTES;
@@ -117,6 +122,7 @@ impl Drop for Region {
     fn drop(&mut self) {
         // Guards stay as they are: only the pages between them are given back.
         let parts = [
+            (TABLES, TABLE_BYTES),
             (self.areas.control, CONTROL_BYTES - STACK_GUARD_BYTES),
             (BASE, STACK_BYTES - STACK_GUARD_BYTES),
             (CODE_START, CODE_BYTES + self.areas.objects),
@@ -131,6 +137,7 @@ impl Drop for Region {
 
 fn reserve_areas() -> Result<Areas> {
     let control = memory::reserve(0, CONTROL_BYTES, false)?.addr();
+    memory::reserve(TABLES, TABLE_BYTES, false)?;
     memory::reserve(BASE, STACK_BYTES, false)?;
     let (_, objects) = OBJECTS.reserve(CODE_START, CODE_BYTES)?;
     let (_, thunks) = THUNKS.reserve(BASE + THUNK_START, 0)?;
@@ -170,14 +177,14 @@ mod memory {
 /// Miri has no `mmap`. Its first addresses are low, so one large allocation has the fixed address of the heap inside.
 #[cfg(miri)]
 mod memory {
-    use super::{BASE, THUNK_START, THUNKS};
+    use super::{BASE, TABLES, THUNK_START, THUNKS};
     use std::alloc::{Layout, alloc};
     use std::io::Result;
     use std::sync::Once;
 
     pub fn reserve(at: usize, bytes: usize, _huge_pages: bool) -> Result<*mut u8> {
         static HEAP: Once = Once::new();
-        HEAP.call_once(|| assert!(allocate(BASE + THUNK_START + THUNKS.bytes) <= BASE));
+        HEAP.call_once(|| assert!(allocate(BASE + THUNK_START + THUNKS.bytes) <= TABLES));
         Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
     }
 

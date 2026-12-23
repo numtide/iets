@@ -7,7 +7,7 @@
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
 use crate::sys::{CODE_BYTES, CODE_START, exit_full};
-use crate::table::Table;
+use crate::table::{FixedTable, Table};
 use crate::word::*;
 
 /// What the upper 24 bits of an operation word are.
@@ -382,11 +382,11 @@ pub const NEW_CACHE: u64 = u64::MAX;
 
 pub struct Code {
     next: usize,
-    pub bodies: Table<Body>,
-    pub descs: Table<u32>,
-    pub lits: Table<Lit>,
-    pub caches: Table<u64>,
-    pub consts: Table<Word>,
+    pub bodies: FixedTable<Body, 0>,
+    pub lits: FixedTable<Lit, { 1 << 28 }>,
+    pub caches: FixedTable<u64, { 2 << 28 }>,
+    pub descs: FixedTable<u32, { 3 << 28 }>,
+    pub consts: FixedTable<Word, { 4 << 28 }>,
     pub scopes: Table<Scope>,
     /// A symbol and its entry in `GenState::names`.
     pub scope_names: Table<(Sym, u64)>,
@@ -406,11 +406,11 @@ impl Code {
     pub fn new() -> Code {
         let mut code = Code {
             next: CODE_START,
-            bodies: Table::new("table of functions", 1 << 24),
-            descs: Table::new("table of descriptors", 1 << 27),
-            lits: Table::new("table of sets", 1 << 24),
-            caches: Table::new("table of selections", 1 << 26),
-            consts: Table::new("table of constants", 1 << 24),
+            bodies: FixedTable::new("table of functions", 1 << 28),
+            lits: FixedTable::new("table of sets", 1 << 28),
+            caches: FixedTable::new("table of selections", 1 << 28),
+            descs: FixedTable::new("table of descriptors", 1 << 28),
+            consts: FixedTable::new("table of constants", 1 << 26),
             scopes: Table::new("table of scopes", 1 << 24),
             scope_names: Table::new("table of names", 1 << 26),
             lates: Table::new("table of late values", 1 << 24),

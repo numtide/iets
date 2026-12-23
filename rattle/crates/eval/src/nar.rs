@@ -182,20 +182,20 @@ impl<'k, 'f> Dump<'k, 'f> {
         let start = self.used + 8;
         let size = read_into(HERE, &self.path, &mut self.buffer[start..start + SMALL_FILE]);
         let size = size.map_err(self.io("opening"))?;
-        self.put(&(size as u64).to_le_bytes());
         if size <= SMALL_FILE {
+            self.put(&(size as u64).to_le_bytes());
             self.used += size;
-        } else {
-            self.flush();
-            let mut reader = self.large.take().unwrap_or_else(FileReader::new);
-            let text = reader.read(HERE, &self.path).map_err(self.io("opening"))?;
-            if text.len() != size {
-                return Err(NarError::Msg(format!("file '{}' changed while it was read", self.shown_path())));
-            }
-            add(&mut self.sum, text);
-            self.large = Some(reader);
+            self.pad(size);
+            return Ok(());
         }
-        self.pad(size);
+        let mut reader = self.large.take().unwrap_or_else(FileReader::new);
+        // The file can have another size by now.
+        let text = reader.read(HERE, &self.path).map_err(self.io("opening"))?;
+        self.put(&(text.len() as u64).to_le_bytes());
+        self.flush();
+        add(&mut self.sum, text);
+        self.pad(text.len());
+        self.large = Some(reader);
         Ok(())
     }
 

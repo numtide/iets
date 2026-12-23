@@ -262,7 +262,8 @@ impl Vm {
         if self.knows_order() || !self.can_be_one_cell(x, y) {
             return self.objects_eq(value, value);
         }
-        let was_in_doubt = std::mem::replace(&mut self.par.is_in_doubt, true);
+        let was_in_doubt = self.par.is_in_doubt;
+        self.start_doubt();
         self.count_doubt()?;
         let equal = self.objects_eq(value, value);
         self.par.is_in_doubt = was_in_doubt;
@@ -408,7 +409,9 @@ impl Vm {
         self.unordered(pairs.len() + !equal as usize, |vm| {
             let was_in_doubt = vm.par.is_in_doubt;
             for (x, y) in pairs {
-                vm.par.is_in_doubt |= !equal;
+                if !equal {
+                    vm.start_doubt();
+                }
                 vm.count_doubt()?;
                 equal &= vm.cell_eq(x, y)?;
             }

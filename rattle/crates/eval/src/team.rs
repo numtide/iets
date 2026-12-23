@@ -42,7 +42,7 @@ pub struct Par {
     unordered: u32,
     /// Nix perhaps does not evaluate what this thread evaluates now, because it knows the result before.
     pub(crate) is_in_doubt: bool,
-    /// How many comparisons were in doubt.
+    /// How many comparisons there were since `is_in_doubt` is true.
     doubts: u32,
     /// A helper did not evaluate the text of an `addErrorContext`, which can print something.
     pub(crate) has_skipped: bool,
@@ -334,6 +334,14 @@ impl Vm {
         result
     }
 
+    /// See `Par::is_in_doubt`. The caller sets it back.
+    pub(crate) fn start_doubt(&mut self) {
+        if !self.par.is_in_doubt {
+            self.par.is_in_doubt = true;
+            self.par.doubts = 0;
+        }
+    }
+
     /// A comparison of values that contain themselves has no end if nobody knows that Nix ends it.
     pub(crate) fn count_doubt(&mut self) -> Result<(), Failed> {
         self.par.doubts += self.par.is_in_doubt as u32;
@@ -475,6 +483,13 @@ mod tests {
         assert_eq!(eval_with_threads(4, shared), "true");
         let function = "let b = a; a = x: x; in [ (builtins.elem a [ b ]) ]";
         assert_eq!(eval_with_threads(4, function), eval(function));
+    }
+
+    #[test]
+    fn many_short_comparisons_need_no_order() {
+        let text = "builtins.any (i: { a = 1; b = i; } == { a = 2; b = i; }) (builtins.genList (i: i) 20000)";
+        let options = Options { threads: many(2), ..Options::default() };
+        assert_eq!(eval_and_count(options, text, true), ("false".into(), false));
     }
 
     #[test]

@@ -11,7 +11,8 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
     status.sh FILE.states.. the cases that fail, by team and state
 
 `gate.sh` and `quick.sh` are good if each case is `ok` or has the state that the file `known` has for it. The file `starts` has the
-cases that may have the state `again`. A part that could not run is `not run`, which is not good.
+cases that may have the state `again`, and `random/TOOL/WAY` for the random tools. A part that could not run is `not run`,
+which is not good.
 
 ## Speed against the number of threads
 

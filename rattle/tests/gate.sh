@@ -86,13 +86,13 @@ part_slow() {
   [ -z "$bad" ]
 }
 
-# with_threads COMMAND..    with 1, 4 and 8 threads
+# with_threads COMMAND..    with 1, 2, 4 and 8 threads. With 2, the main thread does most of the work
 with_threads() {
   local count bad=
-  for count in 1 4 8; do
+  for count in 1 2 4 8; do
     NIXEVAL_WORKERS=$count "$@" || bad+=" $count"
   done
-  echo "with 1, 4 and 8 threads${bad:+, BAD with$bad}"
+  echo "with 1, 2, 4 and 8 threads${bad:+, BAD with$bad}"
   [ -z "$bad" ]
 }
 part_nixpkgs() { with_threads "$tests/nixpkgs.sh" all "$rattle_bin"; }

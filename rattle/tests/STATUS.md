@@ -37,7 +37,7 @@ These stay:
 | Suite | Cases | Rattle | profile | debug |
 |---|---|---|---|---|
 | semantics | 246 | 246 | 246 | 246 |
-| review | 75 | 75 | | |
+| review | 75 | 75 | | 75 |
 | language tests of Nix | 493 | 493 | 493 | 493 |
 | language tests of iets | 364 | 363 | 363 | 363 |
 | command line | 435 | 435 | 435 | 435 |

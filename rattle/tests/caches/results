@@ -68,3 +68,27 @@ $ . $files/git.sh; commit; e="builtins.readFile \"\${builtins.fetchGit { url = .
 > "a\n"
 > "a\n"
 = 0
+$ . $files/store.sh; stored good; nix --eval -A a s/00000000000000000000000000000000-x/a.nix; stored wrong; nix --eval -A a s/00000000000000000000000000000000-x/a.nix
+> 1
+! error: undefined variable 'xyz'
+!        at /pwd/s/00000000000000000000000000000000-x/a.nix:5:5:
+!             4|     "a text that makes the value long, so that nobody reads it before somebody needs it"
+!             5|     xyz
+!              |     ^
+!             6|   ];
+= 1
+$ . $files/store.sh; stored good; nix --eval -E 'import (/. + (toString ./s) + "/00000000000000000000000000000000-x/a.nix")' -A a; stored wrong; nix --eval -E 'import (/. + (toString ./s) + "/00000000000000000000000000000000-x/a.nix")' -A a
+> 1
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import (/. + (toString ./s) + "/00000000000000000000000000000000-x/a.nix")
+!              | ^
+! 
+!        error: undefined variable 'xyz'
+!        at /pwd/s/00000000000000000000000000000000-x/a.nix:5:5:
+!             4|     "a text that makes the value long, so that nobody reads it before somebody needs it"
+!             5|     xyz
+!              |     ^
+!             6|   ];
+= 1

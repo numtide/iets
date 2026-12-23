@@ -15,3 +15,6 @@
 # A tree in the cache that is not the first one.
 . $files/git.sh; commit; shown HEAD; for f in $XDG_CACHE_HOME/nixeval/git/*; do rm -rf $f/sub; done; shown HEAD
 . $files/git.sh; commit; e="builtins.readFile \"\${builtins.fetchGit { url = ./r; rev = \"$(git -C r rev-parse HEAD)\"; }}/a\""; nix --eval -E "$e"; { for f in $XDG_CACHE_HOME/nixeval/git/*/a; do echo other >$f; done; } 2>/dev/null; nix --eval -E "$e"
+# The cache of checks. A file of a store can have other bytes later, with the same path, size and time.
+. $files/store.sh; stored good; nix --eval -A a s/00000000000000000000000000000000-x/a.nix; stored wrong; nix --eval -A a s/00000000000000000000000000000000-x/a.nix
+. $files/store.sh; stored good; nix --eval -E 'import (/. + (toString ./s) + "/00000000000000000000000000000000-x/a.nix")' -A a; stored wrong; nix --eval -E 'import (/. + (toString ./s) + "/00000000000000000000000000000000-x/a.nix")' -A a

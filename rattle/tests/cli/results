@@ -565,6 +565,93 @@ $ nix --eval --json -E 'let y = builtins.add 1; in builtins.seq y { inherit y; }
 $ nix --eval --json -E 1.5
 > 1.5
 = 0
+$ nix --eval --json -E '{ outPath = "x" + "y"; }'
+> "xy"
+= 0
+$ nix --eval --json -E 'let a = { outPath = "x" + "y"; b = 1 + 1; }; in builtins.seq a { inherit a; }'
+> {"a":"xy"}
+= 0
+$ nix --eval --json -E '{ __toString = s: "a" + s.b; b = "x" + "y"; }'
+> "axy"
+= 0
+$ nix --eval --json -E '{ __toString = s: { a = 1 + 1; }; }'
+! error:
+!        … while using the result of the `__toString` attribute
+!          at «string»:1:3:
+!             1| { __toString = s: { a = 1 + 1; }; }
+!              |   ^
+! 
+!        error: `__toString` must return a string, but got a set: { a = «thunk»; }
+!        at «string»:1:3:
+!             1| { __toString = s: { a = 1 + 1; }; }
+!              |   ^
+= 1
+$ nix --eval --json -E '{ __toString = 1; }'
+! error:
+!        … while calling the `__toString` attribute
+!          at «string»:1:3:
+!             1| { __toString = 1; }
+!              |   ^
+! 
+!        error: attempt to call something which is not a function but an integer: 1
+!        at «string»:1:3:
+!             1| { __toString = 1; }
+!              |   ^
+= 1
+$ nix --eval --json -E '{ outPath = { a = 1 + 1; }; }'
+! error:
+!        … while using the `outPath` attribute
+!          at «string»:1:3:
+!             1| { outPath = { a = 1 + 1; }; }
+!              |   ^
+! 
+!        … while evaluating attribute 'a'
+!          at «string»:1:15:
+!             1| { outPath = { a = 1 + 1; }; }
+!              |               ^
+! 
+!        error: cannot convert a thunk to JSON
+!        at «string»:1:15:
+!             1| { outPath = { a = 1 + 1; }; }
+!              |               ^
+= 1
+$ nix --eval --json -E 'let a = { outPath = { b = 1 + 1; }; }; in builtins.seq a.outPath { inherit a; }'
+! error:
+!        … while evaluating attribute 'a'
+!          at «string»:1:76:
+!             1| let a = { outPath = { b = 1 + 1; }; }; in builtins.seq a.outPath { inherit a; }
+!              |                                                                            ^
+! 
+!        … while using the `outPath` attribute
+!          at «string»:1:11:
+!             1| let a = { outPath = { b = 1 + 1; }; }; in builtins.seq a.outPath { inherit a; }
+!              |           ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: cannot convert a thunk to JSON
+!        at «string»:1:23:
+!             1| let a = { outPath = { b = 1 + 1; }; }; in builtins.seq a.outPath { inherit a; }
+!              |                       ^
+= 1
+$ nix --eval --json -E '[ ]'
+> []
+= 0
+$ nix --eval --json -E '{ a = [ ]; b = { }; }'
+! error:
+!        … while evaluating attribute 'b'
+!          at «string»:1:12:
+!             1| { a = [ ]; b = { }; }
+!              |            ^
+! 
+!        error: cannot convert a thunk to JSON
+!        at «string»:1:12:
+!             1| { a = [ ]; b = { }; }
+!              |            ^
+= 1
+$ nix --eval --json -E 'derivation { name = "x"; system = "y"; builder = "z"; }'
+> "/nix/store/lh8kzldrj2y4hmixfhi5kyagwjrxzsb0-x"
+= 0
 $ nix --eval --json --strict -E ./text
 > "/nix/store/72f1hzld5g7dj6wknixkal0bd6zzy2mc-text"
 = 0

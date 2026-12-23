@@ -130,6 +130,16 @@ nix --eval --json --strict -E '{ a = 1 + 1; b.outPath = "x"; c.__toString = s: "
 nix --eval --json -E 'let y = throw "a"; r = builtins.tryEval y; in builtins.seq r { inherit y; }'
 nix --eval --json -E 'let y = builtins.add 1; in builtins.seq y { inherit y; }'
 nix --eval --json -E 1.5
+nix --eval --json -E '{ outPath = "x" + "y"; }'
+nix --eval --json -E 'let a = { outPath = "x" + "y"; b = 1 + 1; }; in builtins.seq a { inherit a; }'
+nix --eval --json -E '{ __toString = s: "a" + s.b; b = "x" + "y"; }'
+nix --eval --json -E '{ __toString = s: { a = 1 + 1; }; }'
+nix --eval --json -E '{ __toString = 1; }'
+nix --eval --json -E '{ outPath = { a = 1 + 1; }; }'
+nix --eval --json -E 'let a = { outPath = { b = 1 + 1; }; }; in builtins.seq a.outPath { inherit a; }'
+nix --eval --json -E '[ ]'
+nix --eval --json -E '{ a = [ ]; b = { }; }'
+nix --eval --json -E 'derivation { name = "x"; system = "y"; builder = "z"; }'
 nix --eval --json --strict -E ./text
 nix --eval --json --strict -E ./absent
 nix --eval --json --strict -E '[ "${./text}" ./dir ./link ]'

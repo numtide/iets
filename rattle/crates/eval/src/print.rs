@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::error::{Class, Failed, Msg};
+use crate::error::{Class, Failed, Msg, Place};
 use crate::files::internal_name;
 use crate::heap::Pending;
 use crate::lex::{class, is_class};
@@ -197,42 +197,60 @@ impl Vm {
     /// A path goes to the store.
     pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
         if !strict {
-            self.need_evaluated(v)?;
+            self.need_evaluated(v, None)?;
         }
         self.json(v, true, out, c)
     }
 
-    /// Fails for the first thunk that the JSON of the value needs.
-    fn need_evaluated(&mut self, cell: Word) -> Result<(), Failed> {
+    /// Fails for the first thunk that the JSON of the value needs. `home` is the attribute that the value is in:
+    /// the origin of its set, and its name.
+    fn need_evaluated(&mut self, cell: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
         let Some(v) = self.printed_value(cell) else {
             let what = if self.heap.pending(cell) == Pending::Failed { "an error" } else { "a thunk" };
-            return Err(self.failed(Class::Type, format!("cannot convert {what} to JSON")));
+            let failed = self.failed(Class::Type, format!("cannot convert {what} to JSON"));
+            self.error.current.at = self.place_of(home).map_or(Place::Unknown, Place::Source);
+            return Err(failed);
         };
         self.nested(|vm| {
             if vm.is_set(v) {
-                return vm.need_evaluated_set(v);
+                return vm.need_evaluated_set(v, home);
             }
             for i in 0..if vm.heap.is_list(v) { vm.length(v) } else { 0 } {
-                let result = vm.need_evaluated(vm.heap.item(v, i));
-                vm.explain(result, &format!("while evaluating list element at index {i}"))?;
+                if let Err(Failed) = vm.need_evaluated(vm.heap.item(v, i), home) {
+                    let at = vm.place_of(home);
+                    vm.trace(format!("while evaluating list element at index {i}"), at);
+                    return Err(Failed);
+                }
             }
             Ok(())
         })
     }
 
-    fn need_evaluated_set(&mut self, set: Word) -> Result<(), Failed> {
+    fn place_of(&mut self, home: Option<(OriginId, Sym)>) -> Option<Pos> {
+        home.and_then(|(origin, name)| self.attribute_place(origin, name))
+    }
+
+    fn need_evaluated_set(&mut self, set: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
         if self.get(set, sym::TO_STRING).is_some() {
             return Ok(());
         }
         if let Some(path) = self.get(set, sym::OUT_PATH) {
-            return self.need_evaluated(path);
+            // `json` finds the same failure again, and explains it.
+            let Ok(path) = self.forced(path) else { return Ok(()) };
+            if let Err(Failed) = self.need_evaluated(path, home) {
+                let at = self.attribute_place(self.origin_of(set), sym::OUT_PATH);
+                self.trace("while using the `outPath` attribute", at);
+                return Err(Failed);
+            }
+            return Ok(());
         }
         let shape = self.shape_of(set);
         for k in 0..self.set_size(set) {
             let (name, cell) = self.nth_by_name(set, shape, k);
-            if let Err(Failed) = self.need_evaluated(cell) {
+            let home = Some((self.origin_of(set), name));
+            if let Err(Failed) = self.need_evaluated(cell, home) {
+                let at = self.place_of(home);
                 let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(name)).text("'");
-                let at = self.attribute_place(self.origin_of(set), name);
                 self.trace(msg, at);
                 return Err(Failed);
             }

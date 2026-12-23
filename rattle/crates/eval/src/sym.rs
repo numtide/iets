@@ -161,7 +161,7 @@ struct Span {
 }
 
 /// The number of short names that `Syms` can find without its large table. It is a power of two.
-const RECENT: usize = 256;
+const RECENT: usize = 4096;
 
 pub struct Syms {
     /// The last short names, by their hash.
@@ -174,6 +174,15 @@ pub struct Syms {
 
 impl Syms {
     pub fn new() -> Syms {
+        Syms::with(FIXED)
+    }
+
+    /// Only the fixed list of Nix, without the words of our lexer.
+    pub fn of_nix() -> Syms {
+        Syms::with(&FIXED[..FIRST_KEYWORD as usize])
+    }
+
+    fn with(names: &[&str]) -> Syms {
         // No text has this size.
         let unused = (Short { first: 0, last: 0, size: u32::MAX }, 0);
         let mut syms = Syms {
@@ -182,7 +191,7 @@ impl Syms {
             spans: Vec::with_capacity(1 << 16),
             text: Vec::with_capacity(1 << 20),
         };
-        for (number, text) in FIXED.iter().enumerate() {
+        for (number, text) in names.iter().enumerate() {
             assert_eq!(syms.intern(text.as_bytes()), number as Sym);
         }
         syms

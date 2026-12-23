@@ -39,7 +39,7 @@ fn answer(text: &[u8]) -> String {
     }
     match reading.result {
         Ok(()) => {
-            let (mut tree, mut printed) = (Tree::new(), Vec::new());
+            let (mut syms, mut tree, mut printed) = (Syms::new(), Tree::new(), Vec::new());
             assert!(parse_to_show(text, &mut syms, b"/x/y", &mut tree).is_ok(), "{}", text.escape_ascii());
             show(&tree, &syms, &mut printed);
             out.push_str(&format!("  {}\n", str::from_utf8(&printed).unwrap()));

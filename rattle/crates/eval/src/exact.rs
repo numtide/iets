@@ -553,7 +553,7 @@ pub fn read(text: &[u8], dialect: Dialect, syms: &mut Syms, base: &[Sym]) -> Rea
 
 /// The symbols of Nix before it reads the first file. Of two free names in a set, Nix reports the older symbol.
 pub fn first_symbols() -> Syms {
-    let mut syms = Syms::new();
+    let mut syms = Syms::of_nix();
     for name in include_str!("cases/first_names.txt").lines() {
         syms.intern(name.as_bytes());
     }

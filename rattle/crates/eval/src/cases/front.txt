@@ -1795,3 +1795,31 @@
   error: undefined variable 'a2' @ 1:19
 > { a = b1; map = b2; add = b3; }
   error: undefined variable 'b2' @ 1:17
+> { inherit b __curPos mapAttrs c; }
+  error: undefined variable 'mapAttrs' @ 1:22
+> { a = foo; "if" = bar; }
+  error: undefined variable 'foo' @ 1:7
+> { "a\nb" = 1; "a\nb" = 2; }
+  error: attribute '"a\nb"' already defined at 1:3 @ 1:15
+> { "a" = 1; a = 2; }
+  error: attribute 'a' already defined at 1:3 @ 1:12
+> { "a\"b" = 1; }."a\"b"
+  ({ "a\"b" = 1; })."a\"b"
+> { inherit ({ }) "a\tb"; }
+  { inherit ({ }) "a\tb"; }
+> let "a\tb" = 1; in 2
+  (let "a\tb" = 1; in 2)
+> a: { "${"a"}" = 1; a = 2; }
+  (a: { a = 2; "${("a")}" = 1; })
+> 1 == - - 2
+  (1 == (__sub 0 (__sub 0 2)))
+> { a.b = 1; a = { c = 1; b = 2; }; }
+  error: attribute 'a.b' already defined at 1:3 @ 1:25
+> { a.b = 1; "a" = { c = 1; }; }
+  { a = { b = 1; c = 1; }; }
+> x: { a."${x}" = 1; a.b = 2; a."${x}" = 3; }
+  (x: { a = { b = 2; "${(x)}" = 1; "${(x)}" = 3; }; })
+> { a = { b = 1; }; a = ({ c = 1; }); }
+  { a = { b = 1; c = 1; }; }
+> { a.b = 1; } // { "a".b = 2; "a"."b" = 3; }
+  error: attribute 'a.b' already defined at 1:19 @ 1:30

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use nixeval::check::CheckMode;
 
-use crate::cli::settings::{Kind, Settings, kind_of, warn};
+use crate::cli::settings::{Kind, Settings, kind_of, number, warn};
 
 pub const USAGE: &str = "usage: nixeval --eval [OPTION...] [FILE...]
        nixeval --eval [OPTION...] -E EXPRESSION...
@@ -128,28 +128,34 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
 
 impl Reader {
     fn read(&mut self) -> Parsed<()> {
-        let mut only_inputs = false;
         while let Some(mut arg) = self.left.pop_front() {
-            if only_inputs || arg.first() != Some(&b'-') {
-                self.input(arg);
+            if arg.first() != Some(&b'-') {
+                self.command.inputs.push(arg);
                 continue;
             }
             self.split_short(&mut arg);
             let flag = String::from_utf8_lossy(&arg).into_owned();
             if flag == "--" {
-                only_inputs = true;
-            } else if flag == "-" {
-                self.command.from_stdin = true;
-            } else if !(self.own_flag(&flag)? || self.common_flag(&flag)? || self.eval_flag(&flag)?) {
+                return self.read_inputs();
+            }
+            if !(self.own_flag(&flag)? || self.common_flag(&flag)? || self.eval_flag(&flag)?) {
                 return wrong(format!("unrecognised flag '{flag}'"));
             }
         }
         Ok(())
     }
 
-    fn input(&mut self, arg: Vec<u8>) {
-        // Nix looks at the text again, so `-- -` is the standard input, too.
-        if arg == b"-" { self.command.from_stdin = true } else { self.command.inputs.push(arg) }
+    /// After `--`, nix-instantiate still knows its own flags, but they cannot have a value.
+    fn read_inputs(&mut self) -> Parsed<()> {
+        for arg in std::mem::take(&mut self.left) {
+            let flag = String::from_utf8_lossy(&arg).into_owned();
+            if !flag.starts_with('-') {
+                self.command.inputs.push(arg);
+            } else if !self.eval_flag(&flag)? {
+                return wrong(format!("unexpected argument '{flag}'"));
+            }
+        }
+        Ok(())
     }
 
     /// `-qlf` is `-q -l -f`, and `-j3` is `-j 3`.
@@ -210,9 +216,14 @@ impl Reader {
     /// Flags of all programs of Nix, and those that change a setting.
     fn common_flag(&mut self, flag: &str) -> Parsed<bool> {
         match flag {
-            "-v" | "--verbose" | "--quiet" | "--debug" | "-Q" | "--no-build-output" | "-K" | "-k" | "--readonly-mode"
-            | "--no-gc-warning" => {}
-            "-j" | "--log-format" | "--eval-store" => drop(self.value(flag)?),
+            "-v" | "--verbose" | "--quiet" | "--debug" | "-Q" | "--no-build-output" | "-K" | "-k"
+            | "--readonly-mode" | "--no-gc-warning" => {}
+            "--log-format" | "--eval-store" => drop(self.value(flag)?),
+            "-j" => {
+                let value = self.text(flag)?;
+                self.set("max-jobs", &value)?;
+            }
+            "--cores" | "--max-silent-time" | "--timeout" => drop(number(&self.text(flag)?).map_err(Stop::Usage)?),
             "--override-flake" => drop(self.values::<2>(flag)?),
             "-I" | "--include" => {
                 let entry = self.value(flag)?;
@@ -251,10 +262,11 @@ impl Reader {
             (None, Some(name)) if kind_of(name) == Some(Kind::Switch) => (name, "false".to_string()),
             _ => return Ok(false),
         };
-        match self.command.settings.set(name, &value) {
-            Ok(()) => Ok(true),
-            Err(problem) => wrong(problem.text(name)),
-        }
+        self.set(name, &value).map(|()| true)
+    }
+
+    fn set(&mut self, name: &str, value: &str) -> Parsed<()> {
+        self.command.settings.set(name, value).map_err(|problem| Stop::Usage(problem.text(name)))
     }
 
     /// Flags of nix-instantiate.
@@ -263,6 +275,7 @@ impl Reader {
         match flag {
             "--help" => return Err(Stop::Help),
             "--version" => return Err(Stop::Version),
+            "-" => command.from_stdin = true,
             "-E" | "--expr" => command.from_args = true,
             "--eval" | "--eval-only" if command.task != Task::Instantiate => {}
             "--eval" | "--eval-only" => command.task = Task::Eval,
@@ -315,7 +328,7 @@ mod tests {
         assert_eq!(problem(&["--foo"]), "unrecognised flag '--foo'");
         assert_eq!(problem(&["-A"]), "'-A' requires an argument");
         assert_eq!(problem(&["--arg", "x"]), "flag '--arg' requires 2 argument(s), but only 1 were given");
-        assert_eq!(problem(&["--cores", "x"]), "setting 'cores' has invalid value 'x'");
+        assert_eq!(problem(&["--cores", "x"]), "invalid unit specifier 'X'");
     }
 
     #[test]
@@ -327,9 +340,11 @@ mod tests {
     }
 
     #[test]
-    fn after_two_dashes_all_are_inputs() {
-        let command = parsed(&["--", "-E", "-"]).unwrap();
-        assert_eq!(command.inputs, [b"-E"]);
-        assert!(command.from_stdin && !command.from_args);
+    fn after_two_dashes_a_flag_has_no_value() {
+        let command = parsed(&["--", "-E", "-", "1"]).unwrap();
+        assert_eq!(command.inputs, [b"1"]);
+        assert!(command.from_stdin && command.from_args);
+        assert_eq!(problem(&["--", "-A", "x"]), "'-A' requires an argument");
+        assert_eq!(problem(&["--", "--cores", "1"]), "unexpected argument '--cores'");
     }
 }

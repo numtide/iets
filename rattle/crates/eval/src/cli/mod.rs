@@ -24,7 +24,9 @@ pub fn run(mut arguments: Vec<Vec<u8>>) -> i32 {
     let command = match command {
         Ok(command) => command,
         Err(Stop::Help) => return print(args::USAGE.as_bytes()),
-        Err(Stop::Version) => return print(b"nixeval (Nix) 2.36.0\n"),
+        Err(Stop::Version) => {
+            return print(format!("{} (Nix) 2.36.0\n", program.rsplit('/').next().unwrap_or_default()).as_bytes());
+        }
         Err(Stop::Usage(text)) => {
             eprintln!("error: {text}\nTry '{program} --help' for more information.");
             return 1;

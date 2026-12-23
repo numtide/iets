@@ -1,0 +1,1390 @@
+$ nix --eval
+> <LAMBDA>
+= 0
+$ nix --eval --arg x 2
+> { here = /pwd; x = <CODE>; }
+= 0
+$ nix --eval ./dir
+> "dir"
+= 0
+$ nix --eval link
+> "dir"
+= 0
+$ nix --eval dir/default.nix ./dir
+> "dir"
+> "dir"
+= 0
+$ nix --eval absent.nix
+! error: path '/pwd/absent.nix' does not exist
+= 1
+$ nix --eval bad.nix
+! error: syntax error, unexpected end of file
+!        at /pwd/bad.nix:2:1:
+!             1| 1 +
+!             2|
+!              | ^
+= 1
+$ nix --eval '<a>' -I a=dir
+> "dir"
+= 0
+$ nix --eval '<a>'
+! error: file 'a' was not found in the Nix search path (add it using $NIX_PATH or -I)
+= 1
+$ nix --eval '<a/default.nix>' -I a=dir
+> "dir"
+= 0
+$ nix --eval -E 1 2
+> 1
+> 2
+= 0
+$ nix --eval -E 1 'throw "x"' 3
+> 1
+! error:
+!        … while calling the 'throw' builtin
+!          at «string»:1:1:
+!             1| throw "x"
+!              | ^
+! 
+!        error: x
+= 1
+$ nix --eval -E
+= 0
+$ nix --eval -E ''
+! error: syntax error, unexpected end of file
+!        at «string»:1:1:
+= 1
+$ nix --eval -E 1 +
+> 1
+! error: syntax error, unexpected '+'
+!        at «string»:1:1:
+!             1| +
+!              | ^
+= 1
+$ echo '[ 1 ./x ]' | nix --eval -
+> [ 1 /pwd/x ]
+= 0
+$ echo '1 +' | nix --eval -
+! error: syntax error, unexpected end of file
+!        at «stdin»:2:1:
+!             1| 1 +
+!             2|
+!              | ^
+= 1
+$ echo 'throw "x"' | nix --eval --show-trace -
+! error:
+!        … while calling the 'throw' builtin
+!          at «stdin»:1:1:
+!             1| throw "x"
+!              | ^
+!             2|
+! 
+!        error: x
+= 1
+$ echo 1 | nix --eval - -E 2
+> 1
+> 2
+= 0
+$ echo 1 | nix --eval -- -
+> 1
+= 0
+$ nix --eval -- -E
+= 0
+$ nix --eval -- 1 -E
+> 1
+= 0
+$ nix --eval -- --strict
+> <LAMBDA>
+= 0
+$ nix --eval -- -A
+! error: '-A' requires an argument
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -- -Z
+! error: unexpected argument '-Z'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -- --cores
+! error: unexpected argument '--cores'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -Z -- -Z
+! error: unrecognised flag '-Z'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval /dev/null/x
+! error: path '/dev/null/x' does not exist
+= 1
+$ nix --eval ''
+> <LAMBDA>
+= 0
+$ nix --eval -E '{ a = 1 + 1; b = [ 1 (1 + 1) ]; c = x: x; }'
+> { a = <CODE>; b = <CODE>; c = <CODE>; }
+= 0
+$ nix --eval --strict -E '{ a = 1 + 1; b = [ 1 (1 + 1) ]; c = x: x; }'
+> { a = 2; b = [ 1 2 ]; c = <LAMBDA>; }
+= 0
+$ nix --eval -E 'let x = { y = x; z = builtins.trace x true; }; in x.z'
+> true
+! trace: { y = «repeated»; z = «potential infinite recursion»; }
+= 0
+$ nix --eval -E 'let x = builtins.trace { x = x; } true; in x'
+> true
+! trace: { x = «potential infinite recursion»; }
+= 0
+$ nix --eval --strict -E 'let x = { y = x; }; l = [ l ]; in [ x x l ]'
+> [ { y = «repeated»; } «repeated» [ «repeated» ] ]
+= 0
+$ nix --eval --strict -E 'rec { a = { }; b = a; c = [ ]; d = [ c c a a ]; }'
+> { a = { }; b = { }; c = [ ]; d = [ [ ] [ ] { } { } ]; }
+= 0
+$ nix --eval -E 'builtins.trace [ builtins.add (builtins.add 1) (x: x) (let f = x: x; in f) map (map (x: x)) ] 1'
+> 1
+! trace: [ «thunk» «thunk» «thunk» «thunk» «primop map» «thunk» ]
+= 0
+$ nix --eval -E 'let f = a: b: { c }: 1; in builtins.trace [ f (f 1) (f 1 2) ] 1'
+> 1
+! trace: [ «thunk» «thunk» «thunk» ]
+= 0
+$ nix --eval -E 'builtins.trace { a = x: x; "b c" = 1.0; "if" = 2; "a.b" = 3; "1a" = 4; "\${" = "\${x"; "a'"'"'b-c" = 1; } 1'
+> 1
+! trace: { "\${" = "\${x"; "1a" = 4; a = «thunk»; a'b-c = 1; "a.b" = 3; "b c" = 1; "if" = 2; }
+= 0
+$ nix --eval -E '{ a = x: x; "b c" = 1.0; "if" = 2; "a.b" = 3; "1a" = 4; "\${" = "\${x"; "a'"'"'b-c" = 1; "" = 2; "or" = 1; "é" = 1; }'
+> { "" = 2; "\${" = "\${x"; "1a" = 4; a = <CODE>; a'b-c = 1; "a.b" = 3; "b c" = 1; "if" = 2; or = 1; "é" = 1; }
+= 0
+$ nix --eval -E '[ 1.5 1.0e10 1.0e100 (0.0 / 1) (1.0 / 3) (-5) (-0.0) 100000.0 1000000.0 0.00001 9223372036854775807 ]'
+> [ 1.5 1e+10 1e+100 <CODE> <CODE> <CODE> <CODE> 100000 1e+06 1e-05 9223372036854775807 ]
+= 0
+$ nix --eval -E '[ "a\"b\\c\n\t\r$d\${e}$" /a/b null true false ]'
+> [ "a\"b\\c\n\t\r$d\${e}$" /a/b null true false ]
+= 0
+$ nix --eval -E 'let y = throw "a"; r = builtins.tryEval y; in builtins.seq r { inherit y; }'
+> { y = <CODE>; }
+= 0
+$ nix --eval -E 'let y = throw "a"; r = builtins.tryEval y; in builtins.seq r (builtins.trace { inherit y; } 1)'
+> 1
+! trace: { y = «thunk»; }
+= 0
+$ nix --eval -E 'derivation { name = "x"; system = "y"; builder = "z"; }'
+> { all = <CODE>; builder = "z"; drvAttrs = { builder = "z"; name = "x"; system = "y"; }; drvPath = <CODE>; name = "x"; out = «repeated»; outPath = <CODE>; outputName = "out"; system = "y"; type = "derivation"; }
+= 0
+$ nix --eval --strict -E 'derivation { name = "x"; system = "y"; builder = "z"; }'
+> { all = [ «repeated» ]; builder = "z"; drvAttrs = { builder = "z"; name = "x"; system = "y"; }; drvPath = "/nix/store/n01dy158nk2mfsjgkgdpm9ma51dy2ry5-x.drv"; name = "x"; out = «repeated»; outPath = "/nix/store/lh8kzldrj2y4hmixfhi5kyagwjrxzsb0-x"; outputName = "out"; system = "y"; type = "derivation"; }
+= 0
+$ nix --eval --strict -E '{ a = 1; b = throw "x"; }'
+! error:
+!        … while evaluating the attribute 'b'
+!          at «string»:1:10:
+!             1| { a = 1; b = throw "x"; }
+!              |          ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:14:
+!             1| { a = 1; b = throw "x"; }
+!              |              ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict -E '[ 1 (abort "x") ]'
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while calling the 'abort' builtin
+!          at «string»:1:6:
+!             1| [ 1 (abort "x") ]
+!              |      ^
+! 
+!        error: evaluation aborted with the following error message: 'x'
+= 1
+$ nix --eval -E 'x: x'
+> <LAMBDA>
+= 0
+$ nix --eval -E '{ x ? 1 }: x'
+> <LAMBDA>
+= 0
+$ nix --eval -E '{ __functor = s: x: x; }'
+> { __functor = <CODE>; }
+= 0
+$ nix --eval -E 'let l = [ l ]; in l'
+> [ [ «repeated» ] ]
+= 0
+$ nix --eval --strict -E 'let l = [ l ]; in l'
+> [ [ «repeated» ] ]
+= 0
+$ nix --eval --strict -E 'let l = [ l ]; in [ l l ]'
+> [ [ «repeated» ] «repeated» ]
+= 0
+$ nix --eval -E 'let x = { y = x; }; in x'
+> { y = «repeated»; }
+= 0
+$ nix --eval --strict -E 'let x = { y = [ x ]; }; in x'
+> { y = [ «repeated» ]; }
+= 0
+$ nix --eval -E 'let x = { y = x; }; in builtins.seq x (builtins.trace x 1)'
+> 1
+! trace: { y = «repeated»; }
+= 0
+$ nix --eval -E 'let x = { y = { z = x; }; }; in builtins.seq x.y x'
+> { y = { z = «repeated»; }; }
+= 0
+$ nix --eval --strict -E 'let l = [ (builtins.trace l 1) ]; in l'
+> [ 1 ]
+! trace: [ «potential infinite recursion» ]
+= 0
+$ nix --eval -E '{ a.b = 1; c = 2; }' -A a -A c
+> { b = 1; }
+> 2
+= 0
+$ nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.b -A c.1
+> 1
+> 6
+= 0
+$ nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A c.7
+! error: list index 7 in selection path 'c.7' is out of range
+= 1
+$ nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A c.x
+! error: the expression selected by the selection path 'c.x' should be a set but is a list
+= 1
+$ nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.x
+! error: attribute 'x' in selection path 'a.x' not found
+!        Did you mean b?
+= 1
+$ nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.0
+! error: the expression selected by the selection path 'a.0' should be a list but is a set
+= 1
+$ nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.b.c
+! error: the expression selected by the selection path 'a.b.c' should be a set but is an integer
+= 1
+$ nix --eval -E '{ a = throw "x"; }' -A a
+! error:
+!        … while calling the 'throw' builtin
+!          at «string»:1:7:
+!             1| { a = throw "x"; }
+!              |       ^
+! 
+!        error: x
+= 1
+$ nix --eval -E '{ a = throw "x"; }' -A a.b
+! error:
+!        … while calling the 'throw' builtin
+!          at «string»:1:7:
+!             1| { a = throw "x"; }
+!              |       ^
+! 
+!        error: x
+= 1
+$ nix --eval -E '{ a.b = 1; abc = [ 5 6 ]; }' -A abd
+! error: attribute 'abd' in selection path 'abd' not found
+!        Did you mean one of abc or a?
+= 1
+$ nix --eval -E '{ a.b = 1; abc = 1; abcd = 2; xbd = 3; }' -A abd
+! error: attribute 'abd' in selection path 'abd' not found
+!        Did you mean one of abc, abcd, xbd or a?
+= 1
+$ nix --eval -E '{ "x.y" = 1; }' -A '"x.y"'
+> 1
+= 0
+$ nix --eval -E '{ "x.y" = 1; }' -A '"x.y'
+! error: missing closing quote in selection path '"x.y'
+= 1
+$ nix --eval -E '{ "x.y" = 1; }' -A 'x".y"'
+> 1
+= 0
+$ nix --eval -E '{ a.b = 1; }' -A 'a..b'
+! error: empty attribute name in selection path 'a..b'
+= 1
+$ nix --eval -E '{ a.b = 1; }' -A 'a.'
+> { b = 1; }
+= 0
+$ nix --eval -E '{ a.b = 1; }' -A '.a'
+! error: empty attribute name in selection path '.a'
+= 1
+$ nix --eval -E '{ a.b = 1; }' -A ''
+> { a = <CODE>; }
+= 0
+$ nix --eval -E '{ "1x" = 1; }' -A 1x
+> 1
+= 0
+$ nix --eval -E '{ x = 1; }' -Ax
+! error: attribute '-x' in selection path '-x' not found
+!        Did you mean x?
+= 1
+$ nix --eval -A x -A here
+> 1
+> /pwd
+= 0
+$ nix --eval -E '{ a = { x ? 5 }: { b = x; }; }' -A a.b
+> 5
+= 0
+$ nix --eval -E '{ a = { x }: { b = x; }; }' -A a.b
+! error: cannot evaluate a function that has an argument without a value ('x')
+!        Nix attempted to evaluate a function as a top level expression; in
+!        this case it must have its arguments supplied either by default
+!        values, or passed explicitly with '--arg' or '--argstr'. See
+!        https://nix.dev/manual/nix/stable/language/syntax.html#functions.
+!        at «string»:1:9:
+!             1| { a = { x }: { b = x; }; }
+!              |         ^
+= 1
+$ nix --eval -E '{ a = { x }: { b = x; }; }' -A a.b --arg x 7
+> 7
+= 0
+$ nix --eval -E '{ a = { x ? 5 }: { b = x; }; }' -A a
+> <LAMBDA>
+= 0
+$ nix --eval -E '{ a = x: { b = x; }; }' -A a.b
+! error: the expression selected by the selection path 'a.b' should be a set but is a function
+= 1
+$ nix --eval -E '{ x ? 1 }: x' --arg x 2
+> 2
+= 0
+$ nix --eval -E '{ x ? 1 }: x' --argstr x 2
+> "2"
+= 0
+$ nix --eval -E '{ x ? 1 }: x' --arg-from-file x text
+> "hello\n"
+= 0
+$ nix --eval -E '{ x ? 1 }: x' --arg-from-file x absent
+! error: opening file "absent": No such file or directory
+= 1
+$ echo in | nix --eval -E '{ x ? 1 }: x' --arg-from-stdin x
+> "in\n"
+= 0
+$ nix --eval -E '{ x }: x' --argstr y 2
+! error: cannot evaluate a function that has an argument without a value ('x')
+!        Nix attempted to evaluate a function as a top level expression; in
+!        this case it must have its arguments supplied either by default
+!        values, or passed explicitly with '--arg' or '--argstr'. See
+!        https://nix.dev/manual/nix/stable/language/syntax.html#functions.
+!        at «string»:1:3:
+!             1| { x }: x
+!              |   ^
+= 1
+$ nix --eval -E '{ x ? 1, ... }@a: a' --argstr y 2 --arg x 3
+> { x = <CODE>; y = "2"; }
+= 0
+$ nix --eval -E '{ x ? 1 }@a: a' --argstr y 2
+> { }
+= 0
+$ nix --eval -E '{ x ? 1 }: { y ? 3 }: y' --argstr y 2 --arg x 3
+> <LAMBDA>
+= 0
+$ nix --eval -E '{ x ? 1 }: { r = { y ? 3 }: y + x; }' --arg y 2 -A r
+> 3
+= 0
+$ nix --eval -E '{ __functor = s: { x ? 1 }: x; }' --arg x 2
+> 2
+= 0
+$ nix --eval -E 'x: x' --arg x 2
+> <LAMBDA>
+= 0
+$ nix --eval -E 1 --arg x '1 +'
+! error: syntax error, unexpected end of file
+!        at «string»:1:4:
+!             1| 1 +
+!              |    ^
+= 1
+$ nix --eval -E 1 --arg x 'throw "x"'
+> 1
+= 0
+$ nix --eval -E '{ x }: [ x ]' --arg x '1 + 1'
+> [ <CODE> ]
+= 0
+$ nix --eval -E '{ x }: x' --arg x ./dir
+> /pwd/dir
+= 0
+$ nix --eval -E '{ x }: x' --arg x 1 --arg x 2
+> 2
+= 0
+$ nix --eval --json -E '{ a = 1; b = [ 1.5 null true "x\n\"é" ]; }'
+! error:
+!        … while evaluating attribute 'b'
+!          at «string»:1:10:
+!             1| { a = 1; b = [ 1.5 null true "x\n\"é" ]; }
+!              |          ^
+! 
+!        error: cannot convert a thunk to JSON
+!        at «string»:1:10:
+!             1| { a = 1; b = [ 1.5 null true "x\n\"é" ]; }
+!              |          ^
+= 1
+$ nix --eval --json -E '{ a = 1 + 1; }'
+! error:
+!        … while evaluating attribute 'a'
+!          at «string»:1:3:
+!             1| { a = 1 + 1; }
+!              |   ^
+! 
+!        error: cannot convert a thunk to JSON
+!        at «string»:1:3:
+!             1| { a = 1 + 1; }
+!              |   ^
+= 1
+$ nix --eval --json -E '{ a = [ 1 (1 + 1) ]; }'
+! error:
+!        … while evaluating attribute 'a'
+!          at «string»:1:3:
+!             1| { a = [ 1 (1 + 1) ]; }
+!              |   ^
+! 
+!        error: cannot convert a thunk to JSON
+!        at «string»:1:3:
+!             1| { a = [ 1 (1 + 1) ]; }
+!              |   ^
+= 1
+$ nix --eval --json -E '{ a = 1; b = [ 1 (x: x) ]; }'
+! error:
+!        … while evaluating attribute 'b'
+!          at «string»:1:10:
+!             1| { a = 1; b = [ 1 (x: x) ]; }
+!              |          ^
+! 
+!        error: cannot convert a thunk to JSON
+!        at «string»:1:10:
+!             1| { a = 1; b = [ 1 (x: x) ]; }
+!              |          ^
+= 1
+$ nix --eval --json --strict -E '{ a = 1; b = [ 1 (x: x) ]; }'
+! error:
+!        … while evaluating attribute 'b'
+!          at «string»:1:10:
+!             1| { a = 1; b = [ 1 (x: x) ]; }
+!              |          ^
+! 
+!        … while evaluating list element at index 1
+!          at «string»:1:10:
+!             1| { a = 1; b = [ 1 (x: x) ]; }
+!              |          ^
+! 
+!        error: cannot convert a function to JSON
+!        at «string»:1:19:
+!             1| { a = 1; b = [ 1 (x: x) ]; }
+!              |                   ^
+= 1
+$ nix --eval --json --strict -E '{ a = 1; b = [ 1 (throw "x") ]; }'
+! error:
+!        … while evaluating attribute 'b'
+!          at «string»:1:10:
+!             1| { a = 1; b = [ 1 (throw "x") ]; }
+!              |          ^
+! 
+!        … while evaluating list element at index 1
+!          at «string»:1:10:
+!             1| { a = 1; b = [ 1 (throw "x") ]; }
+!              |          ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1
+$ nix --eval --json --strict -E '{ a = 1 + 1; b.outPath = "x"; c.__toString = s: "y"; }'
+> {"a":2,"b":"x","c":"y"}
+= 0
+$ nix --eval --json -E 'let y = throw "a"; r = builtins.tryEval y; in builtins.seq r { inherit y; }'
+! error:
+!        … while evaluating attribute 'y'
+!          at «string»:1:72:
+!             1| let y = throw "a"; r = builtins.tryEval y; in builtins.seq r { inherit y; }
+!              |                                                                        ^
+! 
+!        error: cannot convert an error to JSON
+!        at «string»:1:72:
+!             1| let y = throw "a"; r = builtins.tryEval y; in builtins.seq r { inherit y; }
+!              |                                                                        ^
+= 1
+$ nix --eval --json -E 'let y = builtins.add 1; in builtins.seq y { inherit y; }'
+! error:
+!        … while evaluating attribute 'y'
+!          at «string»:1:53:
+!             1| let y = builtins.add 1; in builtins.seq y { inherit y; }
+!              |                                                     ^
+! 
+!        error: cannot convert the partially applied built-in function 'add' to JSON
+!        at «string»:1:53:
+!             1| let y = builtins.add 1; in builtins.seq y { inherit y; }
+!              |                                                     ^
+= 1
+$ nix --eval --json -E 1.5
+> 1.5
+= 0
+$ nix --eval --json --strict -E ./text
+> "/nix/store/72f1hzld5g7dj6wknixkal0bd6zzy2mc-text"
+= 0
+$ nix --eval --json --strict -E ./absent
+! error: path '/pwd/absent' does not exist
+= 1
+$ nix --eval --json --strict -E '[ "${./text}" ./dir ./link ]'
+> ["/nix/store/72f1hzld5g7dj6wknixkal0bd6zzy2mc-text","/nix/store/g21431cw1lid6w5wb9l4dmnywfwcmq9c-dir","/nix/store/l2h2984rgk95mhccqhsf11c5si1xz90v-link"]
+= 0
+$ nix --eval --json --strict
+! error: cannot convert a function to JSON
+!        at /pwd/default.nix:1:1:
+!             1| { x ? 1 }: { inherit x; here = ./.; }
+!              | ^
+!             2|
+= 1
+$ nix --eval --raw -E '"a\nb"'
+> a
+> b¬
+= 0
+$ nix --eval --raw -E ./text
+> /nix/store/72f1hzld5g7dj6wknixkal0bd6zzy2mc-text¬
+= 0
+$ nix --eval --raw -E ./absent
+! error: path '/pwd/absent' does not exist
+= 1
+$ nix --eval --raw -E 1
+! error:
+!        … while generating the nix-instantiate output
+! 
+!        error: cannot coerce an integer to a string: 1
+= 1
+$ nix --eval --raw -E '[ "a" ]'
+! error:
+!        … while generating the nix-instantiate output
+! 
+!        error: cannot coerce a list to a string: [ "a" ]
+= 1
+$ nix --eval --raw -E '{ outPath = "x"; }'
+> x¬
+= 0
+$ nix --eval --raw -E '{ __toString = s: "x"; }'
+> x¬
+= 0
+$ nix --eval --raw -E '"a"' '"b"'
+> ab¬
+= 0
+$ nix --eval --raw -E 'throw "x"'
+! error:
+!        … while calling the 'throw' builtin
+!          at «string»:1:1:
+!             1| throw "x"
+!              | ^
+! 
+!        error: x
+= 1
+$ nix --eval --raw -E '{ a = 1; }'
+! error:
+!        … while generating the nix-instantiate output
+! 
+!        error: cannot coerce a set to a string: { a = 1; }
+= 1
+$ nix --eval --xml -E '{ a = 1 + 1; b = ./x; c = x: x; }'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <attrs>
+>     <attr column="3" line="1" name="a">
+>       <unevaluated />
+>     </attr>
+>     <attr column="14" line="1" name="b">
+>       <path value="/pwd/x" />
+>     </attr>
+>     <attr column="23" line="1" name="c">
+>       <unevaluated />
+>     </attr>
+>   </attrs>
+> </expr>
+= 0
+$ nix --eval --xml --strict -E '{ a = 1; b = [ 1 (throw "x") ]; c = 2; }'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <attrs>
+>     <attr column="3" line="1" name="a">
+>       <int value="1" />
+>     </attr>
+>     <attr column="10" line="1" name="b">
+>       <list>
+>         <int value="1" />
+>       </list>
+>     </attr>
+>   </attrs>
+> </expr>
+! error:
+!        … while calling the 'throw' builtin
+!          at «string»:1:19:
+!             1| { a = 1; b = [ 1 (throw "x") ]; c = 2; }
+!              |                   ^
+! 
+!        error: x
+= 1
+$ nix --eval --xml --strict -E '{ a = "<\"&\n\t\r>'"'"'é"; b = 1.5; c = null; d = true; e = builtins.add; f = builtins.add 1; h = { }: 1; i = x: 1; }'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <attrs>
+>     <attr column="3" line="1" name="a">
+>       <string value="&lt;&quot;&amp;&#xA;	&gt;'é" />
+>     </attr>
+>     <attr column="25" line="1" name="b">
+>       <float value="1.5" />
+>     </attr>
+>     <attr column="34" line="1" name="c">
+>       <null />
+>     </attr>
+>     <attr column="44" line="1" name="d">
+>       <bool value="true" />
+>     </attr>
+>     <attr column="54" line="1" name="e">
+>       <unevaluated />
+>     </attr>
+>     <attr column="72" line="1" name="f">
+>       <unevaluated />
+>     </attr>
+>     <attr column="92" line="1" name="h">
+>       <function column="96" line="1">
+>         <attrspat>
+>         </attrspat>
+>       </function>
+>     </attr>
+>     <attr column="104" line="1" name="i">
+>       <function column="108" line="1">
+>         <varpat name="x" />
+>       </function>
+>     </attr>
+>   </attrs>
+> </expr>
+= 0
+$ nix --eval --xml --strict -E '{ g = { x, y ? 1, ... }@z: 1; h = z@{ b, a }: 1; i = z: y: 1; j = (a: b: 1) 2; }'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <attrs>
+>     <attr column="3" line="1" name="g">
+>       <function column="7" line="1">
+>         <attrspat ellipsis="1" name="z">
+>           <attr name="x" />
+>           <attr name="y" />
+>         </attrspat>
+>       </function>
+>     </attr>
+>     <attr column="31" line="1" name="h">
+>       <function column="35" line="1">
+>         <attrspat name="z">
+>           <attr name="a" />
+>           <attr name="b" />
+>         </attrspat>
+>       </function>
+>     </attr>
+>     <attr column="50" line="1" name="i">
+>       <function column="54" line="1">
+>         <varpat name="z" />
+>       </function>
+>     </attr>
+>     <attr column="63" line="1" name="j">
+>       <function column="71" line="1">
+>         <varpat name="b" />
+>       </function>
+>     </attr>
+>   </attrs>
+> </expr>
+= 0
+$ nix --eval --xml --strict -E 'let d = derivation { name = "x"; system = "y"; builder = "z"; }; in [ d d { type = "derivation"; } { type = "derivation"; drvPath = "a"; outPath = 1; } ]'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <list>
+>     <derivation drvPath="/nix/store/n01dy158nk2mfsjgkgdpm9ma51dy2ry5-x.drv" outPath="/nix/store/lh8kzldrj2y4hmixfhi5kyagwjrxzsb0-x">
+>       <attr column="7" line="42" name="all" path="/derivation-internal.nix">
+>         <list>
+>           <derivation drvPath="/nix/store/n01dy158nk2mfsjgkgdpm9ma51dy2ry5-x.drv" outPath="/nix/store/lh8kzldrj2y4hmixfhi5kyagwjrxzsb0-x">
+>             <repeated />
+>           </derivation>
+>         </list>
+>       </attr>
+>       <attr column="48" line="1" name="builder">
+>         <string value="z" />
+>       </attr>
+>       <attr column="15" line="43" name="drvAttrs" path="/derivation-internal.nix">
+>         <attrs>
+>           <attr column="48" line="1" name="builder">
+>             <string value="z" />
+>           </attr>
+>           <attr column="22" line="1" name="name">
+>             <string value="x" />
+>           </attr>
+>           <attr column="34" line="1" name="system">
+>             <string value="y" />
+>           </attr>
+>         </attrs>
+>       </attr>
+>       <attr column="7" line="50" name="drvPath" path="/derivation-internal.nix">
+>         <string value="/nix/store/n01dy158nk2mfsjgkgdpm9ma51dy2ry5-x.drv" />
+>       </attr>
+>       <attr column="22" line="1" name="name">
+>         <string value="x" />
+>       </attr>
+>       <attr column="5" line="48" name="out" path="/derivation-internal.nix">
+>         <derivation drvPath="/nix/store/n01dy158nk2mfsjgkgdpm9ma51dy2ry5-x.drv" outPath="/nix/store/lh8kzldrj2y4hmixfhi5kyagwjrxzsb0-x">
+>           <repeated />
+>         </derivation>
+>       </attr>
+>       <attr column="7" line="49" name="outPath" path="/derivation-internal.nix">
+>         <string value="/nix/store/lh8kzldrj2y4hmixfhi5kyagwjrxzsb0-x" />
+>       </attr>
+>       <attr column="15" line="52" name="outputName" path="/derivation-internal.nix">
+>         <string value="out" />
+>       </attr>
+>       <attr column="34" line="1" name="system">
+>         <string value="y" />
+>       </attr>
+>       <attr column="7" line="51" name="type" path="/derivation-internal.nix">
+>         <string value="derivation" />
+>       </attr>
+>     </derivation>
+>     <derivation drvPath="/nix/store/n01dy158nk2mfsjgkgdpm9ma51dy2ry5-x.drv" outPath="/nix/store/lh8kzldrj2y4hmixfhi5kyagwjrxzsb0-x">
+>       <repeated />
+>     </derivation>
+>     <derivation>
+>       <repeated />
+>     </derivation>
+>     <derivation drvPath="a">
+>       <attr column="123" line="1" name="drvPath">
+>         <string value="a" />
+>       </attr>
+>       <attr column="138" line="1" name="outPath">
+>         <int value="1" />
+>       </attr>
+>       <attr column="102" line="1" name="type">
+>         <string value="derivation" />
+>       </attr>
+>     </derivation>
+>   </list>
+> </expr>
+= 0
+$ nix --eval --xml -E 'let d = derivation { name = "x"; system = "y"; builder = "z"; }; in [ d ]'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <list>
+>     <unevaluated />
+>   </list>
+> </expr>
+= 0
+$ nix --eval --xml --no-location -E '{ a = 1; }'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <attrs>
+>     <attr name="a">
+>       <int value="1" />
+>     </attr>
+>   </attrs>
+> </expr>
+= 0
+$ nix --eval --xml ./default.nix --arg x 2
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <attrs>
+>     <attr column="25" line="1" name="here" path="/pwd/default.nix">
+>       <path value="/pwd" />
+>     </attr>
+>     <attr column="22" line="1" name="x" path="/pwd/default.nix">
+>       <unevaluated />
+>     </attr>
+>   </attrs>
+> </expr>
+= 0
+$ nix --eval --xml -E 1 -A '' -A ''
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <int value="1" />
+> </expr>
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <int value="1" />
+> </expr>
+= 0
+$ nix --eval --xml --strict -E '[ { } [ ] ]'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <list>
+>     <attrs>
+>     </attrs>
+>     <list>
+>     </list>
+>   </list>
+> </expr>
+= 0
+$ nix --eval --xml --strict -E 'rec { a = b; b = a; }'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <attrs>
+>     <attr column="7" line="1" name="a">
+>     </attr>
+>   </attrs>
+> </expr>
+! error:
+!        … entering the infinite recursion
+! 
+!        error: infinite recursion encountered
+!        at «string»:1:11:
+!             1| rec { a = b; b = a; }
+!              |           ^
+= 1
+$ nix --eval -E 'throw "x\ny"'
+! error:
+!        … while calling the 'throw' builtin
+!          at «string»:1:1:
+!             1| throw "x\ny"
+!              | ^
+! 
+!        error: x
+!        y
+= 1
+$ nix --eval --show-trace -E 'let f = x: throw "x"; in f 1'
+! error:
+!        … from call site
+!          at «string»:1:26:
+!             1| let f = x: throw "x"; in f 1
+!              |                          ^
+! 
+!        … while calling 'f'
+!          at «string»:1:9:
+!             1| let f = x: throw "x"; in f 1
+!              |         ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:12:
+!             1| let f = x: throw "x"; in f 1
+!              |            ^
+! 
+!        error: x
+= 1
+$ nix --eval -E 'let f = x: x.a; in f { }'
+! error:
+!        … while evaluating the attribute 'a'
+!          at «string»:1:12:
+!             1| let f = x: x.a; in f { }
+!              |            ^
+! 
+!        error: attribute 'a' missing
+= 1
+$ nix --eval -E 'abort "x"'
+! error:
+!        … while calling the 'abort' builtin
+!          at «string»:1:1:
+!             1| abort "x"
+!              | ^
+! 
+!        error: evaluation aborted with the following error message: 'x'
+= 1
+$ nix --eval -E 'assert 1 == 2; 1'
+! error:
+!        … while evaluating the condition of the assertion '(1 == 2)'
+!          at «string»:1:1:
+!             1| assert 1 == 2; 1
+!              | ^
+! 
+!        error: an integer with value '1' is not equal to an integer with value '2'
+= 1
+$ nix --eval -E '{ a = 1; }.b'
+! error:
+!        … while evaluating the attribute 'b'
+!          at «string»:1:1:
+!             1| { a = 1; }.b
+!              | ^
+! 
+!        error: attribute 'b' missing
+!        Did you mean a?
+= 1
+$ nix --eval -E 'a'
+! error: undefined variable 'a'
+!        at «string»:1:1:
+!             1| a
+!              | ^
+= 1
+$ nix --eval -E 'let a = a; in a'
+! error:
+!        … entering the infinite recursion
+! 
+!        error: infinite recursion encountered
+!        at «string»:1:9:
+!             1| let a = a; in a
+!              |         ^
+= 1
+$ nix --eval -E '1 + "x"'
+! error: cannot add a string to an integer
+!        at «string»:1:5:
+!             1| 1 + "x"
+!              |     ^
+= 1
+$ nix --eval -E '"x" + { }'
+! error:
+!        … while evaluating a path segment
+!          at «string»:1:7:
+!             1| "x" + { }
+!              |       ^
+! 
+!        error: cannot coerce a set to a string: { }
+= 1
+$ nix --eval -E '[ { } (x: x) "1234" ] + 1'
+! error:
+!        … while evaluating a path segment
+!          at «string»:1:1:
+!             1| [ { } (x: x) "1234" ] + 1
+!              | ^
+! 
+!        error: cannot coerce a list to a string: [ «thunk» «thunk» "1234" ]
+= 1
+$ nix --eval -E '{ a = 1; a = 2; }'
+! error: attribute 'a' already defined at «string»:1:3
+!        at «string»:1:10:
+!             1| { a = 1; a = 2; }
+!              |          ^
+= 1
+$ nix --eval -E 'builtins.addErrorContext "ctx" (throw "x")'
+! error:
+!        … ctx
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:33:
+!             1| builtins.addErrorContext "ctx" (throw "x")
+!              |                                 ^
+! 
+!        error: x
+= 1
+$ nix --eval --show-trace -E 'builtins.addErrorContext "ctx" (throw "x")'
+! error:
+!        … ctx
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:33:
+!             1| builtins.addErrorContext "ctx" (throw "x")
+!              |                                 ^
+! 
+!        error: x
+= 1
+$ nix --eval -E 'builtins.tryEval (throw "x")'
+> { success = false; value = false; }
+= 0
+$ nix --foo
+! error: unrecognised flag '--foo'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --foo -E 1
+! error: unrecognised flag '--foo'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -Z
+! error: unrecognised flag '-Z'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -A
+! error: '-A' requires an argument
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --attr
+! error: '--attr' requires an argument
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --arg
+! error: flag '--arg' requires 2 argument(s), but only 0 were given
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --arg x
+! error: flag '--arg' requires 2 argument(s), but only 1 were given
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --argstr x
+! error: flag '--argstr' requires 2 argument(s), but only 1 were given
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -I
+! error: flag '-I' requires 1 argument(s), but only 0 were given
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --option
+! error: flag '--option' requires 2 argument(s), but only 0 were given
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --option system
+! error: flag '--option' requires 2 argument(s), but only 1 were given
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --add-root
+! error: '--add-root' requires an argument
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --arg-from-stdin
+! error: flag '--arg-from-stdin' requires 1 argument(s), but only 0 were given
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --add-root x --indirect -E 1
+> 1
+= 0
+$ nix --eval --add-root=x -E 1
+! error: unrecognised flag '--add-root=x'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 -Q -K -k -j3 -j 4 --cores 2 --fallback --no-gc-warning --quiet
+> 1
+= 0
+$ nix --eval -E 1 --max-jobs 2 --timeout 5 --max-silent-time 5 --log-format raw --no-build-output --dry-run
+> 1
+= 0
+$ nix --eval -E 1 --log-format
+! error: flag '--log-format' requires 1 argument(s), but only 0 were given
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -EA a '{ a = 1; }'
+> 1
+= 0
+$ nix --eval --eval-only -E 1
+> 1
+= 0
+$ nix --version
+> nix-instantiate (Nix) 2.36.0
+= 0
+$ nix --find-file a a/default.nix -I a=dir
+> /pwd/dir
+> /pwd/dir/default.nix
+= 0
+$ nix --find-file b -I a=dir
+! error: file 'b' was not found in the Nix search path (add it using $NIX_PATH or -I)
+= 1
+$ nix --find-file dir -I .
+> /pwd/dir
+= 0
+$ nix --find-file
+= 0
+$ nix --eval -E 1 --option nope 1
+> 1
+! warning: unknown setting 'nope'
+= 0
+$ nix --eval -E 1 --option extra-nope 1
+> 1
+! warning: unknown setting 'extra-nope'
+= 0
+$ nix --eval -E 1 --nope 1
+! error: unrecognised flag '--nope'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --option trace-verbose maybe
+> 1
+! warning: Boolean setting 'trace-verbose' has invalid value 'maybe'
+= 0
+$ nix --eval -E 'builtins.traceVerbose "x" 1' --option trace-verbose true
+> 1
+! trace: x
+= 0
+$ nix --eval -E 'builtins.traceVerbose "x" 1' --trace-verbose
+> 1
+! trace: x
+= 0
+$ nix --eval -E 'builtins.traceVerbose "x" 1' --trace-verbose --no-trace-verbose
+> 1
+= 0
+$ nix --eval -E 1 --no-cores
+! error: unrecognised flag '--no-cores'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --option cores foo
+> 1
+! warning: setting 'cores' has invalid value 'foo'
+= 0
+$ nix --eval -E 1 --cores foo
+! error: invalid unit specifier 'O'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --cores 1x
+! error: invalid unit specifier 'X'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --cores x
+! error: invalid unit specifier 'X'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --cores 5kk
+! error: '5k' is not an integer
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --cores ''
+! error: '' is not an integer
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --timeout -1
+! error: '-1' is not an integer
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --timeout 1k
+> 1
+= 0
+$ nix --eval -E 1 --max-silent-time a1
+! error: 'a1' is not an integer
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --max-jobs foo
+! error: configuration setting 'max-jobs' should be 'auto' or an integer
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 -j auto
+> 1
+= 0
+$ nix --eval -E 1 -j foo
+! error: configuration setting 'max-jobs' should be 'auto' or an integer
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --option max-jobs foo
+> 1
+! warning: configuration setting 'max-jobs' should be 'auto' or an integer
+= 0
+$ nix --eval -E 1 --http-connections foo
+! error: setting 'http-connections' has invalid value 'foo'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval -E 1 --option cores 1x
+> 1
+! warning: setting 'cores' has invalid value '1x'
+= 0
+$ nix --eval -E 1 --option lint-url-literals foo
+> 1
+! warning: option 'lint-url-literals' has invalid value 'foo' (expected 'ignore', 'warn', or 'fatal')
+= 0
+$ nix --eval -E 1 --lint-url-literals foo
+! error: option 'lint-url-literals' has invalid value 'foo' (expected 'ignore', 'warn', or 'fatal')
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --lint-url-literals fatal -E http://foo.bar
+! error: URL literals are disallowed. Consider using a string literal "http://foo.bar" instead (lint-url-literals)
+!        at «string»:1:1:
+!             1| http://foo.bar
+!              | ^
+= 1
+$ nix --eval --lint-url-literals warn -E http://foo.bar
+> "http://foo.bar"
+! warning: URL literals are discouraged. Consider using a string literal "http://foo.bar" instead (lint-url-literals)
+!          at «string»:1:1:
+!               1| http://foo.bar
+!                | ^
+= 0
+$ nix --eval --lint-url-literals ignore -E http://foo.bar
+> "http://foo.bar"
+= 0
+$ nix --eval --lint-absolute-path-literals warn -E /a/b
+> /a/b
+! warning: absolute path literals are not portable. Consider replacing path literal '/a/b' by a string, relative path, or parameter (lint-absolute-path-literals)
+!          at «string»:1:1:
+!               1| /a/b
+!                | ^
+= 0
+$ nix --eval --lint-absolute-path-literals fatal -E /a/b
+! error: absolute path literals are not portable. Consider replacing path literal '/a/b' by a string, relative path, or parameter (lint-absolute-path-literals)
+!        at «string»:1:1:
+!             1| /a/b
+!              | ^
+= 1
+$ nix --eval --lint-short-path-literals warn -E a/b
+> /pwd/a/b
+! warning: relative path literal 'a/b' should be prefixed with '.' for clarity: './a/b' (lint-short-path-literals)
+!          at «string»:1:1:
+!               1| a/b
+!                | ^
+= 0
+$ nix --eval --lint-short-path-literals fatal -E a/b
+! error: relative path literal 'a/b' should be prefixed with '.' for clarity: './a/b' (lint-short-path-literals)
+!        at «string»:1:1:
+!             1| a/b
+!              | ^
+= 1
+$ nix --eval --warn-short-path-literals -E 1
+> 1
+! warning: 'warn-short-path-literals' is deprecated, use 'lint-short-path-literals = warn' instead
+= 0
+$ nix --eval --warn-short-path-literals -E a/b
+> /pwd/a/b
+! warning: 'warn-short-path-literals' is deprecated, use 'lint-short-path-literals = warn' instead
+! warning: relative path literal 'a/b' should be prefixed with '.' for clarity: './a/b' (lint-short-path-literals)
+!          at «string»:1:1:
+!               1| a/b
+!                | ^
+= 0
+$ nix --eval --max-call-depth 50 -E 'let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 60'
+! error:
+!        … in an operand of '+'
+!          at «string»:1:38:
+!             1| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 60
+!              |                                      ^
+! 
+!        (49 duplicate frames omitted)
+! 
+!        … while evaluating a branch condition
+!          at «string»:1:17:
+!             1| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 60
+!              |                 ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at «string»:1:43:
+!             1| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 60
+!              |                                           ^
+= 1
+$ nix --eval --max-call-depth 1k -E 'let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 60'
+> 60
+= 0
+$ nix --eval --max-call-depth 1x -E 1
+! error: setting 'max-call-depth' has invalid value '1x'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --max-call-depth -1 -E 1
+! error: setting 'max-call-depth' has invalid value '-1'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ nix --eval --option max-call-depth '' -E 1
+> 1
+! warning: setting 'max-call-depth' has invalid value ''
+= 0
+$ nix --eval -E 'builtins.currentSystem' --option system x
+> "x"
+= 0
+$ nix --eval -E 'builtins.currentSystem' --system x
+> "x"
+= 0
+$ nix --eval -E 'builtins.currentSystem' --system x --eval-system y
+> "y"
+= 0
+$ nix --eval -E 'builtins.currentSystem' --pure-eval
+! error:
+!        … while evaluating the attribute 'currentSystem'
+!          at «string»:1:1:
+!             1| builtins.currentSystem
+!              | ^
+! 
+!        error: attribute 'currentSystem' missing
+= 1
+$ nix --eval -E 'builtins ? currentSystem' --pure-eval --impure
+> true
+= 0
+$ nix --eval -E 'builtins ? getFlake' --extra-experimental-features flakes
+> true
+= 0
+$ nix --eval -E 'builtins ? getFlake' --experimental-features 'flakes nope'
+> true
+! warning: unknown experimental feature 'nope'
+= 0
+$ nix --eval -E 'builtins ? fetchTree' --experimental-features flakes
+> true
+= 0
+$ nix --eval -E '1 |> (x: x)'
+! error: experimental Nix feature 'pipe-operators' is disabled; add '--extra-experimental-features pipe-operators' to enable it
+!        at «string»:1:3:
+!             1| 1 |> (x: x)
+!              |   ^
+= 1
+$ nix --eval -E '1 |> (x: x)' --extra-experimental-features pipe-operators
+> 1
+= 0
+$ nix --eval -E 'builtins.warn "x" 1'
+> 1
+! evaluation warning: x
+= 0
+$ nix --eval -E 'builtins.warn "x" 1' --abort-on-warn
+! evaluation warning: x
+! error:
+!        … while calling the 'warn' builtin
+!          at «string»:1:1:
+!             1| builtins.warn "x" 1
+!              | ^
+! 
+!        error: aborting to reveal stack trace of warning, as abort-on-warn is set
+= 1
+$ NIX_ABORT_ON_WARN=1 nix --eval -E 'builtins.warn "x" 1'
+! evaluation warning: x
+! error:
+!        … while calling the 'warn' builtin
+!          at «string»:1:1:
+!             1| builtins.warn "x" 1
+!              | ^
+! 
+!        error: aborting to reveal stack trace of warning, as abort-on-warn is set
+= 1
+$ NIX_ABORT_ON_WARN=0 nix --eval -E 'builtins.warn "x" 1'
+> 1
+! evaluation warning: x
+= 0
+$ nix --eval -E './text' --pure-eval
+> /pwd/text
+= 0
+$ nix --eval -E 'builtins.nixPath' -I a=b -I c
+> [ { path = "b"; prefix = "a"; } { path = "c"; prefix = ""; } ]
+= 0
+$ NIX_PATH=a=b:c:n=https://x/y nix --eval --strict -E 'builtins.nixPath' -I d
+> [ { path = "d"; prefix = ""; } { path = "b"; prefix = "a"; } { path = "c"; prefix = ""; } { path = "https://x/y"; prefix = "n"; } ]
+= 0
+$ NIX_PATH=a=dir nix --eval -E '<a>'
+> /pwd/dir
+= 0
+$ NIX_PATH=a=dir nix --eval --pure-eval -E '<a>'
+! error:
+!        … while calling the 'findFile' builtin
+!          at «string»:1:1:
+!             1| <a>
+!              | ^
+! 
+!        error: cannot look up '<a>' in pure evaluation mode (use '--impure' to override)
+= 1
+$ (unset NIX_PATH; NIX_CONF_DIR=$PWD/conf nix --eval --strict -E '[ builtins.currentSystem builtins.nixPath (builtins.traceVerbose "x" 1) ]')
+> [ "from-file" [ { path = "../conf"; prefix = "a"; } ] 1 ]
+! trace: x
+= 0
+$ NIX_CONF_DIR=$PWD/conf nix --eval --strict -E '[ builtins.currentSystem builtins.nixPath (builtins.traceVerbose "x" 1) ]'
+> [ "from-file" [ ] 1 ]
+! trace: x
+= 0
+$ NIX_CONF_DIR=$PWD/conf nix --eval -E 'let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 200'
+! error:
+!        … in an operand of '+'
+!          at «string»:1:38:
+!             1| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 200
+!              |                                      ^
+! 
+!        (99 duplicate frames omitted)
+! 
+!        … while evaluating a branch condition
+!          at «string»:1:17:
+!             1| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 200
+!              |                 ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at «string»:1:43:
+!             1| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 200
+!              |                                           ^
+= 1
+$ NIX_CONF_DIR=$PWD/conf nix --eval -E 'builtins.currentSystem' --system y
+> "y"
+= 0
+$ NIX_CONF_DIR=$PWD/conf NIX_CONFIG='system = z' nix --eval -E 'builtins.currentSystem'
+> "z"
+= 0
+$ NIX_CONFIG=$'system = z\nextra-experimental-features = flakes' nix --eval -E '[ builtins.currentSystem (builtins ? getFlake) ]'
+> [ <CODE> <CODE> ]
+= 0
+$ NIX_CONF_DIR=$PWD/wrong1 nix --eval -E 1
+! error: syntax error in configuration line 'system x' in "/pwd/wrong1/nix.conf"
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ NIX_CONF_DIR=$PWD/wrong2 nix --eval -E 1
+! error: file "/pwd/wrong2/absent.conf" included from "/pwd/wrong2/nix.conf" not found
+= 1
+$ NIX_CONF_DIR=$PWD/wrong3 nix --eval -E 1
+! error: Boolean setting 'trace-verbose' has invalid value 'maybe'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ NIX_CONF_DIR=$PWD/unknown nix --eval -E 1
+> 1
+! warning: unknown experimental feature 'nope'
+! warning: unknown setting 'aaa'
+! warning: unknown setting 'extra-pure-eval'
+! warning: unknown setting 'zzz'
+= 0
+$ NIX_CONFIG='system' nix --eval -E 1
+! error: syntax error in configuration line 'system' in "NIX_CONFIG"
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ NIX_USER_CONF_FILES=$PWD/conf/nix.conf:$PWD/conf/more.conf nix --eval -E 'builtins.currentSystem'
+> "from-file"
+= 0
+$ NIX_USER_CONF_FILES=$PWD/conf/nix.conf NIX_CONF_DIR=$PWD/wrong3 nix --eval -E 1
+! error: Boolean setting 'trace-verbose' has invalid value 'maybe'
+! Try 'nix-instantiate --help' for more information.
+= 1
+$ NIX_STORE_DIR=/x/store nix --eval -E 'builtins.storeDir'
+> "/x/store"
+= 0

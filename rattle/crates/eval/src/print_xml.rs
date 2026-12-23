@@ -315,14 +315,20 @@ mod tests {
     fn values() {
         for (expression, expected) in [
             ("1", "<int value=\"1\" />"),
-            ("[ 1.5 null true \"<\\\"&\\n\\t>\" /a ]", concat!(
-                "<list><float value=\"1.5\" /><null /><bool value=\"true\" />",
-                "<string value=\"&lt;&quot;&amp;&#xA;\t&gt;\" /><path value=\"/a\" /></list>"
-            )),
-            ("{ b = builtins.add 1; a = { }; }", concat!(
-                "<attrs><attr name=\"a\"><attrs></attrs></attr>",
-                "<attr name=\"b\"><unevaluated /></attr></attrs>"
-            )),
+            (
+                "[ 1.5 null true \"<\\\"&\\n\\t>\" /a ]",
+                concat!(
+                    "<list><float value=\"1.5\" /><null /><bool value=\"true\" />",
+                    "<string value=\"&lt;&quot;&amp;&#xA;\t&gt;\" /><path value=\"/a\" /></list>"
+                ),
+            ),
+            (
+                "{ b = builtins.add 1; a = { }; }",
+                concat!(
+                    "<attrs><attr name=\"a\"><attrs></attrs></attr>",
+                    "<attr name=\"b\"><unevaluated /></attr></attrs>"
+                ),
+            ),
         ] {
             assert_eq!(xml(expression, STRICT), (format!("{expected}</expr>"), true));
         }
@@ -330,7 +336,8 @@ mod tests {
 
     #[test]
     fn derivations() {
-        let text = "let d = { type = \"derivation\"; drvPath = \"/d\"; outPath = 1; }; in [ d d (d // { drvPath = 1; }) ]";
+        let text =
+            "let d = { type = \"derivation\"; drvPath = \"/d\"; outPath = 1; }; in [ d d (d // { drvPath = 1; }) ]";
         let (text, is_ok) = xml(text, STRICT);
         assert!(is_ok);
         assert!(text.starts_with("<list><derivation drvPath=\"/d\"><attr name=\"drvPath\">"), "{text}");
@@ -348,7 +355,8 @@ mod tests {
 
     #[test]
     fn names_of_arguments() {
-        let name = |text: &'static str| argument_name(text.as_bytes(), 0).map(|name| std::str::from_utf8(name).unwrap());
+        let name =
+            |text: &'static str| argument_name(text.as_bytes(), 0).map(|name| std::str::from_utf8(name).unwrap());
         assert_eq!(name("x: x"), Some("x"));
         assert_eq!(name("args@{ a }: x"), Some("args"));
         assert_eq!(name("{ a ? { }, b }: x"), None);

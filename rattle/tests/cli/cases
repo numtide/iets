@@ -1,0 +1,258 @@
+# Inputs
+nix --eval
+nix --eval --arg x 2
+nix --eval ./dir
+nix --eval link
+nix --eval dir/default.nix ./dir
+nix --eval absent.nix
+nix --eval bad.nix
+nix --eval '<a>' -I a=dir
+nix --eval '<a>'
+nix --eval '<a/default.nix>' -I a=dir
+nix --eval -E 1 2
+nix --eval -E 1 'throw "x"' 3
+nix --eval -E
+nix --eval -E ''
+nix --eval -E 1 +
+echo '[ 1 ./x ]' | nix --eval -
+echo '1 +' | nix --eval -
+echo 'throw "x"' | nix --eval --show-trace -
+echo 1 | nix --eval - -E 2
+echo 1 | nix --eval -- -
+nix --eval -- -E
+nix --eval -- 1 -E
+nix --eval -- --strict
+nix --eval -- -A
+nix --eval -- -Z
+nix --eval -- --cores
+nix --eval -Z -- -Z
+nix --eval /dev/null/x
+nix --eval ''
+# Values
+nix --eval -E '{ a = 1 + 1; b = [ 1 (1 + 1) ]; c = x: x; }'
+nix --eval --strict -E '{ a = 1 + 1; b = [ 1 (1 + 1) ]; c = x: x; }'
+nix --eval -E 'let x = { y = x; z = builtins.trace x true; }; in x.z'
+nix --eval -E 'let x = builtins.trace { x = x; } true; in x'
+nix --eval --strict -E 'let x = { y = x; }; l = [ l ]; in [ x x l ]'
+nix --eval --strict -E 'rec { a = { }; b = a; c = [ ]; d = [ c c a a ]; }'
+nix --eval -E 'builtins.trace [ builtins.add (builtins.add 1) (x: x) (let f = x: x; in f) map (map (x: x)) ] 1'
+nix --eval -E 'let f = a: b: { c }: 1; in builtins.trace [ f (f 1) (f 1 2) ] 1'
+nix --eval -E 'builtins.trace { a = x: x; "b c" = 1.0; "if" = 2; "a.b" = 3; "1a" = 4; "\${" = "\${x"; "a'"'"'b-c" = 1; } 1'
+nix --eval -E '{ a = x: x; "b c" = 1.0; "if" = 2; "a.b" = 3; "1a" = 4; "\${" = "\${x"; "a'"'"'b-c" = 1; "" = 2; "or" = 1; "é" = 1; }'
+nix --eval -E '[ 1.5 1.0e10 1.0e100 (0.0 / 1) (1.0 / 3) (-5) (-0.0) 100000.0 1000000.0 0.00001 9223372036854775807 ]'
+nix --eval -E '[ "a\"b\\c\n\t\r$d\${e}$" /a/b null true false ]'
+nix --eval -E 'let y = throw "a"; r = builtins.tryEval y; in builtins.seq r { inherit y; }'
+nix --eval -E 'let y = throw "a"; r = builtins.tryEval y; in builtins.seq r (builtins.trace { inherit y; } 1)'
+nix --eval -E 'derivation { name = "x"; system = "y"; builder = "z"; }'
+nix --eval --strict -E 'derivation { name = "x"; system = "y"; builder = "z"; }'
+nix --eval --strict -E '{ a = 1; b = throw "x"; }'
+nix --eval --strict -E '[ 1 (abort "x") ]'
+nix --eval -E 'x: x'
+nix --eval -E '{ x ? 1 }: x'
+nix --eval -E '{ __functor = s: x: x; }'
+nix --eval -E 'let l = [ l ]; in l'
+nix --eval --strict -E 'let l = [ l ]; in l'
+nix --eval --strict -E 'let l = [ l ]; in [ l l ]'
+nix --eval -E 'let x = { y = x; }; in x'
+nix --eval --strict -E 'let x = { y = [ x ]; }; in x'
+nix --eval -E 'let x = { y = x; }; in builtins.seq x (builtins.trace x 1)'
+nix --eval -E 'let x = { y = { z = x; }; }; in builtins.seq x.y x'
+nix --eval --strict -E 'let l = [ (builtins.trace l 1) ]; in l'
+# Attribute paths
+nix --eval -E '{ a.b = 1; c = 2; }' -A a -A c
+nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.b -A c.1
+nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A c.7
+nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A c.x
+nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.x
+nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.0
+nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.b.c
+nix --eval -E '{ a = throw "x"; }' -A a
+nix --eval -E '{ a = throw "x"; }' -A a.b
+nix --eval -E '{ a.b = 1; abc = [ 5 6 ]; }' -A abd
+nix --eval -E '{ a.b = 1; abc = 1; abcd = 2; xbd = 3; }' -A abd
+nix --eval -E '{ "x.y" = 1; }' -A '"x.y"'
+nix --eval -E '{ "x.y" = 1; }' -A '"x.y'
+nix --eval -E '{ "x.y" = 1; }' -A 'x".y"'
+nix --eval -E '{ a.b = 1; }' -A 'a..b'
+nix --eval -E '{ a.b = 1; }' -A 'a.'
+nix --eval -E '{ a.b = 1; }' -A '.a'
+nix --eval -E '{ a.b = 1; }' -A ''
+nix --eval -E '{ "1x" = 1; }' -A 1x
+nix --eval -E '{ x = 1; }' -Ax
+nix --eval -A x -A here
+nix --eval -E '{ a = { x ? 5 }: { b = x; }; }' -A a.b
+nix --eval -E '{ a = { x }: { b = x; }; }' -A a.b
+nix --eval -E '{ a = { x }: { b = x; }; }' -A a.b --arg x 7
+nix --eval -E '{ a = { x ? 5 }: { b = x; }; }' -A a
+nix --eval -E '{ a = x: { b = x; }; }' -A a.b
+# Arguments for functions
+nix --eval -E '{ x ? 1 }: x' --arg x 2
+nix --eval -E '{ x ? 1 }: x' --argstr x 2
+nix --eval -E '{ x ? 1 }: x' --arg-from-file x text
+nix --eval -E '{ x ? 1 }: x' --arg-from-file x absent
+echo in | nix --eval -E '{ x ? 1 }: x' --arg-from-stdin x
+nix --eval -E '{ x }: x' --argstr y 2
+nix --eval -E '{ x ? 1, ... }@a: a' --argstr y 2 --arg x 3
+nix --eval -E '{ x ? 1 }@a: a' --argstr y 2
+nix --eval -E '{ x ? 1 }: { y ? 3 }: y' --argstr y 2 --arg x 3
+nix --eval -E '{ x ? 1 }: { r = { y ? 3 }: y + x; }' --arg y 2 -A r
+nix --eval -E '{ __functor = s: { x ? 1 }: x; }' --arg x 2
+nix --eval -E 'x: x' --arg x 2
+nix --eval -E 1 --arg x '1 +'
+nix --eval -E 1 --arg x 'throw "x"'
+nix --eval -E '{ x }: [ x ]' --arg x '1 + 1'
+nix --eval -E '{ x }: x' --arg x ./dir
+nix --eval -E '{ x }: x' --arg x 1 --arg x 2
+# JSON
+nix --eval --json -E '{ a = 1; b = [ 1.5 null true "x\n\"é" ]; }'
+nix --eval --json -E '{ a = 1 + 1; }'
+nix --eval --json -E '{ a = [ 1 (1 + 1) ]; }'
+nix --eval --json -E '{ a = 1; b = [ 1 (x: x) ]; }'
+nix --eval --json --strict -E '{ a = 1; b = [ 1 (x: x) ]; }'
+nix --eval --json --strict -E '{ a = 1; b = [ 1 (throw "x") ]; }'
+nix --eval --json --strict -E '{ a = 1 + 1; b.outPath = "x"; c.__toString = s: "y"; }'
+nix --eval --json -E 'let y = throw "a"; r = builtins.tryEval y; in builtins.seq r { inherit y; }'
+nix --eval --json -E 'let y = builtins.add 1; in builtins.seq y { inherit y; }'
+nix --eval --json -E 1.5
+nix --eval --json --strict -E ./text
+nix --eval --json --strict -E ./absent
+nix --eval --json --strict -E '[ "${./text}" ./dir ./link ]'
+nix --eval --json --strict
+# Raw
+nix --eval --raw -E '"a\nb"'
+nix --eval --raw -E ./text
+nix --eval --raw -E ./absent
+nix --eval --raw -E 1
+nix --eval --raw -E '[ "a" ]'
+nix --eval --raw -E '{ outPath = "x"; }'
+nix --eval --raw -E '{ __toString = s: "x"; }'
+nix --eval --raw -E '"a"' '"b"'
+nix --eval --raw -E 'throw "x"'
+nix --eval --raw -E '{ a = 1; }'
+# XML
+nix --eval --xml -E '{ a = 1 + 1; b = ./x; c = x: x; }'
+nix --eval --xml --strict -E '{ a = 1; b = [ 1 (throw "x") ]; c = 2; }'
+nix --eval --xml --strict -E '{ a = "<\"&\n\t\r>'"'"'é"; b = 1.5; c = null; d = true; e = builtins.add; f = builtins.add 1; h = { }: 1; i = x: 1; }'
+nix --eval --xml --strict -E '{ g = { x, y ? 1, ... }@z: 1; h = z@{ b, a }: 1; i = z: y: 1; j = (a: b: 1) 2; }'
+nix --eval --xml --strict -E 'let d = derivation { name = "x"; system = "y"; builder = "z"; }; in [ d d { type = "derivation"; } { type = "derivation"; drvPath = "a"; outPath = 1; } ]'
+nix --eval --xml -E 'let d = derivation { name = "x"; system = "y"; builder = "z"; }; in [ d ]'
+nix --eval --xml --no-location -E '{ a = 1; }'
+nix --eval --xml ./default.nix --arg x 2
+nix --eval --xml -E 1 -A '' -A ''
+nix --eval --xml --strict -E '[ { } [ ] ]'
+nix --eval --xml --strict -E 'rec { a = b; b = a; }'
+# Errors
+nix --eval -E 'throw "x\ny"'
+nix --eval --show-trace -E 'let f = x: throw "x"; in f 1'
+nix --eval -E 'let f = x: x.a; in f { }'
+nix --eval -E 'abort "x"'
+nix --eval -E 'assert 1 == 2; 1'
+nix --eval -E '{ a = 1; }.b'
+nix --eval -E 'a'
+nix --eval -E 'let a = a; in a'
+nix --eval -E '1 + "x"'
+nix --eval -E '"x" + { }'
+nix --eval -E '[ { } (x: x) "1234" ] + 1'
+nix --eval -E '{ a = 1; a = 2; }'
+nix --eval -E 'builtins.addErrorContext "ctx" (throw "x")'
+nix --eval --show-trace -E 'builtins.addErrorContext "ctx" (throw "x")'
+nix --eval -E 'builtins.tryEval (throw "x")'
+# The command line
+nix --foo
+nix --eval --foo -E 1
+nix --eval -Z
+nix --eval -A
+nix --eval --attr
+nix --eval --arg
+nix --eval --arg x
+nix --eval --argstr x
+nix --eval -I
+nix --eval --option
+nix --eval --option system
+nix --eval --add-root
+nix --eval --arg-from-stdin
+nix --eval --add-root x --indirect -E 1
+nix --eval --add-root=x -E 1
+nix --eval -E 1 -Q -K -k -j3 -j 4 --cores 2 --fallback --no-gc-warning --quiet
+nix --eval -E 1 --max-jobs 2 --timeout 5 --max-silent-time 5 --log-format raw --no-build-output --dry-run
+nix --eval -E 1 --log-format
+nix --eval -EA a '{ a = 1; }'
+nix --eval --eval-only -E 1
+nix --version
+nix --find-file a a/default.nix -I a=dir
+nix --find-file b -I a=dir
+nix --find-file dir -I .
+nix --find-file
+# Settings
+nix --eval -E 1 --option nope 1
+nix --eval -E 1 --option extra-nope 1
+nix --eval -E 1 --nope 1
+nix --eval -E 1 --option trace-verbose maybe
+nix --eval -E 'builtins.traceVerbose "x" 1' --option trace-verbose true
+nix --eval -E 'builtins.traceVerbose "x" 1' --trace-verbose
+nix --eval -E 'builtins.traceVerbose "x" 1' --trace-verbose --no-trace-verbose
+nix --eval -E 1 --no-cores
+nix --eval -E 1 --option cores foo
+nix --eval -E 1 --cores foo
+nix --eval -E 1 --cores 1x
+nix --eval -E 1 --cores x
+nix --eval -E 1 --cores 5kk
+nix --eval -E 1 --cores ''
+nix --eval -E 1 --timeout -1
+nix --eval -E 1 --timeout 1k
+nix --eval -E 1 --max-silent-time a1
+nix --eval -E 1 --max-jobs foo
+nix --eval -E 1 -j auto
+nix --eval -E 1 -j foo
+nix --eval -E 1 --option max-jobs foo
+nix --eval -E 1 --http-connections foo
+nix --eval -E 1 --option cores 1x
+nix --eval -E 1 --option lint-url-literals foo
+nix --eval -E 1 --lint-url-literals foo
+nix --eval --lint-url-literals fatal -E http://foo.bar
+nix --eval --lint-url-literals warn -E http://foo.bar
+nix --eval --lint-url-literals ignore -E http://foo.bar
+nix --eval --lint-absolute-path-literals warn -E /a/b
+nix --eval --lint-absolute-path-literals fatal -E /a/b
+nix --eval --lint-short-path-literals warn -E a/b
+nix --eval --lint-short-path-literals fatal -E a/b
+nix --eval --warn-short-path-literals -E 1
+nix --eval --warn-short-path-literals -E a/b
+nix --eval --max-call-depth 50 -E 'let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 60'
+nix --eval --max-call-depth 1k -E 'let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 60'
+nix --eval --max-call-depth 1x -E 1
+nix --eval --max-call-depth -1 -E 1
+nix --eval --option max-call-depth '' -E 1
+nix --eval -E 'builtins.currentSystem' --option system x
+nix --eval -E 'builtins.currentSystem' --system x
+nix --eval -E 'builtins.currentSystem' --system x --eval-system y
+nix --eval -E 'builtins.currentSystem' --pure-eval
+nix --eval -E 'builtins ? currentSystem' --pure-eval --impure
+nix --eval -E 'builtins ? getFlake' --extra-experimental-features flakes
+nix --eval -E 'builtins ? getFlake' --experimental-features 'flakes nope'
+nix --eval -E 'builtins ? fetchTree' --experimental-features flakes
+nix --eval -E '1 |> (x: x)'
+nix --eval -E '1 |> (x: x)' --extra-experimental-features pipe-operators
+nix --eval -E 'builtins.warn "x" 1'
+nix --eval -E 'builtins.warn "x" 1' --abort-on-warn
+NIX_ABORT_ON_WARN=1 nix --eval -E 'builtins.warn "x" 1'
+NIX_ABORT_ON_WARN=0 nix --eval -E 'builtins.warn "x" 1'
+nix --eval -E './text' --pure-eval
+nix --eval -E 'builtins.nixPath' -I a=b -I c
+NIX_PATH=a=b:c:n=https://x/y nix --eval --strict -E 'builtins.nixPath' -I d
+NIX_PATH=a=dir nix --eval -E '<a>'
+NIX_PATH=a=dir nix --eval --pure-eval -E '<a>'
+(unset NIX_PATH; NIX_CONF_DIR=$PWD/conf nix --eval --strict -E '[ builtins.currentSystem builtins.nixPath (builtins.traceVerbose "x" 1) ]')
+NIX_CONF_DIR=$PWD/conf nix --eval --strict -E '[ builtins.currentSystem builtins.nixPath (builtins.traceVerbose "x" 1) ]'
+NIX_CONF_DIR=$PWD/conf nix --eval -E 'let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 200'
+NIX_CONF_DIR=$PWD/conf nix --eval -E 'builtins.currentSystem' --system y
+NIX_CONF_DIR=$PWD/conf NIX_CONFIG='system = z' nix --eval -E 'builtins.currentSystem'
+NIX_CONFIG=$'system = z\nextra-experimental-features = flakes' nix --eval -E '[ builtins.currentSystem (builtins ? getFlake) ]'
+NIX_CONF_DIR=$PWD/wrong1 nix --eval -E 1
+NIX_CONF_DIR=$PWD/wrong2 nix --eval -E 1
+NIX_CONF_DIR=$PWD/wrong3 nix --eval -E 1
+NIX_CONF_DIR=$PWD/unknown nix --eval -E 1
+NIX_CONFIG='system' nix --eval -E 1
+NIX_USER_CONF_FILES=$PWD/conf/nix.conf:$PWD/conf/more.conf nix --eval -E 'builtins.currentSystem'
+NIX_USER_CONF_FILES=$PWD/conf/nix.conf NIX_CONF_DIR=$PWD/wrong3 nix --eval -E 1
+NIX_STORE_DIR=/x/store nix --eval -E 'builtins.storeDir'

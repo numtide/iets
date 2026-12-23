@@ -125,8 +125,9 @@ pub fn warn(text: &str) {
 /// The kind of a setting, and whether the value is added.
 fn find(name: &str) -> Option<(&str, Kind, bool)> {
     let exact = |name: &str| {
-        let (kind, known) =
-            SETTINGS.iter().find_map(|&(kind, names)| names.split_whitespace().find(|&n| n == name).map(|n| (kind, n)))?;
+        let (kind, known) = SETTINGS
+            .iter()
+            .find_map(|&(kind, names)| names.split_whitespace().find(|&n| n == name).map(|n| (kind, n)))?;
         Some((known, kind))
     };
     let name = ALIASES.iter().find(|alias| alias.0 == name).map_or(name, |alias| alias.1);
@@ -152,20 +153,20 @@ fn switch(name: &str, value: &str) -> Result<bool, Problem> {
     }
 }
 
-/// `string2IntWithUnitPrefix` in N/../libutil/include/nix/util/util.hh.
-fn number(name: &str, value: &str) -> Result<u64, Problem> {
-    let unit = value.chars().last().filter(char::is_ascii_alphabetic).map(|unit| unit.to_ascii_uppercase());
+/// `string2IntWithUnitPrefix` in N/../libutil/include/nix/util/util.hh, with its texts.
+pub fn number(text: &str) -> Result<u64, String> {
+    let unit = text.chars().last().filter(char::is_ascii_alphabetic).map(|unit| unit.to_ascii_uppercase());
     let shift = match unit {
         None => 0,
         Some('K') => 10,
         Some('M') => 20,
         Some('G') => 30,
         Some('T') => 40,
-        Some(_) => return Err(invalid(name, value)),
+        Some(unit) => return Err(format!("invalid unit specifier '{unit}'")),
     };
-    let digits = if unit.is_some() { &value[..value.len() - 1] } else { value };
-    let number: u64 = digits.parse().map_err(|_| invalid(name, value))?;
-    number.checked_mul(1 << shift).ok_or(invalid(name, value))
+    let digits = if unit.is_some() { &text[..text.len() - 1] } else { text };
+    let number: Option<u64> = digits.parse().ok();
+    number.and_then(|number| number.checked_mul(1 << shift)).ok_or(format!("'{digits}' is not an integer"))
 }
 
 fn invalid(name: &str, value: &str) -> Problem {
@@ -241,7 +242,7 @@ impl Settings {
         match kind {
             Kind::Switch => self.set_switch(name, switch(name, value)?),
             Kind::Number => {
-                let number = number(name, value)?;
+                let number = number(value).map_err(|_| invalid(name, value))?;
                 if name == "max-call-depth" {
                     self.max_call_depth = Some(u32::try_from(number).unwrap_or(u32::MAX));
                 }
@@ -272,6 +273,10 @@ impl Settings {
         match name {
             "system" => self.system = Some(value.to_string()),
             "eval-system" => self.eval_system = value.to_string(),
+            "max-jobs" if value != "auto" && value.parse::<u32>().is_err() => {
+                let text = "configuration setting 'max-jobs' should be 'auto' or an integer";
+                return Err(Problem::Invalid(text.to_string()));
+            }
             "lint-url-literals" => self.lints[0] = Some(lint(name, value)?),
             "lint-short-path-literals" => self.lints[1] = Some(lint(name, value)?),
             "lint-absolute-path-literals" => self.lints[2] = Some(lint(name, value)?),
@@ -294,6 +299,8 @@ impl Settings {
                 for feature in words {
                     if FEATURES.split_whitespace().any(|known| known == feature) {
                         self.features.push(feature.to_string());
+                        // As in `BaseSetting<std::set<ExperimentalFeature>>::parse` of Nix.
+                        self.features.extend((feature == "flakes").then(|| "fetch-tree".to_string()));
                     } else {
                         warn(&format!("unknown experimental feature '{feature}'"));
                     }
@@ -338,9 +345,8 @@ fn user_files() -> Vec<Vec<u8>> {
         return split(&files);
     }
     let home = sys::env(b"HOME").unwrap_or_default();
-    let own = sys::env(b"NIX_CONFIG_HOME").unwrap_or_else(|| {
-        [&directory(b"XDG_CONFIG_HOME", &[&home[..], b"/.config"].concat())[..], b"/nix"].concat()
-    });
+    let own = sys::env(b"NIX_CONFIG_HOME")
+        .unwrap_or_else(|| [&directory(b"XDG_CONFIG_HOME", &[&home[..], b"/.config"].concat())[..], b"/nix"].concat());
     let shared = sys::env(b"XDG_CONFIG_DIRS").unwrap_or(b"/etc/xdg".to_vec());
     let shared = split(&shared).into_iter().map(|dir| [&dir[..], b"/nix"].concat());
     std::iter::once(own).chain(shared).map(|dir| [&dir[..], b"/nix.conf"].concat()).collect()
@@ -401,7 +407,9 @@ fn collect(text: &str, path: &[u8], pairs: &mut Vec<(String, String)>) -> Result
             [] => {}
             ["include", file] => include(file, path, true, pairs)?,
             ["!include", file] => include(file, path, false, pairs)?,
-            [name, "=", value @ ..] if !matches!(*name, "include" | "!include") => pairs.push((name.to_string(), value.join(" "))),
+            [name, "=", value @ ..] if !matches!(*name, "include" | "!include") => {
+                pairs.push((name.to_string(), value.join(" ")))
+            }
             _ => {
                 let place = String::from_utf8_lossy(path);
                 return Err(format!("syntax error in configuration line '{line}' in \"{place}\""));
@@ -448,7 +456,7 @@ mod tests {
         assert_eq!(settings.max_call_depth, Some(1024));
         assert_eq!(settings.set("show-trace", "yes"), Ok(()));
         assert!(settings.show_trace);
-        assert_eq!(settings.set("extra-experimental-features", "flakes fetch-tree"), Ok(()));
+        assert_eq!(settings.set("extra-experimental-features", "flakes"), Ok(()));
         assert_eq!(settings.features, ["flakes", "fetch-tree"]);
         assert_eq!(settings.set("extra-pure-eval", "true"), Err(Problem::Unknown));
         assert_eq!(settings.set("extra-platforms", "a"), Ok(()));

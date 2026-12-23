@@ -28,6 +28,9 @@ pub struct Want<'a> {
     /// Whether `url` may name this machine's files. A remote repository's
     /// submodule must not copy a local repository into the store.
     pub local_ok: bool,
+    /// Ask the remote even when the clone is newer than `tarball-ttl`, as
+    /// `nix flake lock` and `nix flake update` do.
+    pub refresh: bool,
 }
 
 pub struct Fetched {
@@ -224,7 +227,8 @@ fn fetch(want: &Want) -> Result<Fetched, String> {
     git(&dir, &["config", "gc.packRefs", "false"]);
 
     let secs = nix_conf(&Session::current()).int("tarball-ttl");
-    let ttl = Duration::from_secs(secs.ok().flatten().unwrap_or(3600));
+    let secs = secs.ok().flatten().unwrap_or(3600);
+    let ttl = Duration::from_secs(if want.refresh { 0 } else { secs });
     // a cached rev needs no fetch, so skip the remote round trip
     let uses_default = want.r#ref.is_none()
         && (want.rev.is_none() || (want.all_refs && resolve(&dir, want, "HEAD").is_err()));
@@ -474,6 +478,7 @@ mod tests {
             r#ref: None,
             all_refs: false,
             local_ok,
+            refresh: false,
         }
     }
 

@@ -914,6 +914,26 @@ fn restrict_eval_confines_paths_and_uris(bin: Iets) {
         &eval(&["--raw", &format!("path:{}#val", flake.display())]),
         "from-flake",
     );
+    // a missing lock is not computed: the locker would read and fetch
+    // outside the allow lists
+    let unlocked = dir.path().join("unlocked");
+    fs::create_dir_all(unlocked.join("dep")).unwrap();
+    fs::write(
+        unlocked.join("flake.nix"),
+        format!(
+            r#"{{ inputs.dep = {{ url = "path:{}"; flake = false; }}; outputs = {{ self, dep }}: {{ val = 1; }}; }}"#,
+            unlocked.join("dep").display()
+        ),
+    )
+    .unwrap();
+    let o = eval(&[&format!("path:{}#val", unlocked.display())]);
+    assert!(!o.status.success());
+    let e = stderr(&o);
+    assert!(
+        e.contains("iets computes no lock in restricted mode"),
+        "{e}"
+    );
+    assert!(!unlocked.join("flake.lock").exists());
 }
 
 /// Nix checks `allowed-uris` before the path, so a local URL that the list

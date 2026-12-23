@@ -3,6 +3,8 @@
 //! call the library; `check`, `eval` and `flake` run `$IETS`, else `iets` on
 //! `PATH`.
 
+use iets::api::lock::{Update, lock_flake};
+use iets::eval::{ErrorKind, EvalConfig};
 use iets::store::drv::Derivation;
 use iets::store::nar;
 use iets::syntax::{self, ast::FileId, symbol::Interner};
@@ -56,17 +58,61 @@ fn main() {
                 exit(UNSUPPORTED);
             }
             let flake = format!("path:{}#{attr}", absolute(&dir.to_string_lossy()));
-            fetching(&["eval", "--strict", "--json", "--no-cache", &flake])
+            let strict = "--no-update-lock-file";
+            fetching(&["eval", "--strict", "--json", "--no-cache", strict, &flake])
         }
         // a bare path, so that a Git repository around it is the source
         "flake-unlocked" => {
             let dir = Path::new(file).parent().unwrap_or(Path::new("."));
             let flake = format!("{}#result", absolute(&dir.to_string_lossy()));
-            fetching(&["eval", "--strict", "--json", "--no-cache", &flake])
+            // the tree of a case is not ours to change
+            let keep = "--no-write-lock-file";
+            fetching(&["eval", "--strict", "--json", "--no-cache", keep, &flake])
         }
+        "flake-lock" => flake_lock(file, flags),
         "wire" => answer_wire(file, flags),
         _ => UNSUPPORTED,
     })
+}
+
+/// `flake-lock FILE [override-input NAME REF]...`: the lock of the flake
+/// that holds FILE, as canonical JSON.
+fn flake_lock(file: &str, flags: &[String]) -> i32 {
+    let dir = Path::new(file).parent().unwrap_or(Path::new("."));
+    let dir = absolute(&dir.to_string_lossy());
+    let mut overrides = Vec::new();
+    for f in flags.chunks(3) {
+        match f {
+            [op, name, r] if op == "override-input" => overrides.push((name.clone(), r.clone())),
+            _ => return 2,
+        }
+    }
+    let Ok(cache) = tmp::private_dir("iets-conformance-") else {
+        return 2;
+    };
+    // SAFETY: the adapter has one thread
+    unsafe { env::set_var("IETS_CACHE_DIR", &cache) };
+    let cfg = EvalConfig::new().pure(false);
+    let locked = lock_flake(cfg, Path::new(&dir), &overrides, Update::Nothing);
+    let _ = fs::remove_dir_all(&cache);
+    match locked {
+        Ok(l) => match serde_json::from_slice::<serde_json::Value>(&l.bytes) {
+            Ok(v) => {
+                println!("{v}");
+                0
+            }
+            Err(e) => {
+                eprintln!("conformance-adapter: {e}");
+                2
+            }
+        },
+        // classic mode hands such a flake to Nix
+        Err(e) if e.kind == ErrorKind::Unsupported => UNSUPPORTED,
+        Err(e) => {
+            eprintln!("error: {}", e.msg);
+            1
+        }
+    }
 }
 
 /// `wire SOCKET OP ARG...`: FILE is the socket of nix-conformance's scripted

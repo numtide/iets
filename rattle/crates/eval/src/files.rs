@@ -86,6 +86,14 @@ pub fn joined(dir: &[u8], name: &[u8]) -> Vec<u8> {
     canonical_path(&[dir, b"/", name].concat())
 }
 
+/// `x` for the path of `<nix/x>`, which is a file in the program.
+pub fn internal_name(path: &[u8]) -> Option<&[u8]> {
+    if path.len() + 1 == INTERNAL_DIR.len() && INTERNAL_DIR.starts_with(path) {
+        return Some(b"");
+    }
+    path.strip_prefix(INTERNAL_DIR)
+}
+
 impl Vm {
     /// The result cell of a file. It is the same one for each import of the file.
     pub fn import(&mut self, path: &[u8]) -> Word {
@@ -287,6 +295,14 @@ mod tests {
         assert_eq!(rest("nixpkgs", "nixpkgs/lib"), Some(&b"lib"[..]));
         assert_eq!(rest("nixpkgs", "nixpkgs2"), None);
         assert_eq!(rest("", "a/b"), Some(&b"a/b"[..]));
+    }
+
+    #[test]
+    fn internal_paths() {
+        assert_eq!(internal_name(b"/__corepkgs__/a/b"), Some(&b"a/b"[..]));
+        assert_eq!(internal_name(b"/__corepkgs__"), Some(&b""[..]));
+        assert_eq!(internal_name(b"/__corepkgs"), None);
+        assert_eq!(internal_name(b"/"), None);
     }
 
     #[test]

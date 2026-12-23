@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bench.sh BIN [WORKLOAD..]    BIN against $BASELINE on ../../bench/workloads: instructions, cycles, wall time, peak RSS
 # The runs alternate, and the order in a pair changes each round. BASELINE can be another build of this evaluator.
-# ROUNDS=10  CPU=2  FOREIGN=5: a pair does not count if other programs used more than 5 % of the processor core.
+# ROUNDS=10  CPU=2  FOREIGN=5: cycles and time come only from pairs in which other programs used at most 5 % of the core.
 #
 # Compare instructions first. The place of the code alone changes the cycles of a build by 4 to 5 %.
 set -u
@@ -49,32 +49,32 @@ run() {
 }
 
 measure() {
-  local name=$1 round order pair
+  local name=$1 round order
   for side in old new; do run "${!side}" "$name" >/dev/null; mv "$work/out" "$work/out.$side"; done
   cmp -s "$work/out.old" "$work/out.new" || echo "$name: the results differ: $(cat "$work/out.old" "$work/out.new" | tr '\n' ' ')"
-  : >"$work/pairs"
+  : >"$work/all"
   for round in $(seq "$ROUNDS"); do
     [ $((round % 2)) = 0 ] && order="old new" || order="new old"
     for side in $order; do run "${!side}" "$name" >"$work/$side"; done
-    pair=$(cat "$work/old" "$work/new" | tr '\n' ' ')
-    awk -v limit="$FOREIGN" '$5 <= limit && $10 <= limit' <<<"$pair" >>"$work/pairs"
+    cat "$work/old" "$work/new" | tr '\n' ' ' >>"$work/all"; echo >>"$work/all"
   done
+  awk -v limit="$FOREIGN" '$5 <= limit && $10 <= limit' "$work/all" >"$work/quiet"
   report "$name"
 }
 
 # The ratio is the median of the ratios of all pairs.
 report() {
-  local kept column label scale unit
-  kept=$(wc -l <"$work/pairs")
-  [ "$kept" -gt 0 ] || { echo "$1: no pair without foreign load"; return; }
-  while read -r column label scale unit; do
-    awk -v c="$column" -v s="$scale" '{print $c / s, $(c + 5) / s, $(c + 5) / $c}' "$work/pairs" >"$work/column"
+  local kept column pairs label scale unit
+  kept=$(wc -l <"$work/quiet")
+  while read -r column pairs label scale unit; do
+    [ -s "$work/$pairs" ] || continue
+    awk -v c="$column" -v s="$scale" '{print $c / s, $(c + 5) / s, $(c + 5) / $c}' "$work/$pairs" >"$work/column"
     printf '%-24s %-13s %10.1f %10.1f %-2s  %.3f  (%.3f - %.3f)\n' "$1" "$label" "$(median 1)" "$(median 2)" "$unit" "$(median 3)" \
       "$(cut -d' ' -f3 "$work/column" | sort -g | head -1)" "$(cut -d' ' -f3 "$work/column" | sort -g | tail -1)"
-  done <<<'1 instructions 1e6 M
-2 cycles 1e6 M
-3 wall 1 ms
-4 peak-rss 976.5625 MB'
+  done <<<'1 all instructions 1e6 M
+2 quiet cycles 1e6 M
+3 quiet wall 1 ms
+4 all peak-rss 976.5625 MB'
   [ "$kept" = "$ROUNDS" ] || echo "  $((ROUNDS - kept)) of $ROUNDS pairs had foreign load"
 }
 median() { cut -d' ' -f"$1" "$work/column" | sort -g | awk '{v[NR] = $1} END {print (v[int((NR + 1) / 2)] + v[int(NR / 2) + 1]) / 2}'; }

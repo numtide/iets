@@ -58,6 +58,22 @@ nix --eval --strict -E 'let x = { y = [ x ]; }; in x'
 nix --eval -E 'let x = { y = x; }; in builtins.seq x (builtins.trace x 1)'
 nix --eval -E 'let x = { y = { z = x; }; }; in builtins.seq x.y x'
 nix --eval --strict -E 'let l = [ (builtins.trace l 1) ]; in l'
+nix --eval -E '[ <nix/fetchurl.nix> <nix/foo/bar.nix> ]'
+nix --eval -E '<nix/fetchurl.nix>'
+nix --eval -E '<nix/foo/bar.nix>'
+nix --eval -E '<nix/fetchurl.nix> + "/x"'
+nix --eval -E 'dirOf <nix/fetchurl.nix>'
+nix --eval -E 'toString <nix/fetchurl.nix>'
+nix --eval -E '"${<nix/fetchurl.nix>}"'
+nix --eval -E 'builtins.trace <nix/fetchurl.nix> 1'
+nix --eval -E 'import <nix/foo>'
+nix --eval -E 'import <nix/fetchurl.nix>'
+nix --eval -E '<nix/../a>'
+nix --eval -E 'map builtins.pathExists [ <nix/fetchurl.nix> <nix/x> ]' --strict
+nix --eval -E 'builtins.stringLength (builtins.readFile <nix/fetchurl.nix>)'
+nix --eval -E 'builtins.readDir (dirOf <nix/fetchurl.nix>)'
+nix --eval --xml -E '<nix/fetchurl.nix>'
+nix --find-file nix/fetchurl.nix
 # Attribute paths
 nix --eval -E '{ a.b = 1; c = 2; }' -A a -A c
 nix --eval -E '{ a.b = 1; c = [ 5 6 ]; }' -A a.b -A c.1

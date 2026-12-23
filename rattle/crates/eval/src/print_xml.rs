@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::error::{Class, Failed};
 use crate::lex::{class, is_class};
 use crate::pos::Pos;
-use crate::print::{function_place, short_float};
+use crate::print::{function_place, short_float, write_path};
 use crate::run::MAX_NATIVE_DEPTH;
 use crate::skip::skip_group;
 use crate::sym;
@@ -131,7 +131,9 @@ impl Writer<'_> {
                     *self.context = self.vm.ctxs.join(*self.context, context);
                     ("string", text.to_vec())
                 } else if let Some(path) = heap.as_path(v) {
-                    ("path", path.to_vec())
+                    let mut text = Vec::new();
+                    write_path(path, &mut text);
+                    ("path", text)
                 } else if let Some(i) = heap.as_int(v) {
                     ("int", i.to_string().into_bytes())
                 } else {

@@ -231,6 +231,64 @@ $ nix --eval --strict -E 'let l = [ (builtins.trace l 1) ]; in l'
 > [ 1 ]
 ! trace: [ «potential infinite recursion» ]
 = 0
+$ nix --eval -E '[ <nix/fetchurl.nix> <nix/foo/bar.nix> ]'
+> [ <CODE> <CODE> ]
+= 0
+$ nix --eval -E '<nix/fetchurl.nix>'
+> <nix/fetchurl.nix>
+= 0
+$ nix --eval -E '<nix/foo/bar.nix>'
+> <nix/foo/bar.nix>
+= 0
+$ nix --eval -E '<nix/fetchurl.nix> + "/x"'
+> /fetchurl.nix/x
+= 0
+$ nix --eval -E 'dirOf <nix/fetchurl.nix>'
+> <nix/>
+= 0
+$ nix --eval -E 'toString <nix/fetchurl.nix>'
+> "/fetchurl.nix"
+= 0
+$ nix --eval -E '"${<nix/fetchurl.nix>}"'
+> "/nix/store/8s1c69931fj0sjr9bnxgzcsdnfik26c8-fetchurl.nix"
+= 0
+$ nix --eval -E 'builtins.trace <nix/fetchurl.nix> 1'
+> 1
+! trace: <nix/fetchurl.nix>
+= 0
+$ nix --eval -E 'import <nix/foo>'
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import <nix/foo>
+!              | ^
+! 
+!        error: path '<nix/foo>' does not exist
+= 1
+$ nix --eval -E 'import <nix/fetchurl.nix>'
+> <LAMBDA>
+= 0
+$ nix --eval -E '<nix/../a>'
+> <nix/a>
+= 0
+$ nix --eval -E 'map builtins.pathExists [ <nix/fetchurl.nix> <nix/x> ]' --strict
+> [ true false ]
+= 0
+$ nix --eval -E 'builtins.stringLength (builtins.readFile <nix/fetchurl.nix>)'
+> 1350
+= 0
+$ nix --eval -E 'builtins.readDir (dirOf <nix/fetchurl.nix>)'
+> { "fetchurl.nix" = "regular"; }
+= 0
+$ nix --eval --xml -E '<nix/fetchurl.nix>'
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <path value="&lt;nix/fetchurl.nix&gt;" />
+> </expr>
+= 0
+$ nix --find-file nix/fetchurl.nix
+! error: '<nix/fetchurl.nix>' has no physical path
+= 1
 $ nix --eval -E '{ a.b = 1; c = 2; }' -A a -A c
 > { b = 1; }
 > 2

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use crate::error::{Class, Failed, Msg};
+use crate::files::internal_name;
 use crate::heap::Pending;
 use crate::lex::{class, is_class};
 use crate::pos::Pos;
@@ -67,6 +68,14 @@ pub fn write_name(name: &[u8], out: &mut Vec<u8>) {
     let is_keyword =
         matches!(name, b"if" | b"then" | b"else" | b"assert" | b"with" | b"let" | b"in" | b"rec" | b"inherit");
     if is_plain && !is_keyword { out.extend_from_slice(name) } else { write_string(name, out) }
+}
+
+/// A path. For one in the program, it is what the user wrote.
+pub fn write_path(path: &[u8], out: &mut Vec<u8>) {
+    match internal_name(path) {
+        Some(name) => out.extend_from_slice(&[b"<nix/", name, b">"].concat()),
+        None => out.extend_from_slice(path),
+    }
 }
 
 const REPEATED: &str = "«repeated»";
@@ -153,7 +162,7 @@ impl Vm {
             FALSE => "false".to_string(),
             _ => {
                 if let Some(path) = self.heap.as_path(v) {
-                    out.extend_from_slice(path);
+                    write_path(path, out);
                     return true;
                 }
                 match (self.heap.as_int(v), self.heap.as_float(v)) {

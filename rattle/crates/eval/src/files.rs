@@ -293,10 +293,10 @@ impl Vm {
     pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
         let (text, stored) = match self.access(path, true)? {
             Located::Disk(real) => {
-                let stays = spath::split(&self.options.store_dir, &real).is_some();
-                match self.files.texts.read(&real, stays) {
+                let in_store = spath::split(&self.options.store_dir, &real).is_some();
+                match self.files.texts.read(&real, in_store) {
                     // The path and the size say too little: another store, or a later build, can have other bytes there.
-                    Ok((text, true)) if stays && self.options.check == CheckMode::Cached => (text, hash_of_text(text)),
+                    Ok((text, true)) if self.options.check == CheckMode::Cached => (text, hash_of_text(text)),
                     Ok((text, _)) => (text, 0),
                     Err(error) => {
                         // An import has no trace for an error in the links.

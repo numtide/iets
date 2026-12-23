@@ -388,14 +388,14 @@ impl Texts {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
     }
 
-    /// Reads a file, or maps a large one if `stays` says that nobody changes it while the process runs. It also tells whether
-    /// the file has the time that Nix gives to each file in its store.
-    pub fn read(&mut self, path: &[u8], stays: bool) -> Result<(&'static [u8], bool)> {
+    /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder. The second result tells whether
+    /// the file also has the time that Nix gives to each file of a complete object. Only such a file cannot change now.
+    pub fn read(&mut self, path: &[u8], in_store: bool) -> Result<(&'static [u8], bool)> {
         let mut limit = LARGE_FILE;
         loop {
             let room = self.room(limit);
             let (size, changed) = native::files::read_with_time(HERE, path, room)?;
-            let is_stored = changed == STORE_TIME;
+            let is_stored = in_store && changed == STORE_TIME;
             if size <= limit {
                 self.advance(size);
                 return Ok((&room[..size], is_stored));
@@ -403,8 +403,8 @@ impl Texts {
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
-            if stays {
-                return Ok((unsafe { native::files::map(HERE, path) }?, is_stored));
+            if is_stored {
+                return Ok((unsafe { native::files::map(HERE, path) }?, true));
             }
             limit = size;
         }
@@ -536,14 +536,23 @@ mod tests {
 
     #[test]
     fn a_large_file_can_give_its_memory_back() {
-        let path = std::env::current_exe().unwrap().into_os_string().into_vec();
-        let expected = read_file(&path).unwrap();
+        let file = std::env::temp_dir().join(format!("large-{}", std::process::id()));
+        let expected = b"some text ".repeat(LARGE_FILE / 5);
+        std::fs::write(&file, &expected).unwrap();
+        let path = file.as_os_str().as_bytes();
         let mut texts = Texts::new().unwrap();
-        let (text, _) = texts.read(&path, true).unwrap();
+        let (text, is_stored) = texts.read(path, true).unwrap();
+        assert!(!is_stored && texts.map_of(text).is_none());
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(STORE_TIME as u64);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        assert!(!texts.read(path, false).unwrap().1);
+        let (text, is_stored) = texts.read(path, true).unwrap();
+        assert!(is_stored);
         assert!(text == expected);
         texts.map_of(text).expect("a map").let_go();
         assert!(text == expected);
         let small = texts.keep(b"small");
         assert!(texts.map_of(small).is_none());
+        std::fs::remove_file(&file).unwrap();
     }
 }

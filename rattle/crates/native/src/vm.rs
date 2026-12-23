@@ -1,0 +1,61 @@
+//! Regions of address space, at an address that the program chooses.
+
+use std::io::{Error, Result};
+use std::ptr::without_provenance_mut;
+
+unsafe extern "C" {
+    fn native_reserve(at: usize, bytes: usize, huge_pages: i32) -> i64;
+    fn native_discard(at: usize, bytes: usize) -> i32;
+    fn native_protect(at: usize, bytes: usize) -> i32;
+}
+
+/// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory.
+pub fn reserve(at: usize, bytes: usize, huge_pages: bool) -> Result<*mut u8> {
+    let got = unsafe { native_reserve(at, bytes, i32::from(huge_pages)) };
+    if got < 0 { Err(Error::from_raw_os_error(-got as i32)) } else { Ok(without_provenance_mut(got as usize)) }
+}
+
+/// Gives the memory of these pages back. From now on they read as zero, or as the file that is mapped there.
+///
+/// # Safety
+/// They are the caller's region, and nobody needs what was written there.
+pub unsafe fn discard(at: *const u8, bytes: usize) -> Result<()> {
+    check(unsafe { native_discard(at.addr(), bytes) })
+}
+
+/// Makes each access to these pages a fault. `fault::guard` gives that fault a text.
+///
+/// # Safety
+/// As for `discard`.
+pub unsafe fn protect(at: *const u8, bytes: usize) -> Result<()> {
+    check(unsafe { native_protect(at.addr(), bytes) })
+}
+
+fn check(error: i32) -> Result<()> {
+    if error == 0 { Ok(()) } else { Err(Error::from_raw_os_error(error)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT: usize = 0x6000_0000;
+    const BYTES: usize = 24 << 30;
+
+    #[test]
+    fn reserves_once_and_gives_back() {
+        let heap = reserve(AT, BYTES, true).unwrap();
+        assert_eq!(heap.addr(), AT);
+        assert_eq!(reserve(AT + (1 << 30), 4096, false).unwrap_err().raw_os_error(), Some(17));
+        assert!(reserve(0, 1 << 30, false).unwrap().addr() > AT + BYTES);
+
+        let page = without_provenance_mut::<u8>(AT + BYTES - 4096);
+        unsafe {
+            assert_eq!(page.read(), 0);
+            page.write(7);
+            assert_eq!(page.read(), 7);
+            discard(page, 4096).unwrap();
+            assert_eq!(page.read(), 0);
+        }
+    }
+}

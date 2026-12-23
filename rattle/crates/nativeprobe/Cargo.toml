@@ -1,0 +1,16 @@
+[package]
+name = "nativeprobe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# build.sh sets it, and Cargo never does.
+rattle = []
+
+[dependencies]
+native = { path = "../native" }
+
+[build-dependencies]
+cc = "1"

@@ -1,0 +1,13 @@
+[package]
+name = "probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# build.sh sets it, and Cargo never does.
+rattle = []
+
+[build-dependencies]
+cc = "1"

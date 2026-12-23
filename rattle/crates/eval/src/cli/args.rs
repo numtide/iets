@@ -428,11 +428,12 @@ mod tests {
     fn the_command_of_iets() {
         let command = parsed(&["eval", "--json", "-E", "1", "--workers", "4"]).unwrap();
         assert!(command.from_args && command.strict && command.settings.pure);
-        assert_eq!((command.task, command.inputs), (Task::Eval, vec![b"1".to_vec()]));
+        assert_eq!((command.task, command.inputs, command.workers), (Task::Eval, vec![b"1".to_vec()], Some(4)));
         let command = parsed(&["eval", "--impure", "-f", "a.nix", "-A", "b"]).unwrap();
         assert!(!command.from_args && !command.strict && !command.settings.pure);
         assert_eq!((command.inputs, command.attributes), (vec![b"a.nix".to_vec()], vec![b"b".to_vec()]));
         assert_eq!(problem(&["eval"]), "nothing to evaluate: give -E EXPRESSION or a FILE");
+        assert_eq!(problem(&["eval", "--workers", "0"]), "'--workers' needs a number above 0, not '0'");
         assert_eq!(problem(&["--workers", "4"]), "unrecognised flag '--workers'");
     }
 

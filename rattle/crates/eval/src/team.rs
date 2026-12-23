@@ -207,7 +207,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn meet_busy(&mut self, cell: Word, state: u32) -> bool {
-        debug_assert!(par::holds_no_lock(self.par.me));
+        debug_assert!(par::holds_no_lock());
         if state == state::FAILED || self.is_own(state) {
             if self.is_helper() {
                 self.stop();
@@ -380,5 +380,94 @@ impl Vm {
         self.par.stopped = false;
         self.par.is_second = true;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{eval, eval_deep, eval_with_threads, many, vm_with};
+    use crate::vm::Options;
+
+    /// `work i` takes long enough for a helper to start.
+    const WORK: &str = "work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 2000);";
+
+    #[test]
+    fn threads_give_the_values_of_one_thread() {
+        for body in [
+            "map work (builtins.genList (i: i) 200)",
+            "builtins.mapAttrs (n: work) { a = 1; b = 2; c = 3; }",
+            "let xs = builtins.genList (i: if i == 0 then work 0 else builtins.elemAt xs (i - 1) + work i) 100; in xs",
+            "builtins.concatStringsSep \"-\" (map (i: toString (work i)) (builtins.genList (i: i) 50))",
+            "builtins.sort (a: b: a > b) (map work [ 3 1 2 ])",
+            "builtins.toJSON (map (i: { x = work i; y = [ (work i) ]; }) [ 1 2 3 ])",
+            "map (i: (builtins.tryEval (if i == 3 then throw \"x\" else work i)).success) [ 1 2 3 4 5 ]",
+            "rec { a = { x = work 1; }; b = a // { y = work 2; }; c = builtins.attrValues b; d = b == a; e = b == b; }",
+            "builtins.groupBy (i: if work i > 1999010 then \"a\" else \"b\") [ 1 20 3 40 ]",
+            "(derivation { name = \"x\"; system = \"s\"; builder = \"/b\"; a = work 1; b = [ (work 2) (work 3) ]; }).drvPath",
+        ] {
+            let expression = format!("let {WORK} in {body}");
+            let expected = eval(&expression);
+            assert!(!expected.starts_with("error"), "{expected}");
+            for count in [2, 8] {
+                assert_eq!(eval_with_threads(count, &expression), expected, "{body} with {count} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_pass_finds_the_error_of_nix() {
+        for body in [
+            "[ (work 1) (throw \"first\") (throw \"second\") (work 2) ]",
+            "map (i: if i == 40 || i == 60 then throw \"at ${toString i}\" else work i) (builtins.genList (i: i) 100)",
+            "let a = b + work 1; b = a + work 2; in [ (work 3) a b ]",
+            "let x = throw \"shared\"; in [ (builtins.tryEval x) (work 1) x ]",
+            "builtins.deepSeq { a = throw \"a\"; b = work 1; c = throw \"c\"; } 1",
+        ] {
+            let expression = format!("let {WORK} in {body}");
+            let expected = eval(&expression);
+            assert!(expected.starts_with("error"), "{expected}");
+            assert_eq!(eval_with_threads(8, &expression), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn what_nobody_needs_does_not_end_the_program() {
+        let expression = format!(
+            "let {WORK} text = builtins.foldl' (a: b: a + a) \"${{toString (work 1)}}\" (builtins.genList (x: x) 40);
+            items = builtins.genList (x: x) 4000000000;
+            in [ (builtins.tryEval (builtins.deepSeq [ (work 1) (throw \"x\") text items (work 2) ] 1)) (work 3) ]"
+        );
+        assert_eq!(eval_with_threads(8, &expression), "[ { success = false; value = false; } 1999003 ]");
+    }
+
+    /// `«repeated»` depends on the order in which Nix makes the names.
+    #[test]
+    fn a_shared_cell_needs_the_order() {
+        let shared = "let b = a; a = { x = 1; }; in builtins.elem a [ b ]";
+        assert_eq!(eval_with_threads(4, shared), "true");
+        let function = "let b = a; a = x: x; in [ (builtins.elem a [ b ]) ]";
+        assert_eq!(eval_with_threads(4, function), eval(function));
+    }
+
+    #[test]
+    fn a_helper_can_go_deep() {
+        let deep = "let f = n: if n == 0 then 0 else 1 + f (n - 1); in map f [ 8000 7000 6000 5000 ]";
+        let expected = eval_deep(deep);
+        let threads = native::stack::with_stack(1 << 30, move || eval_with_threads(4, deep));
+        assert_eq!(threads, expected);
+    }
+
+    #[test]
+    fn nobody_works_after_wait_idle() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let endless = "let forever = i: forever (i + 1); in
+            builtins.tryEval (builtins.deepSeq [ (throw \"x\") (forever 1) (forever 2) (forever 3) ] 1)";
+        for _ in 0..3 {
+            let cell = vm.eval_text(endless.as_bytes(), b"/");
+            assert!(vm.forced(cell).is_ok());
+            par::wait_idle(&mut vm);
+            assert!(vm.par.team.is_idle());
+        }
     }
 }

@@ -3,7 +3,9 @@
 use std::sync::{Mutex, MutexGuard};
 
 use crate::builtins::BUILTINS;
+use crate::error::Failed;
 use crate::heap::{Heap, state};
+use crate::par::{self, Settings};
 use crate::vm::{Options, Vm};
 use crate::word::*;
 
@@ -38,18 +40,44 @@ pub fn eval(expression: &str) -> String {
 }
 
 pub fn eval_with(options: Options, expression: &str) -> String {
+    eval_and_count(options, expression).0
+}
+
+/// As `eval`, with several threads, as the program does it.
+pub fn eval_with_threads(count: u32, expression: &str) -> String {
+    let (text, needs_order) = eval_and_count(Options { threads: many(count), ..Options::default() }, expression);
+    if needs_order { eval(expression) } else { text }
+}
+
+/// Settings that make each cell with work a task for a helper.
+pub fn many(count: u32) -> Settings {
+    Settings { batch: 1, start: 0, ..Settings::with_threads(count) }
+}
+
+/// The second value is `needs_order`: whether the text is of no use.
+fn eval_and_count(options: Options, expression: &str) -> (String, bool) {
+    let has_threads = options.threads.most > 1;
     let (_lock, mut vm) = vm_with(options);
-    let mut out = Vec::new();
     let value = vm.eval_text(expression.as_bytes(), b"/");
-    let printed = vm.forced(value).and_then(|value| {
-        vm.deep(value)?;
-        vm.print(value, &mut out)
-    });
-    if printed.is_err() {
-        out = [b"error: ", vm.error.current.msg.as_bytes()].concat();
+    let mut printed = print_strictly(&mut vm, value);
+    if printed.is_err() && par::is_on() && vm.go_alone() {
+        printed = print_strictly(&mut vm, value);
     }
-    check_heap(&vm);
-    String::from_utf8_lossy(&out).into_owned()
+    par::wait_idle(&mut vm);
+    let out = printed.unwrap_or_else(|Failed| [b"error: ", vm.error.current.msg.as_bytes()].concat());
+    // Each thread knows only its own objects.
+    if !has_threads {
+        check_heap(&vm);
+    }
+    (String::from_utf8_lossy(&out).into_owned(), vm.needs_order())
+}
+
+fn print_strictly(vm: &mut Vm, cell: Word) -> Result<Vec<u8>, Failed> {
+    let mut out = Vec::new();
+    let value = vm.forced(cell)?;
+    vm.deep(value)?;
+    vm.print(value, &mut out)?;
+    Ok(out)
 }
 
 /// As `eval`, with the stack that the program has. A test thread has only a small one.

@@ -170,7 +170,7 @@ impl Vm {
     }
 
     /// Between two results of the outermost set or list, when no thunk runs. Only here can the program copy itself or collect.
-    fn border(&mut self, done: usize, all: usize) {
+    pub(crate) fn border(&mut self, done: usize, all: usize) {
         if done == 1 && all >= MANY_RESULTS {
             self.par.team.widen();
         }

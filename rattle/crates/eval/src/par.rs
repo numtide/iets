@@ -11,7 +11,7 @@
 //!
 //! `schedule.rs` says which threads run. `team.rs` has what a `Vm` does as one of them.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
@@ -195,22 +195,14 @@ pub fn wait_idle(vm: &mut Vm) {
     vm.par.team.wait_idle();
 }
 
-/// How many locks each thread has.
-static HELD: [Held; MAX_THREADS] = [const { Held(AtomicU32::new(0)) }; MAX_THREADS];
-
-#[repr(align(64))]
-struct Held(AtomicU32);
-
-impl Held {
-    fn change(me: u32, by: u32) {
-        let held = &HELD[me as usize].0;
-        held.store(held.load(Ordering::Relaxed).wrapping_add(by), Ordering::Relaxed);
-    }
+thread_local! {
+    /// How many locks this thread has.
+    static LOCKS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Whether this thread has no lock now. Nobody waits for a thunk with one.
-pub fn holds_no_lock(me: u32) -> bool {
-    HELD[me as usize].0.load(Ordering::Relaxed) == 0
+pub fn holds_no_lock() -> bool {
+    LOCKS.get() == 0
 }
 
 /// Repeats a search that gave this place for a new entry, now with the lock: another thread can have added the entry.
@@ -304,7 +296,7 @@ impl Lock {
     }
 
     fn lock(&self, me: u32) {
-        Held::change(me, 1);
+        LOCKS.set(LOCKS.get() + 1);
         if self.is_of(me) {
             self.depth.store(self.depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             return;
@@ -323,7 +315,7 @@ impl Lock {
     }
 
     fn unlock(&self) {
-        Held::change(self.owner.load(Ordering::Relaxed) - 1, u32::MAX);
+        LOCKS.set(LOCKS.get() - 1);
         let depth = self.depth.load(Ordering::Relaxed);
         if depth == 0 {
             self.owner.store(0, Ordering::Release);
@@ -340,5 +332,56 @@ impl Drop for Guard {
             // SAFETY: the table lives longer than the lock of one thread.
             unsafe { (*lock).unlock() }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{many, vm_with};
+    use crate::vm::Options;
+
+    #[test]
+    fn a_claim_keeps_the_state() {
+        let owner = (MAX_THREADS as u32 - 1) << OWNER_SHIFT;
+        for (state, claimed) in [
+            (77 << 2 | state::CODE, 77 << 2 | state::BUSY),
+            (3 << 2 | state::APPLY, 3 << 2 | state::BUSY | state::BUSY_APPLY),
+        ] {
+            for busy in [claimed, claimed | owner, claimed | owner | WAITED] {
+                assert!(is_busy(busy));
+                assert_eq!(unclaimed(busy), state);
+            }
+            assert_eq!(owner_of(claimed | owner), MAX_THREADS as u32 - 1);
+        }
+        assert_eq!(argument_count(3 << 2 | state::BUSY | state::BUSY_APPLY | owner), 3);
+    }
+
+    #[test]
+    fn the_first_word_stays() {
+        let (_lock, _vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let mut slot = HOLE;
+        assert_eq!(unsafe { [fill(&mut slot, 8), fill(&mut slot, 16), slot] }, [8, 8, 8]);
+    }
+
+    #[test]
+    fn one_thread_at_a_time_has_a_lock() {
+        const ROUNDS: u64 = if cfg!(miri) { 50 } else { 20_000 };
+        let (_lock, _vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let counter = Shared::new(0u64);
+        std::thread::scope(|scope| {
+            for thread in 1..4 {
+                let mut counter = counter.again(thread);
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        let _lock = (counter.lock(), counter.lock());
+                        assert!(counter.is_locked_here() && !holds_no_lock());
+                        *counter += 1;
+                    }
+                    assert!(holds_no_lock());
+                });
+            }
+        });
+        assert_eq!(*counter, 3 * ROUNDS);
     }
 }

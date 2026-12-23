@@ -213,11 +213,6 @@ impl Team {
         }
     }
 
-    /// The number of this thread.
-    pub fn number(&self) -> u32 {
-        self.me
-    }
-
     /// Whether the helpers have to end their tasks.
     #[inline(always)]
     pub fn must_stop(&self) -> bool {
@@ -422,7 +417,7 @@ impl Team {
         self.signs.stop.store(0, Ordering::SeqCst);
     }
 
-    fn is_idle(&mut self) -> bool {
+    pub(crate) fn is_idle(&mut self) -> bool {
         {
             let _lock = self.tasks.lock();
             self.tasks.clear();
@@ -474,5 +469,57 @@ fn ask_owner(thunk: Word) -> bool {
         if asked == state || place.compare_exchange(state, asked, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             return true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{many, vm_with};
+    use crate::vm::Options;
+
+    #[test]
+    fn threads_for_a_computer() {
+        let counts = |processors| {
+            let settings = Settings::for_processors(processors);
+            (settings.width, settings.most)
+        };
+        assert_eq!([0, 1, 2, 4, 6, 64].map(counts), [(1, 1), (1, 1), (2, 2), (4, 4), (4, 6), (4, 8)]);
+        for count in [1, 8, 1000] {
+            let settings = Settings::with_threads(count);
+            assert!(settings.width + settings.spare <= MAX_THREADS as u32);
+        }
+    }
+
+    #[test]
+    fn helpers_take_parts_of_the_oldest_task() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let team = &mut vm.par.team;
+        team.settings.batch = 3;
+        for (source, end) in [(1, 7), (2, 1)] {
+            team.push(Task { how: How::Value, source, next: 0, end, calls: 0 });
+        }
+        let parts: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| (task.source, task.next, task.end)).collect();
+        assert_eq!(parts, [(1, 0, 3), (1, 3, 6), (1, 6, 7), (2, 0, 1)]);
+        assert!(team.is_idle());
+    }
+
+    #[test]
+    fn a_thunk_of_a_waiting_or_lost_thread_is_a_cycle() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let owned = |vm: &mut crate::vm::Vm, owner: u32| {
+            let thunk = vm.heap.thunk(1, 0);
+            unsafe { *at(thunk) = 1 << 2 | state::BUSY | owner << super::super::OWNER_SHIFT };
+            thunk
+        };
+        let (first, second, third) = (owned(&mut vm, 1), owned(&mut vm, 2), owned(&mut vm, 3));
+        let turns = &mut *vm.par.team.turns;
+        assert!(!turns.is_cycle(0, first));
+        turns.waits[1] = second;
+        assert!(!turns.is_cycle(0, first) && turns.is_cycle(2, first));
+        turns.lost = 1 << 3;
+        turns.waits[2] = third;
+        assert!(turns.is_cycle(0, first) && turns.is_cycle(0, third));
+        (turns.waits[1], turns.waits[2]) = (0, 0);
     }
 }

@@ -295,7 +295,7 @@ impl Heap {
     #[inline(never)]
     fn end(&mut self, what: &str) -> ! {
         if let Some(team) = &mut self.team
-            && par::holds_no_lock(team.number())
+            && par::holds_no_lock()
         {
             team.leave();
         }

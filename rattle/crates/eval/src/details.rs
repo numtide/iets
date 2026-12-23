@@ -86,10 +86,18 @@ enum Start {
     Again(u32, u32),
 }
 
+/// The last address of each one is the operation that takes the name.
 enum Name {
-    Known(Sym),
-    /// The code of the name, from the first address to the operation that takes the name.
+    Known(Sym, u32),
+    /// With the address where the code of the name starts.
     Dynamic(u32, u32),
+}
+
+impl Name {
+    fn taken_at(&self) -> u32 {
+        let (Name::Known(_, pc) | Name::Dynamic(_, pc)) = *self;
+        pc
+    }
 }
 
 /// The code of `a.b.${c}`, or a part of it from the start.
@@ -165,7 +173,7 @@ fn selection(code: &Code, operations: &[u32]) -> Option<Selection> {
         let start = match kind(code, last) {
             _ if !names.is_empty() && is_target(code, before, end_of(code, last)) => Start::Unknown(end_of(code, last)),
             op::SEL | op::SELC | op::SELOR | op::SELCOR => {
-                names.push(Name::Known(code.word(last + 4)));
+                names.push(Name::Known(code.word(last + 4), last));
                 rest = before;
                 continue;
             }
@@ -214,11 +222,18 @@ pub(crate) enum Waiting {
     For(Option<BodyId>),
 }
 
-/// The last attribute that a selection found.
+/// The value of a selection, up to the last attribute that it found.
 struct Selected {
     cell: Word,
+    last: Option<Found>,
+}
+
+/// An attribute that a selection found.
+struct Found {
     path: Vec<Vec<u8>>,
-    at: Option<Place>,
+    at: Place,
+    /// The operation that found it.
+    pc: u32,
 }
 
 impl Vm {
@@ -230,8 +245,10 @@ impl Vm {
         let site = Site { frame, depth };
         let word = self.code.word(last);
         if word & 0xFF == op::CALL {
-            let function = self.walk_selection(before, site).and_then(|selected| self.heap.done(selected.cell));
-            if let Some(function) = function.filter(|_| waiting != Waiting::Not) {
+            let selected = self.walk_selection(before, site).and_then(|selected| self.heap.done(selected.cell));
+            let function =
+                if waiting == Waiting::Not { None } else { selected.or_else(|| self.function_again(last, site)) };
+            if let Some(function) = function {
                 let args = self.args_again(last, frame);
                 self.add_result(function, &args);
             }
@@ -276,9 +293,9 @@ impl Vm {
     }
 
     fn add_definition(&mut self, selection: &Selection, site: Site, waiting: Waiting) {
-        if let Some((path, at)) = self.definition(selection, site, waiting) {
+        if let Some(Found { path, at, pc }) = self.definition(selection, site, waiting) {
             let trace = self.error.new_trace(Trace { msg: Msg::from(path.join(&b'.')), at, always: false });
-            self.error.add(Step::Defined(trace));
+            self.error.add(Step::Defined(trace, pc));
         }
     }
 
@@ -312,7 +329,7 @@ impl Vm {
     /// Adds the steps for the values of dynamic names. The result has all names whose value is known.
     fn add_names(&mut self, names: &[Name], site: Site) -> Vec<Option<Sym>> {
         let value = |name: &Name| match *name {
-            Name::Known(name) => Some(name),
+            Name::Known(name, _) => Some(name),
             Name::Dynamic(first, end) => {
                 let name = self.value_of_name(first, end, site)?;
                 let msg = Msg::from(self.quoted_name(name));
@@ -334,19 +351,24 @@ impl Vm {
         Some(self.syms.intern(&self.text_of(value).to_vec()))
     }
 
-    /// The path and the place of the last attribute that a selection had.
-    fn definition(&mut self, selection: &Selection, site: Site, waiting: Waiting) -> Option<(Vec<Vec<u8>>, Place)> {
-        if let Some(Selected { path, at, .. }) = self.last_attribute(selection, site) {
-            return at.map(|at| (path, at));
+    /// The last attribute that a selection had.
+    fn definition(&mut self, selection: &Selection, site: Site, waiting: Waiting) -> Option<Found> {
+        if let Some(selected) = self.last_attribute(selection, site) {
+            return selected.last;
         }
         let Waiting::For(Some(thunk)) = waiting else { return None };
         let names: Option<Vec<Sym>> = self.add_names(&selection.names, site).into_iter().collect();
         let names = names?;
-        let place = Place::Binding(thunk, *names.last()?);
-        Some((names.into_iter().map(|name| self.quoted_name(name)).collect(), place))
+        let at = Place::Binding(thunk, *names.last()?);
+        let path = names.into_iter().map(|name| self.quoted_name(name)).collect();
+        Some(Found { path, at, pc: selection.names.last()?.taken_at() })
     }
 
     fn walk_selection(&mut self, operations: &[u32], site: Site) -> Option<Selected> {
+        let end = end_of(&self.code, *operations.last()?);
+        if is_target(&self.code, operations, end) {
+            return None;
+        }
         let selection = self.selection(operations)?;
         self.last_attribute(&selection, site)
     }
@@ -366,6 +388,17 @@ impl Vm {
             self.error.again += 1;
         }
         Some(selection)
+    }
+
+    /// The function of the call at `call`, if its code is no selection.
+    fn function_again(&mut self, call: u32, site: Site) -> Option<Word> {
+        if self.error.again >= MAX_AGAIN {
+            return None;
+        }
+        self.error.again += 1;
+        let first = self.start_of_function(call)?;
+        let frame = self.frame_at(first, site)?;
+        self.quietly(|vm| vm.run_again(first, call, frame))
     }
 
     fn frame_at(&self, pc: u32, site: Site) -> Option<ActiveFrame> {
@@ -391,19 +424,19 @@ impl Vm {
             Start::Again(first, end) => self.quietly(|vm| vm.run_again(first, end, frame))?,
             Start::Unknown(_) => return None,
         };
-        let mut selected = Selected { cell, path: Vec::new(), at: None };
-        for name in names {
+        let (mut cell, mut path, mut last) = (cell, Vec::new(), None);
+        for (name, taken) in names.into_iter().zip(&selection.names) {
             let Some(name) = name else { return None };
             let value = match selection.start {
-                Start::Again(..) => self.quietly(|vm| vm.call_again(selected.cell, &[])),
-                _ => self.heap.done(selected.cell),
+                Start::Again(..) => self.quietly(|vm| vm.call_again(cell, &[])),
+                _ => self.heap.done(cell),
             };
             let Some(set) = value.filter(|&value| self.is_set(value)) else { break };
-            let Some(cell) = self.get(set, name) else { break };
-            selected.cell = cell;
-            selected.path.push(self.quoted_name(name));
-            selected.at = Some(Place::Attribute(self.origin_of(set), name));
+            let Some(found) = self.get(set, name) else { break };
+            cell = found;
+            path.push(self.quoted_name(name));
+            last = Some((Place::Attribute(self.origin_of(set), name), taken.taken_at()));
         }
-        Some(selected)
+        Some(Selected { cell, last: last.map(|(at, pc)| Found { path, at, pc }) })
     }
 }

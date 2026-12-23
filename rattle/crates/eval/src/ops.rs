@@ -662,17 +662,17 @@ impl Vm {
     /// As `forced`, for a cell that the program itself needs. If it is a call, the place of the call is its function:
     /// `forceValue(v, v.determinePos(noPos))` in Nix.
     pub fn forced_call(&mut self, cell: Word) -> Result<Word, Failed> {
-        let applied = self.applied_function(cell);
+        let at = self.place_of_call(cell);
         self.forced(cell).inspect_err(|_| {
-            if let Some((body, i)) = applied {
-                self.error.set_step(Step::Function(body, i));
+            if at != Place::Unknown {
+                self.error.set_step(Step::Applied(at));
             }
         })
     }
 
     fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {
-        let applied = self.applied_function(cell);
-        self.nested_at(applied.map_or(Place::Unknown, |(body, i)| Place::Argument(body, i)), |vm| {
+        let at = self.place_of_call(cell);
+        self.nested_at(at, |vm| {
             let v = vm.forced_call(cell)?;
             if vm.is_set(v) && seen.insert(v) {
                 for i in 0..vm.set_size(v) {

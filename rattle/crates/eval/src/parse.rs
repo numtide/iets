@@ -133,6 +133,8 @@ pub struct SetLit {
     pub count: u32,
     pub dynamic: u32,
     pub recursive: bool,
+    /// False for the inner set of a path such as `a.b = 1`. Nix has no position for it.
+    pub has_braces: bool,
     /// The first of its `inherit (e)`, or `NONE`.
     pub sources: u32,
 }
@@ -141,6 +143,8 @@ pub struct SetLit {
 #[derive(Clone, Copy, Debug)]
 pub struct Source {
     pub value: NodeId,
+    /// The first byte after the parenthesis.
+    pub at: u32,
     pub next: u32,
 }
 
@@ -320,9 +324,9 @@ impl Tree {
         }
     }
 
-    fn add_source(&mut self, set: u32, value: NodeId) -> u32 {
+    fn add_source(&mut self, set: u32, value: NodeId, at: u32) -> u32 {
         let lit = &mut self.sets[set as usize];
-        self.sources.push(Source { value, next: lit.sources });
+        self.sources.push(Source { value, at, next: lit.sources });
         lit.sources = self.sources.len() as u32 - 1;
         lit.sources
     }
@@ -969,14 +973,22 @@ impl<'t> Parser<'t> {
     }
 
     fn new_set(&mut self) -> u32 {
-        let empty = SetLit { first: NONE, last: NONE, count: 0, dynamic: 0, recursive: false, sources: NONE };
-        self.tree.sets.push(empty);
+        self.tree.sets.push(SetLit {
+            first: NONE,
+            last: NONE,
+            count: 0,
+            dynamic: 0,
+            recursive: false,
+            has_braces: false,
+            sources: NONE,
+        });
         self.tree.sets.len() as u32 - 1
     }
 
     fn braces(&mut self) -> Result<u32> {
         self.want(Tok::BraceOpen)?;
         let set = self.bindings(Tok::BraceClose)?;
+        self.tree.sets[set as usize].has_braces = true;
         self.advance();
         Ok(set)
     }
@@ -1004,9 +1016,10 @@ impl<'t> Parser<'t> {
         let mut source = NONE;
         if self.token.kind == Tok::ParenOpen {
             self.advance();
+            let at = self.token.at;
             let value = self.expr()?;
             self.want(Tok::ParenClose)?;
-            source = self.tree.add_source(set, value);
+            source = self.tree.add_source(set, value, at);
         }
         while self.token.kind != Tok::Semicolon {
             let at = self.token.at;

@@ -14,7 +14,7 @@ use crate::parse::*;
 use crate::pos::{Lines, Pos};
 use crate::shape::Shapes;
 use crate::source::{
-    DynamicName, SELECTING, Trail, UnitSource, interpolation_of, position_of, selection_text, start_of,
+    DynamicName, SELECTING, Trail, UnitSource, WHOLE_SET, interpolation_of, position_of, selection_text, start_of,
 };
 use crate::sym::{self, Syms};
 use crate::table::{NumberMap, pair};
@@ -787,16 +787,19 @@ impl Gen<'_> {
         let set = self.tree.sets[node.a as usize];
         if !set.recursive && !self.needs_slots(node.a) {
             let literal = self.literal(node.a)?;
+            self.note_set(literal, node);
             self.emit(op::SET, literal);
             self.dynamic_names(node.a)?;
         } else {
             self.framed(tail, node.at, |this| {
                 let mark = this.open_mark();
                 if set.recursive {
-                    this.recursive_set(node.a)?;
+                    let literal = this.recursive_set(node.a)?;
+                    this.note_set(literal, node);
                 } else {
                     this.fill_sources(node.a)?;
                     let literal = this.literal(node.a)?;
+                    this.note_set(literal, node);
                     this.emit(op::SET, literal);
                 }
                 this.dynamic_names(node.a)?;
@@ -862,7 +865,7 @@ impl Gen<'_> {
     /// A thunk for one name of an `inherit (e)`.
     fn inherited(&mut self, source: u32, name: Sym, at: u32) -> u32 {
         let start = self.words.len();
-        self.at = self.position(self.tree.sources[source as usize].value);
+        self.at = self.tree.sources[source as usize].at;
         match self.state.sources[source as usize] {
             SourceAt::Constant(word) => {
                 self.emit(op::K, 0);
@@ -928,7 +931,15 @@ impl Gen<'_> {
         self.code.lits.push(Lit { shape, n: names.len() as u32, desc, origin })
     }
 
-    fn recursive_set(&mut self, set: u32) -> Result<()> {
+    fn note_set(&mut self, literal: LitId, node: Node) {
+        if let Some(trail) = &mut self.trail
+            && self.tree.sets[node.a as usize].has_braces
+        {
+            trail.name(literal, WHOLE_SET, node.at);
+        }
+    }
+
+    fn recursive_set(&mut self, set: u32) -> Result<LitId> {
         let has_overrides = self.tree.bindings_of(set).any(|binding| binding.name == sym::OVERRIDES);
         let slots = self.recursive_names(set, true, has_overrides)?;
         let entries: Vec<(Sym, u32)> =
@@ -936,13 +947,13 @@ impl Gen<'_> {
         let literal = self.push_literal(set, &entries);
         if !has_overrides {
             self.emit(op::SET, literal);
-            return Ok(());
+            return Ok(literal);
         }
         let overrides = slots.iter().find(|entry| entry.0 == sym::OVERRIDES).expect("__overrides").1;
         self.at = NONE;
         self.load(Local { level: self.level, slot: overrides });
         self.emit(op::OVERRIDE, literal);
-        Ok(())
+        Ok(literal)
     }
 
     /// Gives each name of a `rec` or a `let` a slot, and fills the slots in the order of the symbols, as Nix does.
@@ -1012,10 +1023,10 @@ impl Gen<'_> {
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC != 0) {
             self.emit(op::PUSH, 0);
             self.expr(binding.name & !DYNAMIC, false)?;
-            let value = self.desc(binding.value)?;
-            self.at = binding.at;
             let at = Pos { file: self.file, byte: binding.at };
             let origin = if self.trail.is_none() { self.origins.dynamic(at) } else { 0 };
+            let value = self.named_desc(binding.value, DYNAMIC | origin)?;
+            self.at = binding.at;
             self.emit(op::ADYN, origin);
             self.operand(value);
         }
@@ -1268,7 +1279,11 @@ impl Gen<'_> {
     }
 
     fn call(&mut self, node: Node) -> Result<()> {
+        let first = self.words.len();
         self.expr(node.a, false)?;
+        if let Some(trail) = &mut self.trail {
+            trail.part(first, self.words.len());
+        }
         self.at = node.at;
         let count = self.tree.extra[node.b as usize];
         let mut args = Vec::with_capacity(count as usize);

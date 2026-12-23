@@ -7,7 +7,7 @@
 use crate::builtins::BUILTINS;
 use crate::pos::Pos;
 use crate::vm::Vm;
-use crate::word::{BodyId, ERR, NONE, OriginId, Sym, Word};
+use crate::word::{BodyId, ERR, NONE, OriginId, ShapeId, Sym, Word};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -91,6 +91,8 @@ pub enum Place {
     Function(BodyId),
     /// The function that takes this argument of the body.
     Argument(BodyId, u32),
+    /// The set with this origin and shape.
+    Set(OriginId, ShapeId),
     /// The definition of a name in a set with this origin.
     Attribute(OriginId, Sym),
     /// The definition of a name whose value is a thunk with this body.
@@ -127,8 +129,8 @@ pub enum Step {
     /// The index in `Errors::traces`.
     Text(u32),
     /// The next step is at a selection, which had this attribute already. The index is as for `Text`, and the text is only
-    /// the path.
-    Defined(u32),
+    /// the path. The address is the operation that found the attribute.
+    Defined(u32, u32),
     /// The value of a dynamic name for the next operation. The index is as for `Text`, and the place is the operation that
     /// takes the name.
     Name(u32),
@@ -142,9 +144,8 @@ pub enum Step {
     Result(u32),
     /// The value of the attribute that is here made the call that failed. `None` if the attribute has no position.
     Attribute(Option<Pos>),
-    /// The function that takes this argument of the body made the call that failed. This is so if Nix forces a call that
-    /// nobody waited for.
-    Function(BodyId, u32),
+    /// The function that is here made the call that failed. This is so if Nix forces a call that nobody waited for.
+    Applied(Place),
     /// A native function waited for a part of an operand. The next operation is the operator.
     Operand,
     /// Something without a position waited for what failed.

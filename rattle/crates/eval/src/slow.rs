@@ -61,14 +61,14 @@ unsafe fn place_of_local(code: &Code, descriptor: u32, fp: *mut u32) -> *mut u32
 }
 
 impl Vm {
-    /// The function of a thunk that is a call and did not run yet, and the number of its arguments before the call.
-    pub(crate) fn applied_function(&self, cell: Word) -> Option<(BodyId, u32)> {
+    /// `Value::determinePos` of Nix for a cell that is a call and did not run yet.
+    pub(crate) fn place_of_call(&mut self, cell: Word) -> Place {
         if !is_thunk(cell) {
-            return None;
+            return Place::Unknown;
         }
         let (state, function) = unsafe { read_pair(at(cell)) };
-        let function = self.heap.done(function).filter(|_| state & 3 == state::APPLY)?;
-        self.function_at(function)
+        let function = self.heap.done(function).filter(|_| state & 3 == state::APPLY);
+        function.map_or(Place::Unknown, |function| self.place_of_value(function))
     }
 
     /// Goes on from a state that `run` does not handle, up to the next operation. If the `pc` of the result is null, `run`
@@ -129,7 +129,7 @@ impl Vm {
     /// what waits then. `thunk` is the body of what it waited for, if this is known.
     #[cold]
     #[inline(never)]
-    fn add_waiting(&mut self, pc: u32, fp: Word, thunk: Option<BodyId>) {
+    pub(crate) fn add_waiting(&mut self, pc: u32, fp: Word, thunk: Option<BodyId>) {
         if pc != Code::RETURN && !self.is_caught(self.machine.cs) {
             let frame = ActiveFrame(at(fp));
             self.add_details(pc, frame, Waiting::For(thunk));
@@ -172,7 +172,7 @@ impl Vm {
     }
 
     /// Adds the step for the call of a builtin.
-    pub(crate) fn add_caller(&mut self, pc: u32) {
+    fn add_caller(&mut self, pc: u32) {
         if pc != Code::RETURN {
             self.error.add(Step::Before(pc));
         }
@@ -527,7 +527,7 @@ impl Vm {
                     record::RETURN => self.add_waiting(top.pc, top.fp, None),
                     record::BUILTIN => {
                         self.error.add(Step::Argument(top.kind >> 8));
-                        self.add_caller(top.pc);
+                        self.add_waiting(top.pc, top.fp, None);
                     }
                     record::MORE if top.pc != 0 => self.add_builtin_result(top.pc - FIRST_BUILTIN),
                     record::PATTERN => self.trace_at(CALL_SITE, Place::PlacedCaller),
@@ -758,6 +758,9 @@ impl Vm {
 
     /// `name` comes from `check_dynamic`.
     pub(crate) fn add_dynamic(&mut self, set: Word, name: Word, cell: Word, origin: OriginId) -> Word {
+        if self.heap.waiting_body(cell).is_some_and(|body| self.code.can_be_function(body)) {
+            self.code.set_dynamic_name(origin, word_sym(name));
+        }
         let one = self.single(word_sym(name), cell, origin);
         self.update(set, one)
     }

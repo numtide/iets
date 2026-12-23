@@ -172,80 +172,14 @@ impl Vm {
         (f, held)
     }
 
-    /// The body of a function, and the number of its arguments that are known.
-    pub(crate) fn function_at(&self, f: Word) -> Option<(BodyId, u32)> {
-        let (inner, held) = self.innermost(f);
-        self.heap.lambda(inner).map(|(body, _)| (body, held))
-    }
-
-    /// `Value::determinePos` of Nix for a function.
-    pub(crate) fn place_of_function(&self, f: Word) -> Place {
-        self.function_at(f).map_or(Place::Unknown, |(body, i)| Place::Argument(body, i))
-    }
-
-    /// Adds a value as `--json` prints it, and its context to `c`. Without `strict`, a value that is not evaluated is an error.
-    /// A path goes to the store.
-    pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
-        if !strict {
-            self.need_evaluated(v, None)?;
+    /// `Value::determinePos` of Nix for a value.
+    pub(crate) fn place_of_value(&mut self, v: Word) -> Place {
+        let (inner, held) = self.innermost(v);
+        match self.heap.lambda(inner) {
+            Some((body, _)) => Place::Argument(body, held),
+            None if self.is_set(inner) => Place::Set(self.origin_of(inner), self.shape_of(inner)),
+            None => Place::Unknown,
         }
-        self.json(v, true, out, c)
-    }
-
-    /// Fails for the first thunk that the JSON of the value needs. `home` is the attribute that the value is in:
-    /// the origin of its set, and its name.
-    fn need_evaluated(&mut self, cell: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
-        let Some(v) = self.known_value(cell) else {
-            let what = if self.heap.pending(cell) == Pending::Failed { "an error" } else { "a thunk" };
-            let failed = self.failed(Class::Type, format!("cannot convert {what} to JSON"));
-            self.error.current.at = self.place_of(home).map_or(Place::Unknown, Place::Source);
-            return Err(failed);
-        };
-        self.nested(|vm| {
-            if vm.is_set(v) {
-                return vm.need_evaluated_set(v, home);
-            }
-            for i in 0..if vm.heap.is_list(v) { vm.length(v) } else { 0 } {
-                if let Err(Failed) = vm.need_evaluated(vm.heap.item(v, i), home) {
-                    let at = vm.place_of(home);
-                    vm.trace(format!("while evaluating list element at index {i}"), at);
-                    return Err(Failed);
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn place_of(&mut self, home: Option<(OriginId, Sym)>) -> Option<Pos> {
-        home.and_then(|(origin, name)| self.attr_place(origin, name))
-    }
-
-    fn need_evaluated_set(&mut self, set: Word, home: Option<(OriginId, Sym)>) -> Result<(), Failed> {
-        if self.get(set, sym::TO_STRING).is_some() {
-            return Ok(());
-        }
-        if let Some(path) = self.get(set, sym::OUT_PATH) {
-            // `json` finds the same failure again, and explains it.
-            let Ok(path) = self.forced(path) else { return Ok(()) };
-            if let Err(Failed) = self.need_evaluated(path, home) {
-                let at = self.attr_place(self.origin_of(set), sym::OUT_PATH);
-                self.trace("while using the `outPath` attribute", at);
-                return Err(Failed);
-            }
-            return Ok(());
-        }
-        let shape = self.shape_of(set);
-        for k in 0..self.set_size(set) {
-            let (name, cell) = self.nth_by_name(set, shape, k);
-            let home = Some((self.origin_of(set), name));
-            if let Err(Failed) = self.need_evaluated(cell, home) {
-                let at = self.place_of(home);
-                let msg = Msg::new("while evaluating attribute '").bytes(&self.quoted_name(name)).text("'");
-                self.trace(msg, at);
-                return Err(Failed);
-            }
-        }
-        Ok(())
     }
 
     /// A value for `trace`, without limits.

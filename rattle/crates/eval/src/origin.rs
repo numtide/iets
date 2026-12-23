@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::pos::{Lines, Pos};
+use crate::source::WHOLE_SET;
 use crate::sym;
 use crate::sys::exit_full;
 use crate::vm::Vm;
@@ -102,6 +103,17 @@ impl Vm {
             (OriginEntry::Lit(literal), name) => self.literal_pos(literal, name),
             (OriginEntry::Formals(body), name) => self.formal_pos(body, name),
             (OriginEntry::Dynamic(pos), _) => Some(pos),
+            _ => None,
+        }
+    }
+
+    /// `Bindings::pos` in N/include/nix/expr/attr-set.hh: only a literal has it. The result of `removeAttrs` has the origin of
+    /// a literal, but another shape.
+    pub fn set_place(&mut self, origin: OriginId, shape: ShapeId) -> Option<Pos> {
+        match self.origins.entries[origin as usize] {
+            OriginEntry::Lit(literal) if origin != 0 && self.code.lits.get(literal).shape == shape => {
+                self.literal_pos(literal, WHOLE_SET)
+            }
             _ => None,
         }
     }

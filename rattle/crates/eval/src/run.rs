@@ -507,7 +507,7 @@ impl Vm {
                                     self.machine.cs = cs;
                                     acc = (builtin.f)(self, args_at(sp));
                                     if acc == ERR {
-                                        self.add_caller(record.pc);
+                                        self.add_waiting(record.pc, record.fp, None);
                                         pc = code::at(Code::RETURN);
                                         leave_to!(Next::Fail);
                                     }

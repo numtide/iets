@@ -1686,6 +1686,155 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval --json -E '{ a = /no/such/file; b = 1 + 1; }'
+! error:
+!        … while evaluating attribute 'a'
+!          at «string»:1:3:
+!             1| { a = /no/such/file; b = 1 + 1; }
+!              |   ^
+! 
+!        error: path '/no/such/file' does not exist
+= 1
+$ nix --eval --json --strict -E '{ outPath = [ (throw "t") ]; }'
+! error:
+!        … while using the `outPath` attribute
+!          at «string»:1:3:
+!             1| { outPath = [ (throw "t") ]; }
+!              |   ^
+! 
+!        … while evaluating list element at index 0
+!          at «string»:1:1:
+!             1| { outPath = [ (throw "t") ]; }
+!              | ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: t
+= 1
+$ nix --eval --json -E 'map (x: x) [ 1 ]'
+! error:
+!        … while evaluating list element at index 0
+! 
+!        error: cannot convert a function application to JSON
+!        at «string»:1:6:
+!             1| map (x: x) [ 1 ]
+!              |      ^
+= 1
+$ nix --eval --strict -E 'map { __functor = b: { a }: a; } [ { } ]'
+! error:
+!        … while evaluating list element at index 0
+! 
+!        … while calling a functor (an attribute set with a '__functor' attribute)
+!          at «string»:1:5:
+!             1| map { __functor = b: { a }: a; } [ { } ]
+!              |     ^
+! 
+!        … from call site
+!          at «string»:1:7:
+!             1| map { __functor = b: { a }: a; } [ { } ]
+!              |       ^
+! 
+!        error: function '__functor' called without required argument 'a'
+!        at «string»:1:22:
+!             1| map { __functor = b: { a }: a; } [ { } ]
+!              |                      ^
+= 1
+$ nix --eval --strict -E 'let f = { ${"a" + "b"} = { x }: x; }; in f.ab { }'
+! error:
+!        … from call site
+!          at «string»:1:42:
+!             1| let f = { ${"a" + "b"} = { x }: x; }; in f.ab { }
+!              |                                          ^
+! 
+!        error: function 'ab' called without required argument 'x'
+!        at «string»:1:26:
+!             1| let f = { ${"a" + "b"} = { x }: x; }; in f.ab { }
+!              |                          ^
+= 1
+$ nix --eval --strict --show-trace -E '(let x = 1; in builtins.seq x) (throw "t")'
+! error:
+!        … while calling the 'seq' builtin
+!          at «string»:1:1:
+!             1| (let x = 1; in builtins.seq x) (throw "t")
+!              | ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:33:
+!             1| (let x = 1; in builtins.seq x) (throw "t")
+!              |                                 ^
+! 
+!        error: t
+= 1
+$ nix --eval --strict --show-trace -E '{ inherit (1 // 1) a; }'
+! error:
+!        … while evaluating the attribute 'a'
+!          at «string»:1:20:
+!             1| { inherit (1 // 1) a; }
+!              |                    ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:12:
+!             1| { inherit (1 // 1) a; }
+!              |            ^
+! 
+!        … in the right operand of '//'
+! 
+!        error: expected a set but found an integer: 1
+= 1
+$ nix --eval --strict --show-trace -E '{ v = 3; }.v.c or ({ }.v.a 1)'
+! error:
+!        … while evaluating the attribute 'v.c'
+!          at «string»:1:1:
+!             1| { v = 3; }.v.c or ({ }.v.a 1)
+!              | ^
+! 
+!        … from the definition of 'v'
+!          at «string»:1:3:
+!             1| { v = 3; }.v.c or ({ }.v.a 1)
+!              |   ^
+! 
+!        … while evaluating the attribute 'v.a'
+!          at «string»:1:20:
+!             1| { v = 3; }.v.c or ({ }.v.a 1)
+!              |                    ^
+! 
+!        error: attribute 'v' missing
+= 1
+$ nix --eval --strict --show-trace -E '({ b = 1; }.b).b'
+! error:
+!        … while evaluating the attribute 'b'
+!          at «string»:1:1:
+!             1| ({ b = 1; }.b).b
+!              | ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:1:
+!             1| ({ b = 1; }.b).b
+!              | ^
+! 
+!        error: expected a set but found an integer: 1
+= 1
+$ nix --eval --strict --show-trace -E '{ v = 3; }.v.c or (builtins.length { })'
+! error:
+!        … while evaluating the attribute 'v.c'
+!          at «string»:1:1:
+!             1| { v = 3; }.v.c or (builtins.length { })
+!              | ^
+! 
+!        … from the definition of 'v'
+!          at «string»:1:3:
+!             1| { v = 3; }.v.c or (builtins.length { })
+!              |   ^
+! 
+!        … while calling the 'length' builtin
+!          at «string»:1:20:
+!             1| { v = 3; }.v.c or (builtins.length { })
+!              |                    ^
+! 
+!        … while evaluating the first argument passed to builtins.length
+! 
+!        error: expected a list but found a set: { }
+= 1
 $ nix --eval --strict -E 'throw /no/such/file'
 ! error:
 !        … while calling the 'throw' builtin

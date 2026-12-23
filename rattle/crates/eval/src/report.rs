@@ -7,7 +7,7 @@ use crate::builtins::messages::{filtered, log};
 use crate::details::operation_before;
 use crate::error::{CALL_SITE, Msg, Place, Step, Trace, argument_text, calling_builtin};
 use crate::internal;
-use crate::pos::Pos;
+use crate::pos::{Around, Pos};
 use crate::vm::Vm;
 use crate::word::BodyId;
 
@@ -150,7 +150,14 @@ struct Definition {
     is_silent: bool,
 }
 
-/// The definition that `Step::Defined` tells about, if it is in the selection with this path.
+impl Around {
+    /// The whole path, if it is a selection.
+    fn path(&self) -> Option<&[u8]> {
+        self.text.as_bytes().strip_prefix(SELECTION)?.strip_suffix(b"'")
+    }
+}
+
+/// The definition that `Step::Defined` tells about, for the selection with this path.
 fn find_definition(vm: &mut Vm, index: u32, path: &[u8]) -> Option<Definition> {
     let Trace { msg, at, .. } = vm.error.trace(index).clone();
     // In `(a.b).c` there are two selections, but the walk through the sets has seen one.
@@ -176,23 +183,28 @@ struct Lines {
     /// The lines whose place is the dynamic name that the operation takes.
     named: Vec<usize>,
     /// From `Step::Defined`, for the next operation: of the inner selections first.
-    definitions: Vec<u32>,
+    definitions: Vec<(u32, u32)>,
     /// From `Step::Name`, for the next operation.
     names: Vec<(u32, Msg)>,
 }
 
+fn position_of(vm: &mut Vm, at: Place) -> Option<Pos> {
+    match at {
+        Place::Unknown | Place::Caller | Place::PlacedCaller | Place::Operand => None,
+        Place::Source(position) => Some(position),
+        Place::Code(pc) => vm.code_pos(pc),
+        Place::Used(pc) => vm.used_pos(pc),
+        Place::Function(body) => vm.function_pos(body),
+        Place::Argument(body, i) => vm.argument_pos(body, i),
+        Place::Set(origin, shape) => vm.set_place(origin, shape),
+        Place::Attribute(origin, name) => vm.attr_place(origin, name),
+        Place::Binding(body, name) => vm.binding_pos(body, name),
+    }
+}
+
 impl Lines {
     fn add(&mut self, vm: &mut Vm, text: &[u8], at: Place) {
-        let position = match at {
-            Place::Unknown | Place::Caller | Place::PlacedCaller | Place::Operand => None,
-            Place::Source(position) => Some(position),
-            Place::Code(pc) => vm.code_pos(pc),
-            Place::Used(pc) => vm.used_pos(pc),
-            Place::Function(body) => vm.function_pos(body),
-            Place::Argument(body, i) => vm.argument_pos(body, i),
-            Place::Attribute(origin, name) => vm.attr_place(origin, name),
-            Place::Binding(body, name) => vm.binding_pos(body, name),
-        };
+        let position = position_of(vm, at);
         match at {
             Place::Caller => self.waiting.push((self.lines.len(), false)),
             Place::PlacedCaller => self.waiting.push((self.lines.len(), true)),
@@ -213,7 +225,7 @@ impl Lines {
                 self.place_waiting(None);
                 self.add(vm, calling_builtin(BUILTINS[builtin as usize].name).as_bytes(), Place::Caller);
             }
-            Step::Defined(index) => self.definitions.push(index),
+            Step::Defined(index, pc) => self.definitions.push((index, pc)),
             Step::Name(index) => {
                 if let Trace { msg, at: Place::Code(pc), .. } = vm.error.trace(index).clone() {
                     self.names.push((pc, msg));
@@ -231,21 +243,18 @@ impl Lines {
                 self.add(vm, calling_builtin(name).as_bytes(), Place::Caller);
             }
             Step::Attribute(at) => self.place_waiting(at),
-            Step::Function(body, i) => {
-                let at = vm.argument_pos(body, i);
-                self.place_waiting(at);
-            }
+            Step::Applied(at) => self.place_waiting(position_of(vm, at)),
             Step::Operand => {}
             Step::Native => self.place_waiting(None),
         }
     }
 
-    /// The attribute that a selection had, if its place is known. `path` is the whole path of the selection.
-    fn definition(&mut self, vm: &mut Vm, path: &[u8]) -> Option<Definition> {
-        let mut found = self.definitions.iter().map(|&index| find_definition(vm, index, path));
-        let (i, definition) = found.by_ref().enumerate().find_map(|(i, found)| Some((i, found?)))?;
-        self.definitions.remove(i);
-        Some(definition)
+    /// The attribute that a selection had, if its place is known.
+    fn definition(&mut self, vm: &mut Vm, selection: &Around) -> Option<Definition> {
+        let path = selection.path()?;
+        let i = self.definitions.iter().position(|(_, pc)| selection.code.contains(pc))?;
+        let (index, _) = self.definitions.remove(i);
+        find_definition(vm, index, path)
     }
 
     fn place_waiting(&mut self, at: Option<Pos>) {
@@ -259,15 +268,14 @@ impl Lines {
 
     fn operation(&mut self, vm: &mut Vm, pc: u32) {
         let around = vm.code_traces(pc, &std::mem::take(&mut self.names));
-        let selected =
-            around.iter().filter_map(|(text, _)| text.as_bytes().strip_prefix(SELECTION)?.strip_suffix(b"'"));
-        let definitions: Vec<_> = selected.map(|path| self.definition(vm, path)).collect();
+        let definitions: Vec<_> = around.iter().map(|around| self.definition(vm, around)).collect();
         self.definitions.clear();
 
         // Nix forces the last value of a selection with the position of its definition.
         let of_value = definitions
-            .first()
-            .and_then(Option::as_ref)
+            .iter()
+            .flatten()
+            .next()
             .filter(|definition| definition.is_whole)
             .map(|definition| definition.at);
         let at = of_value.or_else(|| vm.code_pos(pc));
@@ -285,12 +293,9 @@ impl Lines {
     }
 
     /// Adds the lines about the expressions that have the operation inside.
-    fn add_around(&mut self, vm: &mut Vm, around: &[(Msg, Option<Pos>)], definitions: Vec<Option<Definition>>) {
-        let mut definitions = definitions.into_iter();
-        for (text, at) in around {
-            if text.as_bytes().starts_with(SELECTION)
-                && let Some(Definition { path, at, is_silent: false, .. }) = definitions.next().flatten()
-            {
+    fn add_around(&mut self, vm: &mut Vm, around: &[Around], definitions: Vec<Option<Definition>>) {
+        for (Around { text, at, .. }, definition) in around.iter().zip(definitions) {
+            if let Some(Definition { path, at, is_silent: false, .. }) = definition {
                 let text = [b"from the definition of '", &path[..], b"'"].concat();
                 self.add(vm, &text, Place::Source(at));
             }

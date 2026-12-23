@@ -3,6 +3,7 @@
 use super::float_text;
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
+use crate::heap::Pending;
 use crate::ops::{Coerce, Peeled};
 use crate::vm::Vm;
 use crate::word::*;
@@ -12,6 +13,8 @@ struct Writer<'w> {
     contexts: &'w mut Union,
     /// About the first string that is not UTF-8. Nix writes the text only after it has all values.
     problem: Option<String>,
+    /// Without it, a value that is not evaluated is an error.
+    strict: bool,
 }
 
 impl Writer<'_> {
@@ -21,6 +24,10 @@ impl Writer<'_> {
             self.problem = std::str::from_utf8(text).err().map(|error| utf8_problem(text, error));
         }
     }
+}
+
+fn first_known(at: Place, other: Place) -> Place {
+    if at == Place::Unknown { other } else { at }
 }
 
 fn utf8_problem(text: &[u8], error: std::str::Utf8Error) -> String {
@@ -36,8 +43,17 @@ fn utf8_problem(text: &[u8], error: std::str::Utf8Error) -> String {
 impl Vm {
     /// Adds a value or cell as JSON to `out`, and its context to `c`. With `copy`, a path goes to the store.
     pub fn json(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
-        let mut writer = Writer { out, contexts: c, problem: None };
-        self.write_json(v, copy, Place::Unknown, &mut writer)?;
+        self.json_with(v, copy, Place::Unknown, Writer { out, contexts: c, problem: None, strict: true })
+    }
+
+    /// The same for `--json`, which has a place for the value.
+    pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
+        let at = self.place_of_value(v);
+        self.json_with(v, true, at, Writer { out, contexts: c, problem: None, strict })
+    }
+
+    fn json_with(&mut self, v: Word, copy: bool, at: Place, mut writer: Writer) -> Result<(), Failed> {
+        self.write_json(v, copy, at, &mut writer)?;
         match writer.problem {
             None => Ok(()),
             Some(text) => {
@@ -53,14 +69,18 @@ impl Vm {
     }
 
     fn write_json_value(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
-        let v = self.forced(cell).inspect_err(|_| self.place_call_at(at))?;
+        let v = if to.strict {
+            self.forced(cell).inspect_err(|_| self.place_call_at(at))?
+        } else {
+            self.evaluated_for_json(cell, at)?
+        };
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             to.string(text);
             to.contexts.add(context);
             return Ok(());
         }
         if self.is_set(v) {
-            return self.peeled(v, at, &mut |vm, peeled| vm.write_json_peeled(peeled, copy, to));
+            return self.peeled(v, at, &mut |vm, peeled| vm.write_json_peeled(peeled, copy, at, to));
         }
         if self.heap.is_list(v) {
             return self.write_json_list(v, copy, at, to);
@@ -80,13 +100,27 @@ impl Vm {
                 (_, Some(f)) => float_text(f),
                 _ => {
                     let msg = Msg::new("cannot convert ").bytes(&self.type_text(v)).text(" to JSON");
-                    let own = self.place_of_function(v);
-                    return Err(self.failed_at(msg, if own == Place::Unknown { at } else { own }));
+                    let own = self.place_of_value(v);
+                    return Err(self.failed_at(msg, first_known(own, at)));
                 }
             },
         };
         to.out.extend_from_slice(text.as_bytes());
         Ok(())
+    }
+
+    fn evaluated_for_json(&mut self, cell: Word, at: Place) -> Result<Word, Failed> {
+        if let Some(v) = self.known_value(cell) {
+            return Ok(v);
+        }
+        let what = match self.heap.pending(cell) {
+            Pending::Failed => "an error",
+            Pending::Application => "a function application",
+            Pending::Busy | Pending::Code => "a thunk",
+        };
+        let msg = Msg::from(format!("cannot convert {what} to JSON"));
+        let own = self.place_of_call(cell);
+        Err(self.failed_at(msg, first_known(own, at)))
     }
 
     fn write_json_list(&mut self, list: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
@@ -104,12 +138,13 @@ impl Vm {
         Ok(())
     }
 
-    fn write_json_peeled(&mut self, peeled: Peeled, copy: bool, to: &mut Writer) -> Result<(), Failed> {
-        let Peeled { value: v, called, at } = peeled;
+    /// `at` is the place of the outer set.
+    fn write_json_peeled(&mut self, peeled: Peeled, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
+        let Peeled { value: v, called, at: own } = peeled;
         if called && !self.heap.is_string(v) && self.heap.as_path(v).is_none() {
             let start = if self.is_set(v) { "`__toString` must" } else { "`__toString` should" };
             let msg = Msg::new(start).text(" return a string, but got ").bytes(&self.describe(v));
-            return Err(self.failed_at(msg, at));
+            return Err(self.failed_at(msg, own));
         }
         if !self.is_set(v) {
             // Nix keeps the raw path if it comes from `__toString`.

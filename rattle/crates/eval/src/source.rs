@@ -36,6 +36,8 @@ pub struct DynamicName {
     pub byte: Byte,
 }
 
+pub const WHOLE_SET: Sym = NONE;
+
 pub const DYNAMIC_NAME: char = '\0';
 
 /// The trace for the expression that a selection starts with.
@@ -52,7 +54,8 @@ pub struct BodySource {
     pub used: Vec<(u32, Byte)>,
     /// The inner ones come first.
     pub within: Vec<Within>,
-    /// The word offsets where each part of a selection starts and ends: a default, or a dynamic name with the `PUSH` before.
+    /// The word offsets where some expressions start and end: the default of a selection, a dynamic name with the `PUSH` before,
+    /// and the function of a call.
     pub parts: Vec<(u32, u32)>,
     /// For a function: the start of `a: …` for each argument that this body takes.
     pub arguments: Vec<Byte>,
@@ -66,7 +69,7 @@ pub struct UnitSource {
     unit: u32,
     /// By body number.
     bodies: Vec<BodySource>,
-    /// The names of all sets, by number of the set and symbol.
+    /// The names of all sets, by number of the set and symbol. The name `WHOLE_SET` is the set itself.
     names: Vec<(LitId, Sym, Byte)>,
     /// The names in sets that have a thunk as their value, by its body.
     bindings: Vec<(BodyId, Sym, Byte)>,
@@ -363,7 +366,9 @@ impl Compare<'_> {
         let (a, b) = (code.body(self.first.body + i), code.body(self.second.body + i));
         same("body", (a.header, a.arity, a.in_heap), (b.header, b.arity, b.in_heap))?;
         same("start of a body", a.pc - self.first.pc, b.pc - self.second.pc)?;
-        same("name", code.name_of(self.first.body + i), code.name_of(self.second.body + i))?;
+        // The second one has no origins.
+        let name = |b| code.name_or_origin(b).map(|name| if name & DYNAMIC == 0 { name } else { DYNAMIC });
+        same("name", name(self.first.body + i), name(self.second.body + i))?;
         if a.form == NONE || b.form == NONE {
             return same("form", a.form, b.form);
         }
@@ -442,7 +447,7 @@ mod tests {
         let pc = compile(&mut vm, text, operation);
         let source = vm.code_pos(pc).map_or("", |at| &text[at.byte as usize..]).to_string();
         let texts = vm.code_traces(pc, &[]).into_iter();
-        (source, texts.map(|(text, _)| String::from_utf8_lossy(text.as_bytes()).into_owned()).collect())
+        (source, texts.map(|around| String::from_utf8_lossy(around.text.as_bytes()).into_owned()).collect())
     }
 
     /// The positions and the traces of `nix-instantiate --show-trace`.

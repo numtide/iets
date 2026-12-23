@@ -6,6 +6,9 @@
 //!
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
+use std::collections::HashMap;
+
+use crate::parse::DYNAMIC;
 use crate::sys::{CODE_BYTES, CODE_START, exit_full};
 use crate::table::Table;
 use crate::word::*;
@@ -353,8 +356,10 @@ pub struct Code {
     pub forms: Vec<Form>,
     pub units: Vec<Unit>,
     pub asserts: Vec<Assert>,
-    /// By body number, only for functions with a name.
+    /// By body number, only for functions with a name. `DYNAMIC` and an origin stand for the name that the attribute with
+    /// this origin got last.
     pub names: Vec<(BodyId, Sym)>,
+    dynamic_names: HashMap<OriginId, Sym>,
 }
 
 impl Code {
@@ -377,6 +382,7 @@ impl Code {
             units: Vec::new(),
             asserts: Vec::new(),
             names: Vec::new(),
+            dynamic_names: HashMap::new(),
         };
         code.push_words(&[operation(op::RET, 0)]);
         code.scopes.push(Scope { parent: 0, level: 0, first: 0, end: 0, at: 0 });
@@ -472,8 +478,27 @@ impl Code {
 
     /// The name of a function, as errors show it. `x: { a }: b` has two functions with one name.
     pub fn name_of(&self, b: BodyId) -> Option<Sym> {
+        let name = self.name_or_origin(b)?;
+        if name & DYNAMIC == 0 { Some(name) } else { self.dynamic_names.get(&(name & !DYNAMIC)).copied() }
+    }
+
+    /// The entry in `names`.
+    pub fn name_or_origin(&self, b: BodyId) -> Option<Sym> {
         let at = self.names.binary_search_by_key(&b, |entry| entry.0).ok()?;
         Some(self.names[at].1)
+    }
+
+    /// Whether the text of the value that a body makes can be a function.
+    pub fn can_be_function(&self, b: BodyId) -> bool {
+        let pc = self.body(b).pc;
+        match self.word(pc) & 0xFF {
+            op::MK => self.word(pc + 4) & 7 == desc::FUNCTION,
+            _ => self.late_of(b).is_some(),
+        }
+    }
+
+    pub fn set_dynamic_name(&mut self, origin: OriginId, name: Sym) {
+        self.dynamic_names.insert(origin, name);
     }
 
     pub fn ends(&self) -> Ends {

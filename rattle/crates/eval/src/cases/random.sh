@@ -27,11 +27,12 @@ compare() {
 }
 
 # The value, or the message of the error without its traces and position.
+# Only the program that prints an error turns its tabs into spaces.
 result() {
   awk '
     /^(       )?error: / { message = 1; text = ""; sub(/^ */, "") }
     message && /^       at [^ ]*:[0-9]*:[0-9]*:/ { exit }
-    message { sub(/^       /, "") }
+    message { sub(/^       /, ""); gsub(/[ \t]+/, " ") }
     /./ { sub(/[ \r]+$/, ""); text = text $0 "\n" }
     END { printf "%s", text }
   '

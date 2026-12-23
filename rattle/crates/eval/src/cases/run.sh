@@ -6,19 +6,23 @@
 #   = the value, as --eval --strict prints it        ~ a line of stderr that is not part of an error
 #   ! the message of the error                       … a trace of the error, without its position
 # The traces of the evaluator itself (calls, attributes, list elements) are left out. prelude.txt has the definition of `ctx`.
+# In an expression that starts with "random ", this name is the function of random.nix.
 set -euo pipefail
 mode=$1 bin=$2
 shift 2
 export NIX_CONF_DIR=/var/empty NIX_USER_CONF_FILES=/dev/null NIX_PATH= NO_COLOR=1 LC_ALL=C.UTF-8
 export CASE_ENV=value
-prelude=$(cat "$(dirname "$0")/prelude.txt")
+here=$(dirname "$0")
+prelude=$(cat "$here/prelude.txt")
+random=$(cat "$here/random.nix")
 features="parse-toml-timestamps"
 
 evaluate() {
-  local flags=(--eval --strict --readonly-mode --show-trace) expression=$1 error
+  local flags=(--eval --strict --readonly-mode --show-trace) expression=$1 error start=$prelude
+  [[ $expression != random\ * ]] || start="let random = $random; in"
   [[ $expression != *"#timestamps"* ]] || flags+=(--extra-experimental-features "$features")
   error=$(mktemp)
-  timeout 60 "$bin" "${flags[@]}" -E "$prelude $expression" 2> "$error" | sed 's/^/= /' || true
+  timeout 60 "$bin" "${flags[@]}" -E "$start $expression" 2> "$error" | sed 's/^/= /' || true
   sed 's/\x1b\[[0-9;]*m//g' "$error" | normalize
   rm -f "$error"
 }

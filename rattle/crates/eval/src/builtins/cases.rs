@@ -4,7 +4,7 @@
 use crate::testing::eval_with;
 use crate::vm::Options;
 
-const FILES: [(&str, &str); 9] = [
+const FILES: [(&str, &str); 10] = [
     ("basics", include_str!("../cases/basics.txt")),
     ("numbers", include_str!("../cases/numbers.txt")),
     ("lists", include_str!("../cases/lists.txt")),
@@ -13,10 +13,20 @@ const FILES: [(&str, &str); 9] = [
     ("json", include_str!("../cases/json.txt")),
     ("regex", include_str!("../cases/regex.txt")),
     ("toml", include_str!("../cases/toml.txt")),
+    ("random", include_str!("../cases/random.txt")),
     ("versions", include_str!("../cases/versions.txt")),
 ];
 
 const PRELUDE: &str = include_str!("../cases/prelude.txt");
+const RANDOM: &str = include_str!("../cases/random.nix");
+
+fn complete(expression: &str) -> String {
+    if expression.starts_with("random ") {
+        format!("let random = {RANDOM}; in {expression}")
+    } else {
+        format!("{PRELUDE} {expression}")
+    }
+}
 
 /// The value, or `error: ` and the message.
 fn expected(result: &str) -> String {
@@ -56,7 +66,7 @@ fn check(files: &[(&str, &str)]) {
             if expression.contains("#timestamps") {
                 options.features.push("parse-toml-timestamps".to_string());
             }
-            let result = (expected(result), eval_with(options, &format!("{PRELUDE} {expression}")));
+            let result = (expected(result), eval_with(options, &complete(expression)));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

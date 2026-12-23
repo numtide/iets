@@ -160,11 +160,89 @@ let
   tomlPieces = [
     "=" "[" "]" "{" "}" "," "." "\n" "\n" " " "#" "\"" "'" "\"\"\"" "'''" "\\" "_" "0" "1" "x" "e" ":" "-" "T" "+" "\r" "\r\n" "\\uD800" "[["
   ];
+
+  # Comparators that are no order, too: the result shows the algorithm.
+  lists =
+    let
+      numbers = [ 0 1 2 3 4 5 (-1) 2.0 2.5 (-0.0) 9007199254740992 9007199254740993 9007199254740992.0 9223372036854775807 9.3e18 ];
+      strings = [ "" "a" "b" "ab" "é" "B" "a" ];
+      element =
+        key:
+        let
+          kind = number key 8;
+        in
+        if kind < 5 then pick (next key 1) numbers else if kind < 7 then [ (pick (next key 1) numbers) ] else [ ];
+      comparators = [
+        builtins.lessThan
+        (a: b: a > b)
+        (a: b: a <= b)
+        (a: b: mod (a * 7 + b * 3) 5 < 2)
+        (a: b: mod (a + b) 3 == 0)
+        (a: b: true)
+      ];
+      small = most: key: many key most (k: number k 12);
+      record = n: { inherit n; key = mod n 5; };
+      set = key: builtins.listToAttrs (many key 6 (k: { name = pick k [ "a" "b" "c" "d" "e" "x y" ]; value = number (next k 1) 9; }));
+    in
+    key: rec {
+      input = small 40 (next key 1);
+      sorted = map (compare: builtins.sort compare input) comparators;
+      stable = map (x: x.n) (builtins.sort (a: b: a.key < b.key) (map record input));
+      mixed = builtins.sort builtins.lessThan (many (next key 2) 12 (k: pick k numbers));
+      nested = builtins.sort builtins.lessThan (many (next key 3) 8 (k: many k 3 (n: pick n numbers)));
+      texts = builtins.sort builtins.lessThan (many (next key 4) 8 (k: text k 3 strings));
+      closure = map (x: x.key) (builtins.genericClosure {
+        startSet = map (key: { inherit key; }) (many (next key 5) 12 (k: pick k numbers));
+        operator = x: if builtins.isInt x.key && x.key < 40 then [ { key = x.key * 2 + 1; } { key = x.key + 7; } ] else [ ];
+      });
+      lists = map (x: x.key) (builtins.genericClosure {
+        startSet = map (key: { inherit key; }) (many (next key 6) 12 (k: [ (pick k numbers) ]));
+        operator = _: [ ];
+      });
+      groups = builtins.groupBy (x: toString (mod x 4)) input;
+      parts = builtins.partition (x: mod x 3 == 0) input;
+      filtered = builtins.filter (x: mod x 3 == 0) input;
+      left = set (next key 7);
+      right = set (next key 8);
+      common = [ (builtins.intersectAttrs left right) (builtins.intersectAttrs right left) ];
+      zipped = builtins.zipAttrsWith (name: values: { inherit name values; }) [ left right (left // right) ];
+      removed = removeAttrs left (builtins.attrNames right);
+      found = map (x: builtins.elem x input) [ 0 5 5.0 11 12 ];
+      equal = map (x: map (y: x == y) numbers) (many (next key 9) 3 element);
+    };
+
+  strings =
+    let
+      letters = [ "a" "b" "ab" "é" "€" "x" " " "" ];
+      from = key: many key 4 (k: text k 2 letters);
+    in
+    key: rec {
+      subject = text (next key 1) 12 letters;
+      old = from (next key 2);
+      replaced = builtins.replaceStrings old (genList (i: "<${toString i}>") (length old)) subject;
+      part = builtins.stringLength (builtins.substring (number (next key 3) 20) (number (next key 4) 20 - 2) subject);
+      joined = concatStringsSep subject (from (next key 5));
+      size = builtins.stringLength subject;
+      json = builtins.toJSON [ subject joined ];
+      names = map (s: builtins.toJSON { ${s} = s; }) (from (next key 6));
+    };
+
+  # One operation, because it can fail.
+  numbers =
+    let
+      values = [ 0 1 (-1) 2 3 7 (-7) 1.5 (-2.5) 0.0 1.0e300 9223372036854775807 (-9223372036854775807 - 1) 4611686018427387904 (-3037000500) 3037000500 9.3e18 ];
+      operators = [
+        builtins.add builtins.sub builtins.mul builtins.div builtins.bitAnd builtins.bitOr builtins.bitXor builtins.lessThan
+        (a: b: a + b) (a: b: a - b) (a: b: a * b) (a: b: a / b) (a: b: a == b) (a: b: a <= b) (a: b: a >= b) (a: b: [ (-a) (-b) ])
+        (a: b: [ (builtins.ceil a) (builtins.floor b) ]) (a: b: "${toString a} ${toString b} ${builtins.toJSON [ a b ]}")
+      ];
+    in
+    key: pick key operators (pick (next key 1) values) (pick (next key 2) values);
 in
 { kind, seed, count }:
 let
   kinds = {
-    inherit regex versions;
+    inherit regex versions lists strings numbers;
     json = key: rec {
       text = json.text (next key 1);
       value = builtins.fromJSON text;

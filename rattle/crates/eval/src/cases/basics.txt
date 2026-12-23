@@ -181,3 +181,15 @@
 = 1
 > builtins.break (throw "x")
 ! x
+> map (f: builtins.tryEval (f (throw "x"))) (with builtins; [ isAttrs isBool isFloat isFunction isInt isList isNull isPath isString ])
+= [ { success = false; value = false; } { success = false; value = false; } { success = false; value = false; } { success = false; value = false; } { success = false; value = false; } { success = false; value = false; } { success = false; value = false; } { success = false; value = false; } { success = false; value = false; } ]
+> map builtins.isNull [ null 1 { } ]
+= [ true false false ]
+> map builtins.isFunction [ (x: x) map (map 1) { __functor = self: x: x; } 1 ]
+= [ true true true false false ]
+> builtins.isAttrs { outPath = "a"; }
+= true
+> builtins.seq null (throw "x")
+! x
+> builtins.traceVerbose "a" (throw "x")
+! x

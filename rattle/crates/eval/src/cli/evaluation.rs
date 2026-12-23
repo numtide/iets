@@ -223,7 +223,12 @@ impl<'c> Evaluation<'c> {
                 out.push(b'\n');
             }
             Format::Json => {
-                self.vm.print_json(value, strict, out, &mut context)?;
+                // `nix eval` prints a path as it is. `nix-instantiate` copies it to the store.
+                if !self.command.is_eval {
+                    self.vm.print_json(value, strict, out, &mut context)?;
+                } else if let Some(problem) = self.vm.json_or_problem(value, false, out, &mut context)? {
+                    return Err(self.vm.failed(Class::Foreign, problem));
+                }
                 out.push(b'\n');
             }
             Format::Raw => {

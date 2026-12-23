@@ -610,6 +610,7 @@ impl Gen<'_> {
         }
         let known = match node.kind {
             NodeKind::Set => None,
+            NodeKind::Text | NodeKind::LongText if node.b == JOINED => None,
             NodeKind::Var => self.ready_name(node.a),
             _ => self.constant(node).map(|word| self.const_desc(word)),
         };

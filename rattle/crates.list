@@ -5,3 +5,4 @@ nativeprobe crates/nativeprobe/src/main.rs native +c=crates/nativeprobe/native/d
 nixeval crates/eval/src/lib.rs native
 nixeval_cli crates/eval/src/main.rs nixeval native
 frontprobe crates/frontprobe/src/main.rs nixeval native
+batch tests/fuzz/batch/main.rs nixeval native

@@ -17,7 +17,9 @@ impl Writer<'_> {
     fn string(&mut self, text: &[u8]) {
         let is_ascii = write_string(text, self.out);
         if !is_ascii && self.problem.is_none() {
-            self.problem = std::str::from_utf8(text).err().map(|error| utf8_problem(text, error));
+            self.problem = std::str::from_utf8(text)
+                .err()
+                .map(|error| format!("[json.exception.type_error.316] {}", utf8_problem(text, error)));
         }
     }
 }
@@ -35,15 +37,23 @@ fn utf8_problem(text: &[u8], error: std::str::Utf8Error) -> String {
 impl Vm {
     /// Adds a value or cell as JSON to `out`, and its context to `c`. With `copy`, a path goes to the store.
     pub fn json(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        match self.json_or_problem(v, copy, out, c)? {
+            None => Ok(()),
+            Some(text) => Err(self.failed(Class::Eval, format!("JSON serialization error: {text}"))),
+        }
+    }
+
+    /// Like `json`. The result can have the message of the JSON library about a string that is not UTF-8.
+    pub fn json_or_problem(
+        &mut self,
+        v: Word,
+        copy: bool,
+        out: &mut Vec<u8>,
+        c: &mut CtxId,
+    ) -> Result<Option<String>, Failed> {
         let mut writer = Writer { out, context: c, problem: None };
         self.write_json(v, copy, Place::Unknown, &mut writer)?;
-        match writer.problem {
-            None => Ok(()),
-            Some(text) => {
-                Err(self
-                    .failed(Class::Eval, format!("JSON serialization error: [json.exception.type_error.316] {text}")))
-            }
-        }
+        Ok(writer.problem)
     }
 
     /// `at` is the attribute that has the value.

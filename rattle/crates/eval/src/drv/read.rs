@@ -141,7 +141,7 @@ impl Vm {
         match crate::sys::read_file(&path) {
             Ok(text) => Ok(text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(self.fail_not_valid(&path)),
-            Err(error) => Err(self.fail_io("reading file", &path, error)),
+            Err(error) => Err(self.fail_io("opening", &path, error)),
         }
     }
 

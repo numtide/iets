@@ -244,12 +244,23 @@ fn not_a_derivation(vm: &mut Vm, what: &str, path: Sym, at: Place) -> Failed {
 }
 
 impl Vm {
+    /// The elements of a context in the order of Nix: paths, whole derivations, outputs.
+    pub(crate) fn sorted_context(&self, context: CtxId) -> Vec<Elem> {
+        let mut elems = self.ctxs.elems(context).to_vec();
+        elems.sort_by_cached_key(|elem| {
+            let kind = elem.tag & 3;
+            let output = if kind == tag::OUTPUT { self.syms.text(elem.tag >> 2) } else { b"" };
+            (kind, self.syms.text(elem.item), output)
+        });
+        elems
+    }
+
     /// An element of a context as an error message shows it.
     pub fn show_context_elem(&self, elem: Elem) -> Vec<u8> {
         let path = self.syms.text(elem.item);
         match elem.tag & 3 {
             tag::OUTPUT => [path, b"^", self.syms.text(elem.tag >> 2)].concat(),
-            tag::WHOLE => [path, b"^*"].concat(),
+            tag::WHOLE => [path, b" (deep)"].concat(),
             _ => path.to_vec(),
         }
     }

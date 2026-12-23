@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::ctx::{Elem, tag};
 use crate::daemon::Daemon;
 use crate::error::{Class, Failed, Msg};
-use crate::files::{base_name, joined, parent};
+use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path};
 use crate::nar::{NarError, nar_hash, nar_hash_of_text};
@@ -69,7 +69,7 @@ pub(crate) fn is_kept(kept: &Kept, rest: &[u8]) -> bool {
     kept.as_ref().is_none_or(|kept| rest.is_empty() || kept.contains(rest))
 }
 
-fn is_missing(error: &std::io::Error) -> bool {
+pub(crate) fn is_missing(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
@@ -141,7 +141,7 @@ impl Vm {
     /// Nix writes each derivation to its store, so an expression can read it.
     fn add_made_derivation(&mut self, path: &[u8]) -> Result<(), Failed> {
         let drv = self.syms.intern(path);
-        if self.is_added(drv) {
+        if self.options.read_only || self.is_added(drv) {
             return Ok(());
         }
         let Some(text) = self.derivation_text(drv)? else { return Ok(()) };
@@ -234,7 +234,7 @@ impl Vm {
             Ok(FileKind::Link) => {}
             Ok(_) => return Ok(None),
             Err(error) if is_missing(&error) => return Ok(None),
-            Err(error) => return Err(self.fail_io("getting status of", path, error)),
+            Err(error) => return Err(self.fail_io(STATUS, path, error)),
         }
         sys::read_link(&real).map(Some).map_err(|error| self.fail_io("reading symbolic link", path, error))
     }
@@ -262,7 +262,7 @@ impl Vm {
         match found {
             Ok(kind) => Ok(Some(kind)),
             Err(error) if is_missing(&error) => Ok(None),
-            Err(error) => Err(self.fail_io("getting status of", path, error)),
+            Err(error) => Err(self.fail_io(STATUS, path, error)),
         }
     }
 
@@ -270,10 +270,10 @@ impl Vm {
         match self.access(path, true)? {
             Located::Disk(real) => match sys::read_source(&real) {
                 Ok(text) => Ok(text.into()),
-                Err(error) => Err(self.fail_read("reading file", path, error)),
+                Err(error) => Err(self.fail_read("opening", path, error)),
             },
             Located::Text(text) => Ok(text.into()),
-            Located::Names(_) => Err(self.fail_read("reading file", path, std::io::Error::from_raw_os_error(EISDIR))),
+            Located::Names(_) => Err(self.fail_read("opening", path, std::io::Error::from_raw_os_error(EISDIR))),
             Located::Nothing => Err(self.fail_no_path(path)),
         }
     }
@@ -287,13 +287,13 @@ impl Vm {
                 return Ok(names.iter().map(|name| (name.to_vec(), kind)).collect());
             }
             Located::Text(_) => {
-                return Err(self.fail_io("reading directory", path, ErrorKind::NotADirectory.into()));
+                return Err(self.fail_io("opening directory", path, ErrorKind::NotADirectory.into()));
             }
             Located::Nothing => return Err(self.fail_no_path(path)),
         };
         let mut files = match sys::read_dir(&real) {
             Ok(files) => files,
-            Err(error) => return Err(self.fail_read("reading directory", path, error)),
+            Err(error) => return Err(self.fail_read("opening directory", path, error)),
         };
         let (kept, rest) = self.files.added.kept_below(&self.options.store_dir, path);
         if kept.is_some() {
@@ -309,9 +309,16 @@ impl Vm {
             Some(EISDIR) => Msg::new("file '").bytes(&path).text("' is not a regular file"),
             Some(ENOTDIR) if sys::stat(&path).is_ok() => Msg::new("'").bytes(&path).text("' is not a directory"),
             _ if is_missing(&error) => return self.fail_no_path(&path),
+            _ if sys::lstat(&path).is_err() => return self.fail_io(STATUS, &path, error),
             _ => return self.fail_io(doing, &path, error),
         };
         self.failed(Class::Io, msg)
+    }
+
+    /// Whether the store has the object. With `--readonly-mode`, it does not get a derivation of this evaluation.
+    pub(crate) fn is_valid(&self, path: Sym) -> bool {
+        let is_new = self.is_added(path) || !self.options.read_only && self.is_made(path);
+        is_new || sys::lstat(self.syms.text(path)).is_ok()
     }
 
     /// Whether this evaluation made the store object.
@@ -343,7 +350,7 @@ impl Vm {
         } else {
             match sys::read_source(&source) {
                 Ok(text) => hash(Algo::Sha256, &text),
-                Err(error) => return Err(self.fail_read("reading file", path, error)),
+                Err(error) => return Err(self.fail_read("opening", path, error)),
             }
         };
         let object = Object::Tree { source: source.into_owned(), kept, references: adding.references };
@@ -403,6 +410,10 @@ impl Vm {
 
     fn keep_object(&mut self, path: &[u8], object: Object) {
         self.allow(path);
+        // Nix writes nothing then, so nobody can read the object.
+        if self.options.read_only && !self.files.added.mounts.contains(path) {
+            return;
+        }
         self.files.added.objects.entry(path.to_vec()).or_insert(object);
     }
 
@@ -498,13 +509,12 @@ impl Vm {
 
     /// Makes sure that the store objects of a context are there. If one is not valid, the result is its path.
     pub fn realise(&mut self, context: CtxId) -> Result<Result<(), Vec<u8>>, Failed> {
-        for elem in self.ctxs.elems(context).to_vec() {
-            let path = self.syms.text(elem.item).to_vec();
-            if elem.tag & 3 == tag::OUTPUT {
-                self.need_output(elem.item, elem.tag >> 2)?;
-            } else if !self.is_added(elem.item) && !self.is_made(elem.item) && sys::lstat(&path).is_err() {
-                return Ok(Err(path));
-            }
+        let elems = self.sorted_context(context);
+        if let Some(missing) = elems.iter().find(|elem| !self.is_valid(elem.item)) {
+            return Ok(Err(self.syms.text(missing.item).to_vec()));
+        }
+        for output in elems.iter().filter(|elem| elem.tag & 3 == tag::OUTPUT) {
+            self.need_output(output.item, output.tag >> 2)?;
         }
         Ok(Ok(()))
     }

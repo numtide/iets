@@ -77,7 +77,8 @@ impl Vm {
     fn drv_at(&mut self, path: &[u8]) -> Option<Sym> {
         let is_drv = path.ends_with(b".drv") && spath::is_store_path(&self.options.store_dir, path);
         let drv = is_drv.then(|| self.syms.intern(path))?;
-        (self.is_made(drv) || !self.is_added(drv) && sys::lstat(path).is_ok()).then_some(drv)
+        let is_made = !self.options.read_only && self.is_made(drv);
+        (is_made || !self.is_added(drv) && sys::lstat(path).is_ok()).then_some(drv)
     }
 
     fn import_drv(&mut self, drv: Sym) -> Answer {
@@ -319,7 +320,7 @@ fn to_file(vm: &mut Vm, a: Args) -> Answer {
     let text =
         vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.toFile")?;
     let references = vm.heap.context(text);
-    if let Some(&elem) = vm.ctxs.elems(references).iter().find(|elem| elem.tag != tag::PATH) {
+    if let Some(&elem) = vm.sorted_context(references).iter().find(|elem| elem.tag != tag::PATH) {
         let msg = Msg::new("files created by builtins.toFile may not reference derivations, but ").bytes(&name);
         let msg = msg.text(" references ").bytes(&encoded_elem(vm, elem));
         return Err(vm.failed(Class::Eval, msg));

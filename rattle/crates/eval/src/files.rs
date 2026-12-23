@@ -33,6 +33,9 @@ pub struct File {
 /// The limit of Nix for a chain of links.
 const MAX_LINKS: usize = 1024;
 
+/// `fail_io` puts the path in double quotes after this text, as Nix does.
+pub(crate) const STATUS: &str = "getting status of";
+
 /// The fields of `Vm` for this module.
 pub struct Files {
     texts: Texts,
@@ -220,7 +223,7 @@ impl Vm {
         let text = match self.access(path, true)? {
             Located::Disk(real) => match self.files.texts.read(&real) {
                 Ok(text) => text,
-                Err(error) => return Err(self.fail_read("reading file", path, error)),
+                Err(error) => return Err(self.fail_read("opening", path, error)),
             },
             Located::Text(text) => text,
             Located::Names(_) | Located::Nothing => return Err(self.fail_no_path(path)),
@@ -237,7 +240,11 @@ impl Vm {
 
     #[cold]
     pub(crate) fn fail_io(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
-        self.failed(Class::Io, Msg::new(doing).text(" '").bytes(path).text(&format!("': {error}")))
+        let text = error.to_string();
+        let reason = text.split(" (os error").next().unwrap_or_default();
+        let quote = if doing == STATUS { "\"" } else { "'" };
+        let msg = Msg::new(doing).text(" ").text(quote).bytes(path).text(quote).text(": ").text(reason);
+        self.failed(Class::Io, msg)
     }
 
     /// The path of `<name>`. `search` is a value that is a list of sets with `prefix` and `path`.

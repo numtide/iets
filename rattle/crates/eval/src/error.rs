@@ -24,6 +24,8 @@ pub enum Class {
     Io,
     /// Nix takes it for a wrong command line, and says how to get help.
     Usage,
+    /// Nix does not know this exception of a library, so it adds no traces.
+    Foreign,
     /// A part of this evaluator that does not exist yet.
     Unsupported,
 }
@@ -305,6 +307,9 @@ impl Errors {
 
     /// The steps of the current error. The first one is the nearest to the error.
     pub fn steps(&self) -> Vec<Step> {
+        if self.current.class == Class::Foreign {
+            return Vec::new();
+        }
         let mut steps = Vec::new();
         let mut next = self.last;
         while next != NONE {
@@ -385,7 +390,7 @@ impl Vm {
 
     pub(crate) fn missing_attribute(&mut self, name: Sym) -> Failed {
         let msg = Msg::new("attribute '").bytes(&self.quoted_name(name)).text("' missing");
-        self.failed(Class::Eval, msg)
+        self.failed(Class::Type, msg)
     }
 
     /// The error of a selection. It names what is there and has nearly the same name.
@@ -393,6 +398,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn fail_missing_in(&mut self, set: Word, name: Sym) -> Word {
         let Failed = self.missing_attribute(name);
+        self.error.current.class = Class::Eval;
         let shape = self.shape_of(set);
         let names = self.shapes.names(shape).iter().map(|&other| self.syms.text(other));
         self.error.current.similar = similar_names(self.syms.text(name), names);

@@ -121,7 +121,7 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
         auto_args: BTreeMap::new(),
         include: Vec::new(),
         settings,
-        read_only: true,
+        read_only: false,
         stats: false,
         late: true,
         check: None,
@@ -133,7 +133,7 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
     }
     reader.read()?;
     let Reader { mut command, read_write, .. } = reader;
-    command.read_only = !read_write;
+    command.read_only |= !read_write && !command.is_eval;
     if command.is_eval {
         command.strict |= command.format == Format::Json;
         if command.inputs.is_empty() {
@@ -266,7 +266,8 @@ impl Reader {
     fn common_flag(&mut self, flag: &str) -> Parsed<bool> {
         match flag {
             "-v" | "--verbose" | "--quiet" | "--debug" | "-Q" | "--no-build-output" | "-K" | "-k"
-            | "--readonly-mode" | "--no-gc-warning" => {}
+            | "--no-gc-warning" => {}
+            "--readonly-mode" | "--read-only" => self.command.read_only = true,
             "--log-format" | "--eval-store" => drop(self.value(flag)?),
             "-j" => {
                 let value = self.text(flag)?;

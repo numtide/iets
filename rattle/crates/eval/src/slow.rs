@@ -399,7 +399,7 @@ impl Vm {
 
     #[cold]
     fn fail_missing(&mut self, name: Sym, function: Word) -> Failed {
-        self.fail_names(Class::MissingArg, function, "without required", name)
+        self.fail_names(Class::Type, function, "without required", name)
     }
 
     #[cold]

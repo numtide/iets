@@ -17,9 +17,9 @@ mod stores;
 mod strings;
 
 use crate::error::{Class, Failed, Msg};
-pub use crate::run::Args;
 use crate::internal;
 use crate::ops::Coerce;
+pub use crate::run::Args;
 use crate::sym;
 use crate::sys;
 use crate::vm::Vm;
@@ -332,7 +332,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn unwanted_context(&mut self, value: Word) -> Failed {
-        let first = self.ctxs.elems(self.heap.context(value))[0];
+        let first = self.sorted_context(self.heap.context(value))[0];
         let shown = self.show_context_elem(first);
         let msg = Msg::new("the string '").bytes(self.text_of(value)).text("' is not allowed to refer to a store path");
         self.failed(Class::Eval, msg.text(" (such as '").bytes(&shown).text("')"))

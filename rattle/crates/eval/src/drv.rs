@@ -51,6 +51,8 @@ struct Draft {
     args: Vec<u8>,
     /// The attributes for `__structuredAttrs`.
     json: Vec<u8>,
+    /// The message of the JSON library about them.
+    json_problem: Option<String>,
     /// Those of them that are options for the builder.
     options: Vec<u8>,
     /// `exportReferencesGraph` without `__structuredAttrs`
@@ -81,7 +83,7 @@ impl Draft {
         }
         self.builder.clear();
         self.system.clear();
-        self.graph = None;
+        (self.graph, self.json_problem) = (None, None);
         self.entries.clear();
         self.outputs.clear();
         (self.context, self.output_hash, self.algo, self.method) = (0, None, None, None);
@@ -296,7 +298,8 @@ impl Vm {
         draft.json.push(if draft.json.is_empty() { b'{' } else { b',' });
         write_string(self.syms.text(key), &mut draft.json);
         draft.json.push(b':');
-        self.json(cell, true, &mut draft.json, &mut draft.context)?;
+        let problem = self.json_or_problem(cell, true, &mut draft.json, &mut draft.context)?;
+        draft.json_problem = draft.json_problem.take().or(problem);
         if is_option(self.syms.text(key)) {
             draft.options.push(if draft.options.is_empty() { b'{' } else { b',' });
             draft.options.extend_from_slice(&draft.json[start + 1..]);
@@ -443,6 +446,9 @@ impl Vm {
         if matches!(outputs, Outputs::Deferred) {
             self.check_options(draft, &inputs)?;
         }
+        if let Some(problem) = draft.json_problem.take() {
+            return Err(self.failed(Class::Foreign, problem));
+        }
         let made = self.write_derivation(draft, &inputs, outputs)?;
         self.drvs.count += 1;
         Ok(made)
@@ -587,19 +593,20 @@ mod tests {
 
     #[test]
     fn made_derivations_can_be_read() {
+        let writing = || Options { read_only: false, ..Options::default() };
         let of = |use_it: &str| {
             format!("let d = derivation {{ name = \"x\"; builder = \"b\"; system = \"s\"; }}; in {use_it}")
         };
         let text = r#"Derive([("out","/nix/store/gwwjwi08fyrbrz2d8zkfvy65nzzq2czp-x","","")],[],[],"s","b",[],[("builder","b"),("name","x"),("out","/nix/store/gwwjwi08fyrbrz2d8zkfvy65nzzq2czp-x"),("system","s")])"#;
         let read = of("builtins.readFile d.drvPath");
-        assert_eq!(eval(&read), format!("{text:?}"));
+        assert_eq!(eval_with(writing(), &read), format!("{text:?}"));
         let imported = of("let i = import d.drvPath; in i.outPath == d.outPath && i.drvPath == d.drvPath");
-        assert_eq!(eval(&imported), "true");
+        assert_eq!(eval_with(writing(), &imported), "true");
         assert_eq!(
-            eval(&of("(import d.drvPath).name + builtins.substring 0 6 (builtins.readFile d.drvPath)")),
+            eval_with(writing(), &of("(import d.drvPath).name + builtins.substring 0 6 (builtins.readFile d.drvPath)")),
             "\"xDerive\""
         );
-        let pure = || Options { pure: true, ..Options::default() };
+        let pure = || Options { pure: true, ..writing() };
         assert_eq!(eval_with(pure(), &imported), "true");
         assert!(eval_with(pure(), &read).contains("-x.drv' is forbidden in pure evaluation mode"));
     }

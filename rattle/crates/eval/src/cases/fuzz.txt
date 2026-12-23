@@ -1,0 +1,59 @@
+Programs that `tests/fuzz` found, or made smaller by hand.
+> builtins.splitVersion (derivation { name = "a"; system = "s"; builder = "b"; }).drvPath
+… while evaluating the first argument passed to builtins.splitVersion
+! the string '/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv' is not allowed to refer to a store path (such as '/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv (deep)')
+> throw /absent
+! path '/absent' does not exist
+> abort /absent
+! path '/absent' does not exist
+> "${/dev/null/x}"
+! path '/dev/null/x' does not exist
+> derivation { name = "a"; system = "s"; builder = "b"; args = [ (derivation { name = "b"; system = "s"; builder = "b"; }).drvPath ]; }
+… while selecting an attribute /          at «nix-internal»/derivation-internal.nix:49:17:
+… while evaluating derivation 'a'
+! path '/nix/store/43l5jp3jv2clivff5nd6hnirrrrw7ksk-b.drv' is not valid
+> let d = name: derivation { inherit name; system = "s"; builder = "b"; }; in builtins.getAttr "${d "a"} ${builtins.toFile "x" ""}" { }
+… while evaluating the first argument passed to builtins.getAttr
+! the string '/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a /nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x' is not allowed to refer to a store path (such as '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x')
+> let d = name: derivation { inherit name; system = "s"; builder = "b"; }; in builtins.getAttr "${d "a"} ${(d "b").drvPath}" { }
+… while evaluating the first argument passed to builtins.getAttr
+! the string '/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a /nix/store/43l5jp3jv2clivff5nd6hnirrrrw7ksk-b.drv' is not allowed to refer to a store path (such as '/nix/store/43l5jp3jv2clivff5nd6hnirrrrw7ksk-b.drv (deep)')
+> let d = name: derivation { inherit name; system = "s"; builder = "b"; }; in builtins.toFile "x" "${d "a"} ${(d "b").drvPath}"
+! files created by builtins.toFile may not reference derivations, but x references =43l5jp3jv2clivff5nd6hnirrrrw7ksk-b.drv
+> builtins.readFile "${derivation { name = "a"; system = "s"; builder = "b"; }} ${builtins.toFile "x" ""}"
+… while realising the context of path '/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a /nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x'
+! path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x' is not valid
+> builtins.readFile /proc/1/environ
+! opening '/proc/1/environ': Permission denied
+> builtins.readDir /proc/1/fd
+! opening directory '/proc/1/fd': Permission denied
+> builtins.readFile (builtins.toFile "x" "")
+… while realising the context of path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x'
+! path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x' is not valid
+> builtins.pathExists (builtins.toFile "x" "")
+… while realising the context of path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x'
+! path '/nix/store/gakslir528a29f7ppaf28ip8rdwqcnss-x' is not valid
+> builtins.readFile (builtins.unsafeDiscardStringContext (builtins.toFile "x" "an unusual text"))
+! path '/nix/store/jzmmyvg4arsn8cj67d1jwpn2k6i2akjw-x' does not exist
+> builtins.pathExists (builtins.unsafeDiscardStringContext (builtins.toFile "x" "an unusual text"))
+= false
+> import (derivation { name = "a"; system = "s"; builder = "b"; })
+… while realising the context of path '/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a'
+! path '/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv' is not valid
+> derivation { name = "a"; system = "s"; builder = "b"; __structuredAttrs = true; a = builtins.substring 0 1 "é"; z = 1; }
+! [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+> derivation { name = "a"; system = "s"; builder = "b"; __structuredAttrs = true; a = builtins.substring 0 1 "é"; z = throw "z"; }
+… while selecting an attribute /          at «nix-internal»/derivation-internal.nix:49:17:
+… while evaluating derivation 'a'
+… while evaluating attribute 'z' of derivation 'a'
+! z
+> builtins.trace [ ''a''$b'' ''a'' ''a$b'' ''a''\nb'' ''a'''b'' ] 1
+= 1
+~ trace: [ «thunk» "a" "a$b" «thunk» «thunk» ]
+> builtins.trace { a = ''''' ''; b = "x"; c = '' ''; } 1
+= 1
+~ trace: { a = «thunk»; b = "x"; c = ""; }
+> let a = ''a''$b''; in builtins.trace [ a ] (builtins.seq a (builtins.trace [ a ] 1))
+= 1
+~ trace: [ «thunk» ]
+~ trace: [ "a$b" ]

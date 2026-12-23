@@ -1,6 +1,6 @@
 # Its own workspace: rustc builds the sources that tools/build.sh gives to rattle.
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "tests/fuzz"]
 resolver = "3"
 
 [workspace.package]

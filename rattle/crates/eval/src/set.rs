@@ -66,7 +66,7 @@ impl Vm {
     #[inline(always)]
     pub fn is_set(&self, w: Word) -> bool {
         const SETS: u32 = 1 << Kind::Set as u32 | 1 << Kind::Mapped as u32 | 1 << Kind::Overlay as u32;
-        if is_obj(w) { SETS >> unsafe { kind_at(self.heap.object(w)) } & 1 != 0 } else { w == EMPTY_SET }
+        if is_obj(w) { SETS.wrapping_shr(unsafe { kind_at(self.heap.object(w)) }) & 1 != 0 } else { w == EMPTY_SET }
     }
 
     pub fn origin_of(&self, s: Word) -> OriginId {

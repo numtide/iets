@@ -676,7 +676,7 @@ impl Heap {
     pub fn keeps_cell(&self, w: Word) -> bool {
         if is_obj(w) {
             const PLAIN: u32 = 1 << Kind::Str as u32 | 1 << Kind::Path as u32 | 1 << Kind::Big as u32;
-            return PLAIN >> unsafe { kind_at(self.object(w)) } & 1 == 0;
+            return PLAIN.wrapping_shr(unsafe { kind_at(self.object(w)) }) & 1 == 0;
         }
         is_builtin(w)
     }

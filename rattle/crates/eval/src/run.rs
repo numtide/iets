@@ -134,7 +134,7 @@ impl Vm {
     /// Argument `i` of a builtin.
     #[inline(always)]
     pub fn arg(&self, a: Args, i: u32) -> Word {
-        let place = at(0).wrapping_add((a.0 + i) as usize);
+        let place = at(0).wrapping_add(a.0.wrapping_add(i) as usize);
         debug_assert!(place < self.machine.sp);
         unsafe { *place }
     }
@@ -157,7 +157,7 @@ impl Vm {
 
     #[inline(always)]
     fn leave(&mut self, result: Word, sp: *mut u32, cs: *mut Record) -> Word {
-        self.machine.native_depth -= 1;
+        self.machine.native_depth = self.machine.native_depth.wrapping_sub(1);
         self.machine.sp = sp;
         self.machine.cs = cs;
         result
@@ -194,7 +194,7 @@ impl Vm {
         if in_heap {
             return (self.heap.alloc(words), sp);
         }
-        let frame = sp.map_addr(|address| (address + 7) & !7);
+        let frame = sp.map_addr(|address| address.wrapping_add(7) & !7);
         (frame, unsafe { frame.add(words) })
     }
 
@@ -386,7 +386,12 @@ impl Vm {
                             acc = self.heap.partial(function, std::slice::from_raw_parts(args, count as usize));
                         } else {
                             if count > arity {
-                                push_record!(record::MORE | (count - arity) << 8, 0, 0, args.add(arity as usize));
+                                push_record!(
+                                    record::MORE | count.wrapping_sub(arity) << 8,
+                                    0,
+                                    0,
+                                    args.add(arity as usize)
+                                );
                             }
                             if body.form != NONE {
                                 acc = *args;
@@ -907,7 +912,7 @@ impl Vm {
                                     let (new, new_sp) = self.new_frame(body.header, body.in_heap != 0, sp);
                                     let mut i = 0;
                                     loop {
-                                        *new.add(SLOTS + i) = build!(*descs.add(i));
+                                        *new.add(SLOTS).add(i) = build!(*descs.add(i));
                                         i += 1;
                                         if i == a as usize {
                                             break;
@@ -945,7 +950,7 @@ impl Vm {
                             let builtin = BUILTINS.get_unchecked(number as usize);
                             if builtin.arity as u32 == a && matches!(builtin.last, Last::Cell | Last::Value) {
                                 let args = sp;
-                                let last = a as usize - 1;
+                                let last = (a as usize).wrapping_sub(1);
                                 for i in 0..last {
                                     *args.add(i) = build!(*descs.add(i));
                                 }
@@ -1068,7 +1073,7 @@ pub(crate) enum Found {
 
 #[inline(always)]
 pub(crate) fn args_at(sp: *mut u32) -> Args {
-    Args(((sp.addr() - BASE) / 4) as u32)
+    Args((sp.addr().wrapping_sub(BASE) / 4) as u32)
 }
 
 #[inline(always)]

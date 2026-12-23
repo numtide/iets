@@ -92,3 +92,15 @@ $ . $files/store.sh; stored good; nix --eval -E 'import (/. + (toString ./s) + "
 !              |     ^
 !             6|   ];
 = 1
+$ . $files/store.sh; stored good; p=$PWD/s/00000000000000000000000000000000-x; for f in builtins.readFile import builtins.pathExists builtins.hashFile\ \"md5\" builtins.readFileType; do nix --eval -E "$f (builtins.appendContext \"$p/a.nix\" { \"$p\".path = true; })" 2>/dev/null || echo no value; done
+> no value
+> no value
+> no value
+> no value
+> no value
+= 0
+$ . $files/store.sh; stored good; p=$PWD/s/00000000000000000000000000000000-x; nix --eval -E "builtins.storePath $p"; nix --eval -E "import $p/a.nix" -A a; nix --eval -E "builtins.readDir $p"
+> "/pwd/s/00000000000000000000000000000000-x"
+> 1
+> { "a.nix" = "regular"; }
+= 0

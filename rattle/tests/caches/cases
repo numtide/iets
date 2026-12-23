@@ -18,3 +18,6 @@
 # The cache of checks. A file of a store can have other bytes later, with the same path, size and time.
 . $files/store.sh; stored good; nix --eval -A a s/00000000000000000000000000000000-x/a.nix; stored wrong; nix --eval -A a s/00000000000000000000000000000000-x/a.nix
 . $files/store.sh; stored good; nix --eval -E 'import (/. + (toString ./s) + "/00000000000000000000000000000000-x/a.nix")' -A a; stored wrong; nix --eval -E 'import (/. + (toString ./s) + "/00000000000000000000000000000000-x/a.nix")' -A a
+# A path in the store that no object has registered: a builder can write to it at this moment.
+. $files/store.sh; stored good; p=$PWD/s/00000000000000000000000000000000-x; for f in builtins.readFile import builtins.pathExists builtins.hashFile\ \"md5\" builtins.readFileType; do nix --eval -E "$f (builtins.appendContext \"$p/a.nix\" { \"$p\".path = true; })" 2>/dev/null || echo no value; done
+. $files/store.sh; stored good; p=$PWD/s/00000000000000000000000000000000-x; nix --eval -E "builtins.storePath $p"; nix --eval -E "import $p/a.nix" -A a; nix --eval -E "builtins.readDir $p"

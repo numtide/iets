@@ -58,6 +58,8 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
 - **Read a word that another thread can write one time**, with `par::read` or `par::read_both`, into a local. Such words are
   the state of a thunk and its second word, a slot of a mapped set, the second and third word of an overlay, a cache in the
   code, and the address of late code. The compiler may repeat a plain load, and the second value can be another one.
+- Change a shared table only with its lock. A debug build tests this at each write (`DerefMut` of `par::Shared`). A caller of
+  `with_gen` needs two locks, so it takes `lock_compiler`.
 - Write such a word with `par::publish`, after all that a reader finds through it. Two threads can compute the same slot, so
   use `par::fill` or `par::replace`, and go on with the word that these return.
 - Read a thunk with `heap.done(cell)`. Do not ask for its state and then for its value.
@@ -86,6 +88,7 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
 - A builtin that is about to force many cells calls `vm.offer_items(list, How::Value)` or `vm.offer_slots(set, how)` first. One
   that calls a function for each item uses `vm.calls(f, list)` and `vm.do_call(&calls, i)`. Offer only what Nix surely forces
   if nothing fails.
+- A helper that goes into a value asks `is_new_walk` first. A value can contain itself, as each derivation does.
 - A helper makes no list with more than 4 million items from a number (`vm.may_make_items`). If a helper finds no room at all,
   it sleeps until the end, and the main thread takes the thunks that it needs.
 
@@ -95,6 +98,12 @@ The first pass ends with an error, but not surely with the error of Nix, and wit
 helpers, gives the thunks that failed their recipes back, and the caller evaluates the same cells again with one thread. All
 other values stay. So a text about a cell without a value can be wrong in the second pass: `vm.is_early(cell)` finds that, and
 `vm.note_order()` asks for a new start.
+
+Only the second pass makes traces (`needs_details`). Two things need care there:
+
+- Code that Nix runs only for a trace can print. It runs in `vm.with_new_texts`, and a text there needs a new start.
+- A `tryEval` can have caught the error of the same thunk in the first pass, and Nix shows the traces of both times. So each
+  thread calls `note_caught` for such a thunk.
 
 ### Interfaces that stay
 

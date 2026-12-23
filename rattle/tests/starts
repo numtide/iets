@@ -11,6 +11,10 @@ builtins/sets.txt
 builtins/state.txt
 builtins/toml_order.txt
 caches/. $files/store.sh; stored good; p=$PWD/s/00000000000000000000000000000000-x; nix --eval -E "builtins.storePath $p"; nix --eval -E "import $p/a.nix" -A a; nix --eval -E "builtins.readDir $p"
+cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '[ 1 (let f = x: 1 + f x; in f 1) 3 ]'
+cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = [ x ]; y = y; in [ 1 2 y ]'
+cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b = builtins.trace "b" 2; c = [ 1 { d = throw "x"; } ]; e = builtins.trace "e" 3; }'
+cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b.outPath = "x"; c.__toString = s: "y"; d = 1.5; e = x: x; }'
 cli/NIX_CONFIG=$'system = z\nextra-experimental-features = flakes' nix --eval -E '[ builtins.currentSystem (builtins ? getFlake) ]'
 cli/echo '[ 1 ./x ]' | nix --eval -
 cli/nix --eval --arg x 2

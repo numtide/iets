@@ -9,8 +9,8 @@ use crate::error::{Class, Failed, Msg, Place};
 use crate::ops::Coerce;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
-use crate::sym;
 use crate::spath::Method;
+use crate::sym;
 use crate::sys::{FileKind, Texts};
 use crate::vm::Vm;
 use crate::word::*;
@@ -26,6 +26,7 @@ pub struct File {
 /// `<nix/…>` leads to files in the program.
 const INTERNAL_DIR: &[u8] = b"/__corepkgs__/";
 const INTERNAL_FILES: &[(&[u8], &str)] = &[
+    (b"call-flake.nix", include_str!("nix/call-flake.nix")),
     (b"fetchurl.nix", include_str!("nix/fetchurl.nix")),
     (b"imported-drv-to-derivation.nix", include_str!("nix/imported-drv-to-derivation.nix")),
 ];
@@ -174,11 +175,8 @@ impl Vm {
             match self.file_kind(&path, false)? {
                 Some(FileKind::Link) => {
                     let target = self.read_link(&path)?;
-                    path = if target.starts_with(b"/") {
-                        canonical_path(&target)
-                    } else {
-                        joined(parent(&path), &target)
-                    };
+                    path =
+                        if target.starts_with(b"/") { canonical_path(&target) } else { joined(parent(&path), &target) };
                 }
                 Some(FileKind::Dir) => return Ok(joined(&path, b"default.nix")),
                 Some(_) => return Ok(path),

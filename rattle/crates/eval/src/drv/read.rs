@@ -137,9 +137,7 @@ impl Vm {
         let path = self.syms.text(drv).to_vec();
         match crate::sys::read_file(&path) {
             Ok(text) => Ok(text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(self.fail_not_valid(&path))
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(self.fail_not_valid(&path)),
             Err(error) => Err(self.fail_io("reading file", &path, error)),
         }
     }
@@ -162,7 +160,9 @@ mod tests {
         assert_eq!(read.outputs[1].algo, b"r:sha256");
         assert_eq!(read.drvs, [(&b"/a.drv"[..], vec![&b"dev"[..], b"out"]), (b"/b.drv", vec![b"out"])]);
         assert_eq!((&read.sources[..], &read.name[..]), (&[&b"/s"[..]][..], &b"n\n"[..]));
-        assert!(text[read.inputs.clone()].starts_with(b"(\"/a.drv\"") && text[read.inputs.end..].starts_with(b"],[\"/s"));
+        assert!(
+            text[read.inputs.clone()].starts_with(b"(\"/a.drv\"") && text[read.inputs.end..].starts_with(b"],[\"/s")
+        );
         assert!(Read::new(b"Derive([").is_none());
         assert!(Read::new(b"DrvWithVersion(\"xp-dyn-drv\",[])").is_none());
     }

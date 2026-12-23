@@ -91,16 +91,25 @@ pub struct BuiltinState {}
 const EXPERIMENTAL: [(&str, &str); 3] =
     [("fetchTree", "fetch-tree"), ("__fetchClosure", "fetch-closure"), ("__outputOf", "dynamic-derivations")];
 
+/// Functions that the evaluator gives to its own texts.
+const INTERNAL: [&str; 2] = ["fetchFinalTree", "unknownTreeAttribute"];
+
 impl Vm {
     fn is_enabled(&self, builtin: &str) -> bool {
         let needed = EXPERIMENTAL.iter().find(|entry| entry.0 == builtin);
-        needed.is_none_or(|entry| self.options.features.iter().any(|feature| feature == entry.1))
+        !INTERNAL.contains(&builtin) && needed.is_none_or(|entry| self.has_feature(entry.1))
     }
 
     /// The name without `__`.
     pub fn builtin_name(&self, f: Word) -> &'static str {
         let name = BUILTINS[(f - FIRST_BUILTIN) as usize].name;
         name.strip_prefix("__").unwrap_or(name)
+    }
+
+    /// A builtin that the language does not have.
+    pub(crate) fn internal_builtin(&self, name: &str) -> Word {
+        let index = BUILTINS.iter().position(|builtin| builtin.name == name);
+        FIRST_BUILTIN + index.expect("a builtin") as u32
     }
 
     pub(crate) fn define_builtins(&mut self) {

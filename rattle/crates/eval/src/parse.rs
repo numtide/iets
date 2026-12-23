@@ -930,7 +930,7 @@ impl Parser<'_> {
             return Ok(());
         }
         let saved = (self.lexer, self.token);
-        self.lexer.next = node.a as usize;
+        self.lexer = Lexer::new(self.lexer.text, node.a as usize);
         self.advance();
         let value = self.expr()?;
         if self.token.at != node.b {

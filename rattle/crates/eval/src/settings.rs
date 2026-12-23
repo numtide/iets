@@ -5,7 +5,8 @@ use crate::vm::Vm;
 
 impl Vm {
     pub fn has_feature(&self, name: &str) -> bool {
-        self.options.features.iter().any(|feature| feature == name)
+        let is_on = |name: &str| self.options.features.iter().any(|feature| feature == name);
+        is_on(name) || name == "fetch-tree" && is_on("flakes")
     }
 
     /// Fails if an experimental feature is off. `reason` can be empty.

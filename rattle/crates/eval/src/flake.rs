@@ -1,17 +1,483 @@
-//! Flakes with a lock file, without the network.
+//! Flakes with a lock file, without the network. The source in Nix is flake.cc.
 //!
-//! NOT DONE (team F).
+//! The root is a folder on the disk. An input is a store object that must be there already.
 
+mod lock;
+mod reference;
+mod trees;
+
+use reference::{Attr, Attrs, Reference, parse, parse_absolute, text_attr, to_text};
+
+use trees::is_locked;
+
+use crate::error::{Class, Failed, Msg};
+use crate::files::{joined, parent};
+use crate::parse::canonical_path;
+use crate::spath;
+use crate::sym;
+use crate::sys::{self, FileKind};
 use crate::vm::Vm;
-use crate::word::{ERR, Word};
+use crate::word::*;
 
 /// The fields of `Vm` for this module.
 #[derive(Default)]
 pub struct Flakes {}
 
+type Answer = Result<Word, Failed>;
+
+/// The source tree of a flake.
+struct Root {
+    /// Its store path, or the folder of a flake in an object that is mounted already.
+    store_path: Vec<u8>,
+    /// What Nix calls the locked input.
+    input: Attrs,
+    /// The folder of the flake in the tree, or an empty text.
+    dir: Vec<u8>,
+}
+
+/// `parseAttrPath`: a dot separates, and quotes can hold one.
+fn attribute_path(text: &str) -> Option<Vec<String>> {
+    let (mut parts, mut part, mut is_quoted) = (Vec::new(), String::new(), false);
+    for c in text.chars() {
+        match c {
+            '"' => is_quoted = !is_quoted,
+            '.' if !is_quoted => parts.push(std::mem::take(&mut part)),
+            _ => part.push(c),
+        }
+    }
+    if !part.is_empty() {
+        parts.push(part);
+    }
+    (!is_quoted).then_some(parts)
+}
+
+/// `getActualAttrPaths` of an installable: the paths to try, in this order.
+fn output_paths(fragment: &str, system: &str) -> Vec<String> {
+    if let Some(full) = fragment.strip_prefix('.') {
+        return vec![full.to_string()];
+    }
+    let sets = if fragment.is_empty() { ["packages", "defaultPackage"] } else { ["packages", "legacyPackages"] };
+    let mut paths = sets.map(|set| format!("{set}.{system}")).to_vec();
+    if fragment.is_empty() {
+        paths[0].push_str(".default");
+    } else {
+        paths.iter_mut().for_each(|path| *path = format!("{path}.{fragment}"));
+        paths.push(fragment.to_string());
+    }
+    paths
+}
+
+/// `'a', 'b' or 'c'`
+fn choices(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
 impl Vm {
-    pub fn get_flake(&mut self, _dir: &[u8]) -> Word {
-        self.unsupported("flakes");
-        ERR
+    /// The value of `FLAKE#ATTRIBUTE` on the command line of `nix eval`.
+    pub fn eval_installable(&mut self, installable: &str) -> Answer {
+        let mut reference = parse(installable, true).map_err(|why| self.fail_reference(why))?;
+        self.set_local_folder(&mut reference)?;
+        let flake = self.flake_of(&reference)?;
+        let outputs = self.need_attr(flake, sym::OUTPUTS)?;
+        let system = String::from_utf8_lossy(&self.options.system).into_owned();
+        let paths = output_paths(&reference.fragment, &system);
+        for path in &paths {
+            let Some(names) = attribute_path(path) else {
+                let msg = format!("missing closing quote in selection path '{path}'");
+                return Err(self.failed(Class::Syntax, msg));
+            };
+            if let Some(cell) = self.find_along(outputs, &names)? {
+                return self.forced(cell);
+            }
+        }
+        let place = text_attr(&reference.input, "path").unwrap_or("");
+        let msg = format!("flake 'path:{place}' does not provide attribute {}", choices(&paths));
+        Err(self.failed(Class::Eval, msg))
+    }
+
+    /// Makes a path on the command line absolute. One without a scheme can also be a folder in a flake.
+    fn set_local_folder(&mut self, reference: &mut Reference) -> Result<(), Failed> {
+        let Some(path) = text_attr(&reference.input, "path") else { return Ok(()) };
+        let here = sys::current_dir().unwrap_or_else(|_| b"/".to_vec());
+        let mut path =
+            if path.starts_with('/') { canonical_path(path.as_bytes()) } else { joined(&here, path.as_bytes()) };
+        if reference.bare {
+            let exists = |folder: &[u8], name: &[u8]| sys::stat(&joined(folder, name)).is_ok();
+            while !exists(&path, b"flake.nix") {
+                if path == b"/" {
+                    return Err(self.failed(Class::Eval, "could not find a flake.nix file"));
+                }
+                path = parent(&path).to_vec();
+            }
+            let mut folder = &path[..];
+            while folder != b"/" {
+                if exists(folder, b".git") {
+                    return Err(self.unsupported("a flake in a Git repository; use 'path:FOLDER'"));
+                }
+                folder = parent(folder);
+            }
+        }
+        let path = String::from_utf8_lossy(&path).into_owned();
+        reference.input.insert("path".into(), Attr::Text(path));
+        Ok(())
+    }
+
+    /// The cell at the end of a path of attributes, or `None` if a step does not exist.
+    fn find_along(&mut self, set: Word, names: &[String]) -> Result<Option<Word>, Failed> {
+        let mut cell = set;
+        for name in names {
+            let value = self.forced(cell)?;
+            if !self.is_set(value) {
+                return Ok(None);
+            }
+            let name = self.syms.intern(name.as_bytes());
+            let Some(next) = self.get(value, name) else { return Ok(None) };
+            cell = next;
+        }
+        Ok(Some(cell))
+    }
+
+    /// `builtins.getFlake`
+    pub(crate) fn get_flake(&mut self, cell: Word) -> Answer {
+        self.need_feature("flakes", "")?;
+        let value = self.forced(cell)?;
+        if let Some(path) = self.heap.as_path(value) {
+            let path = path.to_vec();
+            return self.flake_in_store(&path, b"");
+        }
+        let text = self.need_plain_text(value);
+        let text = self.explain(text, "while evaluating the argument passed to builtins.getFlake")?;
+        let text = String::from_utf8_lossy(&text).into_owned();
+        let reference = parse_absolute(&text).map_err(|why| self.fail_reference(why))?;
+        if self.options.pure && !is_locked(&reference.input) {
+            let msg = format!(
+                "cannot call 'getFlake' on unlocked flake reference '{text}', at «none»:0 (use --impure to override)"
+            );
+            return Err(self.failed(Class::Eval, msg));
+        }
+        if let Some(path) = text_attr(&reference.input, "path")
+            && self.is_mounted(path.as_bytes())
+        {
+            return self.flake_in_store(path.as_bytes(), reference.dir.as_bytes());
+        }
+        self.flake_of(&reference)
+    }
+
+    /// A flake in a store object. Nix knows nothing about its source tree.
+    fn flake_in_store(&mut self, path: &[u8], dir: &[u8]) -> Answer {
+        let path = joined(path, dir);
+        let Some((object, rest)) = spath::split(&self.options.store_dir, &path) else {
+            let msg = Msg::new("path '").bytes(&path).text("' is not in the Nix store");
+            return Err(self.failed(Class::Eval, msg));
+        };
+        let dir = rest.strip_prefix(b"/").unwrap_or(rest).to_vec();
+        self.call_flake(Root { store_path: object.to_vec(), input: Attrs::new(), dir })
+    }
+
+    fn flake_of(&mut self, reference: &Reference) -> Answer {
+        let shown = || to_text(reference.input.clone()).unwrap_or_default();
+        if text_attr(&reference.input, "type") != Some("path") {
+            return Err(self.unsupported(&format!("the flake '{}', because it is not a local folder", shown())));
+        }
+        let (store_path, input) = match self.local_tree(&reference.input) {
+            Ok(tree) => tree,
+            Err(Failed) => {
+                self.trace(format!("while fetching the input '{}'", shown()), None);
+                return Err(Failed);
+            }
+        };
+        let dir = canonical_path(format!("/{}", reference.dir).as_bytes())[1..].to_vec();
+        self.call_flake(Root { store_path, input, dir })
+    }
+
+    /// `callFlake`
+    fn call_flake(&mut self, root: Root) -> Answer {
+        let folder = joined(&root.store_path, &root.dir);
+        let cell = self.import(&joined(&folder, b"flake.nix"));
+        let flake = self.need_set(cell)?;
+        self.check_schema(flake)?;
+        let lock_file = joined(&folder, b"flake.lock");
+        let text = match self.file_kind(&lock_file, true)? {
+            Some(FileKind::Regular { .. }) => self.file_text(&lock_file)?,
+            _ => lock::EMPTY.into(),
+        };
+        let lock = self.read_lock(&text)?;
+        let inputs = self.syms.intern(b"inputs");
+        if let Some(inputs) = self.get(flake, inputs) {
+            let inputs = self.need_set(inputs)?;
+            self.check_inputs(&lock, inputs)?;
+        }
+        let outputs = self.need_attr(flake, sym::OUTPUTS)?;
+        let outputs = self.need_function(outputs)?;
+        self.check_arguments(&lock, outputs)?;
+
+        let store_path = self.syms.intern(&root.store_path);
+        let mut source_info = self.tree_entries(store_path, &root.input);
+        let source_info = self.set_of(&mut source_info, 0);
+        let [source_info_name, dir_name] = [&b"sourceInfo"[..], b"dir"].map(|name| self.syms.intern(name));
+        let dir = self.heap.string(&root.dir, 0);
+        let root_override = self.set_of(&mut [(source_info_name, source_info), (dir_name, dir)], 0);
+        let overrides = self.single(lock.root, root_override, 0);
+        let text = self.heap.string(&text, 0);
+        let function = self.import(b"/__corepkgs__/call-flake.nix");
+        let fetch = self.internal_builtin("fetchFinalTree");
+        self.called(function, &[text, overrides, fetch])
+    }
+
+    /// `readFlake`: the attributes that a flake can have.
+    fn check_schema(&mut self, flake: Word) -> Result<(), Failed> {
+        let known: [&[u8]; 4] = [b"description", b"inputs", b"outputs", b"nixConfig"];
+        let shape = self.shape_of(flake);
+        let unknown = self.shapes.names(shape).iter().copied().find(|&name| !known.contains(&self.syms.text(name)));
+        if let Some(name) = unknown {
+            let msg = Msg::new("the flake has an unsupported attribute '").bytes(self.syms.text(name)).text("'");
+            return Err(self.failed(Class::Eval, msg));
+        }
+        if let Some(description) = self.get(flake, sym::DESCRIPTION) {
+            self.need_string(description)?;
+        }
+        if self.get(flake, sym::OUTPUTS).is_none() {
+            return Err(self.failed(Class::Eval, "the flake lacks attribute 'outputs'"));
+        }
+        Ok(())
+    }
+
+    /// `builtins.parseFlakeRef`
+    pub(crate) fn parse_flake_ref(&mut self, cell: Word) -> Answer {
+        self.need_feature("flakes", "")?;
+        let text = self.need_plain_text(cell);
+        let text = self.explain(text, "while evaluating the argument passed to builtins.parseFlakeRef")?;
+        let reference = parse_absolute(&String::from_utf8_lossy(&text)).map_err(|why| self.fail_reference(why))?;
+        let mut attrs = reference.input;
+        if !reference.dir.is_empty() {
+            attrs.insert("dir".into(), Attr::Text(reference.dir));
+        }
+        let mut entries = Vec::new();
+        for (name, value) in attrs {
+            let value = match value {
+                Attr::Text(text) => self.heap.string(text.as_bytes(), 0),
+                Attr::Int(number) => self.heap.int(number as i64),
+                Attr::Flag(flag) => bool_word(flag),
+            };
+            entries.push((self.syms.intern(name.as_bytes()), value));
+        }
+        Ok(self.set_of(&mut entries, 0))
+    }
+
+    /// `builtins.flakeRefToString`
+    pub(crate) fn flake_ref_to_string(&mut self, cell: Word) -> Answer {
+        self.need_feature("flakes", "")?;
+        let set = self.need_set(cell);
+        let set = self.explain(set, "while evaluating the argument passed to builtins.flakeRefToString")?;
+        let attrs = match self.attrs_of(set)? {
+            Ok(attrs) => attrs,
+            Err(name) => return Err(self.bad_flake_ref_attribute(set, &name)),
+        };
+        let text = to_text(attrs).map_err(|why| self.fail_reference(why))?;
+        Ok(self.heap.string(text.as_bytes(), 0))
+    }
+
+    #[cold]
+    fn bad_flake_ref_attribute(&mut self, set: Word, name: &str) -> Failed {
+        let name_sym = self.syms.intern(name.as_bytes());
+        let value = self.get(set, name_sym).unwrap_or(NULL);
+        let value = self.force(value);
+        if let Some(number) = self.heap.as_int(value) {
+            let msg = format!("negative value given for flake ref attr {name}: {number}");
+            return self.failed(Class::Eval, msg);
+        }
+        let msg =
+            Msg::new("flake reference attribute sets may only contain integers, Booleans, and strings, but attribute ");
+        let msg = msg.text(name).text(" is ").bytes(&self.type_text(value));
+        self.failed(Class::Eval, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::testing::vm_with;
+    use crate::vm::Options;
+
+    const FLAKE: &str = r#"{
+      inputs.a.url = "path:./a";
+      inputs.a.inputs.b.follows = "b";
+      inputs.b.url = "path:./b?dir=inner";
+      inputs.data = { url = "path:./data"; flake = false; };
+      inputs.again.follows = "a/b";
+      outputs = { self, a, b, data, again }: {
+        value = [ a.value again.value (builtins.readFile "${data}/text") ];
+        names = builtins.attrNames self;
+        folder = self.sourceInfo.outPath == self.outPath && again == b;
+        packages.x86_64-linux = { "with.dot" = 7; default = 9; };
+        legacyPackages.x86_64-linux.old = 8;
+      };
+    }"#;
+
+    /// As `nix flake lock` writes it.
+    const LOCK: &str = r#"{
+  "nodes": {
+    "a": {
+      "inputs": {
+        "b": [
+          "b"
+        ]
+      },
+      "locked": {
+        "path": "./a",
+        "type": "path"
+      },
+      "original": {
+        "path": "./a",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "b": {
+      "locked": {
+        "dir": "inner",
+        "path": "./b",
+        "type": "path"
+      },
+      "original": {
+        "dir": "inner",
+        "path": "./b",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "data": {
+      "flake": false,
+      "locked": {
+        "path": "./data",
+        "type": "path"
+      },
+      "original": {
+        "path": "./data",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "root": {
+      "inputs": {
+        "a": "a",
+        "again": [
+          "a",
+          "b"
+        ],
+        "b": "b",
+        "data": "data"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}"#;
+
+    /// A new folder that goes away with its value.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str, flake: &str, lock: &str) -> Folder {
+            let folder = Folder(std::env::temp_dir().join(format!("nixeval-{name}-{}", std::process::id())));
+            let files = [
+                ("flake.nix", flake),
+                ("flake.lock", lock),
+                (
+                    "a/flake.nix",
+                    r#"{ inputs.b.url = "path:../b"; outputs = { self, b }: { value = "a with ${b.value}"; }; }"#,
+                ),
+                ("b/inner/flake.nix", "{ outputs = _: { value = import ../text.nix; }; }"),
+                ("b/text.nix", "\"b\""),
+                ("data/text", "data"),
+            ];
+            for (file, text) in files {
+                let path = folder.0.join(file);
+                fs::create_dir_all(path.parent().unwrap_or(Path::new("/"))).expect("a folder");
+                fs::write(path, text).expect("a file");
+            }
+            folder
+        }
+
+        fn eval(&self, attribute: &str) -> String {
+            let features = vec!["flakes".to_string()];
+            let (_lock, mut vm) = vm_with(Options { pure: true, features, ..Options::default() });
+            let mut out = Vec::new();
+            let value = vm.eval_installable(&format!("path:{}#{attribute}", self.0.display()));
+            let printed = value.and_then(|value| vm.deep(value).and_then(|()| vm.print(value, &mut out)));
+            if printed.is_err() {
+                out.clear();
+                vm.report(&mut out, false);
+            }
+            String::from_utf8_lossy(&out).trim_end().to_string()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn inputs_and_outputs() {
+        let folder = Folder::new("flake", FLAKE, LOCK);
+        for (attribute, expected) in [
+            ("value", r#"[ "a with b" "b" "data" ]"#),
+            ("folder", "true"),
+            (
+                "names",
+                r#"[ "_type" "folder" "inputs" "lastModified" "lastModifiedDate" "legacyPackages" "names" "narHash" "outPath" "outputs" "packages" "sourceInfo" "value" ]"#,
+            ),
+            (r#""with.dot""#, "7"),
+            ("old", "8"),
+            (".legacyPackages.x86_64-linux.old", "8"),
+            ("", "9"),
+        ] {
+            assert_eq!(folder.eval(attribute), expected, "{attribute}");
+        }
+        let error = folder.eval("nope");
+        let expected =
+            "does not provide attribute 'packages.x86_64-linux.nope', 'legacyPackages.x86_64-linux.nope' or 'nope'";
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn incomplete_lock_files() {
+        let changed = [
+            (
+                FLAKE.replace("path:./b?", "path:./c?"),
+                LOCK.to_string(),
+                "input 'b' is 'path:./c?dir=inner' in flake.nix",
+            ),
+            (FLAKE.replace("\"a/b\"", "\"b\""), LOCK.to_string(), "input 'again' follows 'b' in flake.nix"),
+            (
+                FLAKE.replace("data, again", "data, again, more"),
+                LOCK.to_string(),
+                "the argument 'more' of 'outputs' is not in it",
+            ),
+            (FLAKE.to_string(), LOCK.replace("\"a\": \"a\",", ""), "it has no input 'a' for a 'follows'"),
+            (FLAKE.to_string(), LOCK.replace("\"path\": \"./b\"", "\"path\": \"/b\""), "node 'b' has no 'narHash'"),
+        ];
+        for (flake, lock, expected) in changed {
+            let error = Folder::new("lock", &flake, &lock).eval("value");
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
+    #[test]
+    fn dates() {
+        for (seconds, expected) in
+            [(0, "19700101000000"), (951_782_400, "20000229000000"), (1_797_996_209, "20261223032329")]
+        {
+            assert_eq!(trees::date_text(seconds), expected);
+        }
     }
 }

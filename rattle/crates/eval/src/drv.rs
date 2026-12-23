@@ -538,7 +538,8 @@ mod tests {
 
     #[test]
     fn equal_drafts_have_one_result() {
-        let make = "let make = args: derivationStrict { name = \"a\"; builder = \"b\"; system = \"s\"; inherit args; }; in ";
+        let make =
+            "let make = args: derivationStrict { name = \"a\"; builder = \"b\"; system = \"s\"; inherit args; }; in ";
         assert_eq!(eval(&format!("{make} make [ \"a b\" ] == make [ \"a b\" ]")), "true");
         assert_eq!(eval(&format!("{make} make [ \"a b\" ] == make [ \"a\" \"b\" ]")), "false");
     }

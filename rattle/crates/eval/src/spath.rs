@@ -104,9 +104,7 @@ pub fn fixed_path(
     let shown = String::from_utf8_lossy(name);
     if method == Method::Git && !matches!(digest.algo, Algo::Sha1 | Algo::Sha256) {
         let algo = digest.algo.name();
-        return Err(NameError(format!(
-            "Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: {algo}"
-        )));
+        return Err(NameError(format!("Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: {algo}")));
     }
     if !references.is_empty() {
         return Err(NameError(format!(
@@ -221,10 +219,17 @@ mod tests {
     fn paths_of_nix() {
         let text = |path: Result<Vec<u8>, NameError>| String::from_utf8(path.unwrap()).unwrap();
         let hello = hash(Algo::Sha256, b"hello");
-        assert_eq!(text(fixed_path(DIR, Method::Text, &hello, b"t", &[])), "/nix/store/vqpn17r03lqabwk0wksgpbgy620zwfd4-t");
-        let referring = fixed_path(DIR, Method::Text, &hello, b"t", &[b"/nix/store/00000000000000000000000000000000-a"]);
+        assert_eq!(
+            text(fixed_path(DIR, Method::Text, &hello, b"t", &[])),
+            "/nix/store/vqpn17r03lqabwk0wksgpbgy620zwfd4-t"
+        );
+        let referring =
+            fixed_path(DIR, Method::Text, &hello, b"t", &[b"/nix/store/00000000000000000000000000000000-a"]);
         assert_eq!(text(referring), "/nix/store/jj8cr6fj5hl1bysigmllvsn44lxkcqi2-t");
-        assert_eq!(text(fixed_path(DIR, Method::Flat, &hello, b"t", &[])), "/nix/store/wqvj4d4j05sccqmj253vhca384czn7bk-t");
+        assert_eq!(
+            text(fixed_path(DIR, Method::Flat, &hello, b"t", &[])),
+            "/nix/store/wqvj4d4j05sccqmj253vhca384czn7bk-t"
+        );
         assert_eq!(text(Ok(placeholder(b"out"))), "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9");
     }
 

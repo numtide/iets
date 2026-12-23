@@ -316,7 +316,9 @@ impl Vm {
         };
         let quoted = || Msg::new("hash '").bytes(text);
         let algo = match (prefix, algo) {
-            (None, None) => Err(quoted().text("' does not include a type, nor is the type otherwise known from context")),
+            (None, None) => {
+                Err(quoted().text("' does not include a type, nor is the type otherwise known from context"))
+            }
             (Some(said), Some(known)) if said != known => {
                 Err(quoted().text("' should have type '").text(known.name()).text("'"))
             }

@@ -5,7 +5,7 @@ use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::hash;
 use crate::ops::Coerce;
-use crate::spath;
+use crate::spath::{self, Method};
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -23,15 +23,17 @@ builtins! {
     "__appendContext" 2 Cell append_context;
     "__unsafeDiscardOutputDependency" 1 Value discard_output_dependency;
     "__addDrvOutputDependencies" 1 Value add_output_dependencies;
-    "__fetchurl" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("builtins.fetchurl"));
-    "fetchTarball" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("fetchTarball"));
+    "__fetchurl" 1 Value |vm: &mut Vm, a| vm.fetch_file(vm.arg(a, 0), Method::Flat);
+    "fetchTarball" 1 Value |vm: &mut Vm, a| vm.fetch_file(vm.arg(a, 0), Method::Nar);
     "fetchGit" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("fetchGit"));
-    "fetchTree" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("fetchTree"));
+    "fetchTree" 1 Value |vm: &mut Vm, a| vm.fetch_tree(vm.arg(a, 0));
+    "unknownTreeAttribute" 1 Value |vm: &mut Vm, a| vm.unknown_tree_attribute(vm.arg(a, 0));
+    "fetchFinalTree" 1 Value |vm: &mut Vm, a| vm.fetch_final_tree(vm.arg(a, 0));
     "fetchMercurial" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("fetchMercurial"));
     "__fetchClosure" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("builtins.fetchClosure"));
-    "__getFlake" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("builtins.getFlake"));
-    "__parseFlakeRef" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("builtins.parseFlakeRef"));
-    "__flakeRefToString" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("builtins.flakeRefToString"));
+    "__getFlake" 1 Cell |vm: &mut Vm, a| vm.get_flake(vm.arg(a, 0));
+    "__parseFlakeRef" 1 Cell |vm: &mut Vm, a| vm.parse_flake_ref(vm.arg(a, 0));
+    "__flakeRefToString" 1 Cell |vm: &mut Vm, a| vm.flake_ref_to_string(vm.arg(a, 0));
 }
 
 fn derivation_strict(vm: &mut Vm, a: Args) -> Answer {
@@ -229,7 +231,8 @@ mod tests {
 
     #[test]
     fn contexts() {
-        let context = "{ \"/nix/store/00000000000000000000000000000000-a.drv\" = { outputs = [ \"b\" \"a\" ]; path = true; }; }";
+        let context =
+            "{ \"/nix/store/00000000000000000000000000000000-a.drv\" = { outputs = [ \"b\" \"a\" ]; path = true; }; }";
         let text = format!("(builtins.appendContext \"x\" {context})");
         for (expression, expected) in [
             (

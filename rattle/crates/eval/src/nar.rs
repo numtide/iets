@@ -276,6 +276,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(seen, ["/empty", "/link", "/run", "/sub", "/sub.d"]);
         assert_eq!(of_file, nar_hash_of_text(Algo::Sha256, b"x"));
-        assert_eq!([all, some, of_file.base16()], ["750b08a6e3f7afb2b635175612b1305fc077b6afc013ab6bb91686bfe09ee696", "8727e09e3416c87451ab10a0097f98b9824f97524e67f68ccadfdf010ee898dd", "2ca0b8ce996f865db37619bfe91023559305aad8158042fc6ddb0ef1d43c5b67"]);
+        assert_eq!(
+            [all, some, of_file.base16()],
+            [
+                "750b08a6e3f7afb2b635175612b1305fc077b6afc013ab6bb91686bfe09ee696",
+                "8727e09e3416c87451ab10a0097f98b9824f97524e67f68ccadfdf010ee898dd",
+                "2ca0b8ce996f865db37619bfe91023559305aad8158042fc6ddb0ef1d43c5b67"
+            ]
+        );
     }
 }

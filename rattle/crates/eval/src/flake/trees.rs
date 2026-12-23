@@ -1,0 +1,325 @@
+//! Source trees: those of flakes, and those of the functions that fetch. The sources in Nix are fetchTree.cc and path.cc.
+//!
+//! There is no network, so a tree that is not a local folder must be a store object already.
+
+use super::Answer;
+use super::reference::{Attr, Attrs, Refused, parse, text_attr, to_text};
+use crate::ctx::{Elem, tag};
+use crate::error::{Class, Failed, Msg};
+use crate::files::{base_name, joined};
+use crate::hash::{Algo, Digest, Format};
+use crate::nar::nar_hash;
+use crate::parse::canonical_path;
+use crate::spath::{self, Method};
+use crate::sym;
+use crate::sys;
+use crate::vm::Vm;
+use crate::word::*;
+
+fn sri(digest: &Digest) -> Attr {
+    Attr::Text(digest.text(Format::Sri))
+}
+
+/// `%Y%m%d%H%M%S`, in UTC. The date is `civil_from_days` in Howard Hinnant's "chrono-Compatible Low-Level Date Algorithms".
+pub(super) fn date_text(seconds: u64) -> String {
+    let (days, time) = (seconds / 86400 + 719468, seconds % 86400);
+    let (era, day_of_era) = (days / 146097, days % 146097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    // The year starts in March.
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let year = era * 400 + year_of_era + (month <= 2) as u64;
+    format!("{year:04}{month:02}{day:02}{:02}{:02}{:02}", time / 3600, time / 60 % 60, time % 60)
+}
+
+/// Whether Nix can get the same tree again without a hash. `isLocked` of each kind of input.
+pub(super) fn is_locked(input: &Attrs) -> bool {
+    match text_attr(input, "type") {
+        Some("path" | "tarball" | "file") => text_attr(input, "narHash").is_some(),
+        Some("indirect") | None => false,
+        Some(_) => text_attr(input, "rev").is_some(),
+    }
+}
+
+/// Folders with more objects, each with the name that it has in the store. A colon separates them. Nix need not write a
+/// source tree to its store, so the store can lack one that a flake uses.
+const SOURCES: &[u8] = b"NIXEVAL_SOURCES";
+
+/// Where the bytes of a store object are.
+fn find_object(path: &[u8]) -> Option<Vec<u8>> {
+    let folders = sys::env(SOURCES).unwrap_or_default();
+    let more = folders.split(|&c| c == b':').filter(|folder| !folder.is_empty());
+    let mut places = std::iter::once(path.to_vec()).chain(more.map(|folder| joined(folder, base_name(path))));
+    places.find(|place| sys::lstat(place).is_ok())
+}
+
+fn shown(input: &Attrs) -> String {
+    to_text(input.clone()).unwrap_or_default()
+}
+
+/// The attributes that Nix gets from the source and not from the reference.
+fn unknown_attributes(input: &Attrs) -> &'static [&'static str] {
+    match text_attr(input, "type") {
+        Some("tarball") => &["lastModified", "lastModifiedDate"],
+        Some("github" | "gitlab" | "sourcehut") => &["rev", "shortRev", "lastModified", "lastModifiedDate"],
+        Some("git") if input.get("shallow") == Some(&Attr::Flag(true)) => {
+            &["rev", "shortRev", "lastModified", "lastModifiedDate"]
+        }
+        Some("git") => &["rev", "shortRev", "lastModified", "lastModifiedDate", "revCount"],
+        _ => &[],
+    }
+}
+
+impl Vm {
+    /// The source tree that is a local folder: its store path, and its locked reference.
+    pub(super) fn local_tree(&mut self, reference: &Attrs) -> Result<(Vec<u8>, Attrs), Failed> {
+        let path = canonical_path(text_attr(reference, "path").unwrap_or("/").as_bytes());
+        let is_source = spath::is_store_path(&self.options.store_dir, &path)
+            && spath::name_part(&self.options.store_dir, &path) == b"source";
+        let mut buffer = Vec::new();
+        let tree = nar_hash(Algo::Sha256, &path, &mut buffer, &mut |_, _| Ok(true));
+        let tree = tree.map_err(|error| self.fail_nar(error))?;
+        self.check_nar_hash(reference, &tree.digest)?;
+
+        let mut input = reference.clone();
+        input.insert("narHash".into(), sri(&tree.digest));
+        let newest = if is_source { 0 } else { tree.newest.max(0) as u64 };
+        input.entry("lastModified".into()).or_insert(Attr::Int(newest));
+        let store_path =
+            if is_source { path.clone() } else { self.fixed_path(b"source", Method::Nar, &tree.digest, 0)? };
+        self.mount(&store_path, path);
+        Ok((store_path, input))
+    }
+
+    fn check_nar_hash(&mut self, reference: &Attrs, found: &Digest) -> Result<(), Failed> {
+        let Some(expected) = self.nar_hash_of(reference)? else { return Ok(()) };
+        if expected == *found {
+            return Ok(());
+        }
+        let shown = to_text(reference.clone()).unwrap_or_default();
+        let (expected, found) = (expected.text(Format::Sri), found.text(Format::Sri));
+        let msg = format!("NAR hash mismatch in input '{shown}', expected '{expected}' but got '{found}'");
+        Err(self.failed(Class::Eval, msg))
+    }
+
+    /// An empty hash is a hash of zeros.
+    fn nar_hash_of(&mut self, input: &Attrs) -> Result<Option<Digest>, Failed> {
+        match text_attr(input, "narHash") {
+            None => Ok(None),
+            Some("") => Ok(Some(Digest::zero(Algo::Sha256))),
+            Some(hash) => self.parse_hash(hash.as_bytes(), Some(Algo::Sha256)).map(Some),
+        }
+    }
+
+    /// The attributes of an input that is an argument.
+    fn input_of(&mut self, set: Word, function: &str) -> Result<Attrs, Failed> {
+        match self.attrs_of(set)? {
+            Ok(input) => Ok(input),
+            Err(name) => Err(self.bad_input_attribute(set, &name, function)),
+        }
+    }
+
+    #[cold]
+    fn bad_input_attribute(&mut self, set: Word, name: &str, function: &str) -> Failed {
+        let name_sym = self.syms.intern(name.as_bytes());
+        let value = self.get(set, name_sym).unwrap_or(NULL);
+        let value = self.force(value);
+        if let Some(number) = self.heap.as_int(value) {
+            let msg = format!("negative value given for '{function}' argument '{name}': {number}");
+            return self.failed(Class::Eval, msg);
+        }
+        let msg = Msg::new(&format!("argument '{name}' to '{function}' is ")).bytes(&self.type_text(value));
+        self.failed(Class::Type, msg.text(" while a string, Boolean or integer is expected"))
+    }
+
+    /// The source tree of a node in the lock file. `prim_fetchFinalTree`
+    pub(crate) fn fetch_final_tree(&mut self, cell: Word) -> Answer {
+        let input = self.need_set(cell)?;
+        let input = self.input_of(input, "fetchTree")?;
+        self.check_is_locked(&input)?;
+        let path = self.stored_tree(&input)?;
+        let mut entries = self.tree_entries(path, &input);
+        Ok(self.set_of(&mut entries, 0))
+    }
+
+    fn check_is_locked(&mut self, input: &Attrs) -> Result<(), Failed> {
+        if !self.options.pure || is_locked(input) {
+            return Ok(());
+        }
+        let shown = shown(input);
+        if text_attr(input, "narHash").is_none() {
+            let msg = format!("in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{shown}'");
+            return Err(self.failed(Class::Eval, msg));
+        }
+        self.warn(&format!(
+            "Input '{shown}' is unlocked (e.g. lacks a Git revision) but is checked by NAR hash. This is not reproducible \
+             and will break after garbage collection or when shared."
+        ));
+        Ok(())
+    }
+
+    /// The store path of an input that is known by its hash.
+    fn stored_tree(&mut self, input: &Attrs) -> Result<Sym, Failed> {
+        let Some(digest) = self.nar_hash_of(input)? else {
+            return Err(self.unsupported(&format!("a download, of the input '{}'", shown(input))));
+        };
+        let name = text_attr(input, "name").unwrap_or("source");
+        let path = self.fixed_path(name.as_bytes(), Method::Nar, &digest, 0)?;
+        if !self.is_mounted(&path) {
+            let Some(place) = find_object(&path) else { return Err(self.fail_download(&shown(input), &path)) };
+            self.mount(&path, place);
+        }
+        Ok(self.syms.intern(&path))
+    }
+
+    #[cold]
+    fn fail_download(&mut self, what: &str, path: &[u8]) -> Failed {
+        let msg = Msg::new("not supported yet: a download, of '").text(what).text("' to '").bytes(path).text("'");
+        self.failed(Class::Unsupported, msg)
+    }
+
+    /// `builtins.fetchTree`
+    pub(crate) fn fetch_tree(&mut self, cell: Word) -> Answer {
+        let value = self.forced(cell)?;
+        let input = if self.is_set(value) { self.tree_argument(value)? } else { self.tree_url(value)? };
+        self.check_is_locked(&input)?;
+        if text_attr(&input, "type") == Some("path") {
+            if !text_attr(&input, "path").is_some_and(|path| path.starts_with('/')) {
+                let msg = format!("cannot fetch input '{}' because it uses a relative path", shown(&input));
+                return Err(self.failed(Class::Eval, msg));
+            }
+            let (path, input) = self.local_tree(&input)?;
+            let path = self.syms.intern(&path);
+            let mut entries = self.tree_entries(path, &input);
+            return Ok(self.set_of(&mut entries, 0));
+        }
+        let path = self.stored_tree(&input)?;
+        let mut entries = self.tree_entries(path, &input);
+        let fail = self.internal_builtin("unknownTreeAttribute");
+        for name in unknown_attributes(&input) {
+            let name_sym = self.syms.intern(name.as_bytes());
+            if !entries.iter().any(|entry| entry.0 == name_sym) {
+                let what = self.heap.string(format!("the '{name}' of the input '{}'", shown(&input)).as_bytes(), 0);
+                entries.push((name_sym, self.heap.app(fail, &[what])));
+            }
+        }
+        Ok(self.set_of(&mut entries, 0))
+    }
+
+    fn tree_argument(&mut self, set: Word) -> Result<Attrs, Failed> {
+        let Some(kind) = self.get(set, sym::TYPE) else {
+            return Err(self.failed(Class::Eval, "argument 'type' is missing in call to 'fetchTree'"));
+        };
+        let kind = self.need_plain_string(kind);
+        self.explain(kind, "while evaluating the `type` argument passed to 'fetchTree'")?;
+        let mut input = self.input_of(set, "fetchTree")?;
+        if input.contains_key("name") {
+            return Err(self.failed(Class::Eval, "argument 'name' isn’t supported in call to 'fetchTree'"));
+        }
+        if text_attr(&input, "type") == Some("git") {
+            input.entry("shallow".into()).or_insert(Attr::Flag(true));
+        }
+        Ok(input)
+    }
+
+    fn tree_url(&mut self, value: Word) -> Result<Attrs, Failed> {
+        let url = self.need_string(value);
+        let url = self.explain(url, "while evaluating the first argument passed to 'fetchTree'")?;
+        self.need_feature("flakes", "passing a string argument to 'fetchTree'")?;
+        let url = String::from_utf8_lossy(self.text_of(url)).into_owned();
+        match parse(&url, true) {
+            Ok(reference) if reference.dir.is_empty() && !reference.bare => Ok(reference.input),
+            Ok(_) => Err(self.unsupported(&format!("the input '{url}'"))),
+            Err(Refused::Wrong(msg)) => Err(self.failed(Class::Eval, Msg::new(&msg))),
+            Err(Refused::Unsupported(what)) => Err(self.unsupported(&what)),
+        }
+    }
+
+    pub(crate) fn unknown_tree_attribute(&mut self, cell: Word) -> Answer {
+        let what = self.need_plain_text(cell)?;
+        Err(self.unsupported(&String::from_utf8_lossy(&what)))
+    }
+
+    /// `fetchTarball`, and with `Method::Flat` also `builtins.fetchurl`. `fetch` in fetchTree.cc.
+    pub(crate) fn fetch_file(&mut self, cell: Word, method: Method) -> Answer {
+        let function = if method == Method::Nar { "fetchTarball" } else { "fetchurl" };
+        let value = self.forced(cell)?;
+        let (mut url, mut digest, mut name) = (None, None, None);
+        if self.is_set(value) {
+            let shape = self.shape_of(value);
+            for i in 0..self.set_size(value) {
+                let argument = self.shapes.names(shape)[i as usize];
+                let cell = self.slot(value, i);
+                let known = [&b"url"[..], b"sha256", b"name"];
+                let Some(which) = known.iter().position(|&known| known == self.syms.text(argument)) else {
+                    let msg = Msg::new("unsupported argument '").bytes(self.syms.text(argument));
+                    return Err(self.failed(Class::Eval, msg.text(&format!("' to '{function}'"))));
+                };
+                let text = self.need_plain_text(cell);
+                let what = ["url we", "sha256 of the content we", "name of the content we"][which];
+                let text = self.explain(text, &format!("while evaluating the {what} should fetch"))?;
+                match which {
+                    0 => url = Some(text),
+                    1 => digest = Some(self.parse_hash_or_empty(&text, Some(Algo::Sha256))?),
+                    _ => name = Some(text),
+                }
+            }
+        } else {
+            let text = self.need_plain_text(value);
+            url = Some(self.explain(text, "while evaluating the url we should fetch")?);
+        }
+        let Some(url) = url else { return Err(self.failed(Class::Eval, "'url' argument required")) };
+        let usual_name = if method == Method::Nar { b"source" } else { base_name(&url) };
+        let name = name.filter(|name| !name.is_empty()).unwrap_or(usual_name.to_vec());
+        let shown = String::from_utf8_lossy(&url).into_owned();
+        let Some(digest) = digest else {
+            if self.options.pure {
+                let msg = format!("in pure evaluation mode, '{function}' requires a 'sha256' argument");
+                return Err(self.failed(Class::Eval, msg));
+            }
+            return Err(self.unsupported(&format!("a download, of '{shown}'")));
+        };
+        let path = self.fixed_path(&name, method, &digest, 0)?;
+        if !self.is_mounted(&path) {
+            let Some(place) = find_object(&path) else { return Err(self.fail_download(&shown, &path)) };
+            self.mount(&path, place);
+        }
+        let item = self.syms.intern(&path);
+        let context = self.ctxs.one(Elem { item, tag: tag::PATH });
+        Ok(self.heap.string(&path, context))
+    }
+
+    /// `emitTreeAttrs`
+    pub(super) fn tree_entries(&mut self, store_path: Sym, input: &Attrs) -> Vec<(Sym, Word)> {
+        let context = self.ctxs.one(Elem { item: store_path, tag: tag::PATH });
+        let path = self.syms.text(store_path).to_vec();
+        let mut entries = vec![(sym::OUT_PATH, self.heap.string(&path, context))];
+        let mut add = |vm: &mut Vm, name: &str, value: Word| entries.push((vm.syms.intern(name.as_bytes()), value));
+        if text_attr(input, "type") == Some("git") {
+            add(self, "submodules", bool_word(input.get("submodules") == Some(&Attr::Flag(true))));
+        }
+        let mut texts = Vec::new();
+        for name in ["narHash", "rev", "dirtyRev", "dirtyShortRev"] {
+            texts.extend(text_attr(input, name).map(|text| (name, text.to_string())));
+        }
+        if let Some(rev) = text_attr(input, "rev") {
+            texts.push(("shortRev", rev.chars().take(7).collect()));
+        }
+        if let Some(&Attr::Int(seconds)) = input.get("lastModified") {
+            texts.push(("lastModifiedDate", date_text(seconds)));
+        }
+        for (name, text) in texts {
+            let text = self.heap.string(text.as_bytes(), 0);
+            add(self, name, text);
+        }
+        for name in ["revCount", "lastModified"] {
+            if let Some(&Attr::Int(number)) = input.get(name) {
+                let number = self.heap.int(number as i64);
+                add(self, name, number);
+            }
+        }
+        entries
+    }
+}

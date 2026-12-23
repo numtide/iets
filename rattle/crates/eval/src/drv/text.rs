@@ -95,7 +95,13 @@ impl Vm {
         let digest = match outputs {
             Outputs::Fixed { path, algo, hash } => {
                 let variable: &[u8] = &path;
-                self.write_text(draft, inputs, false, &[Output { path: &path, algo: &algo, hash: &hash, variable }], text);
+                self.write_text(
+                    draft,
+                    inputs,
+                    false,
+                    &[Output { path: &path, algo: &algo, hash: &hash, variable }],
+                    text,
+                );
                 let seed = [b"fixed:out:", algo.as_bytes(), b":", hash.as_bytes(), b":", &path].concat();
                 modulo = Modulo::Fixed(sha256(&seed));
                 paths.push(path);

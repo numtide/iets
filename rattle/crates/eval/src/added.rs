@@ -28,6 +28,8 @@ enum Object {
 pub struct Added {
     /// By their store paths.
     objects: HashMap<Vec<u8>, Object>,
+    /// The source trees of flakes among them. Nix has a mount for each.
+    mounts: HashSet<Vec<u8>>,
     /// The store paths that pure evaluation may read.
     allowed: HashSet<Vec<u8>>,
     /// The references of objects on the disk. It is `None` for an object that is not valid.
@@ -69,6 +71,7 @@ impl Added {
     pub fn new() -> Added {
         Added {
             objects: HashMap::new(),
+            mounts: HashSet::new(),
             allowed: HashSet::new(),
             stored: HashMap::new(),
             daemon: None,
@@ -213,7 +216,13 @@ impl Vm {
     /// The kind of a file, or `None` if there is none.
     pub fn file_kind(&mut self, path: &[u8], follow: bool) -> Result<Option<FileKind>, Failed> {
         let found = match self.access(path, follow)? {
-            Located::Disk(real) => if follow { sys::stat(&real) } else { sys::lstat(&real) },
+            Located::Disk(real) => {
+                if follow {
+                    sys::stat(&real)
+                } else {
+                    sys::lstat(&real)
+                }
+            }
             Located::Text(_) => Ok(FileKind::Regular { executable: false }),
             Located::Nothing => return Ok(None),
         };
@@ -354,7 +363,13 @@ impl Vm {
 
     /// Says that a store path has the files of a folder.
     pub(crate) fn mount(&mut self, path: &[u8], source: Vec<u8>) {
+        self.files.added.mounts.insert(path.to_vec());
         self.keep_object(path, Object::Tree { source, kept: None, references: 0 });
+    }
+
+    pub(crate) fn is_mounted(&self, path: &[u8]) -> bool {
+        let object = spath::split(&self.options.store_dir, path).map_or(path, |parts| parts.0);
+        self.files.added.mounts.contains(object)
     }
 
     /// The path of an object that is known by its content.
@@ -476,9 +491,8 @@ impl Vm {
         let Some((object, _)) = spath::split(&self.options.store_dir, &path) else { return Ok(0) };
         let references = self.references_if_valid(object)?.unwrap_or(0);
         let elems = self.ctxs.elems(references).iter();
-        let is_there = |elem: &&Elem| {
-            hashes.contains(spath::hash_part(&self.options.store_dir, self.syms.text(elem.item)))
-        };
+        let is_there =
+            |elem: &&Elem| hashes.contains(spath::hash_part(&self.options.store_dir, self.syms.text(elem.item)));
         let elems = elems.filter(is_there).copied().collect();
         Ok(self.ctxs.from_elems(elems))
     }

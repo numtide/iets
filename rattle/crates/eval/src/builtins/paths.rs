@@ -2,9 +2,9 @@
 
 use super::strings::result;
 use super::{Answer, Args, builtins};
-use crate::error::{Class, Failed, Msg};
 use crate::added::Adding;
 use crate::ctx::{Elem, tag};
+use crate::error::{Class, Failed, Msg};
 use crate::files::{base_name, parent, store_name};
 use crate::hash::{Algo, Digest};
 use crate::ops::Coerce;

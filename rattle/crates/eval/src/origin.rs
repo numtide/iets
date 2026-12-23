@@ -29,6 +29,9 @@ pub enum OriginEntry {
 
 const MAX_ORIGINS: usize = 1 << 24;
 
+/// How many pairs `Origins::pair` looks at to find an older one with the same right side.
+const MAX_LOOP: u32 = 8;
+
 /// The fields of `Vm` for this module.
 pub struct Origins {
     entries: Vec<OriginEntry>,
@@ -81,7 +84,34 @@ impl Origins {
         if left == right {
             return left;
         }
-        self.intern(OriginEntry::Pair { left, right, right_shape })
+        let entry = OriginEntry::Pair { left, right, right_shape };
+        if let Some(&known) = self.known.get(&entry) {
+            return known;
+        }
+        let number = match self.without(left, right, right_shape, MAX_LOOP) {
+            same if same == left => self.push(entry),
+            left => self.intern(OriginEntry::Pair { left, right, right_shape }),
+        };
+        self.known.insert(entry, number);
+        number
+    }
+
+    /// `origin` without a pair with this right side: a new pair answers for all of its names. So a loop that adds sets of some
+    /// literals makes no new entries after its first rounds.
+    fn without(&mut self, origin: OriginId, right: OriginId, right_shape: ShapeId, steps: u32) -> OriginId {
+        let OriginEntry::Pair { left, right: other, right_shape: shape } = self.entries[origin as usize] else {
+            return origin;
+        };
+        if (other, shape) == (right, right_shape) {
+            return left;
+        }
+        if steps == 0 {
+            return origin;
+        }
+        match self.without(left, right, right_shape, steps - 1) {
+            same if same == left => origin,
+            left => self.intern(OriginEntry::Pair { left, right: other, right_shape: shape }),
+        }
     }
 }
 
@@ -179,6 +209,7 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::testing::eval;
 
     /// The positions of names, as `line:column`, or `-` if there is none.
@@ -199,6 +230,26 @@ let
 
     fn positions(name: &str, rest: &str) -> String {
         eval_file(name, &format!("{}{rest}", &POSITIONS[1..]))
+    }
+
+    #[test]
+    fn a_loop_makes_few_entries() {
+        let mut origins = Origins::default();
+        let literals: Vec<OriginId> = (0..5).map(|literal| origins.literal(literal)).collect();
+        let mut state = origins.pair(0, literals[4], 4);
+        for i in 0..1000 {
+            state = origins.pair(state, literals[i % 4], i as ShapeId % 4);
+        }
+        assert!(origins.entries.len() < 60, "{}", origins.entries.len());
+    }
+
+    #[test]
+    fn names_of_a_loop() {
+        let text = "  a = { a = 1; c = 1; };\n  b = { b = 1; c = 2; };\n  c = { c = 3; };\n\
+                    in map (s: map (n: at n s) [ \"a\" \"b\" \"c\" \"d\" ])\n\
+                    [ (a // b // a) (a // b // a // b) (a // b // c // a) (a // b // c // a // b) ({ d = 1; } // a // b // c // b // a // c) ]";
+        let expected = r#"[ [ "4:9" "5:9" "4:16" "-" ] [ "4:9" "5:9" "5:16" "-" ] [ "4:9" "5:9" "4:16" "-" ] [ "4:9" "5:9" "5:16" "-" ] [ "4:9" "5:9" "6:9" "8:82" ] ]"#;
+        assert_eq!(positions("loop", text), expected);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! String contexts: which store paths a string refers to. The empty context has number 0.
 
+use crate::sys::exit_full;
 use crate::table::{NumberMap, pair};
 use crate::word::{CtxId, Sym};
 
@@ -85,6 +86,9 @@ impl Ctxs {
             at += 1;
         }
         let context = self.spans.len() as CtxId;
+        if self.elems.len() + elems.len() > u32::MAX as usize {
+            exit_full("table of string contexts");
+        }
         let start = self.elems.len() as u32;
         self.elems.extend_from_slice(elems);
         self.spans.push(Span { start, end: self.elems.len() as u32, hash });

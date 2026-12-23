@@ -1,0 +1,62 @@
+> builtins.toXML 1
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <int value=\"1\" />\n</expr>\n"
+> builtins.toXML [ (-1) 1.5 0.1 1.0e10 true false null "" [ ] { } ]
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <list>\n    <int value=\"-1\" />\n    <float value=\"1.5\" />\n    <float value=\"0.1\" />\n    <float value=\"1e+10\" />\n    <bool value=\"true\" />\n    <bool value=\"false\" />\n    <null />\n    <string value=\"\" />\n    <list>\n    </list>\n    <attrs>\n    </attrs>\n  </list>\n</expr>\n"
+> builtins.toXML "a<b>&\"'\n\t\r é"
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <string value=\"a&lt;b&gt;&amp;&quot;'&#xA;\t\r é\" />\n</expr>\n"
+> builtins.toXML /a/b
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <path value=\"/a/b\" />\n</expr>\n"
+> builtins.toXML { b = 1; a = { c = [ "x" ]; }; "x y<" = null; }
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"a\">\n      <attrs>\n        <attr name=\"c\">\n          <list>\n            <string value=\"x\" />\n          </list>\n        </attr>\n      </attrs>\n    </attr>\n    <attr name=\"b\">\n      <int value=\"1\" />\n    </attr>\n    <attr name=\"x y&lt;\">\n      <null />\n    </attr>\n  </attrs>\n</expr>\n"
+> builtins.toXML (x: x)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <varpat name=\"x\" />\n  </function>\n</expr>\n"
+> builtins.toXML (x: y: x)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <varpat name=\"x\" />\n  </function>\n</expr>\n"
+> builtins.toXML ((x: y: x) 1)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <varpat name=\"y\" />\n  </function>\n</expr>\n"
+> builtins.toXML ((x: { a, b ? 1 }@args: x) 1)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat name=\"args\">\n      <attr name=\"a\" />\n      <attr name=\"b\" />\n    </attrspat>\n  </function>\n</expr>\n"
+> builtins.toXML ({ }: 1)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat>\n    </attrspat>\n  </function>\n</expr>\n"
+> builtins.toXML ({ ... }: 1)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat ellipsis=\"1\">\n    </attrspat>\n  </function>\n</expr>\n"
+> builtins.toXML ({ b, a ? 1 }: 1)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat>\n      <attr name=\"a\" />\n      <attr name=\"b\" />\n    </attrspat>\n  </function>\n</expr>\n"
+> builtins.toXML ({ b, a, ... }@all: 1)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat ellipsis=\"1\" name=\"all\">\n      <attr name=\"a\" />\n      <attr name=\"b\" />\n    </attrspat>\n  </function>\n</expr>\n"
+> builtins.toXML (all@{ b }: 1)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat name=\"all\">\n      <attr name=\"b\" />\n    </attrspat>\n  </function>\n</expr>\n"
+> builtins.toXML (all @ /* c */ { b }: 1)
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat name=\"all\">\n      <attr name=\"b\" />\n    </attrspat>\n  </function>\n</expr>\n"
+> builtins.toXML [ map (map 1) (builtins.add 1) ]
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <list>\n    <unevaluated />\n    <unevaluated />\n    <unevaluated />\n  </list>\n</expr>\n"
+> builtins.toXML (let x = { type = "derivation"; drvPath = "/d"; outPath = "/o"; z = 1; }; in [ x x { inherit x; } ])
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <list>\n    <derivation drvPath=\"/d\" outPath=\"/o\">\n      <attr name=\"drvPath\">\n        <string value=\"/d\" />\n      </attr>\n      <attr name=\"outPath\">\n        <string value=\"/o\" />\n      </attr>\n      <attr name=\"type\">\n        <string value=\"derivation\" />\n      </attr>\n      <attr name=\"z\">\n        <int value=\"1\" />\n      </attr>\n    </derivation>\n    <derivation drvPath=\"/d\" outPath=\"/o\">\n      <repeated />\n    </derivation>\n    <attrs>\n      <attr name=\"x\">\n        <derivation drvPath=\"/d\" outPath=\"/o\">\n          <repeated />\n        </derivation>\n      </attr>\n    </attrs>\n  </list>\n</expr>\n"
+> builtins.toXML { type = "derivation"; }
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <derivation>\n    <repeated />\n  </derivation>\n</expr>\n"
+> builtins.toXML { type = "derivation"; drvPath = ""; outPath = 1; }
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <derivation drvPath=\"\">\n    <repeated />\n  </derivation>\n</expr>\n"
+> builtins.toXML { type = "derivation"; drvPath = 1; outPath = "/o"; }
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <derivation outPath=\"/o\">\n    <repeated />\n  </derivation>\n</expr>\n"
+> builtins.toXML { type = "x"; drvPath = "/d"; }
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"drvPath\">\n      <string value=\"/d\" />\n    </attr>\n    <attr name=\"type\">\n      <string value=\"x\" />\n    </attr>\n  </attrs>\n</expr>\n"
+> builtins.toXML { type = 1; }
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"type\">\n      <int value=\"1\" />\n    </attr>\n  </attrs>\n</expr>\n"
+> builtins.toXML { type = throw "x"; }
+! x
+> builtins.toXML { type = "derivation"; drvPath = throw "x"; }
+! x
+> builtins.toXML { __toString = self: "x"; outPath = "y"; }
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"__toString\">\n      <function>\n        <varpat name=\"self\" />\n      </function>\n    </attr>\n    <attr name=\"outPath\">\n      <string value=\"y\" />\n    </attr>\n  </attrs>\n</expr>\n"
+> builtins.toXML [ 1 (throw "x") ]
+! x
+> builtins.toXML { a = throw "x"; }
+! x
+> builtins.getContext (builtins.toXML [ (ctx "a") ]) == builtins.getContext (ctx "a")
+= true
+> builtins.hasContext (builtins.toXML { type = "derivation"; drvPath = ctx "/d"; outPath = "/o"; })
+= true
+> builtins.hasContext (builtins.toXML { type = "derivation"; drvPath = "/d"; outPath = "/o"; })
+= false
+> builtins.tryEval (builtins.toXML (throw "x"))
+= { success = false; value = false; }

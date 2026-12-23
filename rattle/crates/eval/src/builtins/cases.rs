@@ -38,8 +38,18 @@ fn is_same(result: &str, expected: &str) -> bool {
 
 #[test]
 fn recorded_results() {
+    check(&FILES);
+}
+
+#[test]
+#[ignore = "the writer comes with the printer of team G"]
+fn recorded_xml() {
+    check(&[("xml", include_str!("../cases/xml.txt"))]);
+}
+
+fn check(files: &[(&str, &str)]) {
     let mut wrong = Vec::new();
-    for (file, text) in FILES {
+    for (file, text) in files {
         for case in format!("\n{text}").split("\n> ").skip(1) {
             let (expression, result) = case.split_once('\n').unwrap_or((case, ""));
             let mut options = Options::default();

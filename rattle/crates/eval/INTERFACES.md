@@ -9,7 +9,7 @@ disagree, Nix is right.
 |---|---|
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `skip` `parse` `check` |
-| C | `code` `gen` `origin` `pos` |
+| C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `error` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `json` `toml` `xml` `version` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `flake` `builtins/paths` `builtins/stores` `nix/*` |
@@ -51,8 +51,24 @@ Call a function with `vm.called(f, &[x])`. Return a cell without a force if the 
    Rare work goes to a function in `slow.rs` with `#[cold]` or `#[inline(never)]`.
 4. Add an expression to `CASES` in `gen.rs`. A test there fails if an operation is never made.
 
-A debug build verifies each new body. Do not pass a pointer to `pc`, `sp`, `cs` or `acc` to a function: they must stay in
+A debug build verifies each new unit, and compiles it twice to compare the results. `vm.show_body(b)` is the disassembler.
+The code that the generator makes must depend only on the text and the scope, or positions go wrong.
+
+Do not pass a pointer to `pc`, `sp`, `cs` or `acc` to a function: they must stay in
 registers. A copy of them through memory makes the processor wait at each call.
+
+## Positions
+
+Code has no positions. Each of these functions compiles the unit again if it needs to, so call them only for an error or
+for a printer.
+
+- `code_pos(pc)`: the operation that has the word at `pc`. `code_pos_before(pc)`: the operation that waits for a value.
+- `code_traces(pc)`: the lines that Nix adds for the expressions around the operation, from the inside out. An arithmetic
+  operation that adds "while calling the 'sub' builtin" itself has the same line here. Print it once.
+- `function_pos(b)`: the function that runs. `argument_pos(b, i)`: a function that has `i` arguments already.
+- `attr_pos(origin, name)`: for `unsafeGetAttrPos`, only in files. `attr_place(origin, name)`: for messages, also in `-E`.
+- `known_value(cell)`: the value that a printer shows. It is more than `heap.done(cell)`: a long string can be late code
+  here, and Nix has its value from the start.
 
 ## Add a test
 

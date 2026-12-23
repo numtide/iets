@@ -5,7 +5,8 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// All that decides whether a text passes, so that another check has another cache.
 const SOURCES: [&str; 13] = [
@@ -32,6 +33,9 @@ const VERSION: u64 = {
     }
     hash
 };
+
+/// How long a file of another version, or of a process that did not end well, stays after its last change.
+const UNUSED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 /// About 30 versions of nixpkgs. A full cache starts again.
 const MOST: usize = 1 << 17;
@@ -102,6 +106,18 @@ impl Passed {
         {
             let _ = std::fs::remove_file(&own);
         }
+        self.place.parent().into_iter().for_each(clean);
+    }
+}
+
+/// Removes old files of this cache. An error here changes no result.
+fn clean(folder: &Path) {
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let is_own = file.file_name().as_bytes().starts_with(b"check-v");
+        let changed = file.metadata().and_then(|data| data.modified()).ok();
+        if is_own && changed.and_then(|time| time.elapsed().ok()).is_some_and(|age| age > UNUSED) {
+            let _ = std::fs::remove_file(file.path());
+        }
     }
 }
 
@@ -149,6 +165,20 @@ mod tests {
         assert!(!passed.has(1 << 32));
         passed.write(&[5]);
         assert!(open(&folder).has(5));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn old_files_go_away() {
+        let folder = folder("old");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, days) in [("check-v1", 15), ("check-v2.7", 15), ("check-v3", 13), ("other", 15)] {
+            let file = std::fs::File::create(folder.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60)).unwrap();
+        }
+        open(&folder).write(&[1]);
+        assert!(folder.join("check-v3").exists() && folder.join("other").exists() && open(&folder).has(1));
+        assert_eq!(files_in(&folder), 3);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

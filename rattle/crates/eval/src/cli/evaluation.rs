@@ -1,0 +1,212 @@
+//! Evaluates each input and prints each result.
+
+use std::io::{Read, Write};
+
+use nixeval::error::{Class, Failed, Msg};
+use nixeval::files::joined;
+use nixeval::ops::Coerce;
+use nixeval::print_xml::Xml;
+use nixeval::sys;
+use nixeval::vm::{Options, Vm};
+use nixeval::word::{ERR, Sym, Word};
+
+use crate::cli::args::{AutoArg, Command, Format, Task};
+use crate::cli::select::{auto_call, select};
+use crate::cli::settings::is_url;
+
+pub struct Evaluation<'c> {
+    pub vm: Vm,
+    command: &'c Command,
+    /// The folder for relative paths.
+    here: Vec<u8>,
+    /// The text of the standard input. The first one that reads it gets all.
+    stdin: Vec<u8>,
+    /// How many results an earlier evaluation of the same command has printed.
+    skip: usize,
+    /// How many results are printed.
+    pub written: usize,
+}
+
+/// The standard input, if the command reads it.
+pub fn read_stdin(command: &Command) -> std::io::Result<Vec<u8>> {
+    let mut text = Vec::new();
+    if command.from_stdin || command.auto_args.values().any(|arg| *arg == AutoArg::Stdin) {
+        std::io::stdin().read_to_end(&mut text)?;
+    }
+    Ok(text)
+}
+
+impl<'c> Evaluation<'c> {
+    pub fn new(command: &'c Command, options: Options, stdin: Vec<u8>, skip: usize) -> std::io::Result<Evaluation<'c>> {
+        let here = sys::current_dir().unwrap_or(b"/".to_vec());
+        Ok(Evaluation { vm: Vm::new(options)?, command, here, stdin, skip, written: 0 })
+    }
+
+    /// The error is a report for the user.
+    pub fn run(&mut self) -> Result<(), Vec<u8>> {
+        let result = self.evaluate();
+        // An error of a file is older than an error of the evaluation: Nix would have stopped at the import.
+        self.vm.finish_checks().and(result).map_err(|Failed| {
+            let mut report = Vec::new();
+            self.vm.report(&mut report, self.command.settings.show_trace);
+            report
+        })
+    }
+
+    /// Whether the code of a file is wrong, because a value that the parser left out has another end. The result is of no use
+    /// then.
+    ///
+    /// STAND-IN (team B): `check` does not look at these values yet.
+    pub fn has_wrong_code(&self) -> bool {
+        false
+    }
+
+    fn evaluate(&mut self) -> Result<(), Failed> {
+        let command = self.command;
+        if command.settings.restrict {
+            return Err(self.vm.unsupported("the setting restrict-eval"));
+        }
+        if command.task == Task::Instantiate {
+            return Err(self.vm.unsupported("nix-instantiate without --eval, --parse or --find-file"));
+        }
+        let args = self.auto_args()?;
+        if command.task == Task::FindFile {
+            return self.find_files();
+        }
+        if command.from_stdin {
+            let text = std::mem::take(&mut self.stdin);
+            let cell = self.vm.eval_named("«stdin»".as_bytes(), &text, &self.here);
+            self.input(cell, args)?;
+        }
+        for input in &command.inputs {
+            let cell = if command.from_args { self.vm.eval_text(input, &self.here) } else { self.open(input)? };
+            self.input(cell, args)?;
+        }
+        Ok(())
+    }
+
+    /// A set with the values of `--arg` and the like. A text is an expression that is not evaluated yet.
+    fn auto_args(&mut self) -> Result<Word, Failed> {
+        let command = self.command;
+        let mut entries: Vec<(Sym, Word)> = Vec::new();
+        for (name, arg) in &command.auto_args {
+            let cell = match arg {
+                AutoArg::Expression(text) => match self.vm.eval_text(text, &self.here) {
+                    ERR => return Err(Failed),
+                    cell => cell,
+                },
+                AutoArg::Text(text) => self.vm.heap.string(text, 0),
+                AutoArg::Stdin => self.vm.heap.string(&std::mem::take(&mut self.stdin), 0),
+                AutoArg::File(path) => match sys::read_file(path) {
+                    Ok(text) => self.vm.heap.string(&text, 0),
+                    Err(error) => return Err(self.cannot_open(path, error)),
+                },
+            };
+            entries.push((self.vm.syms.intern(name), cell));
+        }
+        Ok(self.vm.set_of(&mut entries, 0))
+    }
+
+    fn cannot_open(&mut self, path: &[u8], error: std::io::Error) -> Failed {
+        let text = error.to_string();
+        let reason = text.split(" (os error").next().unwrap_or_default();
+        self.vm.failed(Class::Io, Msg::new("opening file \"").bytes(path).text("\": ").text(reason))
+    }
+
+    /// The cell of a file. `lookupFileArg` in N/../libcmd/common-eval-args.cc.
+    fn open(&mut self, input: &[u8]) -> Result<Word, Failed> {
+        if let Some(name) = input.strip_prefix(b"<").and_then(|rest| rest.strip_suffix(b">"))
+            && !name.is_empty()
+        {
+            let path = self.find_file(name)?;
+            return Ok(self.vm.import(&path));
+        }
+        if is_url(input) {
+            return Err(self.vm.unsupported("a file from an URL"));
+        }
+        let dir = if input.starts_with(b"/") { b"/" } else { &self.here[..] };
+        Ok(self.vm.import(&joined(dir, input)))
+    }
+
+    fn find_file(&mut self, name: &[u8]) -> Result<Vec<u8>, Failed> {
+        let search = self.vm.eval_text(b"__nixPath", b"/");
+        let search = self.vm.forced(search)?;
+        let found = self.vm.find_file(search, name);
+        let found = self.vm.forced(found)?;
+        Ok(self.vm.heap.as_path(found).expect("a path").to_vec())
+    }
+
+    fn find_files(&mut self) -> Result<(), Failed> {
+        for name in &self.command.inputs {
+            let mut path = self.find_file(name)?;
+            path.push(b'\n');
+            self.write(&path)?;
+        }
+        Ok(())
+    }
+
+    fn input(&mut self, cell: Word, args: Word) -> Result<(), Failed> {
+        let command = self.command;
+        if command.task == Task::Parse {
+            // The cell is an error if the text is not correct.
+            return if cell == ERR { Err(Failed) } else { Err(self.vm.unsupported("--parse")) };
+        }
+        let root = self.vm.forced(cell)?;
+        if command.attributes.is_empty() {
+            return self.result(root, args);
+        }
+        for path in &command.attributes {
+            let value = select(&mut self.vm, root, path, args)?;
+            self.result(value, args)?;
+        }
+        Ok(())
+    }
+
+    fn result(&mut self, mut value: Word, args: Word) -> Result<(), Failed> {
+        if !self.command.auto_args.is_empty() {
+            value = auto_call(&mut self.vm, value, args)?;
+        }
+        let mut out = Vec::new();
+        let result = self.format(value, &mut out);
+        // Nix writes XML while it evaluates, so there is a part of it before an error.
+        if result.is_ok() || self.command.format == Format::Xml {
+            self.write(&out)?;
+        }
+        result
+    }
+
+    fn format(&mut self, value: Word, out: &mut Vec<u8>) -> Result<(), Failed> {
+        let Command { strict, location, .. } = *self.command;
+        let mut context = 0;
+        match self.command.format {
+            Format::Nix => {
+                if strict {
+                    self.vm.deep(value)?;
+                }
+                self.vm.print(value, out)?;
+                out.push(b'\n');
+            }
+            Format::Json => {
+                self.vm.print_json(value, strict, out, &mut context)?;
+                out.push(b'\n');
+            }
+            Format::Raw => {
+                let result = self.vm.coerce(value, Coerce::COPY, out, &mut context);
+                self.vm.explain(result, "while generating the nix-instantiate output")?;
+            }
+            Format::Xml => self.vm.print_xml(value, Xml { strict, location }, out, &mut context)?,
+        }
+        Ok(())
+    }
+
+    /// Prints a result when it is sure that no file has an error.
+    fn write(&mut self, text: &[u8]) -> Result<(), Failed> {
+        self.vm.finish_checks()?;
+        self.written += 1;
+        if self.written <= self.skip {
+            return Ok(());
+        }
+        let written = std::io::stdout().write_all(text);
+        written.map_err(|error| self.vm.failed(Class::Io, format!("cannot write to the standard output: {error}")))
+    }
+}

@@ -1,2 +1,2 @@
-exit 0
-out: { __overrides = { a = 2; n = 9; }; a = 2; b = 2; c = 3; d = [ 2 ]; e = { a = 2; }; n = 9; }
+> { __overrides = { a = 2; n = 9; }; a = 2; b = 2; c = 3; d = [ 2 ]; e = { a = 2; }; n = 9; }
+= 0

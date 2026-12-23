@@ -1,14 +1,14 @@
-exit 0
-out: [ true false true false false true ]
-trace: a
-trace: b
-trace: b
-trace: a
-trace: b
-trace: a
-trace: a
-trace: b
-trace: a
-trace: b
-trace: a
-trace: b
+> [ true false true false false true ]
+! trace: a
+! trace: b
+! trace: b
+! trace: a
+! trace: b
+! trace: a
+! trace: a
+! trace: b
+! trace: a
+! trace: b
+! trace: a
+! trace: b
+= 0

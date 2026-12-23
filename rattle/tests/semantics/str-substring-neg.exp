@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: negative start position in 'substring'
+! error:
+!        … while calling the 'substring' builtin
+!          at /pwd/str-substring-neg.nix:2:1:
+!             1| # --strict | negative start
+!             2| builtins.substring (-1) 2 "abc"
+!              | ^
+!             3|
+! 
+!        error: negative start position in 'substring'
+= 1

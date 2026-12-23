@@ -1,3 +1,14 @@
-exit 1
-out: 
-last error: cannot compare a string with an integer; values are "a" and 1
+! error:
+!        … while calling the 'genericClosure' builtin
+!          at /pwd/closure-types.nix:2:1:
+!             1| # --strict | genericClosure with keys of different types fails
+!             2| builtins.genericClosure { startSet = [ { key = 1; } { key = "a"; } ]; operator = x: [ ]; }
+!              | ^
+!             3|
+! 
+!        … while comparing element { key = "a"; }
+! 
+!        … with element { key = 1; }
+! 
+!        error: cannot compare a string with an integer; values are "a" and 1
+= 1

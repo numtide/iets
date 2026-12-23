@@ -1,3 +1,5 @@
-exit 1
-out: 
-last error: expected a Boolean but found a string: "x"
+! error:
+!        … in the right operand of '->'
+! 
+!        error: expected a Boolean but found a string: "x"
+= 1

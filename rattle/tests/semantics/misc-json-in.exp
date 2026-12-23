@@ -1,2 +1,2 @@
-exit 0
-out: { "" = 0; a = "last"; b = [ 1 2.5 null true { } ]; }
+> { "" = 0; a = "last"; b = [ 1 2.5 null true { } ]; }
+= 0

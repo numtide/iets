@@ -1,5 +1,5 @@
-exit 0
-out: [ true false false ]
-trace: b
-trace: n1
-trace: n2
+> [ true false false ]
+! trace: b
+! trace: n1
+! trace: n2
+= 0

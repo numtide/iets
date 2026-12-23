@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: NixFloat argument 1e+19 is not in the range of NixInt
+! error:
+!        … while calling the 'floor' builtin
+!          at /pwd/float-round-range.nix:2:1:
+!             1| # --strict | floor of a value out of range
+!             2| builtins.floor 1.0e19
+!              | ^
+!             3|
+! 
+!        error: NixFloat argument 1e+19 is not in the range of NixInt
+= 1

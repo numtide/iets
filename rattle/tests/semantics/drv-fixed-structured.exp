@@ -1,2 +1,2 @@
-exit 0
-out: [ "/nix/store/aa45id1z6ffcwgahx42d50kyi89xwimg-f.drv" "/nix/store/f66gffbbljx7hpk8xw2f4ylk355g52as-f" ]
+> [ "/nix/store/aa45id1z6ffcwgahx42d50kyi89xwimg-f.drv" "/nix/store/f66gffbbljx7hpk8xw2f4ylk355g52as-f" ]
+= 0

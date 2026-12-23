@@ -1,2 +1,2 @@
-exit 0
-out: [ "a\tbqc$\${x" "$$" "$" "\${a}" "$$$" "a\n  b \${x} $\${y} \n'' x\n" "x" "\ttab\n" "a\n   b" "a\n\n  b\n" "$" "$$" "a''b" ]
+> [ "a\tbqc$\${x" "$$" "$" "\${a}" "$$$" "a\n  b \${x} $\${y} \n'' x\n" "x" "\ttab\n" "a\n   b" "a\n\n  b\n" "$" "$$" "a''b" ]
+= 0

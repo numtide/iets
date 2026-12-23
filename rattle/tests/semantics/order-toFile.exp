@@ -1,3 +1,19 @@
-exit 1
-out: 
-last error: expected a string but found an integer: 1
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/order-toFile.nix:2:1:
+!             1| # --strict | toFile, hashFile, path builtins: name first
+!             2| builtins.tryEval (builtins.toFile 1 (throw "text"))
+!              | ^
+!             3|
+! 
+!        … while calling the 'toFile' builtin
+!          at /pwd/order-toFile.nix:2:19:
+!             1| # --strict | toFile, hashFile, path builtins: name first
+!             2| builtins.tryEval (builtins.toFile 1 (throw "text"))
+!              |                   ^
+!             3|
+! 
+!        … while evaluating the first argument passed to builtins.toFile
+! 
+!        error: expected a string but found an integer: 1
+= 1

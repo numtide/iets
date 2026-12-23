@@ -1,7 +1,7 @@
-exit 0
-out: 3
-trace: f
-trace: arg
-trace: body
-trace: a
-trace: default
+> 3
+! trace: f
+! trace: arg
+! trace: body
+! trace: a
+! trace: default
+= 0

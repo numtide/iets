@@ -1,2 +1,2 @@
-exit 0
-out: { a = <CODE>; b = <CODE>; f = <CODE>; g = <CODE>; h = 1; i = "s"; j = <CODE>; k = [ ]; l = <CODE>; m = <CODE>; n = <CODE>; o = null; p = true; q = <PRIMOP>; r = <CODE>; s = DIR/x; t = 1.5; u = <CODE>; v = <CODE>; }
+> { a = <CODE>; b = <CODE>; f = <CODE>; g = <CODE>; h = 1; i = "s"; j = <CODE>; k = [ ]; l = <CODE>; m = <CODE>; n = <CODE>; o = null; p = true; q = <PRIMOP>; r = <CODE>; s = /pwd/x; t = 1.5; u = <CODE>; v = <CODE>; }
+= 0

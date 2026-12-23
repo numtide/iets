@@ -1,3 +1,17 @@
-exit 1
-out: 
-last error: evaluation aborted with the following error message: 'no'
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/rec-abort.nix:2:1:
+!             1| # --strict | tryEval does not catch abort
+!             2| builtins.tryEval (abort "no")
+!              | ^
+!             3|
+! 
+!        … while calling the 'abort' builtin
+!          at /pwd/rec-abort.nix:2:19:
+!             1| # --strict | tryEval does not catch abort
+!             2| builtins.tryEval (abort "no")
+!              |                   ^
+!             3|
+! 
+!        error: evaluation aborted with the following error message: 'no'
+= 1

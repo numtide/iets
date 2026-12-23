@@ -1,3 +1,7 @@
-exit 1
-out: 
-last error: dynamic attribute 'z' already defined at DIR/overrides-dynamic-dup.nix:2:30
+! error: dynamic attribute 'z' already defined at /pwd/overrides-dynamic-dup.nix:2:30
+!        at /pwd/overrides-dynamic-dup.nix:2:47:
+!             1| # --strict | a dynamic name that __overrides added is a duplicate
+!             2| rec { __overrides = { a = 2; z = 1; }; a = 1; ${"z"  + ""} = a; }
+!              |                                               ^
+!             3|
+= 1

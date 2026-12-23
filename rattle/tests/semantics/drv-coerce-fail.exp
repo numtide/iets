@@ -1,3 +1,33 @@
-exit 1
-out: 
-last error: cannot coerce a function to a string: «lambda f @ DIR/drv-coerce-fail.nix:2:60»
+! error:
+!        … while evaluating the attribute 'drvPath'
+!          at /pwd/drv-coerce-fail.nix:2:1:
+!             1| # --strict | an attribute that is a function fails and names the attribute
+!             2| (derivation { name = "d"; system = "x"; builder = "b"; f = x: x; }).drvPath
+!              | ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at «nix-internal»/derivation-internal.nix:50:17:
+!            49|       outPath = strict.${outputName};
+!            50|       drvPath = strict.drvPath;
+!              |                 ^
+!            51|       type = "derivation";
+! 
+!        … while calling the 'derivationStrict' builtin
+!          at «nix-internal»/derivation-internal.nix:36:12:
+!            35|
+!            36|   strict = derivationStrict drvAttrs;
+!              |            ^
+!            37|
+! 
+!        … while evaluating derivation 'd'
+! 
+!        … while evaluating attribute 'f' of derivation 'd'
+!          at /pwd/drv-coerce-fail.nix:2:56:
+!             1| # --strict | an attribute that is a function fails and names the attribute
+!             2| (derivation { name = "d"; system = "x"; builder = "b"; f = x: x; }).drvPath
+!              |                                                        ^
+!             3|
+! 
+!        error: cannot coerce a function to a string: «lambda f @ /pwd/drv-coerce-fail.nix:2:60»
+= 1

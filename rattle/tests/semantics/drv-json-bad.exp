@@ -1,4 +1,42 @@
-exit 1
-out: 
-warning:
-last error: cannot process __json attribute: [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected end of input; expected string literal
+! warning:
+!          … while evaluating derivation 'd'
+! 
+!          warning: setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+!          at /pwd/drv-json-bad.nix:2:56:
+!               1| # --strict | __json that is not JSON
+!               2| (derivation { name = "d"; system = "x"; builder = "b"; __json = "{"; }).drvPath
+!                |                                                        ^
+!               3|
+! error:
+!        … while evaluating the attribute 'drvPath'
+!          at /pwd/drv-json-bad.nix:2:1:
+!             1| # --strict | __json that is not JSON
+!             2| (derivation { name = "d"; system = "x"; builder = "b"; __json = "{"; }).drvPath
+!              | ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at «nix-internal»/derivation-internal.nix:50:17:
+!            49|       outPath = strict.${outputName};
+!            50|       drvPath = strict.drvPath;
+!              |                 ^
+!            51|       type = "derivation";
+! 
+!        … while calling the 'derivationStrict' builtin
+!          at «nix-internal»/derivation-internal.nix:36:12:
+!            35|
+!            36|   strict = derivationStrict drvAttrs;
+!              |            ^
+!            37|
+! 
+!        … while evaluating derivation 'd'
+! 
+!        … while evaluating attribute '__json' of derivation 'd'
+!          at /pwd/drv-json-bad.nix:2:56:
+!             1| # --strict | __json that is not JSON
+!             2| (derivation { name = "d"; system = "x"; builder = "b"; __json = "{"; }).drvPath
+!              |                                                        ^
+!             3|
+! 
+!        error: cannot process __json attribute: [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected end of input; expected string literal
+= 1

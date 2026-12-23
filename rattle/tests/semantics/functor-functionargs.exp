@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: 'functionArgs' requires a function
+! error:
+!        … while calling the 'functionArgs' builtin
+!          at /pwd/functor-functionargs.nix:2:1:
+!             1| # --strict | functionArgs of a functor is an error
+!             2| builtins.functionArgs { __functor = _: { a }: a; }
+!              | ^
+!             3|
+! 
+!        error: 'functionArgs' requires a function
+= 1

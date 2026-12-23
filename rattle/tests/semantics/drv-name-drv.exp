@@ -1,3 +1,26 @@
-exit 1
-out: 
-last error: derivation names are allowed to end in '.drv' only if they produce a single derivation file
+! error:
+!        … while evaluating the attribute 'drvPath'
+!          at /pwd/drv-name-drv.nix:2:1:
+!             1| # --strict | a name that ends in .drv
+!             2| (derivation { name = "a.drv"; system = "x"; builder = "b"; }).drvPath
+!              | ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at «nix-internal»/derivation-internal.nix:50:17:
+!            49|       outPath = strict.${outputName};
+!            50|       drvPath = strict.drvPath;
+!              |                 ^
+!            51|       type = "derivation";
+! 
+!        … while calling the 'derivationStrict' builtin
+!          at «nix-internal»/derivation-internal.nix:36:12:
+!            35|
+!            36|   strict = derivationStrict drvAttrs;
+!              |            ^
+!            37|
+! 
+!        … while evaluating derivation 'a.drv'
+! 
+!        error: derivation names are allowed to end in '.drv' only if they produce a single derivation file
+= 1

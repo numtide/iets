@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: integer overflow in subtracting -9223372036854775807 - 2
+! error:
+!        … while calling the 'sub' builtin
+!          at /pwd/int-overflow-sub.nix:2:22:
+!             1| # --strict | overflow in -
+!             2| -9223372036854775807 - 2
+!              |                      ^
+!             3|
+! 
+!        error: integer overflow in subtracting -9223372036854775807 - 2
+= 1

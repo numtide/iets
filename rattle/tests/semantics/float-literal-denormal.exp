@@ -1,3 +1,7 @@
-exit 1
-out: 
-last error: invalid float '5.0e-324'
+! error: invalid float '5.0e-324'
+!        at /pwd/float-literal-denormal.nix:2:1:
+!             1| # --strict | a literal below the normal range is an error
+!             2| 5.0e-324
+!              | ^
+!             3|
+= 1

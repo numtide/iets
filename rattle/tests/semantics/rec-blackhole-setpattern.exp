@@ -1,3 +1,24 @@
-exit 1
-out: 
-last error: infinite recursion encountered
+! error:
+!        … while selecting an attribute
+!          at /pwd/rec-blackhole-setpattern.nix:2:54:
+!             1| # --strict | a fixed point through a strict set pattern
+!             2| let f = { a, b ? a }: { a = 1; c = b; }; r = f r; in r.c
+!              |                                                      ^
+!             3|
+! 
+!        … entering the infinite recursion
+! 
+!        … from call site
+!          at /pwd/rec-blackhole-setpattern.nix:2:46:
+!             1| # --strict | a fixed point through a strict set pattern
+!             2| let f = { a, b ? a }: { a = 1; c = b; }; r = f r; in r.c
+!              |                                              ^
+!             3|
+! 
+!        error: infinite recursion encountered
+!        at /pwd/rec-blackhole-setpattern.nix:2:9:
+!             1| # --strict | a fixed point through a strict set pattern
+!             2| let f = { a, b ? a }: { a = 1; c = b; }; r = f r; in r.c
+!              |         ^
+!             3|
+= 1

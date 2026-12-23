@@ -1,3 +1,7 @@
-exit 1
-out: 
-last error: a string that refers to a store path cannot be appended to a path
+! error: a string that refers to a store path cannot be appended to a path
+!        at /pwd/ctx-errors-path.nix:2:4:
+!             1| # --strict | path + string with context fails
+!             2| /a + (builtins.appendContext "/x" { "/nix/store/00000000000000000000000000000000-a" = { path = true; }; })
+!              |    ^
+!             3|
+= 1

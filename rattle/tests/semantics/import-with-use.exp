@@ -1,3 +1,27 @@
-exit 1
-out: 
-last error: undefined variable 'undefinedName'
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/import-with-use.nix:2:1:
+!             1| # --strict | an unknown name under 'with' fails at use
+!             2| builtins.tryEval (import ./ok-with.data).b
+!              | ^
+!             3|
+! 
+!        … while evaluating the attribute 'b'
+!          at /pwd/import-with-use.nix:2:18:
+!             1| # --strict | an unknown name under 'with' fails at use
+!             2| builtins.tryEval (import ./ok-with.data).b
+!              |                  ^
+!             3|
+! 
+!        … from the definition of 'b'
+!          at /pwd/ok-with.data:1:10:
+!             1| { a = 1; b = with { }; undefinedName; }
+!              |          ^
+!             2|
+! 
+!        error: undefined variable 'undefinedName'
+!        at /pwd/ok-with.data:1:24:
+!             1| { a = 1; b = with { }; undefinedName; }
+!              |                        ^
+!             2|
+= 1

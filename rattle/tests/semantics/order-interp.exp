@@ -1,6 +1,6 @@
-exit 0
-out: "A-B"
-trace: a
-trace: ca
-trace: b
-trace: cb
+> "A-B"
+! trace: a
+! trace: ca
+! trace: b
+! trace: cb
+= 0

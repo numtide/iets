@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: the string 'x' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')
+! error:
+!        … while evaluating the name of a dynamic attribute
+!          at /pwd/dyn-context.nix:2:3:
+!             1| # --strict | a dynamic name with context fails
+!             2| { ${builtins.appendContext "x" { "/nix/store/00000000000000000000000000000000-a" = { path = true; }; }} = 2; }
+!              |   ^
+!             3|
+! 
+!        error: the string 'x' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')
+= 1

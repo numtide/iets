@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: infinite recursion encountered
+! error:
+!        … entering the infinite recursion
+! 
+!        error: infinite recursion encountered
+!        at /pwd/rec-blackhole.nix:2:9:
+!             1| # --strict | infinite recursion through a thunk
+!             2| let a = b; b = a; in a
+!              |         ^
+!             3|
+= 1

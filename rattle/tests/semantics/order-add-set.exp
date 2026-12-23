@@ -1,4 +1,4 @@
-exit 0
-out: "AB"
-trace: coerce-a
-trace: b
+> "AB"
+! trace: coerce-a
+! trace: b
+= 0

@@ -1,2 +1,2 @@
-exit 0
-out: { a = { x = 1; }; b = «repeated»; c = [ «repeated» «repeated» ]; }
+> { a = { x = 1; }; b = «repeated»; c = [ «repeated» «repeated» ]; }
+= 0

@@ -1,2 +1,2 @@
-exit 0
-out: [ [ "sub" "sub" ] [ true true false false ] [ "mul" "div" 3 ] -1 "foo/bar" [ 1 2 ] ]
+> [ [ "sub" "sub" ] [ true true false false ] [ "mul" "div" 3 ] -1 "foo/bar" [ 1 2 ] ]
+= 0

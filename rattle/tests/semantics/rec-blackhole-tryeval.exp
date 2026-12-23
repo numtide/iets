@@ -1,3 +1,24 @@
-exit 1
-out: 
-last error: infinite recursion encountered
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/rec-blackhole-tryeval.nix:2:19:
+!             1| # --strict | tryEval does not catch infinite recursion
+!             2| let a = a + 1; in builtins.tryEval a
+!              |                   ^
+!             3|
+! 
+!        … entering the infinite recursion
+! 
+!        … in an operand of '+'
+!          at /pwd/rec-blackhole-tryeval.nix:2:9:
+!             1| # --strict | tryEval does not catch infinite recursion
+!             2| let a = a + 1; in builtins.tryEval a
+!              |         ^
+!             3|
+! 
+!        error: infinite recursion encountered
+!        at /pwd/rec-blackhole-tryeval.nix:2:9:
+!             1| # --strict | tryEval does not catch infinite recursion
+!             2| let a = a + 1; in builtins.tryEval a
+!              |         ^
+!             3|
+= 1

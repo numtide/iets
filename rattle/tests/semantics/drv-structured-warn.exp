@@ -1,3 +1,11 @@
-exit 0
-out: "/nix/store/6cz0hj3ry0kqijblnk82s5wlxgkpji5x-d.drv"
-warning:
+> "/nix/store/6cz0hj3ry0kqijblnk82s5wlxgkpji5x-d.drv"
+! warning:
+!          … while evaluating derivation 'd'
+! 
+!          warning: 'structuredAttrs' disables the effect of the derivation attribute 'allowedReferences'; use 'outputChecks.<output>.allowedReferences' instead
+!          at /pwd/drv-structured-warn.nix:2:82:
+!               1| # --strict | __structuredAttrs with allowedReferences gives a warning
+!               2| (derivation { name = "d"; system = "x"; builder = "b"; __structuredAttrs = true; allowedReferences = [ ]; }).drvPath
+!                |                                                                                  ^
+!               3|
+= 0

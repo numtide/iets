@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: cannot compare an integer with a string; values are 1 and "2"
+! error:
+!        … while calling the 'lessThan' builtin
+!          at /pwd/cmp-types.nix:2:3:
+!             1| # --strict | comparison of different types is an error
+!             2| 1 < "2"
+!              |   ^
+!             3|
+! 
+!        error: cannot compare an integer with a string; values are 1 and "2"
+= 1

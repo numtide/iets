@@ -1,7 +1,7 @@
-exit 0
-out: [ true 1 ]
-trace: r
-trace: l
-trace: r2
-trace: l2
-trace: x
+> [ true 1 ]
+! trace: r
+! trace: l
+! trace: r2
+! trace: l2
+! trace: x
+= 0

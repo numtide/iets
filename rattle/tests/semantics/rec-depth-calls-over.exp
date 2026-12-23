@@ -1,3 +1,52 @@
-exit 1
-out: 
-last error: stack overflow; max-call-depth exceeded
+! error:
+!        … from call site
+!          at /pwd/rec-depth-calls-over.nix:2:52:
+!             1| # --strict | 10,001 nested calls fail
+!             2| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10001
+!              |                                                    ^
+!             3|
+! 
+!        … while calling 'f'
+!          at /pwd/rec-depth-calls-over.nix:2:9:
+!             1| # --strict | 10,001 nested calls fail
+!             2| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10001
+!              |         ^
+!             3|
+! 
+!        … in an operand of '+'
+!          at /pwd/rec-depth-calls-over.nix:2:38:
+!             1| # --strict | 10,001 nested calls fail
+!             2| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10001
+!              |                                      ^
+!             3|
+! 
+!        … from call site
+!          at /pwd/rec-depth-calls-over.nix:2:38:
+!             1| # --strict | 10,001 nested calls fail
+!             2| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10001
+!              |                                      ^
+!             3|
+! 
+!        (29998 duplicate frames omitted)
+! 
+!        … while evaluating a branch condition
+!          at /pwd/rec-depth-calls-over.nix:2:17:
+!             1| # --strict | 10,001 nested calls fail
+!             2| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10001
+!              |                 ^
+!             3|
+! 
+!        … in the left operand of '=='
+!          at /pwd/rec-depth-calls-over.nix:2:15:
+!             1| # --strict | 10,001 nested calls fail
+!             2| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10001
+!              |               ^
+!             3|
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at /pwd/rec-depth-calls-over.nix:2:43:
+!             1| # --strict | 10,001 nested calls fail
+!             2| let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 10001
+!              |                                           ^
+!             3|
+= 1

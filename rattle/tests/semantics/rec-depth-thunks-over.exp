@@ -1,3 +1,2 @@
-exit 1
-out: 
-last error: stack overflow (possible infinite recursion)
+! error: stack overflow (possible infinite recursion)
+= 1

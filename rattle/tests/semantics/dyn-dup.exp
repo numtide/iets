@@ -1,3 +1,7 @@
-exit 1
-out: 
-last error: dynamic attribute 'a' already defined at DIR/dyn-dup.nix:2:19
+! error: dynamic attribute 'a' already defined at /pwd/dyn-dup.nix:2:19
+!        at /pwd/dyn-dup.nix:2:26:
+!             1| # --strict | a dynamic name equal to a static one fails
+!             2| let n = "a"; in { a = 1; ${n} = 2; }
+!              |                          ^
+!             3|
+= 1

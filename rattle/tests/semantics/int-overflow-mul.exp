@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: integer overflow in multiplying 4611686018427387904 * 2
+! error:
+!        … while calling the 'mul' builtin
+!          at /pwd/int-overflow-mul.nix:2:21:
+!             1| # --strict | overflow in *
+!             2| 4611686018427387904 * 2
+!              |                     ^
+!             3|
+! 
+!        error: integer overflow in multiplying 4611686018427387904 * 2
+= 1

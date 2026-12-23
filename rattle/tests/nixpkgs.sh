@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # nixpkgs.sh BIN [SET]           compares every name of nixpkgs, or of a set such as python3Packages, with Nix
+# nixpkgs.sh all BIN             all names at the top in one process: the JSON and the warnings, byte by byte. Without the names that
+#                                fail in Nix. OUTPUT=FOLDER keeps `out` and `err`
 # nixpkgs.sh sample BIN          only the names in nixpkgs/sample, against the results in that file
 # nixpkgs.sh make-sample         makes that file from the results of Nix
 # Each difference is one line: NAME, what Nix has, what BIN has. The results of Nix stay in $REFS and are made once.
 #
 # A part of nixpkgs that fails is cut in halves until one name is left, so an error of one package hides no other.
-# STATES=FILE gets a line "ok|value nixpkgs/NAME" for each name.
+# STATES=FILE gets a line "ok|value nixpkgs/NAME" for each name, or one line for `all`.
 # LOOSE=1 leaves out the hash of each path: use it while the store paths are not real.
 set -u
 . "$(dirname "$0")/lib.sh"
 clean_env
 export NIX_REMOTE=dummy://
 NIXPKGS=$(nixpkgs_path)
-REFS=${REFS:-${RATTLE_HOME:-$HOME/tmp/rattle}/refs}
+export STATES=${STATES:-$SCRATCH/states}
 CHUNK=${CHUNK:-128}
 sample=$tests/nixpkgs/sample
 
@@ -60,19 +62,16 @@ without_hash() { if [ -n "${LOOSE:-}" ]; then sed -E 's|/nix/store/[0-9a-z]{32}-
 
 # compare WANT GOT    all lines of files with NAME <tab> RESULT
 compare() {
-  local bad
+  : >"$STATES"
   LC_ALL=C join -t$'\t' -a1 -a2 -e '(absent)' -o 0,1.2,2.2 <(without_hash <"$1") <(without_hash <"$2") |
-    awk -F'\t' -v states="${STATES:-/dev/null}" '
+    awk -F'\t' -v states="$STATES" '
       {print ($2 == $3 ? "ok" : "value") " nixpkgs/" $1 >states}
       $2 != $3' >"$work/differences"
   cat "$work/differences"
-  bad=$(wc -l <"$work/differences")
-  echo "nixpkgs: $(wc -l <"$1") names, $bad different"
-  [ "$bad" = 0 ]
+  verdict nixpkgs "$(wc -l <"$1")"
 }
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+work=$(scratch)
 names=$work/names
 reference() {
   local set=$1 file
@@ -85,8 +84,38 @@ reference() {
   echo "$file"
 }
 
+# whole BIN DIR/PREFIX
+whole() {
+  local without
+  without=$(awk -F'\t' '$2 ~ /^error:/ {printf "\"%s\" ", $1}' "$(reference "")")
+  part "$1" "" "without = [ $without ];" "$2.err" >"$2.out"
+  echo $? >"$2.code"
+}
+
+check_whole() {
+  local dir=${OUTPUT:-$work} kept state
+  mkdir -p "$dir"
+  kept=$REFS/$(basename "$NIXPKGS")-whole-$(sha256sum <"$tests/nixpkgs/chunk.nix" | cut -c1-16)
+  if [ ! -d "$kept" ]; then
+    mkdir -p "$kept.new"
+    whole "$NIX_ORACLE" "$kept.new/want"
+    [ "$(cat "$kept.new/want.code")" = 0 ] || { tail -5 "$kept.new/want.err"; exit 2; }
+    mv -T "$kept.new" "$kept"
+  fi
+  cp "$kept"/want.* "$work"
+  whole "$bin" "$work/got"
+  state=$(state "$work")
+  # The order of the warnings can differ and all be there.
+  [ "$state" != stderr ] || ! cmp -s <(sort "$work/want.err") <(sort "$work/got.err") || state=order
+  echo "$state nixpkgs/all" >"$STATES"
+  [ $state = ok ] || differences "$work"
+  [ -z "${OUTPUT:-}" ] || cp "$work"/got.{out,err} "$OUTPUT"
+  verdict nixpkgs-all 1
+}
+
 case $1 in
   make-sample) awk 'NR % 40 == 1' "$(reference "")" >"$sample"; wc -l "$sample" ;;
+  all) bin=$(full_path "$2"); check_whole ;;
   sample)
     bin=$(full_path "$2")
     cut -f1 "$sample" >"$names"

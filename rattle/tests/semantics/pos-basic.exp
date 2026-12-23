@@ -1,2 +1,2 @@
-exit 0
-out: { catch = "3:3"; drv = "5:219"; drvOut = "49:7"; empty = null; formals = [ "11:9" "11:12" ]; group = null; intersect = "3:3"; json = null; keys = [ "column" "file" "line" ]; lta = "5:134"; mapA = null; missing = null; nested = [ "4:3" "5:3" ]; parse = null; part = null; plain = [ "3:3" "4:3" "10:3" "9:3" "11:3" "12:3" "8:3" "13:2" "6:35" "7:5" ]; readDir = null; remove = "3:3"; try = null; update = [ "4:32" "4:3" "4:39" ]; zip = null; }
+> { catch = "3:3"; drv = "5:219"; drvOut = "49:7"; empty = null; formals = [ "11:9" "11:12" ]; group = null; intersect = "3:3"; json = null; keys = [ "column" "file" "line" ]; lta = "5:134"; mapA = null; missing = null; nested = [ "4:3" "5:3" ]; parse = null; part = null; plain = [ "3:3" "4:3" "10:3" "9:3" "11:3" "12:3" "8:3" "13:2" "6:35" "7:5" ]; readDir = null; remove = "3:3"; try = null; update = [ "4:32" "4:3" "4:39" ]; zip = null; }
+= 0

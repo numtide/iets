@@ -1,3 +1,33 @@
-exit 1
-out: 
-last error: experimental Nix feature 'ca-derivations' is disabled; add '--extra-experimental-features ca-derivations' to enable it
+! error:
+!        … while evaluating the attribute 'drvPath'
+!          at /pwd/drv-ca.nix:2:1:
+!             1| # --strict | __contentAddressed needs an experimental feature
+!             2| (derivation { name = "d"; system = "x"; builder = "b"; __contentAddressed = true; }).drvPath
+!              | ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at «nix-internal»/derivation-internal.nix:50:17:
+!            49|       outPath = strict.${outputName};
+!            50|       drvPath = strict.drvPath;
+!              |                 ^
+!            51|       type = "derivation";
+! 
+!        … while calling the 'derivationStrict' builtin
+!          at «nix-internal»/derivation-internal.nix:36:12:
+!            35|
+!            36|   strict = derivationStrict drvAttrs;
+!              |            ^
+!            37|
+! 
+!        … while evaluating derivation 'd'
+! 
+!        … while evaluating attribute '__contentAddressed' of derivation 'd'
+!          at /pwd/drv-ca.nix:2:56:
+!             1| # --strict | __contentAddressed needs an experimental feature
+!             2| (derivation { name = "d"; system = "x"; builder = "b"; __contentAddressed = true; }).drvPath
+!              |                                                        ^
+!             3|
+! 
+!        error: experimental Nix feature 'ca-derivations' is disabled; add '--extra-experimental-features ca-derivations' to enable it
+= 1

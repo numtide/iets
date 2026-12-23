@@ -1,3 +1,22 @@
-exit 1
-out: 
-last error: function 'anonymous lambda' called without required argument 'a'
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/lazy-setpattern-tryeval.nix:2:1:
+!             1| # --strict | a missing argument is not caught by tryEval
+!             2| builtins.tryEval (({ a }: a) { })
+!              | ^
+!             3|
+! 
+!        … from call site
+!          at /pwd/lazy-setpattern-tryeval.nix:2:19:
+!             1| # --strict | a missing argument is not caught by tryEval
+!             2| builtins.tryEval (({ a }: a) { })
+!              |                   ^
+!             3|
+! 
+!        error: function 'anonymous lambda' called without required argument 'a'
+!        at /pwd/lazy-setpattern-tryeval.nix:2:20:
+!             1| # --strict | a missing argument is not caught by tryEval
+!             2| builtins.tryEval (({ a }: a) { })
+!              |                    ^
+!             3|
+= 1

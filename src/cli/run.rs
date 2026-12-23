@@ -5,14 +5,13 @@ use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::thread::Builder;
 
-use crate::api::MAIN_STACK;
+use crate::api::run_on_main_stack;
 use crate::argv::WORKER_ARGS_FROM_PIPE;
 use crate::cli::{self, classic::nix, help};
 use crate::env::Env;
 use crate::error::Error;
-use crate::session::{self, Exit, Session, exit};
+use crate::session::{Exit, Session, exit};
 use crate::{log, profile, settings};
 
 pub fn classic_name(argv0: &OsStr) -> Option<String> {
@@ -26,17 +25,13 @@ fn on_big_stack(f: impl FnOnce() -> i32 + Send + 'static) -> i32 {
     if cfg!(target_os = "wasi") {
         return f();
     }
-    let joined = Builder::new()
-        .stack_size(MAIN_STACK)
-        .spawn(session::bind(f))
-        .expect("spawn evaluator thread")
-        .join();
-    match joined {
-        Ok(code) => code,
-        Err(p) => match p.downcast::<Exit>() {
+    match run_on_main_stack(f) {
+        Ok(Ok(code)) => code,
+        Ok(Err(p)) => match p.downcast::<Exit>() {
             Ok(e) => exit(e.0),
             Err(_) => 1,
         },
+        Err(e) => Error::io("starting the evaluator thread", e).report(),
     }
 }
 

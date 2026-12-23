@@ -9,14 +9,14 @@ use crate::argv;
 use crate::env::Env;
 use crate::eval::EvalConfig;
 use crate::lint::Level;
-use crate::parallel::fiber::MAIN_STACK;
+use crate::parallel::fiber::run_on_main_stack;
 use crate::parallel::try_run;
 use crate::session::Session;
 use crate::sys::tmp;
 use rstest::rstest;
 use std::path::Path;
 use std::sync::Arc;
-use std::{env, fs, thread};
+use std::{env, fs};
 
 const SLOW: &str = "slow = n: builtins.foldl' (a: b: a + b) 0 (builtins.genList (x: x) n);";
 const WORKERS: [usize; 3] = [1, 4, 8];
@@ -495,11 +495,8 @@ fn concurrent_eval_matches_sequential_eval(#[case] name: &str) {
         .find(|c| c.name == name)
         .expect("a case of that name");
     // the stack `main` gives the evaluator: deep-chain recurses deeply
-    let failed = thread::Builder::new()
-        .stack_size(MAIN_STACK)
-        .spawn(move || check(&c))
+    let failed = run_on_main_stack(move || check(&c))
         .expect("spawn the evaluator thread")
-        .join()
         .expect("the case finishes");
     assert!(failed.is_none(), "{}", failed.unwrap_or_default());
 }
@@ -555,11 +552,8 @@ fn arena_bytes(workers: usize) -> f64 {
 
 #[test]
 fn concurrent_eval_sums_arena_use_over_workers() {
-    let (one, four) = thread::Builder::new()
-        .stack_size(MAIN_STACK)
-        .spawn(|| (arena_bytes(1), arena_bytes(4)))
+    let (one, four) = run_on_main_stack(|| (arena_bytes(1), arena_bytes(4)))
         .expect("spawn the evaluator thread")
-        .join()
         .expect("the evaluations finish");
     let ratio = four / one;
     assert!(

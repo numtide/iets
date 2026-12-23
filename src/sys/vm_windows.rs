@@ -233,13 +233,16 @@ pub unsafe fn unmap(p: *mut u8, _len: usize) {
     let _ = unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
 }
 
-/// Makes the low `len` bytes of a mapping fault when touched.
+/// Makes the low `len` bytes of a mapping fault when touched, or says why not.
 ///
 /// # Safety
 /// The range is inside a mapping of the caller's and nothing needs it.
-pub unsafe fn fence(p: *mut u8, len: usize) {
+pub unsafe fn fence(p: *mut u8, len: usize) -> io::Result<()> {
     let mut old = 0;
-    let _ = unsafe { VirtualProtect(p.cast(), len, PAGE_NOACCESS, &mut old) };
+    if unsafe { VirtualProtect(p.cast(), len, PAGE_NOACCESS, &mut old) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Decommits the range. The address space stays reserved and a touch faults.

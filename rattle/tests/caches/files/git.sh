@@ -8,7 +8,9 @@ for name in a a.txt sub/a sub/b.txt sub/deep/a other/sub/a other/b.txt; do echo 
 commit() {
   [ $# = 0 ] || printf '%s\n' "$@" >r/.gitattributes
   git -C r add -A
-  git -C r -c user.name=t -c user.email=t@example.org commit -q -m x
+  git -C r -c user.name=t -c user.email=t@example.org commit -q -m "x
+
+Assisted-by: Claude Code (claude-opus-5-6)"
 }
 
 # shown [REVISION]   the files that fetchGit gives, of the work tree or of a commit

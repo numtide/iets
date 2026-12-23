@@ -491,8 +491,12 @@ mod tests {
         let (_lock, mut vm) = vm_with(Options::default());
         let shared = vm.shared_for_checks();
         let texts = ["x", "1", "[ (x: x) or ]", "[ 1 ]", "{ a = 1; a = 2; }"];
-        let text = |(text, key): (&'static str, u64)| {
-            Text { file: 0, bytes: text.as_bytes(), map: None, extra: Vec::new(), key: Some(key) }
+        let text = |(text, key): (&'static str, u64)| Text {
+            file: 0,
+            bytes: text.as_bytes(),
+            map: None,
+            extra: Vec::new(),
+            key: Some(key),
         };
         let checked = work(Job { shared, texts: texts.into_iter().zip(0..).map(text).collect() });
         assert_eq!(checked.good, [1, 3]);

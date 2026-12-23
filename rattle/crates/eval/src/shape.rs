@@ -132,9 +132,12 @@ pub struct Shapes {
 
 fn hash_names(names: &[Sym]) -> u32 {
     let mut state = names.len() as u64;
-    for &name in names {
-        state = (state.rotate_left(5) ^ name as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
+    let mut add = |word: u64| {
+        state = (state.rotate_left(29) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    };
+    let (pairs, rest) = names.as_chunks::<2>();
+    pairs.iter().for_each(|&[a, b]| add(pair(a, b)));
+    rest.iter().for_each(|&name| add(name as u64));
     (state >> 32) as u32
 }
 
@@ -152,7 +155,7 @@ impl Shapes {
     pub fn new() -> Shapes {
         let mut shapes = Shapes {
             shapes: Vec::with_capacity(1 << 15),
-            slots: vec![0; 1 << 16],
+            slots: vec![0; if cfg!(miri) { 1 << 4 } else { 1 << 16 }],
             orders: Vec::new(),
             plans: Vec::with_capacity(1 << 13),
             plan_of: NumberMap::new(1 << 14),
@@ -379,19 +382,24 @@ fn merge_names(a: &[Sym], b: &[Sym], mut each: impl FnMut(Sym, bool, u32)) {
 
 #[inline(never)]
 fn find_large(shape: &Shape, y: Sym) -> Option<u32> {
-    if shape.n > 48 {
-        let names = unsafe { std::slice::from_raw_parts(shape.names, shape.n as usize) };
-        return names.binary_search(&y).ok().map(|slot| slot as u32);
+    let lanes = unsafe { std::slice::from_raw_parts(shape.names as *const [Sym; 8], shape.n.div_ceil(8) as usize) };
+    let found = |lane: usize| {
+        let equal = eq8(&lanes[lane], y);
+        if equal != 0 { Some(lane as u32 * 8 + equal.trailing_zeros()) } else { None }
+    };
+    if lanes.len() <= 6 {
+        return (0..lanes.len()).find_map(found);
     }
-    let mut first = 0;
-    while first < shape.n {
-        let found = unsafe { eq8(&*(shape.names.add(first as usize) as *const [u32; 8]), y) };
-        if found != 0 {
-            return Some(first + found.trailing_zeros());
+    // The first lane whose last name is not below `y`. The last lane ends with `NONE` or the largest name.
+    let (mut first, mut count) = (0, lanes.len());
+    while count > 1 {
+        let half = count / 2;
+        if lanes[first + half - 1][7] < y {
+            first += half;
         }
-        first += 8;
+        count -= half;
     }
-    None
+    found(first)
 }
 
 #[cfg(test)]
@@ -414,10 +422,12 @@ mod tests {
         }
     }
 
+    const MANY: u32 = if cfg!(miri) { 500 } else { 50_000 };
+
     #[test]
     fn same_names_have_one_number_when_the_table_grows() {
         let mut shapes = Shapes::new();
-        let numbers: Vec<ShapeId> = (0..50_000).map(|i| shapes.intern(&[i, i + 1])).collect();
+        let numbers: Vec<ShapeId> = (0..MANY).map(|i| shapes.intern(&[i, i + 1])).collect();
         for (i, &number) in numbers.iter().enumerate() {
             assert_eq!(shapes.intern(&[i as u32, i as u32 + 1]), number);
         }

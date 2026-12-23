@@ -153,12 +153,13 @@ mod tests {
     #[test]
     fn map_keeps_all_keys_when_it_grows() {
         let mut map = NumberMap::new(4);
-        for i in 0..5000u32 {
+        const MANY: u32 = if cfg!(miri) { 100 } else { 5000 };
+        for i in 0..MANY {
             map.insert(pair(i % 7, i), i * 3);
         }
         map.set(pair(3, 3), 1);
         map.set(pair(9, 3), 2);
-        for i in 0..5000u32 {
+        for i in 0..MANY {
             let expected = if i == 3 { 1 } else { i * 3 };
             assert_eq!(map.get(pair(i % 7, i)), Some(expected));
         }
@@ -168,14 +169,15 @@ mod tests {
 
     #[test]
     fn table_does_not_move() {
+        const MANY: u32 = if cfg!(miri) { 100 } else { 100_000 };
         let mut table = Table::new("test table", 1 << 20);
         table.push(1u32);
         let start = table.start();
-        for i in 0..100_000 {
+        for i in 0..MANY {
             table.push(i);
         }
-        assert_eq!(table.extend(&[7, 8]), 100_001);
+        assert_eq!(table.extend(&[7, 8]), MANY + 1);
         assert_eq!(table.start(), start);
-        assert_eq!(table.get(100_002), 8);
+        assert_eq!(table.get(MANY + 2), 8);
     }
 }

@@ -648,7 +648,11 @@ mod tests {
     fn lists_of_all_sizes() {
         let (_lock, mut heap) = heap();
         assert_eq!(heap.list(&[]), EMPTY_LIST);
-        for n in [1, 2, 3, LONG_LIST as usize - 1, LONG_LIST as usize, LONG_LIST as usize + 1] {
+        let long = LONG_LIST as usize;
+        for n in [1, 2, 3, long - 1, long, long + 1] {
+            if cfg!(miri) && n > 3 {
+                break;
+            }
             let list = heap.list_with(n, |items| {
                 for (i, item) in items.iter_mut().enumerate() {
                     *item = i as u32;

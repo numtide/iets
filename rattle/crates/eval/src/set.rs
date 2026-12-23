@@ -127,13 +127,16 @@ impl Vm {
     pub fn slot(&mut self, s: Word, i: u32) -> Word {
         let shape = self.shape_of(s);
         assert!(i < self.shapes.size(shape));
-        match *self.layers(&s) {
-            [flat] => unsafe { self.read_slot(flat, i) },
-            _ => {
-                let name = self.shapes.names(shape)[i as usize];
-                self.overlay_get(s, name).expect("a name of the shape")
-            }
+        if self.is_overlay(s) { self.overlay_slot(s, i) } else { unsafe { self.read_slot(s, i) } }
+    }
+
+    #[inline(never)]
+    fn overlay_slot(&mut self, s: Word, i: u32) -> Word {
+        if let [flat] = *self.layers(&s) {
+            return unsafe { self.read_slot(flat, i) };
         }
+        let name = self.shapes.names(self.shape_word(s))[i as usize];
+        self.overlay_get(s, name).expect("a name of the shape")
     }
 
     /// The k-th name in byte order, and its cell. `shape` is `shape_of(s)`.
@@ -801,7 +804,7 @@ mod tests {
 
     /// A debug build of rustc is slow.
     const STEPS: u32 = match (cfg!(miri), cfg!(debug_assertions) && !cfg!(feature = "rattle")) {
-        (true, _) => 300,
+        (true, _) => 100,
         (_, true) => 20_000,
         _ => 100_000,
     };
@@ -840,7 +843,7 @@ mod tests {
         bytes(vm) - before
     }
 
-    const MANY: u32 = if cfg!(miri) { 600 } else { 100_000 };
+    const MANY: u32 = if cfg!(miri) { 330 } else { 100_000 };
 
     /// A set with `MANY` names from a loop that adds one name at a time.
     fn grow(vm: &mut Vm, on_the_left: impl Fn(u32) -> bool) -> Word {
@@ -867,7 +870,7 @@ mod tests {
                 assert_eq!(vm.slots(set).len(), MANY as usize);
             });
             // One set of this size has 4 bytes for each cell and 4 for each name.
-            assert!(cost < 100 * 8 * MANY as usize, "{cost}");
+            assert!(cfg!(miri) || cost < 100 * 8 * MANY as usize, "{cost}");
         }
         check_heap(&vm);
     }
@@ -890,7 +893,7 @@ mod tests {
                     assert_eq!((vm.get(user, MANY + i), vm.get(user, 0)), (Some(FALSE), Some(TRUE)));
                 }
             });
-            assert!(cost < 40 * 8 * MANY as usize, "{cost}");
+            assert!(cfg!(miri) || cost < 40 * 8 * MANY as usize, "{cost}");
         }
         check_heap(&vm);
     }

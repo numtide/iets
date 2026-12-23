@@ -63,6 +63,9 @@ impl Room {
 
 /// The value of `ulimit -v` in bytes.
 fn address_limit() -> Option<usize> {
+    if cfg!(miri) {
+        return None;
+    }
     let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
     let line = limits.lines().find_map(|line| line.strip_prefix("Max address space"))?;
     line.split_whitespace().next()?.parse().ok()
@@ -72,38 +75,31 @@ static IN_USE: AtomicBool = AtomicBool::new(false);
 
 /// The memory of one heap. The address is fixed, so a process has one at a time.
 pub struct Region {
-    control: *mut u8,
     areas: Areas,
 }
 
-/// The bytes for objects and for thunks, without the guards.
 #[derive(Clone, Copy)]
 struct Areas {
+    /// The address of the control stack.
+    control: usize,
+    /// The bytes for objects and for thunks, without the guards.
     objects: usize,
     thunks: usize,
 }
 
 impl Region {
     pub fn new() -> Result<Region> {
-        // The heap stays reserved for the next evaluator, and an error stays, too.
+        // The areas stay reserved for the next evaluator, and an error stays, too.
         static AREAS: OnceLock<std::result::Result<Areas, i32>> = OnceLock::new();
         if IN_USE.swap(true, Ordering::AcqRel) {
             return Err(Error::other("another evaluator uses the heap"));
         }
-        let areas = AREAS.get_or_init(|| reserve_heap().map_err(|error| error.raw_os_error().unwrap_or(0)));
-        let control = memory::reserve(0, CONTROL_BYTES, false);
-        match (*areas, control) {
-            (Ok(areas), Ok(control)) => {
-                guard(control.addr() + CONTROL_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
-                Ok(Region { control, areas })
-            }
-            (Err(error), _) => Err(Error::from_raw_os_error(error)),
-            (_, Err(error)) => Err(error),
-        }
+        let areas = AREAS.get_or_init(|| reserve_areas().map_err(|error| error.raw_os_error().unwrap_or(0)));
+        areas.map(|areas| Region { areas }).map_err(Error::from_raw_os_error)
     }
 
     pub fn control_stack(&self) -> *mut u8 {
-        self.control
+        pointer(self.areas.control)
     }
 
     /// The address after the last object that fits.
@@ -121,6 +117,7 @@ impl Drop for Region {
     fn drop(&mut self) {
         // Guards stay as they are: only the pages between them are given back.
         let parts = [
+            (self.areas.control, CONTROL_BYTES - STACK_GUARD_BYTES),
             (BASE, STACK_BYTES - STACK_GUARD_BYTES),
             (CODE_START, CODE_BYTES + self.areas.objects),
             (BASE + THUNK_START, self.areas.thunks),
@@ -132,11 +129,13 @@ impl Drop for Region {
     }
 }
 
-fn reserve_heap() -> Result<Areas> {
+fn reserve_areas() -> Result<Areas> {
+    let control = memory::reserve(0, CONTROL_BYTES, false)?.addr();
     memory::reserve(BASE, STACK_BYTES, false)?;
     let (_, objects) = OBJECTS.reserve(CODE_START, CODE_BYTES)?;
     let (_, thunks) = THUNKS.reserve(BASE + THUNK_START, 0)?;
-    let areas = Areas { objects: objects - GUARD_BYTES, thunks: thunks - GUARD_BYTES };
+    let areas = Areas { control, objects: objects - GUARD_BYTES, thunks: thunks - GUARD_BYTES };
+    guard(control + CONTROL_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
     guard(BASE + STACK_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
     guard(BASE + OBJECT_START + areas.objects, GUARD_BYTES, HEAP_TEXT)?;
     guard(BASE + THUNK_START + areas.thunks, GUARD_BYTES, HEAP_TEXT)?;
@@ -178,15 +177,12 @@ mod memory {
 
     pub fn reserve(at: usize, bytes: usize, _huge_pages: bool) -> Result<*mut u8> {
         static HEAP: Once = Once::new();
-        HEAP.call_once(|| {
-            let start = allocate(BASE + THUNK_START + THUNKS.bytes).expose_provenance();
-            assert!(start <= BASE);
-        });
-        Ok(if at == 0 { allocate(bytes) } else { std::ptr::with_exposed_provenance_mut(at) })
+        HEAP.call_once(|| assert!(allocate(BASE + THUNK_START + THUNKS.bytes) <= BASE));
+        Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
     }
 
-    fn allocate(bytes: usize) -> *mut u8 {
-        unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) }
+    fn allocate(bytes: usize) -> usize {
+        unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) }.expose_provenance()
     }
 
     pub unsafe fn discard(_at: usize, _bytes: usize) -> Result<()> {

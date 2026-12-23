@@ -1,0 +1,417 @@
+> builtins.fromJSON 1
+… while evaluating the first argument passed to builtins.fromJSON
+! expected a string but found an integer: 1
+> builtins.fromJSON (ctx "1")
+… while evaluating the first argument passed to builtins.fromJSON
+! the string '1' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.fromJSON (throw "x")
+… while evaluating the first argument passed to builtins.fromJSON
+! x
+> builtins.fromJSON ""
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON
+> builtins.fromJSON " "
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - unexpected end of input; expected '[', '{', or a literal
+> builtins.fromJSON "\n\n  "
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 3, column 3: syntax error while parsing value - unexpected end of input; expected '[', '{', or a literal
+> builtins.fromJSON "null"
+= null
+> builtins.fromJSON " \t\r\n true \n"
+= true
+> builtins.fromJSON "false"
+= false
+> builtins.fromJSON "tru"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid literal; last read: 'tru'
+> builtins.fromJSON "trux"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid literal; last read: 'trux'
+> builtins.fromJSON "nul"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid literal; last read: 'nul'
+> builtins.fromJSON "falze"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid literal; last read: 'falz'
+> builtins.fromJSON "True"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: 'T'
+> builtins.fromJSON "nullnull"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing value - unexpected null literal; expected end of input
+> builtins.fromJSON "null 1"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - unexpected number literal; expected end of input
+> builtins.fromJSON "null }"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - unexpected '}'; expected end of input
+> builtins.fromJSON "null x"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - invalid literal; last read: 'null x'; expected end of input
+> builtins.fromJSON "0"
+= 0
+> builtins.fromJSON "-0"
+= 0
+> builtins.fromJSON "00"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - unexpected number literal; expected end of input
+> builtins.fromJSON "01"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - unexpected number literal; expected end of input
+> builtins.fromJSON "-01"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - unexpected number literal; expected end of input
+> builtins.fromJSON "+1"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '+'
+> builtins.fromJSON "-"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - invalid number; expected digit after '-'; last read: '-'
+> builtins.fromJSON "-a"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - invalid number; expected digit after '-'; last read: '-a'
+> builtins.fromJSON "- 1"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - invalid number; expected digit after '-'; last read: '- '
+> builtins.fromJSON "1."
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid number; expected digit after '.'; last read: '1.'
+> builtins.fromJSON "1.a"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid number; expected digit after '.'; last read: '1.a'
+> builtins.fromJSON ".5"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '.'
+> builtins.fromJSON "1.5"
+= 1.5
+> builtins.fromJSON "-0.0"
+= -0
+> builtins.fromJSON "1e"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid number; expected '+', '-', or digit after exponent; last read: '1e'
+> builtins.fromJSON "1ex"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid number; expected '+', '-', or digit after exponent; last read: '1ex'
+> builtins.fromJSON "1e+"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid number; expected digit after exponent sign; last read: '1e+'
+> builtins.fromJSON "1e+x"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid number; expected digit after exponent sign; last read: '1e+x'
+> builtins.fromJSON "1E5"
+= 100000
+> builtins.fromJSON "1.25e-2"
+= 0.0125
+> builtins.fromJSON "1e400"
+… while decoding a JSON string
+! [json.exception.out_of_range.406] number overflow parsing '1e400'
+> builtins.fromJSON "[1, -1e400 ]"
+… while decoding a JSON string
+! [json.exception.out_of_range.406] number overflow parsing '-1e400'
+> builtins.fromJSON "1e-400"
+= 0
+> builtins.fromJSON "9223372036854775807"
+= 9223372036854775807
+> builtins.fromJSON "9223372036854775808"
+! unsigned json number 9223372036854775808 outside of Nix integer range
+> builtins.fromJSON "-9223372036854775808"
+= -9223372036854775808
+> builtins.fromJSON "-9223372036854775809"
+= -9.22337e+18
+> builtins.fromJSON "18446744073709551615"
+! unsigned json number 18446744073709551615 outside of Nix integer range
+> builtins.fromJSON "18446744073709551616"
+= 1.84467e+19
+> builtins.fromJSON "[9223372036854775808"
+! unsigned json number 9223372036854775808 outside of Nix integer range
+> builtins.typeOf (builtins.fromJSON "1.0")
+= "float"
+> builtins.typeOf (builtins.fromJSON "1e0")
+= "float"
+> builtins.fromJSON ''""''
+= ""
+> builtins.fromJSON ''"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - invalid string: missing closing quote; last read: '"'
+> builtins.fromJSON ''"abc''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 5: syntax error while parsing value - invalid string: missing closing quote; last read: '"abc'
+> builtins.fromJSON ''"a b" x''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 7: syntax error while parsing value - invalid literal; last read: '"a b" x'; expected end of input
+> builtins.fromJSON ''"a\"b\\c\/d"''
+= "a\"b\\c/d"
+> builtins.fromJSON ''"\b\f\n\r\t"''
+= "\n\r\t"
+> builtins.fromJSON ''"\x"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid string: forbidden character after backslash; last read: '"\x'
+> builtins.fromJSON ''"\''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid string: forbidden character after backslash; last read: '"\'
+> builtins.fromJSON ''"\u0041\u00e9\u20AC\uD83D\uDE00"''
+= "Aé€😀"
+> builtins.fromJSON ''"\u004"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 7: syntax error while parsing value - invalid string: '\u' must be followed by 4 hex digits; last read: '"\u004"'
+> builtins.fromJSON ''"\u00g0"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - invalid string: '\u' must be followed by 4 hex digits; last read: '"\u00g'
+> builtins.fromJSON ''"\uD83D"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing value - invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF; last read: '"\uD83D"'
+> builtins.fromJSON ''"\uD83Dx"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing value - invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF; last read: '"\uD83Dx'
+> builtins.fromJSON ''"\uD83D\n"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 9: syntax error while parsing value - invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF; last read: '"\uD83D\n'
+> builtins.fromJSON ''"\uD83D\u0041"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 13: syntax error while parsing value - invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF; last read: '"\uD83D\u0041'
+> builtins.fromJSON ''"\uD83D\u00"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 12: syntax error while parsing value - invalid string: '\u' must be followed by 4 hex digits; last read: '"\uD83D\u00"'
+> builtins.fromJSON ''"\uDE00"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 7: syntax error while parsing value - invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF; last read: '"\uDE00'
+> builtins.fromJSON ''"a\u0000b"''
+! input string 'a␀b' cannot be represented as Nix string because it contains null bytes
+> builtins.fromJSON ''"\u0000"''
+! input string '␀' cannot be represented as Nix string because it contains null bytes
+> builtins.fromJSON ''{"a\u0000b": 1}''
+! input string 'a␀b' cannot be represented as Nix string because it contains null bytes
+> builtins.fromJSON ''["a\u0000b", x]''
+! input string 'a␀b' cannot be represented as Nix string because it contains null bytes
+> builtins.fromJSON "\"a\nb\""
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 2, column 0: syntax error while parsing value - invalid string: control character U+000A (LF) must be escaped to \u000A or \n; last read: '"a<U+000A>'
+> builtins.fromJSON "\"a\tb\""
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid string: control character U+0009 (HT) must be escaped to \u0009 or \t; last read: '"a<U+0009>'
+> builtins.fromJSON "\"a\rb\""
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid string: control character U+000D (CR) must be escaped to \u000D or \r; last read: '"a<U+000D>'
+> builtins.fromJSON ''"é€😀"''
+= "é€😀"
+> builtins.fromJSON "'a'"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '''
+> builtins.fromJSON "[]"
+= [ ]
+> builtins.fromJSON "[ ]"
+= [ ]
+> builtins.fromJSON "[ 1, 2 , [ 3 ], [ [] ] ]"
+= [ 1 2 [ 3 ] [ [ ] ] ]
+> builtins.fromJSON "["
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - unexpected end of input; expected '[', '{', or a literal
+> builtins.fromJSON "[,"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - unexpected ','; expected '[', '{', or a literal
+> builtins.fromJSON "[1"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing array - unexpected end of input; expected ']'
+> builtins.fromJSON "[1,"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected end of input; expected '[', '{', or a literal
+> builtins.fromJSON "[1,]"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected ']'; expected '[', '{', or a literal
+> builtins.fromJSON "[1 2]"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing array - unexpected number literal; expected ']'
+> builtins.fromJSON "[1}"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing array - unexpected '}'; expected ']'
+> builtins.fromJSON "[1:"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing array - unexpected ':'; expected ']'
+> builtins.fromJSON "[1 x"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing array - invalid literal; last read: '1 x'; expected ']'
+> builtins.fromJSON "]"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - unexpected ']'; expected '[', '{', or a literal
+> builtins.fromJSON "[]]"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - unexpected ']'; expected end of input
+> builtins.fromJSON "{}"
+= { }
+> builtins.fromJSON "{ }"
+= { }
+> builtins.fromJSON "{"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected end of input; expected string literal
+> builtins.fromJSON "{1"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected number literal; expected string literal
+> builtins.fromJSON "{a: 1}"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - invalid literal; last read: '{a'; expected string literal
+> builtins.fromJSON "{,"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected ','; expected string literal
+> builtins.fromJSON ''{"a"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 5: syntax error while parsing object separator - unexpected end of input; expected ':'
+> builtins.fromJSON ''{"a" 1''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing object separator - unexpected number literal; expected ':'
+> builtins.fromJSON ''{"a" x''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing object separator - invalid literal; last read: '"a" x'; expected ':'
+> builtins.fromJSON ''{"a":''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - unexpected end of input; expected '[', '{', or a literal
+> builtins.fromJSON ''{"a":}''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - unexpected '}'; expected '[', '{', or a literal
+> builtins.fromJSON ''{"a": 1''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing object - unexpected end of input; expected '}'
+> builtins.fromJSON ''{"a": 1 "b"''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 11: syntax error while parsing object - unexpected string literal; expected '}'
+> builtins.fromJSON ''{"a": 1 ]''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 9: syntax error while parsing object - unexpected ']'; expected '}'
+> builtins.fromJSON ''{"a": 1,''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 9: syntax error while parsing object key - unexpected end of input; expected string literal
+> builtins.fromJSON ''{"a": 1,}''
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 9: syntax error while parsing object key - unexpected '}'; expected string literal
+> builtins.fromJSON ''{"a": 1, "b": [ { "c": null }, true ], "": "x" }''
+= { "" = "x"; a = 1; b = [ { c = null; } true ]; }
+> builtins.fromJSON ''{"a": 1, "b": 2, "a": 3}''
+= { a = 3; b = 2; }
+> builtins.fromJSON ''{"b": 1, "a": 2, "b": {"x": 1}, "a": [], "b": 4}''
+= { a = [ ]; b = 4; }
+> builtins.fromJSON "{\n  \"a\": 1,\n  \"b\": oops\n}"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 3, column 8: syntax error while parsing value - invalid literal; last read: '"b": o'
+> builtins.fromJSON "{\n  \"a\": 1,\n  b: 2\n}"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 3, column 3: syntax error while parsing object key - invalid literal; last read: '1,<U+000A>  b'; expected string literal
+> builtins.fromJSON "[\n1,\n\n 2 \n 3]"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 5, column 2: syntax error while parsing array - unexpected number literal; expected ']'
+> builtins.fromJSON "// comment\n1"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '/'
+> builtins.fromJSON "[1, /* */ 2]"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 5: syntax error while parsing value - invalid literal; last read: '1, /'
+> builtins.fromJSON "﻿[1]"
+= [ 1 ]
+> builtins.fromJSON "﻿"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected end of input; expected '[', '{', or a literal
+> builtins.tryEval (builtins.fromJSON "x")
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: 'x'
+> builtins.length (builtins.fromJSON "[${builtins.concatStringsSep "," (builtins.genList (i: ''{"a":[[${toString i}]]}'') 1000)}]")
+= 1000
+> builtins.length (builtins.fromJSON (builtins.concatStringsSep "" (builtins.genList (_: "[") 3000 ++ builtins.genList (_: "]") 3000)))
+= 1
+> builtins.stringLength (builtins.toJSON (builtins.fromJSON (builtins.concatStringsSep "" (builtins.genList (_: "[") 200 ++ builtins.genList (_: "]") 200))))
+= 400
+> builtins.toJSON 1
+= "1"
+> builtins.toJSON (-9223372036854775807 - 1)
+= "-9223372036854775808"
+> builtins.toJSON [ 1.0 0.1 (0.1 + 0.2) 1.0e15 1.0e14 123456789012345678.0 1.0e-4 1.0e-5 1.5e300 5.0e-324 (-2.5) (0.0 * -1) ]
+! invalid float '5.0e-324'
+> builtins.toJSON (1.0e308 * 10)
+= "null"
+> builtins.toJSON [ true false null ]
+= "[true,false,null]"
+> builtins.toJSON "a\"b\\c/\n\r\t'é€"
+= "\"a\\\"b\\\\c/\\n\\r\\t'é€\""
+> builtins.toJSON (builtins.fromJSON ''"\u0001\b\f\u001f\u007f"'')
+= "\"\\u0001\\b\\f\\u001f\""
+> builtins.toJSON (ctx "a")
+= "\"a\""
+> let c = ctx "a"; in builtins.getContext (builtins.toJSON { a = [ c ]; b = 1; }) == builtins.getContext c
+= true
+> builtins.toJSON { b = 1; a = [ ]; "c d" = { }; "" = null; }
+= "{\"\":null,\"a\":[],\"b\":1,\"c d\":{}}"
+> builtins.toJSON [ [ ] { } [ { } ] ]
+= "[[],{},[{}]]"
+> builtins.toJSON { a = { outPath = "x"; b = throw "no"; }; }
+= "{\"a\":\"x\"}"
+> builtins.toJSON { outPath = { outPath = 1; }; }
+= "1"
+> builtins.toJSON { outPath = [ 1 ]; }
+= "[1]"
+> builtins.toJSON { outPath = throw "x"; }
+… while evaluating the `outPath` attribute
+! x
+> builtins.toJSON { outPath = { __toString = self: 1; }; }
+… while using the `outPath` attribute
+… while using the result of the `__toString` attribute
+! `__toString` should return a string, but got an integer: 1
+> builtins.toJSON { __toString = self: "s${self.x}"; x = "y"; outPath = "z"; }
+= "\"sy\""
+> builtins.toJSON { __toString = self: 1; }
+… while using the result of the `__toString` attribute
+! `__toString` should return a string, but got an integer: 1
+> builtins.toJSON { __toString = self: null; }
+… while using the result of the `__toString` attribute
+! `__toString` should return a string, but got null: null
+> builtins.toJSON { __toString = self: [ 1 ]; }
+… while using the result of the `__toString` attribute
+! `__toString` should return a string, but got a list: [ 1 ]
+> builtins.toJSON { __toString = self: { a = 1; }; }
+… while using the result of the `__toString` attribute
+! `__toString` must return a string, but got a set: { a = 1; }
+> builtins.toJSON { __toString = self: { outPath = "a"; }; }
+= "\"a\""
+> builtins.toJSON { __toString = self: { __toString = self: "b"; }; }
+= "\"b\""
+> builtins.toJSON { __toString = self: throw "x"; }
+! x
+> builtins.toJSON { __toString = 1; }
+! attempt to call something which is not a function but an integer: 1
+> builtins.toJSON { __toString = self: /a; }
+= "\"/a\""
+> builtins.toJSON (x: x)
+! cannot convert a function to JSON
+> builtins.toJSON map
+! cannot convert the built-in function 'map' to JSON
+> builtins.toJSON (map 1)
+! cannot convert the partially applied built-in function 'map' to JSON
+> builtins.toJSON { a = { b = x: x; }; }
+… while evaluating attribute 'a'
+… while evaluating attribute 'b'
+! cannot convert a function to JSON
+> builtins.toJSON [ 1 [ 2 (throw "x") ] ]
+! x
+> builtins.toJSON { a = [ { b = throw "x"; } ]; }
+… while evaluating attribute 'a'
+… while evaluating attribute 'b'
+! x
+> builtins.toJSON (throw "x")
+! x
+> builtins.stringLength (builtins.toJSON (builtins.substring 0 1 "é"))
+! JSON serialization error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+> builtins.toJSON (builtins.substring 1 1 "é")
+! JSON serialization error: [json.exception.type_error.316] invalid UTF-8 byte at index 0: 0xA9
+> builtins.toJSON (builtins.substring 0 2 "€")
+! JSON serialization error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0x82
+> builtins.toJSON (builtins.substring 0 2 "€" + "x")
+! JSON serialization error: [json.exception.type_error.316] invalid UTF-8 byte at index 2: 0x78
+> builtins.toJSON { ${builtins.substring 0 1 "é"} = 1; }
+! JSON serialization error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+> builtins.toJSON [ (builtins.substring 0 1 "é") (throw "later") ]
+! later
+> builtins.toJSON [ (builtins.substring 0 1 "é") (builtins.substring 1 1 "é") ]
+! JSON serialization error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+> builtins.fromJSON "[1] 23\n"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 0: syntax error while parsing value - unexpected number literal; expected end of input
+> builtins.fromJSON "[1 23 \n"
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 5: syntax error while parsing array - unexpected number literal; expected ']'

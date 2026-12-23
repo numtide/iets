@@ -1,0 +1,315 @@
+> random { kind = "regex"; seed = 1000; count = 6; }
+= [ { expression = "(|()){0,2}|ba(|()|^(ax)?)|cb^"; match = null; split = [ "" [ "" null null null null ] "-" [ "" null null null null ] "a" [ "" null null null null ] "c" [ "" null null null null ] "a" [ "" null null null null ] "b" [ "" null null null null ] "-" [ "" null null null null ] "" ]; subject = "-acab-"; } { expression = ""; match = null; split = [ "" [ ] "b" [ ] "." [ ] "b" [ ] "-" [ ] "a" [ ] "c" [ ] "a" [ ] "" ]; subject = "b.b-aca"; } { expression = "a?*c{0,2}"; match = null; split = [ "" [ ] "x" [ ] "]" [ ] "b" [ ] "." [ ] "b" [ ] "-" [ ] "" [ ] "" ]; subject = "x]b.b-a"; } { expression = "(([[:alpha:]]{0,}|[[:alpha:]]{0,}[b-c]*[^a]{0,2}|)+?()?[[:alpha:]])||"; match = null; split = [ "" [ "bcax]b" "" "" ] "" [ null null null ] "." [ null null null ] "" ]; subject = "bcax]b."; } { expression = "(([[:alpha:]]+?[b-c]?|\\.)c{0,}b*|[a-]+?[[=a=]]?|(){0,2}a{0,}[^]b])[]a][]a]"; match = null; split = [ "x]b.bx]" ]; subject = "x]b.bx]"; } { expression = "ax"; match = null; split = [ "" ]; subject = ""; } ]
+> random { kind = "regex"; seed = 2000; count = 6; }
+= [ { expression = ".([[.a.]-b]{1,3}()+?)|$"; match = [ null null ]; split = [ "" [ null null ] "" ]; subject = ""; } { expression = "((c{0,2}\\.*[[:alpha:]]{0,2}){0,2}[^a]|b?b{1,3}([]a]*\\.{0,2}|a{0,2}c{0,}c)|)*|()(([a-]*|\\.\\.{0,}[[:alpha:]]*)()[[.a.]-b]{0,}|(|[]a]|[[:alpha:]])b|([]a]\\.)(a|^a)){1,3}(()**([[=a=]]..+?||)?c{1,3}|)+?|[^]b]{0,}([b-c]{1,3}(a*x{0,2}x|[ab]?.b|[^]b][]a][]a]{1,})+?)*(([[.a.]-b][^]b][]a]){0,2}|[[:alpha:]][b-c](\\.[[:alpha:]][[:alpha:]]|)|[a-][[=a=]][[=a=]]{0,2}){0,2}"; match = [ "" "" null null null null null null null null null null null null null null null null ]; split = [ "" [ "" "" null null null null null null null null null null null null null null null null ] "" [ "" null null null null null null null null null null null null null null null null null ] "" ]; subject = "x"; } { expression = "[[=a=]]?[[.a.]-b]{1,3}^"; match = null; split = [ "a" ]; subject = "a"; } { expression = "c{0,2}b{0,}"; match = null; split = [ "" [ ] "a" [ ] "" ]; subject = "a"; } { expression = "(\\.*(\\.{1,3}[[:alpha:]]|[a-]))||"; match = null; split = [ "" [ "a" "a" ] "" [ null null ] "c" [ null null ] "" ]; subject = "ac"; } { expression = "[]a]c$"; match = null; split = [ ".b" ]; subject = ".b"; } ]
+> random { kind = "regex"; seed = 3000; count = 6; }
+= [ { expression = ""; match = null; split = [ "" [ ] "a" [ ] "x" [ ] "]" [ ] "" ]; subject = "ax]"; } { expression = "([ab]||()*)(|(.{0,}|[b-c]xx?*)*()\\.)"; match = null; split = [ "" [ "a" null "" null null ] "" [ "" null "" null null ] "c" [ "a" null "" null null ] "" [ "" null "" null null ] "" ]; subject = "aca"; } { expression = "(){0,2}|(([b-c]|c+?b?){0,}.*)?[[=a=]]{1,3}[[=a=]]|[[=a=]][[.a.]-b][^]b]"; match = null; split = [ "" [ "" null null ] "a" [ "" null null ] "x" [ "" null null ] "-" [ "" null null ] "" ]; subject = "ax-"; } { expression = "[[.a.]-b]{1,3}^((b)(||)([[.a.]-b][[.a.]-b]*[^]b]{0,2}|\\.[[:alpha:]])|)"; match = null; split = [ "-ac" ]; subject = "-ac"; } { expression = "\\.*([b-c]{0,}[^a]*[ab]{0,2}|[^a][^a](b?a{1,3}a|\\.){0,}|(c*b{0,2}b|\\.[[:alpha:]][[:alpha:]]*){1,3}.?b{1,3}){0,2}"; match = [ "" null null ]; split = [ "" [ "" null null ] "" [ "" null null ] "" ]; subject = ".b-a"; } { expression = "(|[^]b]{0,})||"; match = null; split = [ "" [ "x" ] "" [ "" ] "]" [ "" ] "b" [ "." ] "" [ "" ] "" ]; subject = "x]b."; } ]
+> random { kind = "versions"; seed = 1000; count = 6; }
+= [ { first = "+0."; name = { name = "ab9999999999+12."; version = "+0."; }; order = -1; parts = [ "+" "0" ]; second = "ab9999999999+12."; } { first = "b9999999999+02.ab"; name = { name = "."; version = "-b9999999999+02.ab"; }; order = 1; parts = [ "b" "9999999999" "+" "02" "ab" ]; second = ".-"; } { first = "-pre00"; name = { name = "é12.ab9999999999"; version = "-pre00"; }; order = -1; parts = [ "pre" "00" ]; second = "é12.ab9999999999"; } { first = "2.ab9999999999+"; name = { name = "00"; version = "2.ab9999999999+"; }; order = 1; parts = [ "2" "ab" "9999999999" "+" ]; second = "00"; } { first = "é+"; name = { name = ".ab9999999999+1"; version = "é+"; }; order = 1; parts = [ "é+" ]; second = ".ab9999999999+1"; } { first = "b9999999999+0."; name = { name = "0-b9999999999+0."; version = ""; }; order = -1; parts = [ "b" "9999999999" "+" "0" ]; second = "0"; } ]
+> random { kind = "versions"; seed = 2000; count = 6; }
+= [ { first = ".apre00é1"; name = { name = "9999999999"; version = ".apre00é1"; }; order = 1; parts = [ "apre" "00" "é" "1" ]; second = "9999999999"; } { first = "+0"; name = { name = "-pre00é12."; version = "+0"; }; order = 1; parts = [ "+" "0" ]; second = "-pre00é12."; } { first = "00é12.a"; name = { name = "2"; version = "00é12.a"; }; order = -1; parts = [ "00" "é" "12" "a" ]; second = "2"; } { first = ""; name = { name = "12.a-"; version = ""; }; order = -1; parts = [ ]; second = "12.a"; } { first = "2.apre00"; name = { name = "b"; version = "2.apre00"; }; order = 1; parts = [ "2" "apre" "00" ]; second = "b"; } { first = ""; name = { name = "-pre00é-"; version = ""; }; order = 1; parts = [ ]; second = "-pre00é"; } ]
+> random { kind = "versions"; seed = 3000; count = 6; }
+= [ { first = ""; name = { name = "0.-pre00-"; version = ""; }; order = -1; parts = [ ]; second = "0.-pre00"; } { first = ".-pre00é1"; name = { name = ".-pre00é100"; version = ".-pre00é1"; }; order = -1; parts = [ "pre" "00" "é" "1" ]; second = ".-pre00é100"; } { first = ""; name = { name = "pre009999999999+-"; version = ""; }; order = 1; parts = [ ]; second = "pre009999999999+"; } { first = "00é+0."; name = { name = ".ab9999999999+02"; version = "00é+0."; }; order = 1; parts = [ "00" "é+" "0" ]; second = ".ab9999999999+02"; } { first = "ab9999999999+0..a"; name = { name = "+0."; version = "-ab9999999999+0..a"; }; order = 1; parts = [ "ab" "9999999999" "+" "0" "a" ]; second = "+0.-"; } { first = ".-pre"; name = { name = "00é12.ab"; version = ".-pre"; }; order = -1; parts = [ "pre" ]; second = "00é12.ab"; } ]
+> random { kind = "json"; seed = 1000; count = 6; }
+= [ { again = "1.13468021"; text = "1.13468021\n"; value = 1.13468; } { again = "{\"\":-7.680231,\"/é\":{\"\":{\"é\":-2468.911},\"\\\\A😀\":-12.57913579131,\"aé\":\"😀\\n\"},\"€ \\\"\":{}}"; text = "\n{\n\"\":-7.680231 ,\"€ \\\"\"\t :{}\n,\"\\/\\u00e9\"\n:{\t \"\\\\\\u0041\\uD83D\\uDE00\"\t :\t -12.57913579131,\"aé\"\n:\t \"😀\\n\",\"\":{\"é\":\t -0.02468911e+05}}}"; value = { "" = -7.68023; "/é" = { "" = { "é" = -2468.91; }; "\\A😀" = -12.5791; "aé" = "😀\n"; }; "€ \"" = { }; }; } { again = "[false,[{\"\":-12.4680246802468},\"\\n\\\"/\",12]]"; text = "\t [ false\t ,[{\"\" :\ntrue, \"\": -12.468024680246801\t } ,\"\\n\\\"\\/\",\n12] ]"; value = [ false [ { "" = -12.468; } "\n\"/" 12 ] ]; } { again = "\"a\""; text = "\t \"a\""; value = "a"; } { again = "[\"A😀aé\",0,[null]]"; text = "[\"\\u0041\\uD83D\\uDE00aé\",\t -0, [\nnull]\t ] "; value = [ "A😀aé" 0 [ null ] ]; } { again = "1.8446744073709552e+19"; text = "18446744073709551616 "; value = 1.84467e+19; } ]
+> random { kind = "json"; seed = 2000; count = 6; }
+… while decoding a JSON string
+! [json.exception.out_of_range.406] number overflow parsing '90071992547409.5680246801e+300'
+> random { kind = "json"; seed = 3000; count = 6; }
+= [ { again = "{\"A😀\":12,\"b€\":7.7913571e-22,\"😀\\n\\\\A\":[true,[]]}"; text = "{\n\"😀\\n\\\\\\u0041\"\n:\t [\t true, []\t ],\"\\u0041\\uD83D\\uDE00\" :\n12\t ,\"b€\":\n7.7913571e-22}\n"; value = { "A😀" = 12; "b€" = 7.79136e-22; "😀\n\\A" = [ true [ ] ]; }; } { again = "{\"\\\\A\":[{\"\\\\A😀\":\" \",\"é😀 \\\"\":-0.791},{}],\"a\":[{}]}"; text = "\t {\t \"\\\\\\u0041\":\t [\n{\"é😀 \\\"\": -0.791\t , \"\\\\\\u0041\\uD83D\\uDE00\": \" \"\t }, {}\t ],\"a\"\n:\t [ {}\t ]}"; value = { "\\A" = [ { "\\A😀" = " "; "é😀 \"" = -0.791; } { } ]; a = [ { } ]; }; } { again = "true"; text = "\t true"; value = true; } { again = "{\"A😀\":\"é😀\\n\\\\\",\"bé\":{},\"😀\\n\\\"\":-7.680246802461}"; text = "{\n\"😀\\n\\\"\":-7.680246802461 ,\"\\u0041\\uD83D\\uDE00\":\"é😀\\n\\\\\" ,\"bé\"\n:{}} "; value = { "A😀" = "é😀\n\\"; "bé" = { }; "😀\n\"" = -7.68025; }; } { again = "[{\"\":{\"/b\":null,\"A\":\"a\",\"😀\\n\":-0.680241},\"é😀\\n\":[\"\\\\A\",\"😀a\"]}]"; text = "[ {\"\":\n{\"/b\":\nnull,\"😀\\n\"\t : -0.680241\t ,\n\"\\u0041\"\n: \"a\"\t }, \"é😀\\n\"\t :\t [\t \"\\\\\\u0041\",\n\"\\uD83D\\uDE00a\"]}\t ] "; value = [ { "" = { "/b" = null; A = "a"; "😀\n" = -0.680241; }; "é😀\n" = [ "\\A" "😀a" ]; } ]; } { again = "12.680235791"; text = "12.680235791\n"; value = 12.6802; } ]
+> random { kind = "floats"; seed = 1000; count = 6; }
+= [ { again = "-90071992547409.25"; product = "-99079191802150.19"; string = "-90071992547409.250000"; sum = "-90071992547409.16"; text = "-90071992547409.24680246791"; value = -9.0072e+13; whole = [ -90071992547409 -90071992547410 ]; } { again = "0.0001257802468024681"; product = "0.0001383582714827149"; string = "0.000126"; sum = "0.10012578024680248"; text = "12.57802468024681e-05"; value = 0.00012578; whole = [ 1 0 ]; } { again = "0.07913579135780247"; product = "0.08704937049358272"; string = "0.079136"; sum = "0.17913579135780247"; text = "0.791357913578024681e-1"; value = 0.0791358; whole = [ 1 0 ]; } { again = "1.2468023579135792"; product = "1.3714825937049373"; string = "1.246802"; sum = "1.3468023579135793"; text = "1.2468023579135791351"; value = 1.2468; whole = [ 2 1 ]; } { again = "46810.0"; product = "51491.00000000001"; string = "46810.000000"; sum = "46810.1"; text = "0.4681e+05"; value = 46810; whole = [ 46810 46810 ]; } { again = "0.179135791"; product = "0.1970493701"; string = "0.179136"; sum = "0.27913579099999997"; text = "1.79135791e-1"; value = 0.179136; whole = [ 1 0 ]; } ]
+> random { kind = "floats"; seed = 2000; count = 6; }
+= [ { again = "-7.913579135791341"; product = "-8.704937049370477"; string = "-7.913579"; sum = "-7.813579135791342"; text = "-7.913579135791341"; value = -7.91358; whole = [ -7 -8 ]; } { again = "-1.4680246791357913e+300"; product = "-1.6148271470493705e+300"; string = "-1468024679135791295728319075223919202285400660503721326022262294930735022449144245983189525243762001414088677750496594491417990321247657994164691165617103967749552391519405519808636600036544803724882093823738294961002120218130405232286883650714554809733113699794414869951496614228657243710865732009984.000000"; sum = "-1.4680246791357913e+300"; text = "-1.46802467913579131e+300"; value = -1.46802e+300; whole = null; } { again = "-12.1"; product = "-13.31"; string = "-12.100000"; sum = "-12.0"; text = "-12.1"; value = -12.1; whole = [ -12 -13 ]; } { again = "-90071992547409.9"; product = "-99079191802150.9"; string = "-90071992547409.906250"; sum = "-90071992547409.81"; text = "-90071992547409.91351"; value = -9.0072e+13; whole = [ -90071992547409 -90071992547410 ]; } { again = "-1.2468021e+301"; product = "-1.3714823100000002e+301"; string = "-12468021000000000970999248808136328696211525794480675384999255288980387536009011309040228391806572747530791505816964897053598776750177579362596186831217412138330700889142632792925324037947205618212407793567814578192940098359746036152967060347786915281182012698381435730843970133199337496470045002301440.000000"; sum = "-1.2468021e+301"; text = "-12.468021e+300"; value = -1.2468e+301; whole = null; } { again = "68024.68021"; product = "74827.14823100001"; string = "68024.680210"; sum = "68024.78021000001"; text = "0.6802468021e+05"; value = 68024.7; whole = [ 68025 68024 ]; } ]
+> random { kind = "floats"; seed = 3000; count = 6; }
+= [ { again = "0.9134680246802468"; product = "1.0048148271482715"; string = "0.913468"; sum = "1.0134680246802468"; text = "0.91346802468024681"; value = 0.913468; whole = [ 1 0 ]; } { again = "-0.11"; product = "-0.12100000000000001"; string = "-0.110000"; sum = "-0.009999999999999995"; text = "-0.11"; value = -0.11; whole = [ 0 -1 ]; } { again = "-1.6801"; product = "-1.8481100000000001"; string = "-1.680100"; sum = "-1.5800999999999998"; text = "-1.6801"; value = -1.6801; whole = [ -1 -2 ]; } { again = "-90246.81"; product = "-99271.49100000001"; string = "-90246.810000"; sum = "-90246.70999999999"; text = "-0.9024681e+05"; value = -90246.8; whole = [ -90246 -90247 ]; } { again = "-0.113579135791"; product = "-0.12493704937010001"; string = "-0.113579"; sum = "-0.013579135790999994"; text = "-1.13579135791e-1"; value = -0.113579; whole = [ 0 -1 ]; } { again = "-12.680245791351"; product = "-13.948270370486101"; string = "-12.680246"; sum = "-12.580245791351"; text = "-12.680245791351"; value = -12.6802; whole = [ -12 -13 ]; } ]
+> random { kind = "lists"; seed = 1000; count = 6; }
+= [ { closure = [ 5 2 2.5 9007199254740992 9.3e+18 1 11 12 3 8 23 18 25 19 7 10 17 15 47 30 37 51 32 39 26 14 21 35 24 31 22 61 75 44 65 79 46 53 33 29 43 28 71 42 49 63 38 45 67 40 59 36 57 77 73 ]; common = [ { b = 3; } { b = 3; } ]; equal = [ ]; filtered = [ 3 ]; found = [ false true true true false ]; groups = { "1" = [ 1 5 ]; "3" = [ 11 3 7 ]; }; input = [ 11 1 3 5 7 ]; left = { b = 3; }; lists = [ ]; mixed = [ 9007199254740992 ]; nested = [ [ ] [ ] [ ] ]; parts = { right = [ 3 ]; wrong = [ 11 1 5 7 ]; }; removed = { }; right = { b = 3; d = 7; "x y" = 7; }; sorted = [ [ 1 3 5 7 11 ] [ 11 7 5 3 1 ] [ 1 3 5 7 11 ] [ 1 11 3 5 7 ] [ 1 11 3 7 5 ] [ 7 5 3 1 11 ] ]; stable = [ 5 11 1 7 3 ]; texts = [ "" "" "" "B" "Bb" "aabB" "abB" ]; zipped = { b = { name = "b"; values = [ 3 3 3 ]; }; d = { name = "d"; values = [ 7 7 ]; }; "x y" = { name = "x y"; values = [ 7 7 ]; }; }; } { closure = [ 9007199254740993 9223372036854775807 0 2 1 7 5 9 3 8 15 14 11 12 19 16 10 17 31 22 29 21 23 18 25 39 26 33 35 24 63 38 45 59 36 43 28 47 30 37 51 32 79 46 53 67 40 71 42 49 77 73 57 61 75 44 65 ]; common = [ { b = 7; } { b = 1; } ]; equal = [ [ false false true false false false false true false false false false false false false ] ]; filtered = [ 0 3 9 3 9 3 0 6 0 6 0 3 ]; found = [ true true true true false ]; groups = { "0" = [ 8 0 8 0 4 8 0 4 8 0 ]; "1" = [ 5 9 1 5 9 1 5 1 5 ]; "2" = [ 10 2 10 2 6 10 2 6 10 ]; "3" = [ 3 7 11 3 7 11 3 7 3 ]; }; input = [ 8 10 0 2 3 5 7 9 11 1 3 5 7 9 11 1 3 5 7 8 10 0 2 4 6 8 10 0 2 4 6 8 10 0 1 3 5 ]; left = { b = 1; }; lists = [ [ 0 ] [ 9007199254740993 ] [ 9223372036854775807 ] [ 2 ] [ 4 ] [ -1 ] [ 2.5 ] [ 9007199254740992 ] [ 9.3e+18 ] ]; mixed = [ 0 0 1 1 2 2 3 3 5 5 9007199254740993 9223372036854775807 ]; nested = [ [ ] [ ] [ 0 2 4 ] [ 9007199254740992 9.0072e+15 9.3e+18 ] [ 9.0072e+15 9223372036854775807 0 ] [ 9223372036854775807 0 2 ] ]; parts = { right = [ 0 3 9 3 9 3 0 6 0 6 0 3 ]; wrong = [ 8 10 2 5 7 11 1 5 7 11 1 5 7 8 10 2 4 8 10 2 4 8 10 1 5 ]; }; removed = { }; right = { a = 8; b = 7; c = 3; d = 2; e = 7; }; sorted = [ [ 0 0 0 0 1 1 1 2 2 2 3 3 3 3 4 4 5 5 5 5 6 6 7 7 7 8 8 8 8 9 9 10 10 10 10 11 11 ] [ 11 11 10 10 10 10 9 9 8 8 8 8 7 7 7 6 6 5 5 5 5 4 4 3 3 3 3 2 2 2 1 1 1 0 0 0 0 ] [ 0 0 0 0 1 1 1 2 2 2 3 3 3 3 4 4 5 5 5 5 6 6 7 7 7 8 8 8 8 9 9 10 10 10 10 11 11 ] [ 1 3 8 0 5 0 10 2 7 2 3 5 7 4 9 9 6 1 11 11 8 3 0 10 5 2 7 8 10 4 6 8 0 10 1 3 5 ] [ 10 1 10 8 3 0 8 5 7 10 7 2 0 0 3 4 4 5 2 7 5 6 9 9 8 2 1 11 11 6 3 10 8 0 1 3 5 ] [ 5 3 1 0 10 8 6 4 2 0 10 8 6 4 2 0 10 8 7 5 3 1 11 9 7 5 3 1 11 9 7 5 3 2 0 10 8 ] ]; stable = [ 10 0 5 5 5 10 0 10 0 10 0 5 11 1 11 1 6 6 1 2 7 7 7 2 2 8 3 3 3 8 8 8 3 9 9 4 4 ]; texts = [ "b" ]; zipped = { a = { name = "a"; values = [ 8 8 ]; }; b = { name = "b"; values = [ 1 7 7 ]; }; c = { name = "c"; values = [ 3 3 ]; }; d = { name = "d"; values = [ 2 2 ]; }; e = { name = "e"; values = [ 7 7 ]; }; }; } { closure = [ ]; common = [ { } { } ]; equal = [ [ false false true false false false false true false false false false false false false ] ]; filtered = [ 0 6 ]; found = [ true false false false false ]; groups = { "0" = [ 8 0 4 8 ]; "2" = [ 10 2 6 10 ]; }; input = [ 8 10 0 2 4 6 8 10 ]; left = { a = 6; c = 2; e = 2; }; lists = [ [ 2.5 ] [ 9007199254740992 ] [ 9.3e+18 ] [ 1 ] [ 3 ] ]; mixed = [ -1 0 2 2.5 4 9007199254740992 9.0072e+15 ]; nested = [ [ 3 ] [ 5 ] ]; parts = { right = [ 0 6 ]; wrong = [ 8 10 2 4 8 10 ]; }; removed = { a = 6; c = 2; e = 2; }; right = { }; sorted = [ [ 0 2 4 6 8 8 10 10 ] [ 10 10 8 8 6 4 2 0 ] [ 0 2 4 6 8 8 10 10 ] [ 8 0 10 2 4 6 8 10 ] [ 10 8 0 4 2 6 10 8 ] [ 10 8 6 4 2 0 10 8 ] ]; stable = [ 10 0 10 6 2 8 8 4 ]; texts = [ "" "" "" "" "" "b" ]; zipped = { a = { name = "a"; values = [ 6 6 ]; }; c = { name = "c"; values = [ 2 2 ]; }; e = { name = "e"; values = [ 2 2 ]; }; }; } { closure = [ 1 3 5 2 0 9007199254740993 9223372036854775807 4 8 7 10 11 12 9 17 15 14 21 23 18 25 19 16 35 24 31 22 29 43 28 47 30 37 51 32 39 26 33 71 42 49 63 38 45 59 36 57 61 75 44 65 79 46 53 67 40 77 73 ]; common = [ { c = 7; e = 2; } { c = 2; e = 3; } ]; equal = [ [ false false false false false true false false false false false false false false false ] ]; filtered = [ 0 6 0 6 9 3 ]; found = [ true true true true false ]; groups = { "0" = [ 8 0 4 8 0 4 ]; "1" = [ 9 1 5 ]; "2" = [ 10 2 6 10 2 6 ]; "3" = [ 7 11 3 7 ]; }; input = [ 8 10 0 2 4 6 8 10 0 2 4 6 7 9 11 1 3 5 7 ]; left = { a = 7; c = 2; e = 3; }; lists = [ [ 0 ] [ 2 ] [ 4 ] ]; mixed = [ 2 2.5 9007199254740992 9.0072e+15 ]; nested = [ [ ] [ ] [ ] [ 9.0072e+15 ] [ 9007199254740992 ] ]; parts = { right = [ 0 6 0 6 9 3 ]; wrong = [ 8 10 2 4 8 10 2 4 7 11 1 5 7 ]; }; removed = { a = 7; }; right = { c = 7; e = 2; }; sorted = [ [ 0 0 1 2 2 3 4 4 5 6 6 7 7 8 8 9 10 10 11 ] [ 11 10 10 9 8 8 7 7 6 6 5 4 4 3 2 2 1 0 0 ] [ 0 0 1 2 2 3 4 4 5 6 6 7 7 8 8 9 10 10 11 ] [ 8 0 0 10 2 2 4 4 6 6 8 10 7 9 1 11 3 5 7 ] [ 10 4 8 6 0 4 7 2 9 6 10 1 8 0 2 11 3 7 5 ] [ 7 5 3 1 11 9 7 6 4 2 0 10 8 6 4 2 0 10 8 ] ]; stable = [ 10 0 10 0 5 6 6 11 1 2 2 7 7 8 8 3 4 4 9 ]; texts = [ "bé" ]; zipped = { a = { name = "a"; values = [ 7 7 ]; }; c = { name = "c"; values = [ 2 7 7 ]; }; e = { name = "e"; values = [ 3 2 2 ]; }; }; } { closure = [ 2.5 9007199254740992 9223372036854775807 0 2 4 1 7 5 9 11 3 8 15 14 12 19 16 23 18 10 17 31 22 29 21 25 39 26 33 47 30 37 35 24 63 38 45 59 36 43 28 51 32 79 46 53 67 40 61 75 44 71 42 49 77 73 57 65 ]; common = [ { } { } ]; equal = [ [ false false true false false false false true false false false false false false false ] ]; filtered = [ 6 0 6 ]; found = [ true true true false false ]; groups = { "0" = [ 8 0 4 8 ]; "1" = [ 5 ]; "2" = [ 6 10 2 6 10 ]; }; input = [ 5 6 8 10 0 2 4 6 8 10 ]; left = { a = 6; c = 1; e = 1; }; lists = [ [ -1 ] ]; mixed = [ -1 -1 0 2 2.5 2.5 4 9007199254740992 9.0072e+15 9007199254740992 9.0072e+15 9.3e+18 ]; nested = [ [ 0 2 ] [ 9223372036854775807 0 2 ] ]; parts = { right = [ 6 0 6 ]; wrong = [ 5 8 10 2 4 8 10 ]; }; removed = { a = 6; c = 1; e = 1; }; right = { d = 8; "x y" = 3; }; sorted = [ [ 0 2 4 5 6 6 8 8 10 10 ] [ 10 10 8 8 6 6 5 4 2 0 ] [ 0 2 4 5 6 6 8 8 10 10 ] [ 5 6 8 0 10 2 4 6 8 10 ] [ 5 6 10 8 0 4 2 6 10 8 ] [ 10 8 6 4 2 0 10 8 6 5 ] ]; stable = [ 5 10 0 10 6 6 2 8 8 4 ]; texts = [ "B" "B" "a" "aa" "aab" "ab" ]; zipped = { a = { name = "a"; values = [ 6 6 ]; }; c = { name = "c"; values = [ 1 1 ]; }; d = { name = "d"; values = [ 8 8 ]; }; e = { name = "e"; values = [ 1 1 ]; }; "x y" = { name = "x y"; values = [ 3 3 ]; }; }; } { closure = [ 2 0 9007199254740993 ]; common = [ { b = 4; } { b = 2; } ]; equal = [ [ false false true false false false false true false false false false false false false ] [ false false false false false false false false false false false false false false false ] ]; filtered = [ 9 6 0 6 0 6 ]; found = [ true true true true false ]; groups = { "0" = [ 4 8 0 4 8 0 4 ]; "1" = [ 5 9 1 ]; "2" = [ 2 6 10 2 6 10 2 6 ]; "3" = [ 7 11 7 ]; }; input = [ 5 7 9 11 1 2 4 6 8 10 0 2 4 6 8 10 0 2 4 6 7 ]; left = { a = 6; b = 2; c = 6; e = 1; }; lists = [ [ 5 ] [ 2 ] [ 0 ] [ 9007199254740993 ] [ 9223372036854775807 ] [ 4 ] [ -1 ] ]; mixed = [ 0 1 2 3 5 9.0072e+15 9007199254740993 9223372036854775807 9.3e+18 9.3e+18 ]; nested = [ [ 1 3 ] [ 3 ] [ 9.0072e+15 ] [ 9223372036854775807 0 ] [ 9.3e+18 1 ] ]; parts = { right = [ 9 6 0 6 0 6 ]; wrong = [ 5 7 11 1 2 4 8 10 2 4 8 10 2 4 7 ]; }; removed = { a = 6; c = 6; e = 1; }; right = { b = 4; d = 8; "x y" = 8; }; sorted = [ [ 0 0 1 2 2 2 4 4 4 5 6 6 6 7 7 8 8 9 10 10 11 ] [ 11 10 10 9 8 8 7 7 6 6 6 5 4 4 4 2 2 2 1 0 0 ] [ 0 0 1 2 2 2 4 4 4 5 6 6 6 7 7 8 8 9 10 10 11 ] [ 5 2 7 4 9 6 1 11 2 4 6 8 8 0 10 10 0 2 4 6 7 ] [ 7 10 5 0 9 1 4 4 11 2 6 8 2 6 10 8 0 4 2 6 7 ] [ 7 6 4 2 0 10 8 6 4 2 0 10 8 6 4 2 1 11 9 7 5 ] ]; stable = [ 5 10 0 10 0 11 1 6 6 6 7 2 2 2 7 8 8 9 4 4 4 ]; texts = [ ]; zipped = { a = { name = "a"; values = [ 6 6 ]; }; b = { name = "b"; values = [ 2 4 4 ]; }; c = { name = "c"; values = [ 6 6 ]; }; d = { name = "d"; values = [ 8 8 ]; }; e = { name = "e"; values = [ 1 1 ]; }; "x y" = { name = "x y"; values = [ 8 8 ]; }; }; } ]
+> random { kind = "lists"; seed = 2000; count = 6; }
+= [ { closure = [ 2.5 9007199254740992 9.3e+18 1 2 4 -1 3 8 5 9 11 6 7 10 17 15 12 19 16 23 18 13 14 21 35 24 31 22 25 39 26 33 47 30 37 27 20 29 43 28 71 42 49 63 38 45 51 32 79 46 53 67 40 61 75 44 55 34 41 59 36 57 77 65 69 73 ]; common = [ { } { } ]; equal = [ [ false false false false true false false false false false false false false false false ] [ false false false false false false false false false false false false false false false ] [ false true false false false false false false false false false false false false false ] ]; filtered = [ 6 9 3 9 3 9 6 ]; found = [ false true true true false ]; groups = { "0" = [ 8 4 8 ]; "1" = [ 9 1 5 9 1 5 9 1 ]; "2" = [ 6 2 6 ]; "3" = [ 11 3 7 11 3 7 11 ]; }; input = [ 6 8 9 11 1 3 5 7 9 11 1 3 5 7 9 11 1 2 4 6 8 ]; left = { b = 8; d = 3; "x y" = 8; }; lists = [ [ -1 ] [ 2.5 ] [ 9007199254740992 ] [ 9.3e+18 ] ]; mixed = [ -1 0 2 4 9223372036854775807 ]; nested = [ [ 0 2 ] [ 2 ] [ 2.5 9007199254740992 9.0072e+15 ] [ 9007199254740992 9.0072e+15 ] [ 9.0072e+15 9223372036854775807 ] [ 9223372036854775807 0 ] ]; parts = { right = [ 6 9 3 9 3 9 6 ]; wrong = [ 8 11 1 5 7 11 1 5 7 11 1 2 4 8 ]; }; removed = { b = 8; d = 3; "x y" = 8; }; right = { a = 6; }; sorted = [ [ 1 1 1 2 3 3 4 5 5 6 6 7 7 8 8 9 9 9 11 11 11 ] [ 11 11 11 9 9 9 8 8 7 7 6 6 5 5 4 3 3 2 1 1 1 ] [ 1 1 1 2 3 3 4 5 5 6 6 7 7 8 8 9 9 9 11 11 11 ] [ 6 3 8 9 1 11 3 5 5 7 7 9 9 1 11 11 1 2 4 6 8 ] [ 3 6 7 8 9 5 1 11 9 3 7 1 4 5 9 11 11 2 1 6 8 ] [ 8 6 4 2 1 11 9 7 5 3 1 11 9 7 5 3 1 11 9 8 6 ] ]; stable = [ 5 5 6 11 1 11 1 11 1 6 7 7 2 8 3 3 8 9 9 9 4 ]; texts = [ "" ]; zipped = { a = { name = "a"; values = [ 6 6 ]; }; b = { name = "b"; values = [ 8 8 ]; }; d = { name = "d"; values = [ 3 3 ]; }; "x y" = { name = "x y"; values = [ 8 8 ]; }; }; } { closure = [ 9.3e+18 1 3 5 2 0 9007199254740993 9223372036854775807 8 7 10 11 12 17 15 14 21 23 18 25 19 35 24 31 22 29 43 28 47 30 37 51 32 39 26 71 42 49 63 38 45 59 36 57 61 75 44 65 79 46 53 33 77 73 67 40 ]; common = [ { a = 4; c = 0; } { a = 8; c = 0; } ]; equal = [ [ false false true false false false false true false false false false false false false ] [ false false false false false false false false false false false false false false false ] [ false false false false false false false false false false false false false true false ] ]; filtered = [ 6 0 3 9 ]; found = [ true true true true false ]; groups = { "0" = [ 4 8 0 ]; "1" = [ 1 5 9 ]; "2" = [ 2 6 10 ]; "3" = [ 3 7 11 ]; }; input = [ 2 4 6 8 10 0 1 3 5 7 9 11 ]; left = { a = 8; c = 0; e = 4; }; lists = [ [ 9.0072e+15 ] [ 9.3e+18 ] ]; mixed = [ 9.0072e+15 ]; nested = [ [ ] [ ] ]; parts = { right = [ 6 0 3 9 ]; wrong = [ 2 4 8 10 1 5 7 11 ]; }; removed = { e = 4; }; right = { a = 4; c = 0; }; sorted = [ [ 0 1 2 3 4 5 6 7 8 9 10 11 ] [ 11 10 9 8 7 6 5 4 3 2 1 0 ] [ 0 1 2 3 4 5 6 7 8 9 10 11 ] [ 2 4 6 8 0 10 1 3 5 7 9 11 ] [ 4 2 6 10 8 0 1 3 7 5 9 11 ] [ 11 9 7 5 3 1 0 10 8 6 4 2 ] ]; stable = [ 10 0 5 6 1 11 2 7 8 3 4 9 ]; texts = [ "aaab" "aab" "abBa" "éaa" ]; zipped = { a = { name = "a"; values = [ 8 4 4 ]; }; c = { name = "c"; values = [ 0 0 0 ]; }; e = { name = "e"; values = [ 4 4 ]; }; }; } { closure = [ 9223372036854775807 0 2 4 1 7 5 9 11 3 8 15 14 12 19 16 23 18 10 17 31 22 29 21 25 39 26 33 47 30 37 35 24 63 38 45 59 36 43 28 51 32 79 46 53 67 40 61 75 44 71 42 49 77 73 57 65 ]; common = [ { a = 4; c = 5; e = 0; } { a = 3; c = 7; e = 7; } ]; equal = [ [ false false false false false false false false false false false false false false true ] [ false false false false false false false false false false false false false false false ] [ false false false false false false false false false false false true true false false ] ]; filtered = [ 6 0 6 9 3 9 3 9 ]; found = [ true true true true false ]; groups = { "0" = [ 4 8 0 4 8 ]; "1" = [ 9 1 5 9 1 5 9 ]; "2" = [ 2 6 10 2 6 ]; "3" = [ 11 3 7 11 3 7 11 ]; }; input = [ 2 4 6 8 10 0 2 4 6 8 9 11 1 3 5 7 9 11 1 3 5 7 9 11 ]; left = { a = 3; c = 7; e = 7; }; lists = [ [ 9.0072e+15 ] [ 9.3e+18 ] [ 0 ] [ 2 ] [ 4 ] [ -1 ] [ 2.5 ] ]; mixed = [ -1 0 0 2 2 2.5 3 4 5 9007199254740993 9223372036854775807 ]; nested = [ [ ] [ 2 0 9007199254740993 ] [ 2.5 9007199254740992 9.0072e+15 ] [ 9007199254740992 9.0072e+15 9.3e+18 ] [ 9.0072e+15 9.3e+18 ] ]; parts = { right = [ 6 0 6 9 3 9 3 9 ]; wrong = [ 2 4 8 10 2 4 8 11 1 5 7 11 1 5 7 11 ]; }; removed = { }; right = { a = 4; c = 5; e = 0; }; sorted = [ [ 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 9 10 11 11 11 ] [ 11 11 11 10 9 9 9 8 8 7 7 6 6 5 5 4 4 3 3 2 2 1 1 0 ] [ 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 9 10 11 11 11 ] [ 2 4 6 3 8 5 0 10 7 2 9 4 1 11 6 3 8 9 11 1 5 7 9 11 ] [ 4 2 3 6 10 7 8 0 5 4 2 9 6 1 8 9 11 11 1 3 7 5 9 11 ] [ 11 9 7 5 3 1 11 9 7 5 3 1 11 9 8 6 4 2 0 10 8 6 4 2 ] ]; stable = [ 10 0 5 5 6 6 11 1 11 1 11 2 2 7 7 8 8 3 3 4 4 9 9 9 ]; texts = [ "B" ]; zipped = { a = { name = "a"; values = [ 3 4 4 ]; }; c = { name = "c"; values = [ 7 5 5 ]; }; e = { name = "e"; values = [ 7 0 0 ]; }; }; } { closure = [ 5 11 12 23 18 25 19 47 30 37 51 32 39 26 61 75 44 65 79 46 53 33 67 40 ]; common = [ { a = 5; c = 5; e = 1; } { a = 3; c = 8; e = 8; } ]; equal = [ [ false false false false false false false false false false false false false false false ] [ false false false false false false false false false false false false false false false ] [ false true false false false false false false false false false false false false false ] ]; filtered = [ 6 0 6 0 9 3 9 3 9 0 6 ]; found = [ true true true true false ]; groups = { "0" = [ 4 8 0 4 8 0 4 0 4 8 ]; "1" = [ 5 9 1 5 9 1 5 9 ]; "2" = [ 2 6 10 2 6 10 2 10 2 6 ]; "3" = [ 7 11 3 7 11 3 7 ]; }; input = [ 2 4 6 8 10 0 2 4 6 8 10 0 2 4 5 7 9 11 1 3 5 7 9 11 1 3 5 7 9 10 0 2 4 6 8 ]; left = { a = 3; c = 8; e = 8; }; lists = [ [ 3 ] [ 5 ] [ 2 ] [ 0 ] [ 9007199254740993 ] [ 9223372036854775807 ] [ 9.3e+18 ] ]; mixed = [ -1 1 2 2.5 4 9007199254740992 9.0072e+15 9.3e+18 ]; nested = [ ]; parts = { right = [ 6 0 6 0 9 3 9 3 9 0 6 ]; wrong = [ 2 4 8 10 2 4 8 10 2 4 5 7 11 1 5 7 11 1 5 7 10 2 4 8 ]; }; removed = { }; right = { a = 5; c = 5; e = 1; }; sorted = [ [ 0 0 0 1 1 2 2 2 2 3 3 4 4 4 4 5 5 5 6 6 6 7 7 7 8 8 8 9 9 9 10 10 10 11 11 ] [ 11 11 10 10 10 9 9 9 8 8 8 7 7 7 6 6 6 5 5 5 4 4 4 4 3 3 2 2 2 2 1 1 0 0 0 ] [ 0 0 0 1 1 2 2 2 2 3 3 4 4 4 4 5 5 5 6 6 6 7 7 7 8 8 8 9 9 9 10 10 10 11 11 ] [ 0 2 2 4 4 1 1 6 3 3 8 5 5 5 0 10 7 7 7 2 9 9 9 4 11 11 6 8 0 10 10 2 4 6 8 ] [ 4 10 1 2 3 0 6 10 4 7 7 7 8 0 2 5 5 4 2 9 9 9 6 1 10 8 11 11 0 3 4 5 2 6 8 ] [ 8 6 4 2 0 10 9 7 5 3 1 11 9 7 5 3 1 11 9 7 5 4 2 0 10 8 6 4 2 0 10 8 6 4 2 ] ]; stable = [ 10 0 10 0 5 5 5 10 0 6 6 11 1 11 1 6 2 2 2 7 7 7 2 8 8 3 3 8 4 4 4 9 9 9 4 ]; texts = [ "" "" "" "" ]; zipped = { a = { name = "a"; values = [ 3 5 5 ]; }; c = { name = "c"; values = [ 8 5 5 ]; }; e = { name = "e"; values = [ 8 1 1 ]; }; }; } { closure = [ 4 -1 2.5 9007199254740992 9.3e+18 0 2 9 11 6 1 7 5 19 16 23 18 13 3 8 15 14 12 39 26 33 47 30 37 25 27 20 10 17 31 22 29 21 79 46 53 67 40 61 75 44 51 32 55 34 41 35 24 63 38 45 59 36 43 28 65 69 71 42 49 77 73 57 ]; common = [ { } { } ]; equal = [ ]; filtered = [ 3 6 0 6 0 6 9 3 9 ]; found = [ true true true true false ]; groups = { "0" = [ 4 8 0 4 8 0 4 8 ]; "1" = [ 1 9 1 5 9 ]; "2" = [ 6 10 2 6 10 2 6 ]; "3" = [ 11 3 11 3 7 11 ]; }; input = [ 11 1 3 4 6 8 10 0 2 4 6 8 10 0 2 4 6 8 9 11 1 3 5 7 9 11 ]; left = { a = 4; c = 8; e = 0; }; lists = [ [ 2 ] [ 4 ] [ -1 ] ]; mixed = [ 0 0 9007199254740993 9223372036854775807 ]; nested = [ [ ] [ ] [ ] [ 0 ] [ 2 ] ]; parts = { right = [ 3 6 0 6 0 6 9 3 9 ]; wrong = [ 11 1 4 8 10 2 4 8 10 2 4 8 11 1 5 7 11 ]; }; removed = { a = 4; c = 8; e = 0; }; right = { b = 4; d = 4; "x y" = 8; }; sorted = [ [ 0 0 1 1 2 2 3 3 4 4 4 5 6 6 6 7 8 8 8 9 9 10 10 11 11 11 ] [ 11 11 11 10 10 9 9 8 8 8 7 6 6 6 5 4 4 4 3 3 2 2 1 1 0 0 ] [ 0 0 1 1 2 2 3 3 4 4 4 5 6 6 6 7 8 8 8 9 9 10 10 11 11 11 ] [ 1 11 3 2 4 4 6 6 8 8 0 10 2 9 4 1 11 6 3 8 5 10 0 7 9 11 ] [ 1 10 11 0 3 4 6 10 4 8 0 2 4 2 6 6 8 8 9 1 11 3 7 5 9 11 ] [ 11 9 7 5 3 1 11 9 8 6 4 2 0 10 8 6 4 2 0 10 8 6 4 3 1 11 ] ]; stable = [ 10 0 10 0 5 11 1 6 6 6 11 1 11 2 2 7 3 8 8 8 3 4 4 4 9 9 ]; texts = [ ]; zipped = { a = { name = "a"; values = [ 4 4 ]; }; b = { name = "b"; values = [ 4 4 ]; }; c = { name = "c"; values = [ 8 8 ]; }; d = { name = "d"; values = [ 4 4 ]; }; e = { name = "e"; values = [ 0 0 ]; }; "x y" = { name = "x y"; values = [ 8 8 ]; }; }; } { closure = [ 9007199254740992 9.3e+18 1 3 5 2 8 7 10 11 12 17 15 14 21 23 18 25 19 35 24 31 22 29 43 28 47 30 37 51 32 39 26 71 42 49 63 38 45 59 36 57 61 75 44 65 79 46 53 33 77 73 67 40 ]; common = [ { } { } ]; equal = [ ]; filtered = [ 3 9 6 0 6 0 6 9 3 9 3 9 ]; found = [ true true true true false ]; groups = { "0" = [ 4 8 0 4 8 0 4 ]; "1" = [ 1 5 9 1 9 1 5 9 1 5 9 ]; "2" = [ 2 6 10 2 6 10 2 6 ]; "3" = [ 11 3 7 11 7 11 3 7 11 3 7 11 ]; }; input = [ 11 1 3 5 7 9 11 1 2 4 6 8 10 0 2 4 6 8 10 0 2 4 6 7 9 11 1 3 5 7 9 11 1 3 5 7 9 11 ]; left = { b = 7; }; lists = [ ]; mixed = [ 0 ]; nested = [ [ ] [ ] [ ] [ ] [ 2 0 9007199254740992 ] [ 2.5 9007199254740992 9.0072e+15 ] [ 9007199254740992 9.0072e+15 9.3e+18 ] [ 9.0072e+15 9.3e+18 ] ]; parts = { right = [ 3 9 6 0 6 0 6 9 3 9 3 9 ]; wrong = [ 11 1 5 7 11 1 2 4 8 10 2 4 8 10 2 4 7 11 1 5 7 11 1 5 7 11 ]; }; removed = { b = 7; }; right = { }; sorted = [ [ 0 0 1 1 1 1 2 2 2 3 3 3 4 4 4 5 5 5 6 6 6 7 7 7 7 8 8 9 9 9 9 10 10 11 11 11 11 11 ] [ 11 11 11 11 11 10 10 9 9 9 9 8 8 7 7 7 7 6 6 6 5 5 5 4 4 4 3 3 3 2 2 2 1 1 1 1 0 0 ] [ 0 0 1 1 1 1 2 2 2 3 3 3 4 4 4 5 5 5 6 6 6 7 7 7 7 8 8 9 9 9 9 10 10 11 11 11 11 11 ] [ 1 11 3 0 5 2 2 7 4 4 9 1 6 6 1 11 7 2 9 4 1 11 6 3 3 8 8 5 5 10 0 10 7 7 9 9 11 11 ] [ 1 10 11 0 6 3 7 10 4 7 5 9 2 11 8 2 4 1 9 6 0 4 7 2 9 6 1 1 8 11 3 5 11 3 7 5 9 11 ] [ 11 9 7 5 3 1 11 9 7 5 3 1 11 9 7 6 4 2 0 10 8 6 4 2 0 10 8 6 4 2 1 11 9 7 5 3 1 11 ] ]; stable = [ 5 10 0 10 0 5 5 11 1 11 1 6 6 6 11 1 11 1 11 7 2 2 2 7 7 7 3 8 8 3 3 9 4 4 4 9 9 9 ]; texts = [ "a" "a" "é" ]; zipped = { b = { name = "b"; values = [ 7 7 ]; }; }; } ]
+> random { kind = "lists"; seed = 3000; count = 6; }
+= [ { closure = [ 9007199254740993 9223372036854775807 0 1 7 3 8 15 14 10 17 31 22 29 21 35 24 63 38 45 59 36 43 28 71 42 49 77 73 57 ]; common = [ { c = 6; } { c = 4; } ]; equal = [ [ false false false false false false false false false false false false false false false ] ]; filtered = [ 0 6 9 3 9 3 9 0 6 0 6 0 9 ]; found = [ true true true true false ]; groups = { "0" = [ 0 4 0 4 8 0 4 8 0 4 ]; "1" = [ 9 1 5 9 1 5 9 5 9 ]; "2" = [ 2 6 2 6 10 2 6 10 2 ]; "3" = [ 7 11 3 7 11 3 7 11 7 ]; }; input = [ 0 2 4 6 7 9 11 1 3 5 7 9 11 1 3 5 7 9 11 0 2 4 6 8 10 0 2 4 6 8 10 0 2 4 5 7 9 ]; left = { b = 8; c = 4; d = 0; "x y" = 4; }; lists = [ [ 0 ] [ 9007199254740993 ] [ 9223372036854775807 ] [ 2 ] [ 4 ] [ -1 ] [ 2.5 ] [ 9007199254740992 ] ]; mixed = [ 0 0 1 2 2 3 3 5 9007199254740993 9223372036854775807 ]; nested = [ ]; parts = { right = [ 0 6 9 3 9 3 9 0 6 0 6 0 9 ]; wrong = [ 2 4 7 11 1 5 7 11 1 5 7 11 2 4 8 10 2 4 8 10 2 4 5 7 ]; }; removed = { b = 8; d = 0; "x y" = 4; }; right = { a = 2; c = 6; e = 2; }; sorted = [ [ 0 0 0 0 1 1 2 2 2 2 3 3 4 4 4 4 5 5 5 6 6 6 7 7 7 7 8 8 9 9 9 9 10 10 11 11 11 ] [ 11 11 11 10 10 9 9 9 9 8 8 7 7 7 7 6 6 6 5 5 5 4 4 4 4 3 3 2 2 2 2 1 1 0 0 0 0 ] [ 0 0 0 0 1 1 2 2 2 2 3 3 4 4 4 4 5 5 5 6 6 6 7 7 7 7 8 8 9 9 9 9 10 10 11 11 11 ] [ 0 2 4 1 6 7 9 1 11 3 3 0 5 5 2 7 7 4 9 9 6 11 11 8 0 10 0 2 2 4 4 6 8 5 10 7 9 ] [ 0 4 7 2 9 6 7 9 1 4 11 3 11 7 5 6 0 9 1 4 10 11 3 5 2 6 8 10 8 0 0 4 7 2 2 5 9 ] [ 9 7 5 4 2 0 10 8 6 4 2 0 10 8 6 4 2 0 11 9 7 5 3 1 11 9 7 5 3 1 11 9 7 6 4 2 0 ] ]; stable = [ 0 5 5 0 10 0 10 0 5 6 11 1 11 1 11 6 6 2 7 7 7 2 2 2 7 3 3 8 8 4 9 9 9 4 4 4 9 ]; texts = [ "aa" "aab" "ab" "é" ]; zipped = { a = { name = "a"; values = [ 2 2 ]; }; b = { name = "b"; values = [ 8 8 ]; }; c = { name = "c"; values = [ 4 6 6 ]; }; d = { name = "d"; values = [ 0 0 ]; }; e = { name = "e"; values = [ 2 2 ]; }; "x y" = { name = "x y"; values = [ 4 4 ]; }; }; } { closure = [ ]; common = [ { a = 3; c = 7; e = 2; } { a = 5; c = 5; e = 0; } ]; equal = [ [ false false false false false false false false false false false false false false false ] ]; filtered = [ 0 6 0 3 9 3 9 3 6 0 ]; found = [ true true true true false ]; groups = { "0" = [ 8 0 4 8 0 8 0 ]; "1" = [ 1 5 9 1 5 9 1 5 ]; "2" = [ 10 2 6 10 6 10 2 ]; "3" = [ 3 7 11 3 7 11 3 ]; }; input = [ 8 10 0 2 4 6 8 10 0 1 3 5 7 9 11 1 3 5 7 9 11 1 3 5 6 8 10 0 2 ]; left = { a = 5; c = 5; e = 0; }; lists = [ [ 1 ] [ 2 ] [ 4 ] [ -1 ] [ 2.5 ] [ 9007199254740992 ] ]; mixed = [ -1 0 2 2.5 4 ]; nested = [ [ 2 0 ] [ 2.5 9007199254740992 ] [ 9.0072e+15 ] [ 9007199254740992 9.0072e+15 ] [ 9.3e+18 ] ]; parts = { right = [ 0 6 0 3 9 3 9 3 6 0 ]; wrong = [ 8 10 2 4 8 10 1 5 7 11 1 5 7 11 1 5 8 10 2 ]; }; removed = { }; right = { a = 3; c = 7; e = 2; }; sorted = [ [ 0 0 0 1 1 1 2 2 3 3 3 4 5 5 5 6 6 7 7 8 8 8 9 9 10 10 10 11 11 ] [ 11 11 10 10 10 9 9 8 8 8 7 7 6 6 5 5 5 4 3 3 3 2 2 1 1 1 0 0 0 ] [ 0 0 0 1 1 1 2 2 3 3 3 4 5 5 5 6 6 7 7 8 8 8 9 9 10 10 10 11 11 ] [ 1 3 8 5 0 10 7 2 9 4 1 11 6 3 8 5 0 10 6 1 8 3 0 10 5 2 7 9 11 ] [ 10 1 8 3 0 4 7 2 6 5 10 8 9 0 1 3 7 1 5 9 11 11 3 5 6 10 8 0 2 ] [ 2 0 10 8 6 5 3 1 11 9 7 5 3 1 11 9 7 5 3 1 0 10 8 6 4 2 0 10 8 ] ]; stable = [ 10 0 10 0 5 5 5 10 0 6 1 11 1 11 1 6 2 7 7 2 8 8 3 3 3 8 4 9 9 ]; texts = [ "" ]; zipped = { a = { name = "a"; values = [ 5 3 3 ]; }; c = { name = "c"; values = [ 5 7 7 ]; }; e = { name = "e"; values = [ 0 2 2 ]; }; }; } { closure = [ 1 3 5 2 0 9007199254740993 9223372036854775807 8 7 10 11 12 17 15 14 21 23 18 25 19 35 24 31 22 29 43 28 47 30 37 51 32 39 26 71 42 49 63 38 45 59 36 57 61 75 44 65 79 46 53 33 77 73 67 40 ]; common = [ { e = 5; } { e = 6; } ]; equal = [ [ false false false false false false false false false false false false false false false ] ]; filtered = [ 0 6 0 6 9 3 9 3 9 6 0 6 0 ]; found = [ true true true true false ]; groups = { "0" = [ 8 0 4 8 0 4 8 4 8 0 4 8 0 ]; "1" = [ 9 1 5 9 1 5 9 1 ]; "2" = [ 10 2 6 10 2 6 2 6 10 2 6 10 ]; "3" = [ 11 3 7 11 3 7 11 ]; }; input = [ 8 10 0 2 4 6 8 10 0 2 4 6 8 9 11 1 3 5 7 9 11 1 3 5 7 9 11 1 2 4 6 8 10 0 2 4 6 8 10 0 ]; left = { e = 6; }; lists = [ [ 0 ] ]; mixed = [ 0 2 ]; nested = [ ]; parts = { right = [ 0 6 0 6 9 3 9 3 9 6 0 6 0 ]; wrong = [ 8 10 2 4 8 10 2 4 8 11 1 5 7 11 1 5 7 11 1 2 4 8 10 2 4 8 10 ]; }; removed = { }; right = { a = 1; c = 1; e = 5; }; sorted = [ [ 0 0 0 0 1 1 1 2 2 2 2 3 3 4 4 4 4 5 5 6 6 6 6 7 7 8 8 8 8 8 9 9 9 10 10 10 10 11 11 11 ] [ 11 11 11 10 10 10 10 9 9 9 8 8 8 8 8 7 7 6 6 6 6 5 5 4 4 4 4 3 3 2 2 2 2 1 1 1 0 0 0 0 ] [ 0 0 0 0 1 1 1 2 2 2 2 3 3 4 4 4 4 5 5 6 6 6 6 7 7 8 8 8 8 8 9 9 9 10 10 10 10 11 11 11 ] [ 1 3 8 0 5 0 0 10 2 7 2 2 4 9 4 4 6 1 11 6 6 8 8 10 2 4 9 6 1 11 8 8 3 0 10 10 5 7 9 11 ] [ 10 1 8 3 6 0 7 4 8 5 4 2 6 9 9 6 10 1 1 10 8 0 2 11 11 2 8 4 0 3 7 4 5 9 11 2 6 10 8 0 ] [ 0 10 8 6 4 2 0 10 8 6 4 2 1 11 9 7 5 3 1 11 9 7 5 3 1 11 9 8 6 4 2 0 10 8 6 4 2 0 10 8 ] ]; stable = [ 10 0 10 0 5 5 10 0 10 0 6 6 11 1 11 1 11 1 6 6 2 2 7 7 2 2 8 8 8 3 3 8 8 4 4 9 9 9 4 4 ]; texts = [ "aab" "bé" "béa" "éa" ]; zipped = { a = { name = "a"; values = [ 1 1 ]; }; c = { name = "c"; values = [ 1 1 ]; }; e = { name = "e"; values = [ 6 5 5 ]; }; }; } { closure = [ 2.5 9007199254740992 9.3e+18 0 1 7 3 8 15 14 10 17 31 22 29 21 35 24 63 38 45 59 36 43 28 71 42 49 77 73 57 ]; common = [ { e = 1; } { e = 4; } ]; equal = [ [ false false false false false false false false false false false false false false false ] [ false false false false false false false false false false true false true false false ] ]; filtered = [ 0 6 0 6 0 3 9 3 9 3 ]; found = [ true true true true false ]; groups = { "0" = [ 8 0 4 8 0 4 8 0 ]; "1" = [ 5 1 5 9 1 5 9 1 ]; "2" = [ 10 2 6 10 2 6 10 ]; "3" = [ 7 3 7 11 3 7 11 3 ]; }; input = [ 5 7 8 10 0 2 4 6 8 10 0 2 4 6 8 10 0 1 3 5 7 9 11 1 3 5 7 9 11 1 3 ]; left = { e = 4; }; lists = [ [ -1 ] [ 2.5 ] [ 9007199254740992 ] [ 9.3e+18 ] [ 1 ] [ 3 ] [ 5 ] [ 2 ] ]; mixed = [ -1 0 0 0 2 2 2.5 4 4 9007199254740993 9223372036854775807 9223372036854775807 ]; nested = [ [ 0 9007199254740993 ] [ 2 0 9007199254740993 ] [ 5 2 0 ] ]; parts = { right = [ 0 6 0 6 0 3 9 3 9 3 ]; wrong = [ 5 7 8 10 2 4 8 10 2 4 8 10 1 5 7 11 1 5 7 11 1 ]; }; removed = { }; right = { a = 5; b = 1; c = 6; d = 2; e = 1; "x y" = 6; }; sorted = [ [ 0 0 0 1 1 1 2 2 3 3 3 4 4 5 5 5 6 6 7 7 7 8 8 8 9 9 10 10 10 11 11 ] [ 11 11 10 10 10 9 9 8 8 8 7 7 7 6 6 5 5 5 4 4 3 3 3 2 2 1 1 1 0 0 0 ] [ 0 0 0 1 1 1 2 2 3 3 3 4 4 5 5 5 6 6 7 7 7 8 8 8 9 9 10 10 10 11 11 ] [ 0 5 7 1 3 8 5 0 10 7 2 9 4 1 11 6 3 8 5 0 10 7 2 9 4 1 11 6 3 8 10 ] [ 7 10 5 8 0 0 4 1 2 3 6 10 7 8 0 5 4 2 9 6 1 8 11 10 3 7 5 9 1 11 3 ] [ 3 1 11 9 7 5 3 1 11 9 7 5 3 1 0 10 8 6 4 2 0 10 8 6 4 2 0 10 8 7 5 ] ]; stable = [ 5 10 0 10 0 10 0 5 5 6 6 1 11 1 11 1 7 2 2 7 7 8 8 8 3 3 3 4 4 9 9 ]; texts = [ "" "B" "Bb" "a" "aab" "abB" "b" ]; zipped = { a = { name = "a"; values = [ 5 5 ]; }; b = { name = "b"; values = [ 1 1 ]; }; c = { name = "c"; values = [ 6 6 ]; }; d = { name = "d"; values = [ 2 2 ]; }; e = { name = "e"; values = [ 4 1 1 ]; }; "x y" = { name = "x y"; values = [ 6 6 ]; }; }; } { closure = [ 2 ]; common = [ { } { } ]; equal = [ [ false false false false false false false false false false false false false false false ] [ false false false false false false false false false false false false false false true ] ]; filtered = [ ]; found = [ false true true false false ]; groups = { "1" = [ 5 ]; }; input = [ 5 ]; left = { b = 5; d = 0; e = 5; }; lists = [ [ 5 ] [ 2 ] [ 0 ] [ 9007199254740993 ] [ 9223372036854775807 ] ]; mixed = [ 0 1 2 3 5 9.0072e+15 9007199254740993 9.3e+18 ]; nested = [ [ -1 ] [ 2 0 ] [ 2 3 5 ] [ 2.5 9007199254740992 ] [ 3 5 2 ] [ 5 2 0 ] [ 9.0072e+15 ] [ 9007199254740992 9.0072e+15 ] ]; parts = { right = [ ]; wrong = [ 5 ]; }; removed = { b = 5; d = 0; e = 5; }; right = { }; sorted = [ [ 5 ] [ 5 ] [ 5 ] [ 5 ] [ 5 ] [ 5 ] ]; stable = [ 5 ]; texts = [ "" "" "" ]; zipped = { b = { name = "b"; values = [ 5 5 ]; }; d = { name = "d"; values = [ 0 0 ]; }; e = { name = "e"; values = [ 5 5 ]; }; }; } { closure = [ 9223372036854775807 0 2 4 -1 2.5 9007199254740992 9.3e+18 1 3 7 5 9 11 6 8 10 15 14 12 19 16 23 18 13 17 21 31 22 29 25 39 26 33 47 30 37 27 20 35 24 43 28 63 38 45 59 36 51 32 79 46 53 67 40 61 75 44 55 34 41 71 42 49 57 77 73 65 69 ]; common = [ { b = 5; "x y" = 1; } { b = 6; "x y" = 5; } ]; equal = [ [ false false false false false false false false false false false false false false false ] [ false false false false false false false false false false true true true false false ] ]; filtered = [ 9 3 9 0 ]; found = [ true true true true false ]; groups = { "0" = [ 0 4 ]; "1" = [ 5 9 1 5 9 ]; "2" = [ 2 ]; "3" = [ 7 11 3 7 11 ]; }; input = [ 5 7 9 11 1 3 5 7 9 11 0 2 4 ]; left = { b = 6; d = 1; "x y" = 5; }; lists = [ [ 9.0072e+15 ] [ 9.3e+18 ] [ 0 ] [ 2 ] ]; mixed = [ 0 2 3 5 9007199254740993 ]; nested = [ [ ] [ ] ]; parts = { right = [ 9 3 9 0 ]; wrong = [ 5 7 11 1 5 7 11 2 4 ]; }; removed = { d = 1; }; right = { b = 5; "x y" = 1; }; sorted = [ [ 0 1 2 3 4 5 5 7 7 9 9 11 11 ] [ 11 11 9 9 7 7 5 5 4 3 2 1 0 ] [ 0 1 2 3 4 5 5 7 7 9 9 11 11 ] [ 5 7 9 1 11 3 5 7 9 11 0 2 4 ] [ 7 5 9 1 11 3 7 5 9 11 0 4 2 ] [ 4 2 0 11 9 7 5 3 1 11 9 7 5 ] ]; stable = [ 5 5 0 11 1 11 7 7 2 3 9 9 4 ]; texts = [ "" "" "aa" "aabB" "ab" "béa" "éaa" ]; zipped = { b = { name = "b"; values = [ 6 5 5 ]; }; d = { name = "d"; values = [ 1 1 ]; }; "x y" = { name = "x y"; values = [ 5 1 1 ]; }; }; } ]
+> random { kind = "numbers"; seed = 1000; count = 1; } #timestamps
+= [ 1 ]
+> random { kind = "numbers"; seed = 2000; count = 1; } #timestamps
+= [ false ]
+> random { kind = "numbers"; seed = 3000; count = 1; } #timestamps
+= [ 0 ]
+> random { kind = "numbers"; seed = 11000; count = 1; } #timestamps
+= [ false ]
+> random { kind = "numbers"; seed = 12000; count = 1; } #timestamps
+= [ -9.22337e+18 ]
+> random { kind = "numbers"; seed = 13000; count = 1; } #timestamps
+= [ true ]
+> random { kind = "numbers"; seed = 14000; count = 1; } #timestamps
+= [ false ]
+> random { kind = "numbers"; seed = 15000; count = 1; } #timestamps
+= [ -1e+300 ]
+> random { kind = "numbers"; seed = 16000; count = 1; } #timestamps
+… while evaluating the second argument passed to builtins.bitXor
+! expected an integer but found a float: 9.3e+18
+> random { kind = "numbers"; seed = 17000; count = 1; } #timestamps
+= [ true ]
+> random { kind = "numbers"; seed = 18000; count = 1; } #timestamps
+= [ 9.3e+18 ]
+> random { kind = "numbers"; seed = 19000; count = 1; } #timestamps
+= [ false ]
+> random { kind = "numbers"; seed = 20000; count = 1; } #timestamps
+= [ 1.0842e+281 ]
+> random { kind = "damaged-json"; seed = 1000; count = 1; } #timestamps
+= [ 1.13468 ]
+> random { kind = "damaged-json"; seed = 2000; count = 1; } #timestamps
+= [ 9.0072e+13 ]
+> random { kind = "damaged-json"; seed = 3000; count = 1; } #timestamps
+= [ { "A😀" = 12; "b€" = 7.79136e-22; "😀\n\\A" = [ true [ ] ]; } ]
+> random { kind = "damaged-json"; seed = 11000; count = 1; } #timestamps
+= [ 9223372036854775807 ]
+> random { kind = "damaged-json"; seed = 12000; count = 1; } #timestamps
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 13: syntax error while parsing value - unexpected '['; expected end of input
+> random { kind = "damaged-json"; seed = 13000; count = 1; } #timestamps
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - invalid literal; last read: '0.579x'; expected end of input
+> random { kind = "damaged-json"; seed = 14000; count = 1; } #timestamps
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 11: syntax error while parsing value - unexpected ']'; expected end of input
+> random { kind = "damaged-json"; seed = 15000; count = 1; } #timestamps
+… while decoding a JSON string
+! [json.exception.parse_error.101] parse error at line 1, column 7: syntax error while parsing value - invalid string: '\u' must be followed by 4 hex digits; last read: '"\u004\'
+> random { kind = "damaged-json"; seed = 16000; count = 1; } #timestamps
+= [ "é😀\n\\" ]
+> random { kind = "damaged-json"; seed = 17000; count = 1; } #timestamps
+= [ { "\\" = -9223372036854775808; "b€" = null; } ]
+> random { kind = "damaged-json"; seed = 18000; count = 1; } #timestamps
+= [ { "\"/é/" = [ 12.5781 true ]; "/b€" = [ 7.02468 ]; "é😀\n\\" = { "" = "\\A😀"; A = null; "b€" = 7.2468; }; } ]
+> random { kind = "damaged-json"; seed = 19000; count = 1; } #timestamps
+= [ [ ] ]
+> random { kind = "damaged-json"; seed = 20000; count = 1; } #timestamps
+= [ [ -7.46802 true ] ]
+> random { kind = "damaged-toml"; seed = 1000; count = 1; } #timestamps
+= [ { z = false; "é y" = { x-1 = "é\\,'é\\"; }; } ]
+> random { kind = "damaged-toml"; seed = 2000; count = 1; } #timestamps
+! while parsing TOML: [error] bad float: invalid format
+!  --> fromTOML
+!    |
+!  2 |   a = 1_0001.a . a = '''0xc30xa9\,''''
+!    |             ^-- here
+! Hint: valid  : +1.0, -2e-2, 3.141_592_653_589, inf, nan
+! Hint: invalid: .0, 1., _1.0, 1.0_, 1_.0, 1.0__0
+! [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  2 |   a = 1_0001.a . a = '''0xc30xa9\,''''
+!    |                            ^-- here
+> random { kind = "damaged-toml"; seed = 3000; count = 1; } #timestamps
+= [ { b = { a = { _type = "timestamp"; value = "2024-02-29T23:59:60.123456700-08:30"; }; }; } ]
+> random { kind = "damaged-toml"; seed = 11000; count = 1; } #timestamps
+= [ { } ]
+> random { kind = "damaged-toml"; seed = 12000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::parse_key_value_pair: invalid key value separator `=`
+!  --> fromTOML
+!    |
+!  1 | "\u0061" = { a.x-1 . "\u0061" """["0xc30xa9#]\t\"",
+!    |                               ^-- expected =
+! [error] toml::parse_inline_table: missing closing bracket `}`
+!  --> fromTOML
+!    |
+!  1 | ... x-1 . "\u0061" """["0xc30xa9#]\t\"",
+!    |                                   ^-- expected `}`, reached line end
+! [error] toml::parse_key_value_pair: invalid key value separator `=`
+!  --> fromTOML
+!    |
+!  2 | 0o17, ], 1 = +12, 'z' = '' }
+!    |     ^-- expected =
+! [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  2 | 0o17, ], 1 = +12, 'z' = '' }
+!    |                 ^-- here
+> random { kind = "damaged-toml"; seed = 13000; count = 1; } #timestamps
+! while parsing TOML: [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  4 | "\u0061" =]''
+!    |           ^-- here
+! [error] toml::parse_key_value_pair: invalid key value separator `=`
+!  --> fromTOML
+!    |
+!  5 | a "
+!    |   ^-- expected =
+! [error] toml::parse_key_value_pair: invalid key value separator `=`
+!  --> fromTOML
+!    |
+!  6 | a''' # c
+!    |  ^-- expected =
+> random { kind = "damaged-toml"; seed = 14000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::parse_key_value_pair: invalid key value separator `=`
+!  --> fromTOML
+!    |
+!  1 | b.e"0xc30xa90x0d(CARRIAGE RETURN)
+!    |    ^-- expected =
+! [error] toml::parse_basic_string: invalid string format
+!  --> fromTOML
+!    |
+!  2 | ".'z' = [ # c
+!    |              ^-- expected "
+! [error] toml::parse_simple_key: invalid key: key must be "quoted", 'quoted-literal', or bare key.
+!  --> fromTOML
+!    |
+!  3 | ]
+!    | ^-- expected alpha [a-zA-Z], digit [0-9], -, or _
+! Hint: non-ASCII scripts are allowed in toml v1.1.0, but not in v1.0.0.
+> random { kind = "damaged-toml"; seed = 15000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::parse_key_value_pair: invalid key value separator `=`
+!  --> fromTOML
+!    |
+!  1 | "0xc30xa9 y"
+!    |        ^-- expected =
+! [error] toml::parse_simple_key: invalid key: key must be "quoted", 'quoted-literal', or bare key.
+!  --> fromTOML
+!    |
+!  2 | { a = false }
+!    | ^-- expected alpha [a-zA-Z], digit [0-9], -, or _
+! Hint: non-ASCII scripts are allowed in toml v1.1.0, but not in v1.0.0.
+! [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  2 | { a = false }
+!    |             ^-- here
+! [error] toml::parse_file: invalid array-table key
+!  --> fromTOML
+!    |
+!  4 | [[x-1]
+!    |      ^-- expected ]]
+> random { kind = "damaged-toml"; seed = 16000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  4 | 1 = """\n\\""" # c
+!    | ^-- inserting this
+!    | ...
+!    |
+!  3 | 1 = -7
+!    |     ^^-- but value already exists
+> random { kind = "damaged-toml"; seed = 17000; count = 1; } #timestamps
+= [ { a = { a = [ { } ]; }; } ]
+> random { kind = "damaged-toml"; seed = 18000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  3 |   "0xc30xa9 y" = [ # c
+!    |   ^^^^^^-- inserting this
+!    | ...
+!    |
+!  1 | "0xc30xa9 y" = { 'z' = inf, x-1 = true, a . b = [
+!    |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^--
+!  2 | ... ' = inf, x-1 = true, a . b = [0x0a(LINE FEED)  ] }
+!    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-- but value already exists
+> random { kind = "damaged-toml"; seed = 19000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  2 | [1]
+!    | ^^^-- inserting this
+!    | ...
+!    |
+!  1 |   1 = true
+!    |       ^^^^-- this table is explicitly defined
+> random { kind = "damaged-toml"; seed = 20000; count = 1; } #timestamps
+= [ { } ]
+> random { kind = "toml"; seed = 1000; count = 1; } #timestamps
+= [ { a = { "1" = { a = { "1" = "é "; }; }; }; z = { }; } ]
+> random { kind = "toml"; seed = 2000; count = 1; } #timestamps
+= [ { "é y" = { c = [ { "é y" = false; } ]; }; } ]
+> random { kind = "toml"; seed = 3000; count = 1; } #timestamps
+= [ { b = { }; x-1 = { x-1 = ""; }; } ]
+> random { kind = "toml"; seed = 11000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  9 | b = [ # c
+!    | ^-- inserting this
+!    | ...
+!    |
+!  2 | b = [ # c
+!    |     ^^^^^-- and
+!  3 | ...
+!    | ^^^-- and
+!  7 | [[b.1]]0x0a(LINE FEED)b = [ # c0x0a(LINE FEED)[-7 ,0x0a(LINE FEED)'''''', # c0x0a(LINE FEED)] ,-7, false0x0a(LINE FEED)   # c0x0a(LINE FEED)]
+!    | ^^^^^^^^-- but value already exists
+> random { kind = "toml"; seed = 12000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  6 | [c.c.a . "0xc30xa9 y".a]
+!    | ^^^^^^^^^^^^^^^^^^-- while inserting this
+!    | ...
+!    |
+!  5 | c = 0o17 # c
+!    |     ^^^^-- non-table value already exists
+> random { kind = "toml"; seed = 13000; count = 1; } #timestamps
+= [ { a = { a = { x-1 = -0.25; }; }; } ]
+> random { kind = "toml"; seed = 14000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  3 | a = 0xfF_0 # c
+!    | ^-- inserting this
+!    | ...
+!    |
+!  1 |   a = { "0xc30xa9 y" = { 'z' = 6.02e+23, x-1 . b.a = 9223372036854775807 }, x-1 . "0xc30xa9 y" = f ...
+!    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^--
+!  2 | ... }, x-1 . "0xc30xa9 y" = false, a = [0x0a(LINE FEED)] }
+!    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-- but value already exists
+> random { kind = "toml"; seed = 15000; count = 1; } #timestamps
+= [ { } ]
+> random { kind = "toml"; seed = 16000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  7 | ["0xc30xa9 y"]
+!    | ^^^^^^^^-- inserting this
+!    | ...
+!    |
+!  3 |   "0xc30xa9 y" = ['''a "
+!    |            ^^^^^^^-- and
+!  4 | ...
+!    | ^^^-- and
+!  6 | a ''',0x0a(LINE FEED){ c = 2024-02-29t23:59:60.1234567-08:30 }0x0a(LINE FEED)  ,]
+!    | ^^^^^^^-- this table is explicitly defined
+> random { kind = "toml"; seed = 17000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  2 | ["0xc30xa9 y".x-1 . "\u0061"]
+!    | ^^^^^^^^^^^^^^^^^^^^^^^-- while inserting this
+!    | ...
+!    |
+!  1 |   "0xc30xa9 y" = true
+!    |            ^^^^-- non-table value already exists
+> random { kind = "toml"; seed = 18000; count = 1; } #timestamps
+! while parsing TOML: [error] toml::parse_local_time: invalid time.
+!  --> fromTOML
+!    |
+!  2 | b.'z' = 24:00:00
+!    |         ^-- hour must be 00-23, minute must be 00-59.
+> random { kind = "toml"; seed = 19000; count = 1; } #timestamps
+= [ { a = { a = [ " =" { x-1 = { "é y" = 6.02e+23; }; } ]; }; c = { }; x-1 = "'é"; } ]
+> random { kind = "toml"; seed = 20000; count = 1; } #timestamps
+= [ { c = { }; } ]
+> random { kind = "strings"; seed = 1000; count = 1; }
+= [ { joined = "ab€béxbéx"; json = "[\"béxbéx\",\"ab€béxbéx\"]"; names = [ ]; old = [ "éx" "é" ]; part = 1; replaced = "b<0>b<0>"; size = 8; subject = "béxbéx"; } ]
+> random { kind = "strings"; seed = 2000; count = 1; }
+= [ { joined = ""; json = "[\"ab€xbéxbéx\",\"\"]"; names = [ "{\"ab€\":\"ab€\"}" "{\"\":\"\"}" "{\"é\":\"é\"}" "{\"\":\"\"}" ]; old = [ ]; part = 1; replaced = "ab€xbéxbéx"; size = 14; subject = "ab€xbéxbéx"; } ]
+> random { kind = "strings"; seed = 4000; count = 1; }
+= [ { joined = "ab€ aab€ aabé"; json = "[\" aab€ aabé\",\"ab€ aab€ aabé\"]"; names = [ ]; old = [ "éx" "é" ]; part = 5; replaced = " aab€ aab<1>"; size = 13; subject = " aab€ aabé"; } ]
+> random { kind = "strings"; seed = 5000; count = 1; }
+= [ { joined = ""; json = "[\"aab€ aab€ aab\",\"\"]"; names = [ "{\"ab€\":\"ab€\"}" "{\"\":\"\"}" "{\"é\":\"é\"}" ]; old = [ ]; part = 7; replaced = "aab€ aab€ aab"; size = 17; subject = "aab€ aab€ aab"; } ]
+> random { kind = "strings"; seed = 6000; count = 1; }
+= [ { joined = "abxab "; json = "[\"ab\",\"abxab \"]"; names = [ "{\"\":\"\"}" ]; old = [ "" ]; part = 0; replaced = "<0>a<0>b<0>"; size = 2; subject = "ab"; } ]
+> random { kind = "strings"; seed = 9000; count = 1; }
+= [ { joined = ""; json = "[\"\",\"\"]"; names = [ "{\"\":\"\"}" "{\"a\":\"a\"}" "{\"\":\"\"}" "{\"a\":\"a\"}" ]; old = [ "" ]; part = 0; replaced = "<0>"; size = 0; subject = ""; } ]
+> random { kind = "strings"; seed = 10000; count = 1; }
+= [ { joined = "ab€éxbééxbéééxbé"; json = "[\"éxbé\",\"ab€éxbééxbéééxbé\"]"; names = [ "{\"x\":\"x\"}" "{\"x\":\"x\"}" ]; old = [ "éx" "é" "éx" "" ]; part = 1; replaced = "<0><3>b<1><3>"; size = 6; subject = "éxbé"; } ]
+> random { kind = "strings"; seed = 11000; count = 1; }
+= [ { joined = "xbéxbéxaab"; json = "[\"xbéxbéx\",\"xbéxbéxaab\"]"; names = [ ]; old = [ "a" "aab" ]; part = 0; replaced = "xbéxbéx"; size = 9; subject = "xbéxbéx"; } ]

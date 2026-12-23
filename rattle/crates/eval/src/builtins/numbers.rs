@@ -7,15 +7,19 @@ use crate::vm::Vm;
 use crate::word::*;
 
 builtins! {
-    "__ceil" 1 Value |vm: &mut Vm, a| round(vm, a, f64::ceil);
-    "__floor" 1 Value |vm: &mut Vm, a| round(vm, a, f64::floor);
+    "__ceil" 1 Value |vm: &mut Vm, a| {
+        round(vm, a, f64::ceil, "while evaluating the first argument passed to builtins.ceil")
+    };
+    "__floor" 1 Value |vm: &mut Vm, a| {
+        round(vm, a, f64::floor, "while evaluating the first argument passed to builtins.floor")
+    };
     "__add" 2 Cell |vm: &mut Vm, a| arith(vm, a, Arith::Add);
     "__sub" 2 Cell |vm: &mut Vm, a| arith(vm, a, Arith::Sub);
     "__mul" 2 Cell |vm: &mut Vm, a| arith(vm, a, Arith::Mul);
     "__div" 2 Cell |vm: &mut Vm, a| arith(vm, a, Arith::Div);
-    "__bitAnd" 2 Cell |vm: &mut Vm, a| bits(vm, a, |x, y| x & y);
-    "__bitOr" 2 Cell |vm: &mut Vm, a| bits(vm, a, |x, y| x | y);
-    "__bitXor" 2 Cell |vm: &mut Vm, a| bits(vm, a, |x, y| x ^ y);
+    "__bitAnd" 2 Cell |vm: &mut Vm, a| bits(vm, a, &AND, |x, y| x & y);
+    "__bitOr" 2 Cell |vm: &mut Vm, a| bits(vm, a, &OR, |x, y| x | y);
+    "__bitXor" 2 Cell |vm: &mut Vm, a| bits(vm, a, &XOR, |x, y| x ^ y);
     "__lessThan" 2 Cell less_than;
 }
 
@@ -31,9 +35,22 @@ fn arith(vm: &mut Vm, a: Args, op: Arith) -> Answer {
     }
 }
 
-fn bits(vm: &mut Vm, a: Args, op: fn(i64, i64) -> i64) -> Answer {
-    let x = vm.need_int(vm.arg(a, 0))?;
-    let y = vm.need_int(vm.arg(a, 1))?;
+const AND: [&str; 2] = [
+    "while evaluating the first argument passed to builtins.bitAnd",
+    "while evaluating the second argument passed to builtins.bitAnd",
+];
+const OR: [&str; 2] = [
+    "while evaluating the first argument passed to builtins.bitOr",
+    "while evaluating the second argument passed to builtins.bitOr",
+];
+const XOR: [&str; 2] = [
+    "while evaluating the first argument passed to builtins.bitXor",
+    "while evaluating the second argument passed to builtins.bitXor",
+];
+
+fn bits(vm: &mut Vm, a: Args, why: &[&str; 2], op: fn(i64, i64) -> i64) -> Answer {
+    let x = vm.need(Vm::need_int, vm.arg(a, 0), why[0])?;
+    let y = vm.need(Vm::need_int, vm.arg(a, 1), why[1])?;
     Ok(vm.heap.int(op(x, y)))
 }
 
@@ -43,11 +60,11 @@ fn less_than(vm: &mut Vm, a: Args) -> Answer {
 }
 
 /// Nix goes through a float for an integer, too, and fails if that changes it.
-fn round(vm: &mut Vm, a: Args, how: fn(f64) -> f64) -> Answer {
+fn round(vm: &mut Vm, a: Args, how: fn(f64) -> f64, why: &str) -> Answer {
     let value = vm.arg(a, 0);
     let Some(number) = vm.heap.as_number(value) else {
         vm.fail_type("a float", value);
-        return Err(Failed);
+        return vm.explain(Err(Failed), why);
     };
     let rounded = how(number);
     let limit = -(i64::MIN as f64);

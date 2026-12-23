@@ -4,7 +4,11 @@
 //! loop forces then. The list in each file has its name, its arity, how the loop treats its last argument, and the function.
 
 mod basics;
+#[cfg(test)]
+mod cases;
+mod keys;
 mod lists;
+pub mod messages;
 mod numbers;
 mod paths;
 mod peeksort;
@@ -14,6 +18,7 @@ mod strings;
 
 use crate::error::{Class, Failed, Msg};
 pub use crate::run::Args;
+use crate::ops::Coerce;
 use crate::sym;
 use crate::sys;
 use crate::vm::Vm;
@@ -85,7 +90,10 @@ pub static BUILTINS: [Builtin; COUNT] = {
 
 /// The fields of `Vm` for the builtins.
 #[derive(Default)]
-pub struct BuiltinState {}
+pub struct BuiltinState {
+    /// The setting `abort-on-warn`.
+    pub abort_on_warn: bool,
+}
 
 /// Builtins that exist only with an experimental feature.
 const EXPERIMENTAL: [(&str, &str); 3] =
@@ -177,6 +185,64 @@ impl Vm {
     }
 
     // Arguments. Each function forces a cell and checks its type.
+
+    /// One of the functions below, and the trace for its failure.
+    #[inline(always)]
+    pub fn need<T>(
+        &mut self,
+        how: impl Fn(&mut Vm, Word) -> Result<T, Failed>,
+        cell: Word,
+        why: &str,
+    ) -> Result<T, Failed> {
+        let result = how(self, cell);
+        self.explain(result, why)
+    }
+
+    /// Nix gives the reason only for a value that is no list, and not for a failure to get the value.
+    #[inline(always)]
+    pub fn list_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
+        let value = self.forced(cell)?;
+        self.need(Vm::need_list, value, why)
+    }
+
+    /// As for a list.
+    #[inline(always)]
+    pub fn set_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
+        let value = self.forced(cell)?;
+        self.need(Vm::need_set, value, why)
+    }
+
+    /// The string for a value. Nix gives the reason only for a value that has no text.
+    pub fn text_for(&mut self, cell: Word, how: Coerce, why: &'static str) -> Result<Word, Failed> {
+        self.coerced_for(cell, how, why)
+    }
+
+    /// As `text_for`. It adds the text to `out` and its context to `c`.
+    #[inline(always)]
+    pub fn add_text_for(
+        &mut self,
+        cell: Word,
+        how: Coerce,
+        why: &'static str,
+        out: &mut Vec<u8>,
+        c: &mut CtxId,
+    ) -> Result<(), Failed> {
+        self.coerce_for(cell, how, why, out, c)
+    }
+
+    /// The cell of a name that must exist.
+    pub fn attr_for(&mut self, set: Word, name: Sym, why: &str) -> Result<Word, Failed> {
+        let cell = self.need_attr(set, name);
+        self.explain(cell, why)
+    }
+
+    /// Does something that can fail and keeps the current error.
+    pub fn aside<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        let waiting = self.error.set_aside();
+        let result = f(self);
+        self.error.resume(waiting);
+        result
+    }
 
     #[inline(always)]
     pub fn need_set(&mut self, cell: Word) -> Result<Word, Failed> {

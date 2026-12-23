@@ -3,7 +3,7 @@
 use super::{Answer, Args, builtins};
 use crate::error::{Class, Failed, Msg};
 use crate::ops::Coerce;
-use crate::regex::{Groups, Regex};
+use crate::regex::{self, Regex};
 use crate::sym;
 use crate::version;
 use crate::vm::Vm;
@@ -43,16 +43,19 @@ fn part_of(vm: &mut Vm, text: Word, range: Range<usize>) -> Word {
 }
 
 fn to_string(vm: &mut Vm, a: Args) -> Answer {
-    vm.coerced(vm.arg(a, 0), Coerce::MORE)
+    vm.text_for(vm.arg(a, 0), Coerce::MORE, "while evaluating the first argument passed to builtins.toString")
 }
 
 fn substring(vm: &mut Vm, a: Args) -> Answer {
-    let start = vm.need_int(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument (the start offset) passed to builtins.substring";
+    let start = vm.need(Vm::need_int, vm.arg(a, 0), why)?;
     if start < 0 {
         return Err(vm.failed(Class::Eval, "negative start position in 'substring'"));
     }
-    let len = vm.need_int(vm.arg(a, 1))?;
-    let text = vm.coerced(vm.arg(a, 2), Coerce::COPY)?;
+    let why = "while evaluating the second argument (the substring length) passed to builtins.substring";
+    let len = vm.need(Vm::need_int, vm.arg(a, 1), why)?;
+    let why = "while evaluating the third argument (the string) passed to builtins.substring";
+    let text = vm.text_for(vm.arg(a, 2), Coerce::COPY, why)?;
     let size = vm.text_of(text).len();
     let start = (start as usize).min(size);
     // A negative length takes the rest.
@@ -65,28 +68,33 @@ fn substring(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn string_length(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.coerced(vm.arg(a, 0), Coerce::COPY)?;
+    let why = "while evaluating the argument passed to builtins.stringLength";
+    let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
     let n = vm.text_of(text).len();
     Ok(vm.heap.int(n as i64))
 }
 
 fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
-    let separator = vm.need_string(vm.arg(a, 0))?;
-    let list = vm.need_list(vm.arg(a, 1))?;
+    let why = "while evaluating the first argument (the separator string) passed to builtins.concatStringsSep";
+    let separator = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
+    let why =
+        "while evaluating the second argument (the list of strings to concat) passed to builtins.concatStringsSep";
+    let list = vm.list_for(vm.arg(a, 1), why)?;
     let mut context = vm.heap.context(separator);
     let mut text = Vec::new();
     for i in 0..vm.length(list) {
         if i > 0 {
             text.extend_from_slice(vm.text_of(separator));
         }
-        vm.coerce(vm.heap.item(list, i), Coerce::COPY, &mut text, &mut context)?;
+        let why = "while evaluating one element of the list of strings to concat passed to builtins.concatStringsSep";
+        vm.add_text_for(vm.heap.item(list, i), Coerce::COPY, why, &mut text, &mut context)?;
     }
     Ok(vm.heap.string(&text, context))
 }
 
 fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
-    let from = vm.need_list(vm.arg(a, 0))?;
-    let to = vm.need_list(vm.arg(a, 1))?;
+    let from = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.replaceStrings")?;
+    let to = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.replaceStrings")?;
     let n = vm.length(from);
     if n != vm.length(to) {
         let msg = "'from' and 'to' arguments passed to builtins.replaceStrings have different lengths";
@@ -94,10 +102,12 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     }
     let mut patterns = Vec::with_capacity(n);
     for i in 0..n {
-        let pattern = vm.need_string(vm.heap.item(from, i))?;
+        let why = "while evaluating one of the strings to replace passed to builtins.replaceStrings";
+        let pattern = vm.need(Vm::need_string, vm.heap.item(from, i), why)?;
         patterns.push(vm.text_of(pattern).to_vec());
     }
-    let text = vm.need_string(vm.arg(a, 2))?;
+    let why = "while evaluating the third argument passed to builtins.replaceStrings";
+    let text = vm.need(Vm::need_string, vm.arg(a, 2), why)?;
     let mut context = vm.heap.context(text);
     let source = vm.text_of(text).to_vec();
     let mut used = vec![false; n];
@@ -108,7 +118,8 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
         let found = patterns.iter().position(|pattern| source[at..].starts_with(pattern));
         let mut step = 0;
         if let Some(i) = found {
-            let new = vm.need_string(vm.heap.item(to, i))?;
+            let why = "while evaluating one of the replacement strings passed to builtins.replaceStrings";
+            let new = vm.need(Vm::need_string, vm.heap.item(to, i), why)?;
             if !used[i] {
                 context = vm.ctxs.join(context, vm.heap.context(new));
                 used[i] = true;
@@ -125,55 +136,58 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     Ok(vm.heap.string(&out, context))
 }
 
-fn compiled(vm: &mut Vm, expression: Word) -> Result<Rc<Regex>, Failed> {
-    let name = vm.need_name(expression)?;
-    match vm.regexes.get(name, vm.syms.text(name)) {
-        Some(regex) => Ok(regex),
-        None => {
-            let msg = Msg::new("invalid regular expression '").bytes(vm.syms.text(name)).text("'");
-            Err(vm.failed(Class::Eval, msg))
-        }
-    }
+fn compiled(vm: &mut Vm, expression: Word, why: &str) -> Result<Rc<Regex>, Failed> {
+    let name = vm.need(Vm::need_name, expression, why)?;
+    vm.regexes.get(name, vm.syms.text(name)).map_err(|error| {
+        let start = match error {
+            regex::Error::Invalid => "invalid regular expression '",
+            regex::Error::TooLarge => "memory limit exceeded by regular expression '",
+        };
+        vm.failed(Class::Eval, Msg::new(start).bytes(vm.syms.text(name)).text("'"))
+    })
 }
 
-/// The texts of the groups. A group without a match gives null.
-fn group_texts(vm: &mut Vm, text: Word, groups: &Groups) -> Word {
-    let texts: Vec<Word> =
-        groups[1..].iter().map(|group| group.map_or(NULL, |(start, end)| part_of(vm, text, start..end))).collect();
+/// The texts of the groups of the last match. A group without a match gives null.
+fn group_texts(vm: &mut Vm, regex: &Regex, text: Word) -> Word {
+    let mut texts = Vec::with_capacity(regex.groups());
+    for i in 0..regex.groups() {
+        let group = vm.regexes.matcher.group(i);
+        texts.push(group.map_or(NULL, |(start, end)| part_of(vm, text, start..end)));
+    }
     vm.heap.list(&texts)
 }
 
 fn match_(vm: &mut Vm, a: Args) -> Answer {
-    let regex = compiled(vm, vm.arg(a, 0))?;
-    let text = vm.need_string(vm.arg(a, 1))?;
-    let groups = regex.match_all(vm.text_of(text));
-    Ok(groups.map_or(NULL, |groups| group_texts(vm, text, &groups)))
+    let regex = compiled(vm, vm.arg(a, 0), "while evaluating the first argument passed to builtins.match")?;
+    let text =
+        vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.match")?;
+    let is_match = vm.regexes.matcher.match_all(&regex, vm.heap.text_of(&vm.syms, text));
+    Ok(if is_match { group_texts(vm, &regex, text) } else { NULL })
 }
 
 fn split(vm: &mut Vm, a: Args) -> Answer {
-    let regex = compiled(vm, vm.arg(a, 0))?;
-    let text = vm.need_string(vm.arg(a, 1))?;
-    let size = vm.text_of(text).len();
-    let (mut items, mut last, mut from) = (Vec::new(), 0, 0);
-    while let Some(groups) = regex.find(vm.text_of(text), from) {
-        let (start, end) = groups[0].expect("the whole match");
+    let regex = compiled(vm, vm.arg(a, 0), "while evaluating the first argument passed to builtins.split")?;
+    let text =
+        vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.split")?;
+    let (mut items, mut last, mut was_empty) = (Vec::new(), 0, false);
+    while vm.regexes.matcher.find(&regex, vm.heap.text_of(&vm.syms, text), last, was_empty) {
+        let (start, end) = (vm.regexes.matcher.start, vm.regexes.matcher.end());
         items.push(part_of(vm, text, last..start));
-        items.push(group_texts(vm, text, &groups));
+        items.push(group_texts(vm, &regex, text));
         last = end;
-        from = if end == start { end + 1 } else { end };
-        if from > size {
-            break;
-        }
+        was_empty = start == end;
     }
     if items.is_empty() {
         return Ok(vm.heap.list(&[vm.arg(a, 1)]));
     }
+    let size = vm.text_of(text).len();
     items.push(part_of(vm, text, last..size));
     Ok(vm.heap.list(&items))
 }
 
 fn parse_drv_name(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.need_plain_text(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument passed to builtins.parseDrvName";
+    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let (name, version) = version::split_name(&text);
     let (name, version) = (vm.heap.string(name, 0), vm.heap.string(version, 0));
     let mut entries = [(sym::NAME, name), (vm.syms.intern(b"version"), version)];
@@ -181,14 +195,17 @@ fn parse_drv_name(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn compare_versions(vm: &mut Vm, a: Args) -> Answer {
-    let first = vm.need_plain_string(vm.arg(a, 0))?;
-    let second = vm.need_plain_string(vm.arg(a, 1))?;
+    let why = "while evaluating the first argument passed to builtins.compareVersions";
+    let first = vm.need(Vm::need_plain_string, vm.arg(a, 0), why)?;
+    let why = "while evaluating the second argument passed to builtins.compareVersions";
+    let second = vm.need(Vm::need_plain_string, vm.arg(a, 1), why)?;
     let order = version::compare(vm.text_of(first), vm.text_of(second));
     Ok(vm.heap.int(order))
 }
 
 fn split_version(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.need_plain_text(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument passed to builtins.splitVersion";
+    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let parts: Vec<Word> = version::components(&text).iter().map(|part| sym_word(vm.syms.intern(part))).collect();
     Ok(vm.heap.list(&parts))
 }
@@ -210,12 +227,14 @@ fn to_xml(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn from_json(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.need_plain_text(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument passed to builtins.fromJSON";
+    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     result(vm.from_json(&text))
 }
 
 fn from_toml(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.need_plain_text(vm.arg(a, 0))?;
+    let why = "while evaluating the argument passed to builtins.fromTOML";
+    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     result(vm.from_toml(&text))
 }
 

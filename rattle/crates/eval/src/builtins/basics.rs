@@ -1,9 +1,9 @@
 //! Types, evaluation order, errors and output.
 
-use std::io::Write;
+use std::ffi::OsString;
 
-use super::{Answer, Args, builtins};
-use crate::error::{Class, Failed};
+use super::{Answer, Args, builtins, messages};
+use crate::error::{Class, Msg};
 use crate::ops::Coerce;
 use crate::sym;
 use crate::vm::Vm;
@@ -45,21 +45,17 @@ fn break_(vm: &mut Vm, a: Args) -> Answer {
     Ok(vm.arg(a, 0))
 }
 
-fn message(vm: &mut Vm, a: Args) -> Result<Vec<u8>, Failed> {
-    let (mut text, mut context) = (Vec::new(), 0);
-    vm.coerce(vm.arg(a, 0), Coerce::PLAIN, &mut text, &mut context)?;
-    Ok(text)
-}
-
 fn abort(vm: &mut Vm, a: Args) -> Answer {
-    let text = message(vm, a)?;
-    let start = "evaluation aborted with the following error message: '";
-    Err(vm.failed(Class::Abort, [start.as_bytes(), &text, b"'"].concat()))
+    let why = "while evaluating the error message passed to builtins.abort";
+    let text = vm.text_for(vm.arg(a, 0), Coerce::PLAIN, why)?;
+    let msg = Msg::new("evaluation aborted with the following error message: '").bytes(vm.text_of(text)).text("'");
+    Err(vm.failed(Class::Abort, msg))
 }
 
 fn throw(vm: &mut Vm, a: Args) -> Answer {
-    let text = message(vm, a)?;
-    Err(vm.failed(Class::Throw, text))
+    let why = "while evaluating the error message passed to builtin.throw";
+    let text = vm.text_for(vm.arg(a, 0), Coerce::PLAIN, why)?;
+    Err(vm.failed(Class::Throw, vm.text_of(text).to_vec()))
 }
 
 fn seq(vm: &mut Vm, a: Args) -> Answer {
@@ -72,15 +68,10 @@ fn deep_seq(vm: &mut Vm, a: Args) -> Answer {
     Ok(vm.arg(a, 1))
 }
 
-/// Writes one line to stderr. Nobody can use an error of this write.
-fn say(start: &str, text: &[u8]) {
-    let _ = std::io::stderr().write_all(&[start.as_bytes(), text, b"\n"].concat());
-}
-
 fn trace(vm: &mut Vm, a: Args) -> Answer {
     let value = vm.forced(vm.arg(a, 0))?;
     let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(value) };
-    say("trace: ", &text);
+    messages::log(&[b"trace: ", &text[..]].concat());
     Ok(vm.arg(a, 1))
 }
 
@@ -88,10 +79,15 @@ fn trace_verbose(vm: &mut Vm, a: Args) -> Answer {
     if vm.options.trace_verbose { trace(vm, a) } else { Ok(vm.arg(a, 1)) }
 }
 
-/// STAND-IN (team E): Nix has the layout of an error for a text with several lines, and `abort-on-warn`.
 fn warn(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.need_string(vm.arg(a, 0))?;
-    say("evaluation warning: ", vm.text_of(text));
+    let why = "while evaluating the first argument; the message passed to builtins.warn";
+    let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
+    messages::warn(vm.text_of(text));
+    let is_fatal = |value: OsString| ["1", "yes", "true"].iter().any(|&yes| value == yes);
+    if vm.builtins.abort_on_warn || std::env::var_os("NIX_ABORT_ON_WARN").is_some_and(is_fatal) {
+        let msg = "aborting to reveal stack trace of warning, as abort-on-warn is set";
+        return Err(vm.failed(Class::Eval, msg));
+    }
     Ok(vm.arg(a, 1))
 }
 

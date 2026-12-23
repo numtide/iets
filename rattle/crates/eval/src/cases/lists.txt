@@ -1,0 +1,385 @@
+> builtins.head [ 1 2 ]
+= 1
+> builtins.head [ ]
+! 'builtins.head' called on an empty list
+> builtins.head { }
+… while evaluating the first argument passed to 'builtins.head'
+! expected a list but found a set: { }
+> builtins.head (throw "x")
+! x
+> builtins.head [ (throw "x") ]
+! x
+> builtins.tail [ 1 2 3 ]
+= [ 2 3 ]
+> builtins.tail [ 1 ]
+= [ ]
+> builtins.tail [ ]
+! 'builtins.tail' called on an empty list
+> builtins.tail 1
+… while evaluating the first argument passed to 'builtins.tail'
+! expected a list but found an integer: 1
+> builtins.length [ 1 (throw "x") ]
+= 2
+> builtins.length [ ]
+= 0
+> builtins.length "a"
+… while evaluating the first argument passed to builtins.length
+! expected a list but found a string: "a"
+> builtins.elemAt [ 1 2 ] 1
+= 2
+> builtins.elemAt [ 1 2 ] 2
+! 'builtins.elemAt' called with index 2 on a list of size 2
+> builtins.elemAt [ 1 2 ] (-1)
+! 'builtins.elemAt' called with index -1 on a list of size 2
+> builtins.elemAt [ ] 0
+! 'builtins.elemAt' called with index 0 on a list of size 0
+> builtins.elemAt [ 1 2 ] 1.0
+… while evaluating the second argument passed to 'builtins.elemAt'
+! expected an integer but found a float: 1
+> builtins.elemAt (throw "first") (throw "second")
+… while evaluating the second argument passed to 'builtins.elemAt'
+! second
+> builtins.elemAt (throw "first") 1
+! first
+> builtins.elemAt { } "a"
+… while evaluating the second argument passed to 'builtins.elemAt'
+! expected an integer but found a string: "a"
+> builtins.elemAt { } 0
+… while evaluating the first argument passed to 'builtins.elemAt'
+! expected a list but found a set: { }
+> map (x: x + 1) [ 1 2 ]
+= [ 2 3 ]
+> map (throw "first") [ ]
+= [ ]
+> map 1 [ ]
+= [ ]
+> map 1 [ 1 ]
+… while evaluating the first argument passed to builtins.map
+! expected a function but found an integer: 1
+> map 1 2
+… while evaluating the second argument passed to builtins.map
+! expected a list but found an integer: 2
+> map (throw "first") (throw "second")
+! second
+> map { __functor = self: x: x + self.a; a = 5; } [ 1 ]
+= [ 6 ]
+> map { } [ 1 ]
+… while evaluating the first argument passed to builtins.map
+! expected a function but found a set: { }
+> builtins.length (map (x: throw "x") [ 1 2 ])
+= 2
+> builtins.filter (x: x > 1) [ 1 2 3 ]
+= [ 2 3 ]
+> builtins.filter (throw "first") [ ]
+= [ ]
+> builtins.filter 1 [ 1 ]
+… while evaluating the first argument passed to builtins.filter
+! expected a function but found an integer: 1
+> builtins.filter (x: x) 1
+… while evaluating the second argument passed to builtins.filter
+! expected a list but found an integer: 1
+> builtins.filter (x: 1) [ 1 ]
+… while evaluating the return value of the filtering function passed to builtins.filter
+! expected a Boolean but found an integer: 1
+> builtins.filter (x: throw "x") [ 1 ]
+! x
+> builtins.length (builtins.filter (x: true) [ (throw "x") ])
+= 1
+> builtins.elem 2 [ 1 2 (throw "x") ]
+= true
+> builtins.elem 2.0 [ 1 2 ]
+= true
+> builtins.elem 2 [ ]
+= false
+> builtins.elem (throw "first") [ ]
+= false
+> builtins.elem (throw "first") [ (throw "second") ]
+! first
+> builtins.elem 3 [ 1 (throw "x") ]
+! x
+> builtins.elem 1 2
+… while evaluating the second argument passed to builtins.elem
+! expected a list but found an integer: 2
+> builtins.elem [ 1 { a = 2; } ] [ [ 1 { a = 2; } ] ]
+= true
+> builtins.elem (x: x) [ (x: x) ]
+= false
+> let f = x: x; in builtins.elem f [ f ]
+= true
+> let s = { f = x: x; }; in builtins.elem s [ s ]
+= true
+> builtins.concatLists [ [ 1 ] [ ] [ 2 3 ] ]
+= [ 1 2 3 ]
+> builtins.concatLists [ ]
+= [ ]
+> builtins.concatLists [ 1 ]
+… while evaluating a value of the list passed to builtins.concatLists
+! expected a list but found an integer: 1
+> builtins.concatLists [ [ 1 ] (throw "x") ]
+! x
+> builtins.concatLists 1
+… while evaluating the first argument passed to builtins.concatLists
+! expected a list but found an integer: 1
+> builtins.concatLists [ [ (throw "x") ] [ ] ] == [ ]
+= false
+> builtins.foldl' (a: b: a + b) "" [ "a" "b" ]
+= "ab"
+> builtins.foldl' (a: b: b) (throw "unused") [ 1 ]
+= 1
+> builtins.foldl' (a: b: b) (throw "used") [ ]
+! used
+> builtins.foldl' (throw "first") (throw "second") (throw "third")
+… while evaluating the first argument passed to builtins.foldlStrict
+! first
+> builtins.foldl' 1 0 [ ]
+… while evaluating the first argument passed to builtins.foldlStrict
+! expected a function but found an integer: 1
+> builtins.foldl' (a: b: b) 0 1
+… while evaluating the third argument passed to builtins.foldlStrict
+! expected a list but found an integer: 1
+> builtins.foldl' (a: b: a) (throw "x") [ 1 ]
+! x
+> builtins.foldl' (a: b: if b == 1 then throw "x" else 5) 0 [ 1 2 ]
+! x
+> builtins.foldl' (a: 1) 0 [ 1 ]
+! attempt to call something which is not a function but an integer: 1
+> builtins.foldl' (a: b: a // { "${b}" = b; }) { } [ "x" "y" ]
+= { x = "x"; y = "y"; }
+> builtins.any (x: x == 1) [ 1 (throw "x") ]
+= true
+> builtins.any (x: x == 1) [ ]
+= false
+> builtins.any (x: x == 1) [ 2 3 ]
+= false
+> builtins.any (x: 1) [ 2 3 ]
+… while evaluating the return value of the function passed to builtins.any
+! expected a Boolean but found an integer: 1
+> builtins.any 1 [ ]
+… while evaluating the first argument passed to builtins.any
+! expected a function but found an integer: 1
+> builtins.any (x: true) 1
+… while evaluating the second argument passed to builtins.any
+! expected a list but found an integer: 1
+> builtins.any (throw "first") (throw "second")
+… while evaluating the first argument passed to builtins.any
+! first
+> builtins.all (x: x == 1) [ 1 2 (throw "x") ]
+= false
+> builtins.all (x: x == 1) [ ]
+= true
+> builtins.all (x: "a") [ 1 ]
+… while evaluating the return value of the function passed to builtins.all
+! expected a Boolean but found a string: "a"
+> builtins.all 1 [ ]
+… while evaluating the first argument passed to builtins.all
+! expected a function but found an integer: 1
+> builtins.all (x: true) 1
+… while evaluating the second argument passed to builtins.all
+! expected a list but found an integer: 1
+> builtins.genList (x: x * x) 4
+= [ 0 1 4 9 ]
+> builtins.genList (x: x * x) 0
+= [ ]
+> builtins.genList (x: x * x) (-1)
+! cannot create list of size -1
+> builtins.genList 1 0
+… while evaluating the first argument passed to builtins.genList
+! expected a function but found an integer: 1
+> builtins.genList 1 (-1)
+! cannot create list of size -1
+> builtins.genList (x: x) "a"
+… while evaluating the second argument passed to builtins.genList
+! expected an integer but found a string: "a"
+> builtins.genList (throw "first") (throw "second")
+… while evaluating the second argument passed to builtins.genList
+! second
+> builtins.length (builtins.genList (x: throw "x") 3)
+= 3
+> builtins.sort builtins.lessThan [ 3 1 2 ]
+= [ 1 2 3 ]
+> builtins.sort (a: b: a > b) [ 3 1 2 ]
+= [ 3 2 1 ]
+> builtins.sort (a: b: true) [ 1 2 3 ]
+= [ 3 2 1 ]
+> builtins.sort (a: b: false) [ 1 2 3 ]
+= [ 1 2 3 ]
+> builtins.sort (throw "first") [ ]
+= [ ]
+> builtins.sort (throw "first") [ (throw "second") ]
+… while evaluating the first argument passed to builtins.sort
+! first
+> builtins.sort (a: b: throw "x") [ 1 ]
+= [ 1 ]
+> builtins.sort (a: b: throw "x") [ (throw "y") ]
+! y
+> builtins.sort (a: b: throw "x") [ 1 2 ]
+! x
+> builtins.sort (a: b: 1) [ 1 2 ]
+… while evaluating the return value of the sorting function passed to builtins.sort
+! expected a Boolean but found an integer: 1
+> builtins.sort 1 [ 1 2 ]
+… while evaluating the first argument passed to builtins.sort
+! expected a function but found an integer: 1
+> builtins.sort (a: b: true) 1
+… while evaluating the second argument passed to builtins.sort
+! expected a list but found an integer: 1
+> builtins.sort builtins.lessThan [ 1 "a" ]
+… while evaluating the ordering function passed to builtins.sort
+! cannot compare a string with an integer; values are "a" and 1
+> builtins.sort builtins.lessThan [ [ 1 2 ] [ 1 "a" ] ]
+… while evaluating the ordering function passed to builtins.sort
+… while comparing two list elements
+! cannot compare a string with an integer; values are "a" and 2
+> builtins.sort builtins.lessThan [ [ 1 2 ] [ 1 ] [ ] ]
+= [ [ ] [ 1 ] [ 1 2 ] ]
+> builtins.sort builtins.lessThan [ { } { } ]
+… while evaluating the ordering function passed to builtins.sort
+! cannot compare a set with a set; values of that type are incomparable (values are { } and { })
+> builtins.sort builtins.lessThan [ "b" "a" "B" "é" "" ]
+= [ "" "B" "a" "b" "é" ]
+> builtins.sort builtins.lessThan [ /b /a ]
+= [ /a /b ]
+> builtins.sort (a: b: a < b) [ 1 "a" ]
+! cannot compare a string with an integer; values are "a" and 1
+> builtins.sort (a: b: a.k < b.k) [ { k = 2; n = 1; } { k = 1; n = 2; } { k = 2; n = 3; } { k = 1; n = 4; } ]
+= [ { k = 1; n = 2; } { k = 1; n = 4; } { k = 2; n = 1; } { k = 2; n = 3; } ]
+> builtins.partition (x: x > 1) [ 1 2 3 ]
+= { right = [ 2 3 ]; wrong = [ 1 ]; }
+> builtins.partition (x: x > 1) [ ]
+= { right = [ ]; wrong = [ ]; }
+> builtins.partition (x: true) [ (throw "x") ]
+! x
+> builtins.partition (x: 1) [ 1 ]
+… while evaluating the return value of the partition function passed to builtins.partition
+! expected a Boolean but found an integer: 1
+> builtins.partition 1 [ ]
+… while evaluating the first argument passed to builtins.partition
+! expected a function but found an integer: 1
+> builtins.partition (x: true) 1
+… while evaluating the second argument passed to builtins.partition
+! expected a list but found an integer: 1
+> builtins.groupBy (x: if x > 1 then "b" else "a") [ 1 2 3 ]
+= { a = [ 1 ]; b = [ 2 3 ]; }
+> builtins.groupBy (x: x) [ ]
+= { }
+> builtins.groupBy (x: x) [ 1 ]
+… while evaluating the return value of the grouping function passed to builtins.groupBy
+! expected a string but found an integer: 1
+> builtins.groupBy (x: ctx x) [ "a" ]
+… while evaluating the return value of the grouping function passed to builtins.groupBy
+! the string 'a' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.groupBy 1 [ ]
+… while evaluating the first argument passed to builtins.groupBy
+! expected a function but found an integer: 1
+> builtins.groupBy (x: x) 1
+… while evaluating the second argument passed to builtins.groupBy
+! expected a list but found an integer: 1
+> builtins.attrNames (builtins.groupBy (x: "a") [ (throw "x") ])
+= [ "a" ]
+> builtins.concatMap (x: [ x x ]) [ 1 2 ]
+= [ 1 1 2 2 ]
+> builtins.concatMap (x: [ ]) [ 1 2 ]
+= [ ]
+> builtins.concatMap (x: x) [ 1 ]
+… while evaluating the return value of the function passed to builtins.concatMap
+! expected a list but found an integer: 1
+> builtins.concatMap (x: throw "x") [ 1 ]
+! x
+> builtins.concatMap 1 [ ]
+… while evaluating the first argument passed to builtins.concatMap
+! expected a function but found an integer: 1
+> builtins.concatMap (x: [ ]) 1
+… while evaluating the second argument passed to builtins.concatMap
+! expected a list but found an integer: 1
+> builtins.genericClosure { startSet = [ ]; }
+= [ ]
+> builtins.genericClosure { startSet = [ ]; operator = throw "unused"; }
+= [ ]
+> builtins.genericClosure { operator = x: [ ]; }
+… in the attrset passed as argument to builtins.genericClosure
+! attribute 'startSet' missing
+> builtins.genericClosure { startSet = [ { key = 1; } ]; }
+… in the attrset passed as argument to builtins.genericClosure
+! attribute 'operator' missing
+> builtins.genericClosure { startSet = 1; operator = x: [ ]; }
+… while evaluating the 'startSet' attribute passed as argument to builtins.genericClosure
+! expected a list but found an integer: 1
+> builtins.genericClosure { startSet = [ 1 ]; operator = 1; }
+… while evaluating the 'operator' attribute passed as argument to builtins.genericClosure
+! expected a function but found an integer: 1
+> builtins.genericClosure 1
+… while evaluating the first argument passed to builtins.genericClosure
+! expected a set but found an integer: 1
+> builtins.genericClosure (throw "x")
+! x
+> builtins.genericClosure { startSet = [ 1 ]; operator = x: [ ]; }
+… in genericClosure element 1
+! expected a set but found an integer: 1
+> builtins.genericClosure { startSet = [ { } ]; operator = x: [ ]; }
+… in genericClosure element { }
+! attribute 'key' missing
+> builtins.genericClosure { startSet = [ { key = throw "x"; } ]; operator = x: [ ]; }
+! x
+> builtins.genericClosure { startSet = [ (throw "x") ]; operator = x: [ ]; }
+… in genericClosure element «thunk»
+! x
+> builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: throw "x"; }
+… while calling operator on genericClosure element { key = 1; }
+! x
+> builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: 1; }
+… while calling operator on genericClosure element { key = 1; }
+… while evaluating the return value of the `operator` passed to builtins.genericClosure
+! expected a list but found an integer: 1
+> builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: [ (throw "x") ]; }
+… while calling operator on genericClosure element { key = 1; }
+! x
+> builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: [ 1 ]; }
+… in genericClosure element 1
+! expected a set but found an integer: 1
+> builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: if x.key < 5 then [ { key = x.key + 1; } { key = x.key * 2; } ] else [ ]; }
+= [ { key = 1; } { key = 2; } { key = 3; } { key = 4; } { key = 6; } { key = 5; } { key = 8; } ]
+> builtins.genericClosure { startSet = [ { key = "a"; n = 1; } { key = "b"; } { key = "a"; n = 2; } ]; operator = x: [ ]; }
+= [ { key = "a"; n = 1; } { key = "b"; } ]
+> builtins.genericClosure { startSet = [ { key = 1; } { key = "a"; } ]; operator = x: [ ]; }
+… while comparing element { key = "a"; }
+… with element { key = 1; }
+! cannot compare a string with an integer; values are "a" and 1
+> builtins.genericClosure { startSet = [ { key = 1; } { key = 2; } { key = 3; } { key = 4; } { key = "a"; x = 1; } ]; operator = x: [ ]; }
+… while comparing element { key = "a"; x = 1; }
+… with element { key = 1; }
+! cannot compare a string with an integer; values are "a" and 2
+> builtins.genericClosure { startSet = [ { key = "a"; } { key = "b"; } { key = "c"; } { key = 1; x = 1; } ]; operator = x: [ ]; }
+… while comparing element { key = 1; x = 1; }
+… with element { key = "a"; }
+! cannot compare an integer with a string; values are 1 and "b"
+> builtins.genericClosure { startSet = [ { key = true; } ]; operator = x: [ ]; }
+= [ { key = true; } ]
+> builtins.genericClosure { startSet = [ { key = true; } { key = false; } ]; operator = x: [ ]; }
+… while comparing element { key = false; }
+… with element { key = true; }
+! cannot compare a Boolean with a Boolean; values of that type are incomparable (values are false and true)
+> builtins.genericClosure { startSet = [ { key = null; } { key = null; } ]; operator = x: [ ]; }
+… while comparing element { key = null; }
+… with element { key = null; }
+! cannot compare null with null; values of that type are incomparable (values are null and null)
+> builtins.genericClosure { startSet = [ { key = { }; } { key = { }; } ]; operator = x: [ ]; }
+… while comparing element { key = { }; }
+… with element { key = { }; }
+! cannot compare a set with a set; values of that type are incomparable (values are { } and { })
+> map (x: x.key) (builtins.genericClosure { startSet = map (key: { inherit key; }) [ 1 2.5 1.0 0.5 2 ]; operator = x: [ ]; })
+= [ 1 2.5 0.5 2 ]
+> map (x: x.key) (builtins.genericClosure { startSet = map (key: { inherit key; }) [ [ 1 ] [ 1 ] [ 0 ] [ 1 2 ] ]; operator = x: [ ]; })
+= [ [ 1 ] [ 0 ] [ 1 2 ] ]
+> builtins.genericClosure { startSet = map (key: { inherit key; }) [ [ 1 ] [ "a" ] ]; operator = x: [ ]; }
+… while comparing element { key = [ "a" ]; }
+… with element { key = [ 1 ]; }
+… while comparing two list elements
+! cannot compare a string with an integer; values are "a" and 1
+> map (x: x.key) (builtins.genericClosure { startSet = map (key: { inherit key; }) [ /a /b /a ]; operator = x: [ ]; })
+= [ /a /b ]
+> map (x: x.key) (builtins.genericClosure { startSet = map (key: { inherit key; }) [ 1 9007199254740992 9007199254740993 9007199254740992.0 9007199254740994 ]; operator = x: [ ]; })
+= [ 1 9007199254740992 9007199254740993 9007199254740994 ]
+> map (x: x.key) (builtins.genericClosure { startSet = map (key: { inherit key; }) [ 9007199254740993 9007199254740992 9007199254740992.0 9007199254740994 ]; operator = x: [ ]; })
+= [ 9007199254740993 9007199254740992 9007199254740994 ]
+> map (x: builtins.hasContext x.key) (builtins.genericClosure { startSet = [ { key = ctx "a"; } { key = "a"; } { key = "b"; } ]; operator = x: [ ]; })
+= [ true false ]

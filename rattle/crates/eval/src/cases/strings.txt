@@ -1,0 +1,221 @@
+> toString 1
+= "1"
+> toString [ 1 "a" [ 2 ] [ ] null true false 1.5 /a ]
+= "1 a 2  1  1.500000 /a"
+> toString [ [ ] [ ] 1 ]
+= "1"
+> toString [ ]
+= ""
+> toString null
+= ""
+> toString true
+= "1"
+> toString false
+= ""
+> toString /a
+= "/a"
+> toString { }
+… while evaluating the first argument passed to builtins.toString
+! cannot coerce a set to a string: { }
+> toString { a = 1; }
+… while evaluating the first argument passed to builtins.toString
+! cannot coerce a set to a string: { a = 1; }
+> toString map
+… while evaluating the first argument passed to builtins.toString
+! cannot coerce the built-in function 'map' to a string: «primop map»
+> toString (map 1)
+… while evaluating the first argument passed to builtins.toString
+! cannot coerce the partially applied built-in function 'map' to a string: «partially applied primop map»
+> toString [ { } ]
+… while evaluating the first argument passed to builtins.toString
+… while evaluating one element of the list
+! cannot coerce a set to a string: { }
+> toString [ 1 [ { a = 1; } ] ]
+… while evaluating the first argument passed to builtins.toString
+… while evaluating one element of the list
+… while evaluating one element of the list
+! cannot coerce a set to a string: { a = 1; }
+> toString [ (throw "x") ]
+… while evaluating the first argument passed to builtins.toString
+! x
+> toString (throw "x")
+! x
+> toString { __toString = self: "a${self.b}"; b = "c"; }
+= "ac"
+> toString { __toString = self: 1; }
+= "1"
+> toString { __toString = 1; }
+! attempt to call something which is not a function but an integer: 1
+> toString { __toString = self: { }; }
+… while using the result of the `__toString` attribute
+… while evaluating the first argument passed to builtins.toString
+! cannot coerce a set to a string: { }
+> toString { __toString = self: throw "x"; }
+! x
+> toString { __toString = self: { outPath = "a"; }; }
+= "a"
+> toString { outPath = "a"; }
+= "a"
+> toString { outPath = 1; }
+= "1"
+> toString { outPath = { }; }
+… while using the `outPath` attribute
+… while evaluating the first argument passed to builtins.toString
+! cannot coerce a set to a string: { }
+> toString { outPath = { outPath = { outPath = "a"; }; }; }
+= "a"
+> toString { outPath = throw "x"; }
+… while evaluating the `outPath` attribute
+! x
+> toString { __toString = self: "first"; outPath = "second"; }
+= "first"
+> toString 9223372036854775807
+= "9223372036854775807"
+> toString (-9223372036854775807 - 1)
+= "-9223372036854775808"
+> builtins.hasContext (toString (ctx "a"))
+= true
+> builtins.hasContext (toString [ 1 (ctx "a") ])
+= true
+> builtins.substring 1 2 "abcd"
+= "bc"
+> builtins.substring 1 (-1) "abcd"
+= "bcd"
+> builtins.substring 9 1 "abcd"
+= ""
+> builtins.substring 4 1 "abcd"
+= ""
+> builtins.substring 0 0 "abcd"
+= ""
+> builtins.substring 0 9223372036854775807 "abcd"
+= "abcd"
+> builtins.substring (-1) (throw "second") "abcd"
+! negative start position in 'substring'
+> builtins.substring "a" 1 "abcd"
+… while evaluating the first argument (the start offset) passed to builtins.substring
+! expected an integer but found a string: "a"
+> builtins.substring 0 "a" "abcd"
+… while evaluating the second argument (the substring length) passed to builtins.substring
+! expected an integer but found a string: "a"
+> builtins.substring 0 1.0 "abcd"
+… while evaluating the second argument (the substring length) passed to builtins.substring
+! expected an integer but found a float: 1
+> builtins.substring 0 1 1
+… while evaluating the third argument (the string) passed to builtins.substring
+! cannot coerce an integer to a string: 1
+> builtins.substring 0 0 1
+… while evaluating the third argument (the string) passed to builtins.substring
+! cannot coerce an integer to a string: 1
+> builtins.substring 0 0 { }
+… while evaluating the third argument (the string) passed to builtins.substring
+! cannot coerce a set to a string: { }
+> builtins.substring 0 1 { outPath = "abc"; }
+= "a"
+> builtins.substring 0 1 { }
+… while evaluating the third argument (the string) passed to builtins.substring
+! cannot coerce a set to a string: { }
+> builtins.substring 0 1 (throw "x")
+! x
+> builtins.stringLength (builtins.substring 0 1 "é")
+= 1
+> builtins.substring 0 2 "é"
+= "é"
+> builtins.hasContext (builtins.substring 0 0 (ctx "a"))
+= true
+> builtins.hasContext (builtins.substring 5 1 (ctx "a"))
+= true
+> builtins.stringLength "abcd"
+= 4
+> builtins.stringLength "é"
+= 2
+> builtins.stringLength ""
+= 0
+> builtins.stringLength { outPath = "abc"; }
+= 3
+> builtins.stringLength 1
+… while evaluating the argument passed to builtins.stringLength
+! cannot coerce an integer to a string: 1
+> builtins.stringLength [ ]
+… while evaluating the argument passed to builtins.stringLength
+! cannot coerce a list to a string: [ ]
+> builtins.stringLength (throw "x")
+! x
+> builtins.stringLength (ctx "abc")
+= 3
+> builtins.concatStringsSep ", " [ "a" "b" ]
+= "a, b"
+> builtins.concatStringsSep ", " [ ]
+= ""
+> builtins.concatStringsSep ", " [ "a" ]
+= "a"
+> builtins.concatStringsSep "" [ "a" { outPath = "b"; } ]
+= "ab"
+> builtins.concatStringsSep "" [ "a" 1 ]
+… while evaluating one element of the list of strings to concat passed to builtins.concatStringsSep
+! cannot coerce an integer to a string: 1
+> builtins.concatStringsSep "" [ "a" { } ]
+… while evaluating one element of the list of strings to concat passed to builtins.concatStringsSep
+! cannot coerce a set to a string: { }
+> builtins.concatStringsSep "" [ "a" (throw "x") ]
+! x
+> builtins.concatStringsSep 1 [ "a" ]
+… while evaluating the first argument (the separator string) passed to builtins.concatStringsSep
+! expected a string but found an integer: 1
+> builtins.concatStringsSep "" "a"
+… while evaluating the second argument (the list of strings to concat) passed to builtins.concatStringsSep
+! expected a list but found a string: "a"
+> builtins.concatStringsSep (throw "first") (throw "second")
+… while evaluating the first argument (the separator string) passed to builtins.concatStringsSep
+! first
+> builtins.hasContext (builtins.concatStringsSep (ctx "a") [ ])
+= true
+> builtins.hasContext (builtins.concatStringsSep "a" [ (ctx "a") "b" ])
+= true
+> builtins.replaceStrings [ "a" "" ] [ "b" "-" ] "xay"
+= "-xb-y-"
+> builtins.replaceStrings [ "" ] [ "-" ] ""
+= "-"
+> builtins.stringLength (builtins.replaceStrings [ "" ] [ "-" ] "é")
+= 5
+> builtins.replaceStrings [ ] [ ] "abc"
+= "abc"
+> builtins.replaceStrings [ "ab" "a" ] [ "1" "2" ] "abaab"
+= "121"
+> builtins.replaceStrings [ "a" "ab" ] [ "1" "2" ] "abaab"
+= "1b11b"
+> builtins.replaceStrings [ "oo" ] [ "" ] "foobar"
+= "fbar"
+> builtins.replaceStrings [ "a" ] [ (throw "unused") ] "b"
+= "b"
+> builtins.replaceStrings [ "a" ] [ (throw "used") ] "a"
+… while evaluating one of the replacement strings passed to builtins.replaceStrings
+! used
+> builtins.replaceStrings [ "a" ] [ 1 ] "a"
+… while evaluating one of the replacement strings passed to builtins.replaceStrings
+! expected a string but found an integer: 1
+> builtins.replaceStrings [ "a" ] [ 1 ] "b"
+= "b"
+> builtins.replaceStrings [ 1 ] [ "a" ] "b"
+… while evaluating one of the strings to replace passed to builtins.replaceStrings
+! expected a string but found an integer: 1
+> builtins.replaceStrings [ "a" ] [ ] "b"
+! 'from' and 'to' arguments passed to builtins.replaceStrings have different lengths
+> builtins.replaceStrings [ ] [ "a" ] (throw "third")
+! 'from' and 'to' arguments passed to builtins.replaceStrings have different lengths
+> builtins.replaceStrings [ (throw "x") ] [ "a" ] (throw "third")
+… while evaluating one of the strings to replace passed to builtins.replaceStrings
+! x
+> builtins.replaceStrings "a" [ "a" ] "b"
+… while evaluating the first argument passed to builtins.replaceStrings
+! expected a list but found a string: "a"
+> builtins.replaceStrings [ "a" ] "a" "b"
+… while evaluating the second argument passed to builtins.replaceStrings
+! expected a list but found a string: "a"
+> builtins.replaceStrings [ "a" ] [ "a" ] 1
+… while evaluating the third argument passed to builtins.replaceStrings
+! expected a string but found an integer: 1
+> builtins.replaceStrings [ "a" ] [ "a" ] { outPath = "a"; }
+… while evaluating the third argument passed to builtins.replaceStrings
+! expected a string but found a set: { outPath = "a"; }
+> map builtins.hasContext [ (builtins.replaceStrings [ "a" ] [ (ctx "b") ] "a") (builtins.replaceStrings [ "a" ] [ (ctx "b") ] "c") (builtins.replaceStrings [ (ctx "a") ] [ "b" ] "a") (builtins.replaceStrings [ "a" ] [ "b" ] (ctx "c")) ]
+= [ true false false true ]

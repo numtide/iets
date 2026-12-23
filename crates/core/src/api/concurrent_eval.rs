@@ -16,7 +16,7 @@ use crate::sys::tmp;
 use rstest::rstest;
 use std::path::Path;
 use std::sync::Arc;
-use std::{env, fs, thread};
+use std::{fs, thread};
 
 const SLOW: &str = "slow = n: builtins.foldl' (a: b: a + b) 0 (builtins.genList (x: x) n);";
 const WORKERS: [usize; 3] = [1, 4, 8];
@@ -35,9 +35,7 @@ fn case(name: &str, strict: bool, expr: &str) -> Case {
         strict,
         lint: None,
         drvs: None,
-        expr: expr
-            .replace("SLOW", SLOW)
-            .replace("ROOT", env!("CARGO_MANIFEST_DIR")),
+        expr: expr.replace("SLOW", SLOW),
     }
 }
 
@@ -104,7 +102,7 @@ in builtins.foldl' (a: b: a + builtins.foldl' (x: y: x + y) 0 b) 0 rows"#,
         case(
             "import-shared",
             true,
-            "let f = import ROOT/tests/lang/eval-okay-arithmetic.nix; in map (i: f) [ 1 2 3 4 5 6 7 8 ]",
+            "let f = import ../../tests/lang/eval-okay-arithmetic.nix; in map (i: f) [ 1 2 3 4 5 6 7 8 ]",
         ),
         case(
             "drv",
@@ -383,6 +381,10 @@ fn args(c: &Case, workers: usize, dump: Option<&Path>) -> EvalArgs {
 
 fn outcome(c: &Case, workers: usize, dump: Option<&Path>) -> Outcome {
     let (out, rc, err) = eval(args(c, workers, dump));
+    // A missing fixture would give every worker count the same failure.
+    if c.name == "import-shared" {
+        assert_eq!(rc, 0, "workers={workers}\n{err}");
+    }
     let eff: Vec<String> = err
         .lines()
         .filter(|l| {

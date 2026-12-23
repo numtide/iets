@@ -1686,11 +1686,68 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
-$ nix --eval -E '1 || [ (let a_name_that_is_so_long_that_the_parser_skips_it = 1; in { a = "b"; }) ]'
+$ nix --eval --strict -E 'map builtins.parseFlakeRef [ "https://[::1]:80/a?b c=1" "nixpkgs/a/0123456789012345678901234567890123456789" "github:a/b/v1.0/x" "git+ssh://git@h.org/a?ref=%C3%A9" ]' --option extra-experimental-features flakes
+> [ { type = "tarball"; url = "https://[::1]:80/a?b%20c=1"; } { id = "nixpkgs"; ref = "a"; rev = "0123456789012345678901234567890123456789"; type = "indirect"; } { owner = "a"; ref = "v1.0/x"; repo = "b"; type = "github"; } { ref = "é"; type = "git"; url = "ssh://git@h.org/a"; } ]
+= 0
+$ nix --eval -E 'builtins.parseFlakeRef "https://h.org/a?b=c{"'
 ! error:
-!        … in the left operand of '||'
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "https://h.org/a?b=c{"
+!              | ^
 ! 
-!        error: expected a Boolean but found an integer: 1
+!        error: invalid URI query 'b=c{': leftover
+= 1
+$ nix --eval -E 'builtins.parseFlakeRef "https://h.org/{"'
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "https://h.org/{"
+!              | ^
+! 
+!        error: flake reference 'https://h.org/{' is not an absolute path
+= 1
+$ nix --eval -E 'builtins.parseFlakeRef "git+https://h.org/a?ref=a..b"'
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "git+https://h.org/a?ref=a..b"
+!              | ^
+! 
+!        error: invalid Git branch/tag name 'a..b'
+= 1
+$ nix --eval -E 'builtins.parseFlakeRef "github:a/b?ref=-a"' --option extra-experimental-features flakes
+! error:
+!        … while calling the 'parseFlakeRef' builtin
+!          at «string»:1:1:
+!             1| builtins.parseFlakeRef "github:a/b?ref=-a"
+!              | ^
+! 
+!        error: input {"owner":"a","ref":"-a","repo":"b","type":"github"} contains an invalid branch/tag name
+= 1
+$ nix --eval -E 'builtins.fetchTarball "https://h.org/%zz"'
+! error:
+!        … while calling the 'fetchTarball' builtin
+!          at «string»:1:1:
+!             1| builtins.fetchTarball "https://h.org/%zz"
+!              | ^
+! 
+!        error: 'https://h.org/%zz' is not a valid URL: mismatch
+= 1
+$ nix --eval -E 'builtins.fetchGit "h.org"'
+! error:
+!        … while calling the 'fetchGit' builtin
+!          at «string»:1:1:
+!             1| builtins.fetchGit "h.org"
+!              | ^
+! 
+!        error: 'h.org' doesn't have a scheme
+= 1
+$ nix --eval -E 'false || [ (let a_name_that_is_so_long_that_the_parser_skips_it = 1; in { a = "b"; }) ]'
+! error:
+!        … in the right operand of '||'
+! 
+!        error: expected a Boolean but found a list: [ «thunk» ]
 = 1
 $ nix --eval -E 'true && [ ("a text that is so long that the parser skips the group" + "b") ]'
 ! error:

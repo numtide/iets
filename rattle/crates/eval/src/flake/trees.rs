@@ -4,7 +4,7 @@
 
 use super::Answer;
 use super::commits::Tree;
-use super::reference::{Attr, Attrs, Refused, check_attributes, parse, text_attr, to_text};
+use super::reference::{Attr, Attrs, Refused, check_attributes, check_url, parse, text_attr, to_text};
 use crate::added::{Kept, is_kept};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
@@ -68,6 +68,12 @@ fn unknown_attributes(input: &Attrs) -> &'static [&'static str] {
         Some("github" | "gitlab" | "sourcehut" | "git") => &["rev", "shortRev", "lastModified", "lastModifiedDate"],
         _ => &[],
     }
+}
+
+/// The text after the last slash that has some after it. `baseNameOf` of libutil, not of the language
+fn name_of_url(url: &[u8]) -> &[u8] {
+    let end = url.iter().rposition(|&c| c != b'/').map_or(0, |last| last + 1);
+    base_name(&url[..end])
 }
 
 impl Vm {
@@ -366,7 +372,7 @@ impl Vm {
             (true, None) => format!("add a valid 'name' attribute to the argument for '{function}',"),
             _ => format!("pass an attribute set with 'url' and 'name' attributes to '{function}', "),
         };
-        let usual_name = if method == Method::Nar { b"source" } else { base_name(&url) };
+        let usual_name = if method == Method::Nar { b"source" } else { name_of_url(&url) };
         let name = name.filter(|name| !name.is_empty()).unwrap_or(usual_name.to_vec());
         let shown = String::from_utf8_lossy(&url).into_owned();
         if let Err(NameError(why)) = check_name(&name) {
@@ -382,13 +388,19 @@ impl Vm {
                 return Err(self.failed(Class::Eval, msg));
             }
             if method == Method::Nar {
+                check_url(&shown).map_err(|why| self.fail_reference(why))?;
                 self.check_local_archive(&shown)?;
             }
             return Err(self.unsupported(&format!("a download, of '{shown}'")));
         };
         let path = self.fixed_path(&name, method, &digest, 0)?;
         if !self.is_mounted(&path) {
-            let Some(place) = find_object(&path) else { return Err(self.fail_download(&shown, &path)) };
+            let Some(place) = find_object(&path) else {
+                if method == Method::Nar {
+                    check_url(&shown).map_err(|why| self.fail_reference(why))?;
+                }
+                return Err(self.fail_download(&shown, &path));
+            };
             self.mount(&path, place, None);
         }
         let item = self.syms.intern(&path);

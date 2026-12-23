@@ -5,8 +5,8 @@ use std::rc::Rc;
 use super::Answer;
 use super::reference::{Attr, Attrs, fixed_git_url, path_of_url, text_attr};
 use super::trees::shown;
-use crate::error::{Class, Failed};
-use crate::files::joined;
+use crate::error::{Class, Failed, Msg};
+use crate::files::{absolute, joined};
 use crate::git::{Repository, nix_copy, own_cache};
 use crate::hash::Algo;
 use crate::sym;
@@ -48,7 +48,7 @@ fn places(input: &Attrs) -> Vec<Repository> {
 
 /// The folder on this computer that has the repository `.git`.
 fn local_folder(input: &Attrs) -> Option<Vec<u8>> {
-    let folder = path_of_url(text_attr(input, "url")?)?.into_bytes();
+    let folder = absolute(path_of_url(text_attr(input, "url")?)?.as_bytes());
     sys::lstat(&joined(&folder, b".git")).is_ok().then_some(folder)
 }
 
@@ -65,7 +65,8 @@ impl Vm {
     pub(crate) fn need_folder(&mut self, input: &Attrs) -> Result<(), Failed> {
         match text_attr(input, "url").and_then(path_of_url) {
             Some(path) if sys::lstat(path.as_bytes()).is_err() => {
-                Err(self.failed(Class::Eval, format!("Git repository \"{path}\" does not exist.")))
+                let msg = Msg::new("Git repository \"").bytes(&absolute(path.as_bytes())).text("\" does not exist.");
+                Err(self.failed(Class::Eval, msg))
             }
             _ => Ok(()),
         }
@@ -80,11 +81,19 @@ impl Vm {
         if let Some(name) = unknown {
             return Err(self.unsupported(&format!("'{name}' for a Git repository")));
         }
+        let url = text_attr(input, "url").unwrap_or_default();
+        let path = path_of_url(url);
+        let has_work_tree = |path: &str| sys::lstat(&joined(&absolute(path.as_bytes()), b".git")).is_ok();
+        let is_absent = |path: &str| sys::lstat(path.as_bytes()).is_err();
+        if path.as_ref().is_some_and(|path| !path.starts_with('/') && (has_work_tree(path) || is_absent(path))) {
+            self.warn(&format!(
+                "Fetching Git repository '{url}', which uses a path relative to the current directory. This is not \
+                 supported and will stop working in a future release. See https://github.com/NixOS/nix/issues/12281 for \
+                 details."
+            ));
+        }
         self.need_folder(input)?;
-        if let Some(url) = text_attr(input, "url")
-            && let Some(path) = path_of_url(url)
-            && !is_repository(path.as_bytes())
-        {
+        if path.is_some_and(|path| !is_repository(&absolute(path.as_bytes()))) {
             return Err(self.failed(Class::Eval, format!("Failed to fetch git repository '{url}'")));
         }
         let (Some(folder), None) = (local_folder(input), text_attr(input, "rev")) else {
@@ -99,6 +108,37 @@ impl Vm {
         let mut input = input.clone();
         input.insert("rev".into(), Attr::Text(revision));
         self.commit_tree(&input)
+    }
+
+    /// The error for a file that the store object of a Git input does not have. `locked` is the input with its commit.
+    pub(super) fn need_tracked(
+        &mut self,
+        input: &Attrs,
+        locked: &Attrs,
+        object: &[u8],
+        name: &str,
+    ) -> Result<(), Failed> {
+        if text_attr(input, "type") != Some("git") || self.file_kind(&joined(object, name.as_bytes()), false)?.is_some()
+        {
+            return Ok(());
+        }
+        let is_work_tree = ["ref", "rev"].iter().all(|&name| text_attr(input, name).is_none());
+        let Some(folder) = local_folder(input).filter(|_| is_work_tree) else {
+            let mut locked = locked.clone();
+            locked.entry("ref".into()).or_insert(Attr::Text("HEAD".into()));
+            let msg = format!("path '«{}»/{name}' does not exist", shown(&locked));
+            return Err(self.failed(Class::Eval, msg));
+        };
+        let shown = String::from_utf8_lossy(&folder).into_owned();
+        let msg = if sys::lstat(&joined(&folder, name.as_bytes())).is_ok() {
+            format!(
+                "Path '{name}' in the repository \"{shown}\" is not tracked by Git.\n\nTo make it visible to Nix, run:\n\n\
+                 git -C \"{shown}\" add -N \"{name}\""
+            )
+        } else {
+            format!("Path '{name}' does not exist in Git repository \"{shown}\".")
+        };
+        Err(self.failed(Class::Eval, msg))
     }
 
     /// The files of a folder that its repository knows. `getAccessorFromWorkdir`

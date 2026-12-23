@@ -200,6 +200,8 @@ impl Vm {
         self.need_folder(&reference.input)?;
         let (store_path, input) = self.source_tree(&reference.input)?;
         let dir = canonical_path(format!("/{}", reference.dir).as_bytes())[1..].to_vec();
+        let file = joined(&[b"/", &dir[..]].concat(), b"flake.nix");
+        self.need_tracked(&reference.input, &input, &store_path, &String::from_utf8_lossy(&file[1..]))?;
         self.call_flake(Root { store_path, input, dir })
     }
 

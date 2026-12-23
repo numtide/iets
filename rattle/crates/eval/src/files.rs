@@ -357,7 +357,7 @@ impl Vm {
 pub(crate) type SearchEntry = (Vec<u8>, Vec<u8>);
 
 /// A path from the folder of the process.
-fn absolute(path: &[u8]) -> Vec<u8> {
+pub(crate) fn absolute(path: &[u8]) -> Vec<u8> {
     let here = if path.starts_with(b"/") { Vec::new() } else { sys::current_dir().unwrap_or_default() };
     joined(&here, path)
 }

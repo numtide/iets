@@ -2,6 +2,7 @@
 # bench.sh BIN [WORKLOAD..]    BIN against $BASELINE on ../../bench/workloads: instructions, cycles, wall time, peak RSS
 # The runs alternate, and the order in a pair changes each round. BASELINE can be another build of this evaluator.
 # ROUNDS=10  CPU=2  FOREIGN=5: cycles and time come only from pairs in which other programs used at most 5 % of the core.
+# CHECK=cached lets this evaluator skip the check of store files that an earlier run checked: a warm cache after one run.
 #
 # Compare instructions first. The place of the code alone changes the cycles of a build by 4 to 5 %.
 set -u
@@ -22,7 +23,12 @@ exec 9>"${TMPDIR:-/tmp}/nixeval-bench.lock"
 flock -n 9 || { echo "another benchmark runs" >&2; flock 9; }
 
 # The evaluation cache of iets would skip the work.
-arguments() { case $(basename "$1") in iets*) echo eval --impure --no-cache --workers 1 ;; *) echo --eval --readonly-mode ;; esac; }
+arguments() {
+  case $(basename "$1") in
+    iets*) echo eval --impure --no-cache --workers 1 ;;
+    *) echo --eval --readonly-mode --check "${CHECK:-helpers}" ;;
+  esac
+}
 
 # Clock ticks that all programs used on the core.
 busy() { awk -v cpus="$siblings" 'BEGIN {n = split(cpus, c, "[,-]"); for (i = 1; i <= n; i++) want["cpu" c[i]] = 1}

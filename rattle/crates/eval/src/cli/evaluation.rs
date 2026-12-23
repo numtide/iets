@@ -53,7 +53,7 @@ impl<'c> Evaluation<'c> {
     pub fn run(&mut self) -> Result<(), Vec<u8>> {
         let result = self.evaluate();
         // An error of a file is older than an error of the evaluation: Nix would have stopped at the import.
-        self.vm.finish_checks().and(result).map_err(|Failed| {
+        self.vm.end_checks().and(result).map_err(|Failed| {
             let mut report = Vec::new();
             self.vm.report(&mut report, self.command.settings.show_trace);
             report

@@ -10,8 +10,10 @@ use native::pool::{Pool, Ticket};
 
 use crate::error::{Failed, Msg};
 use crate::exact::{self, Reading, Warning};
+use crate::git::own_folder;
 use crate::lex::Dialect;
 use crate::parse::SyntaxError;
+use crate::passed::{Passed, hashed};
 use crate::pos::{Pos, line_col};
 use crate::quick::Quick;
 use crate::sym::Syms;
@@ -24,6 +26,8 @@ pub enum CheckMode {
     Off,
     /// On helper threads, while the evaluation runs.
     Helpers,
+    /// As `Helpers`, but not for a store file that passed in an earlier run.
+    Cached,
     /// At the import, on the thread of the evaluator. The symbols get their numbers in the order of the parser of Nix.
     All,
 }
@@ -45,6 +49,8 @@ pub struct Checks {
     exact_files: Vec<FileId>,
     /// The first file with an error.
     error: Option<(FileId, SyntaxError)>,
+    /// Only with `Cached`.
+    passed: Option<Passed>,
 }
 
 /// What each check needs.
@@ -55,6 +61,8 @@ struct Shared {
     globals: Vec<Vec<u8>>,
     /// The tables that no thread uses now.
     idle: Mutex<Vec<Quick>>,
+    /// A hash of all of the above.
+    seed: u64,
 }
 
 struct Text {
@@ -148,6 +156,9 @@ impl Vm {
         if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }
+        if extra.is_empty() && self.has_passed(f, shared.seed) {
+            return Ok(());
+        }
         self.checks.waiting_bytes += bytes.len();
         self.checks.waiting.push(text);
         if self.checks.waiting_bytes >= JOB_BYTES {
@@ -162,15 +173,31 @@ impl Vm {
         }
         // Later, a file of `scopedImport` can hide some of them for a while.
         let global_symbols: Vec<Sym> = self.generator.global_names().collect();
-        let globals = global_symbols.iter().map(|&name| self.syms.text(name).to_vec()).collect();
+        let globals: Vec<Vec<u8>> = global_symbols.iter().map(|&name| self.syms.text(name).to_vec()).collect();
         let pipes = self.options.features.iter().any(|feature| feature == "pipe-operators");
         let &Options {
             pure, lint_urls: urls, lint_short_paths: short_paths, lint_absolute_paths: absolute_paths, ..
         } = &self.options;
         let dialect = Dialect { pipes, pure, urls, short_paths, absolute_paths };
-        let shared = Arc::new(Shared { dialect, global_symbols, globals, idle: Mutex::default() });
+        let seed = globals.iter().fold(hashed(0, format!("{dialect:?}").as_bytes()), |seed, name| hashed(seed, name));
+        let shared = Arc::new(Shared { dialect, global_symbols, globals, idle: Mutex::default(), seed });
         self.checks.shared = Some(Arc::clone(&shared));
         shared
+    }
+
+    /// Whether this text passed in an earlier run. If not, `end_checks` tells the next run that it passed now.
+    fn has_passed(&mut self, file: FileId, seed: u64) -> bool {
+        let stored = self.files.file(file).stored;
+        if self.options.check != CheckMode::Cached || stored == 0 {
+            return false;
+        }
+        let passed = self.checks.passed.get_or_insert_with(|| Passed::open(&own_folder()));
+        let key = stored ^ seed;
+        let has_passed = passed.has(key);
+        if !has_passed {
+            passed.add(key);
+        }
+        has_passed
     }
 
     fn check_now(&mut self, text: Text, extra: &[Sym], shared: &Shared) -> Result<(), Failed> {
@@ -195,6 +222,9 @@ impl Vm {
             if self.checks.error.is_some() {
                 break;
             }
+            if !reading.is_clean() {
+                self.forget(file);
+            }
             self.print_warnings(file, &reading.warnings);
             match reading.result {
                 Err(error) => self.checks.error = Some((file, error)),
@@ -208,9 +238,26 @@ impl Vm {
         }
     }
 
+    /// As `finish_checks`, at the end of a run.
+    pub fn end_checks(&mut self) -> Result<(), Failed> {
+        self.finish_checks()?;
+        if let Some(passed) = &mut self.checks.passed {
+            passed.write();
+        }
+        Ok(())
+    }
+
+    /// The next run has to check this file again.
+    fn forget(&mut self, file: FileId) {
+        if let (Some(passed), Some(shared)) = (&mut self.checks.passed, &self.checks.shared) {
+            passed.remove(self.files.file(file).stored ^ shared.seed);
+        }
+    }
+
     /// Whether a value that the parser skipped has another end, so the evaluation is of no use. Only `finish_checks` finds it.
     pub fn has_wrong_code(&self) -> bool {
-        self.options.late && self.options.check == CheckMode::Helpers && !self.checks.exact_files.is_empty()
+        let is_late = self.options.late && matches!(self.options.check, CheckMode::Helpers | CheckMode::Cached);
+        is_late && !self.checks.exact_files.is_empty()
     }
 
     fn print_warnings(&self, file: FileId, warnings: &[Warning]) {
@@ -321,6 +368,44 @@ mod tests {
         assert_eq!(result, Err(Failed));
         assert_eq!(vm.error.current.msg.as_bytes(), b"undefined variable 'x40'");
         assert_eq!(vm.finish_checks(), Err(Failed));
+    }
+
+    /// The answer for a store file with this text and time.
+    fn import_from_store(check: CheckMode, text: &str, time: u64) -> Result<(), Failed> {
+        let folder = std::env::temp_dir().join(format!("check-{}", std::process::id()));
+        let file = folder.join("00000000000000000000000000000000-a.nix");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, text).unwrap();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(time);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        let store_dir = folder.to_str().unwrap().as_bytes().to_vec();
+        let (_lock, mut vm) = vm_with(Options { check, store_dir: store_dir.clone(), ..Options::default() });
+        vm.checks.passed = Some(Passed::open(&store_dir));
+        let cell = vm.import(file.to_str().unwrap().as_bytes());
+        let result = vm.forced(cell).map(|_| ());
+        vm.end_checks().and(result)
+    }
+
+    #[test]
+    fn a_store_file_is_checked_until_it_passes() {
+        // The value is long, so the evaluator itself does not read it.
+        let list = |name: &str| format!("[ {name} ] ++ ").repeat(9) + "[ ]";
+        let text = |name: &str| format!("{{ a = 1; b = {{ long = {}; }}; }}.a", list(name));
+        let (good, bad) = (&text("2"), &text("x"));
+        for _ in 0..2 {
+            assert_eq!(import_from_store(CheckMode::Cached, bad, 1), Err(Failed));
+        }
+        for time in [2, 1] {
+            assert_eq!(import_from_store(CheckMode::Cached, good, time), Ok(()));
+            // Only this test changes a store file, to see whether a check happens.
+            let answer = if time == 1 { Ok(()) } else { Err(Failed) };
+            assert_eq!(import_from_store(CheckMode::Cached, bad, 1), answer);
+        }
+        assert_eq!(import_from_store(CheckMode::Cached, bad, 2), Err(Failed));
+        for mode in MODES {
+            assert_eq!(import_from_store(mode, bad, 1), Err(Failed));
+        }
+        std::fs::remove_dir_all(std::env::temp_dir().join(format!("check-{}", std::process::id()))).unwrap();
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub mod nar;
 pub mod ops;
 pub mod origin;
 pub mod parse;
+pub mod passed;
 pub mod pos;
 pub mod print;
 pub mod quick;

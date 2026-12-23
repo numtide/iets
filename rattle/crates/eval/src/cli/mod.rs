@@ -11,6 +11,7 @@ use std::io::Write;
 use args::{Command, Stop};
 use evaluation::Evaluation;
 use nixeval::builtins::messages::log;
+use nixeval::check::CheckMode;
 use nixeval::error::Class;
 use nixeval::vm::Options;
 use settings::{Settings, directory};
@@ -73,7 +74,7 @@ fn options(command: &Command) -> Options {
     let default = Options::default();
     let mut options = Options {
         late: command.late,
-        check: command.check.unwrap_or(default.check),
+        check: command.check.unwrap_or(CheckMode::Cached),
         read_only: command.read_only,
         store_dir: directory(b"NIX_STORE_DIR", &directory(b"NIX_STORE", &default.store_dir)),
         ..default

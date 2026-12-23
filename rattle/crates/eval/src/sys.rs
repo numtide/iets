@@ -220,6 +220,8 @@ pub struct Texts {
 
 /// Files up to this size are read, because a map of a small file costs more than its copy.
 const LARGE_FILE: usize = 128 << 10;
+/// `mtimeStore` in N/../libstore/posix-fs-canonicalise.cc.
+const STORE_TIME: i64 = 1;
 /// A copy by the kernel to such an address is fast.
 const TEXT_ALIGN: usize = 64;
 
@@ -241,15 +243,17 @@ impl Texts {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
     }
 
-    /// Reads a small file, or maps a large one. Nobody may change the file while the process runs.
-    pub fn read(&mut self, path: &[u8]) -> Result<&'static [u8]> {
+    /// Reads a small file, or maps a large one, and tells whether it has the time that Nix gives to each file in its store.
+    /// Nobody may change the file while the process runs.
+    pub fn read(&mut self, path: &[u8]) -> Result<(&'static [u8], bool)> {
         let room = self.room(LARGE_FILE);
-        let size = native::files::read_into(HERE, path, room)?;
+        let (size, changed) = native::files::read_with_time(HERE, path, room)?;
+        let is_stored = changed == STORE_TIME;
         if size > LARGE_FILE {
-            return unsafe { native::files::map(HERE, path) };
+            return Ok((unsafe { native::files::map(HERE, path) }?, is_stored));
         }
         self.advance(size);
-        Ok(&room[..size])
+        Ok((&room[..size], is_stored))
     }
 
     pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {

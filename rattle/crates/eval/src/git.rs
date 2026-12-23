@@ -87,8 +87,13 @@ pub fn nix_copy(url: &str, is_shallow: bool) -> Vec<u8> {
     joined(&joined(&cache, b"gitv3"), &name)
 }
 
+/// The cache of this program.
+pub fn own_folder() -> Vec<u8> {
+    joined(&user_folder(b"XDG_CACHE_HOME", b".cache"), b"nixeval")
+}
+
 pub fn own_cache() -> Vec<u8> {
-    joined(&user_folder(b"XDG_CACHE_HOME", b".cache"), b"nixeval/git")
+    joined(&own_folder(), b"git")
 }
 
 impl Repository {

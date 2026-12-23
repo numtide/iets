@@ -1,0 +1,9 @@
+Cases that fail now. They are not in the list of `cases.rs`; `run.sh check` shows the differences.
+Nix takes the names of a TOML table in the order of `std::unordered_map`, and it makes them after it has read the whole text.
+This evaluator makes them in the order of the text.
+> let f = n: { name = n + ""; value = throw n; }; in builtins.seq (builtins.fromTOML "q1 = 1\nq2 = 1") (builtins.deepSeq (builtins.listToAttrs [ (f "q1") (f "q2") ]) 1)
+! q2
+> let f = n: { name = n + ""; value = throw n; }; in builtins.seq (builtins.fromTOML "q2 = 1\nq1 = 1") (builtins.deepSeq (builtins.listToAttrs [ (f "q1") (f "q2") ]) 1)
+! q1
+> let f = n: { name = n + ""; value = throw n; }; in builtins.seq (builtins.fromTOML "[q3]\nq2 = 1\n[q1]\nq4 = 1") (builtins.deepSeq (builtins.listToAttrs [ (f "q1") (f "q2") (f "q3") (f "q4") ]) 1)
+! q1

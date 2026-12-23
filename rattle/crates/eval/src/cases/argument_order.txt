@@ -54,3 +54,9 @@ The order in which a builtin reads the attributes of its argument. It is the ord
 ! startSet
 > let x = [ /* a long comment, so that the first parse leaves this value out: it is at least a line long */ ({ z, a }: 1) ]; in rec { a = throw "a"; z = throw "z"; __overrides = { a = throw "a2"; z = throw "z2"; }; }
 ! z2
+> let v0 = { ${"q" + ""} = throw "q"; w = throw "w"; }; in builtins.seq v0 (builtins.flakeRefToString v0) #flakes
+! w
+> let v0 = { ${"q" + ""} = { }; w = { }; }; in builtins.seq v0 (builtins.flakeRefToString v0) #flakes
+! flake reference attribute sets may only contain integers, Booleans, and strings, but attribute 'w' is a set
+> let v0 = { ${"q" + ""} = throw "q"; w = throw "w"; type = "path"; }; in builtins.seq v0 (builtins.fetchTree v0) #flakes
+! w

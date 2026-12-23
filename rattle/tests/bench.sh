@@ -166,7 +166,7 @@ report() {
   # In each round, all programs and modes must give one result.
   awk -v w="$1" '
     $1 == w {if ($4 in hash && hash[$4] != $12) bad = 1; hash[$4] = $12}
-    END {if (bad) print "THE RESULTS DIFFER"}' "$raw"
+    END {if (bad) print "THE RESULTS DIFFER"; exit bad}' "$raw" || status=1
   awk -v w="$1" -v foreign="$FOREIGN" '
     function median(list, n,   i, k, t) {
       for (i = 2; i <= n; i++) {t = list[i]; for (k = i - 1; k > 0 && list[k] > t; k--) list[k + 1] = list[k]; list[k + 1] = t}
@@ -214,4 +214,6 @@ idle_peak=0
 measured true
 idle_peak=$(cat "$work/peak")
 for program in "${programs[@]}"; do ! is_wanted "${program%%=*}" || echo "${program%%=*}: ${program#*=}"; done
+status=0
 for name; do measure "$name"; done
+exit $status

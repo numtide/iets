@@ -22,6 +22,21 @@ TEXTS = ["one", "two", "careful", "again", "ctx"]
 ENDLESS = "(builtins.length (builtins.genericClosure { startSet = [ { key = 0; } ]; operator = e: [ { key = e.key + 1; } ]; }))"
 # Two lists with one value that is equal only to itself. If one of them comes back as a new value, they are not equal any more.
 PAIRS = ["f = x: x + work 1; in", "big = 1.0e308 * (10 + work 0 * 0); f = big - big; in", "f = { f = x: x; n = work 3; }; in"]
+# One value of each kind of object. An item at the start and one at the end use them.
+KEPT = """kept = {
+    applied = builtins.replaceStrings [ (toString (work 0)) ]; twice = builtins.substring (work 0 - work 0) (work 1 - work 0);
+    closure = let v = work 3; in x: y: [ x v y ]; functor = { __functor = self: x: [ x self.v ]; v = work 4; };
+    mapped = builtins.mapAttrs (n: v: [ n (v + 1) ]) { a = work 1; b = work 2; }; update = { a = work 1; b = 2; } // { b = [ (work 2) ]; };
+    zipped = builtins.zipAttrsWith (n: v: v) [ { a = work 1; } { a = 2; b = work 3; } ]; removed = removeAttrs { a = work 1; b = 2; } [ "b" ];
+    named = builtins.listToAttrs [ { name = "a"; value = work 1; } (let e = { value = 2; name = "b"; }; in e) (let name = "c"; value = 3; in { inherit name value; }) ];
+    texts = map (i: "t${toString (work i)}") [ 1 2 3 ]; long = builtins.genList work 40; split = builtins.split "(1)" (toString (work 11));
+    drv = derivation { name = "k"; system = "s"; builder = "/b"; n = work 5; }; json = builtins.fromJSON (builtins.toJSON { a = [ (work 6) { b = null; } ]; });
+  };"""
+USES = """(let at = n: s: let p = builtins.unsafeGetAttrPos n s; in if p == null then 0 else p.line * 1000 + p.column; in [
+    (kept.applied [ "x" ] (toString (work 0))) (kept.twice "abc") (kept.closure 1 2) (kept.functor 1) kept.mapped kept.update kept.zipped kept.removed
+    kept.named (map (n: at n kept.named) [ "a" "b" "c" "d" ]) (at "b" kept.update) (at "a" kept.removed) (at "a" kept.mapped) (at "v" kept.functor)
+    kept.texts kept.long kept.split kept.drv.outPath (builtins.getContext kept.drv.drvPath) kept.json
+  ])"""
 TOO_BIG = "(builtins.foldl' (a: b: b) 0 (builtins.genList (x: x) 4000000000))"
 WORK = "work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) %d);"
 
@@ -33,6 +48,7 @@ class Items(programs.Program):
         # Most programs have to reach their end, or the later items prove nothing.
         self.errors = self.pick([0, 0, 0.2, 1])
         self.has_json = seed % 3 == 1
+        self.has_kept = self.chance(0.4)
         self.types = []
         self.texts = 0
 
@@ -50,7 +66,7 @@ class Items(programs.Program):
     def text(self):
         count = self.random.randint(2, 9)
         shared = {f"s{i}": self.type(2) for i in range(count)}
-        parts = [WORK % int(os.environ.get("WORK") or self.pick([1, 30, 300, 3000])), *self.pairs(), *(f"o{i} = {body};" for i, body in enumerate(self.ring()))]
+        parts = [WORK % int(os.environ.get("WORK") or self.pick([1, 30, 300, 3000])), *self.pairs(), *([KEPT] if self.has_kept else []), *(f"o{i} = {body};" for i, body in enumerate(self.ring()))]
         for i, (name, type) in enumerate(shared.items()):
             known = shared if self.chance(0.04) else dict(list(shared.items())[:i])
             parts.append(f"{name} = {self.with_effect(type, known, self.random.randint(1, 4))};")
@@ -60,6 +76,8 @@ class Items(programs.Program):
         items = [self.one_item(scope) for _ in range(self.pick([2, 5, 12, 30]))]
         if self.chance(0.5):
             items = [self.halves(), *items, self.halves()]
+        if self.has_kept:
+            items = [USES, *items, USES]
         lines = "\n  ".join(self.shuffled(parts))
         return f"let\n  {lines}\nin\n{self.whole(items)}"
 

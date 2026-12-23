@@ -40,13 +40,18 @@ full_path() {
   echo "$path"
 }
 
-# with_options BIN    BIN, or a script that runs it with $OPTIONS in front of the other arguments
+# with_options BIN    BIN, or a script that runs it with $OPTIONS in front of the other arguments, but after `eval`
 with_options() {
   [ -n "${OPTIONS:-}" ] || { echo "$1"; return; }
   local script
   script=$(mktemp -p "$SCRATCH" with-options.XXXXXX)
   # The program shows its own name in some messages.
-  printf '#!/bin/sh\nexec "${BASH:-bash}" -c '\''exec -a nix-instantiate "$0" "$@"'\'' %q %s "$@"\n' "$1" "$OPTIONS" >"$script"
+  cat >"$script" <<END
+#!/usr/bin/env bash
+form=()
+[ "\${1:-}" != eval ] || { form=(eval); shift; }
+exec -a nix-instantiate $(printf %q "$1") "\${form[@]}" $OPTIONS "\$@"
+END
   chmod +x "$script"
   echo "$script"
 }

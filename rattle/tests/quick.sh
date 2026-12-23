@@ -76,7 +76,7 @@ part nixpkgs "$tests/nixpkgs.sh" sample "$bin"
 [ "$(jobs -p)" ] || { echo "there is no part $PARTS"; exit 2; }
 finish; bad=$?
 
-all_states() { cat "$1"/*.states | LC_ALL=C sort; }
+all_states() { cat "$1"/*.states 2>/dev/null | LC_ALL=C sort; }
 healed=$(all_states "$QUICK" | sed -n 's/^ok //p' | LC_ALL=C comm -12 - <(cut -d' ' -f2- "$known" | LC_ALL=C sort))
 [ -z "$healed" ] || { echo "ok now, but still in the file 'known':"; sed 's/^/    /' <<<"$healed"; }
 if [ -n "${WAS:-}" ]; then

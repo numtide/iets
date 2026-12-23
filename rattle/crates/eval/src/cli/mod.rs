@@ -12,6 +12,7 @@ use args::{Command, Stop};
 use evaluation::Evaluation;
 use nixeval::builtins::messages::log;
 use nixeval::error::Class;
+use nixeval::sys;
 use nixeval::vm::Options;
 use settings::{Settings, directory};
 
@@ -69,12 +70,20 @@ fn execute(command: &Command, program: &str) -> Result<(), Vec<u8>> {
     }
 }
 
+/// `Options::heap_step` in MiB.
+const HEAP_STEP: &[u8] = b"NIXEVAL_HEAP_STEP";
+
+fn heap_step() -> Option<usize> {
+    String::from_utf8(sys::env(HEAP_STEP)?).ok()?.parse::<usize>().ok()?.checked_mul(1 << 20)
+}
+
 fn options(command: &Command) -> Options {
     let default = Options::default();
     let mut options = Options {
         late: command.late,
         check: command.check.unwrap_or(default.check),
         read_only: command.read_only,
+        heap_step: heap_step().unwrap_or(default.heap_step),
         store_dir: directory(b"NIX_STORE_DIR", &directory(b"NIX_STORE", &default.store_dir)),
         ..default
     };

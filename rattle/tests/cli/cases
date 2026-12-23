@@ -144,6 +144,15 @@ nix --eval --json --strict -E ./text
 nix --eval --json --strict -E ./absent
 nix --eval --json --strict -E '[ "${./text}" ./dir ./link ]'
 nix --eval --json --strict
+# The JSON of a large heap. Copies of the process write the parts of a set or a list. Nix ignores the variable.
+NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = builtins.trace "once" 1; in [ 0 x x { a = 2; b = [ x (x + 1) { } [ ] ]; } x ]'
+NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = builtins.trace "x" { y = builtins.trace "y" 2; }; in { a = 1; b = x // { c = 3; }; d = x.y; e = x; f.g.h = builtins.trace "h" x; }'
+NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b = builtins.trace "b" 2; c = [ 1 { d = throw "x"; } ]; e = builtins.trace "e" 3; }'
+NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = [ x ]; y = y; in [ 1 2 y ]'
+NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '[ 1 (let f = x: 1 + f x; in f 1) 3 ]'
+NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b.outPath = "x"; c.__toString = s: "y"; d = 1.5; e = x: x; }'
+NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'builtins.genList (i: { inherit i; squares = builtins.genList (k: i * k) i; }) 20'
+NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '[ 1 ]' -E '[ 2 3 ]'
 # Raw
 nix --eval --raw -E '"a\nb"'
 nix --eval --raw -E ./text

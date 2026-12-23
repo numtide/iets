@@ -1,4 +1,8 @@
-//! `builtins.toJSON`
+//! `builtins.toJSON`, and `--json` of the command line
+
+use std::ops::Range;
+
+use native::copy::{Answer, Side};
 
 use super::float_text;
 use crate::error::{Class, Failed, Msg, Place};
@@ -11,6 +15,45 @@ struct Writer<'w> {
     context: &'w mut CtxId,
     /// About the first string that is not UTF-8. Nix writes the text only after it has all values.
     problem: Option<String>,
+    share: Share,
+}
+
+/// When copies of this process write parts of the text. See `write_in_copy`.
+#[derive(Clone, Copy)]
+struct Share {
+    /// The heap is so large that the next part goes to a copy.
+    limit: usize,
+    /// How much the heap of a copy can grow before the copy ends.
+    step: usize,
+}
+
+const NO_COPIES: Share = Share { limit: usize::MAX, step: 0 };
+
+/// Writes one part of a set or a list.
+type Part<'p> = &'p mut dyn FnMut(&mut Vm, usize, &mut Writer) -> Result<(), Failed>;
+
+/// The work of a copy.
+struct Done {
+    /// The first part that is missing.
+    next: usize,
+    /// The next part fails, or gives a message.
+    is_stuck: bool,
+    text: Vec<u8>,
+}
+
+impl Done {
+    fn into_bytes(mut self) -> Vec<u8> {
+        self.text.extend_from_slice(&self.next.to_le_bytes());
+        self.text.push(self.is_stuck as u8);
+        self.text
+    }
+
+    fn from_bytes(mut text: Vec<u8>) -> Option<Done> {
+        let is_stuck = text.pop()? != 0;
+        let next = usize::from_le_bytes(*text.last_chunk::<8>()?);
+        text.truncate(text.len() - 8);
+        Some(Done { next, is_stuck, text })
+    }
 }
 
 impl Writer<'_> {
@@ -35,7 +78,25 @@ fn utf8_problem(text: &[u8], error: std::str::Utf8Error) -> String {
 impl Vm {
     /// Adds a value or cell as JSON to `out`, and its context to `c`. With `copy`, a path goes to the store.
     pub fn json(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
-        let mut writer = Writer { out, context: c, problem: None };
+        self.shared_json(v, copy, NO_COPIES, out, c)
+    }
+
+    /// As `json`. If the heap is larger than the limit in the options, copies of this process evaluate the rest, and `c` is
+    /// not complete.
+    pub(crate) fn json_in_steps(&mut self, v: Word, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        let step = self.options.heap_step;
+        self.shared_json(v, true, Share { limit: step, step }, out, c)
+    }
+
+    fn shared_json(
+        &mut self,
+        v: Word,
+        copy: bool,
+        share: Share,
+        out: &mut Vec<u8>,
+        c: &mut CtxId,
+    ) -> Result<(), Failed> {
+        let mut writer = Writer { out, context: c, problem: None, share };
         self.write_json(v, copy, Place::Unknown, &mut writer)?;
         match writer.problem {
             None => Ok(()),
@@ -90,17 +151,99 @@ impl Vm {
 
     fn write_json_list(&mut self, list: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
         to.out.push(b'[');
-        for i in 0..self.length(list) {
+        let length = self.length(list);
+        self.write_parts(length, to, |vm, i, to| {
+            if vm.write_json(vm.heap.item(list, i), copy, at, to).is_err() {
+                vm.trace_at(format!("while evaluating list element at index {i}"), at);
+                return Err(Failed);
+            }
+            Ok(())
+        })?;
+        to.out.push(b']');
+        Ok(())
+    }
+
+    /// Writes the parts of a set or a list, with commas.
+    #[inline(always)]
+    fn write_parts(
+        &mut self,
+        count: usize,
+        to: &mut Writer,
+        mut write: impl FnMut(&mut Vm, usize, &mut Writer) -> Result<(), Failed>,
+    ) -> Result<(), Failed> {
+        let mut i = 0;
+        while i < count {
+            if self.heap.bytes() >= to.share.limit {
+                let next = self.write_in_copy(i..count, to, &mut write)?;
+                if next > i {
+                    i = next;
+                    continue;
+                }
+            }
             if i > 0 {
                 to.out.push(b',');
             }
-            if self.write_json(self.heap.item(list, i), copy, at, to).is_err() {
-                self.trace_at(format!("while evaluating list element at index {i}"), at);
-                return Err(Failed);
+            write(self, i, to)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Lets a copy of this process write the first of these parts, and all others until its heap is too large. The result is
+    /// the number of the next part. The end of the copy frees all that these parts needed.
+    ///
+    /// A copy cannot fail or give a message: then this process does the same part again. So a message comes once, even if
+    /// it belongs to a value of several parts.
+    #[cold]
+    #[inline(never)]
+    fn write_in_copy(&mut self, parts: Range<usize>, to: &mut Writer, write: Part) -> Result<usize, Failed> {
+        // No helper may run while the process is copied. An error of a file wins over all later errors.
+        self.finish_checks()?;
+        let first = parts.start;
+        let side = if self.has_wrong_code() { None } else { native::copy::start().ok() };
+        let answer = match side {
+            Some(Side::Copy(answer)) => {
+                let text = self.parts_of_copy(parts, to.share.step, &answer, write).into_bytes();
+                answer.send(&text)
+            }
+            Some(Side::Original(copy)) => copy.answer(),
+            None => None,
+        };
+        let done = answer.and_then(Done::from_bytes).unwrap_or(Done { next: first, is_stuck: true, text: Vec::new() });
+        to.out.extend_from_slice(&done.text);
+        if done.is_stuck {
+            // The next part comes here. If it is small, a new copy would take more time than it saves memory.
+            to.share.limit = self.heap.bytes() + to.share.step / 8;
+        }
+        Ok(done.next)
+    }
+
+    fn parts_of_copy(&mut self, parts: Range<usize>, step: usize, answer: &Answer, write: Part) -> Done {
+        self.checks.forget_helpers();
+        let limit = self.heap.bytes() + step;
+        let first = parts.start;
+        let mut done = Done { next: first, is_stuck: false, text: Vec::new() };
+        for i in parts {
+            let end = done.text.len();
+            if i > 0 {
+                done.text.push(b',');
+            }
+            let mut to = Writer { out: &mut done.text, context: &mut 0, problem: None, share: NO_COPIES };
+            let is_written = write(self, i, &mut to).is_ok() && to.problem.is_none();
+            if !is_written || answer.has_messages() {
+                done.text.truncate(end);
+                done.is_stuck = true;
+                break;
+            }
+            done.next = i + 1;
+            if self.heap.bytes() >= limit {
+                break;
             }
         }
-        to.out.push(b']');
-        Ok(())
+        if self.finish_checks().is_err() || self.has_wrong_code() {
+            return Done { next: first, is_stuck: true, text: Vec::new() };
+        }
+        done
     }
 
     fn write_json_peeled(&mut self, peeled: Peeled, copy: bool, to: &mut Writer) -> Result<(), Failed> {
@@ -115,21 +258,20 @@ impl Vm {
             return self.write_json(v, copy && !called, at, to);
         }
         let shape = self.shape_of(v);
+        let size = self.set_size(v) as usize;
         to.out.push(b'{');
-        for k in 0..self.set_size(v) {
-            if k > 0 {
-                to.out.push(b',');
-            }
-            let (name, cell) = self.nth_by_name(v, shape, k);
-            to.string(self.syms.text(name));
+        self.write_parts(size, to, |vm, k, to| {
+            let (name, cell) = vm.nth_by_name(v, shape, k as u32);
+            to.string(vm.syms.text(name));
             to.out.push(b':');
-            let at = Place::Attribute(self.origin_of(v), name);
-            if self.write_json(cell, copy, at, to).is_err() {
-                let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(name)).text("'");
-                self.trace_at(msg, at);
+            let at = Place::Attribute(vm.origin_of(v), name);
+            if vm.write_json(cell, copy, at, to).is_err() {
+                let msg = Msg::new("while evaluating attribute '").bytes(vm.syms.text(name)).text("'");
+                vm.trace_at(msg, at);
                 return Err(Failed);
             }
-        }
+            Ok(())
+        })?;
         to.out.push(b'}');
         Ok(())
     }

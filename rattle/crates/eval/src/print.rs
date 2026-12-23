@@ -188,7 +188,7 @@ impl Vm {
         if !strict {
             self.need_evaluated(v, None)?;
         }
-        self.json(v, true, out, c)
+        self.json_in_steps(v, out, c)
     }
 
     /// Fails for the first thunk that the JSON of the value needs. `home` is the attribute that the value is in:

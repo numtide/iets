@@ -210,6 +210,13 @@ impl Heap {
         (self.hp.addr() - BASE - OBJECT_START, self.tp.addr() - BASE - THUNK_START)
     }
 
+    /// Bytes of all objects and thunks.
+    #[inline(always)]
+    pub fn bytes(&self) -> usize {
+        let (objects, thunks) = self.used();
+        objects + thunks
+    }
+
     /// Room for an object. The caller fills all of it before the next allocation or force.
     #[inline(always)]
     pub(crate) fn alloc(&mut self, words: usize) -> *mut u32 {

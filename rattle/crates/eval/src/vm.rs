@@ -55,6 +55,9 @@ pub struct Options {
     pub search_path: Vec<(Vec<u8>, Vec<u8>)>,
     pub store_dir: Vec<u8>,
     pub system: Vec<u8>,
+    /// When the heap has more bytes than this, copies of the process evaluate the rest of a JSON result. The heap of each
+    /// copy can grow by as much.
+    pub heap_step: usize,
 }
 
 impl Default for Options {
@@ -74,6 +77,7 @@ impl Default for Options {
             search_path: Vec::new(),
             store_dir: b"/nix/store".to_vec(),
             system: b"x86_64-linux".to_vec(),
+            heap_step: 512 << 20,
         }
     }
 }

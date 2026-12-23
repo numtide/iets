@@ -110,6 +110,12 @@ impl Checks {
         !self.exact_files.is_empty() && self.exact_files.contains(&f)
     }
 
+    /// For a copy of the process, which has none of their threads. They must have nothing to do.
+    pub fn forget_helpers(&mut self) {
+        debug_assert!(self.tickets.is_empty());
+        std::mem::forget(self.pool.take());
+    }
+
     fn take_job(&mut self, shared: &Arc<Shared>) -> Job {
         self.waiting_bytes = 0;
         Job { shared: Arc::clone(shared), texts: std::mem::take(&mut self.waiting) }

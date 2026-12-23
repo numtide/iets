@@ -520,7 +520,7 @@ impl Vm {
                                 ((left << 3) as i32) < ((acc << 3) as i32)
                             } else {
                                 save!();
-                                let Ok(less) = self.less_operator(left, acc) else { leave_to!(Next::Fail) };
+                                let Ok(less) = self.less(left, acc) else { leave_to!(Next::Fail) };
                                 less
                             };
                             jump_if!(less == (word & 0xFF == op::JLT), a, 1);

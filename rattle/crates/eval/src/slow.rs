@@ -2,9 +2,10 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Code, cache, desc};
+use crate::details::end_of;
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
-use crate::run::{Args, Found, Next, Record, Regs, args_at, outer_frame, record};
+use crate::run::{Found, Next, Record, Regs, args_at, outer_frame, record};
 use crate::sym;
 use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
@@ -34,7 +35,39 @@ impl SlowState {
     }
 }
 
+/// The frame of an operation that failed or waits. The records above it are gone, but nothing ran since then.
+#[derive(Clone, Copy)]
+pub(crate) struct ActiveFrame(*mut u32);
+
+impl ActiveFrame {
+    /// The cell of a local, from its descriptor.
+    pub fn local(self, code: &Code, descriptor: u32) -> Word {
+        unsafe { *place_of_local(code, descriptor, self.0) }
+    }
+}
+
+unsafe fn place_of_local(code: &Code, descriptor: u32, fp: *mut u32) -> *mut u32 {
+    let payload = descriptor >> 3;
+    let (slot, depth) = if descriptor & 7 == desc::WIDE_LOCAL {
+        (code.descs.get(payload), code.descs.get(payload + 1))
+    } else {
+        (payload & 0xFFFF, payload >> 16)
+    };
+    unsafe { outer_frame(fp, depth).add(SLOTS + slot as usize) }
+}
+
 impl Vm {
+    /// The function of a thunk that is a call and did not run yet.
+    pub(crate) fn applied_function(&self, cell: Word) -> Option<BodyId> {
+        if !is_thunk(cell) {
+            return None;
+        }
+        let (state, function) = unsafe { read_pair(at(cell)) };
+        let function = self.heap.done(function).filter(|_| state & 3 == state::APPLY)?;
+        let (inner, _) = self.heap.as_partial(function).unwrap_or((function, &[]));
+        self.heap.lambda(inner).map(|(body, _)| body)
+    }
+
     /// Goes on from a state that `run` does not handle, up to the next operation. If the `pc` of the result is null, `run`
     /// must return `acc`.
     #[inline(always)]
@@ -109,13 +142,39 @@ impl Vm {
             self.fail_here(Class::Recursion, "infinite recursion encountered");
             self.error.cycle = regs.acc;
         }
-        self.add_waiting(regs.pc.addr() as u32);
+        self.add_waiting(regs.cs, regs.pc.addr() as u32, word_of(regs.fp));
         self.return_next(regs);
     }
 
-    /// Adds the step for what goes on at `pc` when it has its value.
-    fn add_waiting(&mut self, pc: u32) {
-        self.error.add(if pc == Code::RETURN { Step::Native } else { Step::Before(pc) });
+    /// Adds the step for what goes on at `pc` when it has its value. A return gives the value to the next record, which is
+    /// what waits then.
+    #[cold]
+    #[inline(never)]
+    fn add_waiting(&mut self, cs: *mut Record, pc: u32, fp: Word) {
+        if pc != Code::RETURN && !self.is_caught(cs) {
+            let frame = ActiveFrame(at(fp));
+            self.add_details(pc, frame, true);
+        }
+        self.add_caller(pc);
+    }
+
+    /// Adds the step for the call of a builtin.
+    fn add_caller(&mut self, pc: u32) {
+        if pc != Code::RETURN {
+            self.error.add(Step::Before(pc));
+        }
+    }
+
+    /// Whether a `tryEval` will catch the current error, so that nobody sees it. `cs` is the end of the records.
+    fn is_caught(&mut self, cs: *mut Record) -> bool {
+        if let Some(is_caught) = self.error.is_caught {
+            return is_caught;
+        }
+        let first = self.machine.first_record;
+        let records = unsafe { std::slice::from_raw_parts(first, cs.offset_from_unsigned(first)) };
+        let is_caught = self.error.current.class.is_caught() && records.iter().any(|record| record.kind == record::TRY);
+        self.error.is_caught = Some(is_caught);
+        is_caught
     }
 
     /// Gives the value in `acc` to the record on top.
@@ -123,7 +182,10 @@ impl Vm {
         unsafe {
             regs.cs = regs.cs.sub(1);
             let top = *regs.cs;
-            crate::count!(self.heap.counts.records[if is_thunk(top.kind) { 7 } else { (top.kind & 0xFF) as usize }]);
+            crate::count!(
+                self.heap.counts.records
+                    [if is_thunk(top.kind) { 7 } else { (top.kind & 0xFF).min(record::CONTEXT) as usize }]
+            );
             regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
             if is_thunk(top.kind) {
                 let done = if self.heap.keeps_cell(regs.acc) { state::DONE_CELL } else { state::DONE };
@@ -150,9 +212,10 @@ impl Vm {
                     *args.add(builtin.arity as usize - 1) = regs.acc;
                     regs.pc = code::at(top.pc);
                     regs.fp = at(top.fp);
-                    let next = self.call_builtin(regs, builtin.f, args, args.add(builtin.arity as usize));
+                    let next = self.call_builtin(regs, top.kind >> 8, args);
                     if next == Next::Fail {
-                        self.add_builtin_site(regs, top.pc);
+                        self.add_caller(top.pc);
+                        self.return_next(regs);
                     }
                     next
                 }
@@ -161,7 +224,14 @@ impl Vm {
                     regs.sp = regs.sp.add(regs.count as usize);
                     Next::Apply
                 }
-                record::PATTERN => self.bind_pattern(regs, top.pc, top.fp),
+                record::PATTERN => {
+                    let next = self.bind_pattern(regs, top.pc, top.fp);
+                    if next == Next::Fail {
+                        // `pc` is still in the code of the argument.
+                        self.return_next(regs);
+                    }
+                    next
+                }
                 record::TRY => {
                     regs.acc = self.try_result(true, top.pc);
                     Next::Return
@@ -171,27 +241,19 @@ impl Vm {
         }
     }
 
-    #[cold]
-    fn add_builtin_site(&mut self, regs: &mut Regs, pc: u32) {
-        if pc != Code::RETURN {
-            self.error.add(Step::Before(pc));
-        }
-        self.return_next(regs);
-    }
-
     /// The result can be a cell. It is forced, and `pc` runs then.
     #[inline(always)]
-    unsafe fn call_builtin(
-        &mut self,
-        regs: &mut Regs,
-        f: fn(&mut Vm, Args) -> Word,
-        args: *mut u32,
-        end: *mut u32,
-    ) -> Next {
-        self.machine.sp = end;
-        self.machine.cs = regs.cs;
-        regs.acc = f(self, args_at(args));
-        if regs.acc == ERR { Next::Fail } else { Next::Force }
+    unsafe fn call_builtin(&mut self, regs: &mut Regs, number: u32, args: *mut u32) -> Next {
+        unsafe {
+            let builtin = &BUILTINS[number as usize];
+            self.machine.sp = args.add(builtin.arity as usize);
+            self.machine.cs = regs.cs;
+            regs.acc = (builtin.f)(self, args_at(args));
+            if regs.acc == ERR {
+                return Next::Fail;
+            }
+            Next::Force
+        }
     }
 
     /// Applies `acc` to the `count` words below `sp`. The record on top gets the result.
@@ -314,7 +376,7 @@ impl Vm {
             }
             let last = *args.add(arity - 1);
             match builtin.last {
-                Last::Cell => return self.call_builtin(regs, builtin.f, args, regs.sp),
+                Last::Cell => return self.call_builtin(regs, number, args),
                 Last::Value => {
                     let kind = record::BUILTIN | number << 8;
                     let fp = word_of(regs.fp);
@@ -504,6 +566,9 @@ impl Vm {
         unsafe {
             let pc = regs.pc.addr() as u32;
             if pc != Code::RETURN {
+                if !self.is_caught(regs.cs) {
+                    self.add_details(end_of(&self.code, pc), ActiveFrame(regs.fp), false);
+                }
                 self.error.add(Step::At(pc));
             }
             loop {
@@ -515,7 +580,7 @@ impl Vm {
                         self.add_note("entering the infinite recursion");
                     }
                     write_pair(at(top.kind), state::FAILED, self.error.keep());
-                    self.add_waiting(top.pc);
+                    self.add_waiting(regs.cs, top.pc, top.fp);
                     continue;
                 }
                 match top.kind & 0xFF {
@@ -525,12 +590,10 @@ impl Vm {
                         regs.pc = std::ptr::null();
                         return Next::Run;
                     }
-                    record::RETURN => self.add_waiting(top.pc),
+                    record::RETURN => self.add_waiting(regs.cs, top.pc, top.fp),
                     record::BUILTIN => {
                         self.error.add(Step::Argument(top.kind >> 8));
-                        if top.pc != Code::RETURN {
-                            self.error.add(Step::Before(top.pc));
-                        }
+                        self.add_caller(top.pc);
                     }
                     record::PATTERN => self.trace_at(CALL_SITE, Place::Caller),
                     record::TRY if self.error.current.class.is_caught() => {
@@ -544,7 +607,7 @@ impl Vm {
                         self.add_context(top.pc);
                     }
                     record::FUNCTOR => {
-                        let at = self.attr_pos(self.origin_of(top.pc), sym::FUNCTOR);
+                        let at = self.attr_place(self.origin_of(top.pc), sym::FUNCTOR);
                         self.error.add(at.map_or(Step::Native, Step::Attribute));
                         self.trace_at(CALLING_FUNCTOR, Place::Caller);
                     }
@@ -552,6 +615,13 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// The error of an `assert`. `fp` is its frame, which lies in the heap or below `machine.sp`.
+    #[cold]
+    pub(crate) unsafe fn fail_assert(&mut self, number: u32, fp: *mut u32) {
+        let frame = word_of(unsafe { self.in_heap(fp) });
+        self.explain_assert(number, frame);
     }
 
     /// Adds a line that Nix always prints.
@@ -581,8 +651,11 @@ impl Vm {
         let calls = self.machine.nested + records.iter().filter(|record| self.is_call(record)).count();
         if calls > MAX_CALLS + 1 {
             self.fail_here(Class::Recursion, TOO_MANY_CALLS);
-            // The call does not start, so its record must give no line.
-            unsafe { (*cs.sub(1)).kind = record::MORE };
+            let last = unsafe { &mut *cs.sub(1) };
+            if last.kind == record::RETURN {
+                // The call does not start, so its record must give no line.
+                last.kind = record::MORE;
+            }
             return false;
         }
         // Each call adds at least one record, so nothing can be missed until then.
@@ -663,7 +736,7 @@ impl Vm {
     /// For `SELD`: the cell of the name in `set`, which is a cell.
     #[inline(never)]
     pub(crate) fn select_dynamic(&mut self, set: Word, name: Word) -> Word {
-        let Ok(name) = self.dynamic_name(name, SELECTED_NAME) else { return ERR };
+        let Ok(name) = self.dynamic_name(name) else { return ERR };
         let set = self.force(set);
         if set == ERR {
             return ERR;
@@ -677,7 +750,7 @@ impl Vm {
     /// For `SELDOR` and `JHASD`: as `select_dynamic`, but `HOLE` if there is no such name.
     #[inline(never)]
     pub(crate) fn find_dynamic(&mut self, set: Word, name: Word) -> Word {
-        let Ok(name) = self.dynamic_name(name, SELECTED_NAME) else { return ERR };
+        let Ok(name) = self.dynamic_name(name) else { return ERR };
         let set = self.force(set);
         if set == ERR || !self.is_set(set) {
             return if set == ERR { ERR } else { HOLE };
@@ -685,17 +758,22 @@ impl Vm {
         self.get(set, name).unwrap_or(HOLE)
     }
 
-    /// The symbol of a value that is used as a name. `what` is the line for a value that is no name.
-    fn dynamic_name(&mut self, name: Word, what: &str) -> Result<Sym, Failed> {
+    /// The symbol of a value that is used as a name.
+    pub(crate) fn dynamic_name(&mut self, name: Word) -> Result<Sym, Failed> {
+        self.used_name(name, SELECTED_NAME, Place::Operand)
+    }
+
+    /// `dynamic_name` with the line for a value that is no name.
+    fn used_name(&mut self, name: Word, what: &str, at: Place) -> Result<Sym, Failed> {
         if is_symbol(name) {
             return Ok(word_sym(name));
         }
         let result = self.need_name(name);
         if result.is_err() {
             if !self.heap.is_string(name) {
-                self.error.set_place(Place::Caller);
+                self.error.set_place(at);
             }
-            self.trace_at(what, Place::Caller);
+            self.trace_at(what, at);
         }
         result
     }
@@ -706,7 +784,9 @@ impl Vm {
         if name == NULL {
             return NULL;
         }
-        let Ok(name) = self.dynamic_name(name, "while evaluating the name of a dynamic attribute") else { return ERR };
+        let Ok(name) = self.used_name(name, "while evaluating the name of a dynamic attribute", Place::Caller) else {
+            return ERR;
+        };
         if self.get(set, name).is_some() {
             return self.fail_defined(set, name);
         }
@@ -716,7 +796,7 @@ impl Vm {
     #[cold]
     fn fail_defined(&mut self, set: Word, name: Sym) -> Word {
         let msg = Msg::new("dynamic attribute '").bytes(&self.quoted_name(name)).text("' already defined at ");
-        let place = match self.attr_pos(self.origin_of(set), name) {
+        let place = match self.attr_place(self.origin_of(set), name) {
             Some(at) => self.place_text(at),
             None => NO_PLACE.into(),
         };
@@ -735,7 +815,7 @@ impl Vm {
         unsafe {
             let (count, name) = (*pc >> 8, *pc.add(1));
             for i in 0..count {
-                let place = self.place_of_local(*pc.add(2 + i as usize), fp);
+                let place = place_of_local(&self.code, *pc.add(2 + i as usize), fp);
                 let Some(set) = self.heap.done(*place) else { return (Found::Unforced, *place) };
                 if !self.is_set(set) {
                     self.fail_type("a set", set);
@@ -749,16 +829,6 @@ impl Vm {
             let msg = Msg::new("undefined variable '").bytes(self.syms.text(name)).text("'");
             (Found::Nothing, self.fail_here(Class::Undefined, msg))
         }
-    }
-
-    unsafe fn place_of_local(&self, descriptor: u32, fp: *mut u32) -> *mut u32 {
-        let payload = descriptor >> 3;
-        let (slot, depth) = if descriptor & 7 == desc::WIDE_LOCAL {
-            (self.code.descs.get(payload), self.code.descs.get(payload + 1))
-        } else {
-            (payload & 0xFFFF, payload >> 16)
-        };
-        unsafe { outer_frame(fp, depth).add(SLOTS + slot as usize) }
     }
 
     // Values.
@@ -779,12 +849,12 @@ impl Vm {
                     let (word, items) = self.heap.new_list(n as usize);
                     (word, items, payload + 1, n)
                 }
-                _ => return *self.place_of_local(descriptor, fp),
+                _ => return *place_of_local(&self.code, descriptor, fp),
             };
             for i in 0..n {
                 let part = self.code.descs.get(first + i);
                 *items.add(i as usize) = match part & 7 {
-                    desc::LOCAL => *self.place_of_local(part, fp),
+                    desc::LOCAL => *place_of_local(&self.code, part, fp),
                     desc::CONST => self.code.consts.get(part >> 3),
                     _ => self.build_ready(part, fp),
                 };
@@ -804,7 +874,7 @@ impl Vm {
         let mut entries = Vec::with_capacity(lit.n as usize);
         for i in 0..lit.n {
             let name = self.shapes.names(lit.shape)[i as usize];
-            let place = unsafe { self.place_of_local(self.code.descs.get(lit.desc + i), fp) };
+            let place = unsafe { place_of_local(&self.code, self.code.descs.get(lit.desc + i), fp) };
             if let Some(cell) = self.get(overrides, name) {
                 unsafe { *place = cell };
             }

@@ -39,10 +39,43 @@ impl TreeText<'_> {
         self.text(")");
     }
 
-    fn call(&mut self, tree: &Tree, function: &str, args: &[NodeId]) {
+    fn enclosed(&mut self, tree: &Tree, function: &str, args: &[NodeId]) {
         self.text(function);
         self.joined(tree, args, " ");
         self.text(")");
+    }
+
+    /// The text of a call without its last parenthesis. A call of the result of a call is one call with more arguments.
+    fn open_call(&mut self, tree: &Tree, node: Node) {
+        use NodeKind::*;
+        let (function, args) = match node.kind {
+            Call => {
+                let count = tree.extra[node.b as usize] as usize;
+                let function = tree.node(node.a);
+                if matches!(function.kind, Call | SearchPath | Negate | Less | Greater | Sub | Mul | Div) {
+                    self.open_call(tree, function);
+                } else {
+                    self.node(tree, node.a);
+                }
+                ("", &tree.extra[node.b as usize + 1..][..count])
+            }
+            SearchPath => {
+                self.text("__findFile __nixPath ");
+                write_string(self.syms.text(node.a), &mut self.out);
+                return;
+            }
+            Negate => ("__sub 0", &[node.a][..]),
+            Less => ("__lessThan", &[node.a, node.b][..]),
+            Greater => ("__lessThan", &[node.b, node.a][..]),
+            Sub => ("__sub", &[node.a, node.b][..]),
+            Mul => ("__mul", &[node.a, node.b][..]),
+            _ => ("__div", &[node.a, node.b][..]),
+        };
+        self.text(function);
+        for &arg in args {
+            self.text(" ");
+            self.node(tree, arg);
+        }
     }
 
     pub fn node(&mut self, tree: &Tree, n: NodeId) {
@@ -54,11 +87,6 @@ impl TreeText<'_> {
             Text => write_string(self.syms.text(node.a), &mut self.out),
             LongText => write_string(tree.text(node.a), &mut self.out),
             Path | RawPath => self.out.extend_from_slice(tree.text(node.a)),
-            SearchPath => {
-                self.text("(__findFile __nixPath ");
-                write_string(self.syms.text(node.a), &mut self.out);
-                self.text(")");
-            }
             Var => self.name(node.a),
             CurPos => self.text("__curPos"),
             Select => self.select(tree, node),
@@ -69,12 +97,9 @@ impl TreeText<'_> {
                 self.path(tree, node.b);
                 self.text(")");
             }
-            Call => {
-                let count = tree.extra[node.b as usize] as usize;
+            Call | SearchPath | Negate | Less | Greater | Sub | Mul | Div => {
                 self.text("(");
-                self.node(tree, node.a);
-                self.text(" ");
-                self.joined(tree, &tree.extra[node.b as usize + 1..][..count], " ");
+                self.open_call(tree, node);
                 self.text(")");
             }
             NodeKind::Lambda => self.lambda(tree, node.a),
@@ -115,15 +140,9 @@ impl TreeText<'_> {
                 self.joined(tree, &[node.a, node.b], "; ");
                 self.text(")");
             }
-            Not => self.call(tree, "(! ", &[node.a]),
-            Negate => self.call(tree, "(__sub 0 ", &[node.a]),
-            Less => self.call(tree, "(__lessThan ", &[node.a, node.b]),
-            Greater => self.call(tree, "(__lessThan ", &[node.b, node.a]),
+            Not => self.enclosed(tree, "(! ", &[node.a]),
             LessEqual => self.negated(tree, node.b, node.a),
             GreaterEqual => self.negated(tree, node.a, node.b),
-            Sub => self.call(tree, "(__sub ", &[node.a, node.b]),
-            Mul => self.call(tree, "(__mul ", &[node.a, node.b]),
-            Div => self.call(tree, "(__div ", &[node.a, node.b]),
             Equal => self.two(tree, node, " == "),
             NotEqual => self.two(tree, node, " != "),
             And => self.two(tree, node, " && "),
@@ -144,7 +163,7 @@ impl TreeText<'_> {
     /// `!(a < b)`
     fn negated(&mut self, tree: &Tree, a: NodeId, b: NodeId) {
         self.text("(! ");
-        self.call(tree, "(__lessThan ", &[a, b]);
+        self.enclosed(tree, "(__lessThan ", &[a, b]);
         self.text(")");
     }
 
@@ -155,7 +174,7 @@ impl TreeText<'_> {
         self.text(").");
         self.path(tree, path);
         if default != NONE {
-            self.call(tree, " or (", &[default]);
+            self.enclosed(tree, " or (", &[default]);
         }
     }
 
@@ -243,7 +262,7 @@ impl TreeText<'_> {
         }
         self.text("inherit");
         if let Some(from) = from {
-            self.call(tree, " (", &[from]);
+            self.enclosed(tree, " (", &[from]);
         }
         for name in names {
             self.text(" ");

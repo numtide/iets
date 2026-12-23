@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::code::part;
-use crate::error::{Class, Failed, Msg, Place, TOO_MANY_CALLS};
+use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::run::MAX_NATIVE_DEPTH;
@@ -45,15 +45,11 @@ pub enum Arith {
     Div,
 }
 
-impl Arith {
-    fn name(self) -> &'static str {
-        match self {
-            Arith::Add => "add",
-            Arith::Sub => "sub",
-            Arith::Mul => "mul",
-            Arith::Div => "div",
-        }
-    }
+/// The line that Nix adds to the error for a value that has no text.
+#[derive(Clone, Copy)]
+struct Line {
+    text: &'static str,
+    at: Place,
 }
 
 /// What Nix says about an operand that is not a number.
@@ -298,27 +294,19 @@ impl Vm {
         ERR
     }
 
-    /// `arith` for an operator that is a call of a builtin for Nix.
-    fn operator(&mut self, op: Arith, a: Word, b: Word) -> Word {
-        match self.arith(op, a, b) {
-            ERR => self.fail_builtin(op.name()),
-            value => value,
-        }
-    }
-
     #[inline(never)]
     pub(crate) fn subtract(&mut self, a: Word, b: Word) -> Word {
-        self.operator(Arith::Sub, a, b)
+        self.arith(Arith::Sub, a, b)
     }
 
     #[inline(never)]
     pub(crate) fn multiply(&mut self, a: Word, b: Word) -> Word {
-        self.operator(Arith::Mul, a, b)
+        self.arith(Arith::Mul, a, b)
     }
 
     #[inline(never)]
     pub(crate) fn divide(&mut self, a: Word, b: Word) -> Word {
-        self.operator(Arith::Div, a, b)
+        self.arith(Arith::Div, a, b)
     }
 
     /// `left + right`. `left` comes from `string_part`, so it is a number, a path or a string.
@@ -342,7 +330,11 @@ impl Vm {
             let is_int = self.heap.as_int(left).is_some();
             return self.fail_here(Class::Eval, msg.text(if is_int { " to an integer" } else { " to a float" }));
         }
-        self.arith(Arith::Add, left, right)
+        let sum = self.arith(Arith::Add, left, right);
+        if sum == ERR {
+            self.error.set_place(Place::Caller);
+        }
+        sum
     }
 
     // Texts.
@@ -364,7 +356,8 @@ impl Vm {
             return v;
         }
         let how = if flags & part::COPY != 0 { Coerce::COPY } else { Coerce::PLAIN };
-        match self.coerced_for(v, how, "while evaluating a path segment") {
+        let line = Line { text: "while evaluating a path segment", at: Place::Caller };
+        match self.coerced_with(v, how, line) {
             Ok(text) if first => {
                 let context = self.heap.context(text);
                 let bytes = self.text_of(text).to_vec();
@@ -414,6 +407,7 @@ impl Vm {
         }
         if let Some(f) = self.get(v, sym::TO_STRING) {
             let Ok(text) = self.called(f, &[v]) else {
+                self.place_call(v, sym::TO_STRING);
                 return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
             };
             let result = self.nested(|vm| vm.peeled(text, true, then));
@@ -431,10 +425,18 @@ impl Vm {
         then(self, v, called)
     }
 
+    /// Says that the attribute of the set made the call that failed.
+    #[cold]
+    pub(crate) fn place_call(&mut self, set: Word, name: Sym) {
+        if let Some(at) = self.attr_place(self.origin_of(set), name) {
+            self.error.set_step(Step::Attribute(at));
+        }
+    }
+
     /// Adds a line that has the position of an attribute.
     #[cold]
     fn trace_part(&mut self, set: Word, name: Sym, text: &str) -> Failed {
-        let at = self.attr_pos(self.origin_of(set), name);
+        let at = self.attr_place(self.origin_of(set), name);
         self.trace(text, at);
         Failed
     }
@@ -446,6 +448,10 @@ impl Vm {
 
     /// As `coerced`. `what` is the line that Nix adds for a value that has no text.
     pub fn coerced_for(&mut self, v: Word, how: Coerce, what: &'static str) -> Result<Word, Failed> {
+        self.coerced_with(v, how, Line { text: what, at: Place::Unknown })
+    }
+
+    fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
         let v = self.forced(v)?;
         if self.heap.is_string(v) {
             return Ok(v);
@@ -455,7 +461,7 @@ impl Vm {
                 return Ok(inner);
             }
             let (mut text, mut context) = (Vec::new(), 0);
-            vm.coerce_value(inner, how, what, &mut text, &mut context)?;
+            vm.coerce_value(inner, how, line, &mut text, &mut context)?;
             Ok(vm.heap.string(&text, context))
         })
     }
@@ -474,13 +480,24 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut CtxId,
     ) -> Result<(), Failed> {
+        self.coerce_with(v, how, Line { text: what, at: Place::Unknown }, out, c)
+    }
+
+    fn coerce_with(
+        &mut self,
+        v: Word,
+        how: Coerce,
+        line: Line,
+        out: &mut Vec<u8>,
+        c: &mut CtxId,
+    ) -> Result<(), Failed> {
         let v = self.forced(v)?;
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
             out.extend_from_slice(text);
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
-        self.nested(|vm| vm.peeled(v, false, &mut |vm, inner, _| vm.coerce_value(inner, how, what, out, c)))
+        self.nested(|vm| vm.peeled(v, false, &mut |vm, inner, _| vm.coerce_value(inner, how, line, out, c)))
     }
 
     /// `v` is a value. It is no set with a text.
@@ -488,7 +505,7 @@ impl Vm {
         &mut self,
         v: Word,
         how: Coerce,
-        what: &'static str,
+        line: Line,
         out: &mut Vec<u8>,
         c: &mut CtxId,
     ) -> Result<(), Failed> {
@@ -509,7 +526,7 @@ impl Vm {
             return Ok(());
         }
         if how.more && self.heap.is_list(v) {
-            return self.coerce_items(v, how, what, out, c);
+            return self.coerce_items(v, how, line, out, c);
         }
         match v {
             TRUE if how.more => out.push(b'1'),
@@ -520,7 +537,7 @@ impl Vm {
                 } else if let Some(f) = self.heap.as_float(v).filter(|_| how.more) {
                     out.extend_from_slice(fixed_float(f).as_bytes());
                 } else {
-                    return Err(self.fail_coerce(v, what));
+                    return Err(self.fail_coerce(v, line));
                 }
             }
         }
@@ -531,16 +548,17 @@ impl Vm {
         &mut self,
         list: Word,
         how: Coerce,
-        what: &'static str,
+        line: Line,
         out: &mut Vec<u8>,
         c: &mut CtxId,
     ) -> Result<(), Failed> {
         let n = self.length(list);
         for i in 0..n {
             let item = self.heap.item(list, i);
-            let result = self.coerce_for(item, how, "while evaluating one element of the list", out, c);
+            let of_item = Line { text: "while evaluating one element of the list", ..line };
+            let result = self.coerce_with(item, how, of_item, out, c);
             if result.is_err() {
-                self.trace_at(what, Place::Caller);
+                self.trace_at(line.text, line.at);
                 return result;
             }
             // Nix puts no space after an empty list.
@@ -552,10 +570,10 @@ impl Vm {
     }
 
     #[cold]
-    fn fail_coerce(&mut self, v: Word, what: &'static str) -> Failed {
+    fn fail_coerce(&mut self, v: Word, line: Line) -> Failed {
         let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").bytes(&self.show(v));
         self.fail(Class::Type, msg);
-        self.trace_at(what, Place::Caller);
+        self.trace_at(line.text, line.at);
         Failed
     }
 
@@ -581,16 +599,6 @@ impl Vm {
         }
     }
 
-    /// `a < b` for `<` and its variants, which are calls of a builtin for Nix.
-    #[inline(never)]
-    pub(crate) fn less_operator(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
-        let less = self.less(a, b);
-        if less.is_err() {
-            self.fail_builtin("lessThan");
-        }
-        less
-    }
-
     // Deep evaluation.
 
     /// Forces a cell and all that is in it, as `deepSeq` and `--strict` do.
@@ -599,7 +607,12 @@ impl Vm {
     }
 
     fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {
-        let v = self.forced(cell)?;
+        let applied = self.applied_function(cell);
+        let v = self.forced(cell).inspect_err(|_| {
+            if let Some(body) = applied {
+                self.error.set_step(Step::Function(body));
+            }
+        })?;
         let is_set = self.is_set(v);
         if !(is_set || self.heap.is_list(v)) || !seen.insert(v) {
             return Ok(());
@@ -627,7 +640,7 @@ impl Vm {
     fn trace_attribute(&mut self, set: Word, i: u32) -> Failed {
         let shape = self.shape_of(set);
         let name = self.shapes.names(shape)[i as usize];
-        let at = self.attr_pos(self.origin_of(set), name);
+        let at = self.attr_place(self.origin_of(set), name);
         self.trace(Msg::new("while evaluating the attribute '").bytes(&self.quoted_name(name)).text("'"), at);
         Failed
     }

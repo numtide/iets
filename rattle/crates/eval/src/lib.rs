@@ -7,6 +7,7 @@ pub mod builtins;
 pub mod check;
 pub mod code;
 pub mod ctx;
+mod details;
 pub mod drv;
 pub mod error;
 pub mod files;

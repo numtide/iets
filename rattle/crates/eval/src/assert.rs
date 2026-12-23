@@ -4,7 +4,6 @@
 use crate::code::{Assert, Late};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::files::File;
-use crate::heap::word_of;
 use crate::lex::Lexer;
 use crate::parse::{NodeKind, Tree, parse_at};
 use crate::pos::Pos;
@@ -18,10 +17,10 @@ use crate::word::*;
 type Span = (u32, u32);
 
 impl Vm {
-    /// `fp` is the frame of the assertion. It lies in the heap or below `machine.sp`.
+    /// `frame` is the frame of the assertion. It lies in the heap.
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn fail_assert(&mut self, number: u32, fp: *mut u32) {
+    pub(crate) fn explain_assert(&mut self, number: u32, frame: Word) {
         let assert = self.code.asserts[number as usize];
         let file = self.files.file(assert.file);
         let place = Place::Source(Pos { file: assert.file, byte: assert.at });
@@ -34,8 +33,8 @@ impl Vm {
         let root = tree.node(tree.root);
         if root.kind == NodeKind::Equal {
             let (left, right) = self.sides(assert, condition, root.at);
-            let frame = word_of(unsafe { self.in_heap(fp) });
-            if self.compare_again(frame, left, right).is_err() {
+            let operator = Place::Source(Pos { file: assert.file, byte: root.at });
+            if self.compare_again(frame, left, right, operator).is_err() {
                 if self.error.current.class == Class::Assert {
                     let msg = Msg::new("while evaluating the condition of the assertion '").bytes(&text).text("'");
                     self.trace_at(msg, place);
@@ -74,10 +73,10 @@ impl Vm {
         )
     }
 
-    fn compare_again(&mut self, frame: Word, left: Late, right: Late) -> Result<(), Failed> {
+    fn compare_again(&mut self, frame: Word, left: Late, right: Late, at: Place) -> Result<(), Failed> {
         let left = self.evaluated(frame, left)?;
         let right = self.evaluated(frame, right)?;
-        self.assert_equal(left, right)
+        self.assert_equal(left, right, at)
     }
 
     fn evaluated(&mut self, frame: Word, late: Late) -> Result<Word, Failed> {
@@ -86,12 +85,12 @@ impl Vm {
         self.forced(thunk)
     }
 
-    /// Fails if two cells differ. It follows `value_eq`.
-    fn assert_equal(&mut self, x: Word, y: Word) -> Result<(), Failed> {
-        self.nested(|vm| vm.assert_equal_here(x, y))
+    /// Fails if two cells differ. It follows `value_eq`. `at` is the `==`.
+    fn assert_equal(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
+        self.nested(|vm| vm.assert_equal_here(x, y, at))
     }
 
-    fn assert_equal_here(&mut self, x: Word, y: Word) -> Result<(), Failed> {
+    fn assert_equal_here(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
         let (a, b) = (self.forced(x)?, self.forced(y)?);
         if is_thunk(x) && x == y {
             return Ok(());
@@ -104,15 +103,15 @@ impl Vm {
             return Err(self.differ(a, b, " of value '"));
         }
         match kind {
-            "a set" => self.assert_equal_sets(a, b),
-            "a list" => self.assert_equal_lists(a, b),
+            "a set" => self.assert_equal_sets(a, b, at),
+            "a list" => self.assert_equal_lists(a, b, at),
             "a function" => Err(self.failed(Class::Assert, FUNCTIONS)),
             _ if self.value_eq(a, b)? => Ok(()),
             _ => Err(self.differ_as(a, b, kind.strip_prefix("a ").unwrap_or(kind))),
         }
     }
 
-    fn assert_equal_lists(&mut self, a: Word, b: Word) -> Result<(), Failed> {
+    fn assert_equal_lists(&mut self, a: Word, b: Word, at: Place) -> Result<(), Failed> {
         let (n, m) = (self.length(a), self.length(b));
         if n != m {
             let sizes = format!("list of size '{n}' is not equal to list of size '{m}', left hand side is '");
@@ -120,19 +119,19 @@ impl Vm {
             return Err(self.failed(Class::Assert, msg.text("'")));
         }
         for i in 0..n {
-            let result = self.assert_equal(self.heap.item(a, i), self.heap.item(b, i));
-            self.explain_here(result, || format!("while comparing list element {i}").into())?;
+            let result = self.assert_equal(self.heap.item(a, i), self.heap.item(b, i), at);
+            self.explain_at(result, at, || format!("while comparing list element {i}").into())?;
         }
         Ok(())
     }
 
-    fn assert_equal_sets(&mut self, a: Word, b: Word) -> Result<(), Failed> {
+    fn assert_equal_sets(&mut self, a: Word, b: Word, at: Place) -> Result<(), Failed> {
         if self.is_derivation(a)?
             && self.is_derivation(b)?
             && let (Some(x), Some(y)) = (self.get(a, sym::OUT_PATH), self.get(b, sym::OUT_PATH))
         {
-            let result = self.assert_equal(x, y);
-            return self.explain_here(result, || "while comparing a derivation by its 'outPath' attribute".into());
+            let result = self.assert_equal(x, y, at);
+            return self.explain_at(result, at, || "while comparing a derivation by its 'outPath' attribute".into());
         }
         if self.set_size(a) != self.set_size(b) {
             let msg = Msg::new("attribute names of attribute set '").bytes(&self.show(a));
@@ -146,29 +145,28 @@ impl Vm {
                 return Err(self.differ_in_name(a, b, name, other));
             }
             let (x, y) = (self.slot(a, i), self.slot(b, i));
-            let result = self.assert_equal(x, y);
+            let result = self.assert_equal(x, y, at);
             if result.is_err() {
-                self.trace_compared(a, b, name);
+                self.trace_compared(a, b, name, at);
             }
             result?;
         }
         Ok(())
     }
 
-    fn trace_compared(&mut self, a: Word, b: Word, name: Sym) {
+    fn trace_compared(&mut self, a: Word, b: Word, name: Sym, operator: Place) {
         for (set, side) in [(b, "right"), (a, "left")] {
-            if let Some(at) = self.attr_pos(self.origin_of(set), name) {
+            if let Some(at) = self.attr_place(self.origin_of(set), name) {
                 self.trace(format!("where {side} hand side is"), Some(at));
             }
         }
         let name = self.quoted_name(name);
-        self.trace_at(Msg::new("while comparing attribute '").bytes(&name).text("'"), Place::Caller);
+        self.trace_at(Msg::new("while comparing attribute '").bytes(&name).text("'"), operator);
     }
 
-    /// Adds a trace with the place of the operation if `result` is a failure.
-    fn explain_here<T>(&mut self, result: Result<T, Failed>, text: impl FnOnce() -> Msg) -> Result<T, Failed> {
+    fn explain_at<T>(&mut self, result: Result<T, Failed>, at: Place, text: impl FnOnce() -> Msg) -> Result<T, Failed> {
         if result.is_err() {
-            self.trace_at(text(), Place::Caller);
+            self.trace_at(text(), at);
         }
         result
     }
@@ -213,6 +211,8 @@ mod tests {
             ("assert false; 1", "false"),
             ("assert 1 < 2 && !(2 >= 1); 1", "((__lessThan 1 2) && (! (! (__lessThan 2 1))))"),
             ("assert 1 != 1; 1", "(1 != 1)"),
+            ("assert (builtins.sub 2) 1 != 1; 1", "(((builtins).sub 2 1) != 1)"),
+            ("assert (-1) == 1 && (2 - 1) 3; 1", "(((__sub 0 1) == 1) && (__sub 2 1 3))"),
             ("let s = { a = 1; }; in assert s ? b.\"b c\"; 1", "((s) ? b.\"b c\")"),
             (
                 "assert ({ b ? [ 2.5 ], a, ... }@s: s.a or (!b)) { a = with { }; false; }; 1",

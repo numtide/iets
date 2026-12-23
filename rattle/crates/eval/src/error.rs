@@ -7,7 +7,7 @@
 use crate::builtins::BUILTINS;
 use crate::pos::Pos;
 use crate::vm::Vm;
-use crate::word::{BodyId, ERR, NONE, Sym, Word};
+use crate::word::{BodyId, ERR, NONE, OriginId, Sym, Word};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -85,8 +85,12 @@ pub enum Place {
     Source(Pos),
     /// The head of the function with this body.
     Function(BodyId),
+    /// The definition of a name in a set with this origin.
+    Attribute(OriginId, Sym),
     /// The operation of the next `Step::At`: the one that failed, or that called the builtin that failed.
     Caller,
+    /// The operation before that one. It gave the value in `acc`.
+    Operand,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -112,14 +116,21 @@ pub struct Trace {
 pub enum Step {
     /// The index in `Errors::traces`.
     Text(u32),
+    /// The next step is at a selection, which had this attribute already. The index is as for `Text`, and the text is only
+    /// the path.
+    Defined(u32),
     /// The operation at this address failed.
     At(u32),
     /// The operation that ends at this address waited for what failed.
     Before(u32),
     /// The last argument of this builtin failed, before its function ran.
     Argument(u32),
+    /// The value that this builtin gave as its result failed.
+    Result(u32),
     /// The value of the attribute that is here made the call that failed.
     Attribute(Pos),
+    /// The function with this body made the call that failed. This is so if Nix forces a call that nobody waited for.
+    Function(BodyId),
     /// Something without a position waited for what failed.
     Native,
 }
@@ -155,6 +166,8 @@ pub struct Errors {
     kept: (usize, usize),
     /// The thunk that needs its own value.
     pub(crate) cycle: Word,
+    /// Whether a `tryEval` will catch the current error. `None` if nobody looked.
+    pub(crate) is_caught: Option<bool>,
 }
 
 /// An error that waits while something else runs.
@@ -177,6 +190,7 @@ impl Errors {
             traces: Vec::new(),
             kept: (0, 0),
             cycle: NONE,
+            is_caught: None,
         }
     }
 
@@ -186,6 +200,7 @@ impl Errors {
         self.last = NONE;
         self.number = NONE;
         self.cycle = NONE;
+        self.is_caught = None;
         self.links.truncate(self.kept.0);
         self.traces.truncate(self.kept.1);
     }
@@ -214,9 +229,23 @@ impl Errors {
         self.last = self.links.len() as u32 - 1;
     }
 
+    /// Says more about what waited than the `Step::Native` that is the last step.
+    pub(crate) fn set_step(&mut self, step: Step) {
+        if let Some(link) = self.links.get_mut(self.last as usize)
+            && link.step == Step::Native
+        {
+            link.step = step;
+        }
+    }
+
     pub(crate) fn add_trace(&mut self, trace: Trace) {
+        let index = self.new_trace(trace);
+        self.add(Step::Text(index));
+    }
+
+    pub(crate) fn new_trace(&mut self, trace: Trace) -> u32 {
         self.traces.push(trace);
-        self.add(Step::Text(self.traces.len() as u32 - 1));
+        self.traces.len() as u32 - 1
     }
 
     /// The number that a failed thunk keeps for the current error.
@@ -252,6 +281,7 @@ impl Errors {
         self.last = waiting.last;
         self.number = waiting.number;
         self.cycle = waiting.cycle;
+        self.is_caught = None;
     }
 
     /// The steps of the current error. The first one is the nearest to the error.

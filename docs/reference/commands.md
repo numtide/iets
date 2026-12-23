@@ -44,7 +44,7 @@ and exit 0.
   object, a JSON line. Nothing else goes there.
 - **stderr is for everything else.** Errors, warnings, build logs,
   progress, the `--timings` lines, the `IETS_STATS` lines, a classic
-  fallback note. With `--log-format internal-json`, every stderr line is
+  fallback note. With `--log-format internal-json`, every log message is
   one `@nix ` JSON record (`docs/reference/errors.md`).
 - **Progress.** On a terminal you get a status line that shows what is
   running: eval, fetches, substitutions, uploads, builds. On a pipe you get a

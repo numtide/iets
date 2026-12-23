@@ -1001,7 +1001,7 @@ things differ from Nix 2.36:
   - A flake input iets downloads itself has a `downloading '<url>'`
     activity, and one fetched by the nix on `PATH` has a `fetching input`
     activity.
-  - The `--timings` and `IETS_STATS` lines stay plain text.
+  - The `--timings` and `IETS_STATS` lines ignore `--log-format`.
 - **`iets build --dry-run --json`** prints the plan (`willBuild`,
   `willSubstitute`, `unknown`, `downloadSize`, `narSize`). `nix build
   --dry-run --json` prints the installables' derived paths. The text on

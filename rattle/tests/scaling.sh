@@ -9,14 +9,17 @@
 #   copies    BIN with one thread and N copies of the process, only for `systems`, and only if BIN can make copies
 #   iets      iets with --workers N
 # The workloads: nixpkgs-hello nixos-minimal nixos-server nixos-plasma systems (16 NixOS hosts in one set) nixpkgs (all of it).
-# Default: all of them. That takes about 25 minutes, so name one workload at a time: the lock for benchmarks is free in between.
+# Default: all of them. That takes about 30 minutes, and systems and nixpkgs need most of it. So name one workload at a time.
 #
 # QUICK=yes: nixos-server and nixos-plasma with 1 2 4 8 16 threads, in about one minute.
 # CURVE='1 2 3 4 6 8 12 16 24 32': the numbers of threads. ROUNDS=10, but 3 for systems and nixpkgs, and 4 with QUICK.
 #   Without QUICK, up to the same number of rounds more for the rows that other programs disturbed.
+# PATIENCE=300, but 15 with QUICK: after a run that others disturbed, wait until they use less, for each workload together at most
+#   so many seconds.
 # PLACE=free: the system places the threads, as for users. PLACE=packed: N threads get N processors, first one of each core that
 #   shares the first L3 cache, then those of the next L3 cache, then the second hardware threads.
-# ONLY='rattle;copies': only these programs. FOREIGN=25: as in bench.sh. RAW=FILE keeps a line for each run:
+# ONLY='rattle;copies': only these programs. RAW=FILE keeps a line for each run, and ADD=yes goes on with the lines of an earlier
+#   call for the same BIN. The columns:
 #   workload program threads round instructions cycles ms cpu-ms rss-KiB all-KiB foreign-% hash user-ms sys-ms tasks
 #
 # Before the first run, each program evaluates a set of equal items, and the threads that run at the same time are counted. More
@@ -27,8 +30,9 @@
 #
 # The columns: "effic." is speedup / threads. "busy" is CPU time / time, so how many threads worked on average. "tasks" is the
 # largest number of threads that existed, with those that wait. RSS is the largest process, "all" all processes. "runs" is the
-# number of runs without too much foreign load, and only they count for the times. "!" means that there was none, so all count
-# for the row, but the last lines leave it out.
+# number of undisturbed runs, and only they count for the times: others used at most FOREIGN=25 % of the processors, and the run
+# needed at most 1.25 times the cycles of the best such run of the row, because others can also slow down the memory. "!" means
+# less than two undisturbed runs. The last lines leave these rows out.
 # "Not parallel" is the part s of Amdahl's law, time(n) = time(1) * (s + (1 - s) / n), with the least squares up to 8 threads.
 # It contains what the threads cost, too.
 set -u
@@ -37,7 +41,7 @@ history=${HISTORY:-$tests/scaling.csv}
 header=commit,date,machine,workload,program,placement,threads,ms,cpu_ms,mb,foreign,least_ms,user_ms,sys_ms,instructions_m,cycles_m,all_mb,ran,tasks,runs
 
 # For awk: the rows of a curve are ms[key, n], and numbers[1..count] has each n, from the smallest to the largest. noisy[key, n]
-# means that no run of the row was without too much foreign load. Such a time can be wrong by a factor of 4.
+# means less than two undisturbed runs. Such a time can be wrong by a factor of 4.
 curve='
   # The result is in %, or "-". Sets `off` to a text about the largest difference between a time and the law.
   function not_parallel(key,   one, i, n, x, y, above, below, s, points, most) {
@@ -93,7 +97,7 @@ if [ "${1:-}" = compare ]; then
       key = $3 "," $4 "," $6 "," $5
       if (!(key in seen)) {seen[key]; keys[++rows] = key}
       add_number($7)
-      ms[$1 "," key, $7] = $8; noisy[$1 "," key, $7] = !$20; cpu[$1 "," key, $7] = $9; mb[$1 "," key, $7] = $17
+      ms[$1 "," key, $7] = $8; noisy[$1 "," key, $7] = $20 < 2; cpu[$1 "," key, $7] = $9; mb[$1 "," key, $7] = $17
     }
     function pair(list, key, n) {return sprintf("%7.0f %7.0f %+6.0f%%", list[old "," key, n], list[new "," key, n], 100 * (list[new "," key, n] / list[old "," key, n] - 1))}
     END {
@@ -134,13 +138,13 @@ PLACE=${PLACE:-free} all_cpus=$CPUS
 case $PLACE in free | packed) ;; *) echo "PLACE is free or packed" >&2; exit 2 ;; esac
 if [ "${QUICK:-}" = yes ]; then
   [ $# != 0 ] || set -- nixos-server nixos-plasma
-  CURVE=${CURVE:-1 2 4 8 16} ROUNDS=${ROUNDS:-4}
+  CURVE=${CURVE:-1 2 4 8 16} ROUNDS=${ROUNDS:-4} PATIENCE=${PATIENCE:-15}
 else
   [ $# != 0 ] || set -- nixpkgs-hello nixos-minimal nixos-server nixos-plasma systems nixpkgs
   CURVE=${CURVE:-1 2 3 4 6 8 12 16 24 32}
 fi
 raw=${RAW:-$work/raw}
-: >"$raw"
+[ "${ADD:-}" = yes ] || : >"$raw"
 machine=$(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo | head -1 | tr -d ,)
 if [ "${RECORD:-}" = yes ] && [ -z "${COMMIT:-}" ]; then
   # A build of another folder with the name of this commit would make the history wrong.
@@ -222,19 +226,31 @@ prove_threads() {
   echo "$name: ${1#*=}. Threads that ran at the same time:$text"
 }
 
-# still_noisy WORKLOAD    those of `runs` that have less than two runs without too much foreign load
+# still_noisy WORKLOAD    those of `runs` that have less than two undisturbed runs
 still_noisy() {
   local run program
+  rows "$1" >"$work/rows"
   for run in "${runs[@]}"; do
     program=${run#* }
-    awk -v key="$1 ${program%%=*} ${run%% *} " -v foreign="$FOREIGN" '
-      index($0, key) == 1 && $11 <= foreign {quiet++}
-      END {exit quiet >= 2}' "$raw" && echo "$run"
+    awk -F, -v name="${program%%=*}" -v n="${run%% *}" '$5 == name && $7 == n && $20 >= 2 {found = 1} END {exit found}' "$work/rows" &&
+      echo "$run"
   done
 }
 
+# wait_if_noisy    after a run. Uses up `patience`.
+wait_if_noisy() {
+  local before foreign start=$SECONDS
+  read -r _ _ _ _ _ _ foreign _ <<<"$numbers"
+  while [ "${foreign%.*}" -ge "$FOREIGN" ] && [ $((SECONDS - start)) -lt "$patience" ]; do
+    before=$(busy)
+    sleep 1
+    foreign=$((($(busy) - before) / $(taskset -c "$CPUS" nproc)))
+  done
+  patience=$((patience - SECONDS + start))
+}
+
 measure() {
-  local workload=$1 rounds most round words program n runs=()
+  local workload=$1 rounds most round words program n runs=() patience=${PATIENCE:-300}
   case $workload in nixpkgs | systems | cross) rounds=${ROUNDS:-3} ;; *) rounds=${ROUNDS:-10} ;; esac
   most=$((2 * rounds)); [ "${QUICK:-}" != yes ] || most=$rounds
   prepare "$workload" 1
@@ -244,11 +260,12 @@ measure() {
       runs+=("$n $program")
     done
   done
-  wait_for_turn
   : >"$work/load"
   for ((round = 1; round <= most; round++)); do
     [ "$round" -le "$rounds" ] || mapfile -t runs < <(still_noisy "$workload")
     [ "${#runs[@]}" != 0 ] || break
+    # Other benchmarks can run between two rounds.
+    wait_for_turn 2>/dev/null
     while read -r n program <&7; do
       place "$n"
       command_of "$program" "$n" "$work/$workload.nix"
@@ -258,10 +275,11 @@ measure() {
         exit 1
       fi
       echo "$workload ${program%%=*} $n $round $numbers" >>"$raw"
+      wait_if_noisy
     done 7< <(if [ $((round % 2)) = 1 ]; then printf '%s\n' "${runs[@]}"; else printf '%s\n' "${runs[@]}" | tac; fi)
+    end_turn
     cut -d' ' -f1 /proc/loadavg >>"$work/load"
   done
-  end_turn
   echo
   echo "$workload: $((round - 1)) rounds, placement $PLACE, load $(sort -g "$work/load" | head -1) to $(sort -g "$work/load" | tail -1)"
   rows "$workload" >"$work/rows"
@@ -272,18 +290,25 @@ measure() {
     return
   fi
   table <"$work/rows"
+  # An evaluation that starts again gives the right result, so only the instructions show it.
+  awk -F, '
+    $5 == name && before > 1.2 * $15 {
+      printf "%s: %d threads need %.2f times the instructions of %d. Does the evaluation start again?\n", name, threads, before / $15, $7
+    }
+    {name = $5; threads = $7; before = $15}' "$work/rows"
   [ "${RECORD:-}" != yes ] || record
 }
 
 # rows WORKLOAD    the lines of the history, from the raw file
 rows() {
-  awk -v w="$1" -v foreign="$FOREIGN" -v start="${COMMIT:-?},$(date -u +%Y-%m-%dT%H:%M),$machine" -v place="$PLACE" "$median"'
-    # Sets `least`. Runs with too much foreign load do not count, if there are others.
+  awk -v w="$1" -v foreign="$FOREIGN" -v start="${COMMIT:-?},$(date -u +%F),$machine" -v place="$PLACE" "$median"'
+    # Sets `least`. Disturbed runs do not count, if there are others.
     function middle(row, column, is_time,   i, n, list, result) {
-      for (i = 1; i <= runs[row]; i++) if (!is_time || !quiet[row] || data[row, i, 11] <= foreign) list[++n] = data[row, i, column]
+      for (i = 1; i <= runs[row]; i++) if (!is_time || !quiet[row] || is_quiet(row, i)) list[++n] = data[row, i, column]
       result = median(list, n); least = list[1]
       return result
     }
+    function is_quiet(row, i) {return data[row, i, 11] <= foreign && data[row, i, 6] <= 1.25 * cycles[row]}
     FILENAME != "-" {ran[$1 " " $2] = $3; next}
     $1 != w {next}
     {
@@ -291,11 +316,12 @@ rows() {
       if (!(row in runs)) order[++rows] = row
       runs[row]++
       for (i = 5; i <= 15; i++) data[row, runs[row], i] = $i
-      if ($11 <= foreign) quiet[row]++
+      if ($11 <= foreign && (!cycles[row] || $6 < cycles[row])) cycles[row] = $6
     }
     END {
       for (r = 1; r <= rows; r++) {
         row = order[r]; split(row, name, " ")
+        for (i = 1; i <= runs[row]; i++) quiet[row] += is_quiet(row, i)
         time = middle(row, 7, 1); shortest = least
         printf "%s,%s,%s,%s,%d,%.1f,%.0f,%.0f,%.0f", start, w, name[1], place, name[2], time, middle(row, 8, 1),
           middle(row, 9) / 976.5625, middle(row, 11, 1)
@@ -311,7 +337,7 @@ table() {
     {
       if (!($5 in seen)) {seen[$5]; names[++programs] = $5}
       add_number($7)
-      ms[$5, $7] = $8; noisy[$5, $7] = !$20; line[$5, $7] = $0; workload = $4
+      ms[$5, $7] = $8; noisy[$5, $7] = $20 < 2; line[$5, $7] = $0; workload = $4
     }
     END {
       printf "%-8s %7s %4s %8s %8s %7s %6s %5s %7s %6s %8s %8s %6s %6s %5s %4s %7s\n", "program", "threads", "ran", "ms", "least", "speedup",
@@ -325,13 +351,13 @@ table() {
           speedup = one ? sprintf("%.2f%s", one / f[8], noisy[start_of(name), 1] ? "?" : "") : "-"
           printf "%-8s %7d %4d %8.1f %8.1f %7s %6s %5.1f %7.0f %6.0f %8.0f %8.0f %6.0f %6.0f %5d %4d %5.0f %%%s\n", name, n, f[18], f[8], f[12],
             speedup, one ? sprintf("%.2f", one / f[8] / n) : "-", f[9] / f[8], f[13], f[14], f[15], f[16], f[10], f[17], f[19], f[20],
-            f[11], f[20] ? "" : " !"
+            f[11], f[20] < 2 ? " !" : ""
         }
       }
       for (p = 1; p <= programs; p++) {
         name = names[p]; b = best(name); s = not_parallel(name)
         text = s == "-" ? "" : sprintf(", not parallel: %.0f %%", s)
-        if (!b) print name ": other programs disturbed all runs"
+        if (!b) print name ": other programs disturbed too many runs"
         if (!b) {printf "%s %s disturbed; ", workload, name >>short; continue}
         printf "%s: best with %d threads, %.0f ms", name, b, ms[name, b]
         if (enough != b) printf ", but %d threads need at most 5 %% more", enough

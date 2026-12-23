@@ -24,6 +24,7 @@ workload `systems` is 16 NixOS hosts in one set, and there BIN also runs with co
 - `PLACE=packed` fills one L3 cache after the other. Without it, the system places the threads.
 - `RECORD=yes COMMIT=c2301133` writes the numbers of a commit to `scaling.csv`. `scaling.sh commits` lists the commits, and
   `scaling.sh compare OLD NEW` shows two side by side. Look at the rows of iets first: they show how equal the conditions were.
+- `!` means less than two undisturbed runs. Do not use such a row. `RAW=FILE ADD=yes` adds more runs to those of an earlier call.
 - `MORE='before=BIN2' ONLY='rattle;before'` compares two builds in one alternation. That is better than the history for a small
   difference, because other programs disturb both in the same way.
 

@@ -349,7 +349,7 @@ mod tests {
     fn report(expression: &str, full: bool) -> String {
         let (_lock, mut vm) = vm();
         let value = vm.eval_text(expression.as_bytes(), b"/");
-        vm.deep(value).expect_err("an error");
+        vm.forced(value).and_then(|value| vm.deep(value)).expect_err("an error");
         let mut out = Vec::new();
         vm.report(&mut out, full);
         String::from_utf8(out).expect("a text")

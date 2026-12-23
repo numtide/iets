@@ -11,8 +11,8 @@ use crate::daemon::Daemon;
 use crate::error::{Class, Failed, Msg};
 use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
-use crate::internal::{self, inner_path};
-use crate::nar::{NarError, nar_hash, nar_hash_of_text};
+use crate::internal::{self, inner_path, plain_path};
+use crate::nar::{NarError, nar_hash, nar_hash_of_files, nar_hash_of_text};
 use crate::spath::{self, HASH_DIGITS, Method};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
@@ -22,8 +22,21 @@ use crate::word::*;
 pub(crate) type Kept = Option<Rc<HashSet<Vec<u8>>>>;
 
 enum Object {
-    Text { text: &'static [u8], references: CtxId },
-    Tree { source: Vec<u8>, kept: Kept, references: CtxId },
+    Text {
+        text: &'static [u8],
+        references: CtxId,
+    },
+    /// A folder of the evaluator itself, with the texts of its files.
+    Texts {
+        names: &'static [&'static [u8]],
+        texts: Vec<&'static [u8]>,
+        references: CtxId,
+    },
+    Tree {
+        source: Vec<u8>,
+        kept: Kept,
+        references: CtxId,
+    },
 }
 
 pub struct Added {
@@ -94,6 +107,11 @@ impl Added {
         match self.objects.get(object) {
             None => Located::Disk(path.into()),
             Some(Object::Text { text, .. }) if rest.is_empty() => Located::Text(text),
+            Some(Object::Texts { names, .. }) if rest.is_empty() => Located::Names(names),
+            Some(Object::Texts { names, texts, .. }) => {
+                let at = names.iter().position(|name| rest.strip_prefix(b"/") == Some(name));
+                at.map_or(Located::Nothing, |at| Located::Text(texts[at]))
+            }
             Some(Object::Tree { source, kept, .. }) if is_kept(kept, rest) => {
                 Located::Disk([&source[..], rest].concat().into())
             }
@@ -273,8 +291,8 @@ impl Vm {
                 Err(error) => Err(self.fail_read("opening", path, error)),
             },
             Located::Text(text) => Ok(text.into()),
-            Located::Names(_) => Err(self.fail_read("opening", path, std::io::Error::from_raw_os_error(EISDIR))),
-            Located::Nothing => Err(self.fail_no_path(path)),
+            Located::Names(_) => Err(self.fail_in_memory(path, "is not a regular file")),
+            Located::Nothing => Err(self.fail_absent(path)),
         }
     }
 
@@ -286,10 +304,13 @@ impl Vm {
                 let kind = FileKind::Regular { executable: false };
                 return Ok(names.iter().map(|name| (name.to_vec(), kind)).collect());
             }
+            Located::Text(_) if inner_path(path).is_some() => {
+                return Err(self.fail_in_memory(path, "is not a directory"));
+            }
             Located::Text(_) => {
                 return Err(self.fail_io("opening directory", path, ErrorKind::NotADirectory.into()));
             }
-            Located::Nothing => return Err(self.fail_no_path(path)),
+            Located::Nothing => return Err(self.fail_absent(path)),
         };
         let mut files = match sys::read_dir(&real) {
             Ok(files) => files,
@@ -300,6 +321,17 @@ impl Vm {
             files.retain(|(name, _)| is_kept(&kept, &[&rest[..], b"/", name].concat()));
         }
         Ok(files)
+    }
+
+    #[cold]
+    fn fail_in_memory(&mut self, path: &[u8], why: &str) -> Failed {
+        self.failed(Class::Io, Msg::new("file '").path(path).text("' ").text(why))
+    }
+
+    /// For an operation that reads. Nix has another message for the files that it keeps in memory.
+    #[cold]
+    pub(crate) fn fail_absent(&mut self, path: &[u8]) -> Failed {
+        if inner_path(path).is_some() { self.fail_in_memory(path, "does not exist") } else { self.fail_no_path(path) }
     }
 
     #[cold]
@@ -339,7 +371,8 @@ impl Vm {
                 let object = Object::Text { text, references: adding.references };
                 return self.add_object(&adding, &digest, object);
             }
-            Located::Names(_) => return Err(self.unsupported("a copy of a folder of the evaluator")),
+            Located::Names(names) => return self.add_own_folder(path, names, adding),
+            Located::Nothing if adding.method != Method::Nar => return Err(self.fail_absent(path)),
             Located::Nothing => return Err(self.fail_no_path(path)),
         };
         let mut kept = None;
@@ -355,6 +388,26 @@ impl Vm {
         };
         let object = Object::Tree { source: source.into_owned(), kept, references: adding.references };
         self.add_object(&adding, &digest, object)
+    }
+
+    fn add_own_folder(&mut self, path: &[u8], names: &[&'static [u8]], adding: Adding) -> Result<Sym, Failed> {
+        if adding.method != Method::Nar {
+            return Err(self.fail_in_memory(path, "is not a regular file"));
+        }
+        let (mut kept, mut texts) = (Vec::new(), Vec::new());
+        for &name in names {
+            let file = [b"/", name].concat();
+            let kind = FileKind::Regular { executable: false };
+            if adding.filter != NONE && !self.filter_keeps(adding.filter, plain_path(path), &file, kind)? {
+                continue;
+            }
+            if let Located::Text(text) = self.access(&[path, &file[..]].concat(), false)? {
+                kept.push(name);
+                texts.push(text);
+            }
+        }
+        let digest = nar_hash_of_files(Algo::Sha256, &kept, &texts);
+        self.add_object(&adding, &digest, Object::Texts { names: kept.leak(), texts, references: adding.references })
     }
 
     fn hash_tree(&mut self, path: &[u8], source: &[u8], filter: Word) -> Result<(Digest, Kept), Failed> {
@@ -469,8 +522,9 @@ impl Vm {
 
     /// The references as a context, or `None` if there is no such object.
     pub fn references_if_valid(&mut self, path: &[u8]) -> Result<Option<CtxId>, Failed> {
-        if let Some(Object::Text { references, .. } | Object::Tree { references, .. }) =
-            self.files.added.objects.get(path)
+        if let Some(
+            Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. },
+        ) = self.files.added.objects.get(path)
         {
             return Ok(Some(*references));
         }

@@ -374,7 +374,8 @@ impl Vm {
             return Ok(self.text_of(a) < self.text_of(b));
         }
         if let (Some(x), Some(y)) = (self.heap.as_path(a), self.heap.as_path(b)) {
-            return Ok(x < y);
+            // Nix does not compare the trees.
+            return Ok(plain_path(x) < plain_path(y));
         }
         if self.heap.is_list(a) && self.heap.is_list(b) {
             return self.recursive(|vm| vm.list_less(a, b));
@@ -548,8 +549,9 @@ impl Vm {
         if parts.iter().any(|&part| self.heap.context(part) != 0) {
             return self.fail_here(Class::Eval, "a string that refers to a store path cannot be appended to a path");
         }
-        let bytes: Vec<u8> = parts.iter().flat_map(|&part| self.text_of(part)).copied().collect();
-        self.heap.path(&canonical_path(plain_path(&bytes)))
+        let mut bytes = plain_path(self.text_of(parts[0])).to_vec();
+        parts[1..].iter().for_each(|&part| bytes.extend_from_slice(self.text_of(part)));
+        self.heap.path(&canonical_path(&bytes))
     }
 
     /// Gives what a set stands for where a string is needed to `then`: the result of `__toString`, or `outPath`. An error in

@@ -6,11 +6,10 @@ use std::io::Result as IoResult;
 use crate::added::{Added, Adding, Located};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
-use crate::internal;
+use crate::internal::{self, plain_path};
 use crate::ops::Coerce;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
-use crate::print::write_path;
 use crate::spath::Method;
 use crate::sym;
 use crate::sys::{self, FileKind, Texts};
@@ -231,16 +230,14 @@ impl Vm {
                 Err(error) => return Err(self.fail_read("opening", path, error)),
             },
             Located::Text(text) => text,
-            Located::Names(_) | Located::Nothing => return Err(self.fail_no_path(path)),
+            Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
         };
         Ok(self.files.add(path, parent(path), text))
     }
 
     #[cold]
     pub(crate) fn fail_no_path(&mut self, path: &[u8]) -> Failed {
-        let mut shown = Vec::new();
-        write_path(path, &mut shown);
-        self.failed(Class::Io, Msg::new("path '").bytes(&shown).text("' does not exist"))
+        self.failed(Class::Io, Msg::new("path '").path(path).text("' does not exist"))
     }
 
     #[cold]
@@ -361,7 +358,7 @@ fn absolute(path: &[u8]) -> Vec<u8> {
 
 /// The name of a store path for a copy of a file.
 pub fn store_name(path: &[u8]) -> &[u8] {
-    if path == b"/" { b"source" } else { base_name(path) }
+    if plain_path(path) == b"/" { b"source" } else { base_name(path) }
 }
 
 /// `isPseudoUrl` of Nix

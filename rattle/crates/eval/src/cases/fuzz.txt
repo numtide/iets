@@ -294,3 +294,24 @@ Programs that `tests/fuzz` found, or made smaller by hand.
 ~ warning: 'exportReferencesGraph' in structured attrs is not a JSON object, ignoring
 > builtins.storePath (builtins.findFile [ ] "nix/fetchurl.nix")
 ! path '<nix/fetchurl.nix>' is not in the Nix store
+> [ "${dirOf <nix/fetchurl.nix>}" (builtins.path { path = dirOf <nix/fetchurl.nix>; filter = a: b: builtins.trace [ a b ] false; }) ]
+= [ "/nix/store/6yqd80yf7hmz379if50z10blsll27l84-source" "/nix/store/0ccnxa25whszw7mgbgyzdm4nqc0zwnm8-source" ]
+~ trace: [ "/fetchurl.nix" "regular" ]
+> builtins.path { path = dirOf <nix/fetchurl.nix>; recursive = false; }
+… while adding path '<nix/>'
+! file '<nix/>' is not a regular file
+> builtins.readFile <nix/x>
+! file '<nix/x>' does not exist
+> builtins.readFile (dirOf <nix/fetchurl.nix>)
+! file '<nix/>' is not a regular file
+> builtins.readDir <nix/fetchurl.nix>
+! file '<nix/fetchurl.nix>' is not a directory
+> import (dirOf <nix/fetchurl.nix>)
+! file '<nix/default.nix>' does not exist
+> builtins.path { path = <nix/x>; recursive = false; }
+… while adding path '<nix/x>'
+! file '<nix/x>' does not exist
+> [ (/a < <nix/x>) (<nix/x> < /y) (<nix/x> < /x) (<nix/x> == /x) (builtins.sort builtins.lessThan [ /z <nix/x> /a ]) ]
+= [ true true false false [ /a <nix/x> /z ] ]
+> [ (dirOf <nix/x> + "z") (<nix/x> + "z") (<nix/x> + "/../z") (<nix/x> + "" == /x) ]
+= [ /z /xz /z true ]

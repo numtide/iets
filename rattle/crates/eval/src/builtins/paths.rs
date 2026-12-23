@@ -10,7 +10,6 @@ use crate::hash::{Algo, Digest};
 use crate::internal::{self, inner_path, path_in_tree, plain_path};
 use crate::ops::Coerce;
 use crate::parse::canonical_path;
-use crate::print::write_path;
 use crate::spath::{self, Method};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
@@ -132,7 +131,7 @@ fn read_file(vm: &mut Vm, a: Args) -> Answer {
     let text = vm.file_text(&path)?;
     if text.contains(&0) {
         let path = vm.resolved(&path, true)?;
-        let msg = Msg::new("the contents of the file '").bytes(&path).text("' cannot be represented as a Nix string");
+        let msg = Msg::new("the contents of the file '").path(&path).text("' cannot be represented as a Nix string");
         return Err(vm.failed(Class::Eval, msg));
     }
     let context = vm.context_of_text(&path, &text)?;
@@ -267,7 +266,7 @@ impl Vm {
         match self.added_path(path, args) {
             Ok(added) => Ok(self.string_of_path(added)),
             Err(Failed) => {
-                self.trace(Msg::new("while adding path '").bytes(path).text("'"), None);
+                self.trace(Msg::new("while adding path '").path(path).text("'"), None);
                 Err(Failed)
             }
         }
@@ -297,7 +296,7 @@ impl Vm {
         let adding = Adding { name: &args.name, method: args.method, filter: args.filter, references };
         let added = self.add_tree(&resolved, adding)?;
         if expected.is_some_and(|expected| expected != added) {
-            let msg = Msg::new("store path mismatch in (possibly filtered) path added from '").bytes(path).text("'");
+            let msg = Msg::new("store path mismatch in (possibly filtered) path added from '").path(path).text("'");
             return Err(self.failed(Class::Eval, msg));
         }
         Ok(added)
@@ -354,9 +353,7 @@ fn store_path(vm: &mut Vm, a: Args) -> Answer {
         path = vm.resolved(&path, true)?;
     }
     if path.strip_prefix(&dir[..]).is_none_or(|rest| !rest.starts_with(b"/")) {
-        let mut shown = Vec::new();
-        write_path(&path, &mut shown);
-        return Err(vm.failed(Class::Eval, Msg::new("path '").bytes(&shown).text("' is not in the Nix store")));
+        return Err(vm.failed(Class::Eval, Msg::new("path '").path(&path).text("' is not in the Nix store")));
     }
     let object = spath::object_of(&dir, &path).map_err(|error| vm.fail_name(error))?;
     let item = vm.syms.intern(object);

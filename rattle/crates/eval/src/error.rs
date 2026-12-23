@@ -6,6 +6,7 @@
 
 use crate::builtins::BUILTINS;
 use crate::pos::Pos;
+use crate::print::write_path;
 use crate::vm::Vm;
 use crate::word::{BodyId, ERR, NONE, OriginId, Sym, Word};
 
@@ -53,6 +54,12 @@ impl Msg {
 
     pub fn bytes(mut self, bytes: &[u8]) -> Msg {
         self.0.extend_from_slice(bytes);
+        self
+    }
+
+    /// A path as the user wrote it.
+    pub fn path(mut self, path: &[u8]) -> Msg {
+        write_path(path, &mut self.0);
         self
     }
 

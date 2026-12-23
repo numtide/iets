@@ -61,6 +61,22 @@ pub fn nar_hash_of_text(algo: Algo, text: &[u8]) -> Digest {
     dump.finish().digest
 }
 
+/// The hash of a folder that has only files. The names are in order.
+pub fn nar_hash_of_files(algo: Algo, names: &[&[u8]], texts: &[&[u8]]) -> Digest {
+    let mut keep = |_: &[u8], _| Ok(true);
+    let mut buffer = Vec::new();
+    let mut dump = Dump::new(algo, b"", &mut buffer, &mut keep);
+    let start: [&[u8]; 4] = [MAGIC, b"(", b"type", b"directory"];
+    start.iter().for_each(|word| dump.text(word));
+    for (name, text) in names.iter().zip(texts) {
+        let start: [&[u8]; 6] = [b"entry", b"(", b"name", name, b"node", b"("];
+        let file: [&[u8]; 6] = [b"type", b"regular", b"contents", text, b")", b")"];
+        start.iter().chain(&file).for_each(|word| dump.text(word));
+    }
+    dump.text(b")");
+    dump.finish().digest
+}
+
 enum Sum {
     /// Almost every tree uses this one.
     Sha256(Sha256),

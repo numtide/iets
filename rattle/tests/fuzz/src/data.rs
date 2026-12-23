@@ -150,7 +150,7 @@ pub const TOMLS: [&str; 10] = [
 ];
 
 /// Files and folders of `files`.
-pub const PATHS: [&str; 13] = [
+pub const PATHS: [&str; 15] = [
     "./a.txt",
     "./dir",
     "./dir/b.txt",
@@ -164,6 +164,8 @@ pub const PATHS: [&str; 13] = [
     "./dir/default.nix",
     "./function.nix",
     "./broken.nix",
+    "<nix/fetchurl.nix>",
+    "<nix/x>",
 ];
 
 pub const NIX_FILES: [&str; 7] =

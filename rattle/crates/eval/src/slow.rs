@@ -2,7 +2,7 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Code, cache, desc};
-use crate::details::{Waiting, end_of};
+use crate::details::{Copied, Waiting, end_of};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
 use crate::run::{Found, Next, Record, Regs, args_at, outer_frame, record};
@@ -25,11 +25,12 @@ pub(crate) struct SlowState {
     plan_of: NumberMap,
     /// For each name of the pattern: its slot in the argument, `CONSTANT | index`, or `NONE` for any other default.
     plans: Vec<Box<[u32]>>,
+    pub(crate) copied: Vec<Copied>,
 }
 
 impl SlowState {
     pub fn new() -> SlowState {
-        SlowState { plan_of: NumberMap::new(1 << 12), plans: Vec::new() }
+        SlowState { plan_of: NumberMap::new(1 << 12), plans: Vec::new(), copied: Vec::new() }
     }
 }
 
@@ -38,6 +39,11 @@ impl SlowState {
 pub(crate) struct ActiveFrame(*mut u32);
 
 impl ActiveFrame {
+    /// The frame that is `count` frames up.
+    pub fn outer(self, count: u32) -> ActiveFrame {
+        ActiveFrame(unsafe { outer_frame(self.0, count) })
+    }
+
     /// The cell of a local, from its descriptor.
     pub fn local(self, code: &Code, descriptor: u32) -> Word {
         unsafe { *place_of_local(code, descriptor, self.0) }
@@ -95,7 +101,7 @@ impl Vm {
     /// A thunk that has failed, or one that needs its own value. `pc` and `fp` tell what waits for it.
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn fail_forced(&mut self, thunk: Word, cs: *mut Record, pc: u32, fp: Word) {
+    pub(crate) unsafe fn fail_forced(&mut self, thunk: Word, (sp, cs): (*mut u32, *mut Record), pc: u32, fp: Word) {
         let (state, number) = unsafe { read_pair(at(thunk)) };
         if state == state::FAILED {
             self.error.repeat(number);
@@ -103,7 +109,11 @@ impl Vm {
             self.fail_here(Class::Recursion, "infinite recursion encountered");
             self.error.cycle = thunk;
         }
-        self.add_waiting(cs, pc, fp, None);
+        let top = unsafe { (*cs.sub(1)).kind };
+        if !is_thunk(top) || !self.is_extra_step(top, pc) {
+            (self.machine.sp, self.machine.cs) = (sp, cs);
+            self.add_waiting(cs, pc, fp, None);
+        }
     }
 
     /// Adds the step for what goes on at `pc` when it has its value. A return gives the value to the next record, which is
@@ -111,9 +121,10 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn add_waiting(&mut self, cs: *mut Record, pc: u32, fp: Word, thunk: Option<BodyId>) {
-        if pc != Code::RETURN && !self.is_caught(cs) {
+        if pc != Code::RETURN {
             let frame = ActiveFrame(at(fp));
-            self.add_details(pc, frame, Waiting::For(thunk));
+            let is_caught = self.is_caught(cs);
+            self.add_details(pc, frame, Waiting::For(thunk), is_caught);
         }
         self.add_caller(pc);
     }
@@ -448,20 +459,21 @@ impl Vm {
     #[inline(never)]
     unsafe fn unwind(&mut self, regs: &mut Regs) -> Next {
         unsafe {
+            (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
             let pc = regs.pc.addr() as u32;
             if pc != Code::RETURN {
-                if !self.is_caught(regs.cs) {
-                    self.add_details(end_of(&self.code, pc), ActiveFrame(regs.fp), Waiting::Not);
-                }
+                let is_caught = self.is_caught(regs.cs);
+                self.add_details(end_of(&self.code, pc), ActiveFrame(regs.fp), Waiting::Not, is_caught);
                 self.error.add(Step::At(pc));
             }
             loop {
                 regs.cs = regs.cs.sub(1);
                 let top = *regs.cs;
                 regs.sp = std::ptr::without_provenance_mut(top.sp as usize);
+                (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
                 if is_thunk(top.kind) {
                     if self.error.cycle == top.kind {
-                        self.add_note("entering the infinite recursion");
+                        self.add_note("entering the infinite recursion", Place::Unknown);
                     }
                     let (state, _) = read_pair(at(top.kind));
                     let body = if state & state::BUSY_APPLY == 0 { Some(state >> 2) } else { None };
@@ -489,8 +501,6 @@ impl Vm {
                     }
                     record::TRY => self.trace_at(calling_builtin("tryEval"), Place::Caller),
                     record::CONTEXT => {
-                        self.machine.sp = regs.sp;
-                        self.machine.cs = regs.cs;
                         self.add_context(top.pc);
                     }
                     record::FUNCTOR => {
@@ -504,6 +514,13 @@ impl Vm {
         }
     }
 
+    /// The value of the code of a thunk. The frame lies in the heap or below `machine.sp`.
+    pub(crate) fn evaluated_in(&mut self, body: BodyId, frame: ActiveFrame) -> Result<Word, Failed> {
+        let frame = word_of(unsafe { self.in_heap(frame.0) });
+        let thunk = self.heap.thunk(body, frame);
+        self.forced(thunk)
+    }
+
     /// The error of an `assert`. `fp` is its frame, which lies in the heap or below `machine.sp`.
     #[cold]
     pub(crate) unsafe fn fail_assert(&mut self, number: u32, fp: *mut u32) {
@@ -512,21 +529,28 @@ impl Vm {
     }
 
     /// Adds a line that Nix always prints.
-    fn add_note(&mut self, msg: impl Into<Msg>) {
-        self.error.add_trace(Trace { msg: msg.into(), at: Place::Unknown, always: true });
+    fn add_note(&mut self, msg: impl Into<Msg>, at: Place) {
+        self.error.add_trace(Trace { msg: msg.into(), at, always: true });
     }
 
     /// Adds the text of `addErrorContext` to the error.
     fn add_context(&mut self, text: Word) {
         let waiting = self.error.set_aside();
         let (mut bytes, mut context) = (Vec::new(), 0);
+        // Nix parses a file at its import. So an error in a file that only this text imports does not end the evaluation.
+        let was_good = self.finish_checks().is_ok();
         let how = crate::ops::Coerce { more: false, copy: false, canon: true };
-        let note = match self.coerce(text, how, &mut bytes, &mut context) {
-            Ok(()) => Msg::from(bytes),
-            Err(Failed) => Msg::new(BAD_CONTEXT).bytes(self.error.current.msg.as_bytes()),
+        let result = self.coerce(text, how, &mut bytes, &mut context);
+        let result = if was_good { self.finish_some_checks().and(result) } else { result };
+        let (note, at) = match result {
+            Ok(()) => (Msg::from(bytes), Place::Unknown),
+            Err(Failed) => {
+                let at = self.place_of_error().map_or(Place::Unknown, Place::Source);
+                (Msg::new(BAD_CONTEXT).bytes(self.error.current.msg.as_bytes()), at)
+            }
         };
         self.error.resume(waiting);
-        self.add_note(note);
+        self.add_note(note, at);
     }
 
     /// Sets `max-call-depth`. This is for before the evaluation.
@@ -712,6 +736,9 @@ impl Vm {
 
     /// `name` comes from `check_dynamic`.
     pub(crate) fn add_dynamic(&mut self, set: Word, name: Word, cell: Word, origin: OriginId) -> Word {
+        if self.origins.may_be_function(origin) {
+            self.name_dynamic_function(cell, word_sym(name));
+        }
         let one = self.single(word_sym(name), cell, origin);
         self.update(set, one)
     }

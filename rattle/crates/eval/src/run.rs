@@ -385,7 +385,7 @@ impl Vm {
                         if state & 3 == state::DONE {
                             acc = second;
                         } else if state & (3 | state::BUSY_APPLY) == state::BUSY {
-                            self.fail_forced(acc, cs, pc.addr() as u32, word_of(fp));
+                            self.fail_forced(acc, (sp, cs), pc.addr() as u32, word_of(fp));
                             pc = code::at(Code::RETURN);
                             next = Next::Fail;
                         } else {
@@ -532,6 +532,12 @@ impl Vm {
                         op::LOC => {
                             let place = fp.add(SLOTS + a as usize);
                             pc = pc.add(1);
+                            force_place!(place, pc);
+                        }
+                        op::ALIAS => {
+                            let place = fp.add(SLOTS + a as usize);
+                            self.aliases.note((*cs.sub(1)).kind, *place, pc.addr() as u32);
+                            pc = pc.add(3);
                             force_place!(place, pc);
                         }
                         op::LOCD => {

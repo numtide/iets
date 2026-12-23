@@ -148,8 +148,8 @@ impl Verifier<'_, '_> {
 
     fn step(&mut self, pc: u32) -> Check {
         let (operation, a, operands) = self.code.decode(pc);
+        let takes = operation.takes_of(self.code.word(pc));
         let word = self.code.word(pc) & 0xFF;
-        let takes = operation.takes as u32 + if matches!(word, op::CATS | op::CATP) { a } else { 0 };
         self.state.height = self.state.height.checked_sub(takes).ok_or("the operand stack is empty")?;
         self.state.height += operation.adds as u32;
         self.arg(pc, operation.arg, a)?;

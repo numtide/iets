@@ -270,6 +270,13 @@ impl Vm {
         }
     }
 
+    /// As `finish_checks`, for a failure that does not end the evaluation.
+    pub(crate) fn finish_some_checks(&mut self) -> Result<(), Failed> {
+        let result = self.finish_checks();
+        self.checks.error = None;
+        result
+    }
+
     /// Whether a value that the parser skipped has another end, so the evaluation is of no use. Only `finish_checks` finds it.
     pub fn has_wrong_code(&self) -> bool {
         self.options.late && self.options.check == CheckMode::Helpers && !self.checks.exact_files.is_empty()

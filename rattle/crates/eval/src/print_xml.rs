@@ -117,7 +117,11 @@ impl Writer<'_> {
 
     /// `None` for a thunk, if nobody asks for all parts.
     fn known(&mut self, cell: Word) -> Result<Option<Word>, Failed> {
-        if self.how.strict { self.vm.forced(cell).map(Some) } else { Ok(self.vm.known_value(cell)) }
+        if self.how.strict {
+            return self.vm.forced(cell).map(Some);
+        }
+        let cell = self.vm.shared_cell(cell);
+        Ok(self.vm.known_value(cell))
     }
 
     fn constant(&mut self, v: Word) {

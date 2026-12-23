@@ -3,6 +3,7 @@
 //! The functions of a module are in `impl Vm` blocks in its file. A module changes its own fields, and calls functions for
 //! the fields of others.
 
+use crate::alias::Aliases;
 use crate::check::{CheckMode, Checks};
 use crate::code::Code;
 use crate::ctx::Ctxs;
@@ -96,6 +97,7 @@ pub struct Vm {
     pub files: Files,
     pub checks: Checks,
     pub(crate) ranks: Ranks,
+    pub(crate) aliases: Aliases,
     pub drvs: Drvs,
     pub flakes: Flakes,
     pub regexes: Regexes,
@@ -128,6 +130,7 @@ impl Vm {
             files: Files::new()?,
             checks: Checks::default(),
             ranks: Ranks::new(),
+            aliases: Aliases::default(),
             drvs: Drvs::default(),
             flakes: Flakes::default(),
             regexes: Regexes::default(),

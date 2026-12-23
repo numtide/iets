@@ -5,7 +5,7 @@ use crate::code::{Assert, Late};
 use crate::error::{Class, Failed, Msg, Place, Step};
 use crate::files::File;
 use crate::lex::Lexer;
-use crate::parse::{NodeKind, Tree, parse_at};
+use crate::parse::{NodeKind, Tree, parse_at_to_show};
 use crate::pos::Pos;
 use crate::skip::{skip_group, skip_value};
 use crate::sym;
@@ -55,9 +55,9 @@ impl Vm {
         text.out
     }
 
-    fn tree_of(&mut self, file: File, (start, end): Span) -> Option<Tree> {
+    fn tree_of(&mut self, file: File, part: Span) -> Option<Tree> {
         let mut tree = Tree::new();
-        parse_at(file.text, start, end, &mut self.syms, file.dir, &mut tree).ok().map(|()| tree)
+        parse_at_to_show(file.text, part, &mut self.syms, file.dir, &mut tree).ok().map(|()| tree)
     }
 
     /// Both sides of an `==` at `operator`. The tree has no parentheses, so this function looks for those around the whole.
@@ -102,7 +102,8 @@ impl Vm {
     fn assert_equal_here(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
         let forced = |vm: &mut Vm, cell| vm.forced(cell).inspect_err(|_| vm.error.set_step(Step::Operand));
         let (a, b) = (forced(self, x)?, forced(self, y)?);
-        if is_thunk(x) && x == y {
+        let is_one_cell = x == y || a == b && self.is_one_cell(x, y);
+        if is_one_cell && (is_thunk(x) || is_thunk(y)) {
             return Ok(());
         }
         if self.heap.as_number(a).is_some() && self.heap.as_number(b).is_some() {

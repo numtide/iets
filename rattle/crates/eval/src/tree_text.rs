@@ -2,7 +2,7 @@
 //! no nodes for some operators, and it writes all parentheses.
 
 use crate::files::File;
-use crate::parse::{BindingKind, DYNAMIC, Node, NodeId, NodeKind, Tree, parse_at};
+use crate::parse::{BindingKind, DYNAMIC, Node, NodeId, NodeKind, Tree, parse_at_to_show};
 use crate::print::{short_float, write_name, write_string};
 use crate::sym::Syms;
 use crate::word::{NONE, Sym};
@@ -273,7 +273,7 @@ impl TreeText<'_> {
 
     fn late(&mut self, node: Node) {
         let mut tree = Tree::new();
-        if parse_at(self.file.text, node.a, node.b, self.syms, self.file.dir, &mut tree).is_ok() {
+        if parse_at_to_show(self.file.text, (node.a, node.b), self.syms, self.file.dir, &mut tree).is_ok() {
             self.node(&tree, tree.root);
         }
     }

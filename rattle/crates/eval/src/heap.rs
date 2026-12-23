@@ -264,6 +264,17 @@ impl Heap {
         let (state, _) = unsafe { read_pair(at(cell)) };
         if state & 3 == state::CODE { Some(state >> 2) } else { None }
     }
+
+    /// A slot of the frame of a thunk that has a `waiting_body`.
+    pub(crate) fn slot_of_waiting(&self, cell: Word, slot: u32) -> Word {
+        assert!(self.waiting_body(cell).is_some());
+        unsafe {
+            let (_, frame) = read_pair(at(cell));
+            assert!(slot < *at(frame) >> 8);
+            *at(frame).add(SLOTS + slot as usize)
+        }
+    }
+
     /// What a cell without a value is.
     pub fn pending(&self, cell: Word) -> Pending {
         debug_assert!(self.done(cell).is_none());

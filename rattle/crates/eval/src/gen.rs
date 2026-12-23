@@ -6,6 +6,7 @@
 //! The same text and the same scope must give the same code, because `recompile` depends on it.
 
 use crate::code::*;
+use crate::dynamic_function::NAMED_LATER;
 use crate::error::Msg;
 use crate::heap::{Heap, header};
 use crate::lex::{Lexer, class, is_class};
@@ -60,7 +61,7 @@ pub struct GenState {
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
     /// The positions of the unit that somebody asked for last.
-    pub(crate) source: Option<UnitSource>,
+    pub(crate) known_units: Vec<UnitSource>,
 }
 
 impl GenState {
@@ -75,7 +76,7 @@ impl GenState {
             withs: Vec::new(),
             sources: Vec::new(),
             first: code.ends(),
-            source: None,
+            known_units: Vec::new(),
         }
     }
 
@@ -183,7 +184,8 @@ impl Vm {
         leaves_out: bool,
     ) -> std::result::Result<u32, SyntaxError> {
         let first = self.code.ends();
-        let unit = Unit { pc: first.pc, body: first.body, lit: first.lit, file, late, scope, leaves_out };
+        let Ends { pc, body, lit, .. } = first;
+        let unit = Unit { pc, body, lit, file, late, scope, leaves_out, calls_for_names: false };
         self.code.units.push(unit);
         let made = self.generate(&unit, None)?.0;
         if cfg!(debug_assertions) {
@@ -620,6 +622,27 @@ impl Gen<'_> {
         Ok(desc::make(desc::THUNK, self.thunk(n, name)?))
     }
 
+    /// As `named_desc`, for a name of a `let`, a `rec` or a set pattern whose slots are not filled yet.
+    fn new_name_desc(&mut self, n: NodeId, name: Sym, function_name: Sym) -> Result<u32> {
+        let node = self.tree.node(n);
+        let other = match node.kind {
+            NodeKind::Var => Some(node.a),
+            NodeKind::Late => self.only_name(node),
+            _ => None,
+        };
+        if let Some(other) = other
+            && let Meaning::Local { at, ready: false } = self.meaning(other)
+        {
+            let start = self.words.len();
+            self.at = node.at;
+            self.emit(op::ALIAS, at.slot);
+            self.words.extend_from_slice(&[name, other]);
+            self.emit(op::RET, 0);
+            return Ok(desc::make(desc::THUNK, self.finish(start)));
+        }
+        self.named_desc(n, function_name)
+    }
+
     /// The value of a name that needs no thunk.
     fn ready_name(&mut self, name: Sym) -> Option<u32> {
         match self.meaning(name) {
@@ -730,7 +753,13 @@ impl Gen<'_> {
         self.open_scope(mark);
         let mut defaults = Vec::with_capacity(formals.len());
         for formal in formals {
-            defaults.push(if formal.default == NONE { NONE } else { self.desc(formal.default)? });
+            defaults.push(if formal.default == NONE {
+                NONE
+            } else {
+                self.new_name_desc(formal.default, formal.name, NONE)?
+            });
+        }
+        for formal in formals {
             self.set_ready(formal.name);
         }
         let names = formals.iter().map(|formal| formal.name).collect();
@@ -939,7 +968,7 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// Gives each name of a `rec` or a `let` a slot, and fills the slots in the order of the symbols, as Nix does.
+    /// Gives each name of a `rec` or a `let` a slot, and fills the slots.
     ///
     /// `__overrides` can change a slot, so with it, no other slot may have a copy of a value.
     fn recursive_names(&mut self, set: u32, is_set: bool, all_thunks: bool) -> Result<Vec<(Sym, u32)>> {
@@ -969,13 +998,15 @@ impl Gen<'_> {
                 BindingKind::Inherited => outer,
                 BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
                 BindingKind::Plain if all_thunks => self.thunk_desc(binding.value, binding.name)?,
-                BindingKind::Plain => self.named_desc(binding.value, binding.name)?,
+                BindingKind::Plain => self.new_name_desc(binding.value, binding.name, binding.name)?,
             };
             if is_set {
                 self.note_binding(descriptor, binding.name, binding.at);
             }
             descs.push(descriptor);
-            self.set_ready(binding.name);
+        }
+        for &(name, _) in &slots {
+            self.set_ready(name);
         }
         self.emit(op::SETS, descs.len() as u32);
         self.operand(slots[0].1);
@@ -997,6 +1028,30 @@ impl Gen<'_> {
         Ok(desc::make(desc::THUNK, body))
     }
 
+    /// A late value has no node, so this looks at its first words. `{ a` can start a set pattern.
+    fn may_be_function(&self, node: Node) -> bool {
+        if node.kind != NodeKind::Late {
+            return node.kind == NodeKind::Lambda;
+        }
+        let mut lexer = Lexer::new(self.text, node.a as usize);
+        lexer.skip_space();
+        let is_open = lexer.byte(lexer.next) == b'{';
+        lexer.next += is_open as usize;
+        lexer.skip_space();
+        let start = lexer.next;
+        lexer.next = lexer.run(start, class::ID);
+        let has_name = lexer.next > start;
+        lexer.skip_space();
+        match lexer.byte(lexer.next) {
+            b'(' => !is_open && !has_name,
+            b':' | b'@' => !is_open && has_name,
+            b',' | b'?' => is_open && has_name,
+            b'}' => is_open,
+            b'.' => is_open && !has_name,
+            _ => false,
+        }
+    }
+
     /// Adds the dynamic names to the set in `acc`, in the order of the source.
     fn dynamic_names(&mut self, set: u32) -> Result<()> {
         if self.tree.sets[set as usize].dynamic == 0 {
@@ -1006,10 +1061,11 @@ impl Gen<'_> {
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC != 0) {
             self.emit(op::PUSH, 0);
             self.expr(binding.name & !DYNAMIC, false)?;
-            let value = self.desc(binding.value)?;
+            let value = self.named_desc(binding.value, NAMED_LATER)?;
             self.at = binding.at;
             let at = Pos { file: self.file, byte: binding.at };
-            let origin = if self.trail.is_none() { self.origins.dynamic(at) } else { 0 };
+            let may_be_function = self.may_be_function(tree.node(binding.value));
+            let origin = if self.trail.is_none() { self.origins.dynamic(at, may_be_function) } else { 0 };
             self.emit(op::ADYN, origin);
             self.operand(value);
         }
@@ -1493,13 +1549,26 @@ impl Gen<'_> {
         Ok(())
     }
 
+    fn has_call(&self, mut at: usize) -> bool {
+        while let Some(&word) = self.words.get(at) {
+            if word & 0xFF == op::CALL {
+                return true;
+            }
+            at += length_of(word) as usize;
+        }
+        false
+    }
+
     /// Pushes the set in `acc`, then `acc` = the name for the next operation.
     fn dynamic_part(&mut self, name: u32) -> Result<()> {
         self.emit(op::PUSH, 0);
+        let first = self.words.len();
         self.expr(name & !DYNAMIC, false)?;
         let at = self.position(name & !DYNAMIC);
         if let Some(trail) = &mut self.trail {
             trail.dynamic_name(self.words.len(), at);
+        } else if self.has_call(first) {
+            self.code.units.last_mut().expect("this unit").calls_for_names = true;
         }
         Ok(())
     }
@@ -1683,8 +1752,9 @@ mod tests {
     use crate::testing::{eval, vm};
 
     /// Together they need each operation of `code.rs`.
-    const CASES: [(&str, &str); 24] = [
+    const CASES: [(&str, &str); 25] = [
         ("let a = 1; f = x: a + x; in f 2", "3"),
+        ("let a = b; b = c; c = 1; in [ a b ]", "[ 1 1 ]"),
         ("let s = { a.b = 1; }; in (x: x.a.b) s", "1"),
         ("let s = { a = 1; }; in [ (s.b or 2) ((x: x.a or 3) s) ]", "[ 2 1 ]"),
         ("let s = { a.b = 1; }; f = m: n: [ s.a.${n} s.${m}.${n} (s.${m}.${n} or 2) ]; in f \"a\" \"b\"", "[ 1 1 1 ]"),

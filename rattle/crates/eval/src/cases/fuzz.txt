@@ -112,3 +112,134 @@ Programs that `tests/fuzz` found, or made smaller by hand.
 ~ trace: { a = «thunk»; }
 > let f = x: builtins.head (map f [ x ]); in f 1
 ! stack overflow; max-call-depth exceeded
+> builtins.trace (let v = [ v 1 ]; in v) 1
+= 1
+~ trace: [ [ «repeated» 1 ] 1 ]
+> let a = b; b = 1; in builtins.trace [ a b ] a
+= 1
+~ trace: [ «thunk» 1 ]
+> let b = a; a = 1; in builtins.trace [ a b ] a
+= 1
+~ trace: [ 1 «thunk» ]
+> let a = b; b = x: x; in [ a ] == [ b ]
+= false
+> let b = a; a = x: x; in [ a ] == [ b ]
+= false
+> ({ dd ? cc, cc }: [ cc ] == [ dd ]) { cc = x: x; }
+= true
+> ({ cc, dd ? cc }: [ cc ] == [ dd ]) { cc = x: x; }
+= true
+> ({ first ? second, second }: [ first ] == [ second ]) { second = x: x; }
+= true
+> rec { b = { z = throw "x"; }; a = b; r = [ a ] == [ b ]; }.r
+= true
+> let l = [ m ]; m = l; in builtins.trace l 1
+= 1
+~ trace: [ «repeated» ]
+> let c = d; b = c; a = b; d = x: x; in [ ([ a ] == [ b ]) ([ b ] == [ c ]) ([ c ] == [ d ]) ([ a ] == [ d ]) ]
+= [ true true false false ]
+> let d = c; c = b; b = a; a = x: x; in [ ([ a ] == [ b ]) ([ b ] == [ c ]) ([ c ] == [ d ]) ([ a ] == [ d ]) ]
+= [ false false false false ]
+> let one = 1; two = three; three = one; four = three; five = six; six = [ ]; in builtins.trace [ one two three four five six ] 1
+= 1
+~ trace: [ 1 «thunk» 1 1 «thunk» [ ] ]
+> let two' = three'; three' = one'; four' = three'; one' = x: x; in [ ([ one' ] == [ two' ]) ([ two' ] == [ three' ]) ([ three' ] == [ four' ]) ([ one' ] == [ four' ]) ([ one' ] == [ three' ]) ]
+= [ false false true false false ]
+> let three' = one'; two' = three'; one' = x: x; in assert [ two' ] == [ three' ]; assert [ one' ] == [ three' ]; 1
+… while evaluating the condition of the assertion '([ (one') ] == [ (three') ])'
+… while comparing list element 0
+! distinct functions and immediate comparisons of identical functions compare as unequal
+> let g = f; f = x: x; in [ (builtins.elem f [ g ]) (builtins.elem g [ f ]) (builtins.elem g [ g ]) ]
+= [ false false true ]
+> let a = (b); b = x: x; in { inherit a; } == { a = b; }
+= false
+> { b = 1; }.b.c
+… from the definition of 'b'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> { a.b = 1; }.a.b.c
+… from the definition of 'a.b'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> (rec { b = 1; }).b.c
+… from the definition of 'b'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> { b.c = 1; }.b.c.d
+… from the definition of 'b.c'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> { a = { }; }.${builtins.trace "x" "a"}.b
+~ trace: x
+~ trace: x
+~ trace: x
+… from the definition of 'a'
+! attribute 'b' missing
+> { a = { }; }.${builtins.trace "x" "a"}.b.${builtins.trace "y" "c"}
+~ trace: x
+~ trace: x
+~ trace: x
+~ trace: y
+… from the definition of 'a'
+! attribute 'b' missing
+> { a.b = 1; }.a.${builtins.trace "x" "b"}.c
+~ trace: x
+~ trace: x
+~ trace: x
+… from the definition of 'a.b'
+… while selecting an attribute
+! expected a set but found an integer: 1
+> { a.b = throw "z"; }.${builtins.trace "x" "a"}.${builtins.trace "y" "b"}
+~ trace: x
+~ trace: y
+~ trace: x
+~ trace: y
+~ trace: x
+~ trace: y
+… from the definition of 'a.b'
+! z
+> let s = { }; t = { }; in s.${t.${builtins.trace "x" "x"}}
+~ trace: x
+~ trace: x
+~ trace: x
+~ trace: x
+! attribute 'x' missing
+> let s = { }; t = { }; in s.${builtins.trace "a" "a"}.${t.${builtins.trace "x" "x"}}
+~ trace: a
+~ trace: a
+~ trace: x
+~ trace: x
+! attribute 'a' missing
+> let s.a.b = 1; in ((s.${"a"}).${"b" + ""}).c or (throw "x")
+! x
+> let s = { a = { }; }; in s.a.b or (throw "z")
+… from the definition of 'a'
+! z
+> assert !(''a'''b'' != 1); 1
+! assertion '(! (("a" + "''" + "b") != 1))' failed
+> let s = { ${"a"} = x: x; }; in builtins.trace s.a 1
+= 1
+~ trace: «lambda a @ «string»:1:140»
+> let k = "a"; s = { ${k} = x: { a, b ? 1 }: x; }; in builtins.trace s.a (builtins.trace (s.a 1) (s.a 1 { }))
+~ trace: «lambda a @ «string»:1:147»
+~ trace: «lambda a @ «string»:1:150»
+! function 'a' called without required argument 'a'
+> let f = k: { ${k} = x: x; }; a = f "a"; b = f "b"; in builtins.seq a (builtins.trace a.a (builtins.trace b.b (builtins.trace a.a 1)))
+= 1
+~ trace: «lambda a @ «string»:1:141»
+~ trace: «lambda b @ «string»:1:141»
+~ trace: «lambda b @ «string»:1:141»
+> let f = a: b: { ${a} = x: y: { b, ... }: x; ${b} = { x }: x; ${a + b} = y: let z = 1; in z: z; }; s = f "a" "b"; in builtins.trace [ s.a s.b s.ab (s.a 1) (s.a 1 2) (s.ab 1) ] (builtins.trace (s.a 1) (builtins.trace (s.a 1 2) (builtins.trace s.ab 1)))
+= 1
+~ trace: [ «thunk» «thunk» «thunk» «thunk» «thunk» «thunk» ]
+~ trace: «lambda a @ «string»:1:147»
+~ trace: «lambda a @ «string»:1:150»
+~ trace: «lambda ab @ «string»:1:193»
+> let f = k: { ${k} = { first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, thirteenth, fourteenth, fifteenth }: [ first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 ]; }; a = f "a"; b = f "b"; in builtins.seq a (builtins.trace a.a (builtins.trace b.b (a.a { })))
+~ trace: «lambda a @ «string»:1:141»
+~ trace: «lambda b @ «string»:1:141»
+! function 'b' called without required argument 'first'
+> let f = k: { ${k} = x: { first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, thirteenth, fourteenth, fifteenth }: [ first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 ]; }; a = f "a"; b = f "b"; in builtins.seq a (builtins.trace (a.a 1) (builtins.seq b (builtins.trace a.a (a.a 1 { }))))
+~ trace: «lambda a @ «string»:1:144»
+~ trace: «lambda b @ «string»:1:141»
+! function 'b' called without required argument 'first'

@@ -195,7 +195,8 @@ impl Vm {
     pub fn cell_eq(&mut self, x: Word, y: Word) -> Result<bool, Failed> {
         let a = self.forced(x)?;
         let b = self.forced(y)?;
-        if x == y { Ok(true) } else { self.value_eq(a, b) }
+        let is_one_cell = x == y || a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y);
+        if is_one_cell { Ok(true) } else { self.value_eq(a, b) }
     }
 
     fn lists_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
@@ -276,7 +277,7 @@ impl Vm {
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
     fn known_eq(&mut self, x: Word, y: Word, levels: u32) -> Option<bool> {
         let (a, b) = (self.heap.done(x)?, self.heap.done(y)?);
-        if x == y {
+        if x == y || a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y) {
             return Some(true);
         }
         if !is_obj(a) && !is_obj(b) {

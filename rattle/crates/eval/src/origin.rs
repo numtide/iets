@@ -18,7 +18,7 @@ pub enum OriginEntry {
     /// `left // right`, with the shape of the right side.
     Pair { left: OriginId, right: OriginId, right_shape: ShapeId },
     /// One dynamic name of a literal.
-    Dynamic(Pos),
+    Dynamic { at: Pos, may_be_function: bool },
     /// `listToAttrs` of elements with one origin: the `value` of an element.
     Value(OriginId),
     /// `listToAttrs` of a list with different origins.
@@ -70,8 +70,13 @@ impl Origins {
     }
 
     /// Call it one time for each dynamic name in the source.
-    pub fn dynamic(&mut self, at: Pos) -> OriginId {
-        self.push(OriginEntry::Dynamic(at))
+    pub fn dynamic(&mut self, at: Pos, may_be_function: bool) -> OriginId {
+        self.push(OriginEntry::Dynamic { at, may_be_function })
+    }
+
+    /// Whether the value of this dynamic name may be a function.
+    pub(crate) fn may_be_function(&self, dynamic: OriginId) -> bool {
+        matches!(self.entries[dynamic as usize], OriginEntry::Dynamic { may_be_function: true, .. })
     }
 
     /// At least one side is not 0.
@@ -101,7 +106,7 @@ impl Vm {
         match self.written(origin, name)? {
             (OriginEntry::Lit(literal), name) => self.literal_pos(literal, name),
             (OriginEntry::Formals(body), name) => self.formal_pos(body, name),
-            (OriginEntry::Dynamic(pos), _) => Some(pos),
+            (OriginEntry::Dynamic { at, .. }, _) => Some(at),
             _ => None,
         }
     }
@@ -113,7 +118,7 @@ impl Vm {
             (OriginEntry::Formals(body), _) => {
                 self.code.units[self.code.unit_of(self.code.body(body).pc)? as usize].file
             }
-            (OriginEntry::Dynamic(pos), _) => pos.file,
+            (OriginEntry::Dynamic { at, .. }, _) => at.file,
             _ => return None,
         };
         Some(file).filter(|&file| self.is_in_file(file))
@@ -132,7 +137,7 @@ impl Vm {
                     let form = &self.code.forms[self.code.body(body).form as usize];
                     return form.names.binary_search(&name).ok().map(|_| (entry, name));
                 }
-                OriginEntry::Dynamic(_) => return Some((entry, name)),
+                OriginEntry::Dynamic { .. } => return Some((entry, name)),
                 OriginEntry::Pair { left, right, right_shape } => {
                     origin = if self.shapes.find(right_shape, name).is_some() { right } else { left };
                 }

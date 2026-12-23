@@ -51,6 +51,11 @@ pub struct Files {
 }
 
 impl Files {
+    /// Nix has no line for a definition in `derivation-internal.nix`.
+    pub(crate) fn is_derivation_file(&self, f: FileId) -> bool {
+        self.file(f).shown == internal::find(internal::DERIVATION).expect("a file").shown
+    }
+
     pub fn new() -> IoResult<Files> {
         Ok(Files {
             texts: Texts::new()?,

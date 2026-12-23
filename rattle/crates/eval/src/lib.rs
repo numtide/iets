@@ -3,6 +3,7 @@
 //! `INTERFACES.md` in this folder tells which module does what.
 
 pub mod added;
+mod alias;
 mod assert;
 pub mod builtins;
 pub mod check;
@@ -11,6 +12,7 @@ pub mod ctx;
 pub mod daemon;
 mod details;
 mod disasm;
+mod dynamic_function;
 pub mod drv;
 pub mod error;
 pub mod exact;

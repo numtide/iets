@@ -1,4 +1,5 @@
 """Shared by the tools for random programs: how to run a program, to compare it with Nix, and to make it small."""
+
 import collections
 import concurrent.futures
 import os
@@ -27,8 +28,15 @@ def environment(folder):
     """No setting of the user, and a cache that is empty."""
     names = {name: os.environ[name] for name in ("PATH", "TMPDIR", "NIXEVAL_SOURCES") if name in os.environ}
     return names | {
-        "HOME": "/fake-home", "NIX_REMOTE": "dummy://", "NIX_STATE_DIR": "/var/empty", "NIX_CONF_DIR": "/var/empty",
-        "NIX_USER_CONF_FILES": "/dev/null", "NIX_PATH": "", "NO_COLOR": "1", "LC_ALL": "C", "XDG_CACHE_HOME": f"{folder}/cache",
+        "HOME": "/fake-home",
+        "NIX_REMOTE": "dummy://",
+        "NIX_STATE_DIR": "/var/empty",
+        "NIX_CONF_DIR": "/var/empty",
+        "NIX_USER_CONF_FILES": "/dev/null",
+        "NIX_PATH": "",
+        "NO_COLOR": "1",
+        "LC_ALL": "C",
+        "XDG_CACHE_HOME": f"{folder}/cache",
     }
 
 
@@ -38,7 +46,8 @@ def run(command, folder, variables=None, text=None):
     env = environment(folder) | {"NIXEVAL_COUNTS": counts_file} | (variables or {})
     try:
         process = subprocess.run(
-            ["timeout", "-s", "KILL", str(LIMIT), *command], input=text, env=env, cwd=folder, capture_output=True, check=False)
+            ["timeout", "-s", "KILL", str(LIMIT), *command], input=text, env=env, cwd=folder, capture_output=True, check=False
+        )
     finally:
         counts = read_counts(counts_file)
     code = process.returncode if process.returncode >= 0 else 128 - process.returncode
@@ -120,7 +129,7 @@ def first_difference(one, other):
     for line, partner in zip(*texts):
         if line != partner:
             at = next((i for i, (a, b) in enumerate(zip(line, partner)) if a != b), 0)
-            return line[max(0, at - 80):]
+            return line[max(0, at - 80) :]
     return "(the end)"
 
 
@@ -146,7 +155,11 @@ class Report:
         tool finds these differences from Nix also without a setting."""
         print(f"{what}. " + ", ".join(f"{name}: {number}" for name, number in sorted(self.states.items())))
         tool = os.path.basename(sys.argv[0]).removesuffix(".py")
-        known = {f"{WITHOUT_SETTINGS.get(tool, 'plain')} {line.split()[0]}" for line in open(f"{TESTS}/known") if line.split()[1:] == [f"random/{tool}"]}
+        known = {
+            f"{WITHOUT_SETTINGS.get(tool, 'plain')} {line.split()[0]}"
+            for line in open(f"{TESTS}/known")
+            if line.split()[1:] == [f"random/{tool}"]
+        }
         bad = [name for name in self.states if name.split()[-1] in WRONG + ("place", "order", "again")]
         status = int(any(name not in known for name in bad))
         for way in used:
@@ -193,7 +206,7 @@ def without_lines(text, is_bad):
     while size >= 1:
         at = 0
         while at < len(lines):
-            candidate = lines[:at] + lines[at + size:]
+            candidate = lines[:at] + lines[at + size :]
             if is_bad(strip("\n".join(candidate))):
                 lines = candidate
             else:
@@ -211,7 +224,7 @@ def reduce(text, simple, is_bad, steps=400):
         done = True
         for start, end, number in spans(text):
             type_, texts = simple(number)
-            inner = [text[start + a:start + b] for a, b, other in spans(text[start:end])[1:] if simple(other)[0] == type_]
+            inner = [text[start + a : start + b] for a, b, other in spans(text[start:end])[1:] if simple(other)[0] == type_]
             for other in [*texts, *inner[:4]]:
                 if len(strip(other)) >= len(strip(text[start:end])):
                     continue

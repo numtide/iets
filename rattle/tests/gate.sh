@@ -41,7 +41,13 @@ part_build() {
   (cd "$root" && tools/build.sh o3 nixeval_cli && nix develop "$root/.." -c cargo build --release -j "$THREADS") || return 1
   echo "rattle: $(stat -c %s "$rattle_bin") bytes, rustc: $(stat -c %s "$rustc_bin") bytes"
 }
-part_units() { [ -z "${BIN:-}" ] || not_run "BIN is given"; PARTS="rust rattle" QUICK=$GATE/units "$tests/quick.sh" | tee "$GATE/units.parts"; local code=${PIPESTATUS[0]}; grep -E '^(rust|rattle) ' "$GATE/units.parts" | sed 's/  */ /g' | paste -sd,; return "$code"; }
+part_units() {
+  [ -z "${BIN:-}" ] || not_run "BIN is given"
+  local code
+  PARTS="rust rattle" QUICK=$GATE/units "$tests/quick.sh" | tee "$GATE/units.lines"; code=${PIPESTATUS[0]}
+  sed -nE 's/^(rust|rattle) +(good|BAD) +/\1: /p' "$GATE/units.lines" | paste -sd'; '
+  return "$code"
+}
 part_quick() { quick quick "$rattle_bin"; }
 part_quick-rustc() { [ -z "${BIN:-}" ] || not_run "BIN is given"; quick quick-rustc "$rustc_bin"; }
 part_order() { OPTIONS="--check all" quick order "$rattle_bin"; }

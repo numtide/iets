@@ -5,6 +5,7 @@ packages.py SEED COUNT        prints the expressions
 An error in the middle of a package has a long trace, and the functions of nixpkgs are in it. Threads and a collector have to
 show the same trace. The names come from the results of ../nixpkgs.sh.
 """
+
 import os
 import random
 import sys
@@ -19,12 +20,21 @@ FORMS = [
     ("fails", "(builtins.tryEval {0}.drvPath).success"),
     ("fails", "[ {1}.drvPath (builtins.tryEval {0}.drvPath).success {2}.outPath {0}.name ]"),
     ("good", "builtins.seq {0}.drvPath ({0}.passthru.nothing + 1)"),
-    ("good", '({0}.overrideAttrs (o: {{ buildInputs = o.buildInputs or [ ] ++ [ (throw "deep") ]; name = "x${{toString {{ }}}}"; }})).drvPath'),
+    (
+        "good",
+        '({0}.overrideAttrs (o: {{ buildInputs = o.buildInputs or [ ] ++ [ (throw "deep") ]; name = "x${{toString {{ }}}}"; }})).drvPath',
+    ),
     ("good", '({0}.overrideAttrs (o: {{ nativeBuildInputs = [ (throw "deep") ] ++ o.nativeBuildInputs or [ ]; }})).outPath'),
-    ("good", '({0}.overrideAttrs (o: {{ a = builtins.trace "a" 1; b = builtins.warn "b" 2; c = builtins.trace "c" (throw "c"); }})).drvPath'),
+    (
+        "good",
+        '({0}.overrideAttrs (o: {{ a = builtins.trace "a" 1; b = builtins.warn "b" 2; c = builtins.trace "c" (throw "c"); }})).drvPath',
+    ),
     ("good", '({0}.overrideAttrs (o: {{ a = builtins.trace "a" {1}; b = builtins.warn "b" {2}; }})).drvPath'),
     ("good", '[ {0}.drvPath (builtins.trace "two" {1}).drvPath (assert {2}.drvPath == ""; 1) {0}.outPath ]'),
-    ("good", "{{ a = {0}.drvPath; b = {1}.drvPath; c = {2}.drvPath; d = (import <nixpkgs> {{ overlays = [ (f: p: {{ x = f.y; y = f.x; }}) ]; }}).x; }}"),
+    (
+        "good",
+        "{{ a = {0}.drvPath; b = {1}.drvPath; c = {2}.drvPath; d = (import <nixpkgs> {{ overlays = [ (f: p: {{ x = f.y; y = f.x; }}) ]; }}).x; }}",
+    ),
     ("good", "map (p: p.drvPath) [ {0} {1} {2} ({0} // {{ drvPath = {1}.nothing; }}) ]"),
     ("good", "builtins.attrNames {0}.meta ++ [ ({1}.override {{ nothing = 1; }}).drvPath ]"),
 ]

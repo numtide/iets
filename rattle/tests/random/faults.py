@@ -8,6 +8,7 @@ source files, SOURCE=FOLDER another rattle folder, TIME=180 is the limit of a te
 `missed` faults are the result: read each one. Some of them change only the speed or the memory, and the others are holes in
 the tests.
 """
+
 import collections
 import concurrent.futures
 import glob
@@ -30,9 +31,24 @@ NOT_THE_PROGRAM = ("testing.rs", "fronttest.rs", "verify.rs")
 OTHER_PARTS = "semantics lang-nix lang-iets cli builtins ways edits nixpkgs"
 
 SWAPS = [
-    (" < ", " <= "), (" <= ", " < "), (" > ", " >= "), (" >= ", " > "), (" == ", " != "), (" != ", " == "), (" && ", " || "),
-    (" || ", " && "), (" + ", " - "), (" - ", " + "), ("true", "false"), ("false", "true"), (".min(", ".max("), (".max(", ".min("),
-    ("if !", "if "), (" += ", " -= "), (" | ", " & "), (" & ", " | "),
+    (" < ", " <= "),
+    (" <= ", " < "),
+    (" > ", " >= "),
+    (" >= ", " > "),
+    (" == ", " != "),
+    (" != ", " == "),
+    (" && ", " || "),
+    (" || ", " && "),
+    (" + ", " - "),
+    (" - ", " + "),
+    ("true", "false"),
+    ("false", "true"),
+    (".min(", ".max("),
+    (".max(", ".min("),
+    ("if !", "if "),
+    (" += ", " -= "),
+    (" | ", " & "),
+    (" & ", " | "),
 ]
 NUMBER = re.compile(r"(?<![\w.\"'#])\d+(?![\w.\"'x])")
 CALL = re.compile(r"^\s+[\w.:]+\([^{}]*\)\??;$")
@@ -54,9 +70,9 @@ def faults_of(line):
     code = line.split(" // ")[0]
     for old, new in SWAPS:
         for match in re.finditer(re.escape(old), code):
-            yield line[:match.start()] + new + line[match.end():]
+            yield line[: match.start()] + new + line[match.end() :]
     for match in NUMBER.finditer(code):
-        yield line[:match.start()] + str(int(match[0]) + 1) + line[match.end():]
+        yield line[: match.start()] + str(int(match[0]) + 1) + line[match.end() :]
     if CALL.match(code):
         yield ""
 
@@ -77,7 +93,9 @@ def fault(seed):
 def run(command, folder, seconds, **variables):
     """(exit status, output). A test that starts programs ends with all of them."""
     with tempfile.TemporaryFile() as output:
-        process = subprocess.Popen(command, cwd=folder, env=os.environ | variables, stdout=output, stderr=output, start_new_session=True)
+        process = subprocess.Popen(
+            command, cwd=folder, env=os.environ | variables, stdout=output, stderr=output, start_new_session=True
+        )
         try:
             code = process.wait(seconds)
         except subprocess.TimeoutExpired:
@@ -156,7 +174,13 @@ def main(arguments):
             folders.put(f"{root}/{i}")
         # Without a fault the test has to be good, or it finds everything.
         for words, variables in tests:
-            code, output = run([word.replace("BIN", f"{root}/0.out/nixeval_cli.o3") for word in words], TESTS, 600, OUT=f"{root}/0.out", **variables)
+            code, output = run(
+                [word.replace("BIN", f"{root}/0.out/nixeval_cli.o3") for word in words],
+                TESTS,
+                600,
+                OUT=f"{root}/0.out",
+                **variables,
+            )
             if code != 0:
                 print(f"the test is bad without a fault\n{output[-2000:]}")
                 return 2
@@ -171,7 +195,10 @@ def main(arguments):
         with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
             for seed, state, where, by in pool.map(one, seeds):
                 states[state] += 1
-                print(f"{state} {seed} {where}" if state == "missed" else f"{state} {seed} {where.splitlines()[0]} {by}", flush=True)
+                print(
+                    f"{state} {seed} {where}" if state == "missed" else f"{state} {seed} {where.splitlines()[0]} {by}",
+                    flush=True,
+                )
     print(f"{len(seeds)} faults. " + ", ".join(f"{state}: {number}" for state, number in sorted(states.items())))
     return int(states["missed"] > 0)
 

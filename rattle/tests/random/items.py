@@ -11,6 +11,7 @@ numbers: a collector with a limit in bytes needs large ones.
 
 A difference that BIN also has in the way `plain` is no fault of the settings. The report has it only there.
 """
+
 import os
 import sys
 
@@ -58,7 +59,14 @@ class Items(programs.Program):
 
     def forms(self):
         return super().forms() | {
-            self.effect: 14, self.many: 8, self.pair: 5, self.walk: 5, self.caught_walk: 4, self.needless: 2, self.chain: 1, self.builtin: 8,
+            self.effect: 14,
+            self.many: 8,
+            self.pair: 5,
+            self.walk: 5,
+            self.caught_walk: 4,
+            self.needless: 2,
+            self.chain: 1,
+            self.builtin: 8,
         }
 
     # The program: shared values, and then items that use them.
@@ -66,7 +74,12 @@ class Items(programs.Program):
     def text(self):
         count = self.random.randint(2, 9)
         shared = {f"s{i}": self.type(2) for i in range(count)}
-        parts = [WORK % int(os.environ.get("WORK") or self.pick([1, 30, 300, 3000])), *self.pairs(), *([KEPT] if self.has_kept else []), *(f"o{i} = {body};" for i, body in enumerate(self.ring()))]
+        parts = [
+            WORK % int(os.environ.get("WORK") or self.pick([1, 30, 300, 3000])),
+            *self.pairs(),
+            *([KEPT] if self.has_kept else []),
+            *(f"o{i} = {body};" for i, body in enumerate(self.ring())),
+        ]
         for i, (name, type) in enumerate(shared.items()):
             known = shared if self.chance(0.04) else dict(list(shared.items())[:i])
             parts.append(f"{name} = {self.with_effect(type, known, self.random.randint(1, 4))};")
@@ -95,7 +108,9 @@ class Items(programs.Program):
         if kind < 0.7:
             return f"let all = {text}; in builtins.deepSeq all [ (builtins.length all) all ]"
         if kind < 0.8:
-            return f"let all = {text}; in [ (builtins.tryEval (builtins.deepSeq all 1)) (work 5) (builtins.tryEval (all == all)) ]"
+            return (
+                f"let all = {text}; in [ (builtins.tryEval (builtins.deepSeq all 1)) (work 5) (builtins.tryEval (all == all)) ]"
+            )
         if kind < 0.9:
             return f"let all = x: {text}; in [ (all 1 == all 1) (all 2) ]"
         return f"builtins.seq (builtins.deepSeq (builtins.genList work 60) 1) {text}"
@@ -149,13 +164,21 @@ class Items(programs.Program):
             yield from [f"p{i} = let {value} {{ a = [ f ]; b = [ f ]; }};", f"left{i} = p{i}.a;", f"right{i} = p{i}.b;"]
 
     def halves(self):
-        return "[ %s ]" % " ".join(f"{self.pick(['(builtins.length left%d)', '(left%d == right%d)'])}".replace("%d", str(i)) for i in range(len(PAIRS)))
+        return "[ %s ]" % " ".join(
+            f"{self.pick(['(builtins.length left%d)', '(left%d == right%d)'])}".replace("%d", str(i)) for i in range(len(PAIRS))
+        )
 
     def pair(self, type, scope, depth):
         """The use of one half of a pair, or the question if both halves are still equal. One half is in use more often."""
         i = self.random.randrange(len(PAIRS))
-        use = self.pick([*[f"builtins.length left{i} == 1"] * 3, f"builtins.length right{i} == 1", *[f"left{i} == right{i}"] * 2])
-        return f"({use})" if type == "bool" else f"(if {use} then {self.expr(type, scope, depth)} else {self.smallest(type, scope)})"
+        use = self.pick(
+            [*[f"builtins.length left{i} == 1"] * 3, f"builtins.length right{i} == 1", *[f"left{i} == right{i}"] * 2]
+        )
+        return (
+            f"({use})"
+            if type == "bool"
+            else f"(if {use} then {self.expr(type, scope, depth)} else {self.smallest(type, scope)})"
+        )
 
     def walk(self, type, scope, depth):
         items = " ".join(self.with_effect(self.type(1), scope, min(depth, 2)) for _ in range(self.random.randint(2, 6)))
@@ -174,12 +197,14 @@ class Items(programs.Program):
     def needless(self, type, scope, depth):
         """An operand that Nix never looks at."""
         never = self.pick([ENDLESS, TOO_BIG, f'(builtins.seq {self.busy()} (throw "never"))'])
-        condition = self.pick([
-            f"([ {self.busy()} 1 {never} ] == [ {self.busy()} 2 {never} ])",
-            f"(builtins.all (x: x < 1) [ 0 {self.busy()} 5 {never} ])",
-            f"(builtins.any (x: x > 1) [ 0 5 {never} ])",
-            f"(false && {never} == 1)",
-        ])
+        condition = self.pick(
+            [
+                f"([ {self.busy()} 1 {never} ] == [ {self.busy()} 2 {never} ])",
+                f"(builtins.all (x: x < 1) [ 0 {self.busy()} 5 {never} ])",
+                f"(builtins.any (x: x > 1) [ 0 5 {never} ])",
+                f"(false && {never} == 1)",
+            ]
+        )
         return f"(if {condition} then {self.expr(type, scope, depth)} else {self.expr(type, scope, depth)})"
 
     def chain(self, type, scope, depth):
@@ -197,37 +222,45 @@ class Items(programs.Program):
         of_two = scope | {"i": "int", "k": "int"}
         names = '"n${toString (i - i / 5 * 5)}"'
         if type == "int":
-            return self.pick([
-                f"(builtins.length (builtins.sort (i: k: {self.expr('bool', of_two, depth)}) {numbers}))",
-                f"(builtins.length (builtins.attrNames (builtins.groupBy (i: {names}) (builtins.genList work 20))))",
-                f"(builtins.length (builtins.genericClosure {{ startSet = [ {{ key = 0; }} ]; operator = e: "
-                f"if e.key < 30 then [ {{ key = e.key + 1; v = {self.expr('int', scope, depth)}; }} ] else [ ]; }}))",
-                f"(builtins.length (builtins.partition (i: {self.expr('bool', scope | {'i': 'int'}, depth)}) {numbers}).right)",
-            ])
+            return self.pick(
+                [
+                    f"(builtins.length (builtins.sort (i: k: {self.expr('bool', of_two, depth)}) {numbers}))",
+                    f"(builtins.length (builtins.attrNames (builtins.groupBy (i: {names}) (builtins.genList work 20))))",
+                    f"(builtins.length (builtins.genericClosure {{ startSet = [ {{ key = 0; }} ]; operator = e: "
+                    f"if e.key < 30 then [ {{ key = e.key + 1; v = {self.expr('int', scope, depth)}; }} ] else [ ]; }}))",
+                    f"(builtins.length (builtins.partition (i: {self.expr('bool', scope | {'i': 'int'}, depth)}) {numbers}).right)",
+                ]
+            )
         if type == "bool":
             other = self.type(2)
-            return self.pick([
-                f"([ {self.expr(other, scope, depth)} ] == [ {self.expr(other, scope, depth)} ])",
-                f"(builtins.all (i: {self.expr('bool', scope | {'i': 'int'}, depth)}) {numbers})",
-                f"(let f_ = x: {self.expr('int', scope, 1)}; g_ = {{ a = [ f_ ]; b = [ f_ ]; }}; in g_.a == g_.b)",
-            ])
+            return self.pick(
+                [
+                    f"([ {self.expr(other, scope, depth)} ] == [ {self.expr(other, scope, depth)} ])",
+                    f"(builtins.all (i: {self.expr('bool', scope | {'i': 'int'}, depth)}) {numbers})",
+                    f"(let f_ = x: {self.expr('int', scope, 1)}; g_ = {{ a = [ f_ ]; b = [ f_ ]; }}; in g_.a == g_.b)",
+                ]
+            )
         if type == "str":
-            derivation = f"derivation {{ name = \"d\"; system = \"s\"; builder = \"/b\"; a = {self.expr('str', scope, depth)}; b = {numbers}; }}"
-            return self.pick([
-                f"(builtins.toJSON {self.expr(self.data(2), scope, depth)})",
-                f"(builtins.concatStringsSep \",\" (map toString {numbers}))",
-                f'"${{{derivation}}}"',
-                f"({derivation}).drvPath",
-                f"(builtins.toJSON (builtins.getContext {self.expr('str', scope, depth)}))",
-                f"(builtins.hashString \"sha256\" (builtins.unsafeDiscardStringContext {self.expr('str', scope, depth)}))",
-            ])
+            derivation = f'derivation {{ name = "d"; system = "s"; builder = "/b"; a = {self.expr("str", scope, depth)}; b = {numbers}; }}'
+            return self.pick(
+                [
+                    f"(builtins.toJSON {self.expr(self.data(2), scope, depth)})",
+                    f'(builtins.concatStringsSep "," (map toString {numbers}))',
+                    f'"${{{derivation}}}"',
+                    f"({derivation}).drvPath",
+                    f"(builtins.toJSON (builtins.getContext {self.expr('str', scope, depth)}))",
+                    f'(builtins.hashString "sha256" (builtins.unsafeDiscardStringContext {self.expr("str", scope, depth)}))',
+                ]
+            )
         if type[0] == "list":
             item = self.expr(type[1], scope | {"i": "int"}, depth)
-            return self.pick([
-                f"(builtins.concatMap (i: [ {item} ]) {numbers})",
-                f"(builtins.attrValues (builtins.listToAttrs (map (i: {{ name = {names}; value = {item}; }}) (builtins.genList (i: i) 12))))",
-                f"(builtins.sort (i: k: false) {self.expr(type, scope, depth)})",
-            ])
+            return self.pick(
+                [
+                    f"(builtins.concatMap (i: [ {item} ]) {numbers})",
+                    f"(builtins.attrValues (builtins.listToAttrs (map (i: {{ name = {names}; value = {item}; }}) (builtins.genList (i: i) 12))))",
+                    f"(builtins.sort (i: k: false) {self.expr(type, scope, depth)})",
+                ]
+            )
         return self.effect(type, scope, depth)
 
     def data(self, depth):
@@ -238,9 +271,11 @@ class Items(programs.Program):
 
 def simple(seed, types):
     """For common.reduce: the type of an expression, and texts that can stand for it."""
+
     def texts(number):
         type = types[number]
         return type, [common.strip(programs.Program(seed).smallest(type, {}))]
+
     return texts
 
 
@@ -299,7 +334,10 @@ def main(arguments):
         return 0
     used = common.ways()
     report, values, unknown = common.Report(), 0, 0
-    one = lambda seed: (seed, *evaluate(seed, common.strip(Items(seed).text()), arguments[2], used, int(os.environ.get("REPEAT", "1"))))
+    one = lambda seed: (
+        seed,
+        *evaluate(seed, common.strip(Items(seed).text()), arguments[2], used, int(os.environ.get("REPEAT", "1"))),
+    )
     for seed, expected, found in common.in_parallel(one, seeds):
         values += expected.code == 0
         unknown += expected.code >= 124

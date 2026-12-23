@@ -10,6 +10,7 @@ has EDITS=8 of them, one after the other.
 FIRST, NEXT and NEED are those of ../edits/run.sh: options for the first run and for the others, with @ for the folder of the cache,
 and what NIXEVAL_COUNTS has to show.
 """
+
 import os
 import sys
 import re
@@ -46,22 +47,42 @@ class Text(programs.Program):
             return self.pick(files)
         number = self.random.randrange(3)
         if type == "str":
-            return self.pick([
-                f"(builtins.readFile ./t{number})", f'(builtins.getEnv "V{number}")', f'"${{./d{number}}}"', f'"${{./t{number}}}"',
-                f'(builtins.hashFile "sha256" ./t{number})', f"(builtins.toJSON (builtins.readDir ./d{number}))",
-                f'(toString (builtins.unsafeGetAttrPos "a" {{ a = {self.expr("int", scope, 1)}; }}).column)',
-                f"(builtins.readFileType ./d{number}/a)", f"(builtins.readFile ./l/a)",
-                f'"${{builtins.path {{ path = ./d{number}; name = "n"; filter = p: t: baseNameOf p != (import ./name.nix); }}}}"',
-                f'(import ./name.nix)', "(builtins.substring 11 40 (toString ./t0))",
-            ])
+            return self.pick(
+                [
+                    f"(builtins.readFile ./t{number})",
+                    f'(builtins.getEnv "V{number}")',
+                    f'"${{./d{number}}}"',
+                    f'"${{./t{number}}}"',
+                    f'(builtins.hashFile "sha256" ./t{number})',
+                    f"(builtins.toJSON (builtins.readDir ./d{number}))",
+                    f'(toString (builtins.unsafeGetAttrPos "a" {{ a = {self.expr("int", scope, 1)}; }}).column)',
+                    f"(builtins.readFileType ./d{number}/a)",
+                    "(builtins.readFile ./l/a)",
+                    f'"${{builtins.path {{ path = ./d{number}; name = "n"; filter = p: t: baseNameOf p != (import ./name.nix); }}}}"',
+                    "(import ./name.nix)",
+                    "(builtins.substring 11 40 (toString ./t0))",
+                ]
+            )
         if type == "int":
-            return self.pick([
-                f"(builtins.fromJSON (builtins.readFile ./j{number}.json)).n", f"(builtins.stringLength (builtins.readFile ./t{number}))",
-                f"(scopedImport {{ k = {self.expr('int', scope, 1)}; }} ./scoped.nix)", "__curPos.line", "(import <q>)",
-                f'(builtins.fromTOML (builtins.readFile ./c.toml)).n', "(import ./l)",
-            ])
+            return self.pick(
+                [
+                    f"(builtins.fromJSON (builtins.readFile ./j{number}.json)).n",
+                    f"(builtins.stringLength (builtins.readFile ./t{number}))",
+                    f"(scopedImport {{ k = {self.expr('int', scope, 1)}; }} ./scoped.nix)",
+                    "__curPos.line",
+                    "(import <q>)",
+                    "(builtins.fromTOML (builtins.readFile ./c.toml)).n",
+                    "(import ./l)",
+                ]
+            )
         if type == "bool":
-            return self.pick([f"(builtins.pathExists ./d{number}/b)", "(builtins.pathExists ./no/such)", f"(builtins.pathExists ./m{number}.nix)"])
+            return self.pick(
+                [
+                    f"(builtins.pathExists ./d{number}/b)",
+                    "(builtins.pathExists ./no/such)",
+                    f"(builtins.pathExists ./m{number}.nix)",
+                ]
+            )
         return self.expr(type, scope, depth)
 
 
@@ -111,7 +132,10 @@ class Project:
         for i in range(len(self.types)):
             self.new_module(i)
         if self.is_flake:
-            self.write("flake.nix", '{ outputs = { self }: { v = import ./m0.nix; s = "${self}"; less = "${self}" < "/nix/store/h"; }; }')
+            self.write(
+                "flake.nix",
+                '{ outputs = { self }: { v = import ./m0.nix; s = "${self}"; less = "${self}" < "/nix/store/h"; }; }',
+            )
 
     def new_module(self, i):
         self.seed += 1
@@ -141,7 +165,7 @@ class Project:
         if not numbers:
             return None
         match = self.random.choice(numbers)
-        self.write(name, text[:match.start()] + str(self.random.randint(0, 9)) + text[match.end():])
+        self.write(name, text[: match.start()] + str(self.random.randint(0, 9)) + text[match.end() :])
         return f"a number in {name}"
 
     def another_place(self):
@@ -153,8 +177,15 @@ class Project:
         return f"all of {name} moves"
 
     def text_file(self):
-        name, text = self.random.choice([(f"t{self.random.randrange(3)}", "new"), ("c.toml", "n = %d"), ("name.nix", '"a"'),
-                                         (f"j{self.random.randrange(3)}.json", '{ "n": %d }'), ("scoped.nix", "k * %d")])
+        name, text = self.random.choice(
+            [
+                (f"t{self.random.randrange(3)}", "new"),
+                ("c.toml", "n = %d"),
+                ("name.nix", '"a"'),
+                (f"j{self.random.randrange(3)}.json", '{ "n": %d }'),
+                ("scoped.nix", "k * %d"),
+            ]
+        )
         self.write(name, text.replace("%d", str(self.random.randint(0, 99))))
         return f"the text of {name}"
 
@@ -246,12 +277,26 @@ class Project:
         shutil.copytree(self.folder, keep, symlinks=True)
         before = (keep, dict(self.variables))
         kinds = {
-            self.another_module: 5, self.another_number: 6, self.another_place: 3, self.text_file: 5, self.same_size_and_time: 2,
-            self.folder_entry: 5, self.link: 2, self.variable: 3, self.search_path: 1, self.broken: 1, self.swapped: 1,
-            self.touched: 1, self.undone: 3,
+            self.another_module: 5,
+            self.another_number: 6,
+            self.another_place: 3,
+            self.text_file: 5,
+            self.same_size_and_time: 2,
+            self.folder_entry: 5,
+            self.link: 2,
+            self.variable: 3,
+            self.search_path: 1,
+            self.broken: 1,
+            self.swapped: 1,
+            self.touched: 1,
+            self.undone: 3,
         }
         # A broken file stays broken until another edit, and then most results are errors.
-        missing = [i for i in range(len(self.types)) if not os.path.exists(self.path(f"m{i}.nix")) or self.read(f"m{i}.nix") == "{ a = ; }"]
+        missing = [
+            i
+            for i in range(len(self.types))
+            if not os.path.exists(self.path(f"m{i}.nix")) or self.read(f"m{i}.nix") == "{ a = ; }"
+        ]
         done = []
         if missing:
             self.new_module(missing[0])
@@ -290,22 +335,47 @@ def test_project(seed, binary):
             for turn in range(2):
                 options = flags(FIRST if (step, turn) == (0, 0) else NEXT, cache)
                 found = evaluate(binary, options, project, {"XDG_CACHE_HOME": cache, "NIX_REMOTE": store})
-                results.append((f"{seed}, edit {step}{', again' if turn else ''}: {project.log[-1] if step else 'the first state'}", wanted, found))
+                results.append(
+                    (
+                        f"{seed}, edit {step}{', again' if turn else ''}: {project.log[-1] if step else 'the first state'}",
+                        wanted,
+                        found,
+                    )
+                )
     return results
 
 
 # A system. Each line of the configuration sets its own option.
 LINES = [
-    'networking.hostName = "h%d";', "services.openssh.enable = true;", "services.nginx.enable = true;", "services.fail2ban.enable = true;",
-    'environment.etc."e1".text = "t%d";', "networking.firewall.allowedTCPPorts = [ %d ];", 'boot.kernelParams = [ "x=%d" ];',
-    "users.users.u1 = { isNormalUser = true; uid = 10%d; };", 'users.groups.g%d = { };', "security.sudo.enable = false;",
-    'systemd.services.s1 = { wantedBy = [ "multi-user.target" ]; script = "echo %d"; };', 'time.timeZone = "Europe/Zurich";',
-    "programs.zsh.enable = true;", "networking.useDHCP = false;", "nix.settings.max-jobs = %d;", 'warnings = [ "number %d" ];',
-    "assertions = [ { assertion = %d < 80; message = \"too large\"; } ];", "environment.systemPackages = with pkgs; [ hello jq tmux ];",
-    "environment.variables.N = lib.mkForce \"%d\";", "services.postgresql.enable = true;", 'networking.hosts."10.0.0.%d" = [ "a" ];',
-    "imports = [ ./extra.nix ];", "boot.loader.timeout = %d;", 'nixpkgs.config.allowUnfree = true;', "documentation.nixos.enable = false;",
-    "nixpkgs.overlays = [ (final: prev: { hello = prev.hello.overrideAttrs (old: { pname = \"hello%d\"; }); }) ];",
-    'security.acme = { acceptTerms = true; defaults.email = "a%d@example.org"; };', "zramSwap.enable = true;", "swapDevices = [ { device = \"/s%d\"; } ];",
+    'networking.hostName = "h%d";',
+    "services.openssh.enable = true;",
+    "services.nginx.enable = true;",
+    "services.fail2ban.enable = true;",
+    'environment.etc."e1".text = "t%d";',
+    "networking.firewall.allowedTCPPorts = [ %d ];",
+    'boot.kernelParams = [ "x=%d" ];',
+    "users.users.u1 = { isNormalUser = true; uid = 10%d; };",
+    "users.groups.g%d = { };",
+    "security.sudo.enable = false;",
+    'systemd.services.s1 = { wantedBy = [ "multi-user.target" ]; script = "echo %d"; };',
+    'time.timeZone = "Europe/Zurich";',
+    "programs.zsh.enable = true;",
+    "networking.useDHCP = false;",
+    "nix.settings.max-jobs = %d;",
+    'warnings = [ "number %d" ];',
+    'assertions = [ { assertion = %d < 80; message = "too large"; } ];',
+    "environment.systemPackages = with pkgs; [ hello jq tmux ];",
+    'environment.variables.N = lib.mkForce "%d";',
+    "services.postgresql.enable = true;",
+    'networking.hosts."10.0.0.%d" = [ "a" ];',
+    "imports = [ ./extra.nix ];",
+    "boot.loader.timeout = %d;",
+    "nixpkgs.config.allowUnfree = true;",
+    "documentation.nixos.enable = false;",
+    'nixpkgs.overlays = [ (final: prev: { hello = prev.hello.overrideAttrs (old: { pname = "hello%d"; }); }) ];',
+    'security.acme = { acceptTerms = true; defaults.email = "a%d@example.org"; };',
+    "zramSwap.enable = true;",
+    'swapDevices = [ { device = "/s%d"; } ];',
 ]
 SYSTEM = """{ lib, pkgs, ... }: {
   boot.loader.grub.enable = false;
@@ -332,11 +402,16 @@ class System:
 
     def write(self):
         lines = [LINES[i].replace("%d", str(self.lines[i])) for i in self.order]
-        for name, text in ("configuration.nix", SYSTEM % "\n".join(f"  {line}" for line in lines)), ("extra.nix", EXTRA % self.extra):
+        for name, text in (
+            ("configuration.nix", SYSTEM % "\n".join(f"  {line}" for line in lines)),
+            ("extra.nix", EXTRA % self.extra),
+        ):
             with open(f"{self.folder}/{name}", "w") as file:
                 file.write(text)
         with open(f"{self.folder}/system.nix", "w") as file:
-            file.write('(import <nixpkgs/nixos> { system = "x86_64-linux"; configuration = ./configuration.nix; }).config.system.build.toplevel.drvPath')
+            file.write(
+                '(import <nixpkgs/nixos> { system = "x86_64-linux"; configuration = ./configuration.nix; }).config.system.build.toplevel.drvPath'
+            )
 
     def arguments(self):
         return ["system.nix"]

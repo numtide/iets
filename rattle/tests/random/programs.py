@@ -7,6 +7,7 @@ closures, and calls with too few or too many arguments. Their types are right, s
 BIN:all runs `--check all`, where the order of names is that of Nix. Only there does a program with two errors have to give
 the same one.
 """
+
 import random
 import sys
 
@@ -83,8 +84,16 @@ class Program:
     def forms(self):
         """How often each form of an expression comes."""
         return {
-            self.let: 13, self.condition: 6, self.call: 14, self.selection: 7, self.scope_of_set: 4, self.strict: 6,
-            self.fold: 2, self.caught: 2, self.item: 4, self.value: 42,
+            self.let: 13,
+            self.condition: 6,
+            self.call: 14,
+            self.selection: 7,
+            self.scope_of_set: 4,
+            self.strict: 6,
+            self.fold: 2,
+            self.caught: 2,
+            self.item: 4,
+            self.value: 42,
         }
 
     def smallest(self, type, scope):
@@ -260,7 +269,11 @@ class Program:
         name = self.pick(ATTRS)
         text = self.expr(self.set_type(1, **{name: type}), scope, depth)
         if self.chance(0.2):
-            return f'({text}.${{"{self.pick(ATTRS)}"}} or {self.smallest(type, scope)})' if type == "int" else f'{text}.${{"{name}"}}'
+            return (
+                f'({text}.${{"{self.pick(ATTRS)}"}} or {self.smallest(type, scope)})'
+                if type == "int"
+                else f'{text}.${{"{name}"}}'
+            )
         return f"{text}.{name}"
 
     def scope_of_set(self, type, scope, depth):
@@ -293,7 +306,11 @@ def compare(seed, binaries):
     with common.Folder() as folder:
         run = lambda *command: common.run([*command, "--eval", "--strict", "-"], folder, text=text)
         expected = run(common.NIX)
-        return seed, expected, [run(path, *(["--check", mode] if mode else [])) for path, _, mode in (b.partition(":") for b in binaries)]
+        return (
+            seed,
+            expected,
+            [run(path, *(["--check", mode] if mode else [])) for path, _, mode in (b.partition(":") for b in binaries)],
+        )
 
 
 def main(arguments):

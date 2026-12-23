@@ -1,6 +1,6 @@
 //! A/B of two iets binaries over the work CI gives iets.
 //!
-//! `cargo run --release --example ab -- BEFORE AFTER [--full] [--only SUBSTR] [--skip SUBSTR]
+//! `cargo run --release --manifest-path bench/Cargo.toml --features ab --bin iets-ab -- BEFORE AFTER [--full] [--only SUBSTR] [--skip SUBSTR]
 //! [--rounds N] [--max-rounds N] [--threshold PCT] [--json FILE] [--allow-output-change]`
 //!
 //! Each scenario runs at least `--rounds` rounds (6), and more, up to
@@ -745,7 +745,7 @@ mod ab {
 
     fn usage() -> ! {
         eprintln!(
-            "usage: cargo run --release --example ab -- BEFORE AFTER [--full] [--only SUBSTR] [--skip SUBSTR] \
+            "usage: cargo run --release --manifest-path bench/Cargo.toml --features ab --bin iets-ab -- BEFORE AFTER [--full] [--only SUBSTR] [--skip SUBSTR] \
              [--rounds N] [--max-rounds N] [--threshold PCT] [--json FILE] [--allow-output-change]"
         );
         process::exit(2);

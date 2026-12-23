@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::par::Shared;
+use crate::par::{self, Shared};
 use crate::pos::{Lines, Pos};
 use crate::source::WHOLE_SET;
 use crate::sym;
@@ -94,12 +94,12 @@ impl Origins {
     }
 
     fn intern(&mut self, entry: OriginEntry) -> OriginId {
-        if let Ok(number) = self.find(entry) {
-            return number;
-        }
-        let _lock = self.all.lock();
-        // Another thread can have added it before the lock.
         let slot = match self.find(entry) {
+            Ok(number) => return number,
+            Err(slot) => slot,
+        };
+        let _lock = self.all.lock();
+        let slot = match par::look_again(slot, || self.find(entry)) {
             Ok(number) => return number,
             Err(slot) => slot,
         };

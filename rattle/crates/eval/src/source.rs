@@ -234,6 +234,12 @@ impl Vm {
         self.last_unit(|unit| unit.pc <= pc)
     }
 
+    /// As `Code::body_of`, with the lock.
+    pub(crate) fn body_of(&self, pc: u32) -> Option<BodyId> {
+        let _lock = self.code.lock();
+        self.code.body_of(pc)
+    }
+
     /// As `Code::last_unit`, with the lock.
     pub(crate) fn last_unit(&self, is_before: impl Fn(&Unit) -> bool) -> Option<u32> {
         let _lock = self.code.lock();

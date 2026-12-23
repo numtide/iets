@@ -6,7 +6,7 @@ use crate::code::{self, Code, cache, desc, op};
 use crate::ctx::Union;
 use crate::details::{Copied, Waiting, end_of, end_of_waiting};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
-use crate::heap::{SLOTS, at, both, read_pair, read_thunk, state, word_of, write_pair};
+use crate::heap::{SLOTS, at, both, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
 use crate::source::SELECTING;
@@ -73,7 +73,7 @@ impl Vm {
         if !is_thunk(cell) {
             return Place::Unknown;
         }
-        let (state, function) = unsafe { read_thunk::<true>(at(cell)) };
+        let (state, function) = unsafe { read_shared::<true>(at(cell)) };
         if state & 3 != state::APPLY {
             return Place::Unknown;
         }
@@ -115,7 +115,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) unsafe fn fail_forced(&mut self, thunk: Word, (sp, cs): (*mut u32, *mut Record), pc: u32, fp: Word) {
-        let (state, number) = unsafe { read_thunk::<true>(at(thunk)) };
+        let (state, number) = unsafe { read_shared::<true>(at(thunk)) };
         if state == state::FAILED {
             self.error.repeat(number);
         } else {

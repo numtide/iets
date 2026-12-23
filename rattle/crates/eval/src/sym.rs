@@ -266,7 +266,7 @@ impl Syms {
     fn intern_hashed(&mut self, bytes: &[u8], hash: u32) -> Sym {
         match self.look(bytes, hash) {
             Ok(symbol) => symbol,
-            Err(_) => self.add(bytes, hash),
+            Err(place) => self.add(bytes, hash, place),
         }
     }
 
@@ -296,10 +296,9 @@ impl Syms {
 
     #[cold]
     #[inline(never)]
-    fn add(&mut self, bytes: &[u8], hash: u32) -> Sym {
+    fn add(&mut self, bytes: &[u8], hash: u32, place: *mut u64) -> Sym {
         let _lock = self.all.lock();
-        // Another thread can have added it before the lock.
-        match self.look(bytes, hash) {
+        match par::look_again(place, || self.look(bytes, hash)) {
             Ok(symbol) => symbol,
             Err(place) => self.all.add(bytes, hash, place),
         }

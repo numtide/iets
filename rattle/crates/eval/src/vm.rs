@@ -195,7 +195,7 @@ impl Vm {
         let mut vm = Vm {
             par: self.par.again(helper),
             options: self.options.clone(),
-            heap: self.heap.again(),
+            heap: self.heap.again(self.par.team.again(helper)),
             syms: self.syms.again(helper),
             shapes: self.shapes.again(helper),
             sets: SetState::new(),

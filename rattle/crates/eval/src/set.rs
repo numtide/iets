@@ -644,8 +644,7 @@ impl Vm {
                 [only] => only,
                 _ => self.flat_set(&layers, self.origin_of(s)),
             };
-            par::publish(at(s).add(FLAT), flat);
-            flat
+            par::replace(at(s).add(FLAT), 0, flat)
         }
     }
 }

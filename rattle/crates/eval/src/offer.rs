@@ -3,7 +3,7 @@
 use std::thread::Builder;
 
 use crate::error::Failed;
-use crate::heap::{at, read_thunk, state};
+use crate::heap::{at, read_shared, state};
 use crate::par::{self, How, Task};
 use crate::sym;
 use crate::team::NATIVE_STACK;
@@ -67,7 +67,7 @@ impl Vm {
         let mut value = cell;
         if is_thunk(cell) {
             // SAFETY: the address of a thunk.
-            let (state, second) = unsafe { read_thunk::<true>(at(cell)) };
+            let (state, second) = unsafe { read_shared::<true>(at(cell)) };
             match state & 3 {
                 state::DONE => value = second,
                 state::BUSY => return false,

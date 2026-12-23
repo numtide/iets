@@ -83,6 +83,9 @@ fn gen_list(vm: &mut Vm, a: Args) -> Answer {
     };
     let f =
         vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.genList")?;
+    if !vm.may_make_items(n) {
+        return Err(Failed);
+    }
     Ok(vm.heap.list_of(n, |heap, i| {
         let index = heap.int(i as i64);
         heap.app(f, &[index])

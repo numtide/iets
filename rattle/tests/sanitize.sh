@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# sanitize.sh thread           builds the program with ThreadSanitizer and prints its path. Give that to `quick.sh`
+# sanitize.sh thread           builds the program with ThreadSanitizer, runs `quick.sh` with it, and counts the races by place
+#                              WORKERS=8 threads evaluate, and each cell with work goes to a helper
 # sanitize.sh miri [TEST..]    runs unit tests of the evaluator under Miri, each in its own process. Default: all of them
 # NIGHTLY is the folder of a nightly Rust with `rust-src` and `miri`. Its first use downloads the crates of the standard library.
 # The result of a Miri test is `ok`, `call` (it needs a C function or a socket, which Miri does not have), `time` or `BAD`.
@@ -14,10 +15,22 @@ nightly() { nix develop "$root/.." -c bash -c 'PATH=$NIGHTLY/bin:$PATH; "$@"' - 
 
 build_for_threads() {
   # The standard library has to be a part of it: its locks tell which thread waits for which.
-  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=$OUT/thread nightly cargo build --release -Zbuild-std --target $target \
-    --config profile.release.lto=false >&2
+  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=$OUT/thread nightly cargo build -p nixeval --features sanitize --release -Zbuild-std --target $target \
+    --config profile.release.lto=false --config profile.release.debug=1 --config profile.release.strip=false >&2
   echo "$OUT/thread/$target/release/nixeval"
-  echo 'Set TSAN_OPTIONS="exitcode=0 log_path=FOLDER/race". Each race makes a file there.' >&2
+}
+
+run_with_threads() {
+  local bin races=$OUT/thread/races symbolizer
+  bin=$(build_for_threads)
+  symbolizer=${SYMBOLIZER:-$(command -v llvm-symbolizer || true)}
+  rm -rf "$races"; mkdir -p "$races"
+  # A race must not change the exit status, or each case with one fails.
+  export TSAN_OPTIONS="exitcode=0 log_path=$races/race ${symbolizer:+external_symbolizer_path=$symbolizer}"
+  export SLOWER=30 NIXEVAL_WORKERS=${WORKERS:-8} NIXEVAL_START=0 NIXEVAL_BATCH=1 QUICK=$OUT/thread/quick
+  "$tests/quick.sh" "$bin" || true
+  cat "$races"/* 2>/dev/null | sed -n 's/^SUMMARY: ThreadSanitizer: //p' | sort | uniq -c | sort -rn
+  echo "$(find "$races" -type f | wc -l) programs had a race. The details are in $races"
 }
 
 run_miri_test() {
@@ -41,7 +54,7 @@ run_miri() {
 }
 
 case ${1:-} in
-  thread) build_for_threads ;;
+  thread) run_with_threads ;;
   miri) shift; run_miri "$@" ;;
-  *) sed -n '2,5s/^# //p' "$0"; exit 2 ;;
+  *) sed -n '2,6s/^# //p' "$0"; exit 2 ;;
 esac

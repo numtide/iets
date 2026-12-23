@@ -22,7 +22,7 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
-use crate::par;
+use crate::par::{self, Team};
 use crate::sym::Syms;
 use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
 use crate::word::*;
@@ -99,9 +99,9 @@ pub(crate) unsafe fn read_pair(p: *mut u32) -> (u32, u32) {
     (both as u32, (both >> 32) as u32)
 }
 
-/// The state of a thunk, and its second word. With `MANY`, another thread can write to it now.
+/// The state of a thunk and its second word, or the first two words of a set. With `MANY`, another thread can write them now.
 #[inline(always)]
-pub(crate) unsafe fn read_thunk<const MANY: bool>(p: *mut u32) -> (u32, u32) {
+pub(crate) unsafe fn read_shared<const MANY: bool>(p: *mut u32) -> (u32, u32) {
     if !MANY {
         return unsafe { read_pair(p) };
     }
@@ -115,12 +115,15 @@ pub(crate) fn both(low: u32, high: u32) -> u64 {
 }
 
 /// Copies `count` words, and at most 7 words more. So the words after them must be free: in an object that is new, or on the
-/// operand stack.
+/// operand stack. Another thread can write the words more in `from`, but nobody uses what they become in `to`.
 #[inline(always)]
 pub(crate) unsafe fn copy_words(from: *const Word, to: *mut Word, count: usize) {
     type Lane = std::mem::MaybeUninit<[Word; 8]>;
     // Most copies are short. As a simple loop, this would become a call of the general copy.
     unsafe {
+        if cfg!(feature = "sanitize") {
+            return std::ptr::copy_nonoverlapping(from, to, count);
+        }
         (to as *mut Lane).write_unaligned((from as *const Lane).read_unaligned());
         if count > 8 {
             std::ptr::copy_nonoverlapping(from.add(8), to.add(8), count - 8);
@@ -251,6 +254,8 @@ pub struct Heap {
     thunk_end: usize,
     /// `None` in a helper thread.
     region: Option<Region>,
+    /// `None` in the main thread.
+    team: Option<Team>,
     /// The bytes for objects and for thunks.
     rooms: (usize, usize),
     /// The frame of a file: no slots, no outer frame.
@@ -281,8 +286,20 @@ impl Heap {
     }
 
     /// The heap of a helper thread. Its first part comes from the thread that wakes it.
-    pub fn again(&self) -> Heap {
-        Heap { root_frame: self.root_frame, ..Heap::empty(self.rooms) }
+    pub fn again(&self, team: Team) -> Heap {
+        Heap { root_frame: self.root_frame, team: Some(team), ..Heap::empty(self.rooms) }
+    }
+
+    /// For something that has no room. Perhaps nobody needs what a helper makes, so only the main thread ends the program.
+    #[cold]
+    #[inline(never)]
+    fn end(&mut self, what: &str) -> ! {
+        if let Some(team) = &mut self.team
+            && par::holds_no_lock(team.number())
+        {
+            team.leave();
+        }
+        sys::exit_full(what)
     }
 
     fn empty(rooms: (usize, usize)) -> Heap {
@@ -294,6 +311,7 @@ impl Heap {
             thunk_limit: 0,
             thunk_end: 0,
             region: None,
+            team: None,
             rooms,
             root_frame: 0,
             counts: Counts::default(),
@@ -374,7 +392,7 @@ impl Heap {
     fn more_objects(&mut self, words: usize) {
         if words * 4 > self.object_end.saturating_sub(self.hp.addr()) || self.hp.addr() > self.object_limit {
             let least = words * 4 + 8 * SMALL_WORDS;
-            let part = Part::Objects.take(least, self.rooms.0).unwrap_or_else(|| sys::exit_full("heap"));
+            let part = Part::Objects.take(least, self.rooms.0).unwrap_or_else(|| self.end("heap"));
             self.set_objects(Space::new(part));
         }
     }
@@ -385,7 +403,7 @@ impl Heap {
     fn more_thunks(&mut self, words: usize) {
         if words * 4 > self.thunk_end.saturating_sub(self.tp.addr()) || self.tp.addr() > self.thunk_limit {
             let least = words * 4 + 8 * SMALL_WORDS;
-            let part = Part::Thunks.take(least, self.rooms.1).unwrap_or_else(|| sys::exit_full("heap"));
+            let part = Part::Thunks.take(least, self.rooms.1).unwrap_or_else(|| self.end("heap"));
             self.set_thunks(Space::new(part));
         }
     }
@@ -475,7 +493,7 @@ impl Heap {
     /// The function and the arguments of a call that is not done.
     pub fn busy_call(&self, busy: Word) -> Option<(Word, Vec<Word>)> {
         let thunk = at(busy);
-        let (state, function) = unsafe { read_thunk::<true>(thunk) };
+        let (state, function) = unsafe { read_shared::<true>(thunk) };
         if !par::is_busy(state) || state & state::BUSY_APPLY == 0 {
             return None;
         }
@@ -506,7 +524,7 @@ impl Heap {
             return Some(cell);
         }
         debug_assert!(self.thunks.has(cell), "no thunk starts at the word {cell:#x}");
-        let (state, value) = unsafe { read_thunk::<true>(at(cell)) };
+        let (state, value) = unsafe { read_shared::<true>(at(cell)) };
         if state & 3 == state::DONE { Some(value) } else { None }
     }
 
@@ -515,7 +533,7 @@ impl Heap {
         if !is_thunk(cell) {
             return None;
         }
-        let (state, _) = unsafe { read_thunk::<true>(at(cell)) };
+        let (state, _) = unsafe { read_shared::<true>(at(cell)) };
         if state & 3 == state::CODE { Some(state >> 2) } else { None }
     }
 
@@ -529,7 +547,7 @@ impl Heap {
     pub(crate) fn slot_of_waiting(&self, cell: Word, slot: u32) -> Option<Word> {
         self.waiting_body(cell)?;
         unsafe {
-            let (state, frame) = read_thunk::<true>(at(cell));
+            let (state, frame) = read_shared::<true>(at(cell));
             if state & 3 != state::CODE {
                 return None;
             }
@@ -613,7 +631,7 @@ impl Heap {
 
     fn text_object(&mut self, kind: Kind, x: u32, len: usize, context: CtxId) -> (Word, &mut [u8]) {
         if len > u32::MAX as usize {
-            sys::exit_full("string");
+            self.end("string");
         }
         let object = self.alloc(STRING_BYTES + len.div_ceil(4));
         unsafe {
@@ -831,7 +849,7 @@ impl Heap {
     #[cold]
     fn new_long_list(&mut self, n: usize) -> (Word, *mut Word) {
         if n > u32::MAX as usize {
-            sys::exit_full("list");
+            self.end("list");
         }
         let object = self.alloc(2 + n);
         unsafe {

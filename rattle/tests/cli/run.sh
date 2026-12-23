@@ -10,7 +10,7 @@ cd "$tests/cli/files"
 clean_env
 export NIX_REMOTE=dummy:// HOME=/fake-home XDG_CONFIG_HOME=/var/empty XDG_CONFIG_DIRS=/var/empty NIX_STATE_DIR=/var/empty
 
-nix() { timeout -k 1 10 bash -c 'exec -a nix-instantiate "$0" "$@"' "$bin" "$@"; }
+nix() { timeout -k 1 $((10 * SLOWER)) bash -c 'exec -a nix-instantiate "$0" "$@"' "$bin" "$@"; }
 
 # marked MARK    a line without its newline ends with ¬
 marked() { sed "s!$PWD!/pwd!g; s/^/$1 /" | sed -e '$a\' ; }

@@ -165,12 +165,26 @@ pub unsafe fn change_both(p: *mut u32, old: u64, new: u64) -> bool {
 /// As for `read`.
 #[inline(always)]
 pub unsafe fn fill(p: *mut u32, cell: Word) -> Word {
+    unsafe { replace(p, HOLE, cell) }
+}
+
+/// Writes a word that gets its value one time, if it still has the value from its start. The result is what it has then.
+///
+/// # Safety
+/// As for `read`.
+#[inline(always)]
+pub unsafe fn replace(p: *mut u32, start: Word, word: Word) -> Word {
     if !is_on() {
-        unsafe { *p = cell };
-        return cell;
+        unsafe { *p = word };
+        return word;
     }
-    let slot = unsafe { &*(p as *const AtomicU32) };
-    slot.compare_exchange(HOLE, cell, Ordering::SeqCst, Ordering::SeqCst).map_or_else(|other| other, |_| cell)
+    let place = unsafe { &*(p as *const AtomicU32) };
+    // An exchange that fails is no write, but ThreadSanitizer takes it for one.
+    let now = place.load(Ordering::Acquire);
+    if now != start {
+        return now;
+    }
+    place.compare_exchange(start, word, Ordering::SeqCst, Ordering::SeqCst).map_or_else(|other| other, |_| word)
 }
 
 /// Ends the work of all helpers. After this, each of them sleeps, the queue is empty, no lock is held, and no thunk belongs to
@@ -181,17 +195,28 @@ pub fn wait_idle(vm: &mut Vm) {
     vm.par.team.wait_idle();
 }
 
-#[cfg(debug_assertions)]
-thread_local! {
-    static LOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+/// How many locks each thread has.
+static HELD: [Held; MAX_THREADS] = [const { Held(AtomicU32::new(0)) }; MAX_THREADS];
+
+#[repr(align(64))]
+struct Held(AtomicU32);
+
+impl Held {
+    fn change(me: u32, by: u32) {
+        let held = &HELD[me as usize].0;
+        held.store(held.load(Ordering::Relaxed).wrapping_add(by), Ordering::Relaxed);
+    }
 }
 
-/// Whether this thread has no lock now. Nobody waits for a thunk with one. Only a debug build knows it.
-pub fn holds_no_lock() -> bool {
-    #[cfg(debug_assertions)]
-    return LOCKS.get() == 0;
-    #[cfg(not(debug_assertions))]
-    true
+/// Whether this thread has no lock now. Nobody waits for a thunk with one.
+pub fn holds_no_lock(me: u32) -> bool {
+    HELD[me as usize].0.load(Ordering::Relaxed) == 0
+}
+
+/// Repeats a search that gave this place for a new entry, now with the lock: another thread can have added the entry.
+#[inline(always)]
+pub(crate) fn look_again<T, P>(place: P, look: impl FnOnce() -> Result<T, P>) -> Result<T, P> {
+    if is_on() { look() } else { Err(place) }
 }
 
 /// A table that all threads use. This is the handle of one thread.
@@ -279,8 +304,7 @@ impl Lock {
     }
 
     fn lock(&self, me: u32) {
-        #[cfg(debug_assertions)]
-        LOCKS.set(LOCKS.get() + 1);
+        Held::change(me, 1);
         if self.is_of(me) {
             self.depth.store(self.depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             return;
@@ -299,8 +323,7 @@ impl Lock {
     }
 
     fn unlock(&self) {
-        #[cfg(debug_assertions)]
-        LOCKS.set(LOCKS.get() - 1);
+        Held::change(self.owner.load(Ordering::Relaxed) - 1, u32::MAX);
         let depth = self.depth.load(Ordering::Relaxed);
         if depth == 0 {
             self.owner.store(0, Ordering::Release);

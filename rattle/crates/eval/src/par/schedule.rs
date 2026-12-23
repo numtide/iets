@@ -64,7 +64,7 @@ pub struct Task {
 pub enum Waited {
     /// The state of the thunk is another one now.
     Changed,
-    /// The owner waits for this thread.
+    /// The owner waits for this thread, or it has left.
     Cycle,
 }
 
@@ -84,6 +84,8 @@ struct Turns {
     /// The heap part of a thread that somebody has woken.
     handed: [Option<Area>; MAX_THREADS],
     helpers: Vec<JoinHandle<()>>,
+    /// A bit for each helper that has left. See `Team::leave`.
+    lost: u64,
 }
 
 /// What a thread reads without a lock.
@@ -148,14 +150,18 @@ impl Turns {
         signs.ready.store(self.ready.len() as u32, Ordering::SeqCst);
     }
 
-    /// Whether the owner of a thunk waits for `me`, directly or not.
+    fn is_lost(&self, thread: u32) -> bool {
+        self.lost >> thread & 1 == 1
+    }
+
+    /// Whether the owner of a thunk waits for `me`, directly or not, or has left.
     fn is_cycle(&self, me: u32, mut thunk: Word) -> bool {
         for _ in 0..MAX_THREADS {
             let state = state_of(thunk);
             if !is_busy(state) {
                 return false;
             }
-            if owner_of(state) == me {
+            if owner_of(state) == me || self.is_lost(owner_of(state)) {
                 return true;
             }
             thunk = self.waits[owner_of(state) as usize];
@@ -178,6 +184,7 @@ impl Team {
             areas: Vec::new(),
             handed: [const { None }; MAX_THREADS],
             helpers: Vec::new(),
+            lost: 0,
         };
         let signs = Signs {
             parkers: [const { Parker::new() }; MAX_THREADS],
@@ -204,6 +211,11 @@ impl Team {
             tasks: self.tasks.again(helper),
             signs: self.signs.again(helper),
         }
+    }
+
+    /// The number of this thread.
+    pub fn number(&self) -> u32 {
+        self.me
     }
 
     /// Whether the helpers have to end their tasks.
@@ -369,6 +381,32 @@ impl Team {
         *area = self.sleep().expect("no helper waits when all of them end");
     }
 
+    /// For a helper that finds no room in the middle of an operation, so that it cannot return. It sleeps until the end of the
+    /// program. Its thunks stay busy, and the main thread takes those that it needs.
+    #[cold]
+    pub fn leave(&mut self) -> ! {
+        {
+            let _lock = self.turns.lock();
+            let turns = &mut *self.turns;
+            turns.lost |= 1 << self.me;
+            // Those that wait for this thread look at its thunk again.
+            for thread in 0..MAX_THREADS {
+                if std::mem::take(&mut turns.waits[thread]) != 0 {
+                    if thread == 0 { turns.ready.push_front(0) } else { turns.ready.push_back(thread as u32) }
+                }
+            }
+            turns.release(&self.signs, Area::default());
+        }
+        let forever = Parker::new();
+        loop {
+            forever.sleep();
+        }
+    }
+
+    pub fn has_lost(&self) -> bool {
+        self.turns.lost != 0
+    }
+
     /// See `par::wait_idle`.
     pub(super) fn wait_idle(&mut self) {
         self.signs.stop.store(1, Ordering::SeqCst);
@@ -401,8 +439,10 @@ impl Team {
         for number in 1..=self.turns.helpers.len() {
             self.signs.parkers[number].wake();
         }
-        for helper in std::mem::take(&mut self.turns.helpers) {
-            let _ = helper.join();
+        for (i, helper) in std::mem::take(&mut self.turns.helpers).into_iter().enumerate() {
+            if !self.turns.is_lost(i as u32 + 1) {
+                let _ = helper.join();
+            }
         }
         super::set_on(false);
     }

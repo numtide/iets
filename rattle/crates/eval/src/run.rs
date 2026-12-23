@@ -11,7 +11,7 @@
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::{Class, Step, TOO_MANY_CALLS};
-use crate::heap::{SLOTS, at, copy_words, header, read_pair, read_thunk, state, word_of, write_pair};
+use crate::heap::{SLOTS, at, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::sys::{CODE_START, Stacks, pointer};
 use crate::team::{Claim, HELPER_NATIVE_DEPTH};
@@ -176,6 +176,12 @@ impl Vm {
         unsafe { *self.code.bodies.start().add(b as usize) }
     }
 
+    /// The address of the code of a body. Another thread can compile a late one now.
+    #[inline(always)]
+    unsafe fn code_of(&self, b: BodyId) -> *const u32 {
+        unsafe { code::at(par::read(&raw const (*self.code.bodies.start().add(b as usize)).pc)) }
+    }
+
     #[inline(always)]
     unsafe fn cache_at<const MANY: bool>(&self, index: u32) -> u64 {
         unsafe {
@@ -332,7 +338,7 @@ impl Vm {
                 ($name:expr, $cache:expr) => {{
                     if is_obj(acc) {
                         let object = at(acc);
-                        let (header, shape) = read_pair(object);
+                        let (header, shape) = read_shared::<MANY>(object);
                         let last = self.cache_at::<MANY>($cache);
                         if header as u8 != Kind::Set as u8 {
                             None
@@ -391,7 +397,7 @@ impl Vm {
                     next = Next::Run;
                     if is_thunk(acc) {
                         let thunk = at(acc);
-                        let (state, second) = read_thunk::<MANY>(thunk);
+                        let (state, second) = read_shared::<MANY>(thunk);
                         // Nix does not mark an application that runs, so one that needs itself starts again.
                         let runs_again = state & state::BUSY_APPLY != 0 && (!MANY || self.is_own(state));
                         if state & 3 == state::DONE {
@@ -435,7 +441,7 @@ impl Vm {
                             push_record!(acc, pc.addr() as u32, word_of(fp), sp);
                             if state & 3 == state::CODE {
                                 fp = at(second);
-                                pc = code::at(self.body_at(state >> 2).pc);
+                                pc = self.code_of(state >> 2);
                             } else {
                                 acc = second;
                                 count = par::argument_count(state);
@@ -551,7 +557,7 @@ impl Vm {
                             }
                             push_record!(acc, ($then).addr() as u32, word_of(fp), sp);
                             fp = at($frame);
-                            pc = code::at(self.body_at($state >> 2).pc);
+                            pc = self.code_of($state >> 2);
                             continue 'code;
                         }};
                     }
@@ -560,7 +566,7 @@ impl Vm {
                         ($then:expr) => {
                             if is_thunk(acc) {
                                 let thunk = at(acc);
-                                let (state, second) = read_thunk::<MANY>(thunk);
+                                let (state, second) = read_shared::<MANY>(thunk);
                                 if state & 3 == state::DONE {
                                     acc = second;
                                 } else if state & 3 == state::CODE {
@@ -579,7 +585,7 @@ impl Vm {
                             acc = *$place;
                             if is_thunk(acc) {
                                 let thunk = at(acc);
-                                let (state, second) = read_thunk::<MANY>(thunk);
+                                let (state, second) = read_shared::<MANY>(thunk);
                                 if !MANY && state == state::DONE {
                                     acc = second;
                                     *$place = second;
@@ -615,7 +621,7 @@ impl Vm {
                                 sp = frame.add(SLOTS + (*frame >> 8) as usize);
                             }
                             fp = frame;
-                            pc = code::at(self.body_at(*at($function) >> 8).pc);
+                            pc = self.code_of(*at($function) >> 8);
                         };
                     }
                     crate::count!(
@@ -1049,7 +1055,7 @@ impl Vm {
                                 if desc::is_thunk(descriptor) {
                                     push_return!(then, sp);
                                     push_record!(record::PATTERN, function, HOLE, sp);
-                                    pc = code::at(self.body_at(descriptor >> 2).pc);
+                                    pc = self.code_of(descriptor >> 2);
                                     continue 'code;
                                 }
                                 acc = build!(descriptor);
@@ -1086,7 +1092,7 @@ impl Vm {
                                         push_record!(kind, then.addr() as u32 | IN_BUILTIN, word_of(fp), args);
                                         sp = args.add(last);
                                         if is_new {
-                                            pc = code::at(self.body_at(descriptor >> 2).pc);
+                                            pc = self.code_of(descriptor >> 2);
                                             continue 'code;
                                         }
                                         pc = code::at(Code::RETURN);

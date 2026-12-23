@@ -247,7 +247,7 @@ impl Shapes {
         let hash = hash_names(sorted);
         match self.look(sorted, hash) {
             Ok(shape) => shape,
-            Err(_) => self.add(sorted, hash),
+            Err(slot) => self.add(sorted, hash, slot),
         }
     }
 
@@ -257,10 +257,9 @@ impl Shapes {
     }
 
     #[cold]
-    fn add(&mut self, sorted: &[Sym], hash: u32) -> ShapeId {
+    fn add(&mut self, sorted: &[Sym], hash: u32, slot: usize) -> ShapeId {
         let _lock = self.all.lock();
-        // Another thread can have added it before the lock.
-        let slot = match self.look(sorted, hash) {
+        let slot = match par::look_again(slot, || self.look(sorted, hash)) {
             Ok(shape) => return shape,
             Err(slot) => slot,
         };

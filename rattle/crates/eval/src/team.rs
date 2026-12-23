@@ -5,7 +5,7 @@
 //! calls `Vm::need_order`. Then the program starts again with one thread and a new heap.
 
 use crate::error::{Class, Errors, Failed};
-use crate::heap::{at, both, read_thunk, state, write_pair};
+use crate::heap::{at, both, read_shared, state, write_pair};
 use crate::par::{self, Settings, Team, Waited};
 use crate::run::Record;
 use crate::vm::Vm;
@@ -18,6 +18,8 @@ pub(crate) const HELPER_NATIVE_DEPTH: u32 = 4000;
 /// How often a `tryEval` of a helper can catch an error in one task. A helper gives a thunk that failed back, so the thunk runs
 /// again each time.
 const MOST_CAUGHT: u32 = 200;
+/// A helper makes no longer list from a number alone. Perhaps nobody needs it, and it would take the memory of the others.
+const MOST_ITEMS: usize = 1 << 22;
 /// See `Vm::count_doubt`.
 const MOST_DOUBTS: u32 = 10_000;
 
@@ -148,7 +150,7 @@ impl Vm {
     #[inline(always)]
     unsafe fn finish_as_helper(&mut self, cell: Word, done: u32, value: Word) -> bool {
         loop {
-            let (state, second) = unsafe { read_thunk::<true>(at(cell)) };
+            let (state, second) = unsafe { read_shared::<true>(at(cell)) };
             if self.par.stopped || !self.is_own(state) {
                 self.stop();
                 self.release_own(cell);
@@ -174,7 +176,7 @@ impl Vm {
     fn release(&mut self, cell: Word, owner: u32) {
         loop {
             // SAFETY: a thunk that somebody claimed.
-            let (state, second) = unsafe { read_thunk::<true>(at(cell)) };
+            let (state, second) = unsafe { read_shared::<true>(at(cell)) };
             if !par::is_busy(state) || par::owner_of(state) != owner {
                 return;
             }
@@ -205,7 +207,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn meet_busy(&mut self, cell: Word, state: u32) -> bool {
-        debug_assert!(par::holds_no_lock());
+        debug_assert!(par::holds_no_lock(self.par.me));
         if state == state::FAILED || self.is_own(state) {
             if self.is_helper() {
                 self.stop();
@@ -334,6 +336,15 @@ impl Vm {
         if self.par.unordered > 0 { self.need_order() } else { Ok(()) }
     }
 
+    /// Whether this thread can make a new list of `n` items. If not, it is stopped.
+    pub(crate) fn may_make_items(&mut self, n: usize) -> bool {
+        if self.is_helper() && n > MOST_ITEMS {
+            self.stop();
+            return false;
+        }
+        true
+    }
+
     /// Whether the evaluation can write a text to stderr now. All texts come through here. If this thread is stopped after a
     /// `false`, the text comes later: from the main thread, or after a new start.
     pub(crate) fn may_print(&mut self) -> bool {
@@ -354,6 +365,8 @@ impl Vm {
     /// The thunks that failed get their recipes back. Nearly all other thunks have their values.
     pub fn go_alone(&mut self) -> bool {
         par::wait_idle(self);
+        // The thunks of a helper that has left are still busy.
+        self.par.needs_order |= self.par.team.has_lost();
         self.par.team.end();
         if self.par.needs_order {
             return false;

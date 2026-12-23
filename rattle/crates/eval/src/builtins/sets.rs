@@ -1,10 +1,9 @@
 //! Sets.
 
 use super::lists::grouped;
-use super::{Answer, Args, builtins};
+use super::{Answer, Args, BUILTINS, builtins};
 use crate::error::Failed;
 use crate::origin::OriginEntry;
-use crate::pos::Pos;
 use crate::sym;
 use crate::table::pair;
 use crate::vm::Vm;
@@ -15,6 +14,8 @@ builtins! {
     "__attrValues" 1 Value attr_values;
     "__getAttr" 2 Cell get_attr;
     "__unsafeGetAttrPos" 2 Cell unsafe_get_attr_pos;
+    "__lineOfPosition" 2 Cell line_of_position;
+    "__columnOfPosition" 2 Cell column_of_position;
     "__hasAttr" 2 Cell has_attr;
     "removeAttrs" 2 Cell remove_attrs;
     "__listToAttrs" 1 Value list_to_attrs;
@@ -54,18 +55,36 @@ fn unsafe_get_attr_pos(vm: &mut Vm, a: Args) -> Answer {
     if vm.get(set, name).is_none() {
         return Ok(NULL);
     }
-    let pos = vm.attr_pos(vm.origin_of(set), name);
-    Ok(pos.map_or(NULL, |pos| vm.position_value(pos)))
+    // Nix makes the numbers when somebody reads them, too. To find them, the text is compiled again.
+    let origin = vm.origin_of(set);
+    let Some(file) = vm.attr_file(origin, name) else { return Ok(NULL) };
+    let args = [vm.heap.int(origin as i64), sym_word(name)];
+    let line = vm.heap.app(builtin_word("__lineOfPosition"), &args);
+    let column = vm.heap.app(builtin_word("__columnOfPosition"), &args);
+    let file = vm.heap.string(vm.files.file(file).path, 0);
+    Ok(vm.set_from(&[(sym::FILE, file), (sym::LINE, line), (sym::COLUMN, column)], 0))
 }
 
-impl Vm {
-    /// `{ column = …; file = …; line = …; }`
-    pub fn position_value(&mut self, pos: Pos) -> Word {
-        let (line, column) = self.line_col(pos);
-        let file = self.heap.string(self.files.file(pos.file).path, 0);
-        let (line, column) = (self.heap.int(line as i64), self.heap.int(column as i64));
-        self.set_from(&[(sym::FILE, file), (sym::LINE, line), (sym::COLUMN, column)], 0)
-    }
+fn builtin_word(name: &str) -> Word {
+    let index = BUILTINS.iter().position(|builtin| builtin.name == name).expect("a builtin");
+    FIRST_BUILTIN + index as u32
+}
+
+/// The arguments are an origin and a name that has a position there.
+fn line_and_column(vm: &mut Vm, a: Args) -> (u32, u32) {
+    let origin = small_int(vm.arg(a, 0)) as OriginId;
+    let pos = vm.attr_pos(origin, word_sym(vm.arg(a, 1))).expect("a position");
+    vm.line_col(pos)
+}
+
+fn line_of_position(vm: &mut Vm, a: Args) -> Answer {
+    let (line, _) = line_and_column(vm, a);
+    Ok(vm.heap.int(line as i64))
+}
+
+fn column_of_position(vm: &mut Vm, a: Args) -> Answer {
+    let (_, column) = line_and_column(vm, a);
+    Ok(vm.heap.int(column as i64))
 }
 
 fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {

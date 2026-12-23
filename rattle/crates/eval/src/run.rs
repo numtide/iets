@@ -684,7 +684,7 @@ impl Vm {
                                 acc = set;
                             } else {
                                 let cell = build!(*pc.add(1));
-                                acc = self.add_dynamic(set, acc, cell);
+                                acc = self.add_dynamic(set, acc, cell, a);
                             }
                             pc = pc.add(2);
                         }

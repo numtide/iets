@@ -138,6 +138,11 @@ impl<T: Copy> Table<T> {
         first
     }
 
+    /// Drops the entries from `len` on.
+    pub fn truncate(&mut self, len: u32) {
+        self.entries.truncate(len as usize);
+    }
+
     #[inline(always)]
     fn make_sure(&self, more: usize) {
         if self.entries.capacity() - self.entries.len() < more {

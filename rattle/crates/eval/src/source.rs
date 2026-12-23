@@ -1,0 +1,342 @@
+//! Where code comes from.
+//!
+//! Code has no positions. If somebody asks for one, the unit that has the code is compiled again. This time the generator
+//! has a `Trail`, which gets the source position of each operation, each name of a set and each function. The new code is
+//! dropped then, because it is equal to the old one. A debug build compares both after each compile.
+
+use crate::code::*;
+use crate::parse::{DYNAMIC, NodeKind, Tree};
+use crate::skip::skip_group;
+use crate::sym::Syms;
+use crate::vm::Vm;
+use crate::word::*;
+
+/// A position in the text of a unit. `NONE` means that Nix has no position there.
+pub type Byte = u32;
+
+/// A trace that Nix adds to each error of the operations from `first` to `end`, which are word offsets in the body.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Within {
+    pub first: u32,
+    pub end: u32,
+    pub text: String,
+    pub byte: Byte,
+}
+
+/// The positions of one body.
+#[derive(Clone, Default, Debug)]
+pub struct BodySource {
+    pub body: BodyId,
+    /// The word offset of each operation, and its position.
+    pub marks: Vec<(u32, Byte)>,
+    /// The inner ones come first.
+    pub within: Vec<Within>,
+    /// For a function: the start of `a: …` for each argument that this body takes.
+    pub arguments: Vec<Byte>,
+    /// The names of its set pattern, in the order of `Form::names`.
+    pub formals: Vec<Byte>,
+}
+
+/// The positions of one unit.
+#[derive(Default)]
+pub struct UnitSource {
+    unit: u32,
+    /// By body number.
+    bodies: Vec<BodySource>,
+    /// The names of all sets, by number of the set and symbol.
+    names: Vec<(LitId, Sym, Byte)>,
+}
+
+impl UnitSource {
+    pub fn body(&self, b: BodyId) -> Option<&BodySource> {
+        self.bodies.binary_search_by_key(&b, |source| source.body).ok().map(|at| &self.bodies[at])
+    }
+
+    pub fn name(&self, literal: LitId, name: Sym) -> Option<Byte> {
+        let at = self.names.binary_search_by_key(&(literal, name), |entry| (entry.0, entry.1)).ok()?;
+        Some(self.names[at].2)
+    }
+}
+
+impl BodySource {
+    /// The position of the operation that has the word at `offset`.
+    pub fn at(&self, offset: u32) -> Option<Byte> {
+        let after = self.marks.partition_point(|mark| mark.0 <= offset);
+        self.marks.get(after.checked_sub(1)?).map(|mark| mark.1).filter(|&byte| byte != NONE)
+    }
+}
+
+/// What the generator notes while it compiles a unit again.
+pub(crate) struct Trail {
+    found: UnitSource,
+    /// The old numbers of the first body and the first set, minus the new ones.
+    body_shift: u32,
+    lit_shift: u32,
+    /// Of the bodies that are not complete. The offsets count from the start of `Gen::words`.
+    marks: Vec<(u32, Byte)>,
+    within: Vec<Within>,
+}
+
+impl Trail {
+    pub fn new(number: u32, unit: &Unit, now: &Ends) -> Trail {
+        Trail {
+            found: UnitSource { unit: number, ..UnitSource::default() },
+            body_shift: unit.body.wrapping_sub(now.body),
+            lit_shift: unit.lit.wrapping_sub(now.lit),
+            marks: Vec::new(),
+            within: Vec::new(),
+        }
+    }
+
+    pub fn mark(&mut self, offset: usize, byte: Byte) {
+        self.marks.push((offset as u32, byte));
+    }
+
+    pub fn within(&mut self, first: usize, end: usize, text: String, byte: Byte) {
+        self.within.push(Within { first: first as u32, end: end as u32, text, byte });
+    }
+
+    /// Ends a body that starts at word `start`. `new` is its number in this compile.
+    pub fn end_body(&mut self, start: usize, new: BodyId, arguments: Vec<Byte>, formals: Vec<Byte>) {
+        self.end_known(start, new.wrapping_add(self.body_shift), arguments, formals);
+    }
+
+    /// As `end_body`, with the old number of the body.
+    pub fn end_known(&mut self, start: usize, body: BodyId, arguments: Vec<Byte>, formals: Vec<Byte>) {
+        let start = start as u32;
+        let mut marks = self.marks.split_off(self.marks.partition_point(|mark| mark.0 < start));
+        marks.iter_mut().for_each(|mark| mark.0 -= start);
+        let first = self.within.iter().rposition(|within| within.first < start).map_or(0, |last| last + 1);
+        let mut within = self.within.split_off(first);
+        within.iter_mut().for_each(|within| (within.first, within.end) = (within.first - start, within.end - start));
+        self.found.bodies.push(BodySource { body, marks, within, arguments, formals });
+    }
+
+    pub fn name(&mut self, literal: LitId, name: Sym, byte: Byte) {
+        self.found.names.push((literal.wrapping_add(self.lit_shift), name, byte));
+    }
+
+    pub fn end(mut self) -> UnitSource {
+        self.found.bodies.sort_unstable_by_key(|source| source.body);
+        self.found.names.sort_unstable();
+        self.found
+    }
+}
+
+/// `Expr::getPos` of N/nixexpr.hh. Literals and `let` have no position there.
+pub(crate) fn position_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
+    let node = tree.node(n);
+    match node.kind {
+        NodeKind::Int | NodeKind::Float | NodeKind::Text | NodeKind::LongText | NodeKind::Path | NodeKind::Let => NONE,
+        NodeKind::Not | NodeKind::Has => position_of(tree, text, node.a),
+        NodeKind::List if node.b == 0 => NONE,
+        NodeKind::List => position_of(tree, text, tree.extra[node.a as usize]),
+        // The first part of the string, not the quote. An indented string has the position of its start.
+        NodeKind::Interpolation if text[node.at as usize] == b'"' => node.at + 1,
+        _ => node.at,
+    }
+}
+
+/// The first byte of an expression that ends before `end`, with the parentheses around it. The node of a binary operator
+/// has the position of the operator, and parentheses have no node.
+pub(crate) fn start_of(tree: &Tree, text: &[u8], n: u32, end: u32) -> Byte {
+    let node = tree.node(n);
+    let is_binary = (NodeKind::Equal as u32..=NodeKind::Concat as u32).contains(&(node.kind as u32));
+    let has_left_side = is_binary || node.kind == NodeKind::Has;
+    let mut start = if has_left_side { start_of(tree, text, node.a, node.at) } else { node.at };
+    loop {
+        let before = text[..start as usize].trim_ascii_end();
+        let open = before.len() as u32;
+        if !before.ends_with(b"(") || skip_group(text, open - 1).is_none_or(|close| close > end) {
+            return start;
+        }
+        start = open - 1;
+    }
+}
+
+/// The `${` before the expression of an interpolation.
+pub(crate) fn interpolation_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
+    let start = start_of(tree, text, n, NONE) as usize;
+    text[..start].windows(2).rposition(|two| two == b"${").map_or(NONE, |at| at as u32)
+}
+
+impl Vm {
+    /// The positions of the code of a unit. The last answer is kept.
+    pub(crate) fn source_of(&mut self, unit: u32) -> &UnitSource {
+        if self.generator.source.as_ref().is_none_or(|source| source.unit != unit) {
+            let source = self.compile_again(unit, |_, _| {});
+            self.generator.source = Some(source);
+        }
+        self.generator.source.as_ref().expect("a source")
+    }
+
+    /// The positions of a body, and the unit that has it.
+    pub fn body_source(&mut self, b: BodyId) -> Option<(FileId, &BodySource)> {
+        let pc = self.code.body(b).pc;
+        let unit = self.code.unit_of(pc)?;
+        let file = self.code.units[unit as usize].file;
+        self.source_of(unit).body(b).map(|source| (file, source))
+    }
+
+    /// Compares the last unit with the code that a second compile gives.
+    pub(crate) fn check_second_compile(&mut self) {
+        let number = self.code.units.len() as u32 - 1;
+        let unit = self.code.units[number as usize];
+        self.compile_again(number, |vm, second| {
+            if let Err(error) = vm.compare_units(&unit, second) {
+                let path = String::from_utf8_lossy(vm.files.file(unit.file).path);
+                panic!("{path}, late {}: the second compile is different: {error}", unit.late as i32);
+            }
+        });
+    }
+}
+
+/// Compares the code of a unit with a second compile of it, which starts at `second` in all tables.
+struct Compare<'v> {
+    vm: &'v Vm,
+    first: &'v Ends,
+    second: &'v Ends,
+}
+
+type Check = Result<(), String>;
+
+fn same<T: PartialEq + std::fmt::Debug>(what: &str, a: T, b: T) -> Check {
+    if a == b { Ok(()) } else { Err(format!("{what}: {a:?} and {b:?}")) }
+}
+
+impl Vm {
+    fn compare_units(&self, unit: &Unit, second: &Ends) -> Check {
+        let first = &self.generator.first;
+        same("unit", (unit.pc, unit.body, unit.lit), (first.pc, first.body, first.lit))?;
+        Compare { vm: self, first, second }.run()
+    }
+
+    fn same_constant(&self, a: Word, b: Word) -> bool {
+        if a == b {
+            return true;
+        }
+        let heap = &self.heap;
+        let same_text = || heap.text_of_object(a) == heap.text_of_object(b);
+        match (heap.kind(a), heap.kind(b)) {
+            (Some(Kind::Str), Some(Kind::Str)) | (Some(Kind::Path), Some(Kind::Path)) => same_text(),
+            (Some(Kind::Float), Some(Kind::Float)) => {
+                heap.as_float(a).map(f64::to_bits) == heap.as_float(b).map(f64::to_bits)
+            }
+            (Some(Kind::Big), Some(Kind::Big)) => heap.as_int(a) == heap.as_int(b),
+            _ => false,
+        }
+    }
+}
+
+impl Compare<'_> {
+    fn run(&self) -> Check {
+        let (code, first, second) = (&self.vm.code, self.first, self.second);
+        let mut offset = 0;
+        while second.pc + offset < code.end() {
+            let length = self.operation(first.pc + offset, second.pc + offset);
+            offset += length.map_err(|error| format!("word {}: {error}", offset / 4))?;
+        }
+        same("end of the code", first.pc + offset, second.pc)?;
+        same("bodies", second.body - first.body, code.bodies.len() - second.body)?;
+        (0..second.body - first.body).try_for_each(|i| self.body(i))?;
+        same("late values", second.late - first.late, code.lates.len() - second.late)?;
+        (0..second.late - first.late).try_for_each(|i| self.late(i))?;
+        same("scopes", second.scope - first.scope, code.scopes.len() - second.scope)?;
+        (0..second.scope - first.scope).try_for_each(|i| self.scope(i))
+    }
+
+    /// The length of the operation in bytes.
+    fn operation(&self, a: u32, b: u32) -> Result<u32, String> {
+        let code = &self.vm.code;
+        same("operation", code.word(a) & 0xFF, code.word(b) & 0xFF)?;
+        let ((operation, arg_a, operands_a), (_, arg_b, operands_b)) = (code.decode(a), code.decode(b));
+        match operation.arg {
+            Arg::Literal => self.literal(arg_a, arg_b)?,
+            Arg::Late => same("late value", arg_a - self.first.late, arg_b - self.second.late)?,
+            Arg::Assert => same("assert", code.asserts[arg_a as usize].at, code.asserts[arg_b as usize].at)?,
+            // A second compile makes no origins.
+            Arg::Origin => {}
+            _ => same(operation.name, arg_a, arg_b)?,
+        }
+        for (i, (&a, &b)) in operands_a.iter().zip(&operands_b).enumerate() {
+            match operation.operands.get(i).copied().unwrap_or(Operand::Desc) {
+                Operand::Desc => self.descriptor(a, b)?,
+                Operand::Cache => same("cache", a - self.first.cache, b - self.second.cache)?,
+                Operand::Word if self.vm.same_constant(a, b) => {}
+                _ => same(operation.name, a, b)?,
+            }
+        }
+        Ok(4 * (1 + operands_a.len() as u32))
+    }
+
+    fn descriptor(&self, a: u32, b: u32) -> Check {
+        let code = &self.vm.code;
+        same("kind of a descriptor", a & 7, b & 7)?;
+        let (kind, a, b) = (a & 7, a >> 3, b >> 3);
+        match kind {
+            desc::THUNK | desc::FUNCTION => same("body", a - self.first.body, b - self.second.body),
+            desc::CONST if self.vm.same_constant(code.consts.get(a), code.consts.get(b)) => Ok(()),
+            desc::WIDE_LOCAL => {
+                same("slot", (code.descs.get(a), code.descs.get(a + 1)), (code.descs.get(b), code.descs.get(b + 1)))
+            }
+            _ => same("descriptor", a, b),
+        }
+    }
+
+    fn literal(&self, a: LitId, b: LitId) -> Check {
+        let code = &self.vm.code;
+        same("set", a - self.first.lit, b - self.second.lit)?;
+        let (a, b) = (code.lits.get(a), code.lits.get(b));
+        same("names", (a.shape, a.n), (b.shape, b.n))?;
+        (0..a.n).try_for_each(|i| self.descriptor(code.descs.get(a.desc + i), code.descs.get(b.desc + i)))
+    }
+
+    fn body(&self, i: u32) -> Check {
+        let code = &self.vm.code;
+        let (a, b) = (code.body(self.first.body + i), code.body(self.second.body + i));
+        same("body", (a.header, a.arity, a.in_heap), (b.header, b.arity, b.in_heap))?;
+        same("start of a body", a.pc - self.first.pc, b.pc - self.second.pc)?;
+        same("name", code.name_of(self.first.body + i), code.name_of(self.second.body + i))?;
+        if a.form == NONE || b.form == NONE {
+            return same("form", a.form, b.form);
+        }
+        let (a, b) = (&code.forms[a.form as usize], &code.forms[b.form as usize]);
+        same("form", (&a.names, a.ellipsis), (&b.names, b.ellipsis))?;
+        a.defaults
+            .iter()
+            .zip(&b.defaults)
+            .try_for_each(|(&a, &b)| if a == NONE || b == NONE { same("default", a, b) } else { self.descriptor(a, b) })
+    }
+
+    fn late(&self, i: u32) -> Check {
+        let code = &self.vm.code;
+        let (a, b) = (code.lates.get(self.first.late + i), code.lates.get(self.second.late + i));
+        same("late value", (a.start, a.end, a.level, a.name), (b.start, b.end, b.level, b.name))?;
+        same("body", a.body - self.first.body, b.body - self.second.body)?;
+        self.scope_number(a.scope, b.scope)
+    }
+
+    fn scope_number(&self, a: u32, b: u32) -> Check {
+        let new = if b < self.second.scope { b } else { b - self.second.scope + self.first.scope };
+        same("scope", a, new)
+    }
+
+    fn scope(&self, i: u32) -> Check {
+        let code = &self.vm.code;
+        let (a, b) = (code.scopes.get(self.first.scope + i), code.scopes.get(self.second.scope + i));
+        self.scope_number(a.parent, b.parent)?;
+        same("level", a.level, b.level)?;
+        if a.first == NONE || b.first == NONE {
+            return same("with", (a.first, a.end), (b.first, b.end));
+        }
+        same("number of names", a.end - a.first, b.end - b.first)?;
+        (0..a.end - a.first)
+            .try_for_each(|i| same("name", code.scope_names.get(a.first + i), code.scope_names.get(b.first + i)))
+    }
+}
+
+/// The text of a trace about `a.b.c`. Nix shows the value of a dynamic name.
+pub(crate) fn selection_text(syms: &Syms, names: &[u32]) -> String {
+    let show = |&name: &u32| if name & DYNAMIC != 0 { "${…}".to_string() } else { syms.show(name) };
+    format!("while evaluating the attribute '{}'", names.iter().map(show).collect::<Vec<_>>().join("."))
+}

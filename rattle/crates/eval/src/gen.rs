@@ -8,9 +8,12 @@
 use crate::code::*;
 use crate::error::Msg;
 use crate::heap::{Heap, header};
+use crate::lex::{Lexer, class, is_class};
 use crate::origin::Origins;
 use crate::parse::*;
+use crate::pos::{Lines, Pos};
 use crate::shape::Shapes;
+use crate::source::{Trail, UnitSource, interpolation_of, position_of, selection_text, start_of};
 use crate::sym::{self, Syms};
 use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
@@ -30,11 +33,13 @@ mod entry {
     }
 }
 
+/// The level and the slot of an entry of a scope, if it is not a constant.
+pub(crate) fn slot_of_name(entry: u64) -> Option<(u32, u32)> {
+    if entry & entry::CONSTANT != 0 { None } else { Some(((entry >> 32) as u32, entry as u32 >> 1)) }
+}
+
 /// At most this many arguments go to one frame, for `a: b: c: …`.
 const MAX_ARITY: u16 = 6;
-/// A ready literal has at most so many items, and nests at most so deep.
-const READY_ITEMS: u32 = 8;
-const READY_DEPTH: u32 = 2;
 /// A larger frame could jump over the guard at the end of the operand stack.
 const MAX_STACK_FRAME: u32 = 0xFFFF;
 
@@ -52,10 +57,14 @@ pub struct GenState {
     outer: Vec<(Sym, u64)>,
     withs: Vec<Local>,
     sources: Vec<SourceAt>,
+    /// The ends of the tables before the last unit.
+    pub(crate) first: Ends,
+    /// The positions of the unit that somebody asked for last.
+    pub(crate) source: Option<UnitSource>,
 }
 
 impl GenState {
-    pub fn new() -> GenState {
+    pub fn new(code: &Code) -> GenState {
         GenState {
             names: Vec::new(),
             consts: NumberMap::new(1 << 14),
@@ -65,6 +74,8 @@ impl GenState {
             outer: Vec::new(),
             withs: Vec::new(),
             sources: Vec::new(),
+            first: code.ends(),
+            source: None,
         }
     }
 
@@ -123,9 +134,11 @@ struct Gen<'v> {
     code: &'v mut Code,
     state: &'v mut GenState,
     tree: &'v Tree,
-    /// Show values as Nix does without `--strict`: some that could be ready must be thunks.
-    lazy_print: bool,
     file: FileId,
+    text: &'static [u8],
+    /// The path of the file, or something that is no path for the text of `-E`.
+    path: &'static [u8],
+    is_in_file: bool,
     /// The code of the bodies that are not complete, one after the other.
     words: Vec<u32>,
     level: u32,
@@ -133,49 +146,97 @@ struct Gen<'v> {
     frames: Vec<Frame>,
     /// This body has a frame of its own.
     has_frame: bool,
+    /// The position of the next operations. Only a trail reads it.
+    at: u32,
+    /// `None` when it makes new code.
+    trail: Option<Box<Trail>>,
     error: Option<SyntaxError>,
 }
 
 impl Vm {
     /// `extra` has the names of `scopedImport`.
     pub fn compile_file(&mut self, f: FileId, extra: &[(Sym, Word)]) -> std::result::Result<BodyId, SyntaxError> {
-        let mut tree = self.generator.tree.take().expect("one compile at a time");
-        let file = self.files.file(f);
-        let late = self.options.late && !self.checks.is_exact(f);
-        let parsed = parse(file.text, &mut self.syms, file.dir, late, &mut tree);
+        let leaves_out = self.options.late && !self.checks.is_exact(f);
         let scope = self.scope_of_names(extra);
-        let made = parsed.and_then(|()| {
-            self.code.units.push(Unit { pc: self.code.end(), body: self.code.bodies.len(), file: f, late: NONE });
-            self.with_gen(&tree, f, scope, 0, |r#gen| r#gen.thunk(tree.root))
-        });
-        self.generator.tree = Some(tree);
-        self.verify_new_bodies();
-        made
+        self.compile_unit(f, NONE, scope, leaves_out)
     }
 
     /// Makes the code of a late value. The result is its address.
     #[inline(never)]
     pub fn compile_late(&mut self, late: u32) -> std::result::Result<u32, SyntaxError> {
-        let Late { file: f, start, end, scope, level, .. } = self.code.lates.get(late);
-        let mut tree = self.generator.tree.take().expect("one compile at a time");
-        let file = self.files.file(f);
-        let parsed = parse_at(file.text, start, end, &mut self.syms, file.dir, &mut tree);
-        let made = parsed.and_then(|()| {
-            self.code.units.push(Unit { pc: self.code.end(), body: self.code.bodies.len(), file: f, late });
-            self.with_gen(&tree, f, scope, level, |r#gen| {
-                r#gen.expr(tree.root, true)?;
-                Ok(r#gen.code.place_late(late, &r#gen.words))
-            })
-        });
-        self.generator.tree = Some(tree);
-        self.verify_new_bodies();
-        made
+        let Late { file, scope, .. } = self.code.lates.get(late);
+        self.compile_unit(file, late, scope, true)
     }
 
-    /// Compiles a body again and gives `(word offset, byte)` for its operations. It makes no code.
-    ///
-    /// NOT DONE (team C). `Unit` and `Late` have what it needs.
-    pub fn recompile(&mut self, _b: BodyId, _marks: &mut Vec<(u32, u32)>) {}
+    /// The result is the body of a file, or the address of the code of a late value.
+    fn compile_unit(
+        &mut self,
+        file: FileId,
+        late: u32,
+        scope: u32,
+        leaves_out: bool,
+    ) -> std::result::Result<u32, SyntaxError> {
+        let first = self.code.ends();
+        let unit = Unit { pc: first.pc, body: first.body, lit: first.lit, file, late, scope, leaves_out };
+        self.code.units.push(unit);
+        let made = self.generate(&unit, None)?.0;
+        if cfg!(debug_assertions) {
+            self.generator.first = first;
+            self.check_unit(made);
+        }
+        Ok(made)
+    }
+
+    /// Compiles a unit again, calls `look` with the ends of the tables before the new code, then drops this code.
+    pub(crate) fn compile_again(&mut self, number: u32, look: impl FnOnce(&mut Vm, &Ends)) -> UnitSource {
+        let unit = self.code.units[number as usize];
+        let now = self.code.ends();
+        let trail = Some(Box::new(Trail::new(number, &unit, &now)));
+        let (_, trail) = self.generate(&unit, trail).unwrap_or_else(|error| panic!("the second compile: {error:?}"));
+        look(self, &now);
+        self.code.roll_back(&now);
+        trail.expect("a trail").end()
+    }
+
+    /// The word offsets of the operations of a body, and their bytes in the text. `body_source` has more.
+    pub fn recompile(&mut self, b: BodyId, marks: &mut Vec<(u32, u32)>) {
+        if let Some((_, source)) = self.body_source(b) {
+            marks.extend_from_slice(&source.marks);
+        }
+    }
+
+    /// The value of a cell, if Nix has made it at this time. A late value such as a long string is not a thunk for Nix.
+    pub(crate) fn known_value(&mut self, cell: Word) -> Option<Word> {
+        if let Some(value) = self.heap.done(cell) {
+            return Some(value);
+        }
+        let body = self.heap.waiting_body(cell)?;
+        let late = self.code.late_of(body)?;
+        if self.code.word(self.code.body(body).pc) & 0xFF == op::LATE {
+            self.compile_late(late).ok()?;
+        }
+        let pc = self.code.body(body).pc;
+        let is_constant = self.code.word(pc) & 0xFF == op::K && self.code.word(pc + 8) & 0xFF == op::RET;
+        if is_constant { Some(self.code.word(pc + 4)).filter(|&value| value != EMPTY_SET) } else { None }
+    }
+
+    fn generate(
+        &mut self,
+        unit: &Unit,
+        trail: Option<Box<Trail>>,
+    ) -> std::result::Result<(u32, Option<Box<Trail>>), SyntaxError> {
+        let mut tree = self.generator.tree.take().expect("one compile at a time");
+        let file = self.files.file(unit.file);
+        let parsed = if unit.late == NONE {
+            parse(file.text, &mut self.syms, file.dir, unit.leaves_out, &mut tree)
+        } else {
+            let Late { start, end, .. } = self.code.lates.get(unit.late);
+            parse_at(file.text, start, end, &mut self.syms, file.dir, &mut tree)
+        };
+        let made = parsed.and_then(|()| self.with_gen(&tree, unit, trail, |r#gen| r#gen.unit(unit.late)));
+        self.generator.tree = Some(tree);
+        made
+    }
 
     fn scope_of_names(&mut self, names: &[(Sym, Word)]) -> u32 {
         if names.is_empty() {
@@ -191,55 +252,60 @@ impl Vm {
     fn with_gen<T>(
         &mut self,
         tree: &Tree,
-        file: FileId,
-        scope: u32,
-        level: u32,
+        unit: &Unit,
+        trail: Option<Box<Trail>>,
         make: impl FnOnce(&mut Gen) -> Result<T>,
-    ) -> std::result::Result<T, SyntaxError> {
+    ) -> std::result::Result<(T, Option<Box<Trail>>), SyntaxError> {
         self.generator.make_room(self.syms.len());
-        self.generator.enter_scope(scope, &self.code);
+        self.generator.enter_scope(unit.scope, &self.code);
         self.generator.sources.clear();
         self.generator.sources.resize(tree.sources.len(), SourceAt::Constant(NULL));
         let mut words = std::mem::take(&mut self.generator.words);
         words.clear();
+        let file = self.files.file(unit.file);
         let mut r#gen = Gen {
             syms: &self.syms,
             heap: &mut self.heap,
             shapes: &mut self.shapes,
             origins: &mut self.origins,
+            level: if unit.late == NONE { 0 } else { self.code.lates.get(unit.late).level },
             code: &mut self.code,
             state: &mut self.generator,
             tree,
-            lazy_print: self.options.lazy_print,
-            file,
+            file: unit.file,
+            text: file.text,
+            path: file.path,
+            is_in_file: file.path.starts_with(b"/"),
             words,
-            level,
-            scope,
+            scope: unit.scope,
             frames: Vec::new(),
             has_frame: false,
+            at: NONE,
+            trail,
             error: None,
         };
         let made = make(&mut r#gen);
-        let Gen { words, error, .. } = r#gen;
+        let Gen { words, error, trail, .. } = r#gen;
         self.generator.words = words;
-        made.map_err(|Bad| {
-            // Some names are still those of an inner scope.
-            self.generator.leave_scope();
-            error.expect("an error")
-        })
-    }
-
-    fn verify_new_bodies(&mut self) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let Some(&unit) = self.code.units.last() else { return };
-        let own = if unit.late == NONE { None } else { Some(self.code.lates.get(unit.late).body) };
-        for body in (unit.body..self.code.bodies.len()).chain(own) {
-            if let Err(error) = self.code.verify(body) {
-                panic!("{error}\n{}", self.code.show(body, &self.syms));
+        match made {
+            Ok(made) => Ok((made, trail)),
+            Err(Bad) => {
+                // Some names are still those of an inner scope.
+                self.generator.leave_scope();
+                Err(error.expect("an error"))
             }
         }
+    }
+
+    /// `made` is the result of `compile_unit`.
+    fn check_unit(&mut self, made: u32) {
+        let number = self.code.units.len() as u32 - 1;
+        let late = self.code.units[number as usize].late;
+        let root = if late == NONE { made } else { self.code.lates.get(late).body };
+        if let Err((body, error)) = self.code.verify_unit(number, root, &self.shapes) {
+            panic!("{error}\n{}", self.show_body(body));
+        }
+        self.check_second_compile();
     }
 }
 
@@ -290,6 +356,26 @@ impl GenState {
     }
 }
 
+/// What Nix says about an error in a part of a string, a path or a sum, and about a part that is no text.
+const IN_PART: &str = "in an operand of '+'";
+const PART: &str = "while evaluating a path segment";
+
+/// The start of each function whose argument a body takes, and of each name of its set pattern.
+fn function_positions(tree: &Tree, mut node: Node, arity: u16) -> (Vec<u32>, Vec<u32>) {
+    let mut arguments = Vec::new();
+    loop {
+        arguments.push(node.at);
+        let Lambda { formals: (first, end), body, .. } = tree.lambdas[node.a as usize];
+        if first != NONE {
+            return (arguments, tree.formals[first as usize..end as usize].iter().map(|formal| formal.at).collect());
+        }
+        if arguments.len() == arity as usize {
+            return (arguments, Vec::new());
+        }
+        node = tree.node(body);
+    }
+}
+
 /// What to put back at the end of a scope.
 struct Mark {
     names: usize,
@@ -306,7 +392,31 @@ impl Gen<'_> {
     #[inline(always)]
     fn emit(&mut self, op: u32, a: u32) {
         debug_assert!(a < 1 << 24);
+        self.mark();
         self.words.push(operation(op, a));
+    }
+
+    #[inline(always)]
+    fn mark(&mut self) {
+        if let Some(trail) = &mut self.trail {
+            trail.mark(self.words.len(), self.at);
+        }
+    }
+
+    /// The position that Nix gives an expression. Without a trail, nobody needs it.
+    #[inline(always)]
+    fn position(&self, n: NodeId) -> u32 {
+        if self.trail.is_some() { position_of(self.tree, self.text, n) } else { NONE }
+    }
+
+    /// Nix adds a trace with this text and this position to the errors of the operations from `first` on.
+    #[inline(always)]
+    fn within(&mut self, first: usize, text: &str, at: u32) {
+        if let Some(trail) = &mut self.trail
+            && !text.is_empty()
+        {
+            trail.within(first, self.words.len(), text.to_string(), at);
+        }
     }
 
     #[inline(always)]
@@ -317,7 +427,8 @@ impl Gen<'_> {
     /// `op`, name, a new cache.
     fn emit_named(&mut self, op: u32, name: Sym) {
         let cache = self.code.caches.push(NEW_CACHE);
-        self.words.extend_from_slice(&[operation(op, 0), name, cache]);
+        self.emit(op, 0);
+        self.words.extend_from_slice(&[name, cache]);
     }
 
     /// Emits a jump whose distance is not known yet.
@@ -335,23 +446,48 @@ impl Gen<'_> {
         }
     }
 
-    fn finish(&mut self, start: usize, body: Body) -> BodyId {
+    /// Ends the code of a thunk.
+    fn finish(&mut self, start: usize) -> BodyId {
+        let number = self.finish_function(start, Body::THUNK);
+        if let Some(trail) = &mut self.trail {
+            trail.end_body(start, number, Vec::new(), Vec::new());
+        }
+        number
+    }
+
+    /// The caller tells the trail.
+    fn finish_function(&mut self, start: usize, body: Body) -> BodyId {
         let number = self.code.push_body(&self.words[start..], body);
         self.words.truncate(start);
         number
     }
 
-    fn thunk(&mut self, n: NodeId) -> Result<BodyId> {
-        let start = self.words.len();
-        let had_frame = std::mem::replace(&mut self.has_frame, false);
-        self.expr(n, true)?;
-        self.has_frame = had_frame;
-        Ok(self.finish(start, Body::THUNK))
+    /// The code of a file or of a late value.
+    fn unit(&mut self, late: u32) -> Result<u32> {
+        if late == NONE {
+            return self.thunk(self.tree.root, NONE);
+        }
+        let Late { name, body, .. } = self.code.lates.get(late);
+        self.named_expr(self.tree.root, name, true)?;
+        if let Some(trail) = &mut self.trail {
+            trail.end_known(0, body, Vec::new(), Vec::new());
+            return Ok(self.code.push_words(&self.words));
+        }
+        Ok(self.code.place_late(late, &self.words))
     }
 
-    fn late(&mut self, node: Node) -> BodyId {
+    /// `name` is the name of a function, if the value is one.
+    fn thunk(&mut self, n: NodeId, name: Sym) -> Result<BodyId> {
+        let start = self.words.len();
+        let had_frame = std::mem::replace(&mut self.has_frame, false);
+        self.named_expr(n, name, true)?;
+        self.has_frame = had_frame;
+        Ok(self.finish(start))
+    }
+
+    fn late(&mut self, node: Node, name: Sym) -> BodyId {
         let (start, end) = (node.a, node.b);
-        self.code.push_late(Late { file: self.file, start, end, scope: self.scope, level: self.level, body: 0 })
+        self.code.push_late(Late { file: self.file, start, end, scope: self.scope, level: self.level, name, body: 0 })
     }
 
     // Names.
@@ -370,7 +506,7 @@ impl Gen<'_> {
         self.state.names[name as usize] |= 1;
     }
 
-    fn mark(&self) -> Mark {
+    fn open_mark(&self) -> Mark {
         Mark { names: self.state.outer.len(), scope: self.scope }
     }
 
@@ -400,7 +536,9 @@ impl Gen<'_> {
         }
         if found != entry::UNKNOWN {
             let at = Local { level: (found >> 32) as u32, slot: found as u32 >> 1 };
-            return Meaning::Local { at, ready: found & 1 != 0 };
+            // A thunk or an inner function runs after all slots of the frames around it are filled.
+            let is_outer = !self.has_frame || at.level != self.level;
+            return Meaning::Local { at, ready: is_outer || found & 1 != 0 };
         }
         if self.state.withs.is_empty() { Meaning::Unknown } else { Meaning::With }
     }
@@ -434,7 +572,10 @@ impl Gen<'_> {
         let known = self.state.consts.get(word as u64);
         let index = known.unwrap_or_else(|| {
             let index = self.code.consts.push(word);
-            self.state.consts.insert(word as u64, index);
+            // The table loses this entry when a second compile ends.
+            if self.trail.is_none() {
+                self.state.consts.insert(word as u64, index);
+            }
             index
         });
         desc::make(desc::CONST, index)
@@ -448,7 +589,9 @@ impl Gen<'_> {
         desc::make(desc::WIDE_LOCAL, self.code.descs.extend(&[at.slot, depth]))
     }
 
-    /// How to fill a slot, an argument or an item with the value of a node.
+    /// How to fill a slot, an argument or an item with the value of a node. This is `maybeThunk` of Nix.
+    ///
+    /// `[ 1 ]`, `{ }` and `x: x` need no thunk, but `trace`, errors and output without `--strict` show that Nix makes one.
     fn desc(&mut self, n: NodeId) -> Result<u32> {
         self.named_desc(n, NONE)
     }
@@ -456,60 +599,51 @@ impl Gen<'_> {
     /// `name` is the name of a binding. A function shows it in errors.
     fn named_desc(&mut self, n: NodeId, name: Sym) -> Result<u32> {
         let node = self.tree.node(n);
-        if self.lazy_print && matches!(node.kind, NodeKind::Set | NodeKind::Lambda) {
-            return Ok(desc::make(desc::THUNK, self.thunk(n)?));
+        if node.kind == NodeKind::Late {
+            let known = self.only_name(node).and_then(|only| self.ready_name(only));
+            return Ok(known.unwrap_or_else(|| desc::make(desc::THUNK, self.late(node, name))));
         }
-        if let Some(word) = self.constant(node) {
-            return Ok(self.const_desc(word));
+        let known = match node.kind {
+            NodeKind::Set => None,
+            NodeKind::Var => self.ready_name(node.a),
+            _ => self.constant(node).map(|word| self.const_desc(word)),
+        };
+        if let Some(descriptor) = known {
+            return Ok(descriptor);
         }
-        match node.kind {
-            NodeKind::Var => {
-                if let Meaning::Local { at, ready: true } = self.meaning(node.a) {
-                    return Ok(self.local_desc(at));
-                }
-            }
-            NodeKind::Late => return Ok(desc::make(desc::THUNK, self.late(node))),
-            NodeKind::Lambda => return Ok(desc::make(desc::FUNCTION, self.function(node, name)?)),
-            NodeKind::Set if self.is_ready(n, READY_DEPTH) => {
-                return Ok(desc::make(desc::READY_SET, self.literal(node.a)?));
-            }
-            NodeKind::List if !self.lazy_print && self.is_ready(n, READY_DEPTH) => {
-                let mut items = vec![node.b];
-                self.items(node, &mut items)?;
-                return Ok(desc::make(desc::READY_LIST, self.code.descs.extend(&items)));
-            }
-            _ => {}
-        }
-        Ok(desc::make(desc::THUNK, self.thunk(n)?))
+        Ok(desc::make(desc::THUNK, self.thunk(n, name)?))
     }
 
-    /// Whether the value can be made at once: only constants and filled slots are in it.
-    fn is_ready(&self, n: NodeId, depth: u32) -> bool {
-        let node = self.tree.node(n);
-        match node.kind {
-            NodeKind::Int | NodeKind::Float | NodeKind::Text | NodeKind::LongText | NodeKind::Path => true,
-            NodeKind::Var => matches!(self.meaning(node.a), Meaning::Constant(_) | Meaning::Local { ready: true, .. }),
-            NodeKind::Set => {
-                let set = self.tree.sets[node.a as usize];
-                let is_plain = !set.recursive && set.dynamic == 0 && set.sources == NONE;
-                set.count == 0
-                    || depth > 0
-                        && is_plain
-                        && set.count <= READY_ITEMS
-                        && self.tree.bindings_of(node.a).all(|binding| self.is_ready(binding.value, depth - 1))
-            }
-            NodeKind::List => {
-                node.b == 0
-                    || depth > 0
-                        && node.b <= READY_ITEMS
-                        && self.list_items(node).iter().all(|&item| self.is_ready(item, depth - 1))
-            }
-            _ => false,
+    /// The value of a name that needs no thunk.
+    fn ready_name(&mut self, name: Sym) -> Option<u32> {
+        match self.meaning(name) {
+            Meaning::Constant(word) => Some(self.const_desc(word)),
+            Meaning::Local { at, ready: true } => Some(self.local_desc(at)),
+            _ => None,
         }
     }
 
-    fn list_items(&self, node: Node) -> &[NodeId] {
-        &self.tree.extra[node.a as usize..][..node.b as usize]
+    /// The name, if the text of a late value has only a variable, comments and parentheses.
+    fn only_name(&self, node: Node) -> Option<Sym> {
+        let last = self.text[..node.b as usize].trim_ascii_end().last()?;
+        if !is_class(*last, class::ID) && !matches!(last, b')' | b'/') {
+            return None;
+        }
+        let mut lexer = Lexer::new(self.text, node.a as usize);
+        lexer.skip_space();
+        while lexer.byte(lexer.next) == b'(' {
+            lexer.next += 1;
+            lexer.skip_space();
+        }
+        let start = lexer.next;
+        lexer.next = lexer.run(start, class::ID);
+        let name = &self.text[start..lexer.next];
+        lexer.skip_space();
+        while lexer.next < node.b as usize && lexer.byte(lexer.next) == b')' {
+            lexer.next += 1;
+            lexer.skip_space();
+        }
+        if lexer.next < node.b as usize { None } else { self.syms.find(name) }
     }
 
     /// Adds the descriptors of the items of a list.
@@ -522,16 +656,17 @@ impl Gen<'_> {
 
     // Functions.
 
+    /// The functions in the body of a function have its name, too.
     fn function(&mut self, node: Node, name: Sym) -> Result<BodyId> {
         let start = self.words.len();
         let had_frame = std::mem::replace(&mut self.has_frame, true);
-        let mark = self.mark();
+        let mark = self.open_mark();
         self.level += 1;
         self.frames.push(Frame { slots: 0 });
         let lambda = self.tree.lambdas[node.a as usize];
         let (mut body, inner) =
             if lambda.formals.0 == NONE { self.arguments(lambda, &mark) } else { self.pattern(lambda, &mark)? };
-        self.expr(inner, true)?;
+        self.named_expr(inner, name, true)?;
         let slots = self.frames.pop().expect("a frame").slots;
         self.check_frame(slots, node.at)?;
         body.header = header(Kind::Frame, slots);
@@ -539,9 +674,13 @@ impl Gen<'_> {
         self.level -= 1;
         self.has_frame = had_frame;
         self.close_scope(mark);
-        let number = self.finish(start, body);
+        let number = self.finish_function(start, body);
+        if let Some(trail) = &mut self.trail {
+            let (arguments, formals) = function_positions(self.tree, node, body.arity);
+            trail.end_body(start, number, arguments, formals);
+        }
         if name != NONE {
-            self.code.names.push((number, FunctionName { name }));
+            self.code.names.push((number, name));
         }
         Ok(number)
     }
@@ -585,7 +724,7 @@ impl Gen<'_> {
         self.open_scope(mark);
         let mut defaults = Vec::with_capacity(formals.len());
         for formal in formals {
-            defaults.push(if formal.default == NONE { NONE } else { self.named_desc(formal.default, formal.name)? });
+            defaults.push(if formal.default == NONE { NONE } else { self.desc(formal.default)? });
             self.set_ready(formal.name);
         }
         let names = formals.iter().map(|formal| formal.name).collect();
@@ -643,7 +782,7 @@ impl Gen<'_> {
             self.dynamic_names(node.a)?;
         } else {
             self.framed(tail, node.at, |this| {
-                let mark = this.mark();
+                let mark = this.open_mark();
                 if set.recursive {
                     this.recursive_set(node.a)?;
                 } else {
@@ -712,8 +851,9 @@ impl Gen<'_> {
     }
 
     /// A thunk for one name of an `inherit (e)`.
-    fn inherited(&mut self, source: u32, name: Sym) -> u32 {
+    fn inherited(&mut self, source: u32, name: Sym, at: u32) -> u32 {
         let start = self.words.len();
+        self.at = at;
         match self.state.sources[source as usize] {
             SourceAt::Constant(word) => {
                 self.emit(op::K, 0);
@@ -723,7 +863,15 @@ impl Gen<'_> {
         }
         self.emit_named(op::SEL, name);
         self.emit(op::RET, 0);
-        desc::make(desc::THUNK, self.finish(start, Body::THUNK))
+        self.within_selection(start, &[name], at);
+        desc::make(desc::THUNK, self.finish(start))
+    }
+
+    fn within_selection(&mut self, first: usize, names: &[Sym], at: u32) {
+        if self.trail.is_some() {
+            let text = selection_text(self.syms, names);
+            self.within(first, &text, at);
+        }
     }
 
     /// The names of a set that is not recursive, without its dynamic names.
@@ -732,21 +880,31 @@ impl Gen<'_> {
         let mut entries = Vec::with_capacity(tree.sets[set as usize].count as usize);
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC == 0) {
             let descriptor = match binding.kind {
-                BindingKind::InheritedFrom => self.inherited(binding.value, binding.name),
+                BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
                 _ => self.named_desc(binding.value, binding.name)?,
             };
             entries.push((binding.name, descriptor));
         }
         entries.sort_unstable_by_key(|&(name, descriptor)| pair(name, descriptor));
-        Ok(self.push_literal(&entries))
+        Ok(self.push_literal(set, &entries))
     }
 
-    fn push_literal(&mut self, entries: &[(Sym, u32)]) -> LitId {
+    /// `entries` has the static names of `set`, sorted by symbol. Without a `set`, the names have no positions.
+    fn push_literal(&mut self, set: u32, entries: &[(Sym, u32)]) -> LitId {
         let names: Vec<Sym> = entries.iter().map(|entry| entry.0).collect();
         let descs: Vec<u32> = entries.iter().map(|entry| entry.1).collect();
         let shape = self.shapes.intern(&names);
         let desc = self.code.descs.extend(&descs);
-        let origin = self.origins.literal(self.code.lits.len());
+        let number = self.code.lits.len();
+        let has_positions = set != NONE && !names.is_empty();
+        let origin = if self.trail.is_none() && has_positions { self.origins.literal(number) } else { 0 };
+        if let Some(trail) = &mut self.trail
+            && has_positions
+        {
+            for binding in self.tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC == 0) {
+                trail.name(number, binding.name, binding.at);
+            }
+        }
         self.code.lits.push(Lit { shape, n: names.len() as u32, desc, origin })
     }
 
@@ -755,12 +913,13 @@ impl Gen<'_> {
         let slots = self.recursive_names(set, has_overrides)?;
         let entries: Vec<(Sym, u32)> =
             slots.iter().map(|&(name, slot)| (name, self.local_desc(Local { level: self.level, slot }))).collect();
-        let literal = self.push_literal(&entries);
+        let literal = self.push_literal(set, &entries);
         if !has_overrides {
             self.emit(op::SET, literal);
             return Ok(());
         }
         let overrides = slots.iter().find(|entry| entry.0 == sym::OVERRIDES).expect("__overrides").1;
+        self.at = NONE;
         self.load(Local { level: self.level, slot: overrides });
         self.emit(op::OVERRIDE, literal);
         Ok(())
@@ -770,7 +929,7 @@ impl Gen<'_> {
     ///
     /// `__overrides` can change a slot, so with it, no other slot may have a copy of a value.
     fn recursive_names(&mut self, set: u32, all_thunks: bool) -> Result<Vec<(Sym, u32)>> {
-        let mark = self.mark();
+        let mark = self.open_mark();
         let tree = self.tree;
         let mut names = Vec::with_capacity(tree.sets[set as usize].count as usize);
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC == 0) {
@@ -794,8 +953,8 @@ impl Gen<'_> {
         for (binding, outer) in names {
             descs.push(match binding.kind {
                 BindingKind::Inherited => outer,
-                BindingKind::InheritedFrom => self.inherited(binding.value, binding.name),
-                BindingKind::Plain if all_thunks => self.thunk_desc(binding.value)?,
+                BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
+                BindingKind::Plain if all_thunks => self.thunk_desc(binding.value, binding.name)?,
                 BindingKind::Plain => self.named_desc(binding.value, binding.name)?,
             });
             self.set_ready(binding.name);
@@ -806,9 +965,9 @@ impl Gen<'_> {
         Ok(slots)
     }
 
-    fn thunk_desc(&mut self, n: NodeId) -> Result<u32> {
+    fn thunk_desc(&mut self, n: NodeId, name: Sym) -> Result<u32> {
         let node = self.tree.node(n);
-        let body = if node.kind == NodeKind::Late { self.late(node) } else { self.thunk(n)? };
+        let body = if node.kind == NodeKind::Late { self.late(node, name) } else { self.thunk(n, name)? };
         Ok(desc::make(desc::THUNK, body))
     }
 
@@ -818,11 +977,14 @@ impl Gen<'_> {
             return Ok(());
         }
         let tree = self.tree;
-        for (i, binding) in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC != 0).enumerate() {
+        for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC != 0) {
             self.emit(op::PUSH, 0);
             self.expr(binding.name & !DYNAMIC, false)?;
             let value = self.desc(binding.value)?;
-            self.emit(op::ADYN, i as u32);
+            self.at = binding.at;
+            let at = Pos { file: self.file, byte: binding.at };
+            let origin = if self.trail.is_none() { self.origins.dynamic(at) } else { 0 };
+            self.emit(op::ADYN, origin);
             self.operand(value);
         }
         Ok(())
@@ -838,7 +1000,8 @@ impl Gen<'_> {
         } else if at.slot <= MAX_LOCAL_SLOT && depth <= MAX_LOCAL_DEPTH {
             self.emit(op::LOCD, local(at.slot, depth));
         } else {
-            self.words.extend_from_slice(&[operation(op::WIDE, 0), at.slot, depth]);
+            self.emit(op::WIDE, 0);
+            self.words.extend_from_slice(&[at.slot, depth]);
         }
     }
 
@@ -852,20 +1015,28 @@ impl Gen<'_> {
         }
     }
 
-    /// Pushes the value of a node.
-    fn push(&mut self, n: NodeId) -> Result<()> {
+    /// Pushes the value of an operand. `text` is what Nix says about its errors.
+    fn push(&mut self, n: NodeId, text: &str) -> Result<()> {
         if let Some(word) = self.constant(self.tree.node(n)) {
             self.emit(op::PUSHK, 0);
             self.operand(word);
             return Ok(());
         }
-        self.expr(n, false)?;
+        self.operand_of(n, text)?;
         self.emit(op::PUSH, 0);
         Ok(())
     }
 
+    /// `acc` = the value of an operand.
+    fn operand_of(&mut self, n: NodeId, text: &str) -> Result<()> {
+        let first = self.words.len();
+        self.expr(n, false)?;
+        self.within(first, text, self.position(n));
+        Ok(())
+    }
+
     /// Pushes a part of a string, a path or a sum.
-    fn push_part(&mut self, n: NodeId, flags: u32) -> Result<()> {
+    fn push_part(&mut self, n: NodeId, flags: u32, at: u32) -> Result<()> {
         if let Some(word) = self.constant(self.tree.node(n))
             && self.is_plain_part(word, flags)
         {
@@ -873,15 +1044,35 @@ impl Gen<'_> {
             self.operand(word);
             return Ok(());
         }
-        self.expr(n, false)?;
+        self.operand_of(n, IN_PART)?;
+        self.at = at;
         self.emit(op::PUSHS, flags);
+        self.within(self.words.len() - 1, PART, at);
         Ok(())
+    }
+
+    /// The `${` of a part of a string or a path.
+    fn part_position(&self, n: NodeId) -> u32 {
+        if self.trail.is_some() { interpolation_of(self.tree, self.text, n) } else { NONE }
     }
 
     /// Whether `PUSHS` leaves a constant as it is.
     fn is_plain_part(&self, word: Word, flags: u32) -> bool {
         self.heap.is_string(word)
             || flags & part::FIRST != 0 && (self.heap.as_number(word).is_some() || self.heap.as_path(word).is_some())
+    }
+
+    /// As `expr`. A function gets the name, as in `ExprLambda::setName` of N/nixexpr.cc.
+    fn named_expr(&mut self, n: NodeId, name: Sym, tail: bool) -> Result<()> {
+        let node = self.tree.node(n);
+        if node.kind != NodeKind::Lambda {
+            return self.expr(n, tail);
+        }
+        let body = self.function(node, name)?;
+        self.at = node.at;
+        self.emit(op::MK, 0);
+        self.operand(desc::make(desc::FUNCTION, body));
+        self.end(tail)
     }
 
     /// Emits code that makes `acc` the value of the node. With `tail`, the body ends there.
@@ -892,23 +1083,20 @@ impl Gen<'_> {
             self.operand(word);
             return self.end(tail);
         }
+        self.at = node.at;
         match node.kind {
             NodeKind::Var => self.variable(node)?,
-            NodeKind::CurPos => self.current_position(node),
+            NodeKind::CurPos => self.current_position(node.at),
             NodeKind::Select => return self.select(node, tail),
             NodeKind::Call => self.call(node)?,
             NodeKind::SearchPath => {
                 let text = self.const_desc(sym_word(node.a));
-                self.call_operator(sym::FIND_FILE, |this| {
+                self.call_operator(sym::FIND_FILE, node.at, |this| {
                     let path = this.operator_desc(sym::NIX_PATH, node.at)?;
                     Ok(vec![path, text])
                 })?;
             }
-            NodeKind::Lambda => {
-                let body = self.function(node, NONE)?;
-                self.emit(op::MK, 0);
-                self.operand(desc::make(desc::FUNCTION, body));
-            }
+            NodeKind::Lambda => return self.named_expr(n, NONE, tail),
             NodeKind::If => return self.choice(node, tail),
             NodeKind::Let => return self.let_in(node, tail),
             NodeKind::With => return self.with(node, tail),
@@ -921,7 +1109,8 @@ impl Gen<'_> {
             }
             NodeKind::Assert => {
                 let mut passed = Vec::new();
-                self.jump(node.a, true, &mut passed)?;
+                self.jump(node.a, true, &mut passed, "in the condition of the assert statement")?;
+                self.at = node.at;
                 let assert = Assert { file: self.file, at: node.at, scope: self.scope, level: self.level };
                 self.code.asserts.push(assert);
                 self.emit(op::FAIL, self.code.asserts.len() as u32 - 1);
@@ -930,36 +1119,43 @@ impl Gen<'_> {
             }
             NodeKind::Interpolation => {
                 for i in 0..node.b {
-                    self.push_part(self.tree.extra[(node.a + i) as usize], part::COPY)?;
+                    let part = self.tree.extra[(node.a + i) as usize];
+                    self.push_part(part, part::COPY, self.part_position(part))?;
                 }
                 self.emit(op::CATS, node.b);
             }
             NodeKind::InterpolatedPath => {
-                self.push(self.tree.extra[node.a as usize])?;
+                self.push(self.tree.extra[node.a as usize], "")?;
                 for i in 1..node.b {
-                    self.push_part(self.tree.extra[(node.a + i) as usize], 0)?;
+                    let part = self.tree.extra[(node.a + i) as usize];
+                    self.push_part(part, 0, self.part_position(part))?;
                 }
+                self.at = node.at;
                 self.emit(op::CATP, node.b);
             }
-            NodeKind::Update => {
-                self.expr(node.b, false)?;
-                self.emit(op::CHKS, 0);
-                self.emit(op::PUSH, 0);
-                self.expr(node.a, false)?;
-                self.emit(op::UPD, 0);
-            }
+            NodeKind::Update => self.update(node)?,
             NodeKind::Concat => {
-                self.push(node.a)?;
-                self.expr(node.b, false)?;
+                self.push(node.a, "in the left operand of '++'")?;
+                self.operand_of(node.b, "in the right operand of '++'")?;
+                self.at = node.at;
                 self.emit(op::LCAT, 0);
+                self.within(self.words.len() - 1, "while evaluating one of the elements to concatenate", node.at);
             }
             NodeKind::Add => {
-                self.push_part(node.a, part::FIRST)?;
-                self.expr(node.b, false)?;
+                let (left, right) = self.sides_of_sum(node);
+                self.push_part(node.a, part::FIRST, left)?;
+                self.operand_of(node.b, IN_PART)?;
+                self.at = right;
                 self.emit(op::ADD, 0);
+                self.within(self.words.len() - 1, PART, right);
             }
             NodeKind::Sub | NodeKind::Mul | NodeKind::Div => self.arithmetic(node)?,
             NodeKind::Negate => self.negate(node)?,
+            NodeKind::Less | NodeKind::Greater if self.is_changed(sym::LESS_THAN) => {
+                // The new function can give any value. Only `<=` and `>=` negate it.
+                let (left, right) = if node.kind == NodeKind::Less { (node.a, node.b) } else { (node.b, node.a) };
+                self.call_operator(sym::LESS_THAN, node.at, |this| Ok(vec![this.desc(left)?, this.desc(right)?]))?;
+            }
             NodeKind::Late => unreachable!("a late value outside of a lazy place"),
             _ => return self.condition(n, tail),
         }
@@ -995,26 +1191,56 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// STAND-IN (team C): `__curPos` must be a set with file, line and column.
-    fn current_position(&mut self, _node: Node) {
+    /// `EvalState::mkPos` of N/eval.cc.
+    fn current_position(&mut self, at: u32) {
+        if !self.is_in_file {
+            self.emit(op::K, 0);
+            self.operand(NULL);
+            return;
+        }
+        let (line, column) = {
+            let mut known = self.origins.lines.borrow_mut();
+            known.entry(self.file).or_insert_with(|| Lines::new(self.text)).line_col(at)
+        };
+        let path = self.heap.string(self.path, 0);
+        let mut entries = [
+            (sym::COLUMN, self.number_desc(column)),
+            (sym::FILE, self.const_desc(path)),
+            (sym::LINE, self.number_desc(line)),
+        ];
+        entries.sort_unstable_by_key(|entry| entry.0);
+        let literal = self.push_literal(NONE, &entries);
+        self.emit(op::SET, literal);
+    }
+
+    /// Nix makes the line and the column when somebody reads them, so they are thunks.
+    fn number_desc(&mut self, number: u32) -> u32 {
+        let word = self.heap.int(number as i64);
+        let start = self.words.len();
         self.emit(op::K, 0);
-        self.operand(NULL);
+        self.operand(word);
+        self.emit(op::RET, 0);
+        desc::make(desc::THUNK, self.finish(start))
     }
 
     fn call(&mut self, node: Node) -> Result<()> {
         self.expr(node.a, false)?;
+        self.at = node.at;
         let count = self.tree.extra[node.b as usize];
         let mut args = Vec::with_capacity(count as usize);
         for i in 1..=count {
             args.push(self.desc(self.tree.extra[(node.b + i) as usize])?);
         }
+        self.at = node.at;
         self.emit(op::CALL, count);
         self.words.extend_from_slice(&args);
         Ok(())
     }
 
     /// Calls the function that the name of an operator has now.
-    fn call_operator(&mut self, name: Sym, args: impl FnOnce(&mut Self) -> Result<Vec<u32>>) -> Result<()> {
+    fn call_operator(&mut self, name: Sym, at: u32, args: impl FnOnce(&mut Self) -> Result<Vec<u32>>) -> Result<()> {
+        // The variable that Nix makes for an operator has no position.
+        self.at = NONE;
         match self.meaning(name) {
             Meaning::Local { at, .. } => self.load(at),
             Meaning::Constant(word) => {
@@ -1024,55 +1250,89 @@ impl Gen<'_> {
             _ => unreachable!("no builtin for an operator"),
         }
         let args = args(self)?;
+        self.at = at;
         self.emit(op::CALL, args.len() as u32);
         self.words.extend_from_slice(&args);
         Ok(())
     }
 
     fn operator_desc(&mut self, name: Sym, at: u32) -> Result<u32> {
-        match self.meaning(name) {
-            Meaning::Constant(word) => Ok(self.const_desc(word)),
-            Meaning::Local { at, ready: true } => Ok(self.local_desc(at)),
-            _ => {
-                let start = self.words.len();
-                self.variable(Node { kind: NodeKind::Var, at, a: name, b: 0 })?;
-                self.emit(op::RET, 0);
-                Ok(desc::make(desc::THUNK, self.finish(start, Body::THUNK)))
-            }
+        if let Some(known) = self.ready_name(name) {
+            return Ok(known);
         }
+        let start = self.words.len();
+        self.variable(Node { kind: NodeKind::Var, at, a: name, b: 0 })?;
+        self.emit(op::RET, 0);
+        Ok(desc::make(desc::THUNK, self.finish(start)))
+    }
+
+    /// The right side comes first, as in `ExprOpUpdate::evalForUpdate` of N/eval.cc. An error about a side that is no set has
+    /// no position.
+    fn update(&mut self, node: Node) -> Result<()> {
+        self.side_of_update(node.b, op::CHKS, "in the right operand of '//'")?;
+        self.emit(op::PUSH, 0);
+        self.side_of_update(node.a, op::UPD, "in the left operand of '//'")
+    }
+
+    /// `op` checks the value.
+    fn side_of_update(&mut self, n: NodeId, op: u32, text: &str) -> Result<()> {
+        let first = self.words.len();
+        self.expr(n, false)?;
+        self.at = NONE;
+        self.emit(op, 0);
+        if self.tree.node(n).kind != NodeKind::Update {
+            self.within(first, text, self.position(n));
+        }
+        Ok(())
+    }
+
+    /// The positions of both operands of a `+`.
+    fn sides_of_sum(&self, node: Node) -> (u32, u32) {
+        if self.trail.is_none() {
+            return (NONE, NONE);
+        }
+        let mut lexer = Lexer::new(self.text, node.at as usize + 1);
+        lexer.skip_space();
+        (start_of(self.tree, self.text, node.a, node.at), lexer.next as u32)
     }
 
     fn arithmetic(&mut self, node: Node) -> Result<()> {
-        let (name, op) = match node.kind {
-            NodeKind::Sub => (sym::SUB, op::SUB),
-            NodeKind::Mul => (sym::MUL, op::MUL),
-            _ => (sym::DIV, op::DIV),
+        let (name, op, text) = match node.kind {
+            NodeKind::Sub => (sym::SUB, op::SUB, "while calling the 'sub' builtin"),
+            NodeKind::Mul => (sym::MUL, op::MUL, "while calling the 'mul' builtin"),
+            _ => (sym::DIV, op::DIV, "while calling the 'div' builtin"),
         };
         if self.is_changed(name) {
-            return self.call_operator(name, |this| Ok(vec![this.desc(node.a)?, this.desc(node.b)?]));
+            return self.call_operator(name, node.at, |this| Ok(vec![this.desc(node.a)?, this.desc(node.b)?]));
         }
-        self.push(node.a)?;
+        let first = self.words.len();
+        self.push(node.a, "")?;
         self.expr(node.b, false)?;
+        self.at = node.at;
         self.emit(op, 0);
+        self.within(first, text, node.at);
         Ok(())
     }
 
     fn negate(&mut self, node: Node) -> Result<()> {
         let zero = small_int_word(0).expect("a small integer");
         if self.is_changed(sym::SUB) {
-            return self.call_operator(sym::SUB, |this| Ok(vec![this.const_desc(zero), this.desc(node.a)?]));
+            return self.call_operator(sym::SUB, node.at, |this| Ok(vec![this.const_desc(zero), this.desc(node.a)?]));
         }
+        let first = self.words.len();
         self.emit(op::PUSHK, 0);
         self.operand(zero);
         self.expr(node.a, false)?;
+        self.at = node.at;
         self.emit(op::SUB, 0);
+        self.within(first, "while calling the 'sub' builtin", node.at);
         Ok(())
     }
 
     fn choice(&mut self, node: Node, tail: bool) -> Result<()> {
         let (yes, no) = (self.tree.extra[node.b as usize], self.tree.extra[node.b as usize + 1]);
         let mut otherwise = Vec::new();
-        self.jump(node.a, false, &mut otherwise)?;
+        self.jump(node.a, false, &mut otherwise, "while evaluating a branch condition")?;
         self.two_ways(tail, otherwise, |this| this.expr(yes, tail), |this| this.expr(no, tail))
     }
 
@@ -1097,7 +1357,7 @@ impl Gen<'_> {
 
     fn let_in(&mut self, node: Node, tail: bool) -> Result<()> {
         self.framed(tail, node.at, |this| {
-            let mark = this.mark();
+            let mark = this.open_mark();
             this.recursive_names(node.a, false)?;
             this.expr(node.b, tail)?;
             this.close_scope(mark);
@@ -1112,7 +1372,7 @@ impl Gen<'_> {
             this.emit(op::SETS, 1);
             this.operand(slot);
             this.operand(set);
-            let mark = this.mark();
+            let mark = this.open_mark();
             this.state.withs.push(Local { level: this.level, slot });
             this.scope = this.code.scopes.push(Scope { parent: this.scope, level: this.level, first: NONE, end: slot });
             this.expr(node.b, tail)?;
@@ -1133,17 +1393,24 @@ impl Gen<'_> {
             _ => None,
         };
         match start {
-            Some(at) => self.select_local(at),
-            None => self.expr(node.a, false)?,
+            Some(at) => {
+                let first = self.words.len();
+                self.at = self.position(node.a);
+                self.select_local(at);
+                self.within(first, "while selecting an attribute", self.at);
+            }
+            None => self.operand_of(node.a, "while selecting an attribute")?,
         }
+        let first = self.words.len();
+        self.at = node.at;
         let has_default = default != NONE;
         let mut absent = Vec::new();
         for (i, &name) in names.iter().enumerate() {
             // A dynamic name is evaluated before the value that has it, so `acc` stays a cell until then.
             let keep_cell = is_dynamic(i + 1);
             if name & DYNAMIC != 0 {
-                self.emit(op::PUSH, 0);
-                self.expr(name & !DYNAMIC, false)?;
+                self.dynamic_part(name)?;
+                self.at = node.at;
                 match (has_default, keep_cell) {
                     (false, false) => self.emit(op::SELD, 0),
                     (false, true) => self.emit(op::SELDC, 0),
@@ -1166,9 +1433,18 @@ impl Gen<'_> {
             );
         }
         if !has_default {
-            return self.end(tail);
+            self.end(tail)?;
+        } else {
+            self.two_ways(tail, absent, |this| this.end(tail), |this| this.expr(default, tail))?;
         }
-        self.two_ways(tail, absent, |this| this.end(tail), |this| this.expr(default, tail))
+        self.within_selection(first, names, node.at);
+        Ok(())
+    }
+
+    /// Pushes the set in `acc`, then `acc` = the name.
+    fn dynamic_part(&mut self, name: u32) -> Result<()> {
+        self.emit(op::PUSH, 0);
+        self.expr(name & !DYNAMIC, false)
     }
 
     // Conditions.
@@ -1176,7 +1452,7 @@ impl Gen<'_> {
     /// The value of an operator that gives a Boolean.
     fn condition(&mut self, n: NodeId, tail: bool) -> Result<()> {
         let mut is_false = Vec::new();
-        self.jump(n, false, &mut is_false)?;
+        self.jump(n, false, &mut is_false, "")?;
         let constant = |this: &mut Self, word: Word| {
             this.emit(op::K, 0);
             this.operand(word);
@@ -1185,55 +1461,78 @@ impl Gen<'_> {
         self.two_ways(tail, is_false, |this| constant(this, TRUE), |this| constant(this, FALSE))
     }
 
-    /// Adds jumps for the case that the value of the node is `when`. In the other case, the next operation runs.
-    fn jump(&mut self, n: NodeId, when: bool, jumps: &mut Vec<usize>) -> Result<()> {
+    /// Adds jumps for the case that the value of the node is `when`. In the other case, the next operation runs. `text` is
+    /// what Nix says about errors of the condition.
+    fn jump(&mut self, n: NodeId, when: bool, jumps: &mut Vec<usize>, text: &str) -> Result<()> {
         let node = self.tree.node(n);
+        let first = self.words.len();
+        self.at = node.at;
         match node.kind {
-            NodeKind::Not => self.jump(node.a, !when, jumps),
-            NodeKind::And => self.jump_on_both(node, (false, false), when, jumps),
-            NodeKind::Or => self.jump_on_both(node, (true, true), when, jumps),
-            NodeKind::Implies => self.jump_on_both(node, (false, true), when, jumps),
-            NodeKind::Equal => self.jump_if_equal(node, when, jumps),
-            NodeKind::NotEqual => self.jump_if_equal(node, !when, jumps),
+            NodeKind::Not => self.jump(node.a, !when, jumps, "in the argument of '!'"),
+            NodeKind::And => self.jump_on_both(node, (false, false), when, jumps, "&&"),
+            NodeKind::Or => self.jump_on_both(node, (true, true), when, jumps, "||"),
+            NodeKind::Implies => self.jump_on_both(node, (false, true), when, jumps, "->"),
+            NodeKind::Equal => self.jump_if_equal(node, when, jumps, "=="),
+            NodeKind::NotEqual => self.jump_if_equal(node, !when, jumps, "!="),
             NodeKind::Has => self.jump_if_has(node, when, jumps),
-            NodeKind::Less => self.jump_if_less(node.a, node.b, when, jumps),
-            NodeKind::Greater => self.jump_if_less(node.b, node.a, when, jumps),
-            NodeKind::LessEqual => self.jump_if_less(node.b, node.a, !when, jumps),
-            NodeKind::GreaterEqual => self.jump_if_less(node.a, node.b, !when, jumps),
-            _ => {
-                self.expr(n, false)?;
+            NodeKind::Less => self.jump_if_less((node.a, node.b), node.at, when, jumps),
+            NodeKind::Greater => self.jump_if_less((node.b, node.a), node.at, when, jumps),
+            NodeKind::LessEqual => self.jump_if_less((node.b, node.a), node.at, !when, jumps),
+            NodeKind::GreaterEqual => self.jump_if_less((node.a, node.b), node.at, !when, jumps),
+            _ => self.expr(n, false).map(|()| {
+                self.at = self.position(n);
                 self.emit_jump(if when { op::JT } else { op::JF }, jumps);
-                Ok(())
-            }
-        }
+            }),
+        }?;
+        self.within(first, text, self.position(n));
+        Ok(())
     }
 
     /// `&&`, `||` and `->`. If the left side is `short.0`, the result is `short.1` and the right side is not evaluated.
-    fn jump_on_both(&mut self, node: Node, short: (bool, bool), when: bool, jumps: &mut Vec<usize>) -> Result<()> {
+    fn jump_on_both(
+        &mut self,
+        node: Node,
+        short: (bool, bool),
+        when: bool,
+        jumps: &mut Vec<usize>,
+        operator: &str,
+    ) -> Result<()> {
+        let (left, right) = self.operand_texts(operator);
         if short.1 == when {
-            self.jump(node.a, short.0, jumps)?;
-            return self.jump(node.b, when, jumps);
+            self.jump(node.a, short.0, jumps, &left)?;
+            return self.jump(node.b, when, jumps, &right);
         }
         let mut other = Vec::new();
-        self.jump(node.a, short.0, &mut other)?;
-        self.jump(node.b, when, jumps)?;
+        self.jump(node.a, short.0, &mut other, &left)?;
+        self.jump(node.b, when, jumps, &right)?;
         self.land(other);
         Ok(())
     }
 
-    fn jump_if_equal(&mut self, node: Node, when: bool, jumps: &mut Vec<usize>) -> Result<()> {
+    /// What Nix says about an error in the left or the right operand.
+    fn operand_texts(&self, operator: &str) -> (String, String) {
+        if self.trail.is_none() {
+            return (String::new(), String::new());
+        }
+        (format!("in the left operand of '{operator}'"), format!("in the right operand of '{operator}'"))
+    }
+
+    fn jump_if_equal(&mut self, node: Node, when: bool, jumps: &mut Vec<usize>, operator: &str) -> Result<()> {
+        let (left, right) = self.operand_texts(operator);
         let sides = (self.simple_constant(node.b), self.simple_constant(node.a));
-        let (other, word) = match sides {
-            (Some(word), _) => (node.a, word),
-            (None, Some(word)) => (node.b, word),
+        let (other, text, word) = match sides {
+            (Some(word), _) => (node.a, left, word),
+            (None, Some(word)) => (node.b, right, word),
             (None, None) => {
-                self.push(node.a)?;
-                self.expr(node.b, false)?;
+                self.push(node.a, &left)?;
+                self.operand_of(node.b, &right)?;
+                self.at = node.at;
                 self.emit_jump(if when { op::JEQ } else { op::JNE }, jumps);
                 return Ok(());
             }
         };
-        self.expr(other, false)?;
+        self.operand_of(other, &text)?;
+        self.at = node.at;
         self.emit_jump(if when { op::JEQK } else { op::JNEK }, jumps);
         self.operand(word);
         Ok(())
@@ -1250,16 +1549,25 @@ impl Gen<'_> {
         if is_simple { Some(word) } else { None }
     }
 
-    /// `left < right`, in this order.
-    fn jump_if_less(&mut self, left: NodeId, right: NodeId, when: bool, jumps: &mut Vec<usize>) -> Result<()> {
+    /// `sides.0 < sides.1`, evaluated in this order. `at` is the operator.
+    fn jump_if_less(
+        &mut self,
+        (left, right): (NodeId, NodeId),
+        at: u32,
+        when: bool,
+        jumps: &mut Vec<usize>,
+    ) -> Result<()> {
         if self.is_changed(sym::LESS_THAN) {
-            self.call_operator(sym::LESS_THAN, |this| Ok(vec![this.desc(left)?, this.desc(right)?]))?;
+            self.call_operator(sym::LESS_THAN, at, |this| Ok(vec![this.desc(left)?, this.desc(right)?]))?;
             self.emit_jump(if when { op::JT } else { op::JF }, jumps);
             return Ok(());
         }
-        self.push(left)?;
+        let first = self.words.len();
+        self.push(left, "")?;
         self.expr(right, false)?;
+        self.at = at;
         self.emit_jump(if when { op::JLT } else { op::JNLT }, jumps);
+        self.within(first, "while calling the 'lessThan' builtin", at);
         Ok(())
     }
 
@@ -1267,11 +1575,13 @@ impl Gen<'_> {
         let tree = self.tree;
         let (last, first) = tree.path(node.b).split_last().expect("a name");
         let mut absent = Vec::new();
-        self.expr(node.a, false)?;
+        self.operand_of(node.a, "in the argument of '?'")?;
+        let at = self.position(node.a);
+        self.at = at;
         for &name in first {
             if name & DYNAMIC != 0 {
-                self.emit(op::PUSH, 0);
-                self.expr(name & !DYNAMIC, false)?;
+                self.dynamic_part(name)?;
+                self.at = at;
                 self.emit_jump(op::SELDOR, &mut absent);
             } else {
                 absent.push(self.words.len());
@@ -1279,8 +1589,8 @@ impl Gen<'_> {
             }
         }
         if last & DYNAMIC != 0 {
-            self.emit(op::PUSH, 0);
-            self.expr(last & !DYNAMIC, false)?;
+            self.dynamic_part(*last)?;
+            self.at = at;
             if when {
                 self.emit_jump(op::JHASD, jumps);
             } else {
@@ -1371,7 +1681,7 @@ mod tests {
             let value = vm.eval_text(text.as_bytes(), b"/");
             assert!(vm.deep(value).is_ok(), "{text}");
         }
-        let code: String = (0..vm.code.bodies.len()).map(|body| vm.code.show(body, &vm.syms)).collect();
+        let code: String = (0..vm.code.bodies.len()).map(|body| vm.show_body(body)).collect();
         let made = |name: &str| code.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
         let absent: Vec<&str> = OPERATIONS.iter().map(|operation| operation.name).filter(|name| !made(name)).collect();
         assert_eq!(absent, [""; 0]);

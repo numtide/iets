@@ -91,14 +91,15 @@ impl Vm {
     pub fn new(options: Options) -> std::io::Result<Vm> {
         // Its region holds the code and the operand stack, too.
         let heap = Heap::new()?;
+        let code = Code::new();
         let mut vm = Vm {
             options,
             syms: Syms::new(),
             shapes: Shapes::new(),
             sets: SetState::new(),
             origins: Origins::default(),
-            code: Code::new(),
-            generator: GenState::new(),
+            generator: GenState::new(&code),
+            code,
             machine: Machine::new(&heap),
             heap,
             slow: SlowState::new(),

@@ -603,15 +603,21 @@ impl Vm {
         }
         let Ok(name) = self.dynamic_name(name) else { return ERR };
         if self.get(set, name).is_some() {
-            let msg = Msg::new("dynamic attribute '").bytes(self.syms.text(name)).text("' already defined");
-            return self.fail(Class::Eval, msg);
+            return self.fail_defined(set, name);
         }
         sym_word(name)
     }
 
+    #[cold]
+    fn fail_defined(&mut self, set: Word, name: Sym) -> Word {
+        let first = self.attr_place(self.origin_of(set), name);
+        let msg = Msg::new("dynamic attribute '").bytes(self.syms.text(name)).text("' already defined at ");
+        self.fail(Class::Eval, msg.bytes(&self.show_pos(first)))
+    }
+
     /// `name` comes from `check_dynamic`.
-    pub(crate) fn add_dynamic(&mut self, set: Word, name: Word, cell: Word) -> Word {
-        let one = self.single(word_sym(name), cell, 0);
+    pub(crate) fn add_dynamic(&mut self, set: Word, name: Word, cell: Word, origin: OriginId) -> Word {
+        let one = self.single(word_sym(name), cell, origin);
         self.update(set, one)
     }
 

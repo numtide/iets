@@ -53,7 +53,7 @@ fn local_folder(input: &Attrs) -> Option<Vec<u8>> {
 }
 
 /// A store path and a locked input.
-type Tree = Result<(Vec<u8>, Attrs), Failed>;
+pub(super) type Tree = Result<(Vec<u8>, Attrs), Failed>;
 
 impl Vm {
     /// The store path of a Git repository and its locked input.
@@ -64,6 +64,11 @@ impl Vm {
             unknown.or(["lfs", "verifyCommit"].map(String::from).into_iter().find(|name| has_flag(input, name)));
         if let Some(name) = unknown {
             return Err(self.unsupported(&format!("'{name}' for a Git repository")));
+        }
+        if let Some(path) = text_attr(input, "url").and_then(path_of_url)
+            && sys::lstat(path.as_bytes()).is_err()
+        {
+            return Err(self.failed(Class::Eval, format!("Git repository \"{path}\" does not exist.")));
         }
         let (Some(folder), None) = (local_folder(input), text_attr(input, "rev")) else {
             return self.commit_tree(input);
@@ -173,7 +178,7 @@ impl Vm {
     pub(crate) fn fetch_git(&mut self, cell: Word) -> Answer {
         let input = self.git_argument(cell)?;
         self.check_is_locked(&input, "fetchGit")?;
-        let (path, input) = self.git_tree(&input)?;
+        let (path, input) = self.source_tree(&input)?;
         let path = self.syms.intern(&path);
         let mut entries = self.tree_entries(path, &input);
         self.add_count(&input, &mut entries);
@@ -203,6 +208,7 @@ impl Vm {
             Attrs::from([("url".into(), Attr::Text(String::from_utf8_lossy(self.text_of(url)).into_owned()))])
         };
         input.insert("type".into(), Attr::Text("git".into()));
+        self.check_input(&input)?;
         let Some(url) = text_attr(&input, "url") else {
             return Err(self.failed(Class::Eval, "input attribute 'url' is missing"));
         };

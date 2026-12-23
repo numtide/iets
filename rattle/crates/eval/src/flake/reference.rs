@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::hash::revision_digest;
+use crate::json::write_string;
 use crate::settings::warn;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -158,7 +159,12 @@ impl Url {
 
     fn parse(url: &str) -> Result<Url> {
         let Some((scheme, rest)) = url.split_once(':').filter(|parts| is_scheme(parts.0)) else {
-            return unsupported(format!("URL '{url}'"));
+            // Nix has another message for other characters.
+            let is_plain = url.bytes().all(|c| is_unreserved(c) || b"/@:!$&'()*+,;=?#%".contains(&c));
+            if !is_plain || url.contains(':') {
+                return unsupported(format!("URL '{url}'"));
+            }
+            return wrong(format!("'{url}' doesn't have a scheme"));
         };
         let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
         let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -370,6 +376,68 @@ fn forge_input(url: &Url) -> Result<Attrs> {
     Ok(input)
 }
 
+/// `attrsToJSON`
+fn json_of(input: &Attrs) -> String {
+    let mut out = b"{".to_vec();
+    for (name, value) in input {
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        write_string(name.as_bytes(), &mut out);
+        out.push(b':');
+        match value {
+            Attr::Text(text) => drop(write_string(text.as_bytes(), &mut out)),
+            Attr::Int(number) => out.extend_from_slice(number.to_string().as_bytes()),
+            Attr::Flag(flag) => out.extend_from_slice(flag.to_string().as_bytes()),
+        }
+    }
+    out.push(b'}');
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `allowedAttrs` of each input scheme.
+fn attributes_of(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "github" | "gitlab" | "sourcehut" => {
+            &["owner", "repo", "ref", "rev", "narHash", "lastModified", "host", "treeHash"]
+        }
+        "git" => &[
+            "url",
+            "ref",
+            "rev",
+            "shallow",
+            "submodules",
+            "lfs",
+            "exportIgnore",
+            "lastModified",
+            "revCount",
+            "narHash",
+            "allRefs",
+            "name",
+            "dirtyRev",
+            "dirtyShortRev",
+            "verifyCommit",
+            "keytype",
+            "publicKey",
+            "publicKeys",
+        ],
+        "tarball" | "file" => &["url", "narHash", "name", "unpack", "rev", "revCount", "lastModified"],
+        "path" => &["path", "rev", "revCount", "lastModified", "narHash"],
+        "indirect" => &["id", "ref", "rev", "narHash"],
+        _ => return None,
+    })
+}
+
+/// Refuses attributes that the type of an input does not have, as `Input::fromAttrs` does it.
+pub fn check_attributes(input: &Attrs) -> Result<()> {
+    let Some(kind) = text_attr(input, "type") else { return Ok(()) };
+    let Some(known) = attributes_of(kind) else { return Ok(()) };
+    match input.keys().find(|name| !["type", "__final"].contains(&&***name) && !known.contains(&&***name)) {
+        Some(name) => wrong(format!("input attribute '{name}' not supported by scheme '{kind}'")),
+        None => Ok(()),
+    }
+}
+
 fn check_one_version(input: &Attrs, what: &str) -> Result<()> {
     match (text_attr(input, "ref"), text_attr(input, "rev")) {
         (Some(branch), Some(revision)) => {
@@ -431,25 +499,26 @@ pub fn parse_absolute(reference: &str) -> Result<Reference> {
 
 /// `fixGitURL` of Nix: a path becomes an URL, and `git+` goes.
 pub fn fixed_git_url(url: &str) -> Result<String> {
-    let before_slash = &url[..url.find('/').unwrap_or(url.len())];
-    let is_short_ssh = before_slash.match_indices('@').any(|(at, _)| url[at + 1..].contains(':'));
-    if !url.starts_with('/') && is_short_ssh {
+    if url.starts_with('/') {
+        let mut fixed = Url::new("file", url.split('/').map(String::from).collect());
+        fixed.authority = Some(String::new());
+        return Ok(fixed.text());
+    }
+    if let Some((host, _)) = url.split_once(':')
+        && !host.contains('/')
+        && !GIT_SCHEMES.contains(&host.strip_prefix("git+").unwrap_or(host))
+    {
         return unsupported(format!("SCP-like Git URL '{url}'"));
     }
-    if url.starts_with("file:") || url.starts_with("git+file:") || url.contains("://") {
-        let mut url = Url::parse(url)?;
-        if let (Some("git"), transport) = split_scheme(&url.scheme) {
-            url.scheme = transport.to_string();
-        }
-        return Ok(url.text());
+    let mut url = Url::parse(url)?;
+    if let (Some("git"), transport) = split_scheme(&url.scheme) {
+        url.scheme = transport.to_string();
     }
-    if before_slash.contains(':') {
-        return wrong(format!("SCP-like URL '{url}' is not supported; use SSH URL syntax instead (ssh://...)"));
-    }
-    let mut fixed = Url::new("file", url.split('/').map(String::from).collect());
-    fixed.authority = url.starts_with('/').then(String::new);
-    Ok(fixed.text())
+    Ok(url.text())
 }
+
+/// What comes before the `:` of an URL for Git. Other texts are a host in the form for SSH.
+const GIT_SCHEMES: [&str; 7] = ["ssh", "http", "https", "file", "ftp", "ftps", "git"];
 
 /// The path of a `file` URL.
 pub fn path_of_url(url: &str) -> Option<String> {
@@ -520,7 +589,7 @@ fn url_of_input(input: &Attrs) -> Result<Url> {
         "tarball" | "file" => Url::parse(&need(input, "url")?)?,
         "indirect" => Url::new("flake", vec![need(input, "id")?]),
         _ if is_forge => {
-            check_one_version(input, "input")?;
+            check_one_version(input, &format!("input {}", json_of(input)))?;
             Url::new(kind, vec![need(input, "owner")?, need(input, "repo")?])
         }
         _ => return unsupported(format!("flake reference type '{kind}'")),
@@ -532,6 +601,9 @@ fn url_of_input(input: &Attrs) -> Result<Url> {
     if kind != "indirect"
         && let Some(hash) = text_attr(input, "narHash")
     {
+        if !hash.is_empty() && !hash.contains('-') {
+            return wrong(format!("hash '{hash}' is not SRI"));
+        }
         // An empty hash is a hash of zeros.
         let zeros = || format!("sha256-{}=", "A".repeat(43));
         url.query.insert("narHash".into(), if hash.is_empty() { zeros() } else { hash.to_string() });
@@ -620,13 +692,14 @@ mod tests {
     fn git_urls() {
         for (url, expected) in [
             ("/a b/c", "file:///a%20b/c"),
-            ("rel/x", "file:rel/x"),
+            ("file:rel/x", "file:rel/x"),
             ("git+https://x.org/a.git", "https://x.org/a.git"),
             ("ssh://git@x.org/a", "ssh://git@x.org/a"),
         ] {
             assert_eq!(fixed_git_url(url).unwrap(), expected);
         }
         assert!(matches!(fixed_git_url("git@github.com:a/b.git"), Err(Refused::Unsupported(_))));
-        assert!(matches!(fixed_git_url("x.org:a/b"), Err(Refused::Wrong(_))));
+        assert!(matches!(fixed_git_url("x.org:a/b"), Err(Refused::Unsupported(_))));
+        assert!(matches!(fixed_git_url("rel/x"), Err(Refused::Wrong(_))));
     }
 }

@@ -3,7 +3,8 @@
 //! There is no network, so a tree that is not a local folder must be a store object already.
 
 use super::Answer;
-use super::reference::{Attr, Attrs, Refused, parse, text_attr, to_text};
+use super::commits::Tree;
+use super::reference::{Attr, Attrs, Refused, check_attributes, parse, text_attr, to_text};
 use crate::added::{Kept, is_kept};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg};
@@ -11,7 +12,7 @@ use crate::files::{base_name, joined};
 use crate::hash::{Algo, Digest, Format};
 use crate::nar::nar_hash;
 use crate::parse::canonical_path;
-use crate::spath::{self, Method};
+use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
 use crate::sys;
 use crate::vm::Vm;
@@ -70,8 +71,15 @@ fn unknown_attributes(input: &Attrs) -> &'static [&'static str] {
 }
 
 impl Vm {
+    /// The tree of a folder or of a Git repository.
+    pub(super) fn source_tree(&mut self, input: &Attrs) -> Tree {
+        let is_git = text_attr(input, "type") == Some("git");
+        let tree = if is_git { self.git_tree(input) } else { self.local_tree(input) };
+        tree.inspect_err(|_| self.trace(format!("while fetching the input '{}'", shown(input)), None))
+    }
+
     /// The source tree that is a local folder: its store path, and its locked reference.
-    pub(super) fn local_tree(&mut self, reference: &Attrs) -> Result<(Vec<u8>, Attrs), Failed> {
+    fn local_tree(&mut self, reference: &Attrs) -> Tree {
         let path = canonical_path(text_attr(reference, "path").unwrap_or("/").as_bytes());
         let is_source = spath::is_store_path(&self.options.store_dir, &path)
             && spath::name_part(&self.options.store_dir, &path) == b"source";
@@ -134,6 +142,15 @@ impl Vm {
         }
     }
 
+    pub(super) fn check_input(&mut self, input: &Attrs) -> Result<(), Failed> {
+        check_attributes(input).map_err(|why| self.fail_reference(why))?;
+        let verified = ["verifyCommit", "keytype", "publicKey", "publicKeys"];
+        if text_attr(input, "type") == Some("git") && verified.iter().any(|&name| input.contains_key(name)) {
+            self.need_feature("verified-fetches", "")?;
+        }
+        Ok(())
+    }
+
     #[cold]
     fn bad_input_attribute(&mut self, set: Word, name: &str, function: &str) -> Failed {
         let name_sym = self.syms.intern(name.as_bytes());
@@ -176,6 +193,9 @@ impl Vm {
     /// The store path of an input that is known by its hash.
     fn stored_tree(&mut self, input: &Attrs) -> Result<Sym, Failed> {
         let Some(digest) = self.nar_hash_of(input)? else {
+            if text_attr(input, "type") == Some("tarball") {
+                self.check_local_archive(&shown(input))?;
+            }
             return Err(self.unsupported(&format!("a download, of the input '{}'", shown(input))));
         };
         let name = text_attr(input, "name").unwrap_or("source");
@@ -183,11 +203,27 @@ impl Vm {
         if !self.is_mounted(&path) {
             match find_object(&path) {
                 Some(place) => self.mount(&path, place, None),
-                None if text_attr(input, "type") == Some("git") => drop(self.git_tree(input)?),
+                None if text_attr(input, "type") == Some("git") => drop(self.source_tree(input)?),
                 None => return Err(self.fail_download(&shown(input), &path)),
             }
         }
         Ok(self.syms.intern(&path))
+    }
+
+    /// The checks of `downloadTarball_` in tarball.cc for a file.
+    fn check_local_archive(&mut self, url: &str) -> Result<(), Failed> {
+        let Some(path) = url.strip_prefix("file:") else { return Ok(()) };
+        let path = path.strip_prefix("//").unwrap_or(path);
+        let msg = if !path.starts_with('/') {
+            format!("tarball '{url}' must use an absolute path. The 'file' scheme does not support relative paths.")
+        } else if sys::stat(path.as_bytes()).is_err() {
+            format!("tarball \"{path}\" does not exist.")
+        } else {
+            return Ok(());
+        };
+        let failed = self.failed(Class::Eval, msg);
+        self.trace(format!("while fetching the input '{url}'"), None);
+        Err(failed)
     }
 
     #[cold]
@@ -206,14 +242,14 @@ impl Vm {
                 let msg = format!("cannot fetch input '{}' because it uses a relative path", shown(&input));
                 return Err(self.failed(Class::Eval, msg));
             }
-            let (path, input) = self.local_tree(&input)?;
+            let (path, input) = self.source_tree(&input)?;
             let path = self.syms.intern(&path);
             let mut entries = self.tree_entries(path, &input);
             return Ok(self.set_of(&mut entries, 0));
         }
         let is_git = text_attr(&input, "type") == Some("git");
         if is_git && text_attr(&input, "narHash").is_none() {
-            let (path, input) = self.git_tree(&input)?;
+            let (path, input) = self.source_tree(&input)?;
             let path = self.syms.intern(&path);
             let mut entries = self.tree_entries(path, &input);
             self.add_count(&input, &mut entries);
@@ -245,6 +281,10 @@ impl Vm {
         if input.contains_key("name") {
             return Err(self.failed(Class::Eval, "argument 'name' isn’t supported in call to 'fetchTree'"));
         }
+        self.check_input(&input)?;
+        if let Err(Refused::Wrong(why)) = to_text(input.clone()) {
+            return Err(self.failed(Class::Eval, why));
+        }
         if text_attr(&input, "type") == Some("git") {
             input.entry("shallow".into()).or_insert(Attr::Flag(true));
         }
@@ -274,7 +314,8 @@ impl Vm {
         let function = if method == Method::Nar { "fetchTarball" } else { "fetchurl" };
         let value = self.forced(cell)?;
         let (mut url, mut digest, mut name) = (None, None, None);
-        if self.is_set(value) {
+        let is_set = self.is_set(value);
+        if is_set {
             let shape = self.shape_of(value);
             for i in 0..self.set_size(value) {
                 let argument = self.shapes.names(shape)[i as usize];
@@ -297,14 +338,34 @@ impl Vm {
             let text = self.need_plain_text(value);
             url = Some(self.explain(text, "while evaluating the url we should fetch")?);
         }
-        let Some(url) = url else { return Err(self.failed(Class::Eval, "'url' argument required")) };
+        let Some(mut url) = url else { return Err(self.failed(Class::Eval, "'url' argument required")) };
+        if method == Method::Nar
+            && let Some(channel) = url.strip_prefix(b"channel:")
+        {
+            url = [b"https://channels.nixos.org/", channel, b"/nixexprs.tar.xz"].concat();
+        }
+        let repair = match (is_set, &name) {
+            (true, Some(_)) => format!("change the value for the 'name' attribute passed to '{function}',"),
+            (true, None) => format!("add a valid 'name' attribute to the argument for '{function}',"),
+            _ => format!("pass an attribute set with 'url' and 'name' attributes to '{function}', "),
+        };
         let usual_name = if method == Method::Nar { b"source" } else { base_name(&url) };
         let name = name.filter(|name| !name.is_empty()).unwrap_or(usual_name.to_vec());
         let shown = String::from_utf8_lossy(&url).into_owned();
+        if let Err(NameError(why)) = check_name(&name) {
+            let msg = format!(
+                "invalid store path name when fetching URL '{shown}': {why}. \
+                 Please {repair} so that it can create a valid store path."
+            );
+            return Err(self.failed(Class::Eval, msg));
+        }
         let Some(digest) = digest else {
             if self.options.pure {
                 let msg = format!("in pure evaluation mode, '{function}' requires a 'sha256' argument");
                 return Err(self.failed(Class::Eval, msg));
+            }
+            if method == Method::Nar {
+                self.check_local_archive(&shown)?;
             }
             return Err(self.unsupported(&format!("a download, of '{shown}'")));
         };

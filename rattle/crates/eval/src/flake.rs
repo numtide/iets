@@ -190,19 +190,11 @@ impl Vm {
     }
 
     fn flake_of(&mut self, reference: &Reference) -> Answer {
-        let shown = || to_text(reference.input.clone()).unwrap_or_default();
-        let tree = match text_attr(&reference.input, "type") {
-            Some("path") => self.local_tree(&reference.input),
-            Some("git") => self.git_tree(&reference.input),
-            _ => return Err(self.unsupported(&format!("the flake '{}', because it is not a local folder", shown()))),
-        };
-        let (store_path, input) = match tree {
-            Ok(tree) => tree,
-            Err(Failed) => {
-                self.trace(format!("while fetching the input '{}'", shown()), None);
-                return Err(Failed);
-            }
-        };
+        if !matches!(text_attr(&reference.input, "type"), Some("path" | "git")) {
+            let shown = to_text(reference.input.clone()).unwrap_or_default();
+            return Err(self.unsupported(&format!("the flake '{shown}', because it is not a local folder")));
+        }
+        let (store_path, input) = self.source_tree(&reference.input)?;
         let dir = canonical_path(format!("/{}", reference.dir).as_bytes())[1..].to_vec();
         self.call_flake(Root { store_path, input, dir })
     }
@@ -293,6 +285,9 @@ impl Vm {
             Ok(attrs) => attrs,
             Err(name) => return Err(self.bad_flake_ref_attribute(set, &name)),
         };
+        let mut input = attrs.clone();
+        input.remove("dir");
+        self.check_input(&input)?;
         let text = to_text(attrs).map_err(|why| self.fail_reference(why))?;
         Ok(self.heap.string(text.as_bytes(), 0))
     }

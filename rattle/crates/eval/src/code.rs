@@ -138,6 +138,8 @@ operations! {
     LEAVE(None) 0 0,
     /// `acc` = a set.
     SET(Literal) 0 0,
+    /// The same for a large set. Each slot is made when somebody reads it.
+    LSET(Literal) 0 0,
     /// `acc` = a list of `a` items.
     LIST(Count; list) 0 0,
     /// `acc` is a name and `top` a set. `acc` = the set with one more name, which has the origin `a`. A null name adds nothing.

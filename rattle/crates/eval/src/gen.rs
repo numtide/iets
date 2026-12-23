@@ -39,6 +39,9 @@ pub(crate) fn slot_of_name(entry: u64) -> Option<(u32, u32)> {
     if entry & entry::CONSTANT != 0 { None } else { Some(((entry >> 32) as u32, entry as u32 >> 1)) }
 }
 
+/// A literal with this many names makes its cells when somebody reads them. Of the packages in Nixpkgs, few are read.
+const LARGE_LITERAL: u32 = 1024;
+
 /// At most this many arguments go to one frame, for `a: b: c: …`.
 const MAX_ARITY: u16 = 6;
 /// A larger frame could jump over the guard at the end of the operand stack.
@@ -242,6 +245,11 @@ impl Vm {
         };
         let made = parsed.and_then(|()| self.with_gen(&tree, unit, trail, |r#gen| r#gen.unit(unit.late)));
         self.generator.tree = Some(tree);
+        if unit.late == NONE
+            && let Some(map) = self.files.map_of(unit.file)
+        {
+            map.let_go();
+        }
         made
     }
 
@@ -749,7 +757,7 @@ impl Gen<'_> {
             let list = at + 1 + operation.operands.len();
             let next = if operation.list { list + a } else { list };
             let is_kept = match word & 0xFF {
-                op::ENTER => true,
+                op::ENTER | op::LSET => true,
                 op::MK | op::ADYN => keeps(&self.words[at + 1]),
                 op::SET => {
                     let lit = self.code.lits.get(a as u32);
@@ -795,8 +803,7 @@ impl Gen<'_> {
     fn set(&mut self, node: Node, tail: bool) -> Result<()> {
         let set = self.tree.sets[node.a as usize];
         if !set.recursive && !self.needs_slots(node.a) {
-            let literal = self.literal(node.a)?;
-            self.emit(op::SET, literal);
+            self.literal_set(node.a)?;
             self.dynamic_names(node.a)?;
         } else {
             self.framed(tail, node.at, |this| {
@@ -805,8 +812,7 @@ impl Gen<'_> {
                     this.recursive_set(node.a)?;
                 } else {
                     this.fill_sources(node.a)?;
-                    let literal = this.literal(node.a)?;
-                    this.emit(op::SET, literal);
+                    this.literal_set(node.a)?;
                 }
                 this.dynamic_names(node.a)?;
                 this.close_scope(mark);
@@ -816,6 +822,13 @@ impl Gen<'_> {
         if tail {
             self.emit(op::RET, 0);
         }
+        Ok(())
+    }
+
+    fn literal_set(&mut self, set: u32) -> Result<()> {
+        let literal = self.literal(set)?;
+        let is_large = self.code.lits.get(literal).n >= LARGE_LITERAL;
+        self.emit(if is_large { op::LSET } else { op::SET }, literal);
         Ok(())
     }
 
@@ -1740,12 +1753,20 @@ mod tests {
         format!("({text}) 7")
     }
 
+    /// A literal that makes its cells late.
+    fn large() -> String {
+        let names: String = (0..2000).map(|i| format!("n{i} = x + {i}; ")).collect();
+        let parts = "s.n7 (s // { n7 = 0; }).n7 (s ? n1999) (length (attrValues s)) (length (attrNames s))";
+        format!("with builtins; let f = x: {{ {names}}}; s = f 1; in [ {parts} (mapAttrs (n: v: v) s).n8 ]")
+    }
+
     #[test]
     fn each_operation_runs() {
         for (expression, expected) in CASES {
             assert_eq!(eval(expression), expected, "{expression}");
         }
         assert_eq!(eval(&deep()), "7");
+        assert_eq!(eval(&large()), "[ 8 0 true 2000 2000 9 ]");
     }
 
     #[test]
@@ -1754,7 +1775,7 @@ mod tests {
         // The code of a late value replaces its `LATE`, so nobody may need `b`.
         let list = "1 ".repeat(100);
         let long = format!("{{ a = [ {list} ]; b = [ {list} ]; }}.a");
-        for text in CASES.map(|case| case.0.to_string()).into_iter().chain([deep(), long]) {
+        for text in CASES.map(|case| case.0.to_string()).into_iter().chain([deep(), large(), long]) {
             let value = vm.eval_text(text.as_bytes(), b"/");
             assert!(vm.deep(value).is_ok(), "{text}");
         }

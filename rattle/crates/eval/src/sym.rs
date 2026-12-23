@@ -90,7 +90,7 @@ pub const KEYWORDS: u32 = INHERIT - IF + 1;
 const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
 #[inline(always)]
-fn mix(state: u64, word: u64) -> u64 {
+pub(crate) fn mix(state: u64, word: u64) -> u64 {
     let state = (state ^ word).wrapping_mul(SPREAD);
     state ^ state >> 29
 }

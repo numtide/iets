@@ -223,6 +223,19 @@ pub fn exit_full(what: &str) -> ! {
 pub struct Texts {
     next: usize,
     end: usize,
+    maps: Vec<FileMap>,
+}
+
+/// A large file whose text is mapped.
+#[derive(Clone, Copy)]
+pub struct FileMap(&'static [u8]);
+
+impl FileMap {
+    /// Gives the memory back. A later read gets the bytes from the file again.
+    pub fn let_go(self) {
+        // SAFETY: only `Texts::read` makes this, of a map that nobody writes.
+        unsafe { memory::discard(self.0.as_ptr().addr(), self.0.len()) }.expect("madvise");
+    }
 }
 
 /// Files up to this size are read, because a map of a small file costs more than its copy.
@@ -233,7 +246,7 @@ const TEXT_ALIGN: usize = 64;
 impl Texts {
     pub fn new() -> Result<Texts> {
         let (start, bytes) = TEXTS.reserve(0, 0)?;
-        Ok(Texts { next: start, end: start + bytes })
+        Ok(Texts { next: start, end: start + bytes, maps: Vec::new() })
     }
 
     fn room(&mut self, bytes: usize) -> &'static mut [u8] {
@@ -253,10 +266,20 @@ impl Texts {
         let room = self.room(LARGE_FILE);
         let size = native::files::read_into(HERE, path, room)?;
         if size > LARGE_FILE {
-            return unsafe { native::files::map(HERE, path) };
+            let text = unsafe { native::files::map(HERE, path) }?;
+            self.maps.push(FileMap(text));
+            return Ok(text);
         }
         self.advance(size);
         Ok(&room[..size])
+    }
+
+    /// The map of a text from `read`, if the file is large.
+    pub fn map_of(&self, text: &'static [u8]) -> Option<FileMap> {
+        if text.len() <= LARGE_FILE {
+            return None;
+        }
+        self.maps.iter().copied().find(|map| map.0.as_ptr() == text.as_ptr())
     }
 
     pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
@@ -357,4 +380,22 @@ pub fn current_dir() -> Result<Vec<u8>> {
 /// Seconds since 1970.
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_file_can_give_its_memory_back() {
+        let path = std::env::current_exe().unwrap().into_os_string().into_vec();
+        let expected = read_file(&path).unwrap();
+        let mut texts = Texts::new().unwrap();
+        let text = texts.read(&path).unwrap();
+        assert!(text == expected);
+        texts.map_of(text).expect("a map").let_go();
+        assert!(text == expected);
+        let small = texts.keep(b"small");
+        assert!(texts.map_of(small).is_none());
+    }
 }

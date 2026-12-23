@@ -15,6 +15,7 @@ use crate::parse::SyntaxError;
 use crate::pos::{Pos, line_col};
 use crate::quick::Quick;
 use crate::sym::Syms;
+use crate::sys::FileMap;
 use crate::vm::{Options, Vm};
 use crate::word::{FileId, Sym};
 
@@ -60,6 +61,7 @@ struct Shared {
 struct Text {
     file: FileId,
     bytes: &'static [u8],
+    map: Option<FileMap>,
     /// The names of `scopedImport`.
     extra: Vec<Vec<u8>>,
 }
@@ -79,7 +81,12 @@ impl Shared {
     fn are_fine(&self, texts: &[Text]) -> Vec<bool> {
         let idle = self.idle.lock().unwrap().pop();
         let mut quick = idle.unwrap_or_else(|| Quick::new(self.globals.iter().map(Vec::as_slice)));
-        let answers = texts.iter().map(|text| quick.check(text.bytes, self.dialect, &text.extra)).collect();
+        let mut check = |text: &Text| {
+            let is_fine = quick.check(text.bytes, self.dialect, &text.extra);
+            text.map.into_iter().for_each(FileMap::let_go);
+            is_fine
+        };
+        let answers = texts.iter().map(&mut check).collect();
         self.idle.lock().unwrap().push(quick);
         answers
     }
@@ -144,7 +151,9 @@ impl Vm {
         }
         let shared = self.shared_for_checks();
         let bytes = self.files.text(f);
-        let text = Text { file: f, bytes, extra: extra.iter().map(|&name| self.syms.text(name).to_vec()).collect() };
+        let map = self.files.map_of(f);
+        let text =
+            Text { file: f, bytes, map, extra: extra.iter().map(|&name| self.syms.text(name).to_vec()).collect() };
         if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }

@@ -760,6 +760,12 @@ impl Vm {
                                     pc = pc.add(1);
                                     return_or_continue!(next);
                                 }
+                                op::LSET => {
+                                    let a = *pc >> 8;
+                                    fp = self.in_heap(fp);
+                                    acc = self.large_literal(a, word_of(fp));
+                                    pc = pc.add(1);
+                                }
                                 op::LIST => {
                                     let word = *pc;
                                     let a = word >> 8;

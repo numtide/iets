@@ -1,7 +1,7 @@
 //! Sets. A set has one of three forms:
 //!
 //! - `Set`: a shape and its slots.
-//! - `Mapped`: the result of `mapAttrs`. A slot is `HOLE` until somebody reads it.
+//! - `Mapped`: the result of `mapAttrs`, or a large literal. A slot is `HOLE` until somebody reads it.
 //! - `Overlay`: `a // b` of large sets. It has the two sides as layers. Its names and its slots are only made if somebody
 //!   needs all of them.
 //!
@@ -193,6 +193,14 @@ impl Vm {
             let shape = self.shapes.shape(self.shape_word(s));
             let (names, n) = (shape.names, shape.n as usize);
             let (f, source) = (*slots.add(n), *slots.add(n + 1));
+            if self.heap.is_kind(f, Kind::Frame) {
+                for i in 0..n {
+                    if *slots.add(i) == HOLE {
+                        *slots.add(i) = self.literal_cell(source, f, i);
+                    }
+                }
+                return slots;
+            }
             let values = self.all_slots(source);
             for i in 0..n {
                 if *slots.add(i) == HOLE {
@@ -203,7 +211,14 @@ impl Vm {
         }
     }
 
-    /// Makes the cell `f name value` of a mapped set.
+    /// The cell of a large literal at a slot.
+    #[inline(always)]
+    unsafe fn literal_cell(&mut self, literal: LitId, frame: Word, i: usize) -> Word {
+        let first = self.code.lits.get(literal).desc;
+        unsafe { self.build(self.code.descs.get(first + i as u32), at(frame)).0 }
+    }
+
+    /// Makes a cell of a set of the kind `Mapped`: `f name value`, or what the literal has there.
     #[inline(never)]
     unsafe fn fill_hole(&mut self, s: Word, i: u32) -> Word {
         unsafe {
@@ -211,9 +226,13 @@ impl Vm {
             let shape = *object.add(1);
             let after = object.add(SLOTS + self.shapes.size(shape) as usize);
             let (f, source) = (*after, *after.add(1));
-            let name = self.shapes.names(shape)[i as usize];
-            let value = self.slot(source, i);
-            let cell = self.heap.app(f, &[sym_word(name), value]);
+            let cell = if self.heap.is_kind(f, Kind::Frame) {
+                self.literal_cell(source, f, i as usize)
+            } else {
+                let name = self.shapes.names(shape)[i as usize];
+                let value = self.slot(source, i);
+                self.heap.app(f, &[sym_word(name), value])
+            };
             *object.add(SLOTS + i as usize) = cell;
             cell
         }
@@ -369,15 +388,27 @@ impl Vm {
             return s;
         }
         let shape = self.shape_of(s);
+        self.with_holes(shape, 0, f, s)
+    }
+
+    /// The set of a large literal. `frame` is in the heap.
+    #[inline(never)]
+    pub(crate) fn large_literal(&mut self, literal: LitId, frame: Word) -> Word {
+        let lit = self.code.lits.get(literal);
+        self.with_holes(lit.shape, lit.origin, frame, literal)
+    }
+
+    #[inline(always)]
+    fn with_holes(&mut self, shape: ShapeId, origin: OriginId, f: Word, source: Word) -> Word {
         let n = self.shapes.size(shape) as usize;
         let object = self.heap.alloc(SLOTS + n + 2);
         unsafe {
-            write_pair(object, header(Kind::Mapped, 0), shape);
+            write_pair(object, header(Kind::Mapped, origin), shape);
             for i in 0..n {
                 *object.add(SLOTS + i) = HOLE;
             }
             *object.add(SLOTS + n) = f;
-            *object.add(SLOTS + n + 1) = s;
+            *object.add(SLOTS + n + 1) = source;
         }
         word_of(object)
     }

@@ -13,14 +13,14 @@
 //! | `Big` | 0 | 0 | `i64`, outside of the range of small integers |
 //! | `Pap` | argument count | function word | arguments |
 //! | `Frame` | slot count | outer frame word | slots |
-//! | `Mapped` | 0 | shape | slots, function cell, source set |
+//! | `Mapped` | origin | shape | slots, then function cell and source set, or frame and literal |
 //! | `Overlay` | origin | shape or `NO_SHAPE` | flat set or 0, sum of the sizes, layer count, layers |
 //!
 //! A thunk has a state word, and at +1 the value, the frame, the function cell or the error number. See `state`.
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
-use crate::sym::Syms;
+use crate::sym::{Syms, mix};
 use crate::sys::{self, LARGE_WORDS, OBJECT_START, Region, THUNK_START};
 use crate::word::*;
 
@@ -109,6 +109,16 @@ pub(crate) unsafe fn copy_words(from: *const Word, to: *mut Word, count: usize) 
     }
 }
 
+/// Expressions often make the same long text again, such as a script with the same parts. All these strings are one object.
+const LONG_TEXT: usize = 256;
+
+/// A hash of a part of a long text. Two texts with different store paths nearly always have different ones.
+fn sample(text: &[u8]) -> u32 {
+    let start = text.len() as u64;
+    let words = text.chunks_exact(32).chain([&text[text.len() - 8..]]);
+    words.fold(start, |state, part| mix(state, u64::from_le_bytes(*part.first_chunk().expect("8 bytes")))) as u32
+}
+
 /// Counters for the `stats` feature.
 #[derive(Clone, Default, Debug)]
 pub struct Counts {
@@ -166,6 +176,8 @@ impl Starts {
 pub struct Heap {
     hp: *mut u32,
     tp: *mut u32,
+    /// Strings of at least `LONG_TEXT` bytes, by `sample`, or 0.
+    long_texts: Vec<Word>,
     pub(crate) region: Region,
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
@@ -181,6 +193,7 @@ impl Heap {
         let mut heap = Heap {
             hp: at(FIRST_OBJECT),
             tp: at(FIRST_THUNK),
+            long_texts: vec![0; 1 << 13],
             region,
             root_frame: 0,
             counts: Counts::default(),
@@ -377,14 +390,14 @@ impl Heap {
     pub fn string(&mut self, bytes: &[u8], context: CtxId) -> Word {
         let (word, room) = self.text_object(Kind::Str, 0, bytes.len(), context);
         room.copy_from_slice(bytes);
-        word
+        self.once(word, bytes.len())
     }
 
     /// `fill` writes all bytes.
     pub fn string_with(&mut self, len: usize, context: CtxId, fill: impl FnOnce(&mut [u8])) -> Word {
         let (word, room) = self.text_object(Kind::Str, 0, len, context);
         fill(room);
-        word
+        self.once(word, len)
     }
 
     /// The text of a set that is the first operand of `+`. Only `Vm::add` reads the mark, and it never returns this object.
@@ -410,6 +423,28 @@ impl Heap {
             let object = at(w);
             std::slice::from_raw_parts(object.add(STRING_BYTES) as *const u8, *object.add(2) as usize)
         }
+    }
+
+    /// The string `w` of `len` bytes, which is the last object, or an older string that equals it.
+    #[inline(always)]
+    fn once(&mut self, w: Word, len: usize) -> Word {
+        if len < LONG_TEXT { w } else { self.once_long(w) }
+    }
+
+    #[inline(never)]
+    fn once_long(&mut self, w: Word) -> Word {
+        // SAFETY: `w` and the words in `long_texts` are strings.
+        unsafe {
+            let (text, context) = (self.text_at(w), *at(w).add(1));
+            let slot = sample(text) as usize % self.long_texts.len();
+            let older = self.long_texts[slot];
+            if older != 0 && *at(older).add(1) == context && self.text_at(older) == text {
+                self.hp = at(w);
+                return older;
+            }
+            self.long_texts[slot] = w;
+        }
+        w
     }
 
     /// The bytes and the context of a string.
@@ -497,7 +532,7 @@ impl Heap {
                 to = to.add(text.len());
             }
         }
-        word
+        self.once(word, len)
     }
 
     /// A part of a string or a path, with a new context.
@@ -505,7 +540,7 @@ impl Heap {
         let from = self.text_of(y, w)[range.clone()].as_ptr();
         let (word, room) = self.text_object(Kind::Str, 0, range.len(), context);
         unsafe { std::ptr::copy_nonoverlapping(from, room.as_mut_ptr(), range.len()) };
-        word
+        self.once(word, range.len())
     }
 
     /// The bytes of a string or a path that is no symbol. This does not borrow the symbols.
@@ -713,6 +748,26 @@ mod tests {
         }
         let marked = heap.string_from_set(b"x", 0);
         assert!(heap.is_from_set(marked) && !heap.is_from_set(symbol));
+    }
+
+    #[test]
+    fn equal_long_texts_are_one_object() {
+        let (_lock, mut heap) = heap();
+        let text: Vec<u8> = (0..LONG_TEXT).map(|i| i as u8).collect();
+        let first = heap.string(&text, 7);
+        let end = heap.hp;
+        assert_eq!(heap.string_with(LONG_TEXT, 7, |room| room.copy_from_slice(&text)), first);
+        assert_eq!(heap.hp, end);
+        assert_ne!(heap.string(&text, 8), first);
+        assert_ne!(heap.string_from_set(&text, 7), first);
+        // Each change is seen, also in a byte that the hash does not read.
+        for at in [0, 9, 200, LONG_TEXT - 1] {
+            let mut other = text.clone();
+            other[at] ^= 1;
+            let word = heap.string(&other, 7);
+            assert_ne!(word, first);
+            assert_eq!(heap.text_of_object(word), other);
+        }
     }
 
     #[test]

@@ -635,10 +635,23 @@ let
     builder = "@SHELL@";
     args = [ "-c" "read -r x < ${input}; echo c-$x > $out" ];
   };
+  # `dyn-e` has no such output
+  missing = builtins.outputOf producer.outPath "lost";
+  # It has a path before its build, and that path is a derivation that
+  # no store holds.
+  fixed = derivation {
+    name = "dyn-fixed.drv";
+    system = "@SYSTEM@";
+    builder = "@SHELL@";
+    outputHashMode = "text";
+    outputHashAlgo = "sha256";
+    outputHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    args = [ "-c" "read -r x < ${missing}; echo $x > $out" ];
+  };
 in {
   c = reads "dyn-c" made;
-  # `dyn-e` has no such output
-  lost = reads "dyn-lost" (builtins.outputOf producer.outPath "lost");
+  lost = reads "dyn-lost" missing;
+  behind = reads "dyn-behind" (builtins.outputOf fixed.outPath "out");
   solo = derivation {
     name = "dyn-solo";
     system = "@SYSTEM@";
@@ -670,8 +683,8 @@ fn a_dynamic_derivation_builds_on_the_farm() {
 }
 
 /// `lost` reads an output that the dynamic derivation does not have. That
-/// fails `lost` alone: `c`, which reads another output of the same one, and
-/// `solo` are built.
+/// fails `lost` and `behind`, which is above such a reader: `c`, which reads
+/// another output of the same derivation, and `solo` are built.
 #[test]
 fn a_missing_output_of_a_dynamic_derivation_fails_only_what_reads_it() {
     let Some(g) = start_with(Proxy::Local, None, CA) else {
@@ -680,7 +693,7 @@ fn a_missing_output_of_a_dynamic_derivation_fails_only_what_reads_it() {
     let nix = e2e::resolved("nix");
     let text = DYNAMIC_NIX.replace("@NIX@", nix.parent().unwrap().to_str().unwrap());
     let file = g.s.write("dynamic.nix", &text);
-    let roots = format!("with import {}; [ c lost solo ]", file.display());
+    let roots = format!("with import {}; [ c lost behind solo ]", file.display());
     let o = g.build(&["--json", "--impure", "-E", &roots]);
     let err = stderr(&o);
     assert!(!o.status.success(), "{err}\n{}", g.log());
@@ -702,11 +715,13 @@ fn a_missing_output_of_a_dynamic_derivation_fails_only_what_reads_it() {
             o["reason"].as_str().unwrap_or_default().to_string(),
         )
     };
-    assert_eq!(outcomes.len(), 3, "{j}");
+    assert_eq!(outcomes.len(), 4, "{j}");
     assert!(built("dyn-c").0, "{j}");
     assert!(built("dyn-solo").0, "{j}");
     let (ok, reason) = built("dyn-lost");
     assert!(!ok && reason.contains("has no output 'lost'"), "{j}");
+    let (ok, reason) = built("dyn-behind");
+    assert!(!ok && reason.contains("dependency"), "{j}");
 }
 
 /// A failed build gives no output path, so what reads it is not built: in

@@ -189,7 +189,8 @@ fn plan_builds(
 /// Loads the derivations that finished builds produced, which only the farm
 /// holds, and plans what the jobs of `todo` read of them. A job that reads an
 /// output such a derivation does not have fails, and no other job with it.
-/// Returns how many jobs that added.
+/// Leaves no job in `todo` that needs a failed one: such a job can read a
+/// derivation that no build made. Returns how many jobs that added.
 #[allow(clippy::too_many_arguments)]
 fn plan_dynamic(
     c: &mut Client,
@@ -203,6 +204,7 @@ fn plan_dynamic(
 ) -> Result<usize> {
     let mut added = 0;
     loop {
+        verdicts.block(drvs, realised, todo, on_event);
         let ready: Vec<(StorePath, (StorePath, Vec<String>))> = {
             let realised = realised.lock().unwrap();
             (todo.iter())
@@ -235,6 +237,7 @@ fn plan_dynamic(
                 let e = Error::Plan(format!("'{produced}' has no output '{name}'"));
                 todo.remove(&reader);
                 verdicts.set(reader, Some(&misc_failure(&e)), on_event);
+                verdicts.block(drvs, realised, todo, on_event);
                 continue;
             }
             if !planned.insert(want.clone()) {
@@ -453,8 +456,6 @@ fn build_batch(
     let mut planned = HashSet::new();
 
     while !todo.is_empty() {
-        verdicts.block(drvs, realised, &mut todo, on_event);
-        let failed = verdicts.failed.len();
         let added = plan_dynamic(
             c,
             t,
@@ -468,9 +469,6 @@ fn build_batch(
         if added > 0 {
             t.drvs += added;
             progress(&|n| n[1] += added as u64);
-        }
-        if added > 0 || verdicts.failed.len() > failed {
-            verdicts.block(drvs, realised, &mut todo, on_event);
         }
 
         let drvs = &*drvs;

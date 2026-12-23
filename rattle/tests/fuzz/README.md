@@ -31,5 +31,10 @@ knows already change the order in which it visits attributes.
 where Nix has an error: we do not count the last call of a builtin that calls nothing. The smaller `DEPTH` is, the more
 often this occurs: 2 of 20,000 programs with 30, and nearly each difference with 7.
 
+`threads.py SEED COUNT BIN` runs programs with one thread and with 8, without Nix. It compares the values and all of stderr.
+The programs come from `dense.py`: short ones, with many errors, texts, dynamic names and comparisons. `FUZZ=PROGRAM` takes
+the longer ones of `fuzz`, with right types. `dense.py` found five defects in 100,000 programs that `fuzz` did not find in
+280,000, so run both.
+
 A repair needs a case in `../../crates/eval/src/cases/fuzz.txt`, or in `../semantics` if it needs a file. The expected result
 comes from Nix.

@@ -28,11 +28,6 @@ pub struct Aliases {
 }
 
 impl Aliases {
-    /// `pc` is the `ALIAS` that runs for `thunk`.
-    pub(crate) fn note(&mut self, thunk: Word, target: Word, pc: u32) {
-        self.new.push((thunk, Alias { target, pc }));
-    }
-
     fn find(&mut self, thunk: Word) -> Option<Alias> {
         self.known.extend(self.new.drain(..));
         self.known.get(&thunk).copied()
@@ -40,6 +35,13 @@ impl Aliases {
 }
 
 impl Vm {
+    /// `pc` is the `ALIAS` that runs for `thunk`.
+    #[inline(always)]
+    pub(crate) fn note_alias(&mut self, thunk: Word, target: Word, pc: u32) {
+        let _lock = self.aliases.lock();
+        self.aliases.new.push((thunk, Alias { target, pc }));
+    }
+
     /// The cell that Nix has in the place of this one.
     pub(crate) fn shared_cell(&mut self, mut cell: Word) -> Word {
         while let Some(Alias { target, pc }) = self.alias_of(cell) {
@@ -66,11 +68,28 @@ impl Vm {
         if !is_thunk(cell) {
             return None;
         }
-        let Some(body) = self.heap.waiting_body(cell) else { return self.aliases.find(cell) };
+        let Some(body) = self.heap.waiting_body(cell) else {
+            let _lock = self.aliases.lock();
+            return self.aliases.find(cell);
+        };
         let pc = self.code.body(body).pc;
         let word = self.code.word(pc);
-        let is_alias = word & 0xFF == op::ALIAS;
-        is_alias.then(|| Alias { target: self.heap.slot_of_waiting(cell, word >> 8), pc })
+        if word & 0xFF != op::ALIAS {
+            return None;
+        }
+        self.heap.slot_of_waiting(cell, word >> 8).map(|target| Alias { target, pc })
+    }
+
+    /// Whether Nix has the same cell in both places if its symbols have the right order.
+    pub(crate) fn can_be_one_cell(&mut self, x: Word, y: Word) -> bool {
+        self.last_target(x) == self.last_target(y)
+    }
+
+    fn last_target(&mut self, mut cell: Word) -> Word {
+        while let Some(Alias { target, .. }) = self.alias_of(cell) {
+            cell = target;
+        }
+        cell
     }
 
     /// Whether Nix has the same cell in both places. The values of both cells are there, and they are the same word.

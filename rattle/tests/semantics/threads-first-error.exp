@@ -1,0 +1,5 @@
+exit 1
+out: 
+trace: item 1
+trace: item 2
+last error: slow 60

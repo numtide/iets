@@ -3,20 +3,22 @@
 # Without BIN, it builds the program with rattle, and also runs the unit tests with both compilers.
 # QUICK=FOLDER (default $OUT/quick) gets NAME.txt with the output of each part and NAME.states with the state of each case.
 # WAS=FOLDER, the folder of an earlier run: prints each case that was good there and is not good now.
+# With several threads, some programs run a second time. NAME.starts has the reasons. Nothing in PARALLEL may do that.
 set -u
 . "$(dirname "$0")/lib.sh"
 root=$(dirname "$tests")
 export OUT=${OUT:-$root/.build} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target} THREADS=${THREADS:-6}
 QUICK=${QUICK:-$OUT/quick}
 mkdir -p "$QUICK"
-rm -f "$QUICK"/*.{txt,states}
+rm -f "$QUICK"/*.{txt,states,starts}
+PARALLEL="workloads nixpkgs"
 start=$SECONDS
 
 # part NAME COMMAND..    runs in the background
 part() {
   local name=$1; shift
   (
-    STATES=$QUICK/$name.states nice -n 15 "$@" >"$QUICK/$name.txt" 2>&1; code=$?
+    STATES=$QUICK/$name.states NIXEVAL_STARTS=$QUICK/$name.starts nice -n 15 "$@" >"$QUICK/$name.txt" 2>&1; code=$?
     printf '%-11s %-6s %s\n' "$name" "$([ $code = 0 ] && echo good || echo BAD)" "$(tail -1 "$QUICK/$name.txt")"
     exit $code
   ) &
@@ -52,6 +54,7 @@ else
   bin=$(full_path "$1")
 fi
 part semantics "$tests/semantics/run.sh" check "$bin"
+part recorded "$tests/recorded.sh" "$bin"
 part lang-nix "$tests/lang.sh" "$bin" nix
 part lang-iets "$tests/lang.sh" "$bin" iets
 part cli "$tests/cli/run.sh" check "$bin"
@@ -66,5 +69,8 @@ if [ -n "${WAS:-}" ]; then
     <(cat "$WAS"/*.states | grep '^ok ' | cut -d' ' -f2- | LC_ALL=C sort))
   [ -z "$worse" ] || { echo "good before and not now:"; sed 's/^/  /' <<<"$worse"; }
 fi
+for name in $PARALLEL; do
+  if grep "new start" "$QUICK/$name.starts" 2>/dev/null | sort | uniq -c | grep .; then echo "in $name"; bad=1; fi
+done
 echo "$((SECONDS - start)) s. The details are in $QUICK"
 exit $bad

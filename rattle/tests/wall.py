@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""wall.py ROUNDS WORKLOAD[,WORKLOAD..] BIN..    time and memory with all cores: iets with several workers, then each BIN
+"""wall.py ROUNDS WORKLOAD[,WORKLOAD..] BIN..    time and memory with all cores: iets, then each BIN
 
-For each mode, it prints medians: wall time, processor time and peak RSS. The runs of the modes alternate. The modes of iets are
-the numbers of workers in WORKERS (default: "1 4"; 4 is its own default), without a cache and with its compiled files. The modes
-of BIN are `none` (--check helpers), `empty` (a new check cache for each run) and `warm` (one from an earlier run).
+For each mode, it prints medians: wall time, processor time and peak RSS. The runs of the modes alternate. Each program runs with
+each number of workers in WORKERS (default: "1 4"; 4 is the default of iets). The other modes of iets are without a cache and with
+its compiled files. Those of BIN are `none` (--check helpers), `empty` (a new check cache for each run) and `warm` (one from an
+earlier run).
 taskset -c 0-7,16-23 wall.py ..    keeps all of them on some cores
 """
 import os
@@ -17,20 +18,23 @@ import time
 TESTS = pathlib.Path(__file__).resolve().parent
 DATA = pathlib.Path(os.environ.get("RATTLE_HOME", pathlib.Path.home() / "tmp/rattle")) / "base"
 BASELINE = os.environ.get("BASELINE", str(DATA / "iets-rust-c3427aca"))
+WORKERS = os.environ.get("WORKERS", "1 4").split()
 NIXPKGS = os.environ.get("NIXPKGS") or (DATA / "nixpkgs-path").read_text().strip()
 
 
 def modes(folder, binaries):
     """The name, the command and the cache folder of each mode. Without a folder, each run gets a new one."""
-    for workers in os.environ.get("WORKERS", "1 4").split():
+    for workers in WORKERS:
         command = [BASELINE, "eval", "--impure", "--workers", workers]
         yield f"iets, {workers} workers", [*command, "--no-cache"], folder
         yield f"iets, {workers} workers, files", [*command, "--no-tracing-cache", "--cache-dir", f"{folder}/files"], folder
     for binary in binaries:
         name, command = os.path.basename(binary), [os.path.realpath(binary), "--eval", "--readonly-mode"]
-        yield f"{name}, none", [*command, "--check", "helpers"], folder
-        yield f"{name}, empty", command, None
-        yield f"{name}, warm", command, f"{folder}/{name}"
+        for workers in WORKERS:
+            own = ["env", f"NIXEVAL_WORKERS={workers}", *command]
+            yield f"{name}, {workers} workers, none", [*own, "--check", "helpers"], folder
+            yield f"{name}, {workers} workers, empty", own, None
+            yield f"{name}, {workers} workers, warm", own, f"{folder}/{name}"
 
 
 def run(command, workload, cache, folder):

@@ -5,12 +5,15 @@
 //! of what makes symbols in Nix. When an operation needs the order of some names, it looks for the first event that made one.
 //! `words.rs` says whether a file can have a name, and `exact.rs` reads only these files. The first searches look for the
 //! names in each text. After some of them, an index of all names costs less.
+//!
+//! With several threads, no log has this order. Then these functions give any order, and only inside of `Vm::unordered`.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::error::Failed;
 use crate::exact;
 use crate::sym::{self, Syms};
 use crate::table::NumberMap;
@@ -153,6 +156,10 @@ impl Vm {
     }
 
     pub(crate) fn in_order(&mut self, names: impl IntoIterator<Item = Sym>) -> InOrder {
+        if !self.knows_order() {
+            let known = names.into_iter().zip(0..).map(|(_, i)| (Reverse((0, i)), i)).collect::<Vec<_>>();
+            return InOrder { known: known.into_iter().rev().collect(), unknown: Vec::new() };
+        }
         if self.ranks.known.is_empty() {
             let first = first_names().zip(0..).map(|(name, i)| (self.syms.intern(name), (0, i)));
             self.ranks.known.extend(first);
@@ -194,7 +201,7 @@ impl Vm {
 
     /// Some slots of a set in the order of Nix.
     pub(crate) fn slots_in_order(&mut self, shape: ShapeId, slots: Vec<u32>) -> Vec<u32> {
-        if slots.len() < 2 {
+        if slots.len() < 2 || !self.knows_order() {
             return slots;
         }
         let names: Vec<Sym> = slots.iter().map(|&slot| self.shapes.names(shape)[slot as usize]).collect();
@@ -206,15 +213,28 @@ impl Vm {
         sorted
     }
 
-    /// The names of a set and their cells in the order of Nix.
-    pub(crate) fn entries_in_order(&mut self, set: Word) -> Vec<(Sym, Word)> {
+    /// Calls `see` with each name of a set and its cell, in the order of Nix, up to the first error.
+    pub(crate) fn see_in_order(
+        &mut self,
+        set: Word,
+        mut see: impl FnMut(&mut Vm, Sym, Word) -> Result<(), Failed>,
+    ) -> Result<(), Failed> {
         let shape = self.shape_of(set);
         let slots = self.slot_order(shape);
-        slots.into_iter().map(|slot| (self.shapes.names(shape)[slot as usize], self.slot(set, slot))).collect()
+        self.unordered(slots.len(), |vm| {
+            slots.into_iter().try_for_each(|slot| {
+                let (name, cell) = (vm.shapes.names(shape)[slot as usize], vm.slot(set, slot));
+                see(vm, name, cell)
+            })
+        })
     }
 
     /// The name that Nix made first.
     pub fn first_made(&mut self, names: &[Sym]) -> Option<Sym> {
+        if names.len() > 1 && !self.knows_order() {
+            let _ = self.need_order();
+            return names.first().copied();
+        }
         let mut order = self.in_order(names.iter().copied());
         self.next_made(&mut order).map(|i| names[i as usize])
     }

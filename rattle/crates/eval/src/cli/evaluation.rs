@@ -7,6 +7,7 @@ use nixeval::error::{Class, Failed, Msg, Place};
 use nixeval::files::joined;
 use nixeval::internal::inner_path;
 use nixeval::ops::Coerce;
+use nixeval::par;
 use nixeval::print::write_path;
 use nixeval::print_xml::Xml;
 use nixeval::sys;
@@ -31,8 +32,43 @@ pub struct Evaluation<'c> {
     stdin: Vec<u8>,
     /// How many results an earlier evaluation of the same command has printed.
     skip: usize,
-    /// How many results are printed.
-    pub written: usize,
+    /// How many results this evaluation has given. The first `skip` of them are not printed again.
+    written: usize,
+    first: FirstPass,
+}
+
+/// The inputs of the first pass and the results of its calls, in their order. The second pass takes them again, so their thunks
+/// keep the values that they have.
+#[derive(Default)]
+pub struct FirstPass {
+    values: Vec<Word>,
+    next: usize,
+}
+
+impl FirstPass {
+    pub fn again_or(
+        &mut self,
+        vm: &mut Vm,
+        make: impl FnOnce(&mut Vm) -> Result<Word, Failed>,
+    ) -> Result<Word, Failed> {
+        match self.next_known() {
+            Some(value) => Ok(value),
+            None => make(vm).and_then(|value| self.keep(value)),
+        }
+    }
+
+    fn next_known(&mut self) -> Option<Word> {
+        self.next += 1;
+        self.values.get(self.next - 1).copied()
+    }
+
+    fn keep(&mut self, value: Word) -> Result<Word, Failed> {
+        if value == ERR {
+            return Err(Failed);
+        }
+        self.values.push(value);
+        Ok(value)
+    }
 }
 
 /// The standard input, if the command reads it.
@@ -47,7 +83,23 @@ pub fn read_stdin(command: &Command) -> std::io::Result<Vec<u8>> {
 impl<'c> Evaluation<'c> {
     pub fn new(command: &'c Command, options: Options, stdin: Vec<u8>, skip: usize) -> std::io::Result<Evaluation<'c>> {
         let here = sys::current_dir().unwrap_or(b"/".to_vec());
-        Ok(Evaluation { vm: Vm::new(options)?, command, here, stdin, skip, written: 0 })
+        let vm = Vm::new(options)?;
+        Ok(Evaluation { vm, command, here, stdin, skip, written: 0, first: FirstPass::default() })
+    }
+
+    /// How many results are printed.
+    pub fn printed(&self) -> usize {
+        self.written.max(self.skip)
+    }
+
+    /// The second pass, after an error with several threads: one thread evaluates the same inputs on the same heap, to find the
+    /// error of Nix. The result is of no use if the evaluation needs a new start then.
+    pub fn run_alone(&mut self, stdin: Vec<u8>) -> Result<(), Vec<u8>> {
+        if !self.vm.go_alone() {
+            return Err(Vec::new());
+        }
+        (self.stdin, self.skip, self.written, self.first.next) = (stdin, self.written, 0, 0);
+        self.run()
     }
 
     /// The error is a report for the user.
@@ -76,12 +128,15 @@ impl<'c> Evaluation<'c> {
             _ => {}
         }
         if command.from_stdin {
-            let text = std::mem::take(&mut self.stdin);
-            let cell = self.vm.eval_named("«stdin»".as_bytes(), &text, &self.here);
+            let (text, here) = (std::mem::take(&mut self.stdin), &self.here);
+            let cell = self.first.again_or(&mut self.vm, |vm| Ok(vm.eval_named("«stdin»".as_bytes(), &text, here)))?;
             self.input(cell, args)?;
         }
         for input in &command.inputs {
-            let cell = if command.from_args { self.vm.eval_text(input, &self.here) } else { self.open(input)? };
+            let cell = match self.first.next_known() {
+                Some(cell) => cell,
+                None => self.open(input).and_then(|cell| self.first.keep(cell))?,
+            };
             self.input(cell, args)?;
         }
         Ok(())
@@ -93,12 +148,14 @@ impl<'c> Evaluation<'c> {
         let mut entries: Vec<(Sym, Word)> = Vec::new();
         for (name, arg) in &command.auto_args {
             let cell = match arg {
-                AutoArg::Expression(text) => match self.vm.eval_text(text, &self.here) {
-                    ERR => return Err(Failed),
-                    cell => cell,
-                },
+                AutoArg::Expression(text) => {
+                    self.first.again_or(&mut self.vm, |vm| Ok(vm.eval_text(text, &self.here)))?
+                }
                 AutoArg::Text(text) => self.vm.heap.string(text, 0),
-                AutoArg::Stdin => self.vm.heap.string(&std::mem::take(&mut self.stdin), 0),
+                AutoArg::Stdin => {
+                    let text = std::mem::take(&mut self.stdin);
+                    self.first.again_or(&mut self.vm, |vm| Ok(vm.heap.string(&text, 0)))?
+                }
                 AutoArg::File(path) => match sys::read_file(path) {
                     Ok(text) => self.vm.heap.string(&text, 0),
                     Err(error) => return Err(self.cannot_open(path, error)),
@@ -139,6 +196,9 @@ impl<'c> Evaluation<'c> {
     }
 
     fn open(&mut self, input: &[u8]) -> Result<Word, Failed> {
+        if self.command.from_args {
+            return Ok(self.vm.eval_text(input, &self.here));
+        }
         if self.command.is_eval && is_flake(input) {
             return self.flake(input);
         }
@@ -194,7 +254,7 @@ impl<'c> Evaluation<'c> {
             return self.result(root, args);
         }
         for path in &command.attributes {
-            let value = select(&mut self.vm, root, path, args)?;
+            let value = select(&mut self.vm, &mut self.first, root, path, args)?;
             self.result(value, args)?;
         }
         Ok(())
@@ -203,12 +263,13 @@ impl<'c> Evaluation<'c> {
     fn result(&mut self, mut value: Word, args: Word) -> Result<(), Failed> {
         let at = self.vm.place_of_value(value);
         if !self.command.auto_args.is_empty() {
-            value = auto_call(&mut self.vm, value, at, args)?;
+            value = auto_call(&mut self.vm, &mut self.first, value, at, args)?;
         }
         let mut out = Vec::new();
         let result = self.format(value, at, &mut out);
-        // Nix writes XML while it evaluates, so there is a part of it before an error.
-        if result.is_ok() || matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() {
+        // Nix writes XML while it evaluates, so there is a part of it before an error. Only one thread finds that part.
+        let has_part = matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() && !par::is_on();
+        if result.is_ok() || has_part {
             self.write(&out)?;
         }
         result
@@ -218,6 +279,11 @@ impl<'c> Evaluation<'c> {
     fn format(&mut self, value: Word, at: Place, out: &mut Vec<u8>) -> Result<(), Failed> {
         let Command { strict, location, .. } = *self.command;
         let mut contexts = Union::default();
+        let shows_cells = !strict && self.command.format != Format::Raw;
+        if shows_cells && (self.vm.is_set(value) || self.vm.heap.is_list(value)) {
+            // The text shows which parts have no value yet.
+            self.vm.need_order()?;
+        }
         match self.command.format {
             Format::Nix => {
                 if strict {
@@ -250,7 +316,7 @@ impl<'c> Evaluation<'c> {
     /// Prints a result when it is sure that no file has an error.
     fn write(&mut self, text: &[u8]) -> Result<(), Failed> {
         self.vm.finish_checks()?;
-        if self.vm.has_wrong_code() {
+        if self.vm.has_wrong_code() || self.vm.needs_order() {
             return Err(Failed);
         }
         self.written += 1;

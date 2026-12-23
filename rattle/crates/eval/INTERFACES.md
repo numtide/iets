@@ -14,6 +14,7 @@ disagree, Nix is right.
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
+| Threads | `par` `par/schedule` `team` `offer` `cli/threads`, and `../native/src/park.rs` |
 
 `vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
 `Files` and so on), and its owner adds fields to that struct. An option goes to `Options`, one line.
@@ -21,7 +22,8 @@ disagree, Nix is right.
 In the file of another team, do only this: add a line to a table (a symbol, an operation, a builtin), or repair a bug with
 a test. Say both in your report.
 
-`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys`, and in no other file.
+`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer`, and in no
+other file.
 
 ## What is fixed
 
@@ -40,6 +42,83 @@ a test. Say both in your report.
 - A large union of contexts waits until somebody reads it (`ctx.rs`). So take the elements with a function of `Ctxs`.
 - A list that can get large is a `Table`, and a hash table is a `Numbers` or a `NumberMap`. They take memory in large steps,
   and give it back. `--stats` has a line for the memory of each group of tables.
+
+## Several threads
+
+By default, 4 threads evaluate one result, and up to 8 a set of at least 8 results, but no more than this process has processors.
+`--workers N` sets the number. Commands that need the order of Nix all the time have one thread: see `cli/threads.rs`.
+`par::is_on()` tells whether there is more than one.
+
+The main thread does what a sequential evaluation does, in the same order. The helpers force cells that it needs later. Only
+the main thread writes texts to stderr, makes errors that stay, and ends the program. `par.rs` has the memory model,
+`par/schedule.rs` decides who runs, `team.rs` has claims and passes, and `offer.rs` gives cells to the helpers.
+
+### Rules for each line of code
+
+- **Read a word that another thread can write one time**, with `par::read` or `par::read_both`, into a local. Such words are
+  the state of a thunk and its second word, a slot of a mapped set, the second and third word of an overlay, a cache in the
+  code, and the address of late code. The compiler may repeat a plain load, and the second value can be another one.
+- Change a shared table only with its lock. A debug build tests this at each write (`DerefMut` of `par::Shared`). A caller of
+  `with_gen` needs two locks, so it takes `lock_compiler`.
+- Write such a word with `par::publish`, after all that a reader finds through it. Two threads can compute the same slot, so
+  use `par::fill` or `par::replace`, and go on with the word that these return.
+- Read a thunk with `heap.done(cell)`. Do not ask for its state and then for its value.
+- An entry of a shared table does not change after its number is known, except where its module says so. A read needs no lock.
+  A search, `len()` and `all()` need `let _lock = table.lock();`, and an insertion looks again after the lock
+  (`par::look_again`).
+- Do not parse, read files or wait for another program while you have a lock. The longest time with one is 2 ms now, for the code
+  of a large file. The connection to the Nix daemon has a lock of its own, because an answer can take 20 ms.
+- **Do not evaluate and do not wait while you have a lock.** The order of locks: code, files, derivations, contexts or
+  origins, shapes, symbols. A thread can take a lock two times.
+- A new table for all threads is a `par::Shared`, with `again(helper)` in `Vm::for_helper`. A cache that is only for speed is
+  a field of each `Vm`.
+- Do not write a value back into a list or a slot if `par::is_on()`: another thread reads it.
+- After a call that can evaluate, `Err(Failed)` or `ERR` can also mean "this thread gives up". So return it at once. Only
+  `tryEval` catches an error, and it asks `vm.may_catch()`.
+
+### What needs care
+
+- **`vm.may_print()`** is the only door for a text to stderr. It is false for a helper, in the second pass, and in a walk whose
+  order is not known. `vm.warn` and `vm.tell` ask it.
+- `vm.need_main()?` comes before a read of the network, of a flake or of Git, and before code that warns without a `Vm`.
+- `vm.see_in_order(set, |vm, name, cell| ..)` goes through a set in the order of Nix. With several threads the order is not
+  known, so an error or a text in it needs a new start. `vm.unordered(count, |vm| ..)` is the part that does this. `count` is
+  the number of ways to end: a name that only one of two sets has is one, too.
+- `vm.need_order()?` is for something that only a sequential evaluation does right: the program starts again with one thread.
+  It costs the time of the whole evaluation, so use it only if the result can be wrong. `vm.knows_order()` tells whether it is
+  needed. `NIXEVAL_STARTS=FILE` shows each new start, and `quick.sh` fails if a workload has one.
+- A builtin that is about to force many cells calls `vm.offer_items(list, How::Value)` or `vm.offer_slots(set, how)` first. One
+  that calls a function for each item uses `vm.calls(f, list)` and `vm.do_call(&calls, i)`. Offer only what Nix surely forces
+  if nothing fails.
+- A helper that goes into a value asks `is_new_walk` first. A value can contain itself, as each derivation does. A look at a
+  value without a force needs a limit, also through `outPath`.
+- A helper makes no list with more than 4 million items from a number (`vm.may_make_items`). If a helper finds no room at all,
+  it sleeps until the end, and the main thread takes the thunks that it needs.
+
+### After an error
+
+The first pass ends with an error, but not surely with the error of Nix, and without its traces. `Vm::go_alone` stops the
+helpers, gives the thunks that failed their recipes back, and the caller evaluates the same cells again with one thread. All
+other values stay. So a text about a cell without a value can be wrong in the second pass: `vm.is_early(cell)` finds that, and
+`vm.note_order()` asks for a new start.
+
+Only the second pass makes traces (`needs_details`). Two things need care there:
+
+- Code that Nix runs only for a trace can print. It runs in `vm.with_new_texts`, and a text there needs a new start. The text
+  of an `addErrorContext` is such code already in the first pass: this pass left out the names before it.
+- A `tryEval` can have caught the error of the same thunk in the first pass, and Nix shows the traces of both times. So each
+  thread calls `note_caught` for such a thunk.
+
+### Interfaces that stay
+
+| Name | Use |
+|---|---|
+| `par::wait_idle(vm)` | All helpers sleep, no task waits, nobody has a lock, and no thunk belongs to a helper. The next task wakes them. The only way to stop threads, for the main thread when it runs no thunk. `vm.par.team.has_lost()`: a helper without room kept its thunks |
+| `Vm::go_alone() -> bool` | The start of the second pass. False: start again |
+| `Heap::keep_room(is_helper) -> bool` | The only place between two steps that looks at the limits of the heap. False: the helper gives up |
+| `Vm::border(done, all)` | Between two items of the outermost set or list of `--json`. No thunk runs. Copies and collections go here |
+| `Vm::may_print() -> bool` | See above |
+| state word of a thunk | Bits 0 and 1: the kind. `BUSY`: bits 24 to 29 are the thread, bit 30 is `WAITED`. `DONE`: bits 3 to 31 are 0 now, and later a number for `Tracked` |
 
 ## Add a builtin
 
@@ -106,10 +185,11 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     nix develop ../../.. -c cargo build --release
     ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
     ./workloads.sh BIN                                        the four workloads and their instructions
-    ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
+    ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 5 minutes
+    ../../tests/semantics/run.sh check BIN                    261 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 292 M, minimal 2953 M, server 3828 M, plasma 6400 M (`workloads.sh` counts with `--check off`). About 900 M of plasma are
+hello 300 M, minimal 3022 M, server 3913 M, plasma 6550 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are
 searches for the order of names (`rank.rs`): `==` of gem sets needs it, and hackage-packages.nix is 16.7 MB long.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
@@ -142,8 +222,8 @@ version, so a change of them needs no other step. When it writes, the cache dele
 change for two weeks. `--check helpers` does not use the cache.
 
 Files with a warning, files outside the store and `scopedImport` are checked in each run. A file counts as a store file
-only if it has the time 1, as a link in the store can lead to a file that changes. Instructions without and with a warm
-cache: hello 332 M and 295 M, minimal 3529 M and 2977 M, server 4422 M and 3853 M, plasma 7035 M and 6431 M.
+only if it has the time 1, as a link in the store can lead to a file that changes. Instructions with an empty and a warm
+cache, with one thread: hello 341 M and 301 M, minimal 3615 M and 3041 M, server 4524 M and 3933 M, plasma 7200 M and 6571 M.
 
 The order of names does not depend on the checks: `rank.rs` finds it in each mode when an operation needs it. Only the
 order of messages does: without `--check all`, a `trace` can print a line before the syntax error of an imported file.

@@ -3,7 +3,9 @@
 use std::sync::{Mutex, MutexGuard};
 
 use crate::builtins::BUILTINS;
+use crate::error::Failed;
 use crate::heap::{Heap, state};
+use crate::par::{self, Settings};
 use crate::vm::{Options, Vm};
 use crate::word::*;
 
@@ -42,20 +44,52 @@ pub fn eval_with(options: Options, expression: &str) -> String {
 }
 
 pub fn eval_as(options: Options, expression: &str, strict: bool) -> String {
+    eval_and_count(options, expression, strict).0
+}
+
+/// As `eval`, with several threads.
+pub fn eval_with_threads(count: u32, expression: &str) -> String {
+    eval_as_program(Options { threads: many(count), ..Options::default() }, expression, true)
+}
+
+/// It starts again with one thread, if it must.
+pub fn eval_as_program(options: Options, expression: &str, strict: bool) -> String {
+    let alone = Options { threads: Settings::with_threads(1), ..options.clone() };
+    let (text, needs_order) = eval_and_count(options, expression, strict);
+    if needs_order { eval_as(alone, expression, strict) } else { text }
+}
+
+/// Settings that make each cell with work a task for a helper.
+pub fn many(count: u32) -> Settings {
+    Settings { batch: 1, start: 0, ..Settings::with_threads(count) }
+}
+
+/// The second value is `needs_order`: whether the text is of no use.
+pub fn eval_and_count(options: Options, expression: &str, strict: bool) -> (String, bool) {
+    let has_threads = options.threads.most > 1;
     let (_lock, mut vm) = vm_with(options);
-    let mut out = Vec::new();
     let value = vm.eval_text(expression.as_bytes(), b"/");
-    let printed = vm.forced(value).and_then(|value| {
-        if strict {
-            vm.deep(value)?;
-        }
-        vm.print(value, &mut out)
-    });
-    if printed.is_err() {
-        out = [b"error: ", vm.error.current.msg.as_bytes()].concat();
+    let mut text = printed(&mut vm, value, strict);
+    if text.is_err() && value != ERR && par::is_on() && vm.go_alone() {
+        text = printed(&mut vm, value, strict);
     }
-    check_heap(&vm);
-    String::from_utf8_lossy(&out).into_owned()
+    par::wait_idle(&mut vm);
+    let out = text.unwrap_or_else(|Failed| [b"error: ", vm.error.current.msg.as_bytes()].concat());
+    // Each thread knows only its own objects.
+    if !has_threads {
+        check_heap(&vm);
+    }
+    (String::from_utf8_lossy(&out).into_owned(), vm.needs_order())
+}
+
+fn printed(vm: &mut Vm, cell: Word, strict: bool) -> Result<Vec<u8>, Failed> {
+    let mut out = Vec::new();
+    let value = vm.forced(cell)?;
+    if strict {
+        vm.deep(value)?;
+    }
+    vm.print(value, &mut out)?;
+    Ok(out)
 }
 
 /// As `eval`, with the stack that the program has. A test thread has only a small one.

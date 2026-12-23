@@ -3,7 +3,6 @@
 use std::io::{Error, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 
-use crate::builtins::messages;
 use crate::store::Trouble;
 use crate::sys;
 
@@ -46,7 +45,7 @@ fn from_read(error: Error) -> Trouble {
 
 impl Daemon {
     /// `name` is the name of the store in messages.
-    pub fn connect(socket: &[u8], name: &str) -> Result<Daemon> {
+    pub fn connect(socket: &[u8], name: &str, said: &mut Vec<Vec<u8>>) -> Result<Daemon> {
         let stream = UnixStream::connect(sys::path_of(socket)).map_err(|error| {
             let socket = String::from_utf8_lossy(socket);
             match error.raw_os_error() {
@@ -55,7 +54,7 @@ impl Daemon {
             }
         })?;
         let mut daemon = Daemon { stream, version: 0, is_ready: true };
-        daemon.greet().map_err(|trouble| match trouble {
+        daemon.greet(said).map_err(|trouble| match trouble {
             Trouble::Same(text) => {
                 Trouble::Same(format!("cannot open connection to remote store '{name}': error: {text}"))
             }
@@ -64,7 +63,7 @@ impl Daemon {
         Ok(daemon)
     }
 
-    fn greet(&mut self) -> Result<()> {
+    fn greet(&mut self, said: &mut Vec<Vec<u8>>) -> Result<()> {
         self.send(&[CLIENT_MAGIC, VERSION])?;
         if self.number()? != DAEMON_MAGIC {
             return wrong("nix-daemon protocol mismatch from");
@@ -85,11 +84,11 @@ impl Daemon {
         if self.version >= 0x123 {
             self.number()?;
         }
-        self.skip_messages()
+        self.skip_messages(said)
     }
 
-    /// The references of a store path, or `None` if it is not valid.
-    pub fn references(&mut self, path: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+    /// The references of a store path, or `None` if it is not valid. `said` gets the texts for the user.
+    pub fn references(&mut self, path: &[u8], said: &mut Vec<Vec<u8>>) -> Result<Option<Vec<Vec<u8>>>> {
         self.is_ready = false;
         let mut request = Vec::with_capacity(path.len() + 24);
         request.extend_from_slice(&QUERY_PATH_INFO.to_le_bytes());
@@ -97,7 +96,7 @@ impl Daemon {
         request.extend_from_slice(path);
         request.resize(request.len().next_multiple_of(8), 0);
         self.write(&request)?;
-        match self.skip_messages() {
+        match self.skip_messages(said) {
             Err(Trouble::Same(text)) if text.contains("is not valid") => return Ok(None),
             result => result?,
         }
@@ -143,11 +142,14 @@ impl Daemon {
         (0..self.number()?).map(|_| self.text()).collect()
     }
 
-    fn skip_messages(&mut self) -> Result<()> {
+    fn skip_messages(&mut self, said: &mut Vec<Vec<u8>>) -> Result<()> {
         loop {
             match self.number()? {
                 LAST => return Ok(()),
-                NEXT => messages::log(self.text()?.trim_ascii_end()),
+                NEXT => {
+                    let text = self.text()?;
+                    said.push(text.trim_ascii_end().to_vec());
+                }
                 START_ACTIVITY => {
                     let (_id, _level, _kind) = (self.number()?, self.number()?, self.number()?);
                     self.text()?;
@@ -199,11 +201,14 @@ mod tests {
     /// It needs a running daemon, so a sandbox does not run it.
     #[test]
     fn asks_a_daemon_if_there_is_one() {
-        let Ok(mut daemon) = Daemon::connect(b"/nix/var/nix/daemon-socket/socket", "daemon") else { return };
-        let none = daemon.references(b"/nix/store/00000000000000000000000000000000-none");
+        let Ok(mut daemon) = Daemon::connect(b"/nix/var/nix/daemon-socket/socket", "daemon", &mut Vec::new()) else {
+            return;
+        };
+        let none = daemon.references(b"/nix/store/00000000000000000000000000000000-none", &mut Vec::new());
         assert!(matches!(none, Ok(None)));
         let own = std::fs::canonicalize("/run/current-system").unwrap();
-        let references = daemon.references(own.as_os_str().as_encoded_bytes()).ok().flatten().unwrap();
+        let references = daemon.references(own.as_os_str().as_encoded_bytes(), &mut Vec::new());
+        let references = references.ok().flatten().unwrap();
         assert!(references.len() > 1 && references.iter().all(|path| path.starts_with(b"/nix/store/")));
     }
 }

@@ -86,28 +86,37 @@ impl Vm {
     pub(super) fn attrs_of(&mut self, set: Word, values: Values) -> Result<Result<Attrs, String>, Failed> {
         let paths = values != Values::NoPaths;
         let mut attrs = Attrs::new();
-        for (name, cell) in self.entries_in_order(set) {
-            let name = shown(self.syms.text(name));
-            let value = self.forced(cell)?;
+        let mut other = None;
+        self.see_in_order(set, |vm, name, cell| {
+            if other.is_some() {
+                return Ok(());
+            }
+            let name = shown(vm.syms.text(name));
+            let value = vm.forced(cell)?;
             let attr = match value {
                 TRUE => Attr::Flag(true),
                 FALSE => Attr::Flag(false),
-                _ => match (self.heap.as_int(value), self.heap.is_string(value)) {
+                _ => match (vm.heap.as_int(value), vm.heap.is_string(value)) {
                     (Some(number), _) if number >= 0 => Attr::Int(number as u64),
-                    (_, true) => Attr::Text(shown(self.text_of(value))),
-                    _ if paths && self.heap.as_path(value).is_some() => Attr::Text(shown(self.text_of(value))),
-                    _ => return Ok(Err(name)),
+                    (_, true) => Attr::Text(shown(vm.text_of(value))),
+                    _ if paths && vm.heap.as_path(value).is_some() => Attr::Text(shown(vm.text_of(value))),
+                    _ => {
+                        other = Some(name);
+                        // The result has the first one.
+                        return vm.need_order();
+                    }
                 },
             };
             let attr = match attr {
                 Attr::Text(url) if values == Values::ForGit && name == "url" => {
-                    Attr::Text(fixed_git_url(&url).map_err(|why| self.fail_reference(why))?)
+                    Attr::Text(fixed_git_url(&url).map_err(|why| vm.fail_reference(why))?)
                 }
                 attr => attr,
             };
             attrs.insert(name, attr);
-        }
-        Ok(Ok(attrs))
+            Ok(())
+        })?;
+        Ok(other.map_or(Ok(attrs), Err))
     }
 
     /// `file` is the path of the lock file, for the messages.

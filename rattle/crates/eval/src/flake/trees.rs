@@ -352,22 +352,23 @@ impl Vm {
         let (mut url, mut digest, mut name) = (None, None, None);
         let is_set = self.is_set(value);
         if is_set {
-            for (argument, cell) in self.entries_in_order(value) {
+            self.see_in_order(value, |vm, argument, cell| {
                 let known = [&b"url"[..], b"sha256", b"name"];
-                let Some(which) = known.iter().position(|&known| known == self.syms.text(argument)) else {
-                    let msg = Msg::new("unsupported argument '").bytes(self.syms.text(argument));
-                    return Err(self.failed(Class::Eval, msg.text(&format!("' to '{function}'"))));
+                let Some(which) = known.iter().position(|&known| known == vm.syms.text(argument)) else {
+                    let msg = Msg::new("unsupported argument '").bytes(vm.syms.text(argument));
+                    return Err(vm.failed(Class::Eval, msg.text(&format!("' to '{function}'"))));
                 };
-                let text = self.need_plain_text(cell);
+                let text = vm.need_plain_text(cell);
                 let what = ["url we", "sha256 of the content we", "name of the content we"][which];
-                let at = Place::Attribute(self.origin_of(value), argument);
-                let text = self.explain_attribute(text, &format!("while evaluating the {what} should fetch"), at)?;
+                let at = Place::Attribute(vm.origin_of(value), argument);
+                let text = vm.explain_attribute(text, &format!("while evaluating the {what} should fetch"), at)?;
                 match which {
                     0 => url = Some(text),
-                    1 => digest = Some(self.parse_hash_or_empty(&text, Some(Algo::Sha256))?),
+                    1 => digest = Some(vm.parse_hash_or_empty(&text, Some(Algo::Sha256))?),
                     _ => name = Some(text),
                 }
-            }
+                Ok(())
+            })?;
         } else {
             let text = self.need_plain_text(value);
             url = Some(self.explain(text, "while evaluating the url we should fetch")?);

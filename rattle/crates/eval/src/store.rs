@@ -149,7 +149,8 @@ pub enum Store {
 }
 
 impl Store {
-    pub fn references(&mut self, reference: &Reference, path: &[u8]) -> References {
+    /// `said` gets what a daemon says to the user.
+    pub fn references(&mut self, reference: &Reference, path: &[u8], said: &mut Vec<Vec<u8>>) -> References {
         if matches!(self, Store::Closed) {
             *self = Store::open(reference);
         }
@@ -165,9 +166,9 @@ impl Store {
                 }
                 let mut daemon = match connection.take() {
                     Some(daemon) => daemon,
-                    None => Daemon::connect(socket, name).inspect_err(|_| *has_failed = true)?,
+                    None => Daemon::connect(socket, name, said).inspect_err(|_| *has_failed = true)?,
                 };
-                let references = daemon.references(path);
+                let references = daemon.references(path, said);
                 *connection = daemon.is_ready.then_some(daemon);
                 references
             }

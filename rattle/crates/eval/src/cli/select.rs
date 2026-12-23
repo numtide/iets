@@ -1,5 +1,6 @@
 //! Attribute paths, and calls of functions with the arguments of the command line.
 
+use crate::cli::evaluation::FirstPass;
 use nixeval::error::{Class, Failed, Msg, Place};
 use nixeval::origin::OriginEntry;
 use nixeval::sym;
@@ -30,11 +31,11 @@ fn parts(path: &[u8]) -> Result<Vec<Vec<u8>>, Msg> {
 }
 
 /// The value at a path. `args` is a set, for each function on the way. `findAlongAttrPath` in N/attr-path.cc.
-pub fn select(vm: &mut Vm, root: Word, path: &[u8], args: Word) -> Result<Word, Failed> {
+pub fn select(vm: &mut Vm, first: &mut FirstPass, root: Word, path: &[u8], args: Word) -> Result<Word, Failed> {
     let parts = parts(path).map_err(|msg| vm.failed(Class::Syntax, msg))?;
     let (mut value, mut at) = (root, vm.place_of_value(root));
     for part in &parts {
-        value = auto_call(vm, value, at, args)?;
+        value = auto_call(vm, first, value, at, args)?;
         let index = std::str::from_utf8(part).ok().and_then(|digits| digits.parse::<u32>().ok());
         let cell = match index {
             Some(index) => element(vm, value, index, path)?,
@@ -123,11 +124,11 @@ fn did_you_mean(names: &[&[u8]]) -> Vec<u8> {
 /// Calls a function that takes a set pattern. `autoCallFunction` in N/eval.cc.
 ///
 /// `at` is the place of the call: the place of the function, if Nix has evaluated it before.
-pub fn auto_call(vm: &mut Vm, function: Word, at: Place, args: Word) -> Result<Word, Failed> {
+pub fn auto_call(vm: &mut Vm, first: &mut FirstPass, function: Word, at: Place, args: Word) -> Result<Word, Failed> {
     let (mut function, mut at) = (function, at);
     while vm.is_set(function) {
         let Some(functor) = vm.get(function, sym::FUNCTOR) else { return Ok(function) };
-        function = vm.called_at(functor, &[function], at)?;
+        function = first.again_or(vm, |vm| vm.called_at(functor, &[function], at))?;
         at = vm.place_of_value(function);
     }
     let Some((body, _)) = vm.heap.lambda(function) else { return Ok(function) };
@@ -136,7 +137,7 @@ pub fn auto_call(vm: &mut Vm, function: Word, at: Place, args: Word) -> Result<W
         return Ok(function);
     }
     let argument = if vm.code.forms[form as usize].ellipsis { args } else { accepted(vm, body, args)? };
-    vm.called_at(function, &[argument], at)
+    first.again_or(vm, |vm| vm.called_at(function, &[argument], at))
 }
 
 /// The arguments that a function without `...` can take.

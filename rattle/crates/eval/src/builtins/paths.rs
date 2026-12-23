@@ -215,10 +215,10 @@ fn path(vm: &mut Vm, a: Args) -> Answer {
     let args = vm.set_for(vm.arg(a, 0), "while evaluating the argument passed to 'builtins.path'")?;
     let mut read =
         PathArgs { path: None, context: 0, name: Vec::new(), filter: NONE, method: Method::Nar, expected: None };
-    for (name, cell) in vm.entries_in_order(args) {
+    vm.see_in_order(args, |vm, name, cell| {
         let at = Place::Attribute(vm.origin_of(args), name);
-        read_path_arg(vm, name, cell, at, &mut read)?;
-    }
+        read_path_arg(vm, name, cell, at, &mut read)
+    })?;
     let Some(path) = &read.path else {
         let msg = "missing required 'path' attribute in the first argument to 'builtins.path'";
         return Err(vm.failed(Class::Eval, msg));

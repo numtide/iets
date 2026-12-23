@@ -6,6 +6,8 @@ NIX_SRC=${NIX_SRC:-/nix/store/9dh9dsi2scbkmjylx00wh93si6jz8jdi-source}
 NIX_EVAL_JOBS=${NIX_EVAL_JOBS:-/nix/store/hjjzan43jl01m9x7vcqbnn8g612jlz4s-nix-eval-jobs-2.35.4/bin/nix-eval-jobs}
 BASELINE=${BASELINE:-$data/iets-rust-c3427aca}
 JOBS=${JOBS:-6}
+# How many times longer a program may run than it needs, for one with a sanitizer.
+export SLOWER=${SLOWER:-1}
 
 nixpkgs_path() { echo "${NIXPKGS:-$(cat "$data/nixpkgs-path")}"; }
 perf_path() { echo "${PERF:-$(cat "$data/perf-path")}"; }

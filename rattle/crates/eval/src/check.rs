@@ -10,6 +10,7 @@ use native::pool::{Pool, Ticket};
 use crate::builtins::messages;
 use crate::error::{Class, Failed, Msg};
 use crate::exact::{self, Reading, Warning};
+use crate::files::File;
 use crate::git::own_folder;
 use crate::lex::Dialect;
 use crate::parse::SyntaxError;
@@ -150,11 +151,6 @@ fn work(job: Job) -> Checked {
 }
 
 impl Checks {
-    /// Whether `skip_value` gives a wrong end in this file, so no value of it may be late.
-    pub fn is_exact(&self, f: FileId) -> bool {
-        !self.exact_files.is_empty() && self.exact_files.contains(&f)
-    }
-
     /// For a copy of the process, which has none of their threads. They must have nothing to do.
     pub fn forget_helpers(&mut self) {
         debug_assert!(self.tickets.is_empty());
@@ -199,6 +195,12 @@ pub fn check(t: &[u8], y: &mut Syms, names: &[Sym]) -> Result<(), SyntaxError> {
 }
 
 impl Vm {
+    /// Whether `skip_value` gives a wrong end in this file, so no value of it may be late.
+    pub(crate) fn is_exact(&self, f: FileId) -> bool {
+        let _lock = self.checks.lock();
+        self.checks.exact_files.contains(&f)
+    }
+
     /// Checks a file that is about to be compiled, or gives it to a helper.
     pub fn check_file(&mut self, f: FileId, extra: &[Sym]) -> Result<(), Failed> {
         if self.files.text(f).len() > MAX_SOURCE {
@@ -209,14 +211,14 @@ impl Vm {
             return Ok(());
         }
         let shared = self.shared_for_checks();
-        let bytes = self.files.text(f);
-        let map = self.files.map_of(f);
+        let File { text: bytes, map, .. } = self.files.file(f);
         let extra_texts = extra.iter().map(|&name| self.syms.text(name).to_vec()).collect();
         let key = if extra.is_empty() { self.passed_key(f, shared.seed) } else { None };
         let text = Text { file: f, bytes, map, extra: extra_texts, key };
         if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }
+        let _lock = self.checks.lock();
         if key.is_some_and(|key| self.has_passed(key)) {
             return Ok(());
         }
@@ -229,6 +231,7 @@ impl Vm {
     }
 
     fn shared_for_checks(&mut self) -> Arc<Shared> {
+        let _lock = (self.code.lock(), self.checks.lock());
         if let Some(shared) = &self.checks.shared {
             return Arc::clone(shared);
         }
@@ -266,9 +269,19 @@ impl Vm {
         }
         self.ranks.keep_names(text.file, reading.made);
         if !reading.skips_are_right {
-            self.checks.exact_files.push(text.file);
+            self.note_exact(text.file);
         }
         Ok(())
+    }
+
+    fn note_exact(&mut self, file: FileId) {
+        let _lock = self.checks.lock();
+        self.checks.exact_files.push(file);
+    }
+
+    fn set_late_error(&mut self, error: Option<(FileId, SyntaxError)>) {
+        let _lock = self.checks.lock();
+        self.checks.error = error;
     }
 
     pub(crate) fn dialect(&mut self) -> Dialect {
@@ -300,27 +313,41 @@ impl Vm {
         }
     }
 
-    /// Whether the evaluation can write a message now. Nix would not come to it after an error that a helper found.
+    /// Whether the command wants a text, and no check says that Nix would not come to it.
     pub(crate) fn can_speak(&mut self) -> bool {
         if messages::is_muted() {
             return false;
         }
-        if !self.checks.waiting.is_empty() || !self.checks.tickets.is_empty() {
+        let has_jobs = {
+            let _lock = self.checks.lock();
+            !self.checks.waiting.is_empty() || !self.checks.tickets.is_empty()
+        };
+        if has_jobs {
             self.collect_findings();
         }
         self.checks.error.is_none() && !self.has_wrong_code()
     }
 
     fn collect_findings(&mut self) {
-        self.checks.finish();
-        for Finding { text, reading } in std::mem::take(&mut self.checks.findings) {
+        let findings = {
+            // It waits with the lock. The pool needs no lock, and a helper with a new file can wait, too.
+            let _lock = self.checks.lock();
+            self.checks.finish();
+            std::mem::take(&mut self.checks.findings)
+        };
+        for Finding { text, reading } in findings {
             if self.checks.error.is_some() {
                 break;
             }
             self.print_warnings(text.file, &reading.warnings);
             match reading.result {
-                Err(_) => self.checks.error = Some((text.file, self.error_of(&text))),
-                Ok(()) if !reading.skips_are_right => self.checks.exact_files.push(text.file),
+                // With several threads, only a new start gives the right one.
+                Err(error) if !self.knows_order() => self.set_late_error(Some((text.file, error))),
+                Err(_) => {
+                    let error = self.error_of(&text);
+                    self.set_late_error(Some((text.file, error)));
+                }
+                Ok(()) if !reading.skips_are_right => self.note_exact(text.file),
                 Ok(()) => {}
             }
         }
@@ -329,8 +356,10 @@ impl Vm {
     /// As `finish_checks`, at the end of a run. It tells the next runs which files passed.
     pub fn end_checks(&mut self) -> Result<(), Failed> {
         self.finish_checks()?;
-        if let Some(passed) = &mut self.checks.passed {
-            passed.write(&self.checks.good);
+        let _lock = self.checks.lock();
+        let checks = &mut *self.checks;
+        if let Some(passed) = &mut checks.passed {
+            passed.write(&checks.good);
         }
         Ok(())
     }
@@ -341,7 +370,11 @@ impl Vm {
         is_late && !self.checks.exact_files.is_empty()
     }
 
-    fn print_warnings(&self, file: FileId, warnings: &[Warning]) {
+    fn print_warnings(&mut self, file: FileId, warnings: &[Warning]) {
+        // With several threads, the files do not come in the order of Nix.
+        if warnings.is_empty() || self.need_order().is_err() {
+            return;
+        }
         for warning in warnings {
             match warning {
                 &Warning::OldOr { start, end } => self.warn_of_old_or(file, start, end),

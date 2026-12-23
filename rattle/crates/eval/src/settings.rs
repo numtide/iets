@@ -30,14 +30,14 @@ impl Vm {
 
     /// A warning without a position.
     pub fn warn(&mut self, text: &str) {
-        if self.can_speak() {
+        if messages::shows(Level::Warning) && self.may_print() {
             warn(text);
         }
     }
 
     /// A message for `-v` and `-vv`.
     pub(crate) fn tell(&mut self, level: Level, text: impl FnOnce(&mut Vm) -> Vec<u8>) {
-        if messages::shows(level) && self.can_speak() {
+        if messages::shows(level) && self.may_print() {
             messages::log(&text(self));
         }
     }

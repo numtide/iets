@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use crate::lanes::eq8;
+use crate::par::{self, Shared};
 use crate::sym::Syms;
 use crate::table::{NumberMap, Numbers, Table, pair};
 use crate::word::{NONE, OriginId, ShapeId, Sym, Word};
@@ -65,9 +66,10 @@ pub struct Plan {
     /// The number of names of the result.
     pub size: u32,
     pub shape: ShapeId,
-    /// The last two origins that met here, and the origin of their result.
-    pub origins: (OriginId, OriginId, OriginId),
 }
+
+/// The last two origins that met in a plan, and the origin of their result.
+type Origins = (OriginId, OriginId, OriginId);
 
 impl Plan {
     #[inline(always)]
@@ -127,6 +129,14 @@ fn recent_at(s: ShapeId, y: Sym) -> usize {
 }
 
 pub struct Shapes {
+    /// The last searches of this thread.
+    recent: Box<[Recent; RECENT]>,
+    /// By the numbers of the plans.
+    origins: Vec<Origins>,
+    all: Shared<All>,
+}
+
+struct All {
     shapes: Table<Shape>,
     /// The shapes by their names.
     index: Numbers,
@@ -141,9 +151,11 @@ pub struct Shapes {
     union_of: HashMap<Box<[ShapeId]>, ShapeId>,
     /// The shape with only this name.
     single: NumberMap,
-    /// The last searches.
-    recent: Box<[Recent; RECENT]>,
     arena: Arena,
+}
+
+fn no_searches() -> Box<[Recent; RECENT]> {
+    Box::new([Recent { key: u64::MAX, slot: NONE }; RECENT])
 }
 
 fn hash_names(names: &[Sym]) -> u32 {
@@ -169,42 +181,52 @@ fn first_bytes(text: &[u8]) -> u64 {
 
 impl Shapes {
     pub fn new() -> Shapes {
-        let mut shapes = Shapes {
-            shapes: Table::growing(1 << 15),
+        const WHAT: &str = "table of shapes";
+        let all = All {
+            shapes: Table::shared(WHAT, 1 << 27, 1 << 15),
             index: Numbers::new(if cfg!(miri) { 1 << 4 } else { 1 << 16 }),
-            orders: Table::growing(1 << 12),
-            plans: Table::growing(1 << 13),
+            orders: Table::shared(WHAT, 1 << 30, 1 << 12),
+            plans: Table::shared(WHAT, 1 << 26, 1 << 13),
             plan_of: NumberMap::new(1 << 14),
             removal_of: NumberMap::new(1 << 10),
             removed: vec![u64::MAX; 1 << 10],
             union_of: HashMap::new(),
             single: NumberMap::new(1 << 12),
-            recent: Box::new([Recent { key: u64::MAX, slot: NONE }; RECENT]),
             arena: Arena { chunks: Vec::new() },
         };
+        let mut shapes = Shapes { recent: no_searches(), origins: Vec::new(), all: Shared::new(all) };
         shapes.intern(&[]);
         shapes
     }
 
+    /// The same shapes for a helper thread.
+    pub fn again(&self, helper: u32) -> Shapes {
+        Shapes { recent: no_searches(), origins: Vec::new(), all: self.all.again(helper) }
+    }
+
     pub fn len(&self) -> usize {
-        self.shapes.len() as usize
+        let _lock = self.all.lock();
+        self.all.shapes.len() as usize
     }
 
     /// The memory for names and plans.
     pub fn bytes(&self) -> usize {
-        self.arena.bytes() + self.shapes.bytes() + self.plans.bytes()
+        let _lock = self.all.lock();
+        self.all.arena.bytes() + self.all.shapes.bytes() + self.all.plans.bytes()
     }
 
     /// The memory of the tables to find them.
     pub fn index_bytes(&self) -> usize {
-        let unions = self.union_of.keys().map(|shapes| shapes.len() * 4 + size_of::<(Box<[ShapeId]>, ShapeId)>());
-        let lists = self.index.bytes() + self.orders.bytes();
-        lists + self.plan_of.bytes() + self.single.bytes() + unions.sum::<usize>()
+        let _lock = self.all.lock();
+        let all = &*self.all;
+        let unions = all.union_of.keys().map(|shapes| shapes.len() * 4 + size_of::<(Box<[ShapeId]>, ShapeId)>());
+        let lists = all.index.bytes() + all.orders.bytes();
+        lists + all.plan_of.bytes() + all.single.bytes() + unions.sum::<usize>()
     }
 
     #[inline(always)]
     pub fn shape(&self, s: ShapeId) -> &Shape {
-        &self.shapes[s as usize]
+        &self.all.shapes[s as usize]
     }
 
     /// The number of names.
@@ -223,28 +245,39 @@ impl Shapes {
     pub fn intern(&mut self, sorted: &[Sym]) -> ShapeId {
         debug_assert!(sorted.is_sorted_by(|a, b| a < b));
         let hash = hash_names(sorted);
-        let is_it = |shape| self.shape(shape).hash == hash && self.names(shape) == sorted;
-        match self.index.find(hash, is_it) {
+        match self.look(sorted, hash) {
             Ok(shape) => shape,
             Err(slot) => self.add(sorted, hash, slot),
         }
     }
 
+    #[inline(always)]
+    fn look(&self, sorted: &[Sym], hash: u32) -> Result<ShapeId, usize> {
+        self.all.index.find(hash, |shape| self.shape(shape).hash == hash && self.names(shape) == sorted)
+    }
+
     #[cold]
     fn add(&mut self, sorted: &[Sym], hash: u32, slot: usize) -> ShapeId {
-        let names = self.arena.add(sorted);
-        let number = self.shapes.push(Shape { names, n: sorted.len() as u32, hash, order: NONE, pad: 0 });
-        self.index.add(slot, number, |shape| self.shapes.get(shape).hash);
+        let _lock = self.all.lock();
+        let slot = match par::look_again(slot, || self.look(sorted, hash)) {
+            Ok(shape) => return shape,
+            Err(slot) => slot,
+        };
+        let all = &mut *self.all;
+        let names = all.arena.add(sorted);
+        let number = all.shapes.push(Shape { names, n: sorted.len() as u32, hash, order: NONE, pad: 0 });
+        all.index.add(slot, number, |shape| all.shapes.get(shape).hash);
         number
     }
 
     /// The shape with only this name.
     pub fn single(&mut self, y: Sym) -> ShapeId {
-        if let Some(shape) = self.single.get(y as u64) {
+        if let Some(shape) = self.all.single.get(y as u64) {
             return shape;
         }
+        let _lock = self.all.lock();
         let shape = self.intern(&[y]);
-        self.single.insert(y as u64, shape);
+        self.all.single.set(y as u64, shape);
         shape
     }
 
@@ -280,26 +313,29 @@ impl Shapes {
         if slot == NONE { None } else { Some(slot) }
     }
 
-    /// The slots in byte order of the names.
-    pub fn order(&mut self, s: ShapeId, y: &Syms) -> &[u32] {
-        if self.shape(s).order == NONE {
+    /// Makes the byte order of the names, for `ordered` and `nth_by_name`.
+    pub fn order(&mut self, s: ShapeId, y: &Syms) {
+        if self.order_of(s) == NONE {
             self.sort_names(s, y);
         }
-        let shape = self.shape(s);
-        &self.orders.all()[shape.order as usize..][..shape.n as usize]
+    }
+
+    /// Where the order of a shape starts, or `NONE`.
+    #[inline(always)]
+    fn order_of(&self, s: ShapeId) -> u32 {
+        // SAFETY: another thread can make the order now.
+        unsafe { par::read(&raw const self.shape(s).order) }
     }
 
     /// The names, and the slots in byte order of the names. Somebody must have called `order` for this shape.
     pub fn ordered(&self, s: ShapeId) -> (&[Sym], &[u32]) {
-        let shape = self.shape(s);
-        (self.names(s), &self.orders.all()[shape.order as usize..][..shape.n as usize])
+        (self.names(s), self.all.orders.part(self.order_of(s), self.size(s)))
     }
 
     /// The k-th name in byte order, and its slot. Somebody must have called `order` for this shape.
     #[inline(always)]
     pub fn nth_by_name(&self, s: ShapeId, k: u32) -> (Sym, u32) {
-        let shape = self.shape(s);
-        let slot = self.orders.get(shape.order + k);
+        let slot = self.all.orders.get(self.order_of(s) + k);
         (self.names(s)[slot as usize], slot)
     }
 
@@ -314,7 +350,10 @@ impl Shapes {
             .collect();
         order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| y.text(a.1).cmp(y.text(b.1))));
         let order: Vec<u32> = order.iter().map(|entry| entry.2).collect();
-        self.shapes[s as usize].order = self.orders.extend(&order);
+        let _lock = self.all.lock();
+        let first = self.all.orders.extend(&order);
+        // SAFETY: a field of the shape. A reader that sees the place finds the order.
+        unsafe { par::publish(&raw mut self.all.shapes[s as usize].order, first) };
     }
 
     /// The plan for `a // b`.
@@ -338,21 +377,21 @@ impl Shapes {
                 _ => runs.push(Run::new(right, first as u32, part.len() as u32)),
             }
         });
+        let _lock = self.all.lock();
+        if let Some(plan) = self.known_plan(a, b) {
+            return plan;
+        }
         let shape = self.intern(&names);
         let plan = self.add_plan(shape, &runs);
-        self.plan_of.insert(pair(a, b), plan);
+        self.all.plan_of.insert(pair(a, b), plan);
         plan
     }
 
     fn add_plan(&mut self, shape: ShapeId, runs: &[Run]) -> PlanId {
         let words: Vec<u32> = runs.iter().map(|run| run.0).collect();
-        self.plans.push(Plan {
-            runs: self.arena.add(&words) as *const Run,
-            run_count: words.len() as u32,
-            size: self.size(shape),
-            shape,
-            origins: (0, 0, 0),
-        })
+        let size = self.size(shape);
+        let runs = self.all.arena.add(&words) as *const Run;
+        self.all.plans.push(Plan { runs, run_count: words.len() as u32, size, shape })
     }
 
     /// The shape without the names at some slots, which are in ascending order. `runs` gets the slots that stay.
@@ -380,40 +419,55 @@ impl Shapes {
     /// The plan for a set with this shape without the names of a list, if they met before.
     #[inline(always)]
     pub(crate) fn known_removal(&self, s: ShapeId, list: Word) -> Option<PlanId> {
-        self.removal_of.get(pair(s, list))
+        self.all.removal_of.get(pair(s, list))
     }
 
     /// Keeps a plan if this shape and this list meet for the second time. Most lists are new each time.
     pub(crate) fn keep_removal(&mut self, s: ShapeId, list: Word, shape: ShapeId, runs: &[Run]) {
-        let at = recent_at(s, list) % self.removed.len();
-        if self.removed[at] != pair(s, list) {
-            self.removed[at] = pair(s, list);
-            return;
+        let _lock = self.all.lock();
+        let at = recent_at(s, list) % self.all.removed.len();
+        if self.all.removed[at] != pair(s, list) {
+            self.all.removed[at] = pair(s, list);
+        } else if self.known_removal(s, list).is_none() {
+            let plan = self.add_plan(shape, runs);
+            self.all.removal_of.insert(pair(s, list), plan);
         }
-        let plan = self.add_plan(shape, runs);
-        self.removal_of.insert(pair(s, list), plan);
     }
 
     /// The plan for `a // b`, if this pair met before.
     #[inline(always)]
     pub fn known_plan(&self, a: ShapeId, b: ShapeId) -> Option<PlanId> {
-        self.plan_of.get(pair(a, b))
+        self.all.plan_of.get(pair(a, b))
     }
 
     /// The shape and the slots of `a // b`.
     pub fn plan(&self, p: PlanId) -> (ShapeId, &[Run]) {
-        let plan = &self.plans[p as usize];
+        let plan = &self.all.plans[p as usize];
         (plan.shape, plan.runs())
     }
 
     #[inline(always)]
-    pub(crate) fn plan_mut(&mut self, p: PlanId) -> &mut Plan {
-        &mut self.plans[p as usize]
+    pub(crate) fn whole_plan(&self, p: PlanId) -> &Plan {
+        &self.all.plans[p as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_origins(&self, p: PlanId) -> Origins {
+        self.origins.get(p as usize).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn keep_origins(&mut self, p: PlanId, origins: Origins) {
+        let p = p as usize;
+        if p >= self.origins.len() {
+            self.origins.resize((p + 1).next_power_of_two().max(1 << 12), Origins::default());
+        }
+        self.origins[p] = origins;
     }
 
     /// The shape with the names of all these shapes. It is for large sets, which get no plan.
     pub fn union(&mut self, shapes: &[ShapeId]) -> ShapeId {
-        if let Some(&shape) = self.union_of.get(shapes) {
+        let _lock = self.all.lock();
+        if let Some(&shape) = self.all.union_of.get(shapes) {
             return shape;
         }
         let mut parts: Vec<Vec<Sym>> = shapes.iter().map(|&shape| self.names(shape).to_vec()).collect();
@@ -426,7 +480,7 @@ impl Shapes {
             parts.insert(place, both);
         }
         let shape = self.intern(&parts[0]);
-        self.union_of.insert(shapes.into(), shape);
+        self.all.union_of.insert(shapes.into(), shape);
         shape
     }
 }
@@ -572,7 +626,8 @@ mod tests {
         let mut names: Vec<Sym> = ["zz", "b", "ab", "a", "_"].iter().map(|name| syms.intern(name.as_bytes())).collect();
         names.sort_unstable();
         let shape = shapes.intern(&names);
-        let sorted: Vec<&[u8]> = shapes.order(shape, &syms).iter().map(|&i| syms.text(names[i as usize])).collect();
+        shapes.order(shape, &syms);
+        let sorted: Vec<&[u8]> = shapes.ordered(shape).1.iter().map(|&i| syms.text(names[i as usize])).collect();
         assert_eq!(sorted, [&b"_"[..], b"a", b"ab", b"b", b"zz"]);
     }
 }

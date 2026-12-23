@@ -87,6 +87,8 @@ pub struct Command {
     pub stats: bool,
     pub late: bool,
     pub check: Option<CheckMode>,
+    /// How many threads evaluate, if the command says it.
+    pub workers: Option<u32>,
 }
 
 /// Why there is no command to run.
@@ -140,6 +142,7 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
         stats: false,
         late: true,
         check: None,
+        workers: None,
     };
     let mut reader = Reader { left: args.into(), command, read_write: false, find_file: false };
     if reader.left.front().is_some_and(|first| first == b"eval") {
@@ -255,9 +258,16 @@ impl Reader {
                 self.command.from_args = matches!(flag, "-E" | "--expr");
                 self.command.inputs = vec![self.value(flag)?];
             }
-            // There is no cache, and one thread evaluates.
+            // There is no cache.
             "--no-cache" | "--no-ir-cache" | "--no-tracing-cache" => {}
-            "--workers" | "--cache-dir" => drop(self.value(flag)?),
+            "--workers" => {
+                let text = self.text(flag)?;
+                match text.parse() {
+                    Ok(count) if count > 0 => self.command.workers = Some(count),
+                    _ => return wrong(format!("'--workers' needs a number above 0, not '{text}'")),
+                }
+            }
+            "--cache-dir" => drop(self.value(flag)?),
             _ => return Ok(false),
         }
         Ok(true)
@@ -420,11 +430,12 @@ mod tests {
     fn the_command_of_iets() {
         let command = parsed(&["eval", "--json", "-E", "1", "--workers", "4"]).unwrap();
         assert!(command.from_args && command.strict && command.settings.pure);
-        assert_eq!((command.task, command.inputs), (Task::Eval, vec![b"1".to_vec()]));
+        assert_eq!((command.task, command.inputs, command.workers), (Task::Eval, vec![b"1".to_vec()], Some(4)));
         let command = parsed(&["eval", "--impure", "-f", "a.nix", "-A", "b"]).unwrap();
         assert!(!command.from_args && !command.strict && !command.settings.pure);
         assert_eq!((command.inputs, command.attributes), (vec![b"a.nix".to_vec()], vec![b"b".to_vec()]));
         assert_eq!(problem(&["eval"]), "nothing to evaluate: give -E EXPRESSION or a FILE");
+        assert_eq!(problem(&["eval", "--workers", "0"]), "'--workers' needs a number above 0, not '0'");
         assert_eq!(problem(&["--workers", "4"]), "unrecognised flag '--workers'");
     }
 

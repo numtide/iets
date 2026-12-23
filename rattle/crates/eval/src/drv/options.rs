@@ -109,7 +109,7 @@ impl Reader<'_> {
         self.option("exportReferencesGraph", |reader, value| match reader.vm.json_type(value) {
             "object" => reader.each_value(value, |reader, _, paths| reader.graph_paths(paths)),
             _ => {
-                reader.vm.drvs.warnings += 1;
+                reader.vm.drafts.warnings += 1;
                 reader.vm.warn("'exportReferencesGraph' in structured attrs is not a JSON object, ignoring");
                 Ok(())
             }

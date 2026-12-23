@@ -7,9 +7,9 @@ use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
 use crate::lanes::append;
+use crate::par::{self, How};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
-use crate::run::MAX_NATIVE_DEPTH;
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -21,6 +21,8 @@ pub struct OpsState {
     literals: u32,
     /// The comparisons that run now, if they left out equal literals.
     running: Vec<Comparison>,
+    /// The bytes of a file that `nar_hash` reads.
+    pub(crate) buffer: Vec<u8>,
 }
 
 /// A comparison of two sets with the same names.
@@ -132,7 +134,7 @@ impl Vm {
 
     /// As `nested`, for something that is a part of a call for Nix.
     pub(crate) fn recursive<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
-        if self.machine.native_depth >= MAX_NATIVE_DEPTH {
+        if self.machine.native_depth >= self.machine.most_native {
             return Err(self.too_deep(Place::Unknown));
         }
         self.machine.native_depth += 1;
@@ -145,7 +147,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn start_call(&mut self, at: Place) -> Result<(), Failed> {
         let is_near = self.machine.cs >= self.machine.limit;
-        if is_near && !self.may_nest() || self.machine.native_depth >= MAX_NATIVE_DEPTH {
+        if is_near && !self.may_nest() || self.machine.native_depth >= self.machine.most_native {
             return Err(self.too_deep(at));
         }
         self.machine.limit = self.machine.limit.wrapping_sub(1);
@@ -240,11 +242,34 @@ impl Vm {
         self.nested(|vm| {
             let a = vm.forced(x)?;
             let b = vm.forced(y)?;
-            if x == y || a == b && vm.heap.keeps_cell(a) && vm.is_one_cell(x, y) {
+            if x == y {
                 return Ok(true);
+            }
+            if a == b && vm.heap.keeps_cell(a) {
+                return vm.value_eq_itself(a, x, y);
             }
             if is_obj(a) || is_obj(b) { vm.objects_eq(a, b) } else { Ok(a == b && !is_builtin(a)) }
         })
+    }
+
+    /// `==` for two cells with the same value.
+    #[cold]
+    #[inline(never)]
+    fn value_eq_itself(&mut self, value: Word, x: Word, y: Word) -> Result<bool, Failed> {
+        if self.knows_order() && self.is_one_cell(x, y) {
+            return Ok(true);
+        }
+        if self.knows_order() || !self.can_be_one_cell(x, y) {
+            return self.objects_eq(value, value);
+        }
+        let was_in_doubt = std::mem::replace(&mut self.par.is_in_doubt, true);
+        self.count_doubt()?;
+        let equal = self.objects_eq(value, value);
+        self.par.is_in_doubt = was_in_doubt;
+        if equal.is_err() || equal == Ok(false) {
+            self.need_order()?;
+        }
+        equal
     }
 
     fn lists_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
@@ -276,6 +301,14 @@ impl Vm {
             || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.literals == literals
         {
             return Ok(false);
+        }
+        if !self.knows_order() {
+            let pairs = (0..self.set_size(a)).filter_map(|i| {
+                let (name, x) = (self.shapes.names(left)[i as usize], self.slot(a, i));
+                self.get(b, name).map(|y| (x, y))
+            });
+            let pairs = pairs.collect();
+            return self.pairs_eq(pairs, false);
         }
         let mut left_order = self.in_order(self.shapes.names(left).to_vec());
         let mut right_order = self.in_order(self.shapes.names(right).to_vec());
@@ -320,6 +353,10 @@ impl Vm {
         if !are_open && self.ops.literals == first {
             return Ok(slots.is_empty());
         }
+        if !self.knows_order() {
+            let pairs = slots.iter().map(|&i| (self.slot(a, i), self.slot(b, i))).collect();
+            return self.pairs_eq(pairs, true);
+        }
         if literals.is_empty() {
             return self.slots_eq_in_order(a, b, shape, &slots, false);
         }
@@ -362,6 +399,22 @@ impl Vm {
             }
         }
         Ok(true)
+    }
+
+    /// Whether all these pairs are equal, for two sets of the same names if `equal`. The order of Nix is not known. Nix ends at the
+    /// first pair that differs, so `false` is right only if none of the others fails.
+    fn pairs_eq(&mut self, pairs: Vec<(Word, Word)>, mut equal: bool) -> Result<bool, Failed> {
+        // A name that only one set has ends the comparison, too.
+        self.unordered(pairs.len() + !equal as usize, |vm| {
+            let was_in_doubt = vm.par.is_in_doubt;
+            for (x, y) in pairs {
+                vm.par.is_in_doubt |= !equal;
+                vm.count_doubt()?;
+                equal &= vm.cell_eq(x, y)?;
+            }
+            vm.par.is_in_doubt = was_in_doubt;
+            Ok(equal)
+        })
     }
 
     /// Evaluates the literals that Nix has evaluated when it comes to the slot `at`. They are equal, so nothing can fail.
@@ -427,6 +480,10 @@ impl Vm {
         };
         if !is_literal {
             return None;
+        }
+        if !self.knows_order() {
+            // A printer that comes to this cell asks for the order, as it does for each early value.
+            return self.forced(cell).ok();
         }
         self.ops.literals = self.ops.literals.wrapping_add(1);
         let copy = self.heap.copy_of_waiting(cell);
@@ -767,7 +824,7 @@ impl Vm {
         why: &str,
         at: Place,
     ) -> Result<T, Failed> {
-        if result.is_err() {
+        if result.is_err() && !par::is_on() {
             self.place_call_at(at);
             self.error.place_wrong_type(at);
             self.trace_at(why, at);
@@ -777,6 +834,9 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_part(&mut self, set: Word, name: Sym, text: impl Into<Msg>) -> Failed {
+        if par::is_on() {
+            return Failed;
+        }
         let at = self.attr_place(self.origin_of(set), name);
         self.trace(text, at);
         Failed
@@ -921,6 +981,7 @@ impl Vm {
         c: &mut Union,
     ) -> Result<(), Failed> {
         let n = self.length(list);
+        self.offer_items(list, How::Text);
         for i in 0..n {
             let item = self.heap.item(list, i);
             let of_item = Line { text: "while evaluating one element of the list", ..line };
@@ -992,11 +1053,16 @@ impl Vm {
         self.nested_at(at, |vm| {
             let v = vm.forced_call(cell)?;
             if vm.is_set(v) && seen.insert(v) {
-                for i in vm.deep_order(v) {
-                    let cell = vm.slot(v, i);
-                    vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))?;
-                }
+                let order = vm.deep_order(v);
+                vm.offer_slots(v, How::Deep);
+                vm.unordered(order.len(), |vm| {
+                    order.into_iter().try_for_each(|i| {
+                        let cell = vm.slot(v, i);
+                        vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))
+                    })
+                })?;
             } else if vm.heap.is_list(v) && seen.insert(v) {
+                vm.offer_items(v, How::Deep);
                 for i in 0..vm.length(v) {
                     let result = vm.deep_new(vm.heap.item(v, i), seen);
                     if result.is_err() {
@@ -1025,6 +1091,9 @@ impl Vm {
 
     #[cold]
     fn trace_attribute(&mut self, set: Word, i: u32) -> Failed {
+        if par::is_on() {
+            return Failed;
+        }
         let shape = self.shape_of(set);
         let name = self.shapes.names(shape)[i as usize];
         let at = self.attr_place(self.origin_of(set), name);

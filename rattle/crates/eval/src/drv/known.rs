@@ -3,7 +3,7 @@
 use super::read::Read;
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg};
-use crate::table::NumberMap;
+use crate::table::{NumberMap, Table};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -29,22 +29,22 @@ pub struct Record {
     pub inputs: CtxId,
 }
 
-/// The records by the symbols of the paths.
+/// The records by the symbols of the paths. A reader needs no lock, because a record never moves or changes.
 pub struct Known {
     index: NumberMap,
-    records: Vec<Record>,
+    records: Table<Record>,
 }
 
 impl Default for Known {
     fn default() -> Known {
-        Known { index: NumberMap::new(1 << 12), records: Vec::new() }
+        Known { index: NumberMap::new(1 << 12), records: Table::shared("table of derivations", 1 << 24, 0) }
     }
 }
 
 impl Known {
     pub fn bytes(&self) -> usize {
         let record = |record: &Record| size_of::<Record>() + record.outputs.capacity() * size_of::<(Sym, Word)>();
-        self.index.bytes() + self.records.iter().map(record).sum::<usize>()
+        self.index.bytes() + self.records.all().iter().map(record).sum::<usize>()
     }
 
     pub fn get(&self, drv: Sym) -> Option<&Record> {
@@ -53,8 +53,8 @@ impl Known {
 
     pub fn insert(&mut self, drv: Sym, record: Record) {
         if self.index.get(drv as u64).is_none() {
-            self.index.insert(drv as u64, self.records.len() as u32);
-            self.records.push(record);
+            let number = self.records.push(record);
+            self.index.insert(drv as u64, number);
         }
     }
 }
@@ -160,6 +160,7 @@ impl Vm {
     pub(super) fn record_of(&mut self, drv: Sym) -> Result<&Record, Failed> {
         if self.drvs.known.get(drv).is_none() {
             let record = self.read_record(drv)?;
+            let _lock = self.drvs.lock();
             self.drvs.known.insert(drv, record);
         }
         Ok(self.drvs.known.get(drv).expect("it is there now"))

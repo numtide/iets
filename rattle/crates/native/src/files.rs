@@ -3,9 +3,7 @@
 use std::io::{Error, ErrorKind, Result};
 
 unsafe extern "C" {
-    fn native_read_file(
-        dir: i32, path: *const u8, length: usize, to: *mut u8, room: usize, changed: &mut i64,
-    ) -> i64;
+    fn native_read_file(dir: i32, path: *const u8, length: usize, to: *mut u8, room: usize, changed: &mut i64) -> i64;
     fn native_map_file(dir: i32, path: *const u8, length: usize, after: usize, size: &mut usize) -> i64;
     fn access(path: *const u8, mode: i32) -> i32;
     fn geteuid() -> u32;

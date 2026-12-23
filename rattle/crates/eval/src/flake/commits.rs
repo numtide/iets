@@ -1,6 +1,6 @@
 //! Source trees that are commits of a Git repository.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::Answer;
 use super::reference::{Attr, Attrs, path_of_url, text_attr};
@@ -175,7 +175,7 @@ impl Vm {
             }
         }
         input.insert("lastModified".into(), Attr::Int(time));
-        let (store_path, _) = self.hashed_tree(folder, Some(Rc::new(state.files)), &mut input)?;
+        let (store_path, _) = self.hashed_tree(folder, Some(Arc::new(state.files)), &mut input)?;
         Ok((store_path, input))
     }
 
@@ -206,7 +206,7 @@ impl Vm {
         input.entry("lastModified".into()).or_insert(Attr::Int(time));
         let store_path = match kept {
             None => self.known_tree(tree.folder, None, &tree.digest, &mut input)?,
-            kept => self.hashed_tree(tree.folder, kept.map(Rc::new), &mut input)?.0,
+            kept => self.hashed_tree(tree.folder, kept.map(Arc::new), &mut input)?.0,
         };
         Ok((store_path, input))
     }

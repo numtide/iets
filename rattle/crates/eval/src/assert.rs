@@ -75,7 +75,10 @@ impl Vm {
             start = open + 1;
         }
         let Assert { file: number, scope, level, .. } = assert;
-        let left = self.files.add_start(file, left.text);
+        let left = {
+            let _lock = self.files.lock();
+            self.files.add_start(file, left.text)
+        };
         let right = operator + "==".len() as u32;
         (
             Late { file: left, start, end: operator, scope, level, body: NONE, name: NONE },
@@ -90,7 +93,10 @@ impl Vm {
     }
 
     fn evaluated(&mut self, frame: Word, late: Late) -> Result<Word, Failed> {
-        let body = self.code.push_late(late);
+        let body = {
+            let _lock = self.code.lock();
+            self.code.push_late(late)
+        };
         let thunk = self.heap.thunk(body, frame);
         self.forced(thunk)
     }
@@ -160,19 +166,21 @@ impl Vm {
         }
         let (left, right) = (self.shape_of(a), self.shape_of(b));
         let (left_order, right_order) = (self.slot_order(left), self.slot_order(right));
-        for (&i, &j) in left_order.iter().zip(&*right_order) {
-            let (name, other) = (self.shapes.names(left)[i as usize], self.shapes.names(right)[j as usize]);
-            if name != other {
-                return Err(self.differ_in_name(a, b, name, other));
+        self.unordered(left_order.len(), |vm| {
+            for (&i, &j) in left_order.iter().zip(&*right_order) {
+                let (name, other) = (vm.shapes.names(left)[i as usize], vm.shapes.names(right)[j as usize]);
+                if name != other {
+                    return Err(vm.differ_in_name(a, b, name, other));
+                }
+                let (x, y) = (vm.slot(a, i), vm.slot(b, j));
+                let result = vm.assert_equal(x, y, at);
+                if result.is_err() {
+                    vm.trace_compared(a, b, name, at);
+                }
+                result?;
             }
-            let (x, y) = (self.slot(a, i), self.slot(b, j));
-            let result = self.assert_equal(x, y, at);
-            if result.is_err() {
-                self.trace_compared(a, b, name, at);
-            }
-            result?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn trace_compared(&mut self, a: Word, b: Word, name: Sym, operator: Place) {

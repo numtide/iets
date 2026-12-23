@@ -141,8 +141,8 @@ impl Vm {
         text
     }
 
-    fn function_text(&self, body: BodyId) -> Vec<u8> {
-        match self.code.name_of(body) {
+    fn function_text(&mut self, body: BodyId) -> Vec<u8> {
+        match self.function_name(body) {
             Some(name) => [b"'", self.syms.text(name), b"'"].concat(),
             None => b"anonymous lambda".to_vec(),
         }
@@ -195,6 +195,10 @@ struct Lines {
 
 fn position_of(vm: &mut Vm, at: Place) -> Option<Pos> {
     match at {
+        Place::Early => {
+            vm.note_order();
+            None
+        }
         Place::Unknown | Place::Caller | Place::PlacedCaller | Place::Operand => None,
         Place::Source(position) => Some(position),
         Place::Code(pc) => vm.code_pos(pc),
@@ -313,7 +317,7 @@ impl Lines {
 
     /// Adds the lines about the call of the function that has the operation.
     fn add_function(&mut self, vm: &mut Vm, pc: u32) {
-        let Some(body) = vm.code.body_of(pc) else { return };
+        let Some(body) = vm.body_of(pc) else { return };
         if self.full && vm.code.body(body).arity != 0 {
             let text = [b"while calling ", &vm.function_text(body)[..]].concat();
             self.add(vm, &text, Place::Function(body));

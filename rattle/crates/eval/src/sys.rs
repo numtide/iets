@@ -7,10 +7,11 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use native::files::{AFTER, HERE};
 
+use crate::par::MAX_THREADS;
 use crate::word::BASE;
 
 /// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. The data of the program ends
@@ -28,10 +29,13 @@ fn table_areas() -> impl Iterator<Item = (usize, usize)> {
 
 /// The operand stack, the code, the objects, then the thunks. All of the first two parts has addresses of 32 bits.
 pub const STACK_BYTES: usize = 64 << 20;
-pub const CODE_START: usize = BASE + STACK_BYTES;
+/// The operand stack of each helper thread, after the first one. Its control stack has this size, too.
+const HELPER_STACK_BYTES: usize = 8 << 20;
+const ALL_STACK_BYTES: usize = STACK_BYTES + (MAX_THREADS - 1) * HELPER_STACK_BYTES;
+pub const CODE_START: usize = BASE + ALL_STACK_BYTES;
 pub const CODE_BYTES: usize = 1 << 30;
 /// The offset of the first object.
-pub const OBJECT_START: usize = STACK_BYTES + CODE_BYTES;
+pub const OBJECT_START: usize = ALL_STACK_BYTES + CODE_BYTES;
 /// The offset of the first thunk. A word says how far a thunk is from `BASE`, so a small heap has the same offset.
 pub const THUNK_START: usize = 16 << 30;
 /// An access here ends the process with a text, so the hot paths need no check of their own.
@@ -102,7 +106,15 @@ pub fn room_for(bytes: usize) -> usize {
     free_bytes().map_or(bytes, |free| bytes * free.min(ENOUGH_BYTES) / ENOUGH_BYTES)
 }
 
+/// Whether the address space has a limit. Then there is no room for the stacks of helper threads.
+pub fn has_address_limit() -> bool {
+    free_bytes().is_some()
+}
+
 static IN_USE: AtomicBool = AtomicBool::new(false);
+/// The offsets of the next parts of the heap, for several threads.
+static NEXT_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_THUNKS: AtomicUsize = AtomicUsize::new(0);
 
 /// The memory of one heap. The address is fixed, so a process has one at a time.
 pub struct Region {
@@ -126,21 +138,100 @@ impl Region {
             return Err(Error::other("another evaluator uses the heap"));
         }
         let areas = AREAS.get_or_init(|| reserve_areas().map_err(|error| error.raw_os_error().unwrap_or(0)));
+        NEXT_OBJECTS.store(0, Ordering::Relaxed);
+        NEXT_THUNKS.store(0, Ordering::Relaxed);
         areas.map(|areas| Region { areas }).map_err(Error::from_raw_os_error)
     }
 
-    pub fn control_stack(&self) -> *mut u8 {
-        pointer(self.areas.control)
+    /// The stacks of the main thread.
+    pub fn stacks(&self) -> Stacks {
+        Stacks { operands: BASE, operand_bytes: STACK_BYTES, control: self.areas.control, control_bytes: CONTROL_BYTES }
     }
 
-    /// The address after the last object that fits.
-    pub fn object_end(&self) -> usize {
-        BASE + OBJECT_START + self.areas.objects
+    /// The bytes for objects and for thunks.
+    pub fn rooms(&self) -> (usize, usize) {
+        (self.areas.objects, self.areas.thunks)
+    }
+}
+
+/// The stacks of one thread: addresses and bytes. After each one comes a guard, which counts here.
+#[derive(Clone, Copy)]
+pub struct Stacks {
+    pub operands: usize,
+    pub operand_bytes: usize,
+    pub control: usize,
+    pub control_bytes: usize,
+}
+
+impl Stacks {
+    /// Those of helper `number`, which counts from 1. They stay for the next helper with this number.
+    pub fn of_helper(number: u32) -> Result<Stacks> {
+        static CONTROLS: [OnceLock<usize>; MAX_THREADS] = [const { OnceLock::new() }; MAX_THREADS];
+        let operands = BASE + STACK_BYTES + (number as usize - 1) * HELPER_STACK_BYTES;
+        let known = &CONTROLS[number as usize];
+        if known.get().is_none() {
+            let control = memory::reserve(0, HELPER_STACK_BYTES, false)?.addr();
+            for start in [operands, control] {
+                unsafe { memory::protect(start + HELPER_STACK_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES) }?;
+            }
+            let _ = known.set(control);
+        }
+        let control = *known.get().expect("a stack");
+        Ok(Stacks { operands, operand_bytes: HELPER_STACK_BYTES, control, control_bytes: HELPER_STACK_BYTES })
+    }
+}
+
+/// One of the two areas of the heap. With several threads, each one takes parts of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Objects,
+    Thunks,
+}
+
+impl Part {
+    /// What a thread takes at once.
+    #[inline(always)]
+    pub const fn step(self) -> usize {
+        match self {
+            Part::Objects => 64 << 20,
+            Part::Thunks => 32 << 20,
+        }
     }
 
-    /// The address after the last thunk that fits.
-    pub fn thunk_end(&self) -> usize {
-        BASE + THUNK_START + self.areas.thunks
+    fn next(self) -> &'static AtomicUsize {
+        match self {
+            Part::Objects => &NEXT_OBJECTS,
+            Part::Thunks => &NEXT_THUNKS,
+        }
+    }
+
+    /// The bytes in the parts that threads took.
+    pub fn taken(self) -> usize {
+        self.next().load(Ordering::Relaxed)
+    }
+
+    /// The addresses of the start and the end of a new part, with at least so many bytes. `room` is for the whole area.
+    pub fn take(self, least: usize, room: usize) -> Option<(usize, usize)> {
+        let bytes = least.max(1).next_multiple_of(self.step());
+        let mut start = self.taken();
+        loop {
+            let end = start.checked_add(bytes).filter(|&end| end <= room)?;
+            match self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => start = now,
+            }
+        }
+        Some((self.first() + start, self.first() + start + bytes))
+    }
+
+    /// All that is left, for one thread that goes on alone.
+    pub fn take_rest(self, room: usize) -> Option<(usize, usize)> {
+        let start = self.next().swap(room, Ordering::Relaxed);
+        (start + 2 * GUARD_BYTES <= room).then_some((self.first() + start, self.first() + room))
+    }
+
+    fn first(self) -> usize {
+        BASE + if self == Part::Objects { OBJECT_START } else { THUNK_START }
     }
 }
 
@@ -150,6 +241,7 @@ impl Drop for Region {
         let parts = [
             (self.areas.control, CONTROL_BYTES - STACK_GUARD_BYTES),
             (BASE, STACK_BYTES - STACK_GUARD_BYTES),
+            (BASE + STACK_BYTES, if has_address_limit() { 0 } else { ALL_STACK_BYTES - STACK_BYTES }),
             (CODE_START, CODE_BYTES + self.areas.objects),
             (BASE + THUNK_START, self.areas.thunks),
         ];
@@ -165,7 +257,7 @@ fn reserve_areas() -> Result<Areas> {
     for (at, bytes) in table_areas() {
         memory::reserve(at, bytes, false)?;
     }
-    memory::reserve(BASE, STACK_BYTES, false)?;
+    memory::reserve(BASE, if has_address_limit() { STACK_BYTES } else { ALL_STACK_BYTES }, false)?;
     let (_, objects) = OBJECTS.reserve(CODE_START, CODE_BYTES)?;
     let (_, thunks) = THUNKS.reserve(BASE + THUNK_START, 0)?;
     let areas = Areas { control, objects: objects - GUARD_BYTES, thunks: thunks - GUARD_BYTES };
@@ -264,6 +356,22 @@ pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
     }
 }
 
+/// A source that stays for the rest of the process.
+pub struct SourceText {
+    pub text: &'static [u8],
+    /// The file has the time that Nix gives to each file in its store.
+    pub is_stored: bool,
+    /// `None` if the text is a copy.
+    pub map: Option<FileMap>,
+}
+
+impl SourceText {
+    /// A text that `Texts` keeps, or one of the program.
+    pub fn kept(text: &'static [u8]) -> SourceText {
+        SourceText { text, is_stored: false, map: None }
+    }
+}
+
 /// Texts that stay for the rest of the process. Each one has `AFTER` readable bytes after its end.
 pub struct Texts {
     start: usize,
@@ -271,7 +379,7 @@ pub struct Texts {
     end: usize,
 }
 
-/// As `Table` of `table.rs`, but at a fixed address, so the run loop needs no load for it. `Region` keeps the memory.
+/// As a `Table::shared` of `table.rs`, but at a fixed address, so the run loop needs no load for it. `Region` keeps the memory.
 pub struct FixedTable<T, const NUMBER: usize> {
     len: u32,
     room: u32,
@@ -301,22 +409,21 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
 
     #[inline(always)]
     pub fn get(&self, at: u32) -> T {
-        self.all()[at as usize]
+        // SAFETY: a number of an entry, which its writer wrote before the number.
+        unsafe { *self.place(at) }
     }
 
-    pub fn set(&mut self, at: u32, entry: T) {
-        self.all_mut()[at as usize] = entry;
+    #[inline(always)]
+    pub fn place(&self, at: u32) -> *mut T {
+        assert!(at < self.room);
+        unsafe { self.start().cast_mut().add(at as usize) }
     }
 
+    /// All entries, for a thread that has the lock.
     #[inline(always)]
     pub fn all(&self) -> &[T] {
         // SAFETY: `extend` wrote the first `len` entries.
         unsafe { std::slice::from_raw_parts(self.start(), self.len as usize) }
-    }
-
-    fn all_mut(&mut self) -> &mut [T] {
-        // SAFETY: as in `all`.
-        unsafe { std::slice::from_raw_parts_mut(self.start() as *mut T, self.len as usize) }
     }
 
     /// Returns the index of the entry.
@@ -352,7 +459,7 @@ pub struct FileMap(&'static [u8]);
 impl FileMap {
     /// Gives the memory back. A later read gets the bytes from the file again.
     pub fn let_go(self) {
-        // SAFETY: only `Texts::map_of` makes this, of a map that nobody writes.
+        // SAFETY: only `Texts::read` makes this, of a map that nobody writes.
         unsafe { memory::discard(self.0.as_ptr().addr(), self.0.len()) }.expect("madvise");
     }
 }
@@ -388,9 +495,8 @@ impl Texts {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
     }
 
-    /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder. The second result tells whether
-    /// the file also has the time that Nix gives to each file of a complete object. Only such a file cannot change now.
-    pub fn read(&mut self, path: &[u8], in_store: bool) -> Result<(&'static [u8], bool)> {
+    /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder.
+    pub fn read(&mut self, path: &[u8], in_store: bool) -> Result<SourceText> {
         let mut limit = LARGE_FILE;
         loop {
             let room = self.room(limit);
@@ -398,22 +504,17 @@ impl Texts {
             let is_stored = in_store && changed == STORE_TIME;
             if size <= limit {
                 self.advance(size);
-                return Ok((&room[..size], is_stored));
+                return Ok(SourceText { text: &room[..size], is_stored, map: None });
             }
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if is_stored {
-                return Ok((unsafe { native::files::map(HERE, path) }?, true));
+                let text = unsafe { native::files::map(HERE, path) }?;
+                return Ok(SourceText { text, is_stored, map: Some(FileMap(text)) });
             }
             limit = size;
         }
-    }
-
-    /// The map of a text from `read`, if the file is mapped.
-    pub fn map_of(&self, text: &'static [u8]) -> Option<FileMap> {
-        let is_mapped = text.len() > LARGE_FILE && !(self.start..self.next).contains(&text.as_ptr().addr());
-        is_mapped.then_some(FileMap(text))
     }
 
     pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
@@ -541,18 +642,16 @@ mod tests {
         std::fs::write(&file, &expected).unwrap();
         let path = file.as_os_str().as_bytes();
         let mut texts = Texts::new().unwrap();
-        let (text, is_stored) = texts.read(path, true).unwrap();
-        assert!(!is_stored && texts.map_of(text).is_none());
+        let read = texts.read(path, true).unwrap();
+        assert!(!read.is_stored && read.map.is_none());
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(STORE_TIME as u64);
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
-        assert!(!texts.read(path, false).unwrap().1);
-        let (text, is_stored) = texts.read(path, true).unwrap();
-        assert!(is_stored);
-        assert!(text == expected);
-        texts.map_of(text).expect("a map").let_go();
-        assert!(text == expected);
-        let small = texts.keep(b"small");
-        assert!(texts.map_of(small).is_none());
+        assert!(!texts.read(path, false).unwrap().is_stored);
+        let read = texts.read(path, true).unwrap();
+        assert!(read.is_stored && read.text == expected);
+        read.map.expect("a map").let_go();
+        assert!(read.text == expected);
+        assert!(SourceText::kept(texts.keep(b"small")).map.is_none());
         std::fs::remove_file(&file).unwrap();
     }
 }

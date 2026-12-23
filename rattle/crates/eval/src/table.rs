@@ -1,11 +1,15 @@
 //! Two containers: a hash table with number keys, and a list that gets its memory in large steps.
+//!
+//! With several threads, one of them changes a table while the others read it. See `par.rs`.
 
+use std::alloc::Layout;
+use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 
+use crate::par;
 use crate::sys::{exit_full, room_for};
 
 const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-const UNUSED: u64 = u64::MAX;
 
 /// A key of two 32-bit numbers.
 #[inline(always)]
@@ -13,8 +17,112 @@ pub fn pair(high: u32, low: u32) -> u64 {
     (high as u64) << 32 | low as u64
 }
 
+/// The places of an open-address hash table: a power of two of them.
+pub struct Slots<T: Copy> {
+    /// The mask lies before the first place. So a reader gets both with one load, while another thread puts a larger table here.
+    start: *mut T,
+    /// Smaller tables that another thread can still read.
+    old: Vec<*mut T>,
+}
+
+/// The places at one time. A search stays in them.
+#[derive(Clone, Copy)]
+pub struct View<T> {
+    start: *mut T,
+    pub mask: usize,
+}
+
+impl<T> View<T> {
+    #[inline(always)]
+    pub fn place(&self, at: usize) -> *mut T {
+        unsafe { self.start.add(at & self.mask) }
+    }
+}
+
+impl<T: Copy> Slots<T> {
+    /// The bytes before the first place.
+    const HEAD: usize = 64;
+
+    /// `count` is a power of two.
+    pub fn new(count: usize, unused: T) -> Slots<T> {
+        Slots { start: Slots::filled(count, unused), old: Vec::new() }
+    }
+
+    fn filled(count: usize, unused: T) -> *mut T {
+        assert!(count.is_power_of_two());
+        let layout = Slots::<T>::layout(count);
+        // SAFETY: the layout has the head and `count` places.
+        unsafe {
+            let memory = std::alloc::alloc(layout);
+            assert!(!memory.is_null(), "no memory for a table");
+            crate::sys::populate(memory, layout.size());
+            let start = memory.add(Slots::<T>::HEAD);
+            (start as *mut usize).sub(1).write(count - 1);
+            let start = start as *mut T;
+            for at in 0..count {
+                start.add(at).write(unused);
+            }
+            start
+        }
+    }
+
+    fn layout(count: usize) -> Layout {
+        Layout::from_size_align(Slots::<T>::HEAD + count * size_of::<T>(), Slots::<T>::HEAD).expect("a layout")
+    }
+
+    /// The heap of Rattle keeps freed blocks with their pages, so the memory goes back to the system first.
+    fn free(start: *mut T) {
+        // SAFETY: `filled` made it.
+        unsafe {
+            let layout = Slots::<T>::layout(*(start as *const usize).sub(1) + 1);
+            let memory = (start as *mut u8).sub(Slots::<T>::HEAD);
+            crate::sys::give_back(std::slice::from_raw_parts_mut(memory as *mut MaybeUninit<u8>, layout.size()));
+            std::alloc::dealloc(memory, layout);
+        }
+    }
+
+    #[inline(always)]
+    pub fn view(&self) -> View<T> {
+        // SAFETY: `grow` publishes an address after it has written all that lies there.
+        unsafe {
+            let start = par::read_address(&raw const self.start);
+            View { start, mask: *(start as *const usize).sub(1) }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.view().mask + 1
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.len() * size_of::<T>()
+    }
+
+    /// Makes the table twice as large. `fill` copies the entries from the first view to the second one.
+    pub fn grow(&mut self, unused: T, fill: impl FnOnce(View<T>, View<T>)) {
+        let old = self.view();
+        let start = Slots::filled(self.len() * 2, unused);
+        fill(old, View { start, mask: old.mask * 2 + 1 });
+        // SAFETY: a field of this table.
+        unsafe { par::publish_address(&raw mut self.start, start) };
+        if par::is_on() {
+            self.old.push(old.start);
+        } else {
+            Slots::free(old.start);
+        }
+    }
+}
+
+impl<T: Copy> Drop for Slots<T> {
+    fn drop(&mut self) {
+        Slots::free(self.start);
+        self.old.iter().for_each(|&start| Slots::free(start));
+    }
+}
+
 /// In parts, because a number of 64 bits would make it a third larger.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Entry {
     high: u32,
     low: u32,
@@ -22,12 +130,7 @@ struct Entry {
 }
 
 impl Entry {
-    const UNUSED: Entry = Entry { high: u32::MAX, low: u32::MAX, value: 0 };
-
-    #[inline(always)]
-    fn has(self, key: u64) -> bool {
-        self.low == key as u32 && self.high == (key >> 32) as u32
-    }
+    const UNUSED: Entry = Entry { high: u32::MAX, low: 0, value: 0 };
 }
 
 /// 32 well mixed bits.
@@ -36,35 +139,39 @@ fn spread(key: u64) -> u64 {
     key.wrapping_mul(SPREAD) >> 32
 }
 
-/// An open-address hash table. A key can be any number but `u64::MAX`.
+/// An open-address hash table. The high half of a key is not `u32::MAX`. With several threads, `get` can miss a new key.
 pub struct NumberMap {
-    entries: Vec<Entry>,
+    entries: Slots<Entry>,
     used: usize,
 }
 
 impl NumberMap {
     /// `capacity` is a power of two.
     pub fn new(capacity: usize) -> NumberMap {
-        assert!(capacity.is_power_of_two());
-        NumberMap { entries: filled(capacity, Entry::UNUSED), used: 0 }
-    }
-
-    #[inline(always)]
-    fn start(&self, key: u64) -> usize {
-        spread(key) as usize & (self.entries.len() - 1)
+        NumberMap { entries: Slots::new(capacity, Entry::UNUSED), used: 0 }
     }
 
     #[inline(always)]
     pub fn get(&self, key: u64) -> Option<u32> {
-        let mask = self.entries.len() - 1;
-        let mut at = self.start(key);
+        // SAFETY: a place of the table, and `put` writes `high` last.
+        unsafe { NumberMap::find(self.entries.view(), key).ok().map(|entry| par::read(&raw const (*entry).value)) }
+    }
+
+    /// The entry of a key, or the free place for it.
+    #[inline(always)]
+    fn find(entries: View<Entry>, key: u64) -> Result<*mut Entry, *mut Entry> {
+        let mut at = spread(key) as usize;
         loop {
-            let entry = self.entries[at & mask];
-            if entry.has(key) {
-                return Some(entry.value);
-            }
-            if entry.has(UNUSED) {
-                return None;
+            let entry = entries.place(at);
+            // SAFETY: as in `get`.
+            unsafe {
+                let high = par::read(&raw const (*entry).high);
+                if high == (key >> 32) as u32 && (*entry).low == key as u32 {
+                    return Ok(entry);
+                }
+                if high == u32::MAX {
+                    return Err(entry);
+                }
             }
             at += 1;
         }
@@ -73,112 +180,124 @@ impl NumberMap {
     /// Adds a key that is not in the table.
     #[inline(never)]
     pub fn insert(&mut self, key: u64, value: u32) {
-        debug_assert!(key != UNUSED && self.get(key).is_none());
+        debug_assert!(self.get(key).is_none());
         if self.used * 3 >= self.entries.len() * 2 {
             self.grow();
         }
         self.used += 1;
-        self.place(key, value);
+        put(self.entries.view(), key, value);
     }
 
     /// Adds a key, or changes its value.
     pub fn set(&mut self, key: u64, value: u32) {
-        let mask = self.entries.len() - 1;
-        let mut at = self.start(key);
-        while !self.entries[at & mask].has(UNUSED) {
-            if self.entries[at & mask].has(key) {
-                self.entries[at & mask].value = value;
-                return;
-            }
-            at += 1;
+        match NumberMap::find(self.entries.view(), key) {
+            // SAFETY: a place of the table.
+            Ok(entry) => unsafe { par::publish(&raw mut (*entry).value, value) },
+            Err(_) => self.insert(key, value),
         }
-        self.insert(key, value);
-    }
-
-    fn place(&mut self, key: u64, value: u32) {
-        let mask = self.entries.len() - 1;
-        let mut at = self.start(key);
-        while !self.entries[at & mask].has(UNUSED) {
-            at += 1;
-        }
-        self.entries[at & mask] = Entry { high: (key >> 32) as u32, low: key as u32, value };
     }
 
     /// Drops all entries if there are more than `count`. Then the table has the size `capacity` again.
     pub fn restart_over(&mut self, count: usize, capacity: usize) {
         if self.used > count {
-            give_back(std::mem::replace(self, NumberMap::new(capacity)).entries);
+            *self = NumberMap::new(capacity);
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.entries.len() * size_of::<Entry>()
+        self.entries.bytes()
     }
 
     #[cold]
     fn grow(&mut self) {
-        let doubled = filled(self.entries.len() * 2, Entry::UNUSED);
-        let old = std::mem::replace(&mut self.entries, doubled);
-        for entry in old.iter().filter(|entry| !entry.has(UNUSED)) {
-            self.place(pair(entry.high, entry.low), entry.value);
+        self.entries.grow(Entry::UNUSED, |old, new| {
+            for at in 0..=old.mask {
+                // SAFETY: a place of the table.
+                let Entry { high, low, value } = unsafe { *old.place(at) };
+                if high != u32::MAX {
+                    put(new, pair(high, low), value);
+                }
+            }
+        });
+    }
+}
+
+/// Adds a key that is not in the table.
+fn put(entries: View<Entry>, key: u64, value: u32) {
+    debug_assert!((key >> 32) as u32 != u32::MAX);
+    if let Err(entry) = NumberMap::find(entries, key) {
+        // SAFETY: a free place. A reader that sees `high` finds the rest.
+        unsafe {
+            (*entry).value = value;
+            (*entry).low = key as u32;
+            par::publish(&raw mut (*entry).high, (key >> 32) as u32);
         }
-        give_back(old);
     }
 }
 
 /// Finds the numbers of things by their hashes. The caller keeps the things, and gives them growing numbers.
 pub struct Numbers {
     /// Number + 1, or 0. At most half of them are in use.
-    slots: Vec<u32>,
+    slots: Slots<u32>,
 }
 
 impl Numbers {
     /// `capacity` is a power of two.
     pub fn new(capacity: usize) -> Numbers {
-        assert!(capacity.is_power_of_two());
-        Numbers { slots: filled(capacity, 0) }
+        Numbers { slots: Slots::new(capacity, 0) }
     }
 
-    /// The number of a thing, or the free slot for it.
+    /// The number of a thing, or the free slot for it. With several threads, `is_it` finds each number that it gets, and a new
+    /// thing can be missing.
     #[inline(always)]
     pub fn find(&self, hash: u32, is_it: impl Fn(u32) -> bool) -> Result<u32, usize> {
-        let mask = self.slots.len() - 1;
-        let mut at = hash as usize & mask;
-        while self.slots[at] != 0 {
-            if is_it(self.slots[at] - 1) {
-                return Ok(self.slots[at] - 1);
+        let slots = self.slots.view();
+        let mut at = hash as usize;
+        loop {
+            // SAFETY: a place of the table.
+            let slot = unsafe { par::read(slots.place(at)) };
+            if slot == 0 {
+                return Err(at & slots.mask);
             }
-            at = (at + 1) & mask;
+            if is_it(slot - 1) {
+                return Ok(slot - 1);
+            }
+            at += 1;
         }
-        Err(at)
     }
 
     /// Adds the newest number to the free slot that `find` gave. `hash_of` gives the hashes of all numbers again.
     pub fn add(&mut self, slot: usize, number: u32, hash_of: impl Fn(u32) -> u32) {
-        self.slots[slot] = number + 1;
+        // SAFETY: a place of the table. A reader that sees the number finds the thing.
+        unsafe { par::publish(self.slots.view().place(slot), number + 1) };
         if (number as usize + 1) * 2 > self.slots.len() {
-            let doubled = filled(self.slots.len() * 2, 0);
-            let old = std::mem::replace(&mut self.slots, doubled);
-            for &used in old.iter().filter(|&&used| used != 0) {
-                if let Err(slot) = self.find(hash_of(used - 1), |_| false) {
-                    self.slots[slot] = used;
+            self.slots.grow(0, |old, new| {
+                for at in 0..=old.mask {
+                    // SAFETY: places of both tables.
+                    unsafe {
+                        let slot = *old.place(at);
+                        if slot != 0 {
+                            *free_place(new, hash_of(slot - 1)) = slot;
+                        }
+                    }
                 }
-            }
-            give_back(old);
+            });
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.slots.len() * size_of::<u32>()
+        self.slots.bytes()
     }
 }
 
-/// A new list of equal entries, for a hash table: all its memory is in use from the start.
-pub fn filled<T: Copy>(count: usize, entry: T) -> Vec<T> {
-    let mut entries = Vec::with_capacity(count);
-    populate(&entries, 0, count);
-    entries.resize(count, entry);
-    entries
+/// The first place that is 0 for an entry with this hash.
+pub fn free_place<T: Copy + PartialEq + Default>(slots: View<T>, hash: u32) -> *mut T {
+    let mut at = hash as usize;
+    // SAFETY: a place of a table that no other thread knows.
+    while unsafe { *slots.place(at) } != T::default() {
+        at += 1;
+    }
+    slots.place(at)
 }
 
 /// Takes the memory for the entries `from..to`, which can be after the last one.
@@ -188,7 +307,7 @@ fn populate<T>(entries: &Vec<T>, from: usize, to: usize) {
 }
 
 /// Drops a list. The heap of Rattle keeps freed blocks with their pages, so the memory goes back to the system first.
-pub fn give_back<T: Copy>(mut entries: Vec<T>) {
+fn give_back<T>(mut entries: Vec<T>) {
     entries.clear();
     crate::sys::give_back(entries.spare_capacity_mut());
 }
@@ -207,6 +326,9 @@ const KEPT_BUFFER: usize = 128 << 10;
 const STEP_BYTES: usize = 16 << 10;
 
 /// A list that takes its memory in large steps, because a page fault for each page is slow.
+///
+/// A thread that got the number of an entry from another one reads it without a lock. The length can be an old one then, so an
+/// index is only compared with the room.
 pub struct Table<T> {
     entries: Vec<T>,
     /// There is memory for this many entries.
@@ -220,24 +342,28 @@ impl<T> Index<usize> for Table<T> {
 
     #[inline(always)]
     fn index(&self, at: usize) -> &T {
-        &self.entries[at]
+        assert!(at < self.entries.capacity());
+        // SAFETY: a number of an entry, which its writer wrote before the number.
+        unsafe { &*self.entries.as_ptr().add(at) }
     }
 }
 
 impl<T> IndexMut<usize> for Table<T> {
     #[inline(always)]
     fn index_mut(&mut self, at: usize) -> &mut T {
-        &mut self.entries[at]
+        assert!(at < self.entries.capacity());
+        // SAFETY: as in `index`.
+        unsafe { &mut *self.entries.as_mut_ptr().add(at) }
     }
 }
 
-impl<T: Copy> Default for Table<T> {
+impl<T> Default for Table<T> {
     fn default() -> Table<T> {
         Table::growing(0)
     }
 }
 
-impl<T: Copy> Table<T> {
+impl<T> Table<T> {
     /// `room` is the largest number of entries. There is less if the address space has a limit.
     pub fn new(what: &'static str, room: usize) -> Table<T> {
         let mut entries = Vec::new();
@@ -246,6 +372,11 @@ impl<T: Copy> Table<T> {
             fits /= 2;
         }
         Table { entries, ready: 0, fixed: Some(what) }
+    }
+
+    /// A table that all threads read, so its entries cannot move. One thread alone starts with room for `first` entries.
+    pub fn shared(what: &'static str, room: usize, first: usize) -> Table<T> {
+        if par::is_on() { Table::new(what, room) } else { Table::growing(first) }
     }
 
     #[inline(always)]
@@ -258,13 +389,13 @@ impl<T: Copy> Table<T> {
         self.entries.as_ptr()
     }
 
+    /// Entries that belong together, so the number of the first one tells that all of them are there.
     #[inline(always)]
-    pub fn get(&self, at: u32) -> T {
-        self.entries[at as usize]
-    }
-
-    pub fn set(&mut self, at: u32, entry: T) {
-        self.entries[at as usize] = entry;
+    pub fn part(&self, first: u32, count: u32) -> &[T] {
+        let (first, count) = (first as usize, count as usize);
+        assert!(first + count <= self.entries.capacity());
+        // SAFETY: as in `index`.
+        unsafe { std::slice::from_raw_parts(self.entries.as_ptr().add(first), count) }
     }
 
     /// Without the room that is not used.
@@ -272,6 +403,7 @@ impl<T: Copy> Table<T> {
         self.entries.len() * size_of::<T>()
     }
 
+    /// All entries, for a thread that has the lock.
     #[inline(always)]
     pub fn all(&self) -> &[T] {
         &self.entries
@@ -293,26 +425,6 @@ impl<T: Copy> Table<T> {
         self.make_sure(1);
         self.entries.push(entry);
         self.len() - 1
-    }
-
-    /// Returns the index of the first entry.
-    pub fn extend(&mut self, entries: &[T]) -> u32 {
-        self.make_sure(entries.len());
-        let first = self.len();
-        self.entries.extend_from_slice(entries);
-        first
-    }
-
-    /// Adds equal entries until there are `len`.
-    pub fn fill_up(&mut self, len: usize, entry: T) {
-        self.make_sure(len.saturating_sub(self.entries.len()));
-        self.entries.resize(len.max(self.entries.len()), entry);
-    }
-
-    /// Drops all entries, and the memory if it is large.
-    pub fn clear(&mut self) {
-        clear_buffer(&mut self.entries);
-        self.ready = self.ready.min(self.entries.capacity());
     }
 
     /// Drops the entries from `len` on.
@@ -354,8 +466,39 @@ impl<T: Copy> Table<T> {
         let mut entries = Vec::with_capacity(len.max(self.entries.capacity() * 2));
         self.ready = self.entries.len();
         populate(&entries, 0, self.ready);
-        entries.extend_from_slice(&self.entries);
+        entries.append(&mut self.entries);
         give_back(std::mem::replace(&mut self.entries, entries));
+    }
+}
+
+impl<T: Copy> Table<T> {
+    #[inline(always)]
+    pub fn get(&self, at: u32) -> T {
+        self[at as usize]
+    }
+
+    pub fn set(&mut self, at: u32, entry: T) {
+        self[at as usize] = entry;
+    }
+
+    /// Returns the index of the first entry.
+    pub fn extend(&mut self, entries: &[T]) -> u32 {
+        self.make_sure(entries.len());
+        let first = self.len();
+        self.entries.extend_from_slice(entries);
+        first
+    }
+
+    /// Adds equal entries until there are `len`.
+    pub fn fill_up(&mut self, len: usize, entry: T) {
+        self.make_sure(len.saturating_sub(self.entries.len()));
+        self.entries.resize(len.max(self.entries.len()), entry);
+    }
+
+    /// Drops all entries, and the memory if it is large.
+    pub fn clear(&mut self) {
+        clear_buffer(&mut self.entries);
+        self.ready = self.ready.min(self.entries.capacity());
     }
 }
 

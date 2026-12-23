@@ -10,6 +10,7 @@ use crate::error::{Class, Failed, Msg, Place};
 use crate::escape::write_json_string;
 use crate::heap::Pending;
 use crate::ops::Peeled;
+use crate::par::{self, How};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -22,6 +23,8 @@ struct Writer<'w> {
     /// Without it, a value that is not evaluated is an error.
     strict: bool,
     share: Share,
+    /// The next set or list is the outermost one of the result.
+    is_outer: bool,
 }
 
 /// When copies of this process write parts of the text. See `write_in_copy`.
@@ -32,6 +35,9 @@ struct Share {
     /// How much the heap of a copy can grow before the copy ends.
     step: usize,
 }
+
+/// So many results are enough work for more threads.
+const MANY_RESULTS: usize = 8;
 
 const NO_COPIES: Share = Share { limit: usize::MAX, step: 0 };
 
@@ -64,7 +70,7 @@ impl Done {
 
 impl<'w> Writer<'w> {
     fn new(out: &'w mut Vec<u8>, contexts: &'w mut Union) -> Writer<'w> {
-        Writer { out, contexts, problem: None, strict: true, share: NO_COPIES }
+        Writer { out, contexts, problem: None, strict: true, share: NO_COPIES, is_outer: false }
     }
 
     fn string(&mut self, text: &[u8]) {
@@ -127,14 +133,14 @@ impl Vm {
         c: &mut Union,
     ) -> Result<(), Failed> {
         let share = self.share_of_options();
-        self.json_with(v, true, at, Writer { strict, share, ..Writer::new(out, c) })
+        self.json_with(v, true, at, Writer { strict, share, is_outer: true, ..Writer::new(out, c) })
     }
 
     /// The same for `nix eval --json`: a path stays as it is, there is no part of the text before an error, and the error of the
     /// JSON library has no more words.
     pub fn eval_json(&mut self, v: Word, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         let start = out.len();
-        let mut writer = Writer { share: self.share_of_options(), ..Writer::new(out, c) };
+        let mut writer = Writer { share: self.share_of_options(), is_outer: true, ..Writer::new(out, c) };
         let written = self.write_json(v, false, Place::Unknown, &mut writer);
         let result = match writer.problem.take() {
             Some((text, _)) if written.is_ok() => Err(self.failed(Class::Library, text)),
@@ -163,9 +169,19 @@ impl Vm {
         Ok(())
     }
 
+    /// Between two results of the outermost set or list, when no thunk runs. Only here can the program copy itself or collect.
+    pub(crate) fn border(&mut self, done: usize, all: usize) {
+        if done == 1 && all >= MANY_RESULTS {
+            self.par.team.widen();
+        }
+    }
+
     /// If the heap is larger than the limit in the options, copies of this process evaluate the rest. Then the context is not
     /// complete.
     fn share_of_options(&self) -> Share {
+        if par::is_on() {
+            return NO_COPIES;
+        }
         Share { limit: self.options.heap_step, step: self.options.heap_step }
     }
 
@@ -240,6 +256,7 @@ impl Vm {
 
     fn write_json_list(&mut self, list: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
         to.out.push(b'[');
+        self.offer_items(list, How::Json);
         let length = self.length(list);
         self.write_parts(length, to, |vm, i, to| {
             if vm.write_json(vm.heap.item(list, i), copy, at, to).is_err() {
@@ -260,8 +277,12 @@ impl Vm {
         to: &mut Writer,
         mut write: impl FnMut(&mut Vm, usize, &mut Writer) -> Result<(), Failed>,
     ) -> Result<(), Failed> {
+        let is_outer = std::mem::take(&mut to.is_outer);
         let mut i = 0;
         while i < count {
+            if is_outer {
+                self.border(i, count);
+            }
             if self.heap.bytes() >= to.share.limit {
                 let next = self.write_in_copy(i..count, to, &mut write)?;
                 if next > i {
@@ -350,6 +371,7 @@ impl Vm {
         }
         let shape = self.shape_of(v);
         let size = self.set_size(v) as usize;
+        self.offer_slots(v, How::Json);
         to.out.push(b'{');
         self.write_parts(size, to, |vm, k, to| {
             let (name, cell) = vm.nth_by_name(v, shape, k as u32);

@@ -86,7 +86,8 @@ impl Vm {
     pub(super) fn attrs_of(&mut self, set: Word, values: Values) -> Result<Result<Attrs, String>, Failed> {
         let paths = values != Values::NoPaths;
         let mut attrs = Attrs::new();
-        for (name, cell) in self.entries(set) {
+        let entries = if paths { self.entries_in_order(set) } else { self.entries(set) };
+        for (name, cell) in entries {
             let name = shown(self.syms.text(name));
             let value = self.forced(cell)?;
             let attr = match value {

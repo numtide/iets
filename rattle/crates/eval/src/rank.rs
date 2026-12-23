@@ -15,7 +15,7 @@ use crate::exact;
 use crate::sym::{self, Syms};
 use crate::table::NumberMap;
 use crate::vm::Vm;
-use crate::word::{FileId, ShapeId, Sym};
+use crate::word::{FileId, ShapeId, Sym, Word};
 use crate::words::{Filter, each_name};
 
 /// The names that Nix has before it reads the first file.
@@ -204,6 +204,13 @@ impl Vm {
             sorted.push(slots[i as usize]);
         }
         sorted
+    }
+
+    /// The names of a set and their cells in the order of Nix.
+    pub(crate) fn entries_in_order(&mut self, set: Word) -> Vec<(Sym, Word)> {
+        let shape = self.shape_of(set);
+        let slots = self.slot_order(shape);
+        slots.into_iter().map(|slot| (self.shapes.names(shape)[slot as usize], self.slot(set, slot))).collect()
     }
 
     /// The name that Nix made first.

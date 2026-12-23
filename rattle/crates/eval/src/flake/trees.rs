@@ -328,10 +328,7 @@ impl Vm {
         let (mut url, mut digest, mut name) = (None, None, None);
         let is_set = self.is_set(value);
         if is_set {
-            let shape = self.shape_of(value);
-            for i in 0..self.set_size(value) {
-                let argument = self.shapes.names(shape)[i as usize];
-                let cell = self.slot(value, i);
+            for (argument, cell) in self.entries_in_order(value) {
                 let known = [&b"url"[..], b"sha256", b"name"];
                 let Some(which) = known.iter().position(|&known| known == self.syms.text(argument)) else {
                     let msg = Msg::new("unsupported argument '").bytes(self.syms.text(argument));

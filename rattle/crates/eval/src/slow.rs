@@ -2,7 +2,7 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Code, cache, desc};
-use crate::details::end_of;
+use crate::details::{Waiting, end_of};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, read_pair, state, word_of, write_pair};
 use crate::run::{Found, Next, Record, Regs, args_at, outer_frame, record};
@@ -55,15 +55,14 @@ unsafe fn place_of_local(code: &Code, descriptor: u32, fp: *mut u32) -> *mut u32
 }
 
 impl Vm {
-    /// The function of a thunk that is a call and did not run yet.
-    pub(crate) fn applied_function(&self, cell: Word) -> Option<BodyId> {
+    /// The function of a thunk that is a call and did not run yet, and the number of its arguments before the call.
+    pub(crate) fn applied_function(&self, cell: Word) -> Option<(BodyId, u32)> {
         if !is_thunk(cell) {
             return None;
         }
         let (state, function) = unsafe { read_pair(at(cell)) };
         let function = self.heap.done(function).filter(|_| state & 3 == state::APPLY)?;
-        let (inner, _) = self.heap.as_partial(function).unwrap_or((function, &[]));
-        self.heap.lambda(inner).map(|(body, _)| body)
+        self.function_at(function)
     }
 
     /// Goes on from a state that `run` does not handle, up to the next operation. If the `pc` of the result is null, `run`
@@ -104,17 +103,17 @@ impl Vm {
             self.fail_here(Class::Recursion, "infinite recursion encountered");
             self.error.cycle = thunk;
         }
-        self.add_waiting(cs, pc, fp);
+        self.add_waiting(cs, pc, fp, None);
     }
 
     /// Adds the step for what goes on at `pc` when it has its value. A return gives the value to the next record, which is
-    /// what waits then.
+    /// what waits then. `thunk` is the body of what it waited for, if this is known.
     #[cold]
     #[inline(never)]
-    fn add_waiting(&mut self, cs: *mut Record, pc: u32, fp: Word) {
+    fn add_waiting(&mut self, cs: *mut Record, pc: u32, fp: Word, thunk: Option<BodyId>) {
         if pc != Code::RETURN && !self.is_caught(cs) {
             let frame = ActiveFrame(at(fp));
-            self.add_details(pc, frame, true);
+            self.add_details(pc, frame, Waiting::For(thunk));
         }
         self.add_caller(pc);
     }
@@ -436,7 +435,7 @@ impl Vm {
             let pc = regs.pc.addr() as u32;
             if pc != Code::RETURN {
                 if !self.is_caught(regs.cs) {
-                    self.add_details(end_of(&self.code, pc), ActiveFrame(regs.fp), false);
+                    self.add_details(end_of(&self.code, pc), ActiveFrame(regs.fp), Waiting::Not);
                 }
                 self.error.add(Step::At(pc));
             }
@@ -448,8 +447,10 @@ impl Vm {
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion");
                     }
+                    let (state, _) = read_pair(at(top.kind));
+                    let body = if state & state::BUSY_APPLY == 0 { Some(state >> 2) } else { None };
                     write_pair(at(top.kind), state::FAILED, self.error.keep());
-                    self.add_waiting(regs.cs, top.pc, top.fp);
+                    self.add_waiting(regs.cs, top.pc, top.fp, body);
                     continue;
                 }
                 match top.kind & 0xFF {
@@ -459,7 +460,7 @@ impl Vm {
                         regs.pc = std::ptr::null();
                         return Next::Run;
                     }
-                    record::RETURN => self.add_waiting(regs.cs, top.pc, top.fp),
+                    record::RETURN => self.add_waiting(regs.cs, top.pc, top.fp, None),
                     record::BUILTIN => {
                         self.error.add(Step::Argument(top.kind >> 8));
                         self.add_caller(top.pc);

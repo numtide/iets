@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use crate::error::{Class, Failed, Msg, Place};
-use crate::files::internal_name;
 use crate::heap::Pending;
+use crate::internal::inner_path;
 use crate::lex::{class, is_class};
 use crate::pos::Pos;
 use crate::run::MAX_NATIVE_DEPTH;
@@ -72,8 +72,8 @@ pub fn write_name(name: &[u8], out: &mut Vec<u8>) {
 
 /// A path. For one in the program, it is what the user wrote.
 pub fn write_path(path: &[u8], out: &mut Vec<u8>) {
-    match internal_name(path) {
-        Some(name) => out.extend_from_slice(&[b"<nix/", name, b">"].concat()),
+    match inner_path(path) {
+        Some(inner) => out.extend_from_slice(&[b"<nix", inner, b">"].concat()),
         None => out.extend_from_slice(path),
     }
 }
@@ -169,6 +169,17 @@ impl Vm {
             held += args.len() as u32;
         }
         (f, held)
+    }
+
+    /// The body of a function, and the number of its arguments that are known.
+    pub(crate) fn function_at(&self, f: Word) -> Option<(BodyId, u32)> {
+        let (inner, held) = self.innermost(f);
+        self.heap.lambda(inner).map(|(body, _)| (body, held))
+    }
+
+    /// `Value::determinePos` of Nix for a function.
+    pub(crate) fn place_of_function(&self, f: Word) -> Place {
+        self.function_at(f).map_or(Place::Unknown, |(body, i)| Place::Argument(body, i))
     }
 
     /// Adds a value as `--json` prints it, and its context to `c`. Without `strict`, a value that is not evaluated is an error.
@@ -369,12 +380,12 @@ impl Show {
         self.text("«lambda");
         if let Some(name) = vm.code.name_of(body) {
             self.text(" ");
-            self.out.extend_from_slice(vm.syms.text(name));
+            write_name(vm.syms.text(name), &mut self.out);
         }
         if let Some(pos) = vm.argument_pos(body, held) {
             let (line, column) = vm.line_col(pos);
             self.text(" @ ");
-            self.out.extend_from_slice(vm.files.file(pos.file).path);
+            self.out.extend_from_slice(vm.files.file(pos.file).shown);
             self.text(&format!(":{line}:{column}"));
         }
         self.text("»");
@@ -425,6 +436,6 @@ mod tests {
         assert_eq!(shown, "{ type = 2; a = «thunk»; b = «thunk»; \"c d\" = «thunk»; }");
         vm.deep(value).unwrap();
         let shown = String::from_utf8(vm.show(value)).unwrap();
-        assert_eq!(shown, "{ type = 2; a = [ \"x\" ]; b = 2; \"c d\" = «lambda c d @ «string»:1:35»; }");
+        assert_eq!(shown, "{ type = 2; a = [ \"x\" ]; b = 2; \"c d\" = «lambda \"c d\" @ «string»:1:35»; }");
     }
 }

@@ -23,8 +23,9 @@ use crate::slow::SlowState;
 use crate::sym::Syms;
 
 /// What to do with a literal that a lint finds.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Lint {
+    #[default]
     Ignore,
     Warn,
     Fatal,

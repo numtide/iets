@@ -307,6 +307,15 @@ fn read_digest(text: &[u8], algo: Algo, is_sri: bool) -> Result<Digest, Msg> {
     Ok(digest)
 }
 
+/// The digest of a revision of a repository. It is a SHA-1 if it does not say what it is.
+pub(crate) fn revision_digest(text: &[u8]) -> Option<Digest> {
+    let (algo, digits, is_sri) = match split_prefix(text) {
+        Some((name, digits, is_sri)) => (Algo::parse(name)?, digits, is_sri),
+        None => (Algo::Sha1, text, false),
+    };
+    read_digest(digits, algo, is_sri).ok()
+}
+
 impl Vm {
     /// An algorithm by its name. BLAKE3 needs an experimental feature.
     pub fn find_algo(&mut self, name: &[u8]) -> Result<Option<Algo>, Failed> {
@@ -321,7 +330,7 @@ impl Vm {
     pub fn need_algo(&mut self, name: &[u8]) -> Result<Algo, Failed> {
         self.find_algo(name)?.ok_or_else(|| {
             let msg = Msg::new("unknown hash algorithm '").bytes(name);
-            self.failed(Class::Eval, msg.text("', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"))
+            self.failed(Class::Usage, msg.text("', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"))
         })
     }
 
@@ -369,7 +378,7 @@ impl Vm {
             b"sri" => Format::Sri,
             _ => {
                 let msg = Msg::new("unknown hash format '").bytes(name);
-                return Err(self.failed(Class::Eval, msg.text("', expect 'base16', 'base32', 'base64', or 'sri'")));
+                return Err(self.failed(Class::Usage, msg.text("', expect 'base16', 'base32', 'base64', or 'sri'")));
             }
         })
     }

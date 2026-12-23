@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use crate::code::part;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
+use crate::internal::plain_path;
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::run::MAX_NATIVE_DEPTH;
@@ -44,6 +45,16 @@ pub enum Arith {
     Div,
 }
 
+/// What `peeled` found.
+#[derive(Clone, Copy)]
+pub struct Peeled {
+    pub value: Word,
+    /// `__toString` was called.
+    pub called: bool,
+    /// The attribute that gave the value.
+    pub at: Place,
+}
+
 /// The line that Nix adds to the error for a value that has no text.
 #[derive(Clone, Copy)]
 struct Line {
@@ -71,7 +82,11 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn nested_at<T>(&mut self, at: Place, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
+    pub(crate) fn nested_at<T>(
+        &mut self,
+        at: Place,
+        f: impl FnOnce(&mut Vm) -> Result<T, Failed>,
+    ) -> Result<T, Failed> {
         if self.machine.nested > self.machine.max_calls || self.machine.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.too_deep(at));
         }
@@ -392,43 +407,49 @@ impl Vm {
             return self.fail_here(Class::Eval, "a string that refers to a store path cannot be appended to a path");
         }
         let bytes: Vec<u8> = parts.iter().flat_map(|&part| self.text_of(part)).copied().collect();
-        self.heap.path(&canonical_path(&bytes))
+        self.heap.path(&canonical_path(plain_path(&bytes)))
     }
 
-    /// What a set stands for where a string is needed: the result of `__toString`, or `outPath`. The flag tells whether
-    /// `__toString` was called. `v` is a value.
-    pub fn peel(&mut self, v: Word) -> Result<(Word, bool), Failed> {
-        self.peeled(v, false, &mut |_, inner, called| Ok((inner, called)))
-    }
-
-    /// Gives what a set stands for to `then`. An error in `then` gets a line for each set.
+    /// Gives what a set stands for where a string is needed to `then`: the result of `__toString`, or `outPath`. An error in
+    /// `then` gets a line for each set. `v` is a value, and `at` is where Nix says that it is.
     pub fn peeled<T>(
         &mut self,
         v: Word,
-        called: bool,
-        then: &mut dyn FnMut(&mut Vm, Word, bool) -> Result<T, Failed>,
+        at: Place,
+        then: &mut dyn FnMut(&mut Vm, Peeled) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
+        self.peeled_more(Peeled { value: v, called: false, at }, then)
+    }
+
+    fn peeled_more<T>(
+        &mut self,
+        from: Peeled,
+        then: &mut dyn FnMut(&mut Vm, Peeled) -> Result<T, Failed>,
+    ) -> Result<T, Failed> {
+        let v = from.value;
         if !self.is_set(v) {
-            return then(self, v, called);
+            return then(self, from);
         }
         if let Some(f) = self.get(v, sym::TO_STRING) {
-            let Ok(text) = self.called(f, &[v]) else {
+            let Ok(value) = self.called(f, &[v]) else {
                 self.place_call(v, sym::TO_STRING);
                 return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
             };
-            let result = self.nested(|vm| vm.peeled(text, true, then));
+            let inner = Peeled { value, called: true, at: Place::Attribute(self.origin_of(v), sym::TO_STRING) };
+            let result = self.nested_at(from.at, |vm| vm.peeled_more(inner, then));
             return result.map_err(|_| {
                 self.trace_part(v, sym::TO_STRING, "while using the result of the `__toString` attribute")
             });
         }
         if let Some(cell) = self.get(v, sym::OUT_PATH) {
-            let Ok(path) = self.forced(cell) else {
+            let Ok(value) = self.forced(cell) else {
                 return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));
             };
-            let result = self.nested(|vm| vm.peeled(path, called, then));
+            let at = Place::Attribute(self.origin_of(v), sym::OUT_PATH);
+            let result = self.nested_at(from.at, |vm| vm.peeled_more(Peeled { value, at, ..from }, then));
             return result.map_err(|_| self.trace_part(v, sym::OUT_PATH, "while using the `outPath` attribute"));
         }
-        then(self, v, called)
+        then(self, from)
     }
 
     /// Says that the attribute of the set made the call that failed.
@@ -440,8 +461,22 @@ impl Vm {
     }
 
     /// Adds a line that has the position of an attribute.
+    /// The reason for a failure with the value of an attribute. Nix gives its place, also for a wrong type.
+    pub(crate) fn explain_attribute<T>(
+        &mut self,
+        result: Result<T, Failed>,
+        why: &str,
+        at: Place,
+    ) -> Result<T, Failed> {
+        if result.is_err() {
+            self.error.place_wrong_type(at);
+            self.trace_at(why, at);
+        }
+        result
+    }
+
     #[cold]
-    fn trace_part(&mut self, set: Word, name: Sym, text: &str) -> Failed {
+    pub(crate) fn trace_part(&mut self, set: Word, name: Sym, text: impl Into<Msg>) -> Failed {
         let at = self.attr_place(self.origin_of(set), name);
         self.trace(text, at);
         Failed
@@ -462,7 +497,7 @@ impl Vm {
         if self.heap.is_string(v) {
             return Ok(v);
         }
-        self.peeled(v, false, &mut |vm, inner, _| {
+        self.peeled(v, line.at, &mut |vm, Peeled { value: inner, .. }| {
             if vm.heap.is_string(inner) {
                 return Ok(inner);
             }
@@ -503,7 +538,7 @@ impl Vm {
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
-        self.nested(|vm| vm.peeled(v, false, &mut |vm, inner, _| vm.coerce_value(inner, how, line, out, c)))
+        self.nested(|vm| vm.peeled(v, line.at, &mut |vm, inner| vm.coerce_value(inner.value, how, line, out, c)))
     }
 
     /// `v` is a value. It is no set with a text.
@@ -522,7 +557,7 @@ impl Vm {
         }
         if let Some(path) = self.heap.as_path(v) {
             if !how.copy {
-                out.extend_from_slice(path);
+                out.extend_from_slice(plain_path(path));
                 return Ok(());
             }
             let path = path.to_vec();
@@ -614,10 +649,10 @@ impl Vm {
 
     fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {
         let applied = self.applied_function(cell);
-        self.nested_at(applied.map_or(Place::Unknown, Place::Function), |vm| {
+        self.nested_at(applied.map_or(Place::Unknown, |(body, i)| Place::Argument(body, i)), |vm| {
             let v = vm.forced(cell).inspect_err(|_| {
-                if let Some(body) = applied {
-                    vm.error.set_step(Step::Function(body));
+                if let Some((body, i)) = applied {
+                    vm.error.set_step(Step::Function(body, i));
                 }
             })?;
             if vm.is_set(v) && seen.insert(v) {

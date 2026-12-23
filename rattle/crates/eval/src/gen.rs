@@ -13,7 +13,7 @@ use crate::origin::Origins;
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
 use crate::shape::Shapes;
-use crate::source::{Trail, UnitSource, interpolation_of, position_of, selection_text, start_of};
+use crate::source::{DynamicName, Trail, UnitSource, interpolation_of, position_of, selection_text, start_of};
 use crate::sym::{self, Syms};
 use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
@@ -420,7 +420,7 @@ impl Gen<'_> {
         if let Some(trail) = &mut self.trail
             && !text.is_empty()
         {
-            trail.within(first, self.words.len(), text.to_string(), at);
+            trail.within(first, self.words.len(), text.to_string(), at, Vec::new());
         }
     }
 
@@ -868,14 +868,21 @@ impl Gen<'_> {
         }
         self.emit_named(op::SEL, name);
         self.emit(op::RET, 0);
-        self.within_selection(start, &[name], at);
+        self.within_selection(start, &[name], &[], at);
         desc::make(desc::THUNK, self.finish(start))
     }
 
-    fn within_selection(&mut self, first: usize, names: &[Sym], at: u32) {
-        if self.trail.is_some() {
-            let text = selection_text(self.syms, names);
-            self.within(first, &text, at);
+    /// `ends` are the offsets of the operations that take the dynamic names.
+    fn within_selection(&mut self, first: usize, names: &[u32], ends: &[usize], at: u32) {
+        if let Some(trail) = &mut self.trail {
+            let nodes = names.iter().filter(|&name| name & DYNAMIC != 0).map(|name| name & !DYNAMIC);
+            let dynamic = nodes.zip(ends).map(|(n, &offset)| {
+                let start = self.tree.node(n).at;
+                let is_string = self.text[start as usize] == b'"';
+                let byte = if is_string { start } else { interpolation_of(self.tree, self.text, n) };
+                DynamicName { offset: offset as u32, byte }
+            });
+            trail.within(first, self.words.len(), selection_text(self.syms, names), at, dynamic.collect());
         }
     }
 
@@ -888,6 +895,7 @@ impl Gen<'_> {
                 BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
                 _ => self.named_desc(binding.value, binding.name)?,
             };
+            self.note_binding(descriptor, binding.name, binding.at);
             entries.push((binding.name, descriptor));
         }
         entries.sort_unstable_by_key(|&(name, descriptor)| pair(name, descriptor));
@@ -915,7 +923,7 @@ impl Gen<'_> {
 
     fn recursive_set(&mut self, set: u32) -> Result<()> {
         let has_overrides = self.tree.bindings_of(set).any(|binding| binding.name == sym::OVERRIDES);
-        let slots = self.recursive_names(set, has_overrides)?;
+        let slots = self.recursive_names(set, true, has_overrides)?;
         let entries: Vec<(Sym, u32)> =
             slots.iter().map(|&(name, slot)| (name, self.local_desc(Local { level: self.level, slot }))).collect();
         let literal = self.push_literal(set, &entries);
@@ -933,7 +941,7 @@ impl Gen<'_> {
     /// Gives each name of a `rec` or a `let` a slot, and fills the slots in the order of the symbols, as Nix does.
     ///
     /// `__overrides` can change a slot, so with it, no other slot may have a copy of a value.
-    fn recursive_names(&mut self, set: u32, all_thunks: bool) -> Result<Vec<(Sym, u32)>> {
+    fn recursive_names(&mut self, set: u32, is_set: bool, all_thunks: bool) -> Result<Vec<(Sym, u32)>> {
         let mark = self.open_mark();
         let tree = self.tree;
         let mut names = Vec::with_capacity(tree.sets[set as usize].count as usize);
@@ -956,18 +964,30 @@ impl Gen<'_> {
         }
         let mut descs = Vec::with_capacity(names.len());
         for (binding, outer) in names {
-            descs.push(match binding.kind {
+            let descriptor = match binding.kind {
                 BindingKind::Inherited => outer,
                 BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
                 BindingKind::Plain if all_thunks => self.thunk_desc(binding.value, binding.name)?,
                 BindingKind::Plain => self.named_desc(binding.value, binding.name)?,
-            });
+            };
+            if is_set {
+                self.note_binding(descriptor, binding.name, binding.at);
+            }
+            descs.push(descriptor);
             self.set_ready(binding.name);
         }
         self.emit(op::SETS, descs.len() as u32);
         self.operand(slots[0].1);
         self.words.extend_from_slice(&descs);
         Ok(slots)
+    }
+
+    fn note_binding(&mut self, descriptor: u32, name: Sym, at: u32) {
+        if let Some(trail) = &mut self.trail
+            && descriptor & 7 == desc::THUNK
+        {
+            trail.binding(descriptor >> 3, name, at);
+        }
     }
 
     fn thunk_desc(&mut self, n: NodeId, name: Sym) -> Result<u32> {
@@ -1388,7 +1408,7 @@ impl Gen<'_> {
     fn let_in(&mut self, node: Node, tail: bool) -> Result<()> {
         self.framed(tail, node.at, |this| {
             let mark = this.open_mark();
-            this.recursive_names(node.a, false)?;
+            this.recursive_names(node.a, false, false)?;
             this.expr(node.b, tail)?;
             this.close_scope(mark);
             Ok(())
@@ -1434,12 +1454,13 @@ impl Gen<'_> {
         let first = self.words.len();
         self.at = node.at;
         let has_default = default != NONE;
-        let mut absent = Vec::new();
+        let (mut absent, mut ends) = (Vec::new(), Vec::new());
         for (i, &name) in names.iter().enumerate() {
             // A dynamic name is evaluated before the value that has it, so `acc` stays a cell until then.
             let keep_cell = is_dynamic(i + 1);
             if name & DYNAMIC != 0 {
                 self.dynamic_part(name)?;
+                ends.push(self.words.len());
                 self.at = node.at;
                 match (has_default, keep_cell) {
                     (false, false) => self.emit(op::SELD, 0),
@@ -1467,7 +1488,7 @@ impl Gen<'_> {
         } else {
             self.two_ways(tail, absent, |this| this.end(tail), |this| this.expr(default, tail))?;
         }
-        self.within_selection(first, names, node.at);
+        self.within_selection(first, names, &ends, node.at);
         Ok(())
     }
 

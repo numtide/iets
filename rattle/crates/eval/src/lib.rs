@@ -24,6 +24,7 @@ pub mod git;
 pub mod grammar;
 pub mod hash;
 pub mod heap;
+pub mod internal;
 pub mod json;
 #[cfg(feature = "rattle")]
 mod lanes;

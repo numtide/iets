@@ -38,9 +38,9 @@ fn expected(result: &str) -> String {
     lines("= ").unwrap_or_else(|| format!("error: {}", lines("!").unwrap_or_default()))
 }
 
-/// The program writes spaces for a tab, and it cuts spaces at the end of a line.
+/// The program writes spaces for a tab, and it cuts colors, and spaces at the end of a line.
 fn words(text: &str) -> Vec<&str> {
-    text.split_whitespace().collect()
+    text.trim_end_matches("\x1b[0m").split_whitespace().collect()
 }
 
 fn is_same(result: &str, expected: &str) -> bool {

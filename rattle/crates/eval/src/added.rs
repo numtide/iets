@@ -9,8 +9,9 @@ use std::rc::Rc;
 use crate::ctx::{Elem, tag};
 use crate::daemon::Daemon;
 use crate::error::{Class, Failed, Msg};
-use crate::files::{base_name, internal_text, joined, parent};
+use crate::files::{base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
+use crate::internal::{self, inner_path};
 use crate::nar::{NarError, nar_hash, nar_hash_of_text};
 use crate::spath::{self, HASH_DIGITS, Method};
 use crate::sys::{self, FileKind};
@@ -44,6 +45,8 @@ pub struct Added {
 pub enum Located<'p> {
     Disk(Cow<'p, [u8]>),
     Text(&'static [u8]),
+    /// The files in a folder of the evaluator itself.
+    Names(&'static [&'static [u8]]),
     Nothing,
 }
 
@@ -113,8 +116,11 @@ impl Added {
 impl Vm {
     /// Where a file is, if the evaluation may read it. `follow` says whether the last part can be a link to follow.
     pub fn access<'p>(&mut self, path: &'p [u8], follow: bool) -> Result<Located<'p>, Failed> {
-        if let Some(text) = internal_text(path) {
-            return Ok(Located::Text(text));
+        if let Some(file) = internal::find(path) {
+            return Ok(Located::Text(file.text));
+        }
+        if inner_path(path).is_some() {
+            return Ok(internal::names_in(path).map_or(Located::Nothing, Located::Names));
         }
         if path.ends_with(b".drv") {
             self.add_made_derivation(path)?;
@@ -127,6 +133,7 @@ impl Vm {
         Ok(match self.files.added.locate(&self.options.store_dir, &path) {
             Located::Disk(path) => Located::Disk(path.into_owned().into()),
             Located::Text(text) => Located::Text(text),
+            Located::Names(names) => Located::Names(names),
             Located::Nothing => Located::Nothing,
         })
     }
@@ -146,7 +153,7 @@ impl Vm {
     }
 
     pub fn is_allowed(&self, path: &[u8]) -> bool {
-        if !self.options.pure {
+        if !self.options.pure || inner_path(path).is_some() {
             return true;
         }
         let store = &self.options.store_dir[..];
@@ -249,6 +256,7 @@ impl Vm {
                 }
             }
             Located::Text(_) => Ok(FileKind::Regular { executable: false }),
+            Located::Names(_) => Ok(FileKind::Dir),
             Located::Nothing => return Ok(None),
         };
         match found {
@@ -260,11 +268,12 @@ impl Vm {
 
     pub fn file_text(&mut self, path: &[u8]) -> Result<Cow<'static, [u8]>, Failed> {
         match self.access(path, true)? {
-            Located::Disk(real) => match sys::read_file(&real) {
+            Located::Disk(real) => match sys::read_source(&real) {
                 Ok(text) => Ok(text.into()),
                 Err(error) => Err(self.fail_read("reading file", path, error)),
             },
             Located::Text(text) => Ok(text.into()),
+            Located::Names(_) => Err(self.fail_read("reading file", path, std::io::Error::from_raw_os_error(EISDIR))),
             Located::Nothing => Err(self.fail_no_path(path)),
         }
     }
@@ -273,6 +282,10 @@ impl Vm {
     pub fn folder_files(&mut self, path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>, Failed> {
         let real = match self.access(path, true)? {
             Located::Disk(real) => real,
+            Located::Names(names) => {
+                let kind = FileKind::Regular { executable: false };
+                return Ok(names.iter().map(|name| (name.to_vec(), kind)).collect());
+            }
             Located::Text(_) => {
                 return Err(self.fail_io("reading directory", path, ErrorKind::NotADirectory.into()));
             }
@@ -319,6 +332,7 @@ impl Vm {
                 let object = Object::Text { text, references: adding.references };
                 return self.add_object(&adding, &digest, object);
             }
+            Located::Names(_) => return Err(self.unsupported("a copy of a folder of the evaluator")),
             Located::Nothing => return Err(self.fail_no_path(path)),
         };
         let mut kept = None;
@@ -327,7 +341,7 @@ impl Vm {
             kept = new_kept;
             tree
         } else {
-            match sys::read_file(&source) {
+            match sys::read_source(&source) {
                 Ok(text) => hash(Algo::Sha256, &text),
                 Err(error) => return Err(self.fail_read("reading file", path, error)),
             }

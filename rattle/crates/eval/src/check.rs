@@ -12,10 +12,10 @@ use crate::error::{Failed, Msg};
 use crate::exact::{self, Reading, Warning};
 use crate::lex::Dialect;
 use crate::parse::SyntaxError;
-use crate::pos::line_col;
+use crate::pos::{Pos, line_col};
 use crate::quick::Quick;
 use crate::sym::Syms;
-use crate::vm::Vm;
+use crate::vm::{Options, Vm};
 use crate::word::{FileId, Sym};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,7 +145,7 @@ impl Vm {
         let shared = self.shared_for_checks();
         let bytes = self.files.text(f);
         let text = Text { file: f, bytes, extra: extra.iter().map(|&name| self.syms.text(name).to_vec()).collect() };
-        if self.options.check == CheckMode::All {
+        if self.options.check == CheckMode::All || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }
         self.checks.waiting_bytes += bytes.len();
@@ -164,7 +164,10 @@ impl Vm {
         let global_symbols: Vec<Sym> = self.generator.global_names().collect();
         let globals = global_symbols.iter().map(|&name| self.syms.text(name).to_vec()).collect();
         let pipes = self.options.features.iter().any(|feature| feature == "pipe-operators");
-        let dialect = Dialect { pipes, pure: self.options.pure };
+        let &Options {
+            pure, lint_urls: urls, lint_short_paths: short_paths, lint_absolute_paths: absolute_paths, ..
+        } = &self.options;
+        let dialect = Dialect { pipes, pure, urls, short_paths, absolute_paths };
         let shared = Arc::new(Shared { dialect, global_symbols, globals, idle: Mutex::default() });
         self.checks.shared = Some(Arc::clone(&shared));
         shared
@@ -211,23 +214,31 @@ impl Vm {
     }
 
     fn print_warnings(&self, file: FileId, warnings: &[Warning]) {
-        let file = self.files.file(file);
         for warning in warnings {
-            // Nobody can use an error of this write.
-            let _ = std::io::stderr().write_all(warning_text(file.path, file.text, warning).as_bytes());
+            match warning {
+                &Warning::OldOr { start, end } => self.warn_of_old_or(file, start, end),
+                Warning::Lint { at, msg } => self.warn_at(msg.as_bytes(), Some(Pos { file, byte: *at })),
+            }
         }
+    }
+
+    /// `ExprCall::warnIfCursedOr` in N/nixexpr.cc.
+    fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
+        let file = self.files.file(file);
+        let text = text_of_old_or(file.shown, file.text, start, end);
+        // Nobody can use an error of this write.
+        let _ = std::io::stderr().write_all(text.as_bytes());
     }
 }
 
-/// `ExprCall::warnIfCursedOr` in N/nixexpr.cc.
-fn warning_text(path: &[u8], text: &[u8], warning: &Warning) -> Msg {
-    let (line, column) = line_col(text, warning.start);
+fn text_of_old_or(shown: &[u8], text: &[u8], start: u32, end: u32) -> Msg {
+    let (line, column) = line_col(text, start);
     Msg::new("warning: at ")
-        .bytes(path)
+        .bytes(shown)
         .text(&format!(":{line}:{column}: "))
         .text("This expression uses `or` as an identifier in a way that will change in a future Nix release.\n")
         .text("Wrap this entire expression in parentheses to preserve its current meaning:\n    (")
-        .bytes(&with_line_feeds(&text[warning.start as usize..warning.end as usize]))
+        .bytes(&with_line_feeds(&text[start as usize..end as usize]))
         .text(")\nGive feedback at https://github.com/NixOS/nix/pull/11121\n")
 }
 
@@ -315,8 +326,7 @@ mod tests {
     #[test]
     fn the_warning_has_the_text_of_the_call() {
         let text = b"# a\n[ (a)\r\n  or ]";
-        let warning = Warning { start: 6, end: 15 };
-        let printed = warning_text(b"/f.nix", text, &warning);
+        let printed = text_of_old_or(b"/f.nix", text, 6, 15);
         let printed = str::from_utf8(printed.as_bytes()).unwrap();
         assert!(printed.starts_with("warning: at /f.nix:2:3: This expression uses `or` as an identifier"), "{printed}");
         assert!(printed.contains("meaning:\n    ((a)\n  or)\nGive"), "{printed}");

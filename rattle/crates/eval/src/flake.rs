@@ -13,6 +13,7 @@ use trees::is_locked;
 
 use crate::error::{Class, Failed, Msg};
 use crate::files::{joined, parent};
+use crate::internal;
 use crate::parse::canonical_path;
 use crate::spath;
 use crate::sym;
@@ -238,7 +239,7 @@ impl Vm {
         let root_override = self.set_of(&mut [(source_info_name, source_info), (dir_name, dir)], 0);
         let overrides = self.single(lock.root, root_override, 0);
         let text = self.heap.string(&text, 0);
-        let function = self.import(b"/__corepkgs__/call-flake.nix");
+        let function = self.import(internal::CALL_FLAKE);
         let fetch = self.internal_builtin("fetchFinalTree");
         self.called(function, &[text, overrides, fetch])
     }

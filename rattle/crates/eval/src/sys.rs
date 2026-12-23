@@ -1,6 +1,6 @@
 //! A thin layer over the crate `native` and the file system.
 
-use std::io::{Error, Result};
+use std::io::{Error, Read, Result};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -298,6 +298,16 @@ pub fn stat(path: &[u8]) -> Result<FileKind> {
 
 pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
     std::fs::read(path_of(path))
+}
+
+/// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`.
+pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path_of(path))?;
+    let about = file.metadata()?;
+    let size = if about.is_file() { about.len() } else { u64::MAX };
+    let mut text = Vec::with_capacity(about.len() as usize + 1);
+    file.take(size).read_to_end(&mut text)?;
+    Ok(text)
 }
 
 pub fn read_link(path: &[u8]) -> Result<Vec<u8>> {

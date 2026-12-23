@@ -22,6 +22,8 @@ pub enum Class {
     Overflow,
     Syntax,
     Io,
+    /// Nix takes it for a wrong command line, and says how to get help.
+    Usage,
     /// A part of this evaluator that does not exist yet.
     Unsupported,
 }
@@ -85,8 +87,12 @@ pub enum Place {
     Source(Pos),
     /// The head of the function with this body.
     Function(BodyId),
+    /// The function that takes this argument of the body.
+    Argument(BodyId, u32),
     /// The definition of a name in a set with this origin.
     Attribute(OriginId, Sym),
+    /// The definition of a name whose value is a thunk with this body.
+    Binding(BodyId, Sym),
     /// The operation of the next `Step::At`: the one that failed, or that called the builtin that failed.
     Caller,
     /// The operation before that one. It gave the value in `acc`.
@@ -119,6 +125,9 @@ pub enum Step {
     /// The next step is at a selection, which had this attribute already. The index is as for `Text`, and the text is only
     /// the path.
     Defined(u32),
+    /// The value of a dynamic name for the next operation. The index is as for `Text`, and the place is the operation that
+    /// takes the name.
+    Name(u32),
     /// The operation at this address failed.
     At(u32),
     /// The operation that ends at this address waited for what failed.
@@ -129,8 +138,9 @@ pub enum Step {
     Result(u32),
     /// The value of the attribute that is here made the call that failed.
     Attribute(Pos),
-    /// The function with this body made the call that failed. This is so if Nix forces a call that nobody waited for.
-    Function(BodyId),
+    /// The function that takes this argument of the body made the call that failed. This is so if Nix forces a call that
+    /// nobody waited for.
+    Function(BodyId, u32),
     /// Something without a position waited for what failed.
     Native,
 }
@@ -221,6 +231,13 @@ impl Errors {
     pub(crate) fn set_place(&mut self, at: Place) {
         if self.current.at == Place::Unknown {
             self.current.at = at;
+        }
+    }
+
+    /// `set_place` for an error of the check of a type, and not for one that came before it.
+    pub(crate) fn place_wrong_type(&mut self, at: Place) {
+        if self.current.class == Class::Type && self.last == NONE {
+            self.set_place(at);
         }
     }
 
@@ -348,6 +365,12 @@ impl Vm {
     #[cold]
     pub(crate) fn trace_at(&mut self, msg: impl Into<Msg>, at: Place) {
         self.error.add_trace(Trace { msg: msg.into(), at, always: false });
+    }
+
+    /// Adds a line that the short form of a report also has.
+    #[cold]
+    pub(crate) fn trace_always(&mut self, msg: impl Into<Msg>) {
+        self.error.add_trace(Trace { msg: msg.into(), at: Place::Unknown, always: true });
     }
 
     /// Says which builtin failed. Its function has returned `Failed`.

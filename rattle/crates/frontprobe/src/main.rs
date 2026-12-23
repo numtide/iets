@@ -5,7 +5,7 @@ mod fuzz;
 use std::io::Write;
 use std::time::Instant;
 
-use nixeval::exact::{self, Reading};
+use nixeval::exact::{self, Reading, Warning};
 use nixeval::lex::{Dialect, Lexer, Tok};
 use nixeval::parse::{SyntaxError, Tree, parse, parse_to_show};
 use nixeval::pos::line_col;
@@ -38,7 +38,7 @@ fn main() {
     let globals = std::env::var("NIX_GLOBALS").map_or(Vec::new(), |path| std::fs::read(path).expect("NIX_GLOBALS"));
     let globals: Vec<Vec<u8>> = globals.split(|&c| c == b'\n').filter(|n| !n.is_empty()).map(<[u8]>::to_vec).collect();
     let quick = Quick::new(globals.iter().map(Vec::as_slice));
-    let mut probe = Probe { dialect: Dialect { pipes, pure: false }, globals, quick };
+    let mut probe = Probe { dialect: Dialect { pipes, ..Dialect::default() }, globals, quick };
     // An expression can nest deeper than the stack of the first thread allows.
     native::stack::with_stack(1 << 30, move || probe.run(&words));
 }
@@ -78,7 +78,8 @@ impl Probe {
     fn report(&mut self, text: &[u8], dir: &[u8], with_tree: bool, out: &mut Vec<u8>) {
         let Reading { warnings, result, .. } = self.read_exactly(text);
         for warning in warnings {
-            let (line, column) = line_col(text, warning.start);
+            let (Warning::OldOr { start: at, .. } | Warning::Lint { at, .. }) = warning;
+            let (line, column) = line_col(text, at);
             out.extend_from_slice(format!("warning at {line}:{column}\n").as_bytes());
         }
         match result {

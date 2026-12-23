@@ -1,6 +1,6 @@
 //! The front end against the answers of Nix in `cases/front.txt`, which `front.sh record` made.
 
-use crate::exact;
+use crate::exact::{self, Warning};
 use crate::lex::Dialect;
 use crate::parse::{SyntaxError, Tree, parse_to_show};
 use crate::pos::line_col;
@@ -34,7 +34,8 @@ fn answer(text: &[u8]) -> String {
     let reading = exact::read(text, Dialect::default(), &mut syms, &base);
     let mut out = String::new();
     for warning in reading.warnings {
-        out.push_str(&format!("  warning at {}\n", place(text, warning.start)));
+        let (Warning::OldOr { start: at, .. } | Warning::Lint { at, .. }) = warning;
+        out.push_str(&format!("  warning at {}\n", place(text, at)));
     }
     match reading.result {
         Ok(()) => {

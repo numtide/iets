@@ -2,7 +2,8 @@
 
 use crate::error::Msg;
 use crate::lex::line_end;
-use crate::source::BodySource;
+use crate::skip::skip_group;
+use crate::source::{BodySource, DYNAMIC_NAME, Within};
 use crate::vm::Vm;
 use crate::word::{BodyId, FileId, NONE};
 
@@ -72,15 +73,45 @@ impl Vm {
 
     /// The traces that Nix adds to an error of the operation at an address, the inner ones first. They tell about the
     /// expressions of its body that have it inside, such as "in the left operand of '=='".
-    pub fn code_traces(&mut self, pc: u32) -> Vec<(Msg, Option<Pos>)> {
+    ///
+    /// `known` has the values of dynamic names, by the address of the operation that takes the name.
+    pub fn code_traces(&mut self, pc: u32, known: &[(u32, Msg)]) -> Vec<(Msg, Option<Pos>)> {
         let Some((file, source, offset)) = self.source_at(pc) else { return Vec::new() };
         let around = source.within.iter().filter(|within| (within.first..within.end).contains(&offset));
+        let around: Vec<Within> = around.cloned().collect();
+        let start = pc - 4 * offset;
         around
+            .into_iter()
             .map(|within| {
                 let pos = if within.byte == NONE { None } else { Some(Pos { file, byte: within.byte }) };
-                (Msg::new(&within.text), pos)
+                (self.trace_text(file, &within, start, known), pos)
             })
             .collect()
+    }
+
+    /// `start` is the address of the body.
+    fn trace_text(&mut self, file: FileId, within: &Within, start: u32, known: &[(u32, Msg)]) -> Msg {
+        let mut parts = within.text.split(DYNAMIC_NAME);
+        let mut msg = Msg::new(parts.next().unwrap_or_default());
+        for (name, part) in within.names.iter().zip(parts) {
+            let value = known.iter().find(|entry| entry.0 == start + 4 * name.offset);
+            msg = match value {
+                Some((_, value)) => msg.bytes(value.as_bytes()),
+                None => msg.text("\"${").bytes(&self.name_expression(file, name.byte)).text("}\""),
+            };
+            msg = msg.text(part);
+        }
+        msg
+    }
+
+    /// The expression of a dynamic name that starts at `byte`, as Nix writes it.
+    fn name_expression(&mut self, file: FileId, byte: u32) -> Vec<u8> {
+        let file = self.files.file(file);
+        let is_string = file.text[byte as usize] == b'"';
+        let open = if is_string { byte } else { byte + 1 };
+        let end = skip_group(file.text, open).unwrap_or(file.text.len() as u32);
+        let span = if is_string { (open, end) } else { (open + 1, end - 1) };
+        self.expression_text(file, span).unwrap_or_default()
     }
 
     /// The position of the function whose body runs. For `a: b: c: …`, one body takes all arguments, and Nix is in the last
@@ -105,7 +136,7 @@ impl Vm {
     pub fn show_pos(&self, p: Option<Pos>) -> Vec<u8> {
         let Some(p) = p else { return "«none»:0".as_bytes().to_vec() };
         let (line, column) = self.line_col(p);
-        [self.files.file(p.file).path, format!(":{line}:{column}").as_bytes()].concat()
+        [self.files.file(p.file).shown, format!(":{line}:{column}").as_bytes()].concat()
     }
 
     /// Whether the text has a path. The text of `-E` has none.

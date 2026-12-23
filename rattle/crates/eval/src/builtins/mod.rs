@@ -18,6 +18,7 @@ mod strings;
 
 use crate::error::{Class, Failed, Msg};
 pub use crate::run::Args;
+use crate::internal;
 use crate::ops::Coerce;
 use crate::sym;
 use crate::sys;
@@ -175,8 +176,7 @@ impl Vm {
     fn derivation_function(&mut self) -> Word {
         let late = std::mem::replace(&mut self.options.late, false);
         let check = std::mem::replace(&mut self.options.check, crate::check::CheckMode::Off);
-        let text = include_str!("../nix/derivation.nix").as_bytes();
-        let cell = self.eval_named(b"/derivation-internal.nix", text, b"/");
+        let cell = self.import(internal::DERIVATION);
         self.options.late = late;
         self.options.check = check;
         let function = self.force(cell);

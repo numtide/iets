@@ -151,7 +151,7 @@ expr_simple
   | path_start PathEnd { First }
   | path_start string_parts_interpolated PathEnd { PathParts }
   | SearchPath { Leaf }
-  | Uri { Text }
+  | Uri { Uri }
   | ParenOpen expr ParenClose { Second }
   | Let BraceOpen binds BraceClose { OldLet }
   | Rec BraceOpen binds BraceClose { RecSet }
@@ -171,7 +171,7 @@ string_parts_interpolated
   | Str DollarCurly expr BraceClose { TextPart };
 
 path_start
-  : Path { Leaf }
+  : Path { Path }
   | HomePath { HomePath };
 
 ind_string_parts

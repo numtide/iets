@@ -14,7 +14,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 /// A part of a source, from the first byte to the one after the last.
-type Span = (u32, u32);
+pub(crate) type Span = (u32, u32);
 
 impl Vm {
     /// `frame` is the frame of the assertion. It lies in the heap.
@@ -27,9 +27,7 @@ impl Vm {
         let start = assert.at + "assert".len() as u32;
         let condition = (start, skip_value(file.text, start).expect("the end of a condition"));
         let tree = self.tree_of(file, condition).expect("a condition");
-        let mut text = TreeText { file, syms: &mut self.syms, out: Vec::new() };
-        text.node(&tree, tree.root);
-        let text = text.out;
+        let text = self.tree_text(file, &tree);
         let root = tree.node(tree.root);
         if root.kind == NodeKind::Equal {
             let (left, right) = self.sides(assert, condition, root.at);
@@ -44,6 +42,17 @@ impl Vm {
         }
         self.fail(Class::Assert, Msg::new("assertion '").bytes(&text).text("' failed"));
         self.error.set_place(place);
+    }
+
+    /// The text of the expression as Nix writes it.
+    pub(crate) fn expression_text(&mut self, file: File, span: Span) -> Option<Vec<u8>> {
+        self.tree_of(file, span).map(|tree| self.tree_text(file, &tree))
+    }
+
+    fn tree_text(&mut self, file: File, tree: &Tree) -> Vec<u8> {
+        let mut text = TreeText { file, syms: &mut self.syms, out: Vec::new() };
+        text.node(tree, tree.root);
+        text.out
     }
 
     fn tree_of(&mut self, file: File, (start, end): Span) -> Option<Tree> {
@@ -65,7 +74,7 @@ impl Vm {
             start = open + 1;
         }
         let Assert { file: number, scope, level, .. } = assert;
-        let left = self.files.add(left.path, left.dir, left.text);
+        let left = self.files.add_start(file, left.text);
         let right = operator + "==".len() as u32;
         (
             Late { file: left, start, end: operator, scope, level, body: NONE, name: NONE },

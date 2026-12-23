@@ -42,30 +42,97 @@ enum Start {
     /// The descriptor of a local.
     Local(u32),
     Value(Word),
+    /// Another expression, whose value is gone.
+    Unknown,
 }
 
-/// The start of the selection up to the last one of these operations, and its names. `None` if it starts at another
-/// expression, whose value is gone.
-fn selection(code: &Code, operations: &[u32]) -> Option<(Start, Vec<Sym>)> {
-    let kind = |pc: u32| code.word(pc) & 0xFF;
-    let mut operations = operations;
-    if let [before @ .., push, _, last] = operations
-        && matches!(kind(*last), op::SELD | op::SELDC | op::SELDOR | op::SELDCOR)
-        && kind(*push) == op::PUSH
-    {
-        operations = before;
+enum Name {
+    Known(Sym),
+    /// The operation that takes the name, and the expression of the name.
+    Dynamic(u32, Selection),
+}
+
+/// The code of `a.b.${c}`, or a part of it from the start.
+struct Selection {
+    start: Start,
+    names: Vec<Name>,
+    /// The number of operations before it.
+    before: usize,
+}
+
+fn kind(code: &Code, pc: u32) -> u32 {
+    code.word(pc) & 0xFF
+}
+
+fn takes_name(kind: u32) -> bool {
+    matches!(kind, op::SELD | op::SELDC | op::SELDOR | op::SELDCOR)
+}
+
+/// The selection up to the last one of these operations. `None` if a dynamic name is more than a selection.
+fn selection(code: &Code, operations: &[u32]) -> Option<Selection> {
+    let (mut names, mut rest) = (Vec::new(), operations);
+    loop {
+        let (&last, before) = rest.split_last()?;
+        let a = code.word(last) >> 8;
+        let start = match kind(code, last) {
+            op::SEL | op::SELC | op::SELOR | op::SELCOR => {
+                names.push(Name::Known(code.word(last + 4)));
+                rest = before;
+                continue;
+            }
+            kind if takes_name(kind) => {
+                let name = selection(code, before)?;
+                let (&push, outer) = before[..name.before].split_last()?;
+                if self::kind(code, push) != op::PUSH {
+                    return None;
+                }
+                names.push(Name::Dynamic(last, name));
+                rest = outer;
+                continue;
+            }
+            op::K => Start::Value(code.word(last + 4)),
+            op::LOC => Start::Local(desc::local(a, 0)),
+            op::LOCD | op::LSEL => Start::Local(desc::local(a & 0xFFFF, a >> 16)),
+            _ => Start::Unknown,
+        };
+        names.reverse();
+        return Some(Selection { start, names, before: before.len() });
     }
-    let is_named = |&pc: &u32| matches!(kind(pc), op::SEL | op::SELC | op::SELOR | op::SELCOR);
-    let first = operations.iter().rposition(|pc| !is_named(pc))?;
-    let start = operations[first];
-    let a = code.word(start) >> 8;
-    let value = match kind(start) {
-        op::K => Start::Value(code.word(start + 4)),
-        op::LOC => Start::Local(desc::local(a, 0)),
-        op::LOCD | op::LSEL => Start::Local(desc::local(a & 0xFFFF, a >> 16)),
-        _ => return None,
-    };
-    Some((value, operations[first + 1..].iter().map(|&pc| code.word(pc + 4)).collect()))
+}
+
+/// The dynamic names that a selection has after the address `pc`.
+fn later_names(code: &Code, mut pc: u32) -> Vec<Name> {
+    let mut names = Vec::new();
+    loop {
+        match kind(code, pc) {
+            op::SEL | op::SELC | op::SELOR | op::SELCOR => {}
+            op::PUSH => {
+                let mut operations = Vec::new();
+                pc = end_of(code, pc);
+                while !takes_name(kind(code, pc)) {
+                    if matches!(kind(code, pc), op::PUSH | op::RET) {
+                        return names;
+                    }
+                    operations.push(pc);
+                    pc = end_of(code, pc);
+                }
+                match selection(code, &operations) {
+                    Some(name) if name.before == 0 => names.push(Name::Dynamic(pc, name)),
+                    _ => return names,
+                }
+            }
+            _ => return names,
+        }
+        pc = end_of(code, pc);
+    }
+}
+
+/// Whether an operation waited for a value that failed. If not, it had an error of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    Not,
+    /// With the body of the thunk, if it is known.
+    For(Option<BodyId>),
 }
 
 /// The last attribute that a selection found.
@@ -76,34 +143,99 @@ struct Selected {
 }
 
 impl Vm {
-    /// Adds the step for what the operation before `end` had. `frame` is its frame. `is_waiting` if it had no error of its own.
-    pub(crate) fn add_details(&mut self, end: u32, frame: ActiveFrame, is_waiting: bool) {
+    /// Adds the step for what the operation before `end` had. `frame` is its frame.
+    pub(crate) fn add_details(&mut self, end: u32, frame: ActiveFrame, waiting: Waiting) {
         let Some(operations) = operations_until(&self.code, end) else { return };
         let Some((&last, before)) = operations.split_last() else { return };
         let word = self.code.word(last);
         if word & 0xFF == op::CALL {
             let function = self.walk_selection(before, frame).and_then(|selected| self.heap.done(selected.cell));
-            let function = function.filter(|&function| is_waiting && is_builtin(function));
+            let function = function.filter(|&function| waiting != Waiting::Not && is_builtin(function));
             if let Some(number) = function.map(|function| function - FIRST_BUILTIN)
                 && BUILTINS[number as usize].arity as u32 == word >> 8
                 && matches!(BUILTINS[number as usize].last, Last::Cell | Last::Value)
             {
                 self.error.add(Step::Result(number));
             }
-        } else if let Some(Selected { path, at: Some(at), .. }) = self.walk_selection(&operations, frame) {
-            let trace = self.error.new_trace(Trace { msg: Msg::from(path.join(&b'.')), at, always: false });
-            self.error.add(Step::Defined(trace));
         }
+        let (mut rest, mut waiting) = (&operations[..], waiting);
+        while let Some(mut selection) = selection(&self.code, rest) {
+            // The name itself can be what is wrong.
+            if waiting == Waiting::Not
+                && let Some(Name::Dynamic(_, name)) = selection.names.last()
+                && self.value_of_name(name, frame).is_none()
+            {
+                selection.names.pop();
+            }
+            if let Some((path, at)) = self.definition(&selection, frame, waiting) {
+                let trace = self.error.new_trace(Trace { msg: Msg::from(path.join(&b'.')), at, always: false });
+                self.error.add(Step::Defined(trace));
+            }
+            // The operation can be in the expression of a dynamic name. Its set is a selection, too.
+            let Some((&push, outer)) = rest[..selection.before].split_last() else { break };
+            if kind(&self.code, push) != op::PUSH {
+                break;
+            }
+            (rest, waiting) = (outer, Waiting::Not);
+        }
+        let names = later_names(&self.code, end);
+        self.add_names(&names, frame);
+    }
+
+    /// Adds the steps for the values of dynamic names. The result has all names whose value is known.
+    fn add_names(&mut self, names: &[Name], frame: ActiveFrame) -> Vec<Option<Sym>> {
+        let value = |name: &Name| match name {
+            &Name::Known(name) => Some(name),
+            Name::Dynamic(pc, name) => {
+                let name = self.value_of_name(name, frame)?;
+                let msg = Msg::from(self.quoted_name(name));
+                let trace = self.error.new_trace(Trace { msg, at: Place::Code(*pc), always: false });
+                self.error.add(Step::Name(trace));
+                Some(name)
+            }
+        };
+        names.iter().map(value).collect()
+    }
+
+    fn value_of_name(&mut self, name: &Selection, frame: ActiveFrame) -> Option<Sym> {
+        let Selected { cell, path, .. } = self.last_attribute(name, frame)?;
+        let value = self.heap.done(cell).filter(|_| path.len() == name.names.len());
+        let value = value.filter(|&value| self.heap.is_string(value))?;
+        Some(self.syms.intern(&self.text_of(value).to_vec()))
+    }
+
+    /// The path and the place of the last attribute that a selection had.
+    fn definition(
+        &mut self,
+        selection: &Selection,
+        frame: ActiveFrame,
+        waiting: Waiting,
+    ) -> Option<(Vec<Vec<u8>>, Place)> {
+        if let Some(Selected { path, at, .. }) = self.last_attribute(selection, frame) {
+            return at.map(|at| (path, at));
+        }
+        let Waiting::For(Some(thunk)) = waiting else { return None };
+        let names: Option<Vec<Sym>> = self.add_names(&selection.names, frame).into_iter().collect();
+        let names = names?;
+        let place = Place::Binding(thunk, *names.last()?);
+        Some((names.into_iter().map(|name| self.quoted_name(name)).collect(), place))
     }
 
     fn walk_selection(&mut self, operations: &[u32], frame: ActiveFrame) -> Option<Selected> {
-        let (start, names) = selection(&self.code, operations)?;
-        let cell = match start {
+        let selection = selection(&self.code, operations)?;
+        self.last_attribute(&selection, frame)
+    }
+
+    fn last_attribute(&mut self, selection: &Selection, frame: ActiveFrame) -> Option<Selected> {
+        let names = self.add_names(&selection.names, frame);
+        let cell = match selection.start {
             Start::Local(descriptor) => frame.local(&self.code, descriptor),
             Start::Value(value) => value,
+            Start::Unknown => return None,
         };
         let mut selected = Selected { cell, path: Vec::new(), at: None };
         for name in names {
+            let Some(name) = name else { return None };
             let Some(set) = self.heap.done(selected.cell).filter(|&value| self.is_set(value)) else { break };
             let Some(cell) = self.get(set, name) else { break };
             selected.cell = cell;

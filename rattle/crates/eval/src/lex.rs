@@ -4,6 +4,7 @@
 
 use crate::scan::{Tables, next_in, next_not_in, tables};
 use crate::sym::{self, Syms};
+use crate::vm::Lint;
 use crate::word::Sym;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,6 +89,16 @@ pub struct Dialect {
     pub pipes: bool,
     /// `--pure-eval`: a path cannot start with `~`.
     pub pure: bool,
+    /// `lint-url-literals`, `lint-short-path-literals` and `lint-absolute-path-literals`.
+    pub urls: Lint,
+    pub short_paths: Lint,
+    pub absolute_paths: Lint,
+}
+
+impl Dialect {
+    pub fn has_lints(self) -> bool {
+        [self.urls, self.short_paths, self.absolute_paths].iter().any(|&lint| lint != Lint::Ignore)
+    }
 }
 
 pub mod class {

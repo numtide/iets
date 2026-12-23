@@ -2,7 +2,7 @@
 
 use super::lists::grouped;
 use super::{Answer, Args, BUILTINS, builtins};
-use crate::error::Failed;
+use crate::error::{Failed, Place};
 use crate::origin::OriginEntry;
 use crate::sym;
 use crate::table::pair;
@@ -167,7 +167,8 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
         let entry = vm.set_for(vm.heap.item(list, i), why)?;
         let name = vm.attr_for(entry, sym::NAME, PAIR)?;
         let why = "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs";
-        let name = vm.need(Vm::need_name, name, why)?;
+        let name = vm.need_name(name);
+        let name = vm.explain_attribute(name, why, Place::Attribute(vm.origin_of(entry), sym::NAME))?;
         named.push((name, i as u32, vm.get(entry, sym::VALUE).unwrap_or(HOLE)));
         let origin = vm.origin_of(entry);
         origins = Some(if origins.is_none_or(|known| known == origin) { origin } else { NONE });

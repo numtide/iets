@@ -143,7 +143,13 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
     let mut lists = Vec::with_capacity(vm.length(list));
     for i in 0..vm.length(list) {
         let result = vm.called(f, &[vm.heap.item(list, i)])?;
-        lists.push(vm.list_for(result, CONCAT_MAP.result)?);
+        let result = vm.forced(result)?;
+        if !vm.heap.is_list(result) {
+            vm.fail_type("a list", result);
+            vm.trace_at(CONCAT_MAP.result, vm.place_of_function(f));
+            return Err(Failed);
+        }
+        lists.push(result);
     }
     Ok(joined(vm, &lists))
 }

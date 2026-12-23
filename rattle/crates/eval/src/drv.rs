@@ -143,21 +143,24 @@ impl Vm {
     }
 
     fn make_derivation(&mut self, attrs: Word) -> Result<Word, Failed> {
-        let attrs = self.need_set(attrs)?;
+        let attrs = self.set_for(attrs, "while evaluating the argument passed to builtins.derivationStrict")?;
         let Some(name) = self.get(attrs, sym::NAME) else {
             let failed = self.missing_attribute(sym::NAME);
             self.trace("in the attrset passed as argument to builtins.derivationStrict", None);
             return Err(failed);
         };
         let name = self.need_plain_string(name);
-        let name = self.explain(name, "while evaluating the derivation attribute 'name'")?;
+        let name = self.explain(name, "while evaluating the `name` attribute passed to builtins.derivationStrict");
+        let name = name.map_err(|_| {
+            self.trace_part(attrs, sym::NAME, Msg::new("while evaluating the derivation attribute 'name'"))
+        })?;
         let mut draft = self.drvs.spare.pop().unwrap_or_default();
         draft.reset();
         draft.attrs = attrs;
         draft.name.extend_from_slice(self.text_of(name));
         let result = self.read_attributes(attrs, &mut draft).and_then(|()| self.finished(&mut draft));
         if result.is_err() {
-            self.trace(Msg::new("while evaluating derivation '").bytes(&draft.name).text("'"), None);
+            self.trace_always(Msg::new("while evaluating derivation '").bytes(&draft.name).text("'"));
         }
         self.drvs.spare.push(draft);
         result
@@ -168,8 +171,8 @@ impl Vm {
             let msg = format!("invalid derivation name: {why}. Please pass a different 'name'.");
             return Err(self.failed(Class::Eval, msg));
         }
-        draft.structured = self.flag(attrs, sym::STRUCTURED_ATTRS)?;
-        draft.ignore_nulls = self.flag(attrs, sym::IGNORE_NULLS)?;
+        draft.structured = self.flag(attrs, sym::STRUCTURED_ATTRS, "`__structuredAttrs`")?;
+        draft.ignore_nulls = self.flag(attrs, sym::IGNORE_NULLS, "`__ignoreNulls`")?;
         let out = self.syms.intern(b"out");
         draft.outputs.push(out);
         let shape = self.shape_of(attrs);
@@ -177,8 +180,7 @@ impl Vm {
             let (key, cell) = self.nth_by_name(attrs, shape, k);
             if self.read_attribute(key, cell, draft).is_err() {
                 let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(key)).text("' of derivation '");
-                self.trace(msg.bytes(&draft.name).text("'"), None);
-                return Err(Failed);
+                return Err(self.trace_part(attrs, key, msg.bytes(&draft.name).text("'")));
             }
         }
         if draft.structured {
@@ -194,11 +196,10 @@ impl Vm {
         Ok(())
     }
 
-    fn flag(&mut self, attrs: Word, name: Sym) -> Result<bool, Failed> {
-        match self.get(attrs, name) {
-            Some(cell) => self.need_bool(cell),
-            None => Ok(false),
-        }
+    fn flag(&mut self, attrs: Word, name: Sym, shown: &str) -> Result<bool, Failed> {
+        let Some(cell) = self.get(attrs, name) else { return Ok(false) };
+        let flag = self.need_bool(cell);
+        self.explain(flag, &format!("while evaluating the {shown} attribute passed to builtins.derivationStrict"))
     }
 
     fn read_attribute(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
@@ -270,6 +271,7 @@ impl Vm {
         self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.context)?;
         self.warn_about(
             draft,
+            sym::JSON,
             "setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. \
              Set '__structuredAttrs = true' instead.",
         );
@@ -338,21 +340,22 @@ impl Vm {
             | sym::DISALLOWED_REQUISITES
             | sym::MAX_SIZE
             | sym::MAX_CLOSURE_SIZE => {
-                let key = self.syms.show(key);
+                let shown = self.syms.show(key);
                 let msg = format!(
-                    "'structuredAttrs' disables the effect of the derivation attribute '{key}'; use \
-                     'outputChecks.<output>.{key}' instead"
+                    "'structuredAttrs' disables the effect of the derivation attribute '{shown}'; use \
+                     'outputChecks.<output>.{shown}' instead"
                 );
-                self.warn_about(draft, &msg);
+                self.warn_about(draft, key, &msg);
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn warn_about(&mut self, draft: &Draft, text: &str) {
-        let name = String::from_utf8_lossy(&draft.name);
-        self.warn_while(&format!("while evaluating derivation '{name}'"), text);
+    fn warn_about(&mut self, draft: &Draft, key: Sym, text: &str) {
+        let at = self.attr_place(self.origin_of(draft.attrs), key);
+        let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
+        self.warn_while(doing.as_bytes(), text.as_bytes(), at);
     }
 
     fn output_method(&mut self, mode: &[u8], name: &[u8]) -> Result<Method, Failed> {

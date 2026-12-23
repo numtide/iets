@@ -27,6 +27,8 @@ impl Vm {
                 for problem in &problems {
                     problem.write(&mut msg);
                 }
+                // Nix gives the text a color, so its last line stays, though it is empty.
+                msg.push_str("\x1b[0m");
                 return self.fail(Class::Eval, msg);
             }
         };

@@ -13,6 +13,7 @@ use crate::print::write_name;
 use crate::skip::find_marks;
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, text_end, unescaped};
 use crate::sym::{self, Syms};
+use crate::vm::Lint;
 use crate::word::{NONE, Sym};
 
 /// The actions of ../grammar/nix.y.
@@ -43,6 +44,8 @@ pub enum Rule {
     OldOr,
     Var,
     Leaf,
+    Path,
+    Uri,
     Text,
     NoText,
     Indented,
@@ -148,11 +151,17 @@ enum Symbol {
     Comma,
 }
 
-/// Where Nix prints the warning about `a or`, which it reads as a call.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Warning {
-    pub start: u32,
-    pub end: u32,
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Warning {
+    /// `a or`, which Nix reads as a call.
+    OldOr {
+        start: u32,
+        end: u32,
+    },
+    Lint {
+        at: u32,
+        msg: Msg,
+    },
 }
 
 #[derive(Debug)]
@@ -554,7 +563,7 @@ pub fn first_symbols() -> Syms {
 /// The error of a text that is not in the grammar. Settings cannot forbid something here.
 #[cold]
 pub fn grammar_error(text: &[u8]) -> SyntaxError {
-    let (dialect, mut syms) = (Dialect { pipes: true, pure: false }, Syms::new());
+    let (dialect, mut syms) = (Dialect { pipes: true, ..Dialect::default() }, Syms::new());
     let result = Exact::new(text, dialect, &mut syms).parse();
     result.err().unwrap_or_else(|| error_at(NONE, "internal error: only one of the two parsers accepts this text"))
 }
@@ -733,6 +742,15 @@ impl<'t> Exact<'t> {
                 self.add(Node::Var { name, at: start })
             }
             Rule::Leaf => self.parts(&[]),
+            Rule::Path => {
+                self.lint_path(start, end)?;
+                self.parts(&[])
+            }
+            Rule::Uri => {
+                self.lint_uri(start, end)?;
+                let Value::Text(text) = take(parts, 0) else { unreachable!() };
+                self.add(Node::Text(text))
+            }
             Rule::Text => {
                 let Value::Text(text) = take(parts, 0) else { unreachable!() };
                 self.add(Node::Text(text))
@@ -760,7 +778,10 @@ impl<'t> Exact<'t> {
                 let msg = Msg::new("the path '").bytes(literal).text("' can not be resolved in pure mode");
                 return Err(error_at(NONE, msg));
             }
-            Rule::HomePath => self.parts(&[]),
+            Rule::HomePath => {
+                self.lint_absolute_path("home", start, end)?;
+                self.parts(&[])
+            }
             Rule::Binding => {
                 let set = node(parts, 0);
                 self.bind(set, take(parts, 1), parts[1].start, node(parts, 3))?
@@ -832,6 +853,48 @@ impl<'t> Exact<'t> {
         Ok(Value::Node(node))
     }
 
+    /// `diagnose` of Nix
+    fn lint(&mut self, level: Lint, setting: &str, at: u32, msg: Msg) -> Result<(), SyntaxError> {
+        let msg = msg.text(&format!(" ({setting})"));
+        match level {
+            Lint::Ignore => {}
+            Lint::Warn => self.warnings.push(Warning::Lint { at, msg }),
+            Lint::Fatal => return Err(error_at(at, msg)),
+        }
+        Ok(())
+    }
+
+    fn literal(&self, start: u32, end: u32) -> &'t [u8] {
+        &self.tokens.lexer.text[start as usize..end as usize]
+    }
+
+    fn lint_uri(&mut self, start: u32, end: u32) -> Result<(), SyntaxError> {
+        let level = self.tokens.dialect.urls;
+        let state = if level == Lint::Fatal { "disallowed" } else { "discouraged" };
+        let msg = Msg::new("URL literals are ").text(state).text(". Consider using a string literal \"");
+        let msg = msg.bytes(self.literal(start, end)).text("\" instead");
+        self.lint(level, "lint-url-literals", start, msg)
+    }
+
+    fn lint_path(&mut self, start: u32, end: u32) -> Result<(), SyntaxError> {
+        let literal = self.literal(start, end);
+        match literal.first() {
+            Some(b'/') => self.lint_absolute_path("absolute", start, end),
+            Some(b'.') => Ok(()),
+            _ => {
+                let msg = Msg::new("relative path literal '").bytes(literal);
+                let msg = msg.text("' should be prefixed with '.' for clarity: './").bytes(literal).text("'");
+                self.lint(self.tokens.dialect.short_paths, "lint-short-path-literals", start, msg)
+            }
+        }
+    }
+
+    fn lint_absolute_path(&mut self, kind: &str, start: u32, end: u32) -> Result<(), SyntaxError> {
+        let msg = Msg::new(kind).text(" path literals are not portable. Consider replacing path literal '");
+        let msg = msg.bytes(self.literal(start, end)).text("' by a string, relative path, or parameter");
+        self.lint(self.tokens.dialect.absolute_paths, "lint-absolute-path-literals", start, msg)
+    }
+
     fn add(&mut self, node: Node) -> NodeId {
         self.nodes.push(node);
         self.nodes.len() as NodeId - 1
@@ -890,7 +953,7 @@ impl<'t> Exact<'t> {
 
     fn warn_of_old_or(&mut self, node: NodeId) {
         if let Node::OldOr { start, end, .. } = self.nodes[node as usize] {
-            self.warnings.push(Warning { start, end });
+            self.warnings.push(Warning::OldOr { start, end });
         }
     }
 

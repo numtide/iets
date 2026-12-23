@@ -6,36 +6,30 @@ use std::io::Result as IoResult;
 use crate::added::{Added, Adding, Located};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
+use crate::internal;
 use crate::ops::Coerce;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
+use crate::print::write_path;
 use crate::spath::Method;
 use crate::sym;
-use crate::sys::{FileKind, Texts};
+use crate::sys::{self, FileKind, Texts};
 use crate::vm::Vm;
 use crate::word::*;
 
 #[derive(Clone, Copy)]
 pub struct File {
+    /// What `__curPos` gives.
     pub path: &'static [u8],
+    /// The path in messages.
+    pub shown: &'static [u8],
     /// The folder for relative paths in the text.
     pub dir: &'static [u8],
     pub text: &'static [u8],
+    /// The text in messages. `text` can be only its start.
+    pub whole: &'static [u8],
 }
 
-/// `<nix/…>` leads to files in the program.
-const INTERNAL_DIR: &[u8] = b"/__corepkgs__/";
-/// The text of a file that is a part of the evaluator.
-pub(crate) fn internal_text(path: &[u8]) -> Option<&'static [u8]> {
-    let name = path.strip_prefix(INTERNAL_DIR)?;
-    INTERNAL_FILES.iter().find(|file| file.0 == name).map(|file| file.1.as_bytes())
-}
-
-const INTERNAL_FILES: &[(&[u8], &str)] = &[
-    (b"call-flake.nix", include_str!("nix/call-flake.nix")),
-    (b"fetchurl.nix", include_str!("nix/fetchurl.nix")),
-    (b"imported-drv-to-derivation.nix", include_str!("nix/imported-drv-to-derivation.nix")),
-];
 /// The limit of Nix for a chain of links.
 const MAX_LINKS: usize = 1024;
 
@@ -90,8 +84,24 @@ impl Files {
     }
 
     pub(crate) fn add(&mut self, path: &[u8], dir: &[u8], text: &'static [u8]) -> FileId {
-        let (path, dir) = (self.texts.keep(path), self.texts.keep(dir));
-        self.files.push(File { path, dir, text });
+        let dir = self.texts.keep(dir);
+        let (path, shown) = match internal::find(path) {
+            Some(file) => (file.inner, file.shown),
+            None => {
+                let path = self.texts.keep(path);
+                (path, path)
+            }
+        };
+        self.push(File { path, shown, dir, text, whole: text })
+    }
+
+    /// The first part of another file as a file. Its positions are positions of that file.
+    pub(crate) fn add_start(&mut self, of: File, text: &'static [u8]) -> FileId {
+        self.push(File { text, ..of })
+    }
+
+    fn push(&mut self, file: File) -> FileId {
+        self.files.push(file);
         self.files.len() as FileId - 1
     }
 }
@@ -111,14 +121,6 @@ pub fn base_name(path: &[u8]) -> &[u8] {
 
 pub fn joined(dir: &[u8], name: &[u8]) -> Vec<u8> {
     canonical_path(&[dir, b"/", name].concat())
-}
-
-/// `x` for the path of `<nix/x>`, which is a file in the program.
-pub fn internal_name(path: &[u8]) -> Option<&[u8]> {
-    if path.len() + 1 == INTERNAL_DIR.len() && INTERNAL_DIR.starts_with(path) {
-        return Some(b"");
-    }
-    path.strip_prefix(INTERNAL_DIR)
 }
 
 impl Vm {
@@ -182,7 +184,7 @@ impl Vm {
         let mut msg = error.msg;
         if let Some(byte) = error.other {
             let (line, column) = self.line_col(Pos { file, byte });
-            msg = msg.bytes(self.files.file(file).path).text(&format!(":{line}:{column}"));
+            msg = msg.bytes(self.files.file(file).shown).text(&format!(":{line}:{column}"));
         }
         let class = if msg.as_bytes().starts_with(b"undefined variable") { Class::Undefined } else { Class::Syntax };
         self.failed(class, msg);
@@ -195,7 +197,7 @@ impl Vm {
     /// Follows links, and adds `default.nix` to a folder. `resolveExprPath` in N/parser.y.
     pub(crate) fn resolve_import(&mut self, path: &[u8]) -> Result<Vec<u8>, Failed> {
         let mut path = path.to_vec();
-        if path.starts_with(INTERNAL_DIR) {
+        if internal::find(&path).is_some() {
             return Ok(path);
         }
         for _ in 1..MAX_LINKS {
@@ -221,14 +223,16 @@ impl Vm {
                 Err(error) => return Err(self.fail_read("reading file", path, error)),
             },
             Located::Text(text) => text,
-            Located::Nothing => return Err(self.fail_no_path(path)),
+            Located::Names(_) | Located::Nothing => return Err(self.fail_no_path(path)),
         };
         Ok(self.files.add(path, parent(path), text))
     }
 
     #[cold]
     pub(crate) fn fail_no_path(&mut self, path: &[u8]) -> Failed {
-        self.failed(Class::Io, Msg::new("path '").bytes(path).text("' does not exist"))
+        let mut shown = Vec::new();
+        write_path(path, &mut shown);
+        self.failed(Class::Io, Msg::new("path '").bytes(&shown).text("' does not exist"))
     }
 
     #[cold]
@@ -238,15 +242,15 @@ impl Vm {
 
     /// The path of `<name>`. `search` is a value that is a list of sets with `prefix` and `path`.
     pub fn find_file(&mut self, search: Word, name: &[u8]) -> Word {
-        self.find_file_in(search, name).unwrap_or(ERR)
+        self.search_entries(search).and_then(|entries| self.find_file_in(&entries, name)).unwrap_or(ERR)
     }
 
-    fn find_file_in(&mut self, search: Word, name: &[u8]) -> Result<Word, Failed> {
-        let mut entries = Vec::with_capacity(self.length(search));
-        for i in 0..self.length(search) {
-            entries.push(self.search_entry(self.heap.item(search, i))?);
-        }
-        for (prefix, path) in &entries {
+    pub(crate) fn search_entries(&mut self, search: Word) -> Result<Vec<SearchEntry>, Failed> {
+        (0..self.length(search)).map(|i| self.search_entry(self.heap.item(search, i))).collect()
+    }
+
+    pub(crate) fn find_file_in(&mut self, entries: &[SearchEntry], name: &[u8]) -> Result<Word, Failed> {
+        for (prefix, path) in entries {
             if let Some(rest) = rest_after(prefix, name)
                 && let Some(found) = self.search_in(path, rest)?
             {
@@ -254,7 +258,7 @@ impl Vm {
             }
         }
         if let Some(rest) = name.strip_prefix(b"nix/") {
-            return Ok(self.heap.path(&[INTERNAL_DIR, rest].concat()));
+            return Ok(self.heap.path(&internal::path_in_tree(&joined(b"/", rest))));
         }
         let msg = if self.options.pure {
             Msg::new("cannot look up '<").bytes(name).text(">' in pure evaluation mode (use '--impure' to override)")
@@ -265,16 +269,17 @@ impl Vm {
         Err(self.failed(Class::Throw, msg))
     }
 
-    /// The prefix and the path of an entry.
-    fn search_entry(&mut self, entry: Word) -> Result<(Vec<u8>, Vec<u8>), Failed> {
-        let entry = self.need_set(entry)?;
+    fn search_entry(&mut self, entry: Word) -> Result<SearchEntry, Failed> {
+        let entry = self.set_for(entry, "while evaluating an element of the list passed to builtins.findFile")?;
+        let why = "while evaluating the `prefix` attribute of an element of the list passed to builtins.findFile";
         let prefix = match self.get(entry, sym::PREFIX) {
-            Some(prefix) => self.need_plain_text(prefix)?,
+            Some(prefix) => self.need(Vm::need_plain_text, prefix, why)?,
             None => Vec::new(),
         };
-        let path = self.need_attr(entry, sym::PATH)?;
+        let path = self.attr_for(entry, sym::PATH, "in an element of the __nixPath")?;
         let (mut text, mut context) = (Vec::new(), 0);
-        self.coerce(path, Coerce::PLAIN, &mut text, &mut context)?;
+        let why = "while evaluating the `path` attribute of an element of the list passed to builtins.findFile";
+        self.coerce_for(path, Coerce::PLAIN, why, &mut text, &mut context)?;
         if let Err(missing) = self.realise(context)? {
             let msg = Msg::new("cannot find '").bytes(&text).text("', since path '").bytes(base_name(&missing));
             return Err(self.failed(Class::Eval, msg.text("' is not valid")));
@@ -287,7 +292,7 @@ impl Vm {
         if !self.entry_exists(entry)? {
             return Ok(None);
         }
-        let path = if rest.is_empty() { canonical_path(entry) } else { joined(entry, rest) };
+        let path = joined(&absolute(entry), rest);
         if let Some(found) = self.files.searched.get(&path) {
             return Ok(found.clone());
         }
@@ -306,7 +311,7 @@ impl Vm {
             self.warn(&format!("Nix search path entry '{shown}' cannot be downloaded, ignoring"));
             false
         } else {
-            let real = self.resolved(&canonical_path(entry), true)?;
+            let real = self.resolved(&absolute(entry), true)?;
             let exists = self.file_kind(&real, false)?.is_some();
             if !exists {
                 self.warn(&format!("Nix search path entry '{shown}' does not exist, ignoring"));
@@ -331,6 +336,15 @@ impl Vm {
         self.files.copied.insert(path.to_vec(), (item, context));
         Ok((item, context))
     }
+}
+
+/// The prefix and the path of an entry of `builtins.nixPath`.
+pub(crate) type SearchEntry = (Vec<u8>, Vec<u8>);
+
+/// A path from the folder of the process.
+fn absolute(path: &[u8]) -> Vec<u8> {
+    let here = if path.starts_with(b"/") { Vec::new() } else { sys::current_dir().unwrap_or_default() };
+    joined(&here, path)
 }
 
 /// The name of a store path for a copy of a file.
@@ -362,14 +376,6 @@ mod tests {
         assert_eq!(rest("nixpkgs", "nixpkgs/lib"), Some(&b"lib"[..]));
         assert_eq!(rest("nixpkgs", "nixpkgs2"), None);
         assert_eq!(rest("", "a/b"), Some(&b"a/b"[..]));
-    }
-
-    #[test]
-    fn internal_paths() {
-        assert_eq!(internal_name(b"/__corepkgs__/a/b"), Some(&b"a/b"[..]));
-        assert_eq!(internal_name(b"/__corepkgs__"), Some(&b""[..]));
-        assert_eq!(internal_name(b"/__corepkgs"), None);
-        assert_eq!(internal_name(b"/"), None);
     }
 
     #[test]

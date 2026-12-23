@@ -4,9 +4,10 @@ use super::strings::result;
 use super::{Answer, Args, builtins};
 use crate::added::Adding;
 use crate::ctx::{Elem, tag};
-use crate::error::{Class, Failed, Msg};
+use crate::error::{Class, Failed, Msg, Place};
 use crate::files::{base_name, parent, store_name};
 use crate::hash::{Algo, Digest};
+use crate::internal::{self, inner_path, path_in_tree, plain_path};
 use crate::ops::Coerce;
 use crate::parse::canonical_path;
 use crate::spath::{self, Method};
@@ -34,12 +35,21 @@ builtins! {
 
 impl Vm {
     /// `coerceToPath` in N/eval.cc.
-    pub fn need_path(&mut self, cell: Word) -> Result<(Vec<u8>, CtxId), Failed> {
+    pub fn need_path(&mut self, cell: Word, why: &'static str) -> Result<(Vec<u8>, CtxId), Failed> {
+        let value = self.forced(cell)?;
+        self.peeled(value, Place::Unknown, &mut |vm, peeled| vm.path_of_value(peeled.value, why))
+    }
+
+    fn path_of_value(&mut self, value: Word, why: &'static str) -> Result<(Vec<u8>, CtxId), Failed> {
+        if let Some(path) = self.heap.as_path(value) {
+            return Ok((canonical_path(path), 0));
+        }
         let (mut text, mut context) = (Vec::new(), 0);
-        self.coerce(cell, Coerce::PLAIN, &mut text, &mut context)?;
+        self.coerce_for(value, Coerce::PLAIN, why, &mut text, &mut context)?;
         if text.first() != Some(&b'/') {
             let msg = Msg::new("string '").bytes(&text).text("' doesn't represent an absolute path");
-            return Err(self.failed(Class::Eval, msg));
+            let failed = self.failed(Class::Eval, msg);
+            return self.explain(Err(failed), why);
         }
         Ok((canonical_path(&text), context))
     }
@@ -48,7 +58,7 @@ impl Vm {
 impl Vm {
     /// A path whose file the caller will read. `realisePath` in N/primops.cc.
     pub fn need_file_path(&mut self, cell: Word) -> Result<Vec<u8>, Failed> {
-        let (path, context) = self.need_path(cell)?;
+        let (path, context) = self.need_path(cell, "while realising the context of a path")?;
         if context != 0 {
             let result = match self.realise(context) {
                 Ok(Err(missing)) => Err(self.fail_not_valid(&missing)),
@@ -72,7 +82,7 @@ impl Vm {
 
     fn import_drv(&mut self, drv: Sym) -> Answer {
         let set = self.imported_drv(drv)?;
-        let to_derivation = self.import(b"/__corepkgs__/imported-drv-to-derivation.nix");
+        let to_derivation = self.import(internal::TO_DERIVATION);
         self.called(to_derivation, &[set])
     }
 }
@@ -90,14 +100,16 @@ fn scoped_import(vm: &mut Vm, a: Args) -> Answer {
     if let Some(drv) = vm.drv_at(&path) {
         return vm.import_drv(drv);
     }
-    let scope = vm.need_set(vm.arg(a, 0))?;
+    let scope = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.scopedImport")?;
     vm.import_with(scope, &path)
 }
 
 fn find_file(vm: &mut Vm, a: Args) -> Answer {
-    let search = vm.need_list(vm.arg(a, 0))?;
-    let name = vm.need_plain_text(vm.arg(a, 1))?;
-    result(vm.find_file(search, &name))
+    let search = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.findFile")?;
+    let entries = vm.search_entries(search)?;
+    let why = "while evaluating the second argument passed to builtins.findFile";
+    let name = vm.need(Vm::need_plain_text, vm.arg(a, 1), why)?;
+    vm.find_file_in(&entries, &name)
 }
 
 fn path_exists(vm: &mut Vm, a: Args) -> Answer {
@@ -146,7 +158,8 @@ fn read_dir(vm: &mut Vm, a: Args) -> Answer {
 
 fn base_name_of(vm: &mut Vm, a: Args) -> Answer {
     let (mut text, mut context) = (Vec::new(), 0);
-    vm.coerce(vm.arg(a, 0), Coerce::PLAIN, &mut text, &mut context)?;
+    let why = "while evaluating the first argument passed to builtins.baseNameOf";
+    vm.coerce_for(vm.arg(a, 0), Coerce::PLAIN, why, &mut text, &mut context)?;
     if text.len() > 1 && text.ends_with(b"/") {
         text.pop();
     }
@@ -156,18 +169,21 @@ fn base_name_of(vm: &mut Vm, a: Args) -> Answer {
 fn dir_of(vm: &mut Vm, a: Args) -> Answer {
     let value = vm.arg(a, 0);
     if let Some(path) = vm.heap.as_path(value) {
-        let folder = parent(path).to_vec();
+        let folder = parent(plain_path(path));
+        let folder = if inner_path(path).is_some() { path_in_tree(folder) } else { folder.to_vec() };
         return Ok(vm.heap.path(&folder));
     }
     let (mut text, mut context) = (Vec::new(), 0);
-    vm.coerce(value, Coerce::PLAIN, &mut text, &mut context)?;
+    let why = "while evaluating the first argument passed to 'builtins.dirOf'";
+    vm.coerce_for(value, Coerce::PLAIN, why, &mut text, &mut context)?;
     let folder = if text.contains(&b'/') { parent(&text) } else { b"." };
     Ok(vm.heap.string(folder, context))
 }
 
 fn to_path(vm: &mut Vm, a: Args) -> Answer {
-    let (path, context) = vm.need_path(vm.arg(a, 0))?;
-    Ok(vm.heap.string(&path, context))
+    let why = "while evaluating the first argument passed to builtins.toPath";
+    let (path, context) = vm.need_path(vm.arg(a, 0), why)?;
+    Ok(vm.heap.string(plain_path(&path), context))
 }
 
 /// The arguments of `builtins.path`.
@@ -181,14 +197,15 @@ struct PathArgs {
 }
 
 fn path(vm: &mut Vm, a: Args) -> Answer {
-    let args = vm.need_set(vm.arg(a, 0))?;
+    let args = vm.set_for(vm.arg(a, 0), "while evaluating the argument passed to 'builtins.path'")?;
     let mut read =
         PathArgs { path: None, context: 0, name: Vec::new(), filter: NONE, method: Method::Nar, expected: None };
     let shape = vm.shape_of(args);
     for i in 0..vm.set_size(args) {
         let name = vm.shapes.names(shape)[i as usize];
         let cell = vm.slot(args, i);
-        read_path_arg(vm, name, cell, &mut read)?;
+        let at = Place::Attribute(vm.origin_of(args), name);
+        read_path_arg(vm, name, cell, at, &mut read)?;
     }
     let Some(path) = &read.path else {
         let msg = "missing required 'path' attribute in the first argument to 'builtins.path'";
@@ -200,25 +217,43 @@ fn path(vm: &mut Vm, a: Args) -> Answer {
     vm.add_path(&path.clone(), &read)
 }
 
-fn read_path_arg(vm: &mut Vm, name: Sym, cell: Word, args: &mut PathArgs) -> Result<(), Failed> {
+fn read_path_arg(vm: &mut Vm, name: Sym, cell: Word, at: Place, args: &mut PathArgs) -> Result<(), Failed> {
     match vm.syms.text(name) {
         b"path" => {
-            let (path, context) = vm.need_path(cell)?;
+            let why = "while evaluating the 'path' attribute passed to 'builtins.path'";
+            let (path, context) = vm.need_path(cell, why)?;
             (args.path, args.context) = (Some(path), context);
         }
-        b"name" => args.name = vm.need_plain_text(cell)?,
-        b"filter" => args.filter = vm.need_function(cell)?,
-        b"recursive" => args.method = if vm.need_bool(cell)? { Method::Nar } else { Method::Flat },
+        b"name" => {
+            let name = vm.need_plain_text(cell);
+            args.name = vm.explain_attribute(name, &of_path("`name` attribute"), at)?;
+        }
+        b"filter" => {
+            let filter = vm.need_function(cell);
+            args.filter = vm.explain_attribute(filter, &of_path("`filter` parameter"), at)?;
+        }
+        b"recursive" => {
+            let is_tree = vm.need_bool(cell);
+            let is_tree = vm.explain_attribute(is_tree, &of_path("`recursive` attribute"), at)?;
+            args.method = if is_tree { Method::Nar } else { Method::Flat };
+        }
         b"sha256" => {
-            let hash = vm.need_plain_text(cell)?;
+            let hash = vm.need_plain_text(cell);
+            let hash = vm.explain_attribute(hash, &of_path("`sha256` attribute"), at)?;
             args.expected = Some(vm.parse_hash_or_empty(&hash, Some(Algo::Sha256))?);
         }
         name => {
             let msg = Msg::new("unsupported argument '").bytes(name).text("' to 'builtins.path'");
-            return Err(vm.failed(Class::Eval, msg));
+            let failed = vm.failed(Class::Eval, msg);
+            vm.error.set_place(at);
+            return Err(failed);
         }
     }
     Ok(())
+}
+
+fn of_path(what: &str) -> String {
+    format!("while evaluating the {what} passed to builtins.path")
 }
 
 impl Vm {
@@ -270,15 +305,19 @@ impl Vm {
 }
 
 fn filter_source(vm: &mut Vm, a: Args) -> Answer {
-    let (path, context) = vm.need_path(vm.arg(a, 1))?;
-    let filter = vm.need_function(vm.arg(a, 0))?;
+    let why = "while evaluating the second argument (the path to filter) passed to 'builtins.filterSource'";
+    let (path, context) = vm.need_path(vm.arg(a, 1), why)?;
+    let why = "while evaluating the first argument passed to builtins.filterSource";
+    let filter = vm.need(Vm::need_function, vm.arg(a, 0), why)?;
     let name = store_name(&path).to_vec();
     vm.add_path(&path, &PathArgs { path: None, context, name, filter, method: Method::Nar, expected: None })
 }
 
 fn to_file(vm: &mut Vm, a: Args) -> Answer {
-    let name = vm.need_plain_text(vm.arg(a, 0))?;
-    let text = vm.need_string(vm.arg(a, 1))?;
+    let why = "while evaluating the first argument passed to builtins.toFile";
+    let name = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text =
+        vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.toFile")?;
     let references = vm.heap.context(text);
     if let Some(&elem) = vm.ctxs.elems(references).iter().find(|elem| elem.tag != tag::PATH) {
         let msg = Msg::new("files created by builtins.toFile may not reference derivations, but ").bytes(&name);
@@ -303,7 +342,8 @@ fn store_path(vm: &mut Vm, a: Args) -> Answer {
     if vm.options.pure {
         return Err(vm.failed(Class::Eval, "'builtins.storePath' is not allowed in pure evaluation mode"));
     }
-    let (mut path, context) = vm.need_path(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument passed to 'builtins.storePath'";
+    let (mut path, context) = vm.need_path(vm.arg(a, 0), why)?;
     let dir = vm.options.store_dir.clone();
     if !spath::is_store_path(&dir, &path) {
         path = vm.resolved(&path, true)?;
@@ -316,7 +356,8 @@ fn store_path(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn get_env(vm: &mut Vm, a: Args) -> Answer {
-    let name = vm.need_plain_text(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument passed to builtins.getEnv";
+    let name = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let value = if vm.options.pure { None } else { sys::env(&name) };
     Ok(vm.heap.string(&value.unwrap_or_default(), 0))
 }

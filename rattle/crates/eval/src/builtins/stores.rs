@@ -2,7 +2,7 @@
 
 use super::{Answer, Args, builtins};
 use crate::ctx::{Elem, tag};
-use crate::error::{Class, Failed, Msg};
+use crate::error::{Class, Failed, Msg, Place};
 use crate::hash;
 use crate::ops::Coerce;
 use crate::spath::{self, Method};
@@ -42,20 +42,24 @@ fn derivation_strict(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn placeholder(vm: &mut Vm, a: Args) -> Answer {
-    let output = vm.need_plain_text(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument passed to builtins.placeholder";
+    let output = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     Ok(vm.heap.string(&spath::placeholder(&output), 0))
 }
 
 fn hash_string(vm: &mut Vm, a: Args) -> Answer {
-    let algo = vm.need_plain_text(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument passed to builtins.hashString";
+    let algo = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let algo = vm.need_algo(&algo)?;
-    let text = vm.need_string(vm.arg(a, 1))?;
+    let why = "while evaluating the second argument passed to builtins.hashString";
+    let text = vm.need(Vm::need_string, vm.arg(a, 1), why)?;
     let digest = hash::hash(algo, vm.text_of(text));
     Ok(vm.heap.string(digest.base16().as_bytes(), 0))
 }
 
 fn hash_file(vm: &mut Vm, a: Args) -> Answer {
-    let algo = vm.need_plain_text(vm.arg(a, 0))?;
+    let why = "while evaluating the first argument passed to builtins.hashFile";
+    let algo = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let algo = vm.need_algo(&algo)?;
     let path = vm.need_file_path(vm.arg(a, 1))?;
     let digest = hash::hash(algo, &vm.file_text(&path)?);
@@ -63,27 +67,27 @@ fn hash_file(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn convert_hash(vm: &mut Vm, a: Args) -> Answer {
-    let args = vm.need_set(vm.arg(a, 0))?;
+    let args = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.convertHash")?;
     let [hash, algo, format] = [&b"hash"[..], b"hashAlgo", b"toHashFormat"].map(|name| vm.syms.intern(name));
-    let hash = vm.need_attr(args, hash)?;
-    let hash = vm.need_plain_text(hash)?;
+    let hash = vm.attr_for(args, hash, "while locating the attribute 'hash'")?;
+    let hash = vm.need(Vm::need_plain_text, hash, "while evaluating the attribute 'hash'")?;
     let algo = match vm.get(args, algo) {
         Some(algo) => {
-            let algo = vm.need_plain_text(algo)?;
+            let algo = vm.need(Vm::need_plain_text, algo, "while evaluating the attribute 'hashAlgo'")?;
             Some(vm.need_algo(&algo)?)
         }
         None => None,
     };
-    let format = vm.need_attr(args, format)?;
-    let format = vm.need_plain_text(format)?;
+    let format = vm.attr_for(args, format, "while locating the attribute 'toHashFormat'")?;
+    let format = vm.need(Vm::need_plain_text, format, "while evaluating the attribute 'toHashFormat'")?;
     let format = vm.need_hash_format(&format)?;
     let digest = vm.parse_hash(&hash, algo)?;
     Ok(vm.heap.string(digest.text(format).as_bytes(), 0))
 }
 
 /// The argument as a string, and its context.
-fn text_and_context(vm: &mut Vm, a: Args) -> Result<(Word, Vec<Elem>), Failed> {
-    let text = vm.coerced(vm.arg(a, 0), Coerce::COPY)?;
+fn text_and_context(vm: &mut Vm, a: Args, why: &'static str) -> Result<(Word, Vec<Elem>), Failed> {
+    let text = vm.coerced_for(vm.arg(a, 0), Coerce::COPY, why)?;
     Ok((text, vm.ctxs.elems(vm.heap.context(text)).to_vec()))
 }
 
@@ -94,17 +98,19 @@ fn with_context(vm: &mut Vm, text: Word, elems: Vec<Elem>) -> Word {
 }
 
 fn discard_context(vm: &mut Vm, a: Args) -> Answer {
-    let (text, elems) = text_and_context(vm, a)?;
+    let why = "while evaluating the argument passed to builtins.unsafeDiscardStringContext";
+    let (text, elems) = text_and_context(vm, a, why)?;
     Ok(if elems.is_empty() { text } else { with_context(vm, text, Vec::new()) })
 }
 
 fn has_context(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.need_string(vm.arg(a, 0))?;
+    let text = vm.need(Vm::need_string, vm.arg(a, 0), "while evaluating the argument passed to builtins.hasContext")?;
     Ok(bool_word(vm.heap.context(text) != 0))
 }
 
 fn discard_output_dependency(vm: &mut Vm, a: Args) -> Answer {
-    let (text, mut elems) = text_and_context(vm, a)?;
+    let why = "while evaluating the argument passed to builtins.unsafeDiscardOutputDependency";
+    let (text, mut elems) = text_and_context(vm, a, why)?;
     for elem in &mut elems {
         if elem.tag == tag::WHOLE {
             elem.tag = tag::PATH;
@@ -114,7 +120,8 @@ fn discard_output_dependency(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn add_output_dependencies(vm: &mut Vm, a: Args) -> Answer {
-    let (text, elems) = text_and_context(vm, a)?;
+    let why = "while evaluating the argument passed to builtins.addDrvOutputDependencies";
+    let (text, elems) = text_and_context(vm, a, why)?;
     let &[elem] = &elems[..] else {
         let msg = Msg::new("context of string '").bytes(vm.text_of(text));
         let msg = msg.text(&format!("' must have exactly one element, but has {}", elems.len()));
@@ -134,7 +141,7 @@ fn add_output_dependencies(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn get_context(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.need_string(vm.arg(a, 0))?;
+    let text = vm.need(Vm::need_string, vm.arg(a, 0), "while evaluating the argument passed to builtins.getContext")?;
     let elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
     let all_outputs = vm.syms.intern(b"allOutputs");
     let mut entries = Vec::new();
@@ -161,57 +168,79 @@ fn get_context(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn append_context(vm: &mut Vm, a: Args) -> Answer {
-    let text = vm.need_string(vm.arg(a, 0))?;
-    let more = vm.need_set(vm.arg(a, 1))?;
+    let why = "while evaluating the first argument passed to builtins.appendContext";
+    let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
+    let more = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
     let mut elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
     let shape = vm.shape_of(more);
     for i in 0..vm.set_size(more) {
         let path = vm.shapes.names(shape)[i as usize];
         let info = vm.slot(more, i);
-        add_elems(vm, path, info, &mut elems)?;
+        let at = Place::Attribute(vm.origin_of(more), path);
+        add_elems(vm, path, info, at, &mut elems)?;
     }
     Ok(with_context(vm, text, elems))
 }
 
 /// Adds what one entry of `getContext` says about a path.
-fn add_elems(vm: &mut Vm, path: Sym, info: Word, elems: &mut Vec<Elem>) -> Result<(), Failed> {
+fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem>) -> Result<(), Failed> {
     let text = vm.syms.text(path);
     let is_drv = text.ends_with(b".drv");
     if !spath::is_store_path(&vm.options.store_dir, text) {
         let msg = Msg::new("context key '").bytes(text).text("' is not a store path");
-        return Err(vm.failed(Class::Eval, msg));
+        let failed = vm.failed(Class::Eval, msg);
+        vm.error.set_place(at);
+        return Err(failed);
     }
-    let info = vm.need_set(info)?;
-    if let Some(flag) = vm.get(info, sym::PATH)
-        && vm.need_bool(flag)?
-    {
+    let info = vm.forced(info)?;
+    if !vm.is_set(info) {
+        vm.fail_type("a set", info);
+        vm.trace_at("while evaluating the value of a string context", at);
+        return Err(Failed);
+    }
+    if has_flag(vm, info, sym::PATH)? {
         elems.push(Elem { item: path, tag: tag::PATH });
     }
     let all_outputs = vm.syms.intern(b"allOutputs");
-    if let Some(flag) = vm.get(info, all_outputs)
-        && vm.need_bool(flag)?
-    {
+    if has_flag(vm, info, all_outputs)? {
         if !is_drv {
-            return Err(not_a_derivation(vm, "all-outputs", path));
+            return Err(not_a_derivation(vm, "all-outputs", path, at));
         }
         elems.push(Elem { item: path, tag: tag::WHOLE });
     }
     if let Some(outputs) = vm.get(info, sym::OUTPUTS) {
-        let outputs = vm.need_list(outputs)?;
+        let of_outputs = Place::Attribute(vm.origin_of(info), sym::OUTPUTS);
+        let outputs = vm.forced(outputs)?;
+        if !vm.heap.is_list(outputs) {
+            vm.fail_type("a list", outputs);
+            vm.trace_at("while evaluating the `outputs` attribute of a string context", of_outputs);
+            return Err(Failed);
+        }
         if outputs != EMPTY_LIST && !is_drv {
-            return Err(not_a_derivation(vm, "derivation output", path));
+            return Err(not_a_derivation(vm, "derivation output", path, at));
         }
         for i in 0..vm.length(outputs) {
-            let output = vm.need_name(vm.heap.item(outputs, i))?;
+            let output = vm.need_name(vm.heap.item(outputs, i));
+            let why = "while evaluating an output name within a string context";
+            let output = vm.explain_attribute(output, why, of_outputs)?;
             elems.push(Elem { item: path, tag: tag::OUTPUT | output << 2 });
         }
     }
     Ok(())
 }
 
-fn not_a_derivation(vm: &mut Vm, what: &str, path: Sym) -> Failed {
+fn has_flag(vm: &mut Vm, info: Word, name: Sym) -> Result<bool, Failed> {
+    let Some(flag) = vm.get(info, name) else { return Ok(false) };
+    let flag = vm.need_bool(flag);
+    let why = format!("while evaluating the `{}` attribute of a string context", vm.syms.show(name));
+    vm.explain_attribute(flag, &why, Place::Attribute(vm.origin_of(info), name))
+}
+
+fn not_a_derivation(vm: &mut Vm, what: &str, path: Sym, at: Place) -> Failed {
     let msg = Msg::new(&format!("tried to add {what} context of ")).bytes(vm.syms.text(path));
-    vm.failed(Class::Eval, msg.text(", which is not a derivation, to a string"))
+    let failed = vm.failed(Class::Eval, msg.text(", which is not a derivation, to a string"));
+    vm.error.set_place(at);
+    failed
 }
 
 impl Vm {

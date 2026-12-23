@@ -6,6 +6,7 @@
 
 use crate::code::*;
 use crate::parse::{DYNAMIC, NodeKind, Tree};
+use crate::pos::Pos;
 use crate::skip::skip_group;
 use crate::sym::Syms;
 use crate::vm::Vm;
@@ -21,7 +22,20 @@ pub struct Within {
     pub end: u32,
     pub text: String,
     pub byte: Byte,
+    /// What the characters `DYNAMIC_NAME` in the text stand for.
+    pub names: Vec<DynamicName>,
 }
+
+/// A name such as `${b}` in the path of a selection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DynamicName {
+    /// The word offset of the operation that takes the name.
+    pub offset: u32,
+    /// The `${` or the quote where it starts.
+    pub byte: Byte,
+}
+
+pub const DYNAMIC_NAME: char = '\0';
 
 /// The positions of one body.
 #[derive(Clone, Default, Debug)]
@@ -47,9 +61,16 @@ pub struct UnitSource {
     bodies: Vec<BodySource>,
     /// The names of all sets, by number of the set and symbol.
     names: Vec<(LitId, Sym, Byte)>,
+    /// The names in sets that have a thunk as their value, by its body.
+    bindings: Vec<(BodyId, Sym, Byte)>,
 }
 
 impl UnitSource {
+    fn binding(&self, b: BodyId, name: Sym) -> Option<Byte> {
+        let at = self.bindings.binary_search_by_key(&(b, name), |entry| (entry.0, entry.1)).ok()?;
+        Some(self.bindings[at].2)
+    }
+
     pub fn body(&self, b: BodyId) -> Option<&BodySource> {
         self.bodies.binary_search_by_key(&b, |source| source.body).ok().map(|at| &self.bodies[at])
     }
@@ -100,8 +121,8 @@ impl Trail {
         self.dynamic_names.push((offset as u32, byte));
     }
 
-    pub fn within(&mut self, first: usize, end: usize, text: String, byte: Byte) {
-        self.within.push(Within { first: first as u32, end: end as u32, text, byte });
+    pub fn within(&mut self, first: usize, end: usize, text: String, byte: Byte, names: Vec<DynamicName>) {
+        self.within.push(Within { first: first as u32, end: end as u32, text, byte, names });
     }
 
     /// Ends a body that starts at word `start`. `new` is its number in this compile.
@@ -116,7 +137,10 @@ impl Trail {
         let names = split_from(&mut self.dynamic_names, start);
         let first = self.within.iter().rposition(|within| within.first < start).map_or(0, |last| last + 1);
         let mut within = self.within.split_off(first);
-        within.iter_mut().for_each(|within| (within.first, within.end) = (within.first - start, within.end - start));
+        for within in &mut within {
+            (within.first, within.end) = (within.first - start, within.end - start);
+            within.names.iter_mut().for_each(|name| name.offset -= start);
+        }
         self.found.bodies.push(BodySource { body, marks, names, within, arguments, formals });
     }
 
@@ -124,7 +148,12 @@ impl Trail {
         self.found.names.push((literal.wrapping_add(self.lit_shift), name, byte));
     }
 
+    pub fn binding(&mut self, new: BodyId, name: Sym, byte: Byte) {
+        self.found.bindings.push((new.wrapping_add(self.body_shift), name, byte));
+    }
+
     pub fn end(mut self) -> UnitSource {
+        self.found.bindings.sort_unstable();
         self.found.bodies.sort_unstable_by_key(|source| source.body);
         self.found.names.sort_unstable();
         self.found
@@ -191,6 +220,13 @@ impl Vm {
         let unit = self.code.unit_of(pc)?;
         let file = self.code.units[unit as usize].file;
         self.source_of(unit).body(b).map(|source| (file, source))
+    }
+
+    /// The definition of a name in a set, if its value is a thunk with this body.
+    pub(crate) fn binding_pos(&mut self, b: BodyId, name: Sym) -> Option<Pos> {
+        let unit = self.code.last_unit(|unit| unit.body <= b)?;
+        let file = self.code.units[unit as usize].file;
+        self.source_of(unit).binding(b, name).map(|byte| Pos { file, byte })
     }
 
     /// Compares the last unit with the code that a second compile gives.
@@ -350,9 +386,9 @@ impl Compare<'_> {
     }
 }
 
-/// The text of a trace about `a.b.c`. Nix shows the value of a dynamic name.
+/// The text of a trace about `a.b.c`.
 pub(crate) fn selection_text(syms: &Syms, names: &[u32]) -> String {
-    let show = |&name: &u32| if name & DYNAMIC != 0 { "${…}".to_string() } else { syms.show(name) };
+    let show = |&name: &u32| if name & DYNAMIC != 0 { DYNAMIC_NAME.to_string() } else { syms.show(name) };
     format!("while evaluating the attribute '{}'", names.iter().map(show).collect::<Vec<_>>().join("."))
 }
 
@@ -382,7 +418,7 @@ mod tests {
         let (_lock, mut vm) = vm();
         let pc = compile(&mut vm, text, operation);
         let source = vm.code_pos(pc).map_or("", |at| &text[at.byte as usize..]).to_string();
-        let texts = vm.code_traces(pc).into_iter();
+        let texts = vm.code_traces(pc, &[]).into_iter();
         (source, texts.map(|(text, _)| String::from_utf8_lossy(text.as_bytes()).into_owned()).collect())
     }
 

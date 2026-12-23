@@ -3,7 +3,8 @@
 use std::io::{Read, Write};
 
 use nixeval::error::{Class, Failed, Msg};
-use nixeval::files::{internal_name, joined};
+use nixeval::files::joined;
+use nixeval::internal::inner_path;
 use nixeval::ops::Coerce;
 use nixeval::print::write_path;
 use nixeval::print_xml::Xml;
@@ -173,7 +174,7 @@ impl<'c> Evaluation<'c> {
     fn find_files(&mut self) -> Result<(), Failed> {
         for name in &self.command.inputs {
             let mut path = self.find_file(name)?;
-            if internal_name(&path).is_some() {
+            if inner_path(&path).is_some() {
                 let mut msg = b"'".to_vec();
                 write_path(&path, &mut msg);
                 return Err(self.vm.failed(Class::Io, Msg::from(msg).text("' has no physical path")));

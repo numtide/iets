@@ -3,6 +3,10 @@
 use crate::error::{Class, Failed};
 use crate::vm::Vm;
 
+pub(crate) fn warn(text: &str) {
+    eprintln!("warning: {text}");
+}
+
 impl Vm {
     pub fn has_feature(&self, name: &str) -> bool {
         let is_on = |name: &str| self.options.features.iter().any(|feature| feature == name);
@@ -23,11 +27,6 @@ impl Vm {
 
     /// A warning without a position.
     pub fn warn(&mut self, text: &str) {
-        eprintln!("warning: {text}");
-    }
-
-    /// A warning with one line about what the evaluator did.
-    pub fn warn_while(&mut self, doing: &str, text: &str) {
-        eprintln!("warning:\n         … {doing}\n\n         warning: {text}");
+        warn(text);
     }
 }

@@ -642,6 +642,8 @@ fn key_args(s: &Search) -> EvalArgs {
     a.no_tracing_cache = s.cache.no_tracing_cache;
     a.no_ir_cache = s.cache.no_ir_cache;
     a.cache_dir = s.cache.cache_dir.clone();
+    a.cache_base_dir = s.cache.cache_base_dir.clone();
+    a.cache_read_only = s.cache.cache_read_only;
     a.workers = s.cache.workers;
     a
 }

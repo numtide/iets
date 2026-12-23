@@ -150,6 +150,14 @@ pub fn private_to_me(m: &Metadata) -> bool {
     owned_by_me(m) && m.permissions().mode() & 0o077 == 0
 }
 
+/// Whether only `m`'s owner can write to it; others may read it.
+pub fn closed_to_writers(m: &Metadata) -> bool {
+    m.permissions().mode() & 0o022 == 0
+}
+
+/// Why a directory [`closed_to_writers`] refuses is not used.
+pub const OPEN_TO_WRITERS: &str = "is writable by other users";
+
 pub fn make_executable(f: &File) -> io::Result<()> {
     f.set_permissions(Permissions::from_mode(0o755))
 }

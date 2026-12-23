@@ -960,8 +960,13 @@ impl Renderer {
             self.redraw(false);
             return;
         }
+        // `IETS_PROGRESS=false`: no stall escalation either, which would
+        // print and then stream a build's log depending on how long it is silent
+        if !self.shown() {
+            return;
+        }
         self.check_stalls();
-        if self.running.is_empty() || self.style.quiet || !self.shown() {
+        if self.running.is_empty() || self.style.quiet {
             return;
         }
         let mut builds: Vec<(String, Duration, Option<String>, bool)> = self
@@ -1679,6 +1684,26 @@ pub(super) mod tests {
         assert!(!text(&s).contains("⏵"), "{}", text(&s));
         assert!(text(&s).contains("checks.x.a"), "{}", text(&s));
     }
+    /// `IETS_PROGRESS=false`: a silent build is not escalated, so nothing
+    /// in stderr depends on how long it stays silent.
+    #[test]
+    fn without_progress_a_stall_is_not_escalated() {
+        let (r, s) = ci(false);
+        let mut r = r.with_shown(Box::new(|| false));
+        r.event(&ev(Kind::Started));
+        r.running.get_mut("/nix/store/a.drv").unwrap().last_output = Instant::now() - STALL;
+        r.heartbeat();
+        assert!(!text(&s).contains("no output for"), "{}", text(&s));
+        assert!(!r.running["/nix/store/a.drv"].streaming);
+
+        let (mut r, s) = ci(false);
+        r.event(&ev(Kind::Started));
+        r.running.get_mut("/nix/store/a.drv").unwrap().last_output = Instant::now() - STALL;
+        r.heartbeat();
+        assert!(text(&s).contains("no output for"), "{}", text(&s));
+        assert!(r.running["/nix/store/a.drv"].streaming);
+    }
+
     #[test]
     fn a_stalled_build_that_fails_still_shows_its_cause() {
         let (mut r, s) = ci(false);

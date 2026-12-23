@@ -49,7 +49,9 @@ and exit 0.
 - **Progress.** On a terminal you get a status line that shows what is
   running: eval, fetches, substitutions, uploads, builds. On a pipe you get a
   `⏵` line after 5 s and then every 30 s. A transfer with no new bytes for
-  10 s says `no data for N`. `--log-format bar` and `raw` let you choose.
+  10 s says `no data for N`. `--log-format bar` and `raw` let you choose;
+  under `raw` a build on a terminal prints its verdict lines and the `⏵`
+  lines, without the region of running builds.
   `IETS_PROGRESS=false` draws neither, for a log that must not depend on
   how fast a run is.
   Under a Nix name, a pipe gets Nix's `copying path …...` lines instead.

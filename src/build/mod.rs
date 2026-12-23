@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::log::{self, SessionOut};
+use crate::progress;
 use crate::provenance::Provenance;
 use crate::remote::event::Event;
 use crate::remote::plan::Plan;
@@ -159,8 +160,13 @@ impl Reporter {
         let mut render = Renderer::new(style, Box::new(SessionOut::default()))
             .with_shown(Box::new(move || !board.log.progress.hidden()));
         let mut live = None;
-        // under internal-json the activity records carry the progress
-        if style.mode == render::Mode::Tty && !style.quiet && !log::json() {
+        // under internal-json the activity records carry the progress, and
+        // `--log-format raw` asked for lines, not a region
+        if style.mode == render::Mode::Tty
+            && !style.quiet
+            && !log::json()
+            && s.log.progress.mode() != progress::Mode::Lines
+        {
             s.log.progress.set_live(true);
             let sink = s.clone();
             render = render.with_live(Box::new(move |lines| sink.log.set_region(lines)));
@@ -1186,6 +1192,24 @@ mod tests {
             out.contains("✔ 1 succeeded · ✘ 2 failed · 1 stopped"),
             "{out}"
         );
+    }
+
+    /// `--log-format raw` on a terminal: the verdicts, but no region.
+    #[test]
+    fn raw_log_format_draws_no_region() {
+        let style = Style {
+            mode: render::Mode::Tty,
+            color: false,
+            fold: false,
+            quiet: false,
+        };
+        let s = Session::new();
+        let _entered = s.enter();
+        assert!(Reporter::new(style).live.is_some());
+        log::set_format("raw").unwrap();
+        assert!(Reporter::new(style).live.is_none());
+        log::set_format("bar").unwrap();
+        assert!(Reporter::new(style).live.is_some());
     }
 
     /// A target the build op came back without leaves no output path, so the

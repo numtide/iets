@@ -4,6 +4,7 @@
 //! has a `Trail`, which gets the source position of each operation, each name of a set and each function. The new code is
 //! dropped then, because it is equal to the old one. A debug build compares both after each compile.
 
+use crate::code::desc::Desc;
 use crate::code::*;
 use crate::parse::{DYNAMIC, NodeKind, Tree};
 use crate::pos::Pos;
@@ -322,15 +323,17 @@ impl Compare<'_> {
 
     fn descriptor(&self, a: u32, b: u32) -> Check {
         let code = &self.vm.code;
-        same("kind of a descriptor", a & 7, b & 7)?;
-        let (kind, a, b) = (a & 7, a >> 3, b >> 3);
-        match kind {
-            desc::THUNK | desc::FUNCTION => same("body", a - self.first.body, b - self.second.body),
-            desc::CONST if self.vm.same_constant(code.consts.get(a), code.consts.get(b)) => Ok(()),
-            desc::WIDE_LOCAL => {
+        match (desc::read(a), desc::read(b)) {
+            (Desc::Thunk(a), Desc::Thunk(b)) | (Desc::Function(a), Desc::Function(b)) => {
+                same("body", a - self.first.body, b - self.second.body)
+            }
+            (Desc::Constant(a), Desc::Constant(b)) if self.vm.same_constant(code.consts.get(a), code.consts.get(b)) => {
+                Ok(())
+            }
+            (Desc::WideLocal(a), Desc::WideLocal(b)) => {
                 same("slot", (code.descs.get(a), code.descs.get(a + 1)), (code.descs.get(b), code.descs.get(b + 1)))
             }
-            _ => same("descriptor", a, b),
+            (a, b) => same("descriptor", a, b),
         }
     }
 

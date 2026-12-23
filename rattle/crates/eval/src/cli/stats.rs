@@ -2,6 +2,8 @@
 
 use std::fmt::Write;
 
+#[cfg(feature = "stats")]
+use nixeval::code::OPERATIONS;
 use nixeval::vm::Vm;
 
 pub fn text(vm: &mut Vm) -> String {
@@ -56,5 +58,9 @@ fn event_counters(vm: &Vm, text: &mut String) {
     const STEPS: [&str; 6] = ["enter", "run", "force", "return", "apply", "fail"];
     for (name, value) in STEPS.iter().zip(counts.steps) {
         let _ = writeln!(text, "step-{name} {value}");
+    }
+    for (operations, count) in &counts.operations {
+        let names = operations.map(|number| OPERATIONS.get(number as usize).map_or("-", |operation| operation.name));
+        let _ = writeln!(text, "operations-{} {count}", names.join("-"));
     }
 }

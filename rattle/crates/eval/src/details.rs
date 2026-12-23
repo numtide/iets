@@ -4,7 +4,7 @@
 //! where the selection starts. It works while the frame of the operation is there, so `Vm::unwind` calls it.
 
 use crate::builtins::{BUILTINS, Last};
-use crate::code::{Code, OPERATIONS, desc, op};
+use crate::code::{Code, MAX_LOCAL_SLOT, OPERATIONS, desc, op};
 use crate::error::{Msg, Place, Step, Trace};
 use crate::slow::ActiveFrame;
 use crate::vm::Vm;
@@ -91,7 +91,7 @@ fn selection(code: &Code, operations: &[u32]) -> Option<Selection> {
                 continue;
             }
             op::K => Start::Value(code.word(last + 4)),
-            op::LOC => Start::Local(desc::local(a, 0)),
+            op::LOC if a <= MAX_LOCAL_SLOT => Start::Local(desc::local(a, 0)),
             op::LOCD | op::LSEL => Start::Local(desc::local(a & 0xFFFF, a >> 16)),
             _ => Start::Unknown,
         };

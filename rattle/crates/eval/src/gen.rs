@@ -5,6 +5,7 @@
 //!
 //! The same text and the same scope must give the same code, because `recompile` depends on it.
 
+use crate::code::desc::Desc;
 use crate::code::*;
 use crate::error::Msg;
 use crate::heap::{Heap, header};
@@ -583,7 +584,7 @@ impl Gen<'_> {
             }
             index
         });
-        desc::make(desc::CONST, index)
+        desc::constant(index)
     }
 
     fn local_desc(&mut self, at: Local) -> u32 {
@@ -591,7 +592,7 @@ impl Gen<'_> {
         if at.slot <= MAX_LOCAL_SLOT && depth <= desc::MAX_LOCAL_DEPTH {
             return desc::local(at.slot, depth);
         }
-        desc::make(desc::WIDE_LOCAL, self.code.descs.extend(&[at.slot, depth]))
+        desc::wide_local(self.code.descs.extend(&[at.slot, depth]))
     }
 
     /// How to fill a slot, an argument or an item with the value of a node. This is `maybeThunk` of Nix.
@@ -606,7 +607,7 @@ impl Gen<'_> {
         let node = self.tree.node(n);
         if node.kind == NodeKind::Late {
             let known = self.only_name(node).and_then(|only| self.ready_name(only));
-            return Ok(known.unwrap_or_else(|| desc::make(desc::THUNK, self.late(node, name))));
+            return Ok(known.unwrap_or_else(|| desc::thunk(self.late(node, name))));
         }
         let known = match node.kind {
             NodeKind::Set => None,
@@ -616,7 +617,7 @@ impl Gen<'_> {
         if let Some(descriptor) = known {
             return Ok(descriptor);
         }
-        Ok(desc::make(desc::THUNK, self.thunk(n, name)?))
+        Ok(desc::thunk(self.thunk(n, name)?))
     }
 
     /// The value of a name that needs no thunk.
@@ -740,7 +741,7 @@ impl Gen<'_> {
 
     /// Whether the first operation of a body surely keeps its frame. Such a frame starts in the heap, so nobody copies it.
     fn captures_frame(&self, start: usize) -> bool {
-        let keeps = |&descriptor: &u32| matches!(descriptor & 7, desc::THUNK | desc::FUNCTION);
+        let keeps = |&descriptor: &u32| matches!(desc::read(descriptor), Desc::Thunk(_) | Desc::Function(_));
         let (op, a) = (self.words[start] & 0xFF, (self.words[start] >> 8) as usize);
         match op {
             op::SETS => self.words[start + 2..][..a].iter().any(keeps),
@@ -869,7 +870,7 @@ impl Gen<'_> {
         self.emit_named(op::SEL, name);
         self.emit(op::RET, 0);
         self.within_selection(start, &[name], &[], at);
-        desc::make(desc::THUNK, self.finish(start))
+        desc::thunk(self.finish(start))
     }
 
     /// `ends` are the offsets of the operations that take the dynamic names.
@@ -984,16 +985,16 @@ impl Gen<'_> {
 
     fn note_binding(&mut self, descriptor: u32, name: Sym, at: u32) {
         if let Some(trail) = &mut self.trail
-            && descriptor & 7 == desc::THUNK
+            && let Desc::Thunk(body) = desc::read(descriptor)
         {
-            trail.binding(descriptor >> 3, name, at);
+            trail.binding(body, name, at);
         }
     }
 
     fn thunk_desc(&mut self, n: NodeId, name: Sym) -> Result<u32> {
         let node = self.tree.node(n);
         let body = if node.kind == NodeKind::Late { self.late(node, name) } else { self.thunk(n, name)? };
-        Ok(desc::make(desc::THUNK, body))
+        Ok(desc::thunk(body))
     }
 
     /// Adds the dynamic names to the set in `acc`, in the order of the source.
@@ -1100,7 +1101,7 @@ impl Gen<'_> {
         let body = self.function(node, name)?;
         self.at = node.at;
         self.emit(op::MK, 0);
-        self.operand(desc::make(desc::FUNCTION, body));
+        self.operand(desc::function(body));
         self.end(tail)
     }
 
@@ -1247,7 +1248,7 @@ impl Gen<'_> {
         self.emit(op::K, 0);
         self.operand(word);
         self.emit(op::RET, 0);
-        desc::make(desc::THUNK, self.finish(start))
+        desc::thunk(self.finish(start))
     }
 
     fn call(&mut self, node: Node) -> Result<()> {
@@ -1290,7 +1291,7 @@ impl Gen<'_> {
         let start = self.words.len();
         self.variable(Node { kind: NodeKind::Var, at, a: name, b: 0 })?;
         self.emit(op::RET, 0);
-        Ok(desc::make(desc::THUNK, self.finish(start)))
+        Ok(desc::thunk(self.finish(start)))
     }
 
     /// The right side comes first, as in `ExprOpUpdate::evalForUpdate` of N/eval.cc. An error about a side that is no set has

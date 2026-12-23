@@ -7,7 +7,7 @@
 //!
 //! All functions take a value word that is a set, if they do not say something else.
 
-use crate::heap::{SLOTS, at, header, kind_at, word_of, write_pair};
+use crate::heap::{SLOTS, at, copy_words, header, kind_at, word_of, write_pair};
 use crate::shape::{PlanId, Run};
 use crate::table::pair;
 use crate::vm::Vm;
@@ -554,24 +554,14 @@ impl Vm {
     }
 }
 
-/// Copies whole lanes of 8 words. What is too much gets its value from the next run, or lies after the end of the new object,
-/// where nothing is yet.
+/// What `copy_words` writes too much gets its value from the next run, or lies after the end of the new object.
 #[inline(always)]
 unsafe fn copy_runs(runs: &[Run], left: *const Word, right: *const Word, mut to: *mut Word) {
-    type Lane = std::mem::MaybeUninit<[Word; 8]>;
     unsafe {
         for &run in runs {
             let from = if run.is_right() { right } else { left }.add(run.first());
-            let count = run.count();
-            let mut done = 0;
-            loop {
-                (to.add(done) as *mut Lane).write_unaligned((from.add(done) as *const Lane).read_unaligned());
-                done += 8;
-                if done >= count {
-                    break;
-                }
-            }
-            to = to.add(count);
+            copy_words(from, to, run.count());
+            to = to.add(run.count());
         }
     }
 }

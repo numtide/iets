@@ -92,9 +92,25 @@ pub(crate) unsafe fn read_pair(p: *mut u32) -> (u32, u32) {
     (both as u32, (both >> 32) as u32)
 }
 
+/// Copies `count` words, and at most 7 words more. So the words after them must be free: in an object that is new, or on the
+/// operand stack.
+#[inline(always)]
+pub(crate) unsafe fn copy_words(from: *const Word, to: *mut Word, count: usize) {
+    type Lane = std::mem::MaybeUninit<[Word; 8]>;
+    // Most copies are short. As a simple loop, this would become a call of the general copy.
+    unsafe {
+        (to as *mut Lane).write_unaligned((from as *const Lane).read_unaligned());
+        if count > 8 {
+            std::ptr::copy_nonoverlapping(from.add(8), to.add(8), count - 8);
+        }
+    }
+}
+
 /// Counters for the `stats` feature.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Counts {
+    /// How often each run of three operations in the code started. See `Code::operations_at`.
+    pub operations: std::collections::BTreeMap<[u8; 3], u64>,
     pub thunks: u64,
     pub applications: u64,
     pub sets: u64,
@@ -202,15 +218,22 @@ impl Heap {
         }
     }
 
-    #[inline(always)]
+    /// A thunk that nobody has forced.
     pub fn thunk(&mut self, body: BodyId, frame: Word) -> Word {
+        self.new_thunk(body << 2 | state::CODE, frame)
+    }
+
+    /// `state` is `body << 2 | CODE`.
+    #[inline(always)]
+    pub fn new_thunk(&mut self, state: u32, frame: Word) -> Word {
+        debug_assert!(state & 3 == state::CODE);
         crate::count!(self.counts.thunks);
         let thunk = self.tp;
         unsafe {
             self.tp = thunk.add(2);
-            write_pair(thunk, body << 2 | state::CODE, frame);
+            write_pair(thunk, state, frame);
         }
-        self.new_thunk(thunk)
+        self.thunk_word(thunk)
     }
 
     /// A thunk that applies `f` to `args`.
@@ -225,11 +248,11 @@ impl Heap {
                 *thunk.add(2 + i) = arg;
             }
         }
-        self.new_thunk(thunk)
+        self.thunk_word(thunk)
     }
 
     #[inline(always)]
-    fn new_thunk(&mut self, thunk: *mut u32) -> Word {
+    fn thunk_word(&mut self, thunk: *mut u32) -> Word {
         if cfg!(debug_assertions) {
             debug_assert!(self.tp.addr() <= self.region.thunk_end());
             self.thunks.add(word_of(thunk));
@@ -559,10 +582,12 @@ impl Heap {
         Some((header >> 8, frame))
     }
 
+    /// `header` is `header(Kind::Lambda, body)`.
     #[inline(always)]
-    pub(crate) fn new_lambda(&mut self, body: BodyId, frame: Word) -> Word {
+    pub(crate) fn new_lambda(&mut self, header: u32, frame: Word) -> Word {
+        debug_assert!(header as u8 == Kind::Lambda as u8);
         let object = self.alloc(2);
-        unsafe { write_pair(object, header(Kind::Lambda, body), frame) };
+        unsafe { write_pair(object, header, frame) };
         word_of(object)
     }
 
@@ -696,12 +721,12 @@ mod tests {
     #[test]
     fn functions_and_thunks() {
         let (_lock, mut heap) = heap();
-        let lambda = heap.new_lambda(77, 5);
+        let lambda = heap.new_lambda(header(Kind::Lambda, 77), 5);
         assert_eq!(heap.lambda(lambda), Some((77, 5)));
         let partial = heap.partial(lambda, &[1, 2, 3]);
         assert_eq!(heap.as_partial(partial), Some((lambda, &[1, 2, 3][..])));
         assert!(heap.is_function(partial) && heap.is_function(FIRST_BUILTIN) && !heap.is_function(NULL));
-        let thunk = heap.thunk(3, 4);
+        let thunk = heap.new_thunk(3 << 2 | state::CODE, 4);
         assert!(is_thunk(thunk) && heap.done(thunk).is_none());
         assert_eq!(heap.done(TRUE), Some(TRUE));
     }

@@ -196,29 +196,69 @@ pub const fn frame(slots: u32, in_heap: bool) -> u32 {
 
 pub const MAX_FRAME: u32 = (1 << 23) - 1;
 
-/// How to fill a slot, an item or an argument. A descriptor is `payload:29 | kind:3`.
+/// How to fill a slot, an item or an argument. The two low bits of a descriptor are its kind. `run` makes a thunk or a
+/// function by a copy of the descriptor.
 pub mod desc {
-    /// The cell of a slot: `depth:13 | slot:16`.
+    use crate::heap::state;
+    use crate::word::Kind;
+
+    /// The cell of a slot: `slot:16 | depth:14 | LOCAL`.
     pub const LOCAL: u32 = 0;
-    /// Index in `consts`.
-    pub const CONST: u32 = 1;
-    /// A new thunk of a body.
-    pub const THUNK: u32 = 2;
-    /// A new function of a body.
-    pub const FUNCTION: u32 = 3;
-    /// A `LOCAL` that does not fit: index in `descs` of the slot and the depth.
-    pub const WIDE_LOCAL: u32 = 4;
+    /// A new thunk. This is its state word.
+    pub const THUNK: u32 = state::CODE;
+    /// `index in consts:30 | CONST`.
+    pub const CONST: u32 = 2;
+    /// A new function. This is its header, `body:24 | FUNCTION:8`.
+    pub const FUNCTION: u32 = Kind::Lambda as u32;
+    /// The low byte of `index in descs:24 | WIDE_LOCAL:8`. The slot and the depth are there, because they do not fit in here.
+    pub const WIDE_LOCAL: u32 = FUNCTION | 1 << 2;
 
-    pub const MAX_LOCAL_DEPTH: u32 = (1 << 13) - 1;
+    const _: () = assert!(THUNK == 1 && FUNCTION == 3);
 
-    #[inline(always)]
-    pub const fn make(kind: u32, payload: u32) -> u32 {
-        kind | payload << 3
+    pub const MAX_LOCAL_DEPTH: u32 = (1 << 14) - 1;
+
+    pub const fn local(slot: u32, depth: u32) -> u32 {
+        slot << 16 | depth << 2 | LOCAL
+    }
+
+    pub const fn thunk(body: u32) -> u32 {
+        body << 2 | THUNK
+    }
+
+    pub const fn constant(index: u32) -> u32 {
+        index << 2 | CONST
+    }
+
+    pub const fn function(body: u32) -> u32 {
+        body << 8 | FUNCTION
+    }
+
+    pub const fn wide_local(index: u32) -> u32 {
+        index << 8 | WIDE_LOCAL
     }
 
     #[inline(always)]
-    pub const fn local(slot: u32, depth: u32) -> u32 {
-        make(LOCAL, slot | depth << 16)
+    pub const fn is_thunk(descriptor: u32) -> bool {
+        descriptor & 3 == THUNK
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Desc {
+        Local { slot: u32, depth: u32 },
+        WideLocal(u32),
+        Constant(u32),
+        Thunk(u32),
+        Function(u32),
+    }
+
+    pub const fn read(descriptor: u32) -> Desc {
+        match descriptor & 3 {
+            LOCAL => Desc::Local { slot: descriptor >> 16, depth: (descriptor & 0xFFFF) >> 2 },
+            THUNK => Desc::Thunk(descriptor >> 2),
+            CONST => Desc::Constant(descriptor >> 2),
+            _ if descriptor & 0xFF == FUNCTION => Desc::Function(descriptor >> 8),
+            _ => Desc::WideLocal(descriptor >> 8),
+        }
     }
 }
 
@@ -333,6 +373,9 @@ pub struct Assert {
 pub const fn cache(shape: ShapeId, slot: u32) -> u64 {
     (slot as u64) << 32 | shape as u64
 }
+
+#[cfg(feature = "stats")]
+pub const NO_OPERATION: u8 = u8::MAX;
 
 /// No set has this shape.
 pub const NEW_CACHE: u64 = u64::MAX;
@@ -514,6 +557,22 @@ impl Code {
         let list = if operation.list { (word >> 8) as usize } else { 0 };
         let count = (operation.operands.len() + list) as u32;
         (operation, word >> 8, (1..=count).map(|i| self.word(pc + 4 * i)).collect())
+    }
+
+    /// The operation at `pc` and the two that follow it in the code. `NO_OPERATION` stands for what lies after the end.
+    #[cfg(feature = "stats")]
+    pub fn operations_at(&self, mut pc: u32) -> [u8; 3] {
+        let mut found = [NO_OPERATION; 3];
+        for operation in &mut found {
+            let (_, _, operands) = self.decode(pc);
+            let word = self.word(pc);
+            *operation = word as u8;
+            pc += 4 * (1 + operands.len() as u32);
+            if Code::ends_run(word) {
+                break;
+            }
+        }
+        found
     }
 
     /// Whether the operation at `pc` is the last one of a straight run.

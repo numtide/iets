@@ -34,6 +34,8 @@ pub struct Par {
     is_second: bool,
     /// The first pass did not come to the texts of what runs now, or not to all those before them.
     has_new_texts: bool,
+    /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
+    pub(crate) is_caught_context: bool,
     caught: u32,
     failed: Vec<Failure>,
     /// How many walks through a set are active whose order is not that of Nix.
@@ -80,6 +82,7 @@ impl Par {
             needs_order: false,
             is_second: false,
             has_new_texts: false,
+            is_caught_context: false,
             caught: 0,
             failed: Vec::new(),
             unordered: 0,

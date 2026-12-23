@@ -186,7 +186,7 @@ impl Vm {
     /// With several threads, the second pass makes the details of an error. A caught one has no second pass, and its details can
     /// print something.
     fn needs_details(&mut self) -> bool {
-        !par::is_on() || self.is_caught()
+        !par::is_on() || self.par.is_caught_context || self.is_caught()
     }
 
     /// The result can be a cell. It is forced, and `pc` runs then.
@@ -639,6 +639,8 @@ impl Vm {
         // The first pass leaves out the texts of the names before this context. See `needs_details`.
         let is_caught = self.is_caught();
         let are_new = par::is_on() && !is_caught;
+        let was_caught = self.par.is_caught_context;
+        self.par.is_caught_context |= is_caught;
         let waiting = self.error.set_aside();
         let (mut bytes, mut contexts) = (Vec::new(), Union::default());
         let how = crate::ops::Coerce { more: false, copy: false, canon: true };
@@ -652,10 +654,7 @@ impl Vm {
                 (Msg::new(BAD_CONTEXT).bytes(self.error.current.msg.as_bytes()), at)
             }
         };
-        if is_caught && result.is_err() {
-            // No second pass makes the details of this error.
-            let _ = self.need_order();
-        }
+        self.par.is_caught_context = was_caught;
         self.error.resume(waiting);
         self.add_note(note, at);
     }

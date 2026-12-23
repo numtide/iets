@@ -6,8 +6,10 @@
 //! two weeks go away, and files that an ended process left there, too.
 
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Error, Result, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -30,6 +32,8 @@ pub struct Repository {
     folder: Option<Vec<u8>>,
     /// The folder for trees and for the files of one call.
     cache: Vec<u8>,
+    /// A random number for the names of files. Two containers can have the same cache, and the same number of a process.
+    number: u64,
 }
 
 /// The state of the folder that belongs to a repository. `WorkdirInfo` in git-utils.hh.
@@ -100,7 +104,8 @@ pub fn own_cache() -> Vec<u8> {
 
 impl Repository {
     pub fn new(git_folder: &[u8], cache: Vec<u8>) -> Repository {
-        Repository { place: [b"--git-dir=", git_folder].concat(), folder: None, cache }
+        let number = RandomState::new().build_hasher().finish();
+        Repository { place: [b"--git-dir=", git_folder].concat(), folder: None, cache, number }
     }
 
     /// The repository `.git` in a folder.
@@ -110,7 +115,7 @@ impl Repository {
 
     /// A name that no other process uses.
     fn own_file(&self, name: &str) -> Vec<u8> {
-        joined(&self.cache, format!(".{}.{name}", std::process::id()).as_bytes())
+        joined(&self.cache, format!(".{}.{name}", self.number).as_bytes())
     }
 
     /// What `git` writes. `input` is the text for it.

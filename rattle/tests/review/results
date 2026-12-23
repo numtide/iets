@@ -1644,3 +1644,20 @@ $ for n in 59 60; do nix --eval --option max-call-depth 60 -E "let s = builtins.
 !             1| let s = builtins.foldl' (a: i: { __toString = _: a; }) 1 (builtins.genList (i: i) 60); in toString s
 !              |                                  ^
 = 1
+$ nix --eval --xml -E 'let v = { a = v; }; in v' >/dev/null; nix --eval --xml -E 'let v = [ v ]; in v' >/dev/null; nix --eval -E 'let v = { a = [ v ]; }; in builtins.toXML v'
+! error: stack overflow; max-call-depth exceeded
+!        at «string»:1:11:
+!             1| let v = { a = v; }; in v
+!              |           ^
+! error: stack overflow; max-call-depth exceeded
+! error:
+!        … while calling the 'toXML' builtin
+!          at «string»:1:28:
+!             1| let v = { a = [ v ]; }; in builtins.toXML v
+!              |                            ^
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at «string»:1:11:
+!             1| let v = { a = [ v ]; }; in builtins.toXML v
+!              |           ^
+= 1

@@ -90,7 +90,7 @@ impl Writer<'_> {
 
     /// One call in the count of `max-call-depth`.
     fn value(&mut self, cell: Word) -> Result<(), Failed> {
-        self.vm.start_call(error::Place::Unknown)?;
+        self.vm.start_call(self.at)?;
         let result = self.value_here(cell);
         self.vm.end_call();
         result

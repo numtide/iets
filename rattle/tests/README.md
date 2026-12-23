@@ -18,7 +18,8 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `nixpkgs.sh BIN [SET]` | `drvPath` of all names of nixpkgs (20 s), or of a set such as `python3Packages` |
 | `random-programs.py SEED COUNT BIN..` | random programs about scopes and frames; Nix runs beside each BIN |
-| `bench.sh BIN [WORKLOAD..]` | instructions, cycles, time and memory against the baseline |
+| `bench.sh BIN [WORKLOAD..]` | instructions, cycles, time and memory on one core against the baseline |
+| `wall.py ROUNDS WORKLOADS BIN..` | time and memory with all cores: iets with 1 and 4 workers, and each BIN |
 
 The states of a case: `ok`; `place` (the right message, but other positions or traces); `stderr` (the right value, but other
 warnings); `message` (another message); `value`; `exit` (fails and must not, or the reverse); `crash`.
@@ -36,6 +37,9 @@ warnings); `message` (another message); `value`; `exit` (fails and must not, or 
 copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.
 
 - `NIXEVAL_HEAP_STEP=0 quick.sh BIN` tests `--json` with a copy of the process for each attribute and item.
+
+`bench.sh` measures without a cache, or with a warm one: `CHECK=cached FILES=yes bench.sh BIN`. `wall.py` measures both, and an
+empty cache, too. Always report iets with one worker and with its default of four.
 
 To add a case, record it from Nix: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`, `workloads.sh record NIX NAME`.
 Never record from this program. `owners` says which team repairs a case.

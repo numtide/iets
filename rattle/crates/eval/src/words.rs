@@ -1,6 +1,6 @@
 //! The names that the parser of Nix can make from a text, without a parse.
 //!
-//! `Filter` looks fast for words of the language in the whole text. `each_name` walks over the brackets, strings and comments as `skip.rs` does, and takes each word of the code between them.
+//! `Filter` looks for some words in the whole text. `each_name` walks over the text as `skip.rs` does, and takes each word.
 
 use crate::lanes_scan::classes;
 use crate::lex::{Lexer, WORDS, class, comment_end, is_class, line_end, wide};

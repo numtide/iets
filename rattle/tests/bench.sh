@@ -3,6 +3,7 @@
 # The runs alternate, and the order in a pair changes each round. BASELINE can be another build of this evaluator.
 # ROUNDS=10  CPU=2  FOREIGN=5: cycles and time come only from pairs in which other programs used at most 5 % of the core.
 # CHECK=cached lets this evaluator skip the check of store files that an earlier run checked: a warm cache after one run.
+# FILES=yes lets iets keep its compiled files in the same way. wall.py measures with more than one core.
 #
 # Compare instructions first. The place of the code alone changes the cycles of a build by 4 to 5 %.
 set -u
@@ -22,10 +23,10 @@ trap 'rm -rf "$work"' EXIT
 exec 9>"${TMPDIR:-/tmp}/nixeval-bench.lock"
 flock -n 9 || { echo "another benchmark runs" >&2; flock 9; }
 
-# The evaluation cache of iets would skip the work.
+# The tracing cache of iets would skip the work.
 arguments() {
   case $(basename "$1") in
-    iets*) echo eval --impure --no-cache --workers 1 ;;
+    iets*) echo eval --impure --workers 1 $([ -n "${FILES:-}" ] && echo "--no-tracing-cache --cache-dir $work/files" || echo --no-cache) ;;
     *) echo --eval --readonly-mode --check "${CHECK:-helpers}" ;;
   esac
 }

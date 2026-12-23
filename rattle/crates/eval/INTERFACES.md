@@ -33,6 +33,11 @@ a test. Say both in your report.
 - A Rust reference into the heap ends at the next call that can evaluate or allocate. Copy the word or the text first.
 - A word that native code keeps over a call needs no root: nothing moves, and nothing is freed.
 - A string that you make can be an older object with the same bytes and context. So never change a string.
+- Make a descriptor only with `desc::{local, thunk, constant, function, wide_local}`, and read it with `desc::read`.
+- The tables of the code that the run loop reads are a `FixedTable`, each at a fixed address (`sys.rs`). A full one ends the
+  program with a text.
+- A large set literal has the operation `LSET`, a small one `SET`. A place that looks for one of them needs both.
+- A large union of contexts waits until somebody reads it (`ctx.rs`). So take the elements with a function of `Ctxs`.
 - A list that can get large is a `Table`, and a hash table is a `Numbers` or a `NumberMap`. They take memory in large steps,
   and give it back. `--stats` has a line for the memory of each group of tables.
 
@@ -101,7 +106,8 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ~/tmp/rattle/design/semantics/run.sh check BIN            246 cases from Nix
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 299 M, minimal 2835 M, server 3691 M, plasma 5497 M (`workloads.sh` counts with `--check off`).
+hello 292 M, minimal 2950 M, server 3820 M, plasma 6386 M (`workloads.sh` counts with `--check off`). About 900 M of plasma are
+searches for the order of names (`rank.rs`): `==` of gem sets needs it, and hackage-packages.nix is 16.7 MB long.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
 
@@ -115,10 +121,10 @@ A store file that passed is not checked again (`passed.rs`): `$XDG_CACHE_HOME/ni
 sources of the check are in the version, so a change of them needs no other step. `--check helpers` does not use the cache.
 Files with a warning, files outside the store and `scopedImport` are checked in each run. A file counts as a store file
 only if it has the time 1, as a link in the store can lead to a file that changes. Instructions with an empty and a warm
-cache: hello 335 M and 295 M, minimal 3705 M and 3132 M, server 4710 M and 4119 M, plasma 6979 M and 6351 M.
+cache: hello 331 M and 292 M, minimal 3522 M and 2950 M, server 4409 M and 3821 M, plasma 7013 M and 6387 M.
 
-Nix visits attributes in the order of their symbols. Only `--check all` gives symbols this order, because the check of a
-file interns its names. Without it, `==` of sets can meet another error first (DESIGN.md section 12).
+The order of names does not depend on the checks: `rank.rs` finds it in each mode when an operation needs it. Only the
+order of messages does: without `--check all`, a `trace` can print a line before the syntax error of an imported file.
 
 `Vm::show_file` and `Vm::show_text` make the output of `nix-instantiate --parse`.
 

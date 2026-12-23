@@ -9,6 +9,8 @@ One source tree, two compilers. A `.rs` file must compile with both.
     tools/build.sh std                       compile the standard library; the other modes do it if they must
     nix develop .. -c cargo build            the same sources with rustc; `cargo test` works too
 
+    tools/profile.sh FILE                    a profile of nixeval_cli; see below
+
 A step runs again only if the compiler, its options or its inputs changed. An unverified program is a normal result:
 all links are `--unproved`.
 
@@ -20,6 +22,20 @@ all links are `--unproved`.
 2. Add its `Cargo.toml` with `rattle = []` in `[features]`. For C code, copy `crates/probe/build.rs`.
 
 Each crate gets `core` and `std`, and the feature `rattle`. Use `cfg(feature = "rattle")` to tell the compilers apart.
+
+## A build with a profile
+
+    tools/profile.sh .build/nixeval.profile
+    tools/build.sh o3 nixeval_cli -- --profile $PWD/.build/nixeval.profile
+
+`rattle object --profile` puts hot calls into their callers and keeps hot values in registers. On nixos-server and
+nixos-plasma, the program then needs 5.5 % fewer cycles, 2 % fewer instructions and 5 % less time (MEASURED; the cycles of
+nixos-server with 5 placements of the code). The step takes 10 s. The programs in `training/` are not those that `tests/bench.sh` measures.
+
+It needs a second compiler, which puts a counter in front of each block: Rattle with `counting.patch` of
+[rusty-rattle](https://github.com/pingdotgg/ts-rattle), whose `tools/profile/README.md` explains the method. `COUNTING` is its path, and
+`COUNTS` the folder with `counts.py` and `counters.c`. A profile is only a hint: an old one costs speed, never a result. So make
+one for a release, and compare two builds only if both have a new profile or none.
 
 ## Variables
 

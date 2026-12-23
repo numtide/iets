@@ -39,7 +39,7 @@ struct Room {
 
 const OBJECTS: Room = Room { bytes: THUNK_START - OBJECT_START, share: 5 };
 const THUNKS: Room = Room { bytes: 8 << 30, share: 10 };
-const TEXTS: Room = Room { bytes: 8 << 30, share: 8 };
+const TEXTS: Room = Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8 };
 
 impl Room {
     /// Reserves `before` bytes at `at`, or anywhere if that is 0, and then as much of the room as the system gives. Returns

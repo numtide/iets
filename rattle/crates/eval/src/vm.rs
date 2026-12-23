@@ -23,6 +23,14 @@ use crate::shape::Shapes;
 use crate::slow::SlowState;
 use crate::sym::Syms;
 
+/// What to do with a literal that a lint finds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lint {
+    Ignore,
+    Warn,
+    Fatal,
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Make the code of a long value at its first use.
@@ -35,6 +43,14 @@ pub struct Options {
     /// `--readonly-mode`: compute store paths, but write nothing to the store.
     pub read_only: bool,
     pub trace_verbose: bool,
+    /// `builtins.warn` fails after its text.
+    pub abort_on_warn: bool,
+    /// The nested calls that are allowed.
+    pub max_call_depth: u32,
+    /// `lint-url-literals`, `lint-short-path-literals` and `lint-absolute-path-literals`.
+    pub lint_urls: Lint,
+    pub lint_short_paths: Lint,
+    pub lint_absolute_paths: Lint,
     /// The names of the experimental features that are on, as `nix.conf` has them.
     pub features: Vec<String>,
     /// Prefix and path, in the order of the search. The prefix can be empty.
@@ -52,6 +68,11 @@ impl Default for Options {
             pure: false,
             read_only: true,
             trace_verbose: false,
+            abort_on_warn: false,
+            max_call_depth: 10_000,
+            lint_urls: Lint::Ignore,
+            lint_short_paths: Lint::Ignore,
+            lint_absolute_paths: Lint::Ignore,
             features: Vec::new(),
             search_path: Vec::new(),
             store_dir: b"/nix/store".to_vec(),

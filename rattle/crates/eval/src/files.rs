@@ -123,8 +123,13 @@ impl Vm {
 
     /// The cell of an expression that is not in a file. `dir` is the folder for its relative paths.
     pub fn eval_text(&mut self, text: &[u8], dir: &[u8]) -> Word {
+        self.eval_named("«string»", text, dir)
+    }
+
+    /// `eval_text` with the name that the text has in messages.
+    pub fn eval_named(&mut self, name: &str, text: &[u8], dir: &[u8]) -> Word {
         let text = self.files.texts.keep(text);
-        let f = self.files.add("«string»".as_bytes(), dir, text);
+        let f = self.files.add(name.as_bytes(), dir, text);
         self.compiled(f, &[]).unwrap_or(ERR)
     }
 

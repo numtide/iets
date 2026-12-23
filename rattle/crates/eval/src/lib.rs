@@ -27,6 +27,7 @@ pub mod origin;
 pub mod parse;
 pub mod pos;
 pub mod print;
+pub mod print_xml;
 pub mod regex;
 pub mod run;
 pub mod set;

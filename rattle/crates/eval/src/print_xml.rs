@@ -1,0 +1,357 @@
+//! Values as XML: `--xml`. N/value-to-xml.cc and N/../libutil/xml-writer.cc.
+
+use std::collections::HashSet;
+
+use crate::error::{Class, Failed};
+use crate::lex::{class, is_class};
+use crate::pos::Pos;
+use crate::print::{function_place, short_float};
+use crate::run::MAX_NATIVE_DEPTH;
+use crate::skip::skip_group;
+use crate::sym;
+use crate::vm::Vm;
+use crate::word::*;
+
+/// How to print a value. `builtins.toXML` is strict and has no locations.
+#[derive(Clone, Copy, Debug)]
+pub struct Xml {
+    /// Evaluate all parts.
+    pub strict: bool,
+    /// Add the position of each attribute and function.
+    pub location: bool,
+}
+
+impl Vm {
+    /// Adds a value as XML, and its context to `c`. After an error, `out` has the elements before it, all closed.
+    pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        out.extend_from_slice(b"<?xml version='1.0' encoding='utf-8'?>\n");
+        let mut writer = Writer { vm: self, how, out, context: c, depth: 0, level: 0, seen: HashSet::new() };
+        writer.element("expr", &[], |writer| writer.value(v))
+    }
+}
+
+/// An attribute of an element. The caller sorts them by name.
+type Attribute<'a> = (&'static str, &'a [u8]);
+
+struct Writer<'a> {
+    vm: &'a mut Vm,
+    how: Xml,
+    out: &'a mut Vec<u8>,
+    context: &'a mut CtxId,
+    /// The open elements.
+    depth: usize,
+    /// The values that this one is in.
+    level: u32,
+    /// The `drvPath` of each derivation that has its attributes in the output.
+    seen: HashSet<Vec<u8>>,
+}
+
+impl Writer<'_> {
+    fn start(&mut self, name: &str, attributes: &[Attribute], end: &str) {
+        self.out.resize(self.out.len() + 2 * self.depth, b' ');
+        self.out.push(b'<');
+        self.out.extend_from_slice(name.as_bytes());
+        for (name, value) in attributes {
+            self.out.extend_from_slice(format!(" {name}=\"").as_bytes());
+            write_escaped(value, self.out);
+            self.out.push(b'"');
+        }
+        self.out.extend_from_slice(end.as_bytes());
+    }
+
+    fn empty(&mut self, name: &str, attributes: &[Attribute]) {
+        self.start(name, attributes, " />\n");
+    }
+
+    fn scalar(&mut self, name: &str, value: &[u8]) {
+        self.empty(name, &[("value", value)]);
+    }
+
+    fn element(
+        &mut self,
+        name: &str,
+        attributes: &[Attribute],
+        inner: impl FnOnce(&mut Self) -> Result<(), Failed>,
+    ) -> Result<(), Failed> {
+        self.start(name, attributes, ">\n");
+        self.depth += 1;
+        let result = inner(self);
+        self.depth -= 1;
+        self.out.resize(self.out.len() + 2 * self.depth, b' ');
+        self.out.extend_from_slice(format!("</{name}>\n").as_bytes());
+        result
+    }
+
+    fn value(&mut self, cell: Word) -> Result<(), Failed> {
+        let value = if self.how.strict { Some(self.vm.forced(cell)?) } else { self.vm.heap.done(cell) };
+        let Some(v) = value else {
+            self.empty("unevaluated", &[]);
+            return Ok(());
+        };
+        if self.vm.is_set(v) {
+            return self.set(v);
+        }
+        if self.vm.heap.is_list(v) {
+            return self.element("list", &[], |writer| {
+                for i in 0..writer.vm.length(v) {
+                    writer.nested(writer.vm.heap.item(v, i))?;
+                }
+                Ok(())
+            });
+        }
+        if self.vm.heap.is_function(v) {
+            return self.function(v);
+        }
+        self.constant(v);
+        Ok(())
+    }
+
+    fn nested(&mut self, cell: Word) -> Result<(), Failed> {
+        if self.level >= MAX_NATIVE_DEPTH {
+            return Err(self.vm.failed(Class::Recursion, "stack overflow; max-call-depth exceeded"));
+        }
+        self.level += 1;
+        let result = self.value(cell);
+        self.level -= 1;
+        result
+    }
+
+    fn constant(&mut self, v: Word) {
+        let (name, text) = match v {
+            NULL => return self.empty("null", &[]),
+            TRUE => ("bool", b"true".to_vec()),
+            FALSE => ("bool", b"false".to_vec()),
+            _ => {
+                let heap = &self.vm.heap;
+                if let Some((text, context)) = heap.str(&self.vm.syms, v) {
+                    *self.context = self.vm.ctxs.join(*self.context, context);
+                    ("string", text.to_vec())
+                } else if let Some(path) = heap.as_path(v) {
+                    ("path", path.to_vec())
+                } else if let Some(i) = heap.as_int(v) {
+                    ("int", i.to_string().into_bytes())
+                } else {
+                    let f = heap.as_float(v).expect("a value without parts");
+                    ("float", short_float(f).into_bytes())
+                }
+            }
+        };
+        self.scalar(name, &text);
+    }
+
+    fn set(&mut self, set: Word) -> Result<(), Failed> {
+        if !self.vm.is_derivation(set)? {
+            return self.element("attrs", &[], |writer| writer.attributes(set));
+        }
+        let path = self.text_attribute(set, sym::DRV_PATH)?;
+        let output = self.text_attribute(set, sym::OUT_PATH)?;
+        let mut attributes = Vec::new();
+        attributes.extend(path.as_deref().map(|path| ("drvPath", path)));
+        attributes.extend(output.as_deref().map(|output| ("outPath", output)));
+        let is_new = path.as_ref().is_some_and(|path| !path.is_empty() && self.seen.insert(path.clone()));
+        self.element("derivation", &attributes, |writer| {
+            if is_new {
+                return writer.attributes(set);
+            }
+            writer.empty("repeated", &[]);
+            Ok(())
+        })
+    }
+
+    /// The text of an attribute that is an evaluated string.
+    fn text_attribute(&mut self, set: Word, name: Sym) -> Result<Option<Vec<u8>>, Failed> {
+        let Some(cell) = self.vm.get(set, name) else { return Ok(None) };
+        let value = if self.how.strict { Some(self.vm.forced(cell)?) } else { self.vm.heap.done(cell) };
+        Ok(value.filter(|&v| self.vm.heap.is_string(v)).map(|v| self.vm.text_of(v).to_vec()))
+    }
+
+    fn attributes(&mut self, set: Word) -> Result<(), Failed> {
+        let shape = self.vm.shape_of(set);
+        let origin = self.vm.origin_of(set);
+        for k in 0..self.vm.set_size(set) {
+            let (name, cell) = self.vm.nth_by_name(set, shape, k);
+            let place = if self.how.location { self.vm.attr_pos(origin, name) } else { None };
+            let text = self.vm.syms.text(name).to_vec();
+            let place = self.place(place);
+            let mut attributes = place.attributes();
+            attributes.push(("name", &text));
+            attributes.sort_unstable();
+            self.element("attr", &attributes, |writer| writer.nested(cell))?;
+        }
+        Ok(())
+    }
+
+    fn place(&self, pos: Option<Pos>) -> Place {
+        let Some(pos) = pos else { return Place::default() };
+        let (line, column) = self.vm.line_col(pos);
+        let path = self.vm.files.file(pos.file).path;
+        let path = if path.starts_with(b"/") { path } else { b"" };
+        Place { line: line.to_string(), column: column.to_string(), path }
+    }
+
+    fn function(&mut self, f: Word) -> Result<(), Failed> {
+        let Some(function) = Function::of(self.vm, f) else {
+            self.empty("unevaluated", &[]);
+            return Ok(());
+        };
+        let place = self.place(function.pos.filter(|_| self.how.location));
+        let argument = function.pos.and_then(|pos| argument_name(self.vm.files.text(pos.file), pos.byte as usize));
+        self.element("function", &place.attributes(), |writer| {
+            if function.form == NONE {
+                writer.empty("varpat", &[("name", argument.unwrap_or_default())]);
+                return Ok(());
+            }
+            writer.pattern(function.form, argument)
+        })
+    }
+
+    fn pattern(&mut self, form: u32, argument: Option<&[u8]>) -> Result<(), Failed> {
+        let form = self.vm.code.forms[form as usize].clone();
+        let mut attributes: Vec<Attribute> = Vec::new();
+        if form.ellipsis {
+            attributes.push(("ellipsis", b"1"));
+        }
+        attributes.extend(argument.map(|name| ("name", name)));
+        let mut names: Vec<Vec<u8>> = form.names.iter().map(|&name| self.vm.syms.text(name).to_vec()).collect();
+        names.sort_unstable();
+        self.element("attrspat", &attributes, |writer| {
+            for name in &names {
+                writer.empty("attr", &[("name", name)]);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Default)]
+struct Place {
+    line: String,
+    column: String,
+    /// Empty for a text that is not in a file.
+    path: &'static [u8],
+}
+
+impl Place {
+    fn attributes(&self) -> Vec<Attribute<'_>> {
+        let all = [("column", self.column.as_bytes()), ("line", self.line.as_bytes()), ("path", self.path)];
+        all.into_iter().filter(|attribute| !attribute.1.is_empty()).collect()
+    }
+}
+
+struct Function {
+    pos: Option<Pos>,
+    form: u32,
+}
+
+impl Function {
+    /// `None` for a builtin, also with some of its arguments.
+    fn of(vm: &mut Vm, f: Word) -> Option<Function> {
+        let (inner, held) = vm.innermost(f);
+        let (body, _) = vm.heap.lambda(inner)?;
+        Some(Function { pos: function_place(vm, body, held), form: vm.code.body(body).form })
+    }
+}
+
+/// The name of an argument, or the name that `@` gives to a set pattern. `at` is the start of the argument in the source.
+/// The code of a function does not have this name.
+fn argument_name(text: &[u8], at: usize) -> Option<&[u8]> {
+    if text.get(at) != Some(&b'{') {
+        return name_at(text, at);
+    }
+    let end = skip_group(text, at as u32)? as usize;
+    let sign = space_end(text, end);
+    if text.get(sign) == Some(&b'@') { name_at(text, space_end(text, sign + 1)) } else { None }
+}
+
+fn name_at(text: &[u8], at: usize) -> Option<&[u8]> {
+    let rest = text.get(at..)?;
+    let end = rest.iter().position(|&c| !is_class(c, class::ID)).unwrap_or(rest.len());
+    Some(&rest[..end]).filter(|name| !name.is_empty())
+}
+
+fn space_end(text: &[u8], from: usize) -> usize {
+    let mut at = from;
+    loop {
+        let rest = &text[at.min(text.len())..];
+        at += match rest {
+            [c, ..] if c.is_ascii_whitespace() => 1,
+            [b'#', ..] => rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len()),
+            [b'/', b'*', ..] => rest.windows(2).skip(2).position(|end| end == b"*/").map_or(rest.len(), |at| at + 4),
+            _ => return at,
+        };
+    }
+}
+
+fn write_escaped(text: &[u8], out: &mut Vec<u8>) {
+    for &c in text {
+        match c {
+            b'"' => out.extend_from_slice(b"&quot;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'\n' => out.extend_from_slice(b"&#xA;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::vm;
+
+    fn xml(expression: &str, how: Xml) -> (String, bool) {
+        let (_lock, mut vm) = vm();
+        let value = vm.eval_text(expression.as_bytes(), b"/");
+        let (value, mut out) = (vm.force(value), Vec::new());
+        let result = vm.print_xml(value, how, &mut out, &mut 0);
+        let text = String::from_utf8(out).unwrap();
+        (text.lines().skip(2).map(str::trim_start).collect(), result.is_ok())
+    }
+
+    const STRICT: Xml = Xml { strict: true, location: false };
+
+    #[test]
+    fn values() {
+        for (expression, expected) in [
+            ("1", "<int value=\"1\" />"),
+            ("[ 1.5 null true \"<\\\"&\\n\\t>\" /a ]", concat!(
+                "<list><float value=\"1.5\" /><null /><bool value=\"true\" />",
+                "<string value=\"&lt;&quot;&amp;&#xA;\t&gt;\" /><path value=\"/a\" /></list>"
+            )),
+            ("{ b = builtins.add 1; a = { }; }", concat!(
+                "<attrs><attr name=\"a\"><attrs></attrs></attr>",
+                "<attr name=\"b\"><unevaluated /></attr></attrs>"
+            )),
+        ] {
+            assert_eq!(xml(expression, STRICT), (format!("{expected}</expr>"), true));
+        }
+    }
+
+    #[test]
+    fn derivations() {
+        let text = "let d = { type = \"derivation\"; drvPath = \"/d\"; outPath = 1; }; in [ d d (d // { drvPath = 1; }) ]";
+        let (text, is_ok) = xml(text, STRICT);
+        assert!(is_ok);
+        assert!(text.starts_with("<list><derivation drvPath=\"/d\"><attr name=\"drvPath\">"), "{text}");
+        let end = "</derivation><derivation drvPath=\"/d\"><repeated /></derivation><derivation><repeated /></derivation></list></expr>";
+        assert!(text.ends_with(end), "{text}");
+    }
+
+    #[test]
+    fn an_error_leaves_closed_elements() {
+        let (text, is_ok) = xml("[ 1 (throw \"x\") 2 ]", STRICT);
+        assert_eq!((&*text, is_ok), ("<list><int value=\"1\" /></list></expr>", false));
+        let lazy = Xml { strict: false, location: false };
+        assert_eq!(xml("[ (throw \"x\") ]", lazy), ("<list><unevaluated /></list></expr>".to_string(), true));
+    }
+
+    #[test]
+    fn names_of_arguments() {
+        let name = |text: &'static str| argument_name(text.as_bytes(), 0).map(|name| std::str::from_utf8(name).unwrap());
+        assert_eq!(name("x: x"), Some("x"));
+        assert_eq!(name("args@{ a }: x"), Some("args"));
+        assert_eq!(name("{ a ? { }, b }: x"), None);
+        assert_eq!(name("{ a, ... } /* c */ @ # d\n  z-1': x"), Some("z-1'"));
+    }
+}

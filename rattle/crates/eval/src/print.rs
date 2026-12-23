@@ -2,8 +2,10 @@
 
 use std::collections::HashSet;
 
-use crate::error::{Class, Failed};
+use crate::error::{Class, Failed, Msg};
+use crate::heap::Pending;
 use crate::lex::{class, is_class};
+use crate::pos::Pos;
 use crate::run::MAX_NATIVE_DEPTH;
 use crate::sym;
 use crate::vm::Vm;
@@ -68,6 +70,14 @@ pub fn write_name(name: &[u8], out: &mut Vec<u8>) {
 }
 
 const REPEATED: &str = "«repeated»";
+const CYCLE: &str = "«potential infinite recursion»";
+
+/// The start of a function in the source, after it got `held` arguments.
+///
+/// STAND-IN (team C): no body has a position yet. The answer is `argument_pos(body, held)`.
+pub(crate) fn function_place(_vm: &mut Vm, _body: BodyId, _held: u32) -> Option<Pos> {
+    None
+}
 
 impl Vm {
     /// Adds a value or a cell as `nix-instantiate --eval` prints it. It forces nothing: use `deep` before, for `--strict`.
@@ -78,7 +88,8 @@ impl Vm {
     /// `seen` has the sets by object, and the lists by cell.
     fn print_new(&mut self, cell: Word, seen: &mut HashSet<Word>, out: &mut Vec<u8>) -> Result<(), Failed> {
         let Some(v) = self.heap.done(cell) else {
-            out.extend_from_slice(b"<CODE>");
+            let is_busy = self.heap.pending(cell) == Pending::Busy;
+            out.extend_from_slice(if is_busy { CYCLE } else { "<CODE>" }.as_bytes());
             return Ok(());
         };
         let is_set = self.is_set(v);
@@ -119,7 +130,7 @@ impl Vm {
         } else if !self.print_scalar(v, out) {
             let name = match self.heap.kind(v) {
                 None => "<PRIMOP>",
-                Some(Kind::Pap) if is_builtin(self.innermost(v)) => "<PRIMOP-APP>",
+                Some(Kind::Pap) if is_builtin(self.innermost(v).0) => "<PRIMOP-APP>",
                 Some(_) => "<LAMBDA>",
             };
             out.extend_from_slice(name.as_bytes());
@@ -148,12 +159,61 @@ impl Vm {
         true
     }
 
-    /// The function of a partial application.
-    fn innermost(&self, mut f: Word) -> Word {
-        while let Some((inner, _)) = self.heap.as_partial(f) {
+    /// The function of a partial application, and how many arguments it has.
+    pub(crate) fn innermost(&self, mut f: Word) -> (Word, u32) {
+        let mut held = 0;
+        while let Some((inner, args)) = self.heap.as_partial(f) {
             f = inner;
+            held += args.len() as u32;
         }
-        f
+        (f, held)
+    }
+
+    /// Adds a value as `--json` prints it, and its context to `c`. Without `strict`, a value that is not evaluated is an error.
+    /// A path goes to the store.
+    pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        if !strict {
+            self.need_evaluated(v)?;
+        }
+        self.json(v, true, out, c)
+    }
+
+    /// Fails for the first thunk that the JSON of the value needs.
+    fn need_evaluated(&mut self, cell: Word) -> Result<(), Failed> {
+        let Some(v) = self.heap.done(cell) else {
+            let what = if self.heap.pending(cell) == Pending::Failed { "an error" } else { "a thunk" };
+            return Err(self.failed(Class::Type, format!("cannot convert {what} to JSON")));
+        };
+        self.nested(|vm| {
+            if vm.is_set(v) {
+                return vm.need_evaluated_set(v);
+            }
+            for i in 0..if vm.heap.is_list(v) { vm.length(v) } else { 0 } {
+                let result = vm.need_evaluated(vm.heap.item(v, i));
+                vm.explain(result, &format!("while evaluating list element at index {i}"))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn need_evaluated_set(&mut self, set: Word) -> Result<(), Failed> {
+        if self.get(set, sym::TO_STRING).is_some() {
+            return Ok(());
+        }
+        if let Some(path) = self.get(set, sym::OUT_PATH) {
+            return self.need_evaluated(path);
+        }
+        let shape = self.shape_of(set);
+        for k in 0..self.set_size(set) {
+            let (name, cell) = self.nth_by_name(set, shape, k);
+            if let Err(Failed) = self.need_evaluated(cell) {
+                let msg = Msg::new("while evaluating attribute '").bytes(self.syms.text(name)).text("'");
+                let at = self.attr_pos(self.origin_of(set), name);
+                self.trace(msg, at);
+                return Err(Failed);
+            }
+        }
+        Ok(())
     }
 
     /// A value for `trace`, without limits.
@@ -173,9 +233,7 @@ impl Vm {
     }
 }
 
-/// `Printer` in N/print.cc.
-///
-/// STAND-IN (team G): a function has no position, and there is no layout with several lines.
+/// `Printer` in N/print.cc, for options without `prettyIndent`: only `nix eval` and the REPL have it.
 struct Show {
     seen: HashSet<Word>,
     /// How many names and elements are printed.
@@ -203,7 +261,9 @@ impl Show {
             vm.fail(Class::Recursion, "stack overflow; max-call-depth exceeded");
             return;
         }
-        let Some(v) = vm.heap.done(cell) else { return self.text("«thunk»") };
+        let Some(v) = vm.heap.done(cell) else {
+            return self.text(if vm.heap.pending(cell) == Pending::Busy { CYCLE } else { "«thunk»" });
+        };
         if vm.heap.is_string(v) {
             let text = vm.text_of(v);
             write_string(&text[..text.len().min(self.bytes)], &mut self.out);
@@ -280,16 +340,22 @@ impl Show {
         self.text(" ]");
     }
 
-    fn function(&mut self, vm: &Vm, f: Word) {
-        let inner = vm.innermost(f);
-        if is_builtin(inner) {
-            let start = if f == inner { "" } else { "partially applied " };
+    fn function(&mut self, vm: &mut Vm, f: Word) {
+        let (inner, held) = vm.innermost(f);
+        let Some((body, _)) = vm.heap.lambda(inner) else {
+            let start = if held == 0 { "" } else { "partially applied " };
             return self.text(&format!("«{start}primop {}»", vm.builtin_name(inner)));
-        }
+        };
         self.text("«lambda");
-        if let Some(name) = vm.heap.lambda(inner).and_then(|(body, _)| vm.code.name_of(body)) {
+        if let Some(name) = vm.code.name_of(body) {
             self.text(" ");
             self.out.extend_from_slice(vm.syms.text(name));
+        }
+        if let Some(pos) = function_place(vm, body, held) {
+            let (line, column) = vm.line_col(pos);
+            self.text(" @ ");
+            self.out.extend_from_slice(vm.files.file(pos.file).path);
+            self.text(&format!(":{line}:{column}"));
         }
         self.text("»");
     }

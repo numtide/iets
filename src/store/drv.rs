@@ -1120,7 +1120,9 @@ pub fn modulo_inputs(
     let mut buf = String::with_capacity(128);
     for (drv_path, node) in &drv.input_drvs {
         let res = path_derivation_modulo(drv_path, cache, loader)?;
-        if res.kind == DrvHashKind::Deferred {
+        // masked.cc:fullyMaskDerivation: nobody knows a dynamic derivation
+        // before its producer is built, also when the producer has a path
+        if res.kind == DrvHashKind::Deferred || node.is_dynamic() {
             kind = DrvHashKind::Deferred;
         }
         for output in &node.outputs {
@@ -1569,6 +1571,35 @@ pub(crate) mod tests {
         );
         let expected = fixture_file("sqjiq38d04j09g4dws6a9d644618zf21-fr.drv");
         assert_eq!(drv.unparse().unwrap(), expected);
+    }
+
+    /// The producer is fixed-output, so it has a path and a regular hash.
+    #[test]
+    fn a_dynamic_input_defers_the_outputs_whatever_its_producer() {
+        let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut producer = simple("made.drv", &[]);
+        producer.outputs.insert(
+            "out".into(),
+            DerivationOutput::Fixed {
+                method: IngestionMethod::Recursive,
+                hash: Hash::parse_any(hex, Some(HashAlgo::Sha256)).unwrap(),
+            },
+        );
+        let path =
+            StorePath::parse("/nix/store/00000000000000000000000000000000-made.drv.drv").unwrap();
+        let made = InputNode::of(BTreeSet::from(["out".to_string()]));
+        let mut drv = simple("reader", &["out"]);
+        drv.input_drvs.insert(
+            path,
+            InputNode {
+                outputs: BTreeSet::new(),
+                children: BTreeMap::from([("out".to_string(), made)]),
+            },
+        );
+        let mut cache = DrvHashCache::new();
+        finalize_input_addressed_outputs(&mut drv, &mut cache, &mut |_| Ok(producer.clone()))
+            .unwrap();
+        assert_eq!(drv.outputs["out"], DerivationOutput::Deferred);
     }
 
     // nix-instantiate drvs.nix -A dep2, with

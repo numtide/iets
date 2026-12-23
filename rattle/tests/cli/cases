@@ -213,6 +213,17 @@ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s ? a.${k}.b; in f (x: 
 nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.conf}"}; in f 1'
 nix --eval --strict --show-trace -E 'let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a'
 nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")'
+nix --eval --show-trace -E 'import fails/plus.nix'
+nix --eval --show-trace -E 'import ./fails/plus.nix'
+nix --eval --show-trace fails/plus.nix
+nix --eval --show-trace -E 'builtins.trace "once" (import ./fails/unknown.nix)'
+nix --eval --strict --show-trace -E 'let a = { z = 1; b = 2; }; in { b = throw "b"; z = throw "z"; }'
+nix --eval --show-trace fails/function.nix --arg x 1
+nix --eval --show-trace fails/attribute.nix -A f --arg x 1
+nix --eval --show-trace fails/attribute.nix -A f.a --arg x 1
+nix --eval --strict --json --show-trace -E '{ x }: [ (map ({ a }: a) [ x ]) ]' --arg x 1
+nix --eval --json --strict -E '[ 1 "b" ("a" + builtins.substring 0 1 "é" + "b") ]'
+nix --eval --option extra-experimental-features flakes -E 'builtins.getFlake "git+file:///no/such/folder"'
 nix --eval --strict --show-trace -E '(derivationStrict { name = "a"; builder = "b"; system = "s"; outputHash = ""; outputHashAlgo = "md5"; }).lib'
 nix --eval --strict --xml --show-trace -E '{ b = [ (map ({ a }: a) [ 1 ]) ]; }'
 nix --eval --strict -E '(derivation { name = "n"; system = "x"; builder = "b"; __structuredAttrs = true; exportReferencesGraph = [ "r" "" ]; }).drvPath'

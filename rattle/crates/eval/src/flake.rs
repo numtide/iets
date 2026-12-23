@@ -157,7 +157,6 @@ impl Vm {
         let value = self.forced(cell)?;
         if let Some(path) = self.heap.as_path(value) {
             let path = path.to_vec();
-            self.need_feature("flakes", "")?;
             return self.flake_in_store(&path, b"");
         }
         let text = self.need_plain_text(value);
@@ -170,7 +169,6 @@ impl Vm {
             );
             return Err(self.failed(Class::Eval, msg));
         }
-        self.need_feature("flakes", "")?;
         if let Some(path) = text_attr(&reference.input, "path")
             && self.is_mounted(path.as_bytes())
         {
@@ -192,9 +190,11 @@ impl Vm {
 
     fn flake_of(&mut self, reference: &Reference) -> Answer {
         if !matches!(text_attr(&reference.input, "type"), Some("path" | "git")) {
+            self.need_feature("flakes", "")?;
             let shown = to_text(reference.input.clone()).unwrap_or_default();
             return Err(self.unsupported(&format!("the flake '{shown}', because it is not a local folder")));
         }
+        self.need_folder(&reference.input)?;
         let (store_path, input) = self.source_tree(&reference.input)?;
         let dir = canonical_path(format!("/{}", reference.dir).as_bytes())[1..].to_vec();
         self.call_flake(Root { store_path, input, dir })
@@ -206,6 +206,8 @@ impl Vm {
         let cell = self.import(&joined(&folder, b"flake.nix"));
         let flake = self.need_set(cell)?;
         self.check_schema(flake)?;
+        // Nix, too, needs the feature only now.
+        self.need_feature("flakes", "")?;
         let lock_file = joined(&folder, b"flake.lock");
         let text = match self.file_kind(&lock_file, true)? {
             Some(FileKind::Regular { .. }) => self.file_text(&lock_file)?,

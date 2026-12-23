@@ -3,11 +3,11 @@
 //! The evaluator does not wait for them. `quick.rs` says on a helper thread whether a text is good, and `exact.rs` finds
 //! the message if it is not.
 
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use native::pool::{Pool, Ticket};
 
+use crate::builtins::messages;
 use crate::error::{Failed, Msg};
 use crate::exact::{self, Reading, Warning};
 use crate::lex::Dialect;
@@ -226,8 +226,7 @@ impl Vm {
     fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
         let file = self.files.file(file);
         let text = text_of_old_or(file.shown, file.text, start, end);
-        // Nobody can use an error of this write.
-        let _ = std::io::stderr().write_all(text.as_bytes());
+        messages::write(text.as_bytes());
     }
 }
 

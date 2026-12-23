@@ -1,14 +1,48 @@
 //! Lines on stderr, as the logger of Nix writes them.
 
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
+use std::sync::Mutex;
 
 const ESCAPE: u8 = 0x1b;
 
-/// Writes `text` and the end of the line. Nobody can use an error of this write.
+/// The messages of this command, as hashes. The program can evaluate a command a second time.
+static MESSAGES: Mutex<Messages> = Mutex::new(Messages { now: Vec::new(), before: BTreeMap::new() });
+
+struct Messages {
+    now: Vec<u64>,
+    /// How often the evaluation before wrote each message that this one did not repeat yet.
+    before: BTreeMap<u64, u32>,
+}
+
+/// Starts another evaluation of the same command. It writes no message that the one before wrote already.
+pub fn start_again() {
+    let mut messages = MESSAGES.lock().expect("no panic while it was locked");
+    messages.before.clear();
+    for message in std::mem::take(&mut messages.now) {
+        *messages.before.entry(message).or_default() += 1;
+    }
+}
+
+/// Writes whole lines. Nobody can use an error of this write.
+pub fn write(message: &[u8]) {
+    let mut hasher = DefaultHasher::new();
+    message.hash(&mut hasher);
+    let hash = hasher.finish();
+    let mut messages = MESSAGES.lock().expect("no panic while it was locked");
+    messages.now.push(hash);
+    match messages.before.get_mut(&hash) {
+        Some(count) if *count > 0 => *count -= 1,
+        _ => drop(std::io::stderr().write_all(message)),
+    }
+}
+
+/// Writes `text` and the end of the line.
 pub fn log(text: &[u8]) {
     let mut line = filtered(text);
     line.push(b'\n');
-    let _ = std::io::stderr().write_all(&line);
+    write(&line);
 }
 
 /// A warning with the text of an expression. The lines after the first one start below its text.

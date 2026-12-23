@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 
 use nixeval::ctx::Union;
-use nixeval::error::{Class, Failed, Msg};
+use nixeval::error::{Class, Failed, Msg, Place};
 use nixeval::files::joined;
 use nixeval::internal::inner_path;
 use nixeval::ops::Coerce;
@@ -142,7 +142,7 @@ impl<'c> Evaluation<'c> {
             return self.flake(input);
         }
         let path = self.path_of(input)?;
-        Ok(self.vm.import(&path))
+        self.vm.main_file(&path)
     }
 
     /// `lookupFileArg` in N/../libcmd/common-eval-args.cc.
@@ -200,19 +200,21 @@ impl<'c> Evaluation<'c> {
     }
 
     fn result(&mut self, mut value: Word, args: Word) -> Result<(), Failed> {
+        let at = self.vm.place_of_value(value);
         if !self.command.auto_args.is_empty() {
-            value = auto_call(&mut self.vm, value, args)?;
+            value = auto_call(&mut self.vm, value, at, args)?;
         }
         let mut out = Vec::new();
-        let result = self.format(value, &mut out);
+        let result = self.format(value, at, &mut out);
         // Nix writes XML while it evaluates, so there is a part of it before an error.
-        if result.is_ok() || self.command.format == Format::Xml {
+        if result.is_ok() || matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() {
             self.write(&out)?;
         }
         result
     }
 
-    fn format(&mut self, value: Word, out: &mut Vec<u8>) -> Result<(), Failed> {
+    /// `at` is the place of the value, or of the function that gave it.
+    fn format(&mut self, value: Word, at: Place, out: &mut Vec<u8>) -> Result<(), Failed> {
         let Command { strict, location, .. } = *self.command;
         let mut contexts = Union::default();
         match self.command.format {
@@ -224,7 +226,7 @@ impl<'c> Evaluation<'c> {
                 out.push(b'\n');
             }
             Format::Json => {
-                self.vm.print_json(value, strict, out, &mut contexts)?;
+                self.vm.print_json(value, at, strict, out, &mut contexts)?;
                 out.push(b'\n');
             }
             Format::Raw => {

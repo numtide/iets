@@ -148,6 +148,20 @@ impl Vm {
         Ok(cell)
     }
 
+    /// The first file of an evaluation. As in Nix, an `import` of the same file evaluates it again.
+    pub fn main_file(&mut self, path: &[u8]) -> Result<Word, Failed> {
+        let file = self.resolve_import(path)?;
+        let f = self.read_source(&file)?;
+        self.compiled(f, &[])
+    }
+
+    /// The path of the file whose value is `cell`, if `import` made it. `pc` is the address of its code.
+    pub(crate) fn file_of(&self, cell: Word, pc: u32) -> Option<&'static [u8]> {
+        let unit = &self.code.units[self.code.unit_of(pc)? as usize];
+        let file = self.files.file(unit.file);
+        (self.files.imported.get(file.path) == Some(&cell)).then_some(file.shown)
+    }
+
     /// `scopedImport`: the names of `scope` are defined in the file.
     pub fn import_with(&mut self, scope: Word, path: &[u8]) -> Result<Word, Failed> {
         let shape = self.shape_of(scope);

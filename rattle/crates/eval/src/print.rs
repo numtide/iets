@@ -171,7 +171,7 @@ impl Vm {
     }
 
     /// `Value::determinePos` of Nix for a value.
-    pub(crate) fn place_of_value(&mut self, v: Word) -> Place {
+    pub fn place_of_value(&mut self, v: Word) -> Place {
         let (inner, held) = self.innermost(v);
         match self.heap.lambda(inner) {
             Some((body, _)) => Place::Argument(body, held),

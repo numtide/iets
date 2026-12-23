@@ -127,6 +127,11 @@ impl Vm {
         }
     }
 
+    /// `called`, with the place of the call.
+    pub fn called_at(&mut self, f: Word, args: &[Word], at: Place) -> Result<Word, Failed> {
+        self.called(f, args).inspect_err(|_| self.error.set_step(Step::Applied(at)))
+    }
+
     // Comparison.
 
     /// `a == b` for two values.
@@ -466,10 +471,11 @@ impl Vm {
 
     #[cold]
     pub(crate) fn place_call_at(&mut self, at: Place) {
-        if let Place::Attribute(origin, name) = at {
-            let at = self.attr_place(origin, name);
-            self.error.set_step(Step::Attribute(at));
-        }
+        let step = match at {
+            Place::Attribute(origin, name) => Step::Attribute(self.attr_place(origin, name)),
+            _ => Step::Applied(at),
+        };
+        self.error.set_step(step);
     }
 
     /// The reason for a failure with the value of an attribute. Nix gives its place, also for a wrong type.
@@ -667,7 +673,7 @@ impl Vm {
     }
 
     /// As `forced`. If the cell is a call, its place is `at`.
-    pub(crate) fn forced_at(&mut self, cell: Word, at: Place) -> Result<Word, Failed> {
+    pub fn forced_at(&mut self, cell: Word, at: Place) -> Result<Word, Failed> {
         self.forced(cell).inspect_err(|_| self.error.set_step(Step::Applied(at)))
     }
 

@@ -55,7 +55,22 @@ fn local_folder(input: &Attrs) -> Option<Vec<u8>> {
 /// A store path and a locked input.
 pub(super) type Tree = Result<(Vec<u8>, Attrs), Failed>;
 
+/// Whether a folder has a repository or is one.
+fn is_repository(folder: &[u8]) -> bool {
+    [&b".git"[..], b"HEAD"].iter().any(|name| sys::lstat(&joined(folder, name)).is_ok())
+}
+
 impl Vm {
+    /// A local repository must be there.
+    pub(crate) fn need_folder(&mut self, input: &Attrs) -> Result<(), Failed> {
+        match text_attr(input, "url").and_then(path_of_url) {
+            Some(path) if sys::lstat(path.as_bytes()).is_err() => {
+                Err(self.failed(Class::Eval, format!("Git repository \"{path}\" does not exist.")))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The store path of a Git repository and its locked input.
     pub(super) fn git_tree(&mut self, input: &Attrs) -> Tree {
         let is_unknown = |entry: &(&String, &Attr)| !KNOWN.contains(&&**entry.0);
@@ -65,10 +80,12 @@ impl Vm {
         if let Some(name) = unknown {
             return Err(self.unsupported(&format!("'{name}' for a Git repository")));
         }
-        if let Some(path) = text_attr(input, "url").and_then(path_of_url)
-            && sys::lstat(path.as_bytes()).is_err()
+        self.need_folder(input)?;
+        if let Some(url) = text_attr(input, "url")
+            && let Some(path) = path_of_url(url)
+            && !is_repository(path.as_bytes())
         {
-            return Err(self.failed(Class::Eval, format!("Git repository \"{path}\" does not exist.")));
+            return Err(self.failed(Class::Eval, format!("Failed to fetch git repository '{url}'")));
         }
         let (Some(folder), None) = (local_folder(input), text_attr(input, "rev")) else {
             return self.commit_tree(input);

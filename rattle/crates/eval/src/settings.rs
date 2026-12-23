@@ -1,10 +1,11 @@
 //! Experimental features, and the warnings of the store side.
 
+use crate::builtins::messages;
 use crate::error::{Class, Failed};
 use crate::vm::Vm;
 
 pub(crate) fn warn(text: &str) {
-    eprintln!("warning: {text}");
+    messages::write(format!("warning: {text}\n").as_bytes());
 }
 
 impl Vm {

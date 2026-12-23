@@ -1686,6 +1686,171 @@ $ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.war
 ! 
 !        error: x
 = 1
+$ nix --eval --show-trace -E 'import fails/plus.nix'
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import fails/plus.nix
+!              | ^
+! 
+!        … while evaluating the file '/pwd/fails/plus.nix':
+! 
+!        error: cannot add a string to an integer
+!        at /pwd/fails/plus.nix:1:5:
+!             1| 1 + "a"
+!              |     ^
+!             2|
+= 1
+$ nix --eval --show-trace -E 'import ./fails/plus.nix'
+! error:
+!        … while calling the 'import' builtin
+!          at «string»:1:1:
+!             1| import ./fails/plus.nix
+!              | ^
+! 
+!        … while evaluating the file '/pwd/fails/plus.nix':
+! 
+!        error: cannot add a string to an integer
+!        at /pwd/fails/plus.nix:1:5:
+!             1| 1 + "a"
+!              |     ^
+!             2|
+= 1
+$ nix --eval --show-trace fails/plus.nix
+! error: cannot add a string to an integer
+!        at /pwd/fails/plus.nix:1:5:
+!             1| 1 + "a"
+!              |     ^
+!             2|
+= 1
+$ nix --eval --show-trace -E 'builtins.trace "once" (import ./fails/unknown.nix)'
+! trace: once
+! error:
+!        … while calling the 'trace' builtin
+!          at «string»:1:1:
+!             1| builtins.trace "once" (import ./fails/unknown.nix)
+!              | ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:24:
+!             1| builtins.trace "once" (import ./fails/unknown.nix)
+!              |                        ^
+! 
+!        error: undefined variable 'unknown'
+!        at /pwd/fails/unknown.nix:1:14:
+!             1| { a = 1; b = unknown; }
+!              |              ^
+!             2|
+= 1
+$ nix --eval --strict --show-trace -E 'let a = { z = 1; b = 2; }; in { b = throw "b"; z = throw "z"; }'
+! error:
+!        … while evaluating the attribute 'z'
+!          at «string»:1:48:
+!             1| let a = { z = 1; b = 2; }; in { b = throw "b"; z = throw "z"; }
+!              |                                                ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:52:
+!             1| let a = { z = 1; b = 2; }; in { b = throw "b"; z = throw "z"; }
+!              |                                                    ^
+! 
+!        error: z
+= 1
+$ nix --eval --show-trace fails/function.nix --arg x 1
+! error:
+!        … from call site
+!          at /pwd/fails/function.nix:1:1:
+!             1| { x, y ? 1 }: x + "a"
+!              | ^
+!             2|
+! 
+!        … while calling anonymous lambda
+!          at /pwd/fails/function.nix:1:1:
+!             1| { x, y ? 1 }: x + "a"
+!              | ^
+!             2|
+! 
+!        error: cannot add a string to an integer
+!        at /pwd/fails/function.nix:1:19:
+!             1| { x, y ? 1 }: x + "a"
+!              |                   ^
+!             2|
+= 1
+$ nix --eval --show-trace fails/attribute.nix -A f --arg x 1
+! error:
+!        … from call site
+!          at /pwd/fails/attribute.nix:1:7:
+!             1| { f = { x }: throw "f"; }
+!              |       ^
+!             2|
+! 
+!        … while calling 'f'
+!          at /pwd/fails/attribute.nix:1:7:
+!             1| { f = { x }: throw "f"; }
+!              |       ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/fails/attribute.nix:1:14:
+!             1| { f = { x }: throw "f"; }
+!              |              ^
+!             2|
+! 
+!        error: f
+= 1
+$ nix --eval --show-trace fails/attribute.nix -A f.a --arg x 1
+! error:
+!        … while calling 'f'
+!          at /pwd/fails/attribute.nix:1:7:
+!             1| { f = { x }: throw "f"; }
+!              |       ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/fails/attribute.nix:1:14:
+!             1| { f = { x }: throw "f"; }
+!              |              ^
+!             2|
+! 
+!        error: f
+= 1
+$ nix --eval --strict --json --show-trace -E '{ x }: [ (map ({ a }: a) [ x ]) ]' --arg x 1
+! error:
+!        … while evaluating list element at index 0
+!          at «string»:1:1:
+!             1| { x }: [ (map ({ a }: a) [ x ]) ]
+!              | ^
+! 
+!        … while evaluating list element at index 0
+!          at «string»:1:1:
+!             1| { x }: [ (map ({ a }: a) [ x ]) ]
+!              | ^
+! 
+!        … from call site
+!          at «string»:1:1:
+!             1| { x }: [ (map ({ a }: a) [ x ]) ]
+!              | ^
+! 
+!        … while evaluating the value passed for the lambda argument
+!          at «string»:1:16:
+!             1| { x }: [ (map ({ a }: a) [ x ]) ]
+!              |                ^
+! 
+!        error: expected a set but found an integer: 1
+= 1
+$ nix --eval --json --strict -E '[ 1 "b" ("a" + builtins.substring 0 1 "é" + "b") ]'
+> [1,"b","¬
+! error: JSON serialization error: [json.exception.type_error.316] invalid UTF-8 byte at index 2: 0x62
+= 1
+$ nix --eval --option extra-experimental-features flakes -E 'builtins.getFlake "git+file:///no/such/folder"'
+! error:
+!        … while calling the 'getFlake' builtin
+!          at «string»:1:1:
+!             1| builtins.getFlake "git+file:///no/such/folder"
+!              | ^
+! 
+!        error: Git repository "/no/such/folder" does not exist.
+= 1
 $ nix --eval --strict --show-trace -E '(derivationStrict { name = "a"; builder = "b"; system = "s"; outputHash = ""; outputHashAlgo = "md5"; }).lib'
 ! warning: found empty hash, assuming 'md5-AAAAAAAAAAAAAAAAAAAAAA=='
 ! error:

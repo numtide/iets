@@ -62,7 +62,7 @@ unsafe fn place_of_local(code: &Code, descriptor: u32, fp: *mut u32) -> *mut u32
 
 impl Vm {
     /// `Value::determinePos` of Nix for a cell that is a call and did not run yet.
-    pub(crate) fn place_of_call(&mut self, cell: Word) -> Place {
+    pub fn place_of_call(&mut self, cell: Word) -> Place {
         if !is_thunk(cell) {
             return Place::Unknown;
         }
@@ -512,6 +512,12 @@ impl Vm {
                         && let Some(function) = self.heap.done(function)
                     {
                         self.add_result(function, &args);
+                    }
+                    if let Some(body) = body
+                        && !self.is_caught(regs.cs)
+                        && let Some(file) = self.file_of(top.kind, self.code.body(body).pc)
+                    {
+                        self.trace(Msg::new("while evaluating the file '").bytes(file).text("':"), None);
                     }
                     write_pair(at(top.kind), state::FAILED, self.error.keep());
                     self.add_waiting(top.pc, top.fp, body);

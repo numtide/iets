@@ -11,17 +11,20 @@ use crate::word::*;
 struct Writer<'w> {
     out: &'w mut Vec<u8>,
     contexts: &'w mut Union,
-    /// About the first string that is not UTF-8. Nix writes the text only after it has all values.
-    problem: Option<String>,
+    /// About the first string that is not UTF-8, and how much of `out` the JSON library of Nix writes before it sees that. Nix
+    /// writes the text only after it has all values.
+    problem: Option<(String, usize)>,
     /// Without it, a value that is not evaluated is an error.
     strict: bool,
 }
 
 impl Writer<'_> {
     fn string(&mut self, text: &[u8]) {
+        let start = self.out.len() + 1;
         let is_ascii = write_string(text, self.out);
         if !is_ascii && self.problem.is_none() {
-            self.problem = std::str::from_utf8(text).err().map(|error| utf8_problem(text, error));
+            let problem = |error| (utf8_problem(text, error), start + len_before_problem(text, error));
+            self.problem = std::str::from_utf8(text).err().map(problem);
         }
     }
 }
@@ -40,27 +43,48 @@ fn utf8_problem(text: &[u8], error: std::str::Utf8Error) -> String {
     format!("invalid UTF-8 byte at index {i}: 0x{:02X}", text[i])
 }
 
+/// How many bytes of the string the library writes before an error: whole buffers.
+fn len_before_problem(text: &[u8], error: std::str::Utf8Error) -> usize {
+    const FULL: usize = 500;
+    let (mut written, mut waiting) = (0, 0);
+    let mut escape = Vec::new();
+    for chunk in text[..error.valid_up_to()].utf8_chunks() {
+        for c in chunk.valid().chars() {
+            escape.clear();
+            write_string(c.encode_utf8(&mut [0; 4]).as_bytes(), &mut escape);
+            waiting += escape.len() - 2;
+            if waiting >= FULL {
+                (written, waiting) = (written + waiting, 0);
+            }
+        }
+    }
+    written
+}
+
 impl Vm {
     /// Adds a value or cell as JSON to `out`, and its context to `c`. With `copy`, a path goes to the store.
     pub fn json(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         self.json_with(v, copy, Place::Unknown, Writer { out, contexts: c, problem: None, strict: true })
     }
 
-    /// The same for `--json`, which has a place for the value.
-    pub fn print_json(&mut self, v: Word, strict: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
-        let at = self.place_of_value(v);
+    /// The same for `--json`. `at` is the place of the value. After an error, `out` has the text that Nix writes before it.
+    pub fn print_json(
+        &mut self,
+        v: Word,
+        at: Place,
+        strict: bool,
+        out: &mut Vec<u8>,
+        c: &mut Union,
+    ) -> Result<(), Failed> {
         self.json_with(v, true, at, Writer { out, contexts: c, problem: None, strict })
     }
 
     fn json_with(&mut self, v: Word, copy: bool, at: Place, mut writer: Writer) -> Result<(), Failed> {
-        self.write_json(v, copy, at, &mut writer)?;
-        match writer.problem {
-            None => Ok(()),
-            Some(text) => {
-                Err(self
-                    .failed(Class::Eval, format!("JSON serialization error: [json.exception.type_error.316] {text}")))
-            }
-        }
+        let start = writer.out.len();
+        self.write_json(v, copy, at, &mut writer).inspect_err(|_| writer.out.truncate(start))?;
+        let Some((text, end)) = writer.problem else { return Ok(()) };
+        writer.out.truncate(end);
+        Err(self.failed(Class::Eval, format!("JSON serialization error: [json.exception.type_error.316] {text}")))
     }
 
     /// `at` is the attribute that has the value.

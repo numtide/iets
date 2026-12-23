@@ -80,6 +80,14 @@ pub(crate) fn function_place(_vm: &mut Vm, _body: BodyId, _held: u32) -> Option<
 }
 
 impl Vm {
+    /// The value of a cell, if Nix has evaluated it at this time.
+    ///
+    /// STAND-IN (team C): a constant with late code, such as a long string, is a thunk here, but not for Nix. The answer is
+    /// `known_value(cell)`.
+    pub(crate) fn printed_value(&mut self, cell: Word) -> Option<Word> {
+        self.heap.done(cell)
+    }
+
     /// Adds a value or a cell as `nix-instantiate --eval` prints it. It forces nothing: use `deep` before, for `--strict`.
     pub fn print(&mut self, v: Word, out: &mut Vec<u8>) -> Result<(), Failed> {
         self.print_new(v, &mut HashSet::new(), out)
@@ -87,7 +95,7 @@ impl Vm {
 
     /// `seen` has the sets by object, and the lists by cell.
     fn print_new(&mut self, cell: Word, seen: &mut HashSet<Word>, out: &mut Vec<u8>) -> Result<(), Failed> {
-        let Some(v) = self.heap.done(cell) else {
+        let Some(v) = self.printed_value(cell) else {
             let is_busy = self.heap.pending(cell) == Pending::Busy;
             out.extend_from_slice(if is_busy { CYCLE } else { "<CODE>" }.as_bytes());
             return Ok(());
@@ -180,7 +188,7 @@ impl Vm {
 
     /// Fails for the first thunk that the JSON of the value needs.
     fn need_evaluated(&mut self, cell: Word) -> Result<(), Failed> {
-        let Some(v) = self.heap.done(cell) else {
+        let Some(v) = self.printed_value(cell) else {
             let what = if self.heap.pending(cell) == Pending::Failed { "an error" } else { "a thunk" };
             return Err(self.failed(Class::Type, format!("cannot convert {what} to JSON")));
         };
@@ -261,7 +269,7 @@ impl Show {
             vm.fail(Class::Recursion, "stack overflow; max-call-depth exceeded");
             return;
         }
-        let Some(v) = vm.heap.done(cell) else {
+        let Some(v) = vm.printed_value(cell) else {
             return self.text(if vm.heap.pending(cell) == Pending::Busy { CYCLE } else { "«thunk»" });
         };
         if vm.heap.is_string(v) {

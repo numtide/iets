@@ -88,7 +88,7 @@ fn evaluate(vm: &mut Vm, command: &Command) -> Result<(), Failed> {
     }
     if command.from_stdin {
         let text = read_stdin(vm)?;
-        let cell = vm.eval_named("«stdin»", &text, &here);
+        let cell = vm.eval_named("«stdin»".as_bytes(), &text, &here);
         evaluate_input(vm, command, cell, args)?;
     }
     for input in &command.inputs {

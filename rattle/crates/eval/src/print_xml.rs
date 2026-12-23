@@ -83,8 +83,7 @@ impl Writer<'_> {
     }
 
     fn value(&mut self, cell: Word) -> Result<(), Failed> {
-        let value = if self.how.strict { Some(self.vm.forced(cell)?) } else { self.vm.heap.done(cell) };
-        let Some(v) = value else {
+        let Some(v) = self.known(cell)? else {
             self.empty("unevaluated", &[]);
             return Ok(());
         };
@@ -104,6 +103,11 @@ impl Writer<'_> {
         }
         self.constant(v);
         Ok(())
+    }
+
+    /// `None` for a thunk, if nobody asks for all parts.
+    fn known(&mut self, cell: Word) -> Result<Option<Word>, Failed> {
+        if self.how.strict { self.vm.forced(cell).map(Some) } else { Ok(self.vm.printed_value(cell)) }
     }
 
     fn nested(&mut self, cell: Word) -> Result<(), Failed> {
@@ -161,7 +165,7 @@ impl Writer<'_> {
     /// The text of an attribute that is an evaluated string.
     fn text_attribute(&mut self, set: Word, name: Sym) -> Result<Option<Vec<u8>>, Failed> {
         let Some(cell) = self.vm.get(set, name) else { return Ok(None) };
-        let value = if self.how.strict { Some(self.vm.forced(cell)?) } else { self.vm.heap.done(cell) };
+        let value = self.known(cell)?;
         Ok(value.filter(|&v| self.vm.heap.is_string(v)).map(|v| self.vm.text_of(v).to_vec()))
     }
 

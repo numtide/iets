@@ -40,6 +40,8 @@ pub struct Drvs {
 /// A derivation while its attributes are read.
 #[derive(Default)]
 struct Draft {
+    /// The argument of `derivationStrict`.
+    attrs: Word,
     name: Vec<u8>,
     /// `,("NAME","TEXT")` for each attribute, in the order of the names.
     env: Vec<u8>,
@@ -151,6 +153,7 @@ impl Vm {
         let name = self.explain(name, "while evaluating the derivation attribute 'name'")?;
         let mut draft = self.drvs.spare.pop().unwrap_or_default();
         draft.reset();
+        draft.attrs = attrs;
         draft.name.extend_from_slice(self.text_of(name));
         let result = self.read_attributes(attrs, &mut draft).and_then(|()| self.finished(&mut draft));
         if result.is_err() {
@@ -414,6 +417,21 @@ impl Vm {
         (key.0 as u128) << 64 | key.1 as u128
     }
 
+    /// The text of a derivation that this evaluation made. It is made again, because almost nobody reads it.
+    pub(crate) fn derivation_text(&mut self, drv: Sym) -> Result<Option<Vec<u8>>, Failed> {
+        let Some(attrs) = self.drvs.known.get(drv).map(|record| record.attrs).filter(|&attrs| attrs != NONE) else {
+            return Ok(None);
+        };
+        let name = self.get(attrs, sym::NAME).map_or(ERR, |name| self.force(name));
+        let mut draft = Draft { attrs, name: self.text_of(name).to_vec(), ..Draft::default() };
+        self.read_attributes(attrs, &mut draft)?;
+        let inputs = self.inputs_of(draft.context)?;
+        let outputs = self.outputs_of(&draft)?;
+        let (mut text, mut other) = (Vec::new(), Vec::new());
+        self.write_with(&draft, &inputs, outputs, &mut text, &mut other)?;
+        Ok(Some(text))
+    }
+
     fn new_derivation(&mut self, draft: &mut Draft) -> Result<Word, Failed> {
         let inputs = self.inputs_of(draft.context)?;
         self.check_draft(draft)?;
@@ -540,7 +558,8 @@ fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::eval;
+    use crate::testing::{eval, eval_with};
+    use crate::vm::Options;
 
     #[test]
     fn attributes_are_lazy_and_checked() {
@@ -561,5 +580,24 @@ mod tests {
             "let make = args: derivationStrict { name = \"a\"; builder = \"b\"; system = \"s\"; inherit args; }; in ";
         assert_eq!(eval(&format!("{make} make [ \"a b\" ] == make [ \"a b\" ]")), "true");
         assert_eq!(eval(&format!("{make} make [ \"a b\" ] == make [ \"a\" \"b\" ]")), "false");
+    }
+
+    #[test]
+    fn made_derivations_can_be_read() {
+        let of = |use_it: &str| {
+            format!("let d = derivation {{ name = \"x\"; builder = \"b\"; system = \"s\"; }}; in {use_it}")
+        };
+        let text = r#"Derive([("out","/nix/store/gwwjwi08fyrbrz2d8zkfvy65nzzq2czp-x","","")],[],[],"s","b",[],[("builder","b"),("name","x"),("out","/nix/store/gwwjwi08fyrbrz2d8zkfvy65nzzq2czp-x"),("system","s")])"#;
+        let read = of("builtins.readFile d.drvPath");
+        assert_eq!(eval(&read), format!("{text:?}"));
+        let imported = of("let i = import d.drvPath; in i.outPath == d.outPath && i.drvPath == d.drvPath");
+        assert_eq!(eval(&imported), "true");
+        assert_eq!(
+            eval(&of("(import d.drvPath).name + builtins.substring 0 6 (builtins.readFile d.drvPath)")),
+            "\"xDerive\""
+        );
+        let pure = || Options { pure: true, ..Options::default() };
+        assert_eq!(eval_with(pure(), &imported), "true");
+        assert!(eval_with(pure(), &read).contains("-x.drv' is forbidden in pure evaluation mode"));
     }
 }

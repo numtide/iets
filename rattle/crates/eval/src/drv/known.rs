@@ -19,6 +19,8 @@ pub enum Modulo {
 
 #[derive(Clone)]
 pub struct Record {
+    /// The set from which it was made, or `NONE` if it comes from the store.
+    pub attrs: Word,
     pub modulo: Modulo,
     /// The names in the order of their texts, and the strings of the paths. A string is a placeholder if nobody knows the
     /// path yet.
@@ -178,7 +180,7 @@ impl Vm {
             let name = self.syms.intern(output.name);
             outputs.push((name, self.output_string(drv, name, output.path)));
         }
-        Ok(Record { modulo, outputs, inputs: context })
+        Ok(Record { attrs: NONE, modulo, outputs, inputs: context })
     }
 
     fn modulo_of(&mut self, text: &[u8], read: &Read, context: CtxId) -> Result<Modulo, Failed> {

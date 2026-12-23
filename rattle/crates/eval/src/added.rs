@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::ctx::{Elem, tag};
 use crate::daemon::Daemon;
 use crate::error::{Class, Failed, Msg};
-use crate::files::{base_name, joined, parent};
+use crate::files::{base_name, internal_text, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::nar::{NarError, nar_hash, nar_hash_of_text};
 use crate::spath::{self, HASH_DIGITS, Method};
@@ -55,6 +55,9 @@ pub struct Adding<'n> {
     pub filter: Word,
     pub references: CtxId,
 }
+
+const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
 
 /// The limit of Nix for a chain of links.
 const MAX_LINKS: usize = 1024;
@@ -110,6 +113,12 @@ impl Added {
 impl Vm {
     /// Where a file is, if the evaluation may read it. `follow` says whether the last part can be a link to follow.
     pub fn access<'p>(&mut self, path: &'p [u8], follow: bool) -> Result<Located<'p>, Failed> {
+        if let Some(text) = internal_text(path) {
+            return Ok(Located::Text(text));
+        }
+        if path.ends_with(b".drv") {
+            self.add_made_derivation(path)?;
+        }
         if !self.options.pure {
             return Ok(self.files.added.locate(&self.options.store_dir, path));
         }
@@ -122,6 +131,20 @@ impl Vm {
         })
     }
 
+    /// Nix writes each derivation to its store, so an expression can read it.
+    fn add_made_derivation(&mut self, path: &[u8]) -> Result<(), Failed> {
+        let drv = self.syms.intern(path);
+        if self.is_added(drv) {
+            return Ok(());
+        }
+        let Some(text) = self.derivation_text(drv)? else { return Ok(()) };
+        let references = self.references_of(drv)?.into_iter().map(|item| Elem { item, tag: tag::PATH }).collect();
+        let object = Object::Text { text: text.leak(), references: self.ctxs.from_elems(references) };
+        // Pure evaluation can import it, but not read it.
+        self.files.added.objects.insert(path.to_vec(), object);
+        Ok(())
+    }
+
     pub fn is_allowed(&self, path: &[u8]) -> bool {
         if !self.options.pure {
             return true;
@@ -130,6 +153,7 @@ impl Vm {
         match spath::split(store, path) {
             Some((object, _)) => self.files.added.allowed.contains(object),
             // The folders above an allowed path are allowed.
+            None if self.files.added.allowed.is_empty() => false,
             None => path == b"/" || store.strip_prefix(path).is_some_and(|rest| matches!(rest, [] | [b'/', ..])),
         }
     }
@@ -152,6 +176,7 @@ impl Vm {
 
     /// The path without links in its folders, and with `last` none at its end. A part that does not exist stays.
     pub fn resolved(&mut self, path: &[u8], last: bool) -> Result<Vec<u8>, Failed> {
+        self.check_allowed(path)?;
         if path == b"/" {
             return Ok(path.to_vec());
         }
@@ -267,7 +292,13 @@ impl Vm {
     #[cold]
     pub(crate) fn fail_read(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
         let path = self.resolved(path, true).unwrap_or_else(|Failed| path.to_vec());
-        if is_missing(&error) { self.fail_no_path(&path) } else { self.fail_io(doing, &path, error) }
+        let msg = match error.raw_os_error() {
+            Some(EISDIR) => Msg::new("file '").bytes(&path).text("' is not a regular file"),
+            Some(ENOTDIR) if sys::stat(&path).is_ok() => Msg::new("'").bytes(&path).text("' is not a directory"),
+            _ if is_missing(&error) => return self.fail_no_path(&path),
+            _ => return self.fail_io(doing, &path, error),
+        };
+        self.failed(Class::Io, msg)
     }
 
     /// Whether this evaluation made the store object.

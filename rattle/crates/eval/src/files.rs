@@ -25,6 +25,12 @@ pub struct File {
 
 /// `<nix/…>` leads to files in the program.
 const INTERNAL_DIR: &[u8] = b"/__corepkgs__/";
+/// The text of a file that is a part of the evaluator.
+pub(crate) fn internal_text(path: &[u8]) -> Option<&'static [u8]> {
+    let name = path.strip_prefix(INTERNAL_DIR)?;
+    INTERNAL_FILES.iter().find(|file| file.0 == name).map(|file| file.1.as_bytes())
+}
+
 const INTERNAL_FILES: &[(&[u8], &str)] = &[
     (b"call-flake.nix", include_str!("nix/call-flake.nix")),
     (b"fetchurl.nix", include_str!("nix/fetchurl.nix")),
@@ -188,12 +194,6 @@ impl Vm {
     }
 
     fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
-        if let Some(name) = path.strip_prefix(INTERNAL_DIR) {
-            let text = INTERNAL_FILES.iter().find(|file| file.0 == name).map(|file| file.1);
-            let Some(text) = text else { return Err(self.fail_no_path(path)) };
-            let text = self.files.texts.keep(text.as_bytes());
-            return Ok(self.files.add(path, b"/__corepkgs__", text));
-        }
         let text = match self.access(path, true)? {
             Located::Disk(real) => match self.files.texts.read(&real) {
                 Ok(text) => text,

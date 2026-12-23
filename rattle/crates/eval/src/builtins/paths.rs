@@ -67,7 +67,7 @@ impl Vm {
     fn drv_at(&mut self, path: &[u8]) -> Option<Sym> {
         let is_drv = path.ends_with(b".drv") && spath::is_store_path(&self.options.store_dir, path);
         let drv = is_drv.then(|| self.syms.intern(path))?;
-        (!self.is_added(drv) && (self.is_made(drv) || sys::lstat(path).is_ok())).then_some(drv)
+        (self.is_made(drv) || !self.is_added(drv) && sys::lstat(path).is_ok()).then_some(drv)
     }
 
     fn import_drv(&mut self, drv: Sym) -> Answer {
@@ -308,9 +308,7 @@ fn store_path(vm: &mut Vm, a: Args) -> Answer {
     if !spath::is_store_path(&dir, &path) {
         path = vm.resolved(&path, true)?;
     }
-    let Some((object, _)) = spath::split(&dir, &path) else {
-        return Err(vm.failed(Class::Eval, Msg::new("path '").bytes(&path).text("' is not in the Nix store")));
-    };
+    let object = spath::object_of(&dir, &path).map_err(|error| vm.fail_name(error))?;
     let item = vm.syms.intern(object);
     let own = vm.ctxs.one(Elem { item, tag: tag::PATH });
     let context = vm.ctxs.join(context, own);

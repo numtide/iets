@@ -134,6 +134,9 @@ impl<'t> Read<'t> {
 
 impl Vm {
     pub(super) fn read_drv_file(&mut self, drv: Sym) -> Result<Vec<u8>, Failed> {
+        if let Some(text) = self.derivation_text(drv)? {
+            return Ok(text);
+        }
         let path = self.syms.text(drv).to_vec();
         match crate::sys::read_file(&path) {
             Ok(text) => Ok(text),

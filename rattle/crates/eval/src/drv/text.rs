@@ -113,7 +113,7 @@ impl Vm {
         made
     }
 
-    fn write_with(
+    pub(super) fn write_with(
         &mut self,
         draft: &Draft,
         inputs: &Inputs,
@@ -172,7 +172,7 @@ impl Vm {
             outputs.push((name, self.output_string(drv, name, paths.get(i).map_or(b"", |path| path))));
         }
         let made = self.result_set(drv, &outputs);
-        self.drvs.known.insert(drv, Record { modulo, outputs, inputs: inputs.context });
+        self.drvs.known.insert(drv, Record { attrs: draft.attrs, modulo, outputs, inputs: inputs.context });
         Ok(made)
     }
 

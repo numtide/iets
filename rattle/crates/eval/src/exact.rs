@@ -977,7 +977,7 @@ impl<'t> Exact<'t> {
             let Name::Static(name) = name else { unreachable!("a dynamic name always has a new set") };
             write_name(self.syms.text(*name), &mut path);
         }
-        let msg = Msg::new("attribute '").bytes(&path).text("' already defined");
+        let msg = Msg::new("attribute '").bytes(&path).text("' already defined at ");
         SyntaxError { byte: at, msg, other: Some(old) }
     }
 

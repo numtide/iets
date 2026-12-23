@@ -124,8 +124,10 @@ fn run(command: Command) -> ExitCode {
         }
     };
     let mut out = Vec::new();
-    let result = evaluate(&mut vm, &command, &mut out);
-    let result = vm.finish_checks().and(result);
+    let result = vm.checked(|vm| {
+        out.clear();
+        evaluate(vm, &command, &mut out)
+    });
     if command.stats {
         print_stats(&vm);
     }

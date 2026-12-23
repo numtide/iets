@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # workloads.sh BIN [WORKLOAD]...   checks the results of ../../../bench/workloads and counts instructions
+# The count is for `--check off`, so it does not have the work of the helper threads.
 # NIXPKGS: the source tree, the one that the results below belong to. PERF: the program, or nothing for no counts.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -21,9 +22,9 @@ counts=$(mktemp)
 trap 'rm -f "$counts"' EXIT
 code=0
 for name; do
-  count=()
-  [ -n "$perf" ] && count=("$perf" stat -x, -e instructions:u -o "$counts" --)
-  got=$("${count[@]}" "$bin" --eval "../../../bench/workloads/$name.nix") || true
+  got=$("$bin" --eval "../../../bench/workloads/$name.nix") || true
+  [ -z "$perf" ] || "$perf" stat -x, -e instructions:u -o "$counts" -- \
+    "$bin" --check off --eval "../../../bench/workloads/$name.nix" > /dev/null
   state=same
   [ "$got" = "\"/nix/store/${results[$name]}.drv\"" ] || { state="DIFFERENT $got"; code=1; }
   printf '%-14s %8s M  %s\n' "$name" "$(awk -F, '/instructions/ {printf "%.0f", $1 / 1e6}' "$counts")" "$state"

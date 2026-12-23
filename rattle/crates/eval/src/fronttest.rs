@@ -51,7 +51,7 @@ fn answer(text: &[u8]) -> String {
 fn message(text: &[u8], error: &SyntaxError) -> String {
     let mut out = format!("  error: {}", str::from_utf8(error.msg.as_bytes()).unwrap());
     if let Some(other) = error.other {
-        out.push_str(&format!(" at {}", place(text, other)));
+        out.push_str(&place(text, other));
     }
     if error.byte != NONE {
         out.push_str(&format!(" @ {}", place(text, error.byte)));

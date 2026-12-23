@@ -47,7 +47,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             late: true,
-            check: CheckMode::Off,
+            check: CheckMode::Helpers,
             lazy_print: false,
             pure: false,
             read_only: true,

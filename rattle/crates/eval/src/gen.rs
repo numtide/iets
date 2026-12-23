@@ -74,6 +74,12 @@ impl GenState {
         self.names[name as usize] = entry::CONSTANT | entry::BUILTIN | value as u64;
     }
 
+    /// The names that `define` got, by symbol.
+    pub fn global_names(&self) -> impl Iterator<Item = Sym> + '_ {
+        let is_global = |entry: &u64| entry & entry::BUILTIN != 0 && entry & entry::CONSTANT != 0;
+        self.names.iter().enumerate().filter(move |(_, entry)| is_global(entry)).map(|(name, _)| name as Sym)
+    }
+
     fn make_room(&mut self, symbols: usize) {
         if self.names.len() < symbols {
             self.names.resize(symbols + 1024, entry::UNKNOWN);

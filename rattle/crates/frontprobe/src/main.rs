@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use nixeval::exact::{self, Warning};
 use nixeval::lex::{Dialect, Lexer, Tok};
-use nixeval::parse::{SyntaxError, Tree, parse_to_show};
+use nixeval::parse::{SyntaxError, Tree, parse, parse_to_show};
 use nixeval::pos::line_col;
 use nixeval::quick::{Quick, Verdict};
 use nixeval::show::show;
@@ -19,7 +19,7 @@ const USAGE: &str = "usage: frontprobe show|check FILE..   the tree, or the erro
        frontprobe change SEED COUNT DIR FILE..  writes changed files as DIR/N.nix
        frontprobe compare FILE..       compares `show` for A.nix with the output of Nix in A.out
        frontprobe agree FILE..         the files where two parts of the front end disagree
-       frontprobe speed ROUNDS FILE..  nanoseconds and bytes for each part
+       frontprobe speed PART ROUNDS FILE..  the time for tokens, parse, late (a parse that skips) or check
   `--pipes` as the first word turns pipe operators on. NIX_GLOBALS names a file with the names that are defined
   everywhere.";
 
@@ -63,7 +63,7 @@ impl Probe {
             }
             ("compare", files) => self.compare(files),
             ("agree", files) => self.agree(files),
-            ("speed", [rounds, files @ ..]) => self.speed(rounds.parse().expect("a number"), files),
+            ("speed", [part, rounds, files @ ..]) => self.speed(part, rounds.parse().expect("a number"), files),
             _ => eprintln!("{USAGE}"),
         }
         std::io::stdout().write_all(&out).expect("standard output");
@@ -146,28 +146,26 @@ impl Probe {
         );
     }
 
-    fn speed(&mut self, rounds: u32, files: &[String]) {
+    fn speed(&mut self, part: &str, rounds: u32, files: &[String]) {
         let texts: Vec<Vec<u8>> = files.iter().map(|path| std::fs::read(path).expect("a file")).collect();
         let bytes: usize = texts.iter().map(Vec::len).sum();
-        let mut syms = Syms::new();
-        let mut tree = Tree::new();
+        let (mut syms, mut tree) = (Syms::new(), Tree::new());
         let dialect = self.dialect;
         let quick = &mut self.quick;
-        let mut best = [f64::MAX; 4];
+        let mut work: Box<dyn FnMut(&[u8])> = match part {
+            "tokens" => Box::new(|text| read_tokens(text, &mut syms)),
+            "parse" => Box::new(|text| drop(parse_to_show(text, &mut syms, b"/", &mut tree))),
+            "late" => Box::new(|text| drop(parse(text, &mut syms, b"/", true, &mut tree))),
+            "check" => Box::new(|text| _ = quick.check(text, dialect, &[])),
+            _ => return eprintln!("{USAGE}"),
+        };
+        let mut best = f64::MAX;
         for _ in 0..rounds {
-            let times = [
-                time(|| texts.iter().for_each(|text| read_tokens(text, &mut syms))),
-                time(|| texts.iter().for_each(|text| drop(parse_to_show(text, &mut syms, b"/", &mut tree)))),
-                time(|| texts.iter().for_each(|text| parse_late(text, &mut syms, &mut tree))),
-                time(|| texts.iter().for_each(|text| _ = quick.check(text, dialect, &[]))),
-            ];
-            for (best, time) in best.iter_mut().zip(times) {
-                *best = best.min(time);
-            }
+            let start = Instant::now();
+            texts.iter().for_each(|text| work(text));
+            best = best.min(start.elapsed().as_nanos() as f64);
         }
-        for (name, time) in ["tokens", "parse", "parse late", "check"].iter().zip(best) {
-            println!("{name:<10} {:8.2} ms  {:6.0} MB/s", time / 1e6, bytes as f64 * 1e3 / time);
-        }
+        println!("{part:<7} {:8.2} ms  {:6.0} MB/s", best / 1e6, bytes as f64 * 1e3 / best);
     }
 }
 
@@ -184,20 +182,10 @@ fn is_free_name(error: &SyntaxError) -> bool {
     error.msg.as_bytes().starts_with(b"undefined variable")
 }
 
-fn time(mut work: impl FnMut()) -> f64 {
-    let start = Instant::now();
-    work();
-    start.elapsed().as_nanos() as f64
-}
-
 /// The inside of strings goes through the lexer too, so the numbers of tokens are not exact.
 fn read_tokens(text: &[u8], syms: &mut Syms) {
     let mut lexer = Lexer::new(text, 0);
     while lexer.token(syms).kind != Tok::Eof {}
-}
-
-fn parse_late(text: &[u8], syms: &mut Syms, tree: &mut Tree) {
-    drop(nixeval::parse::parse(text, syms, b"/", true, tree));
 }
 
 fn write_error(text: &[u8], error: &SyntaxError, out: &mut Vec<u8>) {
@@ -205,7 +193,7 @@ fn write_error(text: &[u8], error: &SyntaxError, out: &mut Vec<u8>) {
     out.extend_from_slice(error.msg.as_bytes());
     if let Some(other) = error.other {
         let (line, column) = line_col(text, other);
-        out.extend_from_slice(format!(" at {line}:{column}").as_bytes());
+        out.extend_from_slice(format!("{line}:{column}").as_bytes());
     }
     if error.byte != NONE {
         let (line, column) = line_col(text, error.byte);

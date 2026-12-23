@@ -52,6 +52,11 @@ impl Vm {
         cell
     }
 
+    /// Whether the current error came because this cell needed its own value. For Nix, it does not run any more.
+    pub(crate) fn needed_itself(&mut self, cell: Word) -> bool {
+        self.error.cycle != NONE && self.shared_cell(self.error.cycle) == cell
+    }
+
     /// Whether `thunk` waits at `pc` for the other name, and Nix has no thunk there. Then the error is where `thunk` is needed.
     pub(crate) fn is_extra_step(&mut self, thunk: Word, pc: u32) -> bool {
         self.alias_of(thunk).is_some_and(|alias| alias.pc + 12 == pc) && self.shared_cell(thunk) != thunk

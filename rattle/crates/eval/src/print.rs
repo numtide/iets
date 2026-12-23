@@ -235,7 +235,8 @@ impl Show {
         }
         let cell = vm.shared_cell(cell);
         let Some(v) = vm.known_value(cell) else {
-            return self.text(if vm.heap.pending(cell) == Pending::Busy { CYCLE } else { "«thunk»" });
+            let is_busy = vm.heap.pending(cell) == Pending::Busy && !vm.needed_itself(cell);
+            return self.text(if is_busy { CYCLE } else { "«thunk»" });
         };
         if vm.heap.is_string(v) {
             let text = vm.text_of(v);

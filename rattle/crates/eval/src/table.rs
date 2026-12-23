@@ -32,7 +32,7 @@ impl Entry {
 
 /// 32 well mixed bits.
 #[inline(always)]
-pub fn spread(key: u64) -> u64 {
+fn spread(key: u64) -> u64 {
     key.wrapping_mul(SPREAD) >> 32
 }
 

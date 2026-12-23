@@ -22,14 +22,18 @@ pub fn each_name(text: &[u8], mut see: impl FnMut(&[u8])) -> bool {
     walk.is_clear
 }
 
+/// The letters after which no word starts. See `Filter::has_word`.
+static NO_START: Tables = tables([(b"ABCDFGHIJKLMNOabcdfghijklmno", 1), (b"PQRSTUVWXYZpqrstuvwxyz", 2), (b"_", 4)]);
+
 /// Some words that the parser of Nix can make a name of.
 pub(crate) struct Filter {
     words: Vec<Vec<u8>>,
     /// By the hash of a word.
     hashes: NumberMap,
-    /// The first bytes of the words, and the second ones.
+    /// The first bytes of the words, the second ones and the third ones.
     first: Tables,
     second: Tables,
+    third: Tables,
     /// A bit for the first two bytes of each word.
     starts: Vec<u64>,
 }
@@ -43,6 +47,7 @@ impl Filter {
             hashes: NumberMap::new(1 << 8),
             first: nothing,
             second: nothing,
+            third: nothing,
             starts: vec![0; 1 << 10],
         };
         for name in names {
@@ -56,16 +61,23 @@ impl Filter {
 
     fn add(&mut self, word: &[u8]) {
         add_byte(&mut self.first, word[0]);
-        for second in 0..=255 {
-            // `"a\bc"` is the name `abc`.
-            if word.get(1).is_none_or(|&c| c == second) || second == b'\\' {
-                let start = word[0] as usize | (second as usize) << 8;
-                self.starts[start / 64] |= 1 << (start % 64);
-                add_byte(&mut self.second, second);
-            }
+        // `"a\bc"` is the name `abc`.
+        match word {
+            [_, second, ..] => [*second, b'\\'].into_iter().for_each(|c| self.add_start(word[0], c)),
+            _ => (0..=255).for_each(|c| self.add_start(word[0], c)),
+        }
+        match word {
+            [_, second, third, ..] => [*second, *third, b'\\'].into_iter().for_each(|c| add_byte(&mut self.third, c)),
+            _ => self.third = Tables::new([u8::MAX; 32], [u8::MAX; 32]),
         }
         self.hashes.set(sym::hash(word) as u64, 0);
         self.words.push(word.to_vec());
+    }
+
+    fn add_start(&mut self, first: u8, second: u8) {
+        let start = first as usize | (second as usize) << 8;
+        self.starts[start / 64] |= 1 << (start % 64);
+        add_byte(&mut self.second, second);
     }
 
     /// If the answer is `false`, the parser of Nix makes none of the names from this text.
@@ -83,9 +95,13 @@ impl Filter {
 
     fn has_a_word(&self, text: &[u8]) -> bool {
         let (lanes, _) = text.as_chunks::<32>();
+        let mut before = 0;
         for (i, lane) in lanes.iter().enumerate() {
             let second = classes(lane, &self.second, u8::MAX) >> 1 | 1 << 31;
-            let mut starts = classes(lane, &self.first, u8::MAX) & second;
+            let third = classes(lane, &self.third, u8::MAX) >> 2 | 3 << 30;
+            let letters = classes(lane, &NO_START, u8::MAX);
+            let mut starts = classes(lane, &self.first, u8::MAX) & second & third & !(letters << 1 | before);
+            before = letters >> 31;
             while starts != 0 {
                 let at = i * 32 + starts.trailing_zeros() as usize;
                 starts &= starts - 1;

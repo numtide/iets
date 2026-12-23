@@ -315,3 +315,14 @@ Programs that `tests/fuzz` found, or made smaller by hand.
 = [ true true false false [ /a <nix/x> /z ] ]
 > [ (dirOf <nix/x> + "z") (<nix/x> + "z") (<nix/x> + "/../z") (<nix/x> + "" == /x) ]
 = [ /z /xz /z true ]
+> let b = 1 + c; c = __addErrorContext (builtins.trace [ b c ] "x") b; in b
+~ trace: [ «thunk» «potential infinite recursion» ]
+… entering the infinite recursion
+… in an operand of '+'
+… x
+! infinite recursion encountered
+> let type = __addErrorContext (builtins.trace [ b ] 1) b; b = type; in b
+~ trace: [ «thunk» ]
+… entering the infinite recursion
+… while evaluating the error message passed to builtins.addErrorContext, another error occurred: cannot coerce an integer to a string: 1
+! infinite recursion encountered

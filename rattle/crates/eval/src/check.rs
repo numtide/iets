@@ -124,13 +124,12 @@ impl Shared {
 fn work(job: Job) -> Vec<Finding> {
     let answers = job.shared.are_fine(&job.texts);
     let unsure = job.texts.into_iter().zip(answers).filter(|(_, is_fine)| !is_fine);
-    let findings = unsure
+    unsure
         .map(|(text, _)| {
             let reading = job.shared.read_exactly(&text, &mut exact::first_symbols());
             Finding { text, reading }
         })
-        .collect();
-    findings
+        .collect()
 }
 
 impl Checks {

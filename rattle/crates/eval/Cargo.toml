@@ -1,0 +1,29 @@
+[package]
+name = "nixeval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "nixeval"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nixeval"
+path = "src/main.rs"
+# The library has the same name, and cargo would write both documents to one place.
+doc = false
+
+[features]
+# build.sh sets it, and Cargo never does.
+rattle = []
+# Counts operations and objects. `nixeval --stats` prints them.
+stats = []
+
+[dependencies]
+native = { path = "../native" }
+
+[lints.clippy]
+new_without_default = "allow"
+len_without_is_empty = "allow"

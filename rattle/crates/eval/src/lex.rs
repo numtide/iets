@@ -1,0 +1,563 @@
+//! The lexer, as N/lexer.l: the longest match wins.
+//!
+//! It gives the tokens outside of strings and paths. The parser reads the inside of those itself.
+
+use crate::sym::{self, Syms};
+use crate::word::Sym;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Tok {
+    // The keywords, in the order of their symbols.
+    If,
+    Then,
+    Else,
+    Assert,
+    With,
+    Let,
+    In,
+    Rec,
+    Inherit,
+    Id,
+    Int,
+    Float,
+    /// The opening quote. The parser continues at `Lexer::next`.
+    Str,
+    IndStr,
+    /// The first part of a path, up to a `${` or to its end.
+    Path,
+    SearchPath,
+    Uri,
+    DollarCurly,
+    Eof,
+    Eq,
+    Ne,
+    Le,
+    Ge,
+    Lt,
+    Gt,
+    And,
+    Or,
+    Implies,
+    Update,
+    Concat,
+    Ellipsis,
+    Not,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Question,
+    Assign,
+    Semicolon,
+    Colon,
+    Comma,
+    At,
+    Dot,
+    ParenOpen,
+    ParenClose,
+    BraceOpen,
+    BraceClose,
+    BracketOpen,
+    BracketClose,
+    Unknown,
+}
+
+const KEYWORDS: [Tok; sym::KEYWORDS as usize] =
+    [Tok::If, Tok::Then, Tok::Else, Tok::Assert, Tok::With, Tok::Let, Tok::In, Tok::Rec, Tok::Inherit];
+
+#[derive(Clone, Copy, Debug)]
+pub struct Token {
+    pub kind: Tok,
+    /// The byte where it starts.
+    pub at: u32,
+    /// The byte after its end.
+    pub end: u32,
+    /// The symbol of an identifier or a keyword.
+    pub sym: Sym,
+}
+
+pub mod class {
+    /// Continues an identifier.
+    pub const ID: u8 = 1;
+    /// PATH_CHAR of the lexer of Nix.
+    pub const PATH: u8 = 2;
+    pub const URI: u8 = 4;
+    /// Starts an identifier.
+    pub const START: u8 = 8;
+    pub const SPACE: u8 = 16;
+    pub const DIGIT: u8 = 32;
+    /// Occurs in the scheme of a URI.
+    pub const SCHEME: u8 = 64;
+    /// Can end an operator of two bytes.
+    pub const SECOND: u8 = 128;
+}
+
+const CLASSES: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = class_of(i as u8);
+        i += 1;
+    }
+    table
+};
+
+const fn class_of(c: u8) -> u8 {
+    let mut class = 0;
+    if c.is_ascii_alphabetic() || c == b'_' {
+        class |= class::START | class::ID | class::PATH;
+    }
+    if c.is_ascii_digit() {
+        class |= class::DIGIT | class::ID | class::PATH;
+    }
+    if c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.') {
+        class |= class::SCHEME | class::PATH;
+    }
+    if matches!(c, b'-' | b'\'') {
+        class |= class::ID;
+    }
+    if c.is_ascii_alphanumeric() || is_uri_mark(c) {
+        class |= class::URI;
+    }
+    if matches!(c, b' ' | b'\n' | b'\t' | b'\r') {
+        class |= class::SPACE;
+    }
+    if matches!(c, b'\'' | b'{' | b'=' | b'&' | b'|' | b'>' | b'/' | b'+' | b'.') {
+        class |= class::SECOND;
+    }
+    class
+}
+
+const fn is_uri_mark(c: u8) -> bool {
+    matches!(
+        c,
+        b'%' | b'/'
+            | b'?'
+            | b':'
+            | b'@'
+            | b'&'
+            | b'='
+            | b'+'
+            | b'$'
+            | b','
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+    )
+}
+
+#[inline(always)]
+pub fn is_class(c: u8, class: u8) -> bool {
+    CLASSES[c as usize] & class != 0
+}
+
+/// A byte of value 1 in each place of a word.
+const EACH: u64 = 0x0101_0101_0101_0101;
+
+#[inline(always)]
+fn word_at(text: &[u8], at: usize) -> Option<u64> {
+    text.get(at..)?.first_chunk::<8>().map(|bytes| u64::from_le_bytes(*bytes))
+}
+
+/// The highest bit of each byte that is zero. Bytes after the first zero can be wrong.
+#[inline(always)]
+fn zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(EACH) & !word & EACH << 7
+}
+
+/// The next byte that is `a`, `b` or `c`, or the end of the text.
+#[inline(always)]
+pub fn next_of(text: &[u8], mut at: usize, a: u8, b: u8, c: u8) -> usize {
+    while let Some(word) = word_at(text, at) {
+        let [a, b, c] = [a, b, c].map(|mark| zero_bytes(word ^ (EACH * mark as u64)));
+        if a | b | c != 0 {
+            return at + (a | b | c).trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    while at < text.len() && text[at] != a && text[at] != b && text[at] != c {
+        at += 1;
+    }
+    at
+}
+
+/// The end of the comment `# …` that starts here.
+#[inline(never)]
+pub fn line_end(text: &[u8], at: usize) -> usize {
+    next_of(text, at, b'\n', b'\r', b'\r')
+}
+
+/// The end of the comment `/* … */` that starts here. Without its end it is no comment, but operators.
+#[inline(never)]
+pub fn comment_end(text: &[u8], start: usize) -> Option<usize> {
+    let mut at = start + 2;
+    while at + 1 < text.len() {
+        if text[at] == b'*' && text[at + 1] == b'/' {
+            return Some(at + 2);
+        }
+        at += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+pub struct Lexer<'t> {
+    pub text: &'t [u8],
+    /// Where the next token starts, or space before it.
+    pub next: usize,
+    /// No path and no URI starts before this byte. So the parts of `a.b.c` do not read the same text again.
+    plain: usize,
+}
+
+impl<'t> Lexer<'t> {
+    pub fn new(text: &'t [u8], start: usize) -> Lexer<'t> {
+        Lexer { text, next: start, plain: start }
+    }
+
+    /// The byte at an index, or 0 after the end.
+    #[inline(always)]
+    pub fn byte(&self, at: usize) -> u8 {
+        if at < self.text.len() { self.text[at] } else { 0 }
+    }
+
+    #[inline(always)]
+    pub fn is(&self, at: usize, class: u8) -> bool {
+        is_class(self.byte(at), class)
+    }
+
+    /// The end of a run of bytes of a class.
+    #[inline(always)]
+    pub fn run(&self, mut at: usize, class: u8) -> usize {
+        while self.is(at, class) {
+            at += 1;
+        }
+        at
+    }
+
+    /// The end of the text that continues a path here. After the first token, a path can have `//`.
+    pub fn path_rest(&self, mut at: usize) -> usize {
+        while self.is(at, class::PATH) || self.byte(at) == b'/' {
+            at += 1;
+        }
+        at
+    }
+
+    #[inline(always)]
+    pub fn starts_interpolation(&self, at: usize) -> bool {
+        self.byte(at) == b'$' && self.byte(at + 1) == b'{'
+    }
+
+    /// The end of a run of space, without comments.
+    #[inline(always)]
+    pub fn space_end(&self, mut at: usize) -> usize {
+        while self.is(at, class::SPACE) {
+            at += 1;
+            if self.text[at - 1] == b'\n' {
+                while word_at(self.text, at) == Some(EACH * b' ' as u64) {
+                    at += 8;
+                }
+            }
+        }
+        at
+    }
+
+    /// Skips space and comments.
+    #[inline(always)]
+    pub fn skip_space(&mut self) {
+        // All bytes that start either are at most `/`.
+        if self.byte(self.next) <= b'/' {
+            self.skip_space_here();
+        }
+    }
+
+    #[inline(never)]
+    fn skip_space_here(&mut self) {
+        loop {
+            self.next = self.space_end(self.next);
+            match (self.byte(self.next), self.byte(self.next + 1)) {
+                (b'#', _) => self.next = line_end(self.text, self.next),
+                (b'/', b'*') => match comment_end(self.text, self.next) {
+                    Some(end) => self.next = end,
+                    None => return,
+                },
+                _ => return,
+            }
+        }
+    }
+
+    /// After `let`: whether this is the old form `let { …; body = …; }`.
+    pub fn opens_old_let(&self) -> bool {
+        let mut ahead = *self;
+        ahead.skip_space();
+        ahead.byte(ahead.next) == b'{'
+    }
+
+    pub fn token(&mut self, y: &mut Syms) -> Token {
+        self.skip_space();
+        let at = self.next;
+        let (kind, end) = self.scan(at);
+        self.next = end;
+        if kind != Tok::Id {
+            return Token { kind, at: at as u32, end: end as u32, sym: 0 };
+        }
+        let sym = y.intern(&self.text[at..end]);
+        let keyword = sym.wrapping_sub(sym::FIRST_KEYWORD) as usize;
+        let kind = if keyword < KEYWORDS.len() { KEYWORDS[keyword] } else { Tok::Id };
+        Token { kind, at: at as u32, end: end as u32, sym }
+    }
+
+    /// The token that starts at a byte, and its end. A keyword is an `Id` here.
+    #[inline(always)]
+    pub fn scan(&mut self, at: usize) -> (Tok, usize) {
+        let first = self.byte(at);
+        if !is_class(first, class::START) {
+            return self.scan_other(at, first);
+        }
+        let end = self.run(at + 1, class::ID);
+        if at >= self.plain
+            && matches!(self.byte(end), b'/' | b'.' | b'+' | b':')
+            && let Some(found) = self.path_or_uri(at)
+        {
+            return found;
+        }
+        (Tok::Id, end)
+    }
+
+    #[inline(never)]
+    fn scan_other(&mut self, at: usize, first: u8) -> (Tok, usize) {
+        if is_class(first, class::PATH) || matches!(first, b'/' | b'~') {
+            if at >= self.plain
+                && let Some(found) = self.path_or_uri(at)
+            {
+                return found;
+            }
+            if let Some(number) = self.number(at) {
+                return number;
+            }
+        }
+        if first == b'<'
+            && let Some(end) = self.search_path_end(at)
+        {
+            return (Tok::SearchPath, end);
+        }
+        let (kind, length) = self.mark(at);
+        (kind, at + length)
+    }
+
+    #[inline(never)]
+    fn path_or_uri(&mut self, at: usize) -> Option<(Tok, usize)> {
+        let stop = if self.byte(at) == b'~' { at + 1 } else { self.run(at, class::PATH) };
+        match self.byte(stop) {
+            b'/' => self.path_end(stop).map(|end| (Tok::Path, end)),
+            b':' => self.uri_end(at).map(|end| (Tok::Uri, end)),
+            _ => {
+                self.plain = stop;
+                None
+            }
+        }
+    }
+
+    /// The end of a path whose first slash is here: PATH, HPATH, or one segment and a slash before a `${`.
+    fn path_end(&self, slash: usize) -> Option<usize> {
+        let mut at = slash;
+        while self.byte(at) == b'/' && self.is(at + 1, class::PATH) {
+            at = self.run(at + 1, class::PATH);
+        }
+        if self.byte(at) != b'/' {
+            return Some(at);
+        }
+        if at > slash || self.starts_interpolation(at + 1) { Some(at + 1) } else { None }
+    }
+
+    fn uri_end(&self, at: usize) -> Option<usize> {
+        let colon = self.run(at, class::SCHEME);
+        if self.is(at, class::START) && self.byte(colon) == b':' && self.is(colon + 1, class::URI) {
+            Some(self.run(colon + 1, class::URI))
+        } else {
+            None
+        }
+    }
+
+    fn search_path_end(&self, at: usize) -> Option<usize> {
+        let mut end = self.run(at + 1, class::PATH);
+        if end == at + 1 {
+            return None;
+        }
+        while self.byte(end) == b'/' && self.is(end + 1, class::PATH) {
+            end = self.run(end + 1, class::PATH);
+        }
+        if self.byte(end) == b'>' { Some(end + 1) } else { None }
+    }
+
+    fn number(&self, at: usize) -> Option<(Tok, usize)> {
+        let digits = self.run(at, class::DIGIT);
+        let after_dot = digits + 1;
+        let is_float = self.byte(digits) == b'.'
+            && match digits - at {
+                0 => self.is(after_dot, class::DIGIT),
+                1 if self.byte(at) == b'0' => self.is(after_dot, class::DIGIT),
+                _ => self.byte(at) != b'0',
+            };
+        if is_float {
+            return Some((Tok::Float, self.exponent_end(self.run(after_dot, class::DIGIT))));
+        }
+        if digits > at { Some((Tok::Int, digits)) } else { None }
+    }
+
+    fn exponent_end(&self, at: usize) -> usize {
+        if !matches!(self.byte(at), b'e' | b'E') {
+            return at;
+        }
+        let digits = if matches!(self.byte(at + 1), b'+' | b'-') { at + 2 } else { at + 1 };
+        if self.is(digits, class::DIGIT) { self.run(digits, class::DIGIT) } else { at }
+    }
+
+    /// An operator or a bracket, and its length.
+    fn mark(&self, at: usize) -> (Tok, usize) {
+        let (first, second) = (self.byte(at), self.byte(at + 1));
+        if is_class(second, class::SECOND) {
+            match (first, second) {
+                (b'\'', b'\'') => return (Tok::IndStr, 2),
+                (b'$', b'{') => return (Tok::DollarCurly, 2),
+                (b'=', b'=') => return (Tok::Eq, 2),
+                (b'!', b'=') => return (Tok::Ne, 2),
+                (b'<', b'=') => return (Tok::Le, 2),
+                (b'>', b'=') => return (Tok::Ge, 2),
+                (b'&', b'&') => return (Tok::And, 2),
+                (b'|', b'|') => return (Tok::Or, 2),
+                (b'-', b'>') => return (Tok::Implies, 2),
+                (b'/', b'/') => return (Tok::Update, 2),
+                (b'+', b'+') => return (Tok::Concat, 2),
+                (b'.', b'.') if self.byte(at + 2) == b'.' => return (Tok::Ellipsis, 3),
+                _ => {}
+            }
+        }
+        if at >= self.text.len() { (Tok::Eof, 0) } else { (SINGLE[first as usize], 1) }
+    }
+}
+
+const SINGLE: [Tok; 256] = {
+    let mut table = [Tok::Unknown; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = single(i as u8);
+        i += 1;
+    }
+    table
+};
+
+const fn single(c: u8) -> Tok {
+    match c {
+        b'"' => Tok::Str,
+        b'<' => Tok::Lt,
+        b'>' => Tok::Gt,
+        b'!' => Tok::Not,
+        b'+' => Tok::Add,
+        b'-' => Tok::Sub,
+        b'*' => Tok::Mul,
+        b'/' => Tok::Div,
+        b'?' => Tok::Question,
+        b'=' => Tok::Assign,
+        b';' => Tok::Semicolon,
+        b':' => Tok::Colon,
+        b',' => Tok::Comma,
+        b'@' => Tok::At,
+        b'.' => Tok::Dot,
+        b'(' => Tok::ParenOpen,
+        b')' => Tok::ParenClose,
+        b'{' => Tok::BraceOpen,
+        b'}' => Tok::BraceClose,
+        b'[' => Tok::BracketOpen,
+        b']' => Tok::BracketClose,
+        _ => Tok::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(text: &str) -> Vec<(Tok, String)> {
+        let mut syms = Syms::new();
+        let mut lexer = Lexer::new(text.as_bytes(), 0);
+        let mut found = Vec::new();
+        loop {
+            let token = lexer.token(&mut syms);
+            if token.kind == Tok::Eof {
+                return found;
+            }
+            found.push((token.kind, text[token.at as usize..token.end as usize].to_string()));
+        }
+    }
+
+    fn check(text: &str, expected: &[(Tok, &str)]) {
+        let expected: Vec<(Tok, String)> = expected.iter().map(|(kind, text)| (*kind, text.to_string())).collect();
+        assert_eq!(kinds(text), expected, "{text}");
+    }
+
+    #[test]
+    fn longest_match() {
+        check("a.b/c", &[(Tok::Path, "a.b/c")]);
+        check("a'/b", &[(Tok::Id, "a'"), (Tok::Path, "/b")]);
+        check("1.5/2", &[(Tok::Path, "1.5/2")]);
+        check("x:x", &[(Tok::Uri, "x:x")]);
+        check("x: x", &[(Tok::Id, "x"), (Tok::Colon, ":"), (Tok::Id, "x")]);
+        check("a+b:c", &[(Tok::Uri, "a+b:c")]);
+        check("a_b:c", &[(Tok::Id, "a_b"), (Tok::Colon, ":"), (Tok::Id, "c")]);
+        check("a -b/c", &[(Tok::Id, "a"), (Tok::Path, "-b/c")]);
+        check("a->b", &[(Tok::Id, "a-"), (Tok::Gt, ">"), (Tok::Id, "b")]);
+        check("~/x", &[(Tok::Path, "~/x")]);
+        check("./a/${x}", &[(Tok::Path, "./a/"), (Tok::DollarCurly, "${"), (Tok::Id, "x"), (Tok::BraceClose, "}")]);
+        check("a / b", &[(Tok::Id, "a"), (Tok::Div, "/"), (Tok::Id, "b")]);
+        check("a.b.c/d", &[(Tok::Path, "a.b.c/d")]);
+        check("a_b.c:d", &[(Tok::Id, "a_b"), (Tok::Dot, "."), (Tok::Uri, "c:d")]);
+        check("a.b_c d/e", &[(Tok::Id, "a"), (Tok::Dot, "."), (Tok::Id, "b_c"), (Tok::Path, "d/e")]);
+        check("1:x", &[(Tok::Int, "1"), (Tok::Colon, ":"), (Tok::Id, "x")]);
+        check("a'.b/c", &[(Tok::Id, "a'"), (Tok::Path, ".b/c")]);
+        check("<a/b> <a", &[(Tok::SearchPath, "<a/b>"), (Tok::Lt, "<"), (Tok::Id, "a")]);
+    }
+
+    #[test]
+    fn numbers() {
+        check(
+            "1 1.5 1. .5 0.5 1.e3",
+            &[
+                (Tok::Int, "1"),
+                (Tok::Float, "1.5"),
+                (Tok::Float, "1."),
+                (Tok::Float, ".5"),
+                (Tok::Float, "0.5"),
+                (Tok::Float, "1.e3"),
+            ],
+        );
+        check("1e3", &[(Tok::Int, "1"), (Tok::Id, "e3")]);
+        check("0.", &[(Tok::Int, "0"), (Tok::Dot, ".")]);
+    }
+
+    #[test]
+    fn comments_of_all_sizes() {
+        for size in 0..40 {
+            for end in ["\n", "\r", "\u{e9}\n"] {
+                let text = format!("a #{}{end}{} b", "x".repeat(size), " ".repeat(size));
+                check(&text, &[(Tok::Id, "a"), (Tok::Id, "b")]);
+            }
+            check(&format!("a #{}", "x".repeat(size)), &[(Tok::Id, "a")]);
+            check(&format!("a /*{}*/ b", "x".repeat(size)), &[(Tok::Id, "a"), (Tok::Id, "b")]);
+        }
+        check("a /* b", &[(Tok::Id, "a"), (Tok::Div, "/"), (Tok::Mul, "*"), (Tok::Id, "b")]);
+        check("a /*/", &[(Tok::Id, "a"), (Tok::Div, "/"), (Tok::Mul, "*"), (Tok::Div, "/")]);
+    }
+
+    #[test]
+    fn space_and_comments() {
+        check(
+            "a # b\n /* c * / */ d ... or if",
+            &[(Tok::Id, "a"), (Tok::Id, "d"), (Tok::Ellipsis, "..."), (Tok::Id, "or"), (Tok::If, "if")],
+        );
+    }
+}

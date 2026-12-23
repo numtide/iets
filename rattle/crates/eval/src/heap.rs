@@ -1,0 +1,601 @@
+//! Objects and thunks in one region at a fixed address. Nothing is freed, and nothing moves.
+//!
+//! An object starts with a header `kind:8 | x:24`, the kind in the low byte. Offsets are in words:
+//!
+//! | Kind | x | +1 | +2 and more |
+//! |---|---|---|---|
+//! | `Set` | origin | shape | slots |
+//! | `List` | length | item 0 | items. If `x` is `LONG_LIST`, the length is at +1 and item 0 at +2 |
+//! | `Lambda` | body | frame word | |
+//! | `Str` | `FROM_SET` or 0 | context | length, bytes |
+//! | `Path` | 0 | 0 | length, bytes |
+//! | `Float` | 0 | 0 | `f64` |
+//! | `Big` | 0 | 0 | `i64`, outside of the range of small integers |
+//! | `Pap` | argument count | function word | arguments |
+//! | `Frame` | slot count | outer frame word | slots |
+//! | `Mapped` | 0 | shape | slots, function cell, source set |
+//! | `Overlay` | origin | shape or `NO_SHAPE` | left, right, flat set or 0, `bound:24 \| depth << 24` |
+//!
+//! A thunk has a state word, and at +1 the value, the frame, the function cell or the error number. See `state`.
+
+use crate::sym::Syms;
+use crate::sys::{self, HEAP_BYTES, LARGE_WORDS, OBJECT_BYTES, OBJECT_START, Region};
+use crate::word::*;
+
+/// The state word of a thunk. The two low bits tell the kind of state.
+pub mod state {
+    /// Any other thunk with these low bits is done, too.
+    pub const DONE: u32 = 0;
+    /// `body << 2 | CODE`, then the frame.
+    pub const CODE: u32 = 1;
+    /// `body << 2 | BUSY`: a control record waits for the result.
+    pub const BUSY: u32 = 2;
+    /// `n << 2 | APPLY`, then the function cell and n argument cells.
+    pub const APPLY: u32 = 3;
+    /// Done with a value whose identity Nix can see, so a slot keeps the thunk word.
+    pub const DONE_CELL: u32 = 4;
+    /// Marks a busy application: `BUSY_APPLY | n << 2 | BUSY`.
+    pub const BUSY_APPLY: u32 = 1 << 31;
+    /// Then the number of the error. A body number has 24 bits, so no busy thunk looks like this.
+    pub const FAILED: u32 = 0x4000_0002;
+}
+
+/// The place of the slots of a set, a frame or a partial application.
+pub const SLOTS: usize = 2;
+const STRING_BYTES: usize = 3;
+const LONG_LIST: u32 = 0xFF_FFFF;
+/// In the header of a string: `+` made it from a set, so a path on the right side is not copied to the store.
+const FROM_SET: u32 = 1;
+
+#[cfg(feature = "rattle")]
+#[inline(always)]
+pub(crate) fn at(w: Word) -> *mut u32 {
+    std::ptr::without_provenance_mut(BASE.wrapping_add((w as usize).wrapping_mul(8)))
+}
+
+/// For rustc, a cast from a number may give a pointer to a region that rustc knows nothing of. For Rattle, such a cast hides
+/// the address from the optimizer.
+#[cfg(not(feature = "rattle"))]
+#[inline(always)]
+pub(crate) fn at(w: Word) -> *mut u32 {
+    BASE.wrapping_add((w as usize).wrapping_mul(8)) as *mut u32
+}
+
+/// The word of an object, a thunk or a frame.
+#[inline(always)]
+pub(crate) fn word_of(p: *mut u32) -> Word {
+    (p.addr().wrapping_sub(BASE) >> 3) as u32
+}
+
+#[inline(always)]
+pub(crate) fn header(kind: Kind, x: u32) -> u32 {
+    kind as u32 | x << 8
+}
+
+#[inline(always)]
+pub(crate) unsafe fn kind_at(p: *mut u32) -> u32 {
+    unsafe { *p & 0xFF }
+}
+
+/// Writes two words at once.
+#[inline(always)]
+pub(crate) unsafe fn write_pair(p: *mut u32, low: u32, high: u32) {
+    unsafe { (p as *mut u64).write((high as u64) << 32 | low as u64) }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn read_pair(p: *mut u32) -> (u32, u32) {
+    let both = unsafe { (p as *const u64).read() };
+    (both as u32, (both >> 32) as u32)
+}
+
+/// Counters for the `stats` feature.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Counts {
+    pub thunks: u64,
+    pub applications: u64,
+    pub sets: u64,
+    pub frames: u64,
+    pub promoted: u64,
+    pub updates: u64,
+    pub overlays: u64,
+    pub cache_misses: u64,
+    /// The steps of `Vm::transfer`, by `Next`.
+    pub steps: [u64; 6],
+    /// The records that `Vm::transfer` ends, by `record`. The last count is for thunks.
+    pub records: [u64; 8],
+}
+
+#[macro_export]
+macro_rules! count {
+    ($counter:expr) => {
+        #[cfg(feature = "stats")]
+        {
+            $counter += 1;
+        }
+    };
+}
+
+pub struct Heap {
+    hp: *mut u32,
+    tp: *mut u32,
+    pub(crate) region: Region,
+    /// The frame of a file: no slots, no outer frame.
+    pub root_frame: Word,
+    pub counts: Counts,
+}
+
+impl Heap {
+    pub fn new() -> std::io::Result<Heap> {
+        let region = Region::new()?;
+        let hp = std::ptr::without_provenance_mut(BASE + OBJECT_START);
+        let tp = std::ptr::without_provenance_mut(BASE + OBJECT_BYTES);
+        let mut heap = Heap { hp, tp, region, root_frame: 0, counts: Counts::default() };
+        let root = heap.alloc(2);
+        unsafe { write_pair(root, header(Kind::Frame, 0), 0) };
+        heap.root_frame = word_of(root);
+        Ok(heap)
+    }
+
+    /// Bytes of objects and of thunks.
+    pub fn used(&self) -> (usize, usize) {
+        (self.hp.addr() - BASE - OBJECT_START, self.tp.addr() - BASE - OBJECT_BYTES)
+    }
+
+    /// Room for an object. The caller fills all of it before the next allocation or force.
+    #[inline(always)]
+    pub(crate) fn alloc(&mut self, words: usize) -> *mut u32 {
+        if words >= LARGE_WORDS {
+            self.check_large(words);
+        }
+        let object = self.hp;
+        self.hp = unsafe { object.add((words + 1) & !1) };
+        object
+    }
+
+    /// Smaller objects cannot jump over the guard at the end of the area.
+    #[cold]
+    #[inline(never)]
+    fn check_large(&self, words: usize) {
+        let room = (BASE + OBJECT_BYTES - LARGE_WORDS * 4).saturating_sub(self.hp.addr());
+        if words * 4 > room {
+            sys::exit_full("heap");
+        }
+    }
+
+    #[inline(always)]
+    pub fn thunk(&mut self, body: BodyId, frame: Word) -> Word {
+        crate::count!(self.counts.thunks);
+        let thunk = self.tp;
+        unsafe {
+            self.tp = thunk.add(2);
+            write_pair(thunk, body << 2 | state::CODE, frame);
+        }
+        word_of(thunk)
+    }
+
+    /// A thunk that applies `f` to `args`.
+    #[inline]
+    pub fn app(&mut self, f: Word, args: &[Word]) -> Word {
+        crate::count!(self.counts.applications);
+        let thunk = self.tp;
+        unsafe {
+            self.tp = thunk.add((2 + args.len() + 1) & !1);
+            write_pair(thunk, (args.len() as u32) << 2 | state::APPLY, f);
+            for (i, &arg) in args.iter().enumerate() {
+                *thunk.add(2 + i) = arg;
+            }
+        }
+        debug_assert!(self.tp.addr() < BASE + HEAP_BYTES);
+        word_of(thunk)
+    }
+
+    /// The value of a thunk that is done.
+    #[inline(always)]
+    pub fn done(&self, cell: Word) -> Option<Word> {
+        if !is_thunk(cell) {
+            return Some(cell);
+        }
+        let (state, value) = unsafe { read_pair(at(cell)) };
+        if state & 3 == state::DONE { Some(value) } else { None }
+    }
+
+    /// `None` for an immediate word.
+    #[inline(always)]
+    pub fn kind(&self, w: Word) -> Option<Kind> {
+        if !is_obj(w) {
+            return None;
+        }
+        debug_assert!(w != 0);
+        let kind = unsafe { kind_at(at(w)) } as u8;
+        debug_assert!((Kind::Set as u8..=Kind::Overlay as u8).contains(&kind), "word {w:x} has kind {kind}");
+        Some(unsafe { std::mem::transmute::<u8, Kind>(kind) })
+    }
+
+    #[inline(always)]
+    fn is_kind(&self, w: Word, kind: Kind) -> bool {
+        is_obj(w) && unsafe { kind_at(at(w)) } == kind as u32
+    }
+
+    #[inline]
+    pub fn int(&mut self, i: i64) -> Word {
+        match small_int_word(i) {
+            Some(word) => word,
+            None => self.wide(Kind::Big, i as u64),
+        }
+    }
+
+    pub fn float(&mut self, f: f64) -> Word {
+        self.wide(Kind::Float, f.to_bits())
+    }
+
+    fn wide(&mut self, kind: Kind, bits: u64) -> Word {
+        let object = self.alloc(4);
+        unsafe {
+            write_pair(object, header(kind, 0), 0);
+            (object.add(2) as *mut u64).write(bits);
+        }
+        word_of(object)
+    }
+
+    #[inline(always)]
+    unsafe fn wide_bits(&self, w: Word) -> u64 {
+        unsafe { (at(w).add(2) as *const u64).read() }
+    }
+
+    #[inline]
+    pub fn as_int(&self, w: Word) -> Option<i64> {
+        if is_small_int(w) {
+            Some(small_int(w))
+        } else if self.is_kind(w, Kind::Big) {
+            Some(unsafe { self.wide_bits(w) } as i64)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_float(&self, w: Word) -> Option<f64> {
+        if self.is_kind(w, Kind::Float) { Some(f64::from_bits(unsafe { self.wide_bits(w) })) } else { None }
+    }
+
+    /// The value of an integer or a float.
+    pub fn as_number(&self, w: Word) -> Option<f64> {
+        self.as_int(w).map(|i| i as f64).or_else(|| self.as_float(w))
+    }
+
+    fn text_object(&mut self, kind: Kind, x: u32, len: usize, context: CtxId) -> (Word, &mut [u8]) {
+        if len > u32::MAX as usize {
+            sys::exit_full("string");
+        }
+        let object = self.alloc(STRING_BYTES + len.div_ceil(4));
+        unsafe {
+            write_pair(object, header(kind, x), context);
+            *object.add(2) = len as u32;
+            (word_of(object), std::slice::from_raw_parts_mut(object.add(STRING_BYTES) as *mut u8, len))
+        }
+    }
+
+    pub fn string(&mut self, bytes: &[u8], context: CtxId) -> Word {
+        let (word, room) = self.text_object(Kind::Str, 0, bytes.len(), context);
+        room.copy_from_slice(bytes);
+        word
+    }
+
+    /// `fill` writes all bytes.
+    pub fn string_with(&mut self, len: usize, context: CtxId, fill: impl FnOnce(&mut [u8])) -> Word {
+        let (word, room) = self.text_object(Kind::Str, 0, len, context);
+        fill(room);
+        word
+    }
+
+    /// The text of a set that is the first operand of `+`. Only `Vm::add` reads the mark, and it never returns this object.
+    pub fn string_from_set(&mut self, bytes: &[u8], context: CtxId) -> Word {
+        let (word, room) = self.text_object(Kind::Str, FROM_SET, bytes.len(), context);
+        room.copy_from_slice(bytes);
+        word
+    }
+
+    pub fn is_from_set(&self, w: Word) -> bool {
+        is_obj(w) && unsafe { *at(w) } == header(Kind::Str, FROM_SET)
+    }
+
+    pub fn path(&mut self, bytes: &[u8]) -> Word {
+        let (word, room) = self.text_object(Kind::Path, 0, bytes.len(), 0);
+        room.copy_from_slice(bytes);
+        word
+    }
+
+    #[inline(always)]
+    unsafe fn text_at(&self, w: Word) -> &[u8] {
+        unsafe {
+            let object = at(w);
+            std::slice::from_raw_parts(object.add(STRING_BYTES) as *const u8, *object.add(2) as usize)
+        }
+    }
+
+    /// The bytes and the context of a string.
+    #[inline(always)]
+    pub fn str<'h>(&'h self, y: &'h Syms, w: Word) -> Option<(&'h [u8], CtxId)> {
+        if is_symbol(w) {
+            Some((y.text(word_sym(w)), 0))
+        } else if self.is_kind(w, Kind::Str) {
+            Some(unsafe { (self.text_at(w), *at(w).add(1)) })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_string(&self, w: Word) -> bool {
+        is_symbol(w) || self.is_kind(w, Kind::Str)
+    }
+
+    /// The context of a string, or 0.
+    #[inline(always)]
+    pub fn context(&self, w: Word) -> CtxId {
+        if self.is_kind(w, Kind::Str) { unsafe { *at(w).add(1) } } else { 0 }
+    }
+
+    pub fn as_path(&self, w: Word) -> Option<&[u8]> {
+        if self.is_kind(w, Kind::Path) { Some(unsafe { self.text_at(w) }) } else { None }
+    }
+
+    pub fn list(&mut self, items: &[Word]) -> Word {
+        self.list_with(items.len(), |room| room.copy_from_slice(items))
+    }
+
+    /// `fill` writes all items. It cannot allocate, because the heap is borrowed.
+    #[inline]
+    pub fn list_with(&mut self, n: usize, fill: impl FnOnce(&mut [Word])) -> Word {
+        if n == 0 {
+            return EMPTY_LIST;
+        }
+        let (word, items) = self.new_list(n);
+        fill(unsafe { std::slice::from_raw_parts_mut(items, n) });
+        word
+    }
+
+    /// `make` gives the items, first to last. It can allocate, but it cannot run code.
+    #[inline]
+    pub fn list_of(&mut self, n: usize, mut make: impl FnMut(&mut Heap, usize) -> Word) -> Word {
+        if n == 0 {
+            return EMPTY_LIST;
+        }
+        let (word, items) = self.new_list(n);
+        for i in 0..n {
+            let item = make(self, i);
+            unsafe { *items.add(i) = item };
+        }
+        word
+    }
+
+    /// The list of all items of some lists.
+    pub fn join_lists(&mut self, lists: &[Word]) -> Word {
+        let n = lists.iter().map(|&list| self.items(list).expect("a list").len()).sum();
+        if n == 0 {
+            return EMPTY_LIST;
+        }
+        let (word, mut to) = self.new_list(n);
+        for &list in lists {
+            let items = self.items(list).expect("a list");
+            unsafe {
+                std::ptr::copy_nonoverlapping(items.as_ptr(), to, items.len());
+                to = to.add(items.len());
+            }
+        }
+        word
+    }
+
+    /// The string of the bytes of some strings and paths.
+    pub fn join_texts(&mut self, y: &Syms, parts: &[Word], context: CtxId) -> Word {
+        let len = parts.iter().map(|&part| self.text_of(y, part).len()).sum();
+        let (word, room) = self.text_object(Kind::Str, 0, len, context);
+        let mut to = room.as_mut_ptr();
+        for &part in parts {
+            let text = self.text_of(y, part);
+            unsafe {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+                to = to.add(text.len());
+            }
+        }
+        word
+    }
+
+    /// A part of a string or a path, with a new context.
+    pub fn slice(&mut self, y: &Syms, w: Word, range: std::ops::Range<usize>, context: CtxId) -> Word {
+        let from = self.text_of(y, w)[range.clone()].as_ptr();
+        let (word, room) = self.text_object(Kind::Str, 0, range.len(), context);
+        unsafe { std::ptr::copy_nonoverlapping(from, room.as_mut_ptr(), range.len()) };
+        word
+    }
+
+    /// The bytes of a string or a path that is no symbol. This does not borrow the symbols.
+    #[inline(always)]
+    pub fn text_of_object(&self, w: Word) -> &[u8] {
+        assert!(self.is_kind(w, Kind::Str) || self.is_kind(w, Kind::Path));
+        unsafe { self.text_at(w) }
+    }
+
+    /// The bytes of a string or a path.
+    #[inline(always)]
+    pub fn text_of<'h>(&'h self, y: &'h Syms, w: Word) -> &'h [u8] {
+        if is_symbol(w) {
+            return y.text(word_sym(w));
+        }
+        self.text_of_object(w)
+    }
+
+    /// Item `i` of a list. Use this in a loop that calls functions, because `items` borrows the heap.
+    #[inline(always)]
+    pub fn item(&self, list: Word, i: usize) -> Word {
+        self.items(list).expect("a list")[i]
+    }
+
+    /// A list of `n > 0` items that the caller fills.
+    #[inline(always)]
+    pub(crate) fn new_list(&mut self, n: usize) -> (Word, *mut Word) {
+        if n >= LONG_LIST as usize {
+            return self.new_long_list(n);
+        }
+        let object = self.alloc(1 + n);
+        unsafe {
+            *object = header(Kind::List, n as u32);
+            (word_of(object), object.add(1))
+        }
+    }
+
+    #[cold]
+    fn new_long_list(&mut self, n: usize) -> (Word, *mut Word) {
+        if n > u32::MAX as usize {
+            sys::exit_full("list");
+        }
+        let object = self.alloc(2 + n);
+        unsafe {
+            write_pair(object, header(Kind::List, LONG_LIST), n as u32);
+            (word_of(object), object.add(2))
+        }
+    }
+
+    /// The items of a list. It is an empty slice for `[ ]`.
+    #[inline(always)]
+    pub fn items(&self, w: Word) -> Option<&[Word]> {
+        if self.is_kind(w, Kind::List) {
+            let object = at(w);
+            return Some(unsafe {
+                match *object >> 8 {
+                    LONG_LIST => std::slice::from_raw_parts(object.add(2), *object.add(1) as usize),
+                    n => std::slice::from_raw_parts(object.add(1), n as usize),
+                }
+            });
+        }
+        if w == EMPTY_LIST { Some(&[]) } else { None }
+    }
+
+    #[inline]
+    pub fn is_list(&self, w: Word) -> bool {
+        w == EMPTY_LIST || self.is_kind(w, Kind::List)
+    }
+
+    /// The body and the frame of a lambda.
+    #[inline(always)]
+    pub fn lambda(&self, w: Word) -> Option<(BodyId, Word)> {
+        if !self.is_kind(w, Kind::Lambda) {
+            return None;
+        }
+        let (header, frame) = unsafe { read_pair(at(w)) };
+        Some((header >> 8, frame))
+    }
+
+    #[inline(always)]
+    pub(crate) fn new_lambda(&mut self, body: BodyId, frame: Word) -> Word {
+        let object = self.alloc(2);
+        unsafe { write_pair(object, header(Kind::Lambda, body), frame) };
+        word_of(object)
+    }
+
+    /// `f` with too few arguments.
+    pub fn partial(&mut self, f: Word, args: &[Word]) -> Word {
+        let object = self.alloc(SLOTS + args.len());
+        unsafe {
+            write_pair(object, header(Kind::Pap, args.len() as u32), f);
+            for (i, &arg) in args.iter().enumerate() {
+                *object.add(SLOTS + i) = arg;
+            }
+        }
+        word_of(object)
+    }
+
+    /// The function and the arguments of a partial application.
+    pub fn as_partial(&self, w: Word) -> Option<(Word, &[Word])> {
+        if !self.is_kind(w, Kind::Pap) {
+            return None;
+        }
+        unsafe {
+            let object = at(w);
+            let args = std::slice::from_raw_parts(object.add(SLOTS), (*object >> 8) as usize);
+            Some((*object.add(1), args))
+        }
+    }
+
+    pub fn is_function(&self, w: Word) -> bool {
+        is_builtin(w) || self.is_kind(w, Kind::Lambda) || self.is_kind(w, Kind::Pap)
+    }
+
+    /// Nix can see the identity of such a value, so a slot must not swap its cell for the value.
+    #[inline(always)]
+    pub fn keeps_cell(&self, w: Word) -> bool {
+        if is_obj(w) {
+            const PLAIN: u32 = 1 << Kind::Str as u32 | 1 << Kind::Path as u32 | 1 << Kind::Big as u32;
+            return PLAIN >> unsafe { kind_at(at(w)) } & 1 == 0;
+        }
+        is_builtin(w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::heap;
+
+    #[test]
+    fn numbers_come_back() {
+        let (_lock, mut heap) = heap();
+        for i in [0, -1, 1 << 28, -(1 << 28) - 1, i64::MAX, i64::MIN] {
+            let word = heap.int(i);
+            assert_eq!(heap.as_int(word), Some(i));
+            assert_eq!(heap.as_float(word), None);
+            assert!(!heap.keeps_cell(word));
+        }
+        let word = heap.float(-0.5);
+        assert_eq!(heap.as_float(word), Some(-0.5));
+        assert_eq!(heap.as_number(word), Some(-0.5));
+        assert!(heap.keeps_cell(word));
+    }
+
+    #[test]
+    fn texts_keep_bytes_and_context() {
+        let (_lock, mut heap) = heap();
+        let mut syms = Syms::new();
+        let symbol = sym_word(syms.intern(b"symbol"));
+        assert_eq!(heap.str(&syms, symbol), Some((&b"symbol"[..], 0)));
+        for size in 0..20 {
+            let bytes: Vec<u8> = (0..size).collect();
+            let word = heap.string(&bytes, 7);
+            assert_eq!(heap.str(&syms, word), Some((&bytes[..], 7)));
+            let path = heap.path(&bytes);
+            assert_eq!(heap.as_path(path), Some(&bytes[..]));
+            assert_eq!(heap.str(&syms, path), None);
+        }
+        let marked = heap.string_from_set(b"x", 0);
+        assert!(heap.is_from_set(marked) && !heap.is_from_set(symbol));
+    }
+
+    #[test]
+    fn lists_of_all_sizes() {
+        let (_lock, mut heap) = heap();
+        assert_eq!(heap.list(&[]), EMPTY_LIST);
+        for n in [1, 2, 3, LONG_LIST as usize - 1, LONG_LIST as usize, LONG_LIST as usize + 1] {
+            let list = heap.list_with(n, |items| {
+                for (i, item) in items.iter_mut().enumerate() {
+                    *item = i as u32;
+                }
+            });
+            let items = heap.items(list).unwrap();
+            assert_eq!((items.len(), items[n - 1]), (n, n as u32 - 1));
+        }
+        assert_eq!(heap.items(EMPTY_SET), None);
+    }
+
+    #[test]
+    fn functions_and_thunks() {
+        let (_lock, mut heap) = heap();
+        let lambda = heap.new_lambda(77, 5);
+        assert_eq!(heap.lambda(lambda), Some((77, 5)));
+        let partial = heap.partial(lambda, &[1, 2, 3]);
+        assert_eq!(heap.as_partial(partial), Some((lambda, &[1, 2, 3][..])));
+        assert!(heap.is_function(partial) && heap.is_function(FIRST_BUILTIN) && !heap.is_function(NULL));
+        let thunk = heap.thunk(3, 4);
+        assert!(is_thunk(thunk) && heap.done(thunk).is_none());
+        assert_eq!(heap.done(TRUE), Some(TRUE));
+    }
+}

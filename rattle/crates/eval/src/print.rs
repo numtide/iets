@@ -1,0 +1,341 @@
+//! Values as text: the output of `nix-instantiate --eval`, and values in error messages.
+
+use std::collections::HashSet;
+
+use crate::error::{Class, Failed};
+use crate::lex::{class, is_class};
+use crate::run::MAX_NATIVE_DEPTH;
+use crate::sym;
+use crate::vm::Vm;
+use crate::word::*;
+
+/// The fields of `Vm` for this module.
+#[derive(Default)]
+pub struct PrintState {}
+
+/// `%g` of C: 6 digits, without zeros at the end.
+pub fn short_float(f: f64) -> String {
+    if !f.is_finite() {
+        return special_float(f);
+    }
+    let digits = format!("{f:.5e}");
+    let (mantissa, exponent) = digits.split_once('e').expect("an exponent");
+    let exponent: i32 = exponent.parse().expect("a number");
+    if (-4..6).contains(&exponent) {
+        return without_zeros(&format!("{f:.*}", (5 - exponent) as usize)).to_string();
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{}e{sign}{:02}", without_zeros(mantissa), exponent.abs())
+}
+
+/// `%f` of C: 6 digits after the point.
+pub fn fixed_float(f: f64) -> String {
+    if f.is_finite() { format!("{f:.6}") } else { special_float(f) }
+}
+
+fn special_float(f: f64) -> String {
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    format!("{sign}{}", if f.is_nan() { "nan" } else { "inf" })
+}
+
+fn without_zeros(digits: &str) -> &str {
+    if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits }
+}
+
+/// A string literal of the Nix language.
+pub fn write_string(text: &[u8], out: &mut Vec<u8>) {
+    out.push(b'"');
+    for (i, &c) in text.iter().enumerate() {
+        match c {
+            b'"' | b'\\' => out.extend_from_slice(&[b'\\', c]),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'$' if text.get(i + 1) == Some(&b'{') => out.extend_from_slice(b"\\$"),
+            _ => out.push(c),
+        }
+    }
+    out.push(b'"');
+}
+
+/// The name of an attribute, with quotes if it needs them.
+pub fn write_name(name: &[u8], out: &mut Vec<u8>) {
+    let is_plain = name.first().is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+        && name.iter().all(|&c| is_class(c, class::ID));
+    let is_keyword =
+        matches!(name, b"if" | b"then" | b"else" | b"assert" | b"with" | b"let" | b"in" | b"rec" | b"inherit");
+    if is_plain && !is_keyword { out.extend_from_slice(name) } else { write_string(name, out) }
+}
+
+const REPEATED: &str = "«repeated»";
+
+impl Vm {
+    /// Adds a value or a cell as `nix-instantiate --eval` prints it. It forces nothing: use `deep` before, for `--strict`.
+    pub fn print(&mut self, v: Word, out: &mut Vec<u8>) -> Result<(), Failed> {
+        self.print_new(v, &mut HashSet::new(), out)
+    }
+
+    /// `seen` has the sets by object, and the lists by cell.
+    fn print_new(&mut self, cell: Word, seen: &mut HashSet<Word>, out: &mut Vec<u8>) -> Result<(), Failed> {
+        let Some(v) = self.heap.done(cell) else {
+            out.extend_from_slice(b"<CODE>");
+            return Ok(());
+        };
+        let is_set = self.is_set(v);
+        if !is_set && !self.heap.is_list(v) {
+            self.print_simple(v, out);
+            return Ok(());
+        }
+        let is_empty = matches!(v, EMPTY_SET | EMPTY_LIST);
+        if !is_empty && !seen.insert(if is_set { v } else { cell }) {
+            out.extend_from_slice(REPEATED.as_bytes());
+            return Ok(());
+        }
+        self.nested(|vm| {
+            out.extend_from_slice(if is_set { b"{ " } else { b"[ " });
+            if is_set {
+                let shape = vm.shape_of(v);
+                for k in 0..vm.set_size(v) {
+                    let (name, cell) = vm.nth_by_name(v, shape, k);
+                    write_name(vm.syms.text(name), out);
+                    out.extend_from_slice(b" = ");
+                    vm.print_new(cell, seen, out)?;
+                    out.extend_from_slice(b"; ");
+                }
+            } else {
+                for i in 0..vm.length(v) {
+                    vm.print_new(vm.heap.item(v, i), seen, out)?;
+                    out.push(b' ');
+                }
+            }
+            out.push(if is_set { b'}' } else { b']' });
+            Ok(())
+        })
+    }
+
+    fn print_simple(&self, v: Word, out: &mut Vec<u8>) {
+        if self.heap.is_string(v) {
+            write_string(self.text_of(v), out);
+        } else if !self.print_scalar(v, out) {
+            let name = match self.heap.kind(v) {
+                None => "<PRIMOP>",
+                Some(Kind::Pap) if is_builtin(self.innermost(v)) => "<PRIMOP-APP>",
+                Some(_) => "<LAMBDA>",
+            };
+            out.extend_from_slice(name.as_bytes());
+        }
+    }
+
+    /// Adds a constant, a number or a path. False for another value.
+    fn print_scalar(&self, v: Word, out: &mut Vec<u8>) -> bool {
+        let text = match v {
+            NULL => "null".to_string(),
+            TRUE => "true".to_string(),
+            FALSE => "false".to_string(),
+            _ => {
+                if let Some(path) = self.heap.as_path(v) {
+                    out.extend_from_slice(path);
+                    return true;
+                }
+                match (self.heap.as_int(v), self.heap.as_float(v)) {
+                    (Some(i), _) => i.to_string(),
+                    (_, Some(f)) => short_float(f),
+                    _ => return false,
+                }
+            }
+        };
+        out.extend_from_slice(text.as_bytes());
+        true
+    }
+
+    /// The function of a partial application.
+    fn innermost(&self, mut f: Word) -> Word {
+        while let Some((inner, _)) = self.heap.as_partial(f) {
+            f = inner;
+        }
+        f
+    }
+
+    /// A value for `trace`, without limits.
+    pub fn show_all(&mut self, v: Word) -> Vec<u8> {
+        self.show_with(v, usize::MAX, usize::MAX)
+    }
+
+    /// A value for an error message: `errorPrintOptions` in N/include/nix/expr/print-options.hh, without colors.
+    pub fn show(&mut self, v: Word) -> Vec<u8> {
+        self.show_with(v, 10, 1024)
+    }
+
+    fn show_with(&mut self, v: Word, items: usize, bytes: usize) -> Vec<u8> {
+        let mut show = Show { seen: HashSet::new(), names: 0, elements: 0, items, bytes, out: Vec::new() };
+        show.cell(self, v, 0);
+        show.out
+    }
+}
+
+/// `Printer` in N/print.cc.
+///
+/// STAND-IN (team G): a function has no position, and there is no layout with several lines.
+struct Show {
+    seen: HashSet<Word>,
+    /// How many names and elements are printed.
+    names: usize,
+    elements: usize,
+    /// The limit for the depth, the names and the elements.
+    items: usize,
+    /// The limit for one string.
+    bytes: usize,
+    out: Vec<u8>,
+}
+
+impl Show {
+    fn text(&mut self, text: &str) {
+        self.out.extend_from_slice(text.as_bytes());
+    }
+
+    fn elided(&mut self, count: usize, what: &str) {
+        let plural = if count == 1 { "" } else { "s" };
+        self.text(&format!("«{count} {what}{plural} elided»"));
+    }
+
+    fn cell(&mut self, vm: &mut Vm, cell: Word, depth: usize) {
+        if depth > MAX_NATIVE_DEPTH as usize {
+            vm.fail(Class::Recursion, "stack overflow; max-call-depth exceeded");
+            return;
+        }
+        let Some(v) = vm.heap.done(cell) else { return self.text("«thunk»") };
+        if vm.heap.is_string(v) {
+            let text = vm.text_of(v);
+            write_string(&text[..text.len().min(self.bytes)], &mut self.out);
+            if text.len() > self.bytes {
+                self.text(" ");
+                self.elided(text.len() - self.bytes, "byte");
+            }
+        } else if vm.is_set(v) {
+            self.set(vm, v, depth);
+        } else if vm.heap.is_list(v) {
+            self.list(vm, cell, v, depth);
+        } else if !vm.print_scalar(v, &mut self.out) {
+            self.function(vm, v);
+        }
+    }
+
+    fn set(&mut self, vm: &mut Vm, set: Word, depth: usize) {
+        if !self.seen.insert(set) {
+            return self.text(REPEATED);
+        }
+        if depth >= self.items {
+            return self.text("{ ... }");
+        }
+        self.text("{");
+        let (shape, n) = (vm.shape_of(set), vm.set_size(set));
+        for (done, k) in self.name_order(vm, set, shape).into_iter().enumerate() {
+            self.text(" ");
+            if self.names >= self.items {
+                self.elided(n as usize - done, "attribute");
+                break;
+            }
+            let (name, cell) = vm.nth_by_name(set, shape, k);
+            write_name(vm.syms.text(name), &mut self.out);
+            self.text(" = ");
+            self.cell(vm, cell, depth + 1);
+            self.text(";");
+            self.names += 1;
+        }
+        self.text(" }");
+    }
+
+    /// With a limit, `type` and `_type` come first.
+    fn name_order(&self, vm: &mut Vm, set: Word, shape: ShapeId) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..vm.set_size(set)).collect();
+        if self.items != usize::MAX {
+            let other_type = vm.syms.intern(b"_type");
+            vm.shapes.order(shape, &vm.syms);
+            order.sort_by_key(|&k| {
+                let (name, _) = vm.shapes.nth_by_name(shape, k);
+                name != sym::TYPE && name != other_type
+            });
+        }
+        order
+    }
+
+    fn list(&mut self, vm: &mut Vm, cell: Word, list: Word, depth: usize) {
+        let n = vm.length(list);
+        if n != 0 && !self.seen.insert(cell) {
+            return self.text(REPEATED);
+        }
+        if depth >= self.items {
+            return self.text("[ ... ]");
+        }
+        self.text("[");
+        for i in 0..n {
+            self.text(" ");
+            if self.elements >= self.items {
+                self.elided(n - i, "item");
+                break;
+            }
+            self.cell(vm, vm.heap.item(list, i), depth + 1);
+            self.elements += 1;
+        }
+        self.text(" ]");
+    }
+
+    fn function(&mut self, vm: &Vm, f: Word) {
+        let inner = vm.innermost(f);
+        if is_builtin(inner) {
+            let start = if f == inner { "" } else { "partially applied " };
+            return self.text(&format!("«{start}primop {}»", vm.builtin_name(inner)));
+        }
+        self.text("«lambda");
+        if let Some(name) = vm.heap.lambda(inner).and_then(|(body, _)| vm.code.name_of(body)) {
+            self.text(" ");
+            self.out.extend_from_slice(vm.syms.text(name));
+        }
+        self.text("»");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{eval, vm};
+
+    #[test]
+    fn floats() {
+        for (f, short, fixed) in [
+            (0.0, "0", "0.000000"),
+            (1.5, "1.5", "1.500000"),
+            (-0.1, "-0.1", "-0.100000"),
+            (1e6, "1e+06", "1000000.000000"),
+            (123456.7, "123457", "123456.700000"),
+            (999999.9, "1e+06", "999999.900000"),
+            (0.0001, "0.0001", "0.000100"),
+            (0.00001, "1e-05", "0.000010"),
+            (f64::INFINITY, "inf", "inf"),
+            (-f64::NAN, "-nan", "-nan"),
+        ] {
+            assert_eq!((&*short_float(f), &*fixed_float(f)), (short, fixed));
+        }
+    }
+
+    #[test]
+    fn values() {
+        for (expression, expected) in [
+            ("[ 1 [ ] { } null true ]", "[ 1 [ ] { } null true ]"),
+            ("{ b = \"x\\n\\${\"; a = /p; }", "{ a = /p; b = \"x\\n\\${\"; }"),
+            ("let s = { x = 1; }; in [ s s ]", "[ { x = 1; } «repeated» ]"),
+            ("[ (x: x) builtins.add (builtins.add 1) ]", "[ <LAMBDA> <PRIMOP> <PRIMOP-APP> ]"),
+        ] {
+            assert_eq!(eval(expression), expected);
+        }
+    }
+
+    #[test]
+    fn values_in_errors() {
+        let (_lock, mut vm) = vm();
+        let value = vm.eval_text(b"{ b = 1 + 1; a = [ \"x\" ]; \"c d\" = f: f; type = 2; }", b"/");
+        let value = vm.force(value);
+        let shown = String::from_utf8(vm.show(value)).unwrap();
+        assert_eq!(shown, "{ type = 2; a = [ \"x\" ]; b = «thunk»; \"c d\" = «lambda c d»; }");
+    }
+}

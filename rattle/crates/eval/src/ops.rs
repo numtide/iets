@@ -1,0 +1,616 @@
+//! What Nix does with values: comparison, arithmetic, text of a value, deep evaluation.
+
+use std::collections::HashSet;
+
+use crate::code::part;
+use crate::error::{Class, Failed, Msg};
+use crate::parse::canonical_path;
+use crate::print::fixed_float;
+use crate::run::MAX_NATIVE_DEPTH;
+use crate::sym;
+use crate::vm::Vm;
+use crate::word::*;
+
+/// The fields of `Vm` for this module.
+#[derive(Default)]
+pub struct OpsState {}
+
+/// The options of `coerceToString` in N/eval.cc.
+#[derive(Clone, Copy, Debug)]
+pub struct Coerce {
+    /// Take numbers, Booleans, null and lists, too.
+    pub more: bool,
+    /// Copy a path to the store and take the store path.
+    pub copy: bool,
+    /// Every path value is canonical here, so this changes nothing.
+    pub canon: bool,
+}
+
+impl Coerce {
+    /// A string, a path as it is, or a set that stands for one of them.
+    pub const PLAIN: Coerce = Coerce { more: false, copy: false, canon: true };
+    pub const COPY: Coerce = Coerce { more: false, copy: true, canon: true };
+    /// `toString`
+    pub const MORE: Coerce = Coerce { more: true, copy: false, canon: true };
+    /// An attribute of a derivation.
+    pub const ENV: Coerce = Coerce { more: true, copy: true, canon: true };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arith {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl Vm {
+    /// Runs a native function that can call itself. Too many levels are an error, as they are for Nix.
+    #[inline(always)]
+    pub fn nested<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
+        if self.machine.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.too_deep());
+        }
+        self.machine.native_depth += 1;
+        let result = f(self);
+        self.machine.native_depth -= 1;
+        result
+    }
+
+    #[cold]
+    fn too_deep(&mut self) -> Failed {
+        self.failed(Class::Recursion, "stack overflow; max-call-depth exceeded")
+    }
+
+    /// `force` for a function that returns a `Result`.
+    #[inline(always)]
+    pub fn forced(&mut self, cell: Word) -> Result<Word, Failed> {
+        match self.force(cell) {
+            ERR => Err(Failed),
+            value => Ok(value),
+        }
+    }
+
+    /// `call` for a function that returns a `Result`.
+    #[inline(always)]
+    pub fn called(&mut self, f: Word, args: &[Word]) -> Result<Word, Failed> {
+        match self.call(f, args) {
+            ERR => Err(Failed),
+            value => Ok(value),
+        }
+    }
+
+    // Comparison.
+
+    /// `a == b` for two values.
+    pub fn value_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+        if !is_obj(a) && !is_obj(b) {
+            // Symbols, small integers and constants have one word each.
+            return Ok(a == b && !is_builtin(a));
+        }
+        self.nested(|vm| vm.objects_eq(a, b))
+    }
+
+    #[inline(never)]
+    fn objects_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+        if self.heap.is_string(a) {
+            return Ok(self.heap.is_string(b) && self.text_of(a) == self.text_of(b));
+        }
+        if let (Some(x), Some(y)) = (self.heap.as_int(a), self.heap.as_int(b)) {
+            return Ok(x == y);
+        }
+        if let (Some(x), Some(y)) = (self.heap.as_number(a), self.heap.as_number(b)) {
+            return Ok(x == y);
+        }
+        if self.heap.is_list(a) && self.heap.is_list(b) {
+            return self.lists_eq(a, b);
+        }
+        if self.is_set(a) && self.is_set(b) {
+            return self.sets_eq(a, b);
+        }
+        Ok(self.heap.as_path(a).is_some() && self.heap.as_path(a) == self.heap.as_path(b))
+    }
+
+    /// `==` for two elements. Here the same cell is equal to itself, also with a function or a NaN in it.
+    pub fn cell_eq(&mut self, x: Word, y: Word) -> Result<bool, Failed> {
+        let a = self.forced(x)?;
+        let b = self.forced(y)?;
+        if x == y { Ok(true) } else { self.value_eq(a, b) }
+    }
+
+    fn lists_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+        let n = self.length(a);
+        if n != self.length(b) {
+            return Ok(false);
+        }
+        for i in 0..n {
+            if !self.cell_eq(self.heap.item(a, i), self.heap.item(b, i))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn sets_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+        if self.is_derivation(a)?
+            && self.is_derivation(b)?
+            && let (Some(x), Some(y)) = (self.get(a, sym::OUT_PATH), self.get(b, sym::OUT_PATH))
+        {
+            return self.cell_eq(x, y);
+        }
+        let shape = self.shape_of(a);
+        let same_names = shape == self.shape_of(b);
+        if !same_names && self.set_size(a) != self.set_size(b) {
+            return Ok(false);
+        }
+        // Nix forces the values before the first name that is different.
+        for i in 0..self.set_size(a) {
+            let other = self.shape_of(b);
+            if !same_names && self.shapes.names(shape)[i as usize] != self.shapes.names(other)[i as usize] {
+                return Ok(false);
+            }
+            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            if !self.cell_eq(x, y)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the `type` of a value is `"derivation"`.
+    pub fn is_derivation(&mut self, v: Word) -> Result<bool, Failed> {
+        if !self.is_set(v) {
+            return Ok(false);
+        }
+        let Some(kind) = self.get(v, sym::TYPE) else { return Ok(false) };
+        let kind = self.forced(kind)?;
+        Ok(self.heap.is_string(kind) && self.text_of(kind) == b"derivation")
+    }
+
+    /// `==` with a constant that `JEQK` can have. `object` is an object word.
+    #[inline(never)]
+    pub(crate) fn equals_constant(&self, object: Word, constant: Word) -> bool {
+        if is_symbol(constant) {
+            return self.heap.is_string(object) && self.text_of(object) == self.syms.text(word_sym(constant));
+        }
+        is_small_int(constant) && self.heap.as_number(object) == Some(small_int(constant) as f64)
+    }
+
+    /// `a < b` for two values.
+    #[inline(never)]
+    pub fn less(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+        if let (Some(x), Some(y)) = (self.heap.as_int(a), self.heap.as_int(b)) {
+            return Ok(x < y);
+        }
+        if let (Some(x), Some(y)) = (self.heap.as_number(a), self.heap.as_number(b)) {
+            return Ok(x < y);
+        }
+        if self.heap.is_string(a) && self.heap.is_string(b) {
+            return Ok(self.text_of(a) < self.text_of(b));
+        }
+        if let (Some(x), Some(y)) = (self.heap.as_path(a), self.heap.as_path(b)) {
+            return Ok(x < y);
+        }
+        if self.heap.is_list(a) && self.heap.is_list(b) {
+            return self.nested(|vm| vm.list_less(a, b));
+        }
+        Err(self.fail_compare(a, b))
+    }
+
+    fn list_less(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+        for i in 0.. {
+            if i == self.length(b) {
+                return Ok(false);
+            }
+            if i == self.length(a) {
+                return Ok(true);
+            }
+            let (x, y) = (self.heap.item(a, i), self.heap.item(b, i));
+            if !self.cell_eq(x, y)? {
+                let (x, y) = (self.forced(x)?, self.forced(y)?);
+                return self.less(x, y);
+            }
+        }
+        unreachable!()
+    }
+
+    #[cold]
+    fn fail_compare(&mut self, a: Word, b: Word) -> Failed {
+        let same_type = self.type_name(a) == self.type_name(b);
+        let msg = Msg::new("cannot compare ").bytes(&self.type_text(a)).text(" with ").bytes(&self.type_text(b));
+        let msg =
+            msg.text(if same_type { "; values of that type are incomparable (values are " } else { "; values are " });
+        let msg = msg.bytes(&self.show(a)).text(" and ").bytes(&self.show(b));
+        self.failed(Class::Eval, if same_type { msg.text(")") } else { msg })
+    }
+
+    // Arithmetic.
+
+    /// An operation on two numbers.
+    pub fn arith(&mut self, op: Arith, a: Word, b: Word) -> Word {
+        if let (Some(x), Some(y)) = (self.heap.as_int(a), self.heap.as_int(b)) {
+            return self.int_arith(op, x, y);
+        }
+        if op == Arith::Div && self.heap.as_number(b).is_some_and(|y| y == 0.0) {
+            return self.fail(Class::Eval, "division by zero");
+        }
+        let any_float = self.heap.as_float(a).is_some() || self.heap.as_float(b).is_some();
+        let (Some(x), Some(y)) = (self.heap.as_number(a), self.heap.as_number(b)) else {
+            return self.fail_operand(op, a, b, any_float);
+        };
+        self.heap.float(match op {
+            Arith::Add => x + y,
+            Arith::Sub => x - y,
+            Arith::Mul => x * y,
+            Arith::Div => x / y,
+        })
+    }
+
+    fn int_arith(&mut self, op: Arith, x: i64, y: i64) -> Word {
+        let (result, doing, sign) = match op {
+            Arith::Add => (x.checked_add(y), "adding", "+"),
+            Arith::Sub => (x.checked_sub(y), "subtracting", "-"),
+            Arith::Mul => (x.checked_mul(y), "multiplying", "*"),
+            Arith::Div if y == 0 => return self.fail(Class::Eval, "division by zero"),
+            Arith::Div => (x.checked_div(y), "dividing", "/"),
+        };
+        match result {
+            Some(result) => self.heap.int(result),
+            None => self.fail(Class::Overflow, format!("integer overflow in {doing} {x} {sign} {y}")),
+        }
+    }
+
+    /// One of the operands is not a number.
+    #[cold]
+    fn fail_operand(&mut self, op: Arith, a: Word, b: Word, any_float: bool) -> Word {
+        let is_bad = |v: Word| if any_float { self.heap.as_number(v).is_none() } else { self.heap.as_int(v).is_none() };
+        if op == Arith::Div && self.heap.as_number(b).is_none() {
+            return self.fail_type("a float", b);
+        }
+        let bad = if is_bad(a) { a } else { b };
+        self.fail_type(if any_float { "a float" } else { "an integer" }, bad)
+    }
+
+    #[inline(never)]
+    pub(crate) fn subtract(&mut self, a: Word, b: Word) -> Word {
+        self.arith(Arith::Sub, a, b)
+    }
+
+    #[inline(never)]
+    pub(crate) fn multiply(&mut self, a: Word, b: Word) -> Word {
+        self.arith(Arith::Mul, a, b)
+    }
+
+    #[inline(never)]
+    pub(crate) fn divide(&mut self, a: Word, b: Word) -> Word {
+        self.arith(Arith::Div, a, b)
+    }
+
+    /// `left + right`. `left` comes from `string_part`, so it is a number, a path or a string.
+    #[inline(never)]
+    pub(crate) fn add(&mut self, left: Word, right: Word) -> Word {
+        if self.heap.is_string(left) {
+            let copy = if self.heap.is_from_set(left) { 0 } else { part::COPY };
+            return match self.string_part(right, copy) {
+                ERR => ERR,
+                right => self.join_strings(&[left, right]),
+            };
+        }
+        if self.heap.as_path(left).is_some() {
+            return match self.string_part(right, 0) {
+                ERR => ERR,
+                right => self.join_path(&[left, right]),
+            };
+        }
+        if self.heap.as_number(right).is_none() {
+            let msg = Msg::new("cannot add ").bytes(&self.type_text(right));
+            let is_int = self.heap.as_int(left).is_some();
+            return self.fail(Class::Eval, msg.text(if is_int { " to an integer" } else { " to a float" }));
+        }
+        self.arith(Arith::Add, left, right)
+    }
+
+    // Texts.
+
+    /// The bytes of a string or a path.
+    #[inline(always)]
+    pub fn text_of(&self, v: Word) -> &[u8] {
+        self.heap.text_of(&self.syms, v)
+    }
+
+    /// For `PUSHS`: a string that is a part of a larger one. `flags` is from `code::part`.
+    #[inline(never)]
+    pub(crate) fn string_part(&mut self, v: Word, flags: u32) -> Word {
+        if self.heap.is_string(v) {
+            return v;
+        }
+        let first = flags & part::FIRST != 0;
+        if first && (self.heap.as_number(v).is_some() || self.heap.as_path(v).is_some()) {
+            return v;
+        }
+        let how = if flags & part::COPY != 0 { Coerce::COPY } else { Coerce::PLAIN };
+        match self.coerced(v, how) {
+            Ok(text) if first => {
+                let context = self.heap.context(text);
+                let bytes = self.text_of(text).to_vec();
+                self.heap.string_from_set(&bytes, context)
+            }
+            Ok(text) => text,
+            Err(Failed) => ERR,
+        }
+    }
+
+    /// The string of some strings.
+    pub(crate) fn join_strings(&mut self, parts: &[Word]) -> Word {
+        if let &[part] = parts {
+            return part;
+        }
+        let mut context = 0;
+        for &part in parts {
+            context = self.ctxs.join(context, self.heap.context(part));
+        }
+        self.heap.join_texts(&self.syms, parts, context)
+    }
+
+    /// The path of a path and some strings.
+    pub(crate) fn join_path(&mut self, parts: &[Word]) -> Word {
+        if parts.iter().any(|&part| self.heap.context(part) != 0) {
+            return self.fail(Class::Eval, "a string that refers to a store path cannot be appended to a path");
+        }
+        let bytes: Vec<u8> = parts.iter().flat_map(|&part| self.text_of(part)).copied().collect();
+        self.heap.path(&canonical_path(&bytes))
+    }
+
+    /// What a set stands for where a string is needed: the result of `__toString`, or `outPath`. The flag tells whether
+    /// `__toString` was called. `v` is a value.
+    pub fn peel(&mut self, v: Word) -> Result<(Word, bool), Failed> {
+        let (mut v, mut called) = (v, false);
+        for _ in 0..MAX_NATIVE_DEPTH {
+            if !self.is_set(v) {
+                return Ok((v, called));
+            }
+            if let Some(f) = self.get(v, sym::TO_STRING) {
+                v = self.called(f, &[v])?;
+                called = true;
+            } else if let Some(path) = self.get(v, sym::OUT_PATH) {
+                v = self.forced(path)?;
+            } else {
+                return Ok((v, called));
+            }
+        }
+        Err(self.too_deep())
+    }
+
+    /// The string for a value. It is the same word for a string.
+    pub fn coerced(&mut self, v: Word, how: Coerce) -> Result<Word, Failed> {
+        let v = self.forced(v)?;
+        if self.heap.is_string(v) {
+            return Ok(v);
+        }
+        if self.is_set(v) {
+            let (inner, _) = self.peel(v)?;
+            if self.heap.is_string(inner) {
+                return Ok(inner);
+            }
+        }
+        let (mut text, mut context) = (Vec::new(), 0);
+        self.coerce(v, how, &mut text, &mut context)?;
+        Ok(self.heap.string(&text, context))
+    }
+
+    /// Adds the text of a value or cell to `out`, and its context to `c`.
+    pub fn coerce(&mut self, v: Word, how: Coerce, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        let v = self.forced(v)?;
+        if let Some((text, context)) = self.heap.str(&self.syms, v) {
+            out.extend_from_slice(text);
+            *c = self.ctxs.join(*c, context);
+            return Ok(());
+        }
+        self.nested(|vm| vm.coerce_other(v, how, out, c))
+    }
+
+    fn coerce_other(&mut self, v: Word, how: Coerce, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        if let Some(path) = self.heap.as_path(v) {
+            if !how.copy {
+                out.extend_from_slice(path);
+                return Ok(());
+            }
+            let path = path.to_vec();
+            let (copy, context) = self.copy_to_store(&path)?;
+            out.extend_from_slice(self.syms.text(copy));
+            *c = self.ctxs.join(*c, context);
+            return Ok(());
+        }
+        if self.is_set(v) {
+            let (inner, _) = self.peel(v)?;
+            return if self.is_set(inner) { Err(self.fail_coerce(inner)) } else { self.coerce(inner, how, out, c) };
+        }
+        if !how.more {
+            return Err(self.fail_coerce(v));
+        }
+        if self.heap.is_list(v) {
+            return self.coerce_items(v, how, out, c);
+        }
+        match v {
+            TRUE => out.push(b'1'),
+            FALSE | NULL => {}
+            _ => {
+                if let Some(i) = self.heap.as_int(v) {
+                    out.extend_from_slice(i.to_string().as_bytes());
+                } else if let Some(f) = self.heap.as_float(v) {
+                    out.extend_from_slice(fixed_float(f).as_bytes());
+                } else {
+                    return Err(self.fail_coerce(v));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn coerce_items(&mut self, list: Word, how: Coerce, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        let n = self.length(list);
+        for i in 0..n {
+            let item = self.heap.item(list, i);
+            self.coerce(item, how, out, c)?;
+            // Nix puts no space after an empty list.
+            if i + 1 < n && self.heap.done(item) != Some(EMPTY_LIST) {
+                out.push(b' ');
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn fail_coerce(&mut self, v: Word) -> Failed {
+        let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").bytes(&self.show(v));
+        self.failed(Class::Type, msg)
+    }
+
+    // Lists.
+
+    /// The length of a value that is a list.
+    #[inline(always)]
+    pub fn length(&self, list: Word) -> usize {
+        self.heap.items(list).expect("a list").len()
+    }
+
+    /// `left ++ right`
+    #[inline(never)]
+    pub(crate) fn concat_two_lists(&mut self, left: Word, right: Word) -> Word {
+        if !self.heap.is_list(left) || !self.heap.is_list(right) {
+            return self.fail_type("a list", if self.heap.is_list(left) { right } else { left });
+        }
+        match (left, right) {
+            (EMPTY_LIST, list) | (list, EMPTY_LIST) => list,
+            _ => self.heap.join_lists(&[left, right]),
+        }
+    }
+
+    // Deep evaluation.
+
+    /// Forces a cell and all that is in it, as `deepSeq` and `--strict` do.
+    pub fn deep(&mut self, cell: Word) -> Result<(), Failed> {
+        self.deep_new(cell, &mut HashSet::new())
+    }
+
+    fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {
+        let v = self.forced(cell)?;
+        let is_set = self.is_set(v);
+        if !(is_set || self.heap.is_list(v)) || !seen.insert(v) {
+            return Ok(());
+        }
+        self.nested(|vm| {
+            if is_set {
+                for i in 0..vm.set_size(v) {
+                    let cell = vm.slot(v, i);
+                    vm.deep_new(cell, seen)?;
+                }
+            } else {
+                for i in 0..vm.length(v) {
+                    vm.deep_new(vm.heap.item(v, i), seen)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // Texts of types for messages.
+
+    /// The name of a type as Nix writes it in a sentence.
+    pub fn type_name(&self, v: Word) -> &'static str {
+        match v {
+            NULL => "null",
+            TRUE | FALSE => "a Boolean",
+            _ if self.heap.is_string(v) => "a string",
+            _ if self.heap.as_int(v).is_some() => "an integer",
+            _ if self.heap.as_float(v).is_some() => "a float",
+            _ if self.heap.as_path(v).is_some() => "a path",
+            _ if self.heap.is_list(v) => "a list",
+            _ if self.is_set(v) => "a set",
+            _ => "a function",
+        }
+    }
+
+    /// `showType(const Value &)` in N/eval.cc.
+    pub fn type_text(&self, v: Word) -> Vec<u8> {
+        if self.heap.context(v) != 0 {
+            return b"a string with context".to_vec();
+        }
+        if is_builtin(v) {
+            return format!("the built-in function '{}'", self.builtin_name(v)).into_bytes();
+        }
+        if let Some((f, _)) = self.heap.as_partial(v)
+            && is_builtin(f)
+        {
+            return format!("the partially applied built-in function '{}'", self.builtin_name(f)).into_bytes();
+        }
+        self.type_name(v).as_bytes().to_vec()
+    }
+
+    /// The type, a colon and the value.
+    pub fn describe(&mut self, v: Word) -> Vec<u8> {
+        [self.type_text(v), b": ".to_vec(), self.show(v)].concat()
+    }
+
+    /// Always `ERR`. `expected` has its article.
+    #[cold]
+    #[inline(never)]
+    pub fn fail_type(&mut self, expected: &str, v: Word) -> Word {
+        let msg = Msg::new("expected ").text(expected).text(" but found ").bytes(&self.describe(v));
+        self.fail(Class::Type, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::eval;
+
+    #[test]
+    fn equality() {
+        for (expression, expected) in [
+            ("1 == 1.0", "true"),
+            ("[ 1 [ 2 ] ] == [ 1 [ 2 ] ]", "true"),
+            ("{ a = 1; } == { b = 1; }", "false"),
+            ("\"a${\"b\"}\" == \"ab\"", "true"),
+            ("let f = x: x; in f == f", "false"),
+            ("let f = x: x; in [ f ] == [ f ]", "true"),
+            ("let s = { f = x: x; }; in s == s", "true"),
+            ("4611686018427387904 == 4611686018427387904", "true"),
+            ("/a == /a", "true"),
+            ("null == false", "false"),
+        ] {
+            assert_eq!(eval(expression), expected, "{expression}");
+        }
+    }
+
+    #[test]
+    fn arithmetic() {
+        for (expression, expected) in [
+            ("1 + 2 * 3", "7"),
+            ("7 / 2", "3"),
+            ("7 / 2.0", "3.5"),
+            ("-3 - 4", "-7"),
+            ("1 / 0", "error: division by zero"),
+            ("9223372036854775807 + 1", "error: integer overflow in adding 9223372036854775807 + 1"),
+            ("1 + \"a\"", "error: cannot add a string to an integer"),
+            ("[ 1 2 ] < [ 1 3 ]", "true"),
+            ("[ 1 ] < [ 1 3 ]", "true"),
+        ] {
+            assert_eq!(eval(expression), expected, "{expression}");
+        }
+    }
+
+    #[test]
+    fn texts() {
+        for (expression, expected) in [
+            ("\"a\" + \"b\"", "\"ab\""),
+            ("/a + \"/b/../c\"", "/a/c"),
+            ("\"${{ outPath = \"x\"; }}y\"", "\"xy\""),
+            ("{ __toString = s: s.v; v = \"x\"; } + \"y\"", "\"xy\""),
+            ("toString [ 1 [ ] true null \"a\" ]", "\"1 1  a\""),
+            ("toString 1.5", "\"1.500000\""),
+        ] {
+            assert_eq!(eval(expression), expected, "{expression}");
+        }
+    }
+}

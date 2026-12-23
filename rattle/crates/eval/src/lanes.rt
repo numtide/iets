@@ -1,0 +1,18 @@
+//! 32-byte compares for the skip scan and for shapes.
+use std::simd::prelude::*;
+
+/// A bit for each byte whose class has one of the bits in `m`.
+#[inline(always)]
+pub fn classes(p: &[u8; 32], lo: &[u8; 32], hi: &[u8; 32], m: u8) -> u32 {
+    let v = u8x32::from_array(*p);
+    let f = u8x32::splat(15);
+    let a = u8x32::from_array(*lo).swizzle_dyn_within::<16>(v & f);
+    let b = u8x32::from_array(*hi).swizzle_dyn_within::<16>((v >> u8x32::splat(4)) & f);
+    (a & b & u8x32::splat(m)).simd_ne(u8x32::splat(0)).to_bitmask() as u32
+}
+
+/// A bit for each of 8 words that equals `y`.
+#[inline(always)]
+pub fn eq8(p: &[u32; 8], y: u32) -> u32 {
+    u32x8::from_array(*p).simd_eq(u32x8::splat(y)).to_bitmask() as u32
+}

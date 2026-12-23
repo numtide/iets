@@ -1,0 +1,195 @@
+//! Sets.
+
+use super::lists::grouped;
+use super::{Answer, Args, builtins};
+use crate::error::Failed;
+use crate::origin::OriginEntry;
+use crate::pos::Pos;
+use crate::sym;
+use crate::table::pair;
+use crate::vm::Vm;
+use crate::word::*;
+
+builtins! {
+    "__attrNames" 1 Value attr_names;
+    "__attrValues" 1 Value attr_values;
+    "__getAttr" 2 Cell get_attr;
+    "__unsafeGetAttrPos" 2 Cell unsafe_get_attr_pos;
+    "__hasAttr" 2 Cell has_attr;
+    "removeAttrs" 2 Cell remove_attrs;
+    "__listToAttrs" 1 Value list_to_attrs;
+    "__intersectAttrs" 2 Cell intersect_attrs;
+    "__catAttrs" 2 Cell cat_attrs;
+    "__mapAttrs" 2 Value map_attrs;
+    "__zipAttrsWith" 2 Cell zip_attrs_with;
+}
+
+fn attr_names(vm: &mut Vm, a: Args) -> Answer {
+    let set = vm.need_set(vm.arg(a, 0))?;
+    Ok(vm.names_by_name(set))
+}
+
+fn attr_values(vm: &mut Vm, a: Args) -> Answer {
+    let set = vm.need_set(vm.arg(a, 0))?;
+    Ok(vm.values_by_name(set))
+}
+
+fn name_and_set(vm: &mut Vm, a: Args) -> Result<(Sym, Word), Failed> {
+    let name = vm.need_name(vm.arg(a, 0))?;
+    Ok((name, vm.need_set(vm.arg(a, 1))?))
+}
+
+fn get_attr(vm: &mut Vm, a: Args) -> Answer {
+    let (name, set) = name_and_set(vm, a)?;
+    vm.need_attr(set, name)
+}
+
+fn has_attr(vm: &mut Vm, a: Args) -> Answer {
+    let (name, set) = name_and_set(vm, a)?;
+    Ok(bool_word(vm.get(set, name).is_some()))
+}
+
+fn unsafe_get_attr_pos(vm: &mut Vm, a: Args) -> Answer {
+    let (name, set) = name_and_set(vm, a)?;
+    if vm.get(set, name).is_none() {
+        return Ok(NULL);
+    }
+    let pos = vm.attr_pos(vm.origin_of(set), name);
+    Ok(pos.map_or(NULL, |pos| vm.position_value(pos)))
+}
+
+impl Vm {
+    /// `{ column = …; file = …; line = …; }`
+    pub fn position_value(&mut self, pos: Pos) -> Word {
+        let (line, column) = self.line_col(pos);
+        let file = self.heap.string(self.files.file(pos.file).path, 0);
+        let (line, column) = (self.heap.int(line as i64), self.heap.int(column as i64));
+        self.set_from(&[(sym::FILE, file), (sym::LINE, line), (sym::COLUMN, column)], 0)
+    }
+}
+
+fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
+    let set = vm.need_set(vm.arg(a, 0))?;
+    let names = vm.need_list(vm.arg(a, 1))?;
+    let shape = vm.shape_of(set);
+    let mut removed = Vec::with_capacity(vm.length(names));
+    for i in 0..vm.length(names) {
+        let name = vm.need_name(vm.heap.item(names, i))?;
+        removed.extend(vm.shapes.find(shape, name));
+    }
+    removed.sort_unstable();
+    removed.dedup();
+    let mut next = removed.iter().copied().peekable();
+    let kept: Vec<u32> = (0..vm.set_size(set)).filter(|&slot| next.next_if_eq(&slot).is_none()).collect();
+    Ok(vm.selected(set, &kept, vm.origin_of(set)))
+}
+
+fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {
+    let left = vm.need_set(vm.arg(a, 0))?;
+    let right = vm.need_set(vm.arg(a, 1))?;
+    let shape = vm.shape_of(left);
+    let mut entries = Vec::new();
+    if vm.set_size(left) < vm.set_size(right) {
+        for i in 0..vm.set_size(left) {
+            let name = vm.shapes.names(shape)[i as usize];
+            entries.extend(vm.get(right, name).map(|cell| (name, cell)));
+        }
+    } else {
+        let right_shape = vm.shape_of(right);
+        for i in 0..vm.set_size(right) {
+            let name = vm.shapes.names(right_shape)[i as usize];
+            if vm.shapes.find(shape, name).is_some() {
+                entries.push((name, vm.slot(right, i)));
+            }
+        }
+    }
+    Ok(vm.set_from(&entries, vm.origin_of(right)))
+}
+
+fn cat_attrs(vm: &mut Vm, a: Args) -> Answer {
+    let name = vm.need_name(vm.arg(a, 0))?;
+    let list = vm.need_list(vm.arg(a, 1))?;
+    let mut found = Vec::new();
+    for i in 0..vm.length(list) {
+        let set = vm.need_set(vm.heap.item(list, i))?;
+        found.extend(vm.get(set, name));
+    }
+    Ok(vm.heap.list(&found))
+}
+
+fn map_attrs(vm: &mut Vm, a: Args) -> Answer {
+    let set = vm.need_set(vm.arg(a, 1))?;
+    Ok(vm.mapped(vm.arg(a, 0), set))
+}
+
+fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
+    let list = vm.need_list(vm.arg(a, 0))?;
+    let mut named = Vec::with_capacity(vm.length(list));
+    let mut origins = None;
+    for i in 0..vm.length(list) {
+        let entry = vm.need_set(vm.heap.item(list, i))?;
+        let name = vm.need_attr(entry, sym::NAME)?;
+        let name = vm.need_name(name)?;
+        named.push((name, i as u32, vm.get(entry, sym::VALUE).unwrap_or(HOLE)));
+        let origin = vm.origin_of(entry);
+        origins = Some(if origins.is_none_or(|known| known == origin) { origin } else { NONE });
+    }
+    named.sort_unstable_by_key(|&(name, i, _)| pair(name, i));
+    named.dedup_by_key(|entry| entry.0);
+    // Of a double name, only the first entry needs a value.
+    if named.iter().any(|entry| entry.2 == HOLE) {
+        return Err(vm.missing_attribute(sym::VALUE));
+    }
+    let origin = match origins {
+        None | Some(0) => 0,
+        Some(NONE) => vm.origin(OriginEntry::Each(list)),
+        Some(origin) => vm.origin(OriginEntry::Value(origin)),
+    };
+    let entries: Vec<(Sym, Word)> = named.iter().map(|&(name, _, cell)| (name, cell)).collect();
+    Ok(vm.set_from(&entries, origin))
+}
+
+fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
+    let f = vm.need_function(vm.arg(a, 0))?;
+    let list = vm.need_list(vm.arg(a, 1))?;
+    let mut named = Vec::new();
+    for i in 0..vm.length(list) {
+        let set = vm.need_set(vm.heap.item(list, i))?;
+        let shape = vm.shape_of(set);
+        let first = named.len();
+        named.extend(vm.shapes.names(shape).iter().map(|&name| (name, NULL)));
+        for (entry, &cell) in named[first..].iter_mut().zip(vm.slots(set)) {
+            entry.1 = cell;
+        }
+    }
+    let groups = grouped(vm, named, |vm, name, cells| vm.heap.app(f, &[sym_word(name), cells]));
+    Ok(vm.set_from(&groups, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::eval;
+
+    #[test]
+    fn sets() {
+        for (expression, expected) in [
+            ("builtins.attrNames { b = 1; a = 2; }", "[ \"a\" \"b\" ]"),
+            ("builtins.attrValues { b = 1; a = 2; }", "[ 2 1 ]"),
+            ("builtins.getAttr \"a\" { }", "error: attribute 'a' missing"),
+            ("builtins.hasAttr \"a\" { a = throw \"x\"; }", "true"),
+            ("removeAttrs { a = 1; b = 2; c = 3; } [ \"c\" \"x\" \"a\" \"c\" ]", "{ b = 2; }"),
+            ("builtins.intersectAttrs { a = 1; b = 2; } { b = 3; c = 4; d = 5; }", "{ b = 3; }"),
+            ("builtins.intersectAttrs { a = 1; b = 2; c = 3; } { b = 3; }", "{ b = 3; }"),
+            ("builtins.catAttrs \"a\" [ { a = 1; } { } { a = 2; } ]", "[ 1 2 ]"),
+            ("builtins.mapAttrs (n: v: n + v) { a = \"1\"; b = \"2\"; }", "{ a = \"a1\"; b = \"b2\"; }"),
+            (
+                "builtins.listToAttrs [ { name = \"a\"; value = 1; } { name = \"a\"; } { name = \"b\"; value = 2; } ]",
+                "{ a = 1; b = 2; }",
+            ),
+            ("builtins.zipAttrsWith (n: vs: vs) [ { a = 1; } { b = 2; a = 3; } ]", "{ a = [ 1 3 ]; b = [ 2 ]; }"),
+            ("let s = { a = 1; }; in [ s (removeAttrs s [ ]) ]", "[ { a = 1; } { a = 1; } ]"),
+        ] {
+            assert_eq!(eval(expression), expected, "{expression}");
+        }
+    }
+}

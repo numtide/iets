@@ -1,0 +1,247 @@
+//! Symbols: each different name has one number.
+//!
+//! The first numbers are the fixed list of Nix, in its order, because Nix compares and forces sets in the order of its
+//! symbol numbers.
+
+use crate::word::Sym;
+
+macro_rules! fixed_symbols {
+    ($($name:ident = $text:literal,)*) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        #[repr(u32)]
+        enum Fixed { $($name),* }
+        $(pub const $name: Sym = Fixed::$name as Sym;)*
+        const FIXED: &[&str] = &[$($text),*];
+    };
+}
+
+// `StaticEvalSymbols` in N/include/nix/expr/eval.hh, up to BODY. Then the words that the lexer knows.
+fixed_symbols! {
+    WITH_SET = "<with>",
+    OUT_PATH = "outPath",
+    DRV_PATH = "drvPath",
+    TYPE = "type",
+    META = "meta",
+    NAME = "name",
+    VALUE = "value",
+    SYSTEM = "system",
+    OVERRIDES = "__overrides",
+    OUTPUTS = "outputs",
+    OUTPUT_NAME = "outputName",
+    IGNORE_NULLS = "__ignoreNulls",
+    FILE = "file",
+    LINE = "line",
+    COLUMN = "column",
+    FUNCTOR = "__functor",
+    TO_STRING = "__toString",
+    RIGHT = "right",
+    WRONG = "wrong",
+    STRUCTURED_ATTRS = "__structuredAttrs",
+    JSON = "__json",
+    ALLOWED_REFERENCES = "allowedReferences",
+    ALLOWED_REQUISITES = "allowedRequisites",
+    DISALLOWED_REFERENCES = "disallowedReferences",
+    DISALLOWED_REQUISITES = "disallowedRequisites",
+    MAX_SIZE = "maxSize",
+    MAX_CLOSURE_SIZE = "maxClosureSize",
+    BUILDER = "builder",
+    ARGS = "args",
+    CONTENT_ADDRESSED = "__contentAddressed",
+    IMPURE = "__impure",
+    OUTPUT_HASH = "outputHash",
+    OUTPUT_HASH_ALGO = "outputHashAlgo",
+    OUTPUT_HASH_MODE = "outputHashMode",
+    RECURSE_FOR_DERIVATIONS = "recurseForDerivations",
+    DESCRIPTION = "description",
+    SELF = "self",
+    EPSILON = "",
+    START_SET = "startSet",
+    OPERATOR = "operator",
+    KEY = "key",
+    PATH = "path",
+    PREFIX = "prefix",
+    OUTPUT_SPECIFIED = "outputSpecified",
+    REQUIRED_SYSTEM_FEATURES = "requiredSystemFeatures",
+    SUB = "__sub",
+    LESS_THAN = "__lessThan",
+    MUL = "__mul",
+    DIV = "__div",
+    OR = "or",
+    FIND_FILE = "__findFile",
+    NIX_PATH = "__nixPath",
+    BODY = "body",
+    IF = "if",
+    THEN = "then",
+    ELSE = "else",
+    ASSERT = "assert",
+    WITH = "with",
+    LET = "let",
+    IN = "in",
+    REC = "rec",
+    INHERIT = "inherit",
+    CUR_POS = "__curPos",
+}
+
+/// The keywords are the symbols from `IF` to `INHERIT`, in this order.
+pub const FIRST_KEYWORD: Sym = IF;
+pub const KEYWORDS: u32 = INHERIT - IF + 1;
+
+const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[inline(always)]
+fn mix(state: u64, word: u64) -> u64 {
+    let state = (state ^ word).wrapping_mul(SPREAD);
+    state ^ state >> 29
+}
+
+#[inline(always)]
+fn word_at(bytes: &[u8], at: usize) -> u64 {
+    match bytes[at..].first_chunk::<8>() {
+        Some(word) => u64::from_le_bytes(*word),
+        None => 0,
+    }
+}
+
+/// The last bytes that do not fill a word of 8, as one number.
+#[inline(always)]
+fn tail(bytes: &[u8], rest: &[u8]) -> u64 {
+    if bytes.len() >= 8 {
+        return word_at(bytes, bytes.len() - 8);
+    }
+    if let (Some(first), Some(last)) = (rest.first_chunk::<4>(), rest.last_chunk::<4>()) {
+        return u32::from_le_bytes(*first) as u64 | (u32::from_le_bytes(*last) as u64) << 32;
+    }
+    rest[0] as u64 | (rest[rest.len() / 2] as u64) << 8 | (rest[rest.len() - 1] as u64) << 16
+}
+
+#[inline(always)]
+pub fn hash(bytes: &[u8]) -> u32 {
+    let mut state = (bytes.len() as u64).wrapping_mul(SPREAD);
+    let (words, rest) = bytes.as_chunks::<8>();
+    for word in words {
+        state = mix(state, u64::from_le_bytes(*word));
+    }
+    if !rest.is_empty() {
+        state = mix(state, tail(bytes, rest));
+    }
+    (state >> 16) as u32
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+pub struct Syms {
+    /// `hash << 32 | symbol + 1`, or 0.
+    slots: Vec<u64>,
+    spans: Vec<Span>,
+    text: Vec<u8>,
+}
+
+impl Syms {
+    pub fn new() -> Syms {
+        let mut syms =
+            Syms { slots: vec![0; 1 << 17], spans: Vec::with_capacity(1 << 16), text: Vec::with_capacity(1 << 20) };
+        for (number, text) in FIXED.iter().enumerate() {
+            assert_eq!(syms.intern(text.as_bytes()), number as Sym);
+        }
+        syms
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline]
+    pub fn text(&self, s: Sym) -> &[u8] {
+        let span = self.spans[s as usize];
+        &self.text[span.start as usize..span.end as usize]
+    }
+
+    /// The text for a message.
+    pub fn show(&self, s: Sym) -> String {
+        String::from_utf8_lossy(self.text(s)).into_owned()
+    }
+
+    #[inline]
+    pub fn intern(&mut self, bytes: &[u8]) -> Sym {
+        let hash = hash(bytes);
+        let mask = self.slots.len() - 1;
+        let mut at = hash as usize;
+        loop {
+            let slot = self.slots[at & mask];
+            if slot == 0 {
+                return self.add(bytes, hash, at & mask);
+            }
+            if (slot >> 32) as u32 == hash && self.text(slot as u32 - 1) == bytes {
+                return slot as u32 - 1;
+            }
+            at += 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add(&mut self, bytes: &[u8], hash: u32, slot: usize) -> Sym {
+        let symbol = self.spans.len() as u32;
+        if symbol >> 28 != 0 || self.text.len() + bytes.len() > u32::MAX as usize {
+            crate::sys::exit_full("symbol table");
+        }
+        let start = self.text.len() as u32;
+        self.text.extend_from_slice(bytes);
+        self.spans.push(Span { start, end: self.text.len() as u32 });
+        self.slots[slot] = (hash as u64) << 32 | (symbol + 1) as u64;
+        if self.spans.len() * 2 > self.slots.len() {
+            self.grow();
+        }
+        symbol
+    }
+
+    fn grow(&mut self) {
+        let doubled = vec![0; self.slots.len() * 2];
+        let old = std::mem::replace(&mut self.slots, doubled);
+        let mask = self.slots.len() - 1;
+        for slot in old {
+            if slot != 0 {
+                let mut at = (slot >> 32) as usize;
+                while self.slots[at & mask] != 0 {
+                    at += 1;
+                }
+                self.slots[at & mask] = slot;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_number_for_each_text() {
+        let mut syms = Syms::new();
+        let names: Vec<String> = (0..200_000).map(|i| format!("name-{i}")).collect();
+        let numbers: Vec<Sym> = names.iter().map(|name| syms.intern(name.as_bytes())).collect();
+        for (name, &number) in names.iter().zip(&numbers) {
+            assert_eq!(syms.intern(name.as_bytes()), number);
+            assert_eq!(syms.text(number), name.as_bytes());
+        }
+        assert_eq!(syms.intern(b"outPath"), OUT_PATH);
+        assert_eq!(syms.text(EPSILON), b"");
+        assert_eq!(syms.text(INHERIT), b"inherit");
+    }
+
+    #[test]
+    fn hash_sees_every_byte() {
+        for size in 1..40usize {
+            let zero = vec![0u8; size];
+            for at in 0..size {
+                let mut one = zero.clone();
+                one[at] = 1;
+                assert_ne!(hash(&zero), hash(&one), "{size} {at}");
+            }
+        }
+    }
+}

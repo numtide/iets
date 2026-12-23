@@ -99,8 +99,9 @@ pub struct BuiltinState {
 const EXPERIMENTAL: [(&str, &str); 3] =
     [("fetchTree", "fetch-tree"), ("__fetchClosure", "fetch-closure"), ("__outputOf", "dynamic-derivations")];
 
-/// No expression can name these.
-const HIDDEN: [&str; 2] = ["__lineOfPosition", "__columnOfPosition"];
+/// No expression can name these. The evaluator gives them to its own code.
+const HIDDEN: [&str; 5] =
+    ["__lineOfPosition", "__columnOfPosition", "fetchFinalTree", "unknownTreeAttribute", "countRevisions"];
 
 impl Vm {
     fn is_enabled(&self, builtin: &str) -> bool {
@@ -108,13 +109,19 @@ impl Vm {
             return false;
         }
         let needed = EXPERIMENTAL.iter().find(|entry| entry.0 == builtin);
-        needed.is_none_or(|entry| self.options.features.iter().any(|feature| feature == entry.1))
+        needed.is_none_or(|entry| self.has_feature(entry.1))
     }
 
     /// The name without `__`.
     pub fn builtin_name(&self, f: Word) -> &'static str {
         let name = BUILTINS[(f - FIRST_BUILTIN) as usize].name;
         name.strip_prefix("__").unwrap_or(name)
+    }
+
+    /// A builtin that the language does not have.
+    pub(crate) fn internal_builtin(&self, name: &str) -> Word {
+        let index = BUILTINS.iter().position(|builtin| builtin.name == name);
+        FIRST_BUILTIN + index.expect("a builtin") as u32
     }
 
     pub(crate) fn define_builtins(&mut self) {

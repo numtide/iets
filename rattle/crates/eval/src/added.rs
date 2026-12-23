@@ -1,0 +1,564 @@
+//! The files that the evaluator sees: those on the disk, and the store objects that this evaluation computed but did not
+//! write.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::rc::Rc;
+
+use crate::ctx::{Elem, tag};
+use crate::daemon::Daemon;
+use crate::error::{Class, Failed, Msg};
+use crate::files::{base_name, internal_text, joined, parent};
+use crate::hash::{Algo, Digest, hash, is_nix32};
+use crate::nar::{NarError, nar_hash, nar_hash_of_text};
+use crate::spath::{self, HASH_DIGITS, Method};
+use crate::sys::{self, FileKind};
+use crate::vm::Vm;
+use crate::word::*;
+
+/// The files of a tree that a filter kept, as paths that start with the slash of its root.
+pub(crate) type Kept = Option<Rc<HashSet<Vec<u8>>>>;
+
+enum Object {
+    Text { text: &'static [u8], references: CtxId },
+    Tree { source: Vec<u8>, kept: Kept, references: CtxId },
+}
+
+pub struct Added {
+    /// By their store paths.
+    objects: HashMap<Vec<u8>, Object>,
+    /// The source trees of flakes among them. Nix has a mount for each.
+    mounts: HashSet<Vec<u8>>,
+    /// The store paths that pure evaluation may read.
+    allowed: HashSet<Vec<u8>>,
+    /// The references of objects on the disk. It is `None` for an object that is not valid.
+    stored: HashMap<Vec<u8>, Option<CtxId>>,
+    daemon: Option<Daemon>,
+    /// Folders without the links in them.
+    folders: HashMap<Vec<u8>, Vec<u8>>,
+    buffer: Vec<u8>,
+}
+
+/// Where the bytes of a file are.
+pub enum Located<'p> {
+    Disk(Cow<'p, [u8]>),
+    Text(&'static [u8]),
+    Nothing,
+}
+
+/// What `add_tree` needs to know beside the path.
+pub struct Adding<'n> {
+    pub name: &'n [u8],
+    pub method: Method,
+    /// A function of Nix, or `NONE`.
+    pub filter: Word,
+    pub references: CtxId,
+}
+
+const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
+
+/// The limit of Nix for a chain of links.
+const MAX_LINKS: usize = 1024;
+
+pub(crate) fn is_kept(kept: &Kept, rest: &[u8]) -> bool {
+    kept.as_ref().is_none_or(|kept| rest.is_empty() || kept.contains(rest))
+}
+
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+impl Added {
+    pub fn new() -> Added {
+        Added {
+            objects: HashMap::new(),
+            mounts: HashSet::new(),
+            allowed: HashSet::new(),
+            stored: HashMap::new(),
+            daemon: None,
+            folders: HashMap::new(),
+            buffer: Vec::new(),
+        }
+    }
+
+    fn locate<'p>(&self, store: &[u8], path: &'p [u8]) -> Located<'p> {
+        if self.objects.is_empty() {
+            return Located::Disk(path.into());
+        }
+        let Some((object, rest)) = spath::split(store, path) else { return Located::Disk(path.into()) };
+        match self.objects.get(object) {
+            None => Located::Disk(path.into()),
+            Some(Object::Text { text, .. }) if rest.is_empty() => Located::Text(text),
+            Some(Object::Tree { source, kept, .. }) if is_kept(kept, rest) => {
+                Located::Disk([&source[..], rest].concat().into())
+            }
+            Some(_) => Located::Nothing,
+        }
+    }
+
+    /// The filter that hides files below a path.
+    fn kept_below(&self, store: &[u8], path: &[u8]) -> (Kept, Vec<u8>) {
+        match spath::split(store, path) {
+            Some((object, rest)) => match self.objects.get(object) {
+                Some(Object::Tree { kept, .. }) => (kept.clone(), rest.to_vec()),
+                _ => (None, Vec::new()),
+            },
+            None => (None, Vec::new()),
+        }
+    }
+}
+
+impl Vm {
+    /// Where a file is, if the evaluation may read it. `follow` says whether the last part can be a link to follow.
+    pub fn access<'p>(&mut self, path: &'p [u8], follow: bool) -> Result<Located<'p>, Failed> {
+        if let Some(text) = internal_text(path) {
+            return Ok(Located::Text(text));
+        }
+        if path.ends_with(b".drv") {
+            self.add_made_derivation(path)?;
+        }
+        if !self.options.pure {
+            return Ok(self.files.added.locate(&self.options.store_dir, path));
+        }
+        let path = self.resolved(path, follow)?;
+        self.check_allowed(&path)?;
+        Ok(match self.files.added.locate(&self.options.store_dir, &path) {
+            Located::Disk(path) => Located::Disk(path.into_owned().into()),
+            Located::Text(text) => Located::Text(text),
+            Located::Nothing => Located::Nothing,
+        })
+    }
+
+    /// Nix writes each derivation to its store, so an expression can read it.
+    fn add_made_derivation(&mut self, path: &[u8]) -> Result<(), Failed> {
+        let drv = self.syms.intern(path);
+        if self.is_added(drv) {
+            return Ok(());
+        }
+        let Some(text) = self.derivation_text(drv)? else { return Ok(()) };
+        let references = self.references_of(drv)?.into_iter().map(|item| Elem { item, tag: tag::PATH }).collect();
+        let object = Object::Text { text: text.leak(), references: self.ctxs.from_elems(references) };
+        // Pure evaluation can import it, but not read it.
+        self.files.added.objects.insert(path.to_vec(), object);
+        Ok(())
+    }
+
+    pub fn is_allowed(&self, path: &[u8]) -> bool {
+        if !self.options.pure {
+            return true;
+        }
+        let store = &self.options.store_dir[..];
+        match spath::split(store, path) {
+            Some((object, _)) => self.files.added.allowed.contains(object),
+            // The folders above an allowed path are allowed.
+            None if self.files.added.allowed.is_empty() => false,
+            None => path == b"/" || store.strip_prefix(path).is_some_and(|rest| matches!(rest, [] | [b'/', ..])),
+        }
+    }
+
+    fn check_allowed(&mut self, path: &[u8]) -> Result<(), Failed> {
+        if self.is_allowed(path) {
+            return Ok(());
+        }
+        let msg = Msg::new("access to absolute path '").bytes(path);
+        let msg = msg.text("' is forbidden in pure evaluation mode (use '--impure' to override)");
+        Err(self.failed(Class::Io, msg))
+    }
+
+    /// Lets pure evaluation read a store object.
+    pub fn allow(&mut self, path: &[u8]) {
+        if self.options.pure {
+            self.files.added.allowed.insert(path.to_vec());
+        }
+    }
+
+    /// The path without links in its folders, and with `last` none at its end. A part that does not exist stays.
+    pub fn resolved(&mut self, path: &[u8], last: bool) -> Result<Vec<u8>, Failed> {
+        self.check_allowed(path)?;
+        if path == b"/" {
+            return Ok(path.to_vec());
+        }
+        let folder = self.resolved_folder(parent(path))?;
+        self.walk(folder, base_name(path), last)
+    }
+
+    fn resolved_folder(&mut self, folder: &[u8]) -> Result<Vec<u8>, Failed> {
+        if folder == b"/" {
+            return Ok(folder.to_vec());
+        }
+        if let Some(found) = self.files.added.folders.get(folder) {
+            return Ok(found.clone());
+        }
+        let above = self.resolved_folder(parent(folder))?;
+        let found = self.walk(above, base_name(folder), true)?;
+        self.files.added.folders.insert(folder.to_vec(), found.clone());
+        Ok(found)
+    }
+
+    /// Goes from a folder without links along `rest`, and follows each link. With `last`, the last part can be one, too.
+    fn walk(&mut self, mut path: Vec<u8>, rest: &[u8], last: bool) -> Result<Vec<u8>, Failed> {
+        let mut parts: Vec<Vec<u8>> = parts_reversed(rest);
+        let mut links = 0;
+        while let Some(part) = parts.pop() {
+            path = joined(&path, &part);
+            if part == b".." || !last && parts.is_empty() {
+                continue;
+            }
+            if let Some(target) = self.link_target(&path)? {
+                links += 1;
+                if links > MAX_LINKS {
+                    let msg = Msg::new("infinite symlink recursion in path '").bytes(&path).text("'");
+                    return Err(self.failed(Class::Io, msg));
+                }
+                path = if target.starts_with(b"/") { b"/".to_vec() } else { parent(&path).to_vec() };
+                parts.extend(parts_reversed(&target));
+            }
+        }
+        Ok(path)
+    }
+
+    /// The text of a link, or `None` if the file is no link. The folders of `path` have no links.
+    fn link_target(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>, Failed> {
+        self.check_allowed(path)?;
+        let Located::Disk(real) = self.files.added.locate(&self.options.store_dir, path) else { return Ok(None) };
+        match sys::lstat(&real) {
+            Ok(FileKind::Link) => {}
+            Ok(_) => return Ok(None),
+            Err(error) if is_missing(&error) => return Ok(None),
+            Err(error) => return Err(self.fail_io("getting status of", path, error)),
+        }
+        sys::read_link(&real).map(Some).map_err(|error| self.fail_io("reading symbolic link", path, error))
+    }
+
+    /// The text of a file that is a link.
+    pub(crate) fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Failed> {
+        let Located::Disk(real) = self.access(path, false)? else { return Err(self.fail_no_path(path)) };
+        sys::read_link(&real).map_err(|error| self.fail_io("reading symbolic link", path, error))
+    }
+
+    /// The kind of a file, or `None` if there is none.
+    pub fn file_kind(&mut self, path: &[u8], follow: bool) -> Result<Option<FileKind>, Failed> {
+        let found = match self.access(path, follow)? {
+            Located::Disk(real) => {
+                if follow {
+                    sys::stat(&real)
+                } else {
+                    sys::lstat(&real)
+                }
+            }
+            Located::Text(_) => Ok(FileKind::Regular { executable: false }),
+            Located::Nothing => return Ok(None),
+        };
+        match found {
+            Ok(kind) => Ok(Some(kind)),
+            Err(error) if is_missing(&error) => Ok(None),
+            Err(error) => Err(self.fail_io("getting status of", path, error)),
+        }
+    }
+
+    pub fn file_text(&mut self, path: &[u8]) -> Result<Cow<'static, [u8]>, Failed> {
+        match self.access(path, true)? {
+            Located::Disk(real) => match sys::read_file(&real) {
+                Ok(text) => Ok(text.into()),
+                Err(error) => Err(self.fail_read("reading file", path, error)),
+            },
+            Located::Text(text) => Ok(text.into()),
+            Located::Nothing => Err(self.fail_no_path(path)),
+        }
+    }
+
+    /// The names in a folder with their kinds, in no order.
+    pub fn folder_files(&mut self, path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>, Failed> {
+        let real = match self.access(path, true)? {
+            Located::Disk(real) => real,
+            Located::Text(_) => {
+                return Err(self.fail_io("reading directory", path, ErrorKind::NotADirectory.into()));
+            }
+            Located::Nothing => return Err(self.fail_no_path(path)),
+        };
+        let mut files = match sys::read_dir(&real) {
+            Ok(files) => files,
+            Err(error) => return Err(self.fail_read("reading directory", path, error)),
+        };
+        let (kept, rest) = self.files.added.kept_below(&self.options.store_dir, path);
+        if kept.is_some() {
+            files.retain(|(name, _)| is_kept(&kept, &[&rest[..], b"/", name].concat()));
+        }
+        Ok(files)
+    }
+
+    #[cold]
+    pub(crate) fn fail_read(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
+        let path = self.resolved(path, true).unwrap_or_else(|Failed| path.to_vec());
+        let msg = match error.raw_os_error() {
+            Some(EISDIR) => Msg::new("file '").bytes(&path).text("' is not a regular file"),
+            Some(ENOTDIR) if sys::stat(&path).is_ok() => Msg::new("'").bytes(&path).text("' is not a directory"),
+            _ if is_missing(&error) => return self.fail_no_path(&path),
+            _ => return self.fail_io(doing, &path, error),
+        };
+        self.failed(Class::Io, msg)
+    }
+
+    /// Whether this evaluation made the store object.
+    pub fn is_added(&self, path: Sym) -> bool {
+        self.files.added.objects.contains_key(self.syms.text(path))
+    }
+
+    /// Computes the store path of a file or a folder, and remembers where its bytes are.
+    pub fn add_tree(&mut self, path: &[u8], adding: Adding) -> Result<Sym, Failed> {
+        let source = match self.access(path, false)? {
+            Located::Disk(real) => real,
+            Located::Text(text) => {
+                let digest = if adding.method == Method::Nar {
+                    nar_hash_of_text(Algo::Sha256, text)
+                } else {
+                    hash(Algo::Sha256, text)
+                };
+                let object = Object::Text { text, references: adding.references };
+                return self.add_object(&adding, &digest, object);
+            }
+            Located::Nothing => return Err(self.fail_no_path(path)),
+        };
+        let mut kept = None;
+        let digest = if adding.method == Method::Nar {
+            let (tree, new_kept) = self.hash_tree(path, &source, adding.filter)?;
+            kept = new_kept;
+            tree
+        } else {
+            match sys::read_file(&source) {
+                Ok(text) => hash(Algo::Sha256, &text),
+                Err(error) => return Err(self.fail_read("reading file", path, error)),
+            }
+        };
+        let object = Object::Tree { source: source.into_owned(), kept, references: adding.references };
+        self.add_object(&adding, &digest, object)
+    }
+
+    fn hash_tree(&mut self, path: &[u8], source: &[u8], filter: Word) -> Result<(Digest, Kept), Failed> {
+        let mut buffer = std::mem::take(&mut self.files.added.buffer);
+        let (hidden, rest) = self.files.added.kept_below(&self.options.store_dir, path);
+        let mut kept = HashSet::new();
+        let is_filtered = filter != NONE || hidden.is_some();
+        let mut keep = |file: &[u8], kind: FileKind| {
+            if !is_filtered {
+                return Ok(true);
+            }
+            let keeps = is_kept(&hidden, &[&rest[..], file].concat())
+                && (filter == NONE || self.filter_keeps(filter, path, file, kind)?);
+            if keeps {
+                kept.insert(file.to_vec());
+            }
+            Ok(keeps)
+        };
+        let tree = nar_hash(Algo::Sha256, source, &mut buffer, &mut keep);
+        self.files.added.buffer = buffer;
+        match tree {
+            Ok(tree) => Ok((tree.digest, is_filtered.then(|| Rc::new(kept)))),
+            Err(NarError::Failed) => Err(Failed),
+            Err(error) => Err(self.fail_nar(error)),
+        }
+    }
+
+    fn filter_keeps(&mut self, filter: Word, root: &[u8], file: &[u8], kind: FileKind) -> Result<bool, Failed> {
+        let root = if root == b"/" { &b""[..] } else { root };
+        let path = self.heap.string(&[root, file].concat(), 0);
+        let kind = self.word_of_kind(kind);
+        let kept = self.called(filter, &[path, kind])?;
+        let kept = self.need_bool(kept);
+        self.explain(kept, "while evaluating the return value of the path filter function")
+    }
+
+    /// The string for a kind of file.
+    pub fn word_of_kind(&mut self, kind: FileKind) -> Word {
+        let name: &[u8] = match kind {
+            FileKind::Regular { .. } => b"regular",
+            FileKind::Dir => b"directory",
+            FileKind::Link => b"symlink",
+            FileKind::Other => b"unknown",
+        };
+        sym_word(self.syms.intern(name))
+    }
+
+    fn add_object(&mut self, adding: &Adding, digest: &Digest, object: Object) -> Result<Sym, Failed> {
+        let path = self.fixed_path(adding.name, adding.method, digest, adding.references)?;
+        self.keep_object(&path, object);
+        Ok(self.syms.intern(&path))
+    }
+
+    fn keep_object(&mut self, path: &[u8], object: Object) {
+        self.allow(path);
+        self.files.added.objects.entry(path.to_vec()).or_insert(object);
+    }
+
+    /// Says that a store path has the files of a folder, or those of them that are `kept`.
+    pub(crate) fn mount(&mut self, path: &[u8], source: Vec<u8>, kept: Kept) {
+        self.files.added.mounts.insert(path.to_vec());
+        self.keep_object(path, Object::Tree { source, kept, references: 0 });
+    }
+
+    pub(crate) fn is_mounted(&self, path: &[u8]) -> bool {
+        let object = spath::split(&self.options.store_dir, path).map_or(path, |parts| parts.0);
+        self.files.added.mounts.contains(object)
+    }
+
+    /// The path of an object that is known by its content.
+    pub fn fixed_path(
+        &mut self,
+        name: &[u8],
+        method: Method,
+        digest: &Digest,
+        references: CtxId,
+    ) -> Result<Vec<u8>, Failed> {
+        let elems = self.ctxs.elems(references);
+        let mut references: Vec<&[u8]> = elems.iter().map(|elem| self.syms.text(elem.item)).collect();
+        references.sort_unstable();
+        let path = spath::fixed_path(&self.options.store_dir, method, digest, name, &references);
+        path.map_err(|error| self.fail_name(error))
+    }
+
+    /// `builtins.toFile`
+    pub fn add_text(&mut self, name: &[u8], text: &[u8], references: CtxId) -> Result<Sym, Failed> {
+        let path = self.fixed_path(name, Method::Text, &hash(Algo::Sha256, text), references)?;
+        if !self.files.added.objects.contains_key(&path) {
+            let text = self.files.keep_text(text);
+            self.keep_object(&path, Object::Text { text, references });
+        }
+        Ok(self.syms.intern(&path))
+    }
+
+    /// The references of a store object that is no derivation. It must be valid.
+    pub(crate) fn references_of_file(&mut self, path: Sym) -> Result<CtxId, Failed> {
+        let path = self.syms.text(path).to_vec();
+        match self.references_if_valid(&path)? {
+            Some(references) => Ok(references),
+            None => Err(self.fail_not_valid(&path)),
+        }
+    }
+
+    #[cold]
+    pub(crate) fn fail_not_valid(&mut self, path: &[u8]) -> Failed {
+        self.failed(Class::Io, Msg::new("path '").bytes(path).text("' is not valid"))
+    }
+
+    /// The references as a context, or `None` if there is no such object.
+    pub fn references_if_valid(&mut self, path: &[u8]) -> Result<Option<CtxId>, Failed> {
+        if let Some(Object::Text { references, .. } | Object::Tree { references, .. }) =
+            self.files.added.objects.get(path)
+        {
+            return Ok(Some(*references));
+        }
+        if let Some(&stored) = self.files.added.stored.get(path) {
+            return Ok(stored);
+        }
+        let references = match self.ask_daemon(path) {
+            Ok(references) => references,
+            Err(error) => {
+                let msg = Msg::new("cannot ask the Nix daemon for the references of '").bytes(path);
+                return Err(self.failed(Class::Unsupported, msg.text(&format!("': {error}"))));
+            }
+        };
+        let references = references.map(|paths| {
+            let elem = |path: &Vec<u8>| Elem { item: self.syms.intern(path), tag: tag::PATH };
+            let elems = paths.iter().map(elem).collect();
+            self.ctxs.from_elems(elems)
+        });
+        self.files.added.stored.insert(path.to_vec(), references);
+        Ok(references)
+    }
+
+    fn ask_daemon(&mut self, path: &[u8]) -> std::io::Result<Option<Vec<Vec<u8>>>> {
+        // Without the file there is no valid object, so the daemon need not run.
+        if sys::lstat(path).is_err() {
+            return Ok(None);
+        }
+        let mut daemon = match self.files.added.daemon.take() {
+            Some(daemon) => daemon,
+            None => Daemon::connect()?,
+        };
+        let references = daemon.references(path)?;
+        self.files.added.daemon = Some(daemon);
+        Ok(references)
+    }
+
+    /// Makes sure that the store objects of a context are there. If one is not valid, the result is its path.
+    pub fn realise(&mut self, context: CtxId) -> Result<Result<(), Vec<u8>>, Failed> {
+        for elem in self.ctxs.elems(context).to_vec() {
+            let path = self.syms.text(elem.item).to_vec();
+            if elem.tag & 3 == tag::OUTPUT {
+                self.need_output(elem.item, elem.tag >> 2)?;
+            } else if !self.is_added(elem.item) && !self.is_made(elem.item) && sys::lstat(&path).is_err() {
+                return Ok(Err(path));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Nix builds the output here. This evaluator can only use what is there already.
+    fn need_output(&mut self, drv: Sym, output: Sym) -> Result<(), Failed> {
+        let path = self.output_text(drv, output)?;
+        if sys::lstat(&path).is_ok() {
+            if self.options.pure {
+                let path = self.syms.intern(&path);
+                for path in self.closure(vec![path])? {
+                    self.allow(&self.syms.text(path).to_vec());
+                }
+            }
+            return Ok(());
+        }
+        let msg = Msg::new("not supported yet: a build during the evaluation, of '").bytes(self.syms.text(drv));
+        let msg = msg.text("^").bytes(self.syms.text(output)).text("'");
+        Err(self.failed(Class::Unsupported, msg))
+    }
+
+    /// The context of the text of a file: the references of its store object that occur in the text.
+    pub fn context_of_text(&mut self, path: &[u8], text: &[u8]) -> Result<CtxId, Failed> {
+        let hashes = hash_parts(text);
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        let path = self.resolved(path, true)?;
+        let Some((object, _)) = spath::split(&self.options.store_dir, &path) else { return Ok(0) };
+        let references = self.references_if_valid(object)?.unwrap_or(0);
+        let elems = self.ctxs.elems(references).iter();
+        let is_there =
+            |elem: &&Elem| hashes.contains(spath::hash_part(&self.options.store_dir, self.syms.text(elem.item)));
+        let elems = elems.filter(is_there).copied().collect();
+        Ok(self.ctxs.from_elems(elems))
+    }
+}
+
+/// The parts of a path, the last one first.
+fn parts_reversed(path: &[u8]) -> Vec<Vec<u8>> {
+    path.split(|&c| c == b'/').rev().filter(|part| !matches!(part, [] | [b'.'])).map(<[u8]>::to_vec).collect()
+}
+
+/// All parts of a text that can be the hash of a store path.
+fn hash_parts(text: &[u8]) -> HashSet<&[u8]> {
+    let mut parts = HashSet::new();
+    let mut start = 0;
+    while let Some(part) = text.get(start..start + HASH_DIGITS) {
+        match part.iter().rposition(|&c| !is_nix32(c)) {
+            Some(other) => start += other + 1,
+            None => {
+                parts.insert(part);
+                start += 1;
+            }
+        }
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_hashes_in_texts() {
+        let text = b"x /nix/store/0123456789abcdfghijklmnpqrsvwxyz-a 0123456789abcdfghijklmnpqrsvwxyze";
+        assert_eq!(hash_parts(text).len(), 1);
+        assert_eq!(hash_parts(&[b'0'; 31]).len(), 0);
+        assert_eq!(hash_parts(b"0123456789abcdfghijklmnpqrsvwxyz0").len(), 2);
+    }
+}

@@ -10,12 +10,12 @@ data=${RATTLE_HOME:-$HOME/tmp/rattle}/base
 export NIXPKGS=${NIXPKGS:-$(cat "$data/nixpkgs-path")}
 export NIX_PATH=nixpkgs=$NIXPKGS
 perf=${PERF-$(cat "$data/perf-path")}
-# With stand-in hashes. The team that makes the hashes real puts the paths of Nix here.
+# The paths of Nix 2.36.0. The last two need the position of an attribute, for `modulesLocation` in nixos/lib/eval-config.nix.
 declare -A results=(
-  [nixpkgs-hello]=hclbh1mq50c14hp09sdkv59yqgjwzdjj-hello-2.12.3
-  [nixos-minimal]=bxcrz03z6b4dsd0dy37s0k4qcsjsdcdc-nixos-system-minimal-27.05pre-git
-  [nixos-server]=455308x0niig8ys1md0k3qwnfdn1hd5l-nixos-system-server-27.05pre-git
-  [nixos-plasma]=3flkdh5f5sffwn8lk27l50cn0fjaz9w9-nixos-system-plasma-27.05pre-git
+  [nixpkgs-hello]=rn7g165i9hzzznzrlh53gli2nfzmf97n-hello-2.12.3
+  [nixos-minimal]=ryj2gvncm7ny06c1bcdgkw4kysfv8crz-nixos-system-minimal-27.05pre-git
+  [nixos-server]=l4f2qhkrm4l4rrivsp5v5gv9pqid9j0a-nixos-system-server-27.05pre-git
+  [nixos-plasma]=1826cy7n5lnkcz541wvsm44fghyzlrm1-nixos-system-plasma-27.05pre-git
 )
 [ $# = 0 ] && set -- nixpkgs-hello nixos-minimal nixos-server nixos-plasma
 counts=$(mktemp)

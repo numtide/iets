@@ -14,6 +14,7 @@ use nixeval::vm::{Options, Vm};
 use nixeval::word::{ERR, Word};
 
 const USAGE: &str = "usage: nixeval --eval [OPTION…] [FILE | -E EXPRESSION]
+       nixeval eval [--json | --raw] [--impure] FLAKE#ATTRIBUTE
   --strict  --json  --raw  --xml  -A, --attr PATH  -I [PREFIX=]PATH  --readonly-mode  --pure-eval
   --show-trace  --trace-verbose  --extra-experimental-features NAMES
   --check off|helpers|all  --no-late  --stats
@@ -38,6 +39,8 @@ struct Command {
     stats: bool,
     attribute: String,
     expression: bool,
+    /// The input is a flake and an attribute.
+    flake: bool,
     input: String,
 }
 
@@ -62,13 +65,23 @@ fn read_args(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
         stats: false,
         attribute: String::new(),
         expression: false,
+        flake: false,
         input: String::new(),
     };
     let mut search = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match &*arg {
-            "--eval" | "--readonly-mode" => {}
+            "--eval" | "--readonly-mode" | "--read-write-mode" => {}
+            "eval" if command.input.is_empty() && !command.expression => {
+                command.flake = true;
+                command.options.pure = true;
+                command.options.features.extend(["nix-command", "flakes"].map(String::from));
+            }
+            // This evaluator has no cache and one worker.
+            "--no-cache" => {}
+            "--workers" => drop(value()?),
+            "--impure" => command.options.pure = false,
             "--strict" => command.strict = true,
             "--json" => command.format = Format::Json,
             "--raw" => command.format = Format::Raw,
@@ -150,7 +163,9 @@ fn run(command: Command) -> ExitCode {
 fn evaluate(vm: &mut Vm, command: &Command, out: &mut Vec<u8>) -> Result<(), Failed> {
     let here = sys::current_dir().unwrap_or_else(|_| b"/".to_vec());
     let input = command.input.as_bytes();
-    let cell = if command.expression {
+    let cell = if command.flake {
+        vm.eval_installable(&command.input)?
+    } else if command.expression {
         vm.eval_text(input, &here)
     } else if input.starts_with(b"/") {
         vm.import(input)

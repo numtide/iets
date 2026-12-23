@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 use std::io::Result as IoResult;
 
+use crate::added::{Added, Adding, Located};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::ops::Coerce;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
+use crate::spath::Method;
 use crate::sym;
-use crate::sys::{self, FileKind, Texts};
+use crate::sys::{FileKind, Texts};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -23,7 +25,17 @@ pub struct File {
 
 /// `<nix/…>` leads to files in the program.
 const INTERNAL_DIR: &[u8] = b"/__corepkgs__/";
-const INTERNAL_FILES: &[(&[u8], &str)] = &[(b"fetchurl.nix", include_str!("nix/fetchurl.nix"))];
+/// The text of a file that is a part of the evaluator.
+pub(crate) fn internal_text(path: &[u8]) -> Option<&'static [u8]> {
+    let name = path.strip_prefix(INTERNAL_DIR)?;
+    INTERNAL_FILES.iter().find(|file| file.0 == name).map(|file| file.1.as_bytes())
+}
+
+const INTERNAL_FILES: &[(&[u8], &str)] = &[
+    (b"call-flake.nix", include_str!("nix/call-flake.nix")),
+    (b"fetchurl.nix", include_str!("nix/fetchurl.nix")),
+    (b"imported-drv-to-derivation.nix", include_str!("nix/imported-drv-to-derivation.nix")),
+];
 /// The limit of Nix for a chain of links.
 const MAX_LINKS: usize = 1024;
 
@@ -35,7 +47,10 @@ pub struct Files {
     imported: HashMap<Vec<u8>, Word>,
     /// The results of the search, by the path that was tried.
     searched: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Whether an entry of the search path exists.
+    entries: HashMap<Vec<u8>, bool>,
     copied: HashMap<Vec<u8>, (Sym, CtxId)>,
+    pub(crate) added: Added,
 }
 
 impl Files {
@@ -45,7 +60,9 @@ impl Files {
             files: Vec::new(),
             imported: HashMap::new(),
             searched: HashMap::new(),
+            entries: HashMap::new(),
             copied: HashMap::new(),
+            added: Added::new(),
         })
     }
 
@@ -60,6 +77,10 @@ impl Files {
 
     pub fn len(&self) -> usize {
         self.files.len()
+    }
+
+    pub(crate) fn keep_text(&mut self, text: &[u8]) -> &'static [u8] {
+        self.texts.keep(text)
     }
 
     /// A text that is not in a file. `dir` is the folder for its relative paths.
@@ -174,16 +195,16 @@ impl Vm {
         if path.starts_with(INTERNAL_DIR) {
             return Ok(path);
         }
-        for _ in 0..MAX_LINKS {
-            match sys::lstat(&path) {
-                Ok(FileKind::Link) => match sys::read_link(&path) {
-                    Ok(target) if target.starts_with(b"/") => path = canonical_path(&target),
-                    Ok(target) => path = joined(parent(&path), &target),
-                    Err(error) => return Err(self.fail_io("reading symbolic link", &path, error)),
-                },
-                Ok(FileKind::Dir) => return Ok(joined(&path, b"default.nix")),
-                Ok(_) => return Ok(path),
-                Err(_) => return Err(self.fail_no_path(&path)),
+        for _ in 1..MAX_LINKS {
+            match self.file_kind(&path, false)? {
+                Some(FileKind::Link) => {
+                    let target = self.read_link(&path)?;
+                    path =
+                        if target.starts_with(b"/") { canonical_path(&target) } else { joined(parent(&path), &target) };
+                }
+                Some(FileKind::Dir) => return Ok(joined(&path, b"default.nix")),
+                Some(_) => return Ok(path),
+                None => return Err(self.fail_no_path(&path)),
             }
         }
         let msg = Msg::new("too many symbolic links encountered while traversing the path '").bytes(&path).text("'");
@@ -191,17 +212,15 @@ impl Vm {
     }
 
     pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
-        if let Some(name) = path.strip_prefix(INTERNAL_DIR) {
-            let text = INTERNAL_FILES.iter().find(|file| file.0 == name).map(|file| file.1);
-            let Some(text) = text else { return Err(self.fail_no_path(path)) };
-            let text = self.files.texts.keep(text.as_bytes());
-            return Ok(self.files.add(path, b"/__corepkgs__", text));
-        }
-        match self.files.texts.read(path) {
-            Ok(text) => Ok(self.files.add(path, parent(path), text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(self.fail_no_path(path)),
-            Err(error) => Err(self.fail_io("reading file", path, error)),
-        }
+        let text = match self.access(path, true)? {
+            Located::Disk(real) => match self.files.texts.read(&real) {
+                Ok(text) => text,
+                Err(error) => return Err(self.fail_read("reading file", path, error)),
+            },
+            Located::Text(text) => text,
+            Located::Nothing => return Err(self.fail_no_path(path)),
+        };
+        Ok(self.files.add(path, parent(path), text))
     }
 
     #[cold]
@@ -226,7 +245,7 @@ impl Vm {
         }
         for (prefix, path) in &entries {
             if let Some(rest) = rest_after(prefix, name)
-                && let Some(found) = self.search_in(path, rest)
+                && let Some(found) = self.search_in(path, rest)?
             {
                 return Ok(self.heap.path(&found));
             }
@@ -253,34 +272,74 @@ impl Vm {
         let path = self.need_attr(entry, sym::PATH)?;
         let (mut text, mut context) = (Vec::new(), 0);
         self.coerce(path, Coerce::PLAIN, &mut text, &mut context)?;
+        if let Err(missing) = self.realise(context)? {
+            let msg = Msg::new("cannot find '").bytes(&text).text("', since path '").bytes(base_name(&missing));
+            return Err(self.failed(Class::Eval, msg.text("' is not valid")));
+        }
         Ok((prefix, text))
     }
 
-    /// The real path of `rest` in an entry, if it exists.
-    ///
-    /// STAND-IN (team F): an entry that is an URL does not exist, and there is no warning for a wrong entry.
-    fn search_in(&mut self, entry: &[u8], rest: &[u8]) -> Option<Vec<u8>> {
+    /// The path of `rest` in an entry without links, if it exists.
+    fn search_in(&mut self, entry: &[u8], rest: &[u8]) -> Result<Option<Vec<u8>>, Failed> {
+        if !self.entry_exists(entry)? {
+            return Ok(None);
+        }
         let path = if rest.is_empty() { canonical_path(entry) } else { joined(entry, rest) };
         if let Some(found) = self.files.searched.get(&path) {
-            return found.clone();
+            return Ok(found.clone());
         }
-        let found = sys::real_path(&path).ok();
+        let real = self.resolved(&path, true)?;
+        let found = self.file_kind(&real, false)?.map(|_| real);
         self.files.searched.insert(path, found.clone());
-        found
+        Ok(found)
+    }
+
+    fn entry_exists(&mut self, entry: &[u8]) -> Result<bool, Failed> {
+        if let Some(&exists) = self.files.entries.get(entry) {
+            return Ok(exists);
+        }
+        let shown = String::from_utf8_lossy(entry);
+        let exists = if is_url(entry) {
+            self.warn(&format!("Nix search path entry '{shown}' cannot be downloaded, ignoring"));
+            false
+        } else {
+            let real = self.resolved(&canonical_path(entry), true)?;
+            let exists = self.file_kind(&real, false)?.is_some();
+            if !exists {
+                self.warn(&format!("Nix search path entry '{shown}' does not exist, ignoring"));
+            }
+            exists
+        };
+        self.files.entries.insert(entry.to_vec(), exists);
+        Ok(exists)
     }
 
     /// The store path of a copy, and its context.
-    ///
-    /// STAND-IN (team F): the path itself, and not a store path.
     pub fn copy_to_store(&mut self, path: &[u8]) -> Result<(Sym, CtxId), Failed> {
         if let Some(&copied) = self.files.copied.get(path) {
             return Ok(copied);
         }
-        let item = self.syms.intern(path);
+        if path.ends_with(b".drv") {
+            return Err(self.failed(Class::Eval, "file names are not allowed to end in '.drv'"));
+        }
+        let name = store_name(path);
+        let item = self.add_tree(path, Adding { name, method: Method::Nar, filter: NONE, references: 0 })?;
         let context = self.ctxs.one(Elem { item, tag: tag::PATH });
         self.files.copied.insert(path.to_vec(), (item, context));
         Ok((item, context))
     }
+}
+
+/// The name of a store path for a copy of a file.
+pub fn store_name(path: &[u8]) -> &[u8] {
+    if path == b"/" { b"source" } else { base_name(path) }
+}
+
+/// `isPseudoUrl` of Nix
+fn is_url(entry: &[u8]) -> bool {
+    let schemes: [&[u8]; 7] = [b"http", b"https", b"file", b"channel", b"git", b"s3", b"ssh"];
+    let after = |scheme: &[u8]| entry.strip_prefix(scheme).is_some_and(|rest| rest.starts_with(b"://"));
+    entry.starts_with(b"channel:") || schemes.into_iter().any(after)
 }
 
 /// What is left of `name` after a prefix of the search path.

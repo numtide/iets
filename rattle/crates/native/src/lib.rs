@@ -3,6 +3,7 @@
 pub mod fault;
 pub mod files;
 pub mod pool;
+pub mod program;
 pub mod sha256;
 pub mod stack;
 pub mod vm;

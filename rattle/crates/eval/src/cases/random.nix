@@ -97,6 +97,69 @@ let
     builtins.foldl' (old: i: change i old) whole (genList (i: i) (number key 3));
 
   jsonPieces = [ "," ":" "[" "]" "{" "}" "\"" "\\" "u" "0" "1" "-" "." "e" "+" "x" " " "\n" "\t" "é" "nul" "true" "\\uD83D" "\\u0000" "/" ];
+
+  toml =
+    let
+      name = key: pick key [ "a" "b" "c" "a" "b" "x-1" "\"é y\"" "'z'" "1" "\"\\u0061\"" ];
+      path = key: if number key 3 == 0 then "${name (next key 1)}${pick (next key 2) [ "." " . " ]}${path (next key 3)}" else name (next key 1);
+      numbers = [
+        "0" "-7" "+12" "1_000" "0xfF_0" "0o17" "0b1_01" "1.5" "-0.25" "6.02e+23" "1e3" "inf" "-inf" "9223372036854775807" "0x8000000000000000"
+      ];
+      times = [
+        "1979-05-27" "07:32:00" "1979-05-27T07:32:00Z" "1979-05-27 07:32:00.123" "2024-02-29t23:59:60.1234567-08:30" "2023-02-29" "24:00:00"
+      ];
+      string =
+        key:
+        let
+          letters = [ "a" "é" " " "#" "=" "]" "\\n" "\\t" "\\\\" "\\\"" "\\u00e9" ];
+          lines = letters ++ [ "\n" "\"" "\\\n  " ];
+          plain = [ "a" "é" " " "\\" "\"" "," ];
+        in
+        pick key [
+          "\"${text (next key 1) 5 letters}\""
+          "'${text (next key 1) 5 plain}'"
+          "\"\"\"${text (next key 1) 6 lines}\"\"\""
+          "'''${text (next key 1) 6 (plain ++ [ "\n" "'" ])}'''"
+        ];
+      space = key: pick key [ "" "" " " "\n" " # c\n" "\n  " ];
+      value =
+        depth: key:
+        let
+          kind = number key 12;
+          items = many (next key 1) 3 (k: space k + value (depth - 1) (next k 1) + space (next k 2));
+          entries = many (next key 1) 3 (k: "${path k} = ${value (depth - 1) (next k 1)}");
+        in
+        if depth > 0 && kind < 3 then
+          "[${concatStringsSep "," items}${if number (next key 5) 4 == 0 then "," else ""}${space (next key 6)}]"
+        else if depth > 0 && kind < 5 then
+          "{ ${concatStringsSep ", " entries} }"
+        else if kind < 8 then
+          pick (next key 1) numbers
+        else if kind < 9 then
+          pick (next key 1) times
+        else if kind < 10 then
+          pick (next key 1) [ "true" "false" ]
+        else
+          string (next key 1);
+      line =
+        key:
+        let
+          kind = number key 8;
+        in
+        if kind < 2 then
+          "[${path (next key 1)}]"
+        else if kind < 3 then
+          "[[${path (next key 1)}]]"
+        else if kind < 4 then
+          pick (next key 1) [ "" "# comment" "  # é" ]
+        else
+          "${pick (next key 3) [ "" "" "  " ]}${path (next key 1)} = ${value 2 (next key 2)}${pick (next key 4) [ "" "" " # c" ]}";
+    in
+    key: concatStringsSep "\n" (many key 6 line);
+
+  tomlPieces = [
+    "=" "[" "]" "{" "}" "," "." "\n" "\n" " " "#" "\"" "'" "\"\"\"" "'''" "\\" "_" "0" "1" "x" "e" ":" "-" "T" "+" "\r" "\r\n" "\\uD800" "[["
+  ];
 in
 { kind, seed, count }:
 let
@@ -117,6 +180,8 @@ let
       whole = if value < 1.0e18 && value > -1.0e18 then [ (builtins.ceil value) (builtins.floor value) ] else null;
     };
     damaged-json = key: builtins.fromJSON (damaged jsonPieces (json.text (next key 1)) (next key 2));
+    toml = key: builtins.fromTOML (toml key);
+    damaged-toml = key: builtins.fromTOML (damaged tomlPieces (toml (next key 1)) (next key 2));
   };
 in
 genList (i: kinds.${kind} (next (seed + i) 0)) count

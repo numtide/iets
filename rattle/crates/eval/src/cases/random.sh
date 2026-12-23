@@ -12,12 +12,12 @@ compare() {
   local seed=$1 expression
   expression="import $here/random.nix { kind = \"$kind\"; seed = ${seed}000; count = $count; }"
   # Nix needs exponential time for some regular expressions, and it takes no other signal then.
-  timeout -s KILL 2 "$nix" --eval --strict --readonly-mode -E "$expression" 2>&1 | result > "$work/$seed.nix"
+  timeout -s KILL 2 "$nix" --eval --strict --readonly-mode --extra-experimental-features parse-toml-timestamps -E "$expression" 2>&1 | result > "$work/$seed.nix"
   if ! grep -q . "$work/$seed.nix"; then
     echo skipped
     return
   fi
-  timeout -s KILL 60 "$bin" --eval --strict --readonly-mode -E "$expression" 2>&1 | result > "$work/$seed.own"
+  timeout -s KILL 60 "$bin" --eval --strict --readonly-mode --extra-experimental-features parse-toml-timestamps -E "$expression" 2>&1 | result > "$work/$seed.own"
   if cmp -s "$work/$seed.nix" "$work/$seed.own"; then
     echo equal
   else
@@ -32,7 +32,7 @@ result() {
     /^(       )?error: / { message = 1; text = ""; sub(/^ */, "") }
     message && /^       at [^ ]*:[0-9]*:[0-9]*:/ { exit }
     message { sub(/^       /, "") }
-    /./ { text = text $0 "\n" }
+    /./ { sub(/[ \r]+$/, ""); text = text $0 "\n" }
     END { printf "%s", text }
   '
 }

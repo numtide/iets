@@ -4,7 +4,7 @@
 use crate::testing::eval_with;
 use crate::vm::Options;
 
-const FILES: [(&str, &str); 8] = [
+const FILES: [(&str, &str); 9] = [
     ("basics", include_str!("../cases/basics.txt")),
     ("numbers", include_str!("../cases/numbers.txt")),
     ("lists", include_str!("../cases/lists.txt")),
@@ -12,6 +12,7 @@ const FILES: [(&str, &str); 8] = [
     ("strings", include_str!("../cases/strings.txt")),
     ("json", include_str!("../cases/json.txt")),
     ("regex", include_str!("../cases/regex.txt")),
+    ("toml", include_str!("../cases/toml.txt")),
     ("versions", include_str!("../cases/versions.txt")),
 ];
 

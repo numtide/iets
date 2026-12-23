@@ -5,6 +5,7 @@ mod read;
 mod write;
 
 pub use float::float_text;
+pub(crate) use read::nul_message;
 pub use write::write_string;
 
 #[cfg(test)]

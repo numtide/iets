@@ -1,0 +1,967 @@
+> builtins.fromTOML 1
+… while evaluating the argument passed to builtins.fromTOML
+! expected a string but found an integer: 1
+> builtins.fromTOML (ctx "a = 1")
+… while evaluating the argument passed to builtins.fromTOML
+! the string 'a = 1' is not allowed to refer to a store path (such as '/nix/store/g76zcpqc540lrc8i6g7xy6ip0npn2hnp-a')
+> builtins.fromTOML ""
+= { }
+> builtins.fromTOML "\n"
+= { }
+> builtins.fromTOML "# only a comment"
+= { }
+> builtins.fromTOML "a = 1"
+= { a = 1; }
+> builtins.fromTOML "﻿a = 1"
+= { a = 1; }
+> builtins.fromTOML "a=1\r\nb = 2\r\n"
+= { a = 1; b = 2; }
+> builtins.fromTOML "a=1\r"
+! while parsing TOML: [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  1 | a=10x0d(CARRIAGE RETURN)
+!    |    ^-- here
+> builtins.fromTOML "a = 1 b = 2"
+! while parsing TOML: [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  1 | a = 1 b = 2
+!    |       ^-- here
+> builtins.fromTOML "a ="
+! while parsing TOML: [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  1 | a =
+!    |    ^-- here
+> builtins.fromTOML "a"
+! while parsing TOML: [error] toml::parse_key_value_pair: invalid key value separator `=`
+!  --> fromTOML
+!    |
+!  1 | a
+!    |  ^-- expected =
+> builtins.fromTOML "= 1"
+! while parsing TOML: [error] toml::parse_simple_key: invalid key: key must be "quoted", 'quoted-literal', or bare key.
+!  --> fromTOML
+!    |
+!  1 | = 1
+!    | ^-- expected alpha [a-zA-Z], digit [0-9], -, or _
+! Hint: non-ASCII scripts are allowed in toml v1.1.0, but not in v1.0.0.
+> builtins.fromTOML "a = 1\na = 2"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  2 | a = 2
+!    | ^-- inserting this
+!    | ...
+!    |
+!  1 | a = 1
+!    |     ^-- but value already exists
+> builtins.fromTOML "a = [ 1, 'x', [ ], { b = 1.5, c.d = true } ]"
+= { a = [ 1 "x" [ ] { b = 1.5; c = { d = true; }; } ]; }
+> builtins.fromTOML "a = [\n 1, # one\n 2 # two\n , 3,\n]"
+= { a = [ 1 2 3 ]; }
+> builtins.fromTOML "a = [ 1 2 ]"
+! while parsing TOML: [error] toml::parse_array: expected value-separator `,` or closing `]`
+!  --> fromTOML
+!    |
+!  1 | a = [ 1 2 ]
+!    |         ^-- here
+> builtins.fromTOML "a = [ 1, 2"
+! while parsing TOML: [error] toml::parse_array: missing closing bracket `]`
+!  --> fromTOML
+!    |
+!  1 | a = [ 1, 2
+!    |           --
+!  2 | a = [ 1, 2
+!    | ^^^^^^^^^^^-- expected `]`, reached EOF
+> builtins.fromTOML "a = [ x, 2 ]"
+! while parsing TOML: [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  1 | a = [ x, 2 ]
+!    |       ^-- here
+! [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  1 | a = [ x, 2 ]
+!    |        ^-- here
+! [error] toml::parse_array: missing closing bracket `]`
+!  --> fromTOML
+!    |
+!  1 | a = [ x, 2 ]
+!    |        ^-- expected `]`, reached EOF
+> builtins.fromTOML "a = [ 1,, 2 ]"
+! while parsing TOML: [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  1 | a = [ 1,, 2 ]
+!    |         ^-- here
+! [error] toml::parse_array: missing closing bracket `]`
+!  --> fromTOML
+!    |
+!  1 | a = [ 1,, 2 ]
+!    |         ^-- expected `]`, reached EOF
+> builtins.fromTOML "a = { b = 1, }"
+! while parsing TOML: [error] toml::parse_inline_table: trailing comma is not allowed in TOML-v1.0.0)
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1, }
+!    |              ^-- here
+> builtins.fromTOML "a = { b = 1 c = 2 }"
+! while parsing TOML: [error] toml::parse_inline_table: expected value-separator `,` or closing `}`
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1 c = 2 }
+!    |             ^-- here
+! [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1 c = 2 }
+!    |                   ^-- here
+> builtins.fromTOML "a = { b = 1"
+! while parsing TOML: [error] toml::parse_inline_table: expected value-separator `,` or closing `}`
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1
+!    |            ^-- here
+> builtins.fromTOML "a = { b = 1,\n c = 2 }"
+! while parsing TOML: [error] toml::parse_simple_key: invalid key: key must be "quoted", 'quoted-literal', or bare key.
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1,
+!    |             ^-- expected alpha [a-zA-Z], digit [0-9], -, or _
+! Hint: non-ASCII scripts are allowed in toml v1.1.0, but not in v1.0.0.
+! [error] toml::parse_inline_table: missing closing bracket `}`
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1,
+!    |             ^-- expected `}`, reached line end
+! [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  2 |  c = 2 }
+!    |        ^-- here
+> builtins.fromTOML "a = { b = 1, b = 2 }"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1, b = 2 }
+!    |              ^-- inserting this
+!    | ...
+!    |
+!  1 | a = { b = 1, b = 2 }
+!    |           ^-- but value already exists
+> builtins.fromTOML "a = { }"
+= { a = { }; }
+> builtins.fromTOML "a.b.c = 1\na.b.d = 2\na.\"x y\" = 3\na.'q\"' = 4"
+= { a = { b = { c = 1; d = 2; }; "q\"" = 4; "x y" = 3; }; }
+> builtins.fromTOML "a . b = 1"
+= { a = { b = 1; }; }
+> builtins.fromTOML "a. = 1"
+! while parsing TOML: [error] toml::parse_simple_key: invalid key: key must be "quoted", 'quoted-literal', or bare key.
+!  --> fromTOML
+!    |
+!  1 | a. = 1
+!    |    ^-- expected alpha [a-zA-Z], digit [0-9], -, or _
+! Hint: non-ASCII scripts are allowed in toml v1.1.0, but not in v1.0.0.
+> builtins.fromTOML "é = 1"
+! while parsing TOML: [error] toml::parse_simple_key: invalid key: key must be "quoted", 'quoted-literal', or bare key.
+!  --> fromTOML
+!    |
+!  1 | 0xc30xa9 = 1
+!    | ^-- expected alpha [a-zA-Z], digit [0-9], -, or _
+! Hint: non-ASCII scripts are allowed in toml v1.1.0, but not in v1.0.0.
+> builtins.fromTOML "1.2 = 3\n-_ = 4"
+= { "-_" = 4; "1" = { "2" = 3; }; }
+> builtins.fromTOML "\"\" = 1"
+= { "" = 1; }
+> builtins.fromTOML "[a]\nb = 1\n[a.c]\nd = 2\n[ x . y ]\n"
+= { a = { b = 1; c = { d = 2; }; }; x = { y = { }; }; }
+> builtins.fromTOML "[a.b]\nc = 1\n[a]\nd = 2"
+= { a = { b = { c = 1; }; d = 2; }; }
+> builtins.fromTOML "[a]\n[a]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  2 | [a]
+!    | ^^^-- inserting this
+!    | ...
+!    |
+!  1 | [a]
+!    | ^^^-- this table is explicitly defined
+> builtins.fromTOML "a = 1\n[a]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  2 | [a]
+!    | ^^^-- inserting this
+!    | ...
+!    |
+!  1 | a = 1
+!    |     ^-- this table is explicitly defined
+> builtins.fromTOML "a = 1\n[a.b]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  2 | [a.b]
+!    | ^^^^^-- while inserting this
+!    | ...
+!    |
+!  1 | a = 1
+!    |     ^-- non-table value already exists
+> builtins.fromTOML "a.b = 1\n[a]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  2 | [a]
+!    | ^^^-- inserting this
+!    | ...
+!    |
+!  1 | a.b = 1
+!    | ^^^-- this table is explicitly defined
+> builtins.fromTOML "[a]\nb.c = 1\n[a.b]\nd = 1"
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  3 | [a.b]
+!    | ^^^^^-- inserting this
+!    | ...
+!    |
+!  2 | b.c = 1
+!    | ^^^-- this table is explicitly defined
+> builtins.fromTOML "[a.b]\n[a]\nb.c = 1"
+! while parsing TOML: [error] toml::insert_value: reopening a table using dotted keys
+!  --> fromTOML
+!    |
+!  3 | b.c = 1
+!    | ^^^-- dotted key cannot reopen a table
+!    | ...
+!    |
+!  1 | [a.b]
+!    | ^^^^^-- this table is already closed
+> builtins.fromTOML "a = { b = 1 }\n[a.c]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value: inline table is immutable
+!  --> fromTOML
+!    |
+!  2 | [a.c]
+!    | ^^^^^-- inserting this
+!    | ...
+!    |
+!  1 | a = { b = 1 }
+!    |     ^^^^^^^^^-- to this table
+> builtins.fromTOML "a = { b = 1 }\na.c = 2"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value: inline table is immutable
+!  --> fromTOML
+!    |
+!  2 | a.c = 2
+!    | ^^^-- inserting this
+!    | ...
+!    |
+!  1 | a = { b = 1 }
+!    |     ^^^^^^^^^-- to this table
+> builtins.fromTOML "[[a]]\nb = 1\n[[a]]\nb = 2\n[a.c]\nd = 3\n[[a.e]]\n[[a.e]]"
+= { a = [ { b = 1; } { b = 2; c = { d = 3; }; e = [ { } { } ]; } ]; }
+> builtins.fromTOML "a = [ { b = 1 } ]\n[[a]]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, inline array of tables is immutable
+!  --> fromTOML
+!    |
+!  2 | [[a]]
+!    | ^^^^^-- while inserting this
+!    | ...
+!    |
+!  1 | a = [ { b = 1 } ]
+!    |     ^^^^^^^^^^^^^-- this is inline array-of-tables
+> builtins.fromTOML "a = [ { b = 1 } ]\n[a.b]"
+! while parsing TOML: [error] toml::insert_value:inline array of tables are immutable
+!  --> fromTOML
+!    |
+!  2 | [a.b]
+!    | ^^^^^-- inserting this
+!    | ...
+!    |
+!  1 | a = [ { b = 1 } ]
+!    |     ^^^^^^^^^^^^^-- inline array of tables
+> builtins.fromTOML "a = [ ]\n[[a]]"
+! while parsing TOML: [error] toml::insert_value: failed to insert an array of tables, value already exists
+!  --> fromTOML
+!    |
+!  2 | [[a]]
+!    | ^^^^^-- while inserting this
+!    | ...
+!    |
+!  1 | a = [ ]
+!    |     ^^^-- non-table value already exists
+> builtins.fromTOML "a = [ 1 ]\n[a.b]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  2 | [a.b]
+!    | ^^^^^-- while inserting this
+!    | ...
+!    |
+!  1 | a = [ 1 ]
+!    |     ^^^^^-- non-table value already exists
+> builtins.fromTOML "[a]\n[[a]]"
+! while parsing TOML: [error] toml::insert_value: failed to insert an array of tables, value already exists
+!  --> fromTOML
+!    |
+!  2 | [[a]]
+!    | ^^^^^-- while inserting this
+!    | ...
+!    |
+!  1 | [a]
+!    | ^^^-- non-table value already exists
+> builtins.fromTOML "[[a]]\n[a]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  2 | [a]
+!    | ^^^-- inserting this
+!    | ...
+!    |
+!  1 | [[a]]
+!    | ^^^^^-- this table is explicitly defined
+> builtins.fromTOML "[[a]]\n[x]\n[a.b]\n[a.b]"
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  4 | [a.b]
+!    | ^^^^^-- inserting this
+!    | ...
+!    |
+!  3 | [a.b]
+!    | ^^^^^-- this table is explicitly defined
+> builtins.fromTOML "[x]\n[[x.a]]\n[x]\na.b = 1"
+! while parsing TOML: [error] toml::insert_value: failed to insert a table, table already defined
+!  --> fromTOML
+!    |
+!  3 | [x]
+!    | ^^^-- inserting this
+!    | ...
+!    |
+!  1 | [x]
+!    | ^^^-- this table is explicitly defined
+> builtins.fromTOML "[[x.a]]\n[x]\na.b = 1"
+! while parsing TOML: [error] toml::insert_value:dotted key cannot reopen an array-of-tables
+!  --> fromTOML
+!    |
+!  3 | a.b = 1
+!    | ^^^-- inserting this
+!    | ...
+!    |
+!  1 | [[x.a]]
+!    | ^^^^^^^-- to this array-of-tables.
+> builtins.fromTOML "[a"
+! while parsing TOML: [error] toml::parse_file: invalid table key
+!  --> fromTOML
+!    |
+!  1 | [a
+!    |   ^-- expected ]
+> builtins.fromTOML "[a]]"
+! while parsing TOML: [error] toml::parse_file: newline (or EOF) expected
+!  --> fromTOML
+!    |
+!  1 | [a]]
+!    |    ^-- expected 0x0a(LINE FEED) or
+> builtins.fromTOML "[[a]"
+! while parsing TOML: [error] toml::parse_file: invalid array-table key
+!  --> fromTOML
+!    |
+!  1 | [[a]
+!    |    ^-- expected ]]
+> builtins.fromTOML "[]"
+! while parsing TOML: [error] toml::parse_file: invalid table key
+!  --> fromTOML
+!    |
+!  1 | []
+!    |  ^-- expected basic key([a-zA-Z0-9_-]) or quoted key(" or ')
+> builtins.fromTOML "[a.]"
+! while parsing TOML: [error] toml::parse_file: invalid table key
+!  --> fromTOML
+!    |
+!  1 | [a.]
+!    |   ^-- expected ]
+> builtins.fromTOML "[a] b = 1"
+! while parsing TOML: [error] toml::parse_file: newline (or EOF) expected
+!  --> fromTOML
+!    |
+!  1 | [a] b = 1
+!    |     ^-- expected 0x0a(LINE FEED) or
+> builtins.fromTOML "[a] # comment\nb = 1"
+= { a = { b = 1; }; }
+> builtins.fromTOML "[[a]] x"
+! while parsing TOML: [error] toml::parse_file: newline (or EOF) expected
+!  --> fromTOML
+!    |
+!  1 | [[a]] x
+!    |       ^-- expected 0x0a(LINE FEED) or
+> builtins.fromTOML "[ é ]\na = 1\n[b]\nc = x"
+! while parsing TOML: [error] toml::parse_file: invalid table key
+!  --> fromTOML
+!    |
+!  1 | [ 0xc30xa9 ]
+!    |   ^-- expected basic key([a-zA-Z0-9_-]) or quoted key(" or ')
+! [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  4 | c = x
+!    |     ^-- here
+> builtins.fromTOML "a = x\nb = y\nc = 1\n[d]\ne = z"
+! while parsing TOML: [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  1 | a = x
+!    |     ^-- here
+! [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  2 | b = y
+!    |     ^-- here
+! [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  5 | e = z
+!    |     ^-- here
+> builtins.fromTOML "a = 0\nb = +0\nc = -0\nd = 1_000\ne = -17\nf = +99"
+= { a = 0; b = 0; c = 0; d = 1000; e = -17; f = 99; }
+> builtins.fromTOML "a = 0xDEAD_beef\nb = 0o755\nc = 0b1101_0110\nd = 0x00\ne = 0b0"
+= { a = 3735928559; b = 493; c = 214; d = 0; e = 0; }
+> builtins.fromTOML "a = 9223372036854775807\nb = -9223372036854775808\nc = 0x7fffffffffffffff"
+= { a = 9223372036854775807; b = -9223372036854775808; c = 9223372036854775807; }
+> builtins.fromTOML "a = 9223372036854775808"
+! while parsing TOML: [error] toml::parse_dec_integer: too large integer: current max digits = 2^63
+!  --> fromTOML
+!    |
+!  1 | a = 9223372036854775808
+!    |                        ^-- must be < 2^63
+> builtins.fromTOML "a = -9223372036854775809"
+! while parsing TOML: [error] toml::parse_dec_integer: too large integer: current max digits = 2^63
+!  --> fromTOML
+!    |
+!  1 | a = -9223372036854775809
+!    |                         ^-- must be < 2^63
+> builtins.fromTOML "a = 0x8000000000000000"
+! while parsing TOML: [error] toml::parse_hex_integer: too large integer: current max value = 2^63
+!  --> fromTOML
+!    |
+!  1 | a = 0x8000000000000000
+!    |                       ^-- must be < 2^63
+> builtins.fromTOML "a = 0o1000000000000000000000"
+! while parsing TOML: [error] toml::parse_oct_integer: too large integer: current max value = 2^63
+!  --> fromTOML
+!    |
+!  1 | a = 0o1000000000000000000000
+!    |                             ^-- must be < 2^63
+> builtins.fromTOML "a = 0b1000000000000000000000000000000000000000000000000000000000000000"
+! while parsing TOML: [error] toml::parse_bin_integer: too large integer: current max value = 2^63
+!  --> fromTOML
+!    |
+!  1 | ... 000000000000000000000000000000
+!    |                                   ^-- must be < 2^63
+> builtins.fromTOML "a = 01"
+! while parsing TOML: [error] bad integer: invalid digit after an integer
+!  --> fromTOML
+!    |
+!  1 | a = 01
+!    |      ^-- this digit is not allowed
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = 00"
+! while parsing TOML: [error] bad integer: leading zero
+!  --> fromTOML
+!    |
+!  1 | a = 00
+!    |     ^-- leading zero is not allowed
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = 0_1"
+! while parsing TOML: [error] bad integer: leading zero is not allowed in decimal int
+!  --> fromTOML
+!    |
+!  1 | a = 0_1
+!    |      ^-- leading zero
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = 1_"
+! while parsing TOML: [error] bad integer: `_` must be surrounded by digits
+!  --> fromTOML
+!    |
+!  1 | a = 1_
+!    |      ^-- invalid underscore
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = 1__0"
+! while parsing TOML: [error] bad integer: `_` must be surrounded by digits
+!  --> fromTOML
+!    |
+!  1 | a = 1__0
+!    |      ^-- invalid underscore
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = _1"
+! while parsing TOML: [error] bad number: `_` must be surrounded by digits
+!  --> fromTOML
+!    |
+!  1 | a = _1
+!    |     ^-- digits required before `_`
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = 0x"
+! while parsing TOML: [error] toml::parse_hex_integer: invalid integer: hex_int must be like: 0xC0FFEE, 0xdead_beef
+!  --> fromTOML
+!    |
+!  1 | a = 0x
+!    |       ^-- expected hex [0-9a-fA-F]
+> builtins.fromTOML "a = 0xg"
+! while parsing TOML: [error] toml::parse_hex_integer: invalid integer: hex_int must be like: 0xC0FFEE, 0xdead_beef
+!  --> fromTOML
+!    |
+!  1 | a = 0xg
+!    |       ^-- expected hex [0-9a-fA-F]
+> builtins.fromTOML "a = +0x1"
+! while parsing TOML: [error] toml::parse_hex_integer: invalid integer: hex_int must be like: 0xC0FFEE, 0xdead_beef
+!  --> fromTOML
+!    |
+!  1 | a = +0x1
+!    |     ^-- expected 0x
+> builtins.fromTOML "a = -0b1"
+! while parsing TOML: [error] toml::parse_bin_integer: invalid integer: bin_int must be like: 0b0101, 0b1111_0000
+!  --> fromTOML
+!    |
+!  1 | a = -0b1
+!    |     ^-- expected 0b
+> builtins.fromTOML "a = 0o8"
+! while parsing TOML: [error] toml::parse_oct_integer: invalid integer: oct_int must be like: 0o775, 0o04_44
+!  --> fromTOML
+!    |
+!  1 | a = 0o8
+!    |       ^-- expected from `0` to `7`
+> builtins.fromTOML "a = 0b12"
+! while parsing TOML: [error] bad integer: invalid digit after an integer
+!  --> fromTOML
+!    |
+!  1 | a = 0b12
+!    |        ^-- this digit is not allowed
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = 1.5\nb = -0.0\nc = 1e3\nd = 1.5E-3\ne = 6_0.0_1\nf = 1e+0_2"
+= { a = 1.5; b = -0; c = 1000; d = 0.0015; e = 60.01; f = 100; }
+> builtins.fromTOML "a = inf\nb = -inf\nc = +inf"
+= { a = inf; b = -inf; c = inf; }
+> toString (builtins.attrValues (builtins.fromTOML "a = nan\nb = -nan\nc = +nan"))
+= "nan -nan nan"
+> builtins.fromTOML "a = 1."
+! while parsing TOML: [error] bad float: invalid format
+!  --> fromTOML
+!    |
+!  1 | a = 1.
+!    |      ^-- here
+! Hint: valid  : +1.0, -2e-2, 3.141_592_653_589, inf, nan
+! Hint: invalid: .0, 1., _1.0, 1.0_, 1_.0, 1.0__0
+> builtins.fromTOML "a = .5"
+! while parsing TOML: [error] bad float: integer part is required before decimal point
+!  --> fromTOML
+!    |
+!  1 | a = .5
+!    |     ^-- missing integer part
+! Hint: valid  : +1.0, -2e-2, 3.141_592_653_589, inf, nan
+! Hint: invalid: .0, 1., _1.0, 1.0_, 1_.0, 1.0__0
+> builtins.fromTOML "a = 1.e5"
+! while parsing TOML: [error] bad float: invalid format
+!  --> fromTOML
+!    |
+!  1 | a = 1.e5
+!    |      ^-- here
+! Hint: valid  : +1.0, -2e-2, 3.141_592_653_589, inf, nan
+! Hint: invalid: .0, 1., _1.0, 1.0_, 1_.0, 1.0__0
+> builtins.fromTOML "a = 1.5_"
+! while parsing TOML: [error] bad float: `_` must be surrounded by digits
+!  --> fromTOML
+!    |
+!  1 | a = 1.5_
+!    |        ^-- invalid underscore
+! Hint: valid  : +1.0, -2e-2, 3.141_592_653_589, inf, nan
+! Hint: invalid: .0, 1., _1.0, 1.0_, 1_.0, 1.0__0
+> builtins.fromTOML "a = 1.5.6"
+! while parsing TOML: [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  1 | a = 1.5.6
+!    |        ^-- here
+> builtins.fromTOML "a = 1e"
+! while parsing TOML: [error] bad float: invalid format
+!  --> fromTOML
+!    |
+!  1 | a = 1e
+!    |      ^-- here
+! Hint: valid  : +1.0, -2e-2, 3.141_592_653_589, inf, nan
+! Hint: invalid: .0, 1., _1.0, 1.0_, 1_.0, 1.0__0
+> builtins.fromTOML "a = 03.14"
+! while parsing TOML: [error] bad integer: invalid digit after an integer
+!  --> fromTOML
+!    |
+!  1 | a = 03.14
+!    |      ^-- this digit is not allowed
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = 1e400"
+! while parsing TOML: [error] toml::parse_floating: failed to read floating point value from stream
+!  --> fromTOML
+!    |
+!  1 | a = 1e400
+!    |          ^-- here
+> builtins.fromTOML "a = 1e-400"
+= { a = 0; }
+> builtins.fromTOML "a = true\nb = false"
+= { a = true; b = false; }
+> builtins.fromTOML "a = True"
+! while parsing TOML: [error] toml::parse_value: `true` must be in lowercase. A string must be surrounded by quotes.
+!  --> fromTOML
+!    |
+!  1 | a = True
+!    |     ^-- expected true or false
+> builtins.fromTOML "a = FALSE"
+! while parsing TOML: [error] toml::parse_value: `false` must be in lowercase. A string must be surrounded by quotes.
+!  --> fromTOML
+!    |
+!  1 | a = FALSE
+!    |     ^-- expected true or false
+> builtins.fromTOML "a = tru"
+! while parsing TOML: [error] toml::parse_boolean: invalid boolean: boolean must be `true` or `false`, in lowercase. string must be surrounded by `"`
+!  --> fromTOML
+!    |
+!  1 | a = tru
+!    |     ^-- expected true or false
+> builtins.fromTOML "a = trueish"
+! while parsing TOML: [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  1 | a = trueish
+!    |         ^-- here
+> builtins.fromTOML "a = Inf"
+! while parsing TOML: [error] toml::parse_value: `inf` must be in lowercase. A string must be surrounded by quotes.
+!  --> fromTOML
+!    |
+!  1 | a = Inf
+!    |     ^-- expected from `1` to `9` or digit [0-9] or inf or nan
+> builtins.fromTOML "a = in"
+! while parsing TOML: [error] toml::parse_value: `inf` must be in lowercase. A string must be surrounded by quotes.
+!  --> fromTOML
+!    |
+!  1 | a = in
+!    |     ^-- expected from `1` to `9` or digit [0-9] or inf or nan
+> builtins.fromTOML "a = NaN"
+! while parsing TOML: [error] toml::parse_value: `nan` must be in lowercase. A string must be surrounded by quotes.
+!  --> fromTOML
+!    |
+!  1 | a = NaN
+!    |     ^-- expected from `1` to `9` or digit [0-9] or inf or nan
+> builtins.fromTOML "a = null"
+! while parsing TOML: [error] toml::parse_value: `nan` must be in lowercase. A string must be surrounded by quotes.
+!  --> fromTOML
+!    |
+!  1 | a = null
+!    |     ^-- expected from `1` to `9` or digit [0-9] or inf or nan
+> builtins.fromTOML ''a = "x\ty\n\"\\\b\f\r\u00e9\U0001F600"''
+= { a = "x\ty\n\"\\\ré😀"; }
+> builtins.fromTOML ''a = "\x41"''
+! while parsing TOML: [error] toml::parse_basic_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = "\x41"
+!    |      ^-- expected "
+> builtins.fromTOML ''a = "\uD800"''
+! while parsing TOML: [error] toml::parse_utf8_codepoint: [0xD800, 0xDFFF] is not a valid UTF-8
+!  --> internal temporary
+!    |
+!  1 | \uD800
+!    |  ^^^^^-- here
+> builtins.fromTOML ''a = "b\U00110000c"''
+! while parsing TOML: [error] toml::parse_utf8_codepoint: input codepoint is too large.
+!  --> internal temporary
+!    |
+!  1 | \U00110000c
+!    |  ^^^^^^^^^-- must be in range [0x00, 0x10FFFF]
+> builtins.fromTOML ''a = "\u12"''
+! while parsing TOML: [error] toml::parse_basic_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = "\u12"
+!    |      ^-- expected "
+> builtins.fromTOML ''a = "a\u0000b"''
+! while parsing TOML: error: input string 'a␀b' cannot be represented as Nix string because it contains null bytes
+> builtins.fromTOML ''"a\u0000b" = 1''
+! while parsing TOML: error: input string 'a␀b' cannot be represented as Nix string because it contains null bytes
+> builtins.fromTOML ''"\uD800" = 1''
+! while parsing TOML: [error] toml::parse_utf8_codepoint: [0xD800, 0xDFFF] is not a valid UTF-8
+!  --> internal temporary
+!    |
+!  1 | \uD800
+!    |  ^^^^^-- here
+> builtins.fromTOML ''["\uD800"]''
+! while parsing TOML: [error] toml::parse_file: invalid table key
+!  --> fromTOML
+!    |
+!  1 | ["\uD800"]
+!    |          ^-- expected [
+> builtins.fromTOML ''[["a", x]]''
+! while parsing TOML: [error] toml::parse_file: invalid array-table key
+!  --> fromTOML
+!    |
+!  1 | [["a", x]]
+!    |      ^-- expected ]]
+> builtins.fromTOML ''a = "x''
+! while parsing TOML: [error] toml::parse_basic_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = "x
+!    |       ^-- expected "
+> builtins.fromTOML "a = \"x\ny\""
+! while parsing TOML: [error] toml::parse_basic_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = "x
+!    |       ^-- expected "
+! [error] toml::parse_key_value_pair: invalid key value separator `=`
+!  --> fromTOML
+!    |
+!  2 | y"
+!    |  ^-- expected =
+> builtins.fromTOML "a = \"x\ty\""
+= { a = "x\ty"; }
+> builtins.fromTOML "a = 'x\\n'\nb = ''"
+= { a = "x\\n"; b = ""; }
+> builtins.fromTOML "a = 'x"
+! while parsing TOML: [error] toml::parse_literal_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = 'x
+!    |       ^-- expected '
+> builtins.fromTOML "a = \"\"\"\nx\n  y\\\n   z \\  \n\n  w\"\"\""
+= { a = "x\n  yz w"; }
+> builtins.fromTOML "a = \"\"\"x\"y\"\"z\"\"\"\"\""
+= { a = "x\"y\"\"z\"\""; }
+> builtins.fromTOML "a = \"\"\"\"\"\"\nb = \"\"\"\"\"\"\"\""
+= { a = ""; b = "\"\""; }
+> builtins.fromTOML "a = \"\"\"x"
+! while parsing TOML: [error] toml::parse_ml_basic_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = """x
+!    |         --
+!  2 | a = """x
+!    | ^^^^^^^^^-- expected """
+> builtins.fromTOML "a = \"\"\"x\\q\"\"\""
+! while parsing TOML: [error] toml::parse_ml_basic_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = """x\q"""
+!    |         ^-- expected """
+> builtins.fromTOML "a = '''\r\nx'y''z\\\n'''''"
+= { a = "x'y''z\\\n''"; }
+> builtins.fromTOML "a = '''x''"
+! while parsing TOML: [error] toml::parse_ml_literal_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = '''x''
+!    |           --
+!  2 | a = '''x''
+!    | ^^^^^^^^^^^-- expected '''
+> builtins.fromTOML "a = 1979-05-27"
+! while parsing TOML: Dates and times are not supported
+> builtins.fromTOML "a = 07:32:00"
+! while parsing TOML: Dates and times are not supported
+> builtins.fromTOML "a = 1979-05-27T07:32:00Z #timestamps"
+= { a = { _type = "timestamp"; value = "1979-05-27T07:32:00Z"; }; }
+> builtins.fromTOML "a = 1979-05-27 07:32:00.5z #timestamps"
+= { a = { _type = "timestamp"; value = "1979-05-27T07:32:00.500Z"; }; }
+> builtins.fromTOML "a = 1979-05-27t07:32:00.123456789123-07:30 #timestamps"
+= { a = { _type = "timestamp"; value = "1979-05-27T07:32:00.123456789-07:30"; }; }
+> builtins.fromTOML "a = 1979-05-27T07:32:00.120340+24:60 #timestamps"
+= { a = { _type = "timestamp"; value = "1979-05-27T07:32:00.120340+25:00"; }; }
+> builtins.fromTOML "a = 1979-05-27T07:32:00-00:00 #timestamps"
+= { a = { _type = "timestamp"; value = "1979-05-27T07:32:00Z"; }; }
+> builtins.fromTOML "a = 1979-05-27T07:32:00.000 #timestamps"
+= { a = { _type = "timestamp"; value = "1979-05-27T07:32:00"; }; }
+> builtins.fromTOML "a = 1979-05-27 #timestamps"
+= { a = { _type = "timestamp"; value = "1979-05-27"; }; }
+> builtins.fromTOML "a = [ 23:59:60.000001, 07:32:00 ] #timestamps"
+= { a = [ { _type = "timestamp"; value = "23:59:60.000001"; } { _type = "timestamp"; value = "07:32:00"; } ]; }
+> builtins.fromTOML "a = 1979-05-27T07:32:00+25:00 #timestamps"
+! while parsing TOML: [error] toml::parse_offset_datetime: too large offset: |hour| <= 24, |minute| <= 60
+!  --> fromTOML
+!    |
+!  1 | a = 1979-05-27T07:32:00+25:00 #timestamps
+!    |     ^^^^^^^^^^^^^^^^^^^^^^^^^-- here
+> builtins.fromTOML "a = 1979-05-27T07:32:00+1:00 #timestamps"
+! while parsing TOML: [error] bad offset: must be [+-]HH:MM or Z
+!  --> fromTOML
+!    |
+!  1 | a = 1979-05-27T07:32:00+1:00 #timestamps
+!    |                          ^-- expected z or Z or digit [0-9]
+! Hint: valid  : +09:00, -05:30
+! Hint: invalid: +9:00,  -5:30
+> builtins.fromTOML "a = 1979-02-29"
+! while parsing TOML: [error] toml::parse_local_date: invalid date.
+!  --> fromTOML
+!    |
+!  1 | a = 1979-02-29
+!    |     ^-- month must be 01-12, day must be any of 01-28,29,30,31 depending on the month/year.
+> builtins.fromTOML "a = 2000-02-29\nb = 1900-02-29"
+! while parsing TOML: [error] toml::parse_local_date: invalid date.
+!  --> fromTOML
+!    |
+!  2 | b = 1900-02-29
+!    |     ^-- month must be 01-12, day must be any of 01-28,29,30,31 depending on the month/year.
+> builtins.fromTOML "a = 1979-13-01"
+! while parsing TOML: [error] toml::parse_local_date: invalid date.
+!  --> fromTOML
+!    |
+!  1 | a = 1979-13-01
+!    |     ^-- month must be 01-12, day must be any of 01-28,29,30,31 depending on the month/year.
+> builtins.fromTOML "a = 24:00:00"
+! while parsing TOML: [error] toml::parse_local_time: invalid time.
+!  --> fromTOML
+!    |
+!  1 | a = 24:00:00
+!    |     ^-- hour must be 00-23, minute must be 00-59.
+> builtins.fromTOML "a = 23:00:61"
+! while parsing TOML: [error] toml::parse_local_time: invalid time.
+!  --> fromTOML
+!    |
+!  1 | a = 23:00:61
+!    |     ^-- second must be 00-60.
+> builtins.fromTOML "a = 1979-05-27T7:32:00"
+! while parsing TOML: [error] bad time: must be HH:MM:SS.subsec
+!  --> fromTOML
+!    |
+!  1 | a = 1979-05-27T7:32:00
+!    |                 ^-- expected digit [0-9]
+! Hint: valid  : 1979-05-27T07:32:00, 1979-05-27 07:32:00.999999
+! Hint: invalid: 1979-05-27T7:32:00, 1979-05-27 17:32
+> builtins.fromTOML "a = 1979-05-27 7:32:00"
+! while parsing TOML: [error] bad time: must be HH:MM:SS.subsec
+!  --> fromTOML
+!    |
+!  1 | a = 1979-05-27 7:32:00
+!    |                 ^-- expected digit [0-9]
+! Hint: valid  : 1979-05-27T07:32:00, 1979-05-27 07:32:00.999999
+! Hint: invalid: 1979-05-27T7:32:00, 1979-05-27 17:32
+> builtins.fromTOML "a = 1979-05-27 x"
+! while parsing TOML: [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  1 | a = 1979-05-27 x
+!    |                ^-- here
+> builtins.fromTOML "a = 1979-05-271"
+! while parsing TOML: [error] bad datetime: missing T or space
+!  --> fromTOML
+!    |
+!  1 | a = 1979-05-271
+!    |               ^-- expected T, t, or 0x20(SPACE)
+! Hint: valid  : 1979-05-27T07:32:00, 1979-05-27 07:32:00.999999
+! Hint: invalid: 1979-05-27T7:32:00, 1979-05-27 17:32
+> builtins.fromTOML "a = 1979-5-27"
+! while parsing TOML: [error] bad datetime: invalid format
+!  --> fromTOML
+!    |
+!  1 | a = 1979-5-27
+!    |         ^-- here
+! Hint: valid  : 1979-05-27T07:32:00-07:00, 1979-05-27 07:32:00.999999Z
+! Hint: invalid: 1979-05-27T7:32:00-7:00, 1979-05-27 7:32-00:30
+> builtins.fromTOML "a = 07:32"
+! while parsing TOML: [error] bad integer: invalid digit after an integer
+!  --> fromTOML
+!    |
+!  1 | a = 07:32
+!    |      ^-- this digit is not allowed
+! Hint: valid  : -42, 1_000, 1_2_3_4_5, 0xC0FFEE, 0b0010, 0o755
+! Hint: invalid: _42, 1__000, 0123
+> builtins.fromTOML "a = 1 # c1\n# c2 é\nb = 2 #"
+= { a = 1; b = 2; }
+> builtins.fromTOML "a = 1 # bad \x01"
+= { a = 1; }
+> builtins.fromTOML (builtins.fromJSON ''"a = 1 # bad \u0001 x\nb = 2\n"'')
+! while parsing TOML: [error] toml::parse_comment_line: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  2 | b = 2
+!    | ^-- but got this
+! Hint: most of the control characters are not allowed in comments[error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  2 | b = 2
+!    | ^-- here
+> builtins.fromTOML (builtins.fromJSON ''"# bad \u0001 x\nb = 2\n"'')
+! while parsing TOML: [error] toml::parse_comment_line: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  2 | b = 2
+!    | ^-- but got this
+! Hint: most of the control characters are not allowed in comments[error] toml::parse_simple_key: invalid key: key must be "quoted", 'quoted-literal', or bare key.
+!  --> fromTOML
+!    |
+!  1 | # bad 0x01 x
+!    | ^-- expected alpha [a-zA-Z], digit [0-9], -, or _
+! Hint: non-ASCII scripts are allowed in toml v1.1.0, but not in v1.0.0.
+> builtins.fromTOML (builtins.fromJSON ''"a = \"\u0001\"\n"'')
+! while parsing TOML: [error] toml::parse_basic_string: invalid string format
+!  --> fromTOML
+!    |
+!  1 | a = "0x01"
+!    |      ^-- expected "
+> builtins.fromTOML (builtins.concatStringsSep "" (builtins.genList (i: "line${toString i} = ${toString i}\n") 12) + "x = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+! while parsing TOML: [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!     |
+!  13 | ... aaaaaaaaaaaaaaaaaaaaaaaaaaaa' bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ...
+!     |                                   ^-- here
+> builtins.fromTOML "a = [\n 1,\n 2,\n 3\n]\na = 1"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  6 | a = 1
+!    | ^-- inserting this
+!    | ...
+!    |
+!  1 | a = [
+!    |     ^-- and
+!  2 | ...
+!    | ^^^-- and
+!  5 | a = [0x0a(LINE FEED) 1,0x0a(LINE FEED) 2,0x0a(LINE FEED) 30x0a(LINE FEED)]
+!    | ^^^^^^-- but value already exists
+> builtins.fromTOML "a = [\n 1\n]\na = 1"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  4 | a = 1
+!    | ^-- inserting this
+!    | ...
+!    |
+!  1 | a = [
+!    |     ^-- and
+!  2 | ...
+!    | ^^^-- and
+!  3 | a = [0x0a(LINE FEED) 10x0a(LINE FEED)]
+!    | ^^^^^^-- but value already exists
+> builtins.fromTOML "a = [\n 1, 111111111111111, 1111111111111111, 1111111111111111111,\n 3,\n 1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888, 999\n]\na = 1"
+! while parsing TOML: [error] toml::insert_value: failed to insert a value, value already exists
+!  --> fromTOML
+!    |
+!  6 | a = 1
+!    | ^-- inserting this
+!    | ...
+!    |
+!  1 | a = [
+!    |     ^-- and
+!  2 | ...
+!    | ^^^-- and
+!  5 | ... 4, 5555, 6666, 7777, 8888, 9990x0a(LINE FEED)]
+!    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-- but value already exists
+> builtins.tryEval (builtins.fromTOML "a = ")
+! while parsing TOML: [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  1 | a =
+!    |     ^-- here

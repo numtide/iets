@@ -232,3 +232,26 @@ impl Check<'_> {
         if known { Ok(()) } else { Err(format!("wrong cell {cell:#x}")) }
     }
 }
+
+mod tests {
+    use super::*;
+    use crate::sys;
+
+    /// The evaluator uses native recursion, as in `main`.
+    const STACK: usize = 1 << 30;
+
+    /// `NIXPKGS` is the source tree, and `WORKLOAD` is the absolute path of a Nix file.
+    #[test]
+    #[ignore = "needs nixpkgs, and a minute in a debug build"]
+    fn the_heap_is_good_after_a_workload() {
+        native::stack::with_stack(STACK, || {
+            let variable = |name: &[u8]| sys::env(name).expect("NIXPKGS and WORKLOAD");
+            let nixpkgs = (b"nixpkgs".to_vec(), variable(b"NIXPKGS"));
+            let (_lock, mut vm) = vm_with(Options { search_path: vec![nixpkgs], ..Options::default() });
+            let value = vm.import(&variable(b"WORKLOAD"));
+            let forced = vm.forced(value);
+            assert!(forced.is_ok());
+            check_heap(&vm);
+        });
+    }
+}

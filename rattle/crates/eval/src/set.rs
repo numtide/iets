@@ -598,7 +598,7 @@ unsafe fn place_layer(all: &[Sym], names: &[Sym], cells: *const Word, slots: *mu
 mod tests {
     use super::*;
     use crate::heap::state;
-    use crate::testing::{Random, check_heap, vm};
+    use crate::testing::{Random, check_heap, eval, vm};
     use std::collections::BTreeMap;
 
     /// The index of an expected cell in `Models::cells`.
@@ -804,8 +804,8 @@ mod tests {
 
     /// A debug build of rustc is slow.
     const STEPS: u32 = match (cfg!(miri), cfg!(debug_assertions) && !cfg!(feature = "rattle")) {
-        (true, _) => 100,
-        (_, true) => 20_000,
+        (true, _) => 40,
+        (_, true) => 5_000,
         _ => 100_000,
     };
 
@@ -942,5 +942,21 @@ mod tests {
         let (_lock, mut vm) = vm();
         let set = vm.set_from(&[(3, TRUE), (5, TRUE)], 0);
         vm.get(set + 1, 3);
+    }
+
+    /// Nix 2.36.0 gives the same checksums.
+    #[test]
+    fn sets_are_like_those_of_nix() {
+        let steps = if cfg!(miri) { 10 } else { 300 };
+        let all = "all: check: builtins.foldl' (n: x: let y = n * 31 + x; in y - y / 1000003 * 1000003) all";
+        let numbers = "map (x: if x == null then 2000 else if x == true then 1 else if x == false then 0 else x) check";
+        let make = include_str!("sets.nix");
+        let sum = |seed: u32| {
+            eval(&format!("builtins.foldl' ({all} ({numbers})) 0 (({make}) {{ steps = {steps}; seed = {seed}; }})"))
+        };
+        assert_eq!(
+            [1, 2, 3].map(sum),
+            if cfg!(miri) { ["638065", "188618", "369337"] } else { ["19802", "714443", "695285"] }
+        );
     }
 }

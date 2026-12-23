@@ -181,8 +181,9 @@ mod memory {
         Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
     }
 
+    // With a larger alignment than 16, Miri writes zeros to all of these gigabytes.
     fn allocate(bytes: usize) -> usize {
-        unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) }.expose_provenance()
+        unsafe { alloc(Layout::from_size_align(bytes, 16).unwrap()) }.expose_provenance()
     }
 
     pub unsafe fn discard(_at: usize, _bytes: usize) -> Result<()> {

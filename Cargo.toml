@@ -25,17 +25,17 @@ members = ["crates/*"]
 exclude = ["fuzz", "bench"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 license = "LGPL-2.1-or-later"
 edition = "2024"
 repository = "https://github.com/numtide/iets"
 
 [workspace.dependencies]
 # a release publishes these with iets, at its version
-iets-core = { path = "crates/core", version = "=0.4.1" }
-iets-store = { path = "crates/store", version = "=0.4.1" }
-iets-syntax = { path = "crates/syntax", version = "=0.4.1" }
-iets-sys = { path = "crates/sys", version = "=0.4.1" }
+iets-core = { path = "crates/core", version = "=0.5.0" }
+iets-store = { path = "crates/store", version = "=0.5.0" }
+iets-syntax = { path = "crates/syntax", version = "=0.5.0" }
+iets-sys = { path = "crates/sys", version = "=0.5.0" }
 
 [dependencies]
 iets-core.workspace = true

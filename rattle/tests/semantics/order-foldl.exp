@@ -1,5 +1,23 @@
-exit 1
-out: 
-trace: f
-trace: list
-last error: f
+! trace: f
+! trace: list
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while calling the 'foldl'' builtin
+!          at /pwd/order-foldl.nix:2:100:
+!             1| # --strict | foldl': function, list; the start value is not forced if the function ignores it
+!             2| let t = builtins.trace; in [ (builtins.foldl' (t "f" (a: b: b)) (throw "nul") (t "list" [ 1 2 ])) (builtins.foldl' (throw "f" ) 1 2) ]
+!              |                                                                                                    ^
+!             3|
+! 
+!        … while evaluating the first argument passed to builtins.foldlStrict
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/order-foldl.nix:2:117:
+!             1| # --strict | foldl': function, list; the start value is not forced if the function ignores it
+!             2| let t = builtins.trace; in [ (builtins.foldl' (t "f" (a: b: b)) (throw "nul") (t "list" [ 1 2 ])) (builtins.foldl' (throw "f" ) 1 2) ]
+!              |                                                                                                                     ^
+!             3|
+! 
+!        error: f
+= 1

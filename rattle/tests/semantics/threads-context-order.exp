@@ -1,9 +1,20 @@
-exit 1
-out: 
-trace: name of the text
-trace: name of the text
-trace: first name
-trace: first name
-trace: second name
-trace: text
-last error: attribute 'a' missing
+! trace: name of the text
+! trace: name of the text
+! trace: first name
+! trace: first name
+! trace: second name
+! trace: text
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … a
+! 
+!        … while evaluating the attribute 'a.b'
+!          at /pwd/threads-context-order.nix:5:61:
+!             4|   (builtins.tryEval (builtins.addErrorContext "${no}" (throw "caught")))
+!             5|   (builtins.addErrorContext "${builtins.trace "text" "a"}" ({ }.${builtins.trace "first name" "a"}.${builtins.trace "second name" "b"}))
+!              |                                                             ^
+!             6| ]
+! 
+!        error: attribute 'a' missing
+= 1

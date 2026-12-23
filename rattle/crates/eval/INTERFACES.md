@@ -86,7 +86,7 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
   the number of ways to end: a name that only one of two sets has is one, too.
 - `vm.need_order()?` is for something that only a sequential evaluation does right: the program starts again with one thread.
   It costs the time of the whole evaluation, so use it only if the result can be wrong. `vm.knows_order()` tells whether it is
-  needed. `NIXEVAL_STARTS=FILE` shows each new start, and `quick.sh` fails if a workload has one.
+  needed. `NIXEVAL_COUNTS=FILE` shows each new start, and `quick.sh` fails if a case has one and is not in `tests/starts`.
 - A builtin that is about to force many cells calls `vm.offer_items(list, How::Value)` or `vm.offer_slots(set, how)` first. One
   that calls a function for each item uses `vm.calls(f, list)` and `vm.do_call(&calls, i)`. Offer only what Nix surely forces
   if nothing fails.
@@ -186,7 +186,8 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
     ./workloads.sh BIN                                        the four workloads and their instructions
     ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 5 minutes
-    ../../tests/semantics/run.sh check BIN                    261 cases from Nix
+    ../../tests/semantics/run.sh check BIN                    270 cases from Nix
+    ../../tests/gate.sh                                       all that has to be right before a merge
 
 The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
 hello 300 M, minimal 3022 M, server 3913 M, plasma 6550 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are

@@ -1,3 +1,28 @@
-exit 1
-out: 
-last error: syntax error, unexpected end of file
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/import-bad-syntax.nix:2:2:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-syntax.data).a)
+!              |  ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at /pwd/import-bad-syntax.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-syntax.data).a)
+!              |                    ^
+!             3|
+! 
+!        … while calling the 'import' builtin
+!          at /pwd/import-bad-syntax.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-syntax.data).a)
+!              |                    ^
+!             3|
+! 
+!        error: syntax error, unexpected end of file
+!        at /pwd/bad-syntax.data:2:1:
+!             1| 1 +
+!             2|
+!              | ^
+= 1

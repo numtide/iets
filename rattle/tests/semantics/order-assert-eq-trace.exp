@@ -1,7 +1,14 @@
-exit 1
-out: 
-trace: l
-trace: r
-trace: l
-trace: r
-last error: an integer with value '1' is not equal to an integer with value '2'
+! trace: l
+! trace: r
+! trace: l
+! trace: r
+! error:
+!        … while evaluating the condition of the assertion '((t "l" 1) == (t "r" 2))'
+!          at /pwd/order-assert-eq-trace.nix:2:28:
+!             1| #  | a failed 'assert a == b' evaluates both operands two times
+!             2| let t = builtins.trace; in assert (t "l" 1) == (t "r" 2); 3
+!              |                            ^
+!             3|
+! 
+!        error: an integer with value '1' is not equal to an integer with value '2'
+= 1

@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: division by zero
+! error:
+!        … while calling the 'div' builtin
+!          at /pwd/float-div-zero.nix:2:5:
+!             1| # --strict | 1.0 / 0.0 is an error
+!             2| 1.0 / 0.0
+!              |     ^
+!             3|
+! 
+!        error: division by zero
+= 1

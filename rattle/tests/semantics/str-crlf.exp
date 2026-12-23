@@ -1,2 +1,2 @@
-exit 0
-out: [ "a\nb" "c\nd" "\r\n  x\r\n   y\r\n" ]
+> [ "a\nb" "c\nd" "\r\n  x\r\n   y\r\n" ]
+= 0

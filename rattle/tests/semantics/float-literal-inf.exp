@@ -1,3 +1,7 @@
-exit 1
-out: 
-last error: invalid float '1.0e999'
+! error: invalid float '1.0e999'
+!        at /pwd/float-literal-inf.nix:2:1:
+!             1| # --strict | a literal over the range of a double
+!             2| 1.0e999
+!              | ^
+!             3|
+= 1

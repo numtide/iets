@@ -1,3 +1,15 @@
-exit 1
-out: 
-last error: expected a string but found an integer: 1
+! error:
+!        … while evaluating the name of a dynamic attribute
+!          at /pwd/dyn-nonstring.nix:2:3:
+!             1| # --strict | a dynamic name must be a string
+!             2| { ${1} = 2; }
+!              |   ^
+!             3|
+! 
+!        error: expected a string but found an integer: 1
+!        at /pwd/dyn-nonstring.nix:2:3:
+!             1| # --strict | a dynamic name must be a string
+!             2| { ${1} = 2; }
+!              |   ^
+!             3|
+= 1

@@ -1,28 +1,28 @@
-exit 0
-out: [ { } { a = 2; } [ 1 ] "a,b" [ "b" [ ] "b" ] [ ] "a" "bb" "d41d8cd98f00b204e9800998ecf8427e" -1 1 2 ]
-trace: r1
-trace: r2
-trace: i1
-trace: i2
-trace: c1
-trace: c2
-trace: s1
-trace: s2
-trace: p1
-trace: p2
-trace: m1
-trace: m2
-trace: u1
-trace: u2
-trace: u3
-trace: e1
-trace: e2
-trace: e3
-trace: h1
-trace: h2
-trace: v1
-trace: v2
-trace: b1
-trace: b2
-trace: q1
-trace: q2
+> [ { } { a = 2; } [ 1 ] "a,b" [ "b" [ ] "b" ] [ ] "a" "bb" "d41d8cd98f00b204e9800998ecf8427e" -1 1 2 ]
+! trace: r1
+! trace: r2
+! trace: i1
+! trace: i2
+! trace: c1
+! trace: c2
+! trace: s1
+! trace: s2
+! trace: p1
+! trace: p2
+! trace: m1
+! trace: m2
+! trace: u1
+! trace: u2
+! trace: u3
+! trace: e1
+! trace: e2
+! trace: e3
+! trace: h1
+! trace: h2
+! trace: v1
+! trace: v2
+! trace: b1
+! trace: b2
+! trace: q1
+! trace: q2
+= 0

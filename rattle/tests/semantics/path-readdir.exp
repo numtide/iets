@@ -1,2 +1,2 @@
-exit 0
-out: [ { B = "regular"; a = "directory"; a-b = "regular"; b = "directory"; link = "symlink"; } "symlink" false false true "1\n" "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2" true ]
+> [ { B = "regular"; a = "directory"; a-b = "regular"; b = "directory"; link = "symlink"; } "symlink" false false true "1\n" "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2" true ]
+= 0

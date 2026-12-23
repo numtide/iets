@@ -1,2 +1,2 @@
-exit 0
-out: [ "d" "derivation" { success = false; value = false; } "out" ]
+> [ "d" "derivation" { success = false; value = false; } "out" ]
+= 0

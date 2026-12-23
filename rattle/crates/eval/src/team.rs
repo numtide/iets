@@ -25,7 +25,7 @@ const MOST_DOUBTS: u32 = 10_000;
 
 /// The fields of `Vm` for this module.
 pub struct Par {
-    pub(crate) team: Team,
+    pub team: Team,
     /// The number of this thread. The main thread has 0.
     pub(crate) me: u32,
     /// This thread gives up what it does. No `tryEval` catches it.

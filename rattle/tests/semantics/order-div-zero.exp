@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: division by zero
+! error:
+!        … while calling the 'div' builtin
+!          at /pwd/order-div-zero.nix:2:5:
+!             1| # --strict | x / 0: zero check comes before the type check of the left side
+!             2| "x" / 0
+!              |     ^
+!             3|
+! 
+!        error: division by zero
+= 1

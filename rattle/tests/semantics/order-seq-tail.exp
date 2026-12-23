@@ -1,3 +1,22 @@
-exit 1
-out: 
-last error: cannot add a set to an integer
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/order-seq-tail.nix:2:1:
+!             1| # --strict | seq evaluates the first argument before the second
+!             2| builtins.tryEval (builtins.seq (1 + { }) (throw "second"))
+!              | ^
+!             3|
+! 
+!        … while calling the 'seq' builtin
+!          at /pwd/order-seq-tail.nix:2:19:
+!             1| # --strict | seq evaluates the first argument before the second
+!             2| builtins.tryEval (builtins.seq (1 + { }) (throw "second"))
+!              |                   ^
+!             3|
+! 
+!        error: cannot add a set to an integer
+!        at /pwd/order-seq-tail.nix:2:37:
+!             1| # --strict | seq evaluates the first argument before the second
+!             2| builtins.tryEval (builtins.seq (1 + { }) (throw "second"))
+!              |                                     ^
+!             3|
+= 1

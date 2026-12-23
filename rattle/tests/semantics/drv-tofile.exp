@@ -1,2 +1,2 @@
-exit 0
-out: [ "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" "/nix/store/m5gl096fdzlmvp69v4iqgikbjnsz9ai9-b" { "/nix/store/m5gl096fdzlmvp69v4iqgikbjnsz9ai9-b" = { path = true; }; } ]
+> [ "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" "/nix/store/m5gl096fdzlmvp69v4iqgikbjnsz9ai9-b" { "/nix/store/m5gl096fdzlmvp69v4iqgikbjnsz9ai9-b" = { path = true; }; } ]
+= 0

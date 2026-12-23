@@ -1,2 +1,2 @@
-exit 0
-out: [ [ "/nix/store/kzn82bznsi2f1p4bkyij4m2lr9yvkbg9-d.drv" "/nix/store/frpv7x398yy7f0q2dhj4gdm4h71x0ycr-d" ] [ "/nix/store/si9h3dmap6qan1m3a22z35xfg2fbdpmb-d.drv" "/nix/store/frpv7x398yy7f0q2dhj4gdm4h71x0ycr-d" ] [ "/nix/store/kzn82bznsi2f1p4bkyij4m2lr9yvkbg9-d.drv" "/nix/store/frpv7x398yy7f0q2dhj4gdm4h71x0ycr-d" ] ]
+> [ [ "/nix/store/kzn82bznsi2f1p4bkyij4m2lr9yvkbg9-d.drv" "/nix/store/frpv7x398yy7f0q2dhj4gdm4h71x0ycr-d" ] [ "/nix/store/si9h3dmap6qan1m3a22z35xfg2fbdpmb-d.drv" "/nix/store/frpv7x398yy7f0q2dhj4gdm4h71x0ycr-d" ] [ "/nix/store/kzn82bznsi2f1p4bkyij4m2lr9yvkbg9-d.drv" "/nix/store/frpv7x398yy7f0q2dhj4gdm4h71x0ycr-d" ] ]
+= 0

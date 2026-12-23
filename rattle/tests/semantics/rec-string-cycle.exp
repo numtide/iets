@@ -1,3 +1,38 @@
-exit 1
-out: 
-last error: infinite recursion encountered
+! error:
+!        … while evaluating the attribute 'a'
+!          at /pwd/rec-string-cycle.nix:2:53:
+!             1| # --strict | a cycle through a string and a set of a fixed point
+!             2| let s = rec { a = "${b}"; b = "x${c}"; c = a; }; in s.a
+!              |                                                     ^
+!             3|
+! 
+!        … from the definition of 'a'
+!          at /pwd/rec-string-cycle.nix:2:15:
+!             1| # --strict | a cycle through a string and a set of a fixed point
+!             2| let s = rec { a = "${b}"; b = "x${c}"; c = a; }; in s.a
+!              |               ^
+!             3|
+! 
+!        … entering the infinite recursion
+! 
+!        … in an operand of '+'
+!          at /pwd/rec-string-cycle.nix:2:22:
+!             1| # --strict | a cycle through a string and a set of a fixed point
+!             2| let s = rec { a = "${b}"; b = "x${c}"; c = a; }; in s.a
+!              |                      ^
+!             3|
+! 
+!        … in an operand of '+'
+!          at /pwd/rec-string-cycle.nix:2:35:
+!             1| # --strict | a cycle through a string and a set of a fixed point
+!             2| let s = rec { a = "${b}"; b = "x${c}"; c = a; }; in s.a
+!              |                                   ^
+!             3|
+! 
+!        error: infinite recursion encountered
+!        at /pwd/rec-string-cycle.nix:2:35:
+!             1| # --strict | a cycle through a string and a set of a fixed point
+!             2| let s = rec { a = "${b}"; b = "x${c}"; c = a; }; in s.a
+!              |                                   ^
+!             3|
+= 1

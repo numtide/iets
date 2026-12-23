@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""random-programs.py SEED COUNT BIN..    random programs, with Nix beside each BIN
-random-programs.py SEED COUNT           prints the programs
+"""programs.py SEED COUNT BIN..    random programs, with Nix beside each BIN
+programs.py SEED COUNT           prints the programs
 
 The programs are about scopes and frames: `let`, `rec`, `with`, `inherit`, set patterns with defaults, `__overrides`,
 closures, and calls with too few or too many arguments. Their types are right, so about 80 % of them give a value.
 BIN:all runs `--check all`, where the order of names is that of Nix. Only there does a program with two errors have to give
 the same one.
 """
-import collections
-import concurrent.futures
-import os
+
 import random
-import subprocess
 import sys
 
-NIX = os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate")
-JOBS = int(os.environ.get("JOBS", "5"))
+sys.dont_write_bytecode = True
+import common
+
 VARIABLES = ["a", "b", "c", "d", "e", "x", "y", "z", "f", "g", "h", "p", "q", "aa", "self", "or1"]
 FORMALS = VARIABLES[:12]
 ATTRS = ["a", "b", "c", "d", "k", "m", "n"]
@@ -79,12 +77,24 @@ class Program:
             return self.pick(variables)
         if is_end:
             return self.smallest(type, scope)
-        forms = {
-            self.let: 13, self.condition: 6, self.call: 14, self.selection: 7, self.scope_of_set: 4, self.strict: 6,
-            self.fold: 2, self.caught: 2, self.item: 4, self.value: 42,
-        }
+        forms = self.forms()
         form = self.random.choices(list(forms), forms.values())[0]
         return form(type, scope, depth - 1)
+
+    def forms(self):
+        """How often each form of an expression comes."""
+        return {
+            self.let: 13,
+            self.condition: 6,
+            self.call: 14,
+            self.selection: 7,
+            self.scope_of_set: 4,
+            self.strict: 6,
+            self.fold: 2,
+            self.caught: 2,
+            self.item: 4,
+            self.value: 42,
+        }
 
     def smallest(self, type, scope):
         if type == "int":
@@ -259,7 +269,11 @@ class Program:
         name = self.pick(ATTRS)
         text = self.expr(self.set_type(1, **{name: type}), scope, depth)
         if self.chance(0.2):
-            return f'({text}.${{"{self.pick(ATTRS)}"}} or {self.smallest(type, scope)})' if type == "int" else f'{text}.${{"{name}"}}'
+            return (
+                f'({text}.${{"{self.pick(ATTRS)}"}} or {self.smallest(type, scope)})'
+                if type == "int"
+                else f'{text}.${{"{name}"}}'
+            )
         return f"{text}.{name}"
 
     def scope_of_set(self, type, scope, depth):
@@ -287,65 +301,35 @@ class Program:
         return self.pick([f"(builtins.head [ {text} ])", f'(builtins.addErrorContext "context" {text})'])
 
 
-ENVIRONMENT = {
-    "PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NIX_REMOTE": "dummy://", "NIX_STATE_DIR": "/var/empty",
-    "NIX_CONF_DIR": "/var/empty", "NIX_USER_CONF_FILES": "/dev/null", "NIX_PATH": "", "NO_COLOR": "1", "LC_ALL": "C",
-    **{name: value for name, value in os.environ.items() if name.startswith("NIXEVAL_")},
-}
-
-
-def run(binary, text):
-    path, _, mode = binary.partition(":")
-    command = [path, *(["--check", mode] if mode else []), "--eval", "--strict", "-"]
-    try:
-        result = subprocess.run(command, input=text.encode(), env=ENVIRONMENT, capture_output=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        return "time limit", "", ""
-    return result.returncode, result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace")
-
-
-def last_error(text):
-    lines = [line.strip() for line in text.splitlines() if line.strip().startswith("error:")]
-    return lines[-1] if lines else text[-200:]
-
-
-def state(expected, found):
-    """As in README.md."""
-    if found[0] not in (0, 1):
-        return "crash"
-    if expected[0] != found[0]:
-        return "exit"
-    if expected[1] != found[1]:
-        return "value"
-    if last_error(expected[2]) != last_error(found[2]):
-        return "message"
-    return "ok" if expected[2] == found[2] else "place"
-
-
 def compare(seed, binaries):
-    text = Program(seed).text()
-    expected = run(NIX, text)
-    return seed, expected, [(binary, found, state(expected, found)) for binary in binaries for found in [run(binary, text)]]
+    text = Program(seed).text().encode()
+    with common.Folder() as folder:
+        run = lambda *command: common.run([*command, "--eval", "--strict", "-"], folder, text=text)
+        expected = run(common.NIX)
+        return (
+            seed,
+            expected,
+            [run(path, *(["--check", mode] if mode else [])) for path, _, mode in (b.partition(":") for b in binaries)],
+        )
 
 
-def main():
-    first, count, binaries = int(sys.argv[1]) * 1_000_000, int(sys.argv[2]), sys.argv[3:]
+def main(arguments):
+    first, count, binaries = int(arguments[0]) * 1_000_000, int(arguments[1]), arguments[2:]
     seeds = range(first, first + count)
     if not binaries:
         print("\n\n".join(Program(seed).text() for seed in seeds))
         return 0
-    states = collections.Counter()
-    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-        for seed, expected, results in pool.map(lambda seed: compare(seed, binaries), seeds):
-            states["Nix gives a value"] += expected[0] == 0
-            for binary, found, name in results:
-                states[f"{os.path.basename(binary)} {name}"] += 1
-                if name not in ("ok", "place"):
-                    shown = [last_error(result[2])[:200] or result[1][:200] for result in (expected, found)]
-                    print(f"{name} {binary}: program {seed}\n  Nix: {shown[0].strip()}\n  now: {shown[1].strip()}", flush=True)
-    print(f"{count} programs, " + ", ".join(f"{name}: {number}" for name, number in sorted(states.items())))
-    return any(name.split()[-1] in ("crash", "exit", "value") for name in states if name != "Nix gives a value")
+    report = common.Report()
+    values = 0
+    for seed, expected, found in common.in_parallel(lambda seed: compare(seed, binaries), seeds):
+        values += expected.code == 0
+        for binary, result in zip(binaries, found):
+            name = common.state(expected, result)
+            # Without `all`, the first of two errors can be another one.
+            is_allowed = not binary.endswith(":all") and name in ("message", "place", "order", "stderr")
+            report.add("allowed" if is_allowed else name, binary.rsplit("/")[-1], seed, expected, result)
+    return report.finish(f"{count} programs, {values} give a value", [])
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    common.main(main)

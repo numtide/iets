@@ -1,11 +1,12 @@
 # What each name of one set of nixpkgs is: a .drv path, the type of another value, or "throw".
-# With `picked`, only these names. With `count`, a part of all names.
+# With `picked`, only these names. With `count`, a part of all names. The names in `without` are left out.
 {
   nixpkgs,
   set ? "",
   from ? 0,
   count ? null,
   picked ? null,
+  without ? [ ],
 }:
 let
   pkgs = import nixpkgs {
@@ -26,7 +27,7 @@ let
     if picked != null then
       picked
     else if count == null then
-      all
+      builtins.filter (name: !builtins.elem name without) all
     else
       builtins.genList (i: builtins.elemAt all (from + i)) (
         if from + count > builtins.length all then builtins.length all - from else count

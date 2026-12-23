@@ -21,16 +21,19 @@ build_for_threads() {
 }
 
 run_with_threads() {
-  local bin races=$OUT/thread/races symbolizer
+  local bin races=$OUT/thread/races symbolizer code=0
   bin=$(build_for_threads)
   symbolizer=${SYMBOLIZER:-$(command -v llvm-symbolizer || true)}
   rm -rf "$races"; mkdir -p "$races"
   # A race must not change the exit status, or each case with one fails.
   export TSAN_OPTIONS="exitcode=0 log_path=$races/race ${symbolizer:+external_symbolizer_path=$symbolizer}"
-  export SLOWER=30 NIXEVAL_WORKERS=${WORKERS:-8} NIXEVAL_START=0 NIXEVAL_BATCH=1 QUICK=$OUT/thread/quick
-  "$tests/quick.sh" "$bin" || true
+  # The other ways have one thread.
+  grep '^race' "$tests/ways/ways" >"$OUT/thread/ways"
+  export WAYS=$OUT/thread/ways SLOWER=30 NIXEVAL_WORKERS=${WORKERS:-8} NIXEVAL_START=0 NIXEVAL_BATCH=1 QUICK=$OUT/thread/quick
+  "$tests/quick.sh" "$bin" || code=1
   cat "$races"/* 2>/dev/null | sed -n 's/^SUMMARY: ThreadSanitizer: //p' | sort | uniq -c | sort -rn
   echo "$(find "$races" -type f | wc -l) programs had a race. The details are in $races"
+  [ $code = 0 ] && [ -z "$(ls "$races")" ]
 }
 
 run_miri_test() {

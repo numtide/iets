@@ -1,3 +1,24 @@
-exit 1
-out: 
-last error: in a
+! error:
+!        … while evaluating the attribute 'a.b'
+!          at /pwd/or-throw.nix:2:1:
+!             1| # --strict | or does not catch errors
+!             2| { a = throw "in a"; }.a.b or 1
+!              | ^
+!             3|
+! 
+!        … from the definition of 'a'
+!          at /pwd/or-throw.nix:2:3:
+!             1| # --strict | or does not catch errors
+!             2| { a = throw "in a"; }.a.b or 1
+!              |   ^
+!             3|
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/or-throw.nix:2:7:
+!             1| # --strict | or does not catch errors
+!             2| { a = throw "in a"; }.a.b or 1
+!              |       ^
+!             3|
+! 
+!        error: in a
+= 1

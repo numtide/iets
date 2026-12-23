@@ -1,3 +1,22 @@
-exit 1
-out: 
-last error: `__toString` should return a string, but got an integer: 5
+! error:
+!        … while calling the 'toJSON' builtin
+!          at /pwd/tostring-json-int.nix:2:1:
+!             1| # --strict | toJSON { __toString returns an integer } is an error, toString accepts it
+!             2| builtins.toJSON { __toString = _: 5; }
+!              | ^
+!             3|
+! 
+!        … while using the result of the `__toString` attribute
+!          at /pwd/tostring-json-int.nix:2:19:
+!             1| # --strict | toJSON { __toString returns an integer } is an error, toString accepts it
+!             2| builtins.toJSON { __toString = _: 5; }
+!              |                   ^
+!             3|
+! 
+!        error: `__toString` should return a string, but got an integer: 5
+!        at /pwd/tostring-json-int.nix:2:19:
+!             1| # --strict | toJSON { __toString returns an integer } is an error, toString accepts it
+!             2| builtins.toJSON { __toString = _: 5; }
+!              |                   ^
+!             3|
+= 1

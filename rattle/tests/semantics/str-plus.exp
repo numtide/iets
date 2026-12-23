@@ -1,2 +1,2 @@
-exit 0
-out: [ /a/b /ab "xy" /a/b /a/c /a /a ]
+> [ /a/b /ab "xy" /a/b /a/c /a /a ]
+= 0

@@ -1,3 +1,28 @@
-exit 1
-out: 
-last error: attribute 'a' already defined at DIR/bad-dup.data:1:3
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/import-bad-dup.nix:2:2:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-dup.data).a)
+!              |  ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at /pwd/import-bad-dup.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-dup.data).a)
+!              |                    ^
+!             3|
+! 
+!        … while calling the 'import' builtin
+!          at /pwd/import-bad-dup.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-dup.data).a)
+!              |                    ^
+!             3|
+! 
+!        error: attribute 'a' already defined at /pwd/bad-dup.data:1:3
+!        at /pwd/bad-dup.data:1:10:
+!             1| { a = 1; a = 2; }
+!              |          ^
+!             2|
+= 1

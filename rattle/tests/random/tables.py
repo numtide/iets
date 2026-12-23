@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""random-tables.py SEED COUNT BIN    random TOML documents: do their names have the same order in Nix and in BIN?
+"""tables.py SEED COUNT BIN    random TOML documents: do their names have the same order in Nix and in BIN?
 
-`review/files/show-order.nix` prints each name when `==` takes it. BIG=1 makes few tables with up to 11,000 names.
+`../review/files/show-order.nix` prints each name when `==` takes it. BIG=1 makes few tables with up to 11,000 names.
 """
 import concurrent.futures
 import json
@@ -14,7 +14,7 @@ import tempfile
 NIX = os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate")
 JOBS = int(os.environ.get("JOBS", "5"))
 BIG = bool(os.environ.get("BIG"))
-SHOW_ORDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "review/files/show-order.nix")
+SHOW_ORDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../review/files/show-order.nix")
 BARE = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 COMMON = ["name", "version", "type", "a", "b", "dependencies", "package", "source", "url", "x y", "ü", ""]
 SCALARS = ["1", "true", '"s"', "2.5", "[1, 2]", "[ { q = 1, w = 2, e = 3 }, { zz9 = 1, e = 2 } ]"]

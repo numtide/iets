@@ -1,41 +1,41 @@
-exit 0
-out: [ false false false false false false false false true false ]
-trace: n1 a
-trace: n1 a
-trace: n1 a
-trace: n2 b
-trace: n3 b
-trace: n2 b
-trace: n3 b
-trace: n2 b
-trace: n3 b
-trace: n1 a
-trace: n1 a
-trace: n1 a
-trace: l 1
-trace: r 1
-trace: l 1
-trace: r 1
-trace: n1 a
-trace: n1 a
-trace: n1 a
-trace: n2 b
-trace: n3 b
-trace: n2 b
-trace: n3 b
-trace: n2 b
-trace: n3 b
-trace: l 2
-trace: r 2
-trace: l 2
-trace: r 2
-trace: l 3
-trace: r 3
-trace: l 3
-trace: r 3
-trace: n2 b
-trace: n3 b
-trace: n2 b
-trace: n3 b
-trace: n2 b
-trace: n3 b
+> [ false false false false false false false false true false ]
+! trace: n1 a
+! trace: n1 a
+! trace: n1 a
+! trace: n2 b
+! trace: n3 b
+! trace: n2 b
+! trace: n3 b
+! trace: n2 b
+! trace: n3 b
+! trace: n1 a
+! trace: n1 a
+! trace: n1 a
+! trace: l 1
+! trace: r 1
+! trace: l 1
+! trace: r 1
+! trace: n1 a
+! trace: n1 a
+! trace: n1 a
+! trace: n2 b
+! trace: n3 b
+! trace: n2 b
+! trace: n3 b
+! trace: n2 b
+! trace: n3 b
+! trace: l 2
+! trace: r 2
+! trace: l 2
+! trace: r 2
+! trace: l 3
+! trace: r 3
+! trace: l 3
+! trace: r 3
+! trace: n2 b
+! trace: n3 b
+! trace: n2 b
+! trace: n3 b
+! trace: n2 b
+! trace: n3 b
+= 0

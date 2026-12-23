@@ -1,9 +1,42 @@
-exit 1
-out: 
-trace: n1
-trace: n2
-trace: n1
-trace: n2
-trace: n1
-trace: n2
-last error: cannot add a string to an integer
+! trace: n1
+! trace: n2
+! trace: n1
+! trace: n2
+! trace: n1
+! trace: n2
+! error:
+!        … from call site
+!          at /pwd/threads-name-in-trace.nix:2:94:
+!             1| # --strict | the texts of a name that the trace of an error evaluates again
+!             2| let s = { a.b = 1 + "a"; }; f = n: s.${builtins.trace "n1" n}.${builtins.trace "n2" "b"}; in f "a"
+!              |                                                                                              ^
+!             3|
+! 
+!        … while calling 'f'
+!          at /pwd/threads-name-in-trace.nix:2:33:
+!             1| # --strict | the texts of a name that the trace of an error evaluates again
+!             2| let s = { a.b = 1 + "a"; }; f = n: s.${builtins.trace "n1" n}.${builtins.trace "n2" "b"}; in f "a"
+!              |                                 ^
+!             3|
+! 
+!        … while evaluating the attribute 'a.b'
+!          at /pwd/threads-name-in-trace.nix:2:36:
+!             1| # --strict | the texts of a name that the trace of an error evaluates again
+!             2| let s = { a.b = 1 + "a"; }; f = n: s.${builtins.trace "n1" n}.${builtins.trace "n2" "b"}; in f "a"
+!              |                                    ^
+!             3|
+! 
+!        … from the definition of 'a.b'
+!          at /pwd/threads-name-in-trace.nix:2:11:
+!             1| # --strict | the texts of a name that the trace of an error evaluates again
+!             2| let s = { a.b = 1 + "a"; }; f = n: s.${builtins.trace "n1" n}.${builtins.trace "n2" "b"}; in f "a"
+!              |           ^
+!             3|
+! 
+!        error: cannot add a string to an integer
+!        at /pwd/threads-name-in-trace.nix:2:21:
+!             1| # --strict | the texts of a name that the trace of an error evaluates again
+!             2| let s = { a.b = 1 + "a"; }; f = n: s.${builtins.trace "n1" n}.${builtins.trace "n2" "b"}; in f "a"
+!              |                     ^
+!             3|
+= 1

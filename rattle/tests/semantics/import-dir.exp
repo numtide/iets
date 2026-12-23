@@ -1,3 +1,17 @@
-exit 1
-out: 
-last error: path 'DIR/tree/default.nix' does not exist
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/import-dir.nix:2:1:
+!             1| # --strict | import of a directory without default.nix
+!             2| builtins.tryEval (import ./tree)
+!              | ^
+!             3|
+! 
+!        … while calling the 'import' builtin
+!          at /pwd/import-dir.nix:2:19:
+!             1| # --strict | import of a directory without default.nix
+!             2| builtins.tryEval (import ./tree)
+!              |                   ^
+!             3|
+! 
+!        error: path '/pwd/tree/default.nix' does not exist
+= 1

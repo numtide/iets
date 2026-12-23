@@ -1,20 +1,20 @@
-exit 0
-out: [ 1 [ 1999000 1999001 1999002 1999003 1999004 1999005 1999006 1999007 1999008 1999009 1999010 1999011 ] { a = 1999008; b = [ 1999007 1999040 ]; } ]
-trace: item 0
-evaluation warning: four 0
-trace: item 1
-trace: item 2
-trace: item 3
-trace: item 4
-evaluation warning: four 4
-trace: item 5
-trace: item 6
-trace: item 7
-trace: item 8
-evaluation warning: four 8
-trace: item 9
-trace: item 10
-trace: item 11
-trace: shared
-trace: item 40
-evaluation warning: four 40
+> [ 1 [ 1999000 1999001 1999002 1999003 1999004 1999005 1999006 1999007 1999008 1999009 1999010 1999011 ] { a = 1999008; b = [ 1999007 1999040 ]; } ]
+! trace: item 0
+! evaluation warning: four 0
+! trace: item 1
+! trace: item 2
+! trace: item 3
+! trace: item 4
+! evaluation warning: four 4
+! trace: item 5
+! trace: item 6
+! trace: item 7
+! trace: item 8
+! evaluation warning: four 8
+! trace: item 9
+! trace: item 10
+! trace: item 11
+! trace: shared
+! trace: item 40
+! evaluation warning: four 40
+= 0

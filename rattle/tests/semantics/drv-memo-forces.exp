@@ -1,4 +1,4 @@
-exit 0
-out: [ true ]
-trace: v1
-trace: v2
+> [ true ]
+! trace: v1
+! trace: v2
+= 0

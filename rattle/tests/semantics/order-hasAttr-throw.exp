@@ -1,3 +1,19 @@
-exit 1
-out: 
-last error: expected a string but found an integer: 1
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/order-hasAttr-throw.nix:2:1:
+!             1| # --strict | builtins.hasAttr 1 (throw): the type error of the name wins, so tryEval does not catch
+!             2| builtins.tryEval (builtins.hasAttr 1 (throw "set"))
+!              | ^
+!             3|
+! 
+!        … while calling the 'hasAttr' builtin
+!          at /pwd/order-hasAttr-throw.nix:2:19:
+!             1| # --strict | builtins.hasAttr 1 (throw): the type error of the name wins, so tryEval does not catch
+!             2| builtins.tryEval (builtins.hasAttr 1 (throw "set"))
+!              |                   ^
+!             3|
+! 
+!        … while evaluating the first argument passed to builtins.hasAttr
+! 
+!        error: expected a string but found an integer: 1
+= 1

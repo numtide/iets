@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: unsigned json number 9223372036854775808 outside of Nix integer range
+! error:
+!        … while calling the 'fromJSON' builtin
+!          at /pwd/float-json-in-big.nix:2:1:
+!             1| # --strict | fromJSON of an integer over 63 bits
+!             2| builtins.fromJSON "9223372036854775808"
+!              | ^
+!             3|
+! 
+!        error: unsigned json number 9223372036854775808 outside of Nix integer range
+= 1

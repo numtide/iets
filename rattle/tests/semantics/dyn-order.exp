@@ -1,5 +1,5 @@
-exit 0
-out: 2
-trace: 1
-trace: 2
-trace: 3
+> 2
+! trace: 1
+! trace: 2
+! trace: 3
+= 0

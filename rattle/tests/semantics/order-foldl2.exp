@@ -1,9 +1,9 @@
-exit 0
-out: [ 2 3 ]
-trace: f
-trace: list
-trace: e1
-trace: step1
-trace: nul
-trace: e2
-trace: step2
+> [ 2 3 ]
+! trace: f
+! trace: list
+! trace: e1
+! trace: step1
+! trace: nul
+! trace: e2
+! trace: step2
+= 0

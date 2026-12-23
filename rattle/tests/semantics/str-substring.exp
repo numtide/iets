@@ -1,2 +1,2 @@
-exit 0
-out: [ "ell" "hello" "" "" "lo" "" "pa" ]
+> [ "ell" "hello" "" "" "lo" "" "pa" ]
+= 0

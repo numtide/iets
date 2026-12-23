@@ -1,2 +1,2 @@
-exit 0
-out: [ 11 8 2 [ 11 12 ] false "set" true 3 6 ]
+> [ 11 8 2 [ 11 12 ] false "set" true 3 6 ]
+= 0

@@ -1,3 +1,17 @@
-exit 1
-out: 
-last error: cannot coerce an integer to a string: 5
+! error:
+!        … while using the result of the `__toString` attribute
+!          at /pwd/tostring-interp-int.nix:2:6:
+!             1| # --strict | ${} with a __toString that returns an integer is an error
+!             2| "${{ __toString = _: 5; }}"
+!              |      ^
+!             3|
+! 
+!        … while evaluating a path segment
+!          at /pwd/tostring-interp-int.nix:2:2:
+!             1| # --strict | ${} with a __toString that returns an integer is an error
+!             2| "${{ __toString = _: 5; }}"
+!              |  ^
+!             3|
+! 
+!        error: cannot coerce an integer to a string: 5
+= 1

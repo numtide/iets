@@ -1,8 +1,8 @@
-exit 0
-out: [ 1 1 false true { success = false; value = false; } ]
-trace: a 1
-trace: b 1
-trace: a 4
-trace: a 4
-trace: b 4
-trace: b 4
+> [ 1 1 false true { success = false; value = false; } ]
+! trace: a 1
+! trace: b 1
+! trace: a 4
+! trace: a 4
+! trace: b 4
+! trace: b 4
+= 0

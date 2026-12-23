@@ -1,3 +1,33 @@
-exit 1
-out: 
-last error: duplicate derivation output 'out'
+! error:
+!        … while evaluating the attribute 'drvPath'
+!          at /pwd/drv-outputs-dup.nix:2:1:
+!             1| # --strict | duplicate output
+!             2| (derivation { name = "o"; system = "x"; builder = "b"; outputs = [ "out" "out" ]; }).drvPath
+!              | ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at «nix-internal»/derivation-internal.nix:50:17:
+!            49|       outPath = strict.${outputName};
+!            50|       drvPath = strict.drvPath;
+!              |                 ^
+!            51|       type = "derivation";
+! 
+!        … while calling the 'derivationStrict' builtin
+!          at «nix-internal»/derivation-internal.nix:36:12:
+!            35|
+!            36|   strict = derivationStrict drvAttrs;
+!              |            ^
+!            37|
+! 
+!        … while evaluating derivation 'o'
+! 
+!        … while evaluating attribute 'outputs' of derivation 'o'
+!          at /pwd/drv-outputs-dup.nix:2:56:
+!             1| # --strict | duplicate output
+!             2| (derivation { name = "o"; system = "x"; builder = "b"; outputs = [ "out" "out" ]; }).drvPath
+!              |                                                        ^
+!             3|
+! 
+!        error: duplicate derivation output 'out'
+= 1

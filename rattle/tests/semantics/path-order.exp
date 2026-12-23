@@ -1,9 +1,9 @@
-exit 0
-out: "/nix/store/5vwgkbcfwcwj0g0zaa7llmr7vdyk1v5m-t"
-trace: B regular
-trace: a directory
-trace: z regular
-trace: a-b regular
-trace: b directory
-trace: x regular
-trace: link symlink
+> "/nix/store/5vwgkbcfwcwj0g0zaa7llmr7vdyk1v5m-t"
+! trace: B regular
+! trace: a directory
+! trace: z regular
+! trace: a-b regular
+! trace: b directory
+! trace: x regular
+! trace: link symlink
+= 0

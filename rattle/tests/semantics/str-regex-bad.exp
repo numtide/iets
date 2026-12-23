@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: invalid regular expression '('
+! error:
+!        … while calling the 'match' builtin
+!          at /pwd/str-regex-bad.nix:2:1:
+!             1| # --strict | bad regular expression
+!             2| builtins.match "(" "x"
+!              | ^
+!             3|
+! 
+!        error: invalid regular expression '('
+= 1

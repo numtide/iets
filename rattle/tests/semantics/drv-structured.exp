@@ -1,2 +1,2 @@
-exit 0
-out: "/nix/store/9c33laab2m2gax9m692j88blcxwi7c27-d.drv"
+> "/nix/store/9c33laab2m2gax9m692j88blcxwi7c27-d.drv"
+= 0

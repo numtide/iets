@@ -1,4 +1,11 @@
-exit 1
-out: 
-trace: text
-last error: attribute 'name' missing
+! trace: text
+! error:
+!        … while evaluating the attribute 'name."${((builtins).addErrorContext (((builtins).trace "text" "a")) (0 + { }))}"'
+!          at /pwd/threads-context-name.nix:2:1:
+!             1| # --strict | Nix evaluates a dynamic name again for its line in a trace, and that writes the text of its error context
+!             2| { }.name.${builtins.addErrorContext "${builtins.trace "text" "a"}" (0 + { })}
+!              | ^
+!             3|
+! 
+!        error: attribute 'name' missing
+= 1

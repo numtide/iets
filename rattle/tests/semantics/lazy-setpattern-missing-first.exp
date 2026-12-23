@@ -1,3 +1,15 @@
-exit 1
-out: 
-last error: function 'anonymous lambda' called without required argument 'b'
+! error:
+!        … from call site
+!          at /pwd/lazy-setpattern-missing-first.nix:2:1:
+!             1| # --strict | missing argument is reported before an unexpected one
+!             2| ({ a, b }: 1) { a = 1; c = 3; }
+!              | ^
+!             3|
+! 
+!        error: function 'anonymous lambda' called without required argument 'b'
+!        at /pwd/lazy-setpattern-missing-first.nix:2:2:
+!             1| # --strict | missing argument is reported before an unexpected one
+!             2| ({ a, b }: 1) { a = 1; c = 3; }
+!              |  ^
+!             3|
+= 1

@@ -1,2 +1,2 @@
-exit 0
-out: [ { success = false; value = false; } { success = false; value = false; } { success = true; value = 1; } ]
+> [ { success = false; value = false; } { success = false; value = false; } { success = true; value = 1; } ]
+= 0

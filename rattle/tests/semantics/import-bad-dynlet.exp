@@ -1,3 +1,28 @@
-exit 1
-out: 
-last error: dynamic attributes not allowed in let
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/import-bad-dynlet.nix:2:2:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-dynlet.data).a)
+!              |  ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at /pwd/import-bad-dynlet.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-dynlet.data).a)
+!              |                    ^
+!             3|
+! 
+!        … while calling the 'import' builtin
+!          at /pwd/import-bad-dynlet.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-dynlet.data).a)
+!              |                    ^
+!             3|
+! 
+!        error: dynamic attributes not allowed in let
+!        at /pwd/bad-dynlet.data:1:14:
+!             1| { a = 1; b = let ${"x"} = 1; ${"y" + "z"} = 2; in 1; }
+!              |              ^
+!             2|
+= 1

@@ -1,3 +1,26 @@
-exit 1
-out: 
-last error: multiple outputs are not supported in fixed-output derivations
+! error:
+!        … while evaluating the attribute 'outPath'
+!          at /pwd/drv-fixed-multi.nix:2:1:
+!             1| # --strict | outputHash with two outputs is an error
+!             2| (derivation { name = "f"; system = "x"; builder = "b"; outputs = [ "out" "dev" ]; outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }).outPath
+!              | ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at «nix-internal»/derivation-internal.nix:49:17:
+!            48|     value = commonAttrs // {
+!            49|       outPath = strict.${outputName};
+!              |                 ^
+!            50|       drvPath = strict.drvPath;
+! 
+!        … while calling the 'derivationStrict' builtin
+!          at «nix-internal»/derivation-internal.nix:36:12:
+!            35|
+!            36|   strict = derivationStrict drvAttrs;
+!              |            ^
+!            37|
+! 
+!        … while evaluating derivation 'f'
+! 
+!        error: multiple outputs are not supported in fixed-output derivations
+= 1

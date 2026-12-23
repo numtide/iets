@@ -1,3 +1,28 @@
-exit 1
-out: 
-last error: duplicate formal function argument 'x'
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/import-bad-formal.nix:2:2:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-formal.data).a)
+!              |  ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at /pwd/import-bad-formal.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-formal.data).a)
+!              |                    ^
+!             3|
+! 
+!        … while calling the 'import' builtin
+!          at /pwd/import-bad-formal.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-formal.data).a)
+!              |                    ^
+!             3|
+! 
+!        error: duplicate formal function argument 'x'
+!        at /pwd/bad-formal.data:1:19:
+!             1| { a = 1; f = { x, x }: x; }
+!              |                   ^
+!             2|
+= 1

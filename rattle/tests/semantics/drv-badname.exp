@@ -1,3 +1,26 @@
-exit 1
-out: 
-last error: invalid derivation name: name 'a b' contains illegal character ' '. Please pass a different 'name'.
+! error:
+!        … while evaluating the attribute 'drvPath'
+!          at /pwd/drv-badname.nix:2:1:
+!             1| # --strict | a name with a bad character
+!             2| (derivation { name = "a b"; system = "x"; builder = "b"; }).drvPath
+!              | ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at «nix-internal»/derivation-internal.nix:50:17:
+!            49|       outPath = strict.${outputName};
+!            50|       drvPath = strict.drvPath;
+!              |                 ^
+!            51|       type = "derivation";
+! 
+!        … while calling the 'derivationStrict' builtin
+!          at «nix-internal»/derivation-internal.nix:36:12:
+!            35|
+!            36|   strict = derivationStrict drvAttrs;
+!              |            ^
+!            37|
+! 
+!        … while evaluating derivation 'a b'
+! 
+!        error: invalid derivation name: name 'a b' contains illegal character ' '. Please pass a different 'name'.
+= 1

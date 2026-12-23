@@ -1,2 +1,2 @@
-exit 0
-out: [ 1 true true true false true true ]
+> [ 1 true true true false true true ]
+= 0

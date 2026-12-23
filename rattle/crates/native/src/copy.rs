@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{Error, Read, Result};
 use std::os::fd::{FromRawFd, IntoRawFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 unsafe extern "C" {
     fn native_copy(end: &mut i32) -> i64;
@@ -27,6 +28,13 @@ pub struct Answer {
     pipe: File,
 }
 
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// How many copies of this process gave an answer.
+pub fn count() -> usize {
+    COUNT.load(Ordering::Relaxed)
+}
+
 /// No other thread may hold a lock that the copy needs.
 pub fn start() -> Result<Side> {
     let mut end = 0;
@@ -44,7 +52,11 @@ impl Copy {
         let mut text = Vec::new();
         let read = self.pipe.read_to_end(&mut text);
         let is_good = unsafe { native_copy_is_good(self.number) } != 0;
-        if is_good && read.is_ok() { Some(text) } else { None }
+        if !is_good || read.is_err() {
+            return None;
+        }
+        COUNT.fetch_add(1, Ordering::Relaxed);
+        Some(text)
     }
 }
 
@@ -73,5 +85,6 @@ mod tests {
                 Side::Original(copy) => assert_eq!(copy.answer(), is_good.then(|| state.clone())),
             }
         }
+        assert_eq!(count(), 1);
     }
 }

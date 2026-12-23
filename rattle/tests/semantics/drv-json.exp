@@ -1,3 +1,11 @@
-exit 0
-out: [ "/nix/store/75lv144kjai44c475hdh0af7a1v682ym-d.drv" ]
-warning:
+> [ "/nix/store/75lv144kjai44c475hdh0af7a1v682ym-d.drv" ]
+! warning:
+!          … while evaluating derivation 'd'
+! 
+!          warning: setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+!          at /pwd/drv-json.nix:2:58:
+!               1| # --strict | __json as an attribute
+!               2| [ (derivation { name = "d"; system = "x"; builder = "b"; __json = "{\"b\": 1,   \"a\":[1.0,2]}"; other = "x"; }).drvPath ]
+!                |                                                          ^
+!               3|
+= 0

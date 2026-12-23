@@ -1,3 +1,28 @@
-exit 1
-out: 
-last error: path has a trailing slash
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/import-bad-slash.nix:2:2:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-slash.data).a)
+!              |  ^
+!             3|
+! 
+!        … while selecting an attribute
+!          at /pwd/import-bad-slash.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-slash.data).a)
+!              |                    ^
+!             3|
+! 
+!        … while calling the 'import' builtin
+!          at /pwd/import-bad-slash.nix:2:20:
+!             1| # --strict | an error in unused code of an imported file is an error at import; tryEval does not catch it
+!             2| (builtins.tryEval (import ./bad-slash.data).a)
+!              |                    ^
+!             3|
+! 
+!        error: path has a trailing slash
+!        at /pwd/bad-slash.data:1:20:
+!             1| { a = 1; b = ./foo/; }
+!              |                    ^
+!             2|
+= 1

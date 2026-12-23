@@ -88,6 +88,14 @@ struct Turns {
     lost: u64,
 }
 
+/// The cells that wait for a helper.
+#[derive(Default)]
+struct Queue {
+    tasks: VecDeque<Task>,
+    /// How many parts of tasks the helpers have taken.
+    taken: u64,
+}
+
 /// What a thread reads without a lock.
 struct Signs {
     parkers: [Parker; MAX_THREADS],
@@ -106,7 +114,7 @@ pub struct Team {
     me: u32,
     pub settings: Settings,
     turns: Shared<Turns>,
-    tasks: Shared<VecDeque<Task>>,
+    queue: Shared<Queue>,
     /// See `is_new_walk`.
     walked: Shared<HashSet<Word>>,
     /// See `note_caught`.
@@ -202,7 +210,7 @@ impl Team {
             me: 0,
             settings,
             turns: Shared::new(turns),
-            tasks: Shared::new(VecDeque::new()),
+            queue: Shared::new(Queue::default()),
             walked: Shared::new(HashSet::new()),
             caught: Shared::new(HashSet::new()),
             signs: Shared::new(signs),
@@ -214,7 +222,7 @@ impl Team {
             me: helper,
             settings: self.settings,
             turns: self.turns.again(helper),
-            tasks: self.tasks.again(helper),
+            queue: self.queue.again(helper),
             walked: self.walked.again(helper),
             caught: self.caught.again(helper),
             signs: self.signs.again(helper),
@@ -254,16 +262,21 @@ impl Team {
         turns.use_free(&self.signs);
     }
 
-    pub fn is_wide(&self) -> bool {
-        self.turns.width == self.settings.most
+    /// How many threads can run at the same time now.
+    pub fn width(&self) -> u32 {
+        self.turns.width
+    }
+
+    pub fn taken(&self) -> u64 {
+        self.queue.taken
     }
 
     /// Gives cells to the helpers.
     pub fn push(&mut self, task: Task) {
         {
-            let _lock = self.tasks.lock();
-            self.tasks.push_back(task);
-            self.signs.queued.swap(self.tasks.len() as u32, Ordering::SeqCst);
+            let _lock = self.queue.lock();
+            self.queue.tasks.push_back(task);
+            self.signs.queued.swap(self.queue.tasks.len() as u32, Ordering::SeqCst);
         }
         if self.signs.room.load(Ordering::SeqCst) == 0 {
             return;
@@ -303,14 +316,16 @@ impl Team {
         if self.signs.queued.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let _lock = self.tasks.lock();
-        let task = self.tasks.front_mut()?;
+        let _lock = self.queue.lock();
+        let Queue { tasks, taken } = &mut *self.queue;
+        let task = tasks.front_mut()?;
+        *taken += 1;
         let mut part = *task;
         part.end = part.end.min(part.next + self.settings.batch);
         task.next = part.end;
         if task.next == task.end {
-            self.tasks.pop_front();
-            self.signs.queued.store(self.tasks.len() as u32, Ordering::SeqCst);
+            tasks.pop_front();
+            self.signs.queued.store(tasks.len() as u32, Ordering::SeqCst);
         }
         Some(part)
     }
@@ -449,8 +464,8 @@ impl Team {
 
     pub(crate) fn is_idle(&mut self) -> bool {
         {
-            let _lock = self.tasks.lock();
-            self.tasks.clear();
+            let _lock = self.queue.lock();
+            self.queue.tasks.clear();
             self.signs.queued.store(0, Ordering::SeqCst);
         }
         let _lock = self.turns.lock();
@@ -535,6 +550,7 @@ mod tests {
         }
         let parts: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| (task.source, task.next, task.end)).collect();
         assert_eq!(parts, [(1, 0, 3), (1, 3, 6), (1, 6, 7), (2, 0, 1)]);
+        assert_eq!(team.taken(), 4);
         assert!(team.is_idle());
     }
 

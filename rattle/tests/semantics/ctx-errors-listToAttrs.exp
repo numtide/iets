@@ -1,3 +1,17 @@
-exit 1
-out: 
-last error: the string 'x' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')
+! error:
+!        … while calling the 'listToAttrs' builtin
+!          at /pwd/ctx-errors-listToAttrs.nix:2:1:
+!             1| # --strict | a name with context in listToAttrs fails
+!             2| builtins.listToAttrs [ { name = builtins.appendContext "x" { "/nix/store/00000000000000000000000000000000-a" = { path = true; }; }; value = 1; } ]
+!              | ^
+!             3|
+! 
+!        … while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs
+!          at /pwd/ctx-errors-listToAttrs.nix:2:26:
+!             1| # --strict | a name with context in listToAttrs fails
+!             2| builtins.listToAttrs [ { name = builtins.appendContext "x" { "/nix/store/00000000000000000000000000000000-a" = { path = true; }; }; value = 1; } ]
+!              |                          ^
+!             3|
+! 
+!        error: the string 'x' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')
+= 1

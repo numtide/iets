@@ -1,0 +1,32 @@
+# Differences from Nix that are known: a state and a case, as in the files of `quick.sh`. STATUS.md has the reasons.
+# A case that is not here has to be `ok`. `quick.sh` also names each line that is not needed any more.
+unknown iets/eval-fail-regex-backtracking
+place semantics/ctx-errors-path
+place semantics/rec-blackhole-setpattern
+place semantics/rec-eq-deep-over
+place semantics/trace-caught-then-thrown
+place ways/plain/cycle-of-items
+place ways/plain/depth-of-a-chain
+place ways/plain/error-of-caught-value
+exit ways/plain/garbage-20-gb
+place ways/threads/cycle-of-items
+place ways/threads/depth-of-a-chain
+place ways/threads/error-of-caught-value
+exit ways/threads/garbage-20-gb
+place ways/race/cycle-of-items
+place ways/race/depth-of-a-chain
+place ways/race/error-of-caught-value
+exit ways/race/garbage-20-gb
+place ways/copies/cycle-of-items
+place ways/copies/depth-of-a-chain
+place ways/copies/error-of-caught-value
+exit ways/copies/garbage-20-gb
+exit ways/threads/depth-of-a-chain
+again ways/threads/one-warning
+memory ways/threads/unneeded-endless-memory
+exit ways/race/depth-of-a-chain
+again ways/race/one-warning
+memory ways/race/unneeded-endless-memory
+exit edits/links-of-a-chain/edit
+exit edits/links-of-a-chain/edit-again
+place random/items

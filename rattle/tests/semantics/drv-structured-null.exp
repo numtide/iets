@@ -1,2 +1,2 @@
-exit 0
-out: [ "/nix/store/61v912q9yjdh10bv8bnzh6rgkxkjy4b3-d.drv" "/nix/store/0j0gbjjvzi8h0lnp6ym8qyv6gwxi5fcw-d.drv" "/nix/store/ssmspkd9sik7h266zl966vgnb7jn2zgy-d.drv" "/nix/store/f2i8kgwjwgiizlylzcjgahafhw5g89cx-d.drv" ]
+> [ "/nix/store/61v912q9yjdh10bv8bnzh6rgkxkjy4b3-d.drv" "/nix/store/0j0gbjjvzi8h0lnp6ym8qyv6gwxi5fcw-d.drv" "/nix/store/ssmspkd9sik7h266zl966vgnb7jn2zgy-d.drv" "/nix/store/f2i8kgwjwgiizlylzcjgahafhw5g89cx-d.drv" ]
+= 0

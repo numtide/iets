@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: files created by builtins.toFile may not reference derivations, but b references !out!nzvhjdd45mdh8mkqm4vz4hdqsjrvkm8j-d.drv
+! error:
+!        … while calling the 'toFile' builtin
+!          at /pwd/drv-tofile-drv.nix:2:1:
+!             1| # --strict | toFile with an output reference fails
+!             2| builtins.toFile "b" "${derivation { name = "d"; system = "x"; builder = "b"; }}"
+!              | ^
+!             3|
+! 
+!        error: files created by builtins.toFile may not reference derivations, but b references !out!nzvhjdd45mdh8mkqm4vz4hdqsjrvkm8j-d.drv
+= 1

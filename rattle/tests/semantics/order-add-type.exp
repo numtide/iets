@@ -1,3 +1,17 @@
-exit 1
-out: 
-last error: cannot coerce a Boolean to a string: true
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/order-add-type.nix:2:1:
+!             1| # --strict | a + b: a Boolean on the left fails before b is evaluated
+!             2| builtins.tryEval (true + (throw "right"))
+!              | ^
+!             3|
+! 
+!        … while evaluating a path segment
+!          at /pwd/order-add-type.nix:2:19:
+!             1| # --strict | a + b: a Boolean on the left fails before b is evaluated
+!             2| builtins.tryEval (true + (throw "right"))
+!              |                   ^
+!             3|
+! 
+!        error: cannot coerce a Boolean to a string: true
+= 1

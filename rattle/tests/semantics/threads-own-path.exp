@@ -1,3 +1,21 @@
-exit 1
-out: 
-last error: stack overflow; max-call-depth exceeded
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while evaluating attribute 'value'
+! 
+!        … while using the `outPath` attribute
+!          at /pwd/threads-own-path.nix:2:13:
+!             1| # --strict --json | a derivation that is its own output path
+!             2| let own = { outPath = own; }; in [ 1 (builtins.tryEval own) own ]
+!              |             ^
+!             3|
+! 
+!        (9998 duplicate frames omitted)
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at /pwd/threads-own-path.nix:2:13:
+!             1| # --strict --json | a derivation that is its own output path
+!             2| let own = { outPath = own; }; in [ 1 (builtins.tryEval own) own ]
+!              |             ^
+!             3|
+= 1

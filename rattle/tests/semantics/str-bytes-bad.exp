@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: JSON serialization error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+! error:
+!        … while calling the 'toJSON' builtin
+!          at /pwd/str-bytes-bad.nix:2:1:
+!             1| # --strict | toJSON with bytes that are not UTF-8
+!             2| builtins.toJSON (builtins.substring 0 1 "é")
+!              | ^
+!             3|
+! 
+!        error: JSON serialization error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+= 1

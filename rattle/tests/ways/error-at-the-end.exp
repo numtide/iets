@@ -1,0 +1,17 @@
+! error:
+!        … while calling the 'seq' builtin
+!          at /pwd/error-at-the-end.nix:3:1:
+!             2| # fails
+!             3| builtins.seq (import ../../../bench/workloads/nixos-server.nix) (throw "at the end")
+!              | ^
+!             4|
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/error-at-the-end.nix:3:66:
+!             2| # fails
+!             3| builtins.seq (import ../../../bench/workloads/nixos-server.nix) (throw "at the end")
+!              |                                                                  ^
+!             4|
+! 
+!        error: at the end
+= 1

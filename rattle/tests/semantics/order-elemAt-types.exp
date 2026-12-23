@@ -1,3 +1,19 @@
-exit 1
-out: 
-last error: expected an integer but found a string: "x"
+! error:
+!        … while calling the 'tryEval' builtin
+!          at /pwd/order-elemAt-types.nix:2:1:
+!             1| # --strict | elemAt: type error of the index wins over a throw of the list
+!             2| builtins.tryEval (builtins.elemAt (throw "list") "x")
+!              | ^
+!             3|
+! 
+!        … while calling the 'elemAt' builtin
+!          at /pwd/order-elemAt-types.nix:2:19:
+!             1| # --strict | elemAt: type error of the index wins over a throw of the list
+!             2| builtins.tryEval (builtins.elemAt (throw "list") "x")
+!              |                   ^
+!             3|
+! 
+!        … while evaluating the second argument passed to 'builtins.elemAt'
+! 
+!        error: expected an integer but found a string: "x"
+= 1

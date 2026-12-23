@@ -1,3 +1,12 @@
-exit 1
-out: 
-last error: the string '1' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')
+! error:
+!        … while calling the 'fromJSON' builtin
+!          at /pwd/ctx-errors-fromJSON.nix:2:1:
+!             1| # --strict | fromJSON with context fails
+!             2| builtins.fromJSON (builtins.appendContext "1" { "/nix/store/00000000000000000000000000000000-a" = { path = true; }; })
+!              | ^
+!             3|
+! 
+!        … while evaluating the first argument passed to builtins.fromJSON
+! 
+!        error: the string '1' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')
+= 1

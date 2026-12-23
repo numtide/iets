@@ -1,3 +1,19 @@
-exit 1
-out: 
-last error: expected a function but found an integer: 1
+! error:
+!        … while calling the 'length' builtin
+!          at /pwd/order-genList-map-nonfunction.nix:2:1:
+!             1| # --strict | map with a non-function and an unused result fails at the call
+!             2| builtins.length (map 1 [ 1 2 ])
+!              | ^
+!             3|
+! 
+!        … while calling the 'map' builtin
+!          at /pwd/order-genList-map-nonfunction.nix:2:18:
+!             1| # --strict | map with a non-function and an unused result fails at the call
+!             2| builtins.length (map 1 [ 1 2 ])
+!              |                  ^
+!             3|
+! 
+!        … while evaluating the first argument passed to builtins.map
+! 
+!        error: expected a function but found an integer: 1
+= 1

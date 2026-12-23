@@ -1,0 +1,21 @@
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while calling the 'deepSeq' builtin
+!          at /pwd/depth-of-a-chain.nix:8:12:
+!             7|   f = i: builtins.seq (work i) (builtins.elemAt xs (8999 - i));
+!             8| in [ warm (builtins.deepSeq (map f (builtins.genList (i: i * 10) 800)) 1) ]
+!              |            ^
+!             9|
+! 
+!        … while evaluating list element at index 0
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at /pwd/depth-of-a-chain.nix:6:34:
+!             5|   warm = builtins.deepSeq (builtins.genList work 400) 1;
+!             6|   xs = builtins.genList (i: if i == 0 then 0 else builtins.elemAt xs (i - 1) + 1) 9000;
+!              |                                  ^
+!             7|   f = i: builtins.seq (work i) (builtins.elemAt xs (8999 - i));
+= 1

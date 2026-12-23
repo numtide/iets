@@ -1,3 +1,10 @@
-exit 1
-out: 
-last error: while parsing TOML: Dates and times are not supported
+! error:
+!        … while calling the 'fromTOML' builtin
+!          at /pwd/misc-toml-date.nix:2:1:
+!             1| # --strict | fromTOML: a date is an error
+!             2| builtins.fromTOML "d = 1979-05-27"
+!              | ^
+!             3|
+! 
+!        error: while parsing TOML: Dates and times are not supported
+= 1

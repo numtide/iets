@@ -1,0 +1,73 @@
+> <?xml version='1.0' encoding='utf-8'?>
+> <expr>
+>   <list>
+>     <bool value="true" />
+>     <list>
+>       <attrs>
+>         <attr column="22" line="6" name="c" path="/pwd/xml-of-warnings.nix">
+>           <int value="199990001" />
+>         </attr>
+>       </attrs>
+>       <attrs>
+>         <attr column="22" line="6" name="c" path="/pwd/xml-of-warnings.nix">
+>           <int value="199990002" />
+>         </attr>
+>       </attrs>
+>       <attrs>
+>         <attr column="22" line="6" name="c" path="/pwd/xml-of-warnings.nix">
+>           <int value="199990003" />
+>         </attr>
+>       </attrs>
+>       <attrs>
+>         <attr column="22" line="6" name="c" path="/pwd/xml-of-warnings.nix">
+>           <int value="199990004" />
+>         </attr>
+>       </attrs>
+>       <attrs>
+>         <attr column="22" line="6" name="c" path="/pwd/xml-of-warnings.nix">
+>           <int value="199990005" />
+>         </attr>
+>       </attrs>
+>       <attrs>
+>         <attr column="22" line="6" name="c" path="/pwd/xml-of-warnings.nix">
+>           <int value="199990006" />
+>         </attr>
+>       </attrs>
+>       <attrs>
+>         <attr column="22" line="6" name="c" path="/pwd/xml-of-warnings.nix">
+>           <int value="199990007" />
+>         </attr>
+>       </attrs>
+>       <attrs>
+>         <attr column="22" line="6" name="c" path="/pwd/xml-of-warnings.nix">
+>           <int value="199990008" />
+>         </attr>
+>       </attrs>
+>     </list>
+>   </list>
+> </expr>
+! trace: item 1
+! trace: item 1
+! trace: item 2
+! trace: item 2
+! trace: item 3
+! trace: item 3
+! trace: item 4
+! trace: item 4
+! trace: item 5
+! trace: item 5
+! trace: item 6
+! trace: item 6
+! trace: item 7
+! trace: item 7
+! trace: item 8
+! trace: item 8
+! trace: item 1
+! trace: item 2
+! trace: item 3
+! trace: item 4
+! trace: item 5
+! trace: item 6
+! trace: item 7
+! trace: item 8
+= 0

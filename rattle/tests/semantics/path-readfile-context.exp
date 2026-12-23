@@ -1,2 +1,2 @@
-exit 0
-out: [ "see /nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" [ "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" ] true ]
+> [ "see /nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" [ "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" ] true ]
+= 0

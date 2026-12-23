@@ -1,4 +1,4 @@
-exit 0
-out: [ 3 2 3 ]
-trace: inner
-trace: outer
+> [ 3 2 3 ]
+! trace: inner
+! trace: outer
+= 0

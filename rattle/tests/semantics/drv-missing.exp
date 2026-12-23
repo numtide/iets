@@ -1,3 +1,19 @@
-exit 1
-out: 
-last error: required attribute 'builder' missing
+! error:
+!        … while selecting an attribute
+!          at /pwd/drv-missing.nix:2:2:
+!             1| # --strict | missing builder; missing system; missing name; order of the checks
+!             2| (derivationStrict { name = "d"; }).drvPath
+!              |  ^
+!             3|
+! 
+!        … while calling the 'derivationStrict' builtin
+!          at /pwd/drv-missing.nix:2:2:
+!             1| # --strict | missing builder; missing system; missing name; order of the checks
+!             2| (derivationStrict { name = "d"; }).drvPath
+!              |  ^
+!             3|
+! 
+!        … while evaluating derivation 'd'
+! 
+!        error: required attribute 'builder' missing
+= 1

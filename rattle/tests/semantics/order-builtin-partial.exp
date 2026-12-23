@@ -1,5 +1,5 @@
-exit 0
-out: true
-trace: after
-trace: name
-trace: set
+> true
+! trace: after
+! trace: name
+! trace: set
+= 0

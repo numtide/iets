@@ -1,2 +1,2 @@
-exit 0
-out: [ 600 "l" "r" "r" 900 7 "r" false "k0" 600 true "z" false { a = false; } [ "l" 7 true ] ]
+> [ 600 "l" "r" "r" 900 7 "r" false "k0" 600 true "z" false { a = false; } [ "l" 7 true ] ]
+= 0

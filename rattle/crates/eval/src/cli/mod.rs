@@ -1,6 +1,7 @@
 //! The command line: options, settings, and what the program does with them.
 
 mod args;
+mod counts;
 mod evaluation;
 mod select;
 mod settings;
@@ -18,7 +19,7 @@ use nixeval::par;
 use nixeval::sys;
 use nixeval::vm::{Options, Vm};
 use settings::{Settings, directory};
-use threads::{note_start, threads};
+use threads::threads;
 
 /// `arguments` starts with the name of the program. The result is the exit status.
 pub fn run(mut arguments: Vec<Vec<u8>>) -> i32 {
@@ -55,12 +56,13 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
         let mut evaluation = start.map_err(|error| cannot("start the evaluator", error))?;
         let mut result = evaluation.run();
         if result.is_err() && par::is_on() && reason_to_start(&evaluation.vm, &options).is_none() {
-            note_start("second pass");
+            counts::note("# second pass");
             result = messages::quietly(|| evaluation.run_alone(stdin.clone()));
         }
+        counts::note_work(&evaluation.vm);
         let class = evaluation.vm.error.current.class;
         if let Some(why) = reason_to_start(&evaluation.vm, &options) {
-            note_start(why);
+            counts::note(&format!("again {why}"));
             let has_late_error = evaluation.vm.has_late_error();
             options.threads = par::Settings::with_threads(1);
             options.late &= !evaluation.vm.has_wrong_code();
@@ -87,14 +89,14 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
     }
 }
 
-/// Why the results of this evaluation are of no use.
+/// Why the results of this evaluation are of no use, in one word.
 fn reason_to_start(vm: &Vm, options: &Options) -> Option<&'static str> {
     if vm.has_wrong_code() {
-        Some("new start: wrong code")
+        Some("code")
     } else if vm.has_late_error() && options.check != CheckMode::All {
-        Some("new start: late error")
+        Some("error")
     } else if vm.needs_order() {
-        Some("new start: order")
+        Some("order")
     } else {
         None
     }

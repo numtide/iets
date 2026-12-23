@@ -173,6 +173,19 @@ impl Vm {
         if header as u8 == Kind::Pap as u8 { Some(header >> 8) } else { None }
     }
 
+    /// The body and the frame of a function. For any other word, a body without a parameter.
+    #[inline(always)]
+    unsafe fn function(&self, w: Word) -> (Body, Word) {
+        if !is_obj(w) {
+            return (Body::THUNK, 0);
+        }
+        let (header, frame) = unsafe { read_pair(at(w)) };
+        if header as u8 != Kind::Lambda as u8 {
+            return (Body::THUNK, 0);
+        }
+        (unsafe { self.body_at(header >> 8) }, frame)
+    }
+
     /// Room for the frame of a body, and the new `sp`.
     #[inline(always)]
     pub(crate) unsafe fn new_frame(&mut self, header: u32, in_heap: bool, sp: *mut u32) -> (*mut u32, *mut u32) {
@@ -246,7 +259,10 @@ impl Vm {
             }
             macro_rules! push_record {
                 ($kind:expr, $pc:expr, $fp:expr, $sp:expr) => {
-                    *cs = Record { kind: $kind, pc: $pc, fp: $fp, sp: $sp.addr() as u32 };
+                    (*cs).kind = $kind;
+                    (*cs).pc = $pc;
+                    (*cs).fp = $fp;
+                    (*cs).sp = $sp.addr() as u32;
                     cs = cs.add(1);
                 };
             }
@@ -281,6 +297,24 @@ impl Vm {
                 }};
             }
 
+            // Starts a function without a pattern that takes exactly `count` arguments. Else, the result is false.
+            macro_rules! enter {
+                ($function:expr, $arguments:expr) => {{
+                    let (body, frame) = self.function($function);
+                    let fits = body.arity as u32 == count && body.form == NONE;
+                    if fits {
+                        let (new, new_sp) = self.new_frame(body.header, body.in_heap != 0, sp);
+                        write_pair(new, body.header, frame);
+                        copy_words($arguments, new.add(SLOTS), count as usize);
+                        sp = new_sp;
+                        fp = new;
+                        pc = code::at(body.pc);
+                        next = Next::Run;
+                    }
+                    fits
+                }};
+            }
+
             push_record!(record::NATIVE | (next as u32) << 8, 0, 0, sp);
             sp = sp.add(count as usize);
             loop {
@@ -303,22 +337,24 @@ impl Vm {
                                 pc = code::at(self.body_at(state >> 2).pc);
                             } else {
                                 *thunk = state ^ (state::APPLY ^ state::BUSY) | state::BUSY_APPLY;
-                                pc = code::at(Code::RETURN);
                                 acc = second;
                                 count = state >> 2;
-                                for i in 0..count as usize {
-                                    *sp.add(i) = *thunk.add(SLOTS + i);
-                                }
-                                sp = sp.add(count as usize);
-                                next = Next::Apply;
+                                let arguments = thunk.add(SLOTS);
                                 if cs >= self.machine.limit && !self.check_depth(cs) {
+                                    pc = code::at(Code::RETURN);
                                     next = Next::Fail;
+                                } else if !enter!(acc, arguments) {
+                                    pc = code::at(Code::RETURN);
+                                    std::ptr::copy_nonoverlapping(arguments, sp, count as usize);
+                                    sp = sp.add(count as usize);
+                                    next = Next::Apply;
                                 }
                             }
                         }
                     }
                 }
                 if next == Next::Apply
+                    && !enter!(acc, sp.sub(count as usize))
                     && let Some(mut function) = self.heap.done(acc)
                 {
                     if let Some(held) = self.held_count(function) {

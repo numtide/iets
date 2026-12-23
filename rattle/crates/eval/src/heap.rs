@@ -83,7 +83,10 @@ pub(crate) unsafe fn kind_at(p: *mut u32) -> u32 {
 /// Writes two words at once.
 #[inline(always)]
 pub(crate) unsafe fn write_pair(p: *mut u32, low: u32, high: u32) {
-    unsafe { (p as *mut u64).write((high as u64) << 32 | low as u64) }
+    unsafe {
+        *p = low;
+        *p.add(1) = high;
+    }
 }
 
 #[inline(always)]

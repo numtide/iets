@@ -123,13 +123,25 @@ impl Vm {
         let mut words: Vec<u32> = (first..end).step_by(4).map(|pc| self.code.word(pc)).collect();
         words.push(operation(op::RET, 0));
         let body = self.code.push_body(&words, Body::THUNK);
-        let waiting = self.error.set_aside();
         let frame = word_of(unsafe { self.in_heap(frame.0) });
         let thunk = self.heap.thunk(body, frame);
-        let value = self.forced(thunk).ok();
+        self.call_again(thunk, &[])
+    }
+
+    /// The arguments of the call operation at `pc`.
+    pub(crate) fn args_again(&mut self, pc: u32, frame: ActiveFrame) -> Vec<Word> {
+        let frame = unsafe { self.in_heap(frame.0) };
+        let count = self.code.word(pc) >> 8;
+        (1..=count).map(|i| unsafe { self.build(self.code.word(pc + 4 * i), frame) }.0).collect()
+    }
+
+    /// The value of a call that ran before the current error, which nobody catches.
+    pub(crate) fn call_again(&mut self, function: Word, args: &[Word]) -> Option<Word> {
+        let waiting = self.error.set_aside();
+        let value = if args.is_empty() { self.forced(function) } else { self.called(function, args) };
         self.error.resume(waiting);
         self.error.is_caught = Some(false);
-        value
+        value.ok()
     }
 
     /// Adds the step for the call of a builtin.
@@ -463,13 +475,13 @@ impl Vm {
                     if self.error.cycle == top.kind {
                         self.add_note("entering the infinite recursion");
                     }
-                    let (state, function) = read_pair(at(top.kind));
+                    let state = *at(top.kind);
                     let body = if state & state::BUSY_APPLY == 0 { Some(state >> 2) } else { None };
-                    if body.is_none()
-                        && !self.is_caught(regs.cs)
+                    if !self.is_caught(regs.cs)
+                        && let Some((function, args)) = self.heap.busy_call(top.kind)
                         && let Some(function) = self.heap.done(function)
                     {
-                        self.add_result(function, (state & !state::BUSY_APPLY) >> 2);
+                        self.add_result(function, &args);
                     }
                     write_pair(at(top.kind), state::FAILED, self.error.keep());
                     self.add_waiting(top.pc, top.fp, body);

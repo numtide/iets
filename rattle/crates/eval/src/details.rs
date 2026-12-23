@@ -188,7 +188,8 @@ impl Vm {
         if word & 0xFF == op::CALL {
             let function = self.walk_selection(before, frame).and_then(|selected| self.heap.done(selected.cell));
             if let Some(function) = function.filter(|_| waiting != Waiting::Not) {
-                self.add_result(function, word >> 8);
+                let args = self.args_again(last, frame);
+                self.add_result(function, &args);
             }
         }
         let (mut rest, mut waiting) = (&operations[..], waiting);
@@ -237,14 +238,25 @@ impl Vm {
     }
 
     /// Adds the step for a failure of what a builtin gave as its result, if a call with so many arguments runs the builtin.
-    pub(crate) fn add_result(&mut self, function: Word, given: u32) {
+    ///
+    /// A function can give the builtin that gets the other arguments. Only a new call can tell which one.
+    pub(crate) fn add_result(&mut self, function: Word, args: &[Word]) {
         let (builtin, held) = self.innermost(function);
+        if let Some((body, _)) = self.heap.lambda(builtin) {
+            let missing = self.code.body(body).arity as u32 - held;
+            if let Some((first, others)) = args.split_at_checked(missing as usize).filter(|args| !args.1.is_empty())
+                && let Some(function) = self.call_again(function, first)
+            {
+                self.add_result(function, others);
+            }
+            return;
+        }
         if !is_builtin(builtin) {
             return;
         }
         let number = builtin - FIRST_BUILTIN;
         let Builtin { arity, last, .. } = BUILTINS[number as usize];
-        if arity as u32 == held + given
+        if arity as usize == held as usize + args.len()
             && matches!(last, Last::Cell | Last::Value)
             && !self.error.is_about_builtin(number)
         {

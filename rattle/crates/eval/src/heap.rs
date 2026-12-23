@@ -235,14 +235,19 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub fn same_call(&mut self, busy: Word) -> Option<Word> {
+        let (function, args) = self.busy_call(busy)?;
+        Some(self.app(function, &args))
+    }
+
+    /// The function and the arguments of a call that is not done.
+    pub fn busy_call(&self, busy: Word) -> Option<(Word, Vec<Word>)> {
         let thunk = at(busy);
         let (state, function) = unsafe { read_pair(thunk) };
         if state & state::BUSY_APPLY == 0 {
             return None;
         }
         let count = (state & !state::BUSY_APPLY) >> 2;
-        let args: Vec<Word> = (0..count as usize).map(|i| unsafe { *thunk.add(2 + i) }).collect();
-        Some(self.app(function, &args))
+        Some((function, (0..count as usize).map(|i| unsafe { *thunk.add(2 + i) }).collect()))
     }
 
     #[inline(always)]

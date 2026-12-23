@@ -1644,6 +1644,41 @@ $ nix --eval --strict --show-trace -E 'let s.a = 1; f = k: s.${"${./conf/nix.con
 ! 
 !        error: the string '/nix/store/y458pwq78m24wk9ff52f3y5x8ghx9cix-nix.conf' is not allowed to refer to a store path (such as '/nix/store/y458pwq78m24wk9ff52f3y5x8ghx9cix-nix.conf')
 = 1
+$ nix --eval --strict --show-trace -E 'let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a'
+! evaluation warning: m
+! error:
+!        … while evaluating the attribute 'a'
+!          at «string»:1:80:
+!             1| let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a
+!              |                                                                                ^
+! 
+!        … while calling the 'warn' builtin
+!          at «string»:1:80:
+!             1| let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a
+!              |                                                                                ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:63:
+!             1| let w = builtins.warn "m"; s = builtins.mapAttrs (n: w) { a = throw "x"; }; in s.a
+!              |                                                               ^
+! 
+!        error: x
+= 1
+$ nix --eval --strict --show-trace -E 'let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")'
+! evaluation warning: m
+! error:
+!        … while calling the 'warn' builtin
+!          at «string»:1:60:
+!             1| let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")
+!              |                                                            ^
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:77:
+!             1| let warnIf = c: m: if c then builtins.warn m else x: x; in warnIf true "m" (throw "x")
+!              |                                                                             ^
+! 
+!        error: x
+= 1
 $ nix --eval --strict -E 'let l = map (x: builtins.trace l 1) [ 1 ]; in l'
 > [ 1 ]
 ! trace: [ «thunk» ]

@@ -594,12 +594,10 @@ impl Vm {
     fn add_context(&mut self, text: Word) {
         let waiting = self.error.set_aside();
         let (mut bytes, mut contexts) = (Vec::new(), Union::default());
-        // Nix parses a file at its import. So an error in a file that only this text imports does not end the evaluation.
-        let was_good = self.finish_checks().is_ok();
         let how = crate::ops::Coerce { more: false, copy: false, canon: true };
-        let result = self.coerce(text, how, &mut bytes, &mut contexts);
-        let result = if was_good { self.finish_some_checks().and(result) } else { result };
-        let (note, at) = match result {
+        // Nix goes on after an error in a file that this text imports. A helper finds the error too late for that: then the
+        // evaluation starts again and checks each file at its import.
+        let (note, at) = match self.coerce(text, how, &mut bytes, &mut contexts) {
             Ok(()) => (Msg::from(bytes), Place::Unknown),
             Err(Failed) => {
                 let at = self.place_of_error().map_or(Place::Unknown, Place::Source);

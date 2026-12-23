@@ -162,3 +162,489 @@ $ nix --eval -E 'let s = { foo = [ 1 ]; zz = 1; }; in assert s == { zz = 2; foo 
 ! 
 !        error: an integer with value '1' is not equal to an integer with value '2'
 = 1
+$ own_store late-error.nix other-late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-error.nix).a"; nix --eval -E "(import ${store}other-late-error.nix).a"; nix --eval -E "builtins.addErrorContext \"\${toString (import ${store}late-error.nix).a} \${toString (import ${store}other-late-error.nix).a}\" (throw \"x\")"; done
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        error: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!        at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a
+!              |  ^
+! 
+!        error: undefined variable 'd'
+!        at /pwd/store/00000000000000000000000000000000-other-late-error.nix:25:5:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     d
+!              |     ^
+!            26|   ];
+! error:
+!        … while evaluating the error message passed to builtins.addErrorContext, another error occurred: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!          at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:239:
+!             1| builtins.addErrorContext "${toString (import /pwd/store/00000000000000000000000000000000-late-error.nix).a} ${toString (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a}" (throw "x")
+!              |                                                                                                                                                                                                                                               ^
+! 
+!        error: x
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        error: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!        at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a
+!              |  ^
+! 
+!        error: undefined variable 'd'
+!        at /pwd/store/00000000000000000000000000000000-other-late-error.nix:25:5:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     d
+!              |     ^
+!            26|   ];
+! error:
+!        … while evaluating the error message passed to builtins.addErrorContext, another error occurred: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!          at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:239:
+!             1| builtins.addErrorContext "${toString (import /pwd/store/00000000000000000000000000000000-late-error.nix).a} ${toString (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a}" (throw "x")
+!              |                                                                                                                                                                                                                                               ^
+! 
+!        error: x
+= 1
+$ own_store late-error.nix other-late-error.nix; for i in 1 2; do nix --eval -E "builtins.tryEval (builtins.addErrorContext (toString (import ${store}late-error.nix).a) (throw \"x\"))"; nix --eval -E "(import ${store}late-error.nix).a"; done
+> { success = false; value = false; }
+> { success = false; value = false; }
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        error: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!        at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        error: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!        at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+= 1
+$ own_store late-error.nix other-late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}other-late-error.nix).a + (import ${store}late-error.nix).a"; nix --eval -E "(import ${store}late-error.nix).a"; done
+! error:
+!        … in an operand of '+'
+!          at «string»:1:1:
+!             1| (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a + (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              | ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a + (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: undefined variable 'd'
+!        at /pwd/store/00000000000000000000000000000000-other-late-error.nix:25:5:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     d
+!              |     ^
+!            26|   ];
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        error: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!        at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! error:
+!        … in an operand of '+'
+!          at «string»:1:1:
+!             1| (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a + (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              | ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-other-late-error.nix).a + (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: undefined variable 'd'
+!        at /pwd/store/00000000000000000000000000000000-other-late-error.nix:25:5:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     d
+!              |     ^
+!            26|   ];
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        error: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!        at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+= 1
+$ own_store late-warning.nix late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-warning.nix).a + (import ${store}late-error.nix).a"; nix --eval -E "(import ${store}late-warning.nix).a"; done
+! warning: at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7: This expression uses `or` as an identifier in a way that will change in a future Nix release.
+! Wrap this entire expression in parentheses to preserve its current meaning:
+!     ((x: x) or)
+! Give feedback at https://github.com/NixOS/nix/pull/11121
+! error:
+!        … in an operand of '+'
+!          at «string»:1:1:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a + (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              | ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a + (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: undefined variable 'or'
+!        at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     [ (x: x) or ]
+!              |       ^
+!            26|   ];
+! warning: at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7: This expression uses `or` as an identifier in a way that will change in a future Nix release.
+! Wrap this entire expression in parentheses to preserve its current meaning:
+!     ((x: x) or)
+! Give feedback at https://github.com/NixOS/nix/pull/11121
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        error: undefined variable 'or'
+!        at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     [ (x: x) or ]
+!              |       ^
+!            26|   ];
+! warning: at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7: This expression uses `or` as an identifier in a way that will change in a future Nix release.
+! Wrap this entire expression in parentheses to preserve its current meaning:
+!     ((x: x) or)
+! Give feedback at https://github.com/NixOS/nix/pull/11121
+! error:
+!        … in an operand of '+'
+!          at «string»:1:1:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a + (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              | ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a + (import /pwd/store/00000000000000000000000000000000-late-error.nix).a
+!              |  ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: undefined variable 'or'
+!        at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     [ (x: x) or ]
+!              |       ^
+!            26|   ];
+! warning: at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7: This expression uses `or` as an identifier in a way that will change in a future Nix release.
+! Wrap this entire expression in parentheses to preserve its current meaning:
+!     ((x: x) or)
+! Give feedback at https://github.com/NixOS/nix/pull/11121
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        error: undefined variable 'or'
+!        at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     [ (x: x) or ]
+!              |       ^
+!            26|   ];
+= 1
+$ own_store late-warning.nix late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-error.nix).a + (import ${store}late-warning.nix).a"; nix --eval -E "(import ${store}late-warning.nix).a"; done
+! error:
+!        … in an operand of '+'
+!          at «string»:1:1:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a + (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              | ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a + (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!        at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! warning: at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7: This expression uses `or` as an identifier in a way that will change in a future Nix release.
+! Wrap this entire expression in parentheses to preserve its current meaning:
+!     ((x: x) or)
+! Give feedback at https://github.com/NixOS/nix/pull/11121
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        error: undefined variable 'or'
+!        at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     [ (x: x) or ]
+!              |       ^
+!            26|   ];
+! error:
+!        … in an operand of '+'
+!          at «string»:1:1:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a + (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              | ^
+! 
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-error.nix).a + (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: attribute 'c' already defined at /pwd/store/00000000000000000000000000000000-late-error.nix:25:7
+!        at /pwd/store/00000000000000000000000000000000-late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! warning: at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7: This expression uses `or` as an identifier in a way that will change in a future Nix release.
+! Wrap this entire expression in parentheses to preserve its current meaning:
+!     ((x: x) or)
+! Give feedback at https://github.com/NixOS/nix/pull/11121
+! error:
+!        … while selecting an attribute
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:2:
+!             1| (import /pwd/store/00000000000000000000000000000000-late-warning.nix).a
+!              |  ^
+! 
+!        error: undefined variable 'or'
+!        at /pwd/store/00000000000000000000000000000000-late-warning.nix:25:7:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     [ (x: x) or ]
+!              |       ^
+!            26|   ];
+= 1
+$ nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\"))).success (import $files/late-error.nix).a ]" 2>&1 | grep -v "stack trace truncated" | uniq
+> error:
+>        … while evaluating list element at index 1
+> 
+>        … while selecting an attribute
+>          at «string»:1:164:
+>             1| [ (builtins.tryEval (builtins.addErrorContext (toString (import /files/late-error.nix).a) (throw "x"))).success (import /files/late-error.nix).a ]
+>              |                                                                                                                                                                    ^
+> 
+>        … while calling the 'import' builtin
+>          at «string»:1:164:
+>             1| [ (builtins.tryEval (builtins.addErrorContext (toString (import /files/late-error.nix).a) (throw "x"))).success (import /files/late-error.nix).a ]
+>              |                                                                                                                                                                    ^
+> 
+>        error: attribute 'c' already defined at /files/late-error.nix:25:7
+>        at /files/late-error.nix:25:14:
+>            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+>            25|     { c = 1; c = 2; }
+>              |              ^
+>            26|   ];
+= 0
+$ nix --eval --strict -E "let e = import $files/late-error.nix; in [ (builtins.tryEval (builtins.addErrorContext (toString e.a) (throw \"x\"))).success e.a ]"
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while selecting an attribute
+!          at «string»:1:175:
+!             1| let e = import /files/late-error.nix; in [ (builtins.tryEval (builtins.addErrorContext (toString e.a) (throw "x"))).success e.a ]
+!              |                                                                                                                                                                               ^
+! 
+!        … while calling the 'toString' builtin
+!          at «string»:1:139:
+!             1| let e = import /files/late-error.nix; in [ (builtins.tryEval (builtins.addErrorContext (toString e.a) (throw "x"))).success e.a ]
+!              |                                                                                                                                           ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: attribute 'c' already defined at /files/late-error.nix:25:7
+!        at /files/late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+= 1
+$ nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext \"\${toString (import $files/late-error.nix).a} \${toString (import $files/other-late-error.nix).a}\" (throw \"x\"))).success (import $files/other-late-error.nix).a ]"
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while selecting an attribute
+!          at «string»:1:268:
+!             1| [ (builtins.tryEval (builtins.addErrorContext "${toString (import /files/late-error.nix).a} ${toString (import /files/other-late-error.nix).a}" (throw "x"))).success (import /files/other-late-error.nix).a ]
+!              |                                                                                                                                                                                                                                                                            ^
+! 
+!        … while calling the 'import' builtin
+!          at «string»:1:268:
+!             1| [ (builtins.tryEval (builtins.addErrorContext "${toString (import /files/late-error.nix).a} ${toString (import /files/other-late-error.nix).a}" (throw "x"))).success (import /files/other-late-error.nix).a ]
+!              |                                                                                                                                                                                                                                                                            ^
+! 
+!        error: undefined variable 'd'
+!        at /files/other-late-error.nix:25:5:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     d
+!              |     ^
+!            26|   ];
+= 1
+$ nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\"))).success 1 ]"
+> [ false 1 ]
+= 0
+$ nix --eval -E "builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\")"
+! error:
+!        … while evaluating the error message passed to builtins.addErrorContext, another error occurred: attribute 'c' already defined at /files/late-error.nix:25:7
+!          at /files/late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:121:
+!             1| builtins.addErrorContext (toString (import /files/late-error.nix).a) (throw "x")
+!              |                                                                                                                         ^
+! 
+!        error: x
+= 1
+$ nix --eval -E "builtins.trace \"a\" (builtins.addErrorContext (toString (import $files/late-error.nix).a) (builtins.trace \"b\" (throw \"x\")))"
+! trace: a
+! trace: b
+! error:
+!        … while calling the 'trace' builtin
+!          at «string»:1:1:
+!             1| builtins.trace "a" (builtins.addErrorContext (toString (import /files/late-error.nix).a) (builtins.trace "b" (throw "x")))
+!              | ^
+! 
+!        … while evaluating the error message passed to builtins.addErrorContext, another error occurred: attribute 'c' already defined at /files/late-error.nix:25:7
+!          at /files/late-error.nix:25:14:
+!            24|     (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x) (x: x)
+!            25|     { c = 1; c = 2; }
+!              |              ^
+!            26|   ];
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1

@@ -8,13 +8,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 /// All that decides whether a text passes, so that another check has another cache.
-const SOURCES: [&str; 12] = [
+const SOURCES: [&str; 13] = [
     include_str!("check.rs"),
     include_str!("exact.rs"),
     include_str!("grammar.rs"),
     include_str!("lanes_scan.rt"),
     include_str!("lex.rs"),
     include_str!("parse.rs"),
+    include_str!("passed.rs"),
     include_str!("quick.rs"),
     include_str!("quick/names.rs"),
     include_str!("quick/runs.rs"),
@@ -68,7 +69,6 @@ pub struct Passed {
     place: PathBuf,
     /// Sorted.
     old: Vec<u64>,
-    new: Vec<u64>,
 }
 
 impl Passed {
@@ -76,30 +76,22 @@ impl Passed {
         let place = PathBuf::from(OsStr::from_bytes(folder)).join(format!("check-v{VERSION:016x}"));
         let bytes = std::fs::read(&place).unwrap_or_default();
         let old = bytes.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect();
-        Passed { place, old, new: Vec::new() }
+        Passed { place, old }
     }
 
     pub fn has(&self, key: u64) -> bool {
         self.old.binary_search(&key).is_ok()
     }
 
-    pub fn add(&mut self, key: u64) {
-        self.new.push(key);
-    }
-
-    pub fn remove(&mut self, key: u64) {
-        self.new.retain(|&new| new != key);
-    }
-
-    /// Two programs at once can lose what one of them adds.
-    pub fn write(&mut self) {
-        if self.new.is_empty() {
+    /// Adds the keys of files that passed. Two programs at once can lose what one of them adds.
+    pub fn write(&mut self, new: &[u64]) {
+        if new.is_empty() {
             return;
         }
-        if self.old.len() + self.new.len() > MOST {
+        if self.old.len() + new.len() > MOST {
             self.old.clear();
         }
-        self.old.append(&mut self.new);
+        self.old.extend_from_slice(new);
         self.old.sort_unstable();
         self.old.dedup();
         let bytes: Vec<u8> = self.old.iter().flat_map(|key| key.to_le_bytes()).collect();
@@ -138,10 +130,7 @@ mod tests {
             let mut passed = open(&folder);
             assert_eq!(passed.old, old);
             assert!(!passed.has(add));
-            passed.add(add);
-            passed.add(7);
-            passed.remove(7);
-            passed.write();
+            passed.write(&[add]);
         }
         assert!(open(&folder).has(2) && files_in(&folder) == 1);
         std::fs::remove_dir_all(&folder).unwrap();
@@ -151,16 +140,14 @@ mod tests {
     fn a_damaged_file_has_no_wrong_entry() {
         let folder = folder("damaged");
         let mut passed = open(&folder);
-        (1..100).for_each(|key| passed.add(key << 32));
-        passed.write();
+        passed.write(&(1..100).map(|key| key << 32).collect::<Vec<u64>>());
         let bytes = std::fs::read(&passed.place).unwrap();
         std::fs::write(&passed.place, &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(open(&folder).old.len(), 98);
         std::fs::write(&passed.place, vec![0; 9]).unwrap();
         let mut passed = open(&folder);
         assert!(!passed.has(1 << 32));
-        passed.add(5);
-        passed.write();
+        passed.write(&[5]);
         assert!(open(&folder).has(5));
         std::fs::remove_dir_all(&folder).unwrap();
     }
@@ -168,8 +155,7 @@ mod tests {
     #[test]
     fn a_folder_that_cannot_be_written_is_no_error() {
         let mut passed = Passed::open(b"/proc/none");
-        passed.add(1);
-        passed.write();
+        passed.write(&[1]);
         assert!(passed.has(1));
     }
 

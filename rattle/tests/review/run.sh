@@ -12,6 +12,14 @@ export NIX_REMOTE=dummy:// HOME=/fake-home XDG_CONFIG_HOME=/var/empty XDG_CONFIG
 
 nix() { timeout -k 1 20 bash -c 'exec -a nix-instantiate "$0" "$@"' "$bin" "$@"; }
 
+# own_store FILE..    a store in the empty folder with some files of files/, and $store is the start of their paths
+own_store() {
+  export NIX_STORE_DIR=$PWD/store
+  store=$PWD/store/00000000000000000000000000000000-
+  mkdir store
+  for name; do cp "$files/$name" "$store$name"; chmod 444 "$store$name"; touch -d @1 "$store$name"; done
+}
+
 result() {
   local folder; folder=$(mktemp -d)
   echo "\$ $1"

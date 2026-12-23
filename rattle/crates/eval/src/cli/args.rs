@@ -83,6 +83,7 @@ pub struct Command {
     pub settings: Settings,
     /// See `Options::read_only`.
     pub read_only: bool,
+    pub eval_store: Option<String>,
     pub stats: bool,
     pub late: bool,
     pub check: Option<CheckMode>,
@@ -134,6 +135,7 @@ pub fn read(args: Vec<Vec<u8>>, settings: Settings) -> Parsed<Command> {
         auto_args: BTreeMap::new(),
         include: Vec::new(),
         settings,
+        eval_store: None,
         read_only: false,
         stats: false,
         late: true,
@@ -288,7 +290,7 @@ impl Reader {
             "--debug" => messages::set_level(Level::Debug),
             "-Q" | "--no-build-output" | "-K" | "-k" | "--no-gc-warning" => {}
             "--readonly-mode" | "--read-only" => self.command.read_only = true,
-            "--eval-store" => drop(self.value(flag)?),
+            "--eval-store" => self.command.eval_store = Some(self.text(flag)?),
             "--log-format" => check_log_format(&self.text(flag)?)?,
             "-j" => {
                 let value = self.text(flag)?;

@@ -82,11 +82,13 @@ impl Vm {
     }
 
     /// The derivation of a path that is the file of one.
-    fn drv_at(&mut self, path: &[u8]) -> Option<Sym> {
-        let is_drv = path.ends_with(b".drv") && spath::is_store_path(&self.options.store_dir, path);
-        let drv = is_drv.then(|| self.syms.intern(path))?;
+    fn drv_at(&mut self, path: &[u8]) -> Result<Option<Sym>, Failed> {
+        if !path.ends_with(b".drv") || !spath::is_store_path(&self.options.store_dir, path) {
+            return Ok(None);
+        }
+        let drv = self.syms.intern(path);
         let is_made = !self.options.read_only && self.is_made(drv);
-        (is_made || !self.is_added(drv) && sys::lstat(path).is_ok()).then_some(drv)
+        Ok((is_made || !self.is_added(drv) && self.is_stored(drv)?).then_some(drv))
     }
 
     fn import_drv(&mut self, drv: Sym) -> Answer {
@@ -98,7 +100,7 @@ impl Vm {
 
 fn import(vm: &mut Vm, a: Args) -> Answer {
     let path = vm.need_file_path(vm.arg(a, 0))?;
-    if let Some(drv) = vm.drv_at(&path) {
+    if let Some(drv) = vm.drv_at(&path)? {
         return vm.import_drv(drv);
     }
     result(vm.import(&path))
@@ -106,7 +108,7 @@ fn import(vm: &mut Vm, a: Args) -> Answer {
 
 fn scoped_import(vm: &mut Vm, a: Args) -> Answer {
     let path = vm.need_file_path(vm.arg(a, 1))?;
-    if let Some(drv) = vm.drv_at(&path) {
+    if let Some(drv) = vm.drv_at(&path)? {
         return vm.import_drv(drv);
     }
     let scope = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.scopedImport")?;
@@ -289,13 +291,13 @@ impl Vm {
             if let Err(missing) = self.realise(args.context)? {
                 return Err(self.fail_not_valid(&missing));
             }
-            references = self.references_if_valid(object)?.unwrap_or(0);
+            references = self.references_for_reading(object)?;
         }
         let mut expected = None;
         if let Some(digest) = &args.expected {
             let found = self.fixed_path(&args.name, args.method, digest, references)?;
             let item = self.syms.intern(&found);
-            if self.is_added(item) || sys::lstat(&found).is_ok() {
+            if !self.options.read_only && self.is_added(item) || self.is_stored(item)? {
                 self.allow(&found);
                 return Ok(item);
             }

@@ -7,13 +7,13 @@ use std::io::ErrorKind;
 use std::rc::Rc;
 
 use crate::ctx::{Elem, tag};
-use crate::daemon::Daemon;
 use crate::error::{Class, Failed, Msg};
 use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path, plain_path};
 use crate::nar::{NarError, nar_hash, nar_hash_of_files, nar_hash_of_text};
 use crate::spath::{self, HASH_DIGITS, Method};
+use crate::store::{Store, Trouble};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
 use crate::word::*;
@@ -48,7 +48,7 @@ pub struct Added {
     allowed: HashSet<Vec<u8>>,
     /// The references of objects on the disk. It is `None` for an object that is not valid.
     stored: HashMap<Vec<u8>, Option<CtxId>>,
-    daemon: Option<Daemon>,
+    store: Store,
     /// Folders without the links in them.
     folders: HashMap<Vec<u8>, Vec<u8>>,
     buffer: Vec<u8>,
@@ -93,7 +93,7 @@ impl Added {
             mounts: HashSet::new(),
             allowed: HashSet::new(),
             stored: HashMap::new(),
-            daemon: None,
+            store: Store::default(),
             folders: HashMap::new(),
             buffer: Vec::new(),
         }
@@ -356,9 +356,18 @@ impl Vm {
     }
 
     /// Whether the store has the object. With `--readonly-mode`, it does not get a derivation of this evaluation.
-    pub(crate) fn is_valid(&self, path: Sym) -> bool {
+    pub(crate) fn is_valid(&mut self, path: Sym) -> Result<bool, Failed> {
         let is_new = self.is_added(path) || !self.options.read_only && self.is_made(path);
-        is_new || sys::lstat(self.syms.text(path)).is_ok()
+        Ok(is_new || self.is_stored(path)?)
+    }
+
+    /// Whether the store had the object before this evaluation.
+    pub(crate) fn is_stored(&mut self, path: Sym) -> Result<bool, Failed> {
+        let path = self.syms.text(path).to_vec();
+        match self.stored_references(&path) {
+            Ok(references) => Ok(references.is_some()),
+            Err(trouble) => Err(self.fail_store(&path, trouble)),
+        }
     }
 
     /// Whether this evaluation made the store object.
@@ -517,9 +526,10 @@ impl Vm {
     /// The references of a store object that is no derivation. It must be valid.
     pub(crate) fn references_of_file(&mut self, path: Sym) -> Result<CtxId, Failed> {
         let path = self.syms.text(path).to_vec();
-        match self.references_if_valid(&path)? {
-            Some(references) => Ok(references),
-            None => Err(self.fail_not_valid(&path)),
+        match self.references_if_valid(&path) {
+            Ok(Some(references)) => Ok(references),
+            Ok(None) => Err(self.fail_not_valid(&path)),
+            Err(trouble) => Err(self.fail_store(&path, trouble)),
         }
     }
 
@@ -529,23 +539,29 @@ impl Vm {
     }
 
     /// The references as a context, or `None` if there is no such object.
-    pub fn references_if_valid(&mut self, path: &[u8]) -> Result<Option<CtxId>, Failed> {
-        if let Some(
-            Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. },
-        ) = self.files.added.objects.get(path)
-        {
-            return Ok(Some(*references));
+    fn references_if_valid(&mut self, path: &[u8]) -> Result<Option<CtxId>, Trouble> {
+        match self.files.added.objects.get(path) {
+            Some(
+                Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. },
+            ) => Ok(Some(*references)),
+            None => self.stored_references(path),
         }
+    }
+
+    /// Of an object that this evaluation reads. Nix takes no references if its store has an error.
+    pub(crate) fn references_for_reading(&mut self, path: &[u8]) -> Result<CtxId, Failed> {
+        match self.references_if_valid(path) {
+            Ok(references) => Ok(references.unwrap_or(0)),
+            Err(Trouble::Same(_)) => Ok(0),
+            Err(trouble) => Err(self.fail_store(path, trouble)),
+        }
+    }
+
+    fn stored_references(&mut self, path: &[u8]) -> Result<Option<CtxId>, Trouble> {
         if let Some(&stored) = self.files.added.stored.get(path) {
             return Ok(stored);
         }
-        let references = match self.ask_daemon(path) {
-            Ok(references) => references,
-            Err(error) => {
-                let msg = Msg::new("cannot ask the Nix daemon for the references of '").bytes(path);
-                return Err(self.failed(Class::Unsupported, msg.text(&format!("': {error}"))));
-            }
-        };
+        let references = self.files.added.store.references(&self.options.store, path)?;
         let references = references.map(|paths| {
             let elem = |path: &Vec<u8>| Elem { item: self.syms.intern(path), tag: tag::PATH };
             let elems = paths.iter().map(elem).collect();
@@ -555,25 +571,24 @@ impl Vm {
         Ok(references)
     }
 
-    fn ask_daemon(&mut self, path: &[u8]) -> std::io::Result<Option<Vec<Vec<u8>>>> {
-        // Without the file there is no valid object, so the daemon need not run.
-        if sys::lstat(path).is_err() {
-            return Ok(None);
+    #[cold]
+    fn fail_store(&mut self, path: &[u8], trouble: Trouble) -> Failed {
+        match trouble {
+            Trouble::Same(text) => self.failed(Class::Io, text),
+            Trouble::Own(text) => {
+                let msg = Msg::new("cannot ask the store for '").bytes(path).text("': ").text(&text);
+                self.failed(Class::Unsupported, msg)
+            }
         }
-        let mut daemon = match self.files.added.daemon.take() {
-            Some(daemon) => daemon,
-            None => Daemon::connect()?,
-        };
-        let references = daemon.references(path)?;
-        self.files.added.daemon = Some(daemon);
-        Ok(references)
     }
 
     /// Makes sure that the store objects of a context are there. If one is not valid, the result is its path.
     pub fn realise(&mut self, context: CtxId) -> Result<Result<(), Vec<u8>>, Failed> {
         let elems = self.sorted_context(context);
-        if let Some(missing) = elems.iter().find(|elem| !self.is_valid(elem.item)) {
-            return Ok(Err(self.syms.text(missing.item).to_vec()));
+        for elem in &elems {
+            if !self.is_valid(elem.item)? {
+                return Ok(Err(self.syms.text(elem.item).to_vec()));
+            }
         }
         let outputs = elems.iter().filter(|elem| elem.tag & 3 == tag::OUTPUT);
         let outputs: Vec<(Sym, Sym)> = outputs.map(|elem| (elem.item, elem.tag >> 2)).collect();
@@ -605,9 +620,9 @@ impl Vm {
     /// Nix builds the output here. This evaluator can only use what is there already.
     fn need_output(&mut self, drv: Sym, output: Sym) -> Result<(), Failed> {
         let path = self.output_text(drv, output)?;
-        if sys::lstat(&path).is_ok() {
+        let path = self.syms.intern(&path);
+        if self.is_stored(path)? {
             if self.options.pure {
-                let path = self.syms.intern(&path);
                 for path in self.closure(vec![path])? {
                     self.allow(&self.syms.text(path).to_vec());
                 }
@@ -627,7 +642,7 @@ impl Vm {
         }
         let path = self.resolved(path, true)?;
         let Some((object, _)) = spath::split(&self.options.store_dir, &path) else { return Ok(0) };
-        let references = self.references_if_valid(object)?.unwrap_or(0);
+        let references = self.references_for_reading(object)?;
         let elems = self.ctxs.elems(references).iter();
         let is_there =
             |elem: &&Elem| hashes.contains(spath::hash_part(&self.options.store_dir, self.syms.text(elem.item)));

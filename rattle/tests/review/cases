@@ -60,3 +60,16 @@ nix --eval -E 'let e = builtins.tryEval (builtins.fromTOML "zz = 1\nbb = 2\nzz =
 own_tree; nix --eval --extra-experimental-features 'flakes fetch-tree' -E "import $files/show-order.nix (builtins.fetchTree { type = \"path\"; path = \"$PWD/tree\"; })"
 own_tree; nix --eval -E "import $files/show-order.nix (builtins.fetchGit $PWD/repository)" 2>&1 | grep -v dirty
 own_tree; nix --eval --extra-experimental-features 'flakes fetch-tree' -E "let f = builtins.getFlake \"path:$PWD/tree\"; in import $files/show-order.nix (removeAttrs f [ \"value\" \"outputs\" ])"
+# What a store says about its paths. `dummy://` has none, and nobody listens at the socket.
+own_store with-hash; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval --strict -E "builtins.getContext (builtins.readFile ${store}with-hash)"; done
+own_store with-hash; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""; done
+own_store with-hash; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "builtins.path { name = \"a\"; path = \"\${builtins.storePath ${store}with-hash}\"; }"; done
+own_store with-hash; NIX_REMOTE=unix:///nope nix --eval --strict -E "[ (builtins.getContext (builtins.readFile ${store}with-hash)) (builtins.readFile (builtins.storePath ${store}with-hash)) ]"
+own_store a.drv; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "(import ${store}a.drv).name"; done
+own_store a.drv; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "(derivation { name = \"a\"; system = \"b\"; builder = \"c\"; x = builtins.appendContext \"\" { \"${store}a.drv\".allOutputs = true; }; }).drvPath"; done
+own_store a.drv with-hash; for r in dummy:// unix:///nope "local?state=$PWD/state"; do NIX_REMOTE=$r nix --eval -E "builtins.readFile (builtins.appendContext \"${store}with-hash\" { \"${store}a.drv\".outputs = [ \"out\" ]; })"; done
+own_store with-hash; NIX_REMOTE=foo:// nix --eval --store unix:///nope -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""; NIX_REMOTE=foo:// nix --eval --store unix:///nope --eval-store dummy:// -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""
+own_store with-hash; unset NIX_REMOTE; NIX_STATE_DIR=$PWD/state nix --eval -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""; NIX_CONFIG="store = daemon?state=/nope" nix --eval -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""; NIX_DAEMON_SOCKET_PATH=/nope nix --eval --store daemon -E "builtins.readFile \"\${builtins.storePath ${store}with-hash}\""
+nix --eval -E 1 --store foo://; nix --eval -E 1 --store 'x y'; nix --eval -E 1 --store dummy://a; nix --eval -E 1 --store local:a; nix --eval -E 1 --eval-store foo://; nix --eval -E 1 --store foo:// --eval-store dummy://
+nix --eval -E 'let d = derivation { name = "a"; system = "b"; builder = "c"; }; in builtins.readFile d.drvPath'
+nix --eval --strict -E "let p = path: builtins.path { inherit path; name = \"a\"; sha256 = builtins.hashFile \"sha256\" $files/a.drv; recursive = false; }; in [ (p $files/a.drv) (p $files/with-hash) ]"

@@ -432,7 +432,7 @@ pub enum FileKind {
     Other,
 }
 
-fn path_of(path: &[u8]) -> &Path {
+pub(crate) fn path_of(path: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path))
 }
 

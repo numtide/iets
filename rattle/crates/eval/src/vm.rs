@@ -23,6 +23,7 @@ use crate::run::Machine;
 use crate::set::SetState;
 use crate::shape::Shapes;
 use crate::slow::SlowState;
+use crate::store::Reference;
 use crate::sym::Syms;
 
 /// What to do with a literal that a lint finds.
@@ -61,6 +62,8 @@ pub struct Options {
     /// Prefix and path, in the order of the search. The prefix can be empty.
     pub search_path: Vec<(Vec<u8>, Vec<u8>)>,
     pub store_dir: Vec<u8>,
+    /// The store that knows which paths are valid.
+    pub store: Reference,
     pub system: Vec<u8>,
     /// When the heap has more bytes than this, copies of the process evaluate the rest of a JSON result. The heap of each
     /// copy can grow by as much.
@@ -85,6 +88,7 @@ impl Default for Options {
             features: Vec::new(),
             search_path: Vec::new(),
             store_dir: b"/nix/store".to_vec(),
+            store: Reference::Dummy,
             system: b"x86_64-linux".to_vec(),
             heap_step: 512 << 20,
         }

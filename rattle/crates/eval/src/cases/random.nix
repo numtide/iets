@@ -43,6 +43,80 @@ let
       parts = builtins.splitVersion first;
       name = builtins.parseDrvName "${second}-${first}";
     };
+
+  digits = key: most: text key most [ "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" ];
+
+  json =
+    let
+      strings = [ "a" "b" "é" "€" "😀" " " "\\n" "\\\"" "\\\\" "\\/" "\\u0041" "\\u00e9" "\\uD83D\\uDE00" "/" ];
+      string = key: "\"${text key 4 strings}\"";
+      exponent = key: if number key 3 == 0 then "e${pick (next key 1) [ "" "+" "-" ]}${pick (next key 2) [ "1" "05" "22" "300" ]}" else "";
+      float = key: "${pick key [ "" "-" ]}${pick (next key 1) [ "0" "1" "7" "12" "90071992547409" ]}.${digits (next key 2) 18}1${exponent (next key 3)}";
+      integer = key: pick key [ "0" "-1" "12" "-0" "9223372036854775807" "-9223372036854775808" "-9223372036854775809" "18446744073709551616" ];
+      space = key: pick key [ "" "" "" " " "\n" "\t " ];
+      list = depth: key: concatStringsSep "," (many key 3 (value (depth - 1)));
+      entry = depth: key: "${space key}${string (next key 1)}${space (next key 2)}:${value (depth - 1) (next key 3)}";
+      value =
+        depth: key:
+        let
+          kind = number key 10;
+          part =
+            if depth > 0 && kind < 3 then
+              "[${list depth (next key 1)}]"
+            else if depth > 0 && kind < 6 then
+              "{${concatStringsSep "," (many (next key 1) 3 (entry depth))}}"
+            else if kind < 7 then
+              string (next key 1)
+            else if kind < 8 then
+              float (next key 1)
+            else if kind < 9 then
+              integer (next key 1)
+            else
+              pick (next key 1) [ "true" "false" "null" ];
+        in
+        space (next key 2) + part + space (next key 3);
+    in
+    {
+      inherit float;
+      text = value 3;
+    };
+
+  # Changes a few bytes of a correct text.
+  damaged =
+    pieces: whole: key:
+    let
+      change =
+        i: old:
+        let
+          at = number (next key (3 * i)) (builtins.stringLength old + 1);
+          skipped = number (next key (3 * i + 1)) 3;
+          piece = if number (next key (3 * i + 2)) 3 == 0 then "" else pick (next key (3 * i + 2)) pieces;
+        in
+        builtins.substring 0 at old + piece + builtins.substring (at + skipped) (-1) old;
+    in
+    builtins.foldl' (old: i: change i old) whole (genList (i: i) (number key 3));
+
+  jsonPieces = [ "," ":" "[" "]" "{" "}" "\"" "\\" "u" "0" "1" "-" "." "e" "+" "x" " " "\n" "\t" "é" "nul" "true" "\\uD83D" "\\u0000" "/" ];
 in
 { kind, seed, count }:
-genList (i: { inherit regex versions; }.${kind} (next (seed + i) 0)) count
+let
+  kinds = {
+    inherit regex versions;
+    json = key: rec {
+      text = json.text (next key 1);
+      value = builtins.fromJSON text;
+      again = builtins.toJSON value;
+    };
+    floats = key: rec {
+      text = json.float (next key 1);
+      value = builtins.fromJSON text;
+      again = builtins.toJSON value;
+      string = toString value;
+      sum = builtins.toJSON (value + 0.1);
+      product = builtins.toJSON (value * 1.1);
+      whole = if value < 1.0e18 && value > -1.0e18 then [ (builtins.ceil value) (builtins.floor value) ] else null;
+    };
+    damaged-json = key: builtins.fromJSON (damaged jsonPieces (json.text (next key 1)) (next key 2));
+  };
+in
+genList (i: kinds.${kind} (next (seed + i) 0)) count

@@ -12,12 +12,12 @@ compare() {
   local seed=$1 expression
   expression="import $here/random.nix { kind = \"$kind\"; seed = ${seed}000; count = $count; }"
   # Nix needs exponential time for some regular expressions, and it takes no other signal then.
-  if ! timeout -s KILL 2 "$nix" --eval --strict --readonly-mode -E "$expression" > "$work/$seed.nix" 2>&1; then
-    grep -q . "$work/$seed.nix" && head -5 "$work/$seed.nix"
+  timeout -s KILL 2 "$nix" --eval --strict --readonly-mode -E "$expression" 2>&1 | result > "$work/$seed.nix"
+  if ! grep -q . "$work/$seed.nix"; then
     echo skipped
     return
   fi
-  timeout -s KILL 60 "$bin" --eval --strict --readonly-mode -E "$expression" > "$work/$seed.own" 2>&1 || true
+  timeout -s KILL 60 "$bin" --eval --strict --readonly-mode -E "$expression" 2>&1 | result > "$work/$seed.own"
   if cmp -s "$work/$seed.nix" "$work/$seed.own"; then
     echo equal
   else
@@ -25,7 +25,18 @@ compare() {
     echo "different: seed $seed"
   fi
 }
-export -f compare
+
+# The value, or the message of the error without its traces and position.
+result() {
+  awk '
+    /^(       )?error: / { message = 1; text = ""; sub(/^ */, "") }
+    message && /^       at [^ ]*:[0-9]*:[0-9]*:/ { exit }
+    message { sub(/^       /, "") }
+    /./ { text = text $0 "\n" }
+    END { printf "%s", text }
+  '
+}
+export -f compare result
 
 seq "${4:-100}" | xargs -P 6 -I{} bash -c 'compare {}' 2> /dev/null > "$work/results"
 grep -v '^\(equal\|skipped\)$' "$work/results" | head -60 || true

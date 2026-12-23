@@ -20,3 +20,5 @@
 > builtins.genericClosure { startSet = [ { a = 1; b.c = 2; } ]; operator = x: [ ]; }
 … in genericClosure element { a = 1; b = «thunk»; }
 ! attribute 'key' missing
+> builtins.toJSON /does/not/exist
+! path '/does/not/exist' does not exist

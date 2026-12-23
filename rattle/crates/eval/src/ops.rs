@@ -701,6 +701,20 @@ impl Vm {
         })
     }
 
+    /// Adds the text of a value that is a path, or of its copy in the store.
+    pub(crate) fn path_text(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut CtxId) -> Result<(), Failed> {
+        let path = self.heap.as_path(v).expect("a path");
+        if !copy {
+            out.extend_from_slice(plain_path(path));
+            return Ok(());
+        }
+        let path = path.to_vec();
+        let (copy, context) = self.copy_to_store(&path)?;
+        out.extend_from_slice(self.syms.text(copy));
+        *c = self.ctxs.join(*c, context);
+        Ok(())
+    }
+
     /// `v` is a value. It is no set with a text.
     fn coerce_value(
         &mut self,
@@ -715,16 +729,8 @@ impl Vm {
             *c = self.ctxs.join(*c, context);
             return Ok(());
         }
-        if let Some(path) = self.heap.as_path(v) {
-            if !how.copy {
-                out.extend_from_slice(plain_path(path));
-                return Ok(());
-            }
-            let path = path.to_vec();
-            let (copy, context) = self.copy_to_store(&path)?;
-            out.extend_from_slice(self.syms.text(copy));
-            *c = self.ctxs.join(*c, context);
-            return Ok(());
+        if self.heap.as_path(v).is_some() {
+            return self.path_text(v, how.copy, out, c);
         }
         if how.more && self.heap.is_list(v) {
             return self.coerce_items(v, how, line, out, c);

@@ -2,7 +2,7 @@
 
 use super::float_text;
 use crate::error::{Class, Failed, Msg, Place};
-use crate::ops::{Coerce, Peeled};
+use crate::ops::Peeled;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -76,7 +76,7 @@ impl Vm {
         }
         if self.heap.as_path(v).is_some() {
             let mut path = Vec::new();
-            self.coerce(v, if copy { Coerce::COPY } else { Coerce::PLAIN }, &mut path, to.context)?;
+            self.path_text(v, copy, &mut path, to.context)?;
             to.string(&path);
             return Ok(());
         }

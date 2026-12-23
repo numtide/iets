@@ -15,7 +15,7 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
 | `fuzz/run.sh hunt SEED COUNT` | random programs; Nix runs beside our evaluator. See `fuzz/README.md` |
 | `cli/run.sh check BIN [REGEX]` | command lines, settings, printer, JSON, XML, exit status |
 | `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs against recorded results |
-| `review/run.sh check BIN [REGEX]` | the problems that a review found: 75 shell commands with their complete output. `CASES=caches` is for what the caches keep, such as Git trees |
+| `review/run.sh check BIN [REGEX]` | the problems that a review found: 78 shell commands with their complete output. `CASES=caches` is for what the caches keep, such as Git trees |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `nixpkgs.sh BIN [SET]` | `drvPath` of all names of nixpkgs (20 s), or of a set such as `python3Packages` |
 | `random-programs.py SEED COUNT BIN..` | random programs about scopes and frames; Nix runs beside each BIN |

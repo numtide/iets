@@ -234,7 +234,11 @@ impl Settings {
             settings.apply(&text, b"NIX_CONFIG")?;
         }
         if let Some(path) = sys::env(b"NIX_PATH") {
-            settings.nix_path = split_search_path(&path);
+            // Nix joins the entries with spaces and splits them as a setting. So a space ends an entry, and no entry is empty.
+            let words = |entry: Vec<u8>| -> Vec<Vec<u8>> {
+                entry.split(|c| b" \t\n\r".contains(c)).filter(|word| !word.is_empty()).map(<[u8]>::to_vec).collect()
+            };
+            settings.nix_path = split_search_path(&path).into_iter().flat_map(words).collect();
         }
         Ok(settings)
     }

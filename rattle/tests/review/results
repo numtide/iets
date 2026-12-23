@@ -1661,3 +1661,369 @@ $ nix --eval --xml -E 'let v = { a = v; }; in v' >/dev/null; nix --eval --xml -E
 !             1| let v = { a = [ v ]; }; in builtins.toXML v
 !              |           ^
 = 1
+$ echo '[ (k - 1) (1 - k) (k * 2) (k / 2) (k + 1) (1 + k) (k < 4) (k == 3) (-k) (5 - k - k) (l ++ l) (s // { b = k; }) (if t then k else 0) (!t) "${n}${n}" (n + n) ((x: k - x) 1) ({ x ? k - 1 }: x) s.${n} ]' >x.nix; for f in "" --strict; do nix --eval $f -E 'builtins.scopedImport { k = { a = 3; }.a; l = map (x: x) [ 1 ]; s = { x = { a = 7; }; }.x; t = 1 == 1; n = { x = "a"; }.x; } ./x.nix'; done
+> [ <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> <CODE> ]
+> [ 2 -2 6 1 4 4 true true -3 -1 [ 1 1 ] { a = 7; b = 3; } 3 false "aa" "aa" 2 <LAMBDA> 7 ]
+= 0
+$ for e in 'k - 1' '1 - k' 'k * k' '-k' 'k < 1' '1 < k' 'k ++ [ ]' 'k + 1' '"${k}"' '[ (k - 1) k ]'; do echo "$e" >x.nix; nix --eval --strict --show-trace -E 'builtins.scopedImport { k = throw "no"; } ./x.nix'; nix --eval -E 'builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix'; done
+> [ <CODE> <CODE> ]
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'sub' builtin
+!          at /pwd/x.nix:1:3:
+!             1| k - 1
+!              |   ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'sub' builtin
+!          at /pwd/x.nix:1:3:
+!             1| k - 1
+!              |   ^
+!             2|
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: expected an integer but found a function: «lambda a @ «string»:1:35»
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'sub' builtin
+!          at /pwd/x.nix:1:3:
+!             1| 1 - k
+!              |   ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'sub' builtin
+!          at /pwd/x.nix:1:3:
+!             1| 1 - k
+!              |   ^
+!             2|
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: expected an integer but found a function: «lambda a @ «string»:1:35»
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'mul' builtin
+!          at /pwd/x.nix:1:3:
+!             1| k * k
+!              |   ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'mul' builtin
+!          at /pwd/x.nix:1:3:
+!             1| k * k
+!              |   ^
+!             2|
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: expected an integer but found a function: «lambda a @ «string»:1:35»
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'sub' builtin
+!          at /pwd/x.nix:1:1:
+!             1| -k
+!              | ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'sub' builtin
+!          at /pwd/x.nix:1:1:
+!             1| -k
+!              | ^
+!             2|
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: expected an integer but found a function: «lambda a @ «string»:1:35»
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'lessThan' builtin
+!          at /pwd/x.nix:1:3:
+!             1| k < 1
+!              |   ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'lessThan' builtin
+!          at /pwd/x.nix:1:3:
+!             1| k < 1
+!              |   ^
+!             2|
+! 
+!        error: cannot compare a function with an integer; values are «lambda a @ «string»:1:35» and 1
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'lessThan' builtin
+!          at /pwd/x.nix:1:3:
+!             1| 1 < k
+!              |   ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while calling the 'lessThan' builtin
+!          at /pwd/x.nix:1:3:
+!             1| 1 < k
+!              |   ^
+!             2|
+! 
+!        error: cannot compare an integer with a function; values are 1 and «lambda a @ «string»:1:35»
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … in the left operand of '++'
+!          at /pwd/x.nix:1:1:
+!             1| k ++ [ ]
+!              | ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while evaluating one of the elements to concatenate
+!          at /pwd/x.nix:1:3:
+!             1| k ++ [ ]
+!              |   ^
+!             2|
+! 
+!        error: expected a list but found a function: «lambda a @ «string»:1:35»
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … in an operand of '+'
+!          at /pwd/x.nix:1:1:
+!             1| k + 1
+!              | ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while evaluating a path segment
+!          at /pwd/x.nix:1:1:
+!             1| k + 1
+!              | ^
+!             2|
+! 
+!        error: cannot coerce a function to a string: «lambda a @ «string»:1:35»
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              | ^
+! 
+!        … in an operand of '+'
+!          at /pwd/x.nix:1:4:
+!             1| "${k}"
+!              |    ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at «string»:1:1:
+!             1| builtins.scopedImport { k = { a = x: x; }.a; } ./x.nix
+!              | ^
+! 
+!        … while evaluating a path segment
+!          at /pwd/x.nix:1:2:
+!             1| "${k}"
+!              |  ^
+!             2|
+! 
+!        error: cannot coerce a function to a string: «lambda a @ «string»:1:35»
+! error:
+!        … while evaluating list element at index 0
+! 
+!        … while calling the 'sub' builtin
+!          at /pwd/x.nix:1:6:
+!             1| [ (k - 1) k ]
+!              |      ^
+!             2|
+! 
+!        … while calling the 'throw' builtin
+!          at «string»:1:29:
+!             1| builtins.scopedImport { k = throw "no"; } ./x.nix
+!              |                             ^
+! 
+!        error: no
+= 0
+$ mkdir dir; for p in :a=dir::b=dir: : 'a=dir b=dir' ' a=dir' 'x y:c=dir'; do for e in __nixPath '<a>' '<c>'; do NIX_PATH=$p nix --eval --strict -E "$e"; done; done
+> [ { path = "dir"; prefix = "a"; } { path = "dir"; prefix = "b"; } ]
+> /pwd/dir
+> [ ]
+> [ { path = "dir"; prefix = "a"; } { path = "dir"; prefix = "b"; } ]
+> /pwd/dir
+> [ { path = "dir"; prefix = "a"; } ]
+> /pwd/dir
+> [ { path = "x"; prefix = ""; } { path = "y"; prefix = ""; } { path = "dir"; prefix = "c"; } ]
+> /pwd/dir
+! error:
+!        … while calling the 'findFile' builtin
+!          at «string»:1:1:
+!             1| <c>
+!              | ^
+! 
+!        error: file 'c' was not found in the Nix search path (add it using $NIX_PATH or -I)
+! error:
+!        … while calling the 'findFile' builtin
+!          at «string»:1:1:
+!             1| <a>
+!              | ^
+! 
+!        error: file 'a' was not found in the Nix search path (add it using $NIX_PATH or -I)
+! error:
+!        … while calling the 'findFile' builtin
+!          at «string»:1:1:
+!             1| <c>
+!              | ^
+! 
+!        error: file 'c' was not found in the Nix search path (add it using $NIX_PATH or -I)
+! error:
+!        … while calling the 'findFile' builtin
+!          at «string»:1:1:
+!             1| <c>
+!              | ^
+! 
+!        error: file 'c' was not found in the Nix search path (add it using $NIX_PATH or -I)
+! error:
+!        … while calling the 'findFile' builtin
+!          at «string»:1:1:
+!             1| <c>
+!              | ^
+! 
+!        error: file 'c' was not found in the Nix search path (add it using $NIX_PATH or -I)
+! warning: Nix search path entry 'x' does not exist, ignoring
+! warning: Nix search path entry 'y' does not exist, ignoring
+! error:
+!        … while calling the 'findFile' builtin
+!          at «string»:1:1:
+!             1| <a>
+!              | ^
+! 
+!        error: file 'a' was not found in the Nix search path (add it using $NIX_PATH or -I)
+! warning: Nix search path entry 'x' does not exist, ignoring
+! warning: Nix search path entry 'y' does not exist, ignoring
+= 0

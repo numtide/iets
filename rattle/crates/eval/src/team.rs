@@ -4,10 +4,16 @@
 //! evaluates only what failed, and finds the error of Nix with all of its text. What needs the order of a sequential evaluation
 //! calls `Vm::need_order`. Then the program starts again with one thread and a new heap.
 
+use std::mem::swap;
+
+use crate::drv::Drafts;
 use crate::error::{Class, Errors, Failed};
-use crate::heap::{at, both, read_shared, state, write_pair};
+use crate::r#gen::Parser;
+use crate::heap::{self, Area, at, both, read_shared, state, write_pair};
 use crate::par::{self, Settings, Team, Waited};
 use crate::run::Record;
+use crate::set::SetState;
+use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -57,6 +63,31 @@ struct Failure {
     thunk: Word,
     state: u32,
     second: Word,
+}
+
+/// Tables and buffers that only make a running thread faster. They go to the next thread with the turn, so there is one of each for
+/// a turn and not for a thread. A thread without a turn has empty ones.
+#[derive(Default)]
+pub(crate) struct Caches {
+    texts: Vec<Word>,
+    names: sym::Recent,
+    sets: SetState,
+    parser: Parser,
+    drafts: Drafts,
+    /// `OpsState::buffer`.
+    buffer: Vec<u8>,
+}
+
+impl Caches {
+    fn new() -> Caches {
+        Caches {
+            texts: heap::no_texts(),
+            names: sym::nothing_recent(),
+            sets: SetState::new(),
+            parser: Parser::new(),
+            ..Caches::default()
+        }
+    }
 }
 
 pub(crate) enum Claim {
@@ -227,9 +258,9 @@ impl Vm {
             self.stop();
             return false;
         }
-        let mut area = self.heap.take_area();
+        let mut area = self.take_area();
         let waited = self.par.team.wait(cell, &mut area);
-        self.heap.set_area(area);
+        self.set_area(area);
         match waited {
             Waited::Changed => true,
             Waited::Cycle if self.is_helper() => {
@@ -247,9 +278,35 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn wake_waiters(&mut self, cell: Word) {
-        let mut area = self.heap.take_area();
+        let mut area = self.take_area();
         self.par.team.wake_waiters(cell, &mut area);
+        self.set_area(area);
+    }
+
+    /// Gives away what belongs to the turn.
+    pub(crate) fn take_area(&mut self) -> Area {
+        let mut area = self.heap.take_area();
+        self.swap_caches(&mut area.caches);
+        area
+    }
+
+    pub(crate) fn set_area(&mut self, mut area: Area) {
+        if area.caches.texts.is_empty() {
+            area.caches = Caches::new();
+        }
+        self.swap_caches(&mut area.caches);
         self.heap.set_area(area);
+    }
+
+    fn swap_caches(&mut self, caches: &mut Caches) {
+        swap(&mut self.heap.recent_texts, &mut caches.texts);
+        swap(&mut self.syms.recent, &mut caches.names);
+        swap(&mut self.sets, &mut caches.sets);
+        swap(&mut self.parser, &mut caches.parser);
+        swap(&mut self.drafts, &mut caches.drafts);
+        // This is no cache.
+        swap(&mut self.drafts.warnings, &mut caches.drafts.warnings);
+        swap(&mut self.ops.buffer, &mut caches.buffer);
     }
 
     // The order of a sequential evaluation.

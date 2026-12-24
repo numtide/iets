@@ -76,15 +76,16 @@ pub struct GenState {
     pub(crate) first: Ends,
 }
 
-/// What each thread has of its own for this module.
+/// What each thread has of its own for this module. See `team::Caches`.
+#[derive(Default)]
 pub(crate) struct Parser {
     tree: Option<Box<Tree>>,
     /// The positions of the units that somebody asked for last.
     pub known_units: Vec<UnitSource>,
 }
 
-impl Default for Parser {
-    fn default() -> Parser {
+impl Parser {
+    pub fn new() -> Parser {
         Parser { tree: Some(Box::new(Tree::new())), known_units: Vec::new() }
     }
 }

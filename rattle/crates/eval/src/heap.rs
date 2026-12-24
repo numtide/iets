@@ -7,9 +7,9 @@
 //! | Kind | x | +1 | +2 and more |
 //! |---|---|---|---|
 //! | `Set` | origin | shape | slots |
-//! | `List` | length | item 0 | items. If `x` is `LONG_LIST`, the length is at +1 and item 0 at +2 |
+//! | `List` | length | item 0 | items. If `x` is `LONG_LIST`, the length is at +1 and item 0 at +2. See `views.rs` for others |
 //! | `Lambda` | body | frame word | |
-//! | `Str` | `FROM_SET` or 0 | context | length, bytes |
+//! | `Str` | 0 or flags | context | length, bytes. With the flag `VIEW`, the owner and the place of the bytes: see `views.rs` |
 //! | `Path` | 0 | 0 | length, bytes |
 //! | `Float` | 0 | 0 | `f64` |
 //! | `Big` | 0 | 0 | `i64`, outside of the range of small integers |
@@ -17,6 +17,7 @@
 //! | `Frame` | slot count | outer frame word | slots |
 //! | `Mapped` | origin | shape | slots, then function cell and source set, or frame and literal |
 //! | `Overlay` | origin | shape or `NO_SHAPE` | flat set or 0, sum of the sizes, layer count, layers |
+//! | `Buffer` | 1 for items, 0 for bytes | capacity | start and end of what is in use, content. It is no value. See `views.rs` |
 //!
 //! A thunk has a state word, and at +1 the value, the frame, the function cell or the error number. See `state`.
 //!
@@ -25,7 +26,11 @@
 use crate::par::{self, Team};
 use crate::sym::Syms;
 use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
+use crate::team::Caches;
 use crate::word::*;
+
+mod views;
+use views::{FIRST_SPECIAL, LONG_LIST, VIEW};
 
 /// The state word of a thunk. The two low bits tell the kind of state.
 pub mod state {
@@ -63,7 +68,6 @@ pub enum Pending {
 /// The place of the slots of a set, a frame or a partial application.
 pub const SLOTS: usize = 2;
 const STRING_BYTES: usize = 3;
-const LONG_LIST: u32 = 0xFF_FFFF;
 /// In the header of a string: `+` made it from a set, so a path on the right side is not copied to the store.
 const FROM_SET: u32 = 1;
 
@@ -193,6 +197,11 @@ impl Starts {
 
 /// How many texts the heap can find again.
 const RECENT_TEXTS: usize = 1 << 14;
+
+pub(crate) fn no_texts() -> Vec<Word> {
+    vec![0; RECENT_TEXTS]
+}
+
 /// The memory for a shorter text is not worth a search.
 const LEAST_SHARED: usize = 24;
 
@@ -215,7 +224,7 @@ unsafe fn is_same_text(a: *const u32, b: *const u32) -> bool {
     unsafe {
         let len = *a.add(2);
         let bytes = |text: *const u32| std::slice::from_raw_parts(text.add(STRING_BYTES) as *const u8, len as usize);
-        *a == *b && *a.add(1) == *b.add(1) && len == *b.add(2) && bytes(a) == bytes(b)
+        views::is_same_header(*a, *b) && *a.add(1) == *b.add(1) && len == *b.add(2) && bytes(a) == bytes(b)
     }
 }
 
@@ -224,6 +233,7 @@ unsafe fn is_same_text(a: *const u32, b: *const u32) -> bool {
 pub struct Area {
     objects: Space,
     thunks: Space,
+    pub(crate) caches: Caches,
 }
 
 /// Addresses in one of the two areas.
@@ -267,8 +277,8 @@ pub struct Heap {
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
-    /// The last texts, by their `sample`, or 0.
-    recent_texts: Vec<Word>,
+    /// The last texts, by their `sample`, or 0. See `team::Caches`.
+    pub(crate) recent_texts: Vec<Word>,
     objects: Starts,
     thunks: Starts,
 }
@@ -293,7 +303,7 @@ impl Heap {
 
     /// The heap of a helper thread. Its first part comes from the thread that wakes it.
     pub fn again(&self, team: Team) -> Heap {
-        Heap { root_frame: self.root_frame, team: Some(team), ..Heap::empty(self.rooms) }
+        Heap { root_frame: self.root_frame, team: Some(team), recent_texts: Vec::new(), ..Heap::empty(self.rooms) }
     }
 
     /// For something that has no room. Perhaps nobody needs what a helper makes, so only the main thread ends the program.
@@ -322,7 +332,7 @@ impl Heap {
             guess_limit: usize::MAX,
             root_frame: 0,
             counts: Counts::default(),
-            recent_texts: vec![0; RECENT_TEXTS],
+            recent_texts: no_texts(),
             objects: Starts::new(FIRST_OBJECT),
             thunks: Starts::new(FIRST_THUNK),
         }
@@ -345,6 +355,7 @@ impl Heap {
         let area = Area {
             objects: Space { next: self.hp.addr(), limit: self.object_limit, end: self.object_end },
             thunks: Space { next: self.tp.addr(), limit: self.thunk_limit, end: self.thunk_end },
+            caches: Caches::default(),
         };
         (self.object_limit, self.object_end, self.thunk_limit, self.thunk_end) = (0, 0, 0, 0);
         area
@@ -417,6 +428,9 @@ impl Heap {
         if words * 4 > self.object_end.saturating_sub(self.hp.addr()) || self.hp.addr() > self.object_limit {
             let least = words * 4 + 8 * SMALL_WORDS;
             let part = Part::Objects.take(least, self.rooms.0).unwrap_or_else(|| self.end("heap"));
+            if self.team.is_some() && self.object_end == 0 {
+                sys::start_small(part.0);
+            }
             self.set_objects(Space::new(part));
         }
     }
@@ -428,6 +442,9 @@ impl Heap {
         if words * 4 > self.thunk_end.saturating_sub(self.tp.addr()) || self.tp.addr() > self.thunk_limit {
             let least = words * 4 + 8 * SMALL_WORDS;
             let part = Part::Thunks.take(least, self.rooms.1).unwrap_or_else(|| self.end("heap"));
+            if self.team.is_some() && self.thunk_end == 0 {
+                sys::start_small(part.0);
+            }
             self.set_thunks(Space::new(part));
         }
     }
@@ -611,7 +628,7 @@ impl Heap {
             return None;
         }
         let kind = unsafe { kind_at(self.object(w)) } as u8;
-        debug_assert!((Kind::Set as u8..=Kind::Overlay as u8).contains(&kind), "word {w:x} has kind {kind}");
+        debug_assert!((Kind::Set as u8..=Kind::Buffer as u8).contains(&kind), "word {w:x} has kind {kind}");
         Some(unsafe { std::mem::transmute::<u8, Kind>(kind) })
     }
 
@@ -732,7 +749,9 @@ impl Heap {
     unsafe fn text_at(&self, w: Word) -> &[u8] {
         unsafe {
             let object = at(w);
-            std::slice::from_raw_parts(object.add(STRING_BYTES) as *const u8, *object.add(2) as usize)
+            let is_view = *object & VIEW << 8 != 0;
+            let bytes = if is_view { views::bytes_of_view(object) } else { object.add(STRING_BYTES) as *const u8 };
+            std::slice::from_raw_parts(bytes, *object.add(2) as usize)
         }
     }
 
@@ -792,46 +811,6 @@ impl Heap {
         word
     }
 
-    /// The list of all items of some lists.
-    pub fn join_lists(&mut self, lists: &[Word]) -> Word {
-        let n = lists.iter().map(|&list| self.items(list).expect("a list").len()).sum();
-        if n == 0 {
-            return EMPTY_LIST;
-        }
-        let (word, mut to) = self.new_list(n);
-        for &list in lists {
-            let items = self.items(list).expect("a list");
-            unsafe {
-                std::ptr::copy_nonoverlapping(items.as_ptr(), to, items.len());
-                to = to.add(items.len());
-            }
-        }
-        word
-    }
-
-    /// The string of the bytes of some strings and paths.
-    pub fn join_texts(&mut self, y: &Syms, parts: &[Word], context: CtxId) -> Word {
-        let len = parts.iter().map(|&part| self.text_of(y, part).len()).sum();
-        let (word, room) = self.text_object(Kind::Str, 0, len, context);
-        let mut to = room.as_mut_ptr();
-        for &part in parts {
-            let text = self.text_of(y, part);
-            unsafe {
-                std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
-                to = to.add(text.len());
-            }
-        }
-        self.shared(word)
-    }
-
-    /// A part of a string or a path, with a new context.
-    pub fn slice(&mut self, y: &Syms, w: Word, range: std::ops::Range<usize>, context: CtxId) -> Word {
-        let from = self.text_of(y, w)[range.clone()].as_ptr();
-        let (word, room) = self.text_object(Kind::Str, 0, range.len(), context);
-        unsafe { std::ptr::copy_nonoverlapping(from, room.as_mut_ptr(), range.len()) };
-        self.shared(word)
-    }
-
     /// The bytes of a string or a path that is no symbol. This does not borrow the symbols.
     #[inline(always)]
     pub fn text_of_object(&self, w: Word) -> &[u8] {
@@ -864,16 +843,17 @@ impl Heap {
             && !is_obj(value)
             && !is_builtin(value)
         {
-            let object = at(list);
-            // SAFETY: `item` found an item at this place, and nobody holds a reference to the items here.
-            unsafe { *object.add(if *object >> 8 == LONG_LIST { 2 } else { 1 } + i) = value };
+            let items = self.items(list).expect("a list").as_ptr();
+            // SAFETY: `item` found an item at this place, and nobody holds a reference to the items here. A list that shares the
+            // items has the same thunk there.
+            unsafe { *items.cast_mut().add(i) = value };
         }
     }
 
     /// A list of `n > 0` items that the caller fills.
     #[inline(always)]
     pub(crate) fn new_list(&mut self, n: usize) -> (Word, *mut Word) {
-        if n >= LONG_LIST as usize {
+        if n >= FIRST_SPECIAL as usize {
             return self.new_long_list(n);
         }
         let object = self.alloc(1 + n);
@@ -901,10 +881,13 @@ impl Heap {
         if self.is_kind(w, Kind::List) {
             let object = at(w);
             return Some(unsafe {
-                match *object >> 8 {
-                    LONG_LIST => std::slice::from_raw_parts(object.add(2), *object.add(1) as usize),
-                    n => std::slice::from_raw_parts(object.add(1), n as usize),
-                }
+                let n = *object >> 8;
+                let (items, n) = if n < FIRST_SPECIAL {
+                    (object.add(1).cast_const(), n as usize)
+                } else {
+                    views::special_items(object)
+                };
+                std::slice::from_raw_parts(items, n)
             });
         }
         if w == EMPTY_LIST { Some(&[]) } else { None }
@@ -1001,6 +984,12 @@ impl Heap {
     pub fn is_known_thunk(&self, w: Word) -> bool {
         self.thunks.has(w)
     }
+
+    /// Whether so many bytes at an address are in the part of a buffer that is in use.
+    pub fn is_in_use(&self, buffer: Word, start: usize, bytes: usize) -> bool {
+        let (from, to) = views::used_bytes(at(buffer));
+        from <= start && start + bytes <= to
+    }
 }
 
 #[cfg(test)]
@@ -1086,7 +1075,7 @@ mod tests {
     fn lists_of_all_sizes() {
         let (_lock, mut heap) = heap();
         assert_eq!(heap.list(&[]), EMPTY_LIST);
-        let long = LONG_LIST as usize;
+        let long = FIRST_SPECIAL as usize;
         for n in [1, 2, 3, long - 1, long, long + 1] {
             if cfg!(miri) && n > 3 {
                 break;

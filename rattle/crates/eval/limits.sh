@@ -30,7 +30,9 @@ expect "small heap" 8000000 0 100000 "builtins.length ($numbers 100000)"
 expect "one list over the guard" 8000000 1 "$full" "builtins.length ($numbers 1000000000)"
 expect "many small thunks" 8000000 1 "$full" \
   "builtins.foldl' (n: x: n + builtins.length ($numbers 100000)) 0 ($numbers 10000)"
-expect "lists that grow" 8000000 1 "$full" "builtins.length (builtins.foldl' (l: x: [ x ] ++ l) [ ] ($numbers 30000))"
+expect "a list that grows" 8000000 0 30000 "builtins.length (builtins.foldl' (l: x: [ x ] ++ l) [ ] ($numbers 30000))"
+expect "many joined lists" 8000000 1 "$full" \
+  "let list = $numbers 100000; in builtins.foldl' (n: x: n + builtins.length (list ++ list)) 0 ($numbers 10000)"
 expect "a text that doubles" 8000000 1 "$full" \
   "builtins.stringLength (builtins.foldl' (s: x: s + s) \"abcdefgh\" ($numbers 40))"
 expect "large sets" 8000000 1 "$full" \

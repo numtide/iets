@@ -23,7 +23,7 @@ rustc_bin=$CARGO_TARGET_DIR/release/nixeval
 mkdir -p "$GATE"
 
 parts=(build units quick quick-rustc order one-thread four-threads eight-threads small-tasks slow nixpkgs hosts
-  repeat-server repeat-nixpkgs instructions limits scopes items threads tables packages edits systems fuzz fuzz-state)
+  repeat-server repeat-nixpkgs instructions limits scopes growth items threads tables packages edits systems fuzz fuzz-state)
 # These run only if you name them. A change of data that several threads use needs `races`, which takes 5 minutes.
 others=(races scaling)
 
@@ -141,6 +141,7 @@ part_limits() {
 }
 
 part_scopes() { python "$tests/random/programs.py" "$SEED" 3000 "$rattle_bin" "$rattle_bin:all"; }
+part_growth() { python "$tests/random/growth.py" "$SEED" 1000 "$rattle_bin"; }
 part_items() { python "$tests/random/items.py" "$SEED" 3000 "$rattle_bin"; }
 part_threads() { python "$tests/random/threads.py" "$SEED" "${PROGRAMS:-20000}" "$rattle_bin"; }
 part_tables() { python "$tests/random/tables.py" "$SEED" 1000 "$rattle_bin"; }

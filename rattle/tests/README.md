@@ -47,6 +47,7 @@ copies of the process, if it can make them.
 | `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs, with their warnings |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `ways/run.sh check BIN [NAME..]` | programs for threads, copies and a collector, in each way of `ways/ways` |
+| `garbage/run.sh check BIN [NAME..]` | programs that make much garbage: the output, and a limit for the memory of each one |
 | `edits/run.sh BIN [REGEX]` | programs before and after a change of a file, a link, a variable, a repository or the cache |
 
 ## Slow tests
@@ -57,6 +58,7 @@ copies of the process, if it can make them.
 | `nixpkgs.sh BIN [SET]` | each name of nixpkgs, or of a set such as `python3Packages` |
 | `hosts.sh BIN` | the systems of private flakes. Its report has only numbers |
 | `random/programs.py SEED COUNT BIN..` | programs about scopes and frames |
+| `random/growth.py SEED COUNT BIN` | programs that make texts and lists longer and shorter, from new and from older values |
 | `random/items.py SEED COUNT BIN` | programs with many items that share values, in each way: random borders of a collector, too |
 | `random/threads.py SEED COUNT BIN` | short programs with many errors, with one thread and with 8, without Nix. `FUZZ=PROGRAM` takes those of `fuzz` |
 | `random/tables.py SEED COUNT BIN` | TOML documents: the order of the names. `BIG=1` makes large tables |
@@ -129,6 +131,7 @@ A line that starts with `#` is for people. Without these counts, a setting that 
 ## A new case
 
 Record it from Nix, never from this program: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`,
-`ways/run.sh record NIX NAME`, `review/run.sh record NIX`, `workloads.sh record NIX NAME`. A case in `edits/cases` needs no
-record, because Nix runs beside BIN. Look at the result: a case that ends in an error by mistake proves nothing. A new line in
-`known` needs a reason in `STATUS.md`, and one in `starts` needs a reason, too: a real program can lose half of its time there.
+`ways/run.sh record NIX NAME`, `garbage/run.sh record NIX NAME`, `review/run.sh record NIX`, `workloads.sh record NIX NAME`. A
+case in `edits/cases` needs no record, because Nix runs beside BIN. Look at the result: a case that ends in an error by mistake
+proves nothing. A new line in `known` needs a reason in `STATUS.md`, and one in `starts` needs a reason, too: a real program can
+lose half of its time there. `garbage/run.sh compare BIN` shows time and memory of Nix and of BIN.

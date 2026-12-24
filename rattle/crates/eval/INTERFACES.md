@@ -7,7 +7,7 @@ disagree, Nix is right.
 
 | Team | Files in `src/` |
 |---|---|
-| A | `word` `sys` `lanes*` `maps` `heap` `sym` `shape` `set` `table` `testing` |
+| A | `word` `sys` `lanes*` `maps` `heap` `heap/*` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
@@ -35,6 +35,11 @@ other file.
 - A Rust reference into the heap ends at the next call that can evaluate or allocate. Copy the word or the text first.
 - A word that native code keeps over a call needs no root: nothing moves, and nothing is freed.
 - A string that you make can be an older object with the same bytes and context. So never change a string.
+- The content of a string or a list can lie in another object (`heap/views.rs`): a long result of `+` and `++`, a long part of a
+  string, and the result of `tail`. So read them only with `text_of`, `str`, `items` and `item`. A view costs 24 bytes for a
+  string and 16 for a list. It keeps its owner: a collector that moves objects changes the word of the owner in the view and
+  keeps the offset. It keeps a buffer (`Kind::Buffer`) as a whole, or the part that views show, and the items of a buffer with
+  the mark 1 are cells. The room outside of the part in use has no meaning.
 - Make a descriptor only with `desc::{local, thunk, constant, function, wide_local}`, and read it with `desc::read`.
 - The tables of the code that the run loop reads are a `FixedTable`, each at a fixed address (`sys.rs`). A full one ends the
   program with a text.
@@ -72,7 +77,8 @@ without a cell: helpers read and hash the files of a large tree (`pipe.rs`) whil
 - **Do not evaluate and do not wait while you have a lock.** The order of locks: code, files, derivations, contexts or
   origins, shapes, symbols. A thread can take a lock two times.
 - A new table for all threads is a `par::Shared`, with `again(helper)` in `Vm::for_helper`. A cache that is only for speed is
-  a field of each `Vm`.
+  a field of each `Vm`. If it is large, put it into `team::Caches`: it goes to the next thread with the turn, because there can
+  be 28 threads, and only 4 of them run. A thread that waits has none, so keep no index into such a cache over a force.
 - Do not write a value back into a list or a slot if `par::is_on()`: another thread reads it.
 - After a call that can evaluate, `Err(Failed)` or `ERR` can also mean "this thread gives up". So return it at once. Only
   `tryEval` catches an error, and it asks `vm.may_catch()`.

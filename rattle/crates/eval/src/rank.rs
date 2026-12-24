@@ -49,6 +49,8 @@ const MAX_SEARCHES: usize = 4;
 
 /// The fields of `Vm` for this module.
 pub struct Ranks {
+    /// False for a helper thread, because nobody reads its log.
+    is_used: bool,
     log: Vec<Event>,
     /// By symbol: whether `log` has it as an `Event::Name`.
     noted: Vec<bool>,
@@ -71,9 +73,20 @@ pub struct Ranks {
 impl Ranks {
     pub fn new() -> Ranks {
         Ranks {
+            is_used: true,
             log: Vec::with_capacity(1 << 15),
             // The system gives this memory without a write.
             noted: vec![false; if cfg!(miri) { 1 << 10 } else { 1 << 17 }],
+            ..Ranks::unused()
+        }
+    }
+
+    /// For a helper thread.
+    pub(crate) fn unused() -> Ranks {
+        Ranks {
+            is_used: false,
+            log: Vec::new(),
+            noted: Vec::new(),
             known: HashMap::default(),
             size: 0,
             searched_to: 0,
@@ -96,6 +109,9 @@ impl Ranks {
 
     #[inline(never)]
     fn add_name(&mut self, name: Sym) {
+        if !self.is_used {
+            return;
+        }
         let at = name as usize;
         if at >= self.noted.len() {
             let mut noted = vec![false; (at + 1).next_power_of_two()];
@@ -107,15 +123,24 @@ impl Ranks {
     }
 
     pub(crate) fn note_folder(&mut self, names: ShapeId) {
-        self.log.push(Event::Folder(names));
+        self.add_event(Event::Folder(names));
     }
 
     pub(crate) fn note_file(&mut self, file: FileId) {
-        self.log.push(Event::File(file));
+        self.add_event(Event::File(file));
+    }
+
+    fn add_event(&mut self, event: Event) {
+        if self.is_used {
+            self.log.push(event);
+        }
     }
 
     /// `made` has the names of the file, as `exact.rs` found them.
     pub(crate) fn keep_names(&mut self, file: FileId, mut made: Vec<Sym>) {
+        if !self.is_used {
+            return;
+        }
         let mut seen = HashSet::<Sym>::default();
         made.retain(|&name| seen.insert(name));
         self.files.insert(file, made.into());

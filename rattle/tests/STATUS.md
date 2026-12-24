@@ -30,6 +30,8 @@ NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
   nothing. Without it, none of the 37 evaluates. Their names and results are not in this repository.
 - The suite `ways` runs 35 programs with 1 thread, with 8, with 16 and small tasks, and with copies of the process. The six
   programs that differ are below.
+- The suite `garbage` runs 60 programs that make much garbage. Two of them need more memory than Nix with one thread:
+  `loop-fold` (467 MB and 466 MB) and `loop-try` (110 MB and 80 MB). A collector can repair both.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
 - ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): all quick suites are good, and no program
   had a race.
@@ -73,6 +75,9 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
   nixos-server this took no time that could be measured (275 ms against 273 ms, the best of 15 runs).
 - **Memory.** In the worst test, with strings that double and that nobody needs, a helper takes 14 GB where one thread takes
   0.9 GB. If the heap is full, the helper stops, and the main thread goes on.
+- **Memory of ordinary systems.** 4 threads need more memory than one, because up to 28 helpers exist, and about 1 MB for each
+  one. MEASURED with `--check off` at a load of 40, one thread and the median of 4 threads: nixpkgs-hello 29 and 43 MB (79 MB
+  before the caches went with the turn), nixos-server 262 and 300 MB (335), nixos-plasma 355 and 416 MB (485).
 - **Copies of the process.** Only one thread uses them: above 512 MiB of heap, a copy writes each part of a `--json`, and its
   memory goes back at its end. A value that many parts share is computed again in each copy. If the evaluation ends with an
   error after a copy, or shows a cell without a value, it starts again without copies. `NIXEVAL_HEAP_STEP=100000` turns them
@@ -149,7 +154,8 @@ The random programs and the review found wrong values that no test had noticed. 
 - **An error a second time.** If a value fails in `tryEval` and then again, the second trace has no lines "while calling the
   'X' builtin" from the first time. The same is true for a second import of a file with an error.
 - **The heap has a limit**: 16 GiB for objects and 8 GiB for thunks, and one process never frees memory. A long loop ends with
-  "evaluator heap is full" where Nix gives a value with 0.5 GB. An example is the sum of 80,000 texts with `foldl'`.
+  "evaluator heap is full" where Nix gives a value with 0.5 GB. A text or list that a loop makes longer grows in place
+  (`heap/views.rs`), so it needs little memory. Numbers, sets and lists that nobody needs any more still stay.
 - **Positions.** The position of a set after `removeAttrs` or `intersectAttrs` that keep all names, and of some sets with
   computed names. In an earlier state, 21 of 5,878 errors of random programs had another position or trace.
 - A trace inside a dynamic name is not always repeated as often as in Nix.

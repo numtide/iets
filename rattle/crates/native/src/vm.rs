@@ -8,6 +8,7 @@ unsafe extern "C" {
     fn native_discard(at: usize, bytes: usize) -> i32;
     fn native_protect(at: usize, bytes: usize) -> i32;
     fn native_populate(at: usize, bytes: usize);
+    fn native_small_pages(at: usize, bytes: usize);
 }
 
 /// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory.
@@ -28,6 +29,11 @@ pub unsafe fn discard(at: *const u8, bytes: usize) -> Result<()> {
 /// byte.
 pub fn populate(at: *const u8, bytes: usize) {
     unsafe { native_populate(at.addr(), bytes) }
+}
+
+/// Takes a part of a region with huge pages out of them.
+pub fn use_small_pages(at: *const u8, bytes: usize) {
+    unsafe { native_small_pages(at.addr(), bytes) }
 }
 
 /// Makes each access to these pages a fault. `fault::guard` gives that fault a text.

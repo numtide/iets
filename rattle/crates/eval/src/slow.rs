@@ -33,8 +33,9 @@ pub(crate) struct SlowState {
 }
 
 impl SlowState {
-    pub fn new() -> SlowState {
-        SlowState { plan_of: NumberMap::new(1 << 12), plans: Vec::new(), copied: Vec::new() }
+    /// `plans` is a power of two.
+    pub fn new(plans: usize) -> SlowState {
+        SlowState { plan_of: NumberMap::new(plans), plans: Vec::new(), copied: Vec::new() }
     }
 
     pub fn bytes(&self) -> usize {

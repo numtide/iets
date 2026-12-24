@@ -85,16 +85,64 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let list = vm.list_for(vm.arg(a, 1), why)?;
     let mut contexts = Union::default();
     contexts.add(vm.heap.context(separator));
-    let mut text = Vec::new();
+    let mut text = Joined::default();
     vm.offer_items(list, How::Text);
     for i in 0..vm.length(list) {
         if i > 0 {
-            append(vm.text_of(separator), &mut text);
+            append(vm.text_of(separator), &mut text.after);
         }
+        let cell = vm.heap.item(list, i);
+        if i < FEW_ITEMS && text.add_long(vm, cell, &mut contexts) {
+            continue;
+        }
+        let end = text.after.len();
         let why = "while evaluating one element of the list of strings to concat passed to builtins.concatStringsSep";
-        vm.add_text_for(vm.heap.item(list, i), Coerce::COPY, why, &mut text, &mut contexts)?;
+        vm.add_text_for(cell, Coerce::COPY, why, &mut text.after, &mut contexts)?;
+        if text.after.len() - end >= LONG {
+            let copy = text.after.split_off(end);
+            if !text.add_long(vm, cell, &mut contexts) {
+                text.after.extend(copy);
+            }
+        }
     }
-    Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
+    let context = vm.ctxs.union(&contexts);
+    Ok(match text.long {
+        Some(long) => vm.heap.surround(&vm.syms, &text.before, long, &text.after, context),
+        None => vm.heap.string(&text.after, context),
+    })
+}
+
+/// From this size on, an item of `concatStringsSep` can be a text that a loop makes longer.
+const LONG: usize = 1024;
+/// Only so many items are looked at before they are copied: a loop that makes a text longer has short lists.
+const FEW_ITEMS: usize = 8;
+
+/// The text of `concatStringsSep`. If one string is longer than all before it, it stays where it is, so that the heap can add to it.
+#[derive(Default)]
+struct Joined {
+    before: Vec<u8>,
+    long: Option<Word>,
+    after: Vec<u8>,
+}
+
+impl Joined {
+    /// Adds the value of a cell if it is known and is such a string.
+    fn add_long(&mut self, vm: &Vm, cell: Word, contexts: &mut Union) -> bool {
+        let Some(new) = vm.heap.done(cell).filter(|&value| vm.heap.is_string(value)) else { return false };
+        let size = vm.text_of(new).len();
+        if size < LONG {
+            return false;
+        }
+        let long = self.long.map_or(&[][..], |long| vm.text_of(long));
+        if size <= self.before.len() + long.len() + self.after.len() {
+            return false;
+        }
+        self.before.extend_from_slice(long);
+        self.before.append(&mut self.after);
+        self.long = Some(new);
+        contexts.add(vm.heap.context(new));
+        true
+    }
 }
 
 fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
@@ -111,6 +159,13 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
         let pattern = vm.need(Vm::need_string, vm.heap.item(from, i), why)?;
         patterns.push(vm.text_of(pattern).to_vec());
     }
+    let mut can_start = [false; 256];
+    for pattern in &patterns {
+        match pattern.first() {
+            Some(&byte) => can_start[byte as usize] = true,
+            None => can_start = [true; 256],
+        }
+    }
     let why = "while evaluating the third argument passed to builtins.replaceStrings";
     let text = vm.need(Vm::need_string, vm.arg(a, 2), why)?;
     let mut contexts = Union::default();
@@ -121,6 +176,10 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     let mut at = 0;
     // An empty pattern matches at the end, too.
     while at <= source.len() {
+        let rest = &source[at..];
+        let plain = rest.iter().position(|&byte| can_start[byte as usize]).unwrap_or(rest.len());
+        out.extend_from_slice(&rest[..plain]);
+        at += plain;
         let found = patterns.iter().position(|pattern| source[at..].starts_with(pattern));
         let mut step = 0;
         if let Some(i) = found {

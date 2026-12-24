@@ -44,7 +44,8 @@ struct Found {
     slot: u32,
 }
 
-/// The fields of `Vm` for this module.
+/// The fields of `Vm` for this module. See `team::Caches`.
+#[derive(Default)]
 pub struct SetState {
     /// The last searches in overlays.
     found: Vec<Found>,
@@ -247,7 +248,9 @@ impl Vm {
             let values = self.all_slots(source);
             for i in 0..n {
                 if par::read(slots.add(i)) == HOLE {
-                    let cell = self.heap.app(f, &[sym_word(*names.add(i)), *values.add(i)]);
+                    // The value is there, but ThreadSanitizer takes the exchange of a thread that came too late for a write.
+                    let value = par::read(values.add(i));
+                    let cell = self.heap.app(f, &[sym_word(*names.add(i)), value]);
                     par::fill(slots.add(i), cell);
                 }
             }

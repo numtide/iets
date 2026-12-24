@@ -3,7 +3,7 @@
 //! repaired, and the sweep removes only what the TTL says. Shapes follow
 //! nix-tarmac's tests/{concurrent,corrupt,gc}_test.cpp. See docs/explanation/caching.md.
 
-mod hermetic;
+use iets_e2e::hermetic;
 
 use hermetic::{Iets, bin};
 use rstest::rstest;

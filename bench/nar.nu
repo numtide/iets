@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # Usage: bench/nar.nu [--cold] [--nix] [--tag baseline]
 #
-# Times the NAR paths of src/store/nar.rs against `nix hash path` and
+# Times the NAR paths of crates/store/src/nar.rs against `nix hash path` and
 # `nix-store --dump`. Writes bench/results/nar-<tag>.nuon.
 #
 # --cold drops the page cache before each tree run; it needs root, so it is

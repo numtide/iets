@@ -224,8 +224,9 @@ enum ValidationView {
     Private(Arc<Session>, pack::ValidationPacks),
 }
 
-/// A failed lookup must not give a later evaluation access to an unlinked
-/// file. Keep newly opened pack descriptors private until the hit is used.
+/// A lookup that the validator or the callback declines must not give a
+/// later evaluation access to an unlinked file. Keep newly opened pack
+/// descriptors private until the callback accepts.
 #[derive(Default)]
 pub(crate) struct PackValidation {
     view: OnceLock<Option<ValidationView>>,

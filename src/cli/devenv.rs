@@ -9,7 +9,8 @@ use crate::build::upload::{PlanUpload, Uploader};
 use crate::builtins::derivation::{DrvInfo, load_drv, load_drv_traced};
 use crate::cli::help::{arg_error, each_arg};
 use crate::cli::{
-    self, EvalArgs, Input, Run, abs_path, cwd, evaluate, parse_eval_args, render, report, run_for,
+    self, EvalArgs, Input, Outcome, Run, abs_path, cwd, evaluate, parse_eval_args_with_overrides,
+    render, report, run_for,
 };
 use crate::devenv::{self, BuildEnvironment, CachedResult};
 use crate::error::{self, Error as CrateError};
@@ -222,7 +223,14 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
         "--builder" => url = Some(next()),
         "--gc-root" => gc_root = Some(next()),
         "--entry-to" => entry_to = Some(next()),
-        "--workers" | "--cache-dir" | "-I" | "--include" | "--log-format" => {
+        "--option" => rest.extend([s.to_string(), next(), next()]),
+        "--workers"
+        | "--cache-dir"
+        | "-I"
+        | "--include"
+        | "--log-format"
+        | "--experimental-features"
+        | "--extra-experimental-features" => {
             let v = next();
             rest.extend([s.to_string(), v]);
         }
@@ -233,11 +241,15 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
             }
         }
     });
-    let mut a = parse_eval_args(&rest);
+    let (mut a, overrides) = parse_eval_args_with_overrides(&rest);
     a.input = Some(Input::Flake(flake.unwrap_or_else(|| ".".into())));
-    let cfg = config::Config::load(&[]).unwrap_or_else(|_| config::Config::empty());
-    // the environment runs here, so its inputs belong in the local store:
-    // the `builder` setting does not apply
+    // The environment runs here. Unless --builder names a daemon, use
+    // the configured store, independently of the builder setting.
+    let applied: &[&str] = if url.is_none() { &["store"] } else { &[] };
+    let cfg = match config::Config::load_native_with(&overrides, applied) {
+        Ok(cfg) => cfg,
+        Err(e) => return e.report(),
+    };
     let url = url.unwrap_or_else(|| cfg.store());
     // imports build there too
     a.builder = Some(url.clone());
@@ -291,60 +303,88 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
             .report();
         }
     }
-    let mut absent = None;
-    let inspect = |c: &Cache| {
-        let hit = CachedResult::decode(c.part_bytes(Part::Result)?)?;
-        match env_present(&d, &hit) {
-            Ok(true) => Some(Ok(hit)),
-            Ok(false) => {
-                absent = Some(hit.out_path);
-                None
-            }
-            Err(e) => Some(Err(e)),
-        }
-    };
-    let cached = if matches!(d.transport, Transport::Unix(_)) {
-        run.hit_data(inspect)
-    } else {
-        // A remote decision can open a connection and consult the daemon.
-        run.hit(inspect)
-    };
-    if let Some(hit) = cached {
-        let hit = match hit {
-            Ok(hit) => hit,
-            Err(e) => return e.report(),
-        };
-        if let Err(e) = d.gc_root.register(&d.transport, &hit.out_path, None) {
-            return e.report();
-        }
-        run.replay_warnings();
-        render::bytes_lossy(&hit.bytes);
-        if a.timings {
-            eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
-        }
-        return 0;
+    if let Some(hit) = print_cached_env(&run, &d, a.timings, t0) {
+        return hit.map_or_else(|e| e.report(), |()| 0);
     }
-    if a.timings
-        && let Some(path) = absent
-    {
-        eprintln!("cache: env output '{path}' is gone, rebuilding");
-    }
-    // parallel: eval and the daemon flow run as the main fiber
-    cli::run_parallel(run, move |ev, cache| dev_env_full(ev, a, &d, cache, t0))
+    // Native errors keep their source position and trace, including Unsupported.
+    cli::run_parallel(run, move |ev, cache| {
+        match dev_env_full(ev, a, &d, cache, t0) {
+            Ok(()) => 0,
+            Err(CrateError::Eval(e)) => report(ev, &e),
+            Err(e) => e.report(),
+        }
+    })
 }
 
-/// A cached environment needs its output and the files the script names.
-fn env_present(d: &DevEnvArgs, hit: &CachedResult) -> error::Result<bool> {
-    let present = match &d.transport {
-        Transport::Unix(_) => Path::new(&hit.out_path).exists(),
-        Transport::Ssh { .. } | Transport::Grpc(_) => {
-            let mut conn = Connection::open(&d.transport, &mut |_| {})?;
-            !conn
-                .query_valid_paths(slice::from_ref(&hit.out_path), &mut |_| {})?
-                .is_empty()
-        }
+/// `nix print-dev-env` in classic mode: `iets print-dev-env` on `base`, the
+/// configuration of the classic settings, with their store and options.
+pub fn classic_print_dev_env(
+    base: EvalConfig,
+    a: EvalArgs,
+    transport: Transport,
+    options: worker::Options,
+) -> Outcome<()> {
+    let t0 = Instant::now();
+    let run = Run::on(base).workers(a.workers).cached(&a, "print-dev-env");
+    let d = DevEnvArgs {
+        transport,
+        options,
+        gc_root: GcRoot::None,
     };
-    Ok(present && hit.files.iter().all(|f| f.exists()))
+    if let Some(hit) = print_cached_env(&run, &d, a.timings, t0) {
+        return hit.map_or_else(|e| Outcome::Failed(e.report()), Outcome::Ok);
+    }
+    cli::run_reported(run, move |ev, cache| dev_env_full(ev, a, &d, cache, t0))
+}
+
+/// Print a cached environment if its output and files are still available.
+fn print_cached_env(
+    run: &Run,
+    d: &DevEnvArgs,
+    timings: bool,
+    t0: Instant,
+) -> Option<error::Result<()>> {
+    let hit = run.hit_data(|c| CachedResult::decode(c.part_bytes(Part::Result)?))?;
+    let files_present = (!matches!(d.transport, Transport::Unix(_))
+        || Path::new(&hit.out_path).exists())
+        && hit.files.iter().all(|f| f.exists());
+    let valid = if files_present {
+        dev_env_hit(d, &hit.out_path)
+    } else {
+        Ok(false)
+    };
+    match valid {
+        Ok(true) => {
+            run.replay_warnings();
+            render::bytes_lossy(&hit.bytes);
+            if timings {
+                eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
+            }
+            Some(Ok(()))
+        }
+        Ok(false) => {
+            if timings {
+                eprintln!("cache: env output '{}' is gone, rebuilding", hit.out_path);
+            }
+            None
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// The cache key is shared between stores. Even a local file can belong
+/// to a different daemon, so check the output before reusing it.
+fn dev_env_hit(d: &DevEnvArgs, out_path: &String) -> error::Result<bool> {
+    let mut conn = Connection::open(&d.transport, &mut |_| {})?;
+    if conn
+        .query_valid_paths(slice::from_ref(out_path), &mut |_| {})?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    d.gc_root
+        .register(&d.transport, out_path, Some(&mut conn))?;
+    Ok(true)
 }
 
 /// indirect-root-store.cc:addPermRoot: a symlink at `root` to `out_path`, then
@@ -407,7 +447,7 @@ pub fn dev_env(
     transport: Transport,
     options: worker::Options,
     gc_root: GcRoot,
-) -> Result<DevEnv, i32> {
+) -> Outcome<DevEnv> {
     let d = DevEnvArgs {
         transport,
         options,
@@ -420,13 +460,16 @@ pub fn dev_env(
         run = run.cached(&a, "develop");
     }
     if let Some(env) = run.hit_data(|c| remembered_env(c.part_bytes(Part::Result)?)) {
-        run.replay_warnings();
-        return match d.gc_root.register(&d.transport, &env.out_path, None) {
-            Ok(()) => Ok(env),
-            Err(e) => Err(e.report()),
-        };
+        match dev_env_hit(&d, &env.out_path) {
+            Ok(true) => {
+                run.replay_warnings();
+                return Outcome::Ok(env);
+            }
+            Ok(false) => {}
+            Err(e) => return Outcome::Failed(e.report()),
+        }
     }
-    cli::run_parallel(run, move |ev, cache| {
+    cli::run_reported(run, move |ev, cache| {
         let env = dev_env_build(ev, a, &d)?;
         if let Some(c) = cache {
             c.write(
@@ -462,66 +505,54 @@ fn dev_env_full(
     d: &DevEnvArgs,
     cache: Option<Cache>,
     t0: Instant,
-) -> i32 {
+) -> error::Result<()> {
     let (timings, json) = (a.timings, a.json);
     let cwd = cwd();
-    let built = match dev_env_build(ev, a, d) {
-        Ok(b) => b,
-        Err(code) => return code,
-    };
-    let r = (|| -> error::Result<Vec<u8>> {
-        let (mut output, files) = if json {
-            (
-                serde_json::to_vec(&built.env.to_json())
-                    .map_err(|e| CrateError::Protocol(e.to_string()))?,
-                Vec::new(),
-            )
-        } else {
-            let attrs_dir = match d.gc_root.given() {
-                Some(r) => PathBuf::from(format!("{}-attrs", r.display())),
-                // only structured attributes are written there
-                None if built.env.structured_attrs.is_none() => PathBuf::new(),
-                None => tmp::private_dir("iets-dev-env-")?,
-            };
-            let outputs_dir =
-                Path::new(<std::ffi::OsStr as crate::sys::OsStrExt>::from_bytes(&cwd))
-                    .join("outputs");
-            let rc = devenv::make_rc_script(&built.env, &attrs_dir, &outputs_dir)?;
-            (rc.script.into_bytes(), rc.files)
+    let built = dev_env_build(ev, a, d)?;
+    let (mut output, files) = if json {
+        (
+            serde_json::to_vec(&built.env.to_json())
+                .map_err(|e| CrateError::Protocol(e.to_string()))?,
+            Vec::new(),
+        )
+    } else {
+        let attrs_dir = match d.gc_root.given() {
+            Some(r) => PathBuf::from(format!("{}-attrs", r.display())),
+            // only structured attributes are written there
+            None if built.env.structured_attrs.is_none() => PathBuf::new(),
+            None => tmp::private_dir("iets-dev-env-")?,
         };
-        output.push(b'\n');
-        if let Some(c) = &cache {
-            c.write(
-                ev,
-                &CachedResult {
-                    out_path: built.out_path.clone(),
-                    files,
-                    bytes: output.clone(),
-                }
-                .encode(),
-                false,
-            );
-        }
-        if timings {
-            eprintln!("daemon: {:.3}s", built.t1.elapsed().as_secs_f64());
-        }
-        Ok(output)
-    })();
-    match r {
-        Ok(out) => {
-            render::bytes_lossy(&out);
-            if timings {
-                eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
+        let outputs_dir =
+            Path::new(<std::ffi::OsStr as crate::sys::OsStrExt>::from_bytes(&cwd)).join("outputs");
+        let rc = devenv::make_rc_script(&built.env, &attrs_dir, &outputs_dir)?;
+        (rc.script.into_bytes(), rc.files)
+    };
+    output.push(b'\n');
+    if let Some(c) = &cache {
+        c.write(
+            ev,
+            &CachedResult {
+                out_path: built.out_path.clone(),
+                files,
+                bytes: output.clone(),
             }
-            0
-        }
-        Err(e) => e.report(),
+            .encode(),
+            false,
+        );
     }
+    if timings {
+        eprintln!("daemon: {:.3}s", built.t1.elapsed().as_secs_f64());
+    }
+    render::bytes_lossy(&output);
+    if timings {
+        eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+    Ok(())
 }
 
 /// Evaluates the shell, derives and builds its `-env` derivation through the daemon and
-/// reads the environment back. The error is already reported; `Err` is the exit code.
-fn dev_env_build(ev: &mut Evaluator, a: EvalArgs, d: &DevEnvArgs) -> Result<DevEnv, i32> {
+/// reads the environment back. Keep evaluation errors for classic fallback.
+fn dev_env_build(ev: &mut Evaluator, a: EvalArgs, d: &DevEnvArgs) -> error::Result<DevEnv> {
     let t0 = Instant::now();
     let timings = a.timings;
     let f = match &a.input {
@@ -530,141 +561,133 @@ fn dev_env_build(ev: &mut Evaluator, a: EvalArgs, d: &DevEnvArgs) -> Result<DevE
     };
     let (loc, frag) = f.split_once('#').unwrap_or((f.as_str(), ""));
     let mut roots = Vec::new();
-    let r = (|| {
-        let outputs = evaluate(
-            ev,
-            EvalArgs {
-                input: Some(Input::Flake(loc.to_string())),
-                ..a
-            },
-        )?;
-        let mut found = installable::from_outputs(
-            ev,
-            outputs,
-            loc,
-            installable::Prefixes::DevShell,
-            frag,
-            installable::Want::First,
-        )?;
-        drv_roots(ev, found.remove(0).value, &mut roots)
-    })();
-    if let Err(e) = r {
-        return Err(report(ev, &e));
-    }
+    let outputs = evaluate(
+        ev,
+        EvalArgs {
+            input: Some(Input::Flake(loc.to_string())),
+            ..a
+        },
+    )?;
+    let mut found = installable::from_outputs(
+        ev,
+        outputs,
+        loc,
+        installable::Prefixes::DevShell,
+        frag,
+        installable::Want::First,
+    )?;
+    drv_roots(ev, found.remove(0).value, &mut roots)?;
     if roots.len() != 1 {
         let msg = format!(
             "'{f}' needs to evaluate to a single derivation, but it evaluated to {} derivations",
             roots.len()
         );
-        return Err(CrateError::Eval(Error::boxed(ErrorKind::Eval, msg, Pos::NONE)).report());
+        return Err(Error::boxed(ErrorKind::Eval, msg, Pos::NONE).into());
     }
     let shell_path = roots[0].0.clone();
     let eval_time = t0.elapsed();
 
-    let r = (|| -> error::Result<DevEnv> {
-        let shell = load_drv(ev, &shell_path)?;
-        let trace = ev.trace().clone();
-        let mut loader = move |p: &StorePath| load_drv_traced(&trace, p);
-        let env_drv =
-            devenv::env_derivation(&shell, &mut ev.drv.hash_cache.lock().unwrap(), &mut loader)?;
-        let text = env_drv.unparse()?;
-        let env_path = env_drv.drv_path_for(&text)?;
-        let mut references = env_drv.input_srcs;
-        references.extend(env_drv.input_drvs.into_keys());
-        ev.drv.drvs.insert(
-            env_path.clone(),
-            DrvInfo {
-                outputs: env_drv.outputs.keys().cloned().collect(),
-                references,
-                aterm: Some(Arc::new(text)),
-                pos: None,
-                attr: None,
-                source: None,
-            },
-        );
-        ev.known.add(
-            devenv::get_env_sh_path(),
-            SourceOrigin::text(devenv::GET_ENV_SH.as_bytes().to_vec(), BTreeSet::new()),
-        );
-        let mut out_paths = Vec::new();
-        for (name, out) in &env_drv.outputs {
-            match out.path(&env_drv.name, name)? {
-                Some(p) => out_paths.push(p.to_string()),
-                None => {
-                    return Err(CrateError::Store(
-                        "content-addressed shells are not supported".into(),
-                    ));
-                }
+    let shell = load_drv(ev, &shell_path)?;
+    let trace = ev.trace().clone();
+    let mut loader = move |p: &StorePath| load_drv_traced(&trace, p);
+    let env_drv =
+        devenv::env_derivation(&shell, &mut ev.drv.hash_cache.lock().unwrap(), &mut loader)?;
+    let text = env_drv.unparse()?;
+    let env_path = env_drv.drv_path_for(&text)?;
+    let mut references = env_drv.input_srcs;
+    references.extend(env_drv.input_drvs.into_keys());
+    ev.drv.drvs.insert(
+        env_path.clone(),
+        DrvInfo {
+            outputs: env_drv.outputs.keys().cloned().collect(),
+            references,
+            aterm: Some(Arc::new(text)),
+            pos: None,
+            attr: None,
+            source: None,
+        },
+    );
+    ev.known.add(
+        devenv::get_env_sh_path(),
+        SourceOrigin::text(devenv::GET_ENV_SH.as_bytes().to_vec(), BTreeSet::new()),
+    );
+    let mut out_paths = Vec::new();
+    for (name, out) in &env_drv.outputs {
+        match out.path(&env_drv.name, name)? {
+            Some(p) => out_paths.push(p.to_string()),
+            None => {
+                return Err(CrateError::Store(
+                    "content-addressed shells are not supported".into(),
+                ));
             }
+        }
+    }
+    if timings {
+        eprintln!(
+            "eval: {} derivations, {:.3}s\nenv drv: {env_path}",
+            ev.counts().derivations,
+            eval_time.as_secs_f64()
+        );
+    }
+
+    let t1 = Instant::now();
+    let mut sink = EventSink {
+        live: timings,
+        log: Vec::new(),
+        failed: None,
+        prov: Provenance::snapshot(ev),
+    };
+    let mut w = Worker::open(&d.transport, &d.options, &mut |e| sink.event(e))?;
+    let valid = w
+        .conn
+        .query_valid_paths(&out_paths, &mut |e| sink.event(e))?;
+    if valid.len() != out_paths.len() {
+        let t2 = Instant::now();
+        let plan = build::plan(ev, slice::from_ref(&env_path))?;
+        let plan_time = t2.elapsed();
+        PlanUpload::new(&plan, &build::locate_store).upload(
+            &mut w,
+            slice::from_ref(&env_path),
+            &mut |e| sink.event(e),
+        )?;
+        let job = Job {
+            drv: env_path.clone(),
+            outputs: Vec::new(),
+        };
+        let batch = Batch {
+            jobs: slice::from_ref(&job),
+            drvs: &|_| Ok(Vec::new()),
+        };
+        for s in w.submit(&batch, &mut |e| sink.event(e))?.values() {
+            if !s.ok {
+                sink.event(failed_event(&env_path.to_string(), &s.reason));
+            }
+        }
+        if let Some(why) = &sink.failed {
+            sink.dump();
+            return Err(CrateError::Protocol(why.clone()));
         }
         if timings {
-            eprintln!(
-                "eval: {} derivations, {:.3}s\nenv drv: {env_path}",
-                ev.counts().derivations,
-                eval_time.as_secs_f64()
-            );
+            eprintln!("{}", w.report(&plan, plan_time));
         }
+    } else if timings {
+        eprintln!(
+            "daemon: env output already valid, {:.3}s",
+            t1.elapsed().as_secs_f64()
+        );
+    }
 
-        let t1 = Instant::now();
-        let mut sink = EventSink {
-            live: timings,
-            log: Vec::new(),
-            failed: None,
-            prov: Provenance::snapshot(ev),
-        };
-        let mut w = Worker::open(&d.transport, &d.options, &mut |e| sink.event(e))?;
-        let valid = w
-            .conn
-            .query_valid_paths(&out_paths, &mut |e| sink.event(e))?;
-        if valid.len() != out_paths.len() {
-            let t2 = Instant::now();
-            let plan = build::plan(ev, slice::from_ref(&env_path))?;
-            let plan_time = t2.elapsed();
-            PlanUpload::new(&plan, &build::locate_store).upload(
-                &mut w,
-                slice::from_ref(&env_path),
-                &mut |e| sink.event(e),
-            )?;
-            let job = Job {
-                drv: env_path.clone(),
-                outputs: Vec::new(),
-            };
-            let batch = Batch {
-                jobs: slice::from_ref(&job),
-                drvs: &|_| Ok(Vec::new()),
-            };
-            for s in w.submit(&batch, &mut |e| sink.event(e))?.values() {
-                if !s.ok {
-                    sink.event(failed_event(&env_path.to_string(), &s.reason));
-                }
-            }
-            if let Some(why) = &sink.failed {
-                sink.dump();
-                return Err(CrateError::Protocol(why.clone()));
-            }
-            if timings {
-                eprintln!("{}", w.report(&plan, plan_time));
-            }
-        } else if timings {
-            eprintln!(
-                "daemon: env output already valid, {:.3}s",
-                t1.elapsed().as_secs_f64()
-            );
-        }
-
-        let (out_path, bytes) = read_env_output(&d.transport, &mut w.conn, &out_paths, &mut sink)?;
-        let env = devenv::BuildEnvironment::parse(&bytes)?;
-        d.gc_root
-            .register(&d.transport, &out_path, Some(&mut w.conn))?;
-        drop(w);
-        Ok(DevEnv {
-            env,
-            out_path,
-            builder: shell.builder.clone(),
-            t1,
-        })
-    })();
-    r.map_err(|e| e.report())
+    let (out_path, bytes) = read_env_output(&d.transport, &mut w.conn, &out_paths, &mut sink)?;
+    let env = devenv::BuildEnvironment::parse(&bytes)?;
+    d.gc_root
+        .register(&d.transport, &out_path, Some(&mut w.conn))?;
+    drop(w);
+    Ok(DevEnv {
+        env,
+        out_path,
+        builder: shell.builder.clone(),
+        t1,
+    })
 }
 
 /// develop.cc:getDerivationEnvironment, after the build: the first output (by name) whose

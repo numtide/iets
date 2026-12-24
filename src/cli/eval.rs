@@ -4,10 +4,10 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::cli::{self, EvalArgs, render, report, run_for};
-use crate::eval::{Evaluator, Pos};
+use crate::eval::{Error, ErrorKind, Evaluator, Pos};
 use crate::trace::run::Cache;
 use crate::trace::store::Part;
-use crate::{print, treestore};
+use crate::{config, print, treestore};
 
 pub fn run_eval(a: EvalArgs) -> i32 {
     let mut run = run_for(&a).cached(&a, "eval");
@@ -15,9 +15,13 @@ pub fn run_eval(a: EvalArgs) -> i32 {
         run.cfg.prefetch_search_path();
         return 0;
     }
-    // only the cache and --dump-drvs read the ATerm text after evaluation
+    // only the cache and --dump-drvs read the ATerm text after evaluation.
+    // An import from derivation renders the ones it uploads again
+    let ifd = config::import_from_derivation(run.cfg.configured_session()).0;
     let keep = run.cache.is_some() || a.dump_drvs.is_some();
-    run.cfg = run.cfg.keep_aterm(keep).keep_site(false);
+    run.cfg = (run.cfg.keep_aterm(keep))
+        .keep_drv_source(ifd && !keep)
+        .keep_site(false);
     let before = run.cfg.configured_session().log.diagnostic_lines();
     match cli::run_parallel(run, move |ev, cache| {
         let finish = cache.map(|c| c.finish_eval(ev, before));
@@ -100,7 +104,8 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u
             out.push(b'\n');
         }
         // each value goes out as it is made, as in nix-instantiate --eval
-        render::bytes(&out[start..]);
+        render::try_bytes(&out[start..])
+            .map_err(|e| Error::boxed(ErrorKind::Io, e.to_string(), Pos::NONE))?;
         if !cache {
             out.clear();
         } else if boundaries > 0 {

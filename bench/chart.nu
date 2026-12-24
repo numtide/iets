@@ -5,13 +5,13 @@
 
 # Colours are keyed by series name, in an order validated with the dataviz
 # palette checker for adjacent bars on GitHub's light and dark pages, in
-# the order nix, lix, fix, iets. Reordering the bars needs a new check.
+# the order nix, lix, fix, brix, iets. Reordering the bars needs a new check.
 const THEMES = {
-  light: { ink: "#0b0b0b", ink2: "#52514e", muted: "#6b6a65", axis: "#c3c2b7", series: { "nix": "#2a78d6", "lix": "#008300", "fix w1": "#e87ba4", "fix w4": "#eda100", "iets w1": "#1baf7a", "iets w4": "#4a3aa7" } }
-  dark: { ink: "#f0f6fc", ink2: "#c3c2b7", muted: "#9198a1", axis: "#3d444d", series: { "nix": "#3987e5", "lix": "#008300", "fix w1": "#d55181", "fix w4": "#c98500", "iets w1": "#199e70", "iets w4": "#9085e9" } }
+  light: { ink: "#0b0b0b", ink2: "#52514e", muted: "#6b6a65", axis: "#c3c2b7", series: { "nix": "#2a78d6", "lix": "#008300", "fix w1": "#e87ba4", "fix w4": "#eda100", "brix": "#c9302f", "iets w1": "#1baf7a", "iets w4": "#4a3aa7" } }
+  dark: { ink: "#f0f6fc", ink2: "#c3c2b7", muted: "#9198a1", axis: "#3d444d", series: { "nix": "#3987e5", "lix": "#008300", "fix w1": "#d55181", "fix w4": "#c98500", "brix": "#c9302f", "iets w1": "#199e70", "iets w4": "#9085e9" } }
 }
 
-const LABELS = { "nix": "Nix", "lix": "Lix", "fix w1": "fix, 1 worker", "fix w4": "fix, 4 workers", "iets w1": "iets, 1 worker", "iets w4": "iets, 4 workers" }
+const LABELS = { "nix": "Nix", "lix": "Lix", "fix w1": "fix, 1 worker", "fix w4": "fix, 4 workers", "brix": "Brix", "iets w1": "iets, 1 worker", "iets w4": "iets, 4 workers" }
 
 def label [n: string]: nothing -> string { $LABELS | get -o $n | default $n }
 
@@ -26,8 +26,12 @@ def load [files: list<string>]: nothing -> table {
     let stem = ($f | path parse | get stem)
     let cold = ($stem | str ends-with "-cold")
     let w = ($stem | str replace -r '-cold$' "")
+    # hyperfine 2 gives each run and no summary; hyperfine 1 gave `times`
+    # and put the name in `command`
     open $f | get results | each {|r|
-      { workload: $w, cache: (if $cold { "cold" } else { "warm" }), name: $r.command, mean: $r.mean, min: $r.min, max: $r.max, runs: ($r.times | length) }
+      let v2 = ("measurements" in $r)
+      let t = if $v2 { $r.measurements | each {|m| $m.time_wall_clock.value } } else { $r.times }
+      { workload: $w, cache: (if $cold { "cold" } else { "warm" }), name: (if $v2 { $r.name } else { $r.command }), mean: ($t | math avg), min: ($t | math min), max: ($t | math max), runs: ($t | length) }
     }
   } | flatten
 }
@@ -104,7 +108,7 @@ def main [--pins: string, --out: string = "bench/results/eval", ...files: string
   let names = ($rows | get name | uniq)
   let unknown = ($names | where $it not-in ($THEMES.light.series | columns))
   if ($unknown | is-not-empty) { error make { msg: $"no validated colour for ($unknown | str join ', '); add one to THEMES" } }
-  let pinned = if $pins == null { [] } else { open --raw $pins | lines | where $it =~ '^(host|nix|lix|fix|iets|nixpkgs|hyperfine|date):' and $it !~ ': not run$' }
+  let pinned = if $pins == null { [] } else { open --raw $pins | lines | where $it =~ '^(host|nix|lix|fix|brix|iets|nixpkgs|hyperfine|date):' and $it !~ ': not run$' }
   let caption = ($pinned | append "Bars: mean. Whiskers: min to max. Eval caches off; cold drops the page cache before each run.")
   for th in [light dark] {
     svg $rows $names $caption ($THEMES | get $th) | save -f $"($out)-($th).svg"

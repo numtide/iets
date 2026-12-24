@@ -93,6 +93,12 @@ Classic `nix-build` and `nix-instantiate` keep the same stdout, and only
 stderr carries provenance. `nix-eval-jobs` 2.35 has no position field, which
 is why `pos` needs a flag: the default output must match Nix's.
 
+Each job's position belongs to the constructor that supplied its `drvPath`
+string. An alias or a coercion through `outPath` or `__toString` keeps that
+position. A freshly made string with the same store path has no position.
+Library hosts that force inputs before calling `jobs::configure` can call
+`ev.session().jobs.enable_provenance()` before constructing those inputs.
+
 These stay unmapped:
 
 - **A derivation read from `/nix/store`**: an `import` of a `.drv`, a build

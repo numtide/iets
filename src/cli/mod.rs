@@ -14,6 +14,8 @@ pub mod docs;
 pub mod eval;
 pub mod help;
 pub mod jobs;
+#[cfg(test)]
+mod lint_tests;
 pub mod parse;
 pub mod plumbing;
 pub mod prefetch;
@@ -30,7 +32,7 @@ use crate::log::{self, Activity};
 use crate::parallel::fiber::StackError;
 use crate::runtime::Word;
 use crate::session::{self, Session};
-use crate::{config, error, ignored};
+use crate::{argv, config, error, ignored};
 
 pub use crate::api::run::{Outcome, Run};
 pub use crate::api::{
@@ -43,7 +45,7 @@ use crate::trace::run::Cache;
 #[derive(Default)]
 pub struct EvalFlags {
     pub includes: Vec<(Vec<u8>, Vec<u8>)>,
-    pub args: Vec<(String, ArgKind)>,
+    pub args: Vec<(Vec<u8>, ArgKind)>,
     /// `-A` in order: classic commands select each one, the others the last.
     pub attrs: Vec<String>,
     /// `--option NAME VALUE` but `pure-eval`, and the settings a command's
@@ -71,8 +73,12 @@ pub fn eval_flag(
             f.includes.push(parse_include(&s[2..]))
         }
         "-A" | "--attr" => f.attrs.push(next()?),
-        "--arg" => f.args.push((next()?, ArgKind::Expr(next()?))),
-        "--argstr" => f.args.push((next()?, ArgKind::Str(next()?))),
+        "--arg" => f
+            .args
+            .push((argv::into_bytes(next()?), ArgKind::Expr(next()?))),
+        "--argstr" => f
+            .args
+            .push((argv::into_bytes(next()?), ArgKind::Str(next()?))),
         "--option" => {
             let (name, v) = (next()?, next()?);
             if name == "pure-eval" {
@@ -139,10 +145,19 @@ pub fn parse_eval_args(argv: &[String]) -> EvalArgs {
 }
 
 fn parse_eval_args_with_overrides(argv: &[String]) -> (EvalArgs, Vec<(String, String)>) {
+    parse_eval_args_with(argv, |_, _, _, _| false)
+}
+
+fn parse_eval_args_with(
+    argv: &[String],
+    mut extra: impl FnMut(usize, &str, &mut dyn FnMut() -> String, &mut EvalFlags) -> bool,
+) -> (EvalArgs, Vec<(String, String)>) {
     let mut a = EvalArgs::new();
+    a.builds = true;
     let mut f = EvalFlags::default();
-    each_arg(argv, |s, next| {
+    help::each_arg_at(argv, |index, s, next| {
         match s {
+            _ if extra(index, s, next, &mut f) => {}
             _ if eval_flag(&mut f, s, || Ok(next())).unwrap_or_else(|e| arg_error(e)) => {}
             "--strict" => a.strict = true,
             "--json" => a.json = true,
@@ -154,6 +169,8 @@ fn parse_eval_args_with_overrides(argv: &[String]) -> (EvalArgs, Vec<(String, St
                 set_input(&mut a, Input::Expr(e));
             }
             "--dump-drvs" => a.dump_drvs = Some(next()),
+            // the other commands parse it themselves
+            "--builder" if help::command() == Some("eval") => a.builder = Some(next()),
             "--reference-lock-file" => a.reference_lock_file = Some(next()),
             "--lint" => a.lints.push(parse_lint_flag(&next())),
             "--lint-root" => a.lint_roots.push(next()),
@@ -167,9 +184,12 @@ fn parse_eval_args_with_overrides(argv: &[String]) -> (EvalArgs, Vec<(String, St
                 };
                 a.lints.push((s[2..].to_string(), level));
             }
-            // `eval` and `plumbing` write to no store, so it holds for them
+            // `eval`, `plumbing` and `prefetch` write to no store but for
+            // the builds of an import, which Nix refuses in read-only mode
             "--readonly-mode" => {
-                if !matches!(help::command(), Some("eval" | "plumbing" | "prefetch")) {
+                if matches!(help::command(), Some("eval" | "plumbing" | "prefetch")) {
+                    a.builds = false;
+                } else {
                     ignored::flag(
                         s,
                         "this command writes to the store; 'eval' and 'eval-jobs --no-instantiate' do not",
@@ -177,7 +197,7 @@ fn parse_eval_args_with_overrides(argv: &[String]) -> (EvalArgs, Vec<(String, St
                 }
             }
             "--extra-experimental-features" | "--experimental-features" => {
-                next();
+                f.overrides.push((s[2..].to_string(), next()))
             }
             // the settings they alias, as classic mode's `-j` and `--cores`.
             // Read here, in order, so the value of `--argstr` is not one

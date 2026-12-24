@@ -29,7 +29,7 @@ evaluation may take them from.
 
 ## What a hash lets through
 
-Nix 2.34 answers each of these in pure evaluation. `Z` is the zero hash.
+Nix 2.36 answers each of these in pure evaluation. `Z` is the zero hash.
 
 | Expression | What the evaluation gets |
 |:---|:---|
@@ -61,8 +61,9 @@ Nix knows that a local fetch is a read. Under `restrict-eval`,
 `EvalState::checkURI` (eval.cc) sends an absolute path and a `file:` URL
 through the same allow list as `readFile`, and `fetch` and `fetchTree` call
 it (primops/fetchTree.cc). Nix asks the question only in the mode that
-confines, and `pure-eval` is not that mode. iets has no `restrict-eval`, and
-its pure evaluation claims the confinement, so the check is part of it.
+confines, and `pure-eval` is not that mode. iets checks local fetches in
+both `pure-eval` (against allowed store paths and the project root) and
+`restrict-eval` (against allowed store paths, `-I` roots, and `allowed-uris`).
 
 ## The rule
 
@@ -110,6 +111,12 @@ The check comes before `/nix/store` and the input store are asked. So what
 is allowed does not change with what a cache holds, and a hash the
 evaluation knows does not buy the bytes of a file it may not read.
 
+There is one exception. A `path` input may point at a store path named
+`source` when its `narHash` is the hash that store path was made from. The
+store path is derived from the hash, so only someone who already knows the
+content can write it. A link in such a tree is resolved like any other: one
+that leaves what the evaluation may read is refused.
+
 A plain read in a project is judged the same way. `readFile`, `readDir`,
 `hashFile`, `builtins.path`, `import` and the copy of `"${./x}"` resolve the
 links below the project on the text of the path, or let the kernel prove
@@ -147,7 +154,7 @@ work on two checkouts at once. iets refuses it, and `--impure` is the way to
 say that the machine's files are fair game. A relative `path:` input is not
 affected: it is read below its parent's tree. An input that is already in
 `/nix/store` or in the input store is not exempt, because the check comes
-first.
+first, unless it is the store path its `narHash` computes.
 
 **A `path` input inside a working tree.** It is read through the root
 tree's filter, so an untracked file is not part of it, and its `narHash` is

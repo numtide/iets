@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: bench-${{ github.event.pull_request.number || github.event_name }}
@@ -31,6 +32,7 @@ jobs:
             extra-substituters = https://cache.numtide.com
             extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
       - uses: Mic92/hestia@v3
+        continue-on-error: true
         with:
           read-only: true
       - name: Build the base with the candidate's locked inputs
@@ -47,17 +49,24 @@ jobs:
         shell: bash
         env:
           SUITE: ${{ matrix.suite }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
+          # read at run time: a run started again sees a label set after the push
+          allow=()
+          if [[ -n $PR ]] && gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | grep -qx output-change; then
+            allow=(--allow-output-change)
+          fi
           {
             echo "Runner: $RUNNER_NAME ($RUNNER_ARCH, $(nproc) CPUs, image ${ImageVersion:-unknown})"
             echo
-            result-compare/bin/iets-bench-compare result-base/bin/iets "--$SUITE"
+            result-compare/bin/iets-bench-compare result-base/bin/iets "--$SUITE" "${allow[@]}"
           } | tee summary.md
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: bench-${{ matrix.suite }}
-          retention-days: 1
+          overwrite: true
           path: |
             summary.md
             ab.json
@@ -77,11 +86,12 @@ jobs:
         env:
           MEASURE: ${{ needs.measure.result }}
         run: |
-          cat results/*/summary.md >> "$GITHUB_STEP_SUMMARY"
+          shopt -s globstar
+          cat results/**/summary.md >> "$GITHUB_STEP_SUMMARY"
           shopt -s nullglob
-          profiles=(results/*/target)
+          profiles=(results/**/target)
           if (( ${#profiles[@]} )); then mv "${profiles[@]}" .; fi
-          records=(results/*/ab.json)
+          records=(results/**/ab.json)
           if (( ${#records[@]} )); then jq -es 'add' "${records[@]}" > ab.json; fi
           test "$MEASURE" = success
           test -d target/gungraun
@@ -90,6 +100,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ab
+          overwrite: true
           if-no-files-found: error
           path: |
             ab.json

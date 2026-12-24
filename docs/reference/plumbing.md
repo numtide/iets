@@ -80,7 +80,7 @@ An installable becomes derivation roots.
 
 ```
 iets plumbing resolve [EVAL FLAGS]
-       [--prefixes package|dev-shell|package-set|none]
+       [--prefixes package|dev-shell|package-set|app|none]
        [--want first|all] [--walk context|get-drvs|to-install]
        [--dump-drvs DIR] [--no-drvs]
 ```
@@ -95,9 +95,10 @@ iets plumbing resolve [EVAL FLAGS]
 
 `--prefixes package` is the default: `#hello` is tried at
 `packages.<system>.hello`, then `legacyPackages.<system>.hello`, then
-`hello`, as `nix build` tries it. `dev-shell` and `package-set` are the
-other two `getActualAttrPaths` tables of Nix. `none` uses the fragment as
-the attribute path itself.
+`hello`, as `nix build` tries it. `dev-shell`, `package-set` and `app` are
+the other `getActualAttrPaths` tables of Nix: those of `nix develop`,
+`nix search` and `nix run`. `none` uses the fragment as the attribute path
+itself.
 
 `--walk` picks one of the walks Nix has:
 
@@ -126,6 +127,7 @@ is set. It always walks a list.
 | `roots[].output` | the output name, or `null` when the value named the derivation and not one output |
 | `roots[].attr` | the attribute path the walk reached the derivation by, or `null` |
 | `drvDir` | with `--dump-drvs DIR` only: `DIR` |
+| `drvDirEncoded` | when absent or false, read `drvDir` literally. When true (a non-UTF-8 directory), U+10FF80 through U+10FFFF encode bytes 0x80 through 0xff. A literal character in that range is encoded one UTF-8 byte at a time. |
 
 Exit: 0; 1 on an evaluation error; 2 on a usage error.
 
@@ -228,6 +230,8 @@ iets plumbing build [--builder URL] [--out NAME]... [--fetch-to DIR]
 | `outcomes[].reason` | `status N: MESSAGE` on a failure, else `null` |
 | `outcomes[].logTail` | the last lines of the failed build's log; `[]` on success |
 | `gcRoots` | with `--gc-root DIR` only: the links that were made |
+
+On Unix, `gcRoots` preserves non-UTF-8 path bytes in JSON. A byte `b` outside a valid UTF-8 sequence is represented by U+10FF00 + `b`. Literal characters U+10FF80 through U+10FFFF use the same encoding for each of their UTF-8 bytes.
 
 Build progress goes to stderr, and under `--log-format internal-json`
 activity records carry it instead (`docs/reference/errors.md`). A hash

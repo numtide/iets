@@ -1,0 +1,174 @@
+//! The `narHash` and `lastModified` of archives fetched by `rev` alone, so
+//! each is downloaded once. One file per archive under `<cache root>/revs/`,
+//! named by the sha256 of its URL.
+//!
+//! Entries are not verified: anyone who can write the cache directory can
+//! change which tree a revision maps to. Nix's fetcher cache is the same.
+
+use std::fs::{File, Metadata};
+use std::path::{Path, PathBuf};
+
+use super::{keyed, parse_nar_hash};
+use crate::cachefs;
+use crate::store::hash::Hash;
+use crate::trace::{Digest32, Obs, Trace, sha256};
+
+pub fn dir(cache_dir: Option<&str>) -> Option<PathBuf> {
+    Some(cachefs::root(cache_dir)?.join("revs"))
+}
+
+pub fn get(dir: &Path, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
+    let id = sha256(key.as_bytes());
+    let (f, md, bytes) = keyed::read(dir, &keyed::name(&id), cachefs::MAX_ENTRY)?;
+    let (hash, last_modified) = keyed::checked(key, &bytes)?.split_once(' ')?;
+    let found = (parse_nar_hash(hash).ok()?, last_modified.parse().ok()?);
+    if trace.is_on() {
+        trace.record(Obs::RevMapping {
+            key: id,
+            size: md.len(),
+            hash: sha256(&bytes),
+        });
+    }
+    cachefs::touch_open(&f, md.modified().ok());
+    Some(found)
+}
+
+/// The exact record that passed the URL checksum and supplied the hash and date.
+pub fn matching(
+    dir: &Path,
+    key: &Digest32,
+    size: u64,
+    hash: &Digest32,
+) -> Option<(File, Metadata)> {
+    let (f, md, bytes) = keyed::read(dir, &keyed::name(key), size)?;
+    (md.len() == size && sha256(&bytes) == *hash).then_some((f, md))
+}
+
+/// Errors are ignored: a missing entry only means another download.
+pub fn put(dir: &Path, key: &str, hash: &Hash, last_modified: u64) {
+    keyed::write_checked(dir, key, &format!("{} {last_modified}", hash.to_sri()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Session;
+    use crate::store::hash::{HashAlgo, hash_bytes};
+    use crate::sys::path_to_internal;
+    use crate::trace::{Kind, validate, wire};
+    use std::fs;
+    use std::time::SystemTime;
+    use tempfile::tempdir;
+
+    const HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn an_entry_reads_back_under_its_own_key_only() {
+        let d = tempdir().unwrap();
+        let dir = d.path().join("revs");
+        let hash = parse_nar_hash(HASH).unwrap();
+        assert_eq!(get(&dir, "https://x.org/a", &Trace::default()), None);
+        put(&dir, "https://x.org/a", &hash, 7);
+        assert_eq!(
+            get(&dir, "https://x.org/a", &Trace::default()),
+            Some((hash, 7))
+        );
+        assert_eq!(get(&dir, "https://x.org/b", &Trace::default()), None);
+    }
+
+    #[test]
+    fn a_damaged_entry_is_a_miss() {
+        let d = tempdir().unwrap();
+        put(d.path(), "k", &parse_nar_hash(HASH).unwrap(), 7);
+        let path = d.path().join(keyed::file_name("k"));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(get(d.path(), "k", &Trace::default()), None);
+    }
+
+    #[test]
+    fn a_receipt_tracks_the_selected_tree_and_archive_date() {
+        let d = tempdir().unwrap();
+        let key = "https://example.org/archive";
+        let first = parse_nar_hash(HASH).unwrap();
+        let trace = Trace::enabled();
+        put(d.path(), key, &first, 7);
+        assert_eq!(get(d.path(), key, &trace), Some((first, 7)));
+        let obs = trace.take();
+        let [
+            Obs::RevMapping {
+                key: id,
+                size,
+                hash,
+            },
+        ] = obs.as_slice()
+        else {
+            panic!("missing revision observation")
+        };
+        let valid = || matching(d.path(), id, *size, hash).is_some();
+        assert!(valid());
+        put(d.path(), key, &first, 9);
+        assert!(!valid());
+        let other = hash_bytes(HashAlgo::Sha256, b"other");
+        put(d.path(), key, &other, 7);
+        assert!(!valid());
+        let path = d.path().join(keyed::file_name(key));
+        put(d.path(), key, &first, 7);
+        assert!(valid());
+        let mut corrupt = fs::read(&path).unwrap();
+        *corrupt.last_mut().unwrap() ^= 1;
+        fs::write(&path, corrupt).unwrap();
+        assert!(!valid());
+        fs::remove_file(path).unwrap();
+        assert!(!valid());
+    }
+
+    #[test]
+    fn only_a_valid_readset_renews_the_selected_revision() {
+        let d = tempdir().unwrap();
+        let session = Session::new();
+        let _entered = session.enter();
+        session.set_cache_dir(d.path().to_str().unwrap());
+        let dir = dir(None).unwrap();
+        let key = "https://example.org/archive";
+        let hash = parse_nar_hash(HASH).unwrap();
+        put(&dir, key, &hash, 7);
+        let trace = Trace::enabled();
+        get(&dir, key, &trace).unwrap();
+        let mut obs = trace.take();
+        assert_eq!(
+            wire::decode_readset(&wire::encode_readset(&obs)),
+            Some(obs.clone())
+        );
+
+        let path = dir.join(keyed::file_name(key));
+        let old = SystemTime::UNIX_EPOCH;
+        let age = || {
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap()
+        };
+        let mtime = || fs::metadata(&path).unwrap().modified().unwrap();
+        age();
+        obs.push(Obs::Stat {
+            path: path_to_internal(&d.path().join("missing")),
+            follow: true,
+            kind: Kind::Regular,
+        });
+        assert!(validate::validate(&mut obs, 1).is_err());
+        assert_eq!(mtime(), old);
+        obs.pop();
+        assert!(validate::validate(&mut obs, 1).is_ok());
+        assert!(mtime() > old);
+
+        // A rebound mapping cannot be renewed using the original observation.
+        put(&dir, key, &hash, 8);
+        age();
+        assert!(validate::validate(&mut obs, 1).is_err());
+        assert_eq!(mtime(), old);
+    }
+}

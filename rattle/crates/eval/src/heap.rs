@@ -781,19 +781,28 @@ impl Heap {
 
     /// The list of all items of some lists.
     pub fn join_lists(&mut self, lists: &[Word]) -> Word {
-        let n = lists.iter().map(|&list| self.items(list).expect("a list").len()).sum();
+        self.join_lists_while(lists, || true).expect("nobody ends it")
+    }
+
+    /// The same. `None` if `goes_on` says no, which it can only do for a large result.
+    pub fn join_lists_while(&mut self, lists: &[Word], goes_on: impl Fn() -> bool) -> Option<Word> {
+        let n: usize = lists.iter().map(|&list| self.items(list).expect("a list").len()).sum();
         if n == 0 {
-            return EMPTY_LIST;
+            return Some(EMPTY_LIST);
         }
+        let is_large = n > 1 << 20;
         let (word, mut to) = self.new_list(n);
         for &list in lists {
+            if is_large && !goes_on() {
+                return None;
+            }
             let items = self.items(list).expect("a list");
             unsafe {
                 std::ptr::copy_nonoverlapping(items.as_ptr(), to, items.len());
                 to = to.add(items.len());
             }
         }
-        word
+        Some(word)
     }
 
     /// The string of the bytes of some strings and paths.

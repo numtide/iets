@@ -168,16 +168,19 @@ fn concat_lists(vm: &mut Vm, a: Args) -> Answer {
         let why = "while evaluating a value of the list passed to builtins.concatLists";
         lists.push(vm.list_for(vm.heap.item(list, i), why)?);
     }
-    Ok(joined(vm, &lists))
+    joined(vm, &lists)
 }
 
 /// One list that is not empty stays the same value.
-fn joined(vm: &mut Vm, lists: &[Word]) -> Word {
+fn joined(vm: &mut Vm, lists: &[Word]) -> Answer {
     let mut filled = lists.iter().filter(|&&list| list != EMPTY_LIST);
     match (filled.next(), filled.next()) {
-        (None, _) => EMPTY_LIST,
-        (Some(&list), None) => list,
-        _ => vm.heap.join_lists(lists),
+        (None, _) => Ok(EMPTY_LIST),
+        (Some(&list), None) => Ok(list),
+        _ => vm.heap.join_lists_while(lists, || !native::host::was_stopped()).ok_or_else(|| {
+            vm.fail_calls();
+            Failed
+        }),
     }
 }
 
@@ -196,7 +199,7 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
         }
         lists.push(result);
     }
-    Ok(joined(vm, &lists))
+    joined(vm, &lists)
 }
 
 fn foldl_strict(vm: &mut Vm, a: Args) -> Answer {

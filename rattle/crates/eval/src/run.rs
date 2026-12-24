@@ -134,15 +134,38 @@ impl Vm {
     /// The value of a cell, or `ERR`.
     #[inline(always)]
     pub fn force(&mut self, cell: Word) -> Word {
-        match self.heap.done(cell) {
+        match self.heap.settled(cell) {
             Some(value) => value,
-            None => unsafe { self.start(cell, 0, Next::Force) },
+            None if par::is_on() => self.force_early(cell),
+            None => unsafe { self.run::<false, false>(cell, 0, Next::Force) },
         }
     }
 
-    #[inline(always)]
-    unsafe fn start(&mut self, acc: Word, count: u32, next: Next) -> Word {
-        unsafe { if par::is_on() { self.run::<true>(acc, count, next) } else { self.run::<false>(acc, count, next) } }
+    #[inline(never)]
+    fn force_early(&mut self, cell: Word) -> Word {
+        // SAFETY: the address of a thunk, because the value is not settled.
+        let (state, value) = unsafe { read_shared::<true>(at(cell)) };
+        if state & 3 != state::DONE {
+            return unsafe { self.run_with_others(cell, 0, Next::Force) };
+        }
+        let cs = self.machine.cs;
+        let may_use = if self.is_helper() {
+            self.note_height(state, cs);
+            true
+        } else {
+            state & state::EARLY == 0 || self.use_early(at(cell), state, cs)
+        };
+        if may_use { value } else { ERR }
+    }
+
+    unsafe fn run_with_others(&mut self, acc: Word, count: u32, next: Next) -> Word {
+        unsafe {
+            if self.is_helper() {
+                self.run::<true, true>(acc, count, next)
+            } else {
+                self.run::<true, false>(acc, count, next)
+            }
+        }
     }
 
     /// The value of `f` applied to `args`, or `ERR`. `f` can be a cell.
@@ -155,7 +178,12 @@ impl Vm {
                 *self.machine.sp.add(i) = arg;
             }
         }
-        unsafe { self.start(f, args.len() as u32, Next::Apply) }
+        let count = args.len() as u32;
+        if par::is_on() {
+            unsafe { self.run_with_others(f, count, Next::Apply) }
+        } else {
+            unsafe { self.run::<false, false>(f, count, Next::Apply) }
+        }
     }
 
     /// Argument `i` of a builtin.
@@ -295,14 +323,19 @@ impl Vm {
         if frame.addr() < CODE_START { unsafe { self.promote::<MANY>(frame) } } else { frame }
     }
 
-    /// Runs until the record that it pushes gets a value. `count` words lie above `machine.sp`. With `MANY`, this is one of
-    /// several threads.
+    /// Runs until the record that it pushes gets a value. `count` words lie above `machine.sp`. `MANY` is for one of
+    /// several threads, and `HELPER` for a helper.
     #[inline(never)]
-    unsafe fn run<const MANY: bool>(&mut self, mut acc: Word, mut count: u32, mut next: Next) -> Word {
+    unsafe fn run<const MANY: bool, const HELPER: bool>(
+        &mut self,
+        mut acc: Word,
+        mut count: u32,
+        mut next: Next,
+    ) -> Word {
         if self.machine.native_depth >= self.machine.most_native {
             return self.fail(Class::Recursion, TOO_MANY_CALLS);
         }
-        if MANY && !self.can_start() {
+        if MANY && !self.can_start::<HELPER>() {
             return self.stop();
         }
         self.machine.native_depth += 1;
@@ -404,6 +437,10 @@ impl Vm {
                         let runs_again = state & state::BUSY_APPLY != 0 && (!MANY || self.is_own(state));
                         if state & 3 == state::DONE {
                             acc = second;
+                            if !self.may_use::<MANY, HELPER>(thunk, state, cs) {
+                                pc = code::at(Code::RETURN);
+                                next = Next::Fail;
+                            }
                         } else if state & 3 == state::BUSY && !runs_again {
                             if MANY {
                                 save!();
@@ -426,7 +463,7 @@ impl Vm {
                             if !MANY {
                                 *thunk = busy;
                             } else if !runs_again {
-                                match self.claim(thunk, state, second, busy, (sp, cs)) {
+                                match self.claim::<HELPER>(thunk, state, second, busy, (sp, cs)) {
                                     Claim::Mine => {}
                                     Claim::Again => {
                                         next = Next::Force;
@@ -441,6 +478,9 @@ impl Vm {
                                 }
                             }
                             push_record!(acc, pc.addr() as u32, word_of(fp), sp);
+                            if HELPER {
+                                sp = self.open_height(cs.sub(1), sp);
+                            }
                             if state & 3 == state::CODE {
                                 fp = at(second);
                                 pc = self.code_of::<MANY>(state >> 2);
@@ -463,7 +503,7 @@ impl Vm {
                 }
                 if next == Next::Apply
                     && !enter!(acc, sp.sub(count as usize))
-                    && let Some(mut function) = self.heap.done(acc)
+                    && let Some(mut function) = self.known::<HELPER>(acc, cs)
                 {
                     if let Some(held) = self.held_count(function) {
                         function = self.insert_held(function, sp.sub(count as usize), count);
@@ -552,16 +592,28 @@ impl Vm {
                             if !MANY {
                                 *$thunk = busy;
                             } else {
-                                let Claim::Mine = self.claim($thunk, $state, $frame, busy, (sp, cs)) else {
+                                let Claim::Mine = self.claim::<HELPER>($thunk, $state, $frame, busy, (sp, cs)) else {
                                     pc = $then;
                                     leave_to!(Next::Force);
                                 };
                             }
                             push_record!(acc, ($then).addr() as u32, word_of(fp), sp);
+                            if HELPER {
+                                sp = self.open_height(cs.sub(1), sp);
+                            }
                             fp = at($frame);
                             pc = self.code_of::<MANY>($state >> 2);
                             continue 'code;
                         }};
+                    }
+                    // Before the use of the value of a thunk.
+                    macro_rules! check_use {
+                        ($thunk:expr, $state:expr) => {
+                            if !self.may_use::<MANY, HELPER>($thunk, $state, cs) {
+                                pc = code::at(Code::RETURN);
+                                leave_to!(Next::Fail);
+                            }
+                        };
                     }
                     // `acc = force(acc)`, then continues at `then`.
                     macro_rules! force {
@@ -571,6 +623,7 @@ impl Vm {
                                 let (state, second) = read_shared::<MANY>(thunk);
                                 if state & 3 == state::DONE {
                                     acc = second;
+                                    check_use!(thunk, state);
                                 } else if state & 3 == state::CODE {
                                     run_thunk!(thunk, state, second, $then);
                                 } else {
@@ -593,6 +646,7 @@ impl Vm {
                                     *$place = second;
                                 } else if state & 3 == state::DONE {
                                     acc = second;
+                                    check_use!(thunk, state);
                                 } else if state & 3 == state::CODE {
                                     run_thunk!(thunk, state, second, $then);
                                 } else {
@@ -924,6 +978,9 @@ impl Vm {
                                 }
                                 op::WVAR => {
                                     let a = *pc >> 8;
+                                    if MANY {
+                                        self.machine.cs = cs;
+                                    }
                                     let (found, cell) = self.find_in_withs(pc, fp);
                                     match found {
                                         Found::Cell => {
@@ -1062,7 +1119,7 @@ impl Vm {
                                 }
                                 acc = build!(descriptor);
                                 push_return!(then, sp);
-                                if let Some(argument) = self.heap.done(acc) {
+                                if let Some(argument) = self.known::<HELPER>(acc, cs) {
                                     bind_pattern!(function, acc, argument);
                                 } else {
                                     push_record!(record::PATTERN, function, acc, sp);
@@ -1085,7 +1142,7 @@ impl Vm {
                                     let is_new = desc::is_thunk(descriptor);
                                     if !is_new {
                                         acc = build!(descriptor);
-                                        if let Some(value) = self.heap.done(acc) {
+                                        if let Some(value) = self.known::<HELPER>(acc, cs) {
                                             acc = value;
                                         }
                                     }
@@ -1131,7 +1188,7 @@ impl Vm {
                             let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
                             if !MANY {
                                 write_pair(at(kind), done, acc);
-                            } else if !self.finish_thunk(kind, done, acc) {
+                            } else if !self.finish_thunk::<HELPER>(top, done, acc) {
                                 cs = top;
                                 pc = code::at(Code::RETURN);
                                 leave_to!(Next::Fail);

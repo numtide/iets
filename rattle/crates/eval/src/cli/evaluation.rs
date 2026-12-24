@@ -281,8 +281,7 @@ impl<'c> Evaluation<'c> {
         let mut contexts = Union::default();
         let shows_cells = !strict && self.command.format != Format::Raw;
         if shows_cells && (self.vm.is_set(value) || self.vm.heap.is_list(value)) {
-            // The text shows which parts have no value yet.
-            self.vm.need_order()?;
+            self.vm.prepare_to_show();
         }
         match self.command.format {
             Format::Nix => {

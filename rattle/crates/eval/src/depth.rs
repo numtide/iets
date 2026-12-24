@@ -10,6 +10,7 @@
 //! Many builtins give a cell, and `run` forces it after the builtin. For Nix this is a part of the call.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use crate::builtins::BUILTINS;
 use crate::code::{length_of, op};
@@ -20,8 +21,10 @@ use crate::word::*;
 
 /// How many of these operators can lie in each other. The compiler makes calls of the inner ones.
 pub(crate) const MAX_OPERATORS: u32 = 6;
-/// The most calls that a record stands for: a native call that a builtin without a record makes, inside of operators.
-const MOST: usize = 2 + MAX_OPERATORS as usize;
+/// The most calls that a record stands for: a native call that a builtin without a record makes,
+const MOST_ALONE: usize = 2;
+/// and the operators around it.
+const MOST: usize = MOST_ALONE + MAX_OPERATORS as usize;
 /// The count starts after the last mark. This many records without a mark are not too slow.
 const FEW: usize = 64;
 
@@ -76,6 +79,17 @@ impl Vm {
         self.depth.before = calls as usize;
         self.depth.marks.clear();
         self.set_limit(self.limit_after(0, self.depth.before));
+    }
+
+    /// Whether an evaluation that needs so many records more has surely not too many calls at the place `cs`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn may_be_so_high(&mut self, cs: *mut Record, height: usize) -> bool {
+        self.machine.cs = cs;
+        let here = self.records().len();
+        let around = self.calls_of(here) + self.native_calls();
+        let most = MOST_ALONE + self.code.most_operators.load(Ordering::Relaxed) as usize;
+        around + height * most <= self.machine.max_calls
     }
 
     /// At least as many calls as are active now, for a helper that evaluates a part of them. With too many, it can only give up

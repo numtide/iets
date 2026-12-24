@@ -34,6 +34,8 @@ pub struct Par {
     pub(crate) stopped: bool,
     needs_order: bool,
     is_second: bool,
+    /// See `Vm::note_mixed`.
+    has_mixed: bool,
     /// The first pass did not come to the texts of what runs now, or not to all those before them.
     has_new_texts: bool,
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
@@ -50,6 +52,9 @@ pub struct Par {
     pub(crate) has_skipped: bool,
     /// A copy of the process has evaluated a part of the result. So a cell can have no value here, and one in Nix.
     pub(crate) has_forgotten: bool,
+    /// For a helper: the highest address in the control stack that the thunk needs which runs now. What it reads from another
+    /// helper counts as if it ran here.
+    top: usize,
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
     /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
@@ -89,6 +94,7 @@ impl Par {
             stopped: false,
             needs_order: false,
             is_second: false,
+            has_mixed: false,
             has_new_texts: false,
             is_caught_context: false,
             caught: 0,
@@ -98,6 +104,7 @@ impl Par {
             doubts: 0,
             has_skipped: false,
             has_forgotten: false,
+            top: 0,
             offered: 0,
             near: None,
         }
@@ -125,14 +132,14 @@ impl Vm {
 
     /// Whether this thread can go on with its evaluation.
     #[inline(always)]
-    pub(crate) fn can_start(&mut self) -> bool {
-        let has_to_stop = self.par.stopped || self.is_helper() && self.par.team.must_stop();
-        self.heap.keep_room(self.is_helper()) && !has_to_stop
+    pub(crate) fn can_start<const HELPER: bool>(&mut self) -> bool {
+        let has_to_stop = self.par.stopped || HELPER && self.par.team.must_stop();
+        self.heap.keep_room(HELPER) && !has_to_stop
     }
 
     /// Marks a thunk with the state `busy`. `state` and `second` are what it had.
     #[inline(always)]
-    pub(crate) unsafe fn claim(
+    pub(crate) unsafe fn claim<const HELPER: bool>(
         &mut self,
         thunk: *mut u32,
         state: u32,
@@ -141,19 +148,99 @@ impl Vm {
         (sp, cs): (*mut u32, *mut Record),
     ) -> Claim {
         let is_full = || cs.addr() > self.machine.control_limit || sp.addr() > self.machine.operand_limit;
-        if self.is_helper() && (self.par.stopped || self.par.team.must_stop() || is_full())
-            || !self.heap.keep_room(self.is_helper())
-        {
+        if HELPER && (self.par.stopped || self.par.team.must_stop() || is_full()) || !self.heap.keep_room(HELPER) {
             return Claim::Stop;
         }
-        let claimed = both(busy | self.par.me << par::OWNER_SHIFT, second);
+        let owner = if HELPER { self.par.me } else { 0 };
+        let claimed = both(busy | owner << par::OWNER_SHIFT, second);
         if unsafe { par::change_both(thunk, both(state, second), claimed) } { Claim::Mine } else { Claim::Again }
+    }
+
+    // Nix evaluates a thunk where somebody needs it first, and that is an error if too many calls are active there. So a helper
+    // notes the height of each evaluation, and the main thread looks at it when it uses the value for the first time.
+
+    /// For a helper, after the push of the record of a thunk. The result is the new `sp`.
+    #[inline(always)]
+    pub(crate) unsafe fn open_height(&mut self, record: *mut Record, sp: *mut u32) -> *mut u32 {
+        let outer = std::mem::replace(&mut self.par.top, record.addr());
+        // SAFETY: a free place of the operand stack. The evaluation of the thunk starts above it.
+        unsafe {
+            (sp as *mut usize).write_unaligned(outer);
+            sp.add(2)
+        }
+    }
+
+    /// At the end of a thunk of a helper. The result is its height in bytes.
+    #[inline(always)]
+    pub(crate) unsafe fn close_height(&mut self, record: *mut Record) -> usize {
+        // SAFETY: `open_height` wrote it.
+        let outer = unsafe { ((*record).stack() as *const usize).read_unaligned() };
+        let top = self.par.top;
+        self.par.top = top.max(outer);
+        top - record.addr()
+    }
+
+    /// A helper uses the value of a thunk with this state at the place `cs`.
+    #[inline(always)]
+    pub(crate) fn note_height(&mut self, state: u32, cs: *mut Record) {
+        const { assert!(size_of::<Record>() == 2 * state::EARLY as usize) };
+        let height = state & !(2 * state::EARLY - 1);
+        if height != 0 {
+            self.par.top = self.par.top.max(cs.addr() + height as usize);
+        }
+    }
+
+    /// Before the use of the value of a thunk that is done, at the place `cs`. False if this can be too deep for Nix.
+    #[inline(always)]
+    pub(crate) fn may_use<const MANY: bool, const HELPER: bool>(
+        &mut self,
+        thunk: *mut u32,
+        state: u32,
+        cs: *mut Record,
+    ) -> bool {
+        if HELPER {
+            self.note_height(state, cs);
+            return true;
+        }
+        !MANY || state & state::EARLY == 0 || self.use_early(thunk, state, cs)
+    }
+
+    /// The value of a cell, if it is there and may be used at the place `cs`.
+    #[inline(always)]
+    pub(crate) fn known<const HELPER: bool>(&mut self, cell: Word, cs: *mut Record) -> Option<Word> {
+        if !HELPER || !is_thunk(cell) {
+            return self.heap.settled(cell);
+        }
+        // SAFETY: the address of a thunk.
+        let (state, value) = unsafe { read_shared::<true>(at(cell)) };
+        if state & 3 != state::DONE {
+            return None;
+        }
+        self.note_height(state, cs);
+        Some(value)
+    }
+
+    /// As `may_use`, for the main thread and a value that is `EARLY`.
+    #[inline(never)]
+    pub(crate) fn use_early(&mut self, thunk: *mut u32, state: u32, cs: *mut Record) -> bool {
+        // SAFETY: the state of a thunk that is done. Another thread can read it now.
+        unsafe { par::publish(thunk, state & (state::EARLY - 1)) };
+        let height = (state / (2 * state::EARLY)) as usize;
+        cs.wrapping_add(height) < self.machine.limit || self.may_be_so_high(cs, height) || self.need_order().is_ok()
     }
 
     /// Writes the value of a thunk that this thread has claimed. False if this thread has to give up.
     #[inline(always)]
-    pub(crate) unsafe fn finish_thunk(&mut self, cell: Word, done: u32, value: Word) -> bool {
-        if self.is_helper() {
+    pub(crate) unsafe fn finish_thunk<const HELPER: bool>(
+        &mut self,
+        record: *mut Record,
+        done: u32,
+        value: Word,
+    ) -> bool {
+        let cell = unsafe { (*record).kind };
+        if HELPER {
+            let height = unsafe { self.close_height(record) };
+            let done = done | state::EARLY | height as u32;
             return unsafe { self.finish_as_helper(cell, done, value) };
         }
         let before = unsafe { par::swap_both(at(cell), both(done, value)) } as u32;
@@ -316,10 +403,30 @@ impl Vm {
         self.par.has_forgotten
     }
 
-    /// Whether a cell has a value that is perhaps from the first pass, so Nix perhaps does not have it yet. Nobody reads the
-    /// texts of the first pass itself.
+    /// Whether a cell has a value that Nix perhaps does not have now. This is for the end of an evaluation, or its error.
     pub(crate) fn is_early(&self, cell: Word) -> bool {
-        self.par.is_second && is_thunk(cell) && self.heap.done(cell).is_some()
+        self.heap.is_early(cell) || self.par.has_mixed && self.has_run(cell)
+    }
+
+    /// As `is_early`, for the start of an evaluation that can fail. In the second pass, the first one has done a part of it.
+    pub(crate) fn is_early_at_start(&self, cell: Word) -> bool {
+        self.is_early(cell) || self.par.is_second && self.has_run(cell)
+    }
+
+    fn has_run(&self, cell: Word) -> bool {
+        is_thunk(cell) && self.heap.done(cell).is_some()
+    }
+
+    /// The main thread has evaluated something that Nix perhaps does not evaluate, or not yet.
+    pub(crate) fn note_mixed(&mut self) {
+        self.par.has_mixed |= !self.is_helper();
+    }
+
+    /// Before a text that shows which cells have a value, at the end of an evaluation. After this, no cell gets a value.
+    pub fn prepare_to_show(&mut self) {
+        par::wait_idle(self);
+        // The thunks of a helper that has left are still busy.
+        self.par.needs_order |= self.par.team.has_lost();
     }
 
     /// Calls a function that goes through so many cells of a set in any order. Its result does not depend on the order, but its
@@ -407,9 +514,7 @@ impl Vm {
     ///
     /// The thunks that failed get their recipes back. Nearly all other thunks have their values.
     pub fn go_alone(&mut self) -> bool {
-        par::wait_idle(self);
-        // The thunks of a helper that has left are still busy.
-        self.par.needs_order |= self.par.team.has_lost();
+        self.prepare_to_show();
         self.par.team.end();
         if self.par.needs_order {
             return false;
@@ -429,7 +534,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{eval, eval_and_count, eval_deep, eval_with_threads, many, vm_with};
+    use crate::testing::{eval, eval_and_count, eval_as, eval_as_program, eval_deep, eval_with_threads, many, vm_with};
     use crate::vm::Options;
 
     /// `work i` takes long enough for a helper to start.
@@ -506,6 +611,32 @@ mod tests {
         let expected = eval_deep(deep);
         let threads = native::stack::with_stack(1 << 30, move || eval_with_threads(4, deep));
         assert_eq!(threads, expected);
+    }
+
+    #[test]
+    fn a_chain_that_helpers_evaluate_is_too_deep_for_nix() {
+        let chain = "let xs = builtins.genList (i: if i == 0 then 0 else builtins.elemAt xs (i - 1) + 1) 9000;
+            in builtins.genList (i: builtins.elemAt xs (8999 - i * 10)) 900";
+        let threads = native::stack::with_stack(1 << 30, move || eval_with_threads(8, chain));
+        assert_eq!(threads, "error: stack overflow; max-call-depth exceeded");
+    }
+
+    #[test]
+    fn a_text_shows_what_nix_has_evaluated() {
+        let options = || Options { threads: many(4), ..Options::default() };
+        for (body, can_start_again) in [
+            ("let l = map work [ 1 2 3 4 ]; in builtins.deepSeq l { inherit l; a = work 5; b = [ (work 6) ]; }", false),
+            ("let l = map work [ 1 2 3 4 ]; in [ (builtins.tryEval (builtins.deepSeq [ (throw \"x\") l ] 1)).success l ]", true),
+            ("let l = map work [ 1 2 3 4 ]; in builtins.seq (builtins.any (x: x > 0) l) l", true),
+        ] {
+            let text = format!("let {WORK} in {body}");
+            let expected = eval_as(Options::default(), &text, false);
+            assert!(expected.contains("CODE"), "{expected}");
+            for _ in 0..10 {
+                assert!(can_start_again || !eval_and_count(options(), &text, false).1);
+                assert_eq!(eval_as_program(options(), &text, false), expected);
+            }
+        }
     }
 
     #[test]

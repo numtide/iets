@@ -41,6 +41,9 @@ pub mod state {
     pub const APPLY: u32 = 3;
     /// Done with a value whose identity Nix can see, so a slot keeps the thunk word.
     pub const DONE_CELL: u32 = 4;
+    /// In a thunk that is done: a helper finished it, and the main thread has not used its value yet. The bits after this one have
+    /// the height of the evaluation in the control stack, in records. See `Vm::may_use`.
+    pub const EARLY: u32 = 8;
     /// Marks an application that runs: `BUSY_APPLY | n << 2 | BUSY`.
     pub const BUSY_APPLY: u32 = 1 << 31;
     /// Then the number of the error. A body number has 24 bits, so no busy thunk looks like this.
@@ -258,6 +261,8 @@ pub struct Heap {
     region: Option<Region>,
     /// `None` in the main thread.
     team: Option<Team>,
+    /// The bits that are 0 in the state of a thunk whose value this thread can use at once. See `Vm::may_use`.
+    unsettled: u32,
     /// The bytes for objects and for thunks.
     rooms: (usize, usize),
     /// The bytes of the parts that a helper took for its task.
@@ -300,7 +305,8 @@ impl Heap {
 
     /// The heap of a helper thread. Its first part comes from the thread that wakes it.
     pub fn again(&self, team: Team) -> Heap {
-        Heap { root_frame: self.root_frame, team: Some(team), ..Heap::empty(self.rooms) }
+        const HEIGHT: u32 = !(2 * state::EARLY - 1);
+        Heap { root_frame: self.root_frame, team: Some(team), unsettled: 3 | HEIGHT, ..Heap::empty(self.rooms) }
     }
 
     /// For something that has no room. Perhaps nobody needs what a helper makes, so only the main thread ends the program.
@@ -325,6 +331,7 @@ impl Heap {
             thunk_end: 0,
             region: None,
             team: None,
+            unsettled: 3 | state::EARLY,
             rooms,
             task_bytes: 0,
             root_frame: 0,
@@ -583,6 +590,36 @@ impl Heap {
         debug_assert!(self.thunks.has(cell), "no thunk starts at the word {cell:#x}");
         let (state, value) = unsafe { read_shared::<true>(at(cell)) };
         if state & 3 == state::DONE { Some(value) } else { None }
+    }
+
+    /// As `done`, for a use of the value. `None` also if this thread has to look at the height: then `Vm::force` gives the value.
+    #[inline(always)]
+    pub fn settled(&self, cell: Word) -> Option<Word> {
+        if !is_thunk(cell) {
+            return Some(cell);
+        }
+        debug_assert!(self.thunks.has(cell), "no thunk starts at the word {cell:#x}");
+        let (state, value) = unsafe { read_shared::<true>(at(cell)) };
+        if state & self.unsettled == 0 { Some(value) } else { None }
+    }
+
+    /// See `state::EARLY`.
+    pub(crate) fn is_early(&self, cell: Word) -> bool {
+        // SAFETY: the address of a thunk.
+        is_thunk(cell) && {
+            let state = unsafe { par::read(at(cell)) };
+            state & 3 == state::DONE && state & state::EARLY != 0
+        }
+    }
+
+    /// Nix perhaps does not evaluate this thunk, which has a value now.
+    pub(crate) fn make_early(&mut self, cell: Word) {
+        assert!(is_thunk(cell));
+        unsafe {
+            let state = par::read(at(cell));
+            assert!(state & 3 == state::DONE);
+            par::publish(at(cell), state | state::EARLY);
+        }
     }
 
     /// The body of a thunk that nobody has forced.

@@ -234,11 +234,9 @@ impl Show {
             return;
         }
         let cell = vm.shared_cell(cell);
-        if depth > 0 && vm.is_early(cell) {
-            // The text shows whether the cell has a value.
-            vm.note_order();
-        }
-        let Some(v) = vm.known_value(cell) else {
+        // Somebody has used the outer value.
+        let used = if depth == 0 { vm.heap.done(cell) } else { None };
+        let Some(v) = used.or_else(|| vm.known_value(cell)) else {
             if vm.has_forgotten() {
                 vm.note_order();
             }

@@ -87,6 +87,8 @@ fn printed(vm: &mut Vm, cell: Word, strict: bool) -> Result<Vec<u8>, Failed> {
     let value = vm.forced(cell)?;
     if strict {
         vm.deep(value)?;
+    } else {
+        vm.prepare_to_show();
     }
     vm.print(value, &mut out)?;
     Ok(out)

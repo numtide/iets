@@ -10,6 +10,7 @@ use crate::par;
 use crate::sys::{CODE_BYTES, CODE_START, FixedTable, exit_full};
 use crate::table::{NumberMap, Table};
 use crate::word::*;
+use std::sync::atomic::AtomicU32;
 
 /// What the upper 24 bits of an operation word are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -428,6 +429,8 @@ pub struct Code {
     /// By body number, only for functions with a name. `DYNAMIC` and an origin stand for the name that the attribute with
     /// this origin got last.
     pub names: Table<(BodyId, Sym)>,
+    /// How many of the operators that `depth.rs` counts lie in each other, at most.
+    pub most_operators: AtomicU32,
     /// The last name of each function that is the value of a dynamic name, by the body of its thunk.
     pub(crate) later_names: NumberMap,
 }
@@ -452,6 +455,7 @@ impl Code {
             units: Table::shared("table of units", 1 << 24, 1 << 8),
             asserts: Table::shared("table of asserts", 1 << 24, 1 << 8),
             names: Table::shared("table of function names", 1 << 24, 1 << 8),
+            most_operators: AtomicU32::new(0),
             later_names: NumberMap::new(1 << 8),
         };
         code.push_words(&[operation(op::RET, 0)]);

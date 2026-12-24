@@ -24,6 +24,7 @@ use crate::sym::{self, Syms};
 use crate::table::{NumberMap, Table, pair};
 use crate::vm::Vm;
 use crate::word::*;
+use std::sync::atomic::Ordering;
 
 /// What a name means now, in `GenState::names`.
 mod entry {
@@ -276,6 +277,9 @@ impl Vm {
 
     /// The value of a cell, if Nix has made it at this time. A late value such as a long string is not a thunk for Nix.
     pub(crate) fn known_value(&mut self, cell: Word) -> Option<Word> {
+        if self.is_early(cell) {
+            self.note_order();
+        }
         if let Some(value) = self.heap.done(cell) {
             return Some(value);
         }
@@ -1563,6 +1567,7 @@ impl Gen<'_> {
     fn operands(&mut self, make: impl FnOnce(&mut Self) -> Result<()>) -> Result<u32> {
         let first = self.words.len();
         self.operators += 1;
+        self.code.most_operators.fetch_max(self.operators, Ordering::Relaxed);
         make(self)?;
         self.operators -= 1;
         Ok((self.words.len() - first) as u32)

@@ -20,9 +20,7 @@ place ways/copies/cycle-of-items
 place ways/copies/depth-of-a-chain
 place ways/copies/error-of-caught-value
 exit ways/copies/garbage-20-gb
-exit ways/threads/depth-of-a-chain
 again ways/threads/one-warning
-exit ways/race/depth-of-a-chain
 again ways/race/one-warning
 exit edits/links-of-a-chain/edit
 exit edits/links-of-a-chain/edit-again

@@ -77,7 +77,7 @@ impl Vm {
         if state & 3 != state::APPLY {
             return Place::Unknown;
         }
-        if self.is_early(function) {
+        if self.is_early_at_start(function) {
             return Place::Early;
         }
         let function = self.heap.done(function);
@@ -217,7 +217,7 @@ impl Vm {
             let function = regs.acc;
             if is_thunk(function) {
                 // Another thread can finish it after the check in `run`.
-                if let Some(value) = self.heap.done(function) {
+                if let Some(value) = self.heap.settled(function) {
                     regs.acc = value;
                     return Next::Apply;
                 }
@@ -540,6 +540,9 @@ impl Vm {
                     (*regs.cs).pc = Code::RETURN;
                 }
                 if is_thunk(top.kind) {
+                    if self.is_helper() {
+                        self.close_height(regs.cs);
+                    }
                     if !par::has_helpers() {
                         self.explain_thunk(top.kind);
                     }
@@ -869,7 +872,14 @@ impl Vm {
             let (count, name) = (*pc >> 8, *pc.add(1));
             for i in 0..count {
                 let place = place_of_local(&self.code, *pc.add(2 + i as usize), fp);
-                let Some(set) = self.heap.done(*place) else { return (Found::Unforced, *place) };
+                let set = match self.heap.settled(*place) {
+                    Some(set) => set,
+                    None if self.heap.done(*place).is_none() => return (Found::Unforced, *place),
+                    None => self.force(*place),
+                };
+                if set == ERR {
+                    return (Found::Nothing, ERR);
+                }
                 if !self.is_set(set) {
                     self.fail_cell_type("a set", *place);
                     let used = Place::Used(pc.addr() as u32 + 8 + 4 * i);

@@ -8,6 +8,8 @@
 //! For a short time, two copies can exist: a strict last argument runs with the `fp` of its caller, and the control record
 //! below it still has the old address. This is safe, because a slot is filled once, and the old copy stays below `sp`.
 
+use std::hint::cold_path;
+
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::Step;
@@ -300,6 +302,7 @@ impl Vm {
         let words = SLOTS + (header >> 8) as usize;
         if in_heap {
             if self.heap.is_past_limit() {
+                cold_path();
                 self.pull();
             }
             return (self.heap.alloc_in::<MANY>(words), sp);
@@ -443,7 +446,12 @@ impl Vm {
             // What comes after the start of a function: its code, but a heap with much garbage comes first.
             macro_rules! started {
                 () => {
-                    if cs >= self.machine.limit { Next::Collect } else { Next::Run }
+                    if cs >= self.machine.limit {
+                        cold_path();
+                        Next::Collect
+                    } else {
+                        Next::Run
+                    }
                 };
             }
 
@@ -606,6 +614,9 @@ impl Vm {
                         };
                         // `count` always gets a value here, so that the loop does not keep it.
                         ($next:expr, $count:expr) => {{
+                            if matches!($next, Next::Fail | Next::Collect) {
+                                cold_path();
+                            }
                             next = $next;
                             count = $count;
                             break 'code;

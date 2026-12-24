@@ -819,6 +819,7 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn alloc(&mut self, words: usize) -> *mut u32 {
         if words >= SMALL_WORDS || self.ends.objects.addr() > self.object_limit {
+            std::hint::cold_path();
             self.more_objects(words);
         }
         self.alloc_here(words)

@@ -33,7 +33,7 @@ pub(crate) struct Calls {
 
 impl Held for Calls {
     fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
-        self.made.iter_mut().for_each(|made| add(made));
+        self.made.places(add);
     }
 }
 

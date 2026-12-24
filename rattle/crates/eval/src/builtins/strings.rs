@@ -91,7 +91,7 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let mut text = Joined::default();
     vm.offer_items(list, How::Text);
     for i in 0..vm.length(list) {
-        safe_point!(vm, Caller::Builtin(a), [list, separator], []);
+        safe_point!(vm, Caller::Builtin(a), [list, separator], [text.long]);
         if i > 0 {
             append(vm.text_of(separator), &mut text.after);
         }

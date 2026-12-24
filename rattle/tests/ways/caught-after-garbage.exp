@@ -1,0 +1,12 @@
+! error:
+!        … while evaluating list element at index 3
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/caught-after-garbage.nix:16:50:
+!            15|   # The last error needs all items again, if the evaluator has to find its trace.
+!            16|   last = if count items + waste == 0 then 0 else throw "${toString (count items)} are bad";
+!              |                                                  ^
+!            17| in [ (map value (range 60)) (count items) waste last ]
+! 
+!        error: 50 are bad
+= 1

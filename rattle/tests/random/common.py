@@ -108,8 +108,9 @@ class Way:
 
 
 def ways(path=None):
+    """All ways but those with `only=`, which are for chosen programs."""
     path = path or os.environ.get("WAYS", f"{TESTS}/ways/ways")
-    return [Way(line) for line in open(path) if line.strip() and not line.startswith("#")]
+    return [Way(line) for line in open(path) if line.strip() and not line.startswith("#") and " only=" not in line]
 
 
 class Folder:

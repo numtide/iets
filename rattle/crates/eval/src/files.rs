@@ -595,6 +595,15 @@ mod tests {
         assert_eq!(rest("", "a/b"), Some(&b"a/b"[..]));
     }
 
+    /// Its values stay in the code, and a helper cannot keep them in their places.
+    #[test]
+    fn a_helper_gives_scoped_import_back() {
+        let threads = crate::testing::many(2);
+        let (_lock, vm) = crate::testing::vm_with(crate::vm::Options { threads, ..Default::default() });
+        let mut helper = vm.for_helper(1).expect("a helper");
+        assert!(helper.import_with(EMPTY_SET, b"/none.nix").is_err() && helper.par.stopped);
+    }
+
     #[test]
     fn each_byte_of_a_text_counts() {
         let text: Vec<u8> = (1..=100).collect();

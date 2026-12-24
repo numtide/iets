@@ -1,0 +1,19 @@
+! error:
+!        … while using the `outPath` attribute
+!          at /pwd/origin-of-a-shown-set.nix:7:23:
+!             6| builtins.listToAttrs [
+!             7|   { name = "outPath"; value = builtins.genList work 60 ++ [ (throw "x") ]; }
+!              |                       ^
+!             8|   ({ name = "b"; } // { value = 1; })
+! 
+!        … while evaluating list element at index 60
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/origin-of-a-shown-set.nix:7:62:
+!             6| builtins.listToAttrs [
+!             7|   { name = "outPath"; value = builtins.genList work 60 ++ [ (throw "x") ]; }
+!              |                                                              ^
+!             8|   ({ name = "b"; } // { value = 1; })
+! 
+!        error: x
+= 1

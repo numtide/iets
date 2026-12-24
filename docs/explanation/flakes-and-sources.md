@@ -7,7 +7,7 @@ where iets hands the job to a real `nix`.
 
 The reference syntax is in [Commands](../reference/commands.md). The corners
 the parser leaves out are in
-[Known divergences from Nix 2.34](../reference/divergences.md).
+[Known divergences from Nix 2.36](../reference/divergences.md).
 
 ## Projects
 
@@ -38,7 +38,7 @@ and nothing is staged. A path keeps naming your checkout: `toString ./x` is
 `/home/me/repo/x`, and so are the positions in an error. The file set isn't
 filtered, so an untracked or ignored file reads like any other. These
 consequences are deliberate
-([Known divergences from Nix 2.34](../reference/divergences.md)):
+([Known divergences from Nix 2.36](../reference/divergences.md)):
 
 - Under a flake, `toString ./x` is a store path, because the root tree is a
   virtual store copy. Under a project it is the checkout path.
@@ -239,9 +239,10 @@ lock's `narHash`. Reading `revCount` also fetches the commit history.
 
 `hg` inputs are not supported.
 
-`file` inputs are not supported. A `file` input's store path is the *flat*
-hash of the bytes under the input's name, and the lock's `narHash` does not
-give that, so iets cannot say where the file belongs before it has it.
+**`file`.** iets downloads the file without unpacking it and checks the
+NAR of that single file against the lock. `fetchTree` returns the recursive
+store path, so the lock's `narHash` names it before download. This differs
+from `builtins.fetchurl`, whose store path uses the flat hash of the bytes.
 
 ## Remote root flakes
 

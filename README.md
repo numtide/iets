@@ -28,8 +28,8 @@ Some of the ideas that went into iets:
 
 * **Fast eval, and it tells you what it is doing.** Many beginners hit Ctrl-C
   because they think Nix is stuck. Nix was only slow to evaluate, and it gave
-  no feedback. iets evaluates NixOS configs 1.5-1.8x faster than Nix 2.34.8 on
-  one core, and 3.3-5x faster on four (see [Benchmarks](#benchmarks)). It
+  no feedback. iets evaluates NixOS configs 2-2.7x faster than Nix 2.36.0 on
+  one core, and 3.7-6.3x faster on four (see [Benchmarks](#benchmarks)). It
   also tells you what it does while it works.
 
 * **Hash bumping that bumps itself.** Bumping FODs (fixed-output derivations)
@@ -78,7 +78,7 @@ Some of the ideas that went into iets:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/results/eval-dark.svg">
-  <img alt="Eval wall time against Nix 2.34.8 on nixos-plasma, nixos-server and nixos-minimal, warm and cold page cache. iets is 1.5x to 1.8x faster on 1 worker and 3.3x to 5x faster on 4 workers. fix 0.3.0 is 1.1x to 1.2x slower on 1 worker and 1.6x to 2.2x faster on 4 workers. Lix 2.95.2 is within 3% of Nix." src="bench/results/eval-light.svg">
+  <img alt="Eval wall time against Nix 2.36.0 on nixos-plasma, nixos-server and nixos-minimal, warm and cold page cache. iets is 2x to 2.7x faster on 1 worker and 3.7x to 6.3x faster on 4 workers. fix 0.3.0 is 1.2x to 1.3x slower on 1 worker and 1.7x to 2.1x faster on 4 workers. Brix is 1.1x to 1.35x faster. Lix 2.95.2 is within 6% of Nix." src="bench/results/eval-light.svg">
 </picture>
 
 To regenerate, run `bench/run.nu nixos-plasma nixos-server nixos-minimal` twice
@@ -101,7 +101,8 @@ back to the real `nix`, so you mostly won't notice.
 * Flakes have to be local and locked. No registry refs like `nixpkgs#hello`,
   no remote roots like `github:NixOS/nixpkgs#hello`, and no `nix flake
   lock`. Remote *inputs* in a `flake.lock` are fine.
-* No import-from-derivation (IFD).
+* No import-from-derivation (IFD) of a content-addressed or dynamic
+  derivation.
 * `fetchurl` and `fetchTarball` need a `sha256`. No `hg` fetching, and no
   `fetchClosure` with `toPath`.
 * Only a handful of `nix` subcommands are native. The rest run the real

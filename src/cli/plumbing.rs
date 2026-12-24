@@ -10,8 +10,10 @@ use crate::api::fetch::{drv_hash, url_hash};
 use crate::api::installable::{self, Prefixes, Want, drv_roots};
 use crate::api::render::{Fetched, Missing, Outcomes, Report};
 use crate::api::{self, build as apibuild};
+use crate::argv;
 use crate::build::Target;
 use crate::build::render::Style;
+use crate::cli::build::source_override;
 use crate::cli::help::{self, arg_error, each_arg};
 use crate::cli::{self, EvalArgs, Input, evaluate, parse_eval_args, render, report, run_for};
 use crate::error::{self, Error as CrateError};
@@ -25,7 +27,8 @@ use crate::remote::worker::{self, Transport};
 use crate::runtime::Word;
 use crate::store::drv;
 use crate::store::hash::HashAlgo;
-use crate::store::path::StorePath;
+use crate::store::path::{StorePath, store_dir};
+use crate::sys::OsStrExt;
 
 pub const HELP: &str = "\
 usage: iets plumbing OP [FLAGS] ...
@@ -51,8 +54,8 @@ Print {\"attrPaths\", \"roots\"}: the attribute paths that were tried, and
 one object per derivation root with \"drv\", \"output\" and \"attr\".
 
   --prefixes WHICH      the attribute paths a flake fragment is tried at:
-                        package (the default), dev-shell, package-set, or
-                        none for the fragment itself
+                        package (the default), dev-shell, package-set, app,
+                        or none for the fragment itself
   --want first|all      stop at the first path that is there, or take all
   --walk HOW            how a value becomes roots: context (the default, the
                         derivations its string context and drvPath name),
@@ -147,7 +150,7 @@ fn resolve(argv: &[String]) -> i32 {
                 "none" => None,
                 _ => Some(Prefixes::parse(&v).unwrap_or_else(|| {
                     arg_error(format!(
-                        "--prefixes wants none, package, dev-shell or package-set, got '{v}'"
+                        "--prefixes wants none, package, dev-shell, package-set or app, got '{v}'"
                     ))
                 })),
             };
@@ -264,7 +267,12 @@ fn run(ev: &mut Evaluator, a: EvalArgs, o: Opts) -> Result<(), Box<Error>> {
     let mut v = serde_json::json!({ "attrPaths": paths, "roots": roots });
     if let Some(dir) = dump {
         // an op downstream reads the closure from there instead of /nix/store
-        v["drvDir"] = dir.into();
+        if let Some(path) = argv::os(&dir).to_str() {
+            v["drvDir"] = path.into();
+        } else {
+            v["drvDir"] = dir.into();
+            v["drvDirEncoded"] = true.into();
+        }
     }
     render::bytes(&render::json(&v, false));
     Ok(())
@@ -310,7 +318,13 @@ fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>, wanted: &[String])
         if let Some(d) = v.get("drvDir").and_then(serde_json::Value::as_str)
             && drv_dir.is_none()
         {
-            drv_dir = Some(d.into());
+            drv_dir = Some(
+                if v.get("drvDirEncoded").and_then(serde_json::Value::as_bool) == Some(true) {
+                    argv::os(d).into()
+                } else {
+                    d.into()
+                },
+            );
         }
         if let Some(rs) = v.get("roots").and_then(|r| r.as_array()) {
             for r in rs {
@@ -331,11 +345,15 @@ fn roots(args: &[String], stdin: bool, drvs: Option<PathBuf>, wanted: &[String])
         }
     }
     for a in args {
-        let (drv, output) = match a.split_once('!') {
-            Some((d, o)) => (d, Some(o)),
-            None => (a.as_str(), None),
-        };
-        add(drv, output);
+        let tail = a
+            .strip_prefix(store_dir())
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or(a);
+        if let Some((_, output)) = tail.split_once('!') {
+            add(&a[..a.len() - output.len() - 1], Some(output));
+        } else {
+            add(a, None);
+        }
     }
     if found.is_empty() {
         arg_error("nothing to do: give DRV... or --roots -")
@@ -389,7 +407,7 @@ fn split_flags(
             }
             stdin = true;
         } else if s == "--drvs" {
-            drvs = Some(next().into());
+            drvs = Some(argv::os(&next()).into());
         } else if !f(s, next) {
             if s.starts_with('-') {
                 help::unknown_flag(s)
@@ -534,11 +552,11 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--fetch-to" => {
-            o.fetch_to = Some(next().into());
+            o.fetch_to = Some(argv::os(&next()).into());
             true
         }
         "--gc-root" => {
-            o.gc_root = Some(next().into());
+            o.gc_root = Some(argv::os(&next()).into());
             true
         }
         "--no-build" => {
@@ -546,11 +564,7 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--source" => {
-            let spec = next();
-            let Some((store, local)) = spec.split_once('=') else {
-                arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
-            };
-            o.sources.insert(store.to_string(), local.into());
+            source_override(&mut o.sources, &next());
             true
         }
         _ => false,
@@ -585,14 +599,13 @@ fn build(o: &BuildOpts, r: Roots) -> error::Result<i32> {
     if let Some(dir) = &o.gc_root {
         // the links go on the local daemon whatever the builder is, which is
         // what brings the outputs back here (docs/reference/classic.md)
-        let links: Vec<(String, Option<String>)> = (outcomes.iter())
+        let links: Vec<_> = (outcomes.iter())
             .flat_map(|c| c.outputs.values())
             .map(|p| {
                 let link = dir.join(
                     StorePath::parse(p).map_or_else(|_| p.clone(), |sp| sp.base_name().to_string()),
                 );
-                let link = link.to_string_lossy().into_owned();
-                roots.push(link.clone());
+                roots.push(argv::encode_bytes(link.as_os_str().as_bytes()));
                 (p.clone(), Some(link))
             })
             .collect();

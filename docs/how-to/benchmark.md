@@ -19,6 +19,10 @@ nix run .#bench-ab -- BEFORE AFTER --full --only jobset/release-w4
 nix run .#bench-ab -- BEFORE AFTER --full --only nixpkgs/outpaths-w8
 ```
 
+`--full --only nixpkgs/intersect-lists` measures repeated `builtins.elem` calls
+by intersecting the top-level and Python package names at one and four workers.
+It compares the complete ordered lists with both evaluation caches disabled.
+
 `--full` also includes minimal NixOS, release-small and a larger Nixpkgs chunk. Whole evaluations
 can use more than 20 GiB.
 `NIXPKGS` overrides the locked input. Record system load, peak RSS and swapping
@@ -28,7 +32,11 @@ The GitHub Actions job summary shows the native paired intervals followed by
 a table of base and candidate Callgrind instructions. Open the **Summary**
 page of the **bench** workflow run and scroll to the **ab** job summary. Each workload runs both binaries on the same hosted Linux VM. CI runs the outpaths cases and Callgrind on one PR runner and the
 remaining native cases on another. The 5% gates use the lower bound
-of each native interval and the change in total guest instructions. To run the CI comparison locally, use
+of each native interval and the change in total guest instructions. The
+job also fails when the two binaries give different output. For a PR that
+changes the output on purpose, set the label `output-change` and run the
+job again: the difference is then shown as `OUTPUT DIFFERS (allowed)` and
+does not fail. To run the CI comparison locally, use
 `nix run .#bench-compare -- /absolute/path/to/baseline/iets` in a writable
 directory with the candidate flake. The `ab` artifact contains `ab.json`,
 including the Linux one-minute system load sampled before each native run
@@ -92,3 +100,14 @@ printf 'import %s/ci/eval/outpaths.nix { path = %s; systems = [ "x86_64-linux" ]
 
 Vary `--workers` for scaling comparisons. Compare records independently of line
 order, excluding diagnostic `stats` and retaining errors.
+
+## Time imports from derivation
+
+```sh
+IETS=./result/bin/iets bench/ifd.nu
+```
+
+Compares `nix-instantiate` with iets on one and four workers: the median of
+`RUNS` runs, with `max-jobs` set to `JOBS`. Builds are a `sleep` and never
+cached. The workloads in `bench/workloads/ifd` differ in how the imports
+depend on each other.

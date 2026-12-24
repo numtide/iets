@@ -18,8 +18,15 @@ pub fn cmd_cache_dump(file: &str) -> i32 {
     for o in &obs {
         match o {
             Obs::File {
-                path, size, hash, ..
-            } => render::line(&format!("file {} {size} {}", s(path), &hex(hash)[..16])),
+                path,
+                follow,
+                size,
+                hash,
+                ..
+            } => {
+                let kind = if *follow { "file" } else { "regular-file" };
+                render::line(&format!("{kind} {} {size} {}", s(path), &hex(hash)[..16]))
+            }
             Obs::Dir { path, hash } => {
                 render::line(&format!("dir {} {}", s(path), &hex(hash)[..16]))
             }

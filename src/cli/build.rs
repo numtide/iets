@@ -12,6 +12,7 @@ use crate::api::build as apibuild;
 use crate::api::build::Dispatch;
 use crate::api::installable::roots_of;
 use crate::api::render::{Outcomes, Report};
+use crate::argv;
 use crate::build::fixhash::{self, Answer};
 use crate::build::render::Style;
 use crate::build::{Outcome, Target};
@@ -108,6 +109,13 @@ pub fn cmd_build(argv: &[String]) -> i32 {
     }
 }
 
+pub(super) fn source_override(sources: &mut HashMap<String, PathBuf>, spec: &str) {
+    let Some((store, local)) = spec.split_once('=') else {
+        arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
+    };
+    sources.insert(store.to_owned(), argv::os(local).into());
+}
+
 fn parse(argv: &[String]) -> (BuildArgs, EvalArgs) {
     let mut b = BuildArgs::default();
     let mut rest: Vec<String> = Vec::new();
@@ -118,16 +126,10 @@ fn parse(argv: &[String]) -> (BuildArgs, EvalArgs) {
         "--dry-run" => b.dry_run = true,
         "--json" => b.json = true,
         "-k" | "--keep-going" => b.keep_going = true,
-        "--fetch-to" => b.fetch_to = Some(next().into()),
+        "--fetch-to" => b.fetch_to = Some(argv::os(&next()).into()),
         "-o" | "--out-link" => b.out_link = Some(next()),
         "--out" => b.outputs.push(next()),
-        "--source" => {
-            let spec = next();
-            let Some((store, local)) = spec.split_once('=') else {
-                arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
-            };
-            b.sources.insert(store.to_string(), local.into());
-        }
+        "--source" => source_override(&mut b.sources, &next()),
         s => rest.push(s.to_string()),
     });
     let (a, overrides) = parse_eval_args_with_overrides(&rest);
@@ -244,6 +246,8 @@ fn build_once(argv: &[String]) -> i32 {
     }) {
         return code;
     }
+    let mut run = run;
+    run.cfg = run.cfg.builds(true).builder(b.url.clone());
     // parallel: eval and build run as the main fiber
     cli::run_parallel(run, move |ev, cache| build_eval(ev, &b, all, t0, cache))
 }
@@ -295,7 +299,10 @@ fn build_eval(
     t0: Instant,
     cache: Option<Cache>,
 ) -> i32 {
-    let roots = match resolve_all(ev, all) {
+    let roots = resolve_all(ev, all);
+    // before the roots get a renderer of their own
+    ev.realise.close();
+    let roots = match roots {
         Ok(r) => r,
         Err(e) => return report(ev, &e),
     };
@@ -475,7 +482,7 @@ fn build_roots(
 
 /// `nix build`'s names (`createOutLinks`): `PREFIX`, `PREFIX-1`, ... per
 /// root, and `-OUTPUT` after it for an output other than `out`.
-fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<String>)> {
+fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<PathBuf>)> {
     let cwd = api::cwd();
     let mut links = Vec::new();
     for (i, o) in outcomes.iter().enumerate() {
@@ -488,7 +495,7 @@ fn out_links(prefix: &str, outcomes: &[Outcome]) -> Vec<(String, Option<String>)
                 link.push_str(&format!("-{name}"));
             }
             let link = api::abs_pathbuf(&link, &cwd);
-            links.push((path.clone(), Some(link.display().to_string())));
+            links.push((path.clone(), Some(link)));
         }
     }
     links
@@ -584,6 +591,7 @@ mod tests {
             success,
             skipped,
             reason: skipped.then(|| "the builder returned no build result".to_string()),
+            message: None,
             log_tail: Vec::new(),
             outputs: outputs
                 .iter()
@@ -634,11 +642,11 @@ mod tests {
             outcome(true, false, &["out"]),
             outcome(true, false, &["dev", "out"]),
         ];
-        let names: Vec<String> = out_links("/r/result", &roots)
+        let names: Vec<PathBuf> = out_links("/r/result", &roots)
             .into_iter()
             .map(|(_, l)| l.unwrap())
             .collect();
-        let native = |p: &str| sys::path_from_internal(p.as_bytes()).display().to_string();
+        let native = |p: &str| sys::path_from_internal(p.as_bytes());
         assert_eq!(
             names,
             [

@@ -534,7 +534,7 @@ fn generate(u: &mut Unstructured) -> (Op, Vec<u8>, usize) {
         w.strs(&feats);
     }
     if proto >= 33 {
-        w.str(&bytes(u, b"2.34.8"));
+        w.str(&bytes(u, b"2.36.0"));
     }
     if proto >= 35 {
         w.u64(r(u.choose(&[0, 1, 2, 3]), &0).to_owned());

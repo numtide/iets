@@ -3,10 +3,11 @@
 //! source, and substitution from a binary cache.
 #![cfg(unix)]
 
-mod e2e;
-mod hermetic;
+use iets_e2e::{e2e, store};
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -77,7 +78,7 @@ fn run_custom(s: &Store, case: &str, url: &str, env: &[(&str, &str)]) {
             .success()
     );
 
-    let fetch = format!("{case}.fetch");
+    let fetch = format!("{case}.fetch-\u{10ff80}");
     let o = s
         .iets()
         .envs(env.iter().copied())
@@ -573,6 +574,16 @@ fn rooting_child() {
     assert!(conn.query_path_info(info, &mut |_| {}).unwrap().is_some());
     println!("rooted");
     stdin.read_to_end(&mut Vec::new()).unwrap();
+}
+
+#[test]
+fn indirect_root_preserves_path_bytes() {
+    let s = store!();
+    let root = s.dir().join(OsStr::from_bytes(b"root-\xff"));
+    let mut conn = Connection::open(&Transport::Unix(s.socket()), &mut |_| {}).unwrap();
+    conn.add_indirect_root(&root, &mut |_| {}).unwrap();
+    let mut links = fs::read_dir(s.dir().join("var/gcroots/auto")).unwrap();
+    assert!(links.any(|link| fs::read_link(link.unwrap().path()).unwrap() == root));
 }
 
 /// A local source vanishing after a flushed frame must not leave the next

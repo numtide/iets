@@ -20,24 +20,25 @@ use std::sync::Arc;
 use std::thread;
 use std::{env, fs, slice};
 
-use super::{Argv, Common, common_flag, eval_config, fallback, lookup_file_arg, shell_settings};
+use super::{
+    Argv, Common, building, common_flag, eval_config, fallback, lookup_file_arg, shell_settings,
+};
 use crate::api::build::Root;
+use crate::api::shell::{takes_in_nix_shell, with_in_nix_shell};
 use crate::api::{build as apibuild, installable};
 use crate::build::backend::Worker;
 use crate::build::upload::{PlanUpload, Uploader};
 use crate::builtins::derivation;
 use crate::cli::{self, Outcome, Run, auto_args, cwd, devenv, report};
-use crate::compile::ir::ParamIr;
 use crate::devenv::escape_shell_arg_always as esc;
 use crate::error::{self, Error as CrateError};
 use crate::eval::{Error, ErrorKind, Evaluator, Pos};
 use crate::remote::event::{self, Event};
 use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
-use crate::runtime::{Value, Word};
 use crate::store::drv::{Derivation, DerivationOutput};
+use crate::store::json::document_of;
 use crate::store::path::{StorePath, hash_placeholder, store_dir};
-use crate::syntax::symbol::Sym;
 use crate::{cachefs, log};
 use serde_json::Value as Json;
 
@@ -164,7 +165,7 @@ pub fn main(argv: &[String]) -> i32 {
     unsafe {
         env::set_var("IN_NIX_SHELL", if s.pure { "pure" } else { "impure" });
     }
-    let ec = eval_config(&s.c, &cfg);
+    let ec = building(eval_config(&s.c, &cfg), &transport, &options);
     let s = Arc::new(s);
     let run = Arc::clone(&s);
     let cores = match cfg.cores() {
@@ -333,29 +334,6 @@ fn bash(ev: &mut Evaluator, cwd: &[u8]) -> Bash {
             Bash::Path("bash".into())
         }
     }
-}
-
-/// nix-build.cc:takesNixShellAttr: a function with an `inNixShell` formal gets
-/// it passed as `true`.
-fn takes_in_nix_shell(ev: &Evaluator, w: Word) -> bool {
-    let Value::Lambda(l) = w.view() else {
-        return false;
-    };
-    let ParamIr::Formals { formals, .. } = &l.lam.param else {
-        return false;
-    };
-    formals
-        .iter()
-        .any(|f| ev.interner.name(f.sym) == b"inNixShell")
-}
-
-fn with_in_nix_shell(ev: &mut Evaluator, args: Word) -> Result<Word, Box<Error>> {
-    let mut entries: Vec<(Sym, Pos, Word)> = args
-        .as_attrs()
-        .map(|a| a.iter().map(|x| (x.sym, x.pos, x.cell.get())).collect())
-        .unwrap_or_default();
-    entries.push((ev.sym(b"inNixShell"), Pos::NONE, Word::TRUE));
-    ev.mk_attrs(&mut entries, Pos::NONE)
 }
 
 /// Uploads the closure, builds the derivation's inputs (and bash), writes the rc
@@ -686,7 +664,7 @@ fn prepare_structured_attrs(
     sa: &str,
     outputs: &BTreeMap<String, DerivationOutput>,
 ) -> error::Result<serde_json::Map<String, Json>> {
-    let mut json: serde_json::Map<String, Json> = serde_json::from_str(sa)
+    let mut json: serde_json::Map<String, Json> = serde_json::from_str(document_of(sa))
         .map_err(|e| CrateError::Store(format!("structured attrs are not valid JSON: {e}")))?;
     let exports = match json.get("exportReferencesGraph") {
         None | Some(Json::Null) => false,

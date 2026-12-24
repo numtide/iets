@@ -1,7 +1,7 @@
 //! The drv-eval target. The input chooses up to three `derivation` calls,
 //! and a later one can name an earlier one in its attributes. The
 //! expression is the list of each derivation's drvPath and outPaths. iets
-//! and Nix 2.34.8 (`eval-oracle`, with a store in read-only mode that
+//! and Nix 2.36.0 (`eval-oracle`, with a store in read-only mode that
 //! nothing is written to) must give the same paths, or both must fail.
 //! The comparison is the eval target's (`eval.rs`); only the expressions
 //! differ.

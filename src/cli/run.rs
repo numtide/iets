@@ -1,14 +1,17 @@
 //! `iets` as a function, for `main` and for in-process tests.
 
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::thread::Builder;
 
 use crate::api::MAIN_STACK;
-use crate::cli::{self, help};
+use crate::argv::WORKER_ARGS_FROM_PIPE;
+use crate::cli::{self, classic::nix, help};
 use crate::env::Env;
+use crate::error::Error;
 use crate::session::{self, Exit, Session, exit};
 use crate::{log, profile, settings};
 
@@ -37,25 +40,71 @@ fn on_big_stack(f: impl FnOnce() -> i32 + Send + 'static) -> i32 {
     }
 }
 
-pub fn dispatch(session: &Session, argv: Vec<String>, classic: Option<String>) -> i32 {
-    // a classic fallback execs the real nix with what is left
-    let (argv, options) = match settings::take_options(&argv) {
+/// Read the log format before loading settings. Skip the values of run
+/// and develop flags so they reach the child verbatim, even on fallback.
+fn startup_options<'a>(
+    argv: &'a [String],
+    mut command: Option<&'a str>,
+) -> Result<settings::Taken, Error> {
+    let mut format = None;
+    let taken = settings::take_options_with(argv, |i| {
+        let s = argv[i].as_str();
+        if s == "--log-format" && format.is_none() {
+            format = argv.get(i + 1);
+        }
+        match (command, s) {
+            (None | Some("nix"), _) if !s.starts_with('-') => {
+                command = Some(s);
+                0
+            }
+            (Some("develop"), "-c" | "--command") => argv.len() - i - 1,
+            (Some("run" | "develop"), "-s" | "--set-env-var") => 2,
+            (
+                Some("run" | "develop"),
+                "-k" | "--keep" | "--keep-env-var" | "-u" | "--unset" | "--unset-env-var",
+            ) => 1,
+            (Some("run"), "--expr" | "--file" | "-f") => 1,
+            (Some("nix" | "run" | "develop"), _) => nix::global_arity(s).unwrap_or(0),
+            _ => 0,
+        }
+    })?;
+    if let Some(f) = format {
+        let _ = log::set_format(f);
+    }
+    Ok(taken)
+}
+
+pub fn dispatch(session: &Session, mut argv: Vec<String>, classic: Option<String>) -> i32 {
+    // on macOS `current_exe` is the classic link the collector ran as, so
+    // its worker comes back under that name
+    let classic = classic.filter(|_| !argv.starts_with(&["eval-jobs".into(), "--worker".into()]));
+    // Decode the collector's startup frame before interpreter-wide options.
+    // The rest of stdin remains the worker's ordinary request stream.
+    if argv == ["eval-jobs", "--worker", WORKER_ARGS_FROM_PIPE] {
+        let mut frame = String::new();
+        if let Err(e) = io::stdin().read_line(&mut frame) {
+            return Error::io("reading worker arguments", e).report();
+        }
+        let args: Vec<String> = match serde_json::from_str(&frame) {
+            Ok(args) => args,
+            Err(e) => return Error::Protocol(format!("invalid worker arguments: {e}")).report(),
+        };
+        argv.pop();
+        argv.extend(args);
+    }
+    let (argv, options) = match startup_options(&argv, classic.as_deref()) {
         Ok(a) => a,
         Err(e) => {
             e.report();
             return 2;
         }
     };
-    // read before the first thing that can fail: it shapes an error's record
-    if let Some(i) = argv.iter().position(|a| a == "--log-format") {
-        let _ = log::set_format(argv.get(i + 1).map_or("", String::as_str));
-    }
     log::show_progress();
     // these run before the settings file loads, so a broken file stays harmless
     if classic.is_none() {
         match argv.first().map(String::as_str) {
             Some("--version" | "version") => {
-                cli::render::bytes(concat!(env!("IETS_VERSION"), "\n").as_bytes());
+                cli::render::bytes(concat!("iets ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
                 return 0;
             }
             Some("--help" | "-h" | "help") => {
@@ -101,7 +150,7 @@ pub fn dispatch(session: &Session, argv: Vec<String>, classic: Option<String>) -
         .log
         .progress
         .set_hidden(!session.settings().progress);
-    session.events.open(session.settings());
+    log::open_events(&session.events, session.settings());
     profile::open(&Session::current());
     let code = command(argv, classic);
     session.profile.write();
@@ -132,9 +181,12 @@ fn command(argv: Vec<String>, classic: Option<String>) -> i32 {
         help::unknown_command(cmd)
     };
     help::set_command(name);
-    // these read flags in order, so `--help` may be a flag's value
-    if !matches!(name, "eval" | "diff" | "eval-jobs")
-        && rest.iter().any(|a| a == "--help" || a == "-h")
+    // Let each flag parser consume its values before looking for help.
+    // Completion and the cache entry commands take no flag values.
+    let positional = name == "completion"
+        || (name == "cache" && matches!(rest.first().map(String::as_str), Some("dump" | "paths")));
+    if matches!(rest.first().map(String::as_str), Some("--help" | "-h"))
+        || (positional && rest.iter().any(|a| a == "--help" || a == "-h"))
     {
         help::help(Some(name))
     }
@@ -157,6 +209,7 @@ fn command(argv: Vec<String>, classic: Option<String>) -> i32 {
         },
         _ => on_big_stack(move || match name {
             "build" => cli::build::cmd_build(&rest),
+            "run" => cli::classic::run::cmd_run(&rest),
             "diff" => cli::diff::cmd_diff(&rest),
             "eval-jobs" => cli::jobs::cmd_eval_jobs(&rest),
             "print-dev-env" => cli::devenv::cmd_print_dev_env(&rest),

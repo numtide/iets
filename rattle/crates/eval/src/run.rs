@@ -1196,8 +1196,7 @@ impl Vm {
                                 }
                                 continue 'code;
                             }
-                        } else if is_builtin(acc) {
-                            let number = acc - FIRST_BUILTIN;
+                        } else if let Some(number) = builtin_number(acc) {
                             let builtin = BUILTINS.get_unchecked(number as usize);
                             // Near the limit of the calls, the other way has a record that is counted.
                             let is_far = cs < self.machine.limit;
@@ -1339,6 +1338,14 @@ pub(crate) enum Found {
     Cell,
     Unforced,
     Nothing,
+}
+
+/// The number of a builtin. LLVM would go back from this difference to the word, and add the address of the table with a constant of
+/// 64 bits.
+#[inline(always)]
+fn builtin_number(w: Word) -> Option<u32> {
+    let number = opaque(w.wrapping_sub(FIRST_BUILTIN));
+    if number < FIRST_SYMBOL - FIRST_BUILTIN { Some(number) } else { None }
 }
 
 #[inline(always)]

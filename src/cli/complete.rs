@@ -71,7 +71,9 @@ const NIX_ATTRS: &str = "attrs\n";
 /// `index`, where 0 is `nix`, in Nix's format. Returns 1 without output where
 /// the real Nix has to answer.
 pub fn cmd_nix_completions(words: &[String], index: usize) -> i32 {
-    let names = nix_completions(words, index);
+    let mut names = nix_completions(words, index);
+    // the format has no way to quote these
+    names.retain(|n| !n.contains(['\n', '\t']));
     if names.is_empty() {
         return 1;
     }
@@ -85,7 +87,7 @@ pub fn cmd_nix_completions(words: &[String], index: usize) -> i32 {
 }
 
 fn nix_completions(words: &[String], index: usize) -> Vec<String> {
-    let Some((cur, before)) = words.get(..index).and_then(<[String]>::split_last) else {
+    let Some((i, cur)) = index.checked_sub(1).and_then(|i| Some((i, words.get(i)?))) else {
         return vec![];
     };
     if !cur.contains('#') || cur.starts_with('-') {
@@ -95,7 +97,7 @@ fn nix_completions(words: &[String], index: usize) -> Vec<String> {
     // settings without the file.
     let session = Session::with_env(Session::current().env.clone());
     let _entered = session.enter();
-    match classic::nix::installable_after(before) {
+    match classic::nix::installable_at(words, i) {
         Some(prefixes) => attrs::flake_fragment(prefixes, cur, NIX_ATTRS.into()),
         None => vec![],
     }

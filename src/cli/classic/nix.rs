@@ -19,13 +19,14 @@ use crate::api::installable::Prefixes;
 use crate::api::{self, flake, installable};
 use crate::build::render::Style;
 use crate::cli::{
-    self, EvalArgs, Input, Outcome, Run, auto_args, cwd, devenv, render, report, search,
+    self, EvalArgs, Input, Outcome, Run, auto_args, complete, cwd, devenv, render, report, search,
 };
 use crate::eval::{Error, ErrorKind, EvalConfig, EvalResult, Evaluator, Pos};
 use crate::provenance::Provenance;
 use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
 use crate::runtime::Word;
+use crate::session::Session;
 use crate::store::path::{StorePath, store_dir};
 use crate::{argv, config, error, ignored, print, session, sys};
 
@@ -81,6 +82,15 @@ pub(super) struct Nix {
 
 /// Runs `nix <subcommand>`. `argv` is everything after `argv[0]`.
 pub fn main(argv: &[String]) -> i32 {
+    // A shell completes `nix` by calling it with this variable set. That
+    // lists candidates and must never run the command.
+    if let Some(index) = Session::current().env.var_os("NIX_GET_COMPLETIONS") {
+        let index = index.to_str().and_then(|i| i.parse().ok()).unwrap_or(0);
+        if complete::cmd_nix_completions(argv, index) == 0 {
+            return 0;
+        }
+        fallback(NAME, argv, "NIX_GET_COMPLETIONS is set");
+    }
     let k = match find_sub(argv) {
         Ok(k) => k,
         Err(reason) => fallback(NAME, argv, &reason),
@@ -124,17 +134,17 @@ fn find_sub(argv: &[String]) -> Result<usize, String> {
     Err("no subcommand".into())
 }
 
-/// Which outputs complete the word after `argv`. `None` when that word is not
-/// a flake installable, or when only the real Nix can tell. A probe takes its
+/// Which outputs complete the word `argv[i]`. `None` when that word is not a
+/// flake installable, or when only the real Nix can tell. A probe takes its
 /// place, and the parsers say what it is.
-pub fn installable_after(argv: &[String]) -> Option<Prefixes> {
+pub fn installable_at(argv: &[String], i: usize) -> Option<Prefixes> {
     const PROBE: &str = ".#\u{1}";
     let mut rest = argv.to_vec();
-    let sub = rest.remove(find_sub(argv).ok()?);
-    rest.push(PROBE.into());
-    let probed = |n: Nix| {
-        n.expr.is_none() && n.file.is_none() && n.installables.last().is_some_and(|i| i == PROBE)
-    };
+    rest[i] = PROBE.into();
+    let k = find_sub(&rest).ok()?;
+    let sub = rest.remove(k);
+    let probed =
+        |n: Nix| n.expr.is_none() && n.file.is_none() && n.installables.iter().any(|i| i == PROBE);
     let (prefixes, found) = match sub.as_str() {
         "build" => (Prefixes::Package, parse_build(&rest).is_ok_and(probed)),
         "eval" => (Prefixes::Package, parse_eval(&rest).is_ok_and(probed)),
@@ -143,7 +153,6 @@ pub fn installable_after(argv: &[String]) -> Option<Prefixes> {
             Prefixes::DevShell,
             develop::installable(&rest).is_some_and(|i| i == PROBE),
         ),
-        // a second positional is an argument of the program
         "run" => (Prefixes::App, run::installable(&rest).is_some_and(probed)),
         // The real Nix runs these, but it takes far longer to list a big
         // flake. A flag that is not known here leaves the word to it.

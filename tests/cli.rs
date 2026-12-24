@@ -404,7 +404,8 @@ fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
     fs::write(
         d.path().join("flake.nix"),
         format!(
-            "{{ outputs = _: {{ packages.{system} = {{ hello = 1; help = 2; }}; \
+            "{{ outputs = _: {{ \
+             packages.{system} = {{ hello = 1; help = 2; \"he\\nodd\" = 5; }}; \
              devShells.{system}.hero = 3; apps.{system}.heap = 4; }}; }}"
         ),
     )
@@ -417,17 +418,17 @@ fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
     let conf = d.path().join("conf/iets");
     fs::create_dir_all(&conf).unwrap();
     let settings = |text: &str| fs::write(conf.join("iets.toml"), text).unwrap();
-    // completes the last of `words`
-    let complete = |words: &[&str]| {
-        bin.cmd()
-            .current_dir(d.path())
+    let command = |index: usize, words: &[&str]| {
+        let mut c = bin.cmd();
+        c.current_dir(d.path())
             .env("XDG_CONFIG_HOME", d.path().join("conf"))
-            .env("NIX_GET_COMPLETIONS", words.len().to_string())
+            .env("NIX_GET_COMPLETIONS", index.to_string())
             .arg("nix")
-            .args(words)
-            .output()
-            .unwrap()
+            .args(words);
+        c
     };
+    // completes the last of `words`
+    let complete = |words: &[&str]| command(words.len(), words).output().unwrap();
     let dir = format!("nix-bin-dir = \"{}\"\n", real.display());
     settings(&dir);
 
@@ -454,6 +455,9 @@ fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
         for name in want {
             assert!(got.contains(name), "{words:?}: {got:?}");
         }
+        // a name with a newline would be two candidates
+        let whole = got.iter().all(|n| n.starts_with(".#"));
+        assert!(whole, "{words:?}: {got:?}");
         let shell = got.contains(&".#hero");
         assert_eq!(shell, want.contains(&".#hero"), "{words:?}: {got:?}");
     }
@@ -474,6 +478,15 @@ fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
         let want = format!("real {} {}", words.len(), words.join(" "));
         assert_eq!(stdout(&o), want, "{}", stderr(&o));
     }
+    // the words after the cursor count too
+    let o = command(2, &["build", ".#he", "--no-link"])
+        .output()
+        .unwrap();
+    assert!(stdout(&o).starts_with("attrs\n"), "{}", stdout(&o));
+    let o = command(2, &["build", ".#he", "--file", "flake.nix"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&o), "real 2 build .#he --file flake.nix");
 
     settings(&format!("{dir}nix-fallback = \"always\"\n"));
     assert_eq!(stdout(&complete(&["build", ".#he"])), "real 2 build .#he");
@@ -486,6 +499,14 @@ fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
         "{}",
         stderr(&o)
     );
+    // and a broken file does not undo the switch
+    settings(&format!("{dir}bogus = 1\n"));
+    let o = command(2, &["build", ".#zzz"])
+        .env("IETS_NIX_BIN_DIR", &real)
+        .env("IETS_NIX_FALLBACK", "never")
+        .output()
+        .unwrap();
+    assert_eq!((o.status.code(), stdout(&o).as_str()), (Some(1), ""));
 }
 
 #[rstest]

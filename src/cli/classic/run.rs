@@ -47,11 +47,10 @@ fn parse(argv: &[String]) -> Result<Run, String> {
     Ok(r)
 }
 
-/// The installable on a command line that parses and gives the program no
-/// arguments.
+/// The installable on a command line that parses, without the arguments of
+/// the program.
 pub(super) fn installable(argv: &[String]) -> Option<Nix> {
-    let r = parse(argv).ok()?;
-    r.args.is_empty().then_some(r.n)
+    Some(parse(argv).ok()?.n)
 }
 
 /// `nix run [INSTALLABLE] [ARGS...]`. `rest` is the arguments after the

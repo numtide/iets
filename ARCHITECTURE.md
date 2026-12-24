@@ -1,6 +1,6 @@
 # iets architecture
 
-A map of the crate. The reasoning behind each part is in
+A map of the code. The reasoning behind each part is in
 `docs/explanation/`; this file says what exists and where it lives.
 
 iets is a from-scratch Nix language evaluator in Rust. It parses Nix,
@@ -37,7 +37,7 @@ abstraction is wrong or the feature belongs elsewhere.
    works offline. The classic command names stay byte-compatible with Nix,
    so polish goes into the native commands, stderr, side effects and
    defaults.
-4. Small, readable code. One crate, modules by phase, one implementation
+4. Small, readable code. Modules by phase, one implementation
    of each capability (`docs/explanation/plumbing-and-porcelain.md`).
 5. The fastest client to a remote builder. Evaluate in memory, ask the
    store what it lacks, send only that in one operation, build.
@@ -150,6 +150,24 @@ Around it:
   to, and let `cli` call it there.
 - `main.rs` and `cli/`: the command line on top of `api`, including the
   classic names in `cli/classic/`.
+
+## Crates
+
+| Crate | Holds | Depends on |
+|:---|:---|:---|
+| `iets-sys` (`crates/sys`) | the operating system, the heap, events | |
+| `iets-syntax` (`crates/syntax`) | lexer, parser, AST, symbols, the lint registry | `iets-sys` |
+| `iets-store` (`crates/store`) | hashes, NARs, store paths, derivations | `iets-sys` |
+| `iets-core` (`crates/core`) | the evaluator, fetchers, builds, `api` | the three above |
+| `iets` (`src/`) | `cli`, `devenv`, the binary | `iets-core` |
+| `iets-e2e` (`crates/e2e`) | the tests that only run the binary | not `iets` |
+
+`iets` re-exports `iets-core`, which re-exports the crates below it under
+their module names, so `crate::store::path` and `iets::eval::Evaluator`
+resolve in both. `iets` is the public library; the others are published only
+because it needs them, and their API can change in any release. The
+`testkit` feature opens the test helpers of a crate to the crates above.
+A plain `cargo test` covers the crate at the root alone: use `--workspace`.
 
 ## Layering
 
@@ -264,7 +282,7 @@ use crate::eval::{ErrorKind, bail};
 bail!(ErrorKind::Eval, pos, "cannot create list of size {}", n);
 ```
 
-The kinds are in `src/eval/error.rs`. `tryEval` catches only `Throw` and
+The kinds are in `crates/core/src/eval/error.rs`. `tryEval` catches only `Throw` and
 `Assert`. When iets does not support a call, use `Unsupported`. Then a
 classic command name runs the real Nix instead. To add a trace line, call
 `e.add_trace(pos, msg)`.
@@ -312,7 +330,7 @@ own strings: on nixos-server, ~630 MB at one worker and ~645 MB at four.
 
 ## Changing the evaluator
 
-Fibers migrate between threads and share every value, so these hold inside and around `src/eval` and `src/parallel`:
+Fibers migrate between threads and share every value, so these hold inside and around `crates/core/src/eval` and `crates/core/src/parallel`:
 
 - `Evaluator` derives `Clone`. A new field must be `Clone`, and per-fiber
   state must be cheap to clone; a shared table goes behind a handle in

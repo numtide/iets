@@ -301,6 +301,15 @@ impl Space {
     fn rest(&self) -> usize {
         self.end.saturating_sub(self.next)
     }
+
+    /// More room, at least so many bytes, and the new part. If this space `can_grow` and the part comes directly after it, nothing
+    /// is lost: then the space only gets longer.
+    fn more(&self, kind: Part, bytes: usize, room: usize, can_grow: bool) -> Option<(Space, (usize, usize))> {
+        if can_grow && let Some(part) = kind.take_next(self.end, bytes.saturating_sub(self.rest()), room) {
+            return Some((Space::new((self.next, part.1)), part));
+        }
+        kind.take(bytes, room).map(|part| (Space::new(part), part))
+    }
 }
 
 /// Where the next object and the next thunk go.
@@ -348,6 +357,8 @@ pub struct Heap {
     /// The same for native code between two evaluations, which can free more.
     outer_limit: usize,
     object_end: usize,
+    /// The address of the last `new_border`.
+    border: usize,
     thunk_limit: usize,
     thunk_end: usize,
     /// This thread has only a part of the area, and others have more of them.
@@ -454,6 +465,7 @@ impl Heap {
             object_limit: 0,
             outer_limit: usize::MAX,
             object_end: 0,
+            border: 0,
             thunk_limit: 0,
             thunk_end: 0,
             is_shared: par::is_on(),
@@ -661,12 +673,18 @@ impl Heap {
         }
         if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
             let least = words * 4 + 8 * SMALL_WORDS;
-            let part = Part::Objects.take(least, self.rooms.0).unwrap_or_else(|| self.end("heap"));
-            Heap::close(Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end });
+            let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
+            // A helper does not know the border.
+            let can_grow = self.team.is_none() && self.object_end != self.border;
+            let more = old.more(Part::Objects, least, self.rooms.0, can_grow);
+            let (space, part) = more.unwrap_or_else(|| self.end("heap"));
+            if space.next != old.next {
+                Heap::close(old);
+            }
             if self.team.is_some() && self.object_end == 0 {
                 sys::start_small(part.0);
             }
-            self.set_objects(Space::new(part));
+            self.set_objects(space);
             self.note_part(part);
             if self.watches {
                 // `is_past_limit` until the next look.
@@ -683,11 +701,12 @@ impl Heap {
             || self.ends.thunks.addr() > self.thunk_limit
         {
             let least = words * 4 + 8 * SMALL_WORDS;
-            let part = Part::Thunks.take(least, self.rooms.1).unwrap_or_else(|| self.end("heap"));
+            let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
+            let (space, part) = old.more(Part::Thunks, least, self.rooms.1, true).unwrap_or_else(|| self.end("heap"));
             if self.team.is_some() && self.thunk_end == 0 {
                 sys::start_small(part.0);
             }
-            self.set_thunks(Space::new(part));
+            self.set_thunks(space);
             self.note_part(part);
         }
     }
@@ -736,6 +755,13 @@ impl Heap {
             return EndWords { objects: end(Part::Objects), thunks: end(Part::Thunks) };
         }
         EndWords { objects: word_of(self.ends.objects), thunks: word_of(self.ends.thunks) }
+    }
+
+    /// The same, and no later object starts before the end of the objects and ends after it. `collect.rs` starts to read there.
+    pub(crate) fn new_border(&mut self) -> EndWords {
+        let ends = self.end_words();
+        self.border = at(ends.objects).addr();
+        ends
     }
 
     /// After a collection: the new ends. `renew` gives the new word of what is live. Nobody can reach the memory after the ends,

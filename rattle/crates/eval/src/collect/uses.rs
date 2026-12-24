@@ -275,7 +275,8 @@ impl Uses {
 #[derive(Clone)]
 struct State {
     height: u32,
-    /// For each slot: whether it has a value. The last frame is the inner one.
+    /// For each slot: whether it has a value. The last frame is the inner one. There is none for the frame that the body gets,
+    /// even if the body fills slots there: `Vm::run_part` makes such a body from a part of a function.
     frames: Vec<Vec<bool>>,
 }
 
@@ -313,7 +314,9 @@ impl State {
             }
             op::SETS => {
                 let first = code.word(pc + 4) as usize;
-                self.frames.last_mut().expect("a frame")[first..first + a as usize].fill(true);
+                if let Some(slots) = self.frames.last_mut() {
+                    slots[first..first + a as usize].fill(true);
+                }
             }
             _ => {}
         }

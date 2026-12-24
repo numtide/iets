@@ -243,7 +243,7 @@ impl Vm {
 
     /// Everything in the heap stays for ever.
     pub(crate) fn keep_all(&mut self) {
-        self.collector.floor = self.heap.end_words();
+        self.collector.floor = self.heap.new_border();
     }
 
     /// A function starts, and the heap is past its limit.
@@ -425,7 +425,7 @@ impl Vm {
         }
         self.collector.keep_looks(known);
         if !new.is_empty() {
-            self.collector.looks.push(Look { last: first - 1, ends: self.heap.end_words() });
+            self.collector.looks.push(Look { last: first - 1, ends: self.heap.new_border() });
             new.into_iter().for_each(|kind| unsafe { *kind |= record::HAS_LOOK });
         }
         let (fence, floor) = (self.collector.looks.last().expect("a look").ends, self.collector.floor);

@@ -50,6 +50,7 @@ impl Marker<'_> {
                 w += words.div_ceil(2) as u32;
             }
         }
+        assert!(w == self.objects.first, "an object lies over the border");
     }
 
     /// What a mapped set has for its holes.

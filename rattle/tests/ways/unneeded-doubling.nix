@@ -1,7 +1,7 @@
 # --json --strict | a helper makes strings that double and that nobody needs, while the main thread has much work before the error
 # memory threads 1100
-# memory race 2000
-# memory pauses 2000
+# memory race 3500
+# memory pauses 3500
 # slow
 let
   work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 20000);

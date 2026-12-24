@@ -20,6 +20,14 @@ impl Held for Word {
     }
 }
 
+impl Held for Option<Word> {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        if let Some(word) = self {
+            add(word);
+        }
+    }
+}
+
 impl<T: Held> Held for Vec<T> {
     fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
         self.iter_mut().for_each(|held| held.places(add));

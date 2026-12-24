@@ -4,7 +4,7 @@ use crate::testing::{check_heap, eval, eval_as_program, many, vm_with};
 use crate::vm::Options;
 
 /// Loops of native code and of the code of the evaluator, with values that live and values that die.
-const PROGRAMS: [&str; 12] = [
+const PROGRAMS: [&str; 13] = [
     "builtins.foldl' (a: i: a + toString i) \"\" (builtins.genList (i: i) 300)",
     "let go = n: s: if n == 0 then s else go (n - 1) (s // { ${toString n} = [ n s.a ]; }); in go 60 { a = 1; }",
     "builtins.sort (a: b: a.k < b.k) (builtins.genList (i: { k = builtins.bitAnd (i * 7) 31; v = [ i ]; }) 100)",
@@ -20,6 +20,9 @@ const PROGRAMS: [&str; 12] = [
       part = s: builtins.genList (i: builtins.substring (i * 9) (i * 11) s) 20; in [ (grow base 2) (grow base 3) (part base) (part (grow base 4)) ]",
     "let front = n: builtins.foldl' (s: i: \"${toString (n * i)}-\" + s) \"\" (builtins.genList (i: i) 120); tail = s: if s == \"\" then [ ] else [ s ] ++ tail (builtins.substring 40 100000 s);
       in [ (front 1) (tail (front 7)) (builtins.split \"(-[0-9]4)\" (front 3)) ]",
+    // A long text that `concatStringsSep` keeps while it makes the texts after it.
+    "let long = n: builtins.concatStringsSep \"\" (builtins.genList (i: toString (n + i)) 600); in
+      map (n: builtins.concatStringsSep \"-\" [ (toString n) (long n) (toString (builtins.stringLength (long 1))) (toString [ n (n + 1) ]) ]) [ 1 2 3 ]",
     "builtins.mapAttrs (n: v: builtins.concatStringsSep n v) (builtins.groupBy (s: builtins.substring 0 1 s) (map toString (builtins.genList (i: i) 40)))",
 ];
 

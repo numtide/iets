@@ -357,8 +357,8 @@ pub struct Heap {
     /// The same for native code between two evaluations, which can free more.
     outer_limit: usize,
     object_end: usize,
-    /// The address of the last `new_border`.
-    border: usize,
+    /// The addresses of the last `new_border`.
+    border: (usize, usize),
     thunk_limit: usize,
     thunk_end: usize,
     /// This thread has only a part of the area, and others have more of them.
@@ -465,7 +465,7 @@ impl Heap {
             object_limit: 0,
             outer_limit: usize::MAX,
             object_end: 0,
-            border: 0,
+            border: (0, 0),
             thunk_limit: 0,
             thunk_end: 0,
             is_shared: par::is_on(),
@@ -679,9 +679,7 @@ impl Heap {
         if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
             let least = words * 4 + 8 * SMALL_WORDS;
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
-            // A helper does not know the border.
-            let can_grow = self.team.is_none() && self.object_end != self.border;
-            let more = old.more(Part::Objects, least, self.rooms.0, can_grow);
+            let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
             let (space, part) = more.unwrap_or_else(|| self.end("heap"));
             if space.next != old.next {
                 Heap::close(old);
@@ -698,6 +696,11 @@ impl Heap {
         }
     }
 
+    /// See `new_border`. A helper does not know the border.
+    fn can_grow_from(&self, end: usize) -> bool {
+        self.team.is_none() && end != self.border.0 && end != self.border.1
+    }
+
     /// As `more_objects`.
     #[cold]
     #[inline(never)]
@@ -707,7 +710,8 @@ impl Heap {
         {
             let least = words * 4 + 8 * SMALL_WORDS;
             let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
-            let (space, part) = old.more(Part::Thunks, least, self.rooms.1, true).unwrap_or_else(|| self.end("heap"));
+            let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));
+            let (space, part) = more.unwrap_or_else(|| self.end("heap"));
             if self.team.is_some() && self.thunk_end == 0 {
                 sys::start_small(part.0);
             }
@@ -762,10 +766,10 @@ impl Heap {
         EndWords { objects: word_of(self.ends.objects), thunks: word_of(self.ends.thunks) }
     }
 
-    /// The same, and no later object starts before the end of the objects and ends after it. `collect.rs` starts to read there.
+    /// The same, and no later object or thunk starts before these words and ends after them. `collect.rs` starts to read there.
     pub(crate) fn new_border(&mut self) -> EndWords {
         let ends = self.end_words();
-        self.border = at(ends.objects).addr();
+        self.border = (at(ends.objects).addr(), at(ends.thunks).addr());
         ends
     }
 

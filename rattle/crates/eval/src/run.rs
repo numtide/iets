@@ -210,11 +210,11 @@ impl Vm {
     #[inline(always)]
     fn leave(&mut self, result: Word, sp: *mut u32, cs: *mut Record) -> Word {
         self.machine.native_depth = self.machine.native_depth.wrapping_sub(1);
-        if self.heap.is_past_outer_limit() {
-            self.pull();
-        }
         self.machine.sp = sp;
         self.machine.cs = cs;
+        if self.heap.is_past_outer_limit() {
+            self.pull_outside();
+        }
         result
     }
 

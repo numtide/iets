@@ -57,8 +57,8 @@ const MIB: usize = 1 << 20;
 const FIRST_GOAL: usize = 512 * MIB;
 /// How many bytes of objects are made between two looks at the heap.
 const STEP: usize = 32 * MIB;
-/// The same for a place that is outside of the evaluation that could not free enough.
-const OUTER_STEP: usize = 64 << 10;
+/// The same after a look that was too far inside to free enough, for a place that is not further outside.
+const NEXT_TRY: usize = 64 << 10;
 /// No value has this word in it. As a header, it has no kind.
 const POISON: u32 = 0xC0C0_C0C0;
 
@@ -72,6 +72,8 @@ pub(crate) struct Collector {
     goal: usize,
     /// Several threads have filled the heap, so there are gaps in it.
     is_off: bool,
+    /// The last look that was too far inside: the first record of its `run`, and the bytes in the heap.
+    tried: (usize, usize),
     /// How often the heap was collected.
     count: u64,
     /// The safe points after the last collection, for `Options::collect_stress`.
@@ -125,6 +127,7 @@ impl Collector {
             floor,
             goal: FIRST_GOAL,
             is_off: par::is_on(),
+            tried: (usize::MAX, 0),
             count: 0,
             points: 0,
             uses: Uses::default(),
@@ -142,10 +145,25 @@ impl Vm {
         }
     }
 
+    /// The same at the end of a `run`, if what comes next can free more than the last look.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pull_outside(&mut self) {
+        if self.is_time_to_try() {
+            self.pull();
+        }
+    }
+
+    fn is_time_to_try(&mut self) -> bool {
+        let (first, bytes) = self.collector.tried;
+        self.records().len() < first || bytes_before(self.heap.end_words()) >= bytes + NEXT_TRY
+    }
+
     pub(crate) fn look_later(&mut self) {
         if self.collector.is_off {
             return;
         }
+        self.collector.tried = (usize::MAX, 0);
         if self.options.collect_stress == 0 {
             return self.heap.look_after(STEP, STEP);
         }
@@ -196,7 +214,7 @@ impl Vm {
     fn safe_point_now(&mut self, args: Args, held: &mut [&mut dyn Held]) {
         let is_builtin = self.native_place() == Code::RETURN || self.native_place() & IN_BUILTIN != 0;
         debug_assert!(is_builtin, "a safe point of an operation");
-        if !self.collector.is_off && is_builtin {
+        if !self.collector.is_off && is_builtin && self.is_time_to_try() {
             // The run loop has written this. See `IN_BUILTIN`.
             let caller = self.machine.cs;
             unsafe { self.look(Active::Builtin { args: at(0).add(args.0 as usize), held, caller: Some(caller) }) };
@@ -213,8 +231,7 @@ impl Vm {
     unsafe fn look(&mut self, active: Active) {
         let (first, fence) = self.fence();
         let stress = self.options.collect_stress;
-        let bytes = |ends: EndWords| (ends.objects - FIRST_OBJECT + (ends.thunks - FIRST_THUNK)) as usize * 8;
-        let (all, old) = (bytes(self.heap.end_words()), bytes(fence));
+        let (all, old) = (bytes_before(self.heap.end_words()), bytes_before(fence));
         if stress != 0 {
             // More rarely for a large heap and after many collections, or a test would take hours.
             let step = if self.collector.count < 20_000 { MIB } else { 16 << 10 };
@@ -229,10 +246,11 @@ impl Vm {
         let is_due = all >= self.collector.goal;
         if is_due && (all - old) * 2 >= old {
             unsafe { self.collect(first, fence, active) };
-            self.collector.goal = FIRST_GOAL.max(bytes(self.heap.end_words()) * 2);
+            self.collector.goal = FIRST_GOAL.max(bytes_before(self.heap.end_words()) * 2);
             return self.look_later();
         }
-        self.heap.look_after(STEP, if is_due { OUTER_STEP } else { STEP });
+        self.heap.look_after(STEP, if is_due { 0 } else { STEP });
+        self.collector.tried = (first, all);
     }
 
     /// The first record that belongs to the active `run`, and the fence.
@@ -341,6 +359,10 @@ impl Vm {
         #[cfg(debug_assertions)]
         check::check_words(self);
     }
+}
+
+fn bytes_before(ends: EndWords) -> usize {
+    (ends.objects - FIRST_OBJECT + (ends.thunks - FIRST_THUNK)) as usize * 8
 }
 
 /// Marks what a record needs when the value for it is there. `kind` is where its kind is.

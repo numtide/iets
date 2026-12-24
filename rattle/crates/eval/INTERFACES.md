@@ -136,9 +136,13 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `Vm::has_forgotten()` | After an error, the traces can differ from those of Nix, and a cell can have no value where Nix has one. So evaluate again without `Options::heap_step` |
 
 A new builtin needs nothing of this. If it runs a loop that calls a function or forces cells, and what it keeps can be named, add a
-`safe_point!`: without it, only what each single call makes can be freed. There is no collection if several threads evaluate.
+`safe_point!`: without it, only what each single call makes can be freed.
 
-Prove a change with `NIXEVAL_COLLECT_STRESS=1 NIXEVAL_WORKERS=1 tests/quick.sh BIN`. Then nearly each safe point frees all that it
+With several threads, only the main thread frees memory (`collect/pause.rs`). It stops the helpers, and each one ends its task at
+the next thunk and gives the rest back. So a helper keeps no word between two tasks. If a new cache of a `Vm` has words, clear it
+in `Vm::forget_before_pause`. A new table with words in `par::Team` belongs into `Team::move_words`.
+
+Prove a change with `NIXEVAL_COLLECT_STRESS=1 NIXEVAL_WORKERS=1 tests/quick.sh BIN`, and with `NIXEVAL_WORKERS=8`. Then nearly each safe point frees all that it
 can, freed words are `0xC0C0C0C0`, and each result goes back to an older heap. A debug build checks each word of the heap, too.
 
 ## Add a builtin

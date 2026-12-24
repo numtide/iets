@@ -28,8 +28,8 @@ NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
 - All of nixpkgs and the private systems are also right with 2 and with 4 threads. **The private systems need
   `NIXEVAL_SOURCES`**, folders with the source trees that the flakes lock (`hosts.sh` sets it), because this program downloads
   nothing. Without it, none of the 37 evaluates. Their names and results are not in this repository.
-- The suite `ways` runs 31 programs with 1 thread, with 8, with 16 and small tasks, and with copies of the process. The six
-  programs that differ are below.
+- The suite `ways` runs 31 programs with 1 thread, with 8, with 16 and small tasks, with copies of the process, and with collections
+  at many places. The six programs that differ are below.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
 - ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): all quick suites are good, and no program
   had a race.
@@ -49,12 +49,11 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 |---|---|---|
 | ways `depth-of-a-chain`, with small tasks | exit | **A value where Nix has "max-call-depth exceeded".** A helper computed a part of the chain at a lower depth. With larger tasks, only the position differs in most runs |
 | edits `links-of-a-chain` | exit | A file behind more than 40 links. Nix follows 1,024, but the system follows 40 when the program opens the file |
-| ways `garbage-20-gb`, only with `SLOW=1` | exit | "evaluator heap is full": there is no collector yet |
 | semantics `trace-caught-then-thrown`, ways `error-of-caught-value`, `random/items` | place | An error that `tryEval` caught, and that is thrown again, has the traces of its first evaluation in Nix. Here it has only a part |
 | semantics `ctx-errors-path` | place | `path + string` with a context: the position |
 | semantics `rec-eq-deep-over` | place | `==` of lists that are nested 10,100 deep: there is no position |
 | ways `cycle-of-items`, `depth-of-a-chain` | place | The position of "max-call-depth exceeded": Nix counts `elemAt` and `+` in another way |
-| ways `unneeded-endless-memory`, only with `SLOW=1` | memory | Helpers work on a value that nobody needs in the end: 3.4 GB instead of 2.5 GB |
+| ways `unneeded-endless-memory`, only with `SLOW=1` | memory | Helpers work on a value that nobody needs in the end: 1.7 GB with 8 threads, and 0.7 GB with one |
 | ways `one-warning` | again | See below |
 | iets `eval-fail-regex-backtracking` | unknown | Nix does not end in 20 s, so there is nothing to compare. We give a value |
 
@@ -71,15 +70,42 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
   comparisons of a thread, and all of nixpkgs started again with 2 threads.
 - **Errors.** After an error, one thread evaluates again what failed, to find the first error of Nix with all its text. After
   nixos-server this took no time that could be measured (275 ms against 273 ms, the best of 15 runs).
-- **Memory.** In the worst test, with strings that double and that nobody needs, a helper takes 14 GB where one thread takes
-  0.9 GB. If the heap is full, the helper stops, and the main thread goes on.
-- **Copies of the process.** Only one thread uses them: above 512 MiB of heap, a copy writes each part of a `--json`, and its
-  memory goes back at its end. A value that many parts share is computed again in each copy. If the evaluation ends with an
-  error after a copy, or shows a cell without a value, it starts again without copies. `NIXEVAL_HEAP_STEP=100000` turns them
-  off.
+- **Memory.** If the heap is larger than about 0.5 GB and 50 MB for each thread, the helpers end their tasks, and the main thread
+  frees what nobody needs. See "Memory".
+- **Copies of the process** are only for a small `NIXEVAL_HEAP_STEP`, which the tests use. One thread goes back to an older heap
+  now, which needs no second process.
 - **Small address spaces.** With `ulimit -v`, there is one thread, because each thread needs its own part of the addresses.
 - **One thread pays for it**: 2.1 to 2.4 % more instructions for nixpkgs-hello, nixos-server and nixos-plasma than before the
   threads, and at most 3.3 % in the small programs of `synthetic`. PLAN2.md accepts 2 %.
+
+## Memory
+
+`collect.rs` frees dead values inside of one evaluation. It starts when the heap has 512 MiB, so an ordinary system does not need
+it: the code for it costs 0.5 % more instructions for nixpkgs-hello, 0.9 % for nixos-server and 0.8 % for nixos-plasma. Peak in
+MiB, `f6de4c38` before and this program after it, each value equal to the one of Nix:
+
+| Program | Nix | before | 1 thread | 4 threads | 8 threads |
+|---|---|---|---|---|---|
+| sum of 80,000 texts with `foldl'` | 443 | 11,218 | 545 | 711 | 911 |
+| the same with 1,000,000 texts | 445 | | 594 | | |
+| `foldl'` with `++`, 40,000 items | 441 | 3,064 | 543 | 711 | 911 |
+| `foldl'` with `//` | 154 | 19 | 19 | | |
+| `genList` with large values that die | 466 | 1,382 | 550 | 940 | 1,515 |
+| a tail recursion with 100,000,000 steps | 487 | 3,060 | 542 | 788 | 992 |
+| 8,000 lists with 5,000 items, only their lengths live | 464 | 926 | 607 | 1,007 | 1,293 |
+| the same in a `--json` | 467 | 926 | 607 | 1,412 | 1,795 |
+| `==` of two such lists of lists | 463 | 1,842 | **1,914** | | |
+
+- 29 private hosts in one process with one thread: 2.27 GB (6.16 GB before) and 118 G instructions (96 G before). Between two
+  hosts the evaluator goes back to an older heap: `collect/results.rs`. With 4 and 8 threads it cannot do that: 4.3 to 5.5 GB
+  (6.7 GB before) and up to two times the time. Nix has 12.4 GB there.
+- All of nixpkgs in one process with one thread: 3.4 GB. There are messages in between, so it never goes back.
+- A stop of the helpers takes 0.01 to 0.3 ms. A collection has one thread, and the others wait for it.
+- **Not freed:** what one `==`, one `derivationStrict` or the output of one XML makes, symbols, contexts, shapes, origins,
+  derivations, imported files, and everything that is there at a `scopedImport`.
+- With one thread and with 8, all values of the quick suites were right with a collection at nearly each safe point
+  (`NIXEVAL_COLLECT_STRESS=1`). A few cases with a deep recursion needed more than the limit of time.
+  1,800 random programs were right with 8 and with 16 threads and collections at random places, and 1,750 with one thread.
 
 ## Do the tests find a fault?
 
@@ -145,8 +171,7 @@ The random programs and the review found wrong values that no test had noticed. 
 - A command that succeeds can write its traces and warnings in another order than Nix, without `--check all`.
 - **An error a second time.** If a value fails in `tryEval` and then again, the second trace has no lines "while calling the
   'X' builtin" from the first time. The same is true for a second import of a file with an error.
-- **The heap has a limit**: 16 GiB for objects and 8 GiB for thunks, and one process never frees memory. A long loop ends with
-  "evaluator heap is full" where Nix gives a value with 0.5 GB. An example is the sum of 80,000 texts with `foldl'`.
+- **The heap has a limit**: 16 GiB for objects and 8 GiB for thunks that are live, or that a collection cannot free.
 - **Positions.** The position of a set after `removeAttrs` or `intersectAttrs` that keep all names, and of some sets with
   computed names. In an earlier state, 21 of 5,878 errors of random programs had another position or trace.
 - A trace inside a dynamic name is not always repeated as often as in Nix.
@@ -263,5 +288,5 @@ and "edit" is a new `networking.hostName`.
 1. Better scaling for one system: each thread can start a helper, all threads stay on one L3 cache (DECISIONS.md, point 36).
 2. A command that prints a set or a list without `--strict` can start with one thread at once. Today it does all its work twice.
 3. A depth for each thunk, so that `depth-of-a-chain` is right with small tasks.
-4. A collector (`garbage-20-gb`). It makes the line `borders` in `ways/ways` active.
+4. A safe point in `==`, and a collection that several threads do together.
 5. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.

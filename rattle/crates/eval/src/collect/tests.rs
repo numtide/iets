@@ -1,6 +1,6 @@
 use super::*;
 use crate::ctx::Union;
-use crate::testing::{check_heap, eval, vm_with};
+use crate::testing::{check_heap, eval, eval_as_program, many, vm_with};
 use crate::vm::Options;
 
 /// Loops of native code and of the code of the evaluator, with values that live and values that die.
@@ -58,6 +58,18 @@ fn collections_change_no_value() {
             check_heap(&vm);
             assert_eq!(String::from_utf8_lossy(&out), expected, "{count} {program}");
             assert!(vm.collections() > 0, "{count} {program}");
+        }
+    }
+}
+
+#[test]
+fn collections_with_helpers_change_no_value() {
+    for program in PROGRAMS {
+        let text = format!("builtins.toJSON ({program})");
+        let expected = eval(&text);
+        for count in [1, 7] {
+            let options = Options { threads: many(4), ..stress(count) };
+            assert_eq!(eval_as_program(options, &text, true), expected, "{count} {program}");
         }
     }
 }

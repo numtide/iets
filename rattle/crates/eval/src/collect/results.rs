@@ -12,6 +12,8 @@
 //! - There was no message. The cell that wrote it could write it again.
 //! - The other tables of `Vm` forget each word that is newer than the copy.
 //! - After an error, the program evaluates everything again. See `Vm::has_forgotten`.
+//!
+//! With several threads there is no way back, because the helpers have parts of the next results already.
 
 use super::*;
 use crate::builtins::messages;
@@ -94,12 +96,16 @@ impl Vm {
         if self.collector.is_off {
             return;
         }
-        let stress = self.options.collect_stress != 0;
         let bytes = bytes_before(self.heap.end_words());
+        let goal = match &results.copy {
+            Some(copy) => copy.bytes() + copy.step(),
+            None => self.collector.goal,
+        };
+        if bytes < goal && self.options.collect_stress == 0 {
+            return self.look_later();
+        }
+        let stress = self.options.collect_stress != 0;
         if let Some(copy) = &mut results.copy {
-            if bytes < copy.bytes() + copy.step() && !stress {
-                return self.look_later();
-            }
             let cost = (bytes - copy.bytes()) / (results.count - copy.count).max(1);
             let is_usual = cost / MAX_COST <= *copy.usual_cost.get_or_insert(cost);
             let is_good = if stress { !results.count.is_multiple_of(TEST_PERIOD) } else { is_usual };
@@ -114,7 +120,8 @@ impl Vm {
         let count = self.collector.count;
         self.safe_point_now(caller, [], &mut [open]);
         let is_useful = if stress { true } else { self.collector.goal > FIRST_GOAL && results.misses < MAX_MISSES };
-        let may_copy = !self.collector.has_copy && self.options.heap_step != usize::MAX;
+        let is_possible = !self.collector.has_copy && !self.heap.is_shared();
+        let may_copy = is_possible && self.options.heap_step != usize::MAX;
         if self.collector.count > count && is_useful && may_copy {
             results.copy = Some(self.copy_heap(results.count));
         }
@@ -138,7 +145,7 @@ impl Vm {
         };
         self.collector.has_copy = true;
         // A collection inside of a result is only for a very large one.
-        self.collector.goal = copy.bytes() + 2 * copy.step();
+        self.set_goal(copy.bytes() + 2 * copy.step());
         copy
     }
 
@@ -168,6 +175,8 @@ impl Vm {
         self.origins.move_lists(old_word);
         self.aliases.move_words(old_word);
         self.error.cycle = old_word(self.error.cycle).unwrap_or(NONE);
+        self.par.team.move_words(old_word);
+        self.par.failed.retain(|failure| copy.has(failure.thunk));
         self.sets.forget_searches();
         self.shapes.forget_lists();
         self.files.renew_cells(&mut self.heap, |word| copy.has(word));

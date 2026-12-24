@@ -180,7 +180,7 @@ impl Vm {
             code: Shared::new(code),
             machine: Machine::new(heap.stacks()),
             heap,
-            collector: Collector::new(),
+            collector: Collector::new(false),
             slow: SlowState::new(),
             ops: OpsState::default(),
             error: Errors::new(),
@@ -200,7 +200,7 @@ impl Vm {
         vm.set_max_calls(vm.options.max_call_depth);
         vm.define_builtins();
         vm.keep_all();
-        vm.look_later();
+        vm.start_looking();
         Ok(vm)
     }
 
@@ -210,7 +210,7 @@ impl Vm {
             par: self.par.again(helper),
             options: self.options.clone(),
             heap: self.heap.again(self.par.team.again(helper)),
-            collector: Collector::new(),
+            collector: Collector::new(true),
             syms: self.syms.again(helper),
             shapes: self.shapes.again(helper),
             sets: SetState::new(),

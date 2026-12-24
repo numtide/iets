@@ -3,6 +3,7 @@
 //! No slot of a frame and no word on the operand stack may look like the word of an object or a thunk that does not exist, not
 //! even one that nothing has filled yet: `collect.rs` reads all of them. So the memory after both ends is clean: it only has words
 //! that `copy_words` wrote too much, from the operand stack or from thunks, and all other numbers there are too small for a word.
+//! See `copy_arguments`, too.
 //!
 //! With several threads, each one makes its objects in parts of its own. See `par.rs`.
 //!
@@ -131,6 +132,21 @@ pub(crate) unsafe fn copy_words(from: *const Word, to: *mut Word, count: usize) 
         (to as *mut Lane).write_unaligned((from as *const Lane).read_unaligned());
         if count > 8 {
             std::ptr::copy_nonoverlapping(from.add(8), to.add(8), count - 8);
+        }
+    }
+}
+
+/// Copies the arguments of an application, at least one. The state of the next thunk can have the number of a thread, and then it
+/// looks like a word. So with several threads, only the last unit of this thunk can give one word more.
+#[inline(always)]
+pub(crate) unsafe fn copy_arguments<const MANY: bool>(from: *const Word, to: *mut Word, count: usize) {
+    unsafe {
+        if !MANY {
+            return copy_words(from, to, count);
+        }
+        *(to as *mut u64) = *(from as *const u64);
+        if count > 2 {
+            std::ptr::copy_nonoverlapping(from.add(2), to.add(2), count - 2);
         }
     }
 }
@@ -318,6 +334,12 @@ pub struct Heap {
     object_end: usize,
     thunk_limit: usize,
     thunk_end: usize,
+    /// This thread has only a part of the area, and others have more of them.
+    is_shared: bool,
+    /// The main thread looks at the parts that others take, too.
+    watches: bool,
+    /// The parts of the objects at the last `look_after`.
+    seen_parts: usize,
     /// `None` in a helper thread.
     region: Option<Region>,
     /// `None` in the main thread.
@@ -380,6 +402,9 @@ impl Heap {
             object_end: 0,
             thunk_limit: 0,
             thunk_end: 0,
+            is_shared: par::is_on(),
+            watches: false,
+            seen_parts: 0,
             region: None,
             team: None,
             rooms,
@@ -396,8 +421,50 @@ impl Heap {
         self.region.as_ref().expect("the heap of the main thread").stacks()
     }
 
-    /// This thread goes on alone, with all the room that is left.
-    pub(crate) fn take_all(&mut self) {
+    /// This thread goes on alone, with all the room that is left. `areas` are those of all other threads.
+    pub(crate) fn join(&mut self, areas: Vec<Area>) {
+        let own = self.take_area();
+        areas.iter().chain([&own]).for_each(|area| Heap::close(area.objects));
+        (self.is_shared, self.watches) = (false, false);
+        self.take_all();
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        self.is_shared
+    }
+
+    /// `shared_string` makes new texts from now on.
+    pub(crate) fn forget_texts(&mut self) {
+        self.recent_texts.fill(0);
+    }
+
+    /// The other way: this thread has only the last part now.
+    pub(crate) fn share(&mut self) {
+        let space = |part: Part, end: *mut u32| Space::new((end.addr(), part.free_after(end.addr() - part.first())));
+        self.set_objects(space(Part::Objects, self.ends.objects));
+        self.set_thunks(space(Part::Thunks, self.ends.thunks));
+        (self.is_shared, self.watches) = (true, true);
+    }
+
+    /// The rest of a part that nobody uses becomes one dead text, because `collect.rs` goes from one object to the next. For
+    /// thunks, clean memory is good enough.
+    fn close(rest: Space) {
+        let words = rest.end.saturating_sub(rest.next) / 4;
+        let object = sys::pointer(rest.next) as *mut u32;
+        // SAFETY: the memory of a part, after its last object. Each object has a multiple of 8 bytes.
+        unsafe {
+            match words {
+                0 => {}
+                2 => write_pair(object, header(Kind::List, 1), EMPTY_LIST),
+                _ => {
+                    write_pair(object, header(Kind::Str, 0), 0);
+                    *object.add(2) = ((words - STRING_BYTES) * 4) as u32;
+                }
+            }
+        }
+    }
+
+    fn take_all(&mut self) {
         let all = |part: Part, room: usize| part.take_rest(room).unwrap_or_else(|| sys::exit_full("heap"));
         self.set_objects(Space::new(all(Part::Objects, self.rooms.0)));
         self.set_thunks(Space::new(all(Part::Thunks, self.rooms.1)));
@@ -444,6 +511,9 @@ impl Heap {
     fn take_parts(&mut self, is_helper: bool) -> bool {
         const KEPT: usize = 16;
         let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
+        if self.team.as_ref().is_some_and(|team| !team.has_room()) {
+            return false;
+        }
         if is_helper && (is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1)) {
             return false;
         }
@@ -467,12 +537,15 @@ impl Heap {
             }
             return;
         }
-        if words * 4 > self.object_end.saturating_sub(self.ends.objects.addr())
-            || self.ends.objects.addr() > self.object_limit
-        {
+        if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
             let least = words * 4 + 8 * SMALL_WORDS;
             let part = Part::Objects.take(least, self.rooms.0).unwrap_or_else(|| self.end("heap"));
+            Heap::close(Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end });
             self.set_objects(Space::new(part));
+            if self.watches {
+                // `is_past_limit` until the next look.
+                self.object_limit = 0;
+            }
         }
     }
 
@@ -498,17 +571,40 @@ impl Heap {
     /// The same for native code between two evaluations.
     #[inline(always)]
     pub fn is_past_outer_limit(&self) -> bool {
-        self.ends.objects.addr() > self.outer_limit
+        self.ends.objects.addr() > self.outer_limit || self.has_new_part()
+    }
+
+    /// Whether any thread has a new part since the last look. Only for the main thread.
+    #[inline(always)]
+    pub(crate) fn has_new_part(&self) -> bool {
+        self.watches && Part::Objects.taken() != self.seen_parts
+    }
+
+    /// No thread looks at the heap again.
+    pub(crate) fn stop_looking(&mut self) {
+        self.watches = false;
+        (self.object_limit, self.outer_limit) = (self.object_end.saturating_sub(MARGIN), usize::MAX);
     }
 
     /// The next look comes after so many bytes of new objects. Native code between two evaluations looks at once, if it is
-    /// `outside_now`.
+    /// `outside_now`. With several threads, it comes when any thread takes a new part.
     pub(crate) fn look_after(&mut self, bytes: usize, outside_now: bool) {
+        if self.is_shared {
+            (self.watches, self.seen_parts) = (true, Part::Objects.taken());
+            self.object_limit = self.object_end.saturating_sub(MARGIN);
+            self.outer_limit = if outside_now { 0 } else { usize::MAX };
+            return;
+        }
         self.object_limit = self.ends.objects.addr().saturating_add(bytes).min(self.object_end - MARGIN);
         self.outer_limit = if outside_now { 0 } else { self.object_limit };
     }
 
+    /// Everything that exists lies before these words.
     pub(crate) fn end_words(&self) -> EndWords {
+        if self.is_shared {
+            let end = |part: Part| word_of(sys::pointer(part.first() + part.taken()) as *mut u32);
+            return EndWords { objects: end(Part::Objects), thunks: end(Part::Thunks) };
+        }
         EndWords { objects: word_of(self.ends.objects), thunks: word_of(self.ends.thunks) }
     }
 

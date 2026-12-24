@@ -2,6 +2,7 @@
 
 use std::thread::Builder;
 
+use crate::collect::Held;
 use crate::error::Failed;
 use crate::heap::{at, read_shared, state};
 use crate::par::{self, How, Task};
@@ -15,6 +16,8 @@ use crate::word::*;
 const MAX_LEVELS: u32 = 20;
 /// The items of a longer list are work for more than one helper.
 const FEW_ITEMS: usize = 4;
+/// Perhaps nobody needs a cell that no helper can end between two pauses.
+const MOST_STOPS: u32 = 8;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
 
@@ -24,6 +27,12 @@ pub(crate) struct Calls {
     args: Args,
     /// With several threads, a thunk for each call.
     made: Option<Word>,
+}
+
+impl Held for Calls {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        self.made.iter_mut().for_each(|made| add(made));
+    }
 }
 
 impl Vm {
@@ -78,7 +87,7 @@ impl Vm {
                 end = i + 1;
             }
         }
-        (found > 1).then_some(Task { how, source, next, end, calls: 0 })
+        (found > 1).then_some(Task { how, source, next, end, calls: 0, stops: 0 })
     }
 
     /// Whether a cell has work that nobody does yet. Most cells of a derivation have none.
@@ -144,7 +153,7 @@ impl Vm {
             return None;
         }
         let made = self.heap.list_of(count, |heap, i| heap.app(function, &[heap.item(list, i)]));
-        self.offer(Task { how: How::Value, source: made, next: 1, end: count as u32, calls: 0 });
+        self.offer(Task { how: How::Value, source: made, next: 1, end: count as u32, calls: 0, stops: 0 });
         Some(made)
     }
 
@@ -184,11 +193,13 @@ impl Vm {
         let mut turn = self.par.team.sleep_idle(None);
         while let Some(area) = turn {
             self.heap.set_area(area);
+            self.forget_before_pause();
             while let Some(task) = self.next_task() {
                 self.do_task(task);
                 let area = self.heap.take_area();
                 let Some(area) = self.par.team.give_way(area) else { return };
                 self.heap.set_area(area);
+                self.forget_before_pause();
             }
             let area = self.heap.take_area();
             turn = self.par.team.sleep_idle(Some(area));
@@ -209,15 +220,23 @@ impl Vm {
         self.set_calls_before(task.calls);
         for i in task.next..task.end {
             if self.par.team.must_stop() {
-                return;
+                return self.par.team.put_back(Task { next: i, ..task });
             }
             self.par.start_task();
             let cell = match self.is_set(task.source) {
                 true => self.slot(task.source, i),
                 false => self.heap.item(task.source, i as usize),
             };
-            if !self.is_running(cell) {
-                let _ = self.help_with(cell, task.how, 0);
+            if !self.is_running(cell) && self.help_with(cell, task.how, 0).is_err() && self.par.team.is_pausing() {
+                let stops = 1 + if i == task.next { task.stops } else { 0 };
+                let rest = match stops < MOST_STOPS {
+                    true => Task { next: i, stops, ..task },
+                    false => Task { next: i + 1, stops: 0, ..task },
+                };
+                if rest.next < rest.end {
+                    self.par.team.put_back(rest);
+                }
+                return;
             }
         }
     }

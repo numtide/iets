@@ -37,7 +37,7 @@ pub struct Par {
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
     pub(crate) is_caught_context: bool,
     caught: u32,
-    failed: Vec<Failure>,
+    pub(crate) failed: Vec<Failure>,
     /// How many walks through a set are active whose order is not that of Nix.
     unordered: u32,
     /// Nix perhaps does not evaluate what this thread evaluates now, because it knows the result before.
@@ -53,10 +53,10 @@ pub struct Par {
 }
 
 /// A thunk that failed in the first pass, as it was before.
-struct Failure {
-    thunk: Word,
-    state: u32,
-    second: Word,
+pub(crate) struct Failure {
+    pub thunk: Word,
+    pub state: u32,
+    pub second: Word,
 }
 
 pub(crate) enum Claim {
@@ -119,6 +119,9 @@ impl Vm {
     /// Whether this thread can go on with its evaluation.
     #[inline(always)]
     pub(crate) fn can_start(&mut self) -> bool {
+        if self.heap.has_new_part() {
+            self.pull();
+        }
         self.heap.keep_room(self.is_helper()) && !self.par.stopped
     }
 
@@ -410,7 +413,8 @@ impl Vm {
             // SAFETY: the address of a thunk, and there is one thread now.
             unsafe { write_pair(at(thunk), state, second) };
         }
-        self.heap.take_all();
+        let areas = self.par.team.areas();
+        self.heap.join(areas);
         self.error = Errors::new();
         self.par.stopped = false;
         self.par.is_second = true;

@@ -43,6 +43,8 @@ const GUARD_BYTES: usize = 64 << 20;
 const STACK_GUARD_BYTES: usize = 2 << 20;
 /// The end of what the main thread can use of its operand stack.
 pub const OPERANDS_END: usize = BASE + STACK_BYTES - STACK_GUARD_BYTES;
+/// The bytes of the operand stack of a helper.
+pub const HELPER_OPERANDS: usize = HELPER_STACK_BYTES - STACK_GUARD_BYTES;
 const CONTROL_BYTES: usize = 64 << 20;
 
 /// The text and the exit status of Nix when its own stack is full.
@@ -195,8 +197,8 @@ impl Part {
     #[inline(always)]
     pub const fn step(self) -> usize {
         match self {
-            Part::Objects => 64 << 20,
-            Part::Thunks => 32 << 20,
+            Part::Objects => 32 << 20,
+            Part::Thunks => 16 << 20,
         }
     }
 
@@ -226,13 +228,20 @@ impl Part {
         Some((self.first() + start, self.first() + start + bytes))
     }
 
+    /// Everything after so many bytes is free again. With one thread only.
+    pub fn free_after(self, bytes: usize) -> usize {
+        let taken = bytes.next_multiple_of(self.step());
+        self.next().store(taken, Ordering::Relaxed);
+        self.first() + taken
+    }
+
     /// All that is left, for one thread that goes on alone.
     pub fn take_rest(self, room: usize) -> Option<(usize, usize)> {
         let start = self.next().swap(room, Ordering::Relaxed);
         (start < room).then_some((self.first() + start, self.first() + room))
     }
 
-    fn first(self) -> usize {
+    pub fn first(self) -> usize {
         BASE + if self == Part::Objects { OBJECT_START } else { THUNK_START }
     }
 }

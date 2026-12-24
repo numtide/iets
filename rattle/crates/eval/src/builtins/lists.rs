@@ -103,9 +103,9 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
         vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.filter")?;
     let n = vm.length(list);
     let mut kept = Vec::with_capacity(n);
-    let calls = vm.calls(a, f, list);
+    let mut calls = vm.calls(a, f, list);
     for i in 0..n {
-        safe_point!(vm, Caller::Builtin(a), [], []);
+        safe_point!(vm, Caller::Builtin(a), [], [calls]);
         let result = vm.do_call(&calls, i)?;
         let why = "while evaluating the return value of the filtering function passed to builtins.filter";
         if vm.need(Vm::need_bool, result, why)? {
@@ -195,9 +195,9 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &CONCAT_MAP)?;
     let count = vm.length(list);
     let mut lists = Vec::with_capacity(count);
-    let calls = vm.calls(a, f, list);
+    let mut calls = vm.calls(a, f, list);
     for i in 0..count {
-        safe_point!(vm, Caller::Builtin(a), [], [lists]);
+        safe_point!(vm, Caller::Builtin(a), [], [lists, calls]);
         let result = vm.do_call(&calls, i)?;
         let result = vm.forced(result)?;
         if !vm.heap.is_list(result) {
@@ -319,9 +319,9 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
 fn partition(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &PARTITION)?;
     let (mut right, mut wrong) = (Vec::new(), Vec::new());
-    let calls = vm.calls(a, f, list);
+    let mut calls = vm.calls(a, f, list);
     for i in 0..vm.length(list) {
-        safe_point!(vm, Caller::Builtin(a), [], []);
+        safe_point!(vm, Caller::Builtin(a), [], [calls]);
         vm.forced(vm.item_of(&calls, i))?;
         let result = vm.do_call(&calls, i)?;
         let is_right = vm.need(Vm::need_bool, result, PARTITION.result)?;
@@ -335,9 +335,9 @@ fn partition(vm: &mut Vm, a: Args) -> Answer {
 fn group_by(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &GROUP_BY)?;
     let mut named = Vec::with_capacity(vm.length(list));
-    let calls = vm.calls(a, f, list);
+    let mut calls = vm.calls(a, f, list);
     for i in 0..vm.length(list) {
-        safe_point!(vm, Caller::Builtin(a), [], [named]);
+        safe_point!(vm, Caller::Builtin(a), [], [named, calls]);
         let name = vm.do_call(&calls, i)?;
         named.push((vm.need(Vm::need_name, name, GROUP_BY.result)?, vm.item_of(&calls, i)));
     }

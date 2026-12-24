@@ -168,6 +168,7 @@ impl Vm {
 
     fn add_mark(&mut self, place: usize, calls: usize) {
         let kind = std::mem::replace(&mut self.records()[place].kind, record::MARK);
+        debug_assert_ne!(kind, record::MARK, "a second mark");
         self.depth.marks.push(Mark { place, kind, calls, limit: self.depth.limit });
     }
 
@@ -175,11 +176,10 @@ impl Vm {
     pub(crate) fn mark(&mut self, record: usize) {
         let first = self.depth.marks.last().map_or(0, |mark| mark.place + 1);
         // The lower mark stays longer, so the next count is short.
-        for place in [record.saturating_sub(FEW), record] {
-            if place >= first && (place == record || record - first > FEW) {
-                let calls = self.calls_of(place + 1);
-                self.add_mark(place, calls);
-            }
+        let lower = record.checked_sub(FEW).filter(|&lower| lower > first);
+        for place in lower.into_iter().chain((record >= first).then_some(record)) {
+            let calls = self.calls_of(place + 1);
+            self.add_mark(place, calls);
         }
     }
 

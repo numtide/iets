@@ -3,6 +3,7 @@
 //! A closure keeps only the slots that its code can read. A cell whose thunk is done becomes the value, if nobody can see the
 //! difference.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use super::area::Area;
@@ -42,7 +43,9 @@ pub(super) struct Marker<'v> {
     last: Vec<u64>,
     seen_origins: Vec<bool>,
     /// The builtins whose first argument is the number of an origin.
-    readers: [Word; 2],
+    pub(super) readers: [Word; 2],
+    /// New frames around old ones: see `old.rs`.
+    pub(super) whole_frames: HashSet<Word>,
 }
 
 fn batch(len: usize) -> Option<usize> {
@@ -99,6 +102,7 @@ impl<'v> Marker<'v> {
             last: vec![0; LAST],
             seen_origins: vec![false; origins.len()],
             readers,
+            whole_frames: HashSet::new(),
         }
     }
 
@@ -124,7 +128,7 @@ impl<'v> Marker<'v> {
 
     /// Marks what a place has. The place can get the value of its thunk.
     #[inline(always)]
-    unsafe fn cell(&mut self, place: *mut Word) {
+    pub(super) unsafe fn cell(&mut self, place: *mut Word) {
         let w = unsafe { *place };
         if !is_thunk(w) {
             self.word(w);
@@ -162,7 +166,7 @@ impl<'v> Marker<'v> {
 
     /// Marks a frame without its slots.
     #[inline(always)]
-    unsafe fn frame(&mut self, frame: Word) {
+    pub(super) unsafe fn frame(&mut self, frame: Word) {
         if self.is_new(frame) {
             self.frame_with(frame, unsafe { *at(frame) });
         }
@@ -214,7 +218,7 @@ impl<'v> Marker<'v> {
 
     /// Marks what some code needs of a frame and of the frames around it. A frame on the operand stack is possible.
     #[inline(always)]
-    unsafe fn used(&mut self, groups: Range<u32>, mut frame: Word) {
+    pub(super) unsafe fn used(&mut self, groups: Range<u32>, mut frame: Word) {
         let mut depth = 0;
         for i in groups {
             let group = self.uses.group(i);
@@ -250,7 +254,7 @@ impl<'v> Marker<'v> {
 
     /// What the code of a body needs of its frame.
     #[inline(always)]
-    fn closure(&mut self, b: BodyId, frame: Word) {
+    pub(super) fn closure(&mut self, b: BodyId, frame: Word) {
         if !self.is_new(frame) {
             return;
         }

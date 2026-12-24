@@ -2,8 +2,9 @@
 //!
 //! # The rule for all code of the evaluator
 //!
-//! 1. Only a *safe point* frees or moves something. There are two: the start of a function in `run`, and the macro `safe_point`
-//!    in a long loop of native code. An allocation is not a safe point.
+//! 1. Only a *safe point* frees or moves something. There are four: the start of a function in `run`, the end of a call whose
+//!    record has a mark (`end_marked`), the macro `safe_point` in a long loop of native code, and `Vm::between_results`. An
+//!    allocation is not a safe point.
 //! 2. Native code can keep words, addresses and slices of the heap while it forces a cell or calls a function. What existed
 //!    before that stays where it is: a safe point in there only frees what was made later. So a new builtin needs nothing.
 //! 3. A builtin with a `safe_point` says that it has no words but its arguments and those that it names there. All other
@@ -27,6 +28,8 @@
 //!
 //! So a loop in Nix code can free all that it made. A builtin that calls functions, such as `sort`, can free what these calls
 //! make, but its own part only with a `safe_point`. A look comes at least after each 32 MiB, so that a fence is not much too high.
+//!
+//! With several threads, only the main thread has safe points, and no helper works during a collection: see `pause.rs`.
 
 mod area;
 #[cfg(debug_assertions)]
@@ -34,6 +37,7 @@ mod check;
 mod held;
 mod mark;
 mod old;
+mod pause;
 mod results;
 mod slide;
 #[cfg(test)]
@@ -88,8 +92,12 @@ pub(crate) struct Collector {
     floor: EndWords,
     /// The next collection is for a heap with so many bytes.
     goal: usize,
-    /// Several threads have filled the heap, so there are gaps in it.
+    /// This is a helper, or a helper has left with its part of the heap.
     pub is_off: bool,
+    /// See `old.rs`.
+    is_mixed: bool,
+    /// For a helper: see `Team::is_other_pause`.
+    last_pause: u32,
     /// The last look that was too far inside: the first record of its `run`, and the bytes in the heap.
     tried: (usize, usize),
     /// How often the heap was collected, and how often a copy of it went back.
@@ -115,13 +123,15 @@ enum Active<'a, 'h> {
 }
 
 impl Collector {
-    pub fn new() -> Collector {
+    pub fn new(is_helper: bool) -> Collector {
         let floor = EndWords { objects: FIRST_OBJECT, thunks: FIRST_THUNK };
         Collector {
             looks: Vec::new(),
             floor,
             goal: FIRST_GOAL,
-            is_off: par::is_on(),
+            is_off: is_helper,
+            is_mixed: par::is_on(),
+            last_pause: 0,
             tried: (usize::MAX, 0),
             count: 0,
             returns: 0,
@@ -170,6 +180,12 @@ impl Vm {
     fn is_time_to_try(&mut self) -> bool {
         let (first, bytes) = self.collector.tried;
         self.records().len() < first || bytes_before(self.heap.end_words()) >= bytes + bytes / NEXT_TRY
+    }
+
+    /// At the start of the evaluation.
+    pub(crate) fn start_looking(&mut self) {
+        self.set_goal(0);
+        self.look_later();
     }
 
     pub(crate) fn look_later(&mut self) {
@@ -297,13 +313,16 @@ impl Vm {
         }
         let (first, fence) = self.fence();
         let old = bytes_before(fence);
-        // A collection reads the old part, too.
-        let is_good = is_due && (all - old) * 2 >= old;
-        if is_good || is_test_due {
-            unsafe { self.collect(first, fence, active) };
+        // A collection reads the old part, too. A helper can take a new part before the fence is there.
+        let is_good = is_due && all.saturating_sub(old) * 2 >= old;
+        if (is_good || is_test_due) && self.alone(|vm| unsafe { vm.collect(first, fence, active) }).is_none() {
+            return;
         }
         if is_good {
-            self.collector.goal = FIRST_GOAL.max(bytes_before(self.heap.end_words()) * 2);
+            let bytes = bytes_before(self.heap.end_words());
+            // All threads wait for a collection of a large heap, so the next one comes later.
+            let more = if self.heap.is_shared() { bytes.saturating_sub(FIRST_GOAL) } else { 0 };
+            self.set_goal(2 * bytes + more);
         }
         if is_good || is_test && !is_due {
             return self.look_later();
@@ -311,8 +330,19 @@ impl Vm {
         self.heap.look_after(STEP, is_due);
         self.collector.tried = (first, all);
         if is_due {
+            if all >= 2 * self.collector.goal {
+                // No collection is possible for a long time.
+                self.let_helpers_use(all);
+            }
             self.look_after_run();
         }
+    }
+
+    /// The next collection is for a heap with so many bytes.
+    fn set_goal(&mut self, bytes: usize) {
+        let unused = self.unused_room();
+        self.collector.goal = bytes.max(FIRST_GOAL) + unused;
+        self.let_helpers_use(self.collector.goal);
     }
 
     /// Whether this evaluation is a test (`Options::collect_stress`), and whether it wants a collection now. They come more rarely
@@ -374,7 +404,8 @@ impl Vm {
         };
         let end = self.heap.end_words();
         let mut fp = 0;
-        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, sets, collector, .. } = self;
+        self.swap_failed();
+        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, sets, collector, par, .. } = self;
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
         unsafe {
             let mut marker = Marker::new((shapes, code, origins), &mut collector.uses, areas, readers);
@@ -400,13 +431,16 @@ impl Vm {
             for word in files.cells().chain(drvs.words()).chain(collector.handles.words()) {
                 marker.root(word);
             }
+            for failure in &mut par.failed {
+                marker.root_word(&raw mut failure.thunk);
+            }
             for place in error.places() {
                 if let Place::Attribute(origin, _) | Place::Set(origin, _) = place {
                     marker.origin(origin);
                 }
             }
-            marker.old_objects(FIRST_OBJECT);
-            marker.old_thunks(FIRST_THUNK);
+            marker.old_objects(FIRST_OBJECT, collector.is_mixed);
+            marker.old_thunks(FIRST_THUNK, collector.is_mixed);
             marker.finish();
             while marker.aliases(aliases) {
                 marker.finish();
@@ -423,6 +457,7 @@ impl Vm {
             }
             origins.move_lists(|list| slide.new_word(list));
             aliases.move_words(|w| slide.new_word(w));
+            par.team.move_words(|w| slide.new_word(w));
             error.cycle = slide.new_word(error.cycle).unwrap_or(NONE);
             sets.forget_searches();
             slide.move_all();
@@ -433,6 +468,7 @@ impl Vm {
             }
             shapes.forget_lists();
         }
+        self.swap_failed();
         match active {
             Active::Value(_) => {}
             Active::Function(regs) => regs.fp = at(fp),

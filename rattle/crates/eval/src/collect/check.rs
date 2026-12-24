@@ -7,16 +7,13 @@ use crate::vm::Vm;
 use crate::word::*;
 
 pub(super) fn check_words(vm: &Vm) {
+    if vm.collector.is_mixed {
+        return check_mixed(vm);
+    }
     for (word, words) in vm.heap.all_objects() {
-        let kind = words[0] as u8;
         let size = unsafe { size_of_object(&vm.shapes, at(word)) };
         assert_eq!(size.next_multiple_of(2), words.len(), "the size of the object {word:#x} {words:x?}");
-        let cells = match unsafe { std::mem::transmute::<u8, Kind>(kind) } {
-            Kind::Set | Kind::Frame | Kind::Overlay => &words[SLOTS..size],
-            Kind::List | Kind::Lambda | Kind::Pap => &words[1..size],
-            _ => &[],
-        };
-        check(vm, word, words, cells);
+        check(vm, word, words, cells_of(&words[..size]));
     }
     for (word, words) in vm.heap.all_thunks() {
         let state = words[0];
@@ -29,6 +26,42 @@ pub(super) fn check_words(vm: &Vm) {
         };
         check(vm, word, words, cells);
     }
+}
+
+/// All cells of an object without the filler at its end.
+fn cells_of(words: &[u32]) -> &[Word] {
+    match unsafe { std::mem::transmute::<u8, Kind>(words[0] as u8) } {
+        Kind::Set | Kind::Frame | Kind::Overlay => &words[SLOTS..],
+        Kind::List | Kind::Lambda | Kind::Pap => &words[1..],
+        _ => &[],
+    }
+}
+
+/// The same after an evaluation with several threads. A thread notes only its own objects, so this goes from one object to the
+/// next, and it checks only the area of a thunk.
+fn check_mixed(vm: &Vm) {
+    let ends = vm.heap.end_words();
+    let mut starts = vec![false; (ends.objects - FIRST_OBJECT) as usize];
+    let objects = |look: &mut dyn FnMut(Word, &[u32])| {
+        let mut word = FIRST_OBJECT;
+        while word < ends.objects {
+            let size = unsafe { size_of_object(&vm.shapes, at(word)) };
+            look(word, unsafe { std::slice::from_raw_parts(at(word), size) });
+            word += size.div_ceil(2) as u32;
+        }
+        assert_eq!(word, ends.objects, "the end of the last object");
+    };
+    objects(&mut |word, _| starts[(word - FIRST_OBJECT) as usize] = true);
+    objects(&mut |word, words| {
+        for &cell in cells_of(words) {
+            let is_known = if is_obj(cell) {
+                cell < FIRST_OBJECT || cell < ends.objects && starts[(cell - FIRST_OBJECT) as usize]
+            } else {
+                !is_thunk(cell) || cell < ends.thunks
+            };
+            assert!(is_known, "{word:#x} {words:x?} has the word {cell:#x}");
+        }
+    });
 }
 
 fn check(vm: &Vm, word: Word, words: &[u32], cells: &[Word]) {

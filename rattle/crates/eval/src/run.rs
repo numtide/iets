@@ -11,7 +11,7 @@
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::{Class, Step, TOO_MANY_CALLS};
-use crate::heap::{SLOTS, at, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
+use crate::heap::{SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::sys::{CODE_START, Stacks, pointer};
 use crate::team::{Claim, HELPER_NATIVE_DEPTH};
@@ -396,13 +396,13 @@ impl Vm {
 
             // Starts a function without a pattern that takes exactly `count` arguments. Else, the result is false.
             macro_rules! enter {
-                ($function:expr, $arguments:expr) => {{
+                ($function:expr, $arguments:expr, $copy:expr) => {{
                     let (body, frame) = self.function($function);
                     let fits = body.arity as u32 == count && body.form == NONE;
                     if fits {
                         let (new, new_sp) = self.new_frame::<MANY>(body.header, body.in_heap != 0, sp);
                         write_pair(new, body.header, frame);
-                        copy_words($arguments, new.add(SLOTS), count as usize);
+                        $copy($arguments, new.add(SLOTS), count as usize);
                         sp = new_sp;
                         fp = new;
                         pc = code::at(body.pc);
@@ -473,7 +473,7 @@ impl Vm {
                                 if cs >= self.machine.limit && !self.check_depth(cs) {
                                     pc = code::at(Code::RETURN);
                                     next = Next::Fail;
-                                } else if !enter!(acc, arguments) {
+                                } else if !enter!(acc, arguments, copy_arguments::<MANY>) {
                                     pc = code::at(Code::RETURN);
                                     std::ptr::copy_nonoverlapping(arguments, sp, count as usize);
                                     sp = sp.add(count as usize);
@@ -484,7 +484,7 @@ impl Vm {
                     }
                 }
                 if next == Next::Apply
-                    && !enter!(acc, sp.sub(count as usize))
+                    && !enter!(acc, sp.sub(count as usize), copy_words)
                     && let Some(mut function) = self.heap.done(acc)
                 {
                     if let Some(held) = self.held_count(function) {

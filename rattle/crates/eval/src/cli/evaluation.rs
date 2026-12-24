@@ -68,7 +68,9 @@ impl FirstPass {
         if value == ERR {
             return Err(Failed);
         }
-        self.values.push(vm.hold(value));
+        if par::is_on() {
+            self.values.push(vm.hold(value));
+        }
         Ok(value)
     }
 }

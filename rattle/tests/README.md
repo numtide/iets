@@ -25,8 +25,8 @@ copies of the process, if it can make them.
 - `QUICK=yes` is the short form, and `gate.sh scaling` runs it. It is information, never good or `BAD`.
 - `PLACE=packed` fills one L3 cache after the other. Without it, the system places the threads. `CPUS=0-7,16-23 PLACE=packed`
   stays in one L3 cache, and takes the second hardware threads after the 8 cores.
-- With one thread, the evaluator frees memory if the heap is large, and it can forget the values of finished results. This costs
-  time, so the speedup for `systems` and `nixpkgs` is too good.
+- With one thread, the evaluator can also forget the values of finished results if the heap is large. This costs time, so the
+  speedup for `systems` and `nixpkgs` is too good.
 - `RECORD=yes COMMIT=c2301133` writes the numbers of a commit to `scaling.csv`. `scaling.sh commits` lists the commits, and
   `scaling.sh compare OLD NEW` shows two side by side. Look at the rows of iets first: they show how equal the conditions were.
 - `!` means less than two undisturbed runs. Do not use such a row; `RECORD=yes` leaves it out. `RAW=FILE ADD=yes` adds more

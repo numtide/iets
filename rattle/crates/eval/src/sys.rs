@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use native::files::{AFTER, Facts, HERE};
+use native::files::{AFTER, Facts};
 use native::host;
 
 use crate::par::MAX_THREADS;
@@ -744,7 +744,7 @@ impl Texts {
             let room = self.room(limit);
             let own = own_path(path);
             let (size, facts) = match &own {
-                Some(path) => native::files::read_with_facts(HERE, path, room, follow)?,
+                Some(path) => native::files::read_with_facts(path, room, follow)?,
                 None => (host::read(path, room)?, Facts::default()),
             };
             let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
@@ -756,7 +756,7 @@ impl Texts {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if let Some(path) = own.filter(|_| is_stored) {
-                let text = unsafe { native::files::map(HERE, &path) }?;
+                let text = unsafe { native::files::map(&path) }?;
                 return Ok(SourceText { text, is_stored, executable, map: Some(FileMap(text)) });
             }
             limit = size;
@@ -836,7 +836,7 @@ pub fn change_time(path: &[u8]) -> Result<i64> {
 /// Reads a small file as `native::files::read_with_facts` does. A link is an error.
 pub(crate) fn read_with_facts(path: &[u8], to: &mut [u8]) -> Result<(usize, Facts)> {
     if let Some(path) = own_path(path) {
-        return native::files::read_with_facts(HERE, &path, to, false);
+        return native::files::read_with_facts(&path, to, false);
     }
     let runs = lstat(path)? == FileKind::Regular { executable: true };
     Ok((host::read(path, to)?, Facts { changed: 0, mode: if runs { OWNER_RUNS } else { 0 } }))

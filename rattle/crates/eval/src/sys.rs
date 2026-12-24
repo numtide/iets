@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use native::files::{AFTER, Facts, HERE};
 use native::host;
+use native::vm::PAGE;
 
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
@@ -479,8 +480,10 @@ pub(crate) fn opaque(number: u32) -> u32 {
     // SAFETY: it does nothing.
     unsafe {
         let same;
-        #[allow(asm_sub_register)]
-        std::arch::asm!("/* {0} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
+        #[cfg(target_arch = "x86_64")]
+        std::arch::asm!("/* {0:e} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
+        #[cfg(target_arch = "aarch64")]
+        std::arch::asm!("/* {0:w} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
         same
     }
     #[cfg(miri)]
@@ -510,8 +513,8 @@ pub fn start_small(part: usize) {
 /// Gives the whole pages of this part back to the system. They stay usable.
 pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
     let (start, bytes) = (unused.as_ptr().addr(), unused.len() * size_of::<T>());
-    let first = start.next_multiple_of(4096);
-    let end = (start + bytes) / 4096 * 4096;
+    let first = start.next_multiple_of(PAGE);
+    let end = (start + bytes) / PAGE * PAGE;
     if first < end && bytes >= 64 << 10 {
         // Nothing reads what was there. If the system refuses, the pages stay.
         let _ = unsafe { memory::discard(first, end - first) };
@@ -523,7 +526,6 @@ pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
 /// # Safety
 /// It lies in the region, and nobody needs what is there.
 pub unsafe fn clean(from: usize, to: usize) {
-    const PAGE: usize = 4096;
     let (first, last) = (from.next_multiple_of(PAGE), to / PAGE * PAGE);
     let zero = |from: usize, to: usize| unsafe { std::ptr::write_bytes(pointer(from), 0, to - from) };
     if last < first + 64 * PAGE || cfg!(miri) || unsafe { memory::discard(first, last - first) }.is_err() {
@@ -755,7 +757,7 @@ impl Texts {
 
     fn advance(&mut self, bytes: usize) {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
-        self.ready = self.ready.max(self.next.next_multiple_of(4096));
+        self.ready = self.ready.max(self.next.next_multiple_of(PAGE));
     }
 
     /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder.

@@ -119,7 +119,11 @@ static int waits_awake(uint32_t me, int64_t end) {
   do {
     for (int i = 0; i < 100; i++) {
       if (is_turn_of(me)) return 1;
+#ifdef __aarch64__
+      __asm__ volatile("isb");
+#else
       __builtin_ia32_pause();
+#endif
     }
   } while (nanoseconds() < end);
   return 0;
@@ -450,8 +454,9 @@ static const char *refusal(const ec_host *the_host, const ec_options *options) {
   if (host) return "there is a core already";
   if (the_host->version != EC_VERSION || the_host->size != sizeof(ec_host)) return "the host has another version or size";
   if (options->version != EC_VERSION || options->size != sizeof(ec_options)) return "the options have another version or size";
-  if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("fma"))
-    return "this processor has no AVX2, BMI2 or FMA";
+#ifdef __x86_64__
+  if (!__builtin_cpu_supports("x86-64-v3")) return "this processor has no AVX2, BMI2 or FMA";
+#endif
   return NULL;
 }
 

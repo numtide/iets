@@ -11,6 +11,9 @@ unsafe extern "C" {
     fn native_small_pages(at: usize, bytes: usize);
 }
 
+/// A multiple of the size of a page. On ARM, the kernel decides between 4, 16 and 64 KiB.
+pub const PAGE: usize = if cfg!(target_arch = "aarch64") { 64 << 10 } else { 4096 };
+
 /// `reserve` without huge pages.
 pub const SMALL_PAGES: usize = usize::MAX;
 

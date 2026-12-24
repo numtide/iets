@@ -36,12 +36,16 @@ pub mod internal;
 pub mod json;
 #[cfg(feature = "rattle")]
 mod lanes;
-#[cfg(not(feature = "rattle"))]
+#[cfg(all(not(feature = "rattle"), target_feature = "avx2"))]
 #[path = "lanes_rustc.rs"]
 mod lanes;
+#[cfg(not(any(feature = "rattle", target_feature = "avx2")))]
+mod lanes_16;
+#[cfg(not(any(feature = "rattle", target_feature = "avx2")))]
+use lanes_16::{plain as lanes, scan as lanes_scan};
 #[cfg(feature = "rattle")]
 mod lanes_scan;
-#[cfg(not(feature = "rattle"))]
+#[cfg(all(not(feature = "rattle"), target_feature = "avx2"))]
 #[path = "lanes_scan_rustc.rs"]
 mod lanes_scan;
 mod lanes_text;

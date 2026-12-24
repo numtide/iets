@@ -1,11 +1,14 @@
 /* SHA-256 over whole blocks, with the SHA instructions if the processor has them. The caller pads (FIPS 180-4, 5.1.1). */
+#ifdef __aarch64__
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#else
 #include <cpuid.h>
 #include <immintrin.h>
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-
-#define NI __attribute__((target("sha,sse4.1")))
 
 static const uint32_t K[64] __attribute__((aligned(16))) = {
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -19,6 +22,37 @@ static const uint32_t K[64] __attribute__((aligned(16))) = {
 };
 
 /* `lanes` separate messages in step: one message can't fill the SHA unit, since each round waits for the last. */
+#ifdef __aarch64__
+#define NI __attribute__((target("+sha2")))
+NI static inline __attribute__((always_inline))
+void with_sha(uint32_t (*state)[8], const uint8_t *const *data, size_t blocks, const int lanes) {
+  uint32x4_t abcd[2], efgh[2], w[2][4];
+  for (int l = 0; l < lanes; l++) abcd[l] = vld1q_u32(state[l]), efgh[l] = vld1q_u32(state[l] + 4);
+  for (size_t at = 0; at < blocks * 64; at += 64) {
+    uint32x4_t abcd0[2], efgh0[2];
+    for (int l = 0; l < lanes; l++) abcd0[l] = abcd[l], efgh0[l] = efgh[l];
+#pragma GCC unroll 16
+    for (int i = 0; i < 16; i++) {
+#pragma GCC unroll 2
+      for (int l = 0; l < lanes; l++) {
+        uint32x4_t *now = &w[l][i % 4], next = w[l][(i + 1) % 4];
+        if (i < 4) {
+          *now = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data[l] + at + 16 * i)));
+        } else {
+          *now = vsha256su1q_u32(vsha256su0q_u32(*now, next), w[l][(i + 2) % 4], w[l][(i + 3) % 4]);
+        }
+        uint32x4_t k = vaddq_u32(*now, vld1q_u32(K + 4 * i)), old = abcd[l];
+        abcd[l] = vsha256hq_u32(old, efgh[l], k);
+        efgh[l] = vsha256h2q_u32(efgh[l], old, k);
+      }
+    }
+    for (int l = 0; l < lanes; l++) abcd[l] = vaddq_u32(abcd[l], abcd0[l]), efgh[l] = vaddq_u32(efgh[l], efgh0[l]);
+  }
+  for (int l = 0; l < lanes; l++) vst1q_u32(state[l], abcd[l]), vst1q_u32(state[l] + 4, efgh[l]);
+}
+static int finds_sha(void) { return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0; }
+#else
+#define NI __attribute__((target("sha,sse4.1")))
 NI static inline __attribute__((always_inline))
 void with_sha(uint32_t (*state)[8], const uint8_t *const *data, size_t blocks, const int lanes) {
   const __m128i swap = _mm_set_epi64x(0x0c0d0e0f08090a0b, 0x0405060700010203);
@@ -56,6 +90,11 @@ void with_sha(uint32_t (*state)[8], const uint8_t *const *data, size_t blocks, c
     _mm_storeu_si128((__m128i *)state[l] + 1, _mm_alignr_epi8(dchg, feba, 8));
   }
 }
+static int finds_sha(void) {
+  unsigned a, b = 0, c, d;
+  return __get_cpuid_count(7, 0, &a, &b, &c, &d) && b & bit_SHA;
+}
+#endif
 
 NI static void one(uint32_t (*state)[8], const uint8_t *const *data, size_t blocks) { with_sha(state, data, blocks, 1); }
 NI static void two(uint32_t (*state)[8], const uint8_t *const *data, size_t blocks) { with_sha(state, data, blocks, 2); }
@@ -95,8 +134,7 @@ static int has_sha; /* 0: not known yet, 1: no, 2: yes */
 int native_sha256_fast(int never) {
   int known = __atomic_load_n(&has_sha, __ATOMIC_RELAXED);
   if (!known || never) {
-    unsigned a, b = 0, c, d;
-    known = !never && __get_cpuid_count(7, 0, &a, &b, &c, &d) && b & bit_SHA ? 2 : 1;
+    known = !never && finds_sha() ? 2 : 1;
     __atomic_store_n(&has_sha, known, __ATOMIC_RELAXED);
   }
   return known == 2;

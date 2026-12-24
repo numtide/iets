@@ -14,6 +14,14 @@ static const char file_text[] = "error: a file that the evaluator uses became sh
 static const char panic_text[] = "error: panic\n";
 static const char trap_text[] = "error: out of stack or table space\n";
 
+#ifdef __aarch64__
+#define SP(context) ((context)->uc_mcontext.sp)
+#define PC(context) ((context)->uc_mcontext.pc)
+#else
+#define SP(context) ((uintptr_t)(context)->uc_mcontext.gregs[REG_RSP])
+#define PC(context) ((uintptr_t)(context)->uc_mcontext.gregs[REG_RIP])
+#endif
+
 /* The guard below a stack: Rattle's has this size, and Linux keeps this gap below the first thread's stack. */
 #define STACK_GUARD (1 << 20)
 
@@ -50,8 +58,7 @@ static int is_foreign(int number, siginfo_t *info, void *context) {
 
 static void on_fault(int number, siginfo_t *info, void *context) {
   if (is_foreign(number, info, context)) return;
-  const greg_t *registers = ((ucontext_t *)context)->uc_mcontext.gregs;
-  uintptr_t at = (uintptr_t)info->si_addr, stack = registers[REG_RSP];
+  uintptr_t at = (uintptr_t)info->si_addr, stack = SP((ucontext_t *)context), code = PC((ucontext_t *)context);
   for (size_t i = 0; i < guard_count; i++) {
     if (at - guards[i].at < guards[i].bytes) end(guards[i].text, guards[i].size);
   }
@@ -59,22 +66,26 @@ static void on_fault(int number, siginfo_t *info, void *context) {
   if (number == SIGBUS) end(file_text, sizeof file_text - 1);
   if (on_end) {
     static char text[128];
-    end(text, snprintf(text, sizeof text, "invalid access at 0x%zx, from 0x%zx\n", (size_t)at, (size_t)registers[REG_RIP]));
+    end(text, snprintf(text, sizeof text, "invalid access at 0x%zx, from 0x%zx\n", (size_t)at, (size_t)code));
   }
-  dprintf(2, "error: invalid memory access at 0x%zx, from the code at 0x%zx\n", (size_t)at, (size_t)registers[REG_RIP]);
+  dprintf(2, "error: invalid memory access at 0x%zx, from the code at 0x%zx\n", (size_t)at, (size_t)code);
   signal(number, SIG_DFL); /* The access runs again, and then ends the process. */
 }
 
 /* A Rattle function runs `int3` if its frame doesn't fit above the limit in r15, or if the space for tables is full. */
 static void on_trap(int number, siginfo_t *info, void *context) {
-  const greg_t *registers = ((ucontext_t *)context)->uc_mcontext.gregs;
   if (is_foreign(number, info, context)) return;
+#ifdef __x86_64__
   /* A panic of Rattle, and an abort of Rust. */
   if (number != SIGTRAP) end(panic_text, sizeof panic_text - 1);
+  const greg_t *registers = ((ucontext_t *)context)->uc_mcontext.gregs;
   /* Below zero if the caller's frame ended just at the limit. */
   int64_t room = registers[REG_RSP] - registers[REG_R15];
   if (room < STACK_GUARD) end(stack_text, sizeof stack_text - 1);
   end(trap_text, sizeof trap_text - 1);
+#else
+  end(panic_text, sizeof panic_text - 1);
+#endif
 }
 
 /* An access to these bytes ends the process with `text`, which has to stay valid. Returns 0 if there is no room. */

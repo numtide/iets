@@ -50,9 +50,21 @@ const MAX_ORIGINS: usize = 1 << 24;
 /// How many pairs `Origins::pair` looks at to find an older one with the same right side.
 const MAX_LOOP: u32 = 8;
 
+const LAST_PAIRS: usize = 1 << 10;
+
+/// What `Origins::pair` gave last for some arguments. No arguments are all 0.
+#[derive(Clone, Copy, Default)]
+struct LastPair {
+    left: OriginId,
+    right: OriginId,
+    right_shape: ShapeId,
+    result: OriginId,
+}
+
 /// The fields of `Vm` for this module.
 pub struct Origins {
     all: Shared<All>,
+    last_pairs: Box<[LastPair; LAST_PAIRS]>,
     /// By file.
     pub(crate) lines: RefCell<HashMap<FileId, Lines>>,
 }
@@ -66,7 +78,7 @@ impl Default for Origins {
     fn default() -> Origins {
         let all =
             All { entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12), index: Numbers::new(1 << 13) };
-        let mut origins = Origins { all: Shared::new(all), lines: RefCell::default() };
+        let mut origins = Origins::with(Shared::new(all));
         // Nobody reads entry 0.
         origins.intern(OriginEntry::Lit(NONE));
         origins
@@ -74,9 +86,13 @@ impl Default for Origins {
 }
 
 impl Origins {
+    fn with(all: Shared<All>) -> Origins {
+        Origins { all, last_pairs: Box::new([LastPair::default(); LAST_PAIRS]), lines: RefCell::default() }
+    }
+
     /// The same origins for a helper thread.
     pub fn again(&self, helper: u32) -> Origins {
-        Origins { all: self.all.again(helper), lines: RefCell::default() }
+        Origins::with(self.all.again(helper))
     }
 
     pub fn bytes(&self) -> usize {
@@ -132,8 +148,18 @@ impl Origins {
         if left == right {
             return left;
         }
-        let entry = OriginEntry::Pair { left, right, right_shape };
-        if let Ok(known) = self.find(entry) {
+        let place = pair_place(left, right, right_shape);
+        let last = self.last_pairs[place];
+        if (last.left, last.right, last.right_shape) == (left, right, right_shape) {
+            return last.result;
+        }
+        let result = self.new_pair(left, right, right_shape);
+        self.last_pairs[place] = LastPair { left, right, right_shape, result };
+        result
+    }
+
+    fn new_pair(&mut self, left: OriginId, right: OriginId, right_shape: ShapeId) -> OriginId {
+        if let Ok(known) = self.find(OriginEntry::Pair { left, right, right_shape }) {
             return known;
         }
         let left = self.without(left, right, right_shape, MAX_LOOP);
@@ -157,6 +183,12 @@ impl Origins {
             left => self.intern(OriginEntry::Pair { left, right: other, right_shape: shape }),
         }
     }
+}
+
+#[inline(always)]
+fn pair_place(left: OriginId, right: OriginId, right_shape: ShapeId) -> usize {
+    let mixed = (pair(left, right) ^ (right_shape as u64) << 20).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 40) as usize % LAST_PAIRS
 }
 
 impl Vm {
@@ -195,9 +227,7 @@ impl Vm {
     pub fn attr_file(&mut self, origin: OriginId, name: Sym) -> Option<FileId> {
         let file = match self.written(origin, name)? {
             (OriginEntry::Lit(literal), _) => self.code.units[self.unit_of_literal(literal)? as usize].file,
-            (OriginEntry::Formals(body), _) => {
-                self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file
-            }
+            (OriginEntry::Formals(body), _) => self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file,
             (OriginEntry::Dynamic { at, .. }, _) => at.file,
             _ => return None,
         };

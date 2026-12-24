@@ -68,6 +68,21 @@ fn found_at(overlay: Word, name: Sym) -> usize {
     (mixed >> 8) % FOUND
 }
 
+/// The cells of a set, in the order of its shape.
+pub(crate) struct Cells {
+    start: *const Word,
+    count: u32,
+}
+
+impl Cells {
+    #[inline(always)]
+    pub fn at(&self, i: u32) -> Word {
+        assert!(i < self.count);
+        // SAFETY: an object has its place until the end of the program.
+        unsafe { par::read(self.start.add(i as usize)) }
+    }
+}
+
 impl Vm {
     #[inline(always)]
     pub fn is_set(&self, w: Word) -> bool {
@@ -133,6 +148,19 @@ impl Vm {
         Some(unsafe { self.read_slot(s, slot) })
     }
 
+    /// `get` for a name that this program looks for in many sets with few shapes, such as `outPath`.
+    #[inline]
+    pub(crate) fn get_known(&mut self, s: Word, y: Sym) -> Option<Word> {
+        if s == EMPTY_SET {
+            return None;
+        }
+        if self.is_overlay(s) {
+            return self.overlay_get(s, y);
+        }
+        let slot = self.shapes.find_known(self.shape_word(s), y)?;
+        Some(unsafe { self.read_slot(s, slot) })
+    }
+
     /// The cell word at an index of the shape.
     pub fn slot(&mut self, s: Word, i: u32) -> Word {
         let shape = self.shape_of(s);
@@ -150,10 +178,12 @@ impl Vm {
     }
 
     /// The k-th name in byte order, and its cell. `shape` is `shape_of(s)`.
+    #[inline(always)]
     pub fn nth_by_name(&mut self, s: Word, shape: ShapeId, k: u32) -> (Sym, Word) {
         self.shapes.order(shape, &self.syms);
         let (name, slot) = self.shapes.nth_by_name(shape, k);
-        (name, self.slot(s, slot))
+        assert_eq!(shape, self.shape_word(s));
+        (name, if self.is_overlay(s) { self.overlay_slot(s, slot) } else { unsafe { self.read_slot(s, slot) } })
     }
 
     /// All cells in the order of the shape. This fills a mapped set and makes an overlay flat.
@@ -175,6 +205,12 @@ impl Vm {
             let cell = par::read(at(s).add(SLOTS + i as usize));
             if cell == HOLE { self.fill_hole(s, i) } else { cell }
         }
+    }
+
+    /// All cells. This fills a mapped set and makes an overlay flat.
+    pub(crate) fn cells(&mut self, s: Word) -> Cells {
+        let count = self.set_size(s);
+        Cells { start: if count == 0 { std::ptr::null() } else { unsafe { self.all_slots(s) } }, count }
     }
 
     /// `s` is not empty.

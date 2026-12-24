@@ -292,6 +292,12 @@ impl Shapes {
         if found != 0 { Some(found.trailing_zeros()) } else { None }
     }
 
+    /// `find_again`, but the answer for a small shape is quick to find.
+    #[inline(always)]
+    pub(crate) fn find_known(&mut self, s: ShapeId, y: Sym) -> Option<u32> {
+        if self.size(s) > 8 { self.find_again(s, y) } else { self.find(s, y) }
+    }
+
     /// The slot of a name, or `NONE`, if this is one of the last searches.
     #[inline(always)]
     pub(crate) fn recent(&self, s: ShapeId, y: Sym) -> Option<u32> {

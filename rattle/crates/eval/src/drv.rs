@@ -342,7 +342,7 @@ impl Vm {
                 draft.needs_rpc = words(&draft.env[start..]).any(|name| name == BUILDER_RPC);
                 draft.submits_outputs = draft.needs_rpc && self.has_feature("dynamic-derivations");
             }
-            _ if self.syms.text(key) == b"exportReferencesGraph" => draft.graph = Some(draft.env[start..].to_vec()),
+            sym::EXPORT_REFERENCES_GRAPH => draft.graph = Some(draft.env[start..].to_vec()),
             _ => {}
         }
         end_entry(key, start, draft);

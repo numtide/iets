@@ -73,10 +73,19 @@ impl<'w> Writer<'w> {
         Writer { out, contexts, problem: None, strict: true, share: NO_COPIES, is_outer: false }
     }
 
+    #[inline(always)]
     fn string(&mut self, text: &[u8]) {
         let start = self.out.len() + 1;
         let is_ascii = write_json_string(text, self.out);
-        if !is_ascii && self.problem.is_none() {
+        if !is_ascii {
+            self.check_utf8(text, start);
+        }
+    }
+
+    /// `start` is the place of the text in `out`.
+    #[inline(never)]
+    fn check_utf8(&mut self, text: &[u8], start: usize) {
+        if self.problem.is_none() {
             self.problem = std::str::from_utf8(text).err().map(|error| {
                 let problem = format!("[json.exception.type_error.316] {}", utf8_problem(text, error));
                 (problem, start + len_before_problem(text, error))
@@ -194,10 +203,25 @@ impl Vm {
     }
 
     /// `at` is the attribute that has the value.
-    fn write_json(&mut self, v: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
-        self.nested_at(at, |vm| vm.write_json_value(v, copy, at, to))
+    #[inline(always)]
+    fn write_json(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
+        if let Some(v) = self.heap.done(cell)
+            && let Some((text, context)) = self.heap.str(&self.syms, v)
+            && self.has_room_for_call()
+        {
+            to.string(text);
+            to.contexts.add(context);
+            return Ok(());
+        }
+        self.write_json_nested(cell, copy, at, to)
     }
 
+    #[inline(never)]
+    fn write_json_nested(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
+        self.nested_at(at, |vm| vm.write_json_value(cell, copy, at, to))
+    }
+
+    #[inline(always)]
     fn write_json_value(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
         let v = if to.strict {
             self.forced(cell).inspect_err(|_| self.place_call_at(at))?

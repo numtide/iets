@@ -159,6 +159,12 @@ impl Vm {
         result
     }
 
+    /// Whether `start_call` is sure to say yes.
+    #[inline(always)]
+    pub(crate) fn has_room_for_call(&self) -> bool {
+        self.machine.cs < self.machine.limit && self.machine.native_depth < self.machine.most_native
+    }
+
     /// The start of a native call. After it, there must be an `end_call`.
     #[inline(always)]
     pub(crate) fn start_call(&mut self, at: Place) -> Result<(), Failed> {
@@ -305,7 +311,7 @@ impl Vm {
     fn sets_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
         if self.is_derivation(a)?
             && self.is_derivation(b)?
-            && let (Some(x), Some(y)) = (self.get(a, sym::OUT_PATH), self.get(b, sym::OUT_PATH))
+            && let (Some(x), Some(y)) = (self.get_known(a, sym::OUT_PATH), self.get_known(b, sym::OUT_PATH))
         {
             return self.cell_eq(x, y);
         }
@@ -356,8 +362,12 @@ impl Vm {
         // The slots that do not surely have equal values, and those that have equal literals.
         let (mut slots, mut literals, mut are_open) = (Vec::new(), Vec::new(), false);
         let first = self.ops.literals;
+        let (left, right) = (self.cells(a), self.cells(b));
         for i in 0..self.shapes.size(shape) {
-            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            let (x, y) = (left.at(i), right.at(i));
+            if x == y && x >= FIRST_IMMEDIATE {
+                continue;
+            }
             let before = self.ops.literals;
             let known = self.known_eq(x, y, KNOWN_LEVELS);
             are_open |= known.is_none();
@@ -521,8 +531,12 @@ impl Vm {
 
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
     fn known_eq(&mut self, x: Word, y: Word, levels: u32) -> Option<bool> {
-        let (a, b) = (self.sure_value(x)?, self.sure_value(y)?);
-        if x == y || a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y) {
+        let a = self.sure_value(x)?;
+        if x == y {
+            return Some(true);
+        }
+        let b = self.sure_value(y)?;
+        if a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y) {
             return Some(true);
         }
         if !is_obj(a) && !is_obj(b) {
@@ -552,7 +566,7 @@ impl Vm {
 
     fn known_sets_eq(&mut self, a: Word, b: Word, levels: u32) -> Option<bool> {
         for set in [a, b] {
-            if let Some(kind) = self.get(set, sym::TYPE)
+            if let Some(kind) = self.get_known(set, sym::TYPE)
                 && self
                     .heap
                     .done(kind)
@@ -567,8 +581,9 @@ impl Vm {
             return differ.then_some(false);
         }
         let mut is_equal = true;
+        let (left, right) = (self.cells(a), self.cells(b));
         for i in 0..self.shapes.size(shape) {
-            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            let (x, y) = (left.at(i), right.at(i));
             is_equal &= self.known_eq(x, y, levels)?;
         }
         Some(is_equal)
@@ -579,7 +594,7 @@ impl Vm {
         if !self.is_set(v) {
             return Ok(false);
         }
-        let Some(kind) = self.get(v, sym::TYPE) else { return Ok(false) };
+        let Some(kind) = self.get_known(v, sym::TYPE) else { return Ok(false) };
         let kind = self.forced(kind).inspect_err(|_| self.place_call(v, sym::TYPE))?;
         Ok(self.heap.is_string(kind) && self.text_of(kind) == b"derivation")
     }
@@ -808,7 +823,7 @@ impl Vm {
         if !self.is_set(v) {
             return then(self, from);
         }
-        if let Some(f) = self.get(v, sym::TO_STRING) {
+        if let Some(f) = self.get_known(v, sym::TO_STRING) {
             let Ok(value) = self.called(f, &[v]) else {
                 self.place_call(v, sym::TO_STRING);
                 return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
@@ -819,7 +834,7 @@ impl Vm {
                 self.trace_part(v, sym::TO_STRING, "while using the result of the `__toString` attribute")
             });
         }
-        if let Some(cell) = self.get(v, sym::OUT_PATH) {
+        if let Some(cell) = self.get_known(v, sym::OUT_PATH) {
             let Ok(value) = self.forced(cell) else {
                 self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));

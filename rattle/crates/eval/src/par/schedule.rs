@@ -28,16 +28,16 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// 8 threads make one NixOS system 5 % faster than 4 do, but they need a third more cycles. For a set of all packages
-    /// they save a third of the time.
+    /// 8 threads make one NixOS system 15 to 20 % faster than 4 do, for 3 to 17 % more processor time and 6 % more memory.
     pub fn for_processors(count: usize) -> Settings {
-        let threads = |most: usize| count.clamp(1, most) as u32;
-        Settings { width: threads(4), most: threads(8), ..Settings::with_threads(1) }
+        Settings::with_threads(count.min(8) as u32)
     }
 
     pub fn with_threads(count: u32) -> Settings {
         let count = count.clamp(1, MAX_THREADS as u32 - 8);
-        Settings { width: count, most: count, spare: 24.min(MAX_THREADS as u32 - count), batch: 4, start: 100 }
+        // With 24, one system needs 15 % more memory, and no less time.
+        let spare = (count + 4).min(24).min(MAX_THREADS as u32 - count);
+        Settings { width: count, most: count, spare, batch: 4, start: 100 }
     }
 }
 
@@ -643,7 +643,7 @@ mod tests {
             let settings = Settings::for_processors(processors);
             (settings.width, settings.most)
         };
-        assert_eq!([0, 1, 2, 4, 6, 64].map(counts), [(1, 1), (1, 1), (2, 2), (4, 4), (4, 6), (4, 8)]);
+        assert_eq!([0, 1, 2, 4, 6, 64].map(counts), [(1, 1), (1, 1), (2, 2), (4, 4), (6, 6), (8, 8)]);
         for count in [1, 8, 1000] {
             let settings = Settings::with_threads(count);
             assert!(settings.width + settings.spare <= MAX_THREADS as u32);

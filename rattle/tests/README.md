@@ -73,7 +73,7 @@ itself, so it needs a copy with another `BASE` in `word.rs`, and with a full add
 
 ## With several threads
 
-The program uses 4 threads where it can, and 8 for a set of many results. So nearly all of these scripts test threads. These
+The program uses 8 threads where it can. So nearly all of these scripts test threads. These
 settings change that for each program that a script starts:
 
 - `NIXEVAL_WORKERS=8`: the number of threads. The option `--workers` of `eval` is stronger.

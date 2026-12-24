@@ -44,7 +44,7 @@ in no other file.
 
 ## Several threads
 
-By default, 4 threads evaluate one result, and up to 8 a set of at least 8 results, but no more than this process has processors.
+By default, 8 threads evaluate, but no more than this process has processors.
 `--workers N` sets the number. Commands that need the order of Nix all the time have one thread: see `cli/threads.rs`.
 `par::is_on()` tells whether there is more than one.
 

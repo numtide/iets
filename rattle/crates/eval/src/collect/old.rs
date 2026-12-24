@@ -10,7 +10,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::mark::{Marker, size_of_object};
+use super::mark::{MANY_CELLS, Marker, size_of_object};
 use super::slide::DEAD;
 use crate::heap::views::{items_in_buffer, items_in_list, owner_of_view};
 use crate::heap::{EndWords, FIRST_OBJECT, SLOTS, at, read_pair, read_shared, state};
@@ -121,9 +121,7 @@ impl<const MANY: bool> Marker<'_, MANY> {
                     self.root(object.add(FLAT));
                     LAYERS..words
                 } else if kind == Kind::Buffer as u8 {
-                    for i in items_in_buffer(object) {
-                        self.old_item(object.add(i));
-                    }
+                    self.old_items(object, items_in_buffer(object));
                     0..0
                 } else {
                     0..0
@@ -182,9 +180,7 @@ impl<const MANY: bool> Marker<'_, MANY> {
                 }
                 return false;
             };
-            for i in cells {
-                self.old_item(object.add(i));
-            }
+            self.old_items(object, cells);
             false
         }
     }
@@ -193,6 +189,15 @@ impl<const MANY: bool> Marker<'_, MANY> {
         unsafe {
             if let Some(owner) = owner_of_view(object) {
                 self.root(owner);
+            }
+        }
+    }
+
+    unsafe fn old_items(&mut self, object: *mut u32, items: Range<usize>) {
+        for first in items.clone().step_by(MANY_CELLS) {
+            unsafe {
+                (first..items.end.min(first + MANY_CELLS)).for_each(|i| self.old_item(object.add(i)));
+                self.finish_some();
             }
         }
     }
@@ -255,16 +260,19 @@ impl<const MANY: bool> Marker<'_, MANY> {
     /// thunk that is done, but only if it is no word of the new part. No state is a word of the new part.
     unsafe fn old_thunks(&mut self, words: &Range<Word>, is_mixed: bool) -> bool {
         let mut crosses = false;
-        for w in words.clone() {
-            unsafe {
-                let thunk = at(w);
-                if *thunk & 3 == state::DONE && !self.ground.is_new(*thunk) {
-                    self.root(thunk.add(1));
-                } else if is_mixed {
-                    let known = self.roots.count();
-                    crosses |= self.old_unit(thunk) || self.roots.count() != known;
+        for first in words.clone().step_by(MANY_CELLS) {
+            for w in first..words.end.min(first + MANY_CELLS as u32) {
+                unsafe {
+                    let thunk = at(w);
+                    if *thunk & 3 == state::DONE && !self.ground.is_new(*thunk) {
+                        self.root(thunk.add(1));
+                    } else if is_mixed {
+                        let known = self.roots.count();
+                        crosses |= self.old_unit(thunk) || self.roots.count() != known;
+                    }
                 }
             }
+            unsafe { self.finish_some() };
         }
         crosses
     }
@@ -291,5 +299,43 @@ impl<const MANY: bool> Marker<'_, MANY> {
             }
             has_new_list
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: EndWords = EndWords { objects: FIRST_OBJECT, thunks: FIRST_THUNK };
+
+    fn after(words: Word) -> EndWords {
+        EndWords { objects: FIRST_OBJECT + words, thunks: FIRST_THUNK + words }
+    }
+
+    /// Where the pieces with `is_mixed` start, counted from the first word.
+    fn mixed(pieces: &[Piece]) -> (Vec<Word>, Vec<Word>) {
+        let mixed = pieces.iter().filter(|piece| piece.is_mixed).map(|piece| piece.words.start);
+        let (thunks, objects): (Vec<Word>, Vec<Word>) = mixed.partition(|&start| start >= FIRST_THUNK);
+        (
+            objects.iter().map(|start| start - FIRST_OBJECT).collect(),
+            thunks.iter().map(|start| start - FIRST_THUNK).collect(),
+        )
+    }
+
+    #[test]
+    fn only_new_and_crossing_pieces_are_mixed() {
+        let mut crossings = Crossings::default();
+        let borders = [10, 20, 30, 40].map(after);
+        let pieces = crossings.pieces(&borders, after(30), true);
+        assert_eq!(mixed(&pieces), (vec![0, 10, 20], vec![0]));
+        pieces[1].crosses.store(true, Ordering::Relaxed);
+        crossings.note_collection(pieces, after(30), after(40));
+        // Everything is older than what comes after 40.
+        assert_eq!(mixed(&crossings.pieces(&borders, after(40), true)), (vec![], vec![]));
+        // The things after 30 moved, but one old piece still has their words.
+        assert_eq!(mixed(&crossings.pieces(&borders, after(30), true)), (vec![10], vec![]));
+        assert_eq!(mixed(&crossings.pieces(&borders, after(20), true)), (vec![0, 10], vec![0]));
+        assert_eq!(mixed(&crossings.pieces(&borders, after(20), false)), (vec![], vec![]));
+        assert!(crossings.pieces(&[], START, true).is_empty());
     }
 }

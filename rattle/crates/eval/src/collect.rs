@@ -373,28 +373,32 @@ impl Vm {
         let (own, end) = (self.heap.own_ends(), self.heap.new_border());
         self.collector.borders.push(end);
         self.collector.crossings.note(end, vec![own.objects..end.objects, own.thunks..end.thunks]);
+        if self.collector.count == 0 && !self.collector.is_off {
+            self.set_goal(0);
+        }
     }
 
     unsafe fn look(&mut self, active: Active) {
         let all = bytes_before(self.heap.end_words());
-        let is_due = self.is_due();
         let border = self.heap.new_border();
         self.collector.borders.push(border);
+        let (first, fence) = self.fence();
+        let is_outside = self.is_outside(bytes_before(fence));
+        let fence = self.fence_after_survivors(fence);
+        let old = bytes_before(fence);
+        let is_due = self.is_due(is_outside);
         let (is_test, is_test_due) = self.look_in_test(all);
         if is_test && !is_due && !is_test_due {
             return self.look_later();
         }
-        let (first, fence) = self.fence();
-        let fence = self.fence_after_survivors(fence);
-        let old = bytes_before(fence);
         // A collection reads the old part, too. A helper can take a new part before the fence is there.
         let is_good = is_due && all >= Goal::least_after(old);
         if is_good || is_test_due {
             let settled = bytes_before(self.collector.settled);
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, active) }) else { return };
-            self.rest_helpers(all - settled);
+            self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
             if is_good {
-                self.set_goal_after(seen, old, settled);
+                self.set_goal_after(seen, old, settled, is_outside);
             }
         }
         if is_good || is_test && !is_due {
@@ -405,9 +409,10 @@ impl Vm {
             self.let_helpers_use(all);
         }
         let step = self.next_step(old);
-        self.heap.look_after(step, is_due);
+        let is_due_outside = self.is_due(true);
+        self.heap.look_after(step, is_due_outside);
         self.collector.tried = (first, all);
-        if is_due {
+        if is_due_outside {
             self.look_after_run();
         }
     }
@@ -419,7 +424,6 @@ impl Vm {
         if stress == 0 {
             return (false, false);
         }
-        self.fence();
         (self.collector.points, self.collector.all_points) = (self.collector.points + 1, self.collector.all_points + 1);
         let is_due = self.collector.points >= stress * (1 + all / MIB);
         if is_due {

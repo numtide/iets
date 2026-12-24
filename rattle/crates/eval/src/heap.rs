@@ -38,6 +38,7 @@ use crate::team::Caches;
 use crate::word::*;
 
 pub(crate) mod views;
+
 use views::{FIRST_SPECIAL, LONG_LIST, VIEW};
 
 /// The state word of a thunk. The two low bits tell the kind of state.
@@ -700,12 +701,14 @@ impl Heap {
         if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
             let least = words * 4 + 8 * SMALL_WORDS;
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
+            let is_first = self.team.is_some() && self.object_end == 0;
+            let least = least.max(Part::Objects.usual_step(is_first));
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
             let (space, part) = more.unwrap_or_else(|| self.end("heap"));
             if space.next != old.next {
                 Heap::close(old);
             }
-            if self.team.is_some() && self.object_end == 0 {
+            if is_first {
                 sys::start_small(part.0);
             }
             self.set_objects(space);
@@ -731,9 +734,11 @@ impl Heap {
         {
             let least = words * 4 + 8 * SMALL_WORDS;
             let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
+            let is_first = self.team.is_some() && self.thunk_end == 0;
+            let least = least.max(Part::Thunks.usual_step(is_first));
             let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));
             let (space, part) = more.unwrap_or_else(|| self.end("heap"));
-            if self.team.is_some() && self.thunk_end == 0 {
+            if is_first {
                 sys::start_small(part.0);
             }
             self.set_thunks(space);

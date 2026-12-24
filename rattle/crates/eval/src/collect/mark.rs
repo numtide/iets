@@ -8,8 +8,8 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use super::area::Area;
 use super::cut::{Cuts, Moves, Part};
@@ -41,6 +41,9 @@ const PLACE: usize = 8;
 /// How much work a marker gives to another one, at most and at least.
 const MOST_GIVEN: usize = 1 << 12;
 const LEAST_GIVEN: usize = 1 << 5;
+/// A marker looks at so many cells of a long object before it goes on with what it found there. The rest waits as one entry, so a
+/// marker needs little memory of its own. The system does not get such memory back from each thread.
+pub(super) const MANY_CELLS: usize = 1 << 12;
 /// For `Ground::seen_origins`. `SEEN` can mean that nobody knows yet whether there is a new list.
 const SEEN: u8 = 1;
 const SEEN_WITHOUT_LIST: u8 = 2;
@@ -72,6 +75,8 @@ pub(super) struct Work {
     places: Vec<Place>,
     /// What some code needs of a frame: a part of the groups of `Uses`, and the frame.
     closures: Vec<(Range<u32>, Word)>,
+    /// The other cells of long objects: the first place, and how many.
+    cells: Vec<(Place, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -370,7 +375,8 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
             return self.add_weight();
         }
         let next = AtomicUsize::new(0);
-        let (ground, pool, roots) = (self.ground, Pool::new(std::mem::take(&mut self.work)), Mutex::new(Roots::default()));
+        let (ground, pool, roots) =
+            (self.ground, Pool::new(std::mem::take(&mut self.work)), Mutex::new(Roots::default()));
         crew.together(|| {
             let mut marker = Marker::<MANY>::new(ground);
             if pool.enter() {
@@ -416,6 +422,8 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
                 self.finish_places();
             } else if !self.work.open.is_empty() {
                 self.finish_words();
+            } else if !self.work.cells.is_empty() {
+                self.finish_cells();
             } else if !self.parts.is_empty() {
                 self.finish_parts();
             } else {
@@ -480,7 +488,7 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
         }
         for Part { owner, is_text, units } in new {
             if !is_text {
-                units.for_each(|i| unsafe { self.cell(at(owner).add(i)) });
+                self.work.cells.push((Place(at(owner).wrapping_add(units.start)), units.len()));
             }
         }
     }
@@ -610,9 +618,34 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
                 debug_assert!(kind != Kind::Frame as u8);
                 return;
             };
+            if cells.len() > MANY_CELLS {
+                return self.work.cells.push((Place(object.add(cells.start)), cells.len()));
+            }
             for i in cells {
                 self.cell(object.add(i));
             }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn finish_cells(&mut self) {
+        let Some((first, count)) = self.work.cells.pop() else { return };
+        let now = count.min(MANY_CELLS);
+        if now < count {
+            self.work.cells.push((Place(first.0.wrapping_add(now)), count - now));
+        }
+        for i in 0..now {
+            unsafe { self.cell(first.0.add(i)) };
+        }
+    }
+
+    /// For a loop over many places, after `MANY_CELLS` of them.
+    #[cold]
+    #[inline(never)]
+    pub(super) unsafe fn finish_some(&mut self) {
+        while self.work.places.len() + self.work.open.len() >= MANY_CELLS {
+            unsafe { self.step() };
         }
     }
 
@@ -670,8 +703,13 @@ impl Work {
             list.split_off(list.len() - (list.len() / 2).min(MOST_GIVEN))
         }
         if self.open.len() + self.places.len() + self.closures.len() < LEAST_GIVEN {
-            return None;
+            let (first, count) = self.cells.last_mut().filter(|cells| cells.1 >= MANY_CELLS)?;
+            let kept = *count / 2;
+            let rest = (Place(first.0.wrapping_add(kept)), *count - kept);
+            *count = kept;
+            return Some(Work { cells: vec![rest], ..Work::default() });
         }
-        Some(Work { open: half(&mut self.open), places: half(&mut self.places), closures: half(&mut self.closures) })
+        let (open, places, closures) = (half(&mut self.open), half(&mut self.places), half(&mut self.closures));
+        Some(Work { open, places, closures, cells: Vec::new() })
     }
 }

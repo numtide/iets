@@ -94,6 +94,53 @@ fn results_are_equal_after_a_way_back() {
     }
 }
 
+/// A collection frees the attributes of a derivation. Later, the program makes the same one again.
+#[test]
+fn a_derivation_comes_again_after_its_attributes_went_away() {
+    let program = "let
+        drv = i: derivation { name = \"n\"; system = \"s\"; builder = \"/b\"; args = [ (toString (builtins.bitAnd i 3)) ]; };
+        on = i: derivation { name = \"m\"; system = \"s\"; builder = \"/b\"; needs = [ (drv i) (drv (i + 1)).outPath ]; };
+      in builtins.genList (i: [ (drv i).outPath (on i).drvPath ]) 30";
+    let as_json = format!("builtins.toJSON ({program})");
+    let (expected, ..) = json(Options::default(), program);
+    for read_only in [true, false] {
+        for count in [1, 7] {
+            let (text, collections, ..) = json(Options { read_only, ..stress(count) }, program);
+            assert_eq!(text, expected);
+            assert!(collections > 0);
+            let threads = Options { read_only, threads: many(3), ..stress(count) };
+            assert_eq!(eval_as_program(threads, &as_json, true), eval(&as_json));
+        }
+    }
+}
+
+#[test]
+fn helpers_rest_when_they_lose_most_of_their_work() {
+    let mut goal = Goal::default();
+    let mut rests = |lost: usize| {
+        goal.rest_helpers(100, lost);
+        goal.rest
+    };
+    assert_eq!([50, 51, 0].map(&mut rests), [0, 1, 0]);
+    assert_eq!([90, 0, 0].map(&mut rests), [2, 1, 0], "the first rest did not help");
+    assert_eq!([10, 90].map(&mut rests), [0, 1]);
+}
+
+#[test]
+fn the_goal_is_near_the_memory_of_nix() {
+    let (_lock, mut vm) = vm_with(Options::default());
+    assert!(!vm.is_due(true));
+    vm.set_goal_after(Weight(2000 * MIB), 0, 0, true);
+    let goal = vm.collector.goal.bytes;
+    assert!((3000 * MIB..3700 * MIB).contains(&goal), "{goal}");
+    let mut goals = |is_outside: bool| {
+        vm.set_goal_after(Weight(MIB), 0, MIB, is_outside);
+        (vm.collector.goal.low, vm.collector.goal.bytes)
+    };
+    assert_eq!(goals(false), (goal, 512 * MIB), "inside of native code, this says nothing about the program");
+    assert_eq!(goals(true), (512 * MIB, 512 * MIB));
+}
+
 #[test]
 fn a_message_comes_once() {
     let program = "let x = builtins.trace \"once\" 1; in builtins.genList (i: x + i) 40";

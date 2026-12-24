@@ -153,6 +153,9 @@ static IN_USE: AtomicBool = AtomicBool::new(false);
 /// The offsets of the next parts of the heap, for several threads.
 static NEXT_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_THUNKS: AtomicUsize = AtomicUsize::new(0);
+/// How many bytes the heap can have before the next collection, and how many threads there are.
+static HEAP_GOAL: AtomicUsize = AtomicUsize::new(usize::MAX);
+static HEAP_THREADS: AtomicUsize = AtomicUsize::new(1);
 
 /// The memory of one heap. The address is fixed, so a process has one at a time.
 pub struct Region {
@@ -178,6 +181,7 @@ impl Region {
         let areas = AREAS.get_or_init(|| reserve_areas().map_err(|error| error.raw_os_error().unwrap_or(0)));
         NEXT_OBJECTS.store(0, Ordering::Relaxed);
         NEXT_THUNKS.store(0, Ordering::Relaxed);
+        set_heap_goal(usize::MAX, 1);
         areas.map(|areas| Region { areas }).map_err(Error::from_raw_os_error)
     }
 
@@ -348,12 +352,34 @@ pub enum Part {
 }
 
 impl Part {
-    /// What a thread takes at once.
+    /// What a thread takes at most at once, if it does not need more.
     #[inline(always)]
     pub const fn step(self) -> usize {
         match self {
             Part::Objects => 16 << 20,
             Part::Thunks => 8 << 20,
+        }
+    }
+
+    /// Each part has a multiple of this. It is a huge page.
+    const LEAST_STEP: usize = 2 << 20;
+
+    pub const BOTH_STEPS: usize = Part::Objects.step() + Part::Thunks.step();
+
+    /// What a thread takes. The first part of a helper is small, because many helpers make only little.
+    ///
+    /// All threads fill their parts at the same time. So parts get smaller shortly before a collection. If not, the heap would
+    /// become larger than its goal by one part for each thread.
+    pub fn usual_step(self, is_first: bool) -> usize {
+        if is_first {
+            return Part::LEAST_STEP;
+        }
+        let left = HEAP_GOAL.load(Ordering::Relaxed).saturating_sub(Part::Objects.taken() + Part::Thunks.taken());
+        let share = left / HEAP_THREADS.load(Ordering::Relaxed) / 2;
+        if share >= Part::BOTH_STEPS {
+            self.step()
+        } else {
+            (share * self.step() / Part::BOTH_STEPS).max(Part::LEAST_STEP)
         }
     }
 
@@ -387,7 +413,7 @@ impl Part {
 
     /// `None` if there is no room, and an error with the start of the next free part if it is another one.
     fn take_at(self, start: usize, least: usize, room: usize) -> Option<std::result::Result<(usize, usize), usize>> {
-        let bytes = least.max(1).next_multiple_of(self.step());
+        let bytes = least.max(1).next_multiple_of(Part::LEAST_STEP);
         let end = start.checked_add(bytes).filter(|&end| end <= room)?;
         let part = (self.first() + start, self.first() + end);
         Some(self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed).map(|_| part))
@@ -395,7 +421,7 @@ impl Part {
 
     /// Everything after so many bytes is free again. With one thread only.
     pub fn free_after(self, bytes: usize) -> usize {
-        let taken = bytes.next_multiple_of(self.step());
+        let taken = bytes.next_multiple_of(Part::LEAST_STEP);
         self.next().store(taken, Ordering::Relaxed);
         self.first() + taken
     }
@@ -561,6 +587,11 @@ pub unsafe fn clean(from: usize, to: usize) {
 /// As for `clean`.
 pub unsafe fn zero(from: usize, to: usize) {
     unsafe { std::ptr::write_bytes(pointer(from), 0, to - from) };
+}
+
+pub(crate) fn set_heap_goal(bytes: usize, threads: usize) {
+    HEAP_GOAL.store(bytes, Ordering::Relaxed);
+    HEAP_THREADS.store(threads, Ordering::Relaxed);
 }
 
 /// The memory of the process in bytes, if the system tells it.

@@ -117,7 +117,7 @@ impl Vm {
         }
         let bytes = bytes_before(self.heap.end_words());
         let copy = self.take_copy(results);
-        let goal = copy.as_ref().map_or(self.collector.goal.bytes, |copy| copy.bytes() + copy.step());
+        let goal = copy.as_ref().map_or(self.collector.goal.low, |copy| copy.bytes() + copy.step());
         let stress = self.options.collect_stress != 0;
         if bytes < goal && !stress {
             if copy.is_some() {

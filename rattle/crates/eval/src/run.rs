@@ -1260,7 +1260,7 @@ impl Vm {
                         top = top.sub(1);
                         let kind = (*top).kind;
                         if is_thunk(kind) {
-                            let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
+                            let done = self.heap.done_state(acc);
                             if !MANY {
                                 write_pair(at(kind), done, acc);
                             } else if !self.finish_thunk::<HELPER>(top, done, acc) {
@@ -1351,7 +1351,7 @@ pub(crate) unsafe fn outer_frame(mut frame: *mut u32, mut depth: u32) -> *mut u3
     while depth != 0 {
         frame = at(unsafe { *frame.add(1) });
         // Most depths are 1 to 3, and LLVM would unroll a loop with a known count.
-        depth = opaque(depth) - 1;
+        depth = opaque(depth).wrapping_sub(1);
     }
     frame
 }

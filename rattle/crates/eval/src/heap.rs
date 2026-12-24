@@ -1371,11 +1371,18 @@ impl Heap {
     /// Nix can see the identity of such a value, so a slot must not swap its cell for the value.
     #[inline(always)]
     pub fn keeps_cell(&self, w: Word) -> bool {
+        self.done_state(w) != state::DONE
+    }
+
+    /// The state of a thunk with this value: `DONE_CELL` if `keeps_cell`, else `DONE`.
+    #[inline(always)]
+    pub fn done_state(&self, w: Word) -> u32 {
         if is_obj(w) {
             const PLAIN: u32 = 1 << Kind::Str as u32 | 1 << Kind::Path as u32 | 1 << Kind::Big as u32;
-            return PLAIN.wrapping_shr(unsafe { kind_at(self.object(w)) }) & 1 == 0;
+            const KEPT: u32 = !PLAIN << state::DONE_CELL.trailing_zeros();
+            return KEPT.wrapping_shr(unsafe { kind_at(self.object(w)) }) & state::DONE_CELL;
         }
-        is_builtin(w)
+        if is_builtin(w) { state::DONE_CELL } else { state::DONE }
     }
 }
 

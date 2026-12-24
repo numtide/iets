@@ -127,26 +127,34 @@ fn items_at(vm: &mut Vm, list: Word, places: &[u32]) -> Word {
 fn elem(vm: &mut Vm, a: Args) -> Answer {
     let mut list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.elem")?;
     let count = vm.length(list);
-    let word = if count == 0 { None } else { word_of_equal(vm, vm.arg(a, 0))? };
+    let (mut word, mut is_known) = (None, false);
     let mut i = 0;
     while i < count {
+        if !is_known {
+            word = word_of_equal(vm, vm.arg(a, 0))?;
+        }
         if let Some(word) = word {
             i += others_before(&vm.heap.items(list).expect("a list")[i..], word);
             if i == count {
                 break;
             }
         }
+        let collections = vm.collections();
         safe_point!(vm, Caller::Builtin(a), [list], []);
-        if vm.cell_eq(vm.arg(a, 0), vm.heap.item(list, i))? {
+        let item = vm.heap.item(list, i);
+        let was_done = vm.heap.done(item).is_some();
+        if vm.cell_eq(vm.arg(a, 0), item)? {
             return Ok(TRUE);
         }
         vm.heap.shorten_item(list, i);
+        // An evaluation can make a symbol of the text, and a collection or `shorten_item` can write it into the list.
+        is_known = word != Some(HOLE) || was_done && vm.collections() == collections;
         i += 1;
     }
     Ok(FALSE)
 }
 
-/// The only immediate word that equals the value of a cell, or `HOLE` if there is none. `None` if there can be more of them.
+/// The only immediate word that equals the value of a cell, or `HOLE` if there is none now. `None` if there can be more of them.
 fn word_of_equal(vm: &mut Vm, cell: Word) -> Result<Option<Word>, Failed> {
     let value = vm.nested(|vm| vm.forced(cell))?;
     if !is_obj(value) {
@@ -437,7 +445,8 @@ fn bad_key(vm: &mut Vm, keys: &Keys, key: Word, element: Word, found: &[Word]) -
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::eval;
+    use crate::testing::{eval, eval_as_program, many};
+    use crate::vm::Options;
 
     #[test]
     fn lists() {
@@ -461,6 +470,26 @@ mod tests {
             ("builtins.head [ ]", "error: 'builtins.head' called on an empty list"),
         ] {
             assert_eq!(eval(expression), expected, "{expression}");
+        }
+    }
+
+    /// The text that `elem` looks for gets a number while it evaluates the items before it.
+    #[test]
+    fn elem_of_a_new_name() {
+        let shared = "let
+              name = builtins.head (builtins.attrNames { ${\"qz\" + \"w\"} = 1; });
+              xs = [ (if builtins.elem 5 ys then 1 else 2) name ] ++ builtins.genList (i: i + 6) 20;
+              ys = builtins.tail xs;
+            in builtins.elem (\"q\" + \"zw\") xs";
+        let collected = "let
+              work = k: builtins.foldl' (a: i: a + i) k (builtins.genList (i: i) 100);
+              name = builtins.head (builtins.attrNames { ${\"qz\" + \"w\"} = 1; });
+            in builtins.elem (\"q\" + \"zw\") [ (builtins.seq name (work 1)) (work 2) (work 3) (work 4) name 3 4 ]";
+        for (program, threads, collect_stress) in
+            [(shared, 1, 0), (shared, 8, 0), (shared, 1, 1), (collected, 1, 1), (collected, 8, 1), (collected, 1, 3)]
+        {
+            let options = Options { threads: many(threads), collect_stress, ..Options::default() };
+            assert_eq!(eval_as_program(options, program, true), "true", "{threads} {collect_stress}");
         }
     }
 

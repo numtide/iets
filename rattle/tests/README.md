@@ -34,6 +34,17 @@ copies of the process, if it can make them.
 - `MORE='before=BIN2' ONLY='rattle;before'` compares two builds in one alternation. That is better than the history for a small
   difference, because other programs disturb both in the same way.
 
+## The library in Nix
+
+`host/run.sh LIBRARY` tests `eval_core.h`. `host/host.cc` is a small `nix-instantiate --eval` with the libraries of Nix 2.36.0 and the
+bridge `host/bridge.hh`. The bridge of the product is in the tree of Nix; this one is only as fast and as complete as the tests
+need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`) or `embed.so` (`tools/build.sh lib embed`).
+
+- `language` and `workloads` are suites of `quick.sh`. They are good only if the log says that the evaluator did the work.
+- The other parts are for what only a library has: a stop in each kind of loop, a copy of the process, many starts and ends in one
+  process, a full heap, the price of a small question.
+- `host/known` has the differences that only the library has.
+
 ## Suites of `quick.sh`
 
 | Script | What it compares |

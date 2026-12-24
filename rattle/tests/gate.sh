@@ -22,7 +22,7 @@ rattle_bin=$OUT/nixeval_cli.o3
 rustc_bin=$CARGO_TARGET_DIR/release/nixeval
 mkdir -p "$GATE"
 
-parts=(build units quick quick-rustc order one-thread four-threads eight-threads small-tasks slow nixpkgs hosts
+parts=(build units quick quick-rustc library order one-thread four-threads eight-threads small-tasks slow nixpkgs hosts
   repeat-server repeat-nixpkgs instructions limits scopes items threads tables packages edits systems fuzz fuzz-state)
 # These run only if you name them. A change of data that several threads use needs `races`, which takes 5 minutes.
 others=(races scaling)
@@ -52,6 +52,16 @@ part_units() {
 }
 part_quick() { quick quick "$rattle_bin"; }
 part_quick-rustc() { [ -z "${BIN:-}" ] || not_run "BIN is given"; quick quick-rustc "$rustc_bin"; }
+part_library() {
+  [ -z "${BIN:-}" ] || not_run "BIN is given"
+  (cd "$root" && tools/build.sh lib embed && nix develop "$root/.." -c cargo build --release -j "$THREADS" -p embed) || return 1
+  local library bad=
+  for library in "$OUT/embed.so" "$CARGO_TARGET_DIR/release/libnixcore.a"; do
+    HOST=$GATE/library.${library##*.} "$tests/host/run.sh" "$library" || bad+=" $library"
+  done
+  echo "the library of rattle and of rustc in a program with the libraries of Nix${bad:+, BAD:$bad}"
+  [ -z "$bad" ]
+}
 part_order() {
   # This option needs the order of one thread.
   grep '^plain' "$tests/ways/ways" >"$GATE/order.ways"

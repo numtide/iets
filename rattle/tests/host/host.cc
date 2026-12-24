@@ -132,6 +132,8 @@ static void again(const std::string & path)
         check(session.file(path) == want, fmt("the value of session %d", i));
         session.bridge.reset();
         last = residentMB();
+        // The folder still has a thread for a moment after `pthread_join`.
+        for (int wait = 0; wait < 100 && threads() != before; wait++) usleep(10000);
         check(threads() == before, fmt("%d threads are left", threads() - before));
         if (i == 1) first = last;
     }

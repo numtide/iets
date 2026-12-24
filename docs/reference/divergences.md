@@ -504,6 +504,9 @@ ways:
   build, where Nix fails evaluation.
 - For a cached NAR, iets supports `none`, `br`, `bzip2`, `gzip`, `lz4`,
   `lzip`, `xz` and `zstd` in the narinfo's `Compression` field.
+- When an HTTP or HTTPS cache's narinfo names a `file://` NAR URL, Nix
+  reads the local file. iets refuses the URL. A local file cache can still
+  name a local NAR.
 - A path that is not in the store yet cannot be read during evaluation.
 - `toPath` is not supported. In classic mode the call falls back to the
   real nix.
@@ -998,7 +1001,7 @@ things differ from Nix 2.36:
   - A flake input iets downloads itself has a `downloading '<url>'`
     activity, and one fetched by the nix on `PATH` has a `fetching input`
     activity.
-  - The `--timings` and `IETS_STATS` lines stay plain text.
+  - The `--timings` and `IETS_STATS` lines ignore `--log-format`.
 - **`iets build --dry-run --json`** prints the plan (`willBuild`,
   `willSubstitute`, `unknown`, `downloadSize`, `narSize`). `nix build
   --dry-run --json` prints the installables' derived paths. The text on

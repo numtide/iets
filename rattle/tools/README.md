@@ -10,6 +10,7 @@ One source tree, two compilers. A `.rs` file must compile with both.
     nix develop .. -c cargo build            the same sources with rustc; `cargo test` works too
 
     tools/profile.sh FILE                    a profile of nixeval_cli; see below
+    tools/count/count.py                     how often each instruction runs, exactly, on x86-64 and on ARM
 
 A step runs again only if the compiler, its options or its inputs changed. An unverified program is a normal result:
 all links are `--unproved`.

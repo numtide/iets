@@ -689,6 +689,7 @@ lines have no `stats`.
 | `--force-recurse`, `--meta`, `--show-input-drvs` | identical | |
 | instantiation (the default) | identical result | Every job's `.drv` is in the store before its line is printed. See **Instantiation** below. |
 | `--no-instantiate` | identical | `system` from the `system` attribute (`unknown` without one), no `requiredSystemFeatures`, no `inputDrvs`, no roots. Refused with `--show-input-drvs`, `--check-cache-status` or `--constituents`, with the same message. |
+| `--format proto` | iets only | The derivations themselves instead of JSON lines, for a consumer with no Nix store. See **Protobuf output** below. |
 | `--eval-store URL` | supported | `daemon`, `unix:///path`, `ssh-ng://host`. Cache status and constituents read the `.drv`s back from `/nix/store`, so they need the local daemon, as nix-eval-jobs needs a local store. |
 | `--gc-roots-dir DIR` | identical | A `DIR/<drv basename>` link, registered as a GC root, for every job and every rewritten aggregate. Skipped when the link exists. Nothing with `--no-instantiate`. iets creates `DIR`; nix-eval-jobs gives an error per job when it is missing. |
 | `--check-cache-status` | identical | `isCached`, `cacheStatus`, `neededBuilds`, `neededSubstitutes`. See **Cache status** below. |
@@ -709,7 +710,7 @@ lines have no `stats`.
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |
 | `--repair` | error | iets never repairs store paths. |
 
-- stdout: one JSON line per job or error.
+- stdout: one JSON line per job or error, or the `--format proto` stream.
 - stderr: the summary line, unless `--quiet`.
 - Exit: 0 when only jobs fail (their errors are in the job lines); 1 on a
   fatal error, such as a stack overflow.
@@ -754,6 +755,19 @@ An error line:
 
 The error text has no color codes. It is also printed on stderr. An error
 line from a worker process has `stats` too.
+
+### Protobuf output
+
+`--format proto` writes a stream of `iets.eval.v1.EvalEvent` messages, each
+after its length as a varint
+([`eval.proto`](../../crates/core/proto/iets/eval/v1/eval.proto)). It holds
+each job with everything its `.drv` files say, and where the bytes of each
+source are. A derivation or source comes once, after all it refers to.
+
+Like `--no-instantiate`, it needs no daemon, registers nothing and builds no
+import from derivation. It runs in one process, so it refuses a
+`--max-memory-size` above 0. It also refuses `--apply` and what
+`--no-instantiate` refuses.
 
 ### Instantiation
 

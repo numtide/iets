@@ -1,0 +1,144 @@
+// What `iets eval-jobs --format proto` writes: the derivations of a job set,
+// for a consumer that has no Nix store to read `.drv` files from.
+syntax = "proto3";
+
+package iets.eval.v1;
+
+// One record of the stream. A StreamHeader comes first and an EvalSummary
+// last; without the summary the stream was cut off. A node comes once, after
+// every node it refers to.
+message EvalEvent {
+  oneof event {
+    StreamHeader header = 1;
+    SourceNode source = 2;
+    BuildNode build = 3;
+    TargetBinding target = 4;
+    TargetError error = 5;
+    EvalSummary summary = 6;
+  }
+}
+
+message StreamHeader {
+  // Such as "/nix/store". Every store path below is given without it, as
+  // `HASH-hello-2.12.1`.
+  string store_dir = 1;
+  string iets_version = 2;
+}
+
+// A store object that is an input of a derivation and not built by one.
+message SourceNode {
+  // Names this node in the rest of the stream. Sources and builds share one
+  // number space, from 1.
+  uint32 handle = 1;
+  string store_path = 2;
+  // How the content gives the store path.
+  ContentAddressMethod method = 3;
+  // Of the NAR, when the evaluation computed it.
+  optional bytes nar_sha256 = 4;
+  optional uint64 nar_size = 5;
+  // The sources a text refers to.
+  repeated uint32 references = 6;
+  // Where the bytes are. Unset for an object the evaluation did not add,
+  // which has to be in the store already; its method is unspecified too.
+  oneof origin {
+    LocalPath local = 7;
+    LocalPath input_store = 8;
+    bytes text = 9;
+  }
+}
+
+message LocalPath {
+  // Absolute, or for `input_store` below iets's store of fetched inputs.
+  bytes path = 1;
+  // Set when only part of the tree belongs to the source.
+  PathFilter filter = 2;
+}
+
+message PathFilter {
+  // Every file and directory below the path that belongs to the source,
+  // relative to it.
+  repeated bytes accepted = 1;
+}
+
+enum ContentAddressMethod {
+  CONTENT_ADDRESS_METHOD_UNSPECIFIED = 0;
+  CONTENT_ADDRESS_METHOD_FLAT = 1;
+  CONTENT_ADDRESS_METHOD_NAR = 2;
+  CONTENT_ADDRESS_METHOD_TEXT = 3;
+}
+
+// A derivation, with what its `.drv` file says.
+message BuildNode {
+  uint32 handle = 1;
+  string drv_path = 2;
+  // hashDerivationModulo, a SHA-256: equal for derivations that differ only
+  // in how their fixed-output inputs are fetched. Unset when an output path
+  // is not known before the build.
+  optional bytes hash_modulo = 3;
+  repeated Output outputs = 4;
+  repeated uint32 input_sources = 5;
+  repeated InputBuild input_builds = 6;
+  string system = 7;
+  bytes builder = 8;
+  repeated bytes args = 9;
+  // Without `__json`, which is `structured_attrs`.
+  repeated EnvVar env = 10;
+  optional string structured_attrs = 11;
+  // As Nix computes them, "ca-derivations" included.
+  repeated string required_system_features = 12;
+}
+
+message EnvVar {
+  string name = 1;
+  bytes value = 2;
+}
+
+message Output {
+  string name = 1;
+  // Unset when it is not known before the build.
+  optional string store_path = 2;
+  // Set for a content-addressed output.
+  optional ContentAddress content_address = 3;
+}
+
+message ContentAddress {
+  ContentAddressMethod method = 1;
+  // As Nix spells it, such as "sha256".
+  string hash_algorithm = 2;
+  // Set for a fixed output.
+  optional bytes digest = 3;
+}
+
+message InputBuild {
+  uint32 handle = 1;
+  OutputSelection selection = 2;
+}
+
+// The outputs used of a derivation.
+message OutputSelection {
+  repeated string outputs = 1;
+  // Outputs that are derivations themselves, and what is used of those.
+  map<string, OutputSelection> dynamic = 2;
+}
+
+// A job: an attribute path that is a derivation.
+message TargetBinding {
+  repeated string attr_path = 1;
+  uint32 handle = 2;
+  // With --meta: a JSON object, or "null".
+  optional string meta_json = 3;
+  // With --provenance: "file:line:column" of the definition.
+  optional string position = 4;
+}
+
+message TargetError {
+  repeated string attr_path = 1;
+  string message = 2;
+  // The walk stopped here.
+  bool fatal = 3;
+}
+
+message EvalSummary {
+  uint64 targets = 1;
+  uint64 errors = 2;
+}

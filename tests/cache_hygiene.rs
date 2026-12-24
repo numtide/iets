@@ -328,7 +328,7 @@ fn input_touch_child() {
     assert!(now > old, "a validated input observation marks the entry");
 }
 
-/// A hit reads nothing out of an input-store entry, so validating its
+/// A hit reads only the index of an input-store entry, so validating its
 /// observation is what keeps the sweep from removing an input that is in use.
 #[test]
 fn an_input_observation_marks_its_entry_as_used() {

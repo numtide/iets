@@ -273,21 +273,6 @@ pub fn get(name: &str) -> Option<Arc<StoredTree>> {
         .clone()
 }
 
-/// Whether an entry of the supported format is present under this name.
-pub fn has(name: &[u8], version: u8) -> bool {
-    if version != spool::INDEX_VERSION {
-        return false;
-    }
-    let Some(path) = str::from_utf8(name).ok().and_then(dir_of) else {
-        return false;
-    };
-    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-        return false;
-    }
-    cachefs::touch(&path);
-    true
-}
-
 /// Check the selected index against the one the evaluation actually used.
 /// A match also proves its checksum and encoding, without decoding the tree.
 pub(crate) fn matches_index(name: &[u8], version: u8, expected: &[u8; 32]) -> bool {

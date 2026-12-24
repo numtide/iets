@@ -231,20 +231,20 @@ impl Vm {
 
     #[inline(always)]
     unsafe fn body_at(&self, b: BodyId) -> Body {
-        unsafe { *self.code.bodies.start().add(b as usize) }
+        unsafe { *self.code.bodies.entry_at(b as usize) }
     }
 
     /// The address of the code of a body. Another thread can compile a late one now.
     #[inline(always)]
     unsafe fn code_of<const MANY: bool>(&self, b: BodyId) -> *const u32 {
-        let place = unsafe { &raw const (*self.code.bodies.start().add(b as usize)).pc };
+        let place = unsafe { &raw const (*self.code.bodies.entry_at(b as usize)).pc };
         code::at(if MANY { unsafe { par::read(place) } } else { unsafe { *place } })
     }
 
     #[inline(always)]
     unsafe fn cache_at<const MANY: bool>(&self, index: u32) -> u64 {
         unsafe {
-            let place = self.code.caches.start().add(index as usize);
+            let place = self.code.caches.entry_at(index as usize);
             if MANY { par::read_both(place as *const u32) } else { *place }
         }
     }
@@ -252,7 +252,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) unsafe fn set_cache<const MANY: bool>(&self, index: u32, cache: u64) {
         unsafe {
-            let place = self.code.caches.start().add(index as usize) as *mut u64;
+            let place = self.code.caches.entry_at(index as usize) as *mut u64;
             if MANY { par::publish_both(place as *mut u32, cache) } else { *place = cache }
         }
     }
@@ -336,12 +336,14 @@ impl Vm {
                 }
                 return (self.heap.new_thunk(descriptor, word_of(frame)), frame);
             }
+            // Two branches are cheaper than the jump table that LLVM makes from four of them.
+            let descriptor = opaque(descriptor);
             if descriptor & 3 == desc::LOCAL {
                 let holder = outer_frame(frame, (descriptor & 0xFFFF) >> 2);
                 return (*holder.add(SLOTS + (descriptor >> 16) as usize), frame);
             }
             if descriptor & 3 == desc::CONST {
-                return (*self.code.consts.start().add((descriptor >> 2) as usize), frame);
+                return (*self.code.consts.entry_at((descriptor >> 2) as usize), frame);
             }
             if descriptor as u8 == desc::FUNCTION as u8 {
                 let frame = self.in_heap::<MANY>(frame);
@@ -970,9 +972,9 @@ impl Vm {
                                 op::SET => {
                                     let word = *pc;
                                     let a = word >> 8;
-                                    let lit = *self.code.lits.start().add(a as usize);
+                                    let lit = *self.code.lits.entry_at(a as usize);
                                     let object = self.alloc_set(lit.shape, lit.n as usize, lit.origin);
-                                    let descs = self.code.descs.start().add(lit.desc as usize);
+                                    let descs = self.code.descs.entry_at(lit.desc as usize);
                                     for i in 0..lit.n as usize {
                                         let word = build!(*descs.add(i));
                                         *object.add(SLOTS + i) = word;

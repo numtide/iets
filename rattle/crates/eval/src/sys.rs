@@ -478,7 +478,8 @@ pub(crate) fn opaque(number: u32) -> u32 {
     // SAFETY: it does nothing.
     unsafe {
         let same;
-        std::arch::asm!("/* {0:e} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
+        #[allow(asm_sub_register)]
+        std::arch::asm!("/* {0} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
         same
     }
     #[cfg(miri)]
@@ -627,6 +628,12 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
         pointer(TABLE_AREAS[NUMBER].0) as *const T
     }
 
+    /// The address of an entry. It is a sum of numbers: from a pointer with a fixed address, LLVM makes one more constant.
+    #[inline(always)]
+    pub fn entry_at(&self, at: usize) -> *mut T {
+        pointer(TABLE_AREAS[NUMBER].0.wrapping_add(at.wrapping_mul(size_of::<T>()))) as *mut T
+    }
+
     #[inline(always)]
     pub fn get(&self, at: u32) -> T {
         // SAFETY: a number of an entry, which its writer wrote before the number.
@@ -636,7 +643,7 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
     #[inline(always)]
     pub fn place(&self, at: u32) -> *mut T {
         assert!(at < self.cursor.room);
-        unsafe { self.start().cast_mut().add(at as usize) }
+        self.entry_at(at as usize)
     }
 
     /// Entries that belong together.

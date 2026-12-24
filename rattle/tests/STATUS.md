@@ -86,8 +86,9 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
   error after a copy, or shows a cell without a value, it starts again without copies. `NIXEVAL_HEAP_STEP=100000` turns them
   off.
 - **Small address spaces.** With `ulimit -v`, there is one thread, because each thread needs its own part of the addresses.
-- **One thread pays for it**: 3.3 to 3.5 % more instructions for the four workloads than before the threads. DECISIONS.md, point
-  48, accepts 3.5 %.
+- **One thread pays for it.** Against `c74ca792`, the last program without threads, it needs 3.1 % more instructions for
+  nixpkgs-hello, 3.3 % for nixos-server and 3.2 % for nixos-plasma. Two small programs of `synthetic` are above the 3.5 % that
+  DECISIONS.md, point 48, accepts: `strings` has 5.1 % and `attrs` 4.6 %. Package A2 added 0.7 to 1.8 % of that.
 - **The number of bodies has a limit** (`par::MAX_BODIES`). With more than 3.1 million, the program starts again with one
   thread. All of nixpkgs has 1.28 million with several threads, because each thread leaves a part of its blocks empty.
 - **What uses processor time.** With 8 threads, nixos-server needs 1.9 times the cycles of one thread, but 24 % more

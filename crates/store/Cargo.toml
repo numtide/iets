@@ -1,0 +1,33 @@
+[package]
+name = "iets-store"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "Hashes, NARs, store paths and derivations of iets"
+repository.workspace = true
+
+[dependencies]
+iets-sys.workspace = true
+sha2 = "0.11"
+blake3 = "1"
+base64 = "0.23"
+sha1 = "0.11"
+md-5 = "0.11"
+serde_json = "1"
+tar = { version = "0.4", default-features = false, optional = true }
+zstd = { version = "0.14", optional = true }
+tempfile = { version = "3", optional = true }
+rstest = { version = "0.28.0", default-features = false, optional = true }
+
+[dev-dependencies]
+rstest = { version = "0.28.0", default-features = false }
+tar = { version = "0.4", default-features = false }
+zstd = "0.14"
+tempfile = "3"
+
+[features]
+# the fixtures of `nar::tests` and `drv::tests`, for the tests of the crates above
+testkit = ["dep:rstest", "dep:tar", "dep:tempfile", "dep:zstd", "iets-sys/testkit"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

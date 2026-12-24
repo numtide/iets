@@ -26,6 +26,7 @@
 use crate::par::{self, Team};
 use crate::sym::Syms;
 use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
+use crate::team::Caches;
 use crate::word::*;
 
 mod views;
@@ -192,6 +193,11 @@ impl Starts {
 
 /// How many texts the heap can find again.
 const RECENT_TEXTS: usize = 1 << 14;
+
+pub(crate) fn no_texts() -> Vec<Word> {
+    vec![0; RECENT_TEXTS]
+}
+
 /// The memory for a shorter text is not worth a search.
 const LEAST_SHARED: usize = 24;
 
@@ -223,6 +229,7 @@ unsafe fn is_same_text(a: *const u32, b: *const u32) -> bool {
 pub struct Area {
     objects: Space,
     thunks: Space,
+    pub(crate) caches: Caches,
 }
 
 /// Addresses in one of the two areas.
@@ -264,8 +271,8 @@ pub struct Heap {
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
-    /// The last texts, by their `sample`, or 0.
-    recent_texts: Vec<Word>,
+    /// The last texts, by their `sample`, or 0. See `team::Caches`.
+    pub(crate) recent_texts: Vec<Word>,
     objects: Starts,
     thunks: Starts,
 }
@@ -290,7 +297,7 @@ impl Heap {
 
     /// The heap of a helper thread. Its first part comes from the thread that wakes it.
     pub fn again(&self, team: Team) -> Heap {
-        Heap { root_frame: self.root_frame, team: Some(team), ..Heap::empty(self.rooms) }
+        Heap { root_frame: self.root_frame, team: Some(team), recent_texts: Vec::new(), ..Heap::empty(self.rooms) }
     }
 
     /// For something that has no room. Perhaps nobody needs what a helper makes, so only the main thread ends the program.
@@ -318,7 +325,7 @@ impl Heap {
             rooms,
             root_frame: 0,
             counts: Counts::default(),
-            recent_texts: vec![0; RECENT_TEXTS],
+            recent_texts: no_texts(),
             objects: Starts::new(FIRST_OBJECT),
             thunks: Starts::new(FIRST_THUNK),
         }
@@ -341,6 +348,7 @@ impl Heap {
         let area = Area {
             objects: Space { next: self.hp.addr(), limit: self.object_limit, end: self.object_end },
             thunks: Space { next: self.tp.addr(), limit: self.thunk_limit, end: self.thunk_end },
+            caches: Caches::default(),
         };
         (self.object_limit, self.object_end, self.thunk_limit, self.thunk_end) = (0, 0, 0, 0);
         area
@@ -396,6 +404,9 @@ impl Heap {
         if words * 4 > self.object_end.saturating_sub(self.hp.addr()) || self.hp.addr() > self.object_limit {
             let least = words * 4 + 8 * SMALL_WORDS;
             let part = Part::Objects.take(least, self.rooms.0).unwrap_or_else(|| self.end("heap"));
+            if self.team.is_some() && self.object_end == 0 {
+                sys::start_small(part.0);
+            }
             self.set_objects(Space::new(part));
         }
     }
@@ -407,6 +418,9 @@ impl Heap {
         if words * 4 > self.thunk_end.saturating_sub(self.tp.addr()) || self.tp.addr() > self.thunk_limit {
             let least = words * 4 + 8 * SMALL_WORDS;
             let part = Part::Thunks.take(least, self.rooms.1).unwrap_or_else(|| self.end("heap"));
+            if self.team.is_some() && self.thunk_end == 0 {
+                sys::start_small(part.0);
+            }
             self.set_thunks(Space::new(part));
         }
     }
@@ -838,8 +852,11 @@ impl Heap {
             let object = at(w);
             return Some(unsafe {
                 let n = *object >> 8;
-                let (items, n) =
-                    if n < FIRST_SPECIAL { (object.add(1).cast_const(), n as usize) } else { views::special_items(object) };
+                let (items, n) = if n < FIRST_SPECIAL {
+                    (object.add(1).cast_const(), n as usize)
+                } else {
+                    views::special_items(object)
+                };
                 std::slice::from_raw_parts(items, n)
             });
         }

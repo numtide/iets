@@ -173,14 +173,17 @@ impl Vm {
     fn help(mut self: Box<Vm>) {
         let mut turn = self.par.team.sleep_idle(None);
         while let Some(area) = turn {
-            self.heap.set_area(area);
+            self.set_area(area);
             while let Some(task) = self.next_task() {
                 self.do_task(task);
-                let area = self.heap.take_area();
+                if !self.par.team.has_ready() {
+                    continue;
+                }
+                let area = self.take_area();
                 let Some(area) = self.par.team.give_way(area) else { return };
-                self.heap.set_area(area);
+                self.set_area(area);
             }
-            let area = self.heap.take_area();
+            let area = self.take_area();
             turn = self.par.team.sleep_idle(Some(area));
         }
     }

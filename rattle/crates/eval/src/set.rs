@@ -39,7 +39,8 @@ struct Found {
     slot: u32,
 }
 
-/// The fields of `Vm` for this module.
+/// The fields of `Vm` for this module. See `team::Caches`.
+#[derive(Default)]
 pub struct SetState {
     /// The last searches in overlays.
     found: Vec<Found>,

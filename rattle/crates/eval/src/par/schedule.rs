@@ -352,11 +352,13 @@ impl Team {
         self.turns.handed[self.me as usize].take()
     }
 
+    /// Whether a thread waits for a turn.
+    pub fn has_ready(&self) -> bool {
+        self.signs.ready.load(Ordering::Relaxed) != 0
+    }
+
     /// Lets a thread run that has waited for a turn.
     pub fn give_way(&mut self, area: Area) -> Option<Area> {
-        if self.signs.ready.load(Ordering::Relaxed) == 0 {
-            return Some(area);
-        }
         {
             let _lock = self.turns.lock();
             let turns = &mut *self.turns;

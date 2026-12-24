@@ -60,11 +60,12 @@ const ENOUGH_BYTES: usize = 13 << 29;
 struct Room {
     bytes: usize,
     share: usize,
+    has_huge_pages: bool,
 }
 
-const OBJECTS: Room = Room { bytes: THUNK_START - OBJECT_START, share: 5 };
-const THUNKS: Room = Room { bytes: 8 << 30, share: 10 };
-const TEXTS: Room = Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8 };
+const OBJECTS: Room = Room { bytes: THUNK_START - OBJECT_START, share: 5, has_huge_pages: true };
+const THUNKS: Room = Room { bytes: 8 << 30, share: 10, has_huge_pages: true };
+const TEXTS: Room = Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8, has_huge_pages: false };
 
 impl Room {
     /// Reserves `before` bytes at `at`, or anywhere if that is 0, and then as much of the room as the system gives. Returns
@@ -77,7 +78,7 @@ impl Room {
             bytes /= 2;
         }
         loop {
-            match memory::reserve(at, before + bytes, true) {
+            match memory::reserve(at, before + bytes, self.has_huge_pages) {
                 Ok(start) => return Ok((start.addr(), bytes)),
                 Err(error) if bytes <= least => return Err(error),
                 Err(_) => bytes /= 2,
@@ -345,6 +346,13 @@ pub fn populate(at: *const u8, bytes: usize) {
     }
 }
 
+/// For the first part of a helper thread: many helpers make only little, and a huge page would have 2 MiB for that.
+pub fn start_small(part: usize) {
+    if cfg!(not(miri)) {
+        native::vm::use_small_pages(pointer(part), 2 << 20);
+    }
+}
+
 /// Gives the whole pages of this part back to the system. They stay usable.
 pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
     let (start, bytes) = (unused.as_ptr().addr(), unused.len() * size_of::<T>());
@@ -376,6 +384,8 @@ impl SourceText {
 pub struct Texts {
     start: usize,
     next: usize,
+    /// The pages before this address have their memory.
+    ready: usize,
     end: usize,
 }
 
@@ -472,11 +482,13 @@ pub const MAX_SOURCE: usize = 1 << 31;
 const STORE_TIME: i64 = 1;
 /// A copy by the kernel to such an address is fast.
 const TEXT_ALIGN: usize = 64;
+/// The memory for so many bytes comes at once. Huge pages would cost more, because each thread has an area for texts.
+const TEXT_STEP: usize = 64 << 10;
 
 impl Texts {
     pub fn new() -> Result<Texts> {
         let (start, bytes) = TEXTS.reserve(0, 0)?;
-        Ok(Texts { start, next: start, end: start + bytes })
+        Ok(Texts { start, next: start, ready: start, end: start + bytes })
     }
 
     pub fn bytes(&self) -> usize {
@@ -487,12 +499,18 @@ impl Texts {
         if self.end - self.next < bytes + AFTER {
             exit_full("text area");
         }
+        if self.ready - self.next < TEXT_STEP / 4 {
+            let step = TEXT_STEP.min(self.end - self.ready);
+            populate(pointer(self.ready), step);
+            self.ready += step;
+        }
         // The region is never given back, and `advance` keeps the next caller away from these bytes.
         unsafe { std::slice::from_raw_parts_mut(pointer(self.next), bytes) }
     }
 
     fn advance(&mut self, bytes: usize) {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
+        self.ready = self.ready.max(self.next.next_multiple_of(4096));
     }
 
     /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder.

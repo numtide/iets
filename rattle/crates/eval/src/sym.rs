@@ -131,7 +131,7 @@ pub fn hash(bytes: &[u8]) -> u32 {
 
 /// A text of at most `SHORT` bytes: its length and two words that hold all its bytes, some of them twice.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Short {
+pub(crate) struct Short {
     first: u64,
     last: u64,
     size: u32,
@@ -171,9 +171,15 @@ const MOST: usize = 1 << 28;
 /// No text has this size.
 const NOTHING: (Short, Sym) = (Short { first: 0, last: 0, size: u32::MAX }, 0);
 
+pub(crate) type Recent = Vec<(Short, Sym)>;
+
+pub(crate) fn nothing_recent() -> Recent {
+    vec![NOTHING; RECENT]
+}
+
 pub struct Syms {
-    /// The last short names of this thread, by their hash.
-    recent: Vec<(Short, Sym)>,
+    /// The last short names of this thread, by their hash. See `team::Caches`.
+    pub(crate) recent: Recent,
     all: Shared<Names>,
 }
 
@@ -209,7 +215,7 @@ impl Syms {
     }
 
     fn with(names: Names) -> Syms {
-        Syms { recent: vec![NOTHING; RECENT], all: Shared::new(names) }
+        Syms { recent: nothing_recent(), all: Shared::new(names) }
     }
 
     fn with_fixed(mut self) -> Syms {
@@ -221,7 +227,7 @@ impl Syms {
 
     /// The same symbols for a helper thread.
     pub fn again(&self, helper: u32) -> Syms {
-        Syms { recent: vec![NOTHING; RECENT], all: self.all.again(helper) }
+        Syms { recent: Vec::new(), all: self.all.again(helper) }
     }
 
     pub fn len(&self) -> usize {

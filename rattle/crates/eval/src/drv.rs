@@ -42,15 +42,15 @@ pub struct Drvs {
     seed: u64,
 }
 
-/// What each thread has of its own for this module.
+/// What each thread has of its own for this module. See `team::Caches`.
 #[derive(Default)]
 pub(crate) struct Drafts {
     /// Drafts that nobody uses, for their buffers. The attributes of a derivation can make other derivations.
     spare: Vec<Draft>,
     texts: [Vec<u8>; 2],
     long: Vec<content::Long>,
-    /// How many warnings there were about options.
-    warnings: u64,
+    /// How many warnings this thread gave about options.
+    pub(crate) warnings: u64,
 }
 
 /// A derivation while its attributes are read.

@@ -33,5 +33,8 @@ void native_populate(uintptr_t at, size_t bytes) {
   madvise((void *)first, at + bytes - first, 23); /* MADV_POPULATE_WRITE, which is new in Linux 5.14 */
 }
 
+/* Takes these bytes out of the huge pages of `native_reserve`. It is advice, too. */
+void native_small_pages(uintptr_t at, size_t bytes) { madvise((void *)at, bytes, MADV_NOHUGEPAGE); }
+
 /* Makes each access to these pages a fault. */
 int native_protect(uintptr_t at, size_t bytes) { return mprotect((void *)at, bytes, PROT_NONE) ? errno : 0; }

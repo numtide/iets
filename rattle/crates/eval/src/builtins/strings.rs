@@ -159,6 +159,13 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
         let pattern = vm.need(Vm::need_string, vm.heap.item(from, i), why)?;
         patterns.push(vm.text_of(pattern).to_vec());
     }
+    let mut can_start = [false; 256];
+    for pattern in &patterns {
+        match pattern.first() {
+            Some(&byte) => can_start[byte as usize] = true,
+            None => can_start = [true; 256],
+        }
+    }
     let why = "while evaluating the third argument passed to builtins.replaceStrings";
     let text = vm.need(Vm::need_string, vm.arg(a, 2), why)?;
     let mut contexts = Union::default();
@@ -169,6 +176,10 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     let mut at = 0;
     // An empty pattern matches at the end, too.
     while at <= source.len() {
+        let rest = &source[at..];
+        let plain = rest.iter().position(|&byte| can_start[byte as usize]).unwrap_or(rest.len());
+        out.extend_from_slice(&rest[..plain]);
+        at += plain;
         let found = patterns.iter().position(|pattern| source[at..].starts_with(pattern));
         let mut step = 0;
         if let Some(i) = found {

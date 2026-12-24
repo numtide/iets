@@ -152,6 +152,16 @@ pub(crate) unsafe fn copy_words(from: *const Word, to: *mut Word, count: usize) 
     }
 }
 
+/// Copies the last word first. For one to four words, a call of the general copy costs more.
+#[inline(always)]
+pub(crate) unsafe fn copy_few_up(from: *const Word, to: *mut Word, mut count: u32) {
+    while count != 0 {
+        // LLVM would see a copy here, and call the general one.
+        count = sys::opaque(count).wrapping_sub(1);
+        unsafe { *to.add(count as usize) = *from.add(count as usize) };
+    }
+}
+
 /// Copies the arguments of an application, at least one. The state of the next thunk can have the number of a thread, and then it
 /// looks like a word. So with several threads, only the last unit of this thunk can give one word more.
 #[inline(always)]
@@ -1104,7 +1114,8 @@ impl Heap {
 
     fn new_string(&mut self, bytes: &[u8], context: CtxId) -> Word {
         let (word, room) = self.text_object(Kind::Str, 0, bytes.len(), context);
-        room.copy_from_slice(bytes);
+        // SAFETY: it has room for the text.
+        unsafe { crate::lanes_text::copy_text(bytes, room.as_mut_ptr()) };
         word
     }
 

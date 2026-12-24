@@ -226,7 +226,7 @@ impl Heap {
         for &part in parts {
             let text = self.text_of(y, part);
             unsafe {
-                std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+                crate::lanes_text::copy_text(text, to);
                 to = to.add(text.len());
             }
         }

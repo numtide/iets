@@ -5,13 +5,44 @@ use crate::lanes::{Half, copy_lane, half, half_of_words, quoted, quoted_halves};
 /// The bytes that `escape` handles at once.
 pub const LANE: usize = 32;
 
+/// Copies a text, without a call for a short one.
+#[inline(always)]
+pub unsafe fn copy_text(text: &[u8], to: *mut u8) {
+    let size = text.len();
+    unsafe {
+        if size > LANE {
+            return std::ptr::copy_nonoverlapping(text.as_ptr(), to, size);
+        }
+        // The first and the last bytes, which can overlap.
+        macro_rules! ends {
+            ($bytes:literal) => {
+                if let (Some(first), Some(last)) = (text.first_chunk::<$bytes>(), text.last_chunk::<$bytes>()) {
+                    (to as *mut [u8; $bytes]).write_unaligned(*first);
+                    (to.add(size.wrapping_sub($bytes)) as *mut [u8; $bytes]).write_unaligned(*last);
+                    return;
+                }
+            };
+        }
+        ends!(16);
+        ends!(8);
+        ends!(4);
+        if let [first, .., last] = text {
+            *to = *first;
+            *to.add(1) = text[1];
+            *to.add(size.wrapping_sub(1)) = *last;
+        } else if let [only] = text {
+            *to = *only;
+        }
+    }
+}
+
 /// Adds a text without a call for a short one.
 #[inline(always)]
 pub fn append(text: &[u8], out: &mut Vec<u8>) {
     out.reserve(text.len());
     // SAFETY: there is room for the text.
     unsafe {
-        std::ptr::copy_nonoverlapping(text.as_ptr(), out.as_mut_ptr().add(out.len()), text.len());
+        copy_text(text, out.as_mut_ptr().add(out.len()));
         out.set_len(out.len().wrapping_add(text.len()));
     }
 }

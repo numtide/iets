@@ -6,7 +6,7 @@ use crate::code::{self, Code, cache, desc, op};
 use crate::ctx::Union;
 use crate::details::{Copied, Waiting, end_of, end_of_waiting};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, Trace, calling_builtin, similar_names};
-use crate::heap::{SLOTS, at, both, read_pair, read_shared, state, word_of, write_pair};
+use crate::heap::{SLOTS, at, both, copy_few_up, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
 use crate::source::SELECTING;
@@ -272,8 +272,8 @@ impl Vm {
     pub(crate) unsafe fn insert_held(&self, partial: Word, args: *mut u32, count: u32) -> Word {
         let (function, held) = self.heap.as_partial(partial).expect("a partial application");
         unsafe {
-            std::ptr::copy(args, args.add(held.len()), count as usize);
-            std::ptr::copy_nonoverlapping(held.as_ptr(), args, held.len());
+            copy_few_up(args, args.add(held.len()), count);
+            copy_few_up(held.as_ptr(), args, held.len() as u32);
         }
         function
     }

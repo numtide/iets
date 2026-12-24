@@ -2,8 +2,7 @@
 //! and the edges of a run: a full stdout and a bad iets.toml.
 #![cfg(unix)]
 
-mod e2e;
-mod hermetic;
+use iets_e2e::{e2e, store};
 
 use std::env;
 use std::fs;
@@ -19,7 +18,7 @@ use e2e::classic::{Both, Checks, Farm, NAMES, show};
 use e2e::{Store, ok, resolved, stderr, stdout};
 use sha2::{Digest, Sha256};
 
-/// `UPDATE_NIX_SETTINGS=1` writes `src/config/nix.rs`, on Linux. The Nix on
+/// `UPDATE_NIX_SETTINGS=1` writes `crates/core/src/config/nix.rs`, on Linux. The Nix on
 /// `PATH` is the pinned one in the flake check only, so this runs there.
 #[test]
 fn the_settings_are_those_of_nix() {
@@ -56,7 +55,7 @@ fn the_settings_are_those_of_nix() {
         let aliases = aliases.join(", ");
         rows.push(format!("    (\"{name}\", Kind::{kind}, &[{aliases}]),\n"));
     }
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/config/nix.rs");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/core/src/config/nix.rs");
     if cfg!(target_os = "macos") {
         // Nix has no setting of the Linux sandbox here
         let have = fs::read_to_string(&file).unwrap();
@@ -397,7 +396,7 @@ fn fallbacks() {
     let lp = s.dir().join("loop");
     fs::create_dir(&lp).unwrap();
     for n in NAMES {
-        symlink(env!("CARGO_BIN_EXE_iets"), lp.join(n)).unwrap();
+        symlink(iets_e2e::iets_bin(), lp.join(n)).unwrap();
     }
     let looped = timeout(
         f.ours("nix-instantiate")

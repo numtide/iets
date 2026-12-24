@@ -153,6 +153,9 @@ static IN_USE: AtomicBool = AtomicBool::new(false);
 /// The offsets of the next parts of the heap, for several threads.
 static NEXT_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_THUNKS: AtomicUsize = AtomicUsize::new(0);
+/// See `Part::note_old`.
+static OLD_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+static OLD_THUNKS: AtomicUsize = AtomicUsize::new(0);
 /// How many bytes the heap can have before the next collection, and how many threads there are.
 static HEAP_GOAL: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HEAP_THREADS: AtomicUsize = AtomicUsize::new(1);
@@ -181,6 +184,8 @@ impl Region {
         let areas = AREAS.get_or_init(|| reserve_areas().map_err(|error| error.raw_os_error().unwrap_or(0)));
         NEXT_OBJECTS.store(0, Ordering::Relaxed);
         NEXT_THUNKS.store(0, Ordering::Relaxed);
+        OLD_OBJECTS.store(0, Ordering::Relaxed);
+        OLD_THUNKS.store(0, Ordering::Relaxed);
         set_heap_goal(usize::MAX, 1);
         areas.map(|areas| Region { areas }).map_err(Error::from_raw_os_error)
     }
@@ -416,7 +421,35 @@ impl Part {
         let bytes = least.max(1).next_multiple_of(Part::LEAST_STEP);
         let end = start.checked_add(bytes).filter(|&end| end <= room)?;
         let part = (self.first() + start, self.first() + end);
-        Some(self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed).map(|_| part))
+        let result = self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed);
+        if result.is_ok() {
+            // SAFETY: no other thread has this part, and it has no object yet.
+            unsafe { self.clean(part) };
+        }
+        Some(result.map(|_| part))
+    }
+
+    fn old(self) -> &'static AtomicUsize {
+        match self {
+            Part::Objects => &OLD_OBJECTS,
+            Part::Thunks => &OLD_THUNKS,
+        }
+    }
+
+    /// The free memory before this address is not clean. Each thread cleans the parts that it takes, so nobody has to wait for it.
+    pub fn note_old(self, end: usize) {
+        self.old().fetch_max(end - self.first(), Ordering::Relaxed);
+    }
+
+    /// Makes free memory clean before somebody uses it.
+    ///
+    /// # Safety
+    /// Nobody needs what is there.
+    pub unsafe fn clean(self, (start, end): (usize, usize)) {
+        let end = end.min(self.first() + self.old().load(Ordering::Relaxed));
+        if start < end {
+            unsafe { zero(start, end) };
+        }
     }
 
     /// Everything after so many bytes is free again. With one thread only.
@@ -932,6 +965,24 @@ pub fn now() -> i64 {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_cleans_the_part_that_it_takes() {
+        const START: usize = 64 << 20;
+        let (_lock, heap) = crate::testing::heap();
+        let room = heap.rooms().0;
+        let take = || Part::Objects.take(1, room).expect("a part");
+        let words = |(start, end)| unsafe { std::slice::from_raw_parts_mut(pointer(start) as *mut u64, (end - start) / 8) };
+        Part::Objects.free_after(START);
+        let first = take();
+        assert_eq!(first.0, Part::Objects.first() + START);
+        words(first).fill(1);
+        Part::Objects.free_after(START);
+        Part::Objects.note_old(first.1 - 8);
+        assert_eq!(take(), first);
+        let (last, others) = words(first).split_last().expect("words");
+        assert!(others.iter().all(|&word| word == 0) && *last == 1, "only what was old");
+    }
 
     #[test]
     fn a_large_file_can_give_its_memory_back() {

@@ -513,6 +513,15 @@ impl Heap {
         self.take_all();
     }
 
+    /// After `join`, for a thread that goes on without `share`.
+    pub(crate) fn clean_rest(&mut self) {
+        // SAFETY: the heap ends before it.
+        unsafe {
+            Part::Objects.clean((self.ends.objects.addr(), self.object_end));
+            Part::Thunks.clean((self.ends.thunks.addr(), self.thunk_end));
+        }
+    }
+
     /// The bytes for objects and for thunks.
     pub(crate) fn rooms(&self) -> (usize, usize) {
         self.rooms
@@ -524,7 +533,12 @@ impl Heap {
 
     /// The other way: this thread has only the last part now.
     pub(crate) fn share(&mut self) {
-        let space = |part: Part, end: *mut u32| Space::new((end.addr(), part.free_after(end.addr() - part.first())));
+        let space = |part: Part, end: *mut u32| {
+            let place = (end.addr(), part.free_after(end.addr() - part.first()));
+            // SAFETY: the heap ends before it.
+            unsafe { part.clean(place) };
+            Space::new(place)
+        };
         let (objects, thunks) = (space(Part::Objects, self.ends.objects), space(Part::Thunks, self.ends.thunks));
         let made = self.made_before + objects.rest() + thunks.rest();
         self.set_objects(objects);
@@ -805,16 +819,20 @@ impl Heap {
     }
 
     /// After a collection: the new ends. Nobody can reach the memory after them, so `zero` cleans it, or it gets `poison` in each
-    /// word. The words after the old ends that `copy_words` wrote too much can be dead now.
+    /// word. With several threads, the one that takes a part cleans it: see `Part::note_old`. The words after the old ends that
+    /// `copy_words` wrote too much can be dead now.
     pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>, zero: &dyn Fn(usize, usize)) {
         self.resident = self.resident();
         let old = std::mem::replace(&mut self.ends, Ends { objects: at(to.objects), thunks: at(to.thunks) });
-        for (from, to, end) in
-            [(self.ends.objects, old.objects, self.object_end), (self.ends.thunks, old.thunks, self.thunk_end)]
-        {
+        let parts = [
+            (Part::Objects, self.ends.objects, old.objects, self.object_end),
+            (Part::Thunks, self.ends.thunks, old.thunks, self.thunk_end),
+        ];
+        for (part, from, to, end) in parts {
             let to = to.with_addr((to.addr() + LANE * 4).min(end));
             match poison {
                 Some(word) => unsafe { std::slice::from_raw_parts_mut(from, to.offset_from_unsigned(from)) }.fill(word),
+                None if par::is_on() => part.note_old(to.addr()),
                 None => zero(from.addr(), to.addr()),
             }
         }

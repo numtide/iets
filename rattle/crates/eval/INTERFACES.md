@@ -10,7 +10,7 @@ disagree, Nix is right.
 | A | `word` `sys` `lanes*` `maps` `heap` `heap/*` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `room` `gen` `source` `verify` `disasm` `origin` `pos` |
-| D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
+| D | `run` `slow` `ops` `equal` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
@@ -154,7 +154,7 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | Name | Use |
 |---|---|
 | `safe_point!(vm, caller, [WORD..], [HELD..])` | Between two steps of a long loop in native code. The words that it names get their new values, and all other words, addresses and slices of this code are wrong after it |
-| `Caller::Builtin(args)`, `Caller::Program`, `Caller::Any` | Who called a function with a safe point. A function that has words which it does not name gives `Any` to what it calls, and then there is no safe point |
+| `Caller::Builtin(args)`, `Caller::Operation(args)`, `Caller::Program`, `Caller::Any` | Who called a function with a safe point. `Operation` is `==` or `<` of the code in `run`, see `equal.rs`. A function that has words which it does not name gives `Any` to what it calls, and then there is no safe point |
 | `Vm::hold`, `Vm::held`, `Vm::drop_handle` | The words of the program, which has nothing on the stacks: the command line, or a host such as Nix |
 | `Vm::between_results(caller, results, open)`, `Vm::end_results` | As `safe_point!`, for a loop that turns one value after the other into text and needs no value again. The evaluator can go back to an older heap there: `collect/results.rs` |
 | `Vm::keep_all()` | Everything in the heap stays for ever, because code has a word of it. A helper cannot do this: it stops |
@@ -166,7 +166,9 @@ A new builtin needs nothing of this. If it runs a loop that calls a function or 
 of a struct, name it there.
 
 With several threads, only the main thread frees memory (`collect/pause.rs`). It stops the helpers, and each one ends its task at
-the next thunk and gives the rest back. So a helper keeps no word between two tasks.
+the next thunk and gives the rest back. So a helper keeps no word between two tasks. Then several threads mark and move together
+(`collect/team.rs`). A helper loses what it did for the cell where it stops. If that is most of its work, the helpers rest for some
+collections (`Goal::rest_helpers`).
 
 `collect/tables.rs` has the list of all that keeps words, and `Vm::move_tables` there gives them their new ones. It names each field of
 `Vm`, so a new field does not compile without an answer. A collection, the way back to an older heap and the check of a debug build
@@ -174,7 +176,8 @@ use only this function. A new cache with words is a field of `ByWord`; a new tab
 `Team::move_words`.
 
 A collection comes when the heap has more than `Collector::goal` bytes, or when one of the two areas has lost half of the room that
-it had after the last collection. The objects of constants are no part of the heap: `Code` has a table of its own for them
+it had after the last collection. The goal is what Nix would need for the live values, by their kinds and sizes: `collect/goal.rs`.
+It does not grow with the number of threads. The parts that threads take get smaller near the goal (`Part::usual_step`). The objects of constants are no part of the heap: `Code` has a table of its own for them
 (`table::OBJECTS`), and no collection looks at them.
 
 A collection reads the old part of the heap from one object to the next, up to the place that `Heap::new_border` gave. So no object

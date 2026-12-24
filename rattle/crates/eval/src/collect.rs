@@ -404,9 +404,10 @@ impl Vm {
         if is_good || is_test && !is_due {
             return self.look_later();
         }
-        if all >= 2 * self.collector.goal.bytes {
-            // No collection is possible for a long time.
-            self.let_helpers_use(all);
+        if is_due {
+            // The main thread goes on, and it can be a long time until a collection is possible.
+            let goal = self.collector.goal.bytes;
+            self.let_helpers_use(if all >= 2 * goal { all } else { all.clamp(goal, goal / 4 * 5) });
         }
         let step = self.next_step(old);
         let is_due_outside = self.is_due(true);

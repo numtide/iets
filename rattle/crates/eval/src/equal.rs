@@ -1,6 +1,6 @@
 //! `==` and `<` for two values that some code has on its operand stack.
 //!
-//! The values of the items can need much more memory than the lists. So the loop through the outermost lists or sets has a safe
+//! The values of the items can need much more memory than the lists. So the loop through the two outermost lists has a safe
 //! point, and the operands stay on the operand stack, where a collection finds them.
 
 use crate::collect::Caller;

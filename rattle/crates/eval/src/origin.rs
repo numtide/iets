@@ -136,6 +136,7 @@ impl Origins {
         });
     }
 
+    #[inline(always)]
     fn find(&self, entry: OriginEntry) -> Result<OriginId, usize> {
         self.all.index.find(entry.hash(), |number| self.entry(number) == entry)
     }
@@ -202,6 +203,7 @@ impl Origins {
 
     /// `origin` without a pair with this right side: a new pair answers for all of its names. So a loop that adds sets of some
     /// literals makes no new entries after its first rounds.
+    #[inline(always)]
     fn without(&mut self, origin: OriginId, right: OriginId, right_shape: ShapeId, steps: u32) -> OriginId {
         let OriginEntry::Pair { left, right: other, right_shape: shape } = self.entry(origin) else {
             return origin;

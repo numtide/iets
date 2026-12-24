@@ -90,6 +90,7 @@ struct Arena {
 }
 
 impl Arena {
+    #[inline(always)]
     fn add(&mut self, words: &[u32]) -> *const u32 {
         let lanes = words.len().div_ceil(8).max(1);
         if self.chunks.last().is_none_or(|chunk| chunk.free() < lanes) {

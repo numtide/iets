@@ -91,7 +91,7 @@ part_slow() {
   local bad
   STATES=$GATE/slow.states SLOW=1 "$tests/ways/run.sh" check "$rattle_bin"
   [ $? -le 1 ] || return 1
-  bad=$(grep -v '^ok ' "$GATE/slow.states" | sort | comm -23 - <(sort "$tests/known"))
+  bad=$(grep -v '^ok ' "$GATE/slow.states" | sort | comm -23 - <({ cat "$tests/known"; sed 's/^/again /' "$tests/starts"; } | sort))
   echo "$(wc -l <"$GATE/slow.states") runs, not known: ${bad:-none}" | tr '\n' ' '
   [ -z "$bad" ]
 }

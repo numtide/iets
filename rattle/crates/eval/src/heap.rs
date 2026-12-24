@@ -114,8 +114,7 @@ pub(crate) unsafe fn write_pair(p: *mut u32, low: u32, high: u32) {
 
 #[inline(always)]
 pub(crate) unsafe fn read_pair(p: *mut u32) -> (u32, u32) {
-    let both = unsafe { (p as *const u64).read() };
-    (both as u32, (both >> 32) as u32)
+    unsafe { (*p, *p.add(1)) }
 }
 
 /// The state of a thunk and its second word, or the first two words of a set. With `MANY`, another thread can write them now.

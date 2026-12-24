@@ -29,10 +29,16 @@ pub fn make_portable() {
 }
 
 /// Tells whether the SHA instructions are in use.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn is_fast() -> bool {
     // Each processor with the SHA instructions has SSE4.1.
     !IS_PORTABLE.load(Relaxed) && is_x86_feature_detected!("sha")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn is_fast() -> bool {
+    false
 }
 
 /// Hashes the whole blocks, and gives what is left.
@@ -71,7 +77,13 @@ macro_rules! sixteen_times {
     };
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn with_sha<const LANES: usize>(_: &mut [State; LANES], _: [&[Block]; LANES]) {
+    unreachable!("`is_fast` says no")
+}
+
 /// All messages have the same number of blocks. One message can't fill the SHA unit, since each round waits for the last.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sha,sse4.1")]
 fn with_sha<const LANES: usize>(states: &mut [State; LANES], messages: [&[Block]; LANES]) {
     use std::arch::x86_64::*;
@@ -128,6 +140,7 @@ fn with_sha<const LANES: usize>(states: &mut [State; LANES], messages: [&[Block]
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn halves<T>(state: &mut State) -> [*mut T; 2] {
     let (first, second) = state.split_at_mut(4);
     [first.as_mut_ptr().cast(), second.as_mut_ptr().cast()]
@@ -177,7 +190,7 @@ mod tests {
 
     #[test]
     fn all_ways_agree() {
-        if !is_x86_feature_detected!("sha") {
+        if !is_fast() {
             return;
         }
         let bytes: Vec<u8> = (0..20 * BLOCK).map(|i| (i * i / 7 + i) as u8).collect();

@@ -3,7 +3,6 @@
 {
   lib,
   craneLib,
-  commonArgs,
   sources,
   iets,
   nixpkgs,
@@ -66,17 +65,18 @@ let
     cargoToml = ../bench/Cargo.toml;
     postUnpack = "cd $sourceRoot/bench; sourceRoot=.";
   };
-  abArgs = commonArgs // {
+  abArgs = args // {
+    pname = "iets-bench-ab";
     src = sources.ab;
   };
   nativeHarness = craneLib.mkCargoDerivation (
     abArgs
     // {
-      pnameSuffix = "-bench-ab";
-      cargoArtifacts = craneLib.buildDepsOnly abArgs;
-      buildPhaseCargoCommand = "cargo build --release --locked --example ab";
-      installPhaseCommand = "install -Dm755 target/release/examples/ab $out/bin/iets-ab";
-      doCheck = false;
+      cargoArtifacts = craneLib.buildDepsOnly (abArgs // { cargoExtraArgs = "--locked --features ab --bin iets-ab"; });
+      buildPhaseCargoCommand = "cargo build --release --locked --features ab --bin iets-ab";
+      installPhaseCommand = "install -Dm755 target/release/iets-ab $out/bin/iets-ab";
+      doCheck = true;
+      checkPhaseCargoCommand = "cargo test --release --locked --features ab --bin iets-ab";
       doInstallCargoArtifacts = false;
       meta.license = lib.licenses.lgpl21Plus;
     }

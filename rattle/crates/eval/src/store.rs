@@ -15,6 +15,8 @@ pub enum Trouble {
     Same(String),
     /// Nix can have an answer.
     Own(String),
+    /// An error of the host, with its number.
+    Host(u64),
 }
 
 /// Why Nix does not open a store.

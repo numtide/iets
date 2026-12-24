@@ -160,9 +160,11 @@ impl Vm {
             let Ok(vm) = self.for_helper(number) else { return };
             let vm = Moved(Box::new(vm));
             let body = move || {
-                let Moved(vm) = { vm };
+                let Moved(mut vm) = { vm };
                 native::fault::use_signal_stack();
+                vm.watch_limit();
                 vm.help();
+                native::host::unwatch(vm.par.me);
             };
             let Ok(thread) = Builder::new().stack_size(NATIVE_STACK).spawn(body) else { return };
             self.par.team.add_helper(thread);
@@ -170,7 +172,7 @@ impl Vm {
     }
 
     /// The life of a helper thread.
-    fn help(mut self: Box<Vm>) {
+    fn help(&mut self) {
         let mut turn = self.par.team.sleep_idle(None);
         while let Some(area) = turn {
             self.heap.set_area(area);

@@ -14,6 +14,7 @@ use reference::{Attr, Attrs, Reference, parse, parse_absolute, text_attr, to_tex
 use lock::Values;
 use trees::is_locked;
 
+use crate::builtins::internal_builtin;
 use crate::error::{Class, Failed, Msg};
 use crate::files::{joined, parent};
 use crate::internal;
@@ -272,7 +273,7 @@ impl Vm {
         let overrides = self.single(lock.root, root_override, 0);
         let text = self.heap.string(&text, 0);
         let function = self.import(internal::CALL_FLAKE);
-        let fetch = self.internal_builtin("fetchFinalTree");
+        let fetch = internal_builtin("fetchFinalTree");
         self.called(function, &[text, overrides, fetch])
     }
 

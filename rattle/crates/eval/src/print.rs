@@ -238,7 +238,7 @@ impl Show {
             // The text shows whether the cell has a value.
             vm.note_order();
         }
-        let Some(v) = vm.known_value(cell) else {
+        let Some(v) = vm.known_value(cell).or_else(|| vm.value_that_host_has(cell)) else {
             if vm.has_forgotten() {
                 vm.note_order();
             }
@@ -323,6 +323,9 @@ impl Show {
     }
 
     fn function(&mut self, vm: &mut Vm, f: Word) {
+        if vm.is_function_of_host(f) {
+            return vm.show_function_of_host(f, &mut self.out);
+        }
         let (inner, held) = vm.innermost(f);
         let Some((body, _)) = vm.heap.lambda(inner) else {
             let start = if held == 0 { "" } else { "partially applied " };

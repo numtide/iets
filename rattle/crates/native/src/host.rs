@@ -1,216 +1,69 @@
 //! The host of the evaluator, if it is a library in another program. See `native/desk.c`.
+//!
+//! The functions in `asking` run on the thread of the host that waits for the evaluator. Any thread can call the other ones.
+
+pub mod layout;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-/// `ec_text`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Text {
-    at: *const u8,
-    size: usize,
-}
+use layout::{Functions, Object, Text};
 
-impl Default for Text {
-    fn default() -> Text {
-        Text::new(b"")
-    }
-}
-
-impl Text {
-    pub fn new(text: &[u8]) -> Text {
-        Text { at: text.as_ptr(), size: text.len() }
-    }
-
-    /// # Safety
-    /// The other side keeps the bytes for as long as the caller uses them.
-    pub unsafe fn bytes<'t>(self) -> &'t [u8] {
-        if self.size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.at, self.size) } }
-    }
-}
-
-/// `ec_ref`
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct Ref {
-    pub id: u64,
-    pub side: u32,
-    pub zero: u32,
-}
-
-pub const CORE: u32 = 1;
-pub const HOST: u32 = 2;
-
-/// `ec_attr`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Attr {
-    pub name: u32,
-    pub zero: u32,
-    pub pos: u64,
-    pub value: Ref,
-}
-
-/// `ec_formal`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Formal {
-    pub name: u32,
-    pub has_default: u32,
-    pub pos: u64,
-}
-
-/// `ec_function`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Function {
-    pub code: u64,
-    pub name: u32,
-    pub argument: u32,
-    pub has_formals: u32,
-    pub has_ellipsis: u32,
-    pub formal_count: usize,
-    pub formals: *const Formal,
-    pub doc: [u64; 2],
-}
-
-/// `ec_value`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Value {
-    pub kind: u32,
-    pub tree: u32,
-    pub own: Ref,
-    pub pos: u64,
-    pub number: i64,
-    pub real: f64,
-    pub text: Text,
-    pub count: usize,
-    pub contexts: *const Text,
-    pub items: *const Ref,
-    pub attrs: *const Attr,
-    pub function: *const Function,
-}
-
-/// `ec_trace`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Trace {
-    pub text: Text,
-    pub pos: u64,
-    pub always: u32,
-    pub zero: u32,
-}
-
-/// `ec_error`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Failure {
-    pub class: u32,
-    pub status: u32,
-    pub is_from_expression: u32,
-    pub zero: u32,
-    pub origin: u64,
-    pub text: Text,
-    pub pos: u64,
-    pub trace_count: usize,
-    pub traces: *const Trace,
-    pub suggestion_count: usize,
-    pub suggestions: *const Text,
-    pub distances: *const i32,
-}
-
-/// `ec_message`
-#[repr(C)]
-pub struct Message {
-    pub kind: u32,
-    pub zero: u32,
-    pub text: Text,
-    pub pos: u64,
-    pub trace_count: usize,
-    pub traces: *const Trace,
-}
-
-/// `question` of `native/desk.c`
-#[repr(C)]
-pub struct Question {
-    pub what: u32,
-    pub depth: u32,
-    pub id: u64,
-    pub argument: *const Ref,
-    pub path: Text,
-    pub text: *const Text,
-    pub out: *mut Value,
-}
-
-/// `functions` of `native/desk.c`
-#[repr(C)]
-pub struct Functions {
-    pub serve: extern "C" fn(&Question) -> u64,
-    pub quick: extern "C" fn(&Question, &mut u64) -> i32,
-    pub look: extern "C" fn(u64) -> i32,
-    pub name: extern "C" fn(u32) -> Text,
-    pub error: extern "C" fn(u64, &mut Failure),
-    pub source: extern "C" fn(u32, &mut Text, &mut usize),
-    pub count: extern "C" fn(u32) -> u64,
-}
-
-type Put = extern "C" fn(*mut Vec<Vec<u8>>, Text);
-type PutBytes = extern "C" fn(*mut Vec<u8>, Text);
-type PutEntry = extern "C" fn(*mut Vec<(Vec<u8>, i32)>, Text, u32);
+/// Functions that add something to a value of the caller. The first argument is its address.
+type Put = extern "C" fn(*mut u8, Text);
+type PutEntry = extern "C" fn(*mut u8, Text, u32);
 
 unsafe extern "C" {
-    fn native_env(name: *const u8) -> *const u8;
-    fn strlen(text: *const u8) -> usize;
     fn native_functions(functions: *const Functions);
-    fn native_serve();
-    fn native_last_answer();
-    fn native_watch(limit: *mut usize);
+    fn native_serve(failure: u64);
+    fn native_last_answer(text: *const u8, size: usize);
+    fn native_watch(thread: u32, limit: *mut usize);
     fn native_was_stopped() -> i32;
     fn native_end(text: *const u8, size: usize) -> !;
-    fn native_end_careful(text: *const u8, size: usize) -> !;
-    fn native_host_kind(path: Text, out: *mut u32) -> u64;
-    fn native_host_read(path: Text, to: *mut Vec<u8>, put: PutBytes) -> u64;
-    fn native_host_list(path: Text, to: *mut Vec<(Vec<u8>, i32)>, put: PutEntry) -> u64;
-    fn native_host_locate(path: Text, to: *mut Vec<Vec<u8>>, put: Put) -> u64;
-    fn native_host_references(path: Text, valid: *mut u32, to: *mut Vec<Vec<u8>>, put: Put) -> u64;
+    fn native_refuse(class: u32, text: *const u8, size: usize);
+    fn native_on_host(run: extern "C" fn(*mut u8), argument: *mut u8);
+    fn native_host_type(path: Text, out: *mut u32) -> u64;
+    fn native_host_read(path: Text, to: *mut u8, put: Put) -> u64;
+    fn native_host_list(path: Text, to: *mut u8, put: PutEntry) -> u64;
+    fn native_host_locate(path: Text, to: *mut u8, put: Put) -> u64;
+    fn native_host_references(path: Text, is_valid: *mut u32, to: *mut u8, put: Put) -> u64;
     fn native_host_add(object: *const Object);
-    fn native_host_message(message: *const Message);
-    fn native_host_name(name: u32) -> Text;
-    fn native_host_force(id: u64, depth: u32, out: *mut Value) -> u64;
-    fn native_host_call(id: u64, argument: *const Ref, depth: u32, out: *mut Value) -> u64;
-    fn native_host_builtin(name: Text, arguments: *const Ref, count: usize, depth: u32, out: *mut Value) -> u64;
-    fn native_host_realise(text: Text, contexts: *const Text, count: usize, to: *mut Vec<Vec<u8>>, put: Put) -> u64;
 }
 
 static HAS_HOST: AtomicBool = AtomicBool::new(false);
-static WRITES: AtomicBool = AtomicBool::new(false);
 
-pub fn set(writes: bool) {
-    HAS_HOST.store(true, Relaxed);
-    WRITES.store(writes, Relaxed);
-}
-
+/// Whether the evaluator works for a host. Then it has no other contact with the outside.
 #[inline(always)]
 pub fn is_there() -> bool {
     HAS_HOST.load(Relaxed)
 }
 
-#[inline(always)]
-pub fn has_files() -> bool {
-    is_there()
+/// The host is there, with this store folder and this folder for `~/`.
+pub fn start(store: &[u8], home: Vec<u8>) {
+    *places() = Some(Places { store: [store, b"/"].concat(), home, known: HashMap::new() });
+    HAS_HOST.store(true, Relaxed);
 }
 
-/// `stop` makes this 0. Then the evaluator asks `was_stopped`.
-pub fn watch(limit: &mut usize) {
-    unsafe { native_watch(limit) }
+/// The folder of `~/`.
+pub fn home() -> Vec<u8> {
+    PLACES.read().expect("no panic").as_ref().map(|places| places.home.clone()).unwrap_or_default()
+}
+
+/// `stop` makes this limit of a thread very low. Then the thread asks `was_stopped`. The place stays until `unwatch`, and that
+/// of thread 0 until the end.
+pub fn watch(thread: u32, limit: *mut usize) {
+    unsafe { native_watch(thread, limit) }
+}
+
+pub fn unwatch(thread: u32) {
+    unsafe { native_watch(thread, std::ptr::null_mut()) }
 }
 
 /// Whether the host wants the end of the question that runs now.
+#[inline]
 pub fn was_stopped() -> bool {
     unsafe { native_was_stopped() != 0 }
 }
@@ -220,85 +73,120 @@ pub fn end(text: &str) -> ! {
     unsafe { native_end(text.as_ptr(), text.len()) }
 }
 
-/// Ends the evaluator. One that works in order can do this work.
-pub fn end_careful(text: &str) -> ! {
-    unsafe { native_end_careful(text.as_ptr(), text.len()) }
+/// Who can do what this evaluator cannot do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum Other {
+    /// `EC_CAREFUL`: an evaluator that works in order.
+    InOrder = 100,
+    /// `EC_DEAD`: only the host.
+    Host = 101,
 }
 
-/// A library of Rattle does not see the environment of its process.
-pub fn env(name: &[u8]) -> Option<Vec<u8>> {
-    let name = [name, b"\0"].concat();
-    let found = unsafe { native_env(name.as_ptr()) };
-    if found.is_null() { None } else { Some(unsafe { std::slice::from_raw_parts(found, strlen(found)) }.to_vec()) }
+/// The questions from now on have no other answer than this.
+pub fn refuse(other: Other, why: &str) {
+    unsafe { native_refuse(other as u32, why.as_ptr(), why.len()) }
 }
 
-/// The number of an error that the host keeps.
-#[derive(Debug, Clone, Copy)]
-pub struct HostError(pub u64);
-
-impl fmt::Display for HostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "error {} of the host", self.0)
+/// Answers questions until the end.
+pub fn serve(functions: &Functions) {
+    unsafe {
+        native_functions(functions);
+        native_serve(0);
     }
 }
 
-impl std::error::Error for HostError {}
+/// Tells the host that the evaluator has ended. After this, the thread uses nothing that belongs to the evaluator. `why` is not
+/// empty if it did not start.
+pub fn last_answer(why: &str) {
+    HAS_HOST.store(false, Relaxed);
+    *places() = None;
+    unsafe { native_last_answer(why.as_ptr(), why.len()) }
+}
 
+/// An error of the host is an `Error` with a number below 0.
 pub fn number_of(error: &Error) -> Option<u64> {
-    error.get_ref()?.downcast_ref::<HostError>().map(|error| error.0)
+    error.raw_os_error().filter(|&number| number < 0).map(|number| number.unsigned_abs() as u64)
 }
 
 fn checked(failure: u64) -> Result<()> {
-    if failure == 0 { Ok(()) } else { Err(Error::other(HostError(failure))) }
+    if failure == 0 { Ok(()) } else { Err(Error::from_raw_os_error(-(failure as i32))) }
 }
 
-extern "C" fn put_bytes(to: *mut Vec<u8>, part: Text) {
-    unsafe { (*to).extend_from_slice(part.bytes()) }
+fn address<T>(of: &mut T) -> *mut u8 {
+    std::ptr::from_mut(of).cast()
 }
 
-extern "C" fn put_text(to: *mut Vec<Vec<u8>>, part: Text) {
-    unsafe { (*to).push(part.bytes().to_vec()) }
+extern "C" fn put_bytes(to: *mut u8, part: Text) {
+    unsafe { (*to.cast::<Vec<u8>>()).extend_from_slice(part.bytes()) }
 }
 
-extern "C" fn put_entry(to: *mut Vec<(Vec<u8>, i32)>, name: Text, kind: u32) {
-    unsafe { (*to).push((name.bytes().to_vec(), kind as i32)) }
+extern "C" fn put_text(to: *mut u8, part: Text) {
+    unsafe { (*to.cast::<Vec<Vec<u8>>>()).push(part.bytes().to_vec()) }
 }
 
-/// For each store object, its real folder if the evaluator can read it without the host.
-static PLACES: RwLock<Option<HashMap<Vec<u8>, Option<Vec<u8>>>>> = RwLock::new(None);
+extern "C" fn put_entry(to: *mut u8, name: Text, kind: u32) {
+    unsafe { (*to.cast::<Vec<(Vec<u8>, i32)>>()).push((name.bytes().to_vec(), kind as i32)) }
+}
 
-const STORE: &[u8] = b"/nix/store/";
+struct Places {
+    /// With a slash at its end.
+    store: Vec<u8>,
+    home: Vec<u8>,
+    /// For each store object, the folder where the evaluator can read it without the host.
+    known: HashMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+static PLACES: RwLock<Option<Places>> = RwLock::new(None);
+
+fn places() -> std::sync::RwLockWriteGuard<'static, Option<Places>> {
+    PLACES.write().expect("no panic")
+}
 
 /// The path for the system if the host lets the evaluator read it. None: only the host can.
 pub fn direct(path: &[u8]) -> Option<Cow<'_, [u8]>> {
-    let rest = path.strip_prefix(STORE)?;
-    let end = STORE.len() + rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+    let (end, known) = {
+        let places = PLACES.read().expect("no panic");
+        let places = places.as_ref()?;
+        let rest = path.strip_prefix(&places.store[..])?;
+        let end = places.store.len() + rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+        (end, places.known.get(&path[..end]).cloned())
+    };
     let object = &path[..end];
-    let known = PLACES.read().expect("no panic").as_ref().and_then(|places| places.get(object).cloned());
     let place = known.unwrap_or_else(|| {
-        let mut found = Vec::new();
-        let failure = unsafe { native_host_locate(Text::new(object), &mut found, put_text) };
-        let place = found.pop().filter(|_| failure == 0);
-        PLACES.write().expect("no panic").get_or_insert_default().insert(object.to_vec(), place.clone());
+        let place = locate(object);
+        if let Some(places) = places().as_mut() {
+            places.known.insert(object.to_vec(), place.clone());
+        }
         place
     })?;
     Some(if place == object { path.into() } else { [&place[..], &path[end..]].concat().into() })
 }
 
-pub fn forget_places() {
-    *PLACES.write().expect("no panic") = None;
+fn locate(folder: &[u8]) -> Option<Vec<u8>> {
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    let failure = unsafe { native_host_locate(Text::new(folder), address(&mut found), put_text) };
+    found.pop().filter(|_| failure == 0)
 }
+
+pub fn forget_places() {
+    if let Some(places) = places().as_mut() {
+        places.known.clear();
+    }
+}
+
+const UNKNOWN: i32 = 6;
 
 /// An `ec_file_type`.
 pub fn kind(path: &[u8]) -> Result<i32> {
     let mut kind = 0;
-    checked(unsafe { native_host_kind(Text::new(path), &mut kind) })?;
+    checked(unsafe { native_host_type(Text::new(path), &mut kind) })?;
     if kind == 0 { Err(ErrorKind::NotFound.into()) } else { Ok(kind as i32) }
 }
 
 pub fn read_all(path: &[u8]) -> Result<Vec<u8>> {
-    let mut text = Vec::new();
-    checked(unsafe { native_host_read(Text::new(path), &mut text, put_bytes) })?;
+    let mut text: Vec<u8> = Vec::new();
+    checked(unsafe { native_host_read(Text::new(path), address(&mut text), put_bytes) })?;
     Ok(text)
 }
 
@@ -312,10 +200,10 @@ pub fn read(path: &[u8], to: &mut [u8]) -> Result<usize> {
 }
 
 pub fn list(path: &[u8]) -> Result<Vec<(Vec<u8>, i32)>> {
-    let mut names = Vec::new();
-    checked(unsafe { native_host_list(Text::new(path), &mut names, put_entry) })?;
+    let mut names: Vec<(Vec<u8>, i32)> = Vec::new();
+    checked(unsafe { native_host_list(Text::new(path), address(&mut names), put_entry) })?;
     for (name, kind) in &mut names {
-        if *kind == 6 {
+        if *kind == UNKNOWN {
             *kind = self::kind(&[path, b"/", name].concat())?;
         }
     }
@@ -324,38 +212,29 @@ pub fn list(path: &[u8]) -> Result<Vec<(Vec<u8>, i32)>> {
 
 /// The references of a store object, or `None` if it is not valid.
 pub fn references(path: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
-    let (mut texts, mut valid) = (Vec::new(), 0);
-    checked(unsafe { native_host_references(Text::new(path), &mut valid, &mut texts, put_text) })?;
-    Ok((valid == 1).then_some(texts))
+    let (mut texts, mut is_valid): (Vec<Vec<u8>>, u32) = (Vec::new(), 0);
+    checked(unsafe { native_host_references(Text::new(path), &mut is_valid, address(&mut texts), put_text) })?;
+    Ok((is_valid == 1).then_some(texts))
 }
 
-pub fn message(kind: u32, text: &[u8]) {
-    let text = Text::new(text);
-    unsafe { native_host_message(&Message { kind, zero: 0, text, pos: 0, trace_count: 0, traces: std::ptr::null() }) }
+/// What a new store object is.
+pub enum Source<'s> {
+    Derivation(&'s [u8]),
+    Text(&'s [u8]),
+    /// A path, and the files that a filter kept.
+    Tree(&'s [u8], Option<&'s [&'s [u8]]>),
+    Flat(&'s [u8]),
 }
 
-/// Whether the host wants the new objects of the store.
-pub fn writes() -> bool {
-    WRITES.load(Relaxed)
-}
-
-/// `ec_object`
-#[repr(C)]
-pub struct Object {
-    kind: u32,
-    is_filtered: u32,
-    path: Text,
-    text: Text,
-    source: Text,
-    reference_count: usize,
-    references: *const Text,
-    kept_count: usize,
-    kept: *const Text,
-}
-
-/// Gives a new store object to the host: a text (kind 0), or what is at `source`.
-pub fn add(kind: u32, path: &[u8], text: &[u8], source: &[u8], references: &[&[u8]], kept: Option<&[&[u8]]>) {
+/// Gives a new store object to the host.
+pub fn add(path: &[u8], references: &[&[u8]], source: Source) {
     let texts = |texts: &[&[u8]]| -> Vec<Text> { texts.iter().map(|text| Text::new(text)).collect() };
+    let (kind, text, source, kept) = match source {
+        Source::Derivation(text) => (1, text, &b""[..], None),
+        Source::Text(text) => (2, text, &b""[..], None),
+        Source::Tree(source, kept) => (3, &b""[..], source, kept),
+        Source::Flat(source) => (4, &b""[..], source, None),
+    };
     let (references, names) = (texts(references), texts(kept.unwrap_or(&[])));
     let object = Object {
         kind,
@@ -363,88 +242,122 @@ pub fn add(kind: u32, path: &[u8], text: &[u8], source: &[u8], references: &[&[u
         path: Text::new(path),
         text: Text::new(text),
         source: Text::new(source),
-        references: references.as_ptr(),
-        kept: names.as_ptr(),
         reference_count: references.len(),
+        references: references.as_ptr(),
         kept_count: names.len(),
+        kept: names.as_ptr(),
     };
     unsafe { native_host_add(&object) }
 }
 
-/// The text of a name of the host.
-pub fn name(name: u32) -> &'static [u8] {
-    unsafe { native_host_name(name).bytes() }
-}
-
-/// The answer points to memory of the host, which stays until the next call of a function here.
-pub fn force(id: u64, depth: u32) -> std::result::Result<Value, u64> {
-    let mut out = std::mem::MaybeUninit::<Value>::zeroed();
-    match unsafe { native_host_force(id, depth, out.as_mut_ptr()) } {
-        0 => Ok(unsafe { out.assume_init() }),
-        number => Err(number),
+/// Runs `work` on the asking thread, while this one waits. Only the main thread of the evaluator can call it.
+pub fn there<T>(work: impl FnOnce() -> T) -> T {
+    struct Job<W, T> {
+        work: Option<W>,
+        result: Option<T>,
     }
-}
-
-pub fn call(id: u64, argument: Ref, depth: u32) -> std::result::Result<Value, u64> {
-    let mut out = std::mem::MaybeUninit::<Value>::zeroed();
-    match unsafe { native_host_call(id, &argument, depth, out.as_mut_ptr()) } {
-        0 => Ok(unsafe { out.assume_init() }),
-        number => Err(number),
+    extern "C" fn run<W: FnOnce() -> T, T>(job: *mut u8) {
+        let job = unsafe { &mut *job.cast::<Job<W, T>>() };
+        job.result = job.work.take().map(|work| work());
     }
-}
-
-pub fn builtin(name: &str, arguments: &[Ref], depth: u32) -> std::result::Result<Value, u64> {
-    let mut out = std::mem::MaybeUninit::<Value>::zeroed();
-    let (name, count) = (Text::new(name.as_bytes()), arguments.len());
-    match unsafe { native_host_builtin(name, arguments.as_ptr(), count, depth, out.as_mut_ptr()) } {
-        0 => Ok(unsafe { out.assume_init() }),
-        number => Err(number),
+    fn runner<W: FnOnce() -> T, T>(_: &Job<W, T>) -> extern "C" fn(*mut u8) {
+        run::<W, T>
     }
+    let mut job = Job { work: Some(work), result: None };
+    let run = runner(&job);
+    unsafe { native_on_host(run, address(&mut job)) };
+    job.result.expect("the asking thread did the work")
 }
 
-pub fn realise(text: &[u8], contexts: &[&[u8]]) -> std::result::Result<(), u64> {
-    let contexts: Vec<Text> = contexts.iter().map(|text| Text::new(text)).collect();
-    let mut out = Vec::new();
-    match unsafe { native_host_realise(Text::new(text), contexts.as_ptr(), contexts.len(), &mut out, put_text) } {
-        0 => Ok(()),
-        number => Err(number),
+/// What only the asking thread can call: in `there`, or in one of `Functions` that says so. What an answer points to stays until
+/// the next call of `force`, `call`, `builtin` or `realise`.
+pub mod asking {
+    use super::layout::{Failure, MessageKind, Message, Ref, Text, Trace, Value};
+    use super::{Put, address, put_text};
+
+    unsafe extern "C" {
+        fn native_host_force(id: u64, pos: u64, depth: u32, out: *mut Value) -> u64;
+        fn native_host_call(id: u64, argument: *const Ref, pos: u64, depth: u32, out: *mut Value) -> u64;
+        fn native_host_look(id: u64) -> i32;
+        fn native_host_name(name: u32, out: *mut Text);
+        fn native_host_error(number: u64, out: *mut Failure);
+        fn native_host_message(message: *const Message);
+        fn native_host_builtin(
+            name: Text,
+            pos: u64,
+            arguments: *const Ref,
+            count: usize,
+            depth: u32,
+            out: *mut Value,
+        ) -> u64;
+        fn native_host_realise(text: Text, contexts: *const Text, count: usize, to: *mut u8, put: Put) -> u64;
+        fn native_host_place(pos: u64, to: *mut u8, put: Put, line: *mut u32, column: *mut u32);
     }
-}
 
-/// Answers questions until the end.
-pub fn serve(functions: &Functions) {
-    unsafe {
-        native_functions(functions);
-        native_serve();
+    /// The value, or the number of an error of the host.
+    pub type Answer = Result<Value, u64>;
+
+    fn answer(ask: impl FnOnce(&mut Value) -> u64) -> Answer {
+        let mut value = Value::default();
+        match ask(&mut value) {
+            0 => Ok(value),
+            number => Err(number),
+        }
     }
-}
 
-/// `serve` needs these before the first question.
-pub fn offer(functions: &Functions) {
-    unsafe { native_functions(functions) }
-}
+    pub fn force(id: u64, pos: u64, depth: u32) -> Answer {
+        answer(|out| unsafe { native_host_force(id, pos, depth, out) })
+    }
 
-/// Tells the host that the evaluator has ended.
-pub fn last_answer() {
-    unsafe { native_last_answer() }
-}
+    pub fn call(id: u64, argument: Ref, pos: u64, depth: u32) -> Answer {
+        answer(|out| unsafe { native_host_call(id, &argument, pos, depth, out) })
+    }
 
-unsafe extern "C" {
-    fn native_host_error(number: u64, out: *mut Failure);
-}
+    pub fn builtin(name: &str, arguments: &[Ref], pos: u64, depth: u32) -> Answer {
+        let (name, count) = (Text::new(name.as_bytes()), arguments.len());
+        answer(|out| unsafe { native_host_builtin(name, pos, arguments.as_ptr(), count, depth, out) })
+    }
 
-/// Describes an error of the host.
-pub fn error(number: u64, out: &mut std::mem::MaybeUninit<Failure>) {
-    unsafe { native_host_error(number, out.as_mut_ptr()) }
-}
+    /// The text with the paths of the outputs.
+    pub fn realise(text: &[u8], contexts: &[Vec<u8>]) -> Result<Vec<u8>, u64> {
+        let contexts: Vec<Text> = contexts.iter().map(|text| Text::new(text)).collect();
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let (at, count, to) = (contexts.as_ptr(), contexts.len(), address(&mut out));
+        match unsafe { native_host_realise(Text::new(text), at, count, to, put_text) } {
+            0 => Ok(out.pop().unwrap_or_default()),
+            number => Err(number),
+        }
+    }
 
-unsafe extern "C" {
-    fn native_host_place(pos: u64, to: *mut Vec<Vec<u8>>, put: Put, line: *mut u32, column: *mut u32);
-}
+    /// An `ec_state`.
+    pub fn look(id: u64) -> i32 {
+        unsafe { native_host_look(id) }
+    }
 
-/// The file, the line and the column of a place of the host.
-pub fn place(pos: u64) -> Option<(Vec<u8>, u32, u32)> {
-    let (mut path, mut line, mut column) = (Vec::new(), 0, 0);
-    unsafe { native_host_place(pos, &mut path, put_text, &mut line, &mut column) };
-    Some((path.pop()?, line, column))
+    pub fn name(name: u32) -> Vec<u8> {
+        let mut text = Text::default();
+        unsafe {
+            native_host_name(name, &mut text);
+            text.bytes().to_vec()
+        }
+    }
+
+    pub fn error(number: u64) -> Failure {
+        let mut out = Failure::default();
+        unsafe { native_host_error(number, &mut out) };
+        out
+    }
+
+    pub fn message(kind: MessageKind, text: &[u8], pos: u64, traces: &[Trace]) {
+        let (kind, text) = (kind as u32, Text::new(text));
+        let (trace_count, traces) = (traces.len(), traces.as_ptr());
+        unsafe { native_host_message(&Message { kind, zero: 0, text, pos, trace_count, traces }) }
+    }
+
+    /// The file, the line and the column of a place of the host.
+    pub fn place(pos: u64) -> Option<(Vec<u8>, u32, u32)> {
+        let (mut path, mut line, mut column): (Vec<Vec<u8>>, u32, u32) = (Vec::new(), 0, 0);
+        unsafe { native_host_place(pos, address(&mut path), put_text, &mut line, &mut column) };
+        Some((path.pop()?, line, column))
+    }
 }

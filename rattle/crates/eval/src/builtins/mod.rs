@@ -6,7 +6,7 @@
 mod basics;
 #[cfg(test)]
 mod cases;
-mod host;
+pub(crate) mod host;
 mod keys;
 mod lists;
 pub mod messages;
@@ -20,6 +20,7 @@ mod width;
 
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
+use crate::host::HostBuiltin;
 use crate::internal;
 use crate::ops::Coerce;
 pub use crate::run::Args;
@@ -97,17 +98,25 @@ const EXPERIMENTAL: [(&str, &str); 3] =
     [("fetchTree", "fetch-tree"), ("__fetchClosure", "fetch-closure"), ("__outputOf", "dynamic-derivations")];
 
 /// No expression can name these. The evaluator gives them to its own code.
-const HIDDEN: [&str; 6] =
-    ["callHost", "__lineOfPosition", "__columnOfPosition", "fetchFinalTree", "unknownTreeAttribute", "countRevisions"];
+const HIDDEN: [&str; 5] =
+    ["__lineOfPosition", "__columnOfPosition", "fetchFinalTree", "unknownTreeAttribute", "countRevisions"];
 
-thread_local! {
-    /// The names of the constants of the host, and their numbers.
-    pub(crate) static CONSTANTS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+fn short_name(name: &str) -> &str {
+    name.strip_prefix("__").unwrap_or(name)
+}
+
+fn word_of(is_it: impl Fn(&Builtin) -> bool) -> Option<Word> {
+    BUILTINS.iter().position(is_it).map(|index| FIRST_BUILTIN + index as u32)
+}
+
+/// A builtin that the language does not have.
+pub(crate) fn internal_builtin(name: &str) -> Word {
+    word_of(|builtin| builtin.name == name).expect("a builtin")
 }
 
 impl Vm {
     fn is_enabled(&self, builtin: &str) -> bool {
-        if HIDDEN.contains(&builtin) {
+        if HIDDEN.contains(&builtin) || host::is_nameless(builtin) {
             return false;
         }
         let needed = EXPERIMENTAL.iter().find(|entry| entry.0 == builtin);
@@ -116,39 +125,15 @@ impl Vm {
 
     /// The name without `__`.
     pub fn builtin_name(&self, f: Word) -> &'static str {
-        let name = BUILTINS[(f - FIRST_BUILTIN) as usize].name;
-        name.strip_prefix("__").unwrap_or(name)
-    }
-
-    /// A builtin that the language does not have.
-    pub(crate) fn internal_builtin(&self, name: &str) -> Word {
-        let index = BUILTINS.iter().position(|builtin| builtin.name == name);
-        FIRST_BUILTIN + index.expect("a builtin") as u32
+        short_name(BUILTINS[(f - FIRST_BUILTIN) as usize].name)
     }
 
     pub(crate) fn define_builtins(&mut self) {
         let mut members = Vec::new();
-        for (i, builtin) in BUILTINS.iter().enumerate() {
-            if self.is_enabled(builtin.name) {
-                self.define(builtin.name, FIRST_BUILTIN + i as u32, &mut members);
-            }
+        match self.options.builtins.take() {
+            Some(builtins) => self.define_builtins_of_host(&builtins, &mut members),
+            None => self.define_own_builtins(&mut members),
         }
-        for (name, value) in [("true", TRUE), ("false", FALSE), ("null", NULL)] {
-            self.define(name, value, &mut members);
-        }
-        let now = self.heap.int(sys::now());
-        let system = self.heap.string(&self.options.system, 0);
-        let store = self.heap.string(&self.options.store_dir, 0);
-        let version = self.heap.string(b"2.36.0", 0);
-        let search_path = self.search_path_value();
-        if !self.options.pure {
-            self.define("__currentTime", now, &mut members);
-            self.define("__currentSystem", system, &mut members);
-        }
-        self.define("__nixVersion", version, &mut members);
-        self.define("__storeDir", store, &mut members);
-        self.define("__langVersion", FIRST_INT | 6, &mut members);
-        self.define("__nixPath", search_path, &mut members);
 
         // `builtins` has itself, and `derivation` needs it.
         let (own_name, derivation) = (self.syms.intern(b"builtins"), self.syms.intern(b"derivation"));
@@ -161,16 +146,56 @@ impl Vm {
         self.fill_slot(builtins, derivation, function);
     }
 
+    fn define_own_builtins(&mut self, members: &mut Vec<(Sym, Word)>) {
+        for (i, builtin) in BUILTINS.iter().enumerate() {
+            if self.is_enabled(builtin.name) {
+                self.define(builtin.name, FIRST_BUILTIN + i as u32, members);
+            }
+        }
+        self.define_constants(members);
+        let now = self.heap.int(sys::now());
+        let system = self.heap.string(&self.options.system, 0);
+        let store = self.heap.string(&self.options.store_dir, 0);
+        let version = self.heap.string(b"2.36.0", 0);
+        let search_path = self.search_path_value();
+        if !self.options.pure {
+            self.define("__currentTime", now, members);
+            self.define("__currentSystem", system, members);
+        }
+        self.define("__nixVersion", version, members);
+        self.define("__storeDir", store, members);
+        self.define("__langVersion", FIRST_INT | 6, members);
+        self.define("__nixPath", search_path, members);
+    }
+
+    fn define_constants(&mut self, members: &mut Vec<(Sym, Word)>) {
+        for (name, value) in [("true", TRUE), ("false", FALSE), ("null", NULL)] {
+            self.define(name, value, members);
+        }
+    }
+
+    fn define_builtins_of_host(&mut self, builtins: &[HostBuiltin], members: &mut Vec<(Sym, Word)>) {
+        self.define_constants(members);
+        for builtin in builtins {
+            if builtin.arity == 0 && host::is_own_constant(&builtin.name) {
+                continue;
+            }
+            let value = match builtin.arity {
+                0 => self.constant_of_host(builtin.value),
+                _ => self.function_for(builtin),
+            };
+            self.keep_builtin_of_host(&builtin.name, value);
+            if !builtin.is_internal {
+                let start = if builtin.is_global { "" } else { "__" };
+                self.define(&format!("{start}{}", builtin.name), value, members);
+            }
+        }
+    }
+
     fn define(&mut self, name: &str, value: Word, members: &mut Vec<(Sym, Word)>) {
-        let short = name.strip_prefix("__").unwrap_or(name);
-        let known = CONSTANTS.with_borrow(|known| known.iter().find(|constant| constant.0 == short).map(|constant| constant.1));
-        let value = match known {
-            Some(id) => self.word_of(native::host::Ref { id, side: native::host::HOST, zero: 0 }),
-            None => value,
-        };
         let global = self.syms.intern(name.as_bytes());
         self.generator.define(global, value);
-        let member = self.syms.intern(name.strip_prefix("__").unwrap_or(name).as_bytes());
+        let member = self.syms.intern(short_name(name).as_bytes());
         members.push((member, value));
     }
 

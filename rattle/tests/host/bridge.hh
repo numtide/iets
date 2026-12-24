@@ -1,0 +1,871 @@
+// The side of Nix 2.36.0 behind eval_core.h, for tests of the evaluator. The product has its own one in the tree of Nix.
+#pragma once
+#include "nix/expr/eval-inline.hh"
+#include "nix/expr/eval-settings.hh"
+#include "nix/expr/primops.hh"
+#include "nix/store/derivation/aterm.hh"
+#include "nix/store/derivation/masked.hh"
+#include "nix/store/derivations.hh"
+#include "nix/store/globals.hh"
+#include "nix/store/local-fs-store.hh"
+#include "nix/store/store-api.hh"
+#include "nix/util/environment-variables.hh"
+#include "nix/util/file-system.hh"
+#include "nix/util/logging.hh"
+#include "nix/util/memory-source-accessor.hh"
+#include "nix/util/mounted-source-accessor.hh"
+#include "nix/util/signals.hh"
+#include "eval_core.h"
+
+#include <boost/unordered/concurrent_flat_map.hpp>
+#include <fcntl.h>
+#include <map>
+#include <mutex>
+#include <set>
+
+namespace nix {
+
+inline ec_text text(std::string_view s) { return {s.data(), s.size()}; }
+inline std::string_view view(ec_text t) { return {t.data, t.size}; }
+
+/// `EvalState::callDepth` is private. The language allows its name in an explicit instantiation.
+template<size_t EvalState::*depth>
+struct Depth
+{
+    friend size_t & depthOf(EvalState & state) { return state.*depth; }
+};
+template struct Depth<&EvalState::callDepth>;
+size_t & depthOf(EvalState & state);
+
+struct Bridge;
+
+/// A value of the core that Nix has not asked for. The environment has its number.
+struct ExprForceCore : Expr
+{
+    Bridge & bridge;
+    ExprForceCore(Bridge & bridge) : bridge(bridge) {}
+    void eval(EvalState & state, Env & env, Value & v) override;
+    void show(const SymbolTable &, std::ostream & str) const override { str << "<value of the core>"; }
+    void bindVars(EvalState &, const std::shared_ptr<const StaticEnv> &) override {}
+};
+
+struct ExprCoreDefault : Expr
+{
+    Value * maybeThunk(EvalState &, Env &) override { return nullptr; }
+    void show(const SymbolTable &, std::ostream & str) const override { str << "..."; }
+};
+
+/// The body of a function of the core.
+struct ExprCallCore : Expr
+{
+    Bridge & bridge;
+    ExprLambda * lambda = nullptr;
+    ExprCallCore(Bridge & bridge) : bridge(bridge) {}
+    void eval(EvalState & state, Env & env, Value & v) override;
+    void show(const SymbolTable &, std::ostream & str) const override { str << "<body in the core>"; }
+};
+
+struct CoreNumber
+{
+    ec_failure number;
+    explicit CoreNumber(ec_failure number) : number(number) {}
+    virtual ~CoreNumber() = default;
+};
+
+/// An error of the core as an exception of the same class. It keeps its number for the way back.
+template<class T>
+struct CoreError final : T, CoreNumber
+{
+    CoreError(const T & e, ec_failure number) : T(e), CoreNumber(number) {}
+    void throwClone() const override { throw CoreError(*this); }
+};
+
+/// The core cannot go on.
+struct CoreStopped : std::runtime_error
+{
+    uint32_t why;
+    CoreStopped(uint32_t why, std::string_view text) : runtime_error(std::string(text)), why(why) {}
+};
+
+/// The program that has the bridge decides what happens then.
+[[noreturn]] void coreStopped(EvalState & state, const CoreStopped & e);
+
+struct Bridge
+{
+    EvalState & state;
+    const ec_core * core = nullptr;
+    ec_host host;
+    std::unique_ptr<InterruptCallback> onInterrupt;
+
+    ExprForceCore * exprForce = new ExprForceCore(*this);
+    ExprCoreDefault exprDefault;
+    std::optional<SourcePath> named;
+
+    template<typename K, typename V>
+    using GcMap = boost::unordered_flat_map<K, V, std::hash<K>, std::equal_to<K>, traceable_allocator<std::pair<const K, V>>>;
+    GcMap<uint64_t, Value *> known;
+    GcMap<const Bindings *, uint64_t> homes;
+    GcMap<uint64_t, const Bindings *> sets;
+    boost::unordered_flat_map<uint64_t, ExprLambda *> codes;
+    boost::unordered_flat_map<uint32_t, Symbol> names;
+    boost::unordered_flat_map<uint32_t, PosTable::Origin> origins;
+    std::vector<Value *, traceable_allocator<Value *>> shown;
+
+    std::mutex failuresLock;
+    std::vector<std::exception_ptr> failures{nullptr};
+
+    /// What the last answer points to.
+    std::vector<ec_attr> attrs;
+    std::vector<ec_ref> items;
+    std::vector<ec_formal> formals;
+    std::vector<ec_text> contexts;
+    std::list<std::string> texts;
+    ec_function function;
+
+    std::mutex addLock;
+    std::set<std::string> added;
+    /// Read-only: no store has these.
+    std::map<StorePath, std::string> unwritten;
+    bool parses = state.store->config.getHumanReadableURI().starts_with("dummy");
+
+    std::map<std::string, std::atomic<size_t>> counts;
+
+    static Bridge & of(void * self) { return *(Bridge *) self; }
+
+    explicit Bridge(EvalState & state) : state(state)
+    {
+        for (auto name : {"type", "read", "list", "locate", "references", "add", "message", "builtin", "realise", "place", "force", "call"}) counts[name] = 0;
+        host = {
+            .version = EC_VERSION,
+            .size = sizeof(ec_host),
+            .self = this,
+            .values = {
+                .force = [](void * self, uint64_t value, ec_pos pos, uint32_t depth, ec_value * out) {
+                    auto & c = of(self);
+                    c.counts["force"]++;
+                    return c.nested(depth, [&] {
+                        auto & v = *(Value *) value;
+                        c.state.forceValue(v, c.fromPos(pos));
+                        c.toCore(v, *out);
+                    });
+                },
+                .call = [](void * self, uint64_t function, const ec_ref * arg, ec_pos pos, uint32_t depth, ec_value * out) {
+                    auto & c = of(self);
+                    c.counts["call"]++;
+                    return c.nested(depth, [&] {
+                        auto v = c.state.allocValue();
+                        c.state.callFunction(*(Value *) function, *c.fromRef(*arg), *v, c.fromPos(pos));
+                        c.state.forceValue(*v, c.fromPos(pos));
+                        c.toCore(*v, *out);
+                    });
+                },
+                .look = [](void *, uint64_t value) {
+                    auto & v = *(Value *) value;
+                    return int(v.isBlackhole() ? EC_RUNNING : v.isThunk() || v.isApp() ? EC_WAITING : EC_DONE);
+                },
+                .name = [](void * self, uint32_t name) { return text(of(self).state.symbols[std::bit_cast<Symbol>(name)]); },
+                .error = [](void * self, ec_failure number, ec_error * out) { of(self).describe(number, *out); },
+            },
+            .type = [](void * self, ec_text path, uint32_t * out) {
+                auto & c = of(self);
+                c.counts["type"]++;
+                return c.guarded([&] {
+                    auto s = c.state.rootFS->maybeLstat(CanonPath(view(path)));
+                    *out = s ? typeOf(*s) : EC_MISSING;
+                });
+            },
+            .read = [](void * self, ec_text path, void * to, ec_put put) {
+                auto & c = of(self);
+                c.counts["read"]++;
+                return c.guarded([&] {
+                    CanonPath p(view(path));
+                    auto s = c.state.rootFS->maybeLstat(p);
+                    auto t = s && s->type == SourceAccessor::tSymlink ? c.state.rootFS->readLink(p) : c.state.rootFS->readFile(p);
+                    put(to, text(t));
+                });
+            },
+            .list = [](void * self, ec_text path, void * to, ec_put_entry put) {
+                auto & c = of(self);
+                c.counts["list"]++;
+                return c.guarded([&] {
+                    for (auto & [name, type] : c.state.rootFS->readDirectory(CanonPath(view(path))))
+                        put(to, text(name), type && *type != SourceAccessor::tRegular ? typeOf({.type = *type}) : EC_UNKNOWN);
+                });
+            },
+            .locate = [](void * self, ec_text folder, void * to, ec_put put) {
+                auto & c = of(self);
+                c.counts["locate"]++;
+                return c.guarded([&] {
+                    if (c.state.settings.restrictEval || c.state.settings.pureEval) return;
+                    CanonPath p(view(folder));
+                    auto local = dynamic_cast<LocalFSStore *>(&*c.state.store);
+                    if (!local || c.state.storeFS->getMount(p)) return;
+                    auto real = local->toRealPath(c.state.store->parseStorePath(p.abs())).string();
+                    if (pathExists(real)) put(to, text(real));
+                });
+            },
+            .references = [](void * self, ec_text path, uint32_t * valid, void * to, ec_put put) {
+                auto & c = of(self);
+                c.counts["references"]++;
+                return c.guarded([&] {
+                    auto p = c.state.store->parseStorePath(view(path));
+                    if (c.state.storeFS->getMount(CanonPath(view(path)))) {
+                        *valid = 1;
+                        return;
+                    }
+                    *valid = c.state.store->isValidPath(p);
+                    if (*valid)
+                        for (auto & r : c.state.store->queryPathInfo(p)->references) put(to, text(c.state.store->printStorePath(r)));
+                });
+            },
+            .add = [](void * self, const ec_object * o) { of(self).add(*o); },
+            .message = [](void * self, const ec_message * m) { of(self).say(*m); },
+            .builtin = [](void * self, ec_text name, ec_pos pos, const ec_ref * args, size_t n, uint32_t depth, ec_value * out) {
+                auto & c = of(self);
+                c.counts["builtin"]++;
+                if (auto log = getEnv("BRIDGE_CALLS")) c.append(*log, fmt("%s\n", view(name)));
+                return c.nested(depth, [&] {
+                    if (view(name) == "derivationStrict") c.hashUnwritten();
+                    auto f = c.primOp(view(name));
+                    ValueVector vArgs;
+                    for (size_t i = 0; i < n; i++) vArgs.push_back(c.fromRef(args[i]));
+                    auto v = c.state.allocValue();
+                    f->primOp()->impl(c.state, CallSite{c.fromPos(pos)}, vArgs.data(), *v);
+                    c.state.forceValue(*v, noPos);
+                    c.toCore(*v, *out);
+                });
+            },
+            .realise = [](void * self, ec_text s, const ec_text * contexts, size_t n, void * to, ec_put put) {
+                auto & c = of(self);
+                c.counts["realise"]++;
+                return c.guarded([&] {
+                    NixStringContext context;
+                    for (size_t i = 0; i < n; i++) context.insert(NixStringContextElem::parse(view(contexts[i])));
+                    auto rewrites = c.state.realiseContext(context);
+                    auto t = rewriteStrings(std::string(view(s)), rewrites);
+                    put(to, text(t));
+                });
+            },
+            .place = [](void * self, ec_pos pos, void * to, ec_put put, uint32_t * line, uint32_t * column) {
+                auto & c = of(self);
+                c.counts["place"]++;
+                auto p = c.state.positions[c.fromPos(pos)];
+                *line = p.line;
+                *column = p.column;
+                if (auto path = std::get_if<SourcePath>(&p.origin)) put(to, text(path->path.abs()));
+            },
+            .file = [](void * self, ec_text path, uint32_t depth, ec_value * out) {
+                auto & c = of(self);
+                return c.nested(depth, [&] {
+                    auto v = c.state.allocValue();
+                    c.state.eval(c.state.parseExprFromFile({c.state.rootFS, CanonPath(view(path))}), *v);
+                    c.toCore(*v, *out);
+                });
+            },
+        };
+    }
+
+    static uint32_t typeOf(const SourceAccessor::Stat & s)
+    {
+        switch (s.type) {
+        case SourceAccessor::tRegular: return s.isExecutable ? EC_EXECUTABLE : EC_REGULAR;
+        case SourceAccessor::tDirectory: return EC_FOLDER;
+        case SourceAccessor::tSymlink: return EC_LINK;
+        case SourceAccessor::tChar:
+        case SourceAccessor::tBlock:
+        case SourceAccessor::tSocket:
+        case SourceAccessor::tFifo:
+        case SourceAccessor::tUnknown: return EC_SPECIAL;
+        }
+        unreachable();
+    }
+
+    /// False: there is no core, and `why` has the reason.
+    bool open(std::string & why, uint32_t flags = 0)
+    {
+        std::vector<ec_builtin> builtins;
+        std::list<std::string> kept;
+        std::set<std::string_view> globals;
+        for (auto & [name, _] : state.staticBaseEnv->vars) globals.insert(state.symbols[name]);
+        auto outside = getEnv("BRIDGE_EXTERNAL").value_or("");
+        auto add = [&](std::string_view name, Value * v, bool isInternal) {
+            auto isFunction = v->isPrimOp();
+            builtins.push_back({
+                .name = text(name),
+                .arity = isFunction ? uint32_t(v->primOp()->arity) : 0,
+                .is_internal = isInternal,
+                .is_global = globals.contains(name),
+                .is_external = outside == name,
+                .value = isFunction ? ec_ref{} : toRef(v),
+            });
+        };
+        for (auto & a : *state.getBuiltins().attrs()) add(state.symbols[a.name], a.value, false);
+        for (auto & [name, v] : state.internalPrimOps) add(name, v, true);
+        auto storeDir = state.store->storeDir;
+        std::string home = state.settings.pureEval ? "" : getHome().string();
+        std::vector<ec_text> features;
+        for (auto & f : experimentalFeatureSettings.experimentalFeatures.get())
+            features.push_back(text(kept.emplace_back(showExperimentalFeature(f))));
+        flags |= (loggerSettings.showTrace ? EC_SHOW_TRACE : 0) | EC_WARNINGS_ARE_SHOWN;
+        if (state.settings.pureEval) flags |= EC_PURE;
+        if (state.settings.isReadOnly()) flags |= EC_READ_ONLY;
+        if (state.settings.traceVerbose) flags |= EC_TRACE_VERBOSE;
+        if (state.settings.builtinsAbortOnWarn) flags |= EC_ABORT_ON_WARN;
+        auto lint = [](Diagnose d) -> uint32_t { return d == Diagnose::Ignore ? EC_LINT_IGNORE : d == Diagnose::Warn ? EC_LINT_WARN : EC_LINT_FATAL; };
+        ec_options options{
+            .version = EC_VERSION,
+            .size = sizeof(ec_options),
+            .flags = flags,
+            .threads = uint32_t(std::stoi(getEnv("BRIDGE_THREADS").value_or("0"))),
+            .max_call_depth = uint32_t(state.settings.maxCallDepth),
+            .lint_url_literals = lint(state.settings.lintUrlLiterals.get()),
+            .lint_short_paths = lint(state.settings.lintShortPathLiterals.get()),
+            .lint_absolute_paths = lint(state.settings.lintAbsolutePathLiterals.get()),
+            .now = time(nullptr),
+            .max_bytes = std::stoull(getEnv("BRIDGE_BYTES").value_or("0")),
+            .store_folder = text(storeDir),
+            .home = text(home),
+            .feature_count = features.size(),
+            .features = features.data(),
+            .builtin_count = builtins.size(),
+            .builtins = builtins.data(),
+        };
+        char reason[256];
+        core = eval_core_open(&host, &options, reason, sizeof reason);
+        if (!core) {
+            why = reason;
+            return false;
+        }
+        onInterrupt = createInterruptCallback([c = core] { c->stop(c->self); });
+        return true;
+    }
+
+    static void append(const std::string & file, const std::string & line)
+    {
+        AutoCloseFD fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd) writeFull(fd.get(), line);
+    }
+
+    ~Bridge()
+    {
+        if (!core) return;
+        onInterrupt.reset();
+        if (auto log = getEnv("_NIX_EVAL_CORE_LOG")) {
+            std::string line = fmt("adds %d", added.size());
+            for (auto & [name, n] : counts) line += fmt(" %s %d", name, n.load());
+            core->statistics(core->self, &line, [](void * to, ec_text name, uint64_t n) { *(std::string *) to += fmt(" core-%s %d", view(name), n); });
+            append(*log, line + "\n");
+        }
+        core->end(core->self);
+    }
+
+    /* ---- Errors ---- */
+
+    template<typename F>
+    ec_failure guarded(F && f) noexcept
+    {
+        try {
+            f();
+            return EC_OK;
+        } catch (...) {
+            std::lock_guard l(failuresLock);
+            failures.push_back(std::current_exception());
+            return failures.size() - 1;
+        }
+    }
+
+    template<typename F>
+    ec_failure nested(uint32_t depth, F && f) noexcept
+    {
+        auto before = std::exchange(depthOf(state), depth);
+        auto failure = guarded(f);
+        depthOf(state) = before;
+        return failure;
+    }
+
+    static uint32_t classOf(const BaseError & e)
+    {
+#define IS(type, number) if (dynamic_cast<const type *>(&e)) return number;
+        IS(ThrownError, EC_THROWN)
+        IS(AssertionError, EC_ASSERTION)
+        IS(Abort, EC_ABORT)
+        IS(TypeError, EC_TYPE)
+        IS(UndefinedVarError, EC_UNDEFINED_VARIABLE)
+        IS(MissingArgumentError, EC_MISSING_ARGUMENT)
+        IS(InfiniteRecursionError, EC_INFINITE_RECURSION)
+        IS(InvalidPathError, EC_INVALID_PATH)
+        IS(EvalError, EC_EVAL)
+        IS(StackOverflowError, EC_STACK_OVERFLOW)
+        IS(IFDError, EC_IFD)
+        IS(RecoverableEvalError, EC_RECOVERABLE)
+        IS(EvalBaseError, EC_EVAL_BASE)
+        IS(ParseError, EC_PARSE)
+        IS(RestrictedPathError, EC_RESTRICTED_PATH)
+        IS(FileNotFound, EC_FILE_NOT_FOUND)
+        IS(Interrupted, EC_INTERRUPTED)
+        IS(UsageError, EC_USAGE)
+#undef IS
+        return EC_ERROR;
+    }
+
+    void describe(ec_failure number, ec_error & out)
+    {
+        texts.clear();
+        std::exception_ptr e;
+        { std::lock_guard l(failuresLock); e = failures.at(number); }
+        out = {.status = 1};
+        try {
+            std::rethrow_exception(e);
+        } catch (BaseError & e) {
+            if (auto own = dynamic_cast<const CoreNumber *>(&e)) out.origin = own->number;
+            out.error_class = classOf(e);
+            out.status = e.info().status;
+            out.text = text(texts.emplace_back(e.info().msg.str()));
+        } catch (std::exception & e) {
+            out.text = text(texts.emplace_back(e.what()));
+        }
+    }
+
+    std::shared_ptr<const Pos> posOf(ec_pos pos)
+    {
+        auto p = fromPos(pos);
+        return p ? std::make_shared<const Pos>(state.positions[p]) : nullptr;
+    }
+
+    std::list<Trace> tracesOf(const ec_trace * traces, size_t count)
+    {
+        std::list<Trace> lines;
+        for (size_t n = 0; n < count; n++)
+            lines.push_back({posOf(traces[n].pos), HintFmt(std::string(view(traces[n].text))), traces[n].always ? TracePrint::Always : TracePrint::Default});
+        return lines;
+    }
+
+    [[noreturn]] void fail(ec_failure number)
+    {
+        ec_error in;
+        core->values.error(core->self, number, &in);
+        if (in.error_class >= EC_CAREFUL) coreStopped(state, CoreStopped(in.error_class, view(in.text)));
+        auto lines = tracesOf(in.traces, in.trace_count);
+        if (in.origin) {
+            std::exception_ptr own;
+            { std::lock_guard l(failuresLock); own = failures.at(in.origin); }
+            try {
+                rethrowExceptionCopy(own);
+            } catch (BaseError & e) {
+                auto & t = e.unsafeInfo().traces;
+                t.splice(t.begin(), lines);
+                e.recalcWhat();
+                throw;
+            }
+        }
+        ErrorInfo info{
+            .level = lvlError,
+            .msg = HintFmt(std::string(view(in.text))),
+            .pos = posOf(in.pos),
+            .traces = std::move(lines),
+            .isFromExpr = bool(in.is_from_expression),
+            .status = in.status,
+        };
+        for (size_t n = 0; n < in.suggestion_count; n++)
+            info.suggestions.suggestions.insert({in.distances[n], std::string(view(in.suggestions[n]))});
+        auto raise = [&]<typename T> [[noreturn]] (T e) {
+            e.unsafeInfo() = info;
+            throw CoreError<T>(e, number);
+        };
+        switch (in.error_class) {
+        case EC_EVAL_BASE: raise(EvalBaseError(state, ""));
+        case EC_EVAL: raise(EvalError(state, ""));
+        case EC_ASSERTION: raise(AssertionError(state, ""));
+        case EC_THROWN: raise(ThrownError(state, ""));
+        case EC_ABORT: raise(Abort(state, ""));
+        case EC_TYPE: raise(TypeError(state, ""));
+        case EC_UNDEFINED_VARIABLE: raise(UndefinedVarError(state, ""));
+        case EC_MISSING_ARGUMENT: raise(MissingArgumentError(state, ""));
+        case EC_INFINITE_RECURSION: raise(InfiniteRecursionError(state, nullptr, ""));
+        case EC_STACK_OVERFLOW: raise(StackOverflowError(state));
+        case EC_IFD: raise(IFDError(state, ""));
+        case EC_RECOVERABLE: raise(RecoverableEvalError(state, ""));
+        case EC_INVALID_PATH: raise(InvalidPathError(state, StorePath::dummy));
+        case EC_PARSE: {
+            ParseError e("");
+            e.unsafeInfo() = info;
+            throw std::move(e);
+        }
+        case EC_RESTRICTED_PATH: raise(RestrictedPathError(""));
+        case EC_FILE_NOT_FOUND: raise(FileNotFound(""));
+        case EC_USAGE: raise(UsageError(""));
+        case EC_INTERRUPTED: raise(Interrupted("interrupted by the user"));
+        default: raise(Error(""));
+        }
+        unreachable();
+    }
+
+    void ask(ec_failure number)
+    {
+        if (number) fail(number);
+    }
+
+    void say(const ec_message & m)
+    {
+        counts["message"]++;
+        auto t = std::string(view(m.text));
+        if (m.kind == EC_TRACE) {
+            printError("trace: %s", t);
+            return;
+        }
+        logWarning({
+            .level = lvlWarn,
+            .msg = HintFmt(t),
+            .pos = posOf(m.pos),
+            .traces = tracesOf(m.traces, m.trace_count),
+            .isFromExpr = m.kind == EC_EVALUATION_WARNING,
+            .noIndent = m.kind == EC_EVALUATION_WARNING && t.starts_with("\n"),
+        });
+    }
+
+    /* ---- Objects ---- */
+
+    void add(const ec_object & o)
+    {
+        std::lock_guard l(addLock);
+        std::string name(view(o.path));
+        if (!added.insert(name).second) writeFull(2, fmt("BRIDGE: '%s' came two times\n", name));
+        auto & store = *state.store;
+        auto path = store.parseStorePath(name);
+        StorePathSet references;
+        for (size_t i = 0; i < o.reference_count; i++) {
+            std::string reference(view(o.references[i]));
+            references.insert(store.parseStorePath(reference));
+            if (o.kind == EC_DERIVATION && !added.contains(reference) && !state.settings.isReadOnly() && !store.isValidPath(store.parseStorePath(reference)))
+                writeFull(2, fmt("BRIDGE: '%s' came before its reference '%s'\n", name, reference));
+        }
+        if (state.settings.isReadOnly()) {
+            if (o.kind == EC_DERIVATION) unwritten.emplace(path, std::string(view(o.text)));
+            return;
+        }
+        std::optional<StorePath> got;
+        if (o.kind == EC_DERIVATION && parses) {
+            got = store.writeDerivation(derivation::parse(store, std::string(view(o.text)), Derivation::nameFromPath(path)));
+        } else if (o.kind == EC_DERIVATION || o.kind == EC_TEXT) {
+            store.addTempRoot(path);
+            if (store.isValidPath(path)) return;
+            StringSource s{view(o.text)};
+            got = store.addToStoreFromDump(s, path.name(), FileSerialisationMethod::Flat, ContentAddressMethod::Raw::Text, HashAlgorithm::SHA256, references);
+        } else {
+            StringSet kept;
+            for (size_t i = 0; i < o.kept_count; i++) kept.emplace(view(o.kept[i]));
+            std::string source(view(o.source));
+            PathFilter filter = [&](const std::string & p) { return !o.is_filtered || p.size() <= source.size() || kept.contains(p.substr(source.size())); };
+            auto method = o.kind == EC_TREE ? ContentAddressMethod::Raw::NixArchive : ContentAddressMethod::Raw::Flat;
+            got = store.addToStore(path.name(), {state.rootFS, CanonPath(source)}, method, HashAlgorithm::SHA256, references, filter);
+        }
+        if (got != path) writeFull(2, fmt("BRIDGE: '%s' is '%s' in the store\n", name, store.printStorePath(*got)));
+    }
+
+    /// For a derivation that Nix makes in read-only mode.
+    void hashUnwritten()
+    {
+        std::lock_guard l(addLock);
+        for (auto & [path, _] : unwritten) hashUnwritten(path);
+    }
+
+    void hashUnwritten(const StorePath & path)
+    {
+        auto & hashes = derivation::masked::hashes;
+        auto i = unwritten.find(path);
+        if (i == unwritten.end() || hashes.contains(path)) return;
+        auto drv = derivation::parse(*state.store, std::string(i->second), Derivation::nameFromPath(path));
+        for (auto & input : drv.inputs) hashUnwritten(input.getBaseStorePath());
+        hashes.insert_or_assign(path, derivation::masked::hashInput(*state.store, drv));
+    }
+
+    /* ---- From the core ---- */
+
+    PosIdx fromPos(ec_pos pos)
+    {
+        if (pos == 0 || pos == EC_ASKER) return noPos;
+        if (pos & EC_HOST_POS) return std::bit_cast<PosIdx>(uint32_t(pos));
+        uint32_t file = pos >> 32;
+        auto i = origins.find(file);
+        if (i == origins.end()) {
+            ec_text path;
+            size_t size;
+            core->source(core->self, file, &path, &size);
+            auto p = view(path);
+            auto from = p.starts_with("/") ? SourcePath{state.rootFS, CanonPath(p)} : named && named->to_string() == p ? *named : state.derivationInternal;
+            i = origins.emplace(file, state.positions.addOrigin(from, size)).first;
+        }
+        return state.positions.add(i->second, uint32_t(pos));
+    }
+
+    Env * numberEnv(uint64_t id)
+    {
+        auto & env = state.mem.allocEnv(1);
+        env.up = nullptr;
+        env.values[0] = (Value *) id;
+        return &env;
+    }
+
+    Symbol fromName(uint32_t name)
+    {
+        if (!name) return {};
+        auto [i, isNew] = names.try_emplace(name);
+        if (isNew) i->second = state.symbols.create(view(core->values.name(core->self, name)));
+        return i->second;
+    }
+
+    Value * fromRef(const ec_ref & ref)
+    {
+        if (ref.side == EC_HOST) return (Value *) ref.id;
+        auto [i, isNew] = known.try_emplace(ref.id);
+        if (isNew) {
+            i->second = state.allocValue();
+            i->second->mkThunk(numberEnv(ref.id), exprForce);
+        }
+        return i->second;
+    }
+
+    Value * primOp(std::string_view name)
+    {
+        Value * f = nullptr;
+        if (auto a = state.getBuiltins().attrs()->get(state.symbols.create(name))) f = a->value;
+        else if (auto a = nix::get(state.internalPrimOps, std::string(name))) f = *a;
+        if (!f || !f->isPrimOp()) throw Error("the evaluator core needs the unknown builtin '%s'", name);
+        return f;
+    }
+
+    ExprLambda * lambdaOf(const ec_value & in)
+    {
+        auto & f = *in.function;
+        auto & fun = codes[f.code];
+        if (fun) return fun;
+        auto body = new ExprCallCore(*this);
+        auto arg = fromName(f.argument);
+        if (f.has_formals) {
+            FormalsBuilder builder{.ellipsis = bool(f.has_ellipsis)};
+            for (size_t n = 0; n < f.formal_count; n++)
+                builder.formals.push_back({fromPos(f.formals[n].pos), fromName(f.formals[n].name), f.formals[n].has_default ? &exprDefault : nullptr});
+            std::ranges::sort(builder.formals, {}, &Formal::name);
+            fun = state.mem.exprs.add<ExprLambda>(state.positions, state.mem.exprs.alloc, fromPos(in.pos), arg, builder, body);
+        } else
+            fun = state.mem.exprs.add<ExprLambda>(fromPos(in.pos), arg ? arg : state.symbols.create("x"), body);
+        if (f.name) fun->setName(fromName(f.name));
+        body->lambda = fun;
+        return fun;
+    }
+
+    void fromCore(const ec_value & in, Value & v)
+    {
+        switch (in.kind) {
+        case EC_NULL: v.mkNull(); break;
+        case EC_BOOL: v.mkBool(in.number); break;
+        case EC_INT: v.mkInt(in.number); break;
+        case EC_FLOAT: v.mkFloat(in.real); break;
+        case EC_STRING: {
+            NixStringContext context;
+            for (size_t n = 0; n < in.count; n++) context.insert(NixStringContextElem::parse(view(in.contexts[n])));
+            v.mkString(view(in.text), context, state.mem);
+            break;
+        }
+        case EC_PATH: v.mkPath(SourcePath{in.tree == 1 ? ref<SourceAccessor>(state.corepkgsFS) : state.rootFS, CanonPath(view(in.text))}, state.mem); break;
+        case EC_LIST: {
+            auto list = state.buildList(in.count);
+            for (size_t n = 0; n < in.count; n++) list[n] = fromRef(in.items[n]);
+            v.mkList(list);
+            break;
+        }
+        case EC_SET: {
+            if (auto i = sets.find(in.self.id); in.self.side == EC_CORE && i != sets.end()) {
+                v.mkAttrs(const_cast<Bindings *>(i->second));
+                break;
+            }
+            auto pos = fromPos(in.pos);
+            auto out = state.buildBindings(in.count);
+            for (size_t n = 0; n < in.count; n++) out.insert(fromName(in.attrs[n].name), fromRef(in.attrs[n].value), fromPos(in.attrs[n].pos));
+            v.mkAttrs(out);
+            if (in.count) {
+                const_cast<Bindings *>(v.attrs())->pos = pos;
+                if (in.self.side == EC_CORE) {
+                    homes.try_emplace(v.attrs(), in.self.id);
+                    sets.try_emplace(in.self.id, v.attrs());
+                }
+            }
+            break;
+        }
+        case EC_FUNCTION:
+            if (in.self.side == EC_HOST) v = *(Value *) in.self.id;
+            else v.mkLambda(numberEnv(in.self.id), lambdaOf(in));
+            break;
+        case EC_BUILTIN: {
+            if (in.self.side == EC_HOST) { v = *(Value *) in.self.id; break; }
+            Value res = *primOp(view(in.text));
+            for (size_t n = 0; n < in.count; n++) {
+                auto left = state.allocValue();
+                *left = res;
+                res.mkPrimOpApp(left, fromRef(in.items[n]));
+            }
+            v = res;
+            break;
+        }
+        default: throw Error("unknown kind %d of a value of the evaluator core", in.kind);
+        }
+    }
+
+    /* ---- To the core ---- */
+
+    ec_ref toRef(Value * v)
+    {
+        if (v->isThunk() && v->thunk().expr == exprForce) return {(uint64_t) v->thunk().env->values[0], EC_CORE};
+        if (v->isLambda())
+            if (dynamic_cast<ExprCallCore *>(v->lambda().fun->body)) return {(uint64_t) v->lambda().env->values[0], EC_CORE};
+        if (v->type</*invalidIsThunk=*/true>() == nAttrs)
+            if (auto i = homes.find(v->attrs()); i != homes.end()) return {i->second, EC_CORE};
+        shown.push_back(v);
+        return {(uint64_t) v, EC_HOST};
+    }
+
+    Value * onHeap(Value * v)
+    {
+        if (GC_base(v)) return v;
+        auto copy = state.allocValue();
+        *copy = *v;
+        return copy;
+    }
+
+    ec_pos toPos(PosIdx pos) { return pos ? EC_HOST_POS | std::bit_cast<uint32_t>(pos) : 0; }
+
+    void toCore(Value & v, ec_value & out)
+    {
+        texts.clear();
+        out = {};
+        switch (v.type()) {
+        case nNull: out.kind = EC_NULL; break;
+        case nBool: out.kind = EC_BOOL; out.number = v.boolean(); break;
+        case nInt: out.kind = EC_INT; out.number = v.integer().value; break;
+        case nFloat: out.kind = EC_FLOAT; out.real = v.fpoint(); break;
+        case nString:
+            out.kind = EC_STRING;
+            out.text = text(v.string_view());
+            contexts.clear();
+            if (auto context = v.context())
+                for (auto elem : *context) contexts.push_back(text(elem->view()));
+            out.count = contexts.size();
+            out.contexts = contexts.data();
+            break;
+        case nPath:
+            out.kind = EC_PATH;
+            out.tree = v.pathAccessor() == &*state.rootFS ? 0 : (void *) v.pathAccessor() == (void *) &*state.corepkgsFS ? 1 : 2;
+            out.text = text(v.pathStrView());
+            out.self = toRef(onHeap(&v));
+            break;
+        case nList:
+            out.kind = EC_LIST;
+            items.clear();
+            for (auto item : v.listView()) items.push_back(toRef(item));
+            out.count = items.size();
+            out.items = items.data();
+            break;
+        case nAttrs:
+            out.kind = EC_SET;
+            out.pos = toPos(v.attrs()->pos);
+            out.self = toRef(onHeap(&v));
+            attrs.clear();
+            for (auto & a : *v.attrs()) attrs.push_back({a.name.getId(), 0, toPos(a.pos), toRef(a.value)});
+            out.count = attrs.size();
+            out.attrs = attrs.data();
+            break;
+        case nFunction:
+            out.kind = v.isLambda() ? EC_FUNCTION : EC_BUILTIN;
+            out.self = toRef(onHeap(&v));
+            if (v.isLambda()) {
+                auto & fun = *v.lambda().fun;
+                formals.clear();
+                auto from = fun.getFormals();
+                if (from) {
+                    for (auto & f : from->formals) formals.push_back({f.name.getId(), f.def != nullptr, toPos(f.pos)});
+                    std::ranges::sort(formals, {}, [&](const ec_formal & f) { return std::string_view(state.symbols[std::bit_cast<Symbol>(f.name)]); });
+                }
+                out.pos = toPos(fun.pos);
+                function = {.code = (uint64_t) &fun, .name = fun.name.getId(), .argument = fun.arg.getId(), .has_formals = from.has_value(), .has_ellipsis = from && from->ellipsis, .formal_count = formals.size(), .formals = formals.data()};
+                out.function = &function;
+            } else {
+                auto p = v.isPrimOp() ? v.primOp() : v.primOpAppPrimOp();
+                out.text = text(p->name);
+            }
+            break;
+        case nExternal: out.kind = EC_EXTERNAL; out.self = toRef(onHeap(&v)); break;
+        case nThunk:
+        case nFailed: unreachable();
+        }
+    }
+
+    /* ---- What Nix asks ---- */
+
+    /// False: this file is for the evaluator of Nix.
+    bool file(const SourcePath & path, Value & v)
+    {
+        ec_value out;
+        ec_failure number;
+        if (path.accessor == state.rootFS) {
+            auto name = path.path.abs();
+            number = core->file(core->self, text(name), nullptr, depthOf(state), &out);
+        } else {
+            named = path;
+            auto name = path.to_string();
+            auto content = path.readFile();
+            auto t = text(content);
+            number = core->file(core->self, text(name), &t, depthOf(state), &out);
+        }
+        if (number == EC_NOT_MINE) return false;
+        ask(number);
+        fromCore(out, v);
+        return true;
+    }
+
+    bool isDone(Value & v)
+    {
+        return v.isThunk() && v.thunk().expr == exprForce && core->values.look(core->self, (uint64_t) v.thunk().env->values[0]) == EC_DONE;
+    }
+
+    void look(Value & v)
+    {
+        if (isDone(v)) state.forceValue(v, noPos);
+    }
+
+    void forgetFiles()
+    {
+        core->forget_files(core->self);
+        known = {};
+        homes = {};
+        sets = {};
+    }
+};
+
+inline void ExprForceCore::eval(EvalState & state, Env & env, Value & v)
+{
+    ec_value out;
+    bridge.ask(bridge.core->values.force(bridge.core->self, (uint64_t) env.values[0], 0, depthOf(state), &out));
+    bridge.fromCore(out, v);
+}
+
+inline void ExprCallCore::eval(EvalState & state, Env & env, Value & v)
+{
+    Value * arg;
+    if (lambda->arg || !lambda->getFormals())
+        arg = env.values[0];
+    else {
+        // Nix has checked the names, and the evaluator needs only those that the function takes.
+        auto formals = lambda->getFormals();
+        auto attrs = state.buildBindings(formals->formals.size());
+        for (auto [n, f] : enumerate(formals->formals))
+            if (env.values[n]) attrs.insert(f.name, env.values[n]);
+        arg = state.allocValue();
+        arg->mkAttrs(attrs);
+    }
+    auto a = bridge.toRef(bridge.onHeap(arg));
+    ec_value out;
+    bridge.ask(bridge.core->values.call(bridge.core->self, (uint64_t) env.up->values[0], &a, 0, depthOf(state), &out));
+    bridge.fromCore(out, v);
+}
+
+} // namespace nix

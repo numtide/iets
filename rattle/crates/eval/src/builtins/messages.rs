@@ -8,11 +8,23 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use super::width::first_char;
+use crate::pos::Pos;
 
 const ESCAPE: u8 = 0x1b;
 
 thread_local! {
     static IS_MUTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A message of the evaluation. `Vm::say` prints it, or a host.
+pub(crate) enum Message<'m> {
+    /// `builtins.trace`
+    Trace(&'m [u8]),
+    /// `builtins.warn`
+    Evaluation(&'m [u8]),
+    Warning(&'m [u8], Option<Pos>),
+    /// A warning after a line about what the evaluator did.
+    WarningWhile(&'m [u8], &'m [u8], Option<Pos>),
 }
 
 /// Drops the lines of `run` in this thread. This is for something that Nix does not evaluate at this time, or that the program
@@ -83,9 +95,6 @@ pub fn start_again() {
 pub fn write(message: &[u8]) {
     if is_muted() {
         return;
-    }
-    if native::host::is_there() {
-        return native::host::message(0, message.strip_suffix(b"\n").unwrap_or(message));
     }
     let mut hasher = DefaultHasher::new();
     message.hash(&mut hasher);

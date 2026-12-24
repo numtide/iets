@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::Answer;
 use super::reference::{Attr, Attrs, path_of_url, text_attr};
 use super::trees::shown;
+use crate::builtins::internal_builtin;
 use crate::error::{Class, Failed, Msg};
 use crate::files::{absolute, joined};
 use crate::git::{Repository, nix_copy, own_cache};
@@ -220,7 +221,7 @@ impl Vm {
         }
         let url = self.heap.string(text_attr(input, "url").unwrap_or("").as_bytes(), 0);
         let revision = self.heap.string(text_attr(input, "rev").unwrap_or("").as_bytes(), 0);
-        let count = self.internal_builtin("countRevisions");
+        let count = internal_builtin("countRevisions");
         entries.push((name, self.heap.app(count, &[url, revision])));
     }
 

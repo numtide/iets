@@ -1,6 +1,7 @@
 /* Ends the process with a text when a stack or a region is full. Rattle code can't run in a signal handler. */
 #define _GNU_SOURCE
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,9 +23,14 @@ static int exit_code = 1;
 
 /* In the process of a host, the end of the evaluator is not the end of the process. It does not return. */
 static void (*on_end)(const char *text, size_t size);
-/* Whether the evaluator made this thread. A fault of another one is for the handler that was there before. */
-static __thread int is_own __attribute__((tls_model("initial-exec")));
+/* Whether this thread runs code of the evaluator. Another fault is for the handler that was there before. */
+static __thread int is_own;
 static struct sigaction before[65];
+/* The threads of the next evaluator use the same ones again. */
+enum { MOST_STACKS = 64 };
+static char stacks[MOST_STACKS][64 << 10];
+static _Atomic size_t stack_count;
+static const int faults[] = {SIGSEGV, SIGBUS, SIGTRAP, SIGILL, SIGABRT};
 
 _Noreturn void native_end(const char *text, size_t size) {
   if (on_end) on_end(text, size);
@@ -83,8 +89,22 @@ int native_guard(uintptr_t at, size_t bytes, const char *text, size_t size) {
 /* Gives this thread a second stack for the handlers. A thread that a handler stops for ever needs one of its own. */
 void native_signal_stack(void) {
   const size_t size = 64 << 10;
+  size_t number = atomic_fetch_add(&stack_count, 1);
   is_own = 1;
-  sigaltstack(&(stack_t){.ss_sp = malloc(size), .ss_size = size}, NULL);
+  sigaltstack(&(stack_t){.ss_sp = number < MOST_STACKS ? stacks[number] : malloc(size), .ss_size = size}, NULL);
+  if (!on_end) return;
+  /* The other signals are for the threads of the host. */
+  sigset_t others;
+  sigfillset(&others);
+  for (size_t i = 0; i < sizeof faults / sizeof *faults; i++) sigdelset(&others, faults[i]);
+  pthread_sigmask(SIG_BLOCK, &others, NULL);
+}
+
+/* Says whether this thread runs code of the evaluator from now on. Returns what it was before. */
+int native_own(int now) {
+  int was = is_own;
+  is_own = now;
+  return was;
 }
 
 static void catch_with(int number, void (*handler)(int, siginfo_t *, void *)) {
@@ -103,9 +123,12 @@ void native_catch_faults(int code) {
 /* The same in a process that has another owner. */
 void native_catch_for_host(void (*handler)(const char *text, size_t size)) {
   on_end = handler;
-  catch_with(SIGSEGV, on_fault);
-  catch_with(SIGBUS, on_fault);
-  catch_with(SIGTRAP, on_trap);
-  catch_with(SIGILL, on_trap);
-  catch_with(SIGABRT, on_trap);
+  for (size_t i = 0; i < sizeof faults / sizeof *faults; i++) catch_with(faults[i], i < 2 ? on_fault : on_trap);
+}
+
+/* Gives the signals back to the host. */
+void native_uncatch(void) {
+  for (size_t i = 0; i < sizeof faults / sizeof *faults; i++) sigaction(faults[i], &before[faults[i]], NULL);
+  on_end = NULL;
+  atomic_store(&stack_count, 0);
 }

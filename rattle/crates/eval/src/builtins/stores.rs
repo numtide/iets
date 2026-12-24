@@ -23,16 +23,16 @@ builtins! {
     "__appendContext" 2 Cell append_context;
     "__unsafeDiscardOutputDependency" 1 Value discard_output_dependency;
     "__addDrvOutputDependencies" 1 Value add_output_dependencies;
-    "__fetchurl" 1 Value |vm: &mut Vm, a| if native::host::is_there() { let x = vm.arg(a, 0); vm.host_builtin("fetchurl", &[x]) } else { { vm.need_main()?; vm.fetch_file(vm.arg(a, 0), Method::Flat) } };
-    "fetchTarball" 1 Value |vm: &mut Vm, a| if native::host::is_there() { let x = vm.arg(a, 0); vm.host_builtin("fetchTarball", &[x]) } else { { vm.need_main()?; vm.fetch_file(vm.arg(a, 0), Method::Nar) } };
-    "fetchGit" 1 Value |vm: &mut Vm, a| if native::host::is_there() { let x = vm.arg(a, 0); vm.host_builtin("fetchGit", &[x]) } else { { vm.need_main()?; vm.fetch_git(vm.arg(a, 0)) } };
-    "fetchTree" 1 Value |vm: &mut Vm, a| if native::host::is_there() { let x = vm.arg(a, 0); vm.host_builtin("fetchTree", &[x]) } else { { vm.need_main()?; vm.fetch_tree(vm.arg(a, 0)) } };
+    "__fetchurl" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_file(vm.arg(a, 0), Method::Flat) };
+    "fetchTarball" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_file(vm.arg(a, 0), Method::Nar) };
+    "fetchGit" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_git(vm.arg(a, 0)) };
+    "fetchTree" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_tree(vm.arg(a, 0)) };
     "unknownTreeAttribute" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.unknown_tree_attribute(vm.arg(a, 0)) };
     "countRevisions" 2 Cell |vm: &mut Vm, a| { vm.need_main()?; vm.count_revisions(vm.arg(a, 0), vm.arg(a, 1)) };
-    "fetchFinalTree" 1 Value |vm: &mut Vm, a| if native::host::is_there() { let x = vm.arg(a, 0); vm.host_builtin("fetchFinalTree", &[x]) } else { { vm.need_main()?; vm.fetch_final_tree(vm.arg(a, 0)) } };
-    "fetchMercurial" 1 Value |vm: &mut Vm, a| if native::host::is_there() { let x = vm.arg(a, 0); vm.host_builtin("fetchMercurial", &[x]) } else { Err(vm.unsupported("fetchMercurial")) };
-    "__fetchClosure" 1 Value |vm: &mut Vm, a| if native::host::is_there() { let x = vm.arg(a, 0); vm.host_builtin("fetchClosure", &[x]) } else { Err(vm.unsupported("builtins.fetchClosure")) };
-    "__getFlake" 1 Cell |vm: &mut Vm, a| if native::host::is_there() { let x = vm.arg(a, 0); vm.host_builtin("getFlake", &[x]) } else { { vm.need_main()?; vm.get_flake(vm.arg(a, 0)) } };
+    "fetchFinalTree" 1 Value |vm: &mut Vm, a| { vm.need_main()?; vm.fetch_final_tree(vm.arg(a, 0)) };
+    "fetchMercurial" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("fetchMercurial"));
+    "__fetchClosure" 1 Value |vm: &mut Vm, _| Err(vm.unsupported("builtins.fetchClosure"));
+    "__getFlake" 1 Cell |vm: &mut Vm, a| { vm.need_main()?; vm.get_flake(vm.arg(a, 0)) };
     "__parseFlakeRef" 1 Cell |vm: &mut Vm, a| { vm.need_main()?; vm.parse_flake_ref(vm.arg(a, 0)) };
     "__flakeRefToString" 1 Cell |vm: &mut Vm, a| { vm.need_main()?; vm.flake_ref_to_string(vm.arg(a, 0)) };
 }

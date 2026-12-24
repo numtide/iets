@@ -71,11 +71,31 @@ impl Vm {
         self.set_limit(self.limit_after(0, 0));
     }
 
-    /// The calls that Nix has around the work of this helper thread. It has no records now.
+    /// The calls that Nix has around the work that this thread starts now. It has no records.
     pub(crate) fn set_calls_before(&mut self, calls: u32) {
         self.depth.before = calls as usize;
         self.depth.marks.clear();
-        self.set_limit(self.limit_after(0, self.depth.before));
+        self.depth.limit = self.limit_after(0, self.depth.before);
+        // `stop` of the host can have changed it.
+        self.machine.limit = self.machine.first_record.wrapping_add(self.depth.limit);
+    }
+
+    /// The host has made so many calls around the next work of this thread, or they end.
+    pub(crate) fn count_calls_outside(&mut self, calls: u32, start: bool) {
+        let limit = self.machine.limit;
+        let calls = calls as usize;
+        self.machine.limit = if start { limit.wrapping_sub(calls) } else { limit.wrapping_add(calls) };
+    }
+
+    /// The calls that are active now.
+    pub(crate) fn depth_now(&mut self) -> u32 {
+        let height = self.records().len();
+        (self.calls_of(height) + self.native_calls() + self.calls_of_native()) as u32
+    }
+
+    /// Lets the host end the work of this thread. See `native/desk.c`.
+    pub(crate) fn watch_limit(&mut self) {
+        native::host::watch(self.par.me, std::ptr::from_mut(&mut self.machine.limit).cast());
     }
 
     /// At least as many calls as are active now, for a helper that evaluates a part of them. With too many, it can only give up

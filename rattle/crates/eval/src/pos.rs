@@ -6,6 +6,7 @@ use crate::error::Msg;
 use crate::lex::line_end;
 use crate::skip::skip_group;
 use crate::source::{BodySource, DYNAMIC_NAME, SELECTING, Within};
+use crate::host::HOST_FILE;
 use crate::vm::Vm;
 use crate::word::{BodyId, FileId, NONE};
 
@@ -169,7 +170,7 @@ impl Vm {
 
     /// Whether the text has a path. The text of `-E` has none.
     pub(crate) fn is_in_file(&self, f: FileId) -> bool {
-        self.files.file(f).path.starts_with(b"/")
+        f == HOST_FILE || self.files.file(f).path.starts_with(b"/")
     }
 }
 

@@ -9,7 +9,7 @@ mod text;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
-use crate::builtins::messages::Level;
+use crate::builtins::messages::{Level, Message};
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::escape::{escape_from, write_escaped};
@@ -437,7 +437,7 @@ impl Vm {
         if self.may_print() {
             let at = self.attr_place(self.origin_of(draft.attrs), key);
             let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
-            self.warn_while(doing.as_bytes(), text.as_bytes(), at);
+            self.say(Message::WarningWhile(doing.as_bytes(), text.as_bytes(), at));
         }
     }
 

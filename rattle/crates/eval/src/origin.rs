@@ -28,12 +28,9 @@ pub enum OriginEntry {
     Each(Word),
     /// `functionArgs` of a function.
     Formals(BodyId),
-    /// A set of the host: the index in `Vm::host_places`.
+    /// A set of the host. See `Vm::place_in_host_set`.
     Host(u32),
 }
-
-/// The file of a place that only the host knows. The byte is its number there.
-pub const HOST_FILE: FileId = u32::MAX - 1;
 
 impl OriginEntry {
     fn hash(self) -> u32 {
@@ -182,9 +179,7 @@ impl Vm {
             (OriginEntry::Lit(literal), name) => self.literal_pos(literal, name),
             (OriginEntry::Formals(body), name) => self.formal_pos(body, name),
             (OriginEntry::Dynamic { at, .. }, _) => Some(at),
-            (OriginEntry::Host(index), name) => {
-                self.host_places[index as usize].get(&name).map(|&byte| Pos { file: HOST_FILE, byte })
-            }
+            (OriginEntry::Host(set), name) => self.place_in_host_set(set, name),
             _ => None,
         }
     }
@@ -208,9 +203,7 @@ impl Vm {
                 self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file
             }
             (OriginEntry::Dynamic { at, .. }, _) => at.file,
-            (OriginEntry::Host(index), name) => {
-                return self.host_places[index as usize].contains_key(&name).then_some(HOST_FILE);
-            }
+            (OriginEntry::Host(set), name) => return self.place_in_host_set(set, name).map(|pos| pos.file),
             _ => return None,
         };
         Some(file).filter(|&file| self.is_in_file(file))
@@ -266,7 +259,7 @@ impl Vm {
         self.source_of(unit).name(literal, name).map(|byte| Pos { file, byte })
     }
 
-    fn formal_pos(&mut self, b: BodyId, name: Sym) -> Option<Pos> {
+    pub(crate) fn formal_pos(&mut self, b: BodyId, name: Sym) -> Option<Pos> {
         let form = &self.code.forms[self.code.body(b).form as usize];
         let at = form.names.binary_search(&name).ok()?;
         let (file, source) = self.body_source(b)?;

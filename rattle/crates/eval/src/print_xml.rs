@@ -214,27 +214,24 @@ impl Writer<'_> {
             return Ok(());
         };
         let place = self.place(function.pos.filter(|_| self.how.location));
-        let argument = function.pos.and_then(|pos| argument_name(self.vm.files.text(pos.file), pos.byte as usize));
+        let Function { argument, pattern, .. } = &function;
         self.element("function", &place.attributes(), |writer| {
-            if function.form == NONE {
-                writer.empty("varpat", &[("name", argument.unwrap_or_default())]);
+            let Some(pattern) = pattern else {
+                writer.empty("varpat", &[("name", argument.as_deref().unwrap_or_default())]);
                 return Ok(());
-            }
-            writer.pattern(function.form, argument)
+            };
+            writer.pattern(pattern, argument.as_deref())
         })
     }
 
-    fn pattern(&mut self, form: u32, argument: Option<&[u8]>) -> Result<(), Failed> {
-        let form = self.vm.code.forms[form as usize].clone();
+    fn pattern(&mut self, pattern: &Pattern, argument: Option<&[u8]>) -> Result<(), Failed> {
         let mut attributes: Vec<Attribute> = Vec::new();
-        if form.ellipsis {
+        if pattern.has_ellipsis {
             attributes.push(("ellipsis", b"1"));
         }
         attributes.extend(argument.map(|name| ("name", name)));
-        let mut names: Vec<Vec<u8>> = form.names.iter().map(|&name| self.vm.syms.text(name).to_vec()).collect();
-        names.sort_unstable();
         self.element("attrspat", &attributes, |writer| {
-            for name in &names {
+            for name in &pattern.names {
                 writer.empty("attr", &[("name", name)]);
             }
             Ok(())
@@ -259,15 +256,41 @@ impl Place {
 
 struct Function {
     pos: Option<Pos>,
-    form: u32,
+    argument: Option<Vec<u8>>,
+    pattern: Option<Pattern>,
+}
+
+struct Pattern {
+    has_ellipsis: bool,
+    names: Vec<Vec<u8>>,
 }
 
 impl Function {
     /// `None` for a builtin, also with some of its arguments.
     fn of(vm: &mut Vm, f: Word) -> Option<Function> {
+        if let Some(function) = vm.function_of_host(f) {
+            let argument = function.argument.map(|name| vm.syms.text(name).to_vec());
+            let formals = function.formals.as_deref();
+            let names = formals.map(|formals| formals.iter().map(|formal| formal.0));
+            let pattern = names.map(|names| Pattern::new(vm, function.has_ellipsis, names));
+            return Some(Function { pos: None, argument, pattern });
+        }
         let (inner, held) = vm.innermost(f);
         let (body, _) = vm.heap.lambda(inner)?;
-        Some(Function { pos: vm.argument_pos(body, held), form: vm.code.body(body).form })
+        let pos = vm.argument_pos(body, held);
+        let argument = pos.and_then(|pos| argument_name(vm.files.text(pos.file), pos.byte as usize));
+        let form = vm.code.body(body).form;
+        let form = (form != NONE).then(|| vm.code.forms[form as usize].clone());
+        let pattern = form.map(|form| Pattern::new(vm, form.ellipsis, form.names.iter().copied()));
+        Some(Function { pos, argument: argument.map(<[u8]>::to_vec), pattern })
+    }
+}
+
+impl Pattern {
+    fn new(vm: &Vm, has_ellipsis: bool, names: impl Iterator<Item = Sym>) -> Pattern {
+        let mut names: Vec<Vec<u8>> = names.map(|name| vm.syms.text(name).to_vec()).collect();
+        names.sort_unstable();
+        Pattern { has_ellipsis, names }
     }
 }
 

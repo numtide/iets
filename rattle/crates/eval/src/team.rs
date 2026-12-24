@@ -4,7 +4,7 @@
 //! evaluates only what failed, and finds the error of Nix with all of its text. What needs the order of a sequential evaluation
 //! calls `Vm::need_order`. Then the program starts again with one thread and a new heap.
 
-use crate::error::{Class, Errors, Failed};
+use crate::error::{Class, Failed};
 use crate::heap::{at, both, read_shared, state, write_pair};
 use crate::par::{self, Settings, Team, Waited};
 use crate::run::Record;
@@ -112,6 +112,11 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn is_own(&self, state: u32) -> bool {
         par::is_busy(state) && par::owner_of(state) == self.par.me
+    }
+
+    /// Whether this thread evaluates this thunk now.
+    pub(crate) fn runs(&self, thunk: Word) -> bool {
+        self.is_own(unsafe { par::read(at(thunk)) })
     }
 
     // Thunks.
@@ -282,6 +287,11 @@ impl Vm {
         !par::is_on() && !self.par.is_second
     }
 
+    /// Whether this evaluation looks for the error of the pass before it.
+    pub(crate) fn is_second_pass(&self) -> bool {
+        self.par.is_second
+    }
+
     /// Whether the program has to start again with one thread.
     pub fn needs_order(&self) -> bool {
         self.par.needs_order
@@ -348,6 +358,16 @@ impl Vm {
         if self.par.doubts > MOST_DOUBTS { self.need_order() } else { Ok(()) }
     }
 
+    /// For a part of the evaluation that the host does. A walk in another order than that of Nix can have it, if Nix walks to
+    /// its end, too. If it fails, `unordered` asks for the order.
+    pub(crate) fn need_main_for_host(&mut self) -> Result<(), Failed> {
+        if self.is_helper() {
+            self.stop();
+            return Err(Failed);
+        }
+        if self.par.is_in_doubt { self.need_order() } else { Ok(()) }
+    }
+
     /// For something that only the main thread does, because it reads other places or gives warnings from places that have no `Vm`.
     #[inline]
     pub(crate) fn need_main(&mut self) -> Result<(), Failed> {
@@ -411,7 +431,7 @@ impl Vm {
             unsafe { write_pair(at(thunk), state, second) };
         }
         self.heap.take_all();
-        self.error = Errors::new();
+        self.error.forget();
         self.par.stopped = false;
         self.par.is_second = true;
         true

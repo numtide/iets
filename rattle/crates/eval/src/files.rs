@@ -235,6 +235,32 @@ impl Vm {
         self.compiled(f, &[])
     }
 
+    /// The cell of a text from the host. `name` is what positions show, and the text has no relative paths.
+    pub(crate) fn import_text(&mut self, name: &[u8], text: &[u8]) -> Result<Word, Failed> {
+        let f = {
+            let _lock = self.files.lock();
+            self.files.add_text(name, b"/", text)
+        };
+        let cell = self.compiled(f, &[])?;
+        // For `file_of`.
+        let path = self.files.file(f).path.to_vec();
+        let _lock = self.files.lock();
+        self.files.imported.insert(path, cell);
+        Ok(cell)
+    }
+
+    /// Files can have changed. The next import reads them again.
+    pub(crate) fn forget_files(&mut self) {
+        let _lock = self.files.lock();
+        let files = &mut *self.files;
+        files.imported.clear();
+        files.searched.clear();
+        files.entries.clear();
+        files.copied.clear();
+        files.added.forget_files();
+        native::host::forget_places();
+    }
+
     /// The path of the file whose value is `cell`, if `import` made it. `pc` is the address of its code.
     pub(crate) fn file_of(&self, cell: Word, pc: u32) -> Option<&'static [u8]> {
         let unit = &self.code.units[self.unit_of(pc)? as usize];
@@ -366,7 +392,7 @@ impl Vm {
             && let Err(error) = native::host::read_all(path)
             && let Some(number) = native::host::number_of(&error)
         {
-            return self.fail_host(number);
+            return self.fail_host_file(number);
         }
         self.failed(Class::Io, Msg::new("path '").path(path).text("' does not exist"))
     }
@@ -374,7 +400,7 @@ impl Vm {
     #[cold]
     pub(crate) fn fail_io(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
         if let Some(number) = native::host::number_of(&error) {
-            return self.fail_host(number);
+            return self.fail_host_file(number);
         }
         if error.kind() == ErrorKind::UnexpectedEof {
             return self.failed(Class::Io, Msg::new("unexpected end-of-file reading from \"").bytes(path).text("\""));
@@ -429,11 +455,13 @@ impl Vm {
         let why = "while evaluating the `path` attribute of an element of the list passed to builtins.findFile";
         self.coerce_for(path, Coerce::PLAIN, why, &mut text, &mut contexts)?;
         let context = self.ctxs.union(&contexts);
-        if let Err(missing) = self.realise(context)? {
-            let msg = Msg::new("cannot find '").bytes(&text).text("', since path '").bytes(base_name(&missing));
-            return Err(self.failed(Class::Eval, msg.text("' is not valid")));
+        match self.realise(text.clone(), context)? {
+            Ok(text) => Ok((prefix, text)),
+            Err(missing) => {
+                let msg = Msg::new("cannot find '").bytes(&text).text("', since path '").bytes(base_name(&missing));
+                Err(self.failed(Class::Eval, msg.text("' is not valid")))
+            }
         }
-        Ok((prefix, text))
     }
 
     /// The path of `rest` in an entry without links, if it exists.

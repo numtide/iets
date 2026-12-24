@@ -22,8 +22,6 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
-use native::host;
-
 use crate::par::{self, Team};
 use crate::sym::Syms;
 use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
@@ -342,16 +340,6 @@ impl Heap {
         self.take_area();
     }
 
-    /// Lets the host lower the limit, so that the evaluator looks at `native_stop`.
-    pub(crate) fn watch_limit(&mut self) {
-        host::watch(&mut self.object_limit);
-    }
-
-    /// Whether an object has room without a new part.
-    pub(crate) fn has_room(&self) -> bool {
-        self.hp.addr() <= self.object_limit && self.tp.addr() <= self.thunk_limit
-    }
-
     /// Gives the parts away. After this, the thread can make nothing before `set_area`.
     pub(crate) fn take_area(&mut self) -> Area {
         let area = Area {
@@ -391,10 +379,6 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn take_parts(&mut self, is_helper: bool) -> bool {
-        if host::was_stopped() && !is_helper {
-            self.object_limit = self.object_end.saturating_sub(4 * SMALL_WORDS);
-            return false;
-        }
         const KEPT: usize = 16;
         let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
         if is_helper && (is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1)) {
@@ -522,6 +506,16 @@ impl Heap {
         }
         let count = par::argument_count(state);
         Some((function, (0..count as usize).map(|i| unsafe { *thunk.add(2 + i) }).collect()))
+    }
+
+    /// The function and the argument of a call with one argument that has no value yet.
+    pub(crate) fn waiting_call(&self, cell: Word) -> Option<(Word, Word)> {
+        let (state, function) = unsafe { read_shared::<true>(at(cell)) };
+        let state = if par::is_busy(state) { par::unclaimed(state) } else { state };
+        if state & 3 != state::APPLY || par::argument_count(state) != 1 {
+            return None;
+        }
+        Some((function, unsafe { *at(cell).add(2) }))
     }
 
     #[inline(always)]

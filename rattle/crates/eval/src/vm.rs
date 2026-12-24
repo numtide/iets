@@ -14,6 +14,7 @@ use crate::files::Files;
 use crate::flake::Flakes;
 use crate::r#gen::{GenState, Parser};
 use crate::heap::Heap;
+use crate::host::{HostBuiltin, HostState};
 use crate::ops::OpsState;
 use crate::origin::Origins;
 use crate::par::{Settings, Shared};
@@ -74,6 +75,8 @@ pub struct Options {
     pub heap_step: usize,
     /// How many threads evaluate.
     pub threads: Settings,
+    /// All builtins of the evaluation, if a host gives them.
+    pub builtins: Option<Vec<HostBuiltin>>,
 }
 
 impl Default for Options {
@@ -99,6 +102,7 @@ impl Default for Options {
             system: b"x86_64-linux".to_vec(),
             heap_step: 512 << 20,
             threads: Settings::with_threads(1),
+            builtins: None,
         }
     }
 }
@@ -134,15 +138,7 @@ pub struct Vm {
     pub flakes: Flakes,
     pub regexes: Regexes,
     pub printer: PrintState,
-    /// `callHost` and `forceHost`
-    pub(crate) host_words: (crate::word::Word, crate::word::Word),
-    pub(crate) host_formals: std::collections::HashMap<u64, Vec<(crate::word::Sym, bool)>>,
-    pub(crate) host_places: Vec<std::collections::HashMap<crate::word::Sym, u32>>,
-    pub(crate) host_values: std::collections::HashMap<u64, crate::word::Word>,
-    /// The functions of the host that run now.
-    pub(crate) host_calls: u32,
-    pub(crate) show_all_traces: bool,
-    pub(crate) gives_places: bool,
+    pub(crate) host: HostState,
 }
 
 impl Vm {
@@ -199,16 +195,8 @@ impl Vm {
             flakes: Flakes::default(),
             regexes: Regexes::default(),
             printer: PrintState::default(),
-            host_words: (0, 0),
-            host_values: Default::default(),
-            host_formals: Default::default(),
-            host_places: Default::default(),
-            host_calls: 0,
-            show_all_traces: false,
-            gives_places: std::env::var_os("EC_NO_PLACES").is_none(),
+            host: HostState::new(),
         };
-        vm.show_all_traces = vm.options.show_trace;
-        vm.host_words = (vm.internal_builtin("callHost"), vm.internal_builtin("forceHost"));
         vm.set_max_calls(vm.options.max_call_depth);
         vm.define_builtins();
         Ok(vm)
@@ -243,13 +231,7 @@ impl Vm {
             flakes: Flakes::default(),
             regexes: Regexes::default(),
             printer: PrintState::default(),
-            host_words: self.host_words,
-            host_values: Default::default(),
-            host_formals: Default::default(),
-            host_places: Default::default(),
-            host_calls: 0,
-            show_all_traces: true,
-            gives_places: false,
+            host: self.host.again(helper),
         };
         vm.set_max_calls(vm.options.max_call_depth);
         Ok(vm)

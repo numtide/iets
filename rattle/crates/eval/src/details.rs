@@ -6,7 +6,8 @@
 use std::ops::Range;
 
 use crate::builtins::messages::quietly;
-use crate::builtins::{BUILTINS, Last};
+use crate::builtins::host::is_nameless;
+use crate::builtins::{BUILTINS, Builtin, Last};
 use crate::code::{Arg, Body, Code, MAX_LOCAL_SLOT, OPERATIONS, desc, length_of, op};
 use crate::error::{Failed, Msg, Place, Step, Trace};
 use crate::par::Shared;
@@ -365,7 +366,8 @@ impl Vm {
     }
 
     pub(crate) fn add_builtin_result(&mut self, number: u32) {
-        let gives_cell = matches!(BUILTINS[number as usize].last, Last::Cell | Last::Value);
+        let Builtin { name, last, .. } = BUILTINS[number as usize];
+        let gives_cell = matches!(last, Last::Cell | Last::Value) && !is_nameless(name);
         if gives_cell && !self.error.is_about_builtin(number) {
             self.error.add(Step::Result(number));
         }

@@ -8,8 +8,9 @@
  *
  * Rules for both sides
  *   1. No C++ exception, longjmp or panic goes through a function of this file.
- *   2. What a pointer in an answer points to belongs to the side that answered. It stays until the next call of a function
- *      of that side by the asking thread. The receiver copies what it needs. Arguments stay until the function returns.
+ *   2. What a pointer in an answer points to belongs to the side that answered. It stays until the asking thread calls a
+ *      function of that side that can evaluate: force, call, file, text, builtin, realise. The receiver copies what it needs,
+ *      and can call `name`, `source` and `place` while it does that. Arguments stay until the function returns.
  *   3. A function that can fail returns 0, or the number of an error. `error` describes it. An error stays until `end`.
  *   4. Fields and arguments with the name `zero` are 0. A later version can use them.
  *   5. Texts are bytes with a size. They have no zero byte at the end, and they need not be UTF-8. */
@@ -25,7 +26,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 1
+#define EC_VERSION 2
 
 typedef struct ec_text {
   const char *data;
@@ -45,7 +46,7 @@ typedef struct ec_ref {
 
 /* A place in a source text.
  *   0              no place
- *   EC_ASKER       the place where the receiver of this answer asked for the value. Only the receiver knows it.
+ *   EC_ASKER       only in an error of the core: the place where Nix asked for the value, if Nix gave the place 0.
  *   EC_HOST_POS|n  a place of the host, n < 2^32. The core gives it back, or asks `place` where it is.
  *   else           a place of the core: EC_CORE_POS(file, byte). `file` starts at 1, and `byte` at 0. */
 typedef uint64_t ec_pos;
@@ -106,7 +107,8 @@ typedef struct ec_function {
 typedef struct ec_value {
   uint32_t kind;
   uint32_t tree;         /* EC_PATH: 0 is the file system of the evaluation; 1 is "<nix/...>"; others belong to the host */
-  ec_ref self;           /* the value itself, so that the receiver can give it back */
+  ec_ref self;           /* the value itself, so that the receiver can give it back. If its side is the side of the receiver,
+                          * the value is one of its own, and the receiver needs no other field */
   ec_pos pos;
   int64_t number;
   double real;
@@ -193,11 +195,14 @@ typedef struct ec_message {
 
 /* Only the asking thread calls these. While the host runs one of its functions for the core, it can ask the core again.
  *
+ * pos: the place that asks, in the numbers of any side. Nix gives 0 if it does not know it.
  * depth: the nested calls of the language up to here, on both sides together. The receiver goes on counting from it, and
- * fails with EC_STACK_OVERFLOW above `max_call_depth`. */
+ * fails with EC_STACK_OVERFLOW above `max_call_depth`.
+ * call: in both directions, Nix checks the arguments, counts the call, and adds the traces "while calling 'f'" and "from
+ * call site". The core does none of this for a function that it calls in Nix, or that Nix calls in the core. */
 typedef struct ec_values {
-  ec_failure (*force)(void *self, uint64_t value, uint32_t depth, ec_value *out);
-  ec_failure (*call)(void *self, uint64_t function, const ec_ref *argument, uint32_t depth, ec_value *out);
+  ec_failure (*force)(void *self, uint64_t value, ec_pos pos, uint32_t depth, ec_value *out);
+  ec_failure (*call)(void *self, uint64_t function, const ec_ref *argument, ec_pos pos, uint32_t depth, ec_value *out);
   /* enum ec_state. It never evaluates. For printers. */
   int (*look)(void *self, uint64_t value);
   /* The text of a name. It stays until `end`. */
@@ -265,7 +270,9 @@ typedef struct ec_host {
   /* The core never prints. It calls this for each message at the moment when Nix prints it. */
   void (*message)(void *self, const ec_message *message);
   /* Runs a builtin of Nix. The core calls it for each builtin that it does not have, or whose effect belongs to Nix:
-   * downloads, fetchTree, getFlake, outputOf, exec, plugins. pos: the place of the call; fetchTree puts it into its result. */
+   * downloads, fetchTree, getFlake, outputOf, exec, plugins; and `derivationStrict` for a derivation that uses
+   * __contentAddressed, __impure, outputHashMode "text" or "git", or that has an input that the core did not make itself.
+   * pos: the place of the call; fetchTree puts it into its result. The core adds "while calling the '...' builtin". */
   ec_failure (*builtin)(void *self, ec_text name, ec_pos pos, const ec_ref *arguments, size_t count, uint32_t depth,
                         ec_value *out);
   /* `EvalState::realiseContext` for import from derivation: checks the objects, builds the outputs, allows to read them.
@@ -343,6 +350,8 @@ struct ec_core {
   void (*source)(void *self, uint32_t file, ec_text *path, size_t *size);
   /* Files can have changed. The next import reads them again. Values that exist stay as they are. */
   void (*forget_files)(void *self);
+  /* `:te` in the repl changes EC_SHOW_TRACE. All other flags stay. */
+  void (*set_flags)(void *self, uint32_t flags);
   /* "files", "values", "bytes", "starts" and others, for tests and statistics. */
   void (*statistics)(void *self, void *to, void (*put)(void *to, ec_text name, uint64_t number));
 

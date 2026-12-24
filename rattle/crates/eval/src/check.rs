@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use native::pool::{Pool, Ticket};
 
-use crate::builtins::messages;
+use crate::builtins::messages::{self, Message};
 use crate::error::{Class, Failed, Msg};
 use crate::exact::{self, Reading, Warning};
 use crate::files::File;
@@ -31,7 +31,9 @@ pub enum CheckMode {
     Helpers,
     /// As `Helpers`, but not for a store file that passed in an earlier run.
     Cached,
-    /// At the import, on the thread of the evaluator. The symbols get their numbers in the order of the parser of Nix.
+    /// At the import, on the thread that imports the file.
+    Import,
+    /// The same, and the symbols get their numbers in the order of the parser of Nix.
     All,
 }
 
@@ -215,16 +217,15 @@ impl Vm {
         let extra_texts = extra.iter().map(|&name| self.syms.text(name).to_vec()).collect();
         let key = if extra.is_empty() { self.passed_key(f, shared.seed) } else { None };
         let text = Text { file: f, bytes, map, extra: extra_texts, key };
-        let is_stored = crate::spath::split(&self.options.store_dir, self.files.file(f).path).is_some();
-        if self.options.check == CheckMode::All || native::host::is_there() && !is_stored && std::env::var_os("EC_LATE_CHECKS").is_some() || shared.dialect.has_lints() {
-            return self.check_now(text, extra, &shared);
-        }
-        if native::host::is_there() && std::env::var_os("EC_LATE_CHECKS").is_none() {
+        if self.options.check == CheckMode::Import && !shared.dialect.has_lints() {
             let text = [text];
             if shared.are_fine(&text)[0] {
                 return Ok(());
             }
             let [text] = text;
+            return self.check_now(text, extra, &shared);
+        }
+        if matches!(self.options.check, CheckMode::All | CheckMode::Import) || shared.dialect.has_lints() {
             return self.check_now(text, extra, &shared);
         }
         let _lock = self.checks.lock();
@@ -271,7 +272,10 @@ impl Vm {
     fn check_now(&mut self, text: Text, extra: &[Sym], shared: &Shared) -> Result<(), Failed> {
         let base: Vec<Sym> = shared.global_symbols.iter().chain(extra).copied().collect();
         let reading = exact::read(text.bytes, shared.dialect, &mut self.syms, &base);
-        self.print_warnings(text.file, &reading.warnings);
+        if !reading.warnings.is_empty() && self.may_print() {
+            self.print_warnings(text.file, &reading.warnings);
+        }
+        self.go_on()?;
         if reading.result.is_err() {
             let error = self.error_of(&text);
             return Err(self.fail_syntax(text.file, error));
@@ -348,7 +352,10 @@ impl Vm {
             if self.checks.error.is_some() {
                 break;
             }
-            self.print_warnings(text.file, &reading.warnings);
+            // With several threads, the files do not come in the order of Nix.
+            if !reading.warnings.is_empty() && self.need_order().is_ok() {
+                self.print_warnings(text.file, &reading.warnings);
+            }
             match reading.result {
                 // With several threads, only a new start gives the right one.
                 Err(error) if !self.knows_order() => self.set_late_error(Some((text.file, error))),
@@ -379,15 +386,11 @@ impl Vm {
         is_late && !self.checks.exact_files.is_empty()
     }
 
-    fn print_warnings(&mut self, file: FileId, warnings: &[Warning]) {
-        // With several threads, the files do not come in the order of Nix.
-        if warnings.is_empty() || self.need_order().is_err() {
-            return;
-        }
+    fn print_warnings(&self, file: FileId, warnings: &[Warning]) {
         for warning in warnings {
             match warning {
                 &Warning::OldOr { start, end } => self.warn_of_old_or(file, start, end),
-                Warning::Lint { at, msg } => self.warn_at(msg.as_bytes(), Some(Pos { file, byte: *at })),
+                Warning::Lint { at, msg } => self.say(Message::Warning(msg.as_bytes(), Some(Pos { file, byte: *at }))),
             }
         }
     }
@@ -396,13 +399,18 @@ impl Vm {
     fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
         let file = self.files.file(file);
         let text = text_of_old_or(file.shown, file.text, start, end);
-        messages::log_warning(text.as_bytes().trim_ascii_end());
+        let text = text.as_bytes().trim_ascii_end();
+        if native::host::is_there() {
+            self.say(Message::Warning(text, None));
+        } else {
+            messages::log_warning(&[b"warning: ", text].concat());
+        }
     }
 }
 
 fn text_of_old_or(shown: &[u8], text: &[u8], start: u32, end: u32) -> Msg {
     let (line, column) = line_col(text, start);
-    Msg::new("warning: at ")
+    Msg::new("at ")
         .bytes(shown)
         .text(&format!(":{line}:{column}: "))
         .text("This expression uses `or` as an identifier in a way that will change in a future Nix release.\n")
@@ -552,7 +560,7 @@ mod tests {
         let text = b"# a\n[ (a)\r\n  or ]";
         let printed = text_of_old_or(b"/f.nix", text, 6, 15);
         let printed = str::from_utf8(printed.as_bytes()).unwrap();
-        assert!(printed.starts_with("warning: at /f.nix:2:3: This expression uses `or` as an identifier"), "{printed}");
+        assert!(printed.starts_with("at /f.nix:2:3: This expression uses `or` as an identifier"), "{printed}");
         assert!(printed.contains("meaning:\n    ((a)\n  or)\nGive"), "{printed}");
     }
 }

@@ -3,18 +3,18 @@
 use std::collections::HashSet;
 
 use crate::builtins::BUILTINS;
-use crate::builtins::messages::{filtered, log_warning};
+use crate::builtins::messages::{self, Message, filtered};
 use crate::details::operation_before;
-use crate::error::{CALL_SITE, Msg, Place, Step, Trace, argument_text, calling_builtin};
+use crate::error::{CALL_SITE, Msg, Place, Similar, Step, Trace, argument_text, calling_builtin};
 use crate::pos::{Around, Pos};
 use crate::vm::Vm;
 use crate::word::BodyId;
 
 /// A line of the trace, or the error itself.
-struct Line {
-    text: Vec<u8>,
-    at: Option<Pos>,
-    always: bool,
+pub(crate) struct Line {
+    pub text: Vec<u8>,
+    pub at: Option<Pos>,
+    pub always: bool,
 }
 
 pub(crate) const SELECTION: &[u8] = b"while evaluating the attribute '";
@@ -43,7 +43,7 @@ impl Vm {
     }
 
     /// The error, then its trace from the inside out.
-    fn error_lines(&mut self, full: bool) -> Vec<Line> {
+    pub(crate) fn error_lines(&mut self, full: bool) -> Vec<Line> {
         let mut lines =
             Lines { full, lines: vec![], waiting: vec![], named: vec![], definitions: vec![], names: vec![] };
         let error = self.error.current.clone();
@@ -54,32 +54,27 @@ impl Vm {
         lines.lines
     }
 
-    /// `error_lines` for a host: text, position, always.
-    pub(crate) fn failure_lines(&mut self, full: bool) -> Vec<(Vec<u8>, Option<Pos>, bool)> {
-        self.error_lines(full).into_iter().map(|line| (line.text, line.at, line.always)).collect()
-    }
-
     /// The position of the current error.
     pub(crate) fn place_of_error(&mut self) -> Option<Pos> {
         self.error_lines(false).swap_remove(0).at
     }
 
-    /// A warning with the lines around its position.
-    pub(crate) fn warn_at(&self, msg: &[u8], at: Option<Pos>) {
-        let mut text = [msg, b"\n"].concat();
+    /// Prints a message. The caller has asked `may_print`.
+    pub(crate) fn say(&self, message: Message) {
+        if native::host::is_there() {
+            return self.tell_host(message);
+        }
+        let (start, msg, at) = match message {
+            Message::Trace(text) => return messages::log(&[b"trace: ", text].concat()),
+            Message::Evaluation(text) => return messages::warn(text),
+            Message::Warning(msg, at) => (Vec::new(), msg, at),
+            Message::WarningWhile(doing, msg, at) => (["\n… ".as_bytes(), doing, b"\n\nwarning: "].concat(), msg, at),
+        };
+        let mut text = [&start[..], msg, b"\n"].concat();
         self.write_place(at, "", &mut text);
         let mut out = Vec::new();
         indent("warning: ", &text, &mut out);
-        log_warning(out.trim_ascii_end());
-    }
-
-    /// A warning with one line about what the evaluator did.
-    pub(crate) fn warn_while(&self, doing: &[u8], msg: &[u8], at: Option<Pos>) {
-        let mut text = ["\n… ".as_bytes(), doing, b"\n\nwarning: ", msg, b"\n"].concat();
-        self.write_place(at, "", &mut text);
-        let mut out = Vec::new();
-        indent("warning: ", &text, &mut out);
-        log_warning(out.trim_ascii_end());
+        messages::log_warning(out.trim_ascii_end());
     }
 
     /// The first one is the farthest from the error.
@@ -229,11 +224,6 @@ impl Lines {
     }
 
     fn step(&mut self, vm: &mut Vm, step: Step) {
-        if let Step::Result(builtin) | Step::Argument(builtin) = step
-            && matches!(BUILTINS[builtin as usize].name, "callHost" | "forceHost")
-        {
-            return self.place_waiting(None);
-        }
         match step {
             Step::Text(index) => {
                 let trace = vm.error.trace(index).clone();
@@ -265,6 +255,10 @@ impl Lines {
             }
             Step::Attribute(at) => self.place_waiting(at),
             Step::Applied(at) => self.place_waiting(position_of(vm, at)),
+            Step::Called(at) => {
+                self.drop_call();
+                self.place_waiting(position_of(vm, at));
+            }
             Step::Operand => {}
             Step::Native => self.place_waiting(None),
         }
@@ -276,6 +270,14 @@ impl Lines {
         let i = self.definitions.iter().position(|(_, pc)| selection.code.contains(pc))?;
         let (index, _) = self.definitions.remove(i);
         find_definition(vm, index, path)
+    }
+
+    /// Removes the two lines of `add_function`.
+    fn drop_call(&mut self) {
+        if self.lines.last().is_some_and(|line| line.text == CALL_SITE.as_bytes()) {
+            self.lines.truncate(self.lines.len() - 2);
+            self.waiting.pop();
+        }
     }
 
     fn place_waiting(&mut self, at: Option<Pos>) {
@@ -371,9 +373,9 @@ fn source_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// The names have a color, as in Nix. So spaces at the end of a name are not at the end of a line, until `log` removes the
 /// color.
-fn write_similar(names: &[Vec<u8>], out: &mut Vec<u8>) {
+fn write_similar(names: &[Similar], out: &mut Vec<u8>) {
     let shown: Vec<Vec<u8>> =
-        names.iter().map(|name| [b"\x1b[35;1m", &filtered(name)[..], b"\x1b[0m"].concat()).collect();
+        names.iter().map(|(_, name)| [b"\x1b[35;1m", &filtered(name)[..], b"\x1b[0m"].concat()).collect();
     let Some((last, others)) = shown.split_last() else { return };
     out.extend_from_slice(b"Did you mean ");
     if !others.is_empty() {

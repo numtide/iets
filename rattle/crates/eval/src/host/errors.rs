@@ -1,0 +1,164 @@
+//! Errors of both sides.
+
+use native::host::asking;
+use native::host::layout::{Failure, Text, Trace, class};
+
+use super::{ASKER_FILE, Vm, number_of_place, place_of_number};
+use crate::error::{Class, Failed, Msg, Place, TOO_MANY_CALLS};
+
+/// The errors of `native/desk.c` have the numbers below this one.
+const FIRST_NUMBER: u64 = 2;
+
+/// An error that the host can ask for until the end.
+pub(super) struct Kept {
+    failure: Failure,
+    /// The number of the error in `Errors`.
+    raised: u32,
+    /// `failure` points into these. They do not change.
+    _texts: Vec<Vec<u8>>,
+    _traces: Vec<Trace>,
+    _similar: Vec<Text>,
+    _distances: Vec<i32>,
+}
+
+/// An error of the host, or one of this evaluator that comes back from it.
+pub(super) struct HostError {
+    number: u64,
+    class: u32,
+    /// The number of the error that this evaluator made, or 0.
+    origin: u64,
+    /// The outermost first.
+    traces: Vec<(Vec<u8>, u64, bool)>,
+}
+
+impl HostError {
+    /// Only the asking thread can call it.
+    pub(super) fn new(number: u64) -> HostError {
+        let failure = asking::error(number);
+        let traces = if failure.origin == 0 { Vec::new() } else { failure.traces() };
+        HostError { number, class: failure.class, origin: failure.origin, traces }
+    }
+
+    /// Whether it comes from a value of this evaluator.
+    fn is_own(&self) -> bool {
+        self.origin >= FIRST_NUMBER
+    }
+
+    /// The number if the second pass does not have to find the error again.
+    pub(super) fn number_if_of_host(&self) -> Option<u64> {
+        (!self.is_own()).then_some(self.number)
+    }
+}
+
+fn class_number(class: Class, text: &[u8]) -> u32 {
+    match class {
+        Class::Throw => class::THROWN,
+        Class::Assert => class::ASSERTION,
+        Class::Abort => class::ABORT,
+        Class::Type => class::TYPE,
+        Class::Eval | Class::Overflow => class::EVAL,
+        Class::Undefined => class::UNDEFINED_VARIABLE,
+        Class::MissingArg => class::MISSING_ARGUMENT,
+        Class::Recursion if text == TOO_MANY_CALLS.as_bytes() => class::STACK_OVERFLOW,
+        Class::Recursion => class::INFINITE_RECURSION,
+        Class::Syntax => class::PARSE,
+        Class::Forbidden => class::RESTRICTED_PATH,
+        Class::Interrupted => class::INTERRUPTED,
+        Class::Usage => class::USAGE,
+        _ => class::ERROR,
+    }
+}
+
+impl Vm {
+    /// Keeps the current error for the host. The result is its number.
+    pub(super) fn keep_error(&mut self) -> u64 {
+        let raised = self.error.keep();
+        let lines = self.error_lines(self.options.show_trace);
+        let error = self.error.current.clone();
+        let is_of_host = matches!(error.class, Class::Host | Class::HostCaught | Class::HostPassing);
+        let number = |msg: &Msg| std::str::from_utf8(msg.as_bytes()).ok()?.parse().ok();
+        let origin = if is_of_host { number(&error.msg).unwrap_or(0) } else { 0 };
+
+        let mut texts: Vec<Vec<u8>> = Vec::new();
+        let mut keep = |text: Vec<u8>| {
+            texts.push(text);
+            Text::new(texts.last().expect("a text"))
+        };
+        let mut lines = lines.into_iter();
+        let first = lines.next().expect("the error");
+        let (text, pos) = (keep(first.text), number_of_place(first.at));
+        let traces = lines.rev().filter(|line| !line.text.is_empty());
+        let traces: Vec<Trace> = traces
+            .map(|line| Trace {
+                text: keep(line.text),
+                pos: number_of_place(line.at),
+                always: line.always as u32,
+                zero: 0,
+            })
+            .collect();
+        let distances: Vec<i32> = error.similar.iter().map(|similar| similar.0 as i32).collect();
+        let similar: Vec<Text> = error.similar.into_iter().map(|similar| keep(similar.1)).collect();
+        let failure = Failure {
+            class: class_number(error.class, error.msg.as_bytes()),
+            status: 1,
+            // `abort` and `throw`
+            is_from_expression: matches!(error.class, Class::Throw | Class::Abort) as u32,
+            zero: 0,
+            origin,
+            text,
+            pos,
+            trace_count: traces.len(),
+            traces: traces.as_ptr(),
+            suggestion_count: similar.len(),
+            suggestions: similar.as_ptr(),
+            distances: distances.as_ptr(),
+        };
+        self.host.errors.push(Kept {
+            failure,
+            raised,
+            _texts: texts,
+            _traces: traces,
+            _similar: similar,
+            _distances: distances,
+        });
+        self.host.errors.len() as u64 - 1 + FIRST_NUMBER
+    }
+
+    pub(super) fn kept_error(&self, number: u64) -> Failure {
+        self.host.errors[(number - FIRST_NUMBER) as usize].failure
+    }
+
+    /// Makes an error of the host the current one.
+    pub(super) fn fail_host(&mut self, error: HostError) -> Failed {
+        if !error.is_own() {
+            let class = match error.class {
+                class::ASSERTION | class::THROWN => Class::HostCaught,
+                class::INTERRUPTED | class::RECOVERABLE => Class::HostPassing,
+                _ => Class::Host,
+            };
+            return self.failed(class, error.number.to_string());
+        }
+        let raised = self.host.errors[(error.origin - FIRST_NUMBER) as usize].raised;
+        self.error.repeat(raised);
+        for (text, pos, always) in error.traces.into_iter().rev() {
+            // Only the host knew where it asked.
+            let at = place_of_number(pos).filter(|at| at.file != ASKER_FILE);
+            let at = at.map_or(Place::Unknown, Place::Source);
+            if always {
+                self.trace_always_at(Msg::from(text), at);
+            } else {
+                self.trace_at(Msg::from(text), at);
+            }
+        }
+        Failed
+    }
+
+    /// As `fail_host`, for the number of an error from a function that any thread can call.
+    pub(crate) fn fail_host_file(&mut self, number: u64) -> Failed {
+        if self.need_main().is_err() {
+            return Failed;
+        }
+        let error = native::host::there(|| HostError::new(number));
+        self.fail_host(error)
+    }
+}

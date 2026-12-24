@@ -1,23 +1,88 @@
-//! Functions and values of the host.
+//! Builtins without a name in the language: values, functions and builtins of the host.
+//!
+//! A builtin of the host is a call of one of these with its name as the first argument. Errors and texts show that name.
 
-use super::{Answer, Args, builtins};
+use super::{Answer, Args, BUILTINS, builtins, short_name, word_of};
+use crate::error::{Place, calling_builtin};
+use crate::host::HostBuiltin;
 use crate::vm::Vm;
+use crate::word::*;
 
 builtins! {
-    "callHost" 2 Cell call_host;
-    "forceHost" 1 Cell force_host;
+    "hostValue" 1 Cell |vm: &mut Vm, a| { let number = number(vm, a); vm.force_host(number) };
+    "hostFunction" 2 Cell |vm: &mut Vm, a| { let number = number(vm, a); vm.call_host(number, vm.arg(a, 1)) };
+    "hostBuiltin1" 2 Cell run::<1>;
+    "hostBuiltin2" 3 Cell run::<2>;
+    "hostBuiltin3" 4 Cell run::<3>;
+    "hostBuiltin4" 5 Cell run::<4>;
+    "hostBuiltin5" 6 Cell run::<5>;
+    "hostBuiltin6" 7 Cell run::<6>;
+    "hostBuiltin7" 8 Cell run::<7>;
+    "hostBuiltin8" 9 Cell run::<8>;
 }
+
+const NAMED: &str = "hostBuiltin";
+
+/// Their effects belong to Nix. In pure evaluation, `getEnv` has none.
+const OF_NIX: [&str; 15] = [
+    "exec",
+    "fetchClosure",
+    "fetchFinalTree",
+    "fetchGit",
+    "fetchMercurial",
+    "fetchTarball",
+    "fetchTree",
+    "fetchurl",
+    "findFile",
+    "flakeRefToString",
+    "getEnv",
+    "getFlake",
+    "importNative",
+    "outputOf",
+    "parseFlakeRef",
+];
+
+/// Constants that this evaluator makes itself.
+const OWN_CONSTANTS: [&str; 5] = ["builtins", "derivation", "false", "null", "true"];
 
 fn number(vm: &mut Vm, a: Args) -> u64 {
     vm.heap.as_int(vm.arg(a, 0)).expect("a number of the host") as u64
 }
 
-fn call_host(vm: &mut Vm, a: Args) -> Answer {
-    let number = number(vm, a);
-    vm.call_host(number, vm.arg(a, 1))
+fn run<const COUNT: usize>(vm: &mut Vm, a: Args) -> Answer {
+    let name = String::from_utf8_lossy(vm.syms.text(word_sym(vm.arg(a, 0)))).into_owned();
+    let arguments: [Word; COUNT] = std::array::from_fn(|i| vm.arg(a, i as u32 + 1));
+    let answer = vm.host_builtin(&name, &arguments);
+    answer.inspect_err(|_| vm.trace_at(calling_builtin(&name), Place::Caller))
 }
 
-fn force_host(vm: &mut Vm, a: Args) -> Answer {
-    let number = number(vm, a);
-    vm.force_host(number)
+/// Whether no text shows this builtin itself.
+pub(crate) fn is_nameless(builtin: &str) -> bool {
+    builtin.starts_with("host")
+}
+
+/// Whether this value is a builtin of the host that waits for its name.
+pub(crate) fn is_of_host(f: Word) -> bool {
+    is_builtin(f) && BUILTINS[(f - FIRST_BUILTIN) as usize].name.starts_with(NAMED)
+}
+
+/// Whether this evaluator makes the value of this name itself.
+pub(super) fn is_own_constant(name: &str) -> bool {
+    OWN_CONSTANTS.contains(&name)
+}
+
+impl Vm {
+    /// The value of a builtin that is a function.
+    pub(super) fn function_for(&mut self, builtin: &HostBuiltin) -> Word {
+        let HostBuiltin { name, arity, is_external, .. } = builtin;
+        let is_of_nix = *is_external || OF_NIX.contains(&&name[..]) && !(name == "getEnv" && self.options.pure);
+        let own = word_of(|own| short_name(own.name) == name && own.arity as u32 == *arity && !is_nameless(own.name));
+        if let Some(own) = own.filter(|_| !is_of_nix) {
+            return own;
+        }
+        let function = word_of(|own| own.name == format!("{NAMED}{arity}"));
+        let function = function.unwrap_or_else(|| panic!("the builtin '{name}' has {arity} arguments"));
+        let name = sym_word(self.syms.intern(name.as_bytes()));
+        self.heap.partial(function, &[name])
+    }
 }

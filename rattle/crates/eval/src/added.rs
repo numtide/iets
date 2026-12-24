@@ -18,6 +18,7 @@ use crate::store::{Store, Trouble};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
 use crate::word::*;
+use native::host::Source;
 
 /// The files of a tree that a filter kept, as paths that start with the slash of its root.
 pub(crate) type Kept = Option<Arc<HashSet<Vec<u8>>>>;
@@ -41,6 +42,13 @@ enum Object {
 }
 
 impl Object {
+    fn kept_names(&self) -> Option<Vec<&[u8]>> {
+        match self {
+            Object::Tree { kept: Some(kept), .. } => Some(kept.iter().map(Vec::as_slice).collect()),
+            _ => None,
+        }
+    }
+
     fn references(&self) -> CtxId {
         match self {
             Object::Text { references, .. } | Object::Texts { references, .. } | Object::Tree { references, .. } => {
@@ -64,6 +72,8 @@ pub struct Added {
     store: Mutex<Store>,
     /// Folders without the links in them.
     folders: HashMap<Vec<u8>, Vec<u8>>,
+    /// The objects that the host has.
+    given: HashSet<Sym>,
 }
 
 /// Where the bytes of a file are.
@@ -107,7 +117,15 @@ impl Added {
             stored: HashMap::new(),
             store: Mutex::default(),
             folders: HashMap::new(),
+            given: HashSet::new(),
         }
+    }
+
+    /// What is on the disk can be another one from now on.
+    pub(crate) fn forget_files(&mut self) {
+        self.objects.clear();
+        self.stored.clear();
+        self.folders.clear();
     }
 
     fn locate<'p>(&self, store: &[u8], path: &'p [u8]) -> Located<'p> {
@@ -160,7 +178,7 @@ impl Vm {
             self.add_made_derivation(path)?;
         }
         // A host follows no links.
-        if !self.options.pure && !native::host::has_files() {
+        if !self.options.pure && !native::host::is_there() {
             return Ok(self.locate(path));
         }
         let path = self.resolved(path, follow)?;
@@ -189,7 +207,7 @@ impl Vm {
     }
 
     pub fn is_allowed(&self, path: &[u8]) -> bool {
-        if !self.options.pure || native::host::has_files() || inner_path(path).is_some() {
+        if !self.options.pure || native::host::is_there() || inner_path(path).is_some() {
             return true;
         }
         let store = &self.options.store_dir[..];
@@ -376,7 +394,7 @@ impl Vm {
             return Failed;
         };
         if let Some(number) = native::host::number_of(&error) {
-            return self.fail_host(number);
+            return self.fail_host_file(number);
         }
         let msg = match error.raw_os_error() {
             Some(EISDIR) if path == b"/" => Msg::new("'/' is not a regular file"),
@@ -420,6 +438,9 @@ impl Vm {
                 } else {
                     hash(Algo::Sha256, text)
                 };
+                if native::host::is_there() {
+                    return Err(self.leave_to_host("a copy of a file that is only in memory"));
+                }
                 let object = Object::Text { text, references: adding.references };
                 return self.add_object(&adding, &digest, object);
             }
@@ -445,6 +466,9 @@ impl Vm {
     fn add_own_folder(&mut self, path: &[u8], names: &[&'static [u8]], adding: Adding) -> Result<Sym, Failed> {
         if adding.method != Method::Nar {
             return Err(self.fail_in_memory(path, "is not a regular file"));
+        }
+        if native::host::is_there() {
+            return Err(self.leave_to_host("a copy of a folder that is only in memory"));
         }
         let (mut kept, mut texts) = (Vec::new(), Vec::new());
         for &name in names {
@@ -509,24 +533,31 @@ impl Vm {
 
     fn add_object(&mut self, adding: &Adding, digest: &Digest, object: Object) -> Result<Sym, Failed> {
         let path = self.fixed_path(adding.name, adding.method, digest, adding.references)?;
-        self.tell_host(&path, &object);
+        let item = self.syms.intern(&path);
+        if native::host::is_there() {
+            let references: Vec<Sym> = self.ctxs.elems(object.references()).iter().map(|elem| elem.item).collect();
+            let names = object.kept_names();
+            match &object {
+                Object::Text { text, .. } => self.give_to_host(item, &references, Source::Text(text)),
+                Object::Tree { source, .. } if adding.method == Method::Flat => {
+                    self.give_to_host(item, &references, Source::Flat(source));
+                }
+                Object::Tree { source, .. } => {
+                    self.give_to_host(item, &references, Source::Tree(source, names.as_deref()));
+                }
+                Object::Texts { .. } => {}
+            }
+        }
         self.keep_object(&path, object);
-        Ok(self.syms.intern(&path))
+        Ok(item)
     }
 
-    fn tell_host(&mut self, path: &[u8], object: &Object) {
-        if !native::host::is_there() || self.files.added.objects.contains_key(path) {
-            return;
-        }
-        let references = self.ctxs.elems(object.references());
-        let references: Vec<&[u8]> = references.iter().map(|elem| self.syms.text(elem.item)).collect();
-        match object {
-            Object::Text { text, .. } => native::host::add(2, path, text, b"", &references, None),
-            Object::Tree { source, kept, .. } => {
-                let names: Option<Vec<&[u8]>> = kept.as_ref().map(|kept| kept.iter().map(|name| &name[..]).collect());
-                native::host::add(3, path, b"", source, &references, names.as_deref());
-            }
-            Object::Texts { .. } => {}
+    /// Gives a new object to the host, one time. No other thread sees the path before the host has the object.
+    pub(crate) fn give_to_host(&mut self, path: Sym, references: &[Sym], source: Source) {
+        let _lock = self.files.lock();
+        if self.files.added.given.insert(path) {
+            let references: Vec<&[u8]> = references.iter().map(|&path| self.syms.text(path)).collect();
+            native::host::add(self.syms.text(path), &references, source);
         }
     }
 
@@ -571,13 +602,17 @@ impl Vm {
     /// `builtins.toFile`
     pub fn add_text(&mut self, name: &[u8], text: &[u8], references: CtxId) -> Result<Sym, Failed> {
         let path = self.fixed_path(name, Method::Text, &hash(Algo::Sha256, text), references)?;
+        let item = self.syms.intern(&path);
         let _lock = self.files.lock();
         if !self.files.added.objects.contains_key(&path) {
             let text = self.files.keep_text(text);
-            self.tell_host(&path, &Object::Text { text, references });
+            if native::host::is_there() {
+                let references: Vec<Sym> = self.ctxs.elems(references).iter().map(|elem| elem.item).collect();
+                self.give_to_host(item, &references, Source::Text(text));
+            }
             self.keep_object(&path, Object::Text { text, references });
         }
-        Ok(self.syms.intern(&path))
+        Ok(item)
     }
 
     /// The references of a store object that is no derivation. It must be valid.
@@ -611,7 +646,7 @@ impl Vm {
     pub(crate) fn references_for_reading(&mut self, path: &[u8]) -> Result<CtxId, Failed> {
         match self.references_if_valid(path) {
             Ok(references) => Ok(references.unwrap_or(0)),
-            Err(Trouble::Same(_)) => Ok(0),
+            Err(Trouble::Same(_) | Trouble::Host(_)) => Ok(0),
             Err(trouble) => Err(self.fail_store(path, trouble)),
         }
     }
@@ -626,7 +661,8 @@ impl Vm {
         }
         let mut said = Vec::new();
         let answer = if native::host::is_there() {
-            native::host::references(path).map_err(|error| Trouble::Own(sys::reason(&error)))
+            native::host::references(path)
+                .map_err(|error| Trouble::Host(native::host::number_of(&error).expect("an error of the host")))
         } else {
             let mut store = self.files.added.store.lock().unwrap_or_else(PoisonError::into_inner);
             store.references(&self.options.store, path, &mut said)
@@ -643,19 +679,26 @@ impl Vm {
             let elems = paths.iter().map(elem).collect();
             self.ctxs.from_elems(elems)
         });
-        let _lock = self.files.lock();
-        self.files.added.stored.insert(path.to_vec(), references);
+        // The host can make the object later.
+        if references.is_some() || !native::host::is_there() {
+            let _lock = self.files.lock();
+            self.files.added.stored.insert(path.to_vec(), references);
+        }
         Ok(references)
     }
 
     #[cold]
     fn fail_store(&mut self, path: &[u8], trouble: Trouble) -> Failed {
+        if let Trouble::Host(number) = trouble {
+            return self.fail_host_file(number);
+        }
         // Only the first question gets the first error.
         if self.need_order().is_err() {
             return Failed;
         }
         match trouble {
             Trouble::Same(text) => self.failed(Class::Io, text),
+            Trouble::Host(_) => unreachable!("see above"),
             Trouble::Own(text) => {
                 let msg = Msg::new("cannot ask the store for '").bytes(path).text("': ").text(&text);
                 self.failed(Class::Unsupported, msg)
@@ -663,9 +706,13 @@ impl Vm {
         }
     }
 
-    /// Makes sure that the store objects of a context are there. If one is not valid, the result is its path.
-    pub fn realise(&mut self, context: CtxId) -> Result<Result<(), Vec<u8>>, Failed> {
+    /// Makes sure that the store objects of a context are there. The result is the text with the paths that a build gave, or
+    /// the path of an object that is not valid.
+    pub fn realise(&mut self, text: Vec<u8>, context: CtxId) -> Result<Result<Vec<u8>, Vec<u8>>, Failed> {
         let elems = self.sorted_context(context);
+        if native::host::is_there() && elems.iter().any(|elem| elem.tag & 3 == tag::OUTPUT) {
+            return self.realise_by_host(&text, context).map(Ok);
+        }
         for elem in &elems {
             if !self.is_valid(elem.item)? {
                 return Ok(Err(self.syms.text(elem.item).to_vec()));
@@ -677,7 +724,7 @@ impl Vm {
         for (drv, output) in outputs {
             self.need_output(drv, output)?;
         }
-        Ok(Ok(()))
+        Ok(Ok(text))
     }
 
     /// Only the first output has a message.
@@ -700,9 +747,6 @@ impl Vm {
 
     /// Nix builds the output here. This evaluator can only use what is there already.
     fn need_output(&mut self, drv: Sym, output: Sym) -> Result<(), Failed> {
-        if native::host::is_there() {
-            return self.realise_by_host(drv, output);
-        }
         let path = self.output_text(drv, output)?;
         let path = self.syms.intern(&path);
         if self.is_stored(path)? {

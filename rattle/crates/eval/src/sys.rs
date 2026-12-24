@@ -1,12 +1,13 @@
 //! A thin layer over the crate `native` and the file system.
 
+use std::borrow::Cow;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use native::files::{AFTER, HERE};
@@ -164,10 +165,12 @@ pub struct Stacks {
     pub control_bytes: usize,
 }
 
+/// The control stack of each helper.
+static CONTROLS: [OnceLock<usize>; MAX_THREADS] = [const { OnceLock::new() }; MAX_THREADS];
+
 impl Stacks {
     /// Those of helper `number`, which counts from 1. They stay for the next helper with this number.
     pub fn of_helper(number: u32) -> Result<Stacks> {
-        static CONTROLS: [OnceLock<usize>; MAX_THREADS] = [const { OnceLock::new() }; MAX_THREADS];
         let operands = BASE + STACK_BYTES + (number as usize - 1) * HELPER_STACK_BYTES;
         let known = &CONTROLS[number as usize];
         if known.get().is_none() {
@@ -478,9 +481,35 @@ const STORE_TIME: i64 = 1;
 /// A copy by the kernel to such an address is fast.
 const TEXT_ALIGN: usize = 64;
 
+/// The areas of all threads.
+static TEXT_AREAS: Mutex<TextAreas> = Mutex::new(TextAreas { used: Vec::new(), free: Vec::new() });
+
+struct TextAreas {
+    used: Vec<(usize, usize)>,
+    free: Vec<(usize, usize)>,
+}
+
+/// Gives the memory of an evaluator back that has ended, for a process that goes on without it. Nobody has a text of a file
+/// any more.
+pub fn give_all_back() {
+    let mut areas = TEXT_AREAS.lock().expect("no panic");
+    for (start, bytes) in std::mem::take(&mut areas.used) {
+        unsafe { memory::discard(start, bytes) }.expect("madvise");
+        areas.free.push((start, bytes));
+    }
+    for control in CONTROLS.iter().filter_map(OnceLock::get) {
+        unsafe { memory::discard(*control, HELPER_STACK_BYTES - STACK_GUARD_BYTES) }.expect("madvise");
+    }
+}
+
 impl Texts {
     pub fn new() -> Result<Texts> {
-        let (start, bytes) = TEXTS.reserve(0, 0)?;
+        let mut areas = TEXT_AREAS.lock().expect("no panic");
+        let (start, bytes) = match areas.free.pop() {
+            Some(area) => area,
+            None => TEXTS.reserve(0, 0)?,
+        };
+        areas.used.push((start, bytes));
         Ok(Texts { start, next: start, end: start + bytes })
     }
 
@@ -505,11 +534,12 @@ impl Texts {
         let mut limit = LARGE_FILE;
         loop {
             let room = self.room(limit);
-            let (size, changed) = match own_path(path) {
-                Some(path) => native::files::read_with_time(HERE, &path, room)?,
+            let own = own_path(path);
+            let (size, changed) = match &own {
+                Some(path) => native::files::read_with_time(HERE, path, room)?,
                 None => (host::read(path, room)?, 0),
             };
-            let is_stored = in_store && (changed == STORE_TIME || host::has_files());
+            let is_stored = in_store && changed == STORE_TIME;
             if size <= limit {
                 self.advance(size);
                 return Ok(SourceText { text: &room[..size], is_stored, map: None });
@@ -517,8 +547,8 @@ impl Texts {
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
-            if is_stored && !host::has_files() {
-                let text = unsafe { native::files::map(HERE, path) }?;
+            if let Some(path) = own.filter(|_| is_stored) {
+                let text = unsafe { native::files::map(HERE, &path) }?;
                 return Ok(SourceText { text, is_stored, map: Some(FileMap(text)) });
             }
             limit = size;
@@ -570,8 +600,8 @@ fn kind_of(meta: &std::fs::Metadata) -> FileKind {
 }
 
 /// The path that this process can read. `None`: only the host can.
-fn own_path(path: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
-    if host::has_files() { host::direct(path) } else { Some(path.into()) }
+pub(crate) fn own_path(path: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if host::is_there() { host::direct(path) } else { Some(path.into()) }
 }
 
 /// The kind of a file. It does not follow a link.
@@ -583,7 +613,7 @@ pub fn lstat(path: &[u8]) -> Result<FileKind> {
 /// The kind of a file, or of what a link leads to.
 pub fn stat(path: &[u8]) -> Result<FileKind> {
     // `Vm::access` has followed the links.
-    if host::has_files() {
+    if host::is_there() {
         return lstat(path);
     }
     std::fs::metadata(path_of(path)).map(|meta| kind_of(&meta))
@@ -592,7 +622,7 @@ pub fn stat(path: &[u8]) -> Result<FileKind> {
 /// The kind of a file and the time of its last change, which a host does not tell.
 pub fn kind_and_time(path: &[u8]) -> Result<(FileKind, i64)> {
     use std::os::unix::fs::MetadataExt;
-    if host::has_files() {
+    if host::is_there() {
         return Ok((lstat(path)?, 0));
     }
     let meta = std::fs::symlink_metadata(path_of(path))?;
@@ -662,10 +692,12 @@ pub fn read_dir(path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>> {
     Ok(entries)
 }
 
+/// The folder of `~/`.
+pub fn home() -> Vec<u8> {
+    if host::is_there() { host::home() } else { env(b"HOME").unwrap_or_default() }
+}
+
 pub fn env(name: &[u8]) -> Option<Vec<u8>> {
-    if host::is_there() {
-        return host::env(name);
-    }
     std::env::var_os(std::ffi::OsStr::from_bytes(name)).map(|value| value.into_vec())
 }
 

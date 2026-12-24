@@ -8,6 +8,7 @@ use super::input::flag_attr;
 use super::lock::Values;
 use super::reference::{Attr, Attrs, Refused, check_url, parse, text_attr, to_text};
 use crate::added::{Kept, is_kept};
+use crate::builtins::internal_builtin;
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::files::{base_name, joined};
@@ -287,7 +288,7 @@ impl Vm {
         if is_git {
             self.add_count(&input, &mut entries);
         }
-        let fail = self.internal_builtin("unknownTreeAttribute");
+        let fail = internal_builtin("unknownTreeAttribute");
         for name in unknown_attributes(&input) {
             let name_sym = self.syms.intern(name.as_bytes());
             if !entries.iter().any(|entry| entry.0 == name_sym) {

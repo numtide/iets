@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::code::{op, part};
 use crate::ctx::Union;
-use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
+use crate::error::{Class, Failed, INTERRUPTED, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
 use crate::lanes::append;
 use crate::par::{self, How};
@@ -161,9 +161,18 @@ impl Vm {
         self.machine.limit = self.machine.limit.wrapping_add(1);
     }
 
+    /// Always `ERR`: there is one call too many, or the host wants the end.
+    #[cold]
+    pub(crate) fn fail_calls(&mut self) -> Word {
+        if native::host::was_stopped() {
+            return self.fail(Class::Interrupted, INTERRUPTED);
+        }
+        self.fail(Class::Recursion, TOO_MANY_CALLS)
+    }
+
     #[cold]
     fn too_deep(&mut self, at: Place) -> Failed {
-        self.fail(Class::Recursion, TOO_MANY_CALLS);
+        self.fail_calls();
         self.error.current.at = at;
         Failed
     }
@@ -172,7 +181,8 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn fail_native_call(&mut self) -> Word {
-        self.fail_here(Class::Recursion, TOO_MANY_CALLS);
+        self.fail_calls();
+        self.error.current.at = Place::Caller;
         self.error.add(Step::Native);
         ERR
     }
@@ -1132,6 +1142,9 @@ impl Vm {
     pub fn type_text(&self, v: Word) -> Vec<u8> {
         if self.heap.context(v) != 0 {
             return b"a string with context".to_vec();
+        }
+        if self.is_function_of_host(v) {
+            return self.type_of_host_function(v);
         }
         if is_builtin(v) {
             return format!("the built-in function '{}'", self.builtin_name(v)).into_bytes();

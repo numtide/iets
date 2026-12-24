@@ -1,89 +1,85 @@
-//! The exports of the library for a host. `eval_core.h` is the interface.
+//! The start of the evaluator for a host. `eval_core.h` is the interface.
 
-use std::sync::mpsc::channel;
 use std::thread::Builder;
 
-use native::host::{self, HOST, Ref, Text};
+use native::host;
+use native::host::layout::{self, flag};
+use nixeval::builtins::messages::{self, Level};
 use nixeval::check::CheckMode;
+use nixeval::host::HostBuiltin;
 use nixeval::par::Settings;
 use nixeval::store::Reference;
-use nixeval::vm::Options;
+use nixeval::vm::{Lint, Options};
 
 const STACK: usize = 1 << 30;
 
-/// `ec_builtin`
-#[repr(C)]
-pub struct HostBuiltin {
-    name: Text,
-    arity: u32,
-    is_internal: u32,
-    is_global: u32,
-    is_external: u32,
-    value: Ref,
-}
-
-/// `ec_options`
-#[repr(C)]
-pub struct HostOptions {
-    version: u32,
-    size: u32,
-    flags: u32,
-    threads: u32,
-    max_call_depth: u32,
-    lints: [u32; 3],
-    now: i64,
-    max_bytes: u64,
-    store_folder: Text,
-    home: Text,
-    feature_count: usize,
-    features: *const Text,
-    builtin_count: usize,
-    builtins: *const HostBuiltin,
-}
-
-fn options(from: &HostOptions) -> (Options, Vec<(String, u64)>) {
-    let text = |text: Text| String::from_utf8_lossy(unsafe { text.bytes() }).into_owned();
-    let features = unsafe { std::slice::from_raw_parts(from.features, from.feature_count) };
-    let builtins = unsafe { std::slice::from_raw_parts(from.builtins, from.builtin_count) };
-    let constants = builtins.iter().filter(|builtin| builtin.arity == 0 && builtin.value.side == HOST);
-    let threads = if from.threads == 0 { 4 } else { from.threads };
-    let threads = if from.flags & 1 << 6 != 0 { 1 } else { threads };
-    let options = Options {
-        check: if threads == 1 { CheckMode::All } else { CheckMode::Helpers },
-        pure: from.flags & 1 != 0,
-        read_only: from.flags & 2 != 0,
-        show_trace: from.flags & 4 != 0,
-        trace_verbose: from.flags & 8 != 0,
-        abort_on_warn: from.flags & 16 != 0,
-        max_call_depth: from.max_call_depth,
-        features: features.iter().map(|feature| text(*feature)).collect(),
-        store: Reference::Dummy,
-        store_dir: unsafe { from.store_folder.bytes() }.to_vec(),
-        // One thread with the code for many: this code looks for `stop`.
-        threads: Settings { most: threads.max(2), ..Settings::with_threads(threads) },
-        ..Options::default()
-    };
-    (options, constants.map(|builtin| (text(builtin.name), builtin.value.id)).collect())
-}
-
-/// Starts the thread of the evaluator. The result is 0 or a number of an error.
+/// Starts the thread of the evaluator. The result is 0 or the number of an error of the system. See `native/desk.c`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nixeval_serve(from: &HostOptions) -> i32 {
-    if nixeval::sys::has_address_limit() {
-        return 12;
-    }
-    std::panic::set_hook(Box::new(|info| host::end(&format!("{info}"))));
-    host::set(from.flags & 2 == 0);
-    let (options, constants) = options(from);
-    let (tell, told) = channel();
+pub extern "C" fn nixeval_serve(from: &layout::Options) -> i32 {
+    std::panic::set_hook(Box::new(|info| host::end(&info.to_string())));
+    let is_shown = from.flags & flag::WARNINGS_ARE_SHOWN != 0;
+    messages::set_level(if is_shown { Level::Info } else { Level::Error });
+    let options = options(from);
+    let [_, home] = from.folders();
     let body = move || {
         native::fault::use_signal_stack();
-        nixeval::host::serve(options, constants, |started| {
-            let _ = tell.send(started.map_or_else(|error| error.raw_os_error().unwrap_or(5), |()| 0));
-        });
+        nixeval::host::serve(options, home);
     };
     match Builder::new().stack_size(STACK).spawn(body) {
-        Ok(_) => told.recv().unwrap_or(5),
+        Ok(_) => 0,
         Err(error) => error.raw_os_error().unwrap_or(11),
+    }
+}
+
+fn options(from: &layout::Options) -> Options {
+    let has = |flag: u32| from.flags & flag != 0;
+    let [urls, short_paths, absolute_paths] = from.lints.map(lint);
+    let threads = threads(from);
+    let [store_dir, _] = from.folders();
+    Options {
+        check: if threads.most == 1 { CheckMode::All } else { CheckMode::Import },
+        pure: has(flag::PURE),
+        read_only: has(flag::READ_ONLY),
+        trace_verbose: has(flag::TRACE_VERBOSE),
+        show_trace: has(flag::SHOW_TRACE),
+        abort_on_warn: has(flag::ABORT_ON_WARN),
+        max_call_depth: from.max_call_depth,
+        lint_urls: urls,
+        lint_short_paths: short_paths,
+        lint_absolute_paths: absolute_paths,
+        features: from.features(),
+        store_dir,
+        store: Reference::Dummy,
+        threads,
+        builtins: Some(from.builtins().iter().map(builtin).collect()),
+        ..Options::default()
+    }
+}
+
+fn threads(from: &layout::Options) -> Settings {
+    let has_order = from.flags & flag::IN_ORDER != 0 || nixeval::sys::has_address_limit();
+    match from.threads {
+        _ if has_order => Settings::with_threads(1),
+        0 => Settings::for_processors(std::thread::available_parallelism().map_or(1, |count| count.get())),
+        count => Settings::with_threads(count),
+    }
+}
+
+fn lint(number: u32) -> Lint {
+    match number {
+        0 => Lint::Ignore,
+        1 => Lint::Warn,
+        _ => Lint::Fatal,
+    }
+}
+
+fn builtin(from: &layout::Builtin) -> HostBuiltin {
+    HostBuiltin {
+        name: from.name(),
+        arity: from.arity,
+        is_internal: from.is_internal != 0,
+        is_global: from.is_global != 0,
+        is_external: from.is_external != 0,
+        value: from.value,
     }
 }

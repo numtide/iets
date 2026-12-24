@@ -1,6 +1,6 @@
 //! Experimental features, and the warnings of the store side.
 
-use crate::builtins::messages::{self, Level};
+use crate::builtins::messages::{self, Level, Message};
 use crate::error::{Class, Failed};
 use crate::vm::Vm;
 
@@ -31,7 +31,7 @@ impl Vm {
     /// A warning without a position.
     pub fn warn(&mut self, text: &str) {
         if messages::shows(Level::Warning) && self.may_print() {
-            warn(text);
+            if native::host::is_there() { self.say(Message::Warning(text.as_bytes(), None)) } else { warn(text) }
         }
     }
 

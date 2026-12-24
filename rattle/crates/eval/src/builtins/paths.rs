@@ -1,5 +1,7 @@
 //! Files and paths.
 
+use std::borrow::Cow;
+
 use super::strings::result;
 use super::{Answer, Args, builtins};
 use crate::added::Adding;
@@ -67,18 +69,21 @@ impl Vm {
     /// A path whose file the caller will read. `realisePath` in N/primops.cc.
     pub fn need_file_path(&mut self, cell: Word) -> Result<Vec<u8>, Failed> {
         let (path, context) = self.need_path(cell, "while realising the context of a path")?;
-        if context != 0 {
-            let result = match self.realise(context) {
-                Ok(Err(missing)) => Err(self.fail_not_valid(&missing)),
-                Ok(Ok(())) => Ok(()),
-                Err(failed) => Err(failed),
-            };
-            if result.is_err() {
-                self.trace(Msg::new("while realising the context of path '").bytes(&path).text("'"), None);
-                return Err(Failed);
-            }
+        if context == 0 {
+            return Ok(path);
         }
-        Ok(path)
+        let realised = self.realised_path(path.clone(), context);
+        realised.inspect_err(|_| {
+            self.trace(Msg::new("while realising the context of path '").bytes(&path).text("'"), None);
+        })
+    }
+
+    /// The path with its store objects there.
+    fn realised_path(&mut self, path: Vec<u8>, context: CtxId) -> Result<Vec<u8>, Failed> {
+        match self.realise(path, context)? {
+            Ok(path) => Ok(canonical_path(&path)),
+            Err(missing) => Err(self.fail_not_valid(&missing)),
+        }
     }
 
     /// The derivation of a path that is the file of one.
@@ -281,14 +286,12 @@ impl Vm {
     }
 
     fn added_path(&mut self, path: &[u8], args: &PathArgs) -> Result<Sym, Failed> {
-        let mut references = 0;
-        if args.context != 0
-            && let Some((object, _)) = spath::split(&self.options.store_dir, path)
-        {
-            if let Err(missing) = self.realise(args.context)? {
-                return Err(self.fail_not_valid(&missing));
+        let (mut path, mut references) = (Cow::Borrowed(path), 0);
+        if args.context != 0 && spath::split(&self.options.store_dir, &path).is_some() {
+            path = self.realised_path(path.into_owned(), args.context)?.into();
+            if let Some((object, _)) = spath::split(&self.options.store_dir, &path) {
+                references = self.references_for_reading(object)?;
             }
-            references = self.references_for_reading(object)?;
         }
         let mut expected = None;
         if let Some(digest) = &args.expected {
@@ -300,11 +303,11 @@ impl Vm {
             }
             expected = Some(item);
         }
-        let resolved = self.resolved(path, true)?;
+        let resolved = self.resolved(&path, true)?;
         let adding = Adding { name: &args.name, method: args.method, filter: args.filter, references };
         let added = self.add_tree(&resolved, adding)?;
         if expected.is_some_and(|expected| expected != added) {
-            let msg = Msg::new("store path mismatch in (possibly filtered) path added from '").path(path).text("'");
+            let msg = Msg::new("store path mismatch in (possibly filtered) path added from '").path(&path).text("'");
             return Err(self.failed(Class::Eval, msg));
         }
         Ok(added)

@@ -388,11 +388,18 @@ struct Parser<'t> {
     tree: &'t mut Tree,
 }
 
-/// Reads a whole file. A relative path starts at `dir`.
+/// Reads a whole file. A relative path starts at `dir`. If this is empty, such a path is an error.
 ///
 /// It accepts pipe operators and home paths, also if a setting forbids them: that is for `check.rs`.
 pub fn parse(t: &[u8], y: &mut Syms, dir: &[u8], late: bool, out: &mut Tree) -> std::result::Result<(), SyntaxError> {
     run(Lexer::new(t, 0), y, dir, late, false, out, |token| token.kind == Tok::Eof)
+}
+
+/// Whether the text has the grammar of Nix only if somebody knows the folder for its relative paths.
+pub fn has_relative_path(t: &[u8]) -> bool {
+    let (mut syms, mut tree) = (Syms::new(), Tree::new());
+    let mut fails = |dir| parse(t, &mut syms, dir, false, &mut tree).is_err();
+    fails(b"") && !fails(b"/")
 }
 
 /// Reads a whole file for `show`.
@@ -1300,7 +1307,8 @@ impl<'t> Parser<'t> {
         let text = self.source(at, end);
         let full = match text[0] {
             b'/' => canonical_path(text),
-            b'~' => canonical_path(&[&crate::sys::env(b"HOME").unwrap_or_default(), &text[1..]].concat()),
+            b'~' => canonical_path(&[&crate::sys::home(), &text[1..]].concat()),
+            _ if self.dir.is_empty() => return Err(Bad),
             _ => path_from(self.dir, text),
         };
         if text.ends_with(b"/") || self.lexer.starts_interpolation(end as usize) {

@@ -5,7 +5,7 @@ use crate::code::desc::Desc;
 use crate::code::{self, Code, cache, desc, op};
 use crate::ctx::Union;
 use crate::details::{Copied, Waiting, end_of, end_of_waiting};
-use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, TOO_MANY_CALLS, Trace, calling_builtin, similar_names};
+use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, both, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
@@ -564,7 +564,11 @@ impl Vm {
                     {
                         self.trace(Msg::new("while evaluating the file '").bytes(file).text("':"), None);
                     }
-                    write_pair(at(top.kind), state::FAILED, self.error.keep());
+                    if self.error.current.class.is_passing() && par::is_busy(state) {
+                        *at(top.kind) = par::unclaimed(state);
+                    } else {
+                        write_pair(at(top.kind), state::FAILED, self.error.keep());
+                    }
                     self.add_waiting(top.pc, top.fp, body);
                     continue;
                 }
@@ -681,7 +685,8 @@ impl Vm {
         if excess == 0 {
             return true;
         }
-        self.fail_here(Class::Recursion, TOO_MANY_CALLS);
+        self.fail_calls();
+        self.error.current.at = Place::Caller;
         let last = unsafe { &mut *cs.sub(1) };
         if last.kind == record::RETURN {
             // The call does not start, so its record must give no line.
@@ -700,7 +705,8 @@ impl Vm {
         let operators = self.operators_around(pc);
         let excess = self.excess(operators);
         if excess > 0 {
-            self.fail_here(Class::Recursion, TOO_MANY_CALLS);
+            self.fail_calls();
+            self.error.current.at = Place::Caller;
             self.note_failed(pc, excess);
         }
         excess == 0

@@ -5,6 +5,7 @@
 //! somebody reads the error.
 
 use crate::builtins::BUILTINS;
+use crate::builtins::host::is_nameless;
 use crate::par;
 use crate::pos::Pos;
 use crate::print::write_path;
@@ -38,6 +39,9 @@ pub enum Class {
     Host,
     /// The same, for one that `tryEval` catches.
     HostCaught,
+    /// The same, for one that a new question can be free of.
+    HostPassing,
+    /// The host wants the end of this question.
     Interrupted,
 }
 
@@ -45,6 +49,11 @@ impl Class {
     /// `tryEval` catches it.
     pub fn is_caught(self) -> bool {
         matches!(self, Class::Throw | Class::Assert | Class::HostCaught)
+    }
+
+    /// The next question for the value evaluates it again.
+    pub(crate) fn is_passing(self) -> bool {
+        matches!(self, Class::HostPassing | Class::Interrupted)
     }
 }
 
@@ -132,8 +141,11 @@ pub struct EvalError {
     pub msg: Msg,
     pub at: Place,
     /// Names that somebody could mean instead of an absent one, the best one first.
-    pub similar: Vec<Vec<u8>>,
+    pub similar: Vec<Similar>,
 }
+
+/// How many letters are different, and the name.
+pub type Similar = (usize, Vec<u8>);
 
 /// A line of a trace that has its text already.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -169,6 +181,8 @@ pub enum Step {
     Attribute(Option<Pos>),
     /// The function that is here made the call that failed. This is so if Nix forces a call that nobody waited for.
     Applied(Place),
+    /// The host called the function that failed, from this place. It says that itself.
+    Called(Place),
     /// A native function waited for a part of an operand. The next operation is the operator.
     Operand,
     /// Something without a position waited for what failed.
@@ -265,6 +279,12 @@ impl Errors {
             self.raised[self.number as usize].last = self.last;
             self.keep_steps();
         }
+    }
+
+    /// Forgets the current error. Those that failed thunks keep stay.
+    pub(crate) fn forget(&mut self) {
+        self.start(Errors::new().current);
+        self.again = 0;
     }
 
     fn keep_steps(&mut self) {
@@ -459,13 +479,21 @@ impl Vm {
     /// Adds a line that the short form of a report also has.
     #[cold]
     pub(crate) fn trace_always(&mut self, msg: impl Into<Msg>) {
-        self.error.add_trace(Trace { msg: msg.into(), at: Place::Unknown, always: true });
+        self.trace_always_at(msg, Place::Unknown);
+    }
+
+    #[cold]
+    pub(crate) fn trace_always_at(&mut self, msg: impl Into<Msg>, at: Place) {
+        self.error.add_trace(Trace { msg: msg.into(), at, always: true });
     }
 
     /// Says which builtin failed. Its function has returned `Failed`.
     #[cold]
     #[inline(never)]
     pub(crate) fn fail_builtin(&mut self, name: &str) -> Word {
+        if is_nameless(name) {
+            return ERR;
+        }
         self.trace_at(calling_builtin(name), Place::Caller);
         ERR
     }
@@ -489,6 +517,7 @@ impl Vm {
 }
 
 pub(crate) const TOO_MANY_CALLS: &str = "stack overflow; max-call-depth exceeded";
+pub(crate) const INTERRUPTED: &str = "interrupted by the user";
 pub(crate) const CALL_SITE: &str = "from call site";
 
 /// `name` can have the `__` of the global name.
@@ -518,7 +547,7 @@ const ARGUMENT_TEXTS: [(&str, &str); 12] = [
 ];
 
 /// Names within two changes of `name`: at most five, the best one first. `Suggestions` in N/../libutil/suggestions.cc.
-pub(crate) fn similar_names<'n>(name: &[u8], all: impl Iterator<Item = &'n [u8]>) -> Vec<Vec<u8>> {
+pub(crate) fn similar_names<'n>(name: &[u8], all: impl Iterator<Item = &'n [u8]>) -> Vec<Similar> {
     let mut near: Vec<(usize, &[u8])> = all
         .filter(|other| other.len().abs_diff(name.len()) <= MAX_CHANGES)
         .map(|other| (changes(name, other), other))
@@ -526,7 +555,7 @@ pub(crate) fn similar_names<'n>(name: &[u8], all: impl Iterator<Item = &'n [u8]>
         .collect();
     near.sort_unstable();
     near.truncate(5);
-    near.into_iter().map(|(_, other)| other.to_vec()).collect()
+    near.into_iter().map(|(count, other)| (count, other.to_vec())).collect()
 }
 
 const MAX_CHANGES: usize = 2;
@@ -554,7 +583,7 @@ mod tests {
     fn names_that_are_near() {
         let all: [&[u8]; 6] = [b"y", b"xy", b"abc", b"x1", b"zzz", b"foo"];
         let near = similar_names(b"x", all.into_iter());
-        assert_eq!(near, [&b"x1"[..], b"xy", b"y"]);
+        assert_eq!(near, [(1, b"x1".to_vec()), (1, b"xy".to_vec()), (1, b"y".to_vec())]);
         assert_eq!(changes(b"kitten", b"sitting"), 3);
         assert_eq!(changes(b"", b"ab"), 2);
     }

@@ -1,15 +1,17 @@
 //! The hash of a file tree in the NAR format, N/../libutil/archive.cc.
 
+use std::borrow::Cow;
 use std::io::Error;
 
 use native::files::{FileReader, HERE, read_into};
+use native::host;
 use native::sha256::Sha256;
 
 use crate::added::is_missing;
 use crate::error::{Class, Failed};
 use crate::files::STATUS;
 use crate::hash::{Algo, Digest, Hasher};
-use crate::sys::FileKind;
+use crate::sys::{self, FileKind, own_path};
 use crate::vm::Vm;
 
 #[derive(Debug)]
@@ -157,7 +159,7 @@ impl<'k, 'f> Dump<'k, 'f> {
     }
 
     fn node(&mut self, depth: usize) -> Result<(), NarError> {
-        let (kind, changed) = crate::sys::kind_and_time(&self.path).map_err(self.io(STATUS))?;
+        let (kind, changed) = sys::kind_and_time(&self.path).map_err(self.io(STATUS))?;
         self.newest = self.newest.max(changed);
         self.text(b"(");
         self.text(b"type");
@@ -175,7 +177,7 @@ impl<'k, 'f> Dump<'k, 'f> {
         } else if kind == FileKind::Link {
             self.text(b"symlink");
             self.text(b"target");
-            let target = crate::sys::read_link(&self.path).map_err(self.io("reading symbolic link"))?;
+            let target = sys::read_link(&self.path).map_err(self.io("reading symbolic link"))?;
             self.text(&target);
         } else {
             return Err(NarError::Msg(format!("file '{}' has an unsupported type", self.shown_path())));
@@ -191,13 +193,11 @@ impl<'k, 'f> Dump<'k, 'f> {
     fn contents(&mut self) -> Result<(), NarError> {
         self.need_room(8 + SMALL_FILE + 8);
         let start = self.used + 8;
+        let own = own_path(&self.path).map(Cow::into_owned);
         let room = &mut self.buffer[start..start + SMALL_FILE];
-        let has_host = native::host::has_files();
-        let place = if has_host { native::host::direct(&self.path) } else { Some((&self.path[..]).into()) };
-        let has_host = place.is_none();
-        let size = match place {
-            Some(path) => read_into(HERE, &path, room),
-            None => native::host::read(&self.path, room),
+        let size = match &own {
+            Some(path) => read_into(HERE, path, room),
+            None => host::read(&self.path, room),
         };
         let size = size.map_err(self.io("opening"))?;
         if size <= SMALL_FILE {
@@ -206,14 +206,14 @@ impl<'k, 'f> Dump<'k, 'f> {
             self.pad(size);
             return Ok(());
         }
-        if has_host {
-            let text = crate::sys::read_file(&self.path).map_err(self.io("opening"))?;
+        let Some(own) = own else {
+            let text = host::read_all(&self.path).map_err(self.io("opening"))?;
             self.text(&text);
             return Ok(());
-        }
+        };
         let mut reader = self.large.take().unwrap_or_else(FileReader::new);
         // The file can have another size by now.
-        let text = reader.read(HERE, &self.path).map_err(self.io("opening"))?;
+        let text = reader.read(HERE, &own).map_err(self.io("opening"))?;
         self.put(&(text.len() as u64).to_le_bytes());
         self.flush();
         add(&mut self.sum, text);
@@ -227,7 +227,7 @@ impl<'k, 'f> Dump<'k, 'f> {
             let path = self.shown_path();
             return Err(NarError::Msg(format!("path '{path}' exceeds maximum NAR directory depth of {MAX_DEPTH}")));
         }
-        let mut entries = crate::sys::read_dir(&self.path).map_err(self.io("opening directory"))?;
+        let mut entries = sys::read_dir(&self.path).map_err(self.io("opening directory"))?;
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let folder = self.path.len();
         for (name, kind) in entries {

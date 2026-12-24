@@ -31,9 +31,10 @@ task of its own.
 - The suite `ways` runs 31 programs with 1 thread, with 8, with 16 and small tasks, and with copies of the process. The
   programs that differ are below.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
-- ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): all quick suites are good. The last run
-  had one report: the exchange in `par::replace` that fails, against a later plain read of the slot (`fill_all`). That is no
-  race, because a failed exchange writes nothing. A small C program gives the same report. The three runs before had none.
+- ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): five runs, and all quick suites are good
+  in them. One run had one report: the exchange in `par::replace` that fails, against a later plain read of the slot
+  (`fill_all`). That is no race, because a failed exchange writes nothing. A small C program gives the same report. The four
+  other runs had none.
 - Unit tests: 216 passed with Rattle and 219 with rustc, 0 failed.
 - Random programs in one run of `gate.sh`: 3,000 about scopes with both kinds of checks, 3,000 with shared items and 200 with
   packages in each way, 20,000 short ones with 1 and with 8 threads, 800 edits of projects, 80 edits of systems, 1,000 TOML

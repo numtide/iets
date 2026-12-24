@@ -45,6 +45,10 @@ pub mod state {
     pub const FAILED: u32 = 0x4000_0002;
 }
 
+/// What a thunk without a value has to do.
+#[derive(Clone, Copy)]
+pub(crate) struct Recipe((u32, Word));
+
 /// A thunk that is not done.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pending {
@@ -576,11 +580,17 @@ impl Heap {
         }
     }
 
-    /// Another thunk for the same value as one that has a `waiting_body`.
-    pub(crate) fn copy_of_waiting(&mut self, cell: Word) -> Word {
+    pub(crate) fn recipe(&self, cell: Word) -> Recipe {
         assert!(self.waiting_body(cell).is_some());
-        let (state, frame) = unsafe { read_pair(at(cell)) };
-        self.new_thunk(state, frame)
+        // SAFETY: the address of a thunk.
+        Recipe(unsafe { read_pair(at(cell)) })
+    }
+
+    /// Makes a thunk as it was. Nobody may have seen its value, and there is one thread.
+    pub(crate) fn set_recipe(&mut self, cell: Word, Recipe((state, frame)): Recipe) {
+        assert!(is_thunk(cell) && !par::is_on());
+        // SAFETY: the address of a thunk.
+        unsafe { write_pair(at(cell), state, frame) };
     }
 
     /// What a cell without a value is.

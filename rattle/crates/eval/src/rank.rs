@@ -175,6 +175,13 @@ impl Vm {
         InOrder { known, unknown }
     }
 
+    /// Whether the order of these names needs no search.
+    pub(crate) fn knows_order_of(&self, shape: ShapeId) -> bool {
+        const FEW: usize = 16;
+        let names = self.shapes.names(shape);
+        self.knows_order() && names.len() <= FEW && names.iter().all(|name| self.ranks.known.contains_key(name))
+    }
+
     /// Takes the next name out of the list. It reads only as much of the log as it needs.
     pub(crate) fn next_made(&mut self, order: &mut InOrder) -> Option<u32> {
         if order.known.is_empty() && order.unknown.len() == 1 {

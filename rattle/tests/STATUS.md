@@ -90,17 +90,26 @@ MiB, `f6de4c38` before and this program after it, each value equal to the one of
 | the same with 1,000,000 texts | 445 | | 594 | | |
 | `foldl'` with `++`, 40,000 items | 441 | 3,064 | 543 | 711 | 911 |
 | `foldl'` with `//` | 154 | 19 | 19 | | |
-| `genList` with large values that die | 466 | 1,382 | 550 | 940 | 1,515 |
-| a tail recursion with 100,000,000 steps | 487 | 3,060 | 542 | 788 | 992 |
-| 8,000 lists with 5,000 items, only their lengths live | 464 | 926 | 607 | 1,007 | 1,293 |
-| the same in a `--json` | 467 | 926 | 607 | 1,412 | 1,795 |
+| `genList` with large values that die | 466 | 1,382 | 551 | 969 | 1,007 |
+| a tail recursion with 100,000,000 steps | 487 | 3,060 | 543 | 788 | 992 |
+| a tree of sums, 2^24 leaves | 470 | 7,946 | 652 | 888 | 1,144 |
+| 8,000 lists with 5,000 items, only their lengths live | 464 | 926 | 607 | 1,012 | 998 |
+| the same in a `--json` | 467 | 926 | 603 | 1,410 | 1,799 |
 | `==` of two such lists of lists | 463 | 1,842 | **1,914** | | |
 
-- 29 private hosts in one process with one thread: 2.27 GB (6.16 GB before) and 118 G instructions (96 G before). Between two
-  hosts the evaluator goes back to an older heap: `collect/results.rs`. With 4 and 8 threads it cannot do that: 4.3 to 5.5 GB
-  (6.7 GB before) and up to two times the time. Nix has 12.4 GB there.
-- All of nixpkgs in one process with one thread: 3.4 GB. There are messages in between, so it never goes back.
-- A stop of the helpers takes 0.01 to 0.3 ms. A collection has one thread, and the others wait for it.
+Large evaluations in one process, wall time and peak, with other programs on up to 40 % of the machine. Without copies of the
+process, except where the table says so:
+
+| Program | Nix | before, 1 thread | 1 thread | before, 4 | 4 threads | before, 8 | 8 threads |
+|---|---|---|---|---|---|---|---|
+| 29 private hosts | 89 s, 13.6 GB | 11.5 s, 6.3 GB | 12.4 s, 2.3 GB | 5.4 s, 6.8 GB | 4.8 to 10 s, 6.5 to 6.9 GB | 5.1 s, 6.9 GB | 6.4 s, 5.9 GB |
+| all of nixpkgs | 67 s, 9.7 GB | 14 to 16 s, 5.4 GB; with copies 22 s, 4.0 GB | 20 s, 3.5 GB | 4.0 s, 5.8 GB | 7.3 s, 4.1 GB | 3.0 s, 5.8 GB | 3.3 s, 5.5 GB |
+
+- With one thread, the evaluator goes back to an older heap between two hosts: `collect/results.rs`. With more threads it
+  cannot, because the helpers have parts of the next hosts. In all of nixpkgs there are messages in between, so it cannot either.
+- **A collection needs about 2 s for each GB that lives**, and it has one thread while the others wait. So with more threads, and
+  if much of the new data lives, the next one comes later (`set_goal_after`).
+- A stop of the helpers takes 0.01 to 0.3 ms, and at most 4 ms were seen.
 - **Not freed:** what one `==`, one `derivationStrict` or the output of one XML makes, symbols, contexts, shapes, origins,
   derivations, imported files, and everything that is there at a `scopedImport`.
 - With one thread and with 8, all values of the quick suites were right with a collection at nearly each safe point

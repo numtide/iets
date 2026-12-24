@@ -66,6 +66,10 @@ use uses::Uses;
 const MIB: usize = 1 << 20;
 /// Nothing is freed before the heap has so many bytes. An ordinary system needs less.
 pub(crate) const FIRST_GOAL: usize = 512 * MIB;
+/// If more than this part of what a collection could free is live, the heap grows because the program needs it, and the next one
+/// would free little, too. Then each thread can first make `GROWTH` times the live bytes, because all of them wait for a collection.
+const MUCH: usize = 4;
+const GROWTH: usize = 2;
 /// How many bytes of objects are made between two looks at the heap.
 const STEP: usize = 32 * MIB;
 /// After a look that was too far inside to free enough, a place that is not further outside waits for this part of the heap.
@@ -319,10 +323,7 @@ impl Vm {
             return;
         }
         if is_good {
-            let bytes = bytes_before(self.heap.end_words());
-            // All threads wait for a collection of a large heap, so the next one comes later.
-            let more = if self.heap.is_shared() { bytes.saturating_sub(FIRST_GOAL) } else { 0 };
-            self.set_goal(2 * bytes + more);
+            self.set_goal_after(all, old);
         }
         if is_good || is_test && !is_due {
             return self.look_later();
@@ -336,6 +337,15 @@ impl Vm {
             }
             self.look_after_run();
         }
+    }
+
+    /// After a collection. `all` bytes were there before it, and it could not free the `old` ones.
+    fn set_goal_after(&mut self, all: usize, old: usize) {
+        let live = bytes_before(self.heap.end_words());
+        let is_much = live.saturating_sub(old) > (all - old) / MUCH;
+        let threads = if self.heap.is_shared() { self.par.team.width() as usize } else { 1 };
+        let more = if is_much { (live * (1 + GROWTH * threads)).saturating_sub(FIRST_GOAL) } else { 0 };
+        self.set_goal(more.max(2 * live));
     }
 
     /// The next collection is for a heap with so many bytes.

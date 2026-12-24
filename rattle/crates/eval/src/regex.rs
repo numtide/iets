@@ -4,9 +4,9 @@ mod parse;
 mod program;
 mod run;
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::maps::HashMap;
 use crate::word::Sym;
 pub use run::Matcher;
 

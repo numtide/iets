@@ -1,6 +1,6 @@
 //! Escapes in the texts of derivations and of JSON.
 
-use crate::lanes::{append, escape};
+use crate::lanes_text::{LANE, append, append_plain, escape};
 
 /// What comes after the backslash in JSON.
 const LETTERS: [u8; 256] = {
@@ -34,6 +34,11 @@ pub fn write_escaped(text: &[u8], out: &mut Vec<u8>) {
 
 /// Adds a JSON string. True if all bytes are ASCII.
 pub fn write_json_string(text: &[u8], out: &mut Vec<u8>) -> bool {
+    if text.len() <= LANE
+        && let Some(is_ascii) = append_plain(text, out)
+    {
+        return is_ascii;
+    }
     out.push(b'"');
     let start = out.len();
     append(text, out);
@@ -42,10 +47,37 @@ pub fn write_json_string(text: &[u8], out: &mut Vec<u8>) -> bool {
     is_ascii
 }
 
+pub fn write_integer(number: i64, out: &mut Vec<u8>) {
+    let mut digits = [0; 20];
+    let mut start = digits.len();
+    let mut rest = number.unsigned_abs();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if number < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[start..]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::Random;
+
+    #[test]
+    fn integers() {
+        for number in [0, 7, -7, 10, 1234567890, i64::MAX, i64::MIN] {
+            let mut out = Vec::new();
+            write_integer(number, &mut out);
+            assert_eq!(out, number.to_string().as_bytes());
+        }
+    }
 
     #[test]
     fn escapes_in_place() {
@@ -73,8 +105,9 @@ mod tests {
     fn each_byte_alone() {
         for c in 0..=255 {
             let is_white = matches!(c, b'\n' | b'\r' | b'\t');
-            for place in [0, 5, 31, 32, 40] {
-                let mut text = vec![b'a'; 45];
+            let places = |length: usize| [0, length / 2, length - 1].map(|place| (length, place));
+            for (length, place) in [1, 2, 3, 7, 8, 12, 16, 17, 31, 32, 33, 45, 64, 65].into_iter().flat_map(places) {
+                let mut text: Vec<u8> = (0..length).map(|i| b'A' + i as u8 % 26).collect();
                 text[place] = c;
                 let with = |escape: &[u8]| [&text[..place], escape, &text[place + 1..]].concat();
                 let mut out = Vec::new();

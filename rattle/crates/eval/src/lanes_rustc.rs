@@ -28,6 +28,7 @@ pub fn eq8(p: &[u32; 8], y: u32) -> u32 {
 }
 
 /// A bit for each of 8 words that equals `y` or is not immediate.
+#[inline(always)]
 pub fn equal_or_not_immediate(p: &[u32; 8], y: u32) -> u32 {
     let is_found = |&word: &u32| word == y || word < crate::word::FIRST_IMMEDIATE;
     p.iter().enumerate().map(|(i, word)| (is_found(word) as u32) << i).sum()
@@ -38,20 +39,43 @@ pub fn digits16(bytes: &[u8; 16]) -> [u8; 32] {
     std::array::from_fn(|i| b"0123456789abcdef"[(bytes[i / 2] >> if i % 2 == 0 { 4 } else { 0 } & 15) as usize])
 }
 
-/// Adds a text.
-pub fn append(text: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(text);
+/// See `lanes.rt`.
+#[inline(always)]
+pub fn quoted(bytes: &[u8; 32]) -> (u32, u32) {
+    unsafe { quoted_in(_mm256_loadu_si256(bytes.as_ptr() as *const __m256i)) }
+}
+
+pub type Half = __m128i;
+
+#[inline(always)]
+pub fn half(bytes: [u8; 16]) -> Half {
+    unsafe { _mm_loadu_si128(bytes.as_ptr() as *const __m128i) }
+}
+
+#[inline(always)]
+pub fn half_of_words(words: [u64; 2]) -> Half {
+    unsafe { _mm_loadu_si128(words.as_ptr() as *const __m128i) }
 }
 
 /// See `lanes.rt`.
-pub fn escape(text: &mut Vec<u8>, start: usize, letters: &[u8; 256], as_numbers: bool) -> bool {
-    let plain = text.split_off(start);
-    for &c in &plain {
-        match letters[c as usize] {
-            0 if as_numbers && c < b' ' => text.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
-            0 => text.push(c),
-            letter => text.extend_from_slice(&[b'\\', letter]),
-        }
+#[inline(always)]
+pub fn quoted_halves(low: Half, high: Half) -> (u32, u32) {
+    unsafe { quoted_in(_mm256_set_m128i(high, low)) }
+}
+
+#[inline(always)]
+fn quoted_in(lane: __m256i) -> (u32, u32) {
+    unsafe {
+        let is_control = _mm256_cmpeq_epi8(_mm256_min_epu8(lane, _mm256_set1_epi8(31)), lane);
+        let is_quote = _mm256_cmpeq_epi8(lane, _mm256_set1_epi8(b'"' as i8));
+        let is_backslash = _mm256_cmpeq_epi8(lane, _mm256_set1_epi8(b'\\' as i8));
+        let special = _mm256_or_si256(is_control, _mm256_or_si256(is_quote, is_backslash));
+        (_mm256_movemask_epi8(special) as u32, _mm256_movemask_epi8(lane) as u32)
     }
-    plain.is_ascii()
+}
+
+/// See `lanes.rt`.
+#[inline(always)]
+pub unsafe fn copy_lane(from: *const u8, to: *mut u8) {
+    unsafe { _mm256_storeu_si256(to as *mut __m256i, _mm256_loadu_si256(from as *const __m256i)) }
 }

@@ -322,6 +322,29 @@ pub fn clear_buffer<T: Copy>(buffer: &mut Vec<T>) {
 
 const KEPT_BUFFER: usize = 128 << 10;
 
+/// Buffers that nobody uses now. A function that can run inside of itself takes one, so a short list needs no new memory.
+pub struct Spare<T>(Vec<Vec<T>>);
+
+impl<T> Default for Spare<T> {
+    fn default() -> Spare<T> {
+        Spare(Vec::new())
+    }
+}
+
+impl<T: Copy> Spare<T> {
+    /// An empty buffer.
+    #[inline(always)]
+    pub fn take(&mut self) -> Vec<T> {
+        self.0.pop().unwrap_or_default()
+    }
+
+    #[inline(always)]
+    pub fn put(&mut self, mut buffer: Vec<T>) {
+        clear_buffer(&mut buffer);
+        self.0.push(buffer);
+    }
+}
+
 /// The memory that a table gets at once.
 const STEP_BYTES: usize = 16 << 10;
 

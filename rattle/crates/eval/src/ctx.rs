@@ -1,7 +1,6 @@
 //! String contexts: which store paths a string refers to. The empty context has number 0.
 
-use std::collections::HashSet;
-
+use crate::maps::HashSet;
 use crate::par::{self, Shared};
 use crate::table::{NumberMap, Numbers, Table, pair};
 use crate::word::{CtxId, NONE, Sym};
@@ -297,7 +296,7 @@ impl Ctxs {
 
     /// The elements of all known parts of a union.
     fn parts(&self, c: CtxId) -> Vec<Elem> {
-        let (mut waiting, mut seen, mut elems) = (vec![c], HashSet::new(), Vec::new());
+        let (mut waiting, mut seen, mut elems) = (vec![c], HashSet::<CtxId>::default(), Vec::new());
         while let Some(c) = waiting.pop() {
             match (self.known(c), self.all.contexts[c as usize].form) {
                 (Some(known), _) => elems.extend_from_slice(known),

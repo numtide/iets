@@ -16,12 +16,13 @@ use crate::origin::Origins;
 use crate::par::{self, Guard};
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
+use crate::set::SMALL_LITERAL;
 use crate::shape::Shapes;
 use crate::source::{
     DynamicName, SELECTING, Trail, UnitSource, WHOLE_SET, interpolation_of, position_of, selection_text, start_of,
 };
 use crate::sym::{self, Syms};
-use crate::table::{NumberMap, Table, pair};
+use crate::table::{NumberMap, Spare, Table, pair};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -66,6 +67,11 @@ pub struct GenState {
     /// The inner one last, with the byte of the `with`.
     withs: Vec<(Local, u32)>,
     sources: Vec<SourceAt>,
+    /// For descriptors, and for names with their descriptors.
+    descs: Spare<u32>,
+    pairs: Spare<(Sym, u32)>,
+    /// For `push_literal`.
+    literal_names: Vec<Sym>,
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
 }
@@ -93,6 +99,9 @@ impl GenState {
             outer: Vec::new(),
             withs: Vec::new(),
             sources: Vec::new(),
+            descs: Spare::default(),
+            pairs: Spare::default(),
+            literal_names: Vec::new(),
             first: code.ends(),
         }
     }
@@ -877,7 +886,7 @@ impl Gen<'_> {
             let is_kept = match word & 0xFF {
                 op::ENTER | op::LSET => true,
                 op::MK | op::ADYN => keeps(&self.words[at + 1]),
-                op::SET => {
+                op::SET | op::UPDL | op::LUPD => {
                     let lit = self.code.lits.get(a as u32);
                     self.code.descs.all()[lit.desc as usize..][..lit.n as usize].iter().any(keeps)
                 }
@@ -1038,7 +1047,7 @@ impl Gen<'_> {
     /// The names of a set that is not recursive, without its dynamic names.
     fn literal(&mut self, set: u32) -> Result<LitId> {
         let tree = self.tree;
-        let mut entries = Vec::with_capacity(tree.sets[set as usize].count as usize);
+        let mut entries = self.state.pairs.take();
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC == 0) {
             let descriptor = match binding.kind {
                 BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
@@ -1048,17 +1057,22 @@ impl Gen<'_> {
             entries.push((binding.name, descriptor));
         }
         entries.sort_unstable_by_key(|&(name, descriptor)| pair(name, descriptor));
-        Ok(self.push_literal(set, &entries))
+        let literal = self.push_literal(set, &entries);
+        self.state.pairs.put(entries);
+        Ok(literal)
     }
 
     /// `entries` has the static names of `set`, sorted by symbol. Without a `set`, the names have no positions.
     fn push_literal(&mut self, set: u32, entries: &[(Sym, u32)]) -> LitId {
-        let names: Vec<Sym> = entries.iter().map(|entry| entry.0).collect();
-        let descs: Vec<u32> = entries.iter().map(|entry| entry.1).collect();
-        let shape = self.shapes.intern(&names);
+        self.state.literal_names.clear();
+        self.state.literal_names.extend(entries.iter().map(|entry| entry.0));
+        let shape = self.shapes.intern(&self.state.literal_names);
+        let mut descs = self.state.descs.take();
+        descs.extend(entries.iter().map(|entry| entry.1));
         let desc = self.code.descs.extend(&descs);
+        self.state.descs.put(descs);
         let number = self.code.lits.len();
-        let has_positions = set != NONE && !names.is_empty();
+        let has_positions = set != NONE && !entries.is_empty();
         let origin = if self.trail.is_none() && has_positions { self.origins.literal(number) } else { 0 };
         if let Some(trail) = &mut self.trail
             && has_positions
@@ -1067,7 +1081,7 @@ impl Gen<'_> {
                 trail.name(number, binding.name, binding.at);
             }
         }
-        self.code.lits.push(Lit { shape, n: names.len() as u32, desc, origin })
+        self.code.lits.push(Lit { shape, n: entries.len() as u32, desc, origin })
     }
 
     fn note_set(&mut self, literal: LitId, node: Node) {
@@ -1119,7 +1133,7 @@ impl Gen<'_> {
         if names.is_empty() {
             return Ok(slots);
         }
-        let mut descs = Vec::with_capacity(names.len());
+        let mut descs = self.state.descs.take();
         for (binding, outer) in names {
             let descriptor = match binding.kind {
                 BindingKind::Inherited => outer,
@@ -1138,6 +1152,7 @@ impl Gen<'_> {
         self.emit(op::SETS, descs.len() as u32);
         self.operand(slots[0].1);
         self.words.extend_from_slice(&descs);
+        self.state.descs.put(descs);
         Ok(slots)
     }
 
@@ -1323,9 +1338,10 @@ impl Gen<'_> {
             NodeKind::With => return self.with(node, tail),
             NodeKind::Set => return self.set(node, tail),
             NodeKind::List => {
-                let mut items = Vec::with_capacity(node.b as usize);
+                let mut items = self.state.descs.take();
                 self.items(node, &mut items)?;
                 self.list(&items);
+                self.state.descs.put(items);
             }
             NodeKind::Assert => {
                 let mut passed = Vec::new();
@@ -1467,13 +1483,14 @@ impl Gen<'_> {
         }
         self.at = node.at;
         let count = self.tree.extra[node.b as usize];
-        let mut args = Vec::with_capacity(count as usize);
+        let mut args = self.state.descs.take();
         for i in 1..=count {
             args.push(self.desc(self.tree.extra[(node.b + i) as usize])?);
         }
         self.at = node.at;
         self.emit(op::CALL, count);
         self.words.extend_from_slice(&args);
+        self.state.descs.put(args);
         Ok(())
     }
 
@@ -1509,17 +1526,48 @@ impl Gen<'_> {
     /// The right side comes first, as in `ExprOpUpdate::evalForUpdate` of N/eval.cc. An error about a side that is no set has
     /// no position.
     fn update(&mut self, node: Node) -> Result<()> {
-        self.side_of_update(node.b, op::CHKS, "in the right operand of '//'")?;
+        let (left, right) = ("in the left operand of '//'", "in the right operand of '//'");
+        if self.is_small_literal(node.b) {
+            let literal = self.side_literal(node.b)?;
+            return self.side_of_update(node.a, left, |_| Ok((op::UPDL, literal)));
+        }
+        if self.is_small_literal(node.a) {
+            return self.side_of_update(node.b, right, |this| Ok((op::LUPD, this.side_literal(node.a)?)));
+        }
+        self.side_of_update(node.b, right, |_| Ok((op::CHKS, 0)))?;
         self.emit(op::PUSH, 0);
-        self.side_of_update(node.a, op::UPD, "in the left operand of '//'")
+        self.side_of_update(node.a, left, |_| Ok((op::UPD, 0)))
     }
 
-    /// `op` checks the value.
-    fn side_of_update(&mut self, n: NodeId, op: u32, text: &str) -> Result<()> {
+    /// Whether this is a literal for `UPDL` and `LUPD`: `SET` would be the only operation for it.
+    fn is_small_literal(&mut self, n: NodeId) -> bool {
+        let node = self.tree.node(n);
+        if node.kind != NodeKind::Set {
+            return false;
+        }
+        let set = self.tree.sets[node.a as usize];
+        !set.recursive && set.dynamic == 0 && (1..=SMALL_LITERAL).contains(&set.count) && !self.needs_slots(node.a)
+    }
+
+    fn side_literal(&mut self, n: NodeId) -> Result<LitId> {
+        let node = self.tree.node(n);
+        let literal = self.literal(node.a)?;
+        self.note_set(literal, node);
+        Ok(literal)
+    }
+
+    /// The operation that `last` gives checks the value.
+    fn side_of_update(
+        &mut self,
+        n: NodeId,
+        text: &str,
+        last: impl FnOnce(&mut Self) -> Result<(u32, u32)>,
+    ) -> Result<()> {
         let first = self.words.len();
         self.expr(n, false)?;
+        let (op, a) = last(self)?;
         self.at = NONE;
-        self.emit(op, 0);
+        self.emit(op, a);
         if self.tree.node(n).kind != NodeKind::Update {
             self.within(first, text, self.position(n));
         }
@@ -1930,7 +1978,7 @@ mod tests {
     use crate::testing::{eval, vm};
 
     /// Together they need each operation of `code.rs`.
-    const CASES: [(&str, &str); 25] = [
+    const CASES: [(&str, &str); 26] = [
         ("let a = 1; f = x: a + x; in f 2", "3"),
         ("let a = b; b = c; c = 1; in [ a b ]", "[ 1 1 ]"),
         ("let s = { a.b = 1; }; in (x: x.a.b) s", "1"),
@@ -1955,7 +2003,12 @@ mod tests {
         ("let f = a: b: [ (a + b) (a - b) (a * b) (a / b) (-a) ]; in f 7 2", "[ 9 5 14 3 -7 ]"),
         ("let f = a: \"x${a}y\" + a; in f \"1\"", "\"x1y1\""),
         ("let f = a: /. + \"/b/${a}\"; in [ (f \"c\") (/b/${\"c\"}/d) ]", "[ /b/c /b/c/d ]"),
-        ("let f = a: b: a // b // { c = 3; }; in f { a = 1; } { a = 2; }", "{ a = 2; c = 3; }"),
+        ("let f = a: b: a // b; in f { a = 1; c = 3; } { a = 2; }", "{ a = 2; c = 3; }"),
+        (
+            "let f = a: [ (a // { b = a; }) ({ b = 2; } // a) ]; in map f [ { } { a = 1; } { a = 1; b = 1; } ]",
+            "[ [ { b = { }; } { b = 2; } ] [ { a = 1; b = { a = 1; }; } { a = 1; b = 2; } ] \
+             [ { a = 1; b = { a = 1; b = 1; }; } { a = 1; b = 1; } ] ]",
+        ),
         ("let f = a: b: a ++ b ++ [ 3 ]; in f [ 1 ] [ 2 ]", "[ 1 2 3 ]"),
         ("let f = n: { a = 1; ${n} = 2; ${null} = 3; }; in f \"b\"", "{ a = 1; b = 2; }"),
         ("let f = s: with s; let g = y: a + y; in g 1; in f { a = 1; }", "2"),

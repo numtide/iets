@@ -53,6 +53,7 @@ fixed_symbols! {
     OUTPUT_HASH = "outputHash",
     OUTPUT_HASH_ALGO = "outputHashAlgo",
     OUTPUT_HASH_MODE = "outputHashMode",
+    EXPORT_REFERENCES_GRAPH = "exportReferencesGraph",
     RECURSE_FOR_DERIVATIONS = "recurseForDerivations",
     DESCRIPTION = "description",
     SELF = "self",

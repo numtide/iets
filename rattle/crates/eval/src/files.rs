@@ -1,6 +1,5 @@
 //! Source files: import, search path, copies to the store.
 
-use std::collections::HashMap;
 use std::io::{ErrorKind, Result as IoResult};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -10,6 +9,8 @@ use crate::check::CheckMode;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::internal::{self, plain_path};
+use crate::maps::HashMap;
+use crate::nar::Known;
 use crate::ops::Coerce;
 use crate::par;
 use crate::parse::{SyntaxError, canonical_path};
@@ -60,6 +61,8 @@ pub struct Files {
     /// Whether an entry of the search path exists.
     entries: HashMap<Vec<u8>, bool>,
     copied: HashMap<Vec<u8>, (Sym, CtxId)>,
+    /// Files of complete store objects, by their paths on the disk. Each is a regular file.
+    pub(crate) known: HashMap<&'static [u8], Known>,
     pub(crate) added: Added,
 }
 
@@ -75,10 +78,11 @@ impl Files {
             files: Table::shared("table of files", 1 << 22, 0),
             importing: Vec::new(),
             ended_imports: AtomicU32::new(0),
-            imported: HashMap::new(),
-            searched: HashMap::new(),
-            entries: HashMap::new(),
-            copied: HashMap::new(),
+            imported: HashMap::default(),
+            searched: HashMap::default(),
+            entries: HashMap::default(),
+            copied: HashMap::default(),
+            known: HashMap::default(),
             added: Added::new(),
         })
     }
@@ -186,11 +190,12 @@ impl Vm {
 
     #[inline(never)]
     fn import_new(&mut self, path: &[u8]) -> Result<Word, Failed> {
-        let file = self.resolve_import(path)?;
+        let plain = self.read_plain(path)?;
+        let file = if plain.is_some() { path.to_vec() } else { self.resolve_import(path)? };
         let cell = match self.start_import(&file) {
             Some(cell) => cell,
             None => {
-                let cell = self.import_file(&file);
+                let cell = self.import_file(&file, plain);
                 let _lock = self.files.lock();
                 self.files.importing.retain(|other| *other != file);
                 self.files.ended_imports.fetch_add(1, Ordering::Relaxed);
@@ -222,10 +227,24 @@ impl Vm {
         }
     }
 
-    fn import_file(&mut self, file: &[u8]) -> Result<Word, Failed> {
+    fn import_file(&mut self, file: &[u8], plain: Option<SourceText>) -> Result<Word, Failed> {
         self.tell_file(file)?;
-        let f = self.read_source(file)?;
+        let f = match plain {
+            Some(source) => self.add_plain(file, source),
+            None => self.read_source(file)?,
+        };
         self.compiled(f, &[])
+    }
+
+    /// Reads a store file that is no link and no folder, without a question for its status. `None` is any other path.
+    fn read_plain(&mut self, path: &[u8]) -> Result<Option<SourceText>, Failed> {
+        if !path.ends_with(b".nix") || spath::split(&self.options.store_dir, path).is_none() {
+            return Ok(None);
+        }
+        Ok(match self.access(path, false)? {
+            Located::Disk(real) if *real == *path => self.read_text(path, true, false).ok(),
+            _ => None,
+        })
     }
 
     /// The first file of an evaluation. As in Nix, an `import` of the same file evaluates it again.
@@ -328,16 +347,11 @@ impl Vm {
     }
 
     pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
-        let (text, stored) = match self.access(path, true)? {
+        let text = match self.access(path, true)? {
             Located::Disk(real) => {
                 let in_store = spath::split(&self.options.store_dir, &real).is_some();
-                match self.read_text(&real, in_store) {
-                    // The path and the size say too little: another store, or a later build, can have other bytes there.
-                    Ok(read) if read.is_stored && self.options.check == CheckMode::Cached => {
-                        let stored = hash_of_text(read.text);
-                        (read, stored)
-                    }
-                    Ok(read) => (read, 0),
+                match self.read_text(&real, in_store, true) {
+                    Ok(text) => text,
                     Err(error) => {
                         // An import has no trace for an error in the links.
                         self.resolved(path, true)?;
@@ -345,18 +359,39 @@ impl Vm {
                     }
                 }
             }
-            Located::Text(text) => (SourceText::kept(text), 0),
+            Located::Text(text) => SourceText::kept(text),
             Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
         };
+        Ok(self.add_source(path, text))
+    }
+
+    fn add_source(&mut self, path: &[u8], source: SourceText) -> FileId {
+        // The path and the size say too little: another store, or a later build, can have other bytes there.
+        let is_hashed = source.is_stored && self.options.check == CheckMode::Cached;
+        let stored = if is_hashed { hash_of_text(source.text) } else { 0 };
         let _lock = self.files.lock();
-        Ok(self.files.add(path, parent(path), text, stored))
+        self.files.add(path, parent(path), source, stored)
+    }
+
+    /// Adds what `read_plain` gave.
+    fn add_plain(&mut self, path: &[u8], source: SourceText) -> FileId {
+        let known = Known { text: source.text, executable: source.executable };
+        // Another read of a map would bring its pages back.
+        let is_known = source.is_stored && source.map.is_none();
+        let f = self.add_source(path, source);
+        if is_known {
+            let _lock = self.files.lock();
+            let path = self.files.file(f).path;
+            self.files.known.insert(path, known);
+        }
+        f
     }
 
     /// Each thread has an area of its own for the texts, so the others do not wait for the disk.
-    fn read_text(&mut self, path: &[u8], stays: bool) -> IoResult<SourceText> {
+    fn read_text(&mut self, path: &[u8], stays: bool, follow: bool) -> IoResult<SourceText> {
         match &mut self.texts {
-            Some(texts) => texts.read(path, stays),
-            None => self.files.texts.read(path, stays),
+            Some(texts) => texts.read(path, stays, follow),
+            None => self.files.texts.read(path, stays, follow),
         }
     }
 

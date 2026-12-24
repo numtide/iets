@@ -6,7 +6,6 @@ mod options;
 mod read;
 mod text;
 
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
 use crate::builtins::messages::Level;
@@ -14,7 +13,8 @@ use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::escape::{escape_from, write_escaped};
 use crate::hash::Algo;
-use crate::lanes::append;
+use crate::lanes_text::append;
+use crate::maps::HashMap;
 use crate::ops::Coerce;
 use crate::par::How;
 use crate::spath::{self, Method, NameError, check_name};
@@ -281,8 +281,10 @@ impl Vm {
 
     fn flag(&mut self, attrs: Word, name: Sym, shown: &str) -> Result<bool, Failed> {
         let Some(cell) = self.get(attrs, name) else { return Ok(false) };
-        let flag = self.need_bool(cell);
-        self.explain(flag, &format!("while evaluating the {shown} attribute passed to builtins.derivationStrict"))
+        self.need_bool(cell).inspect_err(|_| {
+            let text = format!("while evaluating the {shown} attribute passed to builtins.derivationStrict");
+            self.trace(text, None);
+        })
     }
 
     fn read_attribute(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
@@ -340,7 +342,7 @@ impl Vm {
                 draft.needs_rpc = words(&draft.env[start..]).any(|name| name == BUILDER_RPC);
                 draft.submits_outputs = draft.needs_rpc && self.has_feature("dynamic-derivations");
             }
-            _ if self.syms.text(key) == b"exportReferencesGraph" => draft.graph = Some(draft.env[start..].to_vec()),
+            sym::EXPORT_REFERENCES_GRAPH => draft.graph = Some(draft.env[start..].to_vec()),
             _ => {}
         }
         end_entry(key, start, draft);

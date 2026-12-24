@@ -11,14 +11,14 @@
 #include <unistd.h>
 
 /* Nix refuses each file that isn't regular with one text, so all of them get the error of a folder. */
-static int open_file(int dir, const char *path, size_t length, struct stat *about) {
+static int open_file(int dir, const char *path, size_t length, int flags, struct stat *about) {
   char name[PATH_MAX];
   if (length >= sizeof name) return -ENAMETOOLONG;
   if (memchr(path, 0, length)) return -EINVAL;
   memcpy(name, path, length);
   name[length] = 0;
   /* An open of a pipe waits for a writer without O_NONBLOCK. */
-  int file = openat(dir < 0 ? AT_FDCWD : dir, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  int file = openat(dir < 0 ? AT_FDCWD : dir, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | flags);
   if (file < 0) return -errno;
   int error = fstat(file, about) ? errno : S_ISREG(about->st_mode) ? 0 : EISDIR;
   if (!error) return file;
@@ -38,12 +38,19 @@ static int64_t read_all(int file, uint8_t *to, size_t size) {
   return have;
 }
 
-/* Nix takes the size from the status, so a file in /proc is empty. Returns the size. If that is over `room`, the caller asks again with more room, or maps the file. `changed` gets the time of the last change in seconds. */
-int64_t native_read_file(int dir, const char *path, size_t length, uint8_t *to, size_t room, int64_t *changed) {
+/* `changed` is the time of the last change in seconds. */
+struct facts {
+  int64_t changed;
+  uint32_t mode;
+};
+
+/* Nix takes the size from the status, so a file in /proc is empty. Returns the size. If that is over `room`, the caller asks again with more room, or maps the file. A link is an error if `follow` is 0. */
+int64_t native_read_file(int dir, const char *path, size_t length, uint8_t *to, size_t room, int follow,
+                         struct facts *facts) {
   struct stat about;
-  int file = open_file(dir, path, length, &about);
+  int file = open_file(dir, path, length, follow ? 0 : O_NOFOLLOW, &about);
   if (file < 0) return file;
-  *changed = about.st_mtime;
+  *facts = (struct facts){about.st_mtime, about.st_mode};
   size_t size = about.st_size;
   int64_t result = size > room ? (int64_t)size : read_all(file, to, size);
   close(file);
@@ -53,7 +60,7 @@ int64_t native_read_file(int dir, const char *path, size_t length, uint8_t *to, 
 /* Maps a file that isn't empty, with at least `after` readable zeros after its end, and returns its address. */
 int64_t native_map_file(int dir, const char *path, size_t length, size_t after, size_t *size) {
   struct stat about;
-  int file = open_file(dir, path, length, &about), flags = MAP_PRIVATE | MAP_POPULATE;
+  int file = open_file(dir, path, length, 0, &about), flags = MAP_PRIVATE | MAP_POPULATE;
   if (file < 0) return file;
   *size = about.st_size;
   void *at = NULL;

@@ -6,7 +6,7 @@ use native::sha256::sha256;
 
 use crate::error::Msg;
 use crate::hash::{Algo, Digest, is_nix32, write_base16, write_nix32};
-use crate::lanes::append;
+use crate::lanes_text::append;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NameError(pub Msg);
@@ -145,6 +145,17 @@ pub fn placeholder_of(digest: &[u8; 32]) -> Vec<u8> {
     text
 }
 
+/// Whether a byte may be in the name of a store path.
+static NAME_BYTES: [bool; 256] = {
+    let mut are_valid = [false; 256];
+    let mut c = 0;
+    while c < 128 {
+        are_valid[c] = (c as u8).is_ascii_alphanumeric() || matches!(c as u8, b'+' | b'-' | b'.' | b'_' | b'?' | b'=');
+        c += 1;
+    }
+    are_valid
+};
+
 /// The rules for the name of a store path, `checkName` in path.cc.
 pub fn check_name(name: &[u8]) -> Result<(), NameError> {
     let error = |why: &str| Err(NameError(Msg::new("name '").bytes(name).text("' ").text(why)));
@@ -164,8 +175,7 @@ pub fn check_name(name: &[u8]) -> Result<(), NameError> {
             return error(&why);
         }
     }
-    let is_valid = |c: u8| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c);
-    match name.iter().find(|&&c| !is_valid(c)) {
+    match name.iter().find(|&&c| !NAME_BYTES[c as usize]) {
         Some(&c) => {
             let msg = Msg::new("name '").bytes(name).text("' contains illegal character '").bytes(&[c]).text("'");
             Err(NameError(msg))

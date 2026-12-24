@@ -48,7 +48,12 @@ pub enum How {
     Text,
     Json,
     Deep,
+    /// There is no cell, but a `Work`.
+    Work,
 }
+
+/// Something that needs no `Vm`. False if somebody has done it.
+pub type Work = Box<dyn FnOnce() -> bool + Send>;
 
 /// Some cells of a list or of a set, which is a value.
 #[derive(Clone, Copy)]
@@ -92,6 +97,7 @@ struct Turns {
 #[derive(Default)]
 struct Queue {
     tasks: VecDeque<Task>,
+    works: VecDeque<Work>,
     /// How many parts of tasks the helpers have taken.
     taken: u64,
 }
@@ -294,6 +300,27 @@ impl Team {
         turns.show(&self.signs);
     }
 
+    pub fn push_work(&mut self, work: Work) {
+        {
+            let _lock = self.queue.lock();
+            self.queue.works.push_back(work);
+        }
+        self.push(Task { how: How::Work, source: 0, next: 0, end: 1, calls: 0 });
+    }
+
+    /// Does the oldest work that nobody has done.
+    pub fn do_work(&mut self) {
+        let next = |team: &mut Team| {
+            let _lock = team.queue.lock();
+            team.queue.works.pop_front()
+        };
+        while let Some(work) = next(self) {
+            if work() {
+                return;
+            }
+        }
+    }
+
     /// Whether no thread has gone through this list or set to force all that is in it. A value can contain itself, and many
     /// values can share one, so without this the helpers have work without an end.
     pub fn is_new_walk(&mut self, value: Word) -> bool {
@@ -318,7 +345,7 @@ impl Team {
             return None;
         }
         let _lock = self.queue.lock();
-        let Queue { tasks, taken } = &mut *self.queue;
+        let Queue { tasks, taken, .. } = &mut *self.queue;
         let task = tasks.front_mut()?;
         *taken += 1;
         let mut part = *task;
@@ -467,6 +494,7 @@ impl Team {
         {
             let _lock = self.queue.lock();
             self.queue.tasks.clear();
+            self.queue.works.clear();
             self.signs.queued.store(0, Ordering::SeqCst);
         }
         let _lock = self.turns.lock();

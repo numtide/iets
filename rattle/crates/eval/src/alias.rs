@@ -5,9 +5,8 @@
 //! know this order (see `rank.rs`), so `a` always gets a thunk, whose code is `ALIAS`. `Vm::shared_cell` finds the cell that
 //! Nix has.
 
-use std::collections::HashMap;
-
 use crate::code::op;
+use crate::maps::HashMap;
 use crate::vm::Vm;
 use crate::word::*;
 

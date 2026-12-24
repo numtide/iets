@@ -7,7 +7,7 @@ use native::copy::{Answer, Side};
 use super::float_text;
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
-use crate::escape::write_json_string;
+use crate::escape::{write_integer, write_json_string};
 use crate::heap::Pending;
 use crate::ops::Peeled;
 use crate::par::How;
@@ -73,10 +73,19 @@ impl<'w> Writer<'w> {
         Writer { out, contexts, problem: None, strict: true, share: NO_COPIES, is_outer: false }
     }
 
+    #[inline(always)]
     fn string(&mut self, text: &[u8]) {
         let start = self.out.len() + 1;
         let is_ascii = write_json_string(text, self.out);
-        if !is_ascii && self.problem.is_none() {
+        if !is_ascii {
+            self.check_utf8(text, start);
+        }
+    }
+
+    /// `start` is the place of the text in `out`.
+    #[inline(never)]
+    fn check_utf8(&mut self, text: &[u8], start: usize) {
+        if self.problem.is_none() {
             self.problem = std::str::from_utf8(text).err().map(|error| {
                 let problem = format!("[json.exception.type_error.316] {}", utf8_problem(text, error));
                 (problem, start + len_before_problem(text, error))
@@ -194,10 +203,25 @@ impl Vm {
     }
 
     /// `at` is the attribute that has the value.
-    fn write_json(&mut self, v: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
-        self.nested_at(at, |vm| vm.write_json_value(v, copy, at, to))
+    #[inline(always)]
+    fn write_json(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
+        if let Some(v) = self.heap.done(cell)
+            && let Some((text, context)) = self.heap.str(&self.syms, v)
+            && self.has_room_for_call()
+        {
+            to.string(text);
+            to.contexts.add(context);
+            return Ok(());
+        }
+        self.write_json_nested(cell, copy, at, to)
     }
 
+    #[inline(never)]
+    fn write_json_nested(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
+        self.nested_at(at, |vm| vm.write_json_value(cell, copy, at, to))
+    }
+
+    #[inline(always)]
     fn write_json_value(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
         let v = if to.strict {
             self.forced(cell).inspect_err(|_| self.place_call_at(at))?
@@ -221,21 +245,20 @@ impl Vm {
             to.string(&path);
             return Ok(());
         }
-        let text = match v {
-            NULL => "null".to_string(),
-            TRUE => "true".to_string(),
-            FALSE => "false".to_string(),
+        match v {
+            NULL => to.out.extend_from_slice(b"null"),
+            TRUE => to.out.extend_from_slice(b"true"),
+            FALSE => to.out.extend_from_slice(b"false"),
             _ => match (self.heap.as_int(v), self.heap.as_float(v)) {
-                (Some(i), _) => i.to_string(),
-                (_, Some(f)) => float_text(f),
+                (Some(i), _) => write_integer(i, to.out),
+                (_, Some(f)) => to.out.extend_from_slice(float_text(f).as_bytes()),
                 _ => {
                     let msg = Msg::new("cannot convert ").bytes(&self.type_text(v)).text(" to JSON");
                     let own = self.place_of_value(v);
                     return Err(self.failed_at(msg, first_known(own, at)));
                 }
             },
-        };
-        to.out.extend_from_slice(text.as_bytes());
+        }
         Ok(())
     }
 

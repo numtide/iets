@@ -3,9 +3,8 @@
 //! The same shape number means the same names, and the other way round. Name arrays never move, start at a multiple of
 //! 32 bytes, and are filled up with `NONE` to whole lanes of 8.
 
-use std::collections::HashMap;
-
 use crate::lanes::eq8;
+use crate::maps::HashMap;
 use crate::par::{self, Shared};
 use crate::sym::Syms;
 use crate::table::{NumberMap, Numbers, Table, pair};
@@ -190,7 +189,7 @@ impl Shapes {
             plan_of: NumberMap::new(1 << 14),
             removal_of: NumberMap::new(1 << 10),
             removed: vec![u64::MAX; 1 << 10],
-            union_of: HashMap::new(),
+            union_of: HashMap::default(),
             single: NumberMap::new(1 << 12),
             arena: Arena { chunks: Vec::new() },
         };
@@ -290,6 +289,12 @@ impl Shapes {
         }
         let found = unsafe { eq8(&*(shape.names as *const [u32; 8]), y) };
         if found != 0 { Some(found.trailing_zeros()) } else { None }
+    }
+
+    /// `find_again`, but the answer for a small shape is quick to find.
+    #[inline(always)]
+    pub(crate) fn find_known(&mut self, s: ShapeId, y: Sym) -> Option<u32> {
+        if self.size(s) > 8 { self.find_again(s, y) } else { self.find(s, y) }
     }
 
     /// The slot of a name, or `NONE`, if this is one of the last searches.

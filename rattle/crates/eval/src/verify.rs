@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use crate::code::desc::Desc;
 use crate::code::*;
 use crate::r#gen::slot_of_name;
+use crate::set::SMALL_LITERAL;
 use crate::shape::Shapes;
 use crate::word::*;
 
@@ -162,6 +163,12 @@ impl Verifier<'_, '_> {
             op::LEAVE => {
                 let (_, in_heap) = self.state.frames.pop().ok_or("no frame to leave")?;
                 ensure(in_heap, "leaves a frame on the operand stack")?;
+            }
+            op::UPDL | op::LUPD => {
+                ensure(
+                    (1..=SMALL_LITERAL).contains(&self.code.lits.get(a).n),
+                    "an update with a wrong number of names",
+                )?;
             }
             op::WIDE => self.read(operands[0], operands[1])?,
             op::LSEL => ensure(matches!(next(), op::SEL | op::SELOR), "LSEL before another operation")?,

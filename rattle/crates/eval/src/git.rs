@@ -7,8 +7,8 @@
 //! Each use of a tree renews the time of its folder, at most once a day. When a new tree is written, those that nobody used for
 //! two weeks go away, and files that an ended process left there, too.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
@@ -23,8 +23,9 @@ use native::program::{Environment, run};
 use crate::added::is_missing;
 use crate::files::{base_name, joined, parent};
 use crate::hash::{Algo, Digest, Format, hash, is_nix32, write_nix32};
-use crate::nar::{NarError, nar_hash};
-use crate::sys;
+use crate::maps::HashSet;
+use crate::nar::{NarError, Part, nar_hash};
+use crate::sys::{self, FileKind};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const UNUSED: Duration = Duration::from_secs(14 * DAY.as_secs());
@@ -62,14 +63,14 @@ pub struct Tree {
 impl Tree {
     fn read(folder: Vec<u8>) -> Result<Tree> {
         let mut files = Vec::new();
-        let mut see = |file: &[u8], _| {
+        let mut see = |file: &[u8], _: FileKind| {
             files.push(file.to_vec());
-            Ok(true)
+            Ok(Part::In)
         };
-        let read = nar_hash(Algo::Sha256, &folder, &mut Vec::new(), &mut see).map_err(|error| match error {
+        let read = nar_hash(&folder, &mut Vec::new(), &mut see).map_err(|error| match error {
             NarError::Io(_, _, error) => error,
             NarError::Msg(why) => Error::other(why),
-            NarError::Failed => unreachable!("the filter keeps all"),
+            NarError::Failed | NarError::Late => unreachable!("the guide keeps all and shares nothing"),
         })?;
         Ok(Tree { folder, digest: read.digest, files })
     }
@@ -241,7 +242,7 @@ impl Repository {
         let deleted: HashSet<&[u8]> = changes().filter(is_deleted).map(|line| &line[3..]).collect();
         let index = self.ask(&["ls-files", "-z", "--stage"], b"")?;
         let index = Entry::list(&index)?;
-        let mut files = HashSet::new();
+        let mut files = HashSet::<Vec<u8>>::default();
         for entry in index.iter().filter(|entry| !deleted.contains(&entry.path[..])) {
             let ends = entry.path.iter().enumerate().filter(|&(_, &c)| c == b'/').map(|(at, _)| at);
             for end in ends.chain([entry.path.len()]) {
@@ -403,7 +404,7 @@ impl Repository {
         let lines: Vec<&[u8]> =
             all.flat_map(|text| text.split(|&c| c == b'\n')).filter(|line| has(line, EXPORT_IGNORE)).collect();
         if lines.is_empty() {
-            return Ok(HashSet::new());
+            return Ok(HashSet::default());
         }
         // A pattern in libgit2 can have a space after a backslash. In `git`, each space ends it.
         let has_space = |line: &[u8]| has(line, b"\\ ") || has(line, b"\\\t");
@@ -426,7 +427,7 @@ impl Repository {
             let is_folder = self.folder.as_ref().is_some_and(|folder| is_folder(folder, path));
             input.extend_from_slice(if is_folder { b"/\0" } else { b"\0" });
         }
-        let mut hidden = HashSet::new();
+        let mut hidden = HashSet::default();
         for (source, _) in &sources {
             let mut args = vec!["check-attr", "-z", "--stdin"];
             args.extend(source.as_deref());

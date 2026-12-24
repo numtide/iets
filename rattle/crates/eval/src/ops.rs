@@ -1,28 +1,35 @@
 //! What Nix does with values: comparison, arithmetic, text of a value, deep evaluation.
 
-use std::collections::HashSet;
-
-use crate::code::{op, part};
+use crate::code::desc::{self, Desc};
+use crate::code::{length_of, op, part};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
+use crate::escape::write_integer;
+use crate::heap::Recipe;
 use crate::internal::plain_path;
-use crate::lanes::append;
+use crate::lanes_text::append;
+use crate::lex::{Lexer, class, is_class};
+use crate::maps::HashSet;
 use crate::par::{self, How};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::sym;
+use crate::table::Spare;
 use crate::vm::Vm;
 use crate::word::*;
 
 /// The fields of `Vm` for this module.
 #[derive(Default)]
 pub struct OpsState {
-    /// How many copies of literals `known_eq` made.
-    literals: u32,
+    /// The literals that `known_eq` has evaluated, and what these cells were before.
+    evaluated: Vec<(Word, Recipe)>,
     /// The comparisons that run now, if they left out equal literals.
     running: Vec<Comparison>,
     /// The bytes of a file that `nar_hash` reads.
     pub(crate) buffer: Vec<u8>,
+    /// For the words of a new list, and for the names and cells of a new set.
+    pub(crate) words: Spare<Word>,
+    pub(crate) pairs: Spare<(Sym, Word)>,
 }
 
 /// A comparison of two sets with the same names.
@@ -113,6 +120,15 @@ fn operand_text(op: Arith, which: &str, any_float: bool) -> String {
     format!("while evaluating the {which} {operand}of the {operation}")
 }
 
+/// Whether a value can be a set, a list or a function: `{`, `[` or `x:`. It may be something else, too.
+fn starts_as_literal(text: &[u8]) -> bool {
+    let is_function = || {
+        let name = Lexer::new(text, 0).word_end(0);
+        is_class(text[0], class::START) && text[name..].trim_ascii_start().starts_with(b":")
+    };
+    matches!(text[0], b'{' | b'[') || is_function()
+}
+
 impl Vm {
     /// Runs a native function that can call itself. Too many levels are an error, as they are for Nix.
     #[inline(always)]
@@ -141,6 +157,12 @@ impl Vm {
         let result = f(self);
         self.machine.native_depth -= 1;
         result
+    }
+
+    /// Whether `start_call` is sure to say yes.
+    #[inline(always)]
+    pub(crate) fn has_room_for_call(&self) -> bool {
+        self.machine.cs < self.machine.limit && self.machine.native_depth < self.machine.most_native
     }
 
     /// The start of a native call. After it, there must be an `end_call`.
@@ -289,7 +311,7 @@ impl Vm {
     fn sets_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
         if self.is_derivation(a)?
             && self.is_derivation(b)?
-            && let (Some(x), Some(y)) = (self.get(a, sym::OUT_PATH), self.get(b, sym::OUT_PATH))
+            && let (Some(x), Some(y)) = (self.get_known(a, sym::OUT_PATH), self.get_known(b, sym::OUT_PATH))
         {
             return self.cell_eq(x, y);
         }
@@ -297,12 +319,12 @@ impl Vm {
         if left == right {
             return self.slots_eq(a, b, left);
         }
-        let literals = self.ops.literals;
         if self.set_size(a) != self.set_size(b)
-            || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.literals == literals
+            || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.evaluated.is_empty()
         {
             return Ok(false);
         }
+        self.restore_literals();
         if !self.knows_order() {
             let pairs = (0..self.set_size(a)).filter_map(|i| {
                 let (name, x) = (self.shapes.names(left)[i as usize], self.slot(a, i));
@@ -339,21 +361,32 @@ impl Vm {
     fn slots_eq(&mut self, a: Word, b: Word, shape: ShapeId) -> Result<bool, Failed> {
         // The slots that do not surely have equal values, and those that have equal literals.
         let (mut slots, mut literals, mut are_open) = (Vec::new(), Vec::new(), false);
-        let first = self.ops.literals;
+        let (left, right) = (self.cells(a), self.cells(b));
         for i in 0..self.shapes.size(shape) {
-            let (x, y) = (self.slot(a, i), self.slot(b, i));
-            let before = self.ops.literals;
+            let (x, y) = (left.at(i), right.at(i));
+            if x == y && x >= FIRST_IMMEDIATE {
+                continue;
+            }
+            let before = self.ops.evaluated.len();
             let known = self.known_eq(x, y, KNOWN_LEVELS);
             are_open |= known.is_none();
             if known != Some(true) {
                 slots.push(i);
-            } else if self.ops.literals != before {
+                if !self.ops.evaluated.is_empty() && self.knows_order_of(shape) {
+                    self.restore_literals();
+                    slots.append(&mut literals);
+                    slots.extend(i + 1..self.shapes.size(shape));
+                    return self.slots_eq_in_order(a, b, shape, &slots, false);
+                }
+            } else if self.ops.evaluated.len() != before {
                 literals.push(i);
             }
         }
-        if !are_open && self.ops.literals == first {
+        if !are_open && (slots.is_empty() || self.ops.evaluated.is_empty()) {
+            self.ops.evaluated.clear();
             return Ok(slots.is_empty());
         }
+        self.restore_literals();
         if !self.knows_order() {
             let pairs = slots.iter().map(|&i| (self.slot(a, i), self.slot(b, i))).collect();
             return self.pairs_eq(pairs, true);
@@ -406,7 +439,8 @@ impl Vm {
     /// first pair that differs, so `false` is right only if none of the others fails.
     fn pairs_eq(&mut self, pairs: Vec<(Word, Word)>, mut equal: bool) -> Result<bool, Failed> {
         // A name that only one set has ends the comparison, too.
-        self.unordered(pairs.len() + !equal as usize, |vm| {
+        let limit = self.heap.start_guess();
+        let result = self.unordered(pairs.len() + !equal as usize, |vm| {
             let was_in_doubt = vm.par.is_in_doubt;
             for (x, y) in pairs {
                 if !equal {
@@ -417,7 +451,9 @@ impl Vm {
             }
             vm.par.is_in_doubt = was_in_doubt;
             Ok(equal)
-        })
+        });
+        self.heap.end_guess(limit);
+        result
     }
 
     /// Evaluates the literals that Nix has evaluated when it comes to the slot `at`. They are equal, so nothing can fail.
@@ -457,7 +493,7 @@ impl Vm {
         self.ops.running = running;
     }
 
-    /// The value of a cell, if it is there, or a copy of it if it surely needs no other value: `[ x ]` or `{ a = x; }`.
+    /// The value of a cell, if it is there or if it surely needs no other value: `[ x ]`, `{ a = x; }` or `x: y`.
     fn sure_value(&mut self, cell: Word) -> Option<Word> {
         match self.heap.done(cell) {
             None => self.value_of_literal(cell),
@@ -465,38 +501,55 @@ impl Vm {
         }
     }
 
-    /// Nix may end the comparison before it comes to this cell, and a printer shows that. So the cell stays as it is.
+    /// The caller calls `restore_literals` if Nix perhaps does not come to this cell, because a printer shows that.
     #[inline(never)]
     fn value_of_literal(&mut self, cell: Word) -> Option<Word> {
         let mut pc = self.code.body(self.heap.waiting_body(cell)?).pc;
         if self.code.word(pc) & 0xFF == op::LATE {
             let number = self.code.word(pc) >> 8;
             let late = self.code.lates.get(number);
-            if !matches!(self.files.text(late.file)[late.start as usize], b'{' | b'[') {
+            if !starts_as_literal(&self.files.text(late.file)[late.start as usize..late.end as usize]) {
                 return None;
             }
             pc = self.compile_at_first_use(number);
         }
-        let is_literal = pc != 0 && matches!(self.code.word(pc) & 0xFF, op::SET | op::LSET | op::LIST) && {
-            let size = 1 + self.code.decode(pc).2.len() as u32;
-            self.code.word(pc + 4 * size) == op::RET
-        };
-        if !is_literal {
+        if pc == 0 || !self.is_literal(pc) {
             return None;
         }
         if !self.knows_order() {
             // A printer that comes to this cell asks for the order, as it does for each early value.
             return self.forced(cell).ok();
         }
-        self.ops.literals = self.ops.literals.wrapping_add(1);
-        let copy = self.heap.copy_of_waiting(cell);
-        self.forced(copy).ok()
+        self.ops.evaluated.push((cell, self.heap.recipe(cell)));
+        self.forced(cell).ok()
+    }
+
+    /// Takes the values away that `known_eq` gave to literals.
+    fn restore_literals(&mut self) {
+        for (cell, recipe) in self.ops.evaluated.drain(..) {
+            self.heap.set_recipe(cell, recipe);
+        }
+    }
+
+    /// Whether the code of a thunk only makes a set, a list or a function.
+    fn is_literal(&self, pc: u32) -> bool {
+        let word = self.code.word(pc);
+        let is_one = match word & 0xFF {
+            op::SET | op::LSET | op::LIST => true,
+            op::MK => matches!(desc::read(self.code.word(pc + 4)), Desc::Function(_)),
+            _ => false,
+        };
+        is_one && self.code.word(pc + 4 * length_of(word)) == op::RET
     }
 
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
     fn known_eq(&mut self, x: Word, y: Word, levels: u32) -> Option<bool> {
-        let (a, b) = (self.sure_value(x)?, self.sure_value(y)?);
-        if x == y || a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y) {
+        let a = self.sure_value(x)?;
+        if x == y {
+            return Some(true);
+        }
+        let b = self.sure_value(y)?;
+        if a == b && self.heap.keeps_cell(a) && self.is_one_cell(x, y) {
             return Some(true);
         }
         if !is_obj(a) && !is_obj(b) {
@@ -526,7 +579,7 @@ impl Vm {
 
     fn known_sets_eq(&mut self, a: Word, b: Word, levels: u32) -> Option<bool> {
         for set in [a, b] {
-            if let Some(kind) = self.get(set, sym::TYPE)
+            if let Some(kind) = self.get_known(set, sym::TYPE)
                 && self
                     .heap
                     .done(kind)
@@ -541,8 +594,9 @@ impl Vm {
             return differ.then_some(false);
         }
         let mut is_equal = true;
+        let (left, right) = (self.cells(a), self.cells(b));
         for i in 0..self.shapes.size(shape) {
-            let (x, y) = (self.slot(a, i), self.slot(b, i));
+            let (x, y) = (left.at(i), right.at(i));
             is_equal &= self.known_eq(x, y, levels)?;
         }
         Some(is_equal)
@@ -553,7 +607,7 @@ impl Vm {
         if !self.is_set(v) {
             return Ok(false);
         }
-        let Some(kind) = self.get(v, sym::TYPE) else { return Ok(false) };
+        let Some(kind) = self.get_known(v, sym::TYPE) else { return Ok(false) };
         let kind = self.forced(kind).inspect_err(|_| self.place_call(v, sym::TYPE))?;
         Ok(self.heap.is_string(kind) && self.text_of(kind) == b"derivation")
     }
@@ -782,7 +836,7 @@ impl Vm {
         if !self.is_set(v) {
             return then(self, from);
         }
-        if let Some(f) = self.get(v, sym::TO_STRING) {
+        if let Some(f) = self.get_known(v, sym::TO_STRING) {
             let Ok(value) = self.called(f, &[v]) else {
                 self.place_call(v, sym::TO_STRING);
                 return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
@@ -793,7 +847,7 @@ impl Vm {
                 self.trace_part(v, sym::TO_STRING, "while using the result of the `__toString` attribute")
             });
         }
-        if let Some(cell) = self.get(v, sym::OUT_PATH) {
+        if let Some(cell) = self.get_known(v, sym::OUT_PATH) {
             let Ok(value) = self.forced(cell) else {
                 self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));
@@ -964,7 +1018,7 @@ impl Vm {
             FALSE | NULL if how.more => {}
             _ => {
                 if let Some(i) = self.heap.as_int(v).filter(|_| how.more) {
-                    out.extend_from_slice(i.to_string().as_bytes());
+                    write_integer(i, out);
                 } else if let Some(f) = self.heap.as_float(v).filter(|_| how.more) {
                     out.extend_from_slice(fixed_float(f).as_bytes());
                 } else {
@@ -1036,7 +1090,7 @@ impl Vm {
 
     /// Forces a cell and all that is in it, as `deepSeq` and `--strict` do.
     pub fn deep(&mut self, cell: Word) -> Result<(), Failed> {
-        self.deep_new(cell, &mut HashSet::new())
+        self.deep_new(cell, &mut HashSet::default())
     }
 
     /// As `forced`, for a cell that the program itself needs. If it is a call, the place of the call is its function:

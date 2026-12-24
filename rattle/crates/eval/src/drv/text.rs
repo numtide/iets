@@ -8,7 +8,7 @@ use super::{Draft, Outputs};
 use crate::error::Failed;
 use crate::escape::write_escaped;
 use crate::hash::{Digest, write_base16};
-use crate::lanes::append;
+use crate::lanes_text::append;
 use crate::spath;
 use crate::table::clear_buffer;
 use crate::vm::Vm;

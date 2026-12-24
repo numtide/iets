@@ -356,11 +356,15 @@ pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
     }
 }
 
+/// A file with this bit in its mode is executable for Nix.
+pub(crate) const OWNER_RUNS: u32 = 0o100;
+
 /// A source that stays for the rest of the process.
 pub struct SourceText {
     pub text: &'static [u8],
     /// The file has the time that Nix gives to each file in its store.
     pub is_stored: bool,
+    pub executable: bool,
     /// `None` if the text is a copy.
     pub map: Option<FileMap>,
 }
@@ -368,7 +372,7 @@ pub struct SourceText {
 impl SourceText {
     /// A text that `Texts` keeps, or one of the program.
     pub fn kept(text: &'static [u8]) -> SourceText {
-        SourceText { text, is_stored: false, map: None }
+        SourceText { text, is_stored: false, executable: false, map: None }
     }
 }
 
@@ -469,7 +473,7 @@ const LARGE_FILE: usize = 128 << 10;
 /// The places in a source have 32 bits, and Nix cannot read such a source, too.
 pub const MAX_SOURCE: usize = 1 << 31;
 /// `mtimeStore` in N/../libstore/posix-fs-canonicalise.cc.
-const STORE_TIME: i64 = 1;
+pub const STORE_TIME: i64 = 1;
 /// A copy by the kernel to such an address is fast.
 const TEXT_ALIGN: usize = 64;
 
@@ -496,22 +500,23 @@ impl Texts {
     }
 
     /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder.
-    pub fn read(&mut self, path: &[u8], in_store: bool) -> Result<SourceText> {
+    /// Without `follow`, a link is an error.
+    pub fn read(&mut self, path: &[u8], in_store: bool, follow: bool) -> Result<SourceText> {
         let mut limit = LARGE_FILE;
         loop {
             let room = self.room(limit);
-            let (size, changed) = native::files::read_with_time(HERE, path, room)?;
-            let is_stored = in_store && changed == STORE_TIME;
+            let (size, facts) = native::files::read_with_facts(HERE, path, room, follow)?;
+            let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
             if size <= limit {
                 self.advance(size);
-                return Ok(SourceText { text: &room[..size], is_stored, map: None });
+                return Ok(SourceText { text: &room[..size], is_stored, executable, map: None });
             }
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if is_stored {
                 let text = unsafe { native::files::map(HERE, path) }?;
-                return Ok(SourceText { text, is_stored, map: Some(FileMap(text)) });
+                return Ok(SourceText { text, is_stored, executable, map: Some(FileMap(text)) });
             }
             limit = size;
         }
@@ -537,11 +542,11 @@ pub(crate) fn path_of(path: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path))
 }
 
-fn kind_of(meta: &std::fs::Metadata) -> FileKind {
+pub(crate) fn kind_of(meta: &std::fs::Metadata) -> FileKind {
     use std::os::unix::fs::PermissionsExt;
     let kind = meta.file_type();
     if kind.is_file() {
-        FileKind::Regular { executable: meta.permissions().mode() & 0o100 != 0 }
+        FileKind::Regular { executable: meta.permissions().mode() & OWNER_RUNS != 0 }
     } else if kind.is_dir() {
         FileKind::Dir
     } else if kind.is_symlink() {
@@ -642,12 +647,12 @@ mod tests {
         std::fs::write(&file, &expected).unwrap();
         let path = file.as_os_str().as_bytes();
         let mut texts = Texts::new().unwrap();
-        let read = texts.read(path, true).unwrap();
+        let read = texts.read(path, true, true).unwrap();
         assert!(!read.is_stored && read.map.is_none());
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(STORE_TIME as u64);
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
-        assert!(!texts.read(path, false).unwrap().is_stored);
-        let read = texts.read(path, true).unwrap();
+        assert!(!texts.read(path, false, true).unwrap().is_stored);
+        let read = texts.read(path, true, true).unwrap();
         assert!(read.is_stored && read.text == expected);
         read.map.expect("a map").let_go();
         assert!(read.text == expected);

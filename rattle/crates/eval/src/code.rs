@@ -165,6 +165,10 @@ operations! {
     WVAR(Count, Name; list) 0 0,
     /// `acc // top`. The right side comes first, because Nix evaluates it first.
     UPD(None) 1 0,
+    /// `acc // {..}`, without an object for the right side.
+    UPDL(Literal) 0 0,
+    /// `{..} // acc`, without an object for the left side.
+    LUPD(Literal) 0 0,
     /// `top ++ acc`.
     LCAT(None) 1 0,
     /// Joins `a` parts to a string.
@@ -527,7 +531,8 @@ impl Code {
 
     /// The memory of the tables beside the code.
     pub fn table_bytes(&self) -> usize {
-        let forms = self.forms.all().iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
+        let forms =
+            self.forms.all().iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
         let lists = self.units.bytes() + self.asserts.bytes() + self.names.bytes();
         let code = self.bodies.bytes() + self.descs.bytes() + self.lits.bytes() + self.caches.bytes();
         let scopes = self.consts.bytes() + self.scopes.bytes() + self.scope_names.bytes() + self.lates.bytes();
@@ -557,6 +562,15 @@ impl Code {
     /// The late value that has this body.
     pub(crate) fn late_of(&self, b: BodyId) -> Option<u32> {
         self.lates.all().binary_search_by_key(&b, |late| late.body).ok().map(|at| at as u32)
+    }
+
+    /// The values that the parser left out when it read the whole file, in the order of the text. None is inside of another one.
+    pub(crate) fn left_out_of(&self, file: FileId) -> &[Late] {
+        let lates = self.lates.all();
+        let first = lates.iter().position(|late| late.file == file).unwrap_or(lates.len());
+        let next = |i: &usize| lates[*i].file != file || lates[*i].start < lates[*i - 1].end;
+        let end = (first + 1..lates.len()).find(next).unwrap_or(lates.len());
+        &lates[first..end]
     }
 
     /// The body that a code address belongs to.

@@ -206,7 +206,7 @@ impl Vm {
             let values = self.all_slots(source);
             for i in 0..n {
                 if par::read(slots.add(i)) == HOLE {
-                    let cell = self.heap.app(f, &[sym_word(*names.add(i)), *values.add(i)]);
+                    let cell = self.heap.app(f, &[sym_word(*names.add(i)), par::read(values.add(i))]);
                     par::fill(slots.add(i), cell);
                 }
             }

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -43,6 +44,14 @@ void *native_area(size_t bytes) {
   return got == MAP_FAILED ? NULL : got;
 }
 void *native_area_resize(void *at, size_t old, size_t bytes) {
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+  /* It does not see mremap, and then reports the last user of the new addresses. */
+  void *copy = native_area(bytes);
+  if (copy) memcpy(copy, at, old < bytes ? old : bytes), munmap(at, old);
+  return copy;
+#endif
+#endif
   void *got = mremap(at, old, bytes, MREMAP_MAYMOVE);
   return got == MAP_FAILED ? NULL : got;
 }

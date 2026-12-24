@@ -77,7 +77,7 @@ enum ec_kind {
 };
 
 /* The order of attrs from the core: the order in which Nix would have made the symbols, if the core knows it and the
- * set has at most 100 names. Else the order of the bytes. `nix flake check` shows this order. */
+ * set has at most 2,000 names. Else the order of the bytes. `nix flake check` shows this order. */
 typedef struct ec_attr {
   uint32_t name; /* ask `name` */
   uint32_t zero;

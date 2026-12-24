@@ -99,6 +99,10 @@ fn install(number: i32) {
 /// for ever needs a stack of its own.
 pub fn use_signal_stack() {
     set_own(true);
+    if cfg!(miri) {
+        // It has no signals.
+        return;
+    }
     let stack = libc::stack_t { ss_sp: signal_stack().cast(), ss_flags: 0, ss_size: SIGNAL_STACK };
     // SAFETY: the stack stays until the end of the process.
     unsafe { libc::sigaltstack(&stack, null_mut()) };

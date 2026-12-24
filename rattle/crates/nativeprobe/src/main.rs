@@ -8,8 +8,13 @@ use std::hint::black_box;
 use std::ptr::without_provenance_mut;
 use std::time::Instant;
 
-unsafe extern "C" {
-    fn probe_deep(left: i32) -> i32;
+/// Fills the stack as C code does: without a look at each page before its use.
+#[unsafe(naked)]
+extern "C" fn fill_stack() {
+    #[cfg(target_arch = "x86_64")]
+    std::arch::naked_asm!("2:", "sub rsp, 4000", "mov byte ptr [rsp], 1", "jmp 2b");
+    #[cfg(target_arch = "aarch64")]
+    std::arch::naked_asm!("2:", "sub sp, sp, 4000", "strb wzr, [sp]", "b 2b");
 }
 
 const HEAP: usize = 0x6000_0000;
@@ -108,8 +113,8 @@ fn fail(kind: &str) {
         "heap" => unsafe { without_provenance_mut::<u8>(end).write(1) },
         "stack" => _ = black_box(depth(1 << 40)),
         "big-stack" => _ = stack::with_stack(1 << 30, || depth(1 << 40)),
-        "c-stack" => _ = unsafe { probe_deep(1 << 30) },
-        "c-big-stack" => _ = stack::with_stack(1 << 30, || unsafe { probe_deep(1 << 30) }),
+        "c-stack" => fill_stack(),
+        "c-big-stack" => _ = stack::with_stack(1 << 30, || fill_stack()),
         "wild" => unsafe { without_provenance_mut::<u8>(0x1234).write(1) },
         "panic" => panic!("a panic"),
         _ => eprintln!("{USAGE}"),

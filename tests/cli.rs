@@ -9,6 +9,8 @@ use iets::store::hash::{HashAlgo, hash_bytes};
 use iets::sys::path_to_internal;
 use rstest::rstest;
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 #[cfg(unix)]
@@ -391,6 +393,45 @@ fn a_flake_fragment_completes_to_the_outputs_attribute_names(bin: Iets) {
     // nothing matches, or the flake is not there: no candidates, no noise
     assert_eq!(complete(".#zzz"), ":6\n");
     assert_eq!(complete("/nonexistent#a"), ":6\n");
+}
+
+/// A shell completes `nix build .#he` by running it with NIX_GET_COMPLETIONS.
+#[cfg(unix)]
+#[rstest]
+fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
+    let d = tempdir().unwrap();
+    let system = iets::config::DEFAULT_SYSTEM;
+    fs::write(
+        d.path().join("flake.nix"),
+        format!("{{ outputs = _: {{ packages.{system} = {{ hello = 1; help = 2; }}; }}; }}"),
+    )
+    .unwrap();
+    let real = d.path().join("bin");
+    fs::create_dir(&real).unwrap();
+    let nix = real.join("nix");
+    fs::write(&nix, "#!/bin/sh\necho \"real $NIX_GET_COMPLETIONS $*\"\n").unwrap();
+    fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+    let complete = |index: &str, words: &[&str]| {
+        let o = bin
+            .cmd()
+            .current_dir(d.path())
+            .env("IETS_NIX_BIN_DIR", &real)
+            .env("NIX_GET_COMPLETIONS", index)
+            .arg("nix")
+            .args(words)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0), "{words:?}: {}", stderr(&o));
+        stdout(&o)
+    };
+    assert_eq!(
+        complete("2", &["build", ".#he"]),
+        "attrs\n.#hello\t\n.#help"
+    );
+    // the real Nix knows its subcommands, its flags and the flake registry
+    assert_eq!(complete("1", &["bui"]), "real 1 bui");
+    assert_eq!(complete("2", &["build", "--no"]), "real 2 build --no");
+    assert_eq!(complete("2", &["build", ".#zzz"]), "real 2 build .#zzz");
 }
 
 #[rstest]

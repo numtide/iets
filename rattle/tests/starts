@@ -95,6 +95,7 @@ iets/eval-fail-genericClosure-deeply-nested-element
 iets/eval-fail-genericClosure-keys-uncomparable
 iets/eval-fail-nested-list-items
 iets/eval-fail-scope-5
+iets/eval-fail-toJSON-stack-overflow
 iets/eval-okay-convertHash
 iets/eval-okay-deprecate-cursed-or
 iets/eval-okay-dynamic-attrs-3
@@ -116,6 +117,7 @@ nix/eval-fail-mapAttrs-3
 nix/eval-fail-mapAttrs-4
 nix/eval-fail-nested-list-items
 nix/eval-fail-scope-5
+nix/eval-fail-toJSON-stack-overflow
 nix/eval-okay-convertHash
 nix/eval-okay-deprecate-cursed-or
 nix/eval-okay-dynamic-attrs-3

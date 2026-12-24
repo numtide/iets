@@ -436,7 +436,8 @@ struct Bridge
     {
         std::list<Trace> lines;
         for (size_t n = 0; n < count; n++)
-            lines.push_back({posOf(traces[n].pos), HintFmt(std::string(view(traces[n].text))), traces[n].always ? TracePrint::Always : TracePrint::Default});
+            // Nix has this line only with a place.
+            if (traces[n].pos != EC_ASKER || view(traces[n].text) != "from call site") lines.push_back({posOf(traces[n].pos), HintFmt(std::string(view(traces[n].text))), traces[n].always ? TracePrint::Always : TracePrint::Default});
         return lines;
     }
 
@@ -511,6 +512,10 @@ struct Bridge
         auto t = std::string(view(m.text));
         if (m.kind == EC_TRACE) {
             printError("trace: %s", t);
+            return;
+        }
+        if (m.kind == EC_WARNING && !m.pos && !m.trace_count) {
+            warn("%s", t);
             return;
         }
         logWarning({

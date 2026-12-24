@@ -10,7 +10,7 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
-use crate::error::{Class, Step, TOO_MANY_CALLS};
+use crate::error::Step;
 use crate::heap::{SLOTS, at, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::sys::{CODE_START, Stacks, pointer};
@@ -300,7 +300,7 @@ impl Vm {
     #[inline(never)]
     unsafe fn run<const MANY: bool>(&mut self, mut acc: Word, mut count: u32, mut next: Next) -> Word {
         if self.machine.native_depth >= self.machine.most_native {
-            return self.fail(Class::Recursion, TOO_MANY_CALLS);
+            return self.fail_calls();
         }
         if MANY && !self.can_start() {
             return self.stop();

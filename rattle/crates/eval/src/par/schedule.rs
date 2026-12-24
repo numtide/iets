@@ -474,6 +474,12 @@ impl Team {
         turns.free == turns.width - 1 && turns.ready.is_empty() && turns.waits.iter().all(|&thunk| thunk == 0)
     }
 
+    /// Whether other threads have evaluated something.
+    pub fn has_helpers(&self) -> bool {
+        let _lock = self.turns.lock();
+        !self.turns.helpers.is_empty()
+    }
+
     /// Ends all helpers. After this, there is one thread.
     pub fn end(&mut self) {
         self.wait_idle();

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::error::{Class, Failed, Place};
+use crate::error::{Failed, Place};
 use crate::heap::Pending;
 use crate::internal::inner_path;
 use crate::lex::{class, is_class};
@@ -230,7 +230,7 @@ impl Show {
 
     fn cell(&mut self, vm: &mut Vm, cell: Word, depth: usize) {
         if depth > MAX_NATIVE_DEPTH as usize {
-            vm.fail(Class::Recursion, "stack overflow; max-call-depth exceeded");
+            vm.fail_calls();
             return;
         }
         let cell = vm.shared_cell(cell);

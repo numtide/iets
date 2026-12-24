@@ -32,6 +32,8 @@ pub struct Par {
     pub(crate) stopped: bool,
     needs_order: bool,
     is_second: bool,
+    /// Helpers have evaluated something in the first pass.
+    had_helpers: bool,
     /// The first pass did not come to the texts of what runs now, or not to all those before them.
     has_new_texts: bool,
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
@@ -83,6 +85,7 @@ impl Par {
             stopped: false,
             needs_order: false,
             is_second: false,
+            had_helpers: false,
             has_new_texts: false,
             is_caught_context: false,
             caught: 0,
@@ -313,6 +316,14 @@ impl Vm {
         self.par.needs_order = true;
     }
 
+    /// There are too many calls. A cell that a helper has evaluated makes no calls in the second pass, so the place can be
+    /// another one.
+    pub(crate) fn note_deep_error(&mut self) {
+        if self.par.had_helpers {
+            self.note_order();
+        }
+    }
+
     /// Whether an error can have other traces than in Nix, because a copy of the process has seen what came before.
     pub fn has_forgotten(&self) -> bool {
         self.par.has_forgotten
@@ -422,6 +433,7 @@ impl Vm {
         par::wait_idle(self);
         // The thunks of a helper that has left are still busy.
         self.par.needs_order |= self.par.team.has_lost();
+        self.par.had_helpers = self.par.team.has_helpers();
         self.par.team.end();
         if self.par.needs_order {
             return false;

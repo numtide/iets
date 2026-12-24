@@ -167,6 +167,7 @@ impl Vm {
         if native::host::was_stopped() {
             return self.fail(Class::Interrupted, INTERRUPTED);
         }
+        self.note_deep_error();
         self.fail(Class::Recursion, TOO_MANY_CALLS)
     }
 

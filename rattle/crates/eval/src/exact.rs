@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 
 use crate::error::Msg;
 use crate::grammar::*;
+use crate::json::nul_message;
 use crate::lex::{Dialect, Lexer, Tok, parse_float, parse_integer};
 use crate::parse::{MAX_FORMALS, SyntaxError};
 use crate::print::write_name;
 use crate::rank::first_names;
+use crate::settings::disabled_feature;
 use crate::skip::find_marks;
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, text_end, unescaped};
 use crate::sym::Syms;
@@ -356,9 +358,7 @@ impl Tokens<'_> {
                 return Err(self.bad_number("float", start, end));
             }
             Tok::PipeFrom | Tok::PipeInto if !self.dialect.pipes => {
-                let msg = "experimental Nix feature 'pipe-operators' is disabled; \
-                           add '--extra-experimental-features pipe-operators' to enable it";
-                return Err(error_at(start as u32, msg));
+                return Err(error_at(start as u32, disabled_feature("pipe-operators", "")));
             }
             _ => symbol_of(kind),
         };
@@ -544,11 +544,7 @@ fn error_at(byte: u32, msg: impl Into<Msg>) -> SyntaxError {
 }
 
 fn zero_error(start: usize, text: &[u8]) -> SyntaxError {
-    let mut msg = Msg::new("input string '");
-    for (i, part) in text.split(|&c| c == 0).enumerate() {
-        msg = if i > 0 { msg.text("␀") } else { msg }.bytes(part);
-    }
-    error_at(start as u32, msg.text("' cannot be represented as Nix string because it contains null bytes"))
+    error_at(start as u32, nul_message(text))
 }
 
 /// Reads a whole text as Nix does. `base` has the names that are defined everywhere, and those of `scopedImport`.
@@ -884,7 +880,7 @@ impl<'t> Exact<'t> {
     fn lint_uri(&mut self, start: u32, end: u32) -> Result<(), SyntaxError> {
         let level = self.tokens.dialect.urls;
         let state = if level == Lint::Fatal { "disallowed" } else { "discouraged" };
-        let msg = Msg::new("URL literals are ").text(state).text(". Consider using a string literal \"");
+        let msg = Msg::new("URL literals are ").shown(state).text(". Consider using a string literal \"");
         let msg = msg.bytes(self.literal(start, end)).text("\" instead");
         self.lint(level, "lint-url-literals", start, msg)
     }
@@ -1006,7 +1002,7 @@ impl<'t> Exact<'t> {
             return Err(error_at(at, msg));
         }
         if formals.len() > MAX_FORMALS {
-            let msg = format!("too many formal arguments, implementation supports at most {MAX_FORMALS}");
+            let msg = Msg::new("too many formal arguments, implementation supports at most ").shown(MAX_FORMALS);
             return Err(error_at(start, msg));
         }
         Ok(self.add(Node::Lambda { formals, arg, body }))
@@ -1127,10 +1123,9 @@ impl<'t> Exact<'t> {
     }
 
     fn undefined(&self, name: Sym, at: u32) -> SyntaxError {
-        let mut text = b"undefined variable '".to_vec();
-        write_name(self.syms.text(name), &mut text);
-        text.push(b'\'');
-        error_at(at, text)
+        let mut shown = Vec::new();
+        write_name(self.syms.text(name), &mut shown);
+        error_at(at, Msg::new("undefined variable '").bytes(&shown).text("'"))
     }
 
     fn names_of(&self, node: NodeId, mut each: impl FnMut(Sym)) {

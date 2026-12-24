@@ -4,6 +4,7 @@
 //! control record that it removes, so a step holds only numbers. `report.rs` makes the text of Nix from them, and only if
 //! somebody reads the error.
 
+use crate::colors::{MAGENTA, paint};
 use crate::builtins::BUILTINS;
 use crate::builtins::host::is_nameless;
 use crate::par;
@@ -71,14 +72,26 @@ impl Msg {
         self
     }
 
+    /// A part that is not the same in each message of this kind. Nix gives it a color.
     pub fn bytes(mut self, bytes: &[u8]) -> Msg {
-        self.0.extend_from_slice(bytes);
+        paint(MAGENTA, &mut self.0, |out| out.extend_from_slice(bytes));
         self
     }
 
-    /// A path as the user wrote it.
+    /// The same for a name or a number.
+    pub fn shown(self, value: impl std::fmt::Display) -> Msg {
+        self.bytes(value.to_string().as_bytes())
+    }
+
+    /// The same for a path as the user wrote it.
     pub fn path(mut self, path: &[u8]) -> Msg {
-        write_path(path, &mut self.0);
+        paint(MAGENTA, &mut self.0, |out| write_path(path, out));
+        self
+    }
+
+    /// A value from `Vm::show`, or another message. It has its colors already.
+    pub fn plain(mut self, bytes: &[u8]) -> Msg {
+        self.0.extend_from_slice(bytes);
         self
     }
 
@@ -531,8 +544,8 @@ pub(crate) const INTERRUPTED: &str = "interrupted by the user";
 pub(crate) const CALL_SITE: &str = "from call site";
 
 /// `name` can have the `__` of the global name.
-pub(crate) fn calling_builtin(name: &str) -> String {
-    format!("while calling the '{}' builtin", name.strip_prefix("__").unwrap_or(name))
+pub(crate) fn calling_builtin(name: &str) -> Msg {
+    Msg::new("while calling the '").shown(name.strip_prefix("__").unwrap_or(name)).text("' builtin")
 }
 
 /// What Nix says if the last argument of a builtin fails, for those with `Last::Value`. The other ones force it themselves.

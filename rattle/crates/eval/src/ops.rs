@@ -624,7 +624,7 @@ impl Vm {
         let msg = Msg::new("cannot compare ").bytes(&self.type_text(a)).text(" with ").bytes(&self.type_text(b));
         let msg =
             msg.text(if same_type { "; values of that type are incomparable (values are " } else { "; values are " });
-        let msg = msg.bytes(&self.show_cell(a)).text(" and ").bytes(&self.show_cell(b));
+        let msg = msg.plain(&self.show_cell(a)).text(" and ").plain(&self.show_cell(b));
         self.failed(Class::Eval, if same_type { msg.text(")") } else { msg })
     }
 
@@ -660,7 +660,10 @@ impl Vm {
         };
         match result {
             Some(result) => self.heap.int(result),
-            None => self.fail(Class::Overflow, format!("integer overflow in {doing} {x} {sign} {y}")),
+            None => {
+                let msg = Msg::new(&format!("integer overflow in {doing} ")).shown(x);
+                self.fail(Class::Overflow, msg.text(&format!(" {sign} ")).shown(y))
+            }
         }
     }
 
@@ -801,17 +804,17 @@ impl Vm {
             let inner = Peeled { value, called: true, at: Place::Attribute(self.origin_of(v), sym::TO_STRING) };
             let result = self.nested_at(from.at, |vm| vm.peeled_more(inner, then));
             return result.map_err(|_| {
-                self.trace_part(v, sym::TO_STRING, "while using the result of the `__toString` attribute")
+                self.trace_part(v, sym::TO_STRING, while_using("using", "the result of the `__toString` attribute"))
             });
         }
         if let Some(cell) = self.get(v, sym::OUT_PATH) {
             let Ok(value) = self.forced(cell) else {
                 self.place_call(v, sym::OUT_PATH);
-                return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));
+                return Err(self.trace_part(v, sym::OUT_PATH, while_using("evaluating", "the `outPath` attribute")));
             };
             let at = Place::Attribute(self.origin_of(v), sym::OUT_PATH);
             let result = self.nested_at(from.at, |vm| vm.peeled_more(Peeled { value, at, ..from }, then));
-            return result.map_err(|_| self.trace_part(v, sym::OUT_PATH, "while using the `outPath` attribute"));
+            return result.map_err(|_| self.trace_part(v, sym::OUT_PATH, while_using("using", "the `outPath` attribute")));
         }
         then(self, from)
     }
@@ -1015,7 +1018,7 @@ impl Vm {
     #[cold]
     fn fail_coerce(&mut self, v: Word, line: Line) -> Failed {
         let shown = if line.cell == 0 { self.show(v) } else { self.show_cell(line.cell) };
-        let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").bytes(&shown);
+        let msg = Msg::new("cannot coerce ").bytes(&self.type_text(v)).text(" to a string: ").plain(&shown);
         self.fail(Class::Type, msg);
         self.trace_at(line.text, line.at);
         Failed
@@ -1080,7 +1083,7 @@ impl Vm {
                 for i in 0..vm.length(v) {
                     let result = vm.deep_new(vm.heap.item(v, i), seen);
                     if result.is_err() {
-                        vm.trace(format!("while evaluating list element at index {i}"), None);
+                        vm.trace(Msg::new("while evaluating list element at index ").shown(i), None);
                     }
                     result?;
                 }
@@ -1158,17 +1161,17 @@ impl Vm {
         self.type_name(v).as_bytes().to_vec()
     }
 
-    /// The type, a colon and the value.
-    pub fn describe(&mut self, v: Word) -> Vec<u8> {
-        [self.type_text(v), b": ".to_vec(), self.show(v)].concat()
+    /// Adds the type, a colon and the value.
+    pub fn describe(&mut self, msg: Msg, v: Word) -> Msg {
+        msg.bytes(&self.type_text(v)).text(": ").plain(&self.show(v))
     }
 
     /// Always `ERR`. `expected` has its article.
     #[cold]
     #[inline(never)]
     pub fn fail_type(&mut self, expected: &str, v: Word) -> Word {
-        let found = self.describe(v);
-        self.fail_found(expected, found)
+        let msg = self.describe(expectation(expected), v);
+        self.fail(Class::Type, msg)
     }
 
     /// As `fail_type`, for a value that is not a copy. See `show_cell`.
@@ -1176,14 +1179,19 @@ impl Vm {
     #[inline(never)]
     pub fn fail_cell_type(&mut self, expected: &str, cell: Word) -> Word {
         let v = self.heap.done(cell).expect("a value");
-        let found = [self.type_text(v), b": ".to_vec(), self.show_cell(cell)].concat();
-        self.fail_found(expected, found)
-    }
-
-    fn fail_found(&mut self, expected: &str, found: Vec<u8>) -> Word {
-        let msg = Msg::new("expected ").text(expected).text(" but found ").bytes(&found);
+        let msg = expectation(expected).bytes(&self.type_text(v)).text(": ").plain(&self.show_cell(cell));
         self.fail(Class::Type, msg)
     }
+}
+
+/// Nix gives `doing` a color and takes it away.
+fn while_using(doing: &str, part: &str) -> Msg {
+    let doing = if crate::colors::are_on() { format!("\x1b[0m{doing}") } else { doing.to_string() };
+    Msg::new("while ").shown(doing).text(" ").text(part)
+}
+
+fn expectation(expected: &str) -> Msg {
+    Msg::new("expected ").text(expected).text(" but found ")
 }
 
 #[cfg(test)]

@@ -78,7 +78,7 @@ pub fn store_path_in(dir: &[u8], kind: &[u8], inner: &Digest, name: &[u8]) -> Re
 }
 
 fn invalid_path(base: &[u8], why: &Msg) -> NameError {
-    NameError(Msg::new("path '").bytes(base).text("' is not a valid store path: ").bytes(why.as_bytes()))
+    NameError(Msg::new("path '").bytes(base).text("' is not a valid store path: ").plain(why.as_bytes()))
 }
 
 /// `compressHash` to the size for a store path.
@@ -105,9 +105,8 @@ pub fn fixed_path(
         return store_path_in(dir, &kind_with_references(b"source", references), digest, name);
     }
     if method == Method::Git && !matches!(digest.algo, Algo::Sha1 | Algo::Sha256) {
-        let algo = digest.algo.name();
-        let msg = format!("Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: {algo}");
-        return Err(NameError(msg.into()));
+        let msg = Msg::new("Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: ");
+        return Err(NameError(msg.shown(digest.algo.name())));
     }
     if !references.is_empty() {
         return Err(NameError(Msg::new("fixed output derivation '").bytes(name).text(
@@ -145,14 +144,18 @@ pub fn placeholder_of(digest: &[u8; 32]) -> Vec<u8> {
     text
 }
 
+fn name_problem(name: &[u8], why: &str) -> Msg {
+    Msg::new("name '").bytes(name).text("' ").text(why)
+}
+
 /// The rules for the name of a store path, `checkName` in path.cc.
 pub fn check_name(name: &[u8]) -> Result<(), NameError> {
-    let error = |why: &str| Err(NameError(Msg::new("name '").bytes(name).text("' ").text(why)));
+    let error = |why: &str| Err(NameError(name_problem(name, why)));
     if name.is_empty() {
         return Err(NameError("name must not be empty".into()));
     }
     if name.len() > MAX_NAME {
-        return error(&format!("must be no longer than {MAX_NAME} characters"));
+        return Err(NameError(name_problem(name, "must be no longer than ").shown(MAX_NAME).text(" characters")));
     }
     if name[0] == b'.' {
         let dots = if name.get(1) == Some(&b'.') { 2 } else { 1 };
@@ -160,8 +163,11 @@ pub fn check_name(name: &[u8]) -> Result<(), NameError> {
             return error("is not valid");
         }
         if name[dots] == b'-' {
-            let why = format!("is not valid: first dash-separated component must not be '{}'", &".."[..dots]);
-            return error(&why);
+            return error(if dots == 1 {
+                "is not valid: first dash-separated component must not be '.'"
+            } else {
+                "is not valid: first dash-separated component must not be '..'"
+            });
         }
     }
     let is_valid = |c: u8| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c);

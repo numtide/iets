@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::colors::{BLUE, CYAN, Color, FAINT, GREEN, MAGENTA, RED, paint};
 use crate::error::{Failed, Place};
 use crate::heap::Pending;
 use crate::internal::inner_path;
@@ -176,7 +177,7 @@ impl Vm {
         self.show_with(cell, usize::MAX, usize::MAX, if is_thunk(cell) { 0 } else { cell })
     }
 
-    /// A value for an error message: `errorPrintOptions` in N/include/nix/expr/print-options.hh, without colors.
+    /// A value for an error message: `errorPrintOptions` in N/include/nix/expr/print-options.hh.
     pub fn show(&mut self, v: Word) -> Vec<u8> {
         self.show_with(v, 10, 1024, 0)
     }
@@ -196,8 +197,35 @@ impl Vm {
         }
     }
 
+    fn is_scalar(&self, v: Word) -> bool {
+        matches!(v, NULL | TRUE | FALSE) || self.heap.as_number(v).is_some()
+    }
+
+    fn show_function(&mut self, f: Word, out: &mut Vec<u8>) {
+        if self.is_function_of_host(f) {
+            return self.show_function_of_host(f, out);
+        }
+        let (inner, held) = self.innermost(f);
+        let Some((body, _)) = self.heap.lambda(inner) else {
+            let start = if held == 0 { "" } else { "partially applied " };
+            return out.extend_from_slice(format!("«{start}primop {}»", self.builtin_name(inner)).as_bytes());
+        };
+        out.extend_from_slice("«lambda".as_bytes());
+        if let Some(name) = self.function_name(body) {
+            out.push(b' ');
+            write_name(self.syms.text(name), out);
+        }
+        if let Some(pos) = self.argument_pos(body, held) {
+            out.extend_from_slice(b" @ ");
+            out.extend_from_slice(&self.show_pos(Some(pos)));
+        }
+        out.extend_from_slice("»".as_bytes());
+    }
+
     fn show_with(&mut self, v: Word, items: usize, bytes: usize, own: Word) -> Vec<u8> {
-        let mut show = Show { seen: HashSet::new(), own, names: 0, elements: 0, items, bytes, out: Vec::new() };
+        let has_colors = items != usize::MAX;
+        let mut show =
+            Show { seen: HashSet::new(), own, names: 0, elements: 0, items, bytes, has_colors, out: Vec::new() };
         show.cell(self, v, 0);
         show.out
     }
@@ -215,6 +243,7 @@ struct Show {
     items: usize,
     /// The limit for one string.
     bytes: usize,
+    has_colors: bool,
     out: Vec<u8>,
 }
 
@@ -223,9 +252,26 @@ impl Show {
         self.out.extend_from_slice(text.as_bytes());
     }
 
+    fn colored(&mut self, color: Color, write: impl FnOnce(&mut Vec<u8>)) {
+        if self.has_colors { paint(color, &mut self.out, write) } else { write(&mut self.out) }
+    }
+
+    fn colored_text(&mut self, color: Color, text: &str) {
+        self.colored(color, |out| out.extend_from_slice(text.as_bytes()));
+    }
+
     fn elided(&mut self, count: usize, what: &str) {
         let plural = if count == 1 { "" } else { "s" };
-        self.text(&format!("«{count} {what}{plural} elided»"));
+        self.colored_text(FAINT, &format!("«{count} {what}{plural} elided»"));
+    }
+
+    fn string(&mut self, text: &[u8]) {
+        let end = text.len().min(self.bytes);
+        self.colored(MAGENTA, |out| write_string(&text[..end], out));
+        if end < text.len() {
+            self.text(" ");
+            self.elided(text.len() - end, "byte");
+        }
     }
 
     fn cell(&mut self, vm: &mut Vm, cell: Word, depth: usize) {
@@ -243,27 +289,27 @@ impl Show {
                 vm.note_order();
             }
             let is_busy = vm.heap.pending(cell) == Pending::Busy && !vm.needed_itself(cell);
-            return self.text(if is_busy { CYCLE } else { "«thunk»" });
+            let (color, text) = if is_busy { (RED, CYCLE) } else { (MAGENTA, "«thunk»") };
+            return self.colored_text(color, text);
         };
         if vm.heap.is_string(v) {
-            let text = vm.text_of(v);
-            write_string(&text[..text.len().min(self.bytes)], &mut self.out);
-            if text.len() > self.bytes {
-                self.text(" ");
-                self.elided(text.len() - self.bytes, "byte");
-            }
+            self.string(vm.text_of(v));
         } else if vm.is_set(v) {
             self.set(vm, v, depth);
         } else if vm.heap.is_list(v) {
             self.list(vm, cell, v, depth);
-        } else if !vm.print_scalar(v, &mut self.out) {
+        } else if vm.heap.as_path(v).is_some() {
+            self.colored(GREEN, |out| _ = vm.print_scalar(v, out));
+        } else if vm.is_scalar(v) {
+            self.colored(CYAN, |out| _ = vm.print_scalar(v, out));
+        } else {
             self.function(vm, v);
         }
     }
 
     fn set(&mut self, vm: &mut Vm, set: Word, depth: usize) {
         if !self.seen.insert(set) {
-            return self.text(REPEATED);
+            return self.colored_text(MAGENTA, REPEATED);
         }
         if depth >= self.items {
             return self.text("{ ... }");
@@ -304,7 +350,7 @@ impl Show {
         let n = vm.length(list);
         let is_own = list == self.own && is_thunk(cell);
         if n != 0 && (is_own || !self.seen.insert(cell)) {
-            return self.text(REPEATED);
+            return self.colored_text(MAGENTA, REPEATED);
         }
         if depth >= self.items {
             return self.text("[ ... ]");
@@ -323,26 +369,7 @@ impl Show {
     }
 
     fn function(&mut self, vm: &mut Vm, f: Word) {
-        if vm.is_function_of_host(f) {
-            return vm.show_function_of_host(f, &mut self.out);
-        }
-        let (inner, held) = vm.innermost(f);
-        let Some((body, _)) = vm.heap.lambda(inner) else {
-            let start = if held == 0 { "" } else { "partially applied " };
-            return self.text(&format!("«{start}primop {}»", vm.builtin_name(inner)));
-        };
-        self.text("«lambda");
-        if let Some(name) = vm.function_name(body) {
-            self.text(" ");
-            write_name(vm.syms.text(name), &mut self.out);
-        }
-        if let Some(pos) = vm.argument_pos(body, held) {
-            let (line, column) = vm.line_col(pos);
-            self.text(" @ ");
-            self.out.extend_from_slice(vm.files.file(pos.file).shown);
-            self.text(&format!(":{line}:{column}"));
-        }
-        self.text("»");
+        self.colored(BLUE, |out| vm.show_function(f, out));
     }
 }
 

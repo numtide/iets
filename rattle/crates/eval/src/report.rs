@@ -149,6 +149,18 @@ impl Vm {
     }
 }
 
+/// The texts of `gen.rs` with the colors of Nix.
+fn colored(text: &[u8]) -> Msg {
+    for start in [SELECTION, b"while calling the '"] {
+        if let Some(rest) = text.strip_prefix(start)
+            && let Some(end) = rest.iter().rposition(|&c| c == b'\'')
+        {
+            return Msg::default().plain(start).bytes(&rest[..end]).plain(&rest[end..]);
+        }
+    }
+    Msg::default().plain(text)
+}
+
 /// The place of the last attribute that a selection had when an error came.
 struct Definition {
     path: Vec<u8>,
@@ -320,10 +332,10 @@ impl Lines {
     fn add_around(&mut self, vm: &mut Vm, around: &[Around], definitions: Vec<Option<Definition>>) {
         for (Around { text, at, .. }, definition) in around.iter().zip(definitions) {
             if let Some(Definition { path, at, is_silent: false, .. }) = definition {
-                let text = [b"from the definition of '", &path[..], b"'"].concat();
-                self.add(vm, &text, Place::Source(at));
+                let text = Msg::new("from the definition of '").bytes(&path).text("'");
+                self.add(vm, text.as_bytes(), Place::Source(at));
             }
-            self.add(vm, text.as_bytes(), at.map_or(Place::Unknown, Place::Source));
+            self.add(vm, colored(text.as_bytes()).as_bytes(), at.map_or(Place::Unknown, Place::Source));
         }
     }
 
@@ -331,8 +343,8 @@ impl Lines {
     fn add_function(&mut self, vm: &mut Vm, pc: u32) {
         let Some(body) = vm.body_of(pc) else { return };
         if self.full && vm.code.body(body).arity != 0 {
-            let text = [b"while calling ", &vm.function_text(body)[..]].concat();
-            self.add(vm, &text, Place::Function(body));
+            let text = Msg::new("while calling ").bytes(&vm.function_text(body));
+            self.add(vm, text.as_bytes(), Place::Function(body));
             self.add(vm, CALL_SITE.as_bytes(), Place::PlacedCaller);
         }
     }

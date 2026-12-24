@@ -8,6 +8,7 @@ mod assert;
 pub mod builtins;
 pub mod check;
 pub mod code;
+mod colors;
 pub mod ctx;
 mod daemon;
 mod depth;

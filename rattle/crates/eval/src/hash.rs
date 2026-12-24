@@ -284,14 +284,14 @@ fn read_digest(text: &[u8], algo: Algo, is_sri: bool) -> Result<Digest, Msg> {
         n if n == base64_size(size) => (read_base64, "Base64"),
         _ => {
             let msg = Msg::new("hash '").bytes(text).text("' has wrong length for hash algorithm '");
-            return Err(msg.text(algo.name()).text("'"));
+            return Err(msg.shown(algo.name()).text("'"));
         }
     };
     // Nix loses the error for a wrong digit, and then complains about the length of nothing.
     let bytes = read(text).unwrap_or_default();
     if bytes.len() != size {
-        let msg = Msg::new(&format!("invalid {name} hash '")).bytes(text);
-        return Err(msg.text(&format!("', length {} != expected length {size}", bytes.len())));
+        let msg = Msg::new("invalid ").shown(name).text(" hash '").bytes(text).text("', length ").shown(bytes.len());
+        return Err(msg.text(" != expected length ").shown(size));
     }
     let mut digest = Digest::zero(algo);
     digest.bytes[..size].copy_from_slice(&bytes);
@@ -337,7 +337,7 @@ impl Vm {
                 Err(quoted().text("' does not include a type, nor is the type otherwise known from context"))
             }
             (Some(said), Some(known)) if said != known => {
-                Err(quoted().text("' should have type '").text(known.name()).text("'"))
+                Err(quoted().text("' should have type '").shown(known.name()).text("'"))
             }
             (said, known) => Ok(said.or(known).expect("one of them")),
         };

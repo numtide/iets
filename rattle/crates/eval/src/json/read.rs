@@ -419,7 +419,7 @@ impl Vm {
             Token::Int(i) => self.heap.int(i),
             Token::Large(_) if !reader.is_for_nix => self.heap.int(0),
             Token::Large(i) => {
-                let msg = format!("unsigned json number {i} outside of Nix integer range");
+                let msg = Msg::new("unsigned json number ").shown(i).text(" outside of Nix integer range");
                 return Err(self.failed(Class::Eval, msg));
             }
             Token::Float(f) if !f.is_finite() => {
@@ -506,9 +506,6 @@ impl Vm {
 }
 
 pub(crate) fn nul_message(text: &[u8]) -> Msg {
-    let mut msg = Msg::new("input string '");
-    for (i, part) in text.split(|&c| c == 0).enumerate() {
-        msg = msg.text(if i > 0 { "␀" } else { "" }).bytes(part);
-    }
-    msg.text("' cannot be represented as Nix string because it contains null bytes")
+    let shown = text.split(|&c| c == 0).collect::<Vec<_>>().join("␀".as_bytes());
+    Msg::new("input string '").bytes(&shown).text("' cannot be represented as Nix string because it contains null bytes")
 }

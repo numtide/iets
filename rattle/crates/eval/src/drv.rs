@@ -259,8 +259,8 @@ impl Vm {
 
     fn read_attributes(&mut self, attrs: Word, draft: &mut Draft) -> Result<(), Failed> {
         if let Err(NameError(why)) = check_name(&draft.name) {
-            let msg = Msg::new("invalid derivation name: ").bytes(why.as_bytes());
-            return Err(self.failed(Class::Eval, msg.text(". Please pass a different 'name'.")));
+            let msg = Msg::new("invalid derivation name: ").plain(why.as_bytes());
+            return Err(self.failed(Class::Eval, msg.text(". Please pass a different '").shown("name").text("'.")));
         }
         draft.structured = self.flag(attrs, sym::STRUCTURED_ATTRS, "`__structuredAttrs`")?;
         draft.ignore_nulls = self.flag(attrs, sym::IGNORE_NULLS, "`__ignoreNulls`")?;
@@ -437,22 +437,20 @@ impl Vm {
             | sym::MAX_SIZE
             | sym::MAX_CLOSURE_SIZE => {
                 let shown = self.syms.show(key);
-                let msg = format!(
-                    "'structuredAttrs' disables the effect of the derivation attribute '{shown}'; use \
-                     'outputChecks.<output>.{shown}' instead"
-                );
-                self.warn_about(draft, key, &msg);
+                let msg = Msg::new("'structuredAttrs' disables the effect of the derivation attribute '").shown(&shown);
+                let msg = msg.text("'; use 'outputChecks.<output>.").shown(shown).text("' instead");
+                self.warn_about(draft, key, msg);
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn warn_about(&mut self, draft: &Draft, key: Sym, text: &str) {
+    fn warn_about(&mut self, draft: &Draft, key: Sym, msg: impl Into<Msg>) {
         if self.may_print() {
             let at = self.attr_place(self.origin_of(draft.attrs), key);
             let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
-            self.say(Message::WarningWhile(doing.as_bytes(), text.as_bytes(), at));
+            self.say(Message::WarningWhile(doing.as_bytes(), msg.into().as_bytes(), at));
         }
     }
 

@@ -125,7 +125,7 @@ fn add_output_dependencies(vm: &mut Vm, a: Args) -> Answer {
     let (text, elems) = text_and_context(vm, a, why)?;
     let &[elem] = &elems[..] else {
         let msg = Msg::new("context of string '").bytes(vm.text_of(text));
-        let msg = msg.text(&format!("' must have exactly one element, but has {}", elems.len()));
+        let msg = msg.text("' must have exactly one element, but has ").shown(elems.len());
         return Err(vm.failed(Class::Eval, msg));
     };
     let path = vm.syms.text(elem.item);
@@ -242,7 +242,7 @@ fn has_flag(vm: &mut Vm, info: Word, name: Sym) -> Result<bool, Failed> {
 }
 
 fn not_a_derivation(vm: &mut Vm, what: &str, path: Sym, at: Place) -> Failed {
-    let msg = Msg::new(&format!("tried to add {what} context of ")).bytes(&vm.quoted_name(path));
+    let msg = Msg::new("tried to add ").shown(what).text(" context of ").bytes(&vm.quoted_name(path));
     let failed = vm.failed(Class::Eval, msg.text(", which is not a derivation, to a string"));
     vm.error.set_place(at);
     failed

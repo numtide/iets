@@ -6,6 +6,7 @@ mod problem;
 mod syntax;
 mod table;
 
+use crate::colors;
 use crate::error::{Class, Failed, Msg};
 use crate::json::nul_message;
 use crate::vm::Vm;
@@ -24,13 +25,13 @@ impl Vm {
         let table = match parse::Parser::new(self, &text).document() {
             Ok(table) => table,
             Err(problems) => {
-                let mut msg = START.to_string();
+                let mut text = String::new();
                 for problem in &problems {
-                    problem.write(&mut msg);
+                    problem.write(&mut text);
                 }
                 // Nix gives the text a color, so its last line stays, though it is empty.
-                msg.push_str("\x1b[0m");
-                return self.fail(Class::Eval, msg);
+                let end = if colors::are_on() { "" } else { "\x1b[0m" };
+                return self.fail(Class::Eval, Msg::new(START).shown(text).text(end));
             }
         };
         self.toml_table(table).unwrap_or(ERR)
@@ -78,7 +79,11 @@ impl Vm {
     /// Nix takes the text of its own error with this start.
     #[cold]
     fn fail_nul_in_toml(&mut self, text: &[u8]) -> Failed {
-        self.fail_toml(Msg::new("error: ").bytes(nul_message(text).as_bytes()).as_bytes())
+        let mut own = Vec::new();
+        colors::paint(colors::RED, &mut own, |out| out.extend_from_slice(b"error:"));
+        own.push(b' ');
+        own.extend_from_slice(nul_message(text).as_bytes());
+        self.fail_toml(&own)
     }
 
     #[cold]

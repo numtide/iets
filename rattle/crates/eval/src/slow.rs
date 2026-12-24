@@ -494,7 +494,7 @@ impl Vm {
     #[cold]
     fn fail_call(&mut self, value: Word) {
         let msg = Msg::new("attempt to call something which is not a function but ");
-        let msg = msg.bytes(&self.describe(value));
+        let msg = self.describe(msg, value);
         self.fail_here(Class::Type, msg);
     }
 
@@ -546,7 +546,7 @@ impl Vm {
                         self.note_order();
                     }
                     if self.error.cycle == top.kind {
-                        self.add_note("entering the infinite recursion", Place::Unknown);
+                        self.add_note(Msg::default().shown("entering the infinite recursion"), Place::Unknown);
                     }
                     let state = *at(top.kind);
                     // An application can run a second time inside of itself, and that one failed first.
@@ -660,7 +660,7 @@ impl Vm {
             Ok(()) => (Msg::from(bytes), Place::Unknown),
             Err(Failed) => {
                 let at = self.place_of_error().map_or(Place::Unknown, Place::Source);
-                (Msg::new(BAD_CONTEXT).bytes(self.error.current.msg.as_bytes()), at)
+                (Msg::new(BAD_CONTEXT).plain(self.error.current.msg.as_bytes()), at)
             }
         };
         self.par.is_caught_context = was_caught;

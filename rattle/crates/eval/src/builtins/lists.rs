@@ -40,7 +40,7 @@ fn elem_at(vm: &mut Vm, a: Args) -> Answer {
         Some(&item) => Ok(item),
         None => {
             let n = vm.length(list);
-            let msg = format!("'builtins.elemAt' called with index {index} on a list of size {n}");
+            let msg = Msg::new("'builtins.elemAt' called with index ").shown(index).text(" on a list of size ").shown(n);
             Err(vm.failed(Class::Eval, msg))
         }
     }
@@ -79,7 +79,7 @@ fn map(vm: &mut Vm, a: Args) -> Answer {
 fn gen_list(vm: &mut Vm, a: Args) -> Answer {
     let n = vm.need(Vm::need_int, vm.arg(a, 1), "while evaluating the second argument passed to builtins.genList")?;
     let Ok(n) = usize::try_from(n) else {
-        return Err(vm.failed(Class::Eval, format!("cannot create list of size {n}")));
+        return Err(vm.failed(Class::Eval, Msg::new("cannot create list of size ").shown(n)));
     };
     let f =
         vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.genList")?;
@@ -357,7 +357,7 @@ fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
             Err(Failed) => return Err(bad_key(vm, &keys, key, element, &found)),
         }
         if add_next(vm, f, element, &mut waiting).is_err() {
-            return Err(about_element(vm, "while calling operator on genericClosure element ", element));
+            return Err(about_element(vm, Msg::new("while calling ").shown("operator").text(" on genericClosure element "), element));
         }
     }
     Ok(vm.heap.list(&found))
@@ -376,8 +376,8 @@ fn add_next(vm: &mut Vm, f: Word, element: Word, waiting: &mut VecDeque<Word>) -
 }
 
 #[cold]
-fn about_element(vm: &mut Vm, text: &str, element: Word) -> Failed {
-    let msg = Msg::new(text).bytes(&vm.show(element));
+fn about_element(vm: &mut Vm, text: impl Into<Msg>, element: Word) -> Failed {
+    let msg = text.into().plain(&vm.show(element));
     vm.trace(msg, None);
     Failed
 }

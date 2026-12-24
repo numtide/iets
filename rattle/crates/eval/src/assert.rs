@@ -140,13 +140,14 @@ impl Vm {
         let (a, b) = self.values_of(x, y);
         let (n, m) = (self.length(a), self.length(b));
         if n != m {
-            let sizes = format!("list of size '{n}' is not equal to list of size '{m}', left hand side is '");
-            let msg = Msg::from(sizes).bytes(&self.show(x)).text("', right hand side is '").bytes(&self.show(y));
+            let msg = Msg::new("list of size '").shown(n).text("' is not equal to list of size '").shown(m);
+            let msg = msg.text("', left hand side is '").plain(&self.show(x));
+            let msg = msg.text("', right hand side is '").plain(&self.show(y));
             return Err(self.failed(Class::Assert, msg.text("'")));
         }
         for i in 0..n {
             let result = self.assert_equal(self.heap.item(a, i), self.heap.item(b, i), at);
-            self.explain_at(result, at, || format!("while comparing list element {i}").into())?;
+            self.explain_at(result, at, || Msg::new("while comparing list element ").shown(i))?;
         }
         Ok(())
     }
@@ -157,11 +158,13 @@ impl Vm {
             && let (Some(x), Some(y)) = (self.get(a, sym::OUT_PATH), self.get(b, sym::OUT_PATH))
         {
             let result = self.assert_equal(x, y, at);
-            return self.explain_at(result, at, || "while comparing a derivation by its 'outPath' attribute".into());
+            return self.explain_at(result, at, || {
+                Msg::new("while comparing a derivation by its '").shown("outPath").text("' attribute")
+            });
         }
         if self.set_size(a) != self.set_size(b) {
-            let msg = Msg::new("attribute names of attribute set '").bytes(&self.show(a));
-            let msg = msg.text("' differs from attribute set '").bytes(&self.show(b)).text("'");
+            let msg = Msg::new("attribute names of attribute set '").plain(&self.show(a));
+            let msg = msg.text("' differs from attribute set '").plain(&self.show(b)).text("'");
             return Err(self.failed(Class::Assert, msg));
         }
         let (left, right) = (self.shape_of(a), self.shape_of(b));
@@ -208,8 +211,8 @@ impl Vm {
         } else {
             (other, "' is missing in '", "', but is contained in '")
         };
-        let msg = Msg::new("attribute name '").bytes(&self.quoted_name(name)).text(there).bytes(&self.show(a));
-        let msg = msg.text(here).bytes(&self.show(b)).text("'");
+        let msg = Msg::new("attribute name '").bytes(&self.quoted_name(name)).text(there).plain(&self.show(a));
+        let msg = msg.text(here).plain(&self.show(b)).text("'");
         self.failed(Class::Assert, msg)
     }
 
@@ -221,15 +224,15 @@ impl Vm {
     /// `before` stands between a type and its value.
     fn differ(&mut self, x: Word, y: Word, before: &str) -> Failed {
         let (a, b) = self.values_of(x, y);
-        let msg = Msg::from(self.type_text(a)).text(before).bytes(&self.show(x)).text("' is not equal to ");
-        let msg = msg.bytes(&self.type_text(b)).text(before).bytes(&self.show(y)).text("'");
+        let msg = Msg::default().bytes(&self.type_text(a)).text(before).plain(&self.show(x)).text("' is not equal to ");
+        let msg = msg.bytes(&self.type_text(b)).text(before).plain(&self.show(y)).text("'");
         self.failed(Class::Assert, msg)
     }
 
     fn unequal_values(&mut self, a: Word, b: Word, kind: &str) -> Msg {
         let kind = if kind == "Boolean" { "boolean" } else { kind };
-        let msg = Msg::new(kind).text(" '").bytes(&self.show(a)).text("' is not equal to ");
-        msg.text(kind).text(" '").bytes(&self.show(b)).text("'")
+        let msg = Msg::new(kind).text(" '").plain(&self.show(a)).text("' is not equal to ");
+        msg.text(kind).text(" '").plain(&self.show(b)).text("'")
     }
 }
 

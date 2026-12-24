@@ -1,7 +1,7 @@
 //! Numbers.
 
 use super::{Answer, Args, builtins};
-use crate::error::{Class, Failed};
+use crate::error::{Class, Failed, Msg};
 use crate::ops::Arith;
 use crate::vm::Vm;
 use crate::word::*;
@@ -69,20 +69,25 @@ fn round(vm: &mut Vm, a: Args, how: fn(f64) -> f64, why: &str) -> Answer {
     let rounded = how(number);
     let limit = -(i64::MIN as f64);
     let fits = (-limit..limit).contains(&rounded);
-    let bug = "Due to a bug (see https://github.com/NixOS/nix/issues/12899)";
     let msg = match vm.heap.as_int(value) {
         None if fits => return Ok(vm.heap.int(rounded as i64)),
-        None => format!("NixFloat argument {} is not in the range of NixInt", crate::print::short_float(number)),
+        None => {
+            let number = crate::print::short_float(number);
+            Msg::new("NixFloat argument ").shown(number).text(" is not in the range of NixInt")
+        }
         Some(i) if fits && rounded as i64 == i => return Ok(value),
-        Some(i) if fits => format!(
-            "{bug} a loss of precision occurred in previous Nix versions because the NixInt argument {i} was rounded to \
-             {}.\n\tFuture Nix versions might implement the correct behavior.",
-            rounded as i64
-        ),
-        Some(i) => format!(
-            "{bug} the NixInt argument {i} caused undefined behavior in previous Nix versions.\n\tFuture Nix versions might \
-             implement the correct behavior."
-        ),
+        Some(i) => {
+            let msg = Msg::new("Due to a bug (see https://github.com/NixOS/nix/issues/12899)");
+            let msg = if fits {
+                let why = " a loss of precision occurred in previous Nix versions because the NixInt argument ";
+                msg.text(why).shown(i).text(" was rounded to ").shown(rounded as i64).text(".")
+            } else {
+                msg.text(" the NixInt argument ")
+                    .shown(i)
+                    .text(" caused undefined behavior in previous Nix versions.")
+            };
+            msg.text("\n\tFuture Nix versions might implement the correct behavior.")
+        }
     };
     Err(vm.failed(Class::Eval, msg))
 }

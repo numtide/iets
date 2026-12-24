@@ -125,8 +125,8 @@ impl Vm {
         for (name, part) in within.names.iter().zip(parts) {
             let value = known.iter().find(|entry| entry.0 == start + 4 * name.offset);
             msg = match value {
-                Some((_, value)) => msg.bytes(value.as_bytes()),
-                None => msg.text("\"${").bytes(&self.name_expression(file, name.byte)).text("}\""),
+                Some((_, value)) => msg.plain(value.as_bytes()),
+                None => msg.text("\"${").plain(&self.name_expression(file, name.byte)).text("}\""),
             };
             msg = msg.text(part);
         }

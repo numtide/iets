@@ -1,7 +1,7 @@
 //! Experimental features, and the warnings of the store side.
 
 use crate::builtins::messages::{self, Level, Message};
-use crate::error::{Class, Failed};
+use crate::error::{Class, Failed, Msg};
 use crate::vm::Vm;
 
 /// All features of Nix 2.36.0. What each one changes in an evaluation is in INTERFACES.md, "The host". A feature that is not
@@ -33,6 +33,13 @@ pub fn unknown_feature(features: &[String]) -> Option<&str> {
     features.iter().map(String::as_str).find(|feature| !FEATURES.contains(feature))
 }
 
+/// `reason` can be empty.
+pub(crate) fn disabled_feature(name: &str, reason: &str) -> Msg {
+    let reason = if reason.is_empty() { String::new() } else { format!(" ({reason})") };
+    let msg = Msg::new("experimental Nix feature '").shown(name).text("' is disabled").text(&reason);
+    msg.text("; add '--extra-experimental-features ").shown(name).text("' to enable it")
+}
+
 pub(crate) fn warn(text: &str) {
     if messages::shows(Level::Warning) {
         messages::write(format!("warning: {text}\n").as_bytes());
@@ -50,11 +57,7 @@ impl Vm {
         if self.has_feature(name) {
             return Ok(());
         }
-        let reason = if reason.is_empty() { String::new() } else { format!(" ({reason})") };
-        let msg = format!(
-            "experimental Nix feature '{name}' is disabled{reason}; add '--extra-experimental-features {name}' to enable it"
-        );
-        Err(self.failed(Class::Eval, msg))
+        Err(self.failed(Class::Eval, disabled_feature(name, reason)))
     }
 
     /// A warning without a position.

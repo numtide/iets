@@ -321,7 +321,7 @@ impl Vm {
         let mut msg = error.msg;
         if let Some(byte) = error.other {
             let (line, column) = self.line_col(Pos { file, byte });
-            msg = msg.bytes(self.files.file(file).shown).text(&format!(":{line}:{column}"));
+            msg = msg.bytes(&[self.files.file(file).shown, format!(":{line}:{column}").as_bytes()].concat());
         }
         let class = if msg.as_bytes().starts_with(b"undefined variable") { Class::Undefined } else { Class::Syntax };
         self.failed(class, msg);
@@ -407,7 +407,7 @@ impl Vm {
         }
         let quote = if doing == STATUS { "\"" } else { "'" };
         let msg = Msg::new(doing).text(" ").text(quote).bytes(path).text(quote).text(": ");
-        self.failed(Class::Io, msg.text(&sys::reason(&error)))
+        self.failed(Class::Io, msg.shown(sys::reason(&error)))
     }
 
     /// The path of `<name>`. `search` is a value that is a list of sets with `prefix` and `path`.

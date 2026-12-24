@@ -190,7 +190,7 @@ impl Vm {
         self.write_json(v, copy, at, &mut writer).inspect_err(|_| writer.out.truncate(start))?;
         let Some((text, end)) = writer.problem else { return Ok(()) };
         writer.out.truncate(end);
-        Err(self.failed(Class::Eval, format!("JSON serialization error: {text}")))
+        Err(self.failed(Class::Eval, Msg::new("JSON serialization error: ").shown(text)))
     }
 
     /// `at` is the attribute that has the value.
@@ -249,7 +249,7 @@ impl Vm {
             Pending::Application => "a function application",
             Pending::Busy | Pending::Code => "a thunk",
         };
-        let msg = Msg::from(format!("cannot convert {what} to JSON"));
+        let msg = Msg::new("cannot convert ").shown(what).text(" to JSON");
         let own = self.place_of_call(cell);
         Err(self.failed_at(msg, first_known(own, at)))
     }
@@ -260,7 +260,7 @@ impl Vm {
         let length = self.length(list);
         self.write_parts(length, to, |vm, i, to| {
             if vm.write_json(vm.heap.item(list, i), copy, at, to).is_err() {
-                vm.trace_at(format!("while evaluating list element at index {i}"), at);
+                vm.trace_at(Msg::new("while evaluating list element at index ").shown(i), at);
                 return Err(Failed);
             }
             Ok(())
@@ -363,7 +363,7 @@ impl Vm {
         let Peeled { value: v, called, at: own } = peeled;
         if called && !self.heap.is_string(v) && self.heap.as_path(v).is_none() {
             let start = if self.is_set(v) { "`__toString` must" } else { "`__toString` should" };
-            let msg = Msg::new(start).text(" return a string, but got ").bytes(&self.describe(v));
+            let msg = self.describe(Msg::new(start).text(" return a string, but got "), v);
             return Err(self.failed_at(msg, own));
         }
         if !self.is_set(v) {

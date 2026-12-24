@@ -736,9 +736,8 @@ impl Vm {
         let Some((drv, output)) = names.min() else { return Ok(()) };
         let shown = String::from_utf8_lossy(&[drv, b"^", output].concat()).into_owned();
         if self.options.refuse_outputs {
-            let msg = format!(
-                "cannot build '{shown}' during evaluation because the option 'allow-import-from-derivation' is disabled"
-            );
+            let why = "' during evaluation because the option 'allow-import-from-derivation' is disabled";
+            let msg = Msg::new("cannot build '").shown(shown).text(why);
             return Err(self.failed(Class::Eval, msg));
         }
         self.warn(&format!("built '{shown}' during evaluation due to an import from derivation"));

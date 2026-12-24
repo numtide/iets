@@ -1075,6 +1075,9 @@ impl Vm {
                             let number = acc - FIRST_BUILTIN;
                             let builtin = BUILTINS.get_unchecked(number as usize);
                             if builtin.arity as u32 == a && matches!(builtin.last, Last::Cell | Last::Value) {
+                                if cs >= self.machine.limit && !self.check_builtin(cs, then.addr() as u32) {
+                                    leave_to!(Next::Fail);
+                                }
                                 let args = sp;
                                 let last = (a as usize).wrapping_sub(1);
                                 for i in 0..last {

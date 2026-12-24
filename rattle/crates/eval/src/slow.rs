@@ -707,8 +707,21 @@ impl Vm {
         let excess = self.excess(operators);
         if excess > 0 {
             self.fail_calls();
-            self.error.current.at = Place::Caller;
             self.note_failed(pc, excess);
+        }
+        excess == 0
+    }
+
+    /// As `check_depth`, for a builtin that starts now. `then` is the operation after the call.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_builtin(&mut self, cs: *mut Record, then: u32) -> bool {
+        self.machine.cs = cs;
+        let calls = 1 + self.operators_around(then);
+        let excess = self.excess(calls);
+        if excess > 0 {
+            self.fail_calls();
+            self.note_failed(then, excess - 1);
         }
         excess == 0
     }

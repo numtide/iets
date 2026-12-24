@@ -1,0 +1,33 @@
+! error:
+!        … from call site
+!          at /pwd/rec-depth-edge-text.nix:2:37:
+!             1| # --strict --option max-call-depth 10 | toString has a level of its own, which has no place
+!             2| let f = n: toString (f (n + 1)); in f 0
+!              |                                     ^
+!             3|
+! 
+!        … while calling 'f'
+!          at /pwd/rec-depth-edge-text.nix:2:9:
+!             1| # --strict --option max-call-depth 10 | toString has a level of its own, which has no place
+!             2| let f = n: toString (f (n + 1)); in f 0
+!              |         ^
+!             3|
+! 
+!        … while calling the 'toString' builtin
+!          at /pwd/rec-depth-edge-text.nix:2:12:
+!             1| # --strict --option max-call-depth 10 | toString has a level of its own, which has no place
+!             2| let f = n: toString (f (n + 1)); in f 0
+!              |            ^
+!             3|
+! 
+!        … from call site
+!          at /pwd/rec-depth-edge-text.nix:2:22:
+!             1| # --strict --option max-call-depth 10 | toString has a level of its own, which has no place
+!             2| let f = n: toString (f (n + 1)); in f 0
+!              |                      ^
+!             3|
+! 
+!        (8 duplicate frames omitted)
+! 
+!        error: stack overflow; max-call-depth exceeded
+= 1

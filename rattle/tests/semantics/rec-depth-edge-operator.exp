@@ -1,0 +1,52 @@
+! error:
+!        … from call site
+!          at /pwd/rec-depth-edge-operator.nix:2:54:
+!             1| # --strict --option max-call-depth 11 | a builtin inside of two operators
+!             2| let f = n: 1 - (2 * builtins.length (f (n + 1))); in f 0
+!              |                                                      ^
+!             3|
+! 
+!        … while calling 'f'
+!          at /pwd/rec-depth-edge-operator.nix:2:9:
+!             1| # --strict --option max-call-depth 11 | a builtin inside of two operators
+!             2| let f = n: 1 - (2 * builtins.length (f (n + 1))); in f 0
+!              |         ^
+!             3|
+! 
+!        … while calling the 'sub' builtin
+!          at /pwd/rec-depth-edge-operator.nix:2:14:
+!             1| # --strict --option max-call-depth 11 | a builtin inside of two operators
+!             2| let f = n: 1 - (2 * builtins.length (f (n + 1))); in f 0
+!              |              ^
+!             3|
+! 
+!        … while calling the 'mul' builtin
+!          at /pwd/rec-depth-edge-operator.nix:2:19:
+!             1| # --strict --option max-call-depth 11 | a builtin inside of two operators
+!             2| let f = n: 1 - (2 * builtins.length (f (n + 1))); in f 0
+!              |                   ^
+!             3|
+! 
+!        … while calling the 'length' builtin
+!          at /pwd/rec-depth-edge-operator.nix:2:21:
+!             1| # --strict --option max-call-depth 11 | a builtin inside of two operators
+!             2| let f = n: 1 - (2 * builtins.length (f (n + 1))); in f 0
+!              |                     ^
+!             3|
+! 
+!        … from call site
+!          at /pwd/rec-depth-edge-operator.nix:2:38:
+!             1| # --strict --option max-call-depth 11 | a builtin inside of two operators
+!             2| let f = n: 1 - (2 * builtins.length (f (n + 1))); in f 0
+!              |                                      ^
+!             3|
+! 
+!        (9 duplicate frames omitted)
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at /pwd/rec-depth-edge-operator.nix:2:38:
+!             1| # --strict --option max-call-depth 11 | a builtin inside of two operators
+!             2| let f = n: 1 - (2 * builtins.length (f (n + 1))); in f 0
+!              |                                      ^
+!             3|
+= 1

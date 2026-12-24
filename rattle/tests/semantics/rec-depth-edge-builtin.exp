@@ -1,0 +1,38 @@
+! error:
+!        … from call site
+!          at /pwd/rec-depth-edge-builtin.nix:2:44:
+!             1| # --strict --option max-call-depth 10 | the call that is one too many is that of a builtin
+!             2| let f = n: builtins.length (f (n + 1)); in f 0
+!              |                                            ^
+!             3|
+! 
+!        … while calling 'f'
+!          at /pwd/rec-depth-edge-builtin.nix:2:9:
+!             1| # --strict --option max-call-depth 10 | the call that is one too many is that of a builtin
+!             2| let f = n: builtins.length (f (n + 1)); in f 0
+!              |         ^
+!             3|
+! 
+!        … while calling the 'length' builtin
+!          at /pwd/rec-depth-edge-builtin.nix:2:12:
+!             1| # --strict --option max-call-depth 10 | the call that is one too many is that of a builtin
+!             2| let f = n: builtins.length (f (n + 1)); in f 0
+!              |            ^
+!             3|
+! 
+!        … from call site
+!          at /pwd/rec-depth-edge-builtin.nix:2:29:
+!             1| # --strict --option max-call-depth 10 | the call that is one too many is that of a builtin
+!             2| let f = n: builtins.length (f (n + 1)); in f 0
+!              |                             ^
+!             3|
+! 
+!        (13 duplicate frames omitted)
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at /pwd/rec-depth-edge-builtin.nix:2:12:
+!             1| # --strict --option max-call-depth 10 | the call that is one too many is that of a builtin
+!             2| let f = n: builtins.length (f (n + 1)); in f 0
+!              |            ^
+!             3|
+= 1

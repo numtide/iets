@@ -198,3 +198,5 @@ semantics/threads-texts
 semantics/threads-unordered
 semantics/trace-lazy
 semantics/trace-nested-string
+ways/threads/cycle-of-items
+ways/race/cycle-of-items

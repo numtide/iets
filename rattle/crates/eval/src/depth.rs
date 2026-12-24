@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use crate::builtins::BUILTINS;
 use crate::code::{length_of, op};
 use crate::details::operation_before;
+use crate::error::Place;
 use crate::run::{IN_BUILTIN, Next, Record, record};
 use crate::vm::Vm;
 use crate::word::*;
@@ -258,9 +259,11 @@ impl Vm {
         found
     }
 
-    /// The error is in the operator with this number around `pc`, from the inside out. The number 0 is the operation itself.
+    /// The error is in the operator with this number around `pc`, from the inside out. The number 0 is the operation itself. A
+    /// larger number is the level of a builtin in `NESTING`, which has no place in Nix.
     pub(crate) fn note_failed(&mut self, pc: u32, number: usize) {
         let operators = self.operators_from(pc);
-        self.depth.failed = number.checked_sub(1).and_then(|i| operators.get(i).or(operators.last())).copied();
+        self.depth.failed = number.checked_sub(1).and_then(|i| operators.get(i)).copied();
+        self.error.current.at = if number > operators.len() { Place::Unknown } else { Place::Caller };
     }
 }

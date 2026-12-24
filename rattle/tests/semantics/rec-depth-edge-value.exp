@@ -1,0 +1,38 @@
+! error:
+!        … from call site
+!          at /pwd/rec-depth-edge-value.nix:2:58:
+!             1| # --strict --option max-call-depth 10 | a builtin with a value is a call, too
+!             2| let f = n: if builtins.isInt n then f (n + 1) else 0; in f 0
+!              |                                                          ^
+!             3|
+! 
+!        … while calling 'f'
+!          at /pwd/rec-depth-edge-value.nix:2:9:
+!             1| # --strict --option max-call-depth 10 | a builtin with a value is a call, too
+!             2| let f = n: if builtins.isInt n then f (n + 1) else 0; in f 0
+!              |         ^
+!             3|
+! 
+!        … from call site
+!          at /pwd/rec-depth-edge-value.nix:2:37:
+!             1| # --strict --option max-call-depth 10 | a builtin with a value is a call, too
+!             2| let f = n: if builtins.isInt n then f (n + 1) else 0; in f 0
+!              |                                     ^
+!             3|
+! 
+!        (19 duplicate frames omitted)
+! 
+!        … while evaluating a branch condition
+!          at /pwd/rec-depth-edge-value.nix:2:15:
+!             1| # --strict --option max-call-depth 10 | a builtin with a value is a call, too
+!             2| let f = n: if builtins.isInt n then f (n + 1) else 0; in f 0
+!              |               ^
+!             3|
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at /pwd/rec-depth-edge-value.nix:2:15:
+!             1| # --strict --option max-call-depth 10 | a builtin with a value is a call, too
+!             2| let f = n: if builtins.isInt n then f (n + 1) else 0; in f 0
+!              |               ^
+!             3|
+= 1

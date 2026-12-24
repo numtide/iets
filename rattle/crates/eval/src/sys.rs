@@ -76,7 +76,7 @@ pub const LARGE_WORDS: usize = GUARD_BYTES / 4;
 /// A limited address space has this for the areas with a fixed size, for the program and for `malloc`.
 const FIXED_BYTES: usize = 3 << 29;
 /// With this much more, each table and the native stack get the room that they want.
-const ENOUGH_BYTES: usize = 13 << 29;
+const ENOUGH_BYTES: usize = 20 << 29;
 
 /// How much room an area wants, and which part of a limited address space it can have. The tables of `code.rs` and the
 /// native stack need the rest.

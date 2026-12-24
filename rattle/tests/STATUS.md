@@ -6,8 +6,7 @@ explains the suites and the states of a case.
 
 ## Results
 
-By default, 4 threads evaluate one result, and 8 a set of many results. "Small tasks" is 8 threads with `NIXEVAL_START=0
-NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
+By default, 8 threads evaluate. "Small tasks" is 8 threads with `NIXEVAL_START=0 NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
 
 | Suite | Cases | Rattle: 1 thread | default | 8 threads | small tasks | `--check all` | rustc |
 |---|---|---|---|---|---|---|---|
@@ -47,32 +46,37 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 
 | Case | State | Cause |
 |---|---|---|
-| ways `depth-of-a-chain`, with small tasks | exit | **A value where Nix has "max-call-depth exceeded".** A helper computed a part of the chain at a lower depth. With larger tasks, only the position differs in most runs |
 | edits `links-of-a-chain` | exit | A file behind more than 40 links. Nix follows 1,024, but the system follows 40 when the program opens the file |
 | ways `garbage-20-gb`, only with `SLOW=1` | exit | "evaluator heap is full": there is no collector yet |
 | semantics `trace-caught-then-thrown`, ways `error-of-caught-value`, `random/items` | place | An error that `tryEval` caught, and that is thrown again, has the traces of its first evaluation in Nix. Here it has only a part |
 | semantics `ctx-errors-path` | place | `path + string` with a context: the position |
 | semantics `rec-eq-deep-over` | place | `==` of lists that are nested 10,100 deep: there is no position |
 | ways `cycle-of-items`, `depth-of-a-chain` | place | The position of "max-call-depth exceeded": Nix counts `elemAt` and `+` in another way |
-| ways `unneeded-endless-memory`, only with `SLOW=1` | memory | Helpers work on a value that nobody needs in the end: 3.4 GB instead of 2.5 GB |
 | ways `one-warning` | again | See below |
 | iets `eval-fail-regex-backtracking` | unknown | Nix does not end in 20 s, so there is nothing to compare. We give a value |
 
 ## Several threads
 
 - **New starts.** Some results need the order of a sequential evaluation. Then the program starts again with one thread, and
-  all work is done two times. The file `starts` lists the 192 cases that can do it: they print or trace a set or a list
-  without `--strict`, or they have an error in a set whose order counts. With the default, 190 of the 2,933 quick cases do it.
-  No workload, no private system and no name of nixpkgs starts again.
-- **Each command that prints a set or a list without `--strict` starts again**, also with `--json`. For a large evaluation
-  this costs more than one thread alone.
+  all work is done two times. The file `starts` lists the 40 cases that can do it: they have an error in a set whose order
+  counts, a text whose order only one thread knows, or a printed cell whose state in Nix is not known. With the default, 11 of
+  the 2,933 quick cases do it, and before package A2 it was 190. No workload, no private system and no name of nixpkgs starts
+  again.
+- **A print of a set or a list without `--strict`** starts again only if a helper took part, and the main thread used something
+  in another order than Nix. Before the first helper starts, the order is that of Nix.
+- **The depth of a thunk.** A helper writes to each thunk how many calls its evaluation needed (`height.rs`). If this is too much
+  at the place where the main thread uses the value first, the program starts again and gives the error of Nix. A short
+  evaluation has an estimate that can be too high, so a chain of more than 1,000 thunks can start again without need. The
+  largest height in nixos-server and nixos-plasma is 1,933 calls, and an estimate gives at most 4,600 there. The limit is
+  10,000.
 - **A long comparison starts again.** Without a sequential order, nobody knows if `==` of sets that contain themselves ends.
-  So a comparison with very many pairs, after one that is different, starts again. Before `de687017`, the limit counted all
-  comparisons of a thread, and all of nixpkgs started again with 2 threads.
+  So a comparison with very many pairs, after one that is different, starts again.
 - **Errors.** After an error, one thread evaluates again what failed, to find the first error of Nix with all its text. After
   nixos-server this took no time that could be measured (275 ms against 273 ms, the best of 15 runs).
-- **Memory.** In the worst test, with strings that double and that nobody needs, a helper takes 14 GB where one thread takes
-  0.9 GB. If the heap is full, the helper stops, and the main thread goes on.
+- **Memory.** A helper gives up a task that takes more than 512 MB, or more than the main thread has, if the main thread does not
+  wait for it. The tasks that it gave away end, too. In the worst test (`unneeded-doubling`, strings that double and that nobody
+  needs), 8 threads take 3.7 GB, and one thread 2.5 GB. Before, they took 15.2 GB. An endless recursion through many items
+  (`cycle-of-items`) takes 5.5 GB with 8 threads and 2.1 GB with one.
 - **Copies of the process.** Only one thread uses them: above 512 MiB of heap, a copy writes each part of a `--json`, and its
   memory goes back at its end. A value that many parts share is computed again in each copy. If the evaluation ends with an
   error after a copy, or shows a cell without a value, it starts again without copies. `NIXEVAL_HEAP_STEP=100000` turns them
@@ -260,8 +264,5 @@ and "edit" is a new `networking.hostName`.
 
 `design/PLAN2.md` and `design/DECISIONS.md` have the plan. These come from this merge:
 
-1. Better scaling for one system: each thread can start a helper, all threads stay on one L3 cache (DECISIONS.md, point 36).
-2. A command that prints a set or a list without `--strict` can start with one thread at once. Today it does all its work twice.
-3. A depth for each thunk, so that `depth-of-a-chain` is right with small tasks.
-4. A collector (`garbage-20-gb`). It makes the line `borders` in `ways/ways` active.
-5. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.
+1. A collector (`garbage-20-gb`). It makes the line `borders` in `ways/ways` active.
+2. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.

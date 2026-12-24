@@ -1,13 +1,18 @@
-# The cases that may start again with one thread, if several threads evaluate. The result is right, but all work is done two times.
-# They have an error or a text whose order only one thread knows, or a text that shows a cell without a value in Nix that a helper
-# has evaluated. Most of them are so only if each cell with work is a task for a helper (`NIXEVAL_START=0 NIXEVAL_BATCH=1`). A new
-# line needs a reason: a real program can lose half of its time there.
+# The cases that may start again with one thread. The result is right, but all work is done two times. Those with
+# `NIXEVAL_HEAP_STEP=0` do it after copies of the process, and the others if several threads evaluate. They have an error or a
+# text whose order only one thread knows, or a text that shows a cell without a value in Nix that a helper has evaluated. Most of
+# them are so only if each cell with work is a task for a helper (`NIXEVAL_START=0 NIXEVAL_BATCH=1`). A new line needs a reason: a
+# real program can lose half of its time there.
 builtins/argument_order.txt
 builtins/fuzz.txt
 builtins/order.txt
 builtins/random.txt
 builtins/state.txt
 builtins/toml_order.txt
+cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '[ 1 (let f = x: 1 + f x; in f 1) 3 ]'
+cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = [ x ]; y = y; in [ 1 2 y ]'
+cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b = builtins.trace "b" 2; c = [ 1 { d = throw "x"; } ]; e = builtins.trace "e" 3; }'
+cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b.outPath = "x"; c.__toString = s: "y"; d = 1.5; e = x: x; }'
 cli/nix --eval --strict --show-trace -E 'let a = { z = 1; b = 2; }; in { b = throw "b"; z = throw "z"; }'
 cli/nix --eval --strict -E 'rec { a = { }; b = a; c = [ ]; d = [ c c a a ]; }'
 iets/eval-fail-deepseq-stack-overflow
@@ -38,5 +43,3 @@ semantics/threads-context-order
 semantics/threads-one-cell
 semantics/threads-texts
 semantics/threads-unordered
-ways/race/forgotten-chain
-ways/threads/forgotten-chain

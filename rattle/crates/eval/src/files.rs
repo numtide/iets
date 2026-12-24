@@ -338,7 +338,14 @@ impl Vm {
             return Ok(path);
         }
         for _ in 1..MAX_LINKS {
-            match self.file_kind(&path, false)? {
+            let kind = self.file_kind(&path, false).or_else(|_| {
+                if self.error.current.class == Class::Io {
+                    // Links without an end: Nix names the folder, because it follows the links of the folder first.
+                    self.resolved(parent(&path), true)?;
+                }
+                Err(Failed)
+            });
+            match kind? {
                 Some(FileKind::Link) => {
                     let target = self.read_link(&path)?;
                     path =
@@ -346,7 +353,10 @@ impl Vm {
                 }
                 Some(FileKind::Dir) => return Ok(joined(&path, b"default.nix")),
                 Some(_) => return Ok(path),
-                None => return Err(self.fail_no_path(&path)),
+                None => {
+                    let folder = self.resolved(parent(&path), true)?;
+                    return Err(self.fail_no_path(&joined(&folder, base_name(&path))));
+                }
             }
         }
         let msg = Msg::new("too many symbolic links encountered while traversing the path '").bytes(&path).text("'");
@@ -520,7 +530,12 @@ impl Vm {
             return Err(self.failed(Class::Eval, Msg::new("file names are not allowed to end in '").shown(".drv").text("'")));
         }
         let name = store_name(path);
-        let item = self.add_tree(path, Adding { name, method: Method::Nar, filter: NONE, references: 0 })?;
+        let added = self.add_tree(path, Adding { name, method: Method::Nar, filter: NONE, references: 0 });
+        let item = added.map_err(|_| {
+            // `toJSON` copies a path in the same way.
+            let path_again = self.heap.path(path);
+            self.fail_add_by_host(path, "toJSON", &[path_again])
+        })?;
         let context = self.ctxs.one(Elem { item, tag: tag::PATH });
         let _lock = self.files.lock();
         self.files.copied.insert(path.to_vec(), (item, context));

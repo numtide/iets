@@ -191,6 +191,20 @@ impl Vm {
         })
     }
 
+    /// `access` for a builtin that reads a file. Nix follows the links before it reads: `realisePath` in N/primops.cc.
+    pub(crate) fn access_to_read<'p>(&mut self, path: &'p [u8]) -> Result<Located<'p>, Failed> {
+        self.access(path, true).inspect_err(|_| {
+            if self.error.current.class == Class::Io {
+                self.trace_reading(path);
+            }
+        })
+    }
+
+    #[cold]
+    fn trace_reading(&mut self, path: &[u8]) {
+        self.trace(Msg::new("while realising the context of path '").bytes(path).text("'"), None);
+    }
+
     /// Nix writes each derivation to its store, so an expression can read it.
     fn add_made_derivation(&mut self, path: &[u8]) -> Result<(), Failed> {
         let drv = self.syms.intern(path);
@@ -333,7 +347,7 @@ impl Vm {
     }
 
     pub fn file_text(&mut self, path: &[u8]) -> Result<Cow<'static, [u8]>, Failed> {
-        match self.access(path, true)? {
+        match self.access_to_read(path)? {
             Located::Disk(real) => match sys::read_source(&real) {
                 Ok(text) => Ok(text.into()),
                 Err(error) => Err(self.fail_read("opening", path, error)),
@@ -346,7 +360,7 @@ impl Vm {
 
     /// The names in a folder with their kinds, in no order.
     pub fn folder_files(&mut self, path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>, Failed> {
-        let real = match self.access(path, true)? {
+        let real = match self.access_to_read(path)? {
             Located::Disk(real) => real,
             Located::Names(names) => {
                 let kind = FileKind::Regular { executable: false };
@@ -390,7 +404,7 @@ impl Vm {
     #[cold]
     pub(crate) fn fail_read(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
         let Ok(path) = self.resolved(path, true) else {
-            self.trace(Msg::new("while realising the context of path '").bytes(path).text("'"), None);
+            self.trace_reading(path);
             return Failed;
         };
         if let Some(number) = native::host::number_of(&error) {

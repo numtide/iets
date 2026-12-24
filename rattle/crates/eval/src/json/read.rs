@@ -490,7 +490,7 @@ impl Vm {
 
     #[cold]
     fn fail_json(&mut self, msg: Msg) -> Failed {
-        self.fail(Class::Eval, msg);
+        self.fail(Class::Eval, Msg::default().bytes(msg.as_bytes()));
         self.trace("while decoding a JSON string", None);
         Failed
     }

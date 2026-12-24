@@ -78,6 +78,59 @@ impl Vm {
         })
     }
 
+    /// The error of an operation with files. In a message, Nix names a file of a tree by the place of the tree, which only the
+    /// host knows. So a host runs the builtin that failed again. This must be before any effect of the builtin.
+    pub(crate) fn fail_read_by_host(&mut self, name: &str, args: &[Word]) -> Failed {
+        if !native::host::is_there() || !matches!(self.error.current.class, Class::Io | Class::Host) {
+            return Failed;
+        }
+        let waiting = self.error.set_aside();
+        if self.host_builtin(name, args).is_ok() {
+            self.error.resume(waiting);
+        }
+        Failed
+    }
+
+    /// The same for a copy to the store. If there is a file, a filter has run perhaps.
+    pub(crate) fn fail_add_by_host(&mut self, path: &[u8], name: &str, args: &[Word]) -> Failed {
+        if self.is_unresolved(path) { self.fail_read_by_host(name, args) } else { Failed }
+    }
+
+    /// Whether an operation has failed because there is no such file.
+    fn is_unresolved(&mut self, path: &[u8]) -> bool {
+        if !native::host::is_there() {
+            return false;
+        }
+        let waiting = self.error.set_aside();
+        let kind = self.file_kind(path, true);
+        self.error.resume(waiting);
+        !matches!(kind, Ok(Some(_)))
+    }
+
+    /// The kind of a file for `readFileType`, which follows no links at all.
+    fn kind_without_links(&mut self, path: &[u8]) -> Result<FileKind, Failed> {
+        if let Some(link) = self.link_above(path)? {
+            let msg = Msg::new("path '").bytes(&link).text("' (or its ancestor) is a symlink");
+            return Err(self.failed(Class::Io, msg));
+        }
+        match self.file_kind(path, false)? {
+            Some(kind) => Ok(kind),
+            None => Err(self.fail_no_path(path)),
+        }
+    }
+
+    /// The last folder of a path that is a link.
+    fn link_above(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>, Failed> {
+        let mut folder = parent(path);
+        while folder != b"/" {
+            if self.file_kind(folder, false)? == Some(FileKind::Link) {
+                return Ok(Some(folder.to_vec()));
+            }
+            folder = parent(folder);
+        }
+        Ok(None)
+    }
+
     /// The path with its store objects there.
     fn realised_path(&mut self, path: Vec<u8>, context: CtxId) -> Result<Vec<u8>, Failed> {
         match self.realise(path, context)? {
@@ -108,7 +161,10 @@ fn import(vm: &mut Vm, a: Args) -> Answer {
     if let Some(drv) = vm.drv_at(&path)? {
         return vm.import_drv(drv);
     }
-    result(vm.import(&path))
+    match vm.import(&path) {
+        ERR if vm.is_unresolved(&path) => Err(vm.fail_read_by_host("import", &[vm.arg(a, 0)])),
+        cell => result(cell),
+    }
 }
 
 fn scoped_import(vm: &mut Vm, a: Args) -> Answer {
@@ -117,7 +173,12 @@ fn scoped_import(vm: &mut Vm, a: Args) -> Answer {
         return vm.import_drv(drv);
     }
     let scope = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.scopedImport")?;
-    vm.import_with(scope, &path)
+    match vm.import_with(scope, &path) {
+        Err(Failed) if vm.is_unresolved(&path) => {
+            Err(vm.fail_read_by_host("scopedImport", &[vm.arg(a, 0), vm.arg(a, 1)]))
+        }
+        result => result,
+    }
 }
 
 fn find_file(vm: &mut Vm, a: Args) -> Answer {
@@ -144,7 +205,7 @@ fn path_exists(vm: &mut Vm, a: Args) -> Answer {
 
 fn read_file(vm: &mut Vm, a: Args) -> Answer {
     let path = vm.need_file_path(vm.arg(a, 0))?;
-    let text = vm.file_text(&path)?;
+    let text = vm.file_text(&path).map_err(|_| vm.fail_read_by_host("readFile", &[vm.arg(a, 0)]))?;
     if text.contains(&0) {
         let path = vm.resolved(&path, true)?;
         let msg = Msg::new("the contents of the file '").path(&path).text("' cannot be represented as a Nix string");
@@ -156,15 +217,13 @@ fn read_file(vm: &mut Vm, a: Args) -> Answer {
 
 fn read_file_type(vm: &mut Vm, a: Args) -> Answer {
     let path = vm.need_file_path(vm.arg(a, 0))?;
-    match vm.file_kind(&path, false)? {
-        Some(kind) => Ok(vm.word_of_kind(kind)),
-        None => Err(vm.fail_no_path(&path)),
-    }
+    let kind = vm.kind_without_links(&path).map_err(|_| vm.fail_read_by_host("readFileType", &[vm.arg(a, 0)]))?;
+    Ok(vm.word_of_kind(kind))
 }
 
 fn read_dir(vm: &mut Vm, a: Args) -> Answer {
     let path = vm.need_file_path(vm.arg(a, 0))?;
-    let files = vm.folder_files(&path)?;
+    let files = vm.folder_files(&path).map_err(|_| vm.fail_read_by_host("readDir", &[vm.arg(a, 0)]))?;
     let mut entries = Vec::with_capacity(files.len());
     for (name, kind) in files {
         let kind = vm.word_of_kind(kind);
@@ -231,7 +290,9 @@ fn path(vm: &mut Vm, a: Args) -> Answer {
     if read.name.is_empty() {
         read.name = store_name(path).to_vec();
     }
-    vm.add_path(&path.clone(), &read)
+    let path = path.clone();
+    let added = vm.add_path(&path, &read);
+    added.map_err(|_| vm.fail_add_by_host(&path, "path", &[vm.arg(a, 0)]))
 }
 
 fn read_path_arg(vm: &mut Vm, name: Sym, cell: Word, at: Place, args: &mut PathArgs) -> Result<(), Failed> {
@@ -325,7 +386,8 @@ fn filter_source(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.filterSource";
     let filter = vm.need(Vm::need_function, vm.arg(a, 0), why)?;
     let name = store_name(&path).to_vec();
-    vm.add_path(&path, &PathArgs { path: None, context, name, filter, method: Method::Nar, expected: None })
+    let args = PathArgs { path: None, context, name, filter, method: Method::Nar, expected: None };
+    vm.add_path(&path, &args).map_err(|_| vm.fail_add_by_host(&path, "filterSource", &[vm.arg(a, 0), vm.arg(a, 1)]))
 }
 
 fn to_file(vm: &mut Vm, a: Args) -> Answer {

@@ -11,6 +11,7 @@ use crate::par;
 use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
 use crate::source::SELECTING;
 use crate::sym;
+use crate::sys::opaque;
 use crate::table::{NumberMap, pair};
 use crate::vm::Vm;
 use crate::word::*;
@@ -395,14 +396,20 @@ impl Vm {
         unsafe {
             let slots = self.all_slots(set);
             let mut has_defaults = false;
-            for (i, &slot) in self.slow.plans[plan as usize].iter().enumerate() {
+            let plan = &self.slow.plans[plan as usize];
+            let mut left = plan.len() as u32;
+            while left != 0 {
+                // LLVM would unroll this loop, but most functions have few names.
+                left = opaque(left).wrapping_sub(1);
+                let i = left as usize;
+                let slot = *plan.get_unchecked(i);
                 *to.add(i) = if slot < CONSTANT {
                     *slots.add(slot as usize)
                 } else if slot == NONE {
                     has_defaults = true;
                     HOLE
                 } else {
-                    *self.code.consts.start().add((slot - CONSTANT) as usize)
+                    *self.code.consts.entry_at((slot - CONSTANT) as usize)
                 };
             }
             Ok(has_defaults)

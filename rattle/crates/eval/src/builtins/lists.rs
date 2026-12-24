@@ -75,7 +75,8 @@ fn map(vm: &mut Vm, a: Args) -> Answer {
     if list == EMPTY_LIST {
         return Ok(list);
     }
-    let f = vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.map")?;
+    let f = vm.need_function(vm.arg(a, 0));
+    let f = vm.explain(f, "while evaluating the first argument passed to builtins.map")?;
     Ok(vm.heap.list_of(vm.length(list), |heap, i| heap.app(f, &[heap.item(list, i)])))
 }
 
@@ -272,7 +273,8 @@ const CONCAT_MAP: Reasons = Reasons {
 
 #[inline(always)]
 fn function_and_list(vm: &mut Vm, a: Args, why: &Reasons) -> Result<(Word, Word), Failed> {
-    let f = vm.need(Vm::need_function, vm.arg(a, 0), why.function)?;
+    let f = vm.need_function(vm.arg(a, 0));
+    let f = vm.explain(f, why.function)?;
     Ok((f, vm.list_for(vm.arg(a, 1), why.list)?))
 }
 

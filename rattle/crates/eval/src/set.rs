@@ -7,6 +7,9 @@
 //!
 //! All functions take a value word that is a set, if they do not say something else.
 
+use std::mem::MaybeUninit;
+
+use crate::code::{Lit, op};
 use crate::heap::{SLOTS, at, copy_words, header, kind_at, word_of, write_pair};
 use crate::par;
 use crate::shape::{PlanId, Run};
@@ -14,6 +17,8 @@ use crate::table::pair;
 use crate::vm::Vm;
 use crate::word::*;
 
+/// `UPDL` and `LUPD` take a literal with up to this many names.
+pub(crate) const SMALL_LITERAL: u32 = 64;
 /// `a // b` with this many names or more makes an overlay.
 const OVERLAY_NAMES: u32 = 256;
 /// The shape word of an overlay whose names nobody needed yet.
@@ -434,6 +439,51 @@ impl Vm {
         }
     }
 
+    /// Does an `UPDL` or a `LUPD`, whose first word is `word`. `frame` can move.
+    #[inline(never)]
+    pub(crate) unsafe fn update_literal<const MANY: bool>(
+        &mut self,
+        set: Word,
+        word: u32,
+        mut frame: *mut u32,
+    ) -> (Word, *mut u32) {
+        let lit = self.code.lits.get(word >> 8);
+        // The copies read 8 cells at once.
+        let mut cells = [const { MaybeUninit::<Word>::uninit() }; SMALL_LITERAL as usize + 8];
+        for (i, cell) in cells[..lit.n as usize].iter_mut().enumerate() {
+            let descriptor = self.code.descs.get(lit.desc + i as u32);
+            let (value, moved) = unsafe { self.build::<MANY>(descriptor, frame) };
+            cell.write(value);
+            frame = moved;
+        }
+        (unsafe { self.update_with(set, lit, cells.as_ptr().cast(), word & 0xFF == op::UPDL) }, frame)
+    }
+
+    /// `//` of a set and a literal with these cells. The literal is the right side if `is_right` holds.
+    #[inline(always)]
+    unsafe fn update_with(&mut self, set: Word, lit: Lit, cells: *const Word, is_right: bool) -> Word {
+        unsafe {
+            if set != EMPTY_SET {
+                let shape = self.shape_word(set);
+                let (left, right) = if is_right { (shape, lit.shape) } else { (lit.shape, shape) };
+                if let Some(plan) = self.shapes.known_plan(left, right) {
+                    let (origin, slots) = (self.origin_of(set), self.all_slots(set));
+                    let (origins, sides) = if is_right {
+                        ((origin, lit.origin), (slots, cells))
+                    } else {
+                        ((lit.origin, origin), (cells, slots))
+                    };
+                    let origin = self.update_origin(plan, origins, right);
+                    return self.planned_set(plan, origin, sides);
+                }
+            }
+            let object = self.alloc_set(lit.shape, lit.n as usize, lit.origin);
+            copy_words(cells, object.add(SLOTS), lit.n as usize);
+            let literal = word_of(object);
+            if is_right { self.update(set, literal) } else { self.update(literal, set) }
+        }
+    }
+
     #[inline(never)]
     unsafe fn update_first(&mut self, a: Word, b: Word) -> Word {
         // They can come from `new_empty_set`.
@@ -456,8 +506,22 @@ impl Vm {
     #[inline(always)]
     unsafe fn update_by_plan(&mut self, plan: PlanId, a: Word, b: Word) -> Word {
         unsafe {
-            let origin = self.update_origin(plan, a, b);
-            let (left, right) = (self.all_slots(a), self.all_slots(b));
+            let origins = (self.origin_of(a), self.origin_of(b));
+            let origin = self.update_origin(plan, origins, self.shape_word(b));
+            let sides = (self.all_slots(a), self.all_slots(b));
+            self.planned_set(plan, origin, sides)
+        }
+    }
+
+    /// `left` and `right` are the slots of both sides.
+    #[inline(always)]
+    unsafe fn planned_set(
+        &mut self,
+        plan: PlanId,
+        origin: OriginId,
+        (left, right): (*const Word, *const Word),
+    ) -> Word {
+        unsafe {
             let (shape, n) = {
                 let plan = self.shapes.whole_plan(plan);
                 (plan.shape, plan.size as usize)
@@ -468,10 +532,9 @@ impl Vm {
         }
     }
 
-    /// The same two literals meet again and again, so a plan keeps the last answer.
+    /// The same two literals meet again and again, so a plan keeps the last answer. `shape` is that of the right side.
     #[inline(always)]
-    unsafe fn update_origin(&mut self, plan: PlanId, a: Word, b: Word) -> OriginId {
-        let (left, right) = (self.origin_of(a), self.origin_of(b));
+    fn update_origin(&mut self, plan: PlanId, (left, right): (OriginId, OriginId), shape: ShapeId) -> OriginId {
         if left | right == 0 {
             return 0;
         }
@@ -479,7 +542,6 @@ impl Vm {
         if (last.0, last.1) == (left, right) {
             return last.2;
         }
-        let shape = self.shape_word(b);
         let origin = self.origins.pair(left, right, shape);
         self.shapes.keep_origins(plan, (left, right, origin));
         origin

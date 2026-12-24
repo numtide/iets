@@ -16,6 +16,7 @@ use crate::origin::Origins;
 use crate::par::{self, Guard};
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
+use crate::set::SMALL_LITERAL;
 use crate::shape::Shapes;
 use crate::source::{
     DynamicName, SELECTING, Trail, UnitSource, WHOLE_SET, interpolation_of, position_of, selection_text, start_of,
@@ -877,7 +878,7 @@ impl Gen<'_> {
             let is_kept = match word & 0xFF {
                 op::ENTER | op::LSET => true,
                 op::MK | op::ADYN => keeps(&self.words[at + 1]),
-                op::SET => {
+                op::SET | op::UPDL | op::LUPD => {
                     let lit = self.code.lits.get(a as u32);
                     self.code.descs.all()[lit.desc as usize..][..lit.n as usize].iter().any(keeps)
                 }
@@ -1509,17 +1510,48 @@ impl Gen<'_> {
     /// The right side comes first, as in `ExprOpUpdate::evalForUpdate` of N/eval.cc. An error about a side that is no set has
     /// no position.
     fn update(&mut self, node: Node) -> Result<()> {
-        self.side_of_update(node.b, op::CHKS, "in the right operand of '//'")?;
+        let (left, right) = ("in the left operand of '//'", "in the right operand of '//'");
+        if self.is_small_literal(node.b) {
+            let literal = self.side_literal(node.b)?;
+            return self.side_of_update(node.a, left, |_| Ok((op::UPDL, literal)));
+        }
+        if self.is_small_literal(node.a) {
+            return self.side_of_update(node.b, right, |this| Ok((op::LUPD, this.side_literal(node.a)?)));
+        }
+        self.side_of_update(node.b, right, |_| Ok((op::CHKS, 0)))?;
         self.emit(op::PUSH, 0);
-        self.side_of_update(node.a, op::UPD, "in the left operand of '//'")
+        self.side_of_update(node.a, left, |_| Ok((op::UPD, 0)))
     }
 
-    /// `op` checks the value.
-    fn side_of_update(&mut self, n: NodeId, op: u32, text: &str) -> Result<()> {
+    /// Whether this is a literal for `UPDL` and `LUPD`: `SET` would be the only operation for it.
+    fn is_small_literal(&mut self, n: NodeId) -> bool {
+        let node = self.tree.node(n);
+        if node.kind != NodeKind::Set {
+            return false;
+        }
+        let set = self.tree.sets[node.a as usize];
+        !set.recursive && set.dynamic == 0 && (1..=SMALL_LITERAL).contains(&set.count) && !self.needs_slots(node.a)
+    }
+
+    fn side_literal(&mut self, n: NodeId) -> Result<LitId> {
+        let node = self.tree.node(n);
+        let literal = self.literal(node.a)?;
+        self.note_set(literal, node);
+        Ok(literal)
+    }
+
+    /// The operation that `last` gives checks the value.
+    fn side_of_update(
+        &mut self,
+        n: NodeId,
+        text: &str,
+        last: impl FnOnce(&mut Self) -> Result<(u32, u32)>,
+    ) -> Result<()> {
         let first = self.words.len();
         self.expr(n, false)?;
+        let (op, a) = last(self)?;
         self.at = NONE;
-        self.emit(op, 0);
+        self.emit(op, a);
         if self.tree.node(n).kind != NodeKind::Update {
             self.within(first, text, self.position(n));
         }
@@ -1930,7 +1962,7 @@ mod tests {
     use crate::testing::{eval, vm};
 
     /// Together they need each operation of `code.rs`.
-    const CASES: [(&str, &str); 25] = [
+    const CASES: [(&str, &str); 26] = [
         ("let a = 1; f = x: a + x; in f 2", "3"),
         ("let a = b; b = c; c = 1; in [ a b ]", "[ 1 1 ]"),
         ("let s = { a.b = 1; }; in (x: x.a.b) s", "1"),
@@ -1955,7 +1987,12 @@ mod tests {
         ("let f = a: b: [ (a + b) (a - b) (a * b) (a / b) (-a) ]; in f 7 2", "[ 9 5 14 3 -7 ]"),
         ("let f = a: \"x${a}y\" + a; in f \"1\"", "\"x1y1\""),
         ("let f = a: /. + \"/b/${a}\"; in [ (f \"c\") (/b/${\"c\"}/d) ]", "[ /b/c /b/c/d ]"),
-        ("let f = a: b: a // b // { c = 3; }; in f { a = 1; } { a = 2; }", "{ a = 2; c = 3; }"),
+        ("let f = a: b: a // b; in f { a = 1; c = 3; } { a = 2; }", "{ a = 2; c = 3; }"),
+        (
+            "let f = a: [ (a // { b = a; }) ({ b = 2; } // a) ]; in map f [ { } { a = 1; } { a = 1; b = 1; } ]",
+            "[ [ { b = { }; } { b = 2; } ] [ { a = 1; b = { a = 1; }; } { a = 1; b = 2; } ] \
+             [ { a = 1; b = { a = 1; b = 1; }; } { a = 1; b = 1; } ] ]",
+        ),
         ("let f = a: b: a ++ b ++ [ 3 ]; in f [ 1 ] [ 2 ]", "[ 1 2 3 ]"),
         ("let f = n: { a = 1; ${n} = 2; ${null} = 3; }; in f \"b\"", "{ a = 1; b = 2; }"),
         ("let f = s: with s; let g = y: a + y; in g 1; in f { a = 1; }", "2"),

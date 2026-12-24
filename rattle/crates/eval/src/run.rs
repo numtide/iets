@@ -950,6 +950,17 @@ impl Vm {
                                     pc = pc.add(1);
                                     return_or_continue!(next);
                                 }
+                                op::UPDL | op::LUPD => {
+                                    if !self.is_set(acc) {
+                                        self.fail_type("a set", acc);
+                                        leave_to!(Next::Fail);
+                                    }
+                                    let (value, frame) = self.update_literal::<MANY>(acc, *pc, fp);
+                                    (acc, fp) = (value, frame);
+                                    let next = *pc.add(1);
+                                    pc = pc.add(1);
+                                    return_or_continue!(next);
+                                }
                                 op::LCAT => {
                                     let left = pop!();
                                     try_acc!(self.concat_two_lists(left, acc));

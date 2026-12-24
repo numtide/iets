@@ -1,6 +1,7 @@
 # The cases that may start again with one thread, if several threads evaluate. The result is right, but all work is done two times.
 # Most of them print or trace a set or a list without `--strict`: the text shows which cells have a value. The others have an error
-# or a text in a walk whose order only one thread knows. A new line needs a reason: a real program can lose half of its time there.
+# or a text in a walk whose order only one thread knows, or a value without an end that Nix does not reach. A new line needs a
+# reason: a real program can lose half of its time there.
 builtins/argument_order.txt
 builtins/basics.txt
 builtins/fuzz.txt
@@ -200,3 +201,4 @@ semantics/threads-texts
 semantics/threads-unordered
 semantics/trace-lazy
 semantics/trace-nested-string
+semantics/update-literal

@@ -165,6 +165,10 @@ operations! {
     WVAR(Count, Name; list) 0 0,
     /// `acc // top`. The right side comes first, because Nix evaluates it first.
     UPD(None) 1 0,
+    /// `acc // {..}`, without an object for the right side.
+    UPDL(Literal) 0 0,
+    /// `{..} // acc`, without an object for the left side.
+    LUPD(Literal) 0 0,
     /// `top ++ acc`.
     LCAT(None) 1 0,
     /// Joins `a` parts to a string.

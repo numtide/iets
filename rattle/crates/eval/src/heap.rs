@@ -818,10 +818,10 @@ impl Heap {
         ends
     }
 
-    /// After a collection: the new ends. Nobody can reach the memory after them, so `zero` cleans it, or it gets `poison` in each
-    /// word. With several threads, the one that takes a part cleans it: see `Part::note_old`. The words after the old ends that
-    /// `copy_words` wrote too much can be dead now.
-    pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>, zero: &dyn Fn(usize, usize)) {
+    /// After a collection: the new ends. Nobody can reach the memory after them, so it becomes zero, or it gets `poison` in each
+    /// word. It stays in the process, because new memory from the system would cost more. With several threads, the one that takes a
+    /// part cleans it: see `Part::note_old`. The words after the old ends that `copy_words` wrote too much can be dead now.
+    pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>) {
         self.resident = self.resident();
         let old = std::mem::replace(&mut self.ends, Ends { objects: at(to.objects), thunks: at(to.thunks) });
         let parts = [
@@ -833,7 +833,7 @@ impl Heap {
             match poison {
                 Some(word) => unsafe { std::slice::from_raw_parts_mut(from, to.offset_from_unsigned(from)) }.fill(word),
                 None if par::is_on() => part.note_old(to.addr()),
-                None => zero(from.addr(), to.addr()),
+                None => unsafe { sys::zero(from.addr(), to.addr()) },
             }
         }
     }
@@ -1493,7 +1493,7 @@ mod tests {
             let copy = heap.alloc(2);
             unsafe {
                 copy_words(words.as_ptr(), copy, 2);
-                heap.shrink(ends, poison, &|from, to| sys::zero(from, to));
+                heap.shrink(ends, poison);
                 let left: Vec<u32> = (0..LANE).map(|i| *copy.add(i)).collect();
                 assert_eq!(left, [poison.unwrap_or(0); LANE]);
             }

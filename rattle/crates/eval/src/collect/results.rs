@@ -191,7 +191,7 @@ impl Vm {
             }
             crate::sys::clean(self.machine.sp.addr(), OPERANDS_END);
             let poison = (self.options.collect_stress != 0).then_some(POISON);
-            self.heap.shrink(copy.ends, poison, &|from, to| crate::sys::zero(from, to));
+            self.heap.shrink(copy.ends, poison);
         }
         if cfg!(debug_assertions) {
             self.heap.note_starts(copy.ends, [Vec::new(), Vec::new()]);

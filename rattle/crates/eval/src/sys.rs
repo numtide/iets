@@ -299,11 +299,19 @@ const LASTING: usize = 3;
 impl<T: Copy> Lasting<T> {
     /// Number `number`. The memory stays for the next evaluator, which wants the same room.
     pub fn new(number: usize, room: usize, what: &'static str) -> Lasting<T> {
-        static AREAS: [OnceLock<usize>; LASTING] = [const { OnceLock::new() }; LASTING];
-        let room = room_for(if cfg!(miri) { 1 << 23 } else { room * size_of::<T>() });
-        let start = *AREAS[number].get_or_init(|| match memory::reserve(0, room, false) {
-            Ok(start) => start.addr(),
-            Err(_) => exit_full(what),
+        static AREAS: [OnceLock<(usize, usize)>; LASTING] = [const { OnceLock::new() }; LASTING];
+        const LEAST: usize = 1 << 20;
+        let (start, room) = *AREAS[number].get_or_init(|| {
+            let room = if cfg!(miri) { 1 << 23 } else { room * size_of::<T>() };
+            // The heap has most of a small address space already, and other tables need the rest.
+            let mut room = if has_address_limit() { (room_for(room) / 16).next_multiple_of(LEAST) } else { room };
+            loop {
+                match memory::reserve(0, room, false) {
+                    Ok(start) => return (start.addr(), room),
+                    Err(_) if room <= LEAST => exit_full(what),
+                    Err(_) => room = (room / 2).next_multiple_of(LEAST),
+                }
+            }
         });
         let start = pointer(start) as *mut T;
         if cfg!(miri) {

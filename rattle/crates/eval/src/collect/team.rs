@@ -7,8 +7,8 @@ use std::thread::Builder;
 use native::near::Processors;
 
 use super::MIB;
+use crate::par;
 use crate::vm::Vm;
-use crate::{par, sys};
 
 /// How many threads a collection may use, and where they run.
 #[derive(Clone, Copy)]
@@ -64,15 +64,6 @@ impl Vm {
         // The evaluator has the threads already, but they sleep.
         let count = if par::is_on() && is_large { self.par.team.width() as usize } else { 1 };
         Crew { count, near: self.par.near }
-    }
-}
-
-impl Crew {
-    /// Makes memory zero that the evaluator needs again soon. New memory from the system would cost more.
-    pub unsafe fn clean(&self, from: usize, to: usize) {
-        const PART: usize = 4 * MIB;
-        let parts = (to - from).div_ceil(PART);
-        self.each(parts, |i| unsafe { sys::zero(from + i * PART, to.min(from + (i + 1) * PART)) });
     }
 }
 

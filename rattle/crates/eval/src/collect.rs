@@ -551,12 +551,11 @@ impl Vm {
             let starts = cfg!(debug_assertions).then(|| slide.starts(shapes));
             slide.move_all(shapes, crew);
             let poison = (self.options.collect_stress != 0).then_some(POISON);
-            let clean = |from, to| crew.clean(from, to);
             collector.borders.retain(|border| border.objects <= fence.objects);
             slide.borders().for_each(|objects| collector.borders.push(EndWords { objects, ..ends }));
             collector.settled = ends;
             collector.crossings.note_collection(old, fence, ends);
-            heap.shrink(ends, poison, &clean);
+            heap.shrink(ends, poison);
             if let Some(starts) = starts {
                 heap.note_starts(fence, starts);
             }

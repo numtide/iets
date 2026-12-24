@@ -28,7 +28,12 @@ pub enum OriginEntry {
     Each(Word),
     /// `functionArgs` of a function.
     Formals(BodyId),
+    /// A set of the host: the index in `Vm::host_places`.
+    Host(u32),
 }
+
+/// The file of a place that only the host knows. The byte is its number there.
+pub const HOST_FILE: FileId = u32::MAX - 1;
 
 impl OriginEntry {
     fn hash(self) -> u32 {
@@ -39,6 +44,7 @@ impl OriginEntry {
             OriginEntry::Value(origin) => (pair(3, origin), 0),
             OriginEntry::Each(list) => (pair(4, list), 0),
             OriginEntry::Formals(body) => (pair(5, body), 0),
+            OriginEntry::Host(index) => (pair(6, index), 0),
         };
         let mixed = (key.rotate_left(29) ^ more as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         (mixed >> 32) as u32
@@ -176,6 +182,9 @@ impl Vm {
             (OriginEntry::Lit(literal), name) => self.literal_pos(literal, name),
             (OriginEntry::Formals(body), name) => self.formal_pos(body, name),
             (OriginEntry::Dynamic { at, .. }, _) => Some(at),
+            (OriginEntry::Host(index), name) => {
+                self.host_places[index as usize].get(&name).map(|&byte| Pos { file: HOST_FILE, byte })
+            }
             _ => None,
         }
     }
@@ -199,6 +208,9 @@ impl Vm {
                 self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file
             }
             (OriginEntry::Dynamic { at, .. }, _) => at.file,
+            (OriginEntry::Host(index), name) => {
+                return self.host_places[index as usize].contains_key(&name).then_some(HOST_FILE);
+            }
             _ => return None,
         };
         Some(file).filter(|&file| self.is_in_file(file))
@@ -217,7 +229,7 @@ impl Vm {
                     let form = &self.code.forms[self.code.body(body).form as usize];
                     return form.names.binary_search(&name).ok().map(|_| (entry, name));
                 }
-                OriginEntry::Dynamic { .. } => return Some((entry, name)),
+                OriginEntry::Dynamic { .. } | OriginEntry::Host(_) => return Some((entry, name)),
                 OriginEntry::Pair { left, right, right_shape } => {
                     origin = if self.shapes.find(right_shape, name).is_some() { right } else { left };
                 }

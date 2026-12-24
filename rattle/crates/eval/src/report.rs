@@ -54,6 +54,11 @@ impl Vm {
         lines.lines
     }
 
+    /// `error_lines` for a host: text, position, always.
+    pub(crate) fn failure_lines(&mut self, full: bool) -> Vec<(Vec<u8>, Option<Pos>, bool)> {
+        self.error_lines(full).into_iter().map(|line| (line.text, line.at, line.always)).collect()
+    }
+
     /// The position of the current error.
     pub(crate) fn place_of_error(&mut self) -> Option<Pos> {
         self.error_lines(false).swap_remove(0).at
@@ -224,6 +229,11 @@ impl Lines {
     }
 
     fn step(&mut self, vm: &mut Vm, step: Step) {
+        if let Step::Result(builtin) | Step::Argument(builtin) = step
+            && matches!(BUILTINS[builtin as usize].name, "callHost" | "forceHost")
+        {
+            return self.place_waiting(None);
+        }
         match step {
             Step::Text(index) => {
                 let trace = vm.error.trace(index).clone();

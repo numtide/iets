@@ -1,0 +1,380 @@
+/* eval_core.h: the border between Nix (the host) and an evaluator (the core). C11 and C++17.
+ *
+ * The core only evaluates. Nix reads files, fetches, builds, writes to the store and prints. SPEC.md has the reasons.
+ *
+ * Words used here
+ *   asking thread   the thread of Nix that is inside a function of ec_core
+ *   any thread      also threads that the core made
+ *
+ * Rules for both sides
+ *   1. No C++ exception, longjmp or panic goes through a function of this file.
+ *   2. What a pointer in an answer points to belongs to the side that answered. It stays until the next call of a function
+ *      of that side by the asking thread. The receiver copies what it needs. Arguments stay until the function returns.
+ *   3. A function that can fail returns 0, or the number of an error. `error` describes it. An error stays until `end`.
+ *   4. Fields and arguments with the name `zero` are 0. A later version can use them.
+ *   5. Texts are bytes with a size. They have no zero byte at the end, and they need not be UTF-8. */
+#ifndef EVAL_CORE_H
+#define EVAL_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
+ * equality. If one is different, there is no core. */
+#define EC_VERSION 1
+
+typedef struct ec_text {
+  const char *data;
+  size_t size;
+} ec_text;
+
+/* ---- Numbers ------------------------------------------------------------------------------------------------------- */
+
+/* A value of one side. Each side has its own numbers, and 0 is no value.
+ * One value has one number while anybody can compare it: two equal numbers of one side are the same cell. */
+enum ec_side { EC_CORE = 1, EC_HOST = 2 };
+typedef struct ec_ref {
+  uint64_t id;
+  uint32_t side;
+  uint32_t zero;
+} ec_ref;
+
+/* A place in a source text.
+ *   0              no place
+ *   EC_ASKER       the place where the receiver of this answer asked for the value. Only the receiver knows it.
+ *   EC_HOST_POS|n  a place of the host, n < 2^32. The core gives it back, or asks `place` where it is.
+ *   else           a place of the core: EC_CORE_POS(file, byte). `file` starts at 1, and `byte` at 0. */
+typedef uint64_t ec_pos;
+#define EC_ASKER ((ec_pos)1)
+#define EC_HOST_POS ((ec_pos)1 << 63)
+#define EC_CORE_POS(file, byte) ((ec_pos)(file) << 32 | (uint32_t)(byte))
+
+/* The number of an error. */
+typedef uint64_t ec_failure;
+#define EC_OK ((ec_failure)0)
+/* Only from `file` and `text` of the core, before it evaluated or printed anything: Nix evaluates this source itself. */
+#define EC_NOT_MINE (~(ec_failure)0)
+
+/* ---- Values -------------------------------------------------------------------------------------------------------- */
+
+enum ec_kind {
+  EC_NULL = 1,
+  EC_BOOL,     /* number */
+  EC_INT,      /* number */
+  EC_FLOAT,    /* real */
+  EC_STRING,   /* text, contexts */
+  EC_PATH,     /* text: absolute, without "." and ".."; tree */
+  EC_LIST,     /* items */
+  EC_SET,      /* attrs; pos. Two answers with the same `self` are the same set, and the receiver makes one set of them */
+  EC_FUNCTION, /* a function of the language: function; pos */
+  EC_BUILTIN,  /* text: the name as in `builtins`; items: the arguments that it has already */
+  EC_EXTERNAL, /* only from the host, for values of plugins */
+};
+
+/* The order of attrs from the core: the order in which Nix would have made the symbols, if the core knows it and the
+ * set has at most 100 names. Else the order of the bytes. `nix flake check` shows this order. */
+typedef struct ec_attr {
+  uint32_t name; /* ask `name` */
+  uint32_t zero;
+  ec_pos pos;
+  ec_ref value;
+} ec_attr;
+
+typedef struct ec_formal {
+  uint32_t name;
+  uint32_t has_default;
+  ec_pos pos;
+} ec_formal;
+
+/* The host fills it for its functions too: the core needs the formals for `functionArgs` and for a call with a set. */
+typedef struct ec_function {
+  uint64_t code;         /* functions with the same number have the same name, formals and places */
+  uint32_t name;         /* for messages, 0 if it has none */
+  uint32_t argument;     /* `x` of `x: ...` and of `{ ... } @ x: ...`, 0 if absent */
+  uint32_t has_formals;
+  uint32_t has_ellipsis;
+  size_t formal_count;   /* in the order of their names as bytes */
+  const ec_formal *formals;
+  ec_pos doc_begin, doc_end; /* the comment that `:doc` shows, or 0 */
+} ec_function;
+
+/* A value whose outermost level is evaluated. Only the fields that enum ec_kind names have a meaning. */
+typedef struct ec_value {
+  uint32_t kind;
+  uint32_t tree;         /* EC_PATH: 0 is the file system of the evaluation; 1 is "<nix/...>"; others belong to the host */
+  ec_ref self;           /* the value itself, so that the receiver can give it back */
+  ec_pos pos;
+  int64_t number;
+  double real;
+  ec_text text;
+  size_t count;          /* of contexts, items or attrs */
+  const ec_text *contexts; /* as `NixStringContextElem::to_string`, without the store folder: "P", "=D.drv", "!out!D.drv" */
+  const ec_ref *items;
+  const ec_attr *attrs;
+  const ec_function *function;
+} ec_value;
+
+enum ec_state { EC_WAITING, EC_DONE, EC_RUNNING };
+
+/* ---- Errors and messages ------------------------------------------------------------------------------------------- */
+
+/* The class of C++ that callers in Nix catch. `tryEval` catches EC_THROWN and EC_ASSERTION. The eval cache keeps an
+ * EvalError for ever, so the difference between EC_EVAL (also an integer overflow) and EC_STACK_OVERFLOW (the depth) is
+ * important. */
+enum ec_class {
+  EC_ERROR,              /* Error: files, store, builds, and all that is not below */
+  EC_EVAL_BASE,
+  EC_EVAL,
+  EC_ASSERTION,
+  EC_THROWN,
+  EC_ABORT,
+  EC_TYPE,
+  EC_UNDEFINED_VARIABLE,
+  EC_MISSING_ARGUMENT,
+  EC_INFINITE_RECURSION,
+  EC_STACK_OVERFLOW,
+  EC_IFD,
+  EC_RECOVERABLE,
+  EC_INVALID_PATH,
+  EC_PARSE,
+  EC_RESTRICTED_PATH,
+  EC_FILE_NOT_FOUND,
+  EC_INTERRUPTED,
+  EC_USAGE,              /* Nix adds "Try 'nix --help' for more information." */
+  /* The core cannot go on. No other question of this session has an answer.
+   * EC_CAREFUL: a new session with EC_IN_ORDER will work. EC_DEAD: only Nix can do it. */
+  EC_CAREFUL = 100,
+  EC_DEAD,
+};
+
+typedef struct ec_trace {
+  ec_text text;
+  ec_pos pos;
+  uint32_t always;       /* TracePrint::Always */
+  uint32_t zero;
+} ec_trace;
+
+typedef struct ec_error {
+  uint32_t error_class;
+  uint32_t status;       /* exit status, 1 if nobody set it */
+  uint32_t is_from_expression;
+  uint32_t zero;
+  /* Not 0: the receiver made this error, and this is its number. Then only `traces` has a meaning. */
+  ec_failure origin;
+  ec_text text;          /* without "error: " and without colors of its own, except those that Nix puts into it */
+  ec_pos pos;
+  size_t trace_count;    /* the outermost first, as in ErrorInfo; only those that the receiver does not have yet */
+  const ec_trace *traces;
+  size_t suggestion_count;
+  const ec_text *suggestions; /* the best one first */
+  const int32_t *distances;
+} ec_error;
+
+enum ec_message_kind {
+  EC_TRACE,              /* `builtins.trace`: text is all after "trace: " */
+  EC_WARNING,            /* text, pos and traces of an ErrorInfo with the level lvlWarn */
+  EC_EVALUATION_WARNING, /* `builtins.warn` */
+};
+
+typedef struct ec_message {
+  uint32_t kind;
+  uint32_t zero;
+  ec_text text;
+  ec_pos pos;
+  size_t trace_count;
+  const ec_trace *traces;
+} ec_message;
+
+/* ---- What both sides have ------------------------------------------------------------------------------------------ */
+
+/* Only the asking thread calls these. While the host runs one of its functions for the core, it can ask the core again.
+ *
+ * depth: the nested calls of the language up to here, on both sides together. The receiver goes on counting from it, and
+ * fails with EC_STACK_OVERFLOW above `max_call_depth`. */
+typedef struct ec_values {
+  ec_failure (*force)(void *self, uint64_t value, uint32_t depth, ec_value *out);
+  ec_failure (*call)(void *self, uint64_t function, const ec_ref *argument, uint32_t depth, ec_value *out);
+  /* enum ec_state. It never evaluates. For printers. */
+  int (*look)(void *self, uint64_t value);
+  /* The text of a name. It stays until `end`. */
+  ec_text (*name)(void *self, uint32_t name);
+  void (*error)(void *self, ec_failure number, ec_error *out);
+} ec_values;
+
+/* ---- What Nix offers ----------------------------------------------------------------------------------------------- */
+
+enum ec_file_type { EC_MISSING, EC_REGULAR, EC_EXECUTABLE, EC_FOLDER, EC_LINK, EC_SPECIAL, EC_UNKNOWN };
+
+typedef void (*ec_put)(void *to, ec_text part);
+typedef void (*ec_put_entry)(void *to, ec_text name, uint32_t type); /* EC_UNKNOWN: ask `type` */
+
+enum ec_object_kind {
+  EC_DERIVATION = 1,     /* text */
+  EC_TEXT,               /* text: `toFile` */
+  EC_TREE,               /* source, by its NAR hash */
+  EC_FLAT,               /* source, by the hash of its bytes */
+};
+
+/* A store object that the core computed. */
+typedef struct ec_object {
+  uint32_t kind;
+  uint32_t is_filtered;
+  ec_text path;          /* the store path with the store folder */
+  ec_text text;
+  ec_text source;        /* a path in the file system of the evaluation, without links above its last part */
+  size_t reference_count;
+  const ec_text *references;
+  size_t kept_count;     /* if is_filtered: what stays of the tree, as "/a" and "/a/b" */
+  const ec_text *kept;
+} ec_object;
+
+typedef struct ec_host {
+  uint32_t version;      /* EC_VERSION */
+  uint32_t size;         /* sizeof(ec_host) */
+  void *self;
+  ec_values values;
+
+  /* ---- Any thread, several at the same time. They do not touch a value of Nix or its garbage collector. ---- */
+
+  /* Files of the evaluation: with its access rules, and with trees that exist only in memory. A path is absolute and has no
+   * "." or "..". No function follows a link in the last part of a path; the core walks through links itself.
+   * type: *out is an ec_file_type. EC_MISSING is no error. If the evaluation needs the file, the core then calls `read` or
+   * `list`, so that Nix makes the message: "Path 'x' in the repository ... is not tracked by Git".
+   * read: the bytes of a file, or the text of a link. */
+  ec_failure (*type)(void *self, ec_text path, uint32_t *out);
+  ec_failure (*read)(void *self, ec_text path, void *to, ec_put put);
+  ec_failure (*list)(void *self, ec_text path, void *to, ec_put_entry put);
+  /* May the core read all below this folder itself? Then `put` gets the real folder, one time. Else `put` is not called.
+   * The core may keep a yes until `forget_files`, and it must not follow a link out of the folder. */
+  ec_failure (*locate)(void *self, ec_text folder, void *to, ec_put put);
+
+  /* Is this store object valid? Then *is_valid is 1 and `put` gets its references. An object that `add` got is valid. So is
+   * a tree that Nix shows at a store path and did not copy yet, such as an input of a flake; it has no references. */
+  ec_failure (*references)(void *self, ec_text path, uint32_t *is_valid, void *to, ec_put put);
+  /* A new object. The host copies all and returns at once. It writes later. With EC_READ_ONLY it writes nothing and keeps
+   * the texts of derivations, because a derivation of Nix can need them. The core gives an object one time, and before it
+   * gives any other object, value or question that has its path. */
+  void (*add)(void *self, const ec_object *object);
+
+  /* ---- The asking thread, while it waits for the core, in the order of a sequential evaluation. ---- */
+
+  /* The core never prints. It calls this for each message at the moment when Nix prints it. */
+  void (*message)(void *self, const ec_message *message);
+  /* Runs a builtin of Nix. The core calls it for each builtin that it does not have, or whose effect belongs to Nix:
+   * downloads, fetchTree, getFlake, outputOf, exec, plugins. pos: the place of the call; fetchTree puts it into its result. */
+  ec_failure (*builtin)(void *self, ec_text name, ec_pos pos, const ec_ref *arguments, size_t count, uint32_t depth,
+                        ec_value *out);
+  /* `EvalState::realiseContext` for import from derivation: checks the objects, builds the outputs, allows to read them.
+   * The core calls it for each context with an output, also if the output is there: a setting can forbid it.
+   * The core keeps the answer or the failure: a second pass for the traces must not build again.
+   * `put` gets the text with the real output paths, one time. */
+  ec_failure (*realise)(void *self, ec_text text, const ec_text *contexts, size_t count, void *to, ec_put put);
+  /* Where a place of the host is, for `unsafeGetAttrPos` and for the text of messages. `put` gets the path of the file, or
+   * nothing if the place is in no file. */
+  void (*place)(void *self, ec_pos pos, void *to, ec_put put, uint32_t *line, uint32_t *column);
+  /* Nix evaluates a file that the core refuses. The path has no links, and no folder: "/x/default.nix". */
+  ec_failure (*file)(void *self, ec_text path, uint32_t depth, ec_value *out);
+} ec_host;
+
+/* ---- The start ----------------------------------------------------------------------------------------------------- */
+
+enum ec_flag {
+  EC_PURE = 1 << 0,
+  EC_READ_ONLY = 1 << 1,         /* the store gets nothing. `add` still comes, because pure evaluation needs the names */
+  EC_SHOW_TRACE = 1 << 2,        /* loggerSettings.showTrace: also "from call site" and "while calling ..." */
+  EC_TRACE_VERBOSE = 1 << 3,
+  EC_ABORT_ON_WARN = 1 << 4,
+  EC_WARNINGS_ARE_SHOWN = 1 << 5, /* else the core need not make the texts of warnings */
+  EC_IN_ORDER = 1 << 6,          /* one thread, in the order of Nix from the start. Never fails with EC_CAREFUL */
+};
+
+enum ec_lint { EC_LINT_IGNORE, EC_LINT_WARN, EC_LINT_FATAL };
+
+/* A member of `builtins` of this evaluation, or a builtin that only Nix itself can name. */
+typedef struct ec_builtin {
+  ec_text name;          /* as in `builtins` */
+  uint32_t arity;        /* 0: a constant. `value` has it */
+  uint32_t is_internal;  /* fetchFinalTree and the like: no expression can name it */
+  uint32_t is_global;    /* also a name without `builtins.` */
+  uint32_t is_external;  /* it comes from a plugin or a setting, so the core must use the one of Nix */
+  ec_ref value;
+} ec_builtin;
+
+typedef struct ec_options {
+  uint32_t version;      /* EC_VERSION */
+  uint32_t size;         /* sizeof(ec_options) */
+  uint32_t flags;
+  uint32_t threads;      /* that evaluate. 0: the core decides, at most as many as this process may use */
+  uint32_t max_call_depth;
+  uint32_t lint_url_literals, lint_short_paths, lint_absolute_paths;
+  int64_t now;           /* the time for the core itself. `currentTime` is a constant in `builtins` */
+  uint64_t max_bytes;    /* of memory for values. Above it the core fails with EC_DEAD. 0: its own limit, which is at least
+                          * the memory of this computer */
+  ec_text store_folder;  /* "/nix/store" */
+  ec_text home;          /* for "~/", empty in pure evaluation */
+  size_t feature_count;
+  const ec_text *features; /* experimental features that are on. The core does not start if it does not know one that
+                            * changes the language or a derivation */
+  size_t builtin_count;
+  const ec_builtin *builtins; /* all of them. The core defines no other name */
+} ec_options;
+
+typedef struct ec_core ec_core;
+struct ec_core {
+  uint32_t version;      /* EC_VERSION */
+  uint32_t size;         /* sizeof(ec_core) */
+  void *self;
+  ec_values values;
+
+  /* ---- The asking thread. One thread at a time. ---- */
+
+  /* The value of a file, evaluated to its outermost level. The core adds the trace "while evaluating the file '...':" for
+   * this file and for those that it imports. Nix has no such trace for an error that its parser finds: grammar, double
+   * names, free names. The core finds these at the import, before anything of the file runs.
+   * text NULL: the core reads `path` through the host. `path` has no links and names a file.
+   * else: this is the text, `path` is only its name in messages, and a relative path in it is EC_NOT_MINE. */
+  ec_failure (*file)(void *self, ec_text path, const ec_text *text, uint32_t depth, ec_value *out);
+  /* The file of a place: its path as `file` got it or as the core imported it, and its size in bytes. A name without "/" at
+   * its start is a text of `file` or "derivation-internal.nix" of the core. The host maps it to its own text. */
+  void (*source)(void *self, uint32_t file, ec_text *path, size_t *size);
+  /* Files can have changed. The next import reads them again. Values that exist stay as they are. */
+  void (*forget_files)(void *self);
+  /* "files", "values", "bytes", "starts" and others, for tests and statistics. */
+  void (*statistics)(void *self, void *to, void (*put)(void *to, ec_text name, uint64_t number));
+
+  /* ---- Any thread, also a handler of a signal. ---- */
+
+  /* The question that runs now fails with EC_INTERRUPTED, also if it is in its second pass for the traces or in a `force`
+   * that the asking thread answers itself. Later questions work. */
+  void (*stop)(void *self);
+
+  /* ---- The asking thread, not inside another question. ---- */
+
+  /* The end. No thread runs code of the host after it, and the memory is free. */
+  void (*end)(void *self);
+
+  /* ---- Can be NULL. A host works without them. ---- */
+
+  /* Nix will soon force these values in this order (how 0), or all inside them (how 1). The core can work ahead. A message
+   * or an error of this work comes only when Nix asks. */
+  void (*expect)(void *self, const uint64_t *values, size_t count, uint32_t how);
+  /* Nix has no use for these numbers any more. */
+  void (*release)(void *self, const uint64_t *values, size_t count);
+  /* A text without a file. `first` is the place of its first byte, and relative paths start at `folder`. */
+  ec_failure (*text)(void *self, ec_text text, ec_pos first, ec_text folder, uint32_t depth, ec_value *out);
+};
+
+/* Starts the core, or returns NULL and writes a reason: another version, an old processor, no room in the address space
+ * (`ulimit -v`), an unknown feature. It never waits for ever. `host` and what `options` points to stay until `end`.
+ * A process has at most `eval_core_most()` cores at one time. */
+const ec_core *eval_core_open(const ec_host *host, const ec_options *options, char *why, size_t room);
+uint32_t eval_core_most(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

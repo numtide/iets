@@ -54,7 +54,7 @@ pub struct Files {
     /// Changes when a thread is ready with one of these.
     ended_imports: AtomicU32,
     /// The result cell for each path that was imported, before and after the links are resolved.
-    imported: HashMap<Vec<u8>, Word>,
+    pub(crate) imported: HashMap<Vec<u8>, Word>,
     /// The results of the search, by the path that was tried.
     searched: HashMap<Vec<u8>, Option<Vec<u8>>>,
     /// Whether an entry of the search path exists.
@@ -362,11 +362,20 @@ impl Vm {
 
     #[cold]
     pub(crate) fn fail_no_path(&mut self, path: &[u8]) -> Failed {
+        if native::host::is_there()
+            && let Err(error) = native::host::read_all(path)
+            && let Some(number) = native::host::number_of(&error)
+        {
+            return self.fail_host(number);
+        }
         self.failed(Class::Io, Msg::new("path '").path(path).text("' does not exist"))
     }
 
     #[cold]
     pub(crate) fn fail_io(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
+        if let Some(number) = native::host::number_of(&error) {
+            return self.fail_host(number);
+        }
         if error.kind() == ErrorKind::UnexpectedEof {
             return self.failed(Class::Io, Msg::new("unexpected end-of-file reading from \"").bytes(path).text("\""));
         }
@@ -377,6 +386,10 @@ impl Vm {
 
     /// The path of `<name>`. `search` is a value that is a list of sets with `prefix` and `path`.
     pub fn find_file(&mut self, search: Word, name: &[u8]) -> Word {
+        if native::host::is_there() {
+            let name = self.heap.string(name, 0);
+            return self.host_builtin("findFile", &[search, name]).unwrap_or(ERR);
+        }
         self.search_entries(search).and_then(|entries| self.find_file_in(&entries, name)).unwrap_or(ERR)
     }
 

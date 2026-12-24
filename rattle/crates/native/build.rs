@@ -1,10 +1,10 @@
 /// The C files of `native/`, compiled as `tools/build.sh` does it.
 fn main() {
-    let files = ["sha256", "vm", "fault", "files", "program", "copy", "park"].map(|name| format!("../../native/{name}.c"));
+    let files = ["sha256", "vm", "fault", "files", "program", "copy", "park", "desk"].map(|name| format!("../../native/{name}.c"));
     for file in &files {
         println!("cargo::rerun-if-changed={file}");
     }
     let mut c = cc::Build::new();
-    c.files(&files).opt_level(2).flag("-march=x86-64-v3");
+    c.include("../embed").files(&files).opt_level(2).flag("-march=x86-64-v3");
     c.warnings(true).extra_warnings(true).compile("native");
 }

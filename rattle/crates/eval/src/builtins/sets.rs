@@ -71,6 +71,12 @@ fn unsafe_get_attr_pos(vm: &mut Vm, a: Args) -> Answer {
     // Nix makes the numbers when somebody reads them, too. To find them, the text is compiled again.
     let origin = vm.origin_of(set);
     let Some(file) = vm.attr_file(origin, name) else { return Ok(NULL) };
+    if file == crate::origin::HOST_FILE {
+        let at = vm.attr_place(origin, name).expect("a place");
+        let Some((path, line, column)) = native::host::place(1 << 63 | at.byte as u64) else { return Ok(NULL) };
+        let (file, line, column) = (vm.heap.string(&path, 0), vm.heap.int(line as i64), vm.heap.int(column as i64));
+        return Ok(vm.set_from(&[(sym::FILE, file), (sym::LINE, line), (sym::COLUMN, column)], 0));
+    }
     let args = [vm.heap.int(origin as i64), sym_word(name)];
     let line = vm.heap.app(builtin_word("__lineOfPosition"), &args);
     let column = vm.heap.app(builtin_word("__columnOfPosition"), &args);

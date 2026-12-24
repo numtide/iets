@@ -1,9 +1,6 @@
 //! The hash of a file tree in the NAR format, N/../libutil/archive.cc.
 
 use std::io::Error;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
 use native::files::{FileReader, HERE, read_into};
 use native::sha256::Sha256;
@@ -160,29 +157,26 @@ impl<'k, 'f> Dump<'k, 'f> {
     }
 
     fn node(&mut self, depth: usize) -> Result<(), NarError> {
-        let path = Path::new(std::ffi::OsStr::from_bytes(&self.path));
-        let meta = std::fs::symlink_metadata(path).map_err(self.io(STATUS))?;
-        self.newest = self.newest.max(meta.mtime());
+        let (kind, changed) = crate::sys::kind_and_time(&self.path).map_err(self.io(STATUS))?;
+        self.newest = self.newest.max(changed);
         self.text(b"(");
         self.text(b"type");
-        let kind = meta.file_type();
-        if kind.is_file() {
+        if let FileKind::Regular { executable } = kind {
             self.text(b"regular");
-            if meta.mode() & 0o100 != 0 {
+            if executable {
                 self.text(b"executable");
                 self.text(b"");
             }
             self.text(b"contents");
             self.contents()?;
-        } else if kind.is_dir() {
+        } else if kind == FileKind::Dir {
             self.text(b"directory");
             self.entries(depth + 1)?;
-        } else if kind.is_symlink() {
+        } else if kind == FileKind::Link {
             self.text(b"symlink");
             self.text(b"target");
-            let path = Path::new(std::ffi::OsStr::from_bytes(&self.path));
-            let target = std::fs::read_link(path).map_err(self.io("reading symbolic link"))?;
-            self.text(target.as_os_str().as_bytes());
+            let target = crate::sys::read_link(&self.path).map_err(self.io("reading symbolic link"))?;
+            self.text(&target);
         } else {
             return Err(NarError::Msg(format!("file '{}' has an unsupported type", self.shown_path())));
         }
@@ -197,12 +191,24 @@ impl<'k, 'f> Dump<'k, 'f> {
     fn contents(&mut self) -> Result<(), NarError> {
         self.need_room(8 + SMALL_FILE + 8);
         let start = self.used + 8;
-        let size = read_into(HERE, &self.path, &mut self.buffer[start..start + SMALL_FILE]);
+        let room = &mut self.buffer[start..start + SMALL_FILE];
+        let has_host = native::host::has_files();
+        let place = if has_host { native::host::direct(&self.path) } else { Some((&self.path[..]).into()) };
+        let has_host = place.is_none();
+        let size = match place {
+            Some(path) => read_into(HERE, &path, room),
+            None => native::host::read(&self.path, room),
+        };
         let size = size.map_err(self.io("opening"))?;
         if size <= SMALL_FILE {
             self.put(&(size as u64).to_le_bytes());
             self.used += size;
             self.pad(size);
+            return Ok(());
+        }
+        if has_host {
+            let text = crate::sys::read_file(&self.path).map_err(self.io("opening"))?;
+            self.text(&text);
             return Ok(());
         }
         let mut reader = self.large.take().unwrap_or_else(FileReader::new);

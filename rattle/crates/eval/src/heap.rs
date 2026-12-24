@@ -22,6 +22,8 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
+use native::host;
+
 use crate::par::{self, Team};
 use crate::sym::Syms;
 use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
@@ -333,6 +335,23 @@ impl Heap {
         self.set_thunks(Space::new(all(Part::Thunks, self.rooms.1)));
     }
 
+    /// The end of `take_all`: from now on, each thread takes parts again.
+    pub(crate) fn share_rest(&mut self) {
+        Part::Objects.give_rest(self.hp.addr());
+        Part::Thunks.give_rest(self.tp.addr());
+        self.take_area();
+    }
+
+    /// Lets the host lower the limit, so that the evaluator looks at `native_stop`.
+    pub(crate) fn watch_limit(&mut self) {
+        host::watch(&mut self.object_limit);
+    }
+
+    /// Whether an object has room without a new part.
+    pub(crate) fn has_room(&self) -> bool {
+        self.hp.addr() <= self.object_limit && self.tp.addr() <= self.thunk_limit
+    }
+
     /// Gives the parts away. After this, the thread can make nothing before `set_area`.
     pub(crate) fn take_area(&mut self) -> Area {
         let area = Area {
@@ -372,6 +391,10 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn take_parts(&mut self, is_helper: bool) -> bool {
+        if host::was_stopped() && !is_helper {
+            self.object_limit = self.object_end.saturating_sub(4 * SMALL_WORDS);
+            return false;
+        }
         const KEPT: usize = 16;
         let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
         if is_helper && (is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1)) {

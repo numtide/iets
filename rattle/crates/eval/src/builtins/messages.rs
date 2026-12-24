@@ -84,6 +84,9 @@ pub fn write(message: &[u8]) {
     if is_muted() {
         return;
     }
+    if native::host::is_there() {
+        return native::host::message(0, message.strip_suffix(b"\n").unwrap_or(message));
+    }
     let mut hasher = DefaultHasher::new();
     message.hash(&mut hasher);
     let hash = hasher.finish();

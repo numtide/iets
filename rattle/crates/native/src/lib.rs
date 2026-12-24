@@ -3,6 +3,7 @@
 pub mod copy;
 pub mod fault;
 pub mod files;
+pub mod host;
 pub mod park;
 pub mod pool;
 pub mod program;

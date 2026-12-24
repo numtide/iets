@@ -28,6 +28,7 @@ pub mod git;
 pub mod grammar;
 pub mod hash;
 pub mod heap;
+pub mod host;
 pub mod internal;
 pub mod json;
 #[cfg(feature = "rattle")]

@@ -48,6 +48,7 @@ pub struct Options {
     /// Nix would write nothing to its store. If it does, it checks each derivation again. This evaluator never writes.
     pub read_only: bool,
     pub trace_verbose: bool,
+    pub show_trace: bool,
     /// `builtins.warn` fails after its text.
     pub abort_on_warn: bool,
     /// `allow-import-from-derivation = false`: the evaluation cannot read the outputs of derivations.
@@ -83,6 +84,7 @@ impl Default for Options {
             pure: false,
             read_only: true,
             trace_verbose: false,
+            show_trace: true,
             abort_on_warn: false,
             refuse_outputs: false,
             trace_outputs: false,
@@ -132,6 +134,15 @@ pub struct Vm {
     pub flakes: Flakes,
     pub regexes: Regexes,
     pub printer: PrintState,
+    /// `callHost` and `forceHost`
+    pub(crate) host_words: (crate::word::Word, crate::word::Word),
+    pub(crate) host_formals: std::collections::HashMap<u64, Vec<(crate::word::Sym, bool)>>,
+    pub(crate) host_places: Vec<std::collections::HashMap<crate::word::Sym, u32>>,
+    pub(crate) host_values: std::collections::HashMap<u64, crate::word::Word>,
+    /// The functions of the host that run now.
+    pub(crate) host_calls: u32,
+    pub(crate) show_all_traces: bool,
+    pub(crate) gives_places: bool,
 }
 
 impl Vm {
@@ -188,7 +199,16 @@ impl Vm {
             flakes: Flakes::default(),
             regexes: Regexes::default(),
             printer: PrintState::default(),
+            host_words: (0, 0),
+            host_values: Default::default(),
+            host_formals: Default::default(),
+            host_places: Default::default(),
+            host_calls: 0,
+            show_all_traces: false,
+            gives_places: std::env::var_os("EC_NO_PLACES").is_none(),
         };
+        vm.show_all_traces = vm.options.show_trace;
+        vm.host_words = (vm.internal_builtin("callHost"), vm.internal_builtin("forceHost"));
         vm.set_max_calls(vm.options.max_call_depth);
         vm.define_builtins();
         Ok(vm)
@@ -223,6 +243,13 @@ impl Vm {
             flakes: Flakes::default(),
             regexes: Regexes::default(),
             printer: PrintState::default(),
+            host_words: self.host_words,
+            host_values: Default::default(),
+            host_formals: Default::default(),
+            host_places: Default::default(),
+            host_calls: 0,
+            show_all_traces: true,
+            gives_places: false,
         };
         vm.set_max_calls(vm.options.max_call_depth);
         Ok(vm)

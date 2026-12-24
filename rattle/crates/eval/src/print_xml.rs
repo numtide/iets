@@ -273,7 +273,7 @@ impl Function {
 
 /// The name of an argument, or the name that `@` gives to a set pattern. `at` is the start of the argument in the source.
 /// The code of a function does not have this name.
-fn argument_name(text: &[u8], at: usize) -> Option<&[u8]> {
+pub(crate) fn argument_name(text: &[u8], at: usize) -> Option<&[u8]> {
     if text.get(at) != Some(&b'{') {
         return name_at(text, at);
     }

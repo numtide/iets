@@ -6,6 +6,7 @@
 mod basics;
 #[cfg(test)]
 mod cases;
+mod host;
 mod keys;
 mod lists;
 pub mod messages;
@@ -63,8 +64,8 @@ macro_rules! builtins {
 }
 use builtins;
 
-const LISTS: [&[Builtin]; 7] =
-    [basics::LIST, numbers::LIST, lists::LIST, sets::LIST, strings::LIST, paths::LIST, stores::LIST];
+const LISTS: [&[Builtin]; 8] =
+    [basics::LIST, numbers::LIST, lists::LIST, sets::LIST, strings::LIST, paths::LIST, stores::LIST, host::LIST];
 
 const COUNT: usize = {
     let (mut count, mut i) = (0, 0);
@@ -96,8 +97,13 @@ const EXPERIMENTAL: [(&str, &str); 3] =
     [("fetchTree", "fetch-tree"), ("__fetchClosure", "fetch-closure"), ("__outputOf", "dynamic-derivations")];
 
 /// No expression can name these. The evaluator gives them to its own code.
-const HIDDEN: [&str; 5] =
-    ["__lineOfPosition", "__columnOfPosition", "fetchFinalTree", "unknownTreeAttribute", "countRevisions"];
+const HIDDEN: [&str; 6] =
+    ["callHost", "__lineOfPosition", "__columnOfPosition", "fetchFinalTree", "unknownTreeAttribute", "countRevisions"];
+
+thread_local! {
+    /// The names of the constants of the host, and their numbers.
+    pub(crate) static CONSTANTS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 impl Vm {
     fn is_enabled(&self, builtin: &str) -> bool {
@@ -156,6 +162,12 @@ impl Vm {
     }
 
     fn define(&mut self, name: &str, value: Word, members: &mut Vec<(Sym, Word)>) {
+        let short = name.strip_prefix("__").unwrap_or(name);
+        let known = CONSTANTS.with_borrow(|known| known.iter().find(|constant| constant.0 == short).map(|constant| constant.1));
+        let value = match known {
+            Some(id) => self.word_of(native::host::Ref { id, side: native::host::HOST, zero: 0 }),
+            None => value,
+        };
         let global = self.syms.intern(name.as_bytes());
         self.generator.define(global, value);
         let member = self.syms.intern(name.strip_prefix("__").unwrap_or(name).as_bytes());

@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use native::files::{AFTER, HERE};
+use native::host;
 
 use crate::par::MAX_THREADS;
 use crate::word::BASE;
@@ -230,6 +231,11 @@ impl Part {
         (start < room).then_some((self.first() + start, self.first() + room))
     }
 
+    /// Undoes `take_rest`. `next` is the address after the last object.
+    pub fn give_rest(self, next: usize) {
+        self.next().store((next - self.first()).next_multiple_of(64), Ordering::Relaxed);
+    }
+
     fn first(self) -> usize {
         BASE + if self == Part::Objects { OBJECT_START } else { THUNK_START }
     }
@@ -334,8 +340,7 @@ pub(crate) fn pointer(address: usize) -> *mut u8 {
 /// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this.
 #[cold]
 pub fn exit_full(what: &str) -> ! {
-    eprintln!("error: evaluator {what} is full");
-    std::process::exit(1)
+    host::end(&format!("error: evaluator {what} is full\n"))
 }
 
 /// Takes the memory for all pages of this part at once.
@@ -500,8 +505,11 @@ impl Texts {
         let mut limit = LARGE_FILE;
         loop {
             let room = self.room(limit);
-            let (size, changed) = native::files::read_with_time(HERE, path, room)?;
-            let is_stored = in_store && changed == STORE_TIME;
+            let (size, changed) = match own_path(path) {
+                Some(path) => native::files::read_with_time(HERE, &path, room)?,
+                None => (host::read(path, room)?, 0),
+            };
+            let is_stored = in_store && (changed == STORE_TIME || host::has_files());
             if size <= limit {
                 self.advance(size);
                 return Ok(SourceText { text: &room[..size], is_stored, map: None });
@@ -509,7 +517,7 @@ impl Texts {
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
-            if is_stored {
+            if is_stored && !host::has_files() {
                 let text = unsafe { native::files::map(HERE, path) }?;
                 return Ok(SourceText { text, is_stored, map: Some(FileMap(text)) });
             }
@@ -533,6 +541,16 @@ pub enum FileKind {
     Other,
 }
 
+fn kind_of_host(kind: i32) -> FileKind {
+    match kind {
+        1 => FileKind::Regular { executable: false },
+        2 => FileKind::Regular { executable: true },
+        3 => FileKind::Dir,
+        4 => FileKind::Link,
+        _ => FileKind::Other,
+    }
+}
+
 pub(crate) fn path_of(path: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path))
 }
@@ -551,18 +569,39 @@ fn kind_of(meta: &std::fs::Metadata) -> FileKind {
     }
 }
 
+/// The path that this process can read. `None`: only the host can.
+fn own_path(path: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if host::has_files() { host::direct(path) } else { Some(path.into()) }
+}
+
 /// The kind of a file. It does not follow a link.
 pub fn lstat(path: &[u8]) -> Result<FileKind> {
-    std::fs::symlink_metadata(path_of(path)).map(|meta| kind_of(&meta))
+    let Some(path) = own_path(path) else { return host::kind(path).map(kind_of_host) };
+    std::fs::symlink_metadata(path_of(&path)).map(|meta| kind_of(&meta))
 }
 
 /// The kind of a file, or of what a link leads to.
 pub fn stat(path: &[u8]) -> Result<FileKind> {
+    // `Vm::access` has followed the links.
+    if host::has_files() {
+        return lstat(path);
+    }
     std::fs::metadata(path_of(path)).map(|meta| kind_of(&meta))
 }
 
+/// The kind of a file and the time of its last change, which a host does not tell.
+pub fn kind_and_time(path: &[u8]) -> Result<(FileKind, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    if host::has_files() {
+        return Ok((lstat(path)?, 0));
+    }
+    let meta = std::fs::symlink_metadata(path_of(path))?;
+    Ok((kind_of(&meta), meta.mtime()))
+}
+
 pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
-    std::fs::read(path_of(path))
+    let Some(path) = own_path(path) else { return host::read_all(path) };
+    std::fs::read(path_of(&path))
 }
 
 const O_NONBLOCK: i32 = 0o4000;
@@ -571,8 +610,9 @@ const EISDIR: i32 = 21;
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
 /// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
+    let Some(path) = own_path(path) else { return host::read_all(path) };
     // The open of a pipe must not wait for a writer.
-    let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(path))?;
+    let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(&path))?;
     let about = file.metadata()?;
     if !about.is_file() {
         return Err(Error::from_raw_os_error(EISDIR));
@@ -590,7 +630,8 @@ pub fn reason(error: &Error) -> String {
 }
 
 pub fn read_link(path: &[u8]) -> Result<Vec<u8>> {
-    std::fs::read_link(path_of(path)).map(|target| target.into_os_string().into_vec())
+    let Some(path) = own_path(path) else { return host::read_all(path) };
+    std::fs::read_link(path_of(&path)).map(|target| target.into_os_string().into_vec())
 }
 
 /// The path without any link in it. It fails if there is no such file.
@@ -600,8 +641,11 @@ pub fn real_path(path: &[u8]) -> Result<Vec<u8>> {
 
 /// The names in a folder with their kinds, in no order.
 pub fn read_dir(path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>> {
+    let Some(path) = own_path(path) else {
+        return Ok(host::list(path)?.into_iter().map(|(name, kind)| (name, kind_of_host(kind))).collect());
+    };
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(path_of(path))? {
+    for entry in std::fs::read_dir(path_of(&path))? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let kind = if kind.is_file() {
@@ -619,6 +663,9 @@ pub fn read_dir(path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>> {
 }
 
 pub fn env(name: &[u8]) -> Option<Vec<u8>> {
+    if host::is_there() {
+        return host::env(name);
+    }
     std::env::var_os(std::ffi::OsStr::from_bytes(name)).map(|value| value.into_vec())
 }
 

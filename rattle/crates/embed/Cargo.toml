@@ -1,0 +1,18 @@
+[package]
+name = "embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "nixcore"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib"]
+
+[features]
+rattle = []
+
+[dependencies]
+native = { path = "../native" }
+nixeval = { path = "../eval" }

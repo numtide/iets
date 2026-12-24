@@ -215,7 +215,16 @@ impl Vm {
         let extra_texts = extra.iter().map(|&name| self.syms.text(name).to_vec()).collect();
         let key = if extra.is_empty() { self.passed_key(f, shared.seed) } else { None };
         let text = Text { file: f, bytes, map, extra: extra_texts, key };
-        if self.options.check == CheckMode::All || shared.dialect.has_lints() {
+        let is_stored = crate::spath::split(&self.options.store_dir, self.files.file(f).path).is_some();
+        if self.options.check == CheckMode::All || native::host::is_there() && !is_stored && std::env::var_os("EC_LATE_CHECKS").is_some() || shared.dialect.has_lints() {
+            return self.check_now(text, extra, &shared);
+        }
+        if native::host::is_there() && std::env::var_os("EC_LATE_CHECKS").is_none() {
+            let text = [text];
+            if shared.are_fine(&text)[0] {
+                return Ok(());
+            }
+            let [text] = text;
             return self.check_now(text, extra, &shared);
         }
         let _lock = self.checks.lock();

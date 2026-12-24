@@ -108,6 +108,10 @@ impl Vm {
             outputs.push((name, self.output_string(drv, name, paths.get(i).map_or(b"", |path| path))));
         }
         let made = self.result_set(drv, &outputs);
+        if native::host::is_there() {
+            let references: Vec<&[u8]> = inputs.references.iter().map(|&path| self.syms.text(path)).collect();
+            native::host::add(1, self.syms.text(drv), text, b"", &references, None);
+        }
         let _lock = self.drvs.lock();
         self.drvs.bytes += text.len() as u64;
         self.drvs.known.insert(drv, Record { attrs: draft.attrs, modulo, outputs, inputs: inputs.context });

@@ -159,7 +159,8 @@ impl Vm {
         if path.ends_with(b".drv") {
             self.add_made_derivation(path)?;
         }
-        if !self.options.pure {
+        // A host follows no links.
+        if !self.options.pure && !native::host::has_files() {
             return Ok(self.locate(path));
         }
         let path = self.resolved(path, follow)?;
@@ -188,7 +189,7 @@ impl Vm {
     }
 
     pub fn is_allowed(&self, path: &[u8]) -> bool {
-        if !self.options.pure || inner_path(path).is_some() {
+        if !self.options.pure || native::host::has_files() || inner_path(path).is_some() {
             return true;
         }
         let store = &self.options.store_dir[..];
@@ -374,6 +375,9 @@ impl Vm {
             self.trace(Msg::new("while realising the context of path '").bytes(path).text("'"), None);
             return Failed;
         };
+        if let Some(number) = native::host::number_of(&error) {
+            return self.fail_host(number);
+        }
         let msg = match error.raw_os_error() {
             Some(EISDIR) if path == b"/" => Msg::new("'/' is not a regular file"),
             Some(EISDIR) => Msg::new("file '").bytes(&path).text("' is not a regular file"),
@@ -505,8 +509,25 @@ impl Vm {
 
     fn add_object(&mut self, adding: &Adding, digest: &Digest, object: Object) -> Result<Sym, Failed> {
         let path = self.fixed_path(adding.name, adding.method, digest, adding.references)?;
+        self.tell_host(&path, &object);
         self.keep_object(&path, object);
         Ok(self.syms.intern(&path))
+    }
+
+    fn tell_host(&mut self, path: &[u8], object: &Object) {
+        if !native::host::is_there() || self.files.added.objects.contains_key(path) {
+            return;
+        }
+        let references = self.ctxs.elems(object.references());
+        let references: Vec<&[u8]> = references.iter().map(|elem| self.syms.text(elem.item)).collect();
+        match object {
+            Object::Text { text, .. } => native::host::add(2, path, text, b"", &references, None),
+            Object::Tree { source, kept, .. } => {
+                let names: Option<Vec<&[u8]>> = kept.as_ref().map(|kept| kept.iter().map(|name| &name[..]).collect());
+                native::host::add(3, path, b"", source, &references, names.as_deref());
+            }
+            Object::Texts { .. } => {}
+        }
     }
 
     fn keep_object(&mut self, path: &[u8], object: Object) {
@@ -553,6 +574,7 @@ impl Vm {
         let _lock = self.files.lock();
         if !self.files.added.objects.contains_key(&path) {
             let text = self.files.keep_text(text);
+            self.tell_host(&path, &Object::Text { text, references });
             self.keep_object(&path, Object::Text { text, references });
         }
         Ok(self.syms.intern(&path))
@@ -603,7 +625,9 @@ impl Vm {
             return Ok(stored);
         }
         let mut said = Vec::new();
-        let answer = {
+        let answer = if native::host::is_there() {
+            native::host::references(path).map_err(|error| Trouble::Own(sys::reason(&error)))
+        } else {
             let mut store = self.files.added.store.lock().unwrap_or_else(PoisonError::into_inner);
             store.references(&self.options.store, path, &mut said)
         };
@@ -676,6 +700,9 @@ impl Vm {
 
     /// Nix builds the output here. This evaluator can only use what is there already.
     fn need_output(&mut self, drv: Sym, output: Sym) -> Result<(), Failed> {
+        if native::host::is_there() {
+            return self.realise_by_host(drv, output);
+        }
         let path = self.output_text(drv, output)?;
         let path = self.syms.intern(&path);
         if self.is_stored(path)? {

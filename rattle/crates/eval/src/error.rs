@@ -34,12 +34,17 @@ pub enum Class {
     Unsupported,
     /// One of several threads gives up. See `team.rs`.
     Stopped,
+    /// An error of the host. The message is its number.
+    Host,
+    /// The same, for one that `tryEval` catches.
+    HostCaught,
+    Interrupted,
 }
 
 impl Class {
     /// `tryEval` catches it.
     pub fn is_caught(self) -> bool {
-        matches!(self, Class::Throw | Class::Assert)
+        matches!(self, Class::Throw | Class::Assert | Class::HostCaught)
     }
 }
 

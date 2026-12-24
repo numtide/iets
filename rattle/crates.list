@@ -1,8 +1,9 @@
 # NAME ROOT [DEPENDENCY]... [+OPTION]...     dependencies come first; tools/README.md has the options
 probe crates/probe/src/main.rs +c=crates/probe/native/hello.c
-native crates/native/src/lib.rs +c=native/sha256.c +c=native/vm.c +c=native/fault.c +c=native/files.c +c=native/program.c +c=native/copy.c +c=native/park.c
+native crates/native/src/lib.rs +c=native/sha256.c +c=native/vm.c +c=native/fault.c +c=native/files.c +c=native/program.c +c=native/copy.c +c=native/park.c +c=native/desk.c
 nativeprobe crates/nativeprobe/src/main.rs native +c=crates/nativeprobe/native/deep.c
 nixeval crates/eval/src/lib.rs native
 nixeval_cli crates/eval/src/main.rs nixeval native
 frontprobe crates/frontprobe/src/main.rs nixeval native
 batch tests/fuzz/batch/main.rs nixeval native
+embed crates/embed/src/lib.rs nixeval native

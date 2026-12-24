@@ -14,7 +14,7 @@
  * dumps. From `huge_from` to HUGE_TO, the pages are huge. Returns the address, or minus an error number. */
 /* After some GB, the kernel often has no free area of 2 MiB more. It then looks for one at each fault, and needs up to 12 s
  * for 1 GB. Small pages always need 0.3 s. */
-static const size_t HUGE_TO = (size_t)2 << 30;
+static const size_t HUGE_TO = (size_t)2 << 30, HUGE_PAGE = (size_t)2 << 20;
 int64_t native_reserve(uintptr_t at, size_t bytes, size_t huge_from) {
   int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED_NOREPLACE : 0);
   void *got = mmap((void *)at, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
@@ -27,6 +27,8 @@ int64_t native_reserve(uintptr_t at, size_t bytes, size_t huge_from) {
   madvise(got, bytes, MADV_DONTDUMP);
   size_t huge_to = bytes < HUGE_TO ? bytes : HUGE_TO;
   if (huge_from < huge_to) madvise((char *)got + huge_from, huge_to - huge_from, MADV_HUGEPAGE);
+  /* Some systems give huge pages to all that do not refuse them. */
+  else madvise(got, bytes, MADV_NOHUGEPAGE);
   return (int64_t)(uintptr_t)got;
 }
 
@@ -48,7 +50,9 @@ int native_protect(uintptr_t at, size_t bytes) { return mprotect((void *)at, byt
 /* Zeroed pages for an allocator, or NULL. */
 void *native_area(size_t bytes) {
   void *got = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  return got == MAP_FAILED ? NULL : got;
+  if (got == MAP_FAILED) return NULL;
+  if (bytes >= HUGE_PAGE) madvise(got, bytes, MADV_NOHUGEPAGE);
+  return got;
 }
 void *native_area_resize(void *at, size_t old, size_t bytes) {
 #if defined(__has_feature)

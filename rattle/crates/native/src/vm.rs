@@ -84,4 +84,20 @@ mod tests {
             assert_eq!(page.read(), 0);
         }
     }
+
+    /// `nh` in `/proc/self/smaps`, also on a system that gives huge pages to everybody.
+    #[test]
+    fn small_pages_refuse_huge_ones() {
+        const AREA: usize = 1 << 28;
+        let start = reserve(0, AREA, SMALL_PAGES).unwrap().addr();
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let has_start = |line: &&str| {
+            let (from, to) = line.split(' ').next().and_then(|range| range.split_once('-')).unwrap_or_default();
+            let of = |number| usize::from_str_radix(number, 16).unwrap_or(0);
+            (of(from)..of(to)).contains(&start)
+        };
+        let flags = maps.lines().skip_while(|line| !has_start(line)).find(|line| line.starts_with("VmFlags:")).unwrap();
+        // A kernel without huge pages does not have the flag.
+        assert!(flags.contains(" nh") || !std::path::Path::new("/sys/kernel/mm/transparent_hugepage").exists());
+    }
 }

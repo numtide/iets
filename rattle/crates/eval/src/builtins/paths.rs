@@ -335,7 +335,8 @@ fn to_file(vm: &mut Vm, a: Args) -> Answer {
         vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.toFile")?;
     let references = vm.heap.context(text);
     if let Some(&elem) = vm.sorted_context(references).iter().find(|elem| elem.tag != tag::PATH) {
-        let msg = Msg::new("files created by builtins.toFile may not reference derivations, but ").bytes(&name);
+        let msg = Msg::new("files created by ").shown("builtins.toFile");
+        let msg = msg.text(" may not reference derivations, but ").bytes(&name);
         let msg = msg.text(" references ").bytes(&vm.encoded_elem(elem));
         return Err(vm.failed(Class::Eval, msg));
     }

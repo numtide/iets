@@ -381,7 +381,7 @@ impl Vm {
                     Msg::new("[json.exception.type_error.302] type must be object, but is ").text(self.json_type(read))
                 }
             };
-            let msg = Msg::new("cannot process __json attribute: ").bytes(why.as_bytes());
+            let msg = Msg::new("cannot process ").shown("__json").text(" attribute: ").bytes(why.as_bytes());
             return Err(self.failed(Class::Eval, msg));
         }
         draft.options.extend_from_slice(&draft.env[start..]);
@@ -580,7 +580,8 @@ impl Vm {
             }
         }
         if draft.name.ends_with(b".drv") && !(draft.method == Some(Method::Text) && self.has_only_out(draft)) {
-            let msg = "derivation names are allowed to end in '.drv' only if they produce a single derivation file";
+            let msg = Msg::new("derivation names are allowed to end in '").shown(".drv");
+            let msg = msg.text("' only if they produce a single derivation file");
             return Err(self.failed(Class::Eval, msg));
         }
         Ok(())

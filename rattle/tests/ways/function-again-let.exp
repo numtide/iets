@@ -1,0 +1,22 @@
+! error:
+!        … from call site
+!          at /pwd/function-again-let.nix:8:1:
+!             7| in
+!             8| f 1000
+!              | ^
+!             9|
+! 
+!        … while calling 'f'
+!          at /pwd/function-again-let.nix:6:7:
+!             5|   walk = n: if n == 0 then 0 else builtins.head [ (work 3) ] + walk (n - 1);
+!             6|   f = x: (let v = walk x; in (y: builtins.seq (walk y + v) (z: true)) x) 1 2;
+!              |       ^
+!             7| in
+! 
+!        error: attempt to call something which is not a function but a Boolean: true
+!        at /pwd/function-again-let.nix:6:10:
+!             5|   walk = n: if n == 0 then 0 else builtins.head [ (work 3) ] + walk (n - 1);
+!             6|   f = x: (let v = walk x; in (y: builtins.seq (walk y + v) (z: true)) x) 1 2;
+!              |          ^
+!             7| in
+= 1

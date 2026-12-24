@@ -324,16 +324,26 @@ impl Part {
 
     /// The addresses of the start and the end of a new part, with at least so many bytes. `room` is for the whole area.
     pub fn take(self, least: usize, room: usize) -> Option<(usize, usize)> {
-        let bytes = least.max(1).next_multiple_of(self.step());
         let mut start = self.taken();
         loop {
-            let end = start.checked_add(bytes).filter(|&end| end <= room)?;
-            match self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => break,
+            match self.take_at(start, least, room)? {
+                Ok(part) => return Some(part),
                 Err(now) => start = now,
             }
         }
-        Some((self.first() + start, self.first() + start + bytes))
+    }
+
+    /// As `take`, but only the part that starts at this address, if no other thread has it.
+    pub fn take_next(self, start: usize, least: usize, room: usize) -> Option<(usize, usize)> {
+        self.take_at(start.checked_sub(self.first())?, least, room)?.ok()
+    }
+
+    /// `None` if there is no room, and an error with the start of the next free part if it is another one.
+    fn take_at(self, start: usize, least: usize, room: usize) -> Option<std::result::Result<(usize, usize), usize>> {
+        let bytes = least.max(1).next_multiple_of(self.step());
+        let end = start.checked_add(bytes).filter(|&end| end <= room)?;
+        let part = (self.first() + start, self.first() + end);
+        Some(self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed).map(|_| part))
     }
 
     /// Everything after so many bytes is free again. With one thread only.

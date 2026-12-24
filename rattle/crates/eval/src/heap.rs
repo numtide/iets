@@ -132,19 +132,22 @@ pub(crate) fn both(low: u32, high: u32) -> u64 {
     low as u64 | (high as u64) << 32
 }
 
-/// Copies `count` words, and at most 7 words more. So the words after them must be free: in an object that is new, or on the
+/// `copy_words` writes at least so many words.
+const LANE: usize = 8;
+
+/// Copies `count` words, and at most `LANE - 1` words more. So the words after them must be free: in an object that is new, or on the
 /// operand stack. Another thread can write the words more in `from`, but nobody uses what they become in `to`.
 #[inline(always)]
 pub(crate) unsafe fn copy_words(from: *const Word, to: *mut Word, count: usize) {
-    type Lane = std::mem::MaybeUninit<[Word; 8]>;
+    type Lane = std::mem::MaybeUninit<[Word; LANE]>;
     // Most copies are short. As a simple loop, this would become a call of the general copy.
     unsafe {
         if cfg!(feature = "sanitize") {
             return std::ptr::copy_nonoverlapping(from, to, count);
         }
         (to as *mut Lane).write_unaligned((from as *const Lane).read_unaligned());
-        if count > 8 {
-            std::ptr::copy_nonoverlapping(from.add(8), to.add(8), count - 8);
+        if count > LANE {
+            std::ptr::copy_nonoverlapping(from.add(LANE), to.add(LANE), count - LANE);
         }
     }
 }
@@ -736,13 +739,16 @@ impl Heap {
     }
 
     /// After a collection: the new ends. `renew` gives the new word of what is live. Nobody can reach the memory after the ends,
-    /// so it gets clean, or `poison` in each word.
+    /// so it gets clean, or `poison` in each word. The words after the old ends that `copy_words` wrote too much can be dead now.
     pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>, renew: impl Fn(Word) -> Option<Word>) {
         for text in self.recent_texts.iter_mut().filter(|text| **text != 0) {
             *text = renew(*text).unwrap_or(0);
         }
         let old = std::mem::replace(&mut self.ends, Ends { objects: at(to.objects), thunks: at(to.thunks) });
-        for (from, to) in [(self.ends.objects, old.objects), (self.ends.thunks, old.thunks)] {
+        for (from, to, end) in
+            [(self.ends.objects, old.objects, self.object_end), (self.ends.thunks, old.thunks, self.thunk_end)]
+        {
+            let to = to.with_addr((to.addr() + LANE * 4).min(end));
             match poison {
                 Some(word) => unsafe { std::slice::from_raw_parts_mut(from, to.offset_from_unsigned(from)) }.fill(word),
                 None => unsafe { sys::clean(from.addr(), to.addr()) },
@@ -1387,6 +1393,23 @@ mod tests {
         assert_eq!(heap.as_float(word), Some(-0.5));
         assert_eq!(heap.as_number(word), Some(-0.5));
         assert!(heap.keeps_cell(word));
+    }
+
+    #[test]
+    fn a_collection_cleans_what_was_copied_after_the_end() {
+        let (_lock, mut heap) = heap();
+        let ends = heap.end_words();
+        for poison in [None, Some(0xC0C0_C0C0)] {
+            let words =
+                [header(Kind::List, 1), FIRST_THUNK + 5, FIRST_THUNK + 6, FIRST_THUNK + 7, 0, 0, 0, FIRST_THUNK + 8];
+            let copy = heap.alloc(2);
+            unsafe {
+                copy_words(words.as_ptr(), copy, 2);
+                heap.shrink(ends, poison, |_| None);
+                let left: Vec<u32> = (0..LANE).map(|i| *copy.add(i)).collect();
+                assert_eq!(left, [poison.unwrap_or(0); LANE]);
+            }
+        }
     }
 
     #[test]

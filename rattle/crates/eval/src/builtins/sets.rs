@@ -2,10 +2,12 @@
 
 use super::lists::grouped;
 use super::{Answer, Args, BUILTINS, builtins};
+use crate::collect::Caller;
 use crate::error::{Failed, Place};
 use crate::host::HOST_FILE;
 use crate::origin::OriginEntry;
 use crate::par::How;
+use crate::safe_point;
 use crate::sym;
 use crate::table::pair;
 use crate::vm::Vm;
@@ -117,7 +119,7 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
         return Ok(made);
     }
     let shape = vm.shape_of(set);
-    let mut removed = Vec::with_capacity(vm.length(names));
+    let mut removed = vm.ops.words.take();
     for i in 0..vm.length(names) {
         let why = "while evaluating the values of the second argument passed to builtins.removeAttrs";
         let name = vm.need(Vm::need_symbol, vm.heap.item(names, i), why)?;
@@ -128,14 +130,16 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     }
     removed.sort_unstable();
     removed.dedup();
-    Ok(vm.without(set, names, &removed))
+    let made = vm.without(set, names, &removed);
+    vm.ops.words.put(removed);
+    Ok(made)
 }
 
 fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {
     let left = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.intersectAttrs")?;
     let right = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.intersectAttrs")?;
     let shape = vm.shape_of(left);
-    let mut entries = Vec::new();
+    let mut entries = vm.ops.pairs.take();
     if vm.set_size(left) < vm.set_size(right) {
         for i in 0..vm.set_size(left) {
             let name = vm.shapes.names(shape)[i as usize];
@@ -153,21 +157,26 @@ fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {
     if entries.is_empty() && vm.set_size(left).min(vm.set_size(right)) > 0 {
         return Ok(vm.new_empty_set());
     }
-    Ok(vm.set_from(&entries, vm.origin_of(right)))
+    let made = vm.set_from(&entries, vm.origin_of(right));
+    vm.ops.pairs.put(entries);
+    Ok(made)
 }
 
 fn cat_attrs(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.catAttrs";
     let name = vm.need(Vm::need_name, vm.arg(a, 0), why)?;
-    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.catAttrs")?;
-    let mut found = Vec::new();
+    let mut list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.catAttrs")?;
+    let mut found = vm.ops.words.take();
     vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
+        safe_point!(vm, Caller::Builtin(a), [list], [found]);
         let why = "while evaluating an element in the list passed as second argument to builtins.catAttrs";
         let set = vm.set_for(vm.heap.item(list, i), why)?;
         found.extend(vm.get(set, name));
     }
-    Ok(vm.heap.list(&found))
+    let made = vm.heap.list(&found);
+    vm.ops.words.put(found);
+    Ok(made)
 }
 
 fn map_attrs(vm: &mut Vm, a: Args) -> Answer {
@@ -178,11 +187,12 @@ fn map_attrs(vm: &mut Vm, a: Args) -> Answer {
 const PAIR: &str = "in a {name=...; value=...;} pair";
 
 fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.list_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.listToAttrs")?;
+    let mut list = vm.list_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.listToAttrs")?;
     let mut named = Vec::with_capacity(vm.length(list));
     let mut origins = None;
     vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
+        safe_point!(vm, Caller::Builtin(a), [list], [named]);
         let why = "while evaluating an element of the list passed to builtins.listToAttrs";
         let entry = vm.set_for(vm.heap.item(list, i), why)?;
         let name = vm.attr_for(entry, sym::NAME, PAIR)?;
@@ -205,17 +215,21 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
         Some(NONE) => vm.origin(OriginEntry::Each(list)),
         Some(origin) => vm.origin(OriginEntry::Value(origin)),
     };
-    let entries: Vec<(Sym, Word)> = named.iter().map(|&(name, _, cell)| (name, cell)).collect();
-    Ok(vm.set_from(&entries, origin))
+    let mut entries = vm.ops.pairs.take();
+    entries.extend(named.iter().map(|&(name, _, cell)| (name, cell)));
+    let made = vm.set_from(&entries, origin);
+    vm.ops.pairs.put(entries);
+    Ok(made)
 }
 
 fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.zipAttrsWith";
-    let f = vm.need(Vm::need_function, vm.arg(a, 0), why)?;
-    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.zipAttrsWith")?;
-    let mut named = Vec::new();
+    let mut f = vm.need(Vm::need_function, vm.arg(a, 0), why)?;
+    let mut list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.zipAttrsWith")?;
+    let mut named = vm.ops.pairs.take();
     vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
+        safe_point!(vm, Caller::Builtin(a), [f, list], [named]);
         let why = "while evaluating a value of the list passed as second argument to builtins.zipAttrsWith";
         let set = vm.set_for(vm.heap.item(list, i), why)?;
         let shape = vm.shape_of(set);
@@ -225,8 +239,7 @@ fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
             entry.1 = cell;
         }
     }
-    let groups = grouped(vm, named, |vm, name, cells| vm.heap.app(f, &[sym_word(name), cells]));
-    Ok(vm.set_from(&groups, 0))
+    Ok(grouped(vm, named, |vm, name, cells| vm.heap.app(f, &[sym_word(name), cells])))
 }
 
 #[cfg(test)]

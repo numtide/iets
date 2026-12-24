@@ -341,7 +341,7 @@ impl Lines {
 
     /// Adds the lines about the call of the function that has the operation.
     fn add_function(&mut self, vm: &mut Vm, pc: u32) {
-        let Some(body) = vm.body_of(pc) else { return };
+        let Some(body) = vm.code.body_of(pc) else { return };
         if self.full && vm.code.body(body).arity != 0 {
             let text = Msg::new("while calling ").bytes(&vm.function_text(body));
             self.add(vm, text.as_bytes(), Place::Function(body));

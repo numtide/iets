@@ -5,6 +5,7 @@
 
 use crate::error::Msg;
 use crate::lex::{Lexer, Tok, Token, parse_float, parse_integer};
+use crate::scan::{Tables, tables, two_classes};
 use crate::skip::{is_short_value, plain_end, skip_group, skip_value};
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, unescape};
 use crate::sym::{self, Syms};
@@ -1365,7 +1366,24 @@ fn is_pattern_end(mut lexer: Lexer) -> bool {
 
 /// `CanonPath`: absolute, without empty parts, `.` and `..`.
 pub fn canonical_path(path: &[u8]) -> Vec<u8> {
-    path_from(b"/", path)
+    if is_canonical(path) { path.to_vec() } else { path_from(b"/", path) }
+}
+
+/// Whether a path is canonical. For a name that starts with a dot, it says no.
+fn is_canonical(path: &[u8]) -> bool {
+    static MARKS: Tables = tables([(b"/", 1), (b"/.", 2)]);
+    let (lanes, rest) = path.as_chunks::<32>();
+    let mut last = [0; 32];
+    last[..rest.len()].copy_from_slice(rest);
+    let mut after_slash = 0;
+    for lane in lanes.iter().chain([&last]) {
+        let (slashes, marks) = two_classes(lane, &MARKS, 1, 2);
+        if marks & (slashes << 1 | after_slash) != 0 {
+            return false;
+        }
+        after_slash = slashes >> 31;
+    }
+    path.starts_with(b"/") && !path.ends_with(b"/")
 }
 
 /// `path` as a path that starts at the folder `dir`, which is canonical.
@@ -1386,4 +1404,28 @@ fn path_from(dir: &[u8], path: &[u8]) -> Vec<u8> {
         out.push(b'/');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Random;
+
+    #[test]
+    fn canonical_paths() {
+        let mut random = Random::new(5);
+        let mut count = 0;
+        for i in 0..20_000 {
+            let path: Vec<u8> = (0..i % 70).map(|_| b"/.aaaaaaaaaaaaaaa"[random.below(17) as usize]).collect();
+            if is_canonical(&path) {
+                assert_eq!(path, path_from(b"/", &path));
+                count += 1;
+            }
+        }
+        assert!(count > 100, "{count}");
+        for path in ["", "/", "a", "/a/", "//a", "/a/.", "/a/../b", "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa//b"] {
+            assert!(!is_canonical(path.as_bytes()), "{path}");
+        }
+        assert!(is_canonical(b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a/b.c"));
+    }
 }

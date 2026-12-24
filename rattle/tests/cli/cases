@@ -614,3 +614,6 @@ NIX_PATH=dir:https://h.org/x nix --eval --strict -E 'map (e: e.path) __nixPath'
 NIX_PATH=:a=dir::b=dir: nix --eval --strict -E '__nixPath'
 NIX_PATH=https://h.org nix --eval --strict -E '__nixPath'
 NIX_PATH=a=b=dir nix --eval --strict -E '__nixPath'
+d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: builtins.trace (baseNameOf p) true; }" 2>&1 | sed "s!$d!/folder!"
+d=$(scratch); touch $d/{100..399}; chmod 0 $d/166; nix --eval -E "builtins.path { path = $d; filter = p: _: builtins.trace (baseNameOf p) true; }" 2>&1 | sed "s!$d!/folder!"
+d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: baseNameOf p != \"260\" || throw \"late\"; }" 2>&1 | sed "s!$d!/folder!"

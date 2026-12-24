@@ -25,8 +25,8 @@ copies of the process, if it can make them.
 - `QUICK=yes` is the short form, and `gate.sh scaling` runs it. It is information, never good or `BAD`.
 - `PLACE=packed` fills one L3 cache after the other. Without it, the system places the threads. `CPUS=0-7,16-23 PLACE=packed`
   stays in one L3 cache, and takes the second hardware threads after the 8 cores.
-- With one thread, the evaluator can write a large set of results with copies of the process, one after the other, to save memory.
-  This costs time, so the speedup for `systems` and `nixpkgs` is too good. `NIXEVAL_HEAP_STEP=100000` switches it off.
+- With one thread, the evaluator can also forget the values of finished results if the heap is large. This costs time, so the
+  speedup for `systems` and `nixpkgs` is too good.
 - `RECORD=yes COMMIT=c2301133` writes the numbers of a commit to `scaling.csv`. `scaling.sh commits` lists the commits, and
   `scaling.sh compare OLD NEW` shows two side by side. Look at the rows of iets first: they show how equal the conditions were.
 - `!` means less than two undisturbed runs. Do not use such a row; `RECORD=yes` leaves it out. `RAW=FILE ADD=yes` adds more
@@ -58,6 +58,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs, with their warnings |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `ways/run.sh check BIN [NAME..]` | programs for threads, copies and a collector, in each way of `ways/ways` |
+| `garbage/run.sh check BIN [NAME..]` | programs that make much garbage: the output, and a limit for the memory of each one |
 | `edits/run.sh BIN [REGEX]` | programs before and after a change of a file, a link, a variable, a repository or the cache |
 
 ## Slow tests
@@ -68,6 +69,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `nixpkgs.sh BIN [SET]` | each name of nixpkgs, or of a set such as `python3Packages` |
 | `hosts.sh BIN` | the systems of private flakes. Its report has only numbers |
 | `random/programs.py SEED COUNT BIN..` | programs about scopes and frames |
+| `random/growth.py SEED COUNT BIN` | programs that make texts and lists longer and shorter, from new and from older values |
 | `random/items.py SEED COUNT BIN` | programs with many items that share values, in each way: random borders of a collector, too |
 | `random/threads.py SEED COUNT BIN` | short programs with many errors, with one thread and with 8, without Nix. `FUZZ=PROGRAM` takes those of `fuzz` |
 | `random/tables.py SEED COUNT BIN` | TOML documents: the order of the names. `BIG=1` makes large tables |
@@ -84,7 +86,7 @@ itself, so it needs a copy with another `BASE` in `word.rs`, and with a full add
 
 ## With several threads
 
-The program uses 4 threads where it can, and 8 for a set of many results. So nearly all of these scripts test threads. These
+The program uses 8 threads where it can. So nearly all of these scripts test threads. These
 settings change that for each program that a script starts:
 
 - `NIXEVAL_WORKERS=8`: the number of threads. The option `--workers` of `eval` is stronger.
@@ -120,6 +122,7 @@ The random programs find less than half of the faults that somebody puts into th
 | `again REASON` | the evaluation started again with one thread. REASON is `order`, `error` (in a file) or `code` |
 | `copies N` | copies of the process that made a part of the output |
 | `collections N` | runs of the collector |
+| `returns N` | how often the evaluator went back to an older heap between two results |
 | `kept N` | results that came from an earlier run |
 
 A line that starts with `#` is for people. Without these counts, a setting that has no effect any more looks good. So a line of
@@ -131,6 +134,8 @@ A line that starts with `#` is for people. Without these counts, a setting that 
 - `SHOW=1` prints the differences in `lang.sh` and `cli/run.sh`. The others print them always.
 - `WAS=FOLDER quick.sh` names the cases that were good in an earlier run. `PARTS="cli edits" quick.sh BIN` runs only these.
 - `OPTIONS="--check all" quick.sh BIN` puts options in front of the arguments of each evaluation.
+- `NIXEVAL_COLLECT_STRESS=N` frees all that is possible at each `N`-th safe point, more rarely for a large heap, and fills it with
+  a pattern. After 200,000 safe points, only the size of the heap counts. Cases with an error have the state `again` then.
 - `NIXEVAL_WORKERS=8 quick.sh BIN` and other settings of the evaluator go to each evaluation.
 - `SLOWER=30` makes each limit of time longer, for a build with a sanitizer.
 - `SLOW=1 ways/run.sh` adds the programs that need much time. `WAYS=FILE` is another file of ways.
@@ -140,6 +145,7 @@ A line that starts with `#` is for people. Without these counts, a setting that 
 ## A new case
 
 Record it from Nix, never from this program: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`,
-`ways/run.sh record NIX NAME`, `review/run.sh record NIX`, `workloads.sh record NIX NAME`. A case in `edits/cases` needs no
-record, because Nix runs beside BIN. Look at the result: a case that ends in an error by mistake proves nothing. A new line in
-`known` needs a reason in `STATUS.md`, and one in `starts` needs a reason, too: a real program can lose half of its time there.
+`ways/run.sh record NIX NAME`, `garbage/run.sh record NIX NAME`, `review/run.sh record NIX`, `workloads.sh record NIX NAME`. A
+case in `edits/cases` needs no record, because Nix runs beside BIN. Look at the result: a case that ends in an error by mistake
+proves nothing. A new line in `known` needs a reason in `STATUS.md`, and one in `starts` needs a reason, too: a real program can
+lose half of its time there. `garbage/run.sh compare BIN` shows time and memory of Nix and of BIN.

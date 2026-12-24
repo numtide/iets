@@ -2,6 +2,7 @@
 
 use super::messages::Message;
 use super::{Answer, Args, builtins};
+use crate::collect::Caller;
 use crate::error::{Class, Msg};
 use crate::ops::Coerce;
 use crate::sym;
@@ -63,7 +64,7 @@ fn seq(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn deep_seq(vm: &mut Vm, a: Args) -> Answer {
-    vm.deep(vm.arg(a, 0))?;
+    vm.deep_by(Caller::Builtin(a), vm.arg(a, 0))?;
     Ok(vm.arg(a, 1))
 }
 
@@ -135,7 +136,7 @@ fn function_args(vm: &mut Vm, a: Args) -> Answer {
     if form == NONE {
         return Ok(EMPTY_SET);
     }
-    let form = &vm.code.forms[form as usize];
+    let form = vm.code.form(form);
     let has_default = form.defaults.iter().map(|&default| bool_word(default != NONE));
     let entries: Vec<(Sym, Word)> = form.names.iter().copied().zip(has_default).collect();
     let origin = vm.origin(crate::origin::OriginEntry::Formals(body));

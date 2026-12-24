@@ -86,7 +86,7 @@ impl Vm {
     /// As `forced`, but it leaves an error as it was before somebody asked for the cell, because `read_attributes` asks again.
     #[inline(always)]
     fn quick_forced(&mut self, cell: Word) -> Option<Word> {
-        match self.heap.done(cell) {
+        match self.heap.settled(cell) {
             Some(value) => Some(value),
             None => self.quick_force(cell),
         }
@@ -118,7 +118,7 @@ impl Vm {
             sym::REQUIRED_SYSTEM_FEATURES if structured => return self.has_no_rpc(cell),
             sym::BUILDER | sym::SYSTEM | sym::OUTPUT_HASH if !structured => return true,
             sym::BUILDER | sym::SYSTEM | sym::OUTPUT_HASH | sym::OUTPUT_HASH_ALGO | sym::OUTPUT_HASH_MODE => {}
-            _ => return self.syms.text(name) != b"exportReferencesGraph",
+            _ => return name != sym::EXPORT_REFERENCES_GRAPH,
         }
         let Some(value) = self.heap.done(cell) else { return false };
         let Some((text, context)) = self.heap.str(&self.syms, value) else {
@@ -170,7 +170,7 @@ impl Vm {
     /// `json` is for structured attributes.
     #[inline(always)]
     fn add_cell(&mut self, cell: Word, json: bool, key: &mut Key) -> Option<()> {
-        match self.heap.done(cell) {
+        match self.heap.settled(cell) {
             Some(value) if self.heap.is_string(value) => self.add_string(value, key),
             _ => self.add_other(cell, json, key),
         }
@@ -224,10 +224,10 @@ impl Vm {
     }
 
     fn add_set(&mut self, set: Word, json: bool, key: &mut Key) -> Option<()> {
-        if self.get(set, sym::TO_STRING).is_some() {
+        if self.get_known(set, sym::TO_STRING).is_some() {
             return None;
         }
-        if let Some(cell) = self.get(set, sym::OUT_PATH) {
+        if let Some(cell) = self.get_known(set, sym::OUT_PATH) {
             let value = self.quick_forced(cell)?;
             if self.heap.is_string(value) {
                 return self.add_string(value, key);

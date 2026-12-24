@@ -6,7 +6,6 @@ mod options;
 mod read;
 mod text;
 
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
 use crate::builtins::messages::{Level, Message};
@@ -14,7 +13,8 @@ use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::escape::{escape_from, write_escaped};
 use crate::hash::Algo;
-use crate::lanes::append;
+use crate::lanes_text::append;
+use crate::maps::HashMap;
 use crate::ops::Coerce;
 use crate::par::How;
 use crate::spath::{self, Method, NameError, check_name};
@@ -42,15 +42,15 @@ pub struct Drvs {
     seed: u64,
 }
 
-/// What each thread has of its own for this module.
+/// What each thread has of its own for this module. See `team::Caches`.
 #[derive(Default)]
 pub(crate) struct Drafts {
     /// Drafts that nobody uses, for their buffers. The attributes of a derivation can make other derivations.
     spare: Vec<Draft>,
     texts: [Vec<u8>; 2],
     long: Vec<content::Long>,
-    /// How many warnings there were about options.
-    warnings: u64,
+    /// How many warnings this thread gave about options.
+    pub(crate) warnings: u64,
 }
 
 /// A derivation while its attributes are read.
@@ -143,6 +143,18 @@ enum Outputs {
 impl Drvs {
     pub fn new() -> Drvs {
         Drvs { seed: std::hash::RandomState::new().build_hasher().finish() | 1, ..Drvs::default() }
+    }
+
+    /// All words that this module keeps.
+    pub(crate) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
+        let first = self.first.values_mut().flat_map(|(attrs, made)| [attrs, made]);
+        self.known.words().chain(self.made.values_mut()).chain(first)
+    }
+
+    /// Forgets the results that are not old.
+    pub(crate) fn forget_results(&mut self, is_old: impl Fn(Word) -> bool) {
+        self.made.retain(|_, made| is_old(*made));
+        self.first.retain(|_, (attrs, made)| is_old(*attrs) && is_old(*made));
     }
 
     /// The memory for what stays of each derivation.
@@ -296,8 +308,10 @@ impl Vm {
 
     fn flag(&mut self, attrs: Word, name: Sym, shown: &str) -> Result<bool, Failed> {
         let Some(cell) = self.get(attrs, name) else { return Ok(false) };
-        let flag = self.need_bool(cell);
-        self.explain(flag, &format!("while evaluating the {shown} attribute passed to builtins.derivationStrict"))
+        self.need_bool(cell).inspect_err(|_| {
+            let text = format!("while evaluating the {shown} attribute passed to builtins.derivationStrict");
+            self.trace(text, None);
+        })
     }
 
     fn read_attribute(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
@@ -355,7 +369,7 @@ impl Vm {
                 draft.needs_rpc = words(&draft.env[start..]).any(|name| name == BUILDER_RPC);
                 draft.submits_outputs = draft.needs_rpc && self.has_feature("dynamic-derivations");
             }
-            _ if self.syms.text(key) == b"exportReferencesGraph" => draft.graph = Some(draft.env[start..].to_vec()),
+            sym::EXPORT_REFERENCES_GRAPH => draft.graph = Some(draft.env[start..].to_vec()),
             _ => {}
         }
         end_entry(key, start, draft);

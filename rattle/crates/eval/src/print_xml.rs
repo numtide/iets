@@ -280,7 +280,7 @@ impl Function {
         let pos = vm.argument_pos(body, held);
         let argument = pos.and_then(|pos| argument_name(vm.files.text(pos.file), pos.byte as usize));
         let form = vm.code.body(body).form;
-        let form = (form != NONE).then(|| vm.code.forms[form as usize].clone());
+        let form = (form != NONE).then(|| vm.code.form(form));
         let pattern = form.map(|form| Pattern::new(vm, form.ellipsis, form.names.iter().copied()));
         Some(Function { pos, argument: argument.map(<[u8]>::to_vec), pattern })
     }

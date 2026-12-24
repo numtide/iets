@@ -4,19 +4,21 @@ use std::fmt::Write;
 
 #[cfg(feature = "stats")]
 use nixeval::code::OPERATIONS;
+use nixeval::code::table;
 use nixeval::vm::Vm;
 
 pub fn text(vm: &mut Vm) -> String {
     let (object_bytes, thunk_bytes) = vm.heap.used();
+    let ends = vm.code.all_ends();
     let counters = [
         ("files", vm.files.len()),
         ("source-bytes", (0..vm.files.len()).map(|f| vm.files.text(f as u32).len()).sum()),
         ("symbols", vm.syms.len()),
         ("shapes", vm.shapes.len()),
-        ("bodies", vm.code.bodies.len() as usize),
-        ("late-values", vm.code.lates.len() as usize),
-        ("late-values-made", late_values_made(vm)),
-        ("code-bytes", vm.code.len() * 4),
+        ("bodies", ends[table::BODIES] as usize),
+        ("late-values", ends[table::LATES] as usize),
+        ("late-values-made", vm.code.late_values_made()),
+        ("code-bytes", ends[table::WORDS] as usize * 4),
         ("object-bytes", object_bytes),
         ("thunk-bytes", thunk_bytes),
         ("derivations", vm.drvs.count as usize),
@@ -28,11 +30,6 @@ pub fn text(vm: &mut Vm) -> String {
     }
     event_counters(vm, &mut text);
     text
-}
-
-/// Each one has a unit of code of its own.
-fn late_values_made(vm: &Vm) -> usize {
-    vm.code.units.all().iter().filter(|unit| unit.late != nixeval::word::NONE).count()
 }
 
 #[cfg(not(feature = "stats"))]

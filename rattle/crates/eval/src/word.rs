@@ -59,6 +59,7 @@ pub enum Kind {
     Frame,
     Mapped,
     Overlay,
+    Buffer,
 }
 
 #[inline(always)]

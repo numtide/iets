@@ -36,116 +36,42 @@ pub fn digits16(bytes: &[u8; 16]) -> [u8; 32] {
     digits.swizzle_dyn_within::<16>(halves).to_array()
 }
 
-/// The bytes that `escape` handles at once.
-const LANE: usize = 32;
-
 /// A bit for each byte below 32, each `"` and each `\\`, and a bit for each byte above 127.
 #[inline(always)]
-fn quoted(lane: u8x32) -> (u32, u32) {
+pub fn quoted(bytes: &[u8; 32]) -> (u32, u32) {
+    quoted_in(u8x32::from_array(*bytes))
+}
+
+/// 16 bytes.
+pub type Half = u8x16;
+
+#[inline(always)]
+pub fn half(bytes: [u8; 16]) -> Half {
+    u8x16::from_array(bytes)
+}
+
+#[inline(always)]
+pub fn half_of_words(words: [u64; 2]) -> Half {
+    // SAFETY: both have 16 bytes, and all of them are valid.
+    unsafe { std::mem::transmute(words) }
+}
+
+/// `quoted` for two halves.
+#[inline(always)]
+pub fn quoted_halves(low: Half, high: Half) -> (u32, u32) {
+    // SAFETY: both have 32 bytes, and all of them are valid.
+    quoted_in(unsafe { std::mem::transmute([low, high]) })
+}
+
+#[inline(always)]
+fn quoted_in(lane: u8x32) -> (u32, u32) {
     let is_control = lane.simd_min(u8x32::splat(31)).simd_eq(lane);
     let special = is_control | lane.simd_eq(u8x32::splat(b'"')) | lane.simd_eq(u8x32::splat(b'\\'));
     (special.to_bitmask() as u32, lane.simd_ge(u8x32::splat(128)).to_bitmask() as u32)
 }
 
-/// Adds a text without a call for a short one.
+/// Copies 32 bytes.
 #[inline(always)]
-pub fn append(text: &[u8], out: &mut Vec<u8>) {
-    out.reserve(text.len());
-    // SAFETY: there is room for the text.
-    unsafe {
-        std::ptr::copy_nonoverlapping(text.as_ptr(), out.as_mut_ptr().add(out.len()), text.len());
-        out.set_len(out.len() + text.len());
-    }
-}
-
-/// Escapes the text from `start` to the end, where it is. `letters` has what comes after the backslash. A control character
-/// without a letter stays, or with `as_numbers` becomes `\u0000`. The result is true if all bytes are ASCII.
-#[inline(always)]
-pub fn escape(text: &mut Vec<u8>, start: usize, letters: &[u8; 256], as_numbers: bool) -> bool {
-    let end = text.len();
-    assert!(start <= end);
-    text.reserve(LANE);
-    // SAFETY: each lane starts before `end`, and there are `LANE` bytes after `end`.
-    let (count, first, high) = unsafe {
-        let bytes = text.as_mut_ptr();
-        (bytes.add(end) as *mut [u8; LANE]).write([b' '; LANE]);
-        let (mut count, mut first, mut high) = (0, end, 0);
-        let mut at = start;
-        while at < end {
-            let (special, more) = quoted((bytes.add(at) as *const u8x32).read_unaligned());
-            high |= more;
-            if special != 0 {
-                if count == 0 {
-                    first = at;
-                }
-                count += special.count_ones() as usize;
-            }
-            at += LANE;
-        }
-        (count, first, high)
-    };
-    if count != 0 {
-        expand(text, first, count, letters, as_numbers);
-    }
-    high == 0
-}
-
-/// `count` bytes from `first` on need an escape.
-fn expand(text: &mut Vec<u8>, first: usize, count: usize, letters: &[u8; 256], as_numbers: bool) {
-    let end = text.len();
-    // The text moves so far that a write of a whole lane cannot reach a byte that is not read yet.
-    let gap = count + LANE;
-    text.reserve(gap + 2 * LANE);
-    // SAFETY: `to + LANE <= from` at the start. An escape adds one byte at most, and there are `count` escapes. So this stays
-    // true, also when `from` and the lanes go up to `LANE` bytes over the end. There is room for the lane after that.
-    unsafe {
-        let bytes = text.as_mut_ptr();
-        std::ptr::copy(bytes.add(first), bytes.add(first + gap), end - first);
-        (bytes.add(end + gap) as *mut [u8; 2 * LANE]).write([b' '; 2 * LANE]);
-        let copy = |from: *mut u8, to: *mut u8| (to as *mut u8x32).write_unaligned((from as *const u8x32).read_unaligned());
-        let (mut from, mut to) = (bytes.add(first + gap), bytes.add(first));
-        let last = bytes.add(end + gap);
-        let mut lane = from;
-        while lane < last {
-            let (mut special, _) = quoted((lane as *const u8x32).read_unaligned());
-            while special != 0 {
-                let at = lane.add(special.trailing_zeros() as usize);
-                special &= special - 1;
-                let c = *at;
-                let letter = letters[c as usize];
-                if letter == 0 && as_numbers {
-                    let rest = std::slice::from_raw_parts(from, last.addr() - from.addr()).to_vec();
-                    text.set_len(to.addr() - bytes.addr());
-                    return expand_with_numbers(&rest, text, letters);
-                }
-                copy(from, to);
-                to = to.add(at.addr() - from.addr());
-                from = at.add(1);
-                if letter == 0 {
-                    *to = c;
-                    to = to.add(1);
-                    continue;
-                }
-                (to as *mut [u8; 2]).write_unaligned([b'\\', letter]);
-                to = to.add(2);
-            }
-            lane = lane.add(LANE);
-            copy(from, to);
-            to = to.add(lane.addr() - from.addr());
-            from = lane;
-        }
-        text.set_len(to.addr() - bytes.addr() - (from.addr() - last.addr()));
-    }
-}
-
-/// For the rare text with a control character that has no letter.
-#[cold]
-fn expand_with_numbers(from: &[u8], to: &mut Vec<u8>, letters: &[u8; 256]) {
-    for &c in from {
-        match letters[c as usize] {
-            0 if c < b' ' => to.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
-            0 => to.push(c),
-            letter => to.extend_from_slice(&[b'\\', letter]),
-        }
-    }
+pub unsafe fn copy_lane(from: *const u8, to: *mut u8) {
+    unsafe { (to as *mut u8x32).write_unaligned((from as *const u8x32).read_unaligned()) }
 }

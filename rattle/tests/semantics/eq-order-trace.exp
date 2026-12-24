@@ -1,0 +1,6 @@
+> [ false true ]
+! trace: a same
+! trace: a same
+! trace: c same
+! trace: c same
+= 0

@@ -21,6 +21,26 @@ pub fn classes(bytes: &[u8; 32], tables: &Tables, wanted: u8) -> u32 {
     !((low & high & u8x32::splat(wanted)).simd_eq(u8x32::splat(0)).to_bitmask() as u32)
 }
 
+/// A bit for each of the first 64 bytes that has a class in `tables[0]` which the next byte has in `tables[1]` and the one after
+/// it in `tables[2]`.
+#[inline(always)]
+pub fn three_in_a_row(bytes: &[u8; 66], tables: &[Tables; 3]) -> u64 {
+    let nibble = u8x32::splat(15);
+    let classes = |at: usize, k: usize| {
+        let bytes = u8x32::from_slice(&bytes[at + k..at + k + 32]);
+        let low = u8x32::from_array(tables[k].0).swizzle_dyn_within::<16>(bytes & nibble);
+        let high = u8x32::from_array(tables[k].1).swizzle_dyn_within::<16>((bytes >> u8x32::splat(4)) & nibble);
+        low & high
+    };
+    let found = |at: usize| classes(at, 0) & classes(at, 1) & classes(at, 2);
+    let (low, high) = (found(0), found(32));
+    let none = u8x32::splat(0);
+    if (low | high).simd_eq(none).all() {
+        return 0;
+    }
+    low.simd_ne(none).to_bitmask() | high.simd_ne(none).to_bitmask() << 32
+}
+
 /// A bit for each byte with a class in `a`, and one for each byte with a class in `b`.
 #[inline(always)]
 pub fn two_classes(bytes: &[u8; 32], tables: &'static Tables, a: u8, b: u8) -> (u32, u32) {

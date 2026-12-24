@@ -2,11 +2,13 @@
 
 use std::io::{Read, Write};
 
+use nixeval::collect::{Caller, Handle, Results};
 use nixeval::ctx::Union;
 use nixeval::error::{Class, Failed, Msg, Place};
 use nixeval::files::joined;
 use nixeval::internal::inner_path;
 use nixeval::ops::Coerce;
+use nixeval::par;
 use nixeval::print::write_path;
 use nixeval::print_xml::Xml;
 use nixeval::sys;
@@ -34,13 +36,14 @@ pub struct Evaluation<'c> {
     /// How many results this evaluation has given. The first `skip` of them are not printed again.
     written: usize,
     first: FirstPass,
+    results: Results,
 }
 
 /// The inputs of the first pass and the results of its calls, in their order. The second pass takes them again, so their thunks
 /// keep the values that they have.
 #[derive(Default)]
 pub struct FirstPass {
-    values: Vec<Word>,
+    values: Vec<Handle>,
     next: usize,
 }
 
@@ -50,22 +53,24 @@ impl FirstPass {
         vm: &mut Vm,
         make: impl FnOnce(&mut Vm) -> Result<Word, Failed>,
     ) -> Result<Word, Failed> {
-        match self.next_known() {
+        match self.next_known(vm) {
             Some(value) => Ok(value),
-            None => make(vm).and_then(|value| self.keep(value)),
+            None => make(vm).and_then(|value| self.keep(vm, value)),
         }
     }
 
-    fn next_known(&mut self) -> Option<Word> {
+    fn next_known(&mut self, vm: &Vm) -> Option<Word> {
         self.next += 1;
-        self.values.get(self.next - 1).copied()
+        self.values.get(self.next - 1).map(|&value| vm.held(value))
     }
 
-    fn keep(&mut self, value: Word) -> Result<Word, Failed> {
+    fn keep(&mut self, vm: &mut Vm, value: Word) -> Result<Word, Failed> {
         if value == ERR {
             return Err(Failed);
         }
-        self.values.push(value);
+        if par::is_on() {
+            self.values.push(vm.hold(value));
+        }
         Ok(value)
     }
 }
@@ -83,7 +88,16 @@ impl<'c> Evaluation<'c> {
     pub fn new(command: &'c Command, options: Options, stdin: Vec<u8>, skip: usize) -> std::io::Result<Evaluation<'c>> {
         let here = sys::current_dir().unwrap_or(b"/".to_vec());
         let vm = Vm::new(options)?;
-        Ok(Evaluation { vm, command, here, stdin, skip, written: 0, first: FirstPass::default() })
+        Ok(Evaluation {
+            vm,
+            command,
+            here,
+            stdin,
+            skip,
+            written: 0,
+            first: FirstPass::default(),
+            results: Results::default(),
+        })
     }
 
     /// How many results are printed.
@@ -104,6 +118,7 @@ impl<'c> Evaluation<'c> {
     /// The error is a report for the user.
     pub fn run(&mut self) -> Result<(), Vec<u8>> {
         let result = self.evaluate();
+        self.vm.end_results(&mut self.results);
         // An error of a file is older than an error of the evaluation: Nix would have stopped at the import.
         self.vm.end_checks().and(result).map_err(|Failed| {
             let mut report = Vec::new();
@@ -121,6 +136,7 @@ impl<'c> Evaluation<'c> {
             return Err(self.vm.unsupported("nix-instantiate without --eval, --parse or --find-file"));
         }
         let args = self.auto_args()?;
+        let args = self.vm.hold(args);
         match command.task {
             Task::Parse => return self.parse(),
             Task::FindFile => return self.find_files(),
@@ -132,9 +148,9 @@ impl<'c> Evaluation<'c> {
             self.input(cell, args)?;
         }
         for input in &command.inputs {
-            let cell = match self.first.next_known() {
+            let cell = match self.first.next_known(&self.vm) {
                 Some(cell) => cell,
-                None => self.open(input).and_then(|cell| self.first.keep(cell))?,
+                None => self.open(input).and_then(|cell| self.first.keep(&mut self.vm, cell))?,
             };
             self.input(cell, args)?;
         }
@@ -246,22 +262,27 @@ impl<'c> Evaluation<'c> {
         Ok(())
     }
 
-    fn input(&mut self, cell: Word, args: Word) -> Result<(), Failed> {
+    /// After each result, the evaluator can free what nobody needs, so only a handle is good for the next one.
+    fn input(&mut self, cell: Word, args: Handle) -> Result<(), Failed> {
         let command = self.command;
         let root = self.vm.forced(cell)?;
         if command.attributes.is_empty() {
             return self.result(root, args);
         }
+        let root = self.vm.hold(root);
         for path in &command.attributes {
-            let value = select(&mut self.vm, &mut self.first, root, path, args)?;
+            let (from, arguments) = (self.vm.held(root), self.vm.held(args));
+            let value = select(&mut self.vm, &mut self.first, from, path, arguments)?;
             self.result(value, args)?;
         }
+        self.vm.drop_handle(root);
         Ok(())
     }
 
-    fn result(&mut self, mut value: Word, args: Word) -> Result<(), Failed> {
+    fn result(&mut self, mut value: Word, args: Handle) -> Result<(), Failed> {
         let at = self.vm.place_of_value(value);
         if !self.command.auto_args.is_empty() {
+            let args = self.vm.held(args);
             value = auto_call(&mut self.vm, &mut self.first, value, at, args)?;
         }
         let mut out = Vec::new();
@@ -272,7 +293,9 @@ impl<'c> Evaluation<'c> {
         if result.is_ok() || has_part {
             self.write(&out)?;
         }
-        result
+        result?;
+        self.vm.between_results(Caller::Program, &mut self.results, &mut Vec::new());
+        Ok(())
     }
 
     /// `at` is the place of the value, or of the function that gave it.
@@ -281,15 +304,16 @@ impl<'c> Evaluation<'c> {
         let mut contexts = Union::default();
         let shows_cells = !strict && self.command.format != Format::Raw;
         if shows_cells && (self.vm.is_set(value) || self.vm.heap.is_list(value)) {
-            // The text shows which parts have no value yet.
-            self.vm.need_order()?;
+            self.vm.prepare_to_show();
         }
         match self.command.format {
             Format::Nix => {
+                let whole = self.vm.hold(value);
                 if strict {
-                    self.vm.deep(value)?;
+                    self.vm.deep_by(Caller::Program, value)?;
                 }
-                self.vm.print(value, out)?;
+                self.vm.print(self.vm.held(whole), out)?;
+                self.vm.drop_handle(whole);
                 out.push(b'\n');
             }
             Format::Json => {

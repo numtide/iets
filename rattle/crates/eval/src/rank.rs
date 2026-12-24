@@ -9,12 +9,12 @@
 //! With several threads, no log has this order. Then these functions give any order, and only inside of `Vm::unordered`.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 use crate::error::Failed;
 use crate::exact;
+use crate::maps::{HashMap, HashSet};
 use crate::sym::{self, Syms};
 use crate::table::NumberMap;
 use crate::vm::Vm;
@@ -49,6 +49,8 @@ const MAX_SEARCHES: usize = 4;
 
 /// The fields of `Vm` for this module.
 pub struct Ranks {
+    /// False for a helper thread, because nobody reads its log.
+    is_used: bool,
     log: Vec<Event>,
     /// By symbol: whether `log` has it as an `Event::Name`.
     noted: Vec<bool>,
@@ -71,17 +73,28 @@ pub struct Ranks {
 impl Ranks {
     pub fn new() -> Ranks {
         Ranks {
+            is_used: true,
             log: Vec::with_capacity(1 << 15),
             // The system gives this memory without a write.
             noted: vec![false; if cfg!(miri) { 1 << 10 } else { 1 << 17 }],
-            known: HashMap::new(),
+            ..Ranks::unused()
+        }
+    }
+
+    /// For a helper thread.
+    pub(crate) fn unused() -> Ranks {
+        Ranks {
+            is_used: false,
+            log: Vec::new(),
+            noted: Vec::new(),
+            known: HashMap::default(),
             size: 0,
             searched_to: 0,
             searched: 0,
             first: NumberMap::new(1 << 10),
             indexed: 0,
-            absent: HashMap::new(),
-            files: HashMap::new(),
+            absent: HashMap::default(),
+            files: HashMap::default(),
         }
     }
 
@@ -96,6 +109,9 @@ impl Ranks {
 
     #[inline(never)]
     fn add_name(&mut self, name: Sym) {
+        if !self.is_used {
+            return;
+        }
         let at = name as usize;
         if at >= self.noted.len() {
             let mut noted = vec![false; (at + 1).next_power_of_two()];
@@ -107,16 +123,25 @@ impl Ranks {
     }
 
     pub(crate) fn note_folder(&mut self, names: ShapeId) {
-        self.log.push(Event::Folder(names));
+        self.add_event(Event::Folder(names));
     }
 
     pub(crate) fn note_file(&mut self, file: FileId) {
-        self.log.push(Event::File(file));
+        self.add_event(Event::File(file));
+    }
+
+    fn add_event(&mut self, event: Event) {
+        if self.is_used {
+            self.log.push(event);
+        }
     }
 
     /// `made` has the names of the file, as `exact.rs` found them.
     pub(crate) fn keep_names(&mut self, file: FileId, mut made: Vec<Sym>) {
-        let mut seen = HashSet::new();
+        if !self.is_used {
+            return;
+        }
+        let mut seen = HashSet::<Sym>::default();
         made.retain(|&name| seen.insert(name));
         self.files.insert(file, made.into());
     }
@@ -177,6 +202,13 @@ impl Vm {
         }
         known.sort_unstable();
         InOrder { known, unknown }
+    }
+
+    /// Whether the order of these names needs no search.
+    pub(crate) fn knows_order_of(&self, shape: ShapeId) -> bool {
+        const FEW: usize = 16;
+        let names = self.shapes.names(shape);
+        self.knows_order() && names.len() <= FEW && names.iter().all(|name| self.ranks.known.contains_key(name))
     }
 
     /// Takes the next name out of the list. It reads only as much of the log as it needs.
@@ -261,10 +293,14 @@ impl Vm {
 
     /// The first event up to `end` that can have made one of the names.
     fn next_event(&mut self, end: u32, names: &[(Sym, u32)]) -> Option<u32> {
+        let start = names.iter().map(|(name, _)| self.ranks.absent.get(name).copied().unwrap_or(0)).min()?;
+        if start >= end {
+            return None;
+        }
         if self.ranks.searched <= MAX_SEARCHES * self.ranks.size
             && let Some(filter) = Filter::new(names.iter().map(|&(name, _)| self.syms.text(name)))
         {
-            return self.search_texts(end, names, &filter);
+            return self.search_texts(start + 1..=end, names, &filter);
         }
         loop {
             match names.iter().filter_map(|&(name, _)| self.first_event(name)).min() {
@@ -274,16 +310,16 @@ impl Vm {
         }
     }
 
-    /// `next_event` without the index.
-    fn search_texts(&mut self, end: u32, names: &[(Sym, u32)], filter: &Filter) -> Option<u32> {
+    /// `next_event` without the index. The events before these did not make the names.
+    fn search_texts(&mut self, mut events: RangeInclusive<u32>, names: &[(Sym, u32)], filter: &Filter) -> Option<u32> {
         let wanted: HashSet<Sym> = names.iter().map(|&(name, _)| name).collect();
-        let start = names.iter().map(|(name, _)| self.ranks.absent.get(name).copied().unwrap_or(0)).min()?;
-        let found = (start + 1..=end).find(|&event| match self.ranks.log[event as usize - 1] {
+        let end = *events.end();
+        let found = events.find(|&event| match self.ranks.log[event as usize - 1] {
             Event::Name(name) => wanted.contains(&name),
             Event::File(file) if !self.ranks.files.contains_key(&file) => {
                 let text = self.files.text(file);
                 self.ranks.count_search(event, text.len());
-                filter.may_have_name(text)
+                filter.may_have_name(text, || self.code.left_out_of(file))
             }
             _ => self.names_of_event(event).iter().any(|name| wanted.contains(name)),
         });

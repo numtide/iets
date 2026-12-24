@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use crate::code::desc::Desc;
 use crate::code::*;
 use crate::r#gen::slot_of_name;
+use crate::set::SMALL_LITERAL;
 use crate::shape::Shapes;
 use crate::word::*;
 
@@ -34,6 +35,10 @@ struct State {
 
 struct Unit<'c> {
     code: &'c Code,
+    ends: Ends,
+    /// The body that runs first, and the address of its code. The body of a late value does not have it yet.
+    root: BodyId,
+    start: u32,
     shapes: &'c Shapes,
     /// How many frames are around the unit. Nobody knows their slots here, but all of them are filled.
     around: u32,
@@ -58,12 +63,19 @@ struct Verifier<'v, 'c> {
 }
 
 impl Code {
-    /// Checks all bodies of a unit. `root` is the body that its reader runs first. An error comes with its body.
-    pub(crate) fn verify_unit(&self, number: u32, root: BodyId, shapes: &Shapes) -> Result<(), (BodyId, String)> {
-        let late = self.units[number as usize].late;
-        let around = if late == NONE { 0 } else { self.lates.get(late).level };
+    /// Checks all bodies of a unit. `made` is the body of a file, or the address of the code of a late value, as from
+    /// `compile_unit`. An error comes with its body.
+    pub(crate) fn verify_unit(&self, number: u32, made: u32, shapes: &Shapes) -> Result<(), (BodyId, String)> {
+        let late = self.units.get(number).of.late;
+        let (root, start, around) = if late == NONE {
+            (made, self.body(made).pc, 0)
+        } else {
+            let Late { body, level, .. } = self.lates.get(late);
+            (body, made, level)
+        };
         let (seen, seen_scopes) = (HashSet::new(), HashSet::new());
-        let mut unit = Unit { code: self, shapes, around, seen, seen_scopes, failed: None };
+        let ends = self.all_ends();
+        let mut unit = Unit { code: self, ends, root, start, shapes, around, seen, seen_scopes, failed: None };
         unit.body(root, None, 0).map_err(|error| (unit.failed.unwrap_or(root), error))?;
         match self.bodies_of(number).find(|body| !unit.seen.contains(body)) {
             Some(unused) => Err((unused, "nothing uses this body".into())),
@@ -81,7 +93,7 @@ impl<'c> Unit<'c> {
         let mut frames = Vec::new();
         let filled = match body.form {
             NONE => body.arity as usize,
-            form => 1 + code.forms[form as usize].names.len(),
+            form => 1 + code.form(form).names.len(),
         };
         if body.arity != 0 {
             let mut slots = vec![false; (body.header >> 8) as usize];
@@ -89,7 +101,7 @@ impl<'c> Unit<'c> {
             frames.push((slots, body.in_heap != 0));
         }
         let state = State { height: 0, frames };
-        let start = body.pc;
+        let start = if b == self.root { self.start } else { body.pc };
         let mut verifier = Verifier {
             unit: self,
             code,
@@ -163,6 +175,12 @@ impl Verifier<'_, '_> {
                 let (_, in_heap) = self.state.frames.pop().ok_or("no frame to leave")?;
                 ensure(in_heap, "leaves a frame on the operand stack")?;
             }
+            op::UPDL | op::LUPD => {
+                ensure(
+                    (1..=SMALL_LITERAL).contains(&self.code.lits.get(a).n),
+                    "an update with a wrong number of names",
+                )?;
+            }
             op::WIDE => self.read(operands[0], operands[1])?,
             op::LSEL => ensure(matches!(next(), op::SEL | op::SELOR), "LSEL before another operation")?,
             op::SELC | op::SELDC | op::SELCOR | op::SELDCOR => ensure(next() == op::PUSH, "a cell in acc")?,
@@ -174,7 +192,7 @@ impl Verifier<'_, '_> {
         for (i, &operand) in operands.iter().enumerate() {
             match operation.operands.get(i).copied().unwrap_or(Operand::Desc) {
                 Operand::Desc => self.descriptor(operand)?,
-                Operand::Cache => ensure(operand < self.code.caches.len(), "no such cache")?,
+                Operand::Cache => ensure(operand < self.unit.ends[table::CACHES], "no such cache")?,
                 Operand::Length => self.operands(pc, operand)?,
                 _ => {}
             }
@@ -198,7 +216,7 @@ impl Verifier<'_, '_> {
                 self.literal(a)
             }
             Arg::Late => self.late(a),
-            Arg::Assert => ensure(a < self.code.asserts.len(), "no such assert"),
+            Arg::Assert => ensure(a < self.unit.ends[table::ASSERTS], "no such assert"),
             Arg::Length => self.operands(pc, a),
             _ => Ok(()),
         }
@@ -224,7 +242,7 @@ impl Verifier<'_, '_> {
         if form == NONE {
             return Ok(());
         }
-        let form = &self.code.forms[form as usize];
+        let form = self.code.form(form);
         ensure(form.names.len() == form.defaults.len(), "a name without a place for its default")?;
         ensure(form.names.is_sorted_by(|a, b| a < b), "names that are not sorted")?;
         let all = self.state.frames[0].0.clone();
@@ -271,9 +289,9 @@ impl Verifier<'_, '_> {
                 self.read(code.descs.get(index), code.descs.get(index + 1))
             }
             Desc::WideLocal(_) => Err(format!("bad descriptor {descriptor:#x}")),
-            Desc::Constant(index) => ensure(index < code.consts.len(), "no such constant"),
+            Desc::Constant(index) => ensure(index < self.unit.ends[table::CONSTS], "no such constant"),
             Desc::Thunk(body) | Desc::Function(body) => {
-                ensure(body < code.bodies.len(), "no such body")?;
+                ensure(body < self.unit.ends[table::BODIES], "no such body")?;
                 let is_function = matches!(made, Desc::Function(_));
                 ensure((code.body(body).arity != 0) == is_function, "a body of the other kind")?;
                 self.made.push(body);
@@ -288,7 +306,7 @@ impl Verifier<'_, '_> {
     }
 
     fn literal(&mut self, literal: LitId) -> Check {
-        ensure(literal < self.code.lits.len(), "no such set")?;
+        ensure(literal < self.unit.ends[table::LITS], "no such set")?;
         let lit = self.code.lits.get(literal);
         ensure(lit.n == self.unit.shapes.size(lit.shape), "a set with another number of names")?;
         self.descriptors_of(literal).into_iter().try_for_each(|descriptor| self.descriptor(descriptor))
@@ -300,7 +318,7 @@ impl Verifier<'_, '_> {
     }
 
     fn late(&mut self, number: u32) -> Check {
-        ensure(number < self.code.lates.len(), "no such late value")?;
+        ensure(number < self.unit.ends[table::LATES], "no such late value")?;
         let late = self.code.lates.get(number);
         ensure(late.body == self.body, "the late value of another body")?;
         ensure(late.level == self.level(), "a late value with another level")?;

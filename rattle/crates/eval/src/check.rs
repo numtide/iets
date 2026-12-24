@@ -241,12 +241,11 @@ impl Vm {
     }
 
     fn shared_for_checks(&mut self) -> Arc<Shared> {
-        let _lock = (self.code.lock(), self.checks.lock());
+        let _lock = self.checks.lock();
         if let Some(shared) = &self.checks.shared {
             return Arc::clone(shared);
         }
-        // Later, a file of `scopedImport` can hide some of them for a while.
-        let global_symbols: Vec<Sym> = self.generator.global_names().collect();
+        let global_symbols = self.generator.global_names();
         let globals: Vec<Vec<u8>> = global_symbols.iter().map(|&name| self.syms.text(name).to_vec()).collect();
         let pipes = self.options.features.iter().any(|feature| feature == "pipe-operators");
         let &Options {

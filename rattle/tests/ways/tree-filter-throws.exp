@@ -1,0 +1,19 @@
+! error:
+!        … while calling the 'path' builtin
+!          at /pwd/tree-filter-throws.nix:6:1:
+!             5| in
+!             6| builtins.path { inherit filter; path = <nixpkgs> + "/nixos/modules/services"; name = "tree"; }
+!              | ^
+!             7|
+! 
+!        … while adding path '/nix/store/5nkhmqz763hkvibmrjbwfapcvva1zmcx-source/nixos/modules/services'
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/tree-filter-throws.nix:4:60:
+!             3| let
+!             4|   filter = path: _: if baseNameOf path == "nginx.nix" then throw "no ${baseNameOf path}" else true;
+!              |                                                            ^
+!             5| in
+! 
+!        error: no nginx.nix
+= 1

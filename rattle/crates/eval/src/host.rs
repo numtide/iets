@@ -216,6 +216,7 @@ impl Vm {
         }
         // For Nix, a call is a level of the depth before the function runs. Here it is one after that.
         self.set_calls_before(question.depth - (question.what == what::CALL) as u32);
+        self.heap.forget_lost_tasks();
         self.host.passes += 1;
         let result = self.answer(question);
         let has_failed = result.is_err();
@@ -283,8 +284,9 @@ impl Vm {
     fn go_together(&mut self, settings: Settings) {
         self.par = Par::new(settings);
         if par::is_on() {
-            self.heap.share_rest();
+            self.heap.share();
         }
+        self.start_looking();
     }
 
     fn answer(&mut self, question: &Question) -> Result<Word, Failed> {

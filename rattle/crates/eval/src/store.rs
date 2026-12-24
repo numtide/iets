@@ -145,6 +145,8 @@ pub enum Store {
         name: String,
         connection: Option<Daemon>,
         has_failed: bool,
+        /// The database of the same store, if this user can read it. See `Store::known_references`.
+        database: Option<Database>,
     },
     Local(Database),
     Unusable(String),
@@ -156,11 +158,14 @@ impl Store {
         if matches!(self, Store::Closed) {
             *self = Store::open(reference);
         }
+        if let Some(references) = self.known_references(path) {
+            return Ok(Some(references));
+        }
         match self {
             Store::Closed | Store::Empty => Ok(None),
             Store::Unusable(why) => Err(Trouble::Own(why.clone())),
             Store::Local(database) => database.references(path).map_err(|error| Trouble::Own(sys::reason(&error))),
-            Store::Daemon { socket, name, connection, has_failed } => {
+            Store::Daemon { socket, name, connection, has_failed, .. } => {
                 if *has_failed {
                     return Err(Trouble::Same(format!(
                         "opening a connection to remote store '{name}' previously failed"
@@ -177,6 +182,15 @@ impl Store {
         }
     }
 
+    /// What the database says about a path of a daemon, whose answer can take 20 ms. The references of a valid path never
+    /// change. A path that is not there can be a new one, so only the daemon can say that it is not valid.
+    fn known_references(&mut self, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+        match self {
+            Store::Daemon { database: Some(database), .. } => database.references(path).ok().flatten(),
+            _ => None,
+        }
+    }
+
     fn open(reference: &Reference) -> Store {
         match reference {
             Reference::Dummy => Store::Empty,
@@ -190,7 +204,7 @@ impl Store {
                 let state = places.state();
                 if !is_writable(&state) {
                     if sys::stat(&places.socket()).is_ok() {
-                        return Store::daemon(places.socket(), None);
+                        return Store::daemon(places.socket(), None).with_database(places);
                     }
                     if let Some(root) = own_root(places, &state) {
                         return Store::local(&Places { root, ..Places::default() });
@@ -204,7 +218,17 @@ impl Store {
 
     fn daemon(socket: Vec<u8>, path: Option<String>) -> Store {
         let name = path.map_or("daemon".to_string(), |path| format!("unix://{path}"));
-        Store::Daemon { socket, name, connection: None, has_failed: false }
+        Store::Daemon { socket, name, connection: None, has_failed: false, database: None }
+    }
+
+    /// Another socket can belong to another store.
+    fn with_database(mut self, places: &Places) -> Store {
+        if let Store::Daemon { database, .. } = &mut self
+            && variable(b"NIX_DAEMON_SOCKET_PATH").is_none()
+        {
+            *database = Database::open(&joined(&places.state(), b"db")).ok().flatten();
+        }
+        self
     }
 
     fn local(places: &Places) -> Store {

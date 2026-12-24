@@ -135,7 +135,7 @@ impl Entry {
 
 /// 32 well mixed bits.
 #[inline(always)]
-fn spread(key: u64) -> u64 {
+pub(crate) fn spread(key: u64) -> u64 {
     key.wrapping_mul(SPREAD) >> 32
 }
 
@@ -285,6 +285,22 @@ impl Numbers {
         }
     }
 
+    /// The hashes have changed. The things have the numbers below `count`, and one without a hash is not found again. With one
+    /// thread only.
+    pub fn index_again(&mut self, count: u32, hash_of: impl Fn(u32) -> Option<u32>) {
+        let slots = self.slots.view();
+        for at in 0..=slots.mask {
+            // SAFETY: a place of the table.
+            unsafe { *slots.place(at) = 0 };
+        }
+        for number in 0..count {
+            if let Some(hash) = hash_of(number) {
+                // SAFETY: a place of the table.
+                unsafe { *free_place(slots, hash) = number + 1 };
+            }
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         self.slots.bytes()
     }
@@ -307,7 +323,7 @@ fn populate<T>(entries: &Vec<T>, from: usize, to: usize) {
 }
 
 /// Drops a list. The heap of Rattle keeps freed blocks with their pages, so the memory goes back to the system first.
-fn give_back<T>(mut entries: Vec<T>) {
+pub(crate) fn give_back<T>(mut entries: Vec<T>) {
     entries.clear();
     crate::sys::give_back(entries.spare_capacity_mut());
 }
@@ -321,6 +337,29 @@ pub fn clear_buffer<T: Copy>(buffer: &mut Vec<T>) {
 }
 
 const KEPT_BUFFER: usize = 128 << 10;
+
+/// Buffers that nobody uses now. A function that can run inside of itself takes one, so a short list needs no new memory.
+pub struct Spare<T>(Vec<Vec<T>>);
+
+impl<T> Default for Spare<T> {
+    fn default() -> Spare<T> {
+        Spare(Vec::new())
+    }
+}
+
+impl<T: Copy> Spare<T> {
+    /// An empty buffer.
+    #[inline(always)]
+    pub fn take(&mut self) -> Vec<T> {
+        self.0.pop().unwrap_or_default()
+    }
+
+    #[inline(always)]
+    pub fn put(&mut self, mut buffer: Vec<T>) {
+        clear_buffer(&mut buffer);
+        self.0.push(buffer);
+    }
+}
 
 /// The memory that a table gets at once.
 const STEP_BYTES: usize = 16 << 10;

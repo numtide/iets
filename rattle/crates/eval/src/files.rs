@@ -1,6 +1,5 @@
 //! Source files: import, search path, copies to the store.
 
-use std::collections::HashMap;
 use std::io::{ErrorKind, Result as IoResult};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -9,7 +8,10 @@ use crate::builtins::messages::Level;
 use crate::check::CheckMode;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
+use crate::heap::Heap;
 use crate::internal::{self, plain_path};
+use crate::maps::HashMap;
+use crate::nar::Known;
 use crate::ops::Coerce;
 use crate::par;
 use crate::parse::{SyntaxError, canonical_path};
@@ -17,7 +19,7 @@ use crate::pos::Pos;
 use crate::print::write_path;
 use crate::spath::{self, Method};
 use crate::sym;
-use crate::sys::{self, FileKind, FileMap, SourceText, Texts};
+use crate::sys::{self, FileKind, FileMap, SourceText, Texts, own_path};
 use crate::table::Table;
 use crate::vm::Vm;
 use crate::word::*;
@@ -53,14 +55,23 @@ pub struct Files {
     importing: Vec<Vec<u8>>,
     /// Changes when a thread is ready with one of these.
     ended_imports: AtomicU32,
-    /// The result cell for each path that was imported, before and after the links are resolved.
-    pub(crate) imported: HashMap<Vec<u8>, Word>,
+    /// For each path that was imported, before and after the links are resolved.
+    imported: HashMap<Vec<u8>, Import>,
     /// The results of the search, by the path that was tried.
     searched: HashMap<Vec<u8>, Option<Vec<u8>>>,
     /// Whether an entry of the search path exists.
     entries: HashMap<Vec<u8>, bool>,
     copied: HashMap<Vec<u8>, (Sym, CtxId)>,
+    /// Files of complete store objects, by their paths on the disk. Each is a regular file.
+    pub(crate) known: HashMap<&'static [u8], Known>,
     pub(crate) added: Added,
+}
+
+#[derive(Clone, Copy)]
+struct Import {
+    /// The result.
+    cell: Word,
+    body: BodyId,
 }
 
 impl Files {
@@ -75,12 +86,27 @@ impl Files {
             files: Table::shared("table of files", 1 << 22, 0),
             importing: Vec::new(),
             ended_imports: AtomicU32::new(0),
-            imported: HashMap::new(),
-            searched: HashMap::new(),
-            entries: HashMap::new(),
-            copied: HashMap::new(),
+            imported: HashMap::default(),
+            searched: HashMap::default(),
+            entries: HashMap::default(),
+            copied: HashMap::default(),
+            known: HashMap::default(),
             added: Added::new(),
         })
+    }
+
+    /// The results of all imports.
+    pub(crate) fn cells(&mut self) -> impl Iterator<Item = &mut Word> {
+        self.imported.values_mut().map(|import| &mut import.cell)
+    }
+
+    /// The files whose cells are not old are not evaluated any more.
+    pub(crate) fn renew_cells(&mut self, heap: &mut Heap, is_old: impl Fn(Word) -> bool) {
+        let mut renewed: HashMap<Word, Word> = HashMap::default();
+        for import in self.imported.values_mut().filter(|import| !is_old(import.cell)) {
+            let cell = renewed.entry(import.cell).or_insert_with(|| heap.thunk(import.body, heap.root_frame));
+            import.cell = *cell;
+        }
     }
 
     /// The memory for small files, and for the paths of all files.
@@ -175,42 +201,43 @@ impl Vm {
     pub fn import(&mut self, path: &[u8]) -> Word {
         match self.imported(path) {
             Some(cell) => cell,
-            None => self.import_new(path).unwrap_or(ERR),
+            None => self.import_new(path).map_or(ERR, |import| import.cell),
         }
     }
 
     fn imported(&self, path: &[u8]) -> Option<Word> {
         let _lock = self.files.lock();
-        self.files.imported.get(path).copied()
+        self.files.imported.get(path).map(|import| import.cell)
     }
 
     #[inline(never)]
-    fn import_new(&mut self, path: &[u8]) -> Result<Word, Failed> {
-        let file = self.resolve_import(path)?;
-        let cell = match self.start_import(&file) {
-            Some(cell) => cell,
+    fn import_new(&mut self, path: &[u8]) -> Result<Import, Failed> {
+        let plain = self.read_plain(path)?;
+        let file = if plain.is_some() { path.to_vec() } else { self.resolve_import(path)? };
+        let import = match self.start_import(&file) {
+            Some(import) => import,
             None => {
-                let cell = self.import_file(&file);
+                let import = self.import_file(&file, plain);
                 let _lock = self.files.lock();
                 self.files.importing.retain(|other| *other != file);
                 self.files.ended_imports.fetch_add(1, Ordering::Relaxed);
-                let cell = cell?;
-                self.files.imported.insert(file, cell);
-                cell
+                let import = import?;
+                self.files.imported.insert(file, import);
+                import
             }
         };
         let _lock = self.files.lock();
-        self.files.imported.insert(path.to_vec(), cell);
-        Ok(cell)
+        self.files.imported.insert(path.to_vec(), import);
+        Ok(import)
     }
 
-    /// The result cell of a file, or `None` if this thread has to make it. Another thread can be about to make it.
-    fn start_import(&mut self, file: &[u8]) -> Option<Word> {
+    /// The result of a file, or `None` if this thread has to make it. Another thread can be about to make it.
+    fn start_import(&mut self, file: &[u8]) -> Option<Import> {
         loop {
             let ended = {
                 let _lock = self.files.lock();
-                if let Some(&cell) = self.files.imported.get(file) {
-                    return Some(cell);
+                if let Some(&import) = self.files.imported.get(file) {
+                    return Some(import);
                 }
                 if !self.files.importing.iter().any(|other| other == file) {
                     self.files.importing.push(file.to_vec());
@@ -222,10 +249,27 @@ impl Vm {
         }
     }
 
-    fn import_file(&mut self, file: &[u8]) -> Result<Word, Failed> {
+    fn import_file(&mut self, file: &[u8], plain: Option<SourceText>) -> Result<Import, Failed> {
         self.tell_file(file)?;
-        let f = self.read_source(file)?;
-        self.compiled(f, &[])
+        let f = match plain {
+            Some(source) => self.add_plain(file, source),
+            None => self.read_source(file)?,
+        };
+        let cell = self.compiled(f, &[])?;
+        let body = self.heap.waiting_body(cell).expect("a new thunk");
+        Ok(Import { cell, body })
+    }
+
+    /// Reads a store file that is no link and no folder, without a question for its status. `None` is any other path.
+    fn read_plain(&mut self, path: &[u8]) -> Result<Option<SourceText>, Failed> {
+        if !path.ends_with(b".nix") || spath::split(&self.options.store_dir, path).is_none() {
+            return Ok(None);
+        }
+        Ok(match self.access(path, false)? {
+            // For a link, a host gives the path in it as the text.
+            Located::Disk(real) if *real == *path && own_path(path).is_some() => self.read_text(path, true, false).ok(),
+            _ => None,
+        })
     }
 
     /// The first file of an evaluation. As in Nix, an `import` of the same file evaluates it again.
@@ -242,10 +286,11 @@ impl Vm {
             self.files.add_text(name, b"/", text)
         };
         let cell = self.compiled(f, &[])?;
+        let body = self.heap.waiting_body(cell).expect("a new thunk");
         // For `file_of`.
         let path = self.files.file(f).path.to_vec();
         let _lock = self.files.lock();
-        self.files.imported.insert(path, cell);
+        self.files.imported.insert(path, Import { cell, body });
         Ok(cell)
     }
 
@@ -258,16 +303,20 @@ impl Vm {
         files.searched.clear();
         files.entries.clear();
         files.copied.clear();
+        files.known.clear();
         files.added.forget_files();
         native::host::forget_places();
     }
 
     /// The path of the file whose value is `cell`, if `import` made it. `pc` is the address of its code.
     pub(crate) fn file_of(&self, cell: Word, pc: u32) -> Option<&'static [u8]> {
-        let unit = &self.code.units[self.unit_of(pc)? as usize];
-        let file = self.files.file(unit.file);
+        let number = self.code.units.get(self.code.unit_of(pc)?).of.file;
+        if number == NONE {
+            return None;
+        }
+        let file = self.files.file(number);
         let _lock = self.files.lock();
-        (self.files.imported.get(file.path) == Some(&cell)).then_some(file.shown)
+        (self.files.imported.get(file.path).map(|import| import.cell) == Some(cell)).then_some(file.shown)
     }
 
     /// `scopedImport`: the names of `scope` are defined in the file.
@@ -275,6 +324,7 @@ impl Vm {
         let shape = self.shape_of(scope);
         let names = self.shapes.names(shape).to_vec();
         let extra: Vec<(Sym, Word)> = names.into_iter().zip(self.slots(scope).iter().copied()).collect();
+        self.keep_all();
         self.tell_file(path)?;
         let file = self.resolve_import(path)?;
         let f = self.read_source(&file)?;
@@ -365,16 +415,11 @@ impl Vm {
     }
 
     pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
-        let (text, stored) = match self.access(path, true)? {
+        let text = match self.access(path, true)? {
             Located::Disk(real) => {
                 let in_store = spath::split(&self.options.store_dir, &real).is_some();
-                match self.read_text(&real, in_store) {
-                    // The path and the size say too little: another store, or a later build, can have other bytes there.
-                    Ok(read) if read.is_stored && self.options.check == CheckMode::Cached => {
-                        let stored = hash_of_text(read.text);
-                        (read, stored)
-                    }
-                    Ok(read) => (read, 0),
+                match self.read_text(&real, in_store, true) {
+                    Ok(text) => text,
                     Err(error) => {
                         // An import has no trace for an error in the links.
                         self.resolved(path, true)?;
@@ -382,18 +427,39 @@ impl Vm {
                     }
                 }
             }
-            Located::Text(text) => (SourceText::kept(text), 0),
+            Located::Text(text) => SourceText::kept(text),
             Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
         };
+        Ok(self.add_source(path, text))
+    }
+
+    fn add_source(&mut self, path: &[u8], source: SourceText) -> FileId {
+        // The path and the size say too little: another store, or a later build, can have other bytes there.
+        let is_hashed = source.is_stored && self.options.check == CheckMode::Cached;
+        let stored = if is_hashed { hash_of_text(source.text) } else { 0 };
         let _lock = self.files.lock();
-        Ok(self.files.add(path, parent(path), text, stored))
+        self.files.add(path, parent(path), source, stored)
+    }
+
+    /// Adds what `read_plain` gave.
+    fn add_plain(&mut self, path: &[u8], source: SourceText) -> FileId {
+        let known = Known { text: source.text, executable: source.executable };
+        // Another read of a map would bring its pages back.
+        let is_known = source.is_stored && source.map.is_none();
+        let f = self.add_source(path, source);
+        if is_known {
+            let _lock = self.files.lock();
+            let path = self.files.file(f).path;
+            self.files.known.insert(path, known);
+        }
+        f
     }
 
     /// Each thread has an area of its own for the texts, so the others do not wait for the disk.
-    fn read_text(&mut self, path: &[u8], stays: bool) -> IoResult<SourceText> {
+    fn read_text(&mut self, path: &[u8], stays: bool, follow: bool) -> IoResult<SourceText> {
         match &mut self.texts {
-            Some(texts) => texts.read(path, stays),
-            None => self.files.texts.read(path, stays),
+            Some(texts) => texts.read(path, stays, follow),
+            None => self.files.texts.read(path, stays, follow),
         }
     }
 

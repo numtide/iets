@@ -2,11 +2,15 @@
 
 use std::thread::Builder;
 
-use crate::error::Failed;
+use native::near::Processors;
+
+use crate::collect::Held;
+use crate::error::{Class, Failed};
 use crate::heap::{at, read_shared, state};
-use crate::par::{self, How, Task};
+use crate::par::{self, How, Task, Work};
+use crate::run::{Args, NATIVE_STACK};
 use crate::sym;
-use crate::team::NATIVE_STACK;
+use crate::sys::room_for;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -14,15 +18,23 @@ use crate::word::*;
 const MAX_LEVELS: u32 = 20;
 /// The items of a longer list are work for more than one helper.
 const FEW_ITEMS: usize = 4;
+/// Perhaps nobody needs a cell that no helper can end between two pauses.
+const MOST_STOPS: u32 = 8;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
 
 /// See `Vm::calls`.
 pub(crate) struct Calls {
-    function: Word,
-    list: Word,
-    /// A thunk for each call, or `None` if the calls run one after the other.
+    /// The place of the function and of the list among the arguments of a builtin.
+    args: Args,
+    /// With several threads, a thunk for each call.
     made: Option<Word>,
+}
+
+impl Held for Calls {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        self.made.iter_mut().for_each(|made| add(made));
+    }
 }
 
 impl Vm {
@@ -77,7 +89,7 @@ impl Vm {
                 end = i + 1;
             }
         }
-        (found > 1).then_some(Task { how, source, next, end, calls: 0 })
+        (found > 1).then_some(Task::new(how, source, next..end))
     }
 
     /// Whether a cell has work that nobody does yet. Most cells of a derivation have none.
@@ -112,18 +124,27 @@ impl Vm {
         }
     }
 
-    /// Prepares the calls of a function with each item of a list, which the caller is about to do in this order.
+    /// Prepares the calls of a function with each item of a list, which the caller is about to do in this order. Both are the
+    /// first two arguments of a builtin from now on, so the caller needs no other copy of them.
     #[inline(always)]
-    pub(crate) fn calls(&mut self, function: Word, list: Word) -> Calls {
+    pub(crate) fn calls(&mut self, args: Args, function: Word, list: Word) -> Calls {
+        self.set_arg(args, 0, function);
+        self.set_arg(args, 1, list);
         let made = if par::is_on() { self.offer_calls(function, list) } else { None };
-        Calls { function, list, made }
+        Calls { args, made }
+    }
+
+    /// The item for a call.
+    #[inline(always)]
+    pub(crate) fn item_of(&self, calls: &Calls, i: usize) -> Word {
+        self.heap.item(self.arg(calls.args, 1), i)
     }
 
     #[inline(always)]
     pub(crate) fn do_call(&mut self, calls: &Calls, i: usize) -> Result<Word, Failed> {
         match calls.made {
             Some(made) => self.forced(self.heap.item(made, i)),
-            None => self.called(calls.function, &[self.heap.item(calls.list, i)]),
+            None => self.called(self.arg(calls.args, 0), &[self.item_of(calls, i)]),
         }
     }
 
@@ -134,11 +155,14 @@ impl Vm {
             return None;
         }
         let made = self.heap.list_of(count, |heap, i| heap.app(function, &[heap.item(list, i)]));
-        self.offer(Task { how: How::Value, source: made, next: 1, end: count as u32, calls: 0 });
+        self.offer(Task::new(How::Value, made, 1..count as u32));
         Some(made)
     }
 
     fn offer(&mut self, task: Task) {
+        if self.par.team.is_too_deep() {
+            return;
+        }
         let start = self.par.team.settings.start;
         if self.par.offered < start && !self.is_helper() {
             // A small evaluation ends before a helper can start.
@@ -149,25 +173,45 @@ impl Vm {
         }
         let calls = self.active_calls();
         self.par.team.push(Task { calls, ..task });
-        if !self.is_helper() {
+        self.start_for_task();
+    }
+
+    /// Lets another thread do something that needs no `Vm`. Perhaps nobody does it.
+    pub(crate) fn offer_work(&mut self, work: Work) {
+        self.par.team.push_work(work);
+        self.start_for_task();
+    }
+
+    fn start_for_task(&mut self) {
+        if !self.is_helper() || self.par.team.has_open_turn() {
             self.start_helpers();
         }
     }
 
     /// Without a new thread, the others do the work.
-    fn start_helpers(&mut self) {
+    #[cold]
+    pub(crate) fn start_helpers(&mut self) {
         while let Some(number) = self.par.team.needs_helper() {
+            if number == 1 {
+                let most = self.par.team.settings.most as usize;
+                self.par.near = Processors::near().filter(|near| near.count >= most);
+            }
+            let near = self.par.near;
+            self.code.share();
             let Ok(vm) = self.for_helper(number) else { return };
             let vm = Moved(Box::new(vm));
             let body = move || {
                 let Moved(mut vm) = { vm };
                 native::fault::use_signal_stack();
                 vm.watch_limit();
+                if let Some(near) = near {
+                    near.stay();
+                }
                 vm.help();
                 native::host::unwatch(vm.par.me);
             };
-            let Ok(thread) = Builder::new().stack_size(NATIVE_STACK).spawn(body) else { return };
-            self.par.team.add_helper(thread);
+            let Ok(thread) = Builder::new().stack_size(room_for(NATIVE_STACK)).spawn(body) else { return };
+            self.par.team.add_helper(number, thread);
         }
     }
 
@@ -175,42 +219,112 @@ impl Vm {
     fn help(&mut self) {
         let mut turn = self.par.team.sleep_idle(None);
         while let Some(area) = turn {
-            self.heap.set_area(area);
+            self.set_area(area);
+            self.forget_before_pause();
             while let Some(task) = self.next_task() {
+                if self.par.team.has_open_turn() {
+                    self.start_helpers();
+                }
                 self.do_task(task);
-                let area = self.heap.take_area();
+                if !self.par.team.has_ready() {
+                    continue;
+                }
+                let area = self.take_area();
                 let Some(area) = self.par.team.give_way(area) else { return };
-                self.heap.set_area(area);
+                self.set_area(area);
+                self.forget_before_pause();
             }
-            let area = self.heap.take_area();
+            let area = self.take_area();
             turn = self.par.team.sleep_idle(Some(area));
         }
     }
 
     fn next_task(&mut self) -> Option<Task> {
         for _ in 0..LOOKS {
-            if let Some(task) = self.par.team.take() {
-                return Some(task);
+            match self.par.team.take() {
+                Some(task) => {
+                    if let Some(part) = self.part_of(task) {
+                        return Some(part);
+                    }
+                }
+                None => std::hint::spin_loop(),
             }
-            std::hint::spin_loop();
         }
         None
     }
 
+    /// The cells of a task for this thread. The rest goes back to the queue, without the cells at both ends that need nobody.
+    /// Most cells of a task are done when a helper comes to them, and this look at them needs no lock.
+    fn part_of(&mut self, mut task: Task) -> Option<Task> {
+        if task.how == How::Work {
+            return Some(task);
+        }
+        task.next = (task.next..task.end).find(|&i| self.needs_help(&task, i))?;
+        while task.end > task.next + 1 && !self.needs_help(&task, task.end - 1) {
+            task.end -= 1;
+        }
+        let end = task.end.min(task.next + self.par.team.settings.batch);
+        if end < task.end {
+            self.par.team.give_back(Task { next: end, stops: 0, ..task });
+        }
+        Some(Task { end, ..task })
+    }
+
+    fn needs_help(&mut self, task: &Task, i: u32) -> bool {
+        let cell = self.cell_of(task, i);
+        self.has_work(cell, task.how, 0)
+    }
+
+    fn cell_of(&mut self, task: &Task, i: u32) -> Word {
+        match self.is_set(task.source) {
+            true => self.slot(task.source, i),
+            false => self.heap.item(task.source, i as usize),
+        }
+    }
+
     fn do_task(&mut self, task: Task) {
+        if task.how == How::Work {
+            return self.par.team.do_work();
+        }
         self.set_calls_before(task.calls);
+        self.heap.start_task();
+        let given = self.par.team.given();
         for i in task.next..task.end {
+            if self.par.team.is_too_deep() {
+                break;
+            }
             if self.par.team.must_stop() {
-                return;
+                self.par.team.put_back(Task { next: i, ..task });
+                break;
             }
             self.par.start_task();
-            let cell = match self.is_set(task.source) {
-                true => self.slot(task.source, i),
-                false => self.heap.item(task.source, i as usize),
-            };
-            if !self.is_running(cell) {
-                let _ = self.help_with(cell, task.how, 0);
+            let cell = self.cell_of(&task, i);
+            if self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok() {
+                continue;
             }
+            if self.error.current.class == Class::Recursion {
+                self.par.team.note_too_deep();
+            }
+            if self.par.team.is_pausing() {
+                self.put_rest_back(&task, i);
+                break;
+            }
+        }
+        if self.par.team.is_task_over() {
+            self.heap.give_up_task();
+            self.par.team.drop_tasks(given);
+        }
+    }
+
+    /// The task has to wait in the middle of its cell `i`.
+    fn put_rest_back(&mut self, task: &Task, i: u32) {
+        let stops = 1 + if i == task.next { task.stops } else { 0 };
+        let rest = match stops < MOST_STOPS {
+            true => Task { next: i, stops, ..*task },
+            false => Task { next: i + 1, stops: 0, ..*task },
+        };
+        if rest.next < rest.end {
+            self.par.team.put_back(rest);
         }
     }
 

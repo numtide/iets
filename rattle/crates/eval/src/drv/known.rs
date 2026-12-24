@@ -3,6 +3,7 @@
 use super::read::Read;
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg};
+use crate::par;
 use crate::table::{NumberMap, Table};
 use crate::vm::Vm;
 use crate::word::*;
@@ -29,7 +30,7 @@ pub struct Record {
     pub inputs: CtxId,
 }
 
-/// The records by the symbols of the paths. A reader needs no lock, because a record never moves or changes.
+/// The records by the symbols of the paths. A reader needs no lock, because a record never moves, and only `collect.rs` changes one.
 pub struct Known {
     index: NumberMap,
     records: Table<Record>,
@@ -47,17 +48,52 @@ impl Known {
         self.index.bytes() + self.records.all().iter().map(record).sum::<usize>()
     }
 
+    pub(super) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
+        let records = self.records.all_mut().iter_mut();
+        records.flat_map(|record| record.outputs.iter_mut().map(|output| &mut output.1).chain([&mut record.attrs]))
+    }
+
+    /// Takes all strings that are not old out of the records, and forgets the attributes of these derivations.
+    fn take_strings(&mut self, is_old: impl Fn(Word) -> bool) -> Vec<OutputPlace> {
+        let mut places = Vec::new();
+        for (number, record) in self.records.all_mut().iter_mut().enumerate() {
+            let new = record.outputs.iter().enumerate().filter(|(_, output)| !is_old(output.1));
+            places.extend(new.map(|(output, &(_, string))| OutputPlace { record: number, output, string }));
+            if !is_old(record.attrs) || places.last().is_some_and(|place| place.record == number) {
+                record.attrs = NONE;
+            }
+        }
+        places
+    }
+
     pub fn get(&self, drv: Sym) -> Option<&Record> {
         Some(&self.records[self.index.get(drv as u64)? as usize])
     }
 
     pub fn insert(&mut self, drv: Sym, record: Record) {
-        if self.index.get(drv as u64).is_none() {
-            let number = self.records.push(record);
-            self.index.insert(drv as u64, number);
+        match self.index.get(drv as u64) {
+            // The evaluator has forgotten them.
+            Some(number) if !par::is_on() && self.records[number as usize].attrs == NONE => {
+                self.records.all_mut()[number as usize].attrs = record.attrs;
+            }
+            Some(_) => {}
+            None => {
+                let number = self.records.push(record);
+                self.index.insert(drv as u64, number);
+            }
         }
     }
 }
+
+/// Where a string of a derivation belongs.
+struct OutputPlace {
+    record: usize,
+    output: usize,
+    string: Word,
+}
+
+/// The strings of outputs without their objects.
+pub(crate) struct OutputTexts(Vec<(OutputPlace, Vec<u8>, CtxId)>);
 
 pub struct Input {
     pub drv: Sym,
@@ -82,6 +118,26 @@ pub struct Inputs {
 }
 
 impl Vm {
+    /// Forgets all words that are not old, before their objects go away. `keep_output_texts` makes the strings again: a string can
+    /// have the context of a derivation that nobody makes again.
+    pub(crate) fn forget_derivations(&mut self, is_old: impl Fn(Word) -> bool) -> OutputTexts {
+        self.drvs.forget_results(&is_old);
+        let places = self.drvs.known.take_strings(&is_old);
+        let with_text = |place: OutputPlace| {
+            let (text, context) = self.heap.str(&self.syms, place.string).expect("a string");
+            let text = text.to_vec();
+            (place, text, context)
+        };
+        OutputTexts(places.into_iter().map(with_text).collect())
+    }
+
+    pub(crate) fn keep_output_texts(&mut self, OutputTexts(texts): OutputTexts) {
+        for (OutputPlace { record, output, .. }, text, context) in texts {
+            let string = self.heap.string(&text, context);
+            self.drvs.known.records.all_mut()[record].outputs[output].1 = string;
+        }
+    }
+
     /// A number that orders most store paths as their texts do.
     fn order_of(&self, path: Sym) -> u64 {
         let start = self.options.store_dir.len() + 1;

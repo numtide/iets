@@ -3,10 +3,27 @@
 use std::io::{Error, ErrorKind, Result};
 
 unsafe extern "C" {
-    fn native_read_file(dir: i32, path: *const u8, length: usize, to: *mut u8, room: usize, changed: &mut i64) -> i64;
+    fn native_read_file(
+        dir: i32,
+        path: *const u8,
+        length: usize,
+        to: *mut u8,
+        room: usize,
+        follow: i32,
+        facts: &mut Facts,
+    ) -> i64;
     fn native_map_file(dir: i32, path: *const u8, length: usize, after: usize, size: &mut usize) -> i64;
     fn access(path: *const u8, mode: i32) -> i32;
     fn geteuid() -> u32;
+}
+
+/// What the status of a file says.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Facts {
+    /// The time of the last change, in seconds since 1970.
+    pub changed: i64,
+    pub mode: u32,
 }
 
 /// Whether this user can read and write a file or a folder.
@@ -35,14 +52,15 @@ const PAGE: usize = 4096;
 /// Zen 4 copies to the start of a page twice as fast as to most addresses, and 7 times as fast as to one that isn't a
 /// multiple of 16.
 pub fn read_into(dir: i32, path: &[u8], to: &mut [u8]) -> Result<usize> {
-    read_with_time(dir, path, to).map(|(size, _)| size)
+    read_with_facts(dir, path, to, true).map(|(size, _)| size)
 }
 
-/// As `read_into`. The second number is the time of the last change, in seconds since 1970.
-pub fn read_with_time(dir: i32, path: &[u8], to: &mut [u8]) -> Result<(usize, i64)> {
-    let mut changed = 0;
-    let size = unsafe { native_read_file(dir, path.as_ptr(), path.len(), to.as_mut_ptr(), to.len(), &mut changed) };
-    Ok((check(size)?, changed))
+/// As `read_into`. Without `follow`, a link is an error.
+pub fn read_with_facts(dir: i32, path: &[u8], to: &mut [u8], follow: bool) -> Result<(usize, Facts)> {
+    let mut facts = Facts::default();
+    let (at, room) = (to.as_mut_ptr(), to.len());
+    let size = unsafe { native_read_file(dir, path.as_ptr(), path.len(), at, room, follow as i32, &mut facts) };
+    Ok((check(size)?, facts))
 }
 
 /// Holds the text of the file that it read last.
@@ -132,6 +150,8 @@ mod tests {
 
     #[test]
     fn gives_the_error_of_the_system() {
+        let link = read_with_facts(HERE, b"/proc/self/exe", &mut [], false).err().unwrap();
+        assert_eq!(link.raw_os_error(), Some(40));
         let mut reader = FileReader::new();
         for (path, error) in [("/", 21), ("/dev/null", 21), ("/dev/zero", 21), ("/none", 2), ("/a\0b", 22)] {
             assert_eq!(reader.read(HERE, path.as_bytes()).unwrap_err().raw_os_error(), Some(error));

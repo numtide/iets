@@ -7,6 +7,7 @@ use std::path::Path;
 
 use super::known::Inputs;
 use super::{Draft, words};
+use crate::collect::Caller;
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
 use crate::spath;
@@ -168,7 +169,7 @@ impl Reader<'_> {
             return Ok(());
         }
         let mut shown = Vec::new();
-        self.vm.json(value, false, &mut shown, &mut Union::default())?;
+        self.vm.json(Caller::Any, value, false, &mut shown, &mut Union::default())?;
         let msg = format!("Expected JSON value to be of type '{kind}' but it is of type '{found}': ");
         Err(self.vm.failed(Class::Eval, Msg::new(&msg).bytes(&shown)))
     }

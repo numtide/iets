@@ -284,9 +284,11 @@ static void memory()
     auto tree = make_ref<MemorySourceAccessor>();
     tree->addFile(CanonPath("/flake.nix"), R"({ outputs = { self }: {
       a = import ./b.nix; b = builtins.readFile ./c; d = builtins.attrNames (builtins.readDir ./.); e = self.outPath;
-      f = (derivation { name = "x"; system = "y"; builder = "z"; src = ./c; }).drvPath; g = import (self + "/b.nix"); }; })");
+      f = (derivation { name = "x"; system = "y"; builder = "z"; src = ./c; }).drvPath; g = import (self + "/b.nix"); h = import ./link.nix; }; })");
     tree->addFile(CanonPath("/b.nix"), "6 * 7");
     tree->addFile(CanonPath("/c"), "a text");
+    using File = MemorySourceAccessor::File;
+    tree->open(CanonPath("/link.nix"), File{File::Symlink{"b.nix"}});
     auto & state = *session.state;
     auto at = state.store->storeDir + "/" + std::string(32, 'a') + "-source";
     state.storeFS->mount(CanonPath(at), tree);

@@ -6,6 +6,7 @@
 use crate::alias::Aliases;
 use crate::check::{CheckMode, Checks};
 use crate::code::Code;
+use crate::collect::Collector;
 use crate::ctx::Ctxs;
 use crate::depth::Depth;
 use crate::drv::{Drafts, Drvs};
@@ -15,6 +16,7 @@ use crate::flake::Flakes;
 use crate::r#gen::{GenState, Parser};
 use crate::heap::Heap;
 use crate::host::{HostBuiltin, HostState};
+use crate::height::Heights;
 use crate::ops::OpsState;
 use crate::origin::Origins;
 use crate::par::{self, Settings, Shared};
@@ -71,12 +73,16 @@ pub struct Options {
     pub store: Reference,
     pub system: Vec<u8>,
     /// When the heap has more bytes than this, copies of the process evaluate the rest of a JSON result. The heap of each
-    /// copy can grow by as much.
+    /// copy can grow by as much. One thread does this only if the number is less than `collect::FIRST_GOAL`. If it is larger, the
+    /// evaluator can go back to an older heap between two results, and with `usize::MAX` it never forgets a value.
     pub heap_step: usize,
     /// How many threads evaluate.
     pub threads: Settings,
     /// All builtins of the evaluation, if a host gives them.
     pub builtins: Option<Vec<HostBuiltin>>,
+    /// For tests: after so many safe points, one of them frees all that it can. 0 means that the size of the heap says when to
+    /// do this.
+    pub collect_stress: u32,
 }
 
 impl Default for Options {
@@ -103,6 +109,7 @@ impl Default for Options {
             heap_step: 512 << 20,
             threads: Settings::with_threads(1),
             builtins: None,
+            collect_stress: 0,
         }
     }
 }
@@ -113,13 +120,13 @@ pub struct Vm {
     pub par: Par,
     pub options: Options,
     pub heap: Heap,
+    pub(crate) collector: Collector,
     pub syms: Syms,
     pub shapes: Shapes,
     pub sets: SetState,
     pub origins: Origins,
-    pub code: Shared<Code>,
-    /// The lock of `code` is for this, too.
-    pub generator: Shared<GenState>,
+    pub code: Code,
+    pub generator: GenState,
     pub(crate) parser: Parser,
     pub(crate) machine: Machine,
     pub(crate) slow: SlowState,
@@ -133,6 +140,7 @@ pub struct Vm {
     pub(crate) ranks: Ranks,
     pub(crate) aliases: Shared<Aliases>,
     pub(crate) depth: Depth,
+    pub(crate) heights: Heights,
     pub drvs: Shared<Drvs>,
     pub(crate) drafts: Drafts,
     pub flakes: Flakes,
@@ -166,9 +174,8 @@ impl Vm {
     pub fn new(options: Options) -> std::io::Result<Vm> {
         par::start_alone();
         let par = Par::new(options.threads);
-        // Its region holds the code and the operand stack, too.
+        // Its region holds the code, its tables and the operand stack, too.
         let heap = Heap::new()?;
-        let code = Code::new();
         let mut vm = Vm {
             par,
             options,
@@ -176,12 +183,14 @@ impl Vm {
             shapes: Shapes::new(),
             sets: SetState::new(),
             origins: Origins::default(),
-            generator: Shared::new(GenState::new(&code)),
-            parser: Parser::default(),
-            code: Shared::new(code),
+            generator: GenState::new()?,
+            parser: Parser::new(),
+            code: Code::new(),
             machine: Machine::new(heap.stacks()),
             heap,
-            slow: SlowState::new(),
+            // It does not know which words the host has.
+            collector: Collector::new(native::host::is_there()),
+            slow: SlowState::new(1 << 12),
             ops: OpsState::default(),
             error: Errors::new(),
             ctxs: Ctxs::new(),
@@ -191,6 +200,7 @@ impl Vm {
             ranks: Ranks::new(),
             aliases: Shared::new(Aliases::default()),
             depth: Depth::default(),
+            heights: Heights::default(),
             drvs: Shared::new(Drvs::new()),
             drafts: Drafts::default(),
             flakes: Flakes::default(),
@@ -200,6 +210,8 @@ impl Vm {
         };
         vm.set_max_calls(vm.options.max_call_depth);
         vm.define_builtins();
+        vm.keep_all();
+        vm.start_looking();
         Ok(vm)
     }
 
@@ -209,24 +221,26 @@ impl Vm {
             par: self.par.again(helper),
             options: self.options.clone(),
             heap: self.heap.again(self.par.team.again(helper)),
+            collector: Collector::new(true),
             syms: self.syms.again(helper),
             shapes: self.shapes.again(helper),
-            sets: SetState::new(),
+            sets: SetState::default(),
             origins: self.origins.again(helper),
             code: self.code.again(helper),
-            generator: self.generator.again(helper),
+            generator: self.generator.again(helper)?,
             parser: Parser::default(),
             machine: Machine::new(Stacks::of_helper(helper)?),
-            slow: SlowState::new(),
+            slow: SlowState::new(1 << 8),
             ops: OpsState::default(),
             error: Errors::new(),
             ctxs: self.ctxs.again(helper),
             files: self.files.again(helper),
             texts: Some(Texts::new()?),
             checks: self.checks.again(helper),
-            ranks: Ranks::new(),
+            ranks: Ranks::unused(),
             aliases: self.aliases.again(helper),
             depth: Depth::default(),
+            heights: Heights::default(),
             drvs: self.drvs.again(helper),
             drafts: Drafts::default(),
             flakes: Flakes::default(),

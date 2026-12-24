@@ -11,10 +11,10 @@
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::Step;
-use crate::heap::{SLOTS, at, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
+use crate::heap::{SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::sys::{CODE_START, Stacks, pointer};
-use crate::team::{Claim, HELPER_NATIVE_DEPTH};
+use crate::team::Claim;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -39,15 +39,18 @@ impl Record {
 pub(crate) mod record {
     /// Continue at `pc` with `fp`.
     pub const RETURN: u32 = 0;
-    /// `NATIVE | next << 8`: leave `run`. `next` tells whether native code calls a function or forces a cell.
+    /// `NATIVE | next << 8 | HAS_LOOK | native_depth << 16`: leave `run`. `next` tells whether native code calls a function or
+    /// forces a cell. `Machine::native_depth` is for `depth.rs`. See `IN_BUILTIN` for `pc` and `fp`.
     pub const NATIVE: u32 = 1;
+    /// The record has a look, see `collect.rs`.
+    pub const HAS_LOOK: u32 = 1 << 15;
     /// `BUILTIN | number << 8`: `acc` is its last argument. The other ones lie at `sp`.
     pub const BUILTIN: u32 = 2;
     /// `MORE | n << 8`: apply `acc` to the `n` words at `sp`. `pc` = the builtin that gives `acc`, or 0.
     pub const MORE: u32 = 3;
     /// `acc` is the argument of a set pattern. `pc` = the function word. `fp` = the cell of the argument, or `HOLE`.
     pub const PATTERN: u32 = 4;
-    /// `tryEval`. `pc` = the cell of its argument.
+    /// `tryEval`. `pc` = the cell of its argument. `fp` is no frame but `Team::given` at the start.
     pub const TRY: u32 = 5;
     /// `addErrorContext`. `pc` = the cell of the text.
     pub const CONTEXT: u32 = 6;
@@ -55,6 +58,22 @@ pub(crate) mod record {
     pub const FUNCTOR: u32 = 7;
     /// Another record, whose kind is in the last mark of `depth.rs`.
     pub const MARK: u32 = 8;
+
+    const DEPTH: u32 = 16;
+    const _: () = assert!(super::MAX_NATIVE_DEPTH < 1 << (31 - DEPTH));
+
+    #[inline(always)]
+    pub fn native(next: super::Next, depth: u32) -> u32 {
+        NATIVE | (next as u32) << 8 | depth << DEPTH
+    }
+
+    pub fn is_native(kind: u32) -> bool {
+        !crate::word::is_thunk(kind) && kind & 0xFF == NATIVE
+    }
+
+    pub fn native_depth(kind: u32) -> u32 {
+        kind >> DEPTH
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +97,8 @@ pub(crate) enum Next {
     Apply,
     /// Handle the error in `vm.error`.
     Fail,
+    /// A function starts, and it is time to look at the heap. See `collect.rs`.
+    Collect,
 }
 
 /// The arguments of a builtin: an index into the operand stack.
@@ -100,17 +121,24 @@ pub(crate) struct Machine {
     /// A helper gives up at these addresses, because its stacks are smaller than those of the main thread.
     pub operand_limit: usize,
     pub control_limit: usize,
+    /// Whether the next start of a function goes to `Next::Collect`. See `Vm::pull`.
+    pub is_pulled: bool,
 }
 
 /// A call has at most two native levels: one that compares or prints, and one that forces a part of it. Each one can use
-/// 50 KB, because the stack of the evaluator has 1 GiB.
+/// 50 KB: see `NATIVE_STACK`.
 pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * MAX_CALLS;
+
+/// The native stack of each thread that evaluates. Only touched pages take memory. A helper with a smaller one would give up
+/// where the main thread can go on, again and again for each level of a deep value.
+pub const NATIVE_STACK: usize = 1 << 30;
 
 /// The default of `max-call-depth`.
 const MAX_CALLS: u32 = 10_000;
 
 /// A bit in `Record::pc` of a builtin whose call has no other record. The first record after the top one has a `pc`, too: it
-/// tells where native code runs, and `run` leaves it as it is.
+/// tells where native code runs, and `run` leaves it as it is. For a builtin, it also has the `fp` of the code that called it, and
+/// this code goes on with the `fp` that is there after the call, because a safe point can move the frame.
 pub(crate) const IN_BUILTIN: u32 = 1;
 
 impl Machine {
@@ -123,9 +151,10 @@ impl Machine {
             max_calls: MAX_CALLS as usize,
             limit: records,
             native_depth: 0,
-            most_native: if stacks.operands == BASE { MAX_NATIVE_DEPTH } else { HELPER_NATIVE_DEPTH },
+            most_native: MAX_NATIVE_DEPTH,
             operand_limit: stacks.operands + stacks.operand_bytes / 4 * 3,
             control_limit: stacks.control + stacks.control_bytes / 4 * 3,
+            is_pulled: false,
         }
     }
 }
@@ -134,15 +163,38 @@ impl Vm {
     /// The value of a cell, or `ERR`.
     #[inline(always)]
     pub fn force(&mut self, cell: Word) -> Word {
-        match self.heap.done(cell) {
+        match self.heap.settled(cell) {
             Some(value) => value,
-            None => unsafe { self.start(cell, 0, Next::Force) },
+            None if par::is_on() => self.force_early(cell),
+            None => unsafe { self.run::<false, false>(cell, 0, Next::Force) },
         }
     }
 
-    #[inline(always)]
-    unsafe fn start(&mut self, acc: Word, count: u32, next: Next) -> Word {
-        unsafe { if par::is_on() { self.run::<true>(acc, count, next) } else { self.run::<false>(acc, count, next) } }
+    #[inline(never)]
+    fn force_early(&mut self, cell: Word) -> Word {
+        // SAFETY: the address of a thunk, because the value is not settled.
+        let (state, value) = unsafe { read_shared::<true>(at(cell)) };
+        if state & 3 != state::DONE {
+            return unsafe { self.run_with_others(cell, 0, Next::Force) };
+        }
+        let cs = self.machine.cs;
+        let may_use = if self.is_helper() {
+            self.note_height(state, cs);
+            true
+        } else {
+            state & state::EARLY == 0 || self.use_early(at(cell), state, cs)
+        };
+        if may_use { value } else { ERR }
+    }
+
+    unsafe fn run_with_others(&mut self, acc: Word, count: u32, next: Next) -> Word {
+        unsafe {
+            if self.is_helper() {
+                self.run::<true, true>(acc, count, next)
+            } else {
+                self.run::<true, false>(acc, count, next)
+            }
+        }
     }
 
     /// The value of `f` applied to `args`, or `ERR`. `f` can be a cell.
@@ -155,7 +207,12 @@ impl Vm {
                 *self.machine.sp.add(i) = arg;
             }
         }
-        unsafe { self.start(f, args.len() as u32, Next::Apply) }
+        let count = args.len() as u32;
+        if par::is_on() {
+            unsafe { self.run_with_others(f, count, Next::Apply) }
+        } else {
+            unsafe { self.run::<false, false>(f, count, Next::Apply) }
+        }
     }
 
     /// Argument `i` of a builtin.
@@ -242,6 +299,9 @@ impl Vm {
         crate::count!(self.heap.counts.frames);
         let words = SLOTS + (header >> 8) as usize;
         if in_heap {
+            if self.heap.is_past_limit() {
+                self.pull();
+            }
             return (self.heap.alloc_in::<MANY>(words), sp);
         }
         let frame = sp.map_addr(|address| address.wrapping_add(7) & !7);
@@ -260,7 +320,8 @@ impl Vm {
             let words = SLOTS + (*frame >> 8) as usize;
             let copy = self.heap.alloc_in::<MANY>(words);
             copy_words(frame, copy, words);
-            copy
+            // The last thing, so that a frame of this function costs nothing.
+            if self.heap.is_past_limit() { self.pull_with(copy) } else { copy }
         }
     }
 
@@ -295,14 +356,19 @@ impl Vm {
         if frame.addr() < CODE_START { unsafe { self.promote::<MANY>(frame) } } else { frame }
     }
 
-    /// Runs until the record that it pushes gets a value. `count` words lie above `machine.sp`. With `MANY`, this is one of
-    /// several threads.
+    /// Runs until the record that it pushes gets a value. `count` words lie above `machine.sp`. `MANY` is for one of
+    /// several threads, and `HELPER` for a helper.
     #[inline(never)]
-    unsafe fn run<const MANY: bool>(&mut self, mut acc: Word, mut count: u32, mut next: Next) -> Word {
+    unsafe fn run<const MANY: bool, const HELPER: bool>(
+        &mut self,
+        mut acc: Word,
+        mut count: u32,
+        mut next: Next,
+    ) -> Word {
         if self.machine.native_depth >= self.machine.most_native {
             return self.fail_calls();
         }
-        if MANY && !self.can_start() {
+        if MANY && !self.can_start::<HELPER>() {
             return self.stop();
         }
         self.machine.native_depth += 1;
@@ -372,25 +438,32 @@ impl Vm {
                 }};
             }
 
+            // What comes after the start of a function: its code, but a heap with much garbage comes first.
+            macro_rules! started {
+                () => {
+                    if cs >= self.machine.limit { Next::Collect } else { Next::Run }
+                };
+            }
+
             // Starts a function without a pattern that takes exactly `count` arguments. Else, the result is false.
             macro_rules! enter {
-                ($function:expr, $arguments:expr) => {{
+                ($function:expr, $arguments:expr, $copy:expr) => {{
                     let (body, frame) = self.function($function);
                     let fits = body.arity as u32 == count && body.form == NONE;
                     if fits {
                         let (new, new_sp) = self.new_frame::<MANY>(body.header, body.in_heap != 0, sp);
                         write_pair(new, body.header, frame);
-                        copy_words($arguments, new.add(SLOTS), count as usize);
+                        $copy($arguments, new.add(SLOTS), count as usize);
                         sp = new_sp;
                         fp = new;
                         pc = code::at(body.pc);
-                        next = Next::Run;
+                        next = started!();
                     }
                     fits
                 }};
             }
 
-            (*cs).kind = record::NATIVE | (next as u32) << 8;
+            (*cs).kind = record::native(next, self.machine.native_depth);
             (*cs).sp = sp.addr() as u32;
             cs = cs.add(1);
             sp = sp.add(count as usize);
@@ -404,6 +477,10 @@ impl Vm {
                         let runs_again = state & state::BUSY_APPLY != 0 && (!MANY || self.is_own(state));
                         if state & 3 == state::DONE {
                             acc = second;
+                            if !self.may_use::<MANY, HELPER>(thunk, state, cs) {
+                                pc = code::at(Code::RETURN);
+                                next = Next::Fail;
+                            }
                         } else if state & 3 == state::BUSY && !runs_again {
                             if MANY {
                                 save!();
@@ -426,7 +503,7 @@ impl Vm {
                             if !MANY {
                                 *thunk = busy;
                             } else if !runs_again {
-                                match self.claim(thunk, state, second, busy, (sp, cs)) {
+                                match self.claim::<HELPER>(thunk, state, second, busy, (sp, cs)) {
                                     Claim::Mine => {}
                                     Claim::Again => {
                                         next = Next::Force;
@@ -441,6 +518,9 @@ impl Vm {
                                 }
                             }
                             push_record!(acc, pc.addr() as u32, word_of(fp), sp);
+                            if HELPER {
+                                sp = self.open_height(cs.sub(1), sp);
+                            }
                             if state & 3 == state::CODE {
                                 fp = at(second);
                                 pc = self.code_of::<MANY>(state >> 2);
@@ -451,7 +531,7 @@ impl Vm {
                                 if cs >= self.machine.limit && !self.check_depth(cs) {
                                     pc = code::at(Code::RETURN);
                                     next = Next::Fail;
-                                } else if !enter!(acc, arguments) {
+                                } else if !enter!(acc, arguments, copy_arguments::<MANY>) {
                                     pc = code::at(Code::RETURN);
                                     std::ptr::copy_nonoverlapping(arguments, sp, count as usize);
                                     sp = sp.add(count as usize);
@@ -462,8 +542,8 @@ impl Vm {
                     }
                 }
                 if next == Next::Apply
-                    && !enter!(acc, sp.sub(count as usize))
-                    && let Some(mut function) = self.heap.done(acc)
+                    && !enter!(acc, sp.sub(count as usize), copy_words)
+                    && let Some(mut function) = self.known::<HELPER>(acc, cs)
                 {
                     if let Some(held) = self.held_count(function) {
                         function = self.insert_held(function, sp.sub(count as usize), count);
@@ -502,6 +582,7 @@ impl Vm {
                             sp = new_sp;
                             fp = new;
                             pc = code::at(body.pc);
+                            next = started!();
                         }
                     }
                 }
@@ -552,16 +633,28 @@ impl Vm {
                             if !MANY {
                                 *$thunk = busy;
                             } else {
-                                let Claim::Mine = self.claim($thunk, $state, $frame, busy, (sp, cs)) else {
+                                let Claim::Mine = self.claim::<HELPER>($thunk, $state, $frame, busy, (sp, cs)) else {
                                     pc = $then;
                                     leave_to!(Next::Force);
                                 };
                             }
                             push_record!(acc, ($then).addr() as u32, word_of(fp), sp);
+                            if HELPER {
+                                sp = self.open_height(cs.sub(1), sp);
+                            }
                             fp = at($frame);
                             pc = self.code_of::<MANY>($state >> 2);
                             continue 'code;
                         }};
+                    }
+                    // Before the use of the value of a thunk.
+                    macro_rules! check_use {
+                        ($thunk:expr, $state:expr) => {
+                            if !self.may_use::<MANY, HELPER>($thunk, $state, cs) {
+                                pc = code::at(Code::RETURN);
+                                leave_to!(Next::Fail);
+                            }
+                        };
                     }
                     // `acc = force(acc)`, then continues at `then`.
                     macro_rules! force {
@@ -571,6 +664,7 @@ impl Vm {
                                 let (state, second) = read_shared::<MANY>(thunk);
                                 if state & 3 == state::DONE {
                                     acc = second;
+                                    check_use!(thunk, state);
                                 } else if state & 3 == state::CODE {
                                     run_thunk!(thunk, state, second, $then);
                                 } else {
@@ -593,6 +687,7 @@ impl Vm {
                                     *$place = second;
                                 } else if state & 3 == state::DONE {
                                     acc = second;
+                                    check_use!(thunk, state);
                                 } else if state & 3 == state::CODE {
                                     run_thunk!(thunk, state, second, $then);
                                 } else {
@@ -624,6 +719,9 @@ impl Vm {
                             }
                             fp = frame;
                             pc = self.code_of::<MANY>(*at($function) >> 8);
+                            if cs >= self.machine.limit {
+                                leave_to!(Next::Collect);
+                            }
                         };
                     }
                     crate::count!(
@@ -924,6 +1022,9 @@ impl Vm {
                                 }
                                 op::WVAR => {
                                     let a = *pc >> 8;
+                                    if MANY {
+                                        self.machine.cs = cs;
+                                    }
                                     let (found, cell) = self.find_in_withs(pc, fp);
                                     match found {
                                         Found::Cell => {
@@ -946,6 +1047,17 @@ impl Vm {
                                         leave_to!(Next::Fail);
                                     }
                                     acc = self.update(acc, right);
+                                    let next = *pc.add(1);
+                                    pc = pc.add(1);
+                                    return_or_continue!(next);
+                                }
+                                op::UPDL | op::LUPD => {
+                                    if !self.is_set(acc) {
+                                        self.fail_type("a set", acc);
+                                        leave_to!(Next::Fail);
+                                    }
+                                    let (value, frame) = self.update_literal::<MANY>(acc, *pc, fp);
+                                    (acc, fp) = (value, frame);
                                     let next = *pc.add(1);
                                     pc = pc.add(1);
                                     return_or_continue!(next);
@@ -1062,7 +1174,7 @@ impl Vm {
                                 }
                                 acc = build!(descriptor);
                                 push_return!(then, sp);
-                                if let Some(argument) = self.heap.done(acc) {
+                                if let Some(argument) = self.known::<HELPER>(acc, cs) {
                                     bind_pattern!(function, acc, argument);
                                 } else {
                                     push_record!(record::PATTERN, function, acc, sp);
@@ -1087,7 +1199,7 @@ impl Vm {
                                     let is_new = desc::is_thunk(descriptor);
                                     if !is_new {
                                         acc = build!(descriptor);
-                                        if let Some(value) = self.heap.done(acc) {
+                                        if let Some(value) = self.known::<HELPER>(acc, cs) {
                                             acc = value;
                                         }
                                     }
@@ -1109,7 +1221,12 @@ impl Vm {
                                 self.machine.sp = args.add(last + 1);
                                 self.machine.cs = cs;
                                 (*cs).pc = pc.addr() as u32 | IN_BUILTIN;
-                                try_acc!((builtin.f)(self, args_at(args)));
+                                (*cs).fp = word_of(fp);
+                                acc = (builtin.f)(self, args_at(args));
+                                fp = at((*cs).fp);
+                                if acc == ERR {
+                                    leave_to!(Next::Fail);
+                                }
                                 pc = then;
                                 let next = *pc;
                                 force!(pc);
@@ -1133,7 +1250,7 @@ impl Vm {
                             let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
                             if !MANY {
                                 write_pair(at(kind), done, acc);
-                            } else if !self.finish_thunk(kind, done, acc) {
+                            } else if !self.finish_thunk::<HELPER>(top, done, acc) {
                                 cs = top;
                                 pc = code::at(Code::RETURN);
                                 leave_to!(Next::Fail);
@@ -1162,15 +1279,15 @@ impl Vm {
                         record::BUILTIN => {
                             let builtin = BUILTINS.get_unchecked(more as usize);
                             pc = code::at(record.pc & !IN_BUILTIN);
-                            fp = at(record.fp);
                             sp = record.stack();
                             let end = sp.add(builtin.arity as usize);
                             *end.sub(1) = acc;
                             self.machine.sp = end;
                             self.machine.cs = cs;
                             acc = (builtin.f)(self, args_at(sp));
+                            fp = at((*cs).fp);
                             if acc == ERR {
-                                self.add_waiting(record.pc, record.fp, None);
+                                self.add_waiting(record.pc, (*cs).fp, None);
                                 pc = code::at(Code::RETURN);
                                 leave_to!(Next::Fail);
                             }
@@ -1182,7 +1299,7 @@ impl Vm {
                             leave_to!(Next::Apply, more);
                         }
                         record::MARK => {
-                            (*top).kind = self.remove_mark();
+                            acc = self.end_marked(top, sp, acc);
                             pc = code::at(Code::RETURN);
                             cs = top.add(1);
                         }

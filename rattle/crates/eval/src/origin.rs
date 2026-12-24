@@ -53,9 +53,21 @@ const MAX_ORIGINS: usize = 1 << 24;
 /// How many pairs `Origins::pair` looks at to find an older one with the same right side.
 const MAX_LOOP: u32 = 8;
 
+const LAST_PAIRS: usize = 1 << 10;
+
+/// What `Origins::pair` gave last for some arguments. No arguments are all 0.
+#[derive(Clone, Copy, Default)]
+struct LastPair {
+    left: OriginId,
+    right: OriginId,
+    right_shape: ShapeId,
+    result: OriginId,
+}
+
 /// The fields of `Vm` for this module.
 pub struct Origins {
     all: Shared<All>,
+    last_pairs: Box<[LastPair; LAST_PAIRS]>,
     /// By file.
     pub(crate) lines: RefCell<HashMap<FileId, Lines>>,
 }
@@ -63,13 +75,18 @@ pub struct Origins {
 struct All {
     entries: Table<OriginEntry>,
     index: Numbers,
+    /// The entries `Each`.
+    lists: Vec<OriginId>,
 }
 
 impl Default for Origins {
     fn default() -> Origins {
-        let all =
-            All { entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12), index: Numbers::new(1 << 13) };
-        let mut origins = Origins { all: Shared::new(all), lines: RefCell::default() };
+        let all = All {
+            entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12),
+            index: Numbers::new(1 << 13),
+            lists: Vec::new(),
+        };
+        let mut origins = Origins::with(Shared::new(all));
         // Nobody reads entry 0.
         origins.intern(OriginEntry::Lit(NONE));
         origins
@@ -77,9 +94,13 @@ impl Default for Origins {
 }
 
 impl Origins {
+    fn with(all: Shared<All>) -> Origins {
+        Origins { all, last_pairs: Box::new([LastPair::default(); LAST_PAIRS]), lines: RefCell::default() }
+    }
+
     /// The same origins for a helper thread.
     pub fn again(&self, helper: u32) -> Origins {
-        Origins { all: self.all.again(helper), lines: RefCell::default() }
+        Origins::with(self.all.again(helper))
     }
 
     pub fn bytes(&self) -> usize {
@@ -88,8 +109,31 @@ impl Origins {
     }
 
     #[inline(always)]
-    fn entry(&self, origin: OriginId) -> OriginEntry {
+    pub(crate) fn entry(&self, origin: OriginId) -> OriginEntry {
         self.all.entries.get(origin)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.all.entries.len() as usize
+    }
+
+    /// `renew` gives the new words of the lists that are live. No set has the origin of another one.
+    pub(crate) fn move_lists(&mut self, renew: impl Fn(Word) -> Option<Word>) {
+        let All { entries, index, lists } = &mut *self.all;
+        if lists.is_empty() {
+            return;
+        }
+        lists.retain(|&number| {
+            let entry = &mut entries[number as usize];
+            let OriginEntry::Each(list) = *entry else { unreachable!("an entry with a list") };
+            let new = renew(list);
+            *entry = OriginEntry::Each(new.unwrap_or(NONE));
+            new.is_some()
+        });
+        index.index_again(entries.len(), |number| {
+            let entry = entries.get(number);
+            (entry != OriginEntry::Each(NONE)).then(|| entry.hash())
+        });
     }
 
     fn find(&self, entry: OriginEntry) -> Result<OriginId, usize> {
@@ -111,6 +155,9 @@ impl Origins {
             exit_full("table of positions");
         }
         let number = all.entries.push(entry);
+        if matches!(entry, OriginEntry::Each(_)) {
+            all.lists.push(number);
+        }
         all.index.add(slot, number, |number| all.entries.get(number).hash());
         number
     }
@@ -135,8 +182,18 @@ impl Origins {
         if left == right {
             return left;
         }
-        let entry = OriginEntry::Pair { left, right, right_shape };
-        if let Ok(known) = self.find(entry) {
+        let place = pair_place(left, right, right_shape);
+        let last = self.last_pairs[place];
+        if (last.left, last.right, last.right_shape) == (left, right, right_shape) {
+            return last.result;
+        }
+        let result = self.new_pair(left, right, right_shape);
+        self.last_pairs[place] = LastPair { left, right, right_shape, result };
+        result
+    }
+
+    fn new_pair(&mut self, left: OriginId, right: OriginId, right_shape: ShapeId) -> OriginId {
+        if let Ok(known) = self.find(OriginEntry::Pair { left, right, right_shape }) {
             return known;
         }
         let left = self.without(left, right, right_shape, MAX_LOOP);
@@ -160,6 +217,12 @@ impl Origins {
             left => self.intern(OriginEntry::Pair { left, right: other, right_shape: shape }),
         }
     }
+}
+
+#[inline(always)]
+fn pair_place(left: OriginId, right: OriginId, right_shape: ShapeId) -> usize {
+    let mixed = (pair(left, right) ^ (right_shape as u64) << 20).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 40) as usize % LAST_PAIRS
 }
 
 impl Vm {
@@ -198,10 +261,8 @@ impl Vm {
     /// The file of `attr_pos`. It is known without a compile.
     pub fn attr_file(&mut self, origin: OriginId, name: Sym) -> Option<FileId> {
         let file = match self.written(origin, name)? {
-            (OriginEntry::Lit(literal), _) => self.code.units[self.unit_of_literal(literal)? as usize].file,
-            (OriginEntry::Formals(body), _) => {
-                self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file
-            }
+            (OriginEntry::Lit(literal), _) => self.code.units.get(self.code.unit_of_literal(literal)?).of.file,
+            (OriginEntry::Formals(body), _) => self.code.units.get(self.code.unit_of(self.code.body(body).pc)?).of.file,
             (OriginEntry::Dynamic { at, .. }, _) => at.file,
             (OriginEntry::Host(set), name) => return self.place_in_host_set(set, name).map(|pos| pos.file),
             _ => return None,
@@ -219,7 +280,7 @@ impl Vm {
                     return self.shapes.find(shape, name).map(|_| (entry, name));
                 }
                 OriginEntry::Formals(body) => {
-                    let form = &self.code.forms[self.code.body(body).form as usize];
+                    let form = self.code.form(self.code.body(body).form);
                     return form.names.binary_search(&name).ok().map(|_| (entry, name));
                 }
                 OriginEntry::Dynamic { .. } | OriginEntry::Host(_) => return Some((entry, name)),
@@ -249,18 +310,14 @@ impl Vm {
         None
     }
 
-    fn unit_of_literal(&self, literal: LitId) -> Option<u32> {
-        self.last_unit(|unit| unit.lit <= literal)
-    }
-
     fn literal_pos(&mut self, literal: LitId, name: Sym) -> Option<Pos> {
-        let unit = self.unit_of_literal(literal)?;
-        let file = self.code.units[unit as usize].file;
+        let unit = self.code.unit_of_literal(literal)?;
+        let file = self.code.units.get(unit).of.file;
         self.source_of(unit).name(literal, name).map(|byte| Pos { file, byte })
     }
 
     pub(crate) fn formal_pos(&mut self, b: BodyId, name: Sym) -> Option<Pos> {
-        let form = &self.code.forms[self.code.body(b).form as usize];
+        let form = self.code.form(self.code.body(b).form);
         let at = form.names.binary_search(&name).ok()?;
         let (file, source) = self.body_source(b)?;
         Some(Pos { file, byte: source.formals[at] })

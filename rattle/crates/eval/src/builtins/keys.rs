@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use crate::collect::Held;
 use crate::error::Failed;
 use crate::vm::Vm;
 use crate::word::*;
@@ -44,6 +45,13 @@ impl Keys {
     /// The number of the first key, in the order of the tree, that cannot be compared with `key`.
     pub fn first_bad(&self, vm: &mut Vm, key: Word) -> Option<usize> {
         self.tree.in_order().into_iter().find(|&i| vm.less(key, self.all[i as usize]).is_err()).map(|i| i as usize)
+    }
+}
+
+impl Held for Keys {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        self.all.places(add);
+        self.tree.nodes.iter_mut().for_each(|node| node.key.places(add));
     }
 }
 

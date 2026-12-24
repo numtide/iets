@@ -115,7 +115,7 @@ impl Vm {
             Some(self.syms.intern(name))
         });
         let form = self.code.body(body).form;
-        let form = (form != NONE).then(|| self.code.forms[form as usize].clone());
+        let form = (form != NONE).then(|| self.code.form(form));
         let mut formals = Vec::new();
         if let Some(form) = &form {
             let mut names: Vec<(Sym, u32)> = form.names.iter().copied().zip(form.defaults.iter().copied()).collect();

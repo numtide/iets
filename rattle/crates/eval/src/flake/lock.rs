@@ -218,7 +218,7 @@ impl Vm {
         }
         let root = self.member(lock.nodes, lock.root).unwrap_or(NULL);
         let inputs = self.member_named(root, "inputs").unwrap_or(NULL);
-        for name in self.code.forms[form as usize].names.clone() {
+        for &name in self.code.form(form).names {
             if name != sym::SELF && self.member(inputs, name).is_none() {
                 let msg = format!("the argument '{}' of 'outputs' is not in it", shown(self.syms.text(name)));
                 return Err(self.fail_lock(&msg));

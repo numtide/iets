@@ -1,6 +1,8 @@
-# The cases that may start again with one thread, if several threads evaluate. The result is right, but all work is done two times.
-# They have an error, a warning or a text in a walk whose order only one thread knows, or an endless recursion, or they compare or
-# print a cell that two names share. A new line needs a reason: a real program can lose half of its time there.
+# The cases that may start again with one thread. The result is right, but all work is done two times. Those with
+# `NIXEVAL_HEAP_STEP=0` do it after copies of the process, and the others if several threads evaluate. They have an error or a
+# text whose order only one thread knows, or a text that shows a cell without a value in Nix that a helper has evaluated. Most of
+# them are so only if each cell with work is a task for a helper (`NIXEVAL_START=0 NIXEVAL_BATCH=1`). A new line needs a reason: a
+# real program can lose half of its time there.
 builtins/argument_order.txt
 builtins/fuzz.txt
 builtins/order.txt
@@ -11,29 +13,26 @@ cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '[ 1 (let f = x: 1 + f x; 
 cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = [ x ]; y = y; in [ 1 2 y ]'
 cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b = builtins.trace "b" 2; c = [ 1 { d = throw "x"; } ]; e = builtins.trace "e" 3; }'
 cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b.outPath = "x"; c.__toString = s: "y"; d = 1.5; e = x: x; }'
+cli/d=$(scratch); touch $d/{100..399}; chmod 0 $d/166; nix --eval -E "builtins.path { path = $d; filter = p: _: builtins.trace (baseNameOf p) true; }" 2>&1 | sed "s!$d!/folder!"
+cli/d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: baseNameOf p != \"260\" || throw \"late\"; }" 2>&1 | sed "s!$d!/folder!"
+cli/d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: builtins.trace (baseNameOf p) true; }" 2>&1 | sed "s!$d!/folder!"
 cli/nix --eval --strict --show-trace -E 'let a = { z = 1; b = 2; }; in { b = throw "b"; z = throw "z"; }'
 cli/nix --eval --strict -E 'rec { a = { }; b = a; c = [ ]; d = [ c c a a ]; }'
-iets/eval-fail-bad-string-interpolation-4
 iets/eval-fail-deepseq-stack-overflow
 iets/eval-fail-derivation-name
 iets/eval-fail-derivation-structuredAttrs-stack-overflow
-iets/eval-fail-nested-list-items
 iets/eval-fail-toJSON-stack-overflow
 iets/eval-okay-dynamic-attrs-3
+iets/eval-okay-eq-slot-identity
 iets/eval-okay-flake-ref-round-trip
 iets/eval-okay-overrides-thunks
 iets/eval-okay-parse-flake-ref-sourcehut
-nix/eval-fail-bad-string-interpolation-4
 nix/eval-fail-deepseq-stack-overflow
 nix/eval-fail-derivation-name
 nix/eval-fail-derivation-stack-trace
 nix/eval-fail-derivation-structuredAttrs-stack-overflow
-nix/eval-fail-nested-list-items
 nix/eval-fail-toJSON-stack-overflow
 nix/eval-okay-dynamic-attrs-3
-random/items/copies
-random/items/race
-random/items/threads
 review/nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\"))).success 1 ]"
 review/nix --eval --strict -E 'let t = builtins.fromTOML "zz=1\nbb=2\ncc=3\n"; u = n: builtins.mapAttrs (m: v: if n == m then throw "x" else 7) t; in map (n: (builtins.tryEval (t == u n)).success) [ "zz" "bb" "cc" ]'
 review/nix --eval -E "map (n: import $files/show-order.nix (builtins.fromTOML (builtins.concatStringsSep \"\\n\" (builtins.genList (i: \"key\${toString (n * i)} = 1\") n)))) [ 13 14 29 30 60 ]" --strict
@@ -43,6 +42,11 @@ semantics/dyn-merge
 semantics/eq-function
 semantics/eq-function-formals
 semantics/eq-function-symorder
+semantics/eq-functions-shared
+semantics/eq-literals-stay
+semantics/eq-order-endless
+semantics/eq-order-error
+semantics/eq-order-trace
 semantics/rec-inherit
 semantics/rec-shadow
 semantics/threads-context-order
@@ -50,5 +54,7 @@ semantics/threads-one-cell
 semantics/threads-own-path
 semantics/threads-texts
 semantics/threads-unordered
-ways/threads/cycle-of-items
+semantics/update-literal
+ways/pauses/cycle-of-items
 ways/race/cycle-of-items
+ways/threads/cycle-of-items

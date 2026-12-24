@@ -9,5 +9,8 @@ publish.workspace = true
 # build.sh sets it, and Cargo never does.
 rattle = []
 
+[dependencies]
+libc = "0.2"
+
 [build-dependencies]
 cc = "1"

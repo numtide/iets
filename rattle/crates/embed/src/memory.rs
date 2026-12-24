@@ -4,11 +4,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
-unsafe extern "C" {
-    fn native_area(bytes: usize) -> *mut u8;
-    fn native_area_resize(at: *mut u8, old: usize, new: usize) -> *mut u8;
-    fn native_area_end(at: *mut u8, bytes: usize);
-}
+use native::vm;
 
 const PAGE: usize = 4096;
 /// An area costs some calls of the system, so small ones must stay in the allocator.
@@ -23,7 +19,7 @@ fn is_large(bytes: usize, align: usize) -> bool {
 unsafe impl GlobalAlloc for Memory {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_large(layout.size(), layout.align()) {
-            return unsafe { native_area(layout.size()) };
+            return vm::area(layout.size());
         }
         unsafe { System.alloc(layout) }
     }
@@ -39,14 +35,14 @@ unsafe impl GlobalAlloc for Memory {
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         if is_large(layout.size(), layout.align()) {
-            return unsafe { native_area_end(at, layout.size()) };
+            return unsafe { vm::end_area(at, layout.size()) };
         }
         unsafe { System.dealloc(at, layout) }
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
         match (is_large(layout.size(), layout.align()), is_large(bytes, layout.align())) {
-            (true, true) => unsafe { native_area_resize(at, layout.size(), bytes) },
+            (true, true) => unsafe { vm::resize_area(at, layout.size(), bytes) },
             (false, false) => unsafe { System.realloc(at, layout, bytes) },
             _ => {
                 // SAFETY: the caller has made sure that the new size is good for this alignment.

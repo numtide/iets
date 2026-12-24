@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -100,18 +101,47 @@ static void lower_limits(void) {
   pthread_mutex_unlock(&limits_lock);
 }
 
+static int64_t nanoseconds(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return now.tv_sec * (int64_t)1000000000 + now.tv_nsec;
+}
+
+/* How long each side waits awake. To wake a thread takes 20 to 90 us, and Nix can ask 300,000 questions with some
+ * microseconds between them. After a wait that was longer, the side sleeps early the next time. */
+enum { SHORT_WAIT = 20000, LONG_WAIT = 2000000 };
+static int64_t awake[2];
+static int has_one_processor;
+
+static int is_turn_of(uint32_t me) { return atomic_load_explicit(&desk.turn, memory_order_acquire) == me; }
+
+static int waits_awake(uint32_t me, int64_t end) {
+  do {
+    for (int i = 0; i < 100; i++) {
+      if (is_turn_of(me)) return 1;
+      __builtin_ia32_pause();
+    }
+  } while (nanoseconds() < end);
+  return 0;
+}
+
 static void take(uint32_t me) {
+  if (is_turn_of(me)) return;
+  int64_t start = nanoseconds();
+  if (!has_one_processor && waits_awake(me, start + awake[me])) return;
   const struct timespec soon = {.tv_nsec = 50000000};
-  for (int i = 0; i < 1000; i++) {
-    if (atomic_load_explicit(&desk.turn, memory_order_acquire) == me) return;
-    __builtin_ia32_pause();
-  }
   atomic_store(&desk.asleep[me], 1);
   uint32_t now;
   while ((now = atomic_load(&desk.turn)) != me) {
     if (sleep_at(&desk.turn, now, me == HOST ? &soon : NULL)) lower_limits();
   }
   atomic_store(&desk.asleep[me], 0);
+  awake[me] = nanoseconds() - start < LONG_WAIT ? LONG_WAIT : SHORT_WAIT;
+}
+
+static void count_processors(void) {
+  cpu_set_t set;
+  has_one_processor = !sched_getaffinity(0, sizeof set, &set) && CPU_COUNT(&set) == 1;
 }
 
 /* ---- The end of an evaluator that cannot go on ---- */
@@ -443,6 +473,8 @@ const ec_core *native_open(const ec_host *the_host, const ec_options *options, c
   atomic_store(&desk.turn, CORE);
   asked = crossed = nested = 0;
   active = 0;
+  awake[HOST] = awake[CORE] = LONG_WAIT;
+  count_processors();
   native_catch_for_host(on_end);
   if (run(options, why, room)) {
     if (!answered()) return &own;

@@ -3,7 +3,11 @@
 # Every script that uses this file runs iets with no progress drawn: a `⏵`
 # line comes or not by how fast a run is, and a check of stderr must not
 # depend on that.
-export-env { $env.IETS_PROGRESS = "false" }
+export-env {
+  $env.IETS_PROGRESS = "false"
+  # nushell stops at a failed command but prints nothing without this
+  $env.config.display_errors.exit_code = true
+}
 
 # Strip trailing newlines, like bash's `$(...)`.
 export def chomp []: string -> string { str trim -r -c "\n" }
@@ -18,10 +22,11 @@ export def flags-of [n: string]: nothing -> list<string> {
   open --raw $f | lines | get -o 0 | default "" | str trim | split row -r '\s+' | where $it != ""
 }
 
-# `diff A B | head -N`. The `let` keeps diff's exit code 1 from raising.
+# `diff A B | head -N`. Exit code 1 means the files differ.
 export def diff-head [a: string, b: string, n: int]: nothing -> list<string> {
-  let d = (^diff $a $b | lines | first $n)
-  $d
+  let r = (^diff $a $b | complete)
+  if $r.exit_code > 1 { error make -u {msg: $"diff: ($r.stderr | str trim)"} }
+  $r.stdout | lines | first $n
 }
 
 # $NAME split on spaces, so NIX="nix eval" style values keep working.
@@ -31,8 +36,8 @@ export def env-cmd [name: string, default: string]: nothing -> list<string> {
 
 # Files matching PAT in bash glob order (strcoll of the current locale).
 export def glob-sorted [pat: string]: nothing -> list<string> {
-  let names = (ls ($pat | into glob) | get name | str join "\n" | ^sort | lines)
-  $names
+  let names = (ls ($pat | into glob) | get name | str join "\n" | ^sort)
+  $names | lines
 }
 
 # The repository root, whatever directory a script runs from.

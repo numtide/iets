@@ -3,6 +3,7 @@
 # What the two caches cost on disk: nixos-server at the pinned nixpkgs, then
 # the same workload at a second nixpkgs revision in the store. The second row
 # is what one revision of drift adds, so it names the dedup ratio.
+use ../scripts/lib.nu
 
 def sizes [cache: path] {
   let ir = ($cache | path join "ir")
@@ -41,7 +42,7 @@ def main [] {
       continue
     }
     with-env {IETS_CACHE_DIR: $cache} {
-      ^$iets eval --impure --strict -I $"nixpkgs=($np)" $workload | ignore
+      ^$iets eval --impure --strict -I $"nixpkgs=($np)" $workload o> /dev/null
     }
     let now = (sizes $cache)
     $rows = ($rows | append {

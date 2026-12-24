@@ -14,7 +14,8 @@ const sizes = {
 }
 
 def tool [name: string]: nothing -> string {
-  ^nix build --no-link --print-out-paths $"nixpkgs#($name)^out" | lines | last
+  let out = (^nix build --no-link --print-out-paths $"nixpkgs#($name)^out")
+  $out | lines | last
 }
 
 def median []: list<duration> -> duration {

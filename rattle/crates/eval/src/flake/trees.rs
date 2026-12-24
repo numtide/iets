@@ -123,7 +123,7 @@ impl Vm {
         input: &mut Attrs,
     ) -> Result<(Vec<u8>, i64), Failed> {
         let mut buffer = Vec::new();
-        let tree = nar_hash(Algo::Sha256, &folder, &mut buffer, &mut |file, _| Ok(is_kept(&kept, file)));
+        let tree = nar_hash(Algo::Sha256, &folder, &mut buffer, &mut |file, _| Ok(is_kept(&kept, file).into()));
         let tree = tree.map_err(|error| self.fail_nar(error))?;
         Ok((self.known_tree(folder, kept, &tree.digest, input)?, tree.newest))
     }

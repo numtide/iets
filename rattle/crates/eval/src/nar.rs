@@ -12,7 +12,7 @@ use crate::added::is_missing;
 use crate::error::{Class, Failed};
 use crate::files::STATUS;
 use crate::hash::{Algo, Digest, Hasher};
-use crate::sys::FileKind;
+use crate::sys::{FileKind, STORE_TIME};
 use crate::vm::Vm;
 
 #[derive(Debug)]
@@ -24,8 +24,28 @@ pub enum NarError {
     Failed,
 }
 
+/// A file that cannot change, with its text in memory.
+#[derive(Clone, Copy)]
+pub struct Known {
+    pub text: &'static [u8],
+    pub executable: bool,
+}
+
+/// What the caller says about a file of the tree.
+pub enum Part {
+    Out,
+    In,
+    Known(Known),
+}
+
+impl From<bool> for Part {
+    fn from(is_in: bool) -> Part {
+        if is_in { Part::In } else { Part::Out }
+    }
+}
+
 /// Whether a file is a part of the tree. The path starts with a slash that stands for the root of the tree.
-pub type Keep<'f> = dyn FnMut(&[u8], FileKind) -> Result<bool, Failed> + 'f;
+pub type Keep<'f> = dyn FnMut(&[u8], FileKind) -> Result<Part, Failed> + 'f;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Tree {
@@ -52,7 +72,7 @@ pub fn nar_hash(algo: Algo, path: &[u8], buffer: &mut Vec<u8>, keep: &mut Keep) 
 
 /// The hash of a tree that is one file.
 pub fn nar_hash_of_text(algo: Algo, text: &[u8]) -> Digest {
-    let mut keep = |_: &[u8], _| Ok(true);
+    let mut keep = |_: &[u8], _| Ok(Part::In);
     let mut buffer = Vec::new();
     let mut dump = Dump::new(algo, b"", &mut buffer, &mut keep);
     for word in [MAGIC, b"(", b"type", b"regular", b"contents", text, b")"] {
@@ -63,7 +83,7 @@ pub fn nar_hash_of_text(algo: Algo, text: &[u8]) -> Digest {
 
 /// The hash of a folder that has only files. The names are in order.
 pub fn nar_hash_of_files(algo: Algo, names: &[&[u8]], texts: &[&[u8]]) -> Digest {
-    let mut keep = |_: &[u8], _| Ok(true);
+    let mut keep = |_: &[u8], _| Ok(Part::In);
     let mut buffer = Vec::new();
     let mut dump = Dump::new(algo, b"", &mut buffer, &mut keep);
     let start: [&[u8]; 4] = [MAGIC, b"(", b"type", b"directory"];
@@ -190,6 +210,14 @@ impl<'k, 'f> Dump<'k, 'f> {
         Ok(())
     }
 
+    fn known(&mut self, file: Known) {
+        self.newest = self.newest.max(STORE_TIME);
+        let mode: &[&[u8]] = if file.executable { &[b"executable", b""] } else { &[] };
+        let start: [&[u8]; 3] = [b"(", b"type", b"regular"];
+        let end: [&[u8]; 3] = [b"contents", file.text, b")"];
+        start.iter().chain(mode).chain(&end).for_each(|word| self.text(word));
+    }
+
     fn shown_path(&self) -> String {
         String::from_utf8_lossy(&self.path).into_owned()
     }
@@ -229,11 +257,15 @@ impl<'k, 'f> Dump<'k, 'f> {
                 self.path.push(b'/');
             }
             self.path.extend_from_slice(&name);
-            if (self.keep)(&self.path[self.root..], kind).map_err(|Failed| NarError::Failed)? {
+            let part = (self.keep)(&self.path[self.root..], kind).map_err(|Failed| NarError::Failed)?;
+            if !matches!(part, Part::Out) {
                 for word in [&b"entry"[..], b"(", b"name", &name, b"node"] {
                     self.text(word);
                 }
-                self.node(depth)?;
+                match part {
+                    Part::Known(file) => self.known(file),
+                    _ => self.node(depth)?,
+                }
                 self.text(b")");
             }
             self.path.truncate(folder);
@@ -281,15 +313,23 @@ mod tests {
         std::os::unix::fs::symlink("sub.d/large", dir.join("link")).unwrap();
         let path = dir.clone().into_os_string().into_vec();
         let hash = |keep: &mut Keep| nar_hash(Algo::Sha256, &path, &mut Vec::new(), keep).unwrap().digest.base16();
-        let all = hash(&mut |_, _| Ok(true));
+        let all = hash(&mut |_, _| Ok(Part::In));
         let mut seen = Vec::new();
         let some = hash(&mut |path, kind| {
             seen.push(String::from_utf8_lossy(path).into_owned());
-            Ok(kind != FileKind::Dir)
+            Ok((kind != FileKind::Dir).into())
         });
-        let of_file = nar_hash(Algo::Sha256, &[&path[..], b"/sub"].concat(), &mut Vec::new(), &mut |_, _| Ok(true));
+        let known = hash(&mut |path, _| {
+            Ok(match path {
+                b"/sub" => Part::Known(Known { text: b"x", executable: false }),
+                b"/run" => Part::Known(Known { text: b"#!/bin/sh\n", executable: true }),
+                _ => Part::In,
+            })
+        });
+        let of_file = nar_hash(Algo::Sha256, &[&path[..], b"/sub"].concat(), &mut Vec::new(), &mut |_, _| Ok(Part::In));
         let of_file = of_file.unwrap().digest;
         std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(known, all);
         assert_eq!(seen, ["/empty", "/link", "/run", "/sub", "/sub.d"]);
         assert_eq!(of_file, nar_hash_of_text(Algo::Sha256, b"x"));
         assert_eq!(

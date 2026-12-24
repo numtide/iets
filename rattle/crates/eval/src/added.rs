@@ -12,7 +12,7 @@ use crate::error::{Class, Failed, Msg};
 use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path, plain_path};
-use crate::nar::{NarError, nar_hash, nar_hash_of_files, nar_hash_of_text};
+use crate::nar::{NarError, Part, nar_hash, nar_hash_of_files, nar_hash_of_text};
 use crate::spath::{self, HASH_DIGITS, Method};
 use crate::store::{Store, Trouble};
 use crate::sys::{self, FileKind};
@@ -465,14 +465,14 @@ impl Vm {
         let is_filtered = filter != NONE || hidden.is_some();
         let mut keep = |file: &[u8], kind: FileKind| {
             if !is_filtered {
-                return Ok(true);
+                return Ok(self.known_part(source, file, kind));
             }
             let keeps = is_kept(&hidden, &[&rest[..], file].concat())
                 && (filter == NONE || self.filter_keeps(filter, path, file, kind)?);
             if keeps {
                 kept.insert(file.to_vec());
             }
-            Ok(keeps)
+            Ok(if keeps { self.known_part(source, file, kind) } else { Part::Out })
         };
         let tree = nar_hash(Algo::Sha256, source, &mut buffer, &mut keep);
         self.ops.buffer = buffer;
@@ -481,6 +481,15 @@ impl Vm {
             Err(NarError::Failed) => Err(Failed),
             Err(error) => Err(self.fail_nar(error)),
         }
+    }
+
+    fn known_part(&self, source: &[u8], file: &[u8], kind: FileKind) -> Part {
+        if !file.ends_with(b".nix") || !matches!(kind, FileKind::Regular { .. }) {
+            return Part::In;
+        }
+        let path = [source, file].concat();
+        let _lock = self.files.lock();
+        self.files.known.get(&path[..]).map_or(Part::In, |&file| Part::Known(file))
     }
 
     fn filter_keeps(&mut self, filter: Word, root: &[u8], file: &[u8], kind: FileKind) -> Result<bool, Failed> {

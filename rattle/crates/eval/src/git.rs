@@ -23,7 +23,7 @@ use native::program::{Environment, run};
 use crate::added::is_missing;
 use crate::files::{base_name, joined, parent};
 use crate::hash::{Algo, Digest, Format, hash, is_nix32, write_nix32};
-use crate::nar::{NarError, nar_hash};
+use crate::nar::{NarError, Part, nar_hash};
 use crate::sys;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -64,7 +64,7 @@ impl Tree {
         let mut files = Vec::new();
         let mut see = |file: &[u8], _| {
             files.push(file.to_vec());
-            Ok(true)
+            Ok(Part::In)
         };
         let read = nar_hash(Algo::Sha256, &folder, &mut Vec::new(), &mut see).map_err(|error| match error {
             NarError::Io(_, _, error) => error,

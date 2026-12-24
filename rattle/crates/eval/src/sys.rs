@@ -476,7 +476,7 @@ pub(crate) fn pointer(address: usize) -> *mut u8 {
 /// The same number, but the optimizer does not know that. It costs no instruction.
 #[inline(always)]
 pub(crate) fn opaque(number: u32) -> u32 {
-    #[cfg(not(miri))]
+    #[cfg(not(any(miri, feature = "rattle")))]
     // SAFETY: it does nothing.
     unsafe {
         let same;
@@ -486,7 +486,7 @@ pub(crate) fn opaque(number: u32) -> u32 {
         std::arch::asm!("/* {0:w} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
         same
     }
-    #[cfg(miri)]
+    #[cfg(any(miri, feature = "rattle"))]
     number
 }
 

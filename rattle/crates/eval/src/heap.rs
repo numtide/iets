@@ -293,6 +293,11 @@ impl Space {
     fn new((next, end): (usize, usize)) -> Space {
         Space { next, limit: end - MARGIN, end }
     }
+
+    /// The bytes that nobody uses.
+    fn rest(&self) -> usize {
+        self.end.saturating_sub(self.next)
+    }
 }
 
 /// Where the next object and the next thunk go.
@@ -384,7 +389,8 @@ const LEAST_SHARE: usize = 512 << 20;
 static MAIN_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// The bytes of the parts for tasks that needed too much memory.
 static LOST_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// The bytes of the parts that are free again after a collection.
+/// The bytes that the collections have freed, without the ends of parts that nobody had used. Such an end can stay a part of the
+/// heap. So this number can be less than zero, and all sums with it wrap.
 static FREED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The bytes of all parts that a thread has now.
@@ -392,9 +398,9 @@ fn taken() -> usize {
     Part::Objects.taken() + Part::Thunks.taken()
 }
 
-/// The same with all that is free again.
+/// The bytes that all threads have made since the start. The parts that they have now count as full.
 fn made() -> usize {
-    taken() + FREED_BYTES.load(Ordering::Relaxed)
+    taken().wrapping_add(FREED_BYTES.load(Ordering::Relaxed))
 }
 
 impl Heap {
@@ -473,9 +479,13 @@ impl Heap {
     /// This thread goes on alone, with all the room that is left. `areas` are those of all other threads.
     pub(crate) fn join(&mut self, areas: Vec<Area>) {
         let own = self.take_area();
-        areas.iter().chain([&own]).for_each(|area| Heap::close(area.objects));
+        let mut unused = 0;
+        for area in areas.iter().chain([&own]) {
+            unused += area.objects.rest() + area.thunks.rest();
+            Heap::close(area.objects);
+        }
         (self.is_shared, self.watches) = (false, false);
-        self.made_before = made();
+        self.made_before = made() - unused;
         self.take_all();
     }
 
@@ -491,16 +501,18 @@ impl Heap {
     /// The other way: this thread has only the last part now.
     pub(crate) fn share(&mut self) {
         let space = |part: Part, end: *mut u32| Space::new((end.addr(), part.free_after(end.addr() - part.first())));
-        self.set_objects(space(Part::Objects, self.ends.objects));
-        self.set_thunks(space(Part::Thunks, self.ends.thunks));
+        let (objects, thunks) = (space(Part::Objects, self.ends.objects), space(Part::Thunks, self.ends.thunks));
+        let made = self.made_before + objects.rest() + thunks.rest();
+        self.set_objects(objects);
+        self.set_thunks(thunks);
         (self.is_shared, self.watches) = (true, true);
-        FREED_BYTES.store(self.made_before.saturating_sub(taken()), Ordering::Relaxed);
+        FREED_BYTES.store(made.wrapping_sub(taken()), Ordering::Relaxed);
     }
 
     /// The rest of a part that nobody uses becomes one dead text, because `collect.rs` goes from one object to the next. For
     /// thunks, clean memory is good enough.
     fn close(rest: Space) {
-        let words = rest.end.saturating_sub(rest.next) / 4;
+        let words = rest.rest() / 4;
         let object = sys::pointer(rest.next) as *mut u32;
         // SAFETY: the memory of a part, after its last object. Each object has a multiple of 8 bytes.
         unsafe {
@@ -559,10 +571,11 @@ impl Heap {
     }
 
     /// The main thread evaluates something now that Nix perhaps does not evaluate, and it may have no end. So it stops when it has
-    /// made more than everything before. The caller gives the result back to `end_guess`.
-    pub(crate) fn start_guess(&mut self) -> usize {
+    /// made more than everything before. `unused` is how much of the parts can be empty. The caller gives the result back to
+    /// `end_guess`.
+    pub(crate) fn start_guess(&mut self, unused: usize) -> usize {
         const LEAST: usize = 256 << 20;
-        let limit = self.guess_limit.min(made() + made().max(LEAST));
+        let limit = self.guess_limit.min(made() + made().max(LEAST) + unused);
         std::mem::replace(&mut self.guess_limit, limit)
     }
 

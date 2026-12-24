@@ -460,7 +460,8 @@ impl Vm {
     /// first pair that differs, so `false` is right only if none of the others fails.
     fn pairs_eq(&mut self, pairs: Vec<(Word, Word)>, mut equal: bool) -> Result<bool, Failed> {
         // A name that only one set has ends the comparison, too.
-        let limit = self.heap.start_guess();
+        let unused = self.unused_room();
+        let limit = self.heap.start_guess(unused);
         let result = self.unordered(pairs.len() + !equal as usize, |vm| {
             let was_in_doubt = vm.par.is_in_doubt;
             for (x, y) in pairs {

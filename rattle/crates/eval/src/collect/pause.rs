@@ -15,7 +15,7 @@ use crate::sys::{HELPER_OPERANDS, Part};
 
 impl Vm {
     /// How many bytes of the heap the threads can have without a use for them.
-    pub(super) fn unused_room(&self) -> usize {
+    pub(crate) fn unused_room(&self) -> usize {
         if !par::is_on() {
             return 0;
         }

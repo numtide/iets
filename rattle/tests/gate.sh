@@ -22,7 +22,7 @@ rattle_bin=$OUT/nixeval_cli.o3
 rustc_bin=$CARGO_TARGET_DIR/release/nixeval
 mkdir -p "$GATE"
 
-parts=(build units quick quick-rustc order one-thread four-threads eight-threads small-tasks slow nixpkgs hosts
+parts=(build units quick quick-rustc order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
   repeat-server repeat-nixpkgs instructions limits scopes growth items threads tables packages edits systems fuzz fuzz-state)
 # These run only if you name them. A change of data that several threads use needs `races`, which takes 5 minutes.
 others=(races scaling)
@@ -76,6 +76,22 @@ part_four-threads() { has_threads 4; NIXEVAL_WORKERS=4 quick four-threads "$ratt
 part_eight-threads() { has_threads 8; NIXEVAL_WORKERS=8 quick eight-threads "$rattle_bin"; }
 part_small-tasks() { has_threads 8; NIXEVAL_WORKERS=8 NIXEVAL_START=0 NIXEVAL_BATCH=1 quick small-tasks "$rattle_bin"; }
 
+# A collection at each safe point, and with threads at each third one. An evaluation with collections can start again where one
+# without them does not, so `again` is good here.
+part_collections() {
+  export SLOWER=4
+  NIXEVAL_WORKERS=1 NIXEVAL_COLLECT_STRESS=1 quick collections-1 "$rattle_bin"
+  NIXEVAL_WORKERS=8 NIXEVAL_START=0 NIXEVAL_BATCH=1 NIXEVAL_COLLECT_STRESS=3 quick collections-8 "$rattle_bin"
+  local folder part bad=
+  for folder in "$GATE"/collections-{1,8}; do
+    for part in $(awk '$2 == "BAD" {print $1}' "$folder.lines"); do
+      [ -s "$folder/$part.new" ] && ! grep -v '^again ' "$folder/$part.new" || bad+=" $part"
+    done
+  done
+  echo "$(cat "$GATE"/collections-{1,8}/*.states | wc -l) cases.${bad:+ BAD:$bad}"
+  [ -z "$bad" ]
+}
+
 # All ways and all programs, against the file `known`
 part_slow() {
   local bad
@@ -86,13 +102,13 @@ part_slow() {
   [ -z "$bad" ]
 }
 
-# with_threads COMMAND..    with 1, 2, 4 and 8 threads. With 2, the main thread does most of the work
+# with_threads COMMAND..    with 1, 2, 4, 8 and 16 threads. With 2, the main thread does most of the work
 with_threads() {
   local count bad=
-  for count in 1 2 4 8; do
+  for count in 1 2 4 8 16; do
     NIXEVAL_WORKERS=$count "$@" || bad+=" $count"
   done
-  echo "with 1, 2, 4 and 8 threads${bad:+, BAD with$bad}"
+  echo "with 1, 2, 4, 8 and 16 threads${bad:+, BAD with$bad}"
   [ -z "$bad" ]
 }
 part_nixpkgs() { with_threads "$tests/nixpkgs.sh" all "$rattle_bin"; }

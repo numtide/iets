@@ -17,9 +17,14 @@ use std::io;
 /// the promise that the output reached stdout, and `logger->writeToStdout`
 /// throws for the same reason.
 pub fn bytes(b: &[u8]) {
-    if let Err(e) = write(b) {
-        session::exit(error::Error::io(format!("write of {} bytes", b.len()), e).report())
+    if let Err(e) = try_bytes(b) {
+        session::exit(e.report())
     }
+}
+
+/// Write a selection from inside an evaluation so the run can finish on error.
+pub(super) fn try_bytes(b: &[u8]) -> error::Result<()> {
+    write(b).map_err(|e| error::Error::io(format!("write of {} bytes", b.len()), e))
 }
 
 /// [`bytes`] and a newline.
@@ -61,16 +66,7 @@ pub fn pretty() -> bool {
     Session::current().out.is_terminal()
 }
 
-/// util.cc:renderSize: KiB at least, one decimal.
-pub fn size(b: u64) -> String {
-    let (mut unit, mut v) = (0, b);
-    while v > 1024 && unit < 8 {
-        unit += 1;
-        v /= 1024;
-    }
-    let scaled = b as f64 / 1024f64.powi(unit.max(1));
-    format!("{scaled:.1} {}iB", b"KKMGTPEZY"[unit as usize] as char)
-}
+pub use crate::display::render_size as size;
 
 /// A status line on stderr: what a run did, not what it produced.
 pub fn status(text: &str) {

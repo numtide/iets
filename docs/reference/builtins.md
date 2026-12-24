@@ -1,6 +1,6 @@
 # Builtins
 
-iets has every builtin that Nix 2.34.8 has. Some work differently, and a few
+iets has every builtin that Nix 2.36.0 has. Some work differently, and a few
 fail. This page lists those.
 
 Each row has a status:
@@ -11,10 +11,10 @@ Each row has a status:
 
 These hold for every builtin:
 
-- **No import from derivation.** If a path is the output of a derivation,
-  reading it fails, because evaluation never builds anything. An output that
-  is already in the store is read, and the `ifd-local-output` lint warns.
-  You can still `import` a `.drv` file.
+- **Import from derivation builds.** If a path is the output of a
+  derivation, the command builds the derivation first, as Nix does. The
+  `ifd` lint reports each import (`docs/reference/divergences.md` has the
+  differences). You can always `import` a `.drv` file.
 - **Classic mode falls back.** When iets does not support a call, a classic
   name such as `nix-instantiate` or `nix` runs the real Nix for you
   (`docs/reference/classic.md`).
@@ -40,20 +40,20 @@ Every builtin that is not in this table works as it does in Nix.
 | `fetchClosure` | partial | Evaluation and builds work. Evaluation cannot read a path that is missing from the store yet. `toPath` fails. |
 | `fetchGit` | works | iets does the fetch itself, Git LFS files included. In pure evaluation, an SCP-like URL (`user@host:path`) without a `rev` fails. |
 | `fetchMercurial` | fails | |
-| `fetchTarball` | partial | Needs a `sha256`. |
-| `fetchTree` | partial | Type `path` works for an absolute path. Types `github`, `gitlab` and `sourcehut` need a `rev`, a full commit hash; with only a `narHash` the tree must already be in a store. Types `git` and `tarball` need a `narHash`. Other types fail. In pure evaluation, `path` also needs a `narHash`, and every type but `path` and `tarball` needs a `rev`. In classic mode it needs the `fetch-tree` or `flakes` feature, as in Nix. |
-| `fetchurl` | partial | Needs a `sha256` in every mode. Nix needs one only in pure evaluation. `iets prefetch URL` prints it. A hash mismatch exits with 1. Nix exits with 102. |
+| `fetchTarball` | partial | Without a `sha256`, an impure evaluation downloads the archive each time. |
+| `fetchTree` | partial | Type `path` works for an absolute path. Types `github`, `gitlab` and `sourcehut` need a `rev`, a full commit hash; with only a `narHash` the tree must already be in a store. Type `git` is fetched like `fetchGit`. Type `tarball` without one is downloaded on each impure evaluation. Type `file` needs a `narHash`. Other types fail. In pure evaluation, `path` also needs a `narHash`, and `git` and forge inputs need a `rev`. In classic mode it needs the `fetch-tree` or `flakes` feature, as in Nix. |
+| `fetchurl` | partial | Without a `sha256`, an impure evaluation downloads the file each time. `iets prefetch URL` prints the hash. A hash mismatch exits with 1. Nix exits with 102. |
 | `flakeRefToString` | works | Accepts some references that Nix refuses. A `git` input that is not a URL fails. |
 | `fromJSON` | works | Error text differs. Refuses nesting deeper than 100,000 levels. |
 | `fromTOML` | works | TOML 1.0, as in Nix. A datetime fails when it is used. Error text differs. |
 | `genericClosure` | works | When two keys cannot be compared, the error can name another pair. |
 | `getContext` | works | Fails on the output of a dynamic derivation. Nix builds the producer first. |
-| `getFlake` | partial | Local paths and local SCM references. Pure evaluation needs a matching `narHash` or a locked SCM revision. Needs a complete `flake.lock`. |
+| `getFlake` | partial | Local paths, local SCM references, `git` references, tarball URLs, and `github:` and `gitlab:` references. Pure evaluation needs a matching `narHash` for a path or a tarball, and a `rev` for an SCM reference, `github:` and `gitlab:`. Needs a complete `flake.lock`. |
 | `import` | works | Also imports a `.drv` file. |
 | `langVersion` | works | `6`. |
 | `lessThan` | works | A `let` binding of `__lessThan` does not change `<`. In Nix it does. |
 | `mul` | works | A `let` binding of `__mul` does not change `*`. In Nix it does. |
-| `nixVersion` | works | `"2.34.8"`. |
+| `nixVersion` | works | `"2.36.0"`. |
 | `outputOf` | works | A producer that this run did not make must be in `/nix/store`. In classic mode it needs the `dynamic-derivations` feature, as in Nix. |
 | `parseFlakeRef` | works | Accepts some references that Nix refuses. `hg+...` and other schemes fail. |
 | `sub` | works | A `let` binding of `__sub` does not change `-`. In Nix it does. |

@@ -44,8 +44,8 @@
             };
           });
           # the Nix that iets is compared with (docs/reference/divergences.md);
-          # `nix` of nixpkgs is a later release
-          referenceNix = pkgs.nixVersions.nix_2_34;
+          # `nix` of nixpkgs is another release
+          referenceNix = pkgs.nixVersions.nix_2_36;
           # runs in a browser (docs/explanation/webassembly.md)
           ietsWasi = (scopeFor pkgs.pkgsCross.wasi32).iets;
           classic = final.callPackage ./nix/classic.nix { };
@@ -95,7 +95,7 @@
           # for files that return a set of packages
           callPackages = pkgs.lib.callPackagesWith (pkgs // final);
         });
-      # macOS gets the dev shell and the package, not the fuzzers or the suite
+      # macOS gets the dev shell, the package and the test suite, not the fuzzers
       onLinux =
         scope: linux: other:
         if scope.pkgs.stdenv.hostPlatform.isLinux then linux else other;
@@ -147,7 +147,12 @@
           lib.filterAttrs (n: _: !lib.hasSuffix "-campaign" n) self.packages.${system}
         )
         // lib.mapAttrs' (n: lib.nameValuePair "devShell-${n}") self.devShells.${system}
-        // onLinux scope (scope.callPackages ./nix/checks.nix { nix = scope.referenceNix; }) { }
+        // (
+          let
+            all = scope.callPackages ./nix/checks.nix { nix = scope.referenceNix; };
+          in
+          onLinux scope all { inherit (all) test doctest; }
+        )
       ) (forAll lib.id);
       herculesCI =
         { primaryRepo, ... }:

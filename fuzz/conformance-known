@@ -23,6 +23,9 @@ drv/bytes/env-name-all.drv
 drv/shape/fixed-git-sha1.drv
 drv/shape/impure.drv
 
+# A `flake.nix` that is not written as an attribute set
+flake/fail-flake-let
+
 # Daemon protocol versions
 wire/connect-1.18.op
 wire/connect-1.32.op

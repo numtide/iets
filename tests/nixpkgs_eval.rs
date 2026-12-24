@@ -6,7 +6,7 @@
 //! `IETS_TEST_NIXPKGS_NIX`, the output of that binary on the whole of
 //! nixpkgs, replaces its run.
 
-mod hermetic;
+use iets_e2e::hermetic;
 
 use hermetic::{Iets, bin};
 use rstest::rstest;
@@ -89,7 +89,7 @@ fn nixpkgs_drvs_match_nix(bin: Iets) {
 
     let mut ours = bin.cmd();
     // no daemon, as in the check's sandbox
-    ours.arg("nix-eval-jobs")
+    ours.args(["nix-eval-jobs", "--max-memory-size", "3072"])
         .env("NIX_DAEMON_SOCKET_PATH", "/nonexistent/socket")
         .env("XDG_CACHE_HOME", cache.path());
     let ours = jobs(ours, &nixpkgs, &limit);

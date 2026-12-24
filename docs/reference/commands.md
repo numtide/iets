@@ -22,6 +22,7 @@ iets COMMAND [ARGS...]
 |:---|:---|
 | `eval` | evaluate an expression, a file or a flake and print the value |
 | `build` | evaluate to derivations, one or a set of them, and build them |
+| `run` | build an app or a package and run its program |
 | `search` | print the packages that match every regular expression |
 | `diff` | print what differs between two derivations |
 | `prefetch` | print the hash of a URL or of a fixed-output derivation |
@@ -43,12 +44,14 @@ and exit 0.
   object, a JSON line. Nothing else goes there.
 - **stderr is for everything else.** Errors, warnings, build logs,
   progress, the `--timings` lines, the `IETS_STATS` lines, a classic
-  fallback note. With `--log-format internal-json`, every stderr line is
+  fallback note. With `--log-format internal-json`, every log message is
   one `@nix ` JSON record (`docs/reference/errors.md`).
 - **Progress.** On a terminal you get a status line that shows what is
   running: eval, fetches, substitutions, uploads, builds. On a pipe you get a
   `⏵` line after 5 s and then every 30 s. A transfer with no new bytes for
-  10 s says `no data for N`. `--log-format bar` and `raw` let you choose.
+  10 s says `no data for N`. `--log-format bar` and `raw` let you choose;
+  under `raw` a build on a terminal prints its verdict lines and the `⏵`
+  lines, without the region of running builds.
   `IETS_PROGRESS=false` draws neither, for a log that must not depend on
   how fast a run is.
   Under a Nix name, a pipe gets Nix's `copying path …...` lines instead.
@@ -62,7 +65,7 @@ and exit 0.
 ### The shared evaluation flags
 
 `iets eval`, `iets build`, `iets prefetch` and every `iets plumbing` op
-that evaluates take these flags. `iets diff`, `iets search`,
+that evaluates take these flags. `iets diff`, `iets run`, `iets search`,
 `iets eval-jobs` and `iets print-dev-env` take the subset that their own
 section lists.
 
@@ -95,8 +98,8 @@ section lists.
 | `--lint-root DIR` | report lint sites under `DIR` too |
 | `--lint-scope root\|all` | report sites in the lint roots only, or everywhere |
 | `--lint-absolute-path-literals MODE`, `--lint-short-path-literals MODE`, `--lint-url-literals MODE` | Nix's three lint settings |
-| `--readonly-mode` | holds for `eval`, which writes to no store; one `ignored-flag` warning on a command that writes to the store |
-| `--experimental-features F`, `--extra-experimental-features F` | ignored, as every feature is always on |
+| `--readonly-mode` | `eval` builds no import from derivation, so it writes to no store: an import whose output is not in the store is an error, as in Nix; one `ignored-flag` warning on a command that writes to the store |
+| `--experimental-features F`, `--extra-experimental-features F` | the features that iets has are always on; one `ignored-setting` warning for each other feature (`docs/reference/classic.md`) |
 
 `-E` and a `FILE` together are the usage error
 `-E and FILE cannot be combined`. Otherwise the last input wins. In
@@ -142,11 +145,15 @@ Evaluate and print the value. It takes the shared flags.
   is forced first, `--strict` or not, as `nix eval --json` does.
 - `--raw` turns the value into a string and prints the bytes with no
   quotes and no newline at the end.
+- `--builder URL` sets where an import from derivation builds: `daemon`,
+  `unix:///path`, `ssh-ng://[user@]host` or `grpc://host:port`. The
+  default is the `builder` setting.
 
 Streams and exit codes:
 
 - stdout: the value, with one newline at the end except under `--raw`.
-- stderr: warnings, lint lines, `--timings`.
+- stderr: warnings, lint lines, `--timings`, and the build lines of an
+  import from derivation.
 - Exit: 0, 1 on an evaluation error, 2 on a usage error.
 
 ## `build`
@@ -251,6 +258,87 @@ The `fix-hashes` setting rewrites the hash of a fixed-output build that
 failed on it (`docs/reference/settings.md`). Where builds go and how the
 closure travels is in `docs/how-to/build-remotely.md`.
 
+## `run`
+
+```
+iets run [FLAGS] [INSTALLABLE] [-- ARGS...]
+```
+
+Build the app or the package that `INSTALLABLE` names, and run its program
+with `ARGS`. This is `nix run` of Nix 2.36 (`src/nix/run.cc`), with the same
+command line, and classic mode runs the same code for `nix run`
+(`docs/reference/classic.md`).
+
+```sh
+iets run                              # the default app or package of .
+iets run .#hello -- --version         # an argument for the program
+iets run -f ./default.nix hello       # an attribute of a file
+iets run -i -s LANG C .#hello         # a clean environment with LANG=C
+```
+
+| Flag | Effect |
+|:---|:---|
+| `-i`, `--ignore-env` | clear the environment, except for the `--keep-env-var` names |
+| `-k NAME`, `--keep-env-var NAME` | keep the variable `NAME` with `--ignore-env` |
+| `-s NAME VALUE`, `--set-env-var NAME VALUE` | set the variable `NAME` to `VALUE` |
+| `-u NAME`, `--unset-env-var NAME` | remove the variable `NAME` |
+| `-L`, `--print-build-logs` | show the log lines of the builds |
+| `-f FILE`, `--file FILE` | take the program from a file; `INSTALLABLE` is an attribute path |
+| `--expr EXPR` | take the program from an expression; `INSTALLABLE` is an attribute path |
+| `--arg N EXPR`, `--argstr N STR` | call a top-level function of the file or expression |
+| `-I P=PATH`, `--impure`, `--pure-eval`, `--option N V`, `--store URL` | as for `nix run` |
+
+**The installable.** The default is `.`. A flake reference must be local
+and locked, as for `iets build`. Without a fragment, iets tries
+`apps.<system>.default`, `defaultApp.<system>`, `packages.<system>.default`
+and `defaultPackage.<system>`, in that order. With `#name`, it tries
+`apps.<system>.name`, `packages.<system>.name`,
+`legacyPackages.<system>.name` and `name`. With `-f` or `--expr`,
+`INSTALLABLE` is an attribute path, and `.` is the whole value.
+
+**The program.** A value found under `apps` or `defaultApp` must be an app:
+`{ type = "app"; program = "/nix/store/…"; }`. iets builds the derivation
+outputs in the string context of `program`. Every other value must be a
+derivation, and the program is `<outPath>/bin/NAME`. `NAME` is
+`meta.mainProgram`, else `pname`, else `name` without its version
+(`src/nix/app.cc`). The program must be in the store.
+
+**The arguments.** The first positional argument is the installable. The
+others go to the program. Flags consume their values even when they start
+with a dash, so `iets run -s MODE --help .#hello` sets `MODE` to `--help`.
+A standalone `--` ends option parsing. To pass `--help` to the program,
+name the installable first, as in `iets run .#hello -- --help`. With
+`iets run -- --help`, the first positional argument is `--help`, so iets
+takes it as a flake reference.
+
+- stdout and stderr are those of the program. A build reports on stderr
+  first.
+- Exit: the status of the program, because iets becomes it. 1 on an
+  evaluation error, a build failure or a program that cannot start; 2 on a
+  usage error; 3 on something iets leaves to Nix, such as a flake reference
+  that is not local.
+
+By default, iets builds on the configured `builder` and falls back to
+nix.conf's `store` when no builder is set. For a remote build, set
+`builder` (`--iets-option builder URL` for one run). The program runs on
+this machine, so iets copies its closure to the local store first.
+Nothing roots it, as in Nix.
+
+An explicit `--store URL` or `--option store URL` overrides both settings.
+For example, `iets run --store daemon .#hello` builds on the local daemon
+even when `builder` points to a remote machine. If the explicit store is
+not the local daemon, iets exits with code 3 before building. Nix refuses
+to run a program from such a store (`src/nix/run.cc`, `execProgramInStore`).
+
+The tracing cache records the program path and every source and derivation
+output in its string context. If those paths are still in the store and the
+inputs are unchanged, iets skips evaluation and the build. It runs the
+program again with the current arguments and environment. If any path is
+missing, iets evaluates again and restores the missing inputs.
+A content-addressed output has no path before the build, so such a
+program is evaluated and built on each run. `--iets-option cache false`
+turns the cache off.
+
 ## `search`
 
 ```
@@ -258,7 +346,7 @@ iets search [INSTALLABLE] [FLAGS] REGEX...
 ```
 
 Print the packages whose attribute path, name or description match every
-`REGEX`. The output is Nix 2.34.8's, byte for byte. `^` matches every
+`REGEX`. The output is Nix 2.36.0's, byte for byte. `^` matches every
 package.
 
 ```
@@ -363,7 +451,9 @@ iets diff [FLAGS] -A X -A Y (-E EXPR | FILE | FLAKEREF)
 ```
 
 Print why two derivations are not the same. Use it instead of `nix-diff`.
-It builds nothing and writes nothing to the store. A derivation that an
+It builds only what an evaluated side imports. The derivations it makes
+to compare are not written to the store. An import build is: with the
+local daemon, its output lands in `/nix/store`. A derivation that an
 evaluation made is read from memory. Any other derivation is read from
 `/nix/store`.
 
@@ -610,10 +700,10 @@ lines have no `stats`.
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
-| `--option k v` | as for `eval` | `allow-import-from-derivation` and `eval-cache` hold on their own: iets never builds during evaluation (`docs/reference/settings.md`) and has no Nix evaluation cache. `restrict-eval`, the other client settings iets has nothing for, and every store setting (substituters) give one `ignored-setting` warning. |
+| `--option k v` | as for `eval` | `allow-import-from-derivation`, `restrict-eval`, and `allowed-uris` are applied. `eval-cache` holds on its own: iets has no Nix evaluation cache. Unimplemented client settings and every store setting (substituters) give one `ignored-setting` warning. |
 | `--quiet`, `--verbose`, `--debug` | `--quiet` only | `--quiet` drops the stderr summary. `--verbose` and `--debug` give one `ignored-flag` warning: iets has one log level. |
 | `--log-format F` | accepted | `internal-json`: stderr is Nix's `@nix {...}` records, with a `code` and a `hint` on each error. `raw`, `raw-with-logs`, `bar`, `bar-with-logs`: plain lines. |
-| `--max-jobs N` | holds | It limits the builds of an import from derivation, and iets never builds during evaluation. |
+| `--max-jobs N` | identical | It limits the builds of an import from derivation. `0` refuses them. |
 | `--provenance` | iets only | Adds a `pos` key to each job: the `file:line:col` of the derivation, mapped back to your local tree (`docs/explanation/provenance.md`). nix-eval-jobs 2.35 has no such key, so the flag is off by default. |
 | `--reference-lock-file PATH` | supported, no merging | The root flake's lock is read from `PATH` instead of `DIR/flake.lock`. Nix locks the flake again, starting from `PATH`; iets takes `PATH` as the lock, so it must be complete for the inputs `flake.nix` declares. Nothing is written either way. |
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |
@@ -742,7 +832,8 @@ prints, byte for byte.
 
 | Flag | Effect |
 |---|---|
-| `--builder URL` | the Nix daemon: `daemon` (default), `unix:///path`, `ssh-ng://[user@]host` |
+| `--builder URL` | selects `daemon` (default), `unix:///path` or `ssh-ng://[user@]host` and takes precedence over `--option store` |
+| `--option k v` | `store` selects the daemon. Other store settings the command cannot apply give an `ignored-setting` warning |
 | `--gc-root PATH` | link `PATH` to the environment's store path and register it as an indirect GC root |
 | `--json` | print what `nix print-dev-env --json` prints |
 | `--entry-to FILE` | write the path of this run's cache entry to FILE (described after this table) |

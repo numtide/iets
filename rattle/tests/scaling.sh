@@ -71,8 +71,8 @@ curve='
     off = points > 1 ? sprintf(" (the law is off by at most %.0f %%)", most) : ""
     return 100 * s
   }
-  # A row for a summary.
-  function is_good(key, n) {return (key, n) in ms && !noisy[key, n]}
+  # A row for a summary. The value counts, because awk makes an empty element when a program reads one that is missing.
+  function is_good(key, n) {return ms[key, n] > 0 && !noisy[key, n]}
   # The number of threads with the least time. Sets `enough`: the smallest number that needs at most 5 % more.
   function best(key,   i, n, b) {
     for (i = 1; i <= count; i++) {n = numbers[i]; if (is_good(key, n) && (!b || ms[key, n] < ms[key, b])) b = n}
@@ -113,7 +113,7 @@ if [ "${1:-}" = compare ]; then
         split(key, name, ",")
         for (i = 1; i <= count; i++) {
           n = numbers[i]
-          if (!((old "," key, n) in ms) || !((new "," key, n) in ms)) continue
+          if (!ms[old "," key, n] || !ms[new "," key, n]) continue
           if (!found++) {
             printf "\n%s, %s, %s, %s: %s and %s\n", name[2], name[4], name[3], name[1], old, new
             printf "%7s %23s %15s %23s %23s\n", "threads", "time ms", "speedup", "CPU ms", "all MB"
@@ -214,9 +214,10 @@ command_of() {
   words+=("${1#*=}" --eval --readonly-mode --strict --json --check helpers "$3")
 }
 
-# sample CPUS COMMAND..    the number of threads that ran, or waited for a processor, in most of the samples
+# sample CPUS COMMAND..    how many threads ran, or waited for a processor, at the same time: the median of the samples.
+# The most frequent number is wrong if other programs use all processors, and for a moment one thread too many can run.
 sample() {
-  local group cpus=$1 pid tids tid line running most=0 result=0 seen=()
+  local group cpus=$1 pid tids tid line running samples=0 above=0 seen=()
   group=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); shift
   exec 8<> <(:)
   taskset -c "$cpus" "$@" >/dev/null 2>&1 &
@@ -229,11 +230,15 @@ sample() {
       line=${line##*) }
       [ "${line::1}" != R ] || running=$((running + 1))
     done
-    seen[running]=$((${seen[running]:-0} + 1))
-    if [ "$running" != 0 ] && [ "${seen[running]}" -gt "$most" ]; then most=${seen[running]} result=$running; fi
+    [ "$running" = 0 ] || seen[running]=$((${seen[running]:-0} + 1)) samples=$((samples + 1))
     read -rt 0.002 -u 8
   done
-  wait "$pid" && echo "$result"
+  wait "$pid" || return
+  for ((running = ${#tids[@]} + 99; running > 0; running--)); do
+    above=$((above + ${seen[running]:-0}))
+    [ $((2 * above)) -lt "$samples" ] || [ "$above" = 0 ] || break
+  done
+  echo "$running"
 }
 
 # count_threads PROGRAM N FORM    sets `count` and `words`. FORM is `many` or `one`: a program can have more threads for a set of
@@ -262,7 +267,7 @@ prove_threads() {
         [ "$count" != "$n" ] || break
       done
       if [ "$name $n ${count:-0}" = "copies 2 1" ]; then echo "$name: the program makes none"; return 1; fi
-      if [ -z "$count" ] || [ "$count" -gt "$n" ] || { [ "$n" -gt 1 ] && [ "$count" -lt 2 ]; }; then
+      if [ -z "$count" ] || [ "$count" -gt "$n" ] || [ "$count" -lt $((n > 1 ? 2 : 1)) ]; then
         echo "$name: ${count:-no} threads ran instead of $n for $form of the results. The command: ${words[*]}" >&2
         exit 1
       fi
@@ -285,15 +290,18 @@ still_noisy() {
   done
 }
 
-# wait_if_noisy    after a run. Uses up `patience`.
+# wait_if_noisy    after a run. Uses up `patience`. Another benchmark can run until then.
 wait_if_noisy() {
   local before other start=$SECONDS
   read -r _ _ _ _ _ _ other _ <<<"$numbers"
+  [ "${other%.*}" -ge "$FOREIGN" ] || return
+  end_turn
   while [ "${other%.*}" -ge "$FOREIGN" ] && [ $((SECONDS - start)) -lt "$patience" ]; do
     before=$(busy)
     sleep 1
     other=$(foreign "$before" "$(busy)" 100 0)
   done
+  wait_for_turn 2>/dev/null
   patience=$((patience - SECONDS + start))
 }
 
@@ -409,7 +417,7 @@ table() {
         name = names[p]; one = ms[start_of(name), 1]
         for (i = 1; i <= count; i++) {
           n = numbers[i]
-          if (!((name, n) in ms)) continue
+          if (!ms[name, n]) continue
           split(line[name, n], f, ",")
           speedup = one ? sprintf("%.2f%s", one / f[8], noisy[start_of(name), 1] ? "?" : "") : "-"
           printf "%-8s %7d %4d %8.1f %8.1f %7s %6s %5.1f %7.0f %6.0f %8.0f %8.0f %6.0f %6.0f %5d %4d %5.0f %%%s\n", name, n, f[18], f[8], f[12],

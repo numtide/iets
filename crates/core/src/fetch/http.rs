@@ -30,6 +30,14 @@ mod url;
 pub use client::Kept;
 pub use url::Url;
 
+#[derive(Default)]
+pub(crate) struct Transfer {
+    pub urls: Vec<String>,
+    pub immutable: Option<String>,
+    pub etag: Option<String>,
+    pub unchanged: bool,
+}
+
 /// The zip-bomb guard: past `RATIO_AFTER` bytes out, a stream that gives more
 /// than `MAX_RATIO` bytes out per byte in is refused. The narHash is checked
 /// only at the end, so it bounds nothing on the way.
@@ -193,7 +201,18 @@ pub fn get(
     decompress: bool,
     sink: &mut dyn Write,
 ) -> Result<u64> {
-    request(url, headers, None, limits, decompress, sink).map(|(n, _)| n)
+    request(url, headers, None, limits, decompress, sink, false).map(|(n, _)| n)
+}
+
+/// The immutable Link from the successful transfer and its redirects.
+pub(crate) fn tarball(
+    url: &str,
+    etag: Option<&str>,
+    limits: Limits,
+    sink: &mut dyn Write,
+) -> Result<Transfer> {
+    let condition = etag.map(|v| ("If-None-Match".into(), v.to_owned()));
+    request(url, condition.as_slice(), None, limits, true, sink, true).map(|(_, transfer)| transfer)
 }
 
 /// [`get`] of a URL the user named, which may be a `file:` URL that libcurl
@@ -219,7 +238,8 @@ pub fn get_or_read_linked(
     sink: &mut dyn Write,
 ) -> Result<(u64, Option<String>)> {
     let Some(path) = local_path(url) else {
-        return request(url, headers, None, limits, decompress, sink);
+        return request(url, headers, None, limits, decompress, sink, false)
+            .map(|(n, transfer)| (n, transfer.immutable));
     };
     offline(url)?;
     let file = File::open(sys::path_from_internal(path.as_bytes()))
@@ -235,7 +255,7 @@ pub fn post(
     limits: Limits,
     sink: &mut dyn Write,
 ) -> Result<u64> {
-    request(url, headers, Some(body), limits, false, sink).map(|(n, _)| n)
+    request(url, headers, Some(body), limits, false, sink, false).map(|(n, _)| n)
 }
 
 fn request(
@@ -245,11 +265,12 @@ fn request(
     limits: Limits,
     decompress: bool,
     sink: &mut dyn Write,
-) -> Result<(u64, Option<String>)> {
+    tarball: bool,
+) -> Result<(u64, Transfer)> {
     offline(url)?;
     let mut headers = headers.to_vec();
     headers.extend(netrc::authorization(url, &headers));
-    client::fetch(url, &headers, body, limits, |queued, codings| {
+    client::fetch(url, &headers, body, limits, tarball, |queued, codings| {
         read(url, queued, limits, decompress, codings, sink)
     })
 }
@@ -792,7 +813,7 @@ mod tests {
             });
             let url = format!("http://127.0.0.1:{port}/");
             let mut body = Vec::new();
-            let result = client::fetch(&url, &[], None, limits, |raw, codings| {
+            let result = client::fetch(&url, &[], None, limits, false, |raw, codings| {
                 let n = read(&url, raw, limits, true, codings, &mut body)?;
                 decoded.send(()).unwrap();
                 Ok(n)

@@ -889,3 +889,37 @@ fn worker_requests_only_admitted_children_at_the_chunk_depth(bin: Iets) {
         assert_eq!(response["attrs"], serde_json::json!(names));
     }
 }
+
+/// Without a daemon, in one process and in a worker pool.
+#[rstest]
+fn dump_drvs_writes_the_closure_of_each_job(bin: Iets, #[values("0", "4096")] max_memory: &str) {
+    let work = tempfile::tempdir().unwrap();
+    let dump = |dir: &str, expr: &str| {
+        let dir = work.path().join(dir);
+        let mut c = bin.cmd();
+        c.args(["eval-jobs", "--no-instantiate", "--workers", "2"])
+            .args(["--max-memory-size", max_memory, "--dump-drvs"])
+            .arg(&dir)
+            .args(["--expr", expr]);
+        ok(&mut c);
+        let mut names: Vec<String> = (fs::read_dir(&dir).unwrap())
+            .map(|e| {
+                let path = e.unwrap().path();
+                assert!(fs::read(&path).unwrap().starts_with(b"Derive("));
+                let name = path.file_name().unwrap().to_str().unwrap();
+                name.split_once('-').unwrap().1.to_owned()
+            })
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let jobs = r#"
+      let drv = name: dep: derivation {
+        inherit name dep;
+        system = "x86_64-linux";
+        builder = "/bin/sh";
+      };
+      in { a = drv "a" (drv "base" null); b = drv "b" null; }"#;
+    assert_eq!(dump("jobs", jobs), ["a.drv", "b.drv", "base.drv"]);
+    assert!(dump("empty", "{ }").is_empty());
+}

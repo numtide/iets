@@ -117,7 +117,7 @@ impl Random {
 pub fn check_heap(vm: &Vm) {
     let check = Check { vm };
     for (word, words) in vm.heap.all_objects() {
-        check.object(words).unwrap_or_else(|problem| panic!("object {word:#x} {words:x?}: {problem}"));
+        check.object(word, words).unwrap_or_else(|problem| panic!("object {word:#x} {words:x?}: {problem}"));
     }
     for (word, words) in vm.heap.all_thunks() {
         check.thunk(words).unwrap_or_else(|problem| panic!("thunk {word:#x} {words:x?}: {problem}"));
@@ -145,9 +145,10 @@ const PAP: u32 = Kind::Pap as u32;
 const FRAME: u32 = Kind::Frame as u32;
 const MAPPED: u32 = Kind::Mapped as u32;
 const OVERLAY: u32 = Kind::Overlay as u32;
+const BUFFER: u32 = Kind::Buffer as u32;
 
 impl Check<'_> {
-    fn object(&self, words: &[u32]) -> Checked {
+    fn object(&self, word: Word, words: &[u32]) -> Checked {
         let x = words[0] >> 8;
         let size = |used: usize| ensure(words.len() == used.next_multiple_of(2), "wrong size");
         match words[0] & 0xFF {
@@ -164,10 +165,14 @@ impl Check<'_> {
             MAPPED => self.mapped(words),
             OVERLAY => self.overlay(words),
             LIST => {
-                let (first, n) = if x == 0xFF_FFFF { (2, words[1]) } else { (1, x) };
-                ensure(n != 0, "an empty list")?;
-                size(first + n as usize)?;
-                self.cells(&words[first..first + n as usize])
+                let items = self.vm.heap.items(word).expect("a list");
+                ensure(!items.is_empty(), "an empty list")?;
+                let first = (items.as_ptr().addr().wrapping_sub(words.as_ptr().addr())) / 4;
+                if first >= words.len() {
+                    return self.view(words, words[2], items.as_ptr().addr(), items.len() * 4);
+                }
+                size(first + items.len())?;
+                self.cells(items)
             }
             LAMBDA => {
                 size(2)?;
@@ -175,8 +180,17 @@ impl Check<'_> {
                 self.frame(words[1])
             }
             STR | PATH => {
-                ensure(x <= 1, "wrong header")?;
-                size(3 + (words[2] as usize).div_ceil(4))
+                let bytes = self.vm.heap.text_of_object(word);
+                if bytes.as_ptr().addr() != words.as_ptr().addr() + 12 {
+                    return self.view(words, words[3], bytes.as_ptr().addr(), bytes.len());
+                }
+                size(3 + bytes.len().div_ceil(4))
+            }
+            BUFFER => {
+                let (capacity, start, end) = (words[1] as usize, words[2] as usize, words[3] as usize);
+                ensure(start < end && end <= capacity, "wrong part in use")?;
+                size(4 + if x == 1 { capacity } else { capacity.div_ceil(4) })?;
+                self.cells(if x == 1 { &words[4 + start..4 + end] } else { &[] })
             }
             FLOAT | BIG => ensure(words.len() == 4, "wrong size"),
             PAP => {
@@ -186,6 +200,22 @@ impl Check<'_> {
             }
             _ => Err("unknown kind".to_string()),
         }
+    }
+
+    /// A text or a list that shows a part of its owner.
+    fn view(&self, words: &[u32], owner: Word, start: usize, bytes: usize) -> Checked {
+        ensure(words.len() <= 6, "wrong size")?;
+        let heap = &self.vm.heap;
+        ensure(heap.is_object(owner), "no owner")?;
+        let (from, units) = match heap.kind(owner) {
+            Some(Kind::Str | Kind::Path) => {
+                (heap.text_of_object(owner).as_ptr().addr(), heap.text_of_object(owner).len())
+            }
+            Some(Kind::List) => (heap.items(owner).unwrap().as_ptr().addr(), heap.items(owner).unwrap().len() * 4),
+            Some(Kind::Buffer) => return ensure(heap.is_in_use(owner, start, bytes), "outside of the buffer"),
+            _ => return ensure(false, "wrong owner"),
+        };
+        ensure(from <= start && start + bytes <= from + units, "outside of the owner")
     }
 
     fn mapped(&self, words: &[u32]) -> Checked {

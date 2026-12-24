@@ -59,7 +59,7 @@ fn tail(vm: &mut Vm, a: Args) -> Answer {
     if list == EMPTY_LIST {
         return Err(vm.failed(Class::Eval, "'builtins.tail' called on an empty list"));
     }
-    Ok(vm.heap.list_of(vm.length(list) - 1, |heap, i| heap.item(list, i + 1)))
+    Ok(vm.heap.tail(list))
 }
 
 fn length(vm: &mut Vm, a: Args) -> Answer {

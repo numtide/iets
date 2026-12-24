@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use nixeval::builtins::messages;
+use nixeval::settings::is_feature;
 use nixeval::store::{Reference, Refused};
 use nixeval::sys;
 use nixeval::vm::{Lint, Options};
@@ -93,10 +94,6 @@ const ALIASES: [(&str, &str); 23] = [
     ("substitution-max-jobs", "max-substitution-jobs"),
     ("trusted-binary-caches", "trusted-substituters"),
 ];
-
-const FEATURES: &str = "auto-allocate-uids blake3-hashes ca-derivations cgroups configurable-impure-env dynamic-derivations
-    external-builders fetch-closure fetch-tree flakes git-hashing impure-derivations local-overlay-store mounted-ssh-store
-    nix-command parse-toml-timestamps pipe-operators read-only-local-store recursive-nix verified-fetches";
 
 /// Why a setting was not changed.
 #[derive(PartialEq, Eq, Debug)]
@@ -347,7 +344,7 @@ impl Settings {
                     self.features.clear();
                 }
                 for feature in words {
-                    if FEATURES.split_whitespace().any(|known| known == feature) {
+                    if is_feature(feature) {
                         self.features.push(feature.to_string());
                         // As in `BaseSetting<std::set<ExperimentalFeature>>::parse` of Nix.
                         self.features.extend((feature == "flakes").then(|| "fetch-tree".to_string()));

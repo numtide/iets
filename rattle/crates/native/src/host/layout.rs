@@ -171,6 +171,7 @@ pub mod state {
 /// `ec_class`
 pub mod class {
     pub const ERROR: u32 = 0;
+    pub const EVAL_BASE: u32 = 1;
     pub const EVAL: u32 = 2;
     pub const ASSERTION: u32 = 3;
     pub const THROWN: u32 = 4;

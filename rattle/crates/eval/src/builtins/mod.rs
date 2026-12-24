@@ -3,7 +3,7 @@
 //! A builtin is `fn(&mut Vm, Args) -> Answer`. It reads its arguments with `vm.arg`. Its result is a value, or a cell that the
 //! loop forces then. The list in each file has its name, its arity, how the loop treats its last argument, and the function.
 
-mod basics;
+pub(crate) mod basics;
 #[cfg(test)]
 mod cases;
 pub(crate) mod host;

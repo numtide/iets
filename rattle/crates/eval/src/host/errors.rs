@@ -4,6 +4,7 @@ use native::host::asking;
 use native::host::layout::{Failure, Text, Trace, class};
 
 use super::{ASKER_FILE, Vm, number_of_place, place_of_number};
+use crate::builtins::basics::ABORTED_BY_WARNING;
 use crate::error::{Class, Failed, Msg, Place, TOO_MANY_CALLS};
 
 /// The errors of `native/desk.c` have the numbers below this one.
@@ -56,6 +57,7 @@ fn class_number(class: Class, text: &[u8]) -> u32 {
         Class::Assert => class::ASSERTION,
         Class::Abort => class::ABORT,
         Class::Type => class::TYPE,
+        Class::Eval if text == ABORTED_BY_WARNING.as_bytes() => class::EVAL_BASE,
         Class::Eval | Class::Overflow => class::EVAL,
         Class::Undefined => class::UNDEFINED_VARIABLE,
         Class::MissingArg => class::MISSING_ARGUMENT,
@@ -67,6 +69,11 @@ fn class_number(class: Class, text: &[u8]) -> u32 {
         Class::Usage => class::USAGE,
         _ => class::ERROR,
     }
+}
+
+/// `abort`, `throw`, and `warn` with `abort-on-warn`
+fn is_from_expression(class: Class, text: &[u8]) -> bool {
+    matches!(class, Class::Throw | Class::Abort) || text == ABORTED_BY_WARNING.as_bytes()
 }
 
 impl Vm {
@@ -101,8 +108,7 @@ impl Vm {
         let failure = Failure {
             class: class_number(error.class, error.msg.as_bytes()),
             status: 1,
-            // `abort` and `throw`
-            is_from_expression: matches!(error.class, Class::Throw | Class::Abort) as u32,
+            is_from_expression: is_from_expression(error.class, error.msg.as_bytes()) as u32,
             zero: 0,
             origin,
             text,

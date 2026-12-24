@@ -90,6 +90,8 @@ fn trace_verbose(vm: &mut Vm, a: Args) -> Answer {
     if vm.options.trace_verbose { trace(vm, a) } else { Ok(vm.arg(a, 1)) }
 }
 
+pub(crate) const ABORTED_BY_WARNING: &str = "aborting to reveal stack trace of warning, as abort-on-warn is set";
+
 fn warn(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument; the message passed to builtins.warn";
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
@@ -98,8 +100,7 @@ fn warn(vm: &mut Vm, a: Args) -> Answer {
     }
     vm.go_on()?;
     if vm.options.abort_on_warn {
-        let msg = "aborting to reveal stack trace of warning, as abort-on-warn is set";
-        return Err(vm.failed(Class::Eval, msg));
+        return Err(vm.failed(Class::Eval, ABORTED_BY_WARNING));
     }
     Ok(vm.arg(a, 1))
 }

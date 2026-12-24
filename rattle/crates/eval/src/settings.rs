@@ -29,8 +29,12 @@ const FEATURES: [&str; 20] = [
     "verified-fetches",
 ];
 
+pub fn is_feature(name: &str) -> bool {
+    FEATURES.contains(&name)
+}
+
 pub fn unknown_feature(features: &[String]) -> Option<&str> {
-    features.iter().map(String::as_str).find(|feature| !FEATURES.contains(feature))
+    features.iter().map(String::as_str).find(|name| !is_feature(name))
 }
 
 /// `reason` can be empty.

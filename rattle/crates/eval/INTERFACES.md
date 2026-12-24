@@ -14,6 +14,7 @@ disagree, Nix is right.
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
+| Library | `host` `host/*` `builtins/host`, and `../embed` `../native/src/host*` `../../native/desk.c` `../../tests/host` |
 | Threads | `par` `par/schedule` `team` `offer` `cli/threads`, and `../native/src/park.rs` |
 
 `vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
@@ -22,8 +23,8 @@ disagree, Nix is right.
 In the file of another team, do only this: add a line to a table (a symbol, an operation, a builtin), or repair a bug with
 a test. Say both in your report.
 
-`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer`, and in no
-other file.
+`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer` `host`, and in
+no other file of this crate. The library has it in `../embed/src/memory.rs`, too.
 
 ## What is fixed
 
@@ -246,9 +247,45 @@ dynamic names.
 - `nested` counts a native level as a call. Use it exactly where Nix has `addCallDepth`, but not for the call of a builtin,
   which is counted already. A native function that calls itself and has no `addCallDepth` in Nix uses `recursive`.
 
+## The host
+
+The library `../embed` is this evaluator in the process of Nix. `../embed/eval_core.h` is the interface: Nix has the same file, so a
+change needs both sides and a new `EC_VERSION`. `native/desk.c` moves the work between the threads, `host.rs` answers questions,
+and `host/*` translates values, calls and errors. `native::host::is_there()` tells whether there is a host.
+
+- **With a host, the evaluator has no other contact with the outside**: files, the store, warnings, builds and downloads go
+  through `native::host`. It does not write to stderr, and a panic is the end of the library, not of the process.
+- `ec_options.builtins` says which builtins there are. A builtin that is not in `BUILTINS`, or is in `OF_NIX` in
+  `builtins/host.rs`, runs in Nix with `host_builtin`. So does one whose work this evaluator cannot do for these arguments, before
+  it has an effect: see `is_missing_object` and `is_nested`.
+- The answers and failures of `builtin`, `call` and `realise` stay for the second pass, so nothing runs twice.
+- `leave_to_host` is for what only Nix can do and no builtin can: Nix begins again without this evaluator. `unsupported` does the
+  same with a host. Use it only if there is no other way.
+- `need_order` is for what only one thread does right: Nix begins again with `EC_IN_ORDER`. With this flag it must never fail.
+- **An error text with the path of a file**: Nix shows a file of a tree by the place of the tree, which only the host knows. So
+  `fail_read_by_host` runs the builtin that failed again in Nix, and takes that error.
+- A question that waits must end soon after `stop`: a loop without calls asks `native::host::was_stopped()`.
+
+Before a helper has run (`par::had_helpers`), the first pass makes all texts itself, and has no second pass
+(`Vm::has_second_pass`). Most errors and most small programs end there.
+
+What an experimental feature changes in this evaluator. `settings.rs` has the list, and `eval_core_open` refuses a feature that is not
+there:
+
+| Feature | Effect |
+|---|---|
+| `pipe-operators` | the lexer knows `<\|` and `\|>` |
+| `parse-toml-timestamps` | `fromTOML` gives a set for a time |
+| `blake3-hashes` | `hashString`, `hashFile`, `convertHash` and SRI hashes take `blake3` |
+| `fetch-tree` `flakes` `fetch-closure` `dynamic-derivations` | more builtins, all from Nix |
+| `ca-derivations` `impure-derivations` `dynamic-derivations` `git-hashing` | a derivation that uses one, or that depends on such a derivation, is made by Nix, one by one: see `Vm::gives_features_to_host` |
+| all others | nothing |
+
+`../../tests/host/run.sh` tests the library in a small C++ program with the libraries of Nix.
+
 ## What is not done
 
-These give the error "not supported yet", with exit status 1:
+The program `nixeval` has no host. There, these give the error "not supported yet", with exit status 1:
 
 - downloads, also of flakes and of `fetchTarball` without a known hash; `fetchMercurial`, `fetchClosure`, `outputOf`
 - submodules, LFS and signatures of Git repositories; Git URLs of the form `host:path`

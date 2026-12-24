@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn native_protect(at: usize, bytes: usize) -> i32;
     fn native_populate(at: usize, bytes: usize);
     fn native_small_pages(at: usize, bytes: usize);
+    fn native_area_end(at: usize, bytes: usize);
 }
 
 /// `reserve` without huge pages.
@@ -46,6 +47,14 @@ pub fn use_small_pages(at: *const u8, bytes: usize) {
 /// As for `discard`.
 pub unsafe fn protect(at: *const u8, bytes: usize) -> Result<()> {
     check(unsafe { native_protect(at.addr(), bytes) })
+}
+
+/// Gives the addresses back, too.
+///
+/// # Safety
+/// As for `discard`, and nobody uses them any more.
+pub unsafe fn release(at: *const u8, bytes: usize) {
+    unsafe { native_area_end(at.addr(), bytes) }
 }
 
 fn check(error: i32) -> Result<()> {

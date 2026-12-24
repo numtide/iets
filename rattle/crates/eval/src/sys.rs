@@ -145,7 +145,7 @@ impl Room {
     }
 }
 
-/// The value of `ulimit -v` in bytes, without the fixed part.
+/// The smaller value of `ulimit -v` and `ulimit -d` in bytes, without the fixed part.
 fn free_bytes() -> Option<usize> {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
     LIMIT.get_or_init(address_limit).map(|limit| limit.saturating_sub(FIXED_BYTES))
@@ -156,8 +156,12 @@ fn address_limit() -> Option<usize> {
         return None;
     }
     let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
-    let line = limits.lines().find_map(|line| line.strip_prefix("Max address space"))?;
-    line.split_whitespace().next()?.parse().ok()
+    // For Linux, a private area that a program can write is data.
+    let of = |name: &str| {
+        let line = limits.lines().find_map(|line| line.strip_prefix(name))?;
+        line.split_whitespace().next()?.parse().ok()
+    };
+    [of("Max address space"), of("Max data size")].into_iter().flatten().min()
 }
 
 /// How many of the `bytes` for a table or a stack fit.
@@ -389,14 +393,31 @@ impl Drop for Region {
 }
 
 fn reserve_areas() -> Result<Areas> {
-    let control = memory::reserve(0, CONTROL_BYTES, memory::SMALL_PAGES)?.addr();
-    for (at, bytes) in table_areas() {
-        memory::reserve(at, bytes, memory::SMALL_PAGES)?;
+    let mut reserved = Vec::new();
+    let areas = reserve_each(&mut reserved);
+    if areas.is_err() {
+        // A host goes on, and needs the room.
+        reserved.into_iter().for_each(|(at, bytes)| unsafe { memory::release(at, bytes) });
     }
-    memory::reserve(BASE, if has_address_limit() { STACK_BYTES } else { ALL_STACK_BYTES }, memory::SMALL_PAGES)?;
-    memory::reserve(CODE_START, CODE_BYTES + CONSTANT_BYTES, huge_from())?;
-    let (_, objects) = OBJECTS.reserve(BASE + OBJECT_START)?;
-    let (_, thunks) = THUNKS.reserve(BASE + THUNK_START)?;
+    areas
+}
+
+fn reserve_each(reserved: &mut Vec<(usize, usize)>) -> Result<Areas> {
+    let mut reserve = |at, bytes, huge_from| -> Result<usize> {
+        let start = memory::reserve(at, bytes, huge_from)?.addr();
+        reserved.push((start, bytes));
+        Ok(start)
+    };
+    let control = reserve(0, CONTROL_BYTES, memory::SMALL_PAGES)?;
+    for (at, bytes) in table_areas() {
+        reserve(at, bytes, memory::SMALL_PAGES)?;
+    }
+    reserve(BASE, if has_address_limit() { STACK_BYTES } else { ALL_STACK_BYTES }, memory::SMALL_PAGES)?;
+    reserve(CODE_START, CODE_BYTES + CONSTANT_BYTES, huge_from())?;
+    let (at, objects) = OBJECTS.reserve(BASE + OBJECT_START)?;
+    reserved.push((at, objects));
+    let (at, thunks) = THUNKS.reserve(BASE + THUNK_START)?;
+    reserved.push((at, thunks));
     let areas = Areas { control, objects: objects - GUARD_BYTES, thunks: thunks - GUARD_BYTES };
     guard(control + CONTROL_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
     guard(BASE + STACK_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
@@ -427,6 +448,10 @@ mod memory {
 
     pub unsafe fn protect(at: usize, bytes: usize) -> Result<()> {
         unsafe { vm::protect(without_provenance(at), bytes) }
+    }
+
+    pub unsafe fn release(at: usize, bytes: usize) {
+        unsafe { vm::release(without_provenance(at), bytes) }
     }
 }
 
@@ -459,6 +484,8 @@ mod memory {
     pub unsafe fn protect(_at: usize, _bytes: usize) -> Result<()> {
         Ok(())
     }
+
+    pub unsafe fn release(_at: usize, _bytes: usize) {}
 }
 
 /// A pointer to an address of a region. All numbers become pointers here: Rattle cannot see through a cast from a number, and

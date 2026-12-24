@@ -39,7 +39,8 @@ impl Record {
 pub(crate) mod record {
     /// Continue at `pc` with `fp`.
     pub const RETURN: u32 = 0;
-    /// `NATIVE | next << 8`: leave `run`. `next` tells whether native code calls a function or forces a cell.
+    /// `NATIVE | next << 8`: leave `run`. `next` tells whether native code calls a function or forces a cell. `fp` =
+    /// `Machine::native_depth`, for `depth.rs`.
     pub const NATIVE: u32 = 1;
     /// `BUILTIN | number << 8`: `acc` is its last argument. The other ones lie at `sp`.
     pub const BUILTIN: u32 = 2;
@@ -391,6 +392,7 @@ impl Vm {
             }
 
             (*cs).kind = record::NATIVE | (next as u32) << 8;
+            (*cs).fp = self.machine.native_depth;
             (*cs).sp = sp.addr() as u32;
             cs = cs.add(1);
             sp = sp.add(count as usize);

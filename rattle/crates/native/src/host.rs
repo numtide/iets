@@ -31,7 +31,6 @@ unsafe extern "C" {
     fn native_last_answer(text: *const u8, size: usize);
     fn native_watch(thread: u32, limit: *mut usize);
     fn native_was_stopped() -> i32;
-    fn native_end(text: *const u8, size: usize) -> !;
     fn native_refuse(class: u32, text: *const u8, size: usize);
     fn native_on_host(run: extern "C" fn(*mut u8), argument: *mut u8);
     fn native_host_type(path: Text, out: *mut u32) -> u64;
@@ -112,10 +111,7 @@ extern "C" fn start_or_say_why(options: &layout::Options, why: *mut u8, room: us
     0
 }
 
-/// Ends the evaluator. Without a host, this ends the process.
-pub fn end(text: &str) -> ! {
-    unsafe { native_end(text.as_ptr(), text.len()) }
-}
+pub use crate::fault::end;
 
 /// Who can do what this evaluator cannot do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

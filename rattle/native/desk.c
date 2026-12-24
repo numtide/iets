@@ -73,9 +73,9 @@ static _Atomic uint32_t stopped;
 enum { MOST_THREADS = 64 };
 static _Atomic size_t *_Atomic limits[MOST_THREADS];
 
-void native_catch_for_host(void (*handler)(const char *text, size_t size));
+void native_catch_for_host(void);
 void native_uncatch(void);
-int native_own(int is_own);
+_Bool native_own(_Bool is_own);
 
 static int sleep_at(_Atomic uint32_t *word, uint32_t value, const struct timespec *most) {
   return syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, most, NULL, 0) && errno == ETIMEDOUT;
@@ -156,7 +156,7 @@ static void set_why(const char *text, size_t size) {
   desk.why[size] = 0;
 }
 
-NORETURN static void on_end(const char *text, size_t size) {
+NORETURN void native_on_end(const char *text, size_t size) {
   static _Atomic uint32_t is_first;
   if (!atomic_fetch_add(&is_first, 1)) {
     set_why(text, size);
@@ -475,7 +475,7 @@ const ec_core *native_open(const ec_host *the_host, const ec_options *options, c
   active = 0;
   awake[HOST] = awake[CORE] = LONG_WAIT;
   count_processors();
-  native_catch_for_host(on_end);
+  native_catch_for_host();
   if (run(options, why, room)) {
     if (!answered()) return &own;
     snprintf(why, room, "%s", desk.why);

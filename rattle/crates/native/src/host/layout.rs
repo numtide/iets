@@ -1,4 +1,8 @@
-//! The structs of `crates/embed/eval_core.h` and of `native/desk.c`. A test compares their sizes.
+//! What `crates/embed/eval_core.h` has, and the questions of the desk. A test compares both with the C compiler.
+
+use std::ffi::c_void;
+
+pub const EC_VERSION: u32 = 2;
 
 /// `ec_text`
 #[repr(C)]
@@ -83,7 +87,8 @@ pub struct Function {
     pub has_ellipsis: u32,
     pub formal_count: usize,
     pub formals: *const Formal,
-    pub doc: [u64; 2],
+    pub doc_begin: u64,
+    pub doc_end: u64,
 }
 
 /// `ec_kind`
@@ -186,6 +191,7 @@ pub mod class {
     pub const RESTRICTED_PATH: u32 = 15;
     pub const INTERRUPTED: u32 = 17;
     pub const USAGE: u32 = 18;
+    pub const DEAD: u32 = 101;
 }
 
 /// `ec_trace`
@@ -308,8 +314,9 @@ pub struct Options {
     pub flags: u32,
     pub threads: u32,
     pub max_call_depth: u32,
-    /// For URLs, short paths and absolute paths.
-    pub lints: [u32; 3],
+    pub lint_urls: u32,
+    pub lint_short_paths: u32,
+    pub lint_absolute_paths: u32,
     pub now: i64,
     pub max_bytes: u64,
     pub store_folder: Text,
@@ -342,7 +349,64 @@ impl Builtin {
     }
 }
 
-/// What `question` of `native/desk.c` asks for. The end does not come here.
+/// Functions that add something to a value of the caller. The first argument is its address.
+pub type Put = extern "C" fn(*mut c_void, Text);
+pub type PutEntry = extern "C" fn(*mut c_void, Text, u32);
+pub type PutNumber = extern "C" fn(*mut c_void, Text, u64);
+
+/// `ec_values`
+#[repr(C)]
+pub struct Values {
+    pub force: extern "C" fn(*mut c_void, u64, u64, u32, *mut Value) -> u64,
+    pub call: extern "C" fn(*mut c_void, u64, *const Ref, u64, u32, *mut Value) -> u64,
+    pub look: extern "C" fn(*mut c_void, u64) -> i32,
+    pub name: extern "C" fn(*mut c_void, u32) -> Text,
+    pub error: extern "C" fn(*mut c_void, u64, *mut Failure),
+}
+
+/// `ec_host`
+#[repr(C)]
+pub struct Host {
+    pub version: u32,
+    pub size: u32,
+    pub own: *mut c_void,
+    pub values: Values,
+    pub kind: extern "C" fn(*mut c_void, Text, *mut u32) -> u64,
+    pub read: extern "C" fn(*mut c_void, Text, *mut c_void, Put) -> u64,
+    pub list: extern "C" fn(*mut c_void, Text, *mut c_void, PutEntry) -> u64,
+    pub locate: extern "C" fn(*mut c_void, Text, *mut c_void, Put) -> u64,
+    pub references: extern "C" fn(*mut c_void, Text, *mut u32, *mut c_void, Put) -> u64,
+    pub add: extern "C" fn(*mut c_void, *const Object),
+    pub message: extern "C" fn(*mut c_void, *const Message),
+    pub builtin: extern "C" fn(*mut c_void, Text, u64, *const Ref, usize, u32, *mut Value) -> u64,
+    pub realise: extern "C" fn(*mut c_void, Text, *const Text, usize, *mut c_void, Put) -> u64,
+    pub place: extern "C" fn(*mut c_void, u64, *mut c_void, Put, *mut u32, *mut u32),
+    pub file: extern "C" fn(*mut c_void, Text, u32, *mut Value) -> u64,
+}
+
+/// `ec_core`
+#[repr(C)]
+pub struct Core {
+    pub version: u32,
+    pub size: u32,
+    pub own: *mut c_void,
+    pub values: Values,
+    pub file: extern "C" fn(*mut c_void, Text, *const Text, u32, *mut Value) -> u64,
+    pub source: extern "C" fn(*mut c_void, u32, *mut Text, *mut usize),
+    pub forget_files: extern "C" fn(*mut c_void),
+    pub set_flags: extern "C" fn(*mut c_void, u32),
+    pub statistics: extern "C" fn(*mut c_void, *mut c_void, PutNumber),
+    pub stop: extern "C" fn(*mut c_void),
+    pub end: extern "C" fn(*mut c_void),
+    pub expect: Option<extern "C" fn(*mut c_void, *const u64, usize, u32)>,
+    pub release: Option<extern "C" fn(*mut c_void, *const u64, usize)>,
+    pub text: Option<extern "C" fn(*mut c_void, Text, u64, Text, u32, *mut Value) -> u64>,
+}
+
+// SAFETY: it never changes, and its functions can be called as `eval_core.h` says.
+unsafe impl Sync for Core {}
+
+/// What a `Question` asks for.
 pub mod what {
     pub const FILE: u32 = 0;
     pub const FORCE: u32 = 1;
@@ -351,8 +415,7 @@ pub mod what {
     pub const FLAGS: u32 = 4;
 }
 
-/// `question` of `native/desk.c`
-#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Question {
     pub what: u32,
     pub depth: u32,
@@ -362,6 +425,13 @@ pub struct Question {
     pub path: Text,
     pub text: *const Text,
     pub out: *mut Value,
+}
+
+impl Default for Question {
+    fn default() -> Question {
+        let (argument, text, out) = (std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
+        Question { what: what::FILE, depth: 0, id: 0, pos: 0, argument, path: Text::default(), text, out }
+    }
 }
 
 impl Question {
@@ -382,67 +452,19 @@ impl Question {
     }
 }
 
-/// `functions` of `native/desk.c`
-#[repr(C)]
+/// The functions of the evaluator. All but the first one run on the asking thread, while the main thread waits.
 pub struct Functions {
-    pub serve: extern "C" fn(&Question, u32) -> u64,
-    pub quick: extern "C" fn(&Question) -> i32,
-    pub look: extern "C" fn(u64) -> i32,
-    pub name: extern "C" fn(u32, &mut Text),
-    pub error: extern "C" fn(u64, &mut Failure),
-    pub source: extern "C" fn(u32, &mut Text, &mut usize),
-    pub count: extern "C" fn(u32) -> u64,
+    /// On the main thread. True: it is inside of another question.
+    pub serve: fn(&Question, bool) -> u64,
+    /// Whether it has written the answer.
+    pub quick: fn(&Question) -> bool,
+    pub look: fn(u64) -> i32,
+    pub name: fn(u32) -> Text,
+    pub error: fn(u64) -> Failure,
+    /// The path and the size.
+    pub source: fn(u32) -> (Text, usize),
+    pub count: fn(u32) -> u64,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    unsafe extern "C" {
-        fn native_layout(index: usize) -> usize;
-    }
-
-    /// The order is that of `native_layout`.
-    #[test]
-    fn both_languages_have_the_same_structs() {
-        use std::mem::offset_of;
-        let own = [
-            size_of::<Text>(),
-            size_of::<Ref>(),
-            size_of::<Attr>(),
-            offset_of!(Attr, value),
-            size_of::<Formal>(),
-            offset_of!(Formal, pos),
-            size_of::<Function>(),
-            offset_of!(Function, formals),
-            offset_of!(Function, doc),
-            size_of::<Value>(),
-            offset_of!(Value, pos),
-            offset_of!(Value, count),
-            offset_of!(Value, attrs),
-            size_of::<Trace>(),
-            offset_of!(Trace, always),
-            size_of::<Failure>(),
-            offset_of!(Failure, origin),
-            offset_of!(Failure, traces),
-            offset_of!(Failure, distances),
-            size_of::<Message>(),
-            offset_of!(Message, traces),
-            size_of::<Object>(),
-            offset_of!(Object, source),
-            offset_of!(Object, kept),
-            size_of::<Builtin>(),
-            offset_of!(Builtin, is_external),
-            offset_of!(Builtin, value),
-            size_of::<Options>(),
-            offset_of!(Options, lints),
-            offset_of!(Options, max_bytes),
-            offset_of!(Options, builtins),
-            size_of::<Question>(),
-            offset_of!(Question, out),
-            size_of::<Functions>(),
-        ];
-        let other: Vec<usize> = (0..).map(|i| unsafe { native_layout(i) }).take_while(|&size| size != 0).collect();
-        assert_eq!(own[..], other[..]);
-    }
-}
+mod tests;

@@ -7,7 +7,7 @@ use super::{ASKER_FILE, Vm, number_of_place, place_of_number};
 use crate::builtins::basics::ABORTED_BY_WARNING;
 use crate::error::{Class, Failed, Msg, Place, TOO_MANY_CALLS};
 
-/// The errors of `native/desk.c` have the numbers below this one.
+/// The errors of `native::host::desk` have the numbers below this one.
 const FIRST_NUMBER: u64 = 2;
 
 /// An error that the host can ask for until the end.

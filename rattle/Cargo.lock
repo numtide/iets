@@ -52,7 +52,6 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 name = "native"
 version = "0.1.0"
 dependencies = [
- "cc",
  "libc",
 ]
 

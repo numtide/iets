@@ -96,7 +96,7 @@ fn with_sha<const LANES: usize>(states: &mut [State; LANES], messages: [&[Block]
             for l in 0..LANES {
                 let w = &mut w[l];
                 let (last, before_last) = (w[(I + 3) % 4], w[(I + 2) % 4]);
-                if I > 1 {
+                if matches!(I, 2..) {
                     // A part of the word after the next one. If it comes late, the SHA unit waits.
                     w[(I + 2) % 4] = _mm_sha256msg1_epu32(before_last, last);
                 }

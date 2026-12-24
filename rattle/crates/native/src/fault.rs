@@ -1,6 +1,6 @@
 //! A text and an exit code for a process that runs out of a stack or a region.
 //!
-//! In a process of another owner, such a fault ends only the evaluator. See `host::desk`.
+//! In a process of another owner, such a fault ends only the evaluator. See `host`.
 
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering:
 
 use libc::{SIGABRT, SIGBUS, SIGILL, SIGSEGV, siginfo_t};
 
-use crate::vm;
+use crate::{host, vm};
 
 const STACK_TEXT: &str = "error: stack overflow (possible infinite recursion)\n";
 const FILE_TEXT: &str = "error: a file that the evaluator uses became shorter, or its disk has an error\n";
@@ -63,8 +63,7 @@ pub fn catch(code: i32) {
 }
 
 /// The same in a process of another owner.
-#[unsafe(no_mangle)]
-extern "C" fn native_catch_for_host() {
+pub(crate) fn catch_for_host() {
     for (i, number) in FAULTS.into_iter().enumerate() {
         // SAFETY: only the old handler is read, and the place is there. Nobody uses it before `install`.
         unsafe { libc::sigaction(number, null(), BEFORE.0.get().cast::<libc::sigaction>().add(i)) };
@@ -74,8 +73,7 @@ extern "C" fn native_catch_for_host() {
 }
 
 /// Gives the signals back to the host.
-#[unsafe(no_mangle)]
-extern "C" fn native_uncatch() {
+pub(crate) fn uncatch() {
     for (i, number) in FAULTS.into_iter().enumerate() {
         // SAFETY: `catch_for_host` has filled the place.
         unsafe { libc::sigaction(number, BEFORE.0.get().cast::<libc::sigaction>().add(i), null_mut()) };
@@ -100,19 +98,16 @@ fn install(number: i32) {
 /// Lets the handlers run when this thread's stack is full. `catch` does it for its own thread. A thread that a handler stops
 /// for ever needs a stack of its own.
 pub fn use_signal_stack() {
-    native_own(true);
+    set_own(true);
     let stack = libc::stack_t { ss_sp: signal_stack().cast(), ss_flags: 0, ss_size: SIGNAL_STACK };
     // SAFETY: the stack stays until the end of the process.
     unsafe { libc::sigaltstack(&stack, null_mut()) };
     if HAS_HOST.load(SeqCst) {
         // The other signals are for the threads of the host.
-        // SAFETY: a set of zeros is valid.
-        unsafe {
-            let mut others: libc::sigset_t = std::mem::zeroed();
-            libc::sigfillset(&mut others);
-            FAULTS.into_iter().for_each(|number| _ = libc::sigdelset(&mut others, number));
-            libc::pthread_sigmask(libc::SIG_BLOCK, &others, null_mut());
-        }
+        change_mask(libc::SIG_BLOCK, |set| {
+            unsafe { libc::sigfillset(set) };
+            FAULTS.into_iter().for_each(|number| _ = unsafe { libc::sigdelset(set, number) });
+        });
     }
 }
 
@@ -133,14 +128,27 @@ fn signal_stack() -> *mut u8 {
     stack
 }
 
-/// Says whether this thread runs code of the evaluator from now on. Returns what it was before.
-#[unsafe(no_mangle)]
-extern "C" fn native_own(is_own: bool) -> bool {
-    IS_OWN.replace(is_own)
+fn change_mask(how: i32, fill: impl FnOnce(&mut libc::sigset_t)) {
+    // SAFETY: a set of zeros is valid.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        fill(&mut set);
+        libc::pthread_sigmask(how, &set, null_mut());
+    }
 }
 
-unsafe extern "C" {
-    fn native_on_end(text: *const u8, size: usize) -> !;
+/// A handler that does not return leaves its signal blocked.
+pub(crate) fn unblock() {
+    change_mask(libc::SIG_UNBLOCK, |set| {
+        unsafe { libc::sigemptyset(set) };
+        FAULTS.into_iter().for_each(|number| _ = unsafe { libc::sigaddset(set, number) });
+    });
+}
+
+/// Says whether this thread runs code of the evaluator from now on. Returns what it was before.
+#[inline]
+pub(crate) fn set_own(is_own: bool) -> bool {
+    IS_OWN.replace(is_own)
 }
 
 /// Makes these pages a guard: an access ends the process with `text`. There is room for 8.
@@ -158,7 +166,7 @@ pub unsafe fn guard(at: *const u8, bytes: usize, text: &'static str) -> std::io:
 /// Ends the evaluator. Without a host, this ends the process.
 pub fn end(text: &str) -> ! {
     if HAS_HOST.load(SeqCst) {
-        unsafe { native_on_end(text.as_ptr(), text.len()) }
+        host::on_end(text)
     }
     write(text);
     // SAFETY: it does not return.

@@ -14,7 +14,7 @@ disagree, Nix is right.
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
-| Library | `host` `host/*` `builtins/host`, and `../embed` `../native/src/host*` `../../native/desk.c` `../../tests/host` |
+| Library | `host` `host/*` `builtins/host`, and `../embed` `../native/src/host*` `../../tests/host` |
 | Collector | `collect` `collect/*` |
 | Threads | `par` `par/schedule` `team` `offer` `height` `cli/threads`, and `../native/src/{park,near}.rs` |
 
@@ -309,7 +309,7 @@ dynamic names.
 ## The host
 
 The library `../embed` is this evaluator in the process of Nix. `../embed/eval_core.h` is the interface: Nix has the same file, so a
-change needs both sides and a new `EC_VERSION`. `native/desk.c` moves the work between the threads, `host.rs` answers questions,
+change needs both sides and a new `EC_VERSION`. `native::host::desk` moves the work between the threads, `host.rs` answers questions,
 and `host/*` translates values, calls and errors. `native::host::is_there()` tells whether there is a host.
 
 - **With a host, the evaluator has no other contact with the outside**: files, the store, warnings, builds and downloads go

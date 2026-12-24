@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::{
-    Argv, Common, building, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt,
-    local, lookup_file_arg, run, settings, shell_settings, store_given,
+    Argv, Common, MixEnvironment, building, check_file, common_flag, develop, drvshow, eval_config,
+    fallback, fmt, local, lookup_file_arg, run, settings, shell_settings, store_given,
 };
 use crate::api::build::{self, Dispatch, Root};
+use crate::api::installable::Prefixes;
 use crate::api::{self, flake, installable};
 use crate::build::render::Style;
 use crate::cli::{
@@ -121,6 +122,44 @@ fn find_sub(argv: &[String]) -> Result<usize, String> {
         i += 1 + arity;
     }
     Err("no subcommand".into())
+}
+
+/// Which outputs complete the word after `argv`. `None` when that word is not
+/// a flake installable, or when only the real Nix can tell. A probe takes its
+/// place, and the parsers say what it is.
+pub fn installable_after(argv: &[String]) -> Option<Prefixes> {
+    const PROBE: &str = ".#\u{1}";
+    let mut rest = argv.to_vec();
+    let sub = rest.remove(find_sub(argv).ok()?);
+    rest.push(PROBE.into());
+    let probed = |n: Nix| {
+        n.expr.is_none() && n.file.is_none() && n.installables.last().is_some_and(|i| i == PROBE)
+    };
+    let (prefixes, found) = match sub.as_str() {
+        "build" => (Prefixes::Package, parse_build(&rest).is_ok_and(probed)),
+        "eval" => (Prefixes::Package, parse_eval(&rest).is_ok_and(probed)),
+        "print-dev-env" => (Prefixes::DevShell, parse_dev_env(&rest).is_ok_and(probed)),
+        "develop" => (
+            Prefixes::DevShell,
+            develop::installable(&rest).is_some_and(|i| i == PROBE),
+        ),
+        // a second positional is an argument of the program
+        "run" => (Prefixes::App, run::installable(&rest).is_some_and(probed)),
+        // The real Nix runs these, but it takes far longer to list a big
+        // flake. A flag that is not known here leaves the word to it.
+        "shell" => {
+            let (mut n, mut env) = (Nix::default(), MixEnvironment::default());
+            let parsed = n.parse(&rest, |_, a, s| env.flag(a, s));
+            (Prefixes::Package, parsed.is_ok() && probed(n))
+        }
+        "copy" | "edit" | "log" | "path-info" | "why-depends" => {
+            let mut n = Nix::default();
+            let parsed = n.parse(&rest, |_, _, _| Ok(false));
+            (Prefixes::Package, parsed.is_ok() && probed(n))
+        }
+        _ => return None,
+    };
+    found.then_some(prefixes)
 }
 
 /// `Ok(true)`: consumed. `Ok(false)`: not one of ours. `Err`: fall back.

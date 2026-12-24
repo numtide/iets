@@ -403,7 +403,10 @@ fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
     let system = iets::config::DEFAULT_SYSTEM;
     fs::write(
         d.path().join("flake.nix"),
-        format!("{{ outputs = _: {{ packages.{system} = {{ hello = 1; help = 2; }}; }}; }}"),
+        format!(
+            "{{ outputs = _: {{ packages.{system} = {{ hello = 1; help = 2; }}; \
+             devShells.{system}.hero = 3; apps.{system}.heap = 4; }}; }}"
+        ),
     )
     .unwrap();
     let real = d.path().join("bin");
@@ -411,27 +414,78 @@ fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
     let nix = real.join("nix");
     fs::write(&nix, "#!/bin/sh\necho \"real $NIX_GET_COMPLETIONS $*\"\n").unwrap();
     fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
-    let complete = |index: &str, words: &[&str]| {
-        let o = bin
-            .cmd()
+    let conf = d.path().join("conf/iets");
+    fs::create_dir_all(&conf).unwrap();
+    let settings = |text: &str| fs::write(conf.join("iets.toml"), text).unwrap();
+    // completes the last of `words`
+    let complete = |words: &[&str]| {
+        bin.cmd()
             .current_dir(d.path())
-            .env("IETS_NIX_BIN_DIR", &real)
-            .env("NIX_GET_COMPLETIONS", index)
+            .env("XDG_CONFIG_HOME", d.path().join("conf"))
+            .env("NIX_GET_COMPLETIONS", words.len().to_string())
             .arg("nix")
             .args(words)
             .output()
-            .unwrap();
-        assert_eq!(o.status.code(), Some(0), "{words:?}: {}", stderr(&o));
-        stdout(&o)
+            .unwrap()
     };
-    assert_eq!(
-        complete("2", &["build", ".#he"]),
-        "attrs\n.#hello\t\n.#help"
+    let dir = format!("nix-bin-dir = \"{}\"\n", real.display());
+    settings(&dir);
+
+    let packages = [".#hello", ".#help"];
+    for (words, want) in [
+        (&["build", ".#he"][..], &packages[..]),
+        (&["build", "--out-link", "x", ".#a", ".#he"], &packages),
+        (&["shell", "-k", "HOME", "-i", ".#he"], &packages),
+        (&["path-info", ".#he"], &packages),
+        (&["--impure", "develop", ".#he"], &[".#hero"]),
+        (&["--option", "cores", "1", "run", ".#he"], &[".#heap"]),
+        (&["run", "--", ".#he"], &[".#heap"]),
+    ] {
+        let o = complete(words);
+        let got = stdout(&o);
+        let mut lines = got.lines().map(str::trim_end);
+        assert_eq!(
+            lines.next(),
+            Some("attrs"),
+            "{words:?}: {got}{}",
+            stderr(&o)
+        );
+        let got: Vec<&str> = lines.collect();
+        for name in want {
+            assert!(got.contains(name), "{words:?}: {got:?}");
+        }
+        let shell = got.contains(&".#hero");
+        assert_eq!(shell, want.contains(&".#hero"), "{words:?}: {got:?}");
+    }
+    // the real Nix knows its subcommands, its flags and the flake registry,
+    // and what a word is that is not an installable
+    for words in [
+        &["bui"][..],
+        &["build", "--no"],
+        &["build", ".#zzz"],
+        &["build", "--out-link", ".#he"],
+        &["build", "--file", "x.nix", ".#he"],
+        &["build", "--unknown", ".#he"],
+        &["run", ".#heap", "--", ".#he"],
+        &["develop", "-c", "echo", ".#he"],
+        &["flake", "show", ".#he"],
+    ] {
+        let o = complete(words);
+        let want = format!("real {} {}", words.len(), words.join(" "));
+        assert_eq!(stdout(&o), want, "{}", stderr(&o));
+    }
+
+    settings(&format!("{dir}nix-fallback = \"always\"\n"));
+    assert_eq!(stdout(&complete(&["build", ".#he"])), "real 2 build .#he");
+    // a lookup that finds nothing leaves the settings and the log alone
+    settings(&format!("{dir}nix-fallback = \"never\"\n"));
+    let o = complete(&["build", ".#zzz"]);
+    assert_eq!((o.status.code(), stdout(&o).as_str()), (Some(1), ""));
+    assert!(
+        stderr(&o).contains("nix-fallback is never"),
+        "{}",
+        stderr(&o)
     );
-    // the real Nix knows its subcommands, its flags and the flake registry
-    assert_eq!(complete("1", &["bui"]), "real 1 bui");
-    assert_eq!(complete("2", &["build", "--no"]), "real 2 build --no");
-    assert_eq!(complete("2", &["build", ".#zzz"]), "real 2 build .#zzz");
 }
 
 #[rstest]

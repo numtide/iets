@@ -13,6 +13,7 @@ use crate::cli::{self, classic::nix, help};
 use crate::env::Env;
 use crate::error::Error;
 use crate::session::{self, Exit, Session, exit};
+use crate::settings::NixFallback;
 use crate::{log, profile, settings};
 
 pub fn classic_name(argv0: &OsStr) -> Option<String> {
@@ -129,17 +130,19 @@ pub fn dispatch(session: &Session, mut argv: Vec<String>, classic: Option<String
     // the escape hatch needs nothing else of iets, not even the settings
     // file: a broken setting is one reason to want the real nix
     if let Some(name) = &classic {
-        let real_nix = |why| {
+        let load = || {
             log::set_classic();
             // `nix-bin-dir` says what to run: from the settings when they
             // load, from the environment alone when they do not
             if session.load_settings(&options).is_err() {
                 session.use_settings(settings::Settings::for_fallback());
             }
-            cli::classic::fallback(name, &argv, why)
         };
         match settings::fallback_forced() {
-            Ok(true) => real_nix("IETS_NIX_FALLBACK is always"),
+            Ok(true) => {
+                load();
+                cli::classic::fallback(name, &argv, "IETS_NIX_FALLBACK is always");
+            }
             Ok(false) => {}
             Err(e) => return e.report(),
         }
@@ -150,10 +153,13 @@ pub fn dispatch(session: &Session, mut argv: Vec<String>, classic: Option<String
         {
             let index = index.to_str().and_then(|i| i.parse().ok()).unwrap_or(0);
             let words = argv.clone();
-            if on_big_stack(move || cli::complete::cmd_nix_completions(&words, index)) == 0 {
+            load();
+            if session.settings().nix_fallback != NixFallback::Always
+                && on_big_stack(move || cli::complete::cmd_nix_completions(&words, index)) == 0
+            {
                 return 0;
             }
-            real_nix("NIX_GET_COMPLETIONS is set");
+            cli::classic::fallback(name, &argv, "NIX_GET_COMPLETIONS is set");
         }
     }
     if let Err(e) = session.load_settings(&options) {

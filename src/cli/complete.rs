@@ -12,6 +12,7 @@ use crate::api::Input;
 use crate::api::installable::Prefixes;
 use crate::cli::help::{self, Flag};
 use crate::cli::{classic, docs};
+use crate::session::Session;
 
 /// The shell adds files to the candidates.
 pub const DEFAULT: u8 = 0;
@@ -84,18 +85,20 @@ pub fn cmd_nix_completions(words: &[String], index: usize) -> i32 {
 }
 
 fn nix_completions(words: &[String], index: usize) -> Vec<String> {
-    let Some(cur) = index.checked_sub(1).and_then(|i| words.get(i)) else {
+    let Some((cur, before)) = words.get(..index).and_then(<[String]>::split_last) else {
         return vec![];
     };
-    if index < 2 || !cur.contains('#') || cur.starts_with('-') {
+    if !cur.contains('#') || cur.starts_with('-') {
         return vec![];
     }
-    let prefixes = match words[0].as_str() {
-        "develop" | "print-dev-env" => Prefixes::DevShell,
-        "run" => Prefixes::App,
-        _ => Prefixes::Package,
-    };
-    attrs::flake_fragment(prefixes, cur, NIX_ATTRS.into())
+    // The fallback must not inherit what the lookup sets: a silent log and
+    // settings without the file.
+    let session = Session::with_env(Session::current().env.clone());
+    let _entered = session.enter();
+    match classic::nix::installable_after(before) {
+        Some(prefixes) => attrs::flake_fragment(prefixes, cur, NIX_ATTRS.into()),
+        None => vec![],
+    }
 }
 
 type Candidates = Vec<(String, String)>;

@@ -573,8 +573,8 @@ iets: falling back to nix-instantiate: '--parse' is not implemented
 | `IETS_NIX_FALLBACK=always` | run the real binary before iets reads anything else, the settings file included, so a broken setting does not stop it |
 
 A shell completes `nix` by calling it with `NIX_GET_COMPLETIONS`. iets lists
-the flake outputs for a word with a `#`, and the real Nix answers the rest.
-The command itself never runs.
+the flake outputs for an installable with a `#`, and the real Nix answers the
+rest. The command itself never runs.
 
 iets looks for the real binary in this order:
 

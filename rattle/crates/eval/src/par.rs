@@ -241,6 +241,8 @@ pub struct Shared<T> {
 struct Inner<T> {
     table: T,
     lock: Lock,
+    /// Whether a helper has a handle. Only a debug build reads it.
+    has_helper: AtomicBool,
 }
 
 // SAFETY: the rules above.
@@ -248,12 +250,14 @@ unsafe impl<T> Send for Shared<T> {}
 
 impl<T> Shared<T> {
     pub fn new(table: T) -> Shared<T> {
-        Shared { at: Box::into_raw(Box::new(Inner { table, lock: Lock::new() })), me: 0 }
+        let inner = Inner { table, lock: Lock::new(), has_helper: AtomicBool::new(false) };
+        Shared { at: Box::into_raw(Box::new(inner)), me: 0 }
     }
 
     /// The handle of a helper thread.
     pub fn again(&self, helper: u32) -> Shared<T> {
         HAS_HELPERS.store(true, Ordering::Relaxed);
+        unsafe { (*self.at).has_helper.store(true, Ordering::Relaxed) };
         Shared { at: self.at, me: helper }
     }
 
@@ -302,7 +306,9 @@ impl<T> Deref for Shared<T> {
 impl<T> DerefMut for Shared<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
-        debug_assert!(!HAS_HELPERS.load(Ordering::Relaxed) || self.is_locked_here(), "a write without the lock");
+        // In a unit test, the helpers can be those of another evaluator.
+        let has_helper = || has_helpers() && unsafe { (*self.at).has_helper.load(Ordering::Relaxed) };
+        debug_assert!(!has_helper() || self.is_locked_here(), "a write without the lock");
         unsafe { &mut (*self.at).table }
     }
 }

@@ -243,16 +243,15 @@ impl Vm {
 
     /// The second value is the number of the unit.
     fn add_unit(&mut self, tree: &Tree, of: UnitText) -> std::result::Result<(u32, u32), SyntaxError> {
-        self.in_block(|vm| {
-            let first = vm.code.ends();
-            vm.generator.first = first;
+        self.in_block(|vm, first| {
+            vm.generator.first = *first;
             vm.generator.calls_for_names = false;
             let made = vm.with_gen(tree, &of, None, |r#gen| r#gen.unit(of.late));
             match made {
-                Ok((made, _)) => Ok((made, vm.code.end_unit(of, vm.generator.calls_for_names, &first))),
+                Ok((made, _)) => Ok((made, vm.code.end_unit(of, vm.generator.calls_for_names, first))),
                 Err(error) => {
                     if !vm.code.is_over() {
-                        vm.code.drop_unit(&first);
+                        vm.code.drop_unit(first);
                     }
                     Err(error)
                 }
@@ -282,15 +281,14 @@ impl Vm {
     pub(crate) fn compile_again(&mut self, number: u32, look: impl FnOnce(&mut Vm, &Ends)) -> UnitSource {
         let unit = self.code.units.get(number);
         let mut look = Some(look);
-        self.in_block(|vm| {
-            let now = vm.code.ends();
-            let made = vm.generate(&unit.of, Some(Box::new(Trail::new(number, &unit, &now))));
+        self.in_block(|vm, now| {
+            let made = vm.generate(&unit.of, Some(Box::new(Trail::new(number, &unit, now))));
             if vm.code.is_over() {
                 return UnitSource::default();
             }
             let (_, trail) = made.unwrap_or_else(|error| panic!("the second compile: {error:?}"));
-            look.take().expect("one compile that fits")(vm, &now);
-            vm.code.roll_back(&now);
+            look.take().expect("one compile that fits")(vm, now);
+            vm.code.roll_back(now);
             trail.expect("a trail").end()
         })
     }
@@ -359,7 +357,7 @@ impl Vm {
         }
         let entries: Vec<(Sym, u64)> =
             names.iter().map(|&(name, word)| (name, entry::CONSTANT | word as u64)).collect();
-        self.in_block(|vm| {
+        self.in_block(|vm, _| {
             let first = vm.code.scope_names.extend(&entries);
             let end = vm.code.scope_names.len();
             vm.code.scopes.push(Scope { parent: 0, level: 0, first, end, at: 0 })

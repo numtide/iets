@@ -134,7 +134,8 @@ impl Code {
 
     /// Whether something did not fit into the block, so nobody may use what was made since then.
     pub(crate) fn is_over(&mut self) -> bool {
-        self.cursors().into_iter().any(|cursor| cursor.is_over)
+        // One thread alone has the whole tables, and a full table ends the program.
+        !self.is_alone && self.cursors().into_iter().any(|cursor| cursor.is_over)
     }
 
     /// Drops everything that was made after `ends`. Nobody may have used it.
@@ -219,28 +220,28 @@ impl Code {
 }
 
 impl Vm {
-    /// Runs `make`, which adds the code of one unit to the tables. It runs a second time if that does not fit into the block of
-    /// this thread.
-    pub(crate) fn in_block<T>(&mut self, mut make: impl FnMut(&mut Vm) -> T) -> T {
+    /// Runs `make`, which adds the code of one unit to the tables. Its second argument has the ends of the tables before that.
+    /// It runs a second time if the unit does not fit into the block of this thread.
+    pub(crate) fn in_block<T>(&mut self, mut make: impl FnMut(&mut Vm, &Ends) -> T) -> T {
         self.code.make_room();
         let first = self.code.ends();
-        let made = make(self);
+        let made = make(self, &first);
         if !self.code.is_over() {
             return made;
         }
         self.code.drop_unit(&first);
         let kept = self.code.take_rest();
-        let made = make(self);
+        let first = self.code.ends();
+        let made = make(self, &first);
         self.code.give_rest_back(kept);
         made
     }
 
     /// As `in_block`, for a body that comes from no file.
     pub(crate) fn add_body(&mut self, add: impl Fn(&mut Code) -> BodyId) -> BodyId {
-        self.in_block(|vm| {
-            let first = vm.code.ends();
+        self.in_block(|vm, first| {
             let body = add(&mut vm.code);
-            vm.code.end_unit(UnitText { file: NONE, late: NONE, scope: 0, leaves_out: false }, false, &first);
+            vm.code.end_unit(UnitText { file: NONE, late: NONE, scope: 0, leaves_out: false }, false, first);
             body
         })
     }

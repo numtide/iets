@@ -16,18 +16,19 @@ use crate::sys::{Cursor, TABLE_COUNT};
 use crate::vm::Vm;
 use crate::word::*;
 
-/// The entries of a block in each table.
+/// The entries of a block in each table. In all code of nixpkgs, a body has 5 words, 1.5 descriptors, and less than half of an
+/// entry in each other table. So the bodies fill a block first. What stays empty of them is lost, and `par::MAX_BODIES` is a limit.
 const BLOCK: Ends = {
     let mut block = [1 << 9; TABLE_COUNT];
+    block[table::BODIES] = 1 << 11;
     block[table::WORDS] = 1 << 14;
-    block[table::BODIES] = 1 << 12;
-    block[table::DESCS] = 1 << 12;
-    block[table::CACHES] = 1 << 12;
-    block[table::SCOPE_NAMES] = 1 << 12;
-    block[table::LITS] = 1 << 11;
-    block[table::CONSTS] = 1 << 11;
-    block[table::SCOPES] = 1 << 11;
+    block[table::DESCS] = 1 << 13;
+    block[table::CACHES] = 1 << 11;
+    block[table::SCOPE_NAMES] = 1 << 11;
     block[table::LATES] = 1 << 11;
+    block[table::UNITS] = 1 << 11;
+    block[table::LITS] = 1 << 10;
+    block[table::CONSTS] = 1 << 10;
     block
 };
 

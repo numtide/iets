@@ -10,11 +10,28 @@ gungraun = "0.20"
 serde_json = "1"
 
 [dependencies]
+blake3 = { version = "1", optional = true }
+libc = { version = "0.2", optional = true }
+memchr = { version = "2", optional = true }
+serde_core = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
+tempfile = { version = "3", optional = true }
 # The matching executable is built by Nix from this same resolved graph.
 gungraun-runner = { version = "0.20", default-features = false, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "thread"], optional = true }
+
 [features]
+# a feature, or cargo builds the A/B runner with every benchmark
+ab = ["dep:blake3", "dep:libc", "dep:memchr", "dep:rustix", "dep:serde_core", "dep:serde_json", "dep:sha2", "dep:tempfile"]
 runner = ["dep:gungraun-runner", "gungraun-runner/runner"]
+
+[[bin]]
+name = "iets-ab"
+path = "ab.rs"
+required-features = ["ab"]
 
 [[bench]]
 name = "eval"

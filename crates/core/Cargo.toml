@@ -1,0 +1,100 @@
+[package]
+name = "iets-core"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "The evaluator, fetchers and build front end of iets"
+repository.workspace = true
+
+[dependencies]
+iets-sys.workspace = true
+iets-syntax.workspace = true
+iets-store.workspace = true
+sha2 = "0.11"
+blake3 = "1"
+base64 = "0.23"
+crc32fast = "1"
+sha1 = "0.11"
+md-5 = "0.11"
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "mm", "net", "param", "thread", "process", "termios", "time"] }
+memchr = "2"
+smallvec = "1"
+indexmap = "2"
+hashbrown = { version = "0.17", default-features = false }
+getrandom = "0.4"
+tempfile = "3"
+toml = "1"
+serde = { version = "1", features = ["derive"] }
+serde_core = "1"
+serde_json = "1"
+itoa = "1"
+zstd = "0.14"
+lz4_flex = { version = "0.14", default-features = false, features = ["frame", "safe-encode", "safe-decode"] }
+# ed25519 for binary cache signatures (src/store/narinfo.rs)
+ring = "0.17"
+# The URL parser (src/fetch/http/url.rs).
+url = "2"
+percent-encoding = "2"
+# The archive formats of the flake-input fetcher (src/fetch/unpack.rs).
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+rawzip = "0.5.2"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "lzip"] }
+bzip2 = "0.6"
+brotli-decompressor = "6"
+
+# WASI preview 1 has no sockets or threads, and mimalloc has no use without them.
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+tonic = { version = "0.14", default-features = false, features = ["codegen", "channel", "transport", "tls-ring"] }
+tonic-prost = "0.14"
+prost = "0.14"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-stream = "0.1"
+# The HTTP client (src/fetch/http/client.rs): the HTTP and TLS halves are the
+# ones tonic already brings.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+# the CA roots when the machine has none (src/fetch/roots.rs)
+webpki-roots = "1"
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[features]
+# Memory census behind IETS_STATS=2 (docs/reference/settings.md); off the hot path when unset.
+stats2 = []
+# helpers for the tests of the crate above
+testkit = ["iets-store/testkit", "iets-sys/testkit"]
+
+[build-dependencies]
+sha2 = "0.11"
+tonic-prost-build = "0.14"
+protox = "0.10"
+
+[dev-dependencies]
+iets-sys = { path = "../sys", features = ["testkit"] }
+iets-store = { path = "../store", features = ["testkit"] }
+rstest = { version = "0.28.0", default-features = false }
+
+[target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
+hegeltest = "0.54.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

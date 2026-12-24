@@ -19,6 +19,10 @@ nix run .#bench-ab -- BEFORE AFTER --full --only jobset/release-w4
 nix run .#bench-ab -- BEFORE AFTER --full --only nixpkgs/outpaths-w8
 ```
 
+`--full --only nixpkgs/intersect-lists` measures repeated `builtins.elem` calls
+by intersecting the top-level and Python package names at one and four workers.
+It compares the complete ordered lists with both evaluation caches disabled.
+
 `--full` also includes minimal NixOS, release-small and a larger Nixpkgs chunk. Whole evaluations
 can use more than 20 GiB.
 `NIXPKGS` overrides the locked input. Record system load, peak RSS and swapping

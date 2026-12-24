@@ -1,7 +1,7 @@
 //! `builtins.fetchClosure` from a `file://` binary cache made here, with the
 //! messages of Nix 2.36.0.
 
-mod hermetic;
+use iets_e2e::hermetic;
 
 use hermetic::{Iets, bin, stderr, stdout};
 use iets::store::hash::{HashAlgo, base64_encode, hash_bytes};

@@ -17,6 +17,8 @@ cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E 'let x = [ x ]; y = y; in 
 cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b = builtins.trace "b" 2; c = [ 1 { d = throw "x"; } ]; e = builtins.trace "e" 3; }'
 cli/NIXEVAL_HEAP_STEP=0 nix --eval --json --strict -E '{ a = 1; b.outPath = "x"; c.__toString = s: "y"; d = 1.5; e = x: x; }'
 cli/NIX_CONFIG=$'system = z\nextra-experimental-features = flakes' nix --eval -E '[ builtins.currentSystem (builtins ? getFlake) ]'
+cli/d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: baseNameOf p != \"260\" || throw \"late\"; }" 2>&1 | sed "s!$d!/folder!"
+cli/d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: builtins.trace (baseNameOf p) true; }" 2>&1 | sed "s!$d!/folder!"
 cli/echo '[ 1 ./x ]' | nix --eval -
 cli/nix --eval --arg x 2
 cli/nix --eval --json -E '[ ]'

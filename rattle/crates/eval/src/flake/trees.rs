@@ -7,12 +7,11 @@ use super::commits::Tree;
 use super::input::flag_attr;
 use super::lock::Values;
 use super::reference::{Attr, Attrs, Refused, check_url, parse, text_attr, to_text};
-use crate::added::{Kept, is_kept};
+use crate::added::Kept;
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::files::{base_name, joined};
 use crate::hash::{Algo, Digest, Format};
-use crate::nar::nar_hash;
 use crate::parse::canonical_path;
 use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
@@ -122,9 +121,7 @@ impl Vm {
         kept: Kept,
         input: &mut Attrs,
     ) -> Result<(Vec<u8>, i64), Failed> {
-        let mut buffer = Vec::new();
-        let tree = nar_hash(Algo::Sha256, &folder, &mut buffer, &mut |file, _| Ok(is_kept(&kept, file).into()));
-        let tree = tree.map_err(|error| self.fail_nar(error))?;
+        let tree = self.hash_folder(&folder, kept.clone())?;
         Ok((self.known_tree(folder, kept, &tree.digest, input)?, tree.newest))
     }
 

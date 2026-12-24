@@ -3,16 +3,17 @@
 use std::io::Error;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
-use native::files::{FileReader, HERE, read_into};
+use native::files::{FileReader, HERE, read_with_facts};
 use native::sha256::Sha256;
 
 use crate::added::is_missing;
 use crate::error::{Class, Failed};
 use crate::files::STATUS;
-use crate::hash::{Algo, Digest, Hasher};
-use crate::sys::{FileKind, STORE_TIME};
+use crate::hash::Digest;
+use crate::par::Work;
+use crate::pipe::Ahead;
+use crate::sys::{FileKind, OWNER_RUNS, STORE_TIME, kind_of, path_of};
 use crate::vm::Vm;
 
 #[derive(Debug)]
@@ -20,8 +21,10 @@ pub enum NarError {
     /// What the function did, and with which file.
     Io(&'static str, Vec<u8>, Error),
     Msg(String),
-    /// The filter failed. The error is in `vm.error`.
+    /// The guide failed. The error is in `vm.error`.
     Failed,
+    /// A file failed after the guide had seen files behind it, which it does not see in Nix.
+    Late,
 }
 
 /// A file that cannot change, with its text in memory.
@@ -31,7 +34,7 @@ pub struct Known {
     pub executable: bool,
 }
 
-/// What the caller says about a file of the tree.
+/// What the guide says about a file of the tree.
 pub enum Part {
     Out,
     In,
@@ -44,8 +47,25 @@ impl From<bool> for Part {
     }
 }
 
-/// Whether a file is a part of the tree. The path starts with a slash that stands for the root of the tree.
-pub type Keep<'f> = dyn FnMut(&[u8], FileKind) -> Result<Part, Failed> + 'f;
+/// What a walk through a tree asks its caller.
+pub trait Guide {
+    /// Whether a file is a part of the tree. The path starts with a slash that stands for the root of the tree.
+    fn part(&mut self, path: &[u8], kind: FileKind) -> Result<Part, Failed>;
+
+    /// Whether other threads can help. After a `true`, calls of `part` come before the files in front of them are read.
+    fn start_sharing(&mut self) -> bool {
+        false
+    }
+
+    /// Lets another thread do this. Perhaps nobody does.
+    fn share(&mut self, _work: Work) {}
+}
+
+impl<F: FnMut(&[u8], FileKind) -> Result<Part, Failed>> Guide for F {
+    fn part(&mut self, path: &[u8], kind: FileKind) -> Result<Part, Failed> {
+        self(path, kind)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Tree {
@@ -56,103 +76,115 @@ pub struct Tree {
 
 const MAGIC: &[u8] = b"nix-archive-1";
 const MAX_DEPTH: usize = 64;
-/// The largest file that goes through `Dump::buffer`.
+/// The largest file that goes through `Text`.
 const SMALL_FILE: usize = 128 << 10;
 const BUFFER: usize = 2 * SMALL_FILE;
+/// A smaller tree is ready before other threads could help.
+const FEW_FILES: usize = 64;
 
-/// The hash of the tree at `path`. `path` can be a file. Links in it are not followed.
+/// The SHA-256 of the tree at `path`. `path` can be a file. Links in it are not followed.
 ///
 /// `buffer` can be empty. It is there so that small trees need no new one.
-pub fn nar_hash(algo: Algo, path: &[u8], buffer: &mut Vec<u8>, keep: &mut Keep) -> Result<Tree, NarError> {
-    let mut dump = Dump::new(algo, path, buffer, keep);
-    dump.text(MAGIC);
-    dump.node(0)?;
-    Ok(dump.finish())
+pub fn nar_hash(path: &[u8], buffer: &mut Vec<u8>, guide: &mut dyn Guide) -> Result<Tree, NarError> {
+    let archive = Archive::new(std::mem::take(buffer));
+    let root = if path == b"/" { 0 } else { path.len() };
+    let mut walk = Walk { archive, ahead: None, path: path.to_vec(), root, newest: 0, files: 0, guide };
+    walk.word(MAGIC);
+    let walked = walk.root();
+    let Walk { mut archive, ahead, mut newest, .. } = walk;
+    if let Some(ahead) = ahead {
+        let (hash, last) = ahead.finish().ok_or(NarError::Late)?;
+        (archive.hash, newest) = (hash, newest.max(last));
+    }
+    let digest = archive.finish(buffer);
+    walked?;
+    Ok(Tree { digest, newest })
 }
 
 /// The hash of a tree that is one file.
-pub fn nar_hash_of_text(algo: Algo, text: &[u8]) -> Digest {
-    let mut keep = |_: &[u8], _| Ok(Part::In);
-    let mut buffer = Vec::new();
-    let mut dump = Dump::new(algo, b"", &mut buffer, &mut keep);
-    for word in [MAGIC, b"(", b"type", b"regular", b"contents", text, b")"] {
-        dump.text(word);
-    }
-    dump.finish().digest
+pub fn nar_hash_of_text(text: &[u8]) -> Digest {
+    let mut archive = Archive::new(Vec::new());
+    archive.words(&[MAGIC, b"(", b"type", b"regular", b"contents", text, b")"]);
+    archive.finish(&mut Vec::new())
 }
 
 /// The hash of a folder that has only files. The names are in order.
-pub fn nar_hash_of_files(algo: Algo, names: &[&[u8]], texts: &[&[u8]]) -> Digest {
-    let mut keep = |_: &[u8], _| Ok(Part::In);
-    let mut buffer = Vec::new();
-    let mut dump = Dump::new(algo, b"", &mut buffer, &mut keep);
-    let start: [&[u8]; 4] = [MAGIC, b"(", b"type", b"directory"];
-    start.iter().for_each(|word| dump.text(word));
+pub fn nar_hash_of_files(names: &[&[u8]], texts: &[&[u8]]) -> Digest {
+    let mut archive = Archive::new(Vec::new());
+    archive.words(&[MAGIC, b"(", b"type", b"directory"]);
     for (name, text) in names.iter().zip(texts) {
-        let start: [&[u8]; 6] = [b"entry", b"(", b"name", name, b"node", b"("];
-        let file: [&[u8]; 6] = [b"type", b"regular", b"contents", text, b")", b")"];
-        start.iter().chain(&file).for_each(|word| dump.text(word));
+        archive.words(&[b"entry", b"(", b"name", name, b"node", b"("]);
+        archive.words(&[b"type", b"regular", b"contents", text, b")", b")"]);
     }
-    dump.text(b")");
-    dump.finish().digest
+    archive.words(&[b")"]);
+    archive.finish(&mut Vec::new())
 }
 
-enum Sum {
-    /// Almost every tree uses this one.
-    Sha256(Sha256),
-    Other(Hasher),
+/// The hash of an archive until now.
+pub(crate) struct Hash {
+    sum: Sha256,
+    reader: Option<FileReader>,
 }
 
-struct Dump<'k, 'f> {
-    sum: Sum,
-    /// The bytes that are not hashed yet are at its start.
-    buffer: &'k mut Vec<u8>,
-    used: usize,
-    large: Option<FileReader>,
-    path: Vec<u8>,
-    root: usize,
-    newest: i64,
-    keep: &'k mut Keep<'f>,
+impl Hash {
+    fn new() -> Hash {
+        Hash { sum: Sha256::new(), reader: None }
+    }
+
+    pub fn add(&mut self, text: &[u8]) {
+        self.sum.update(text);
+    }
+
+    /// Adds a word of any size.
+    fn add_word(&mut self, word: &[u8]) {
+        self.add(&(word.len() as u64).to_le_bytes());
+        self.add(word);
+        self.add(&[0; 8][..padded(word.len()) - word.len()]);
+    }
+
+    /// Adds the text of a file of any size.
+    pub fn add_file(&mut self, path: &[u8], known: Option<Known>) -> Result<(), Error> {
+        if let Some(file) = known {
+            self.add_word(file.text);
+            return Ok(());
+        }
+        let mut reader = self.reader.take().unwrap_or_else(FileReader::new);
+        self.add_word(reader.read(HERE, path)?);
+        self.reader = Some(reader);
+        Ok(())
+    }
 }
 
-fn padded(size: usize) -> usize {
+const fn padded(size: usize) -> usize {
     size.next_multiple_of(8)
 }
 
-impl<'k, 'f> Dump<'k, 'f> {
-    fn new(algo: Algo, path: &[u8], buffer: &'k mut Vec<u8>, keep: &'k mut Keep<'f>) -> Self {
-        buffer.resize(BUFFER, 0);
-        let sum = if algo == Algo::Sha256 { Sum::Sha256(Sha256::new()) } else { Sum::Other(Hasher::new(algo)) };
-        let root = if path == b"/" { 0 } else { path.len() };
-        Dump { sum, buffer, used: 0, large: None, path: path.to_vec(), root, newest: 0, keep }
+/// Text of an archive that is not hashed yet, at the start of a buffer.
+#[derive(Default)]
+pub(crate) struct Text {
+    pub bytes: Vec<u8>,
+    pub used: usize,
+}
+
+/// The words `(`, `type`, `regular` and `contents`, and the size of a file.
+const HEAD: usize = 4 * 16 + 8;
+/// The word `executable`, and an empty one.
+const RUNS: usize = 24 + 8;
+
+impl Text {
+    /// The room that `file` needs.
+    pub const FILE: usize = HEAD + RUNS + padded(SMALL_FILE);
+
+    pub fn all(&self) -> &[u8] {
+        &self.bytes[..self.used]
     }
 
-    fn finish(mut self) -> Tree {
-        self.flush();
-        let digest = match self.sum {
-            Sum::Sha256(sum) => Digest::of_sha256(sum.finish()),
-            Sum::Other(sum) => sum.finish(),
-        };
-        Tree { digest, newest: self.newest }
+    pub fn has_room(&self, bytes: usize) -> bool {
+        self.bytes.len() - self.used >= bytes
     }
 
-    fn hash(&mut self, bytes: &[u8]) {
-        add(&mut self.sum, bytes);
-    }
-
-    fn flush(&mut self) {
-        add(&mut self.sum, &self.buffer[..self.used]);
-        self.used = 0;
-    }
-
-    fn need_room(&mut self, bytes: usize) {
-        if self.buffer.len() - self.used < bytes {
-            self.flush();
-        }
-    }
-
-    fn put(&mut self, bytes: &[u8]) {
-        self.buffer[self.used..self.used + bytes.len()].copy_from_slice(bytes);
+    pub fn put(&mut self, bytes: &[u8]) {
+        self.bytes[self.used..self.used + bytes.len()].copy_from_slice(bytes);
         self.used += bytes.len();
     }
 
@@ -161,17 +193,120 @@ impl<'k, 'f> Dump<'k, 'f> {
         self.put(&[0; 8][..padded(size) - size]);
     }
 
-    fn text(&mut self, text: &[u8]) {
-        self.need_room(16);
-        self.put(&(text.len() as u64).to_le_bytes());
-        if text.len() > SMALL_FILE {
-            self.flush();
-            self.hash(text);
-        } else {
-            self.need_room(padded(text.len()));
-            self.put(text);
+    pub fn word(&mut self, word: &[u8]) {
+        self.put(&(word.len() as u64).to_le_bytes());
+        self.put(word);
+        self.pad(word.len());
+    }
+
+    fn head(&mut self, is_executable: bool) {
+        [&b"("[..], b"type", b"regular"].iter().for_each(|word| self.word(word));
+        if is_executable {
+            self.word(b"executable");
+            self.word(b"");
         }
-        self.pad(text.len());
+        self.word(b"contents");
+    }
+
+    /// Adds a regular file without the `)` after it. Gives the time of its last change, and whether its text is missing because
+    /// it is large.
+    pub fn file(&mut self, path: &[u8], known: Option<Known>) -> Result<(i64, bool), Error> {
+        if let Some(file) = known {
+            self.head(file.executable);
+            let is_large = file.text.len() > SMALL_FILE;
+            if !is_large {
+                self.word(file.text);
+            }
+            return Ok((STORE_TIME, is_large));
+        }
+        let start = self.used + HEAD;
+        let (size, facts) = read_with_facts(HERE, path, &mut self.bytes[start..start + SMALL_FILE], false)?;
+        let (is_executable, is_large) = (facts.mode & OWNER_RUNS != 0, size > SMALL_FILE);
+        if is_executable && !is_large {
+            self.bytes.copy_within(start..start + size, start + RUNS);
+        }
+        self.head(is_executable);
+        if !is_large {
+            self.put(&(size as u64).to_le_bytes());
+            self.used += size;
+            self.pad(size);
+        }
+        Ok((facts.changed, is_large))
+    }
+}
+
+/// An archive that one thread reads and hashes.
+struct Archive {
+    hash: Hash,
+    text: Text,
+}
+
+impl Archive {
+    fn new(mut buffer: Vec<u8>) -> Archive {
+        buffer.resize(BUFFER, 0);
+        Archive { hash: Hash::new(), text: Text { bytes: buffer, used: 0 } }
+    }
+
+    /// Gives the buffer back, too.
+    fn finish(mut self, buffer: &mut Vec<u8>) -> Digest {
+        self.flush();
+        *buffer = self.text.bytes;
+        Digest::of_sha256(self.hash.sum.finish())
+    }
+
+    fn flush(&mut self) {
+        self.hash.add(self.text.all());
+        self.text.used = 0;
+    }
+
+    fn need_room(&mut self, bytes: usize) {
+        if !self.text.has_room(bytes) {
+            self.flush();
+        }
+    }
+
+    fn word(&mut self, word: &[u8]) {
+        if word.len() > SMALL_FILE {
+            self.flush();
+            self.hash.add_word(word);
+        } else {
+            self.need_room(8 + padded(word.len()));
+            self.text.word(word);
+        }
+    }
+
+    fn words(&mut self, words: &[&[u8]]) {
+        words.iter().for_each(|word| self.word(word));
+    }
+
+    fn file(&mut self, path: &[u8], known: Option<Known>) -> Result<i64, Error> {
+        self.need_room(Text::FILE);
+        let (changed, is_large) = self.text.file(path, known)?;
+        if is_large {
+            self.flush();
+            self.hash.add_file(path, known)?;
+        }
+        Ok(changed)
+    }
+}
+
+struct Walk<'k> {
+    archive: Archive,
+    /// It gets the text if other threads help.
+    ahead: Option<Ahead>,
+    path: Vec<u8>,
+    root: usize,
+    newest: i64,
+    files: usize,
+    guide: &'k mut dyn Guide,
+}
+
+impl Walk<'_> {
+    fn word(&mut self, word: &[u8]) {
+        match &mut self.ahead {
+            Some(ahead) => ahead.word(word),
+            None => self.archive.word(word),
+        }
     }
 
     fn io(&self, doing: &'static str) -> impl FnOnce(Error) -> NarError + use<> {
@@ -179,69 +314,58 @@ impl<'k, 'f> Dump<'k, 'f> {
         move |error| NarError::Io(doing, path, error)
     }
 
-    fn node(&mut self, depth: usize) -> Result<(), NarError> {
-        let path = Path::new(std::ffi::OsStr::from_bytes(&self.path));
-        let meta = std::fs::symlink_metadata(path).map_err(self.io(STATUS))?;
-        self.newest = self.newest.max(meta.mtime());
-        self.text(b"(");
-        self.text(b"type");
-        let kind = meta.file_type();
-        if kind.is_file() {
-            self.text(b"regular");
-            if meta.mode() & 0o100 != 0 {
-                self.text(b"executable");
-                self.text(b"");
-            }
-            self.text(b"contents");
-            self.contents()?;
-        } else if kind.is_dir() {
-            self.text(b"directory");
-            self.entries(depth + 1)?;
-        } else if kind.is_symlink() {
-            self.text(b"symlink");
-            self.text(b"target");
-            let path = Path::new(std::ffi::OsStr::from_bytes(&self.path));
-            let target = std::fs::read_link(path).map_err(self.io("reading symbolic link"))?;
-            self.text(target.as_os_str().as_bytes());
+    fn root(&mut self) -> Result<(), NarError> {
+        let about = std::fs::symlink_metadata(path_of(&self.path)).map_err(self.io(STATUS))?;
+        self.node(kind_of(&about), None, 0)
+    }
+
+    fn node(&mut self, kind: FileKind, known: Option<Known>, depth: usize) -> Result<(), NarError> {
+        if matches!(kind, FileKind::Regular { .. }) {
+            self.file(known)?;
         } else {
-            return Err(NarError::Msg(format!("file '{}' has an unsupported type", self.shown_path())));
+            self.other_node(kind, depth)?;
         }
-        self.text(b")");
+        self.word(b")");
         Ok(())
     }
 
-    fn known(&mut self, file: Known) {
-        self.newest = self.newest.max(STORE_TIME);
-        let mode: &[&[u8]] = if file.executable { &[b"executable", b""] } else { &[] };
-        let start: [&[u8]; 3] = [b"(", b"type", b"regular"];
-        let end: [&[u8]; 3] = [b"contents", file.text, b")"];
-        start.iter().chain(mode).chain(&end).for_each(|word| self.text(word));
+    fn file(&mut self, known: Option<Known>) -> Result<(), NarError> {
+        self.files += 1;
+        if self.files == FEW_FILES && self.guide.start_sharing() {
+            self.archive.flush();
+            self.ahead = Some(Ahead::new(std::mem::replace(&mut self.archive.hash, Hash::new())));
+        }
+        if let Some(ahead) = &mut self.ahead {
+            return ahead.file(&self.path, known, self.guide);
+        }
+        let changed = self.archive.file(&self.path, known).map_err(self.io("opening"))?;
+        self.newest = self.newest.max(changed);
+        Ok(())
+    }
+
+    fn other_node(&mut self, kind: FileKind, depth: usize) -> Result<(), NarError> {
+        let about = std::fs::symlink_metadata(path_of(&self.path)).map_err(self.io(STATUS))?;
+        self.newest = self.newest.max(about.mtime());
+        self.word(b"(");
+        self.word(b"type");
+        match kind {
+            FileKind::Dir => {
+                self.word(b"directory");
+                self.entries(depth + 1)
+            }
+            FileKind::Link => {
+                self.word(b"symlink");
+                self.word(b"target");
+                let target = std::fs::read_link(path_of(&self.path)).map_err(self.io("reading symbolic link"))?;
+                self.word(target.as_os_str().as_bytes());
+                Ok(())
+            }
+            _ => Err(NarError::Msg(format!("file '{}' has an unsupported type", self.shown_path()))),
+        }
     }
 
     fn shown_path(&self) -> String {
         String::from_utf8_lossy(&self.path).into_owned()
-    }
-
-    fn contents(&mut self) -> Result<(), NarError> {
-        self.need_room(8 + SMALL_FILE + 8);
-        let start = self.used + 8;
-        let size = read_into(HERE, &self.path, &mut self.buffer[start..start + SMALL_FILE]);
-        let size = size.map_err(self.io("opening"))?;
-        if size <= SMALL_FILE {
-            self.put(&(size as u64).to_le_bytes());
-            self.used += size;
-            self.pad(size);
-            return Ok(());
-        }
-        let mut reader = self.large.take().unwrap_or_else(FileReader::new);
-        // The file can have another size by now.
-        let text = reader.read(HERE, &self.path).map_err(self.io("opening"))?;
-        self.put(&(text.len() as u64).to_le_bytes());
-        self.flush();
-        add(&mut self.sum, text);
-        self.pad(text.len());
-        self.large = Some(reader);
-        Ok(())
     }
 
     fn entries(&mut self, depth: usize) -> Result<(), NarError> {
@@ -257,27 +381,22 @@ impl<'k, 'f> Dump<'k, 'f> {
                 self.path.push(b'/');
             }
             self.path.extend_from_slice(&name);
-            let part = (self.keep)(&self.path[self.root..], kind).map_err(|Failed| NarError::Failed)?;
-            if !matches!(part, Part::Out) {
-                for word in [&b"entry"[..], b"(", b"name", &name, b"node"] {
-                    self.text(word);
+            let known = match self.guide.part(&self.path[self.root..], kind).map_err(|Failed| NarError::Failed)? {
+                Part::Out => {
+                    self.path.truncate(folder);
+                    continue;
                 }
-                match part {
-                    Part::Known(file) => self.known(file),
-                    _ => self.node(depth)?,
-                }
-                self.text(b")");
+                Part::In => None,
+                Part::Known(file) => Some(file),
+            };
+            for word in [&b"entry"[..], b"(", b"name", &name, b"node"] {
+                self.word(word);
             }
+            self.node(kind, known, depth)?;
+            self.word(b")");
             self.path.truncate(folder);
         }
         Ok(())
-    }
-}
-
-fn add(sum: &mut Sum, bytes: &[u8]) {
-    match sum {
-        Sum::Sha256(sum) => sum.update(bytes),
-        Sum::Other(sum) => sum.update(bytes),
     }
 }
 
@@ -287,6 +406,11 @@ impl Vm {
     pub fn fail_nar(&mut self, error: NarError) -> Failed {
         match error {
             NarError::Failed => Failed,
+            NarError::Late => {
+                self.note_order();
+                self.stop();
+                Failed
+            }
             NarError::Msg(msg) => self.failed(Class::Io, msg),
             NarError::Io(_, path, error) if is_missing(&error) => self.fail_no_path(&path),
             NarError::Io(doing, path, error) => self.fail_io(doing, &path, error),
@@ -312,26 +436,27 @@ mod tests {
         std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("sub.d/large", dir.join("link")).unwrap();
         let path = dir.clone().into_os_string().into_vec();
-        let hash = |keep: &mut Keep| nar_hash(Algo::Sha256, &path, &mut Vec::new(), keep).unwrap().digest.base16();
-        let all = hash(&mut |_, _| Ok(Part::In));
+        let hash = |guide: &mut dyn Guide| nar_hash(&path, &mut Vec::new(), guide).unwrap().digest.base16();
+        let all = hash(&mut |_: &[u8], _: FileKind| Ok(Part::In));
         let mut seen = Vec::new();
-        let some = hash(&mut |path, kind| {
+        let some = hash(&mut |path: &[u8], kind: FileKind| {
             seen.push(String::from_utf8_lossy(path).into_owned());
             Ok((kind != FileKind::Dir).into())
         });
-        let known = hash(&mut |path, _| {
+        let known = hash(&mut |path: &[u8], _: FileKind| {
             Ok(match path {
                 b"/sub" => Part::Known(Known { text: b"x", executable: false }),
                 b"/run" => Part::Known(Known { text: b"#!/bin/sh\n", executable: true }),
                 _ => Part::In,
             })
         });
-        let of_file = nar_hash(Algo::Sha256, &[&path[..], b"/sub"].concat(), &mut Vec::new(), &mut |_, _| Ok(Part::In));
+        let of_file =
+            nar_hash(&[&path[..], b"/sub"].concat(), &mut Vec::new(), &mut |_: &[u8], _: FileKind| Ok(Part::In));
         let of_file = of_file.unwrap().digest;
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(known, all);
         assert_eq!(seen, ["/empty", "/link", "/run", "/sub", "/sub.d"]);
-        assert_eq!(of_file, nar_hash_of_text(Algo::Sha256, b"x"));
+        assert_eq!(of_file, nar_hash_of_text(b"x"));
         assert_eq!(
             [all, some, of_file.base16()],
             [

@@ -51,7 +51,8 @@ By default, 4 threads evaluate one result, and up to 8 a set of at least 8 resul
 
 The main thread does what a sequential evaluation does, in the same order. The helpers force cells that it needs later. Only
 the main thread writes texts to stderr, makes errors that stay, and ends the program. `par.rs` has the memory model,
-`par/schedule.rs` decides who runs, `team.rs` has claims and passes, and `offer.rs` gives cells to the helpers.
+`par/schedule.rs` decides who runs, `team.rs` has claims and passes, and `offer.rs` gives cells to the helpers. A `Work` is a task
+without a cell: helpers read and hash the files of a large tree (`pipe.rs`) while the thread that needs the tree calls its filter.
 
 ### Rules for each line of code
 

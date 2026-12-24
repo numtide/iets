@@ -357,7 +357,7 @@ pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
 }
 
 /// A file with this bit in its mode is executable for Nix.
-const OWNER_RUNS: u32 = 0o100;
+pub(crate) const OWNER_RUNS: u32 = 0o100;
 
 /// A source that stays for the rest of the process.
 pub struct SourceText {
@@ -542,7 +542,7 @@ pub(crate) fn path_of(path: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path))
 }
 
-fn kind_of(meta: &std::fs::Metadata) -> FileKind {
+pub(crate) fn kind_of(meta: &std::fs::Metadata) -> FileKind {
     use std::os::unix::fs::PermissionsExt;
     let kind = meta.file_type();
     if kind.is_file() {

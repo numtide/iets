@@ -4,7 +4,7 @@ use std::thread::Builder;
 
 use crate::error::Failed;
 use crate::heap::{at, read_shared, state};
-use crate::par::{self, How, Task};
+use crate::par::{self, How, Task, Work};
 use crate::sym;
 use crate::team::NATIVE_STACK;
 use crate::vm::Vm;
@@ -154,6 +154,14 @@ impl Vm {
         }
     }
 
+    /// Lets another thread do something that needs no `Vm`. Perhaps nobody does it.
+    pub(crate) fn offer_work(&mut self, work: Work) {
+        self.par.team.push_work(work);
+        if !self.is_helper() {
+            self.start_helpers();
+        }
+    }
+
     /// Without a new thread, the others do the work.
     fn start_helpers(&mut self) {
         while let Some(number) = self.par.team.needs_helper() {
@@ -196,6 +204,9 @@ impl Vm {
     }
 
     fn do_task(&mut self, task: Task) {
+        if task.how == How::Work {
+            return self.par.team.do_work();
+        }
         self.set_calls_before(task.calls);
         for i in task.next..task.end {
             if self.par.team.must_stop() {

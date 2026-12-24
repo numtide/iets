@@ -334,6 +334,17 @@ impl Vm {
         result
     }
 
+    /// Whether other threads can help. Until `end_ahead`, this thread evaluates what Nix evaluates later, or not at all if the
+    /// others find an error.
+    pub(crate) fn start_ahead(&mut self) -> bool {
+        self.par.unordered += par::is_on() as u32;
+        par::is_on()
+    }
+
+    pub(crate) fn end_ahead(&mut self) {
+        self.par.unordered -= 1;
+    }
+
     /// See `Par::is_in_doubt`. The caller sets it back.
     pub(crate) fn start_doubt(&mut self) {
         if !self.par.is_in_doubt {

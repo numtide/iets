@@ -24,7 +24,7 @@ use crate::added::is_missing;
 use crate::files::{base_name, joined, parent};
 use crate::hash::{Algo, Digest, Format, hash, is_nix32, write_nix32};
 use crate::nar::{NarError, Part, nar_hash};
-use crate::sys;
+use crate::sys::{self, FileKind};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const UNUSED: Duration = Duration::from_secs(14 * DAY.as_secs());
@@ -62,14 +62,14 @@ pub struct Tree {
 impl Tree {
     fn read(folder: Vec<u8>) -> Result<Tree> {
         let mut files = Vec::new();
-        let mut see = |file: &[u8], _| {
+        let mut see = |file: &[u8], _: FileKind| {
             files.push(file.to_vec());
             Ok(Part::In)
         };
-        let read = nar_hash(Algo::Sha256, &folder, &mut Vec::new(), &mut see).map_err(|error| match error {
+        let read = nar_hash(&folder, &mut Vec::new(), &mut see).map_err(|error| match error {
             NarError::Io(_, _, error) => error,
             NarError::Msg(why) => Error::other(why),
-            NarError::Failed => unreachable!("the filter keeps all"),
+            NarError::Failed | NarError::Late => unreachable!("the guide keeps all and shares nothing"),
         })?;
         Ok(Tree { folder, digest: read.digest, files })
     }

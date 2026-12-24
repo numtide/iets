@@ -48,6 +48,7 @@ pub mod origin;
 pub mod par;
 pub mod parse;
 pub mod passed;
+mod pipe;
 pub mod pos;
 pub mod print;
 pub mod quick;

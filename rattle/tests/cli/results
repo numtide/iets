@@ -4544,3 +4544,176 @@ $ NIX_PATH=https://h.org nix --eval --strict -E '__nixPath'
 $ NIX_PATH=a=b=dir nix --eval --strict -E '__nixPath'
 > [ { path = "b=dir"; prefix = "a"; } ]
 = 0
+$ d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: builtins.trace (baseNameOf p) true; }" 2>&1 | sed "s!$d!/folder!"
+> trace: 100
+> trace: 101
+> trace: 102
+> trace: 103
+> trace: 104
+> trace: 105
+> trace: 106
+> trace: 107
+> trace: 108
+> trace: 109
+> trace: 110
+> trace: 111
+> trace: 112
+> trace: 113
+> trace: 114
+> trace: 115
+> trace: 116
+> trace: 117
+> trace: 118
+> trace: 119
+> trace: 120
+> trace: 121
+> trace: 122
+> trace: 123
+> trace: 124
+> trace: 125
+> trace: 126
+> trace: 127
+> trace: 128
+> trace: 129
+> trace: 130
+> trace: 131
+> trace: 132
+> trace: 133
+> trace: 134
+> trace: 135
+> trace: 136
+> trace: 137
+> trace: 138
+> trace: 139
+> trace: 140
+> trace: 141
+> trace: 142
+> trace: 143
+> trace: 144
+> trace: 145
+> trace: 146
+> trace: 147
+> trace: 148
+> trace: 149
+> trace: 150
+> trace: 151
+> trace: 152
+> trace: 153
+> trace: 154
+> trace: 155
+> trace: 156
+> trace: 157
+> trace: 158
+> trace: 159
+> trace: 160
+> trace: 161
+> trace: 162
+> trace: 163
+> trace: 164
+> trace: 165
+> trace: 166
+> trace: 167
+> trace: 168
+> trace: 169
+> trace: 170
+> trace: 171
+> trace: 172
+> trace: 173
+> trace: 174
+> trace: 175
+> trace: 176
+> trace: 177
+> trace: 178
+> trace: 179
+> trace: 180
+> trace: 181
+> trace: 182
+> trace: 183
+> trace: 184
+> trace: 185
+> trace: 186
+> trace: 187
+> trace: 188
+> trace: 189
+> trace: 190
+> trace: 191
+> trace: 192
+> trace: 193
+> trace: 194
+> trace: 195
+> trace: 196
+> trace: 197
+> trace: 198
+> trace: 199
+> trace: 200
+> trace: 201
+> trace: 202
+> trace: 203
+> trace: 204
+> trace: 205
+> trace: 206
+> trace: 207
+> trace: 208
+> trace: 209
+> trace: 210
+> trace: 211
+> trace: 212
+> trace: 213
+> trace: 214
+> trace: 215
+> trace: 216
+> trace: 217
+> trace: 218
+> trace: 219
+> trace: 220
+> trace: 221
+> trace: 222
+> trace: 223
+> trace: 224
+> trace: 225
+> trace: 226
+> trace: 227
+> trace: 228
+> trace: 229
+> trace: 230
+> trace: 231
+> trace: 232
+> trace: 233
+> trace: 234
+> trace: 235
+> trace: 236
+> trace: 237
+> trace: 238
+> trace: 239
+> trace: 240
+> trace: 241
+> trace: 242
+> trace: 243
+> trace: 244
+> trace: 245
+> trace: 246
+> trace: 247
+> trace: 248
+> trace: 249
+> trace: 250
+> error:
+>        … while calling the 'path' builtin
+>          at «string»:1:1:
+>             1| builtins.path { path = /folder; filter = p: _: builtins.trace (baseNameOf p) true; }
+>              | ^
+> 
+>        … while adding path '/folder'
+> 
+>        error: opening '/folder/250': Permission denied
+= 0
+$ d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: baseNameOf p != \"260\" || throw \"late\"; }" 2>&1 | sed "s!$d!/folder!"
+> error:
+>        … while calling the 'path' builtin
+>          at «string»:1:1:
+>             1| builtins.path { path = /folder; filter = p: _: baseNameOf p != "260" || throw "late"; }
+>              | ^
+> 
+>        … while adding path '/folder'
+> 
+>        error: opening '/folder/250': Permission denied
+= 0

@@ -12,7 +12,8 @@ use crate::error::{Class, Failed, Msg};
 use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path, plain_path};
-use crate::nar::{NarError, Part, nar_hash, nar_hash_of_files, nar_hash_of_text};
+use crate::nar::{Guide, Part, Tree, nar_hash, nar_hash_of_files, nar_hash_of_text};
+use crate::par::Work;
 use crate::spath::{self, HASH_DIGITS, Method};
 use crate::store::{Store, Trouble};
 use crate::sys::{self, FileKind};
@@ -139,6 +140,69 @@ impl Added {
             },
             None => (None, Vec::new()),
         }
+    }
+}
+
+/// The files of a tree that becomes a store object.
+struct Files<'a> {
+    vm: &'a mut Vm,
+    path: &'a [u8],
+    /// Where the tree is on the disk.
+    source: &'a [u8],
+    /// The files that are there for the evaluation, below `rest`.
+    hidden: Kept,
+    rest: &'a [u8],
+    filter: Word,
+    /// Those that are a part of the object, if anything can be missing in it.
+    kept: Option<HashSet<Vec<u8>>>,
+    is_ahead: bool,
+}
+
+impl Files<'_> {
+    fn hash(&mut self) -> Result<Tree, Failed> {
+        let mut buffer = std::mem::take(&mut self.vm.ops.buffer);
+        let tree = nar_hash(self.source, &mut buffer, self);
+        self.vm.ops.buffer = buffer;
+        if self.is_ahead {
+            self.vm.end_ahead();
+        }
+        tree.map_err(|error| self.vm.fail_nar(error))
+    }
+
+    fn keeps(&mut self, file: &[u8], kind: FileKind) -> Result<bool, Failed> {
+        let is_there = self.hidden.is_none() || is_kept(&self.hidden, &[self.rest, file].concat());
+        Ok(is_there && (self.filter == NONE || self.vm.filter_keeps(self.filter, self.path, file, kind)?))
+    }
+
+    /// The text of a file that the evaluator has read already.
+    fn known(&self, file: &[u8], kind: FileKind) -> Part {
+        if !file.ends_with(b".nix") || !matches!(kind, FileKind::Regular { .. }) {
+            return Part::In;
+        }
+        let path = [self.source, file].concat();
+        let _lock = self.vm.files.lock();
+        self.vm.files.known.get(&path[..]).map_or(Part::In, |&file| Part::Known(file))
+    }
+}
+
+impl Guide for Files<'_> {
+    fn part(&mut self, file: &[u8], kind: FileKind) -> Result<Part, Failed> {
+        if !self.keeps(file, kind)? {
+            return Ok(Part::Out);
+        }
+        if let Some(kept) = &mut self.kept {
+            kept.insert(file.to_vec());
+        }
+        Ok(self.known(file, kind))
+    }
+
+    fn start_sharing(&mut self) -> bool {
+        self.is_ahead = self.vm.start_ahead();
+        self.is_ahead
+    }
+
+    fn share(&mut self, work: Work) {
+        self.vm.offer_work(work);
     }
 }
 
@@ -411,11 +475,8 @@ impl Vm {
         let source = match self.access(path, false)? {
             Located::Disk(real) => real,
             Located::Text(text) => {
-                let digest = if adding.method == Method::Nar {
-                    nar_hash_of_text(Algo::Sha256, text)
-                } else {
-                    hash(Algo::Sha256, text)
-                };
+                let digest =
+                    if adding.method == Method::Nar { nar_hash_of_text(text) } else { hash(Algo::Sha256, text) };
                 let object = Object::Text { text, references: adding.references };
                 return self.add_object(&adding, &digest, object);
             }
@@ -454,42 +515,23 @@ impl Vm {
                 texts.push(text);
             }
         }
-        let digest = nar_hash_of_files(Algo::Sha256, &kept, &texts);
+        let digest = nar_hash_of_files(&kept, &texts);
         self.add_object(&adding, &digest, Object::Texts { names: kept.leak(), texts, references: adding.references })
     }
 
     fn hash_tree(&mut self, path: &[u8], source: &[u8], filter: Word) -> Result<(Digest, Kept), Failed> {
-        let mut buffer = std::mem::take(&mut self.ops.buffer);
         let (hidden, rest) = self.kept_below(path);
-        let mut kept = HashSet::new();
-        let is_filtered = filter != NONE || hidden.is_some();
-        let mut keep = |file: &[u8], kind: FileKind| {
-            if !is_filtered {
-                return Ok(self.known_part(source, file, kind));
-            }
-            let keeps = is_kept(&hidden, &[&rest[..], file].concat())
-                && (filter == NONE || self.filter_keeps(filter, path, file, kind)?);
-            if keeps {
-                kept.insert(file.to_vec());
-            }
-            Ok(if keeps { self.known_part(source, file, kind) } else { Part::Out })
-        };
-        let tree = nar_hash(Algo::Sha256, source, &mut buffer, &mut keep);
-        self.ops.buffer = buffer;
-        match tree {
-            Ok(tree) => Ok((tree.digest, is_filtered.then(|| Arc::new(kept)))),
-            Err(NarError::Failed) => Err(Failed),
-            Err(error) => Err(self.fail_nar(error)),
-        }
+        let kept = (filter != NONE || hidden.is_some()).then(HashSet::new);
+        let mut files = Files { vm: self, path, source, hidden, rest: &rest, filter, kept, is_ahead: false };
+        let tree = files.hash();
+        let kept = files.kept.map(Arc::new);
+        Ok((tree?.digest, kept))
     }
 
-    fn known_part(&self, source: &[u8], file: &[u8], kind: FileKind) -> Part {
-        if !file.ends_with(b".nix") || !matches!(kind, FileKind::Regular { .. }) {
-            return Part::In;
-        }
-        let path = [source, file].concat();
-        let _lock = self.files.lock();
-        self.files.known.get(&path[..]).map_or(Part::In, |&file| Part::Known(file))
+    /// The hash of a folder, or of those of its files that are `kept`.
+    pub(crate) fn hash_folder(&mut self, folder: &[u8], kept: Kept) -> Result<Tree, Failed> {
+        let (hidden, rest) = (kept, &b""[..]);
+        Files { vm: self, path: folder, source: folder, hidden, rest, filter: NONE, kept: None, is_ahead: false }.hash()
     }
 
     fn filter_keeps(&mut self, filter: Word, root: &[u8], file: &[u8], kind: FileKind) -> Result<bool, Failed> {

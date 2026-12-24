@@ -38,6 +38,7 @@ prints cover every worker.
 | `IETS_FANOUT` | | u32 bitmask | 7 | Strict-demand fan-out: 1 deep walks, 2 coercions, 4 list builtins. |
 | `IETS_PAR_STATS` | | level | 0 | 1 prints the scheduler summary, 2 adds the sample timeline and the file table. |
 | `IETS_STATS` | | level | 0 | 1 prints allocation counts and bytes per object kind, RSS and mimalloc's `mi_stats_print`; 2 adds the memory census — histograms, duplicates, objects never read — on a binary built with `--features stats2`. The hooks are compiled out otherwise. The counters are the sum over every worker's arena. Setting this turns the fold on, at about 0.1 % of instructions. |
+| `IETS_STATS_FORMAT` | | `json` or `plain` | `plain` | `json` writes the object in JSON, `plain` writes space-separated `key=value` fields. |
 | `IETS_EVENTS` | | group list | | The parts of the run to watch, comma-separated, or `all` for every cold group: `store`, `fetch`, `cache`, … A name that is not a group is an error. `docs/reference/events.md` has the table and the schema. |
 | `IETS_EVENTS_TO` | | path | `-` | Where those records go. `-` is stderr, a unix socket is connected to, any other path is appended to. It acts only when `IETS_EVENTS` names a group. |
 | `IETS_PROFILE` | | `eval` or `alloc` | | Collects a sampled flame graph of the evaluation: `eval` weighs a sample by the time it stood for, `alloc` by the arena bytes since the sample before it. Any other word is an error. A profile is read per fiber, so it pins the run to one worker and refuses an explicit `--workers` or `workers` that is not 1 (`docs/reference/profile.md`). |
@@ -258,7 +259,7 @@ takes the first place and warns about the rest.
 
 ## `nix.conf`
 
-iets reads Nix's settings files as Nix 2.34.8 does:
+iets reads Nix's settings files as Nix 2.36.0 does:
 `globals.cc:loadConfFile` for finding them,
 `configuration.cc:parseConfigFiles` for the line syntax.
 
@@ -309,7 +310,7 @@ with exit 1. iets gives the same text at the same place:
 | an integer | digits, with a `K`, `M`, `G` or `T` suffix for 2^10, 2^20, 2^30 or 2^40 | `setting 'NAME' has invalid value 'V'` |
 
 Nix holds some integer settings in 32 bits (`cores`, `max-jobs`,
-`max-call-depth`, `download-attempts`, the `narinfo-cache-*` TTLs and a few
+`max-call-depth`, `filetransfer-retry-attempts`, the `narinfo-cache-*` TTLs and a few
 more), so a value above 4294967295 is an error for them.
 
 ### How each setting is handled
@@ -327,12 +328,12 @@ Each Nix setting falls in a class for iets. Other pages refer to the numbers.
 | `show-trace` | the same as `--show-trace` |
 | `json-log-path` | `docs/reference/errors.md` |
 | `access-tokens`, `connect-timeout`, `stalled-download-timeout` | the flake input fetcher. The timeouts default to 15 s and 300 s; 0 is no limit, as in `filetransfer.hh`. `--option` reaches the fetcher too: the session keeps the settings of the first load |
-| `tarball-ttl` | how long iets reuses a fetched Git branch before asking the remote again; 3600 s, as in Nix |
+| `tarball-ttl` | how long iets reuses a fetched Git branch, or the commit that a forge named for a `getFlake` reference, before asking the remote again; 3600 s, as in Nix |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | `nix develop` |
-| `experimental-features` | ignored, as iets has every feature (`docs/reference/divergences.md`) |
+| `experimental-features` | iets always runs with the features it has. Classic mode falls back when the list names another one, and iets's own commands give one `ignored-setting` warning for it (`docs/reference/classic.md`, **Experimental features**) |
 
 An old name is its setting: `build-cores` is `cores`, `binary-caches` is
-`substituters`, and so on for every alias in Nix 2.34.8.
+`substituters`, and so on for every alias in Nix 2.36.0.
 
 **2. It goes to the daemon.** `max-jobs`, `cores`, `keep-going`,
 `keep-failed`, `substitute`, `fallback` and `max-silent-time` go as the
@@ -370,7 +371,7 @@ only timeout and max-silent-time; its URL has 'max-builds'`.
 
 | Setting | Why it holds |
 |:---|:---|
-| `allow-import-from-derivation`, `trace-import-from-derivation` | iets never builds during evaluation. It reads a derivation output that is already in the store only when `allow-import-from-derivation` is on and `trace-import-from-derivation` is off. In other cases an import from derivation is an error in iets's own commands, and a fallback in classic mode, where the real nix applies the setting. |
+| `allow-import-from-derivation`, `trace-import-from-derivation` | Applied as in Nix: off, an import fails with Nix's message, and traced, each import prints Nix's warning and the run is not cached. The read-only modes do not build (`docs/reference/divergences.md`). |
 | `eval-cache` | iets has no Nix evaluation cache. Its own caches check every input they read, and `--no-cache` turns them off. |
 | `warn-dirty`, `allow-dirty-locks`, `commit-lock-file-summary` | iets prints no dirty-tree warning and writes no lock file. |
 | `flake-registry`, `use-registries` | iets has no registry. A reference that needs one falls back, or is an error in iets's own commands. |
@@ -382,7 +383,7 @@ only timeout and max-silent-time; its URL has 'max-builds'`.
 Nix's default, from any file or from `--option`. Then `nix-instantiate`,
 `nix-build`, `nix-shell` and the `nix` subcommands fall back to the real
 nix, which applies it (`iets: falling back to nix-build: the setting
-'restrict-eval' is not implemented`). Two settings give a warning instead
+'abort-on-warn' is not implemented`). Two settings give a warning instead
 of a fallback: `accept-flake-config`, because a flake seldom has a
 `nixConfig`, and `log-lines`, which changes no result. The commands that
 cannot fall back, iets's own and `nix-eval-jobs`, give one warning per
@@ -391,12 +392,11 @@ top-level flake with a `nixConfig`: without one, Nix does nothing with it
 either.
 
 ```
-warning: setting 'restrict-eval' is ignored: iets has no restricted mode, so every path and URI stays readable
+warning: setting 'abort-on-warn' is ignored: builtins.warn never stops an evaluation
 ```
 
 | Setting | Nix's default | The reason in the warning |
 |:---|:---|:---|
-| `restrict-eval`, `allowed-uris` | `false`, empty | iets has no restricted mode, so every path and URI stays readable |
 | `eval-system` | empty | iets does not read it; `builtins.currentSystem` is `system`, or the system iets was built for |
 | `max-call-depth` | 10000 | the call depth limit is fixed at 10000 |
 | `accept-flake-config` | `false` | iets never applies a flake's `nixConfig` (`docs/reference/divergences.md`) |
@@ -420,7 +420,7 @@ Nix prints nothing for these, so the warning is a difference on stderr
 **5. Nix does not know it either.** You get `warning: unknown setting 'NAME'`,
 Nix's own text, once per name, with the code `unknown-setting`. The value is
 kept, but it never reaches a daemon: the override map takes only the settings
-of Nix 2.34.8. So a `nix.conf` written for a fork of Nix, with settings of its
+of Nix 2.36.0. So a `nix.conf` written for a fork of Nix, with settings of its
 own, gives these warnings and changes no result. As a flag, such a setting
 (`--NAME`) is an unknown flag: a usage error, or a fallback under a classic
 name.
@@ -428,9 +428,11 @@ name.
 Some settings are out of reach:
 
 - A setting of the system `nix.conf` that is both a client and a store
-  setting (`netrc-file`, `ssl-cert-file`, `http2`, the `download-*`
-  group) acts in the daemon only. iets's own fetcher does not read it. Use
-  `NIX_SSL_CERT_FILE` for the CA bundle. The fetcher retries a
+  setting (`ssl-cert-file`, `http2`, the `download-*` group) acts in the
+  daemon only. iets's own fetcher does not read it. Use
+  `NIX_SSL_CERT_FILE` for the CA bundle. The exceptions are
+  `connect-timeout`, `stalled-download-timeout` and `netrc-file`, which
+  the fetcher reads too (`docs/reference/flakes.md`, "`netrc-file`"). The fetcher retries a
   transient HTTP status with Nix's defaults and backoff. A 404, a 410 and
   an authorisation failure are final.
 - `extra-platforms`, `system-features` and the other store settings change
@@ -438,7 +440,7 @@ Some settings are out of reach:
 
 ## `pure-eval`
 
-`pure-eval` works as in Nix 2.34.8: the evaluation depends only on its
+`pure-eval` works as in Nix 2.36.0: the evaluation depends only on its
 locked inputs, and the answers and error messages are Nix's. The one rule
 iets adds is the one on a fetch from the local file system, under **What it
 changes**.
@@ -450,7 +452,7 @@ The rules are Nix's, per command:
 | Command | Default | Changed by |
 |:---|:---|:---|
 | `nix-instantiate`, `nix-build`, `nix-shell` | nix.conf `pure-eval`, else off | `--pure-eval`, `--no-pure-eval`, `--impure`, `--option pure-eval`; the last one wins |
-| `nix eval`, `nix build`, `nix develop`, `nix print-dev-env` | on (main.cc); nix.conf does not change it | the same flags. `-f`/`--file` turns it off, and is a usage error when `pure-eval` was **overridden** — set by a flag, a user `nix.conf`, `$NIX_CONFIG` or `--option`, whatever the value; the system `$NIX_CONF_DIR/nix.conf` does not count, because `loadConfFile` clears the bit after it (installables.cc:460). A flag that turns purity off takes `-f` instead of refusing it. iets falls back on the error |
+| `nix eval`, `nix build`, `nix run`, `nix develop`, `nix print-dev-env` | on (main.cc); nix.conf does not change it | the same flags. `-f`/`--file` turns it off, and is a usage error when `pure-eval` was **overridden** — set by a flag, a user `nix.conf`, `$NIX_CONFIG` or `--option`, whatever the value; the system `$NIX_CONF_DIR/nix.conf` does not count, because `loadConfFile` clears the bit after it (installables.cc:460). A flag that turns purity off takes `-f` instead of refusing it. iets falls back on the error |
 | `nix-eval-jobs` | `--flake`: on. Otherwise nix.conf, else off | `--impure` beats `--flake`; without `--flake`, `--pure-eval` and `--option pure-eval` |
 | the native commands (`iets eval`, `iets build`, …) | **on**, and the `pure` key in the user `iets.toml` changes it | `--pure-eval`, `--no-pure-eval`, `--impure`, `--option pure-eval`; `eval-jobs --flake` as nix-eval-jobs. nix.conf is read by `eval-jobs` only |
 
@@ -494,10 +496,8 @@ Classic mode falls back to the real nix on these, so the answer is Nix's:
 
 - an unlocked `git` input: Nix names it with query parameters
   (`?shallow=1`) that iets does not reproduce;
-- `getFlake` on a reference that may be locked, one with a `rev` or a
-  `narHash`;
-- `restrict-eval`, which is a separate setting. It has no effect, and gives
-  one `ignored-setting` warning (**How each setting is handled**, class 4).
+- `getFlake` on a `path` reference that may be locked, one with a `rev` or a
+  `narHash`.
 
 ### Caches
 

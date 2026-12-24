@@ -35,7 +35,7 @@ A few lints don't need evaluation. Each stays for its own reason.
 
 | Lint | Reason |
 |---|---|
-| `absolute-path-literal`, `short-path-literal`, `url-literal` | Nix 2.34 has a setting for each (`lint-absolute-path-literals`, `lint-short-path-literals`, `lint-url-literals`). iets follows Nix here. |
+| `absolute-path-literal`, `short-path-literal`, `url-literal` | Nix 2.36 has a setting for each (`lint-absolute-path-literals`, `lint-short-path-literals`, `lint-url-literals`). iets follows Nix here. |
 | `unknown-allow` | It checks that a `# iets: allow` comment names a lint in the registry. Without it, a typo silences nothing and tells nobody. |
 
 ## Finding sites

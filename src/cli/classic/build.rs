@@ -6,13 +6,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{
-    Argv, Common, common_flag, eval_config, eval_input, fallback, local, settings, store_given,
+    Argv, Common, building, common_flag, eval_config, eval_input, fallback, local, settings,
+    store_given,
 };
 use crate::api::build::{Dispatch, Root};
-use crate::api::{EvalArgs, Input, build as apibuild, installable};
+use crate::api::{self, EvalArgs, Input, build as apibuild, installable};
 use crate::build::render::Style;
 use crate::cli::render;
-use crate::cli::{self, Outcome, Run, abs_path, auto_args, cwd, devenv};
+use crate::cli::{self, Outcome, Run, auto_args, cwd, devenv};
 use crate::error;
 use crate::eval::{EvalConfig, Evaluator};
 use crate::provenance::{Provenance, SourceMap};
@@ -82,7 +83,7 @@ pub fn main(argv: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&b.c, &cfg);
+    let ec = building(eval_config(&b.c, &cfg), &transport, &options);
     let run_ = cached(&b, ec);
     // a hit skips the evaluation and nothing else: the upload, the build, the
     // links and the printing all happen in `realise`, as on a miss
@@ -218,7 +219,7 @@ fn realise(
     }
     let cwd = cwd();
     let mut out = String::new();
-    let mut links: Vec<(String, Option<String>)> = Vec::new();
+    let mut links = Vec::new();
     let mut kept: Vec<(String, String)> = Vec::new();
     for (r, path) in roots.iter().zip(&paths) {
         let drv = r.drv.to_string();
@@ -237,7 +238,7 @@ fn realise(
                 link.push('-');
                 link.push_str(&r.output);
             }
-            let link = String::from_utf8_lossy(&abs_path(&link, &cwd)).into_owned();
+            let link = api::abs_pathbuf(&link, &cwd);
             links.push((path.clone(), Some(link)));
         }
         out.push_str(path);

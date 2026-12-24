@@ -8,10 +8,14 @@ pub mod drvshow;
 pub mod fmt;
 pub mod instantiate;
 pub mod nix;
+pub mod run;
 pub mod shell;
 
+pub use crate::api::lookup_file_arg;
 use crate::session::exit;
 use crate::sys::process;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::process::Command;
 
 use crate::cli::{EvalArgs, EvalFlags, abs_path, eval_flag, full_includes, jobs};
@@ -103,6 +107,79 @@ impl Argv<'_> {
     }
 }
 
+/// command.cc:MixEnvironment: the flags of `nix develop` and `nix run` that
+/// change the environment of the program they start.
+#[derive(Default)]
+pub struct MixEnvironment {
+    ignore: bool,
+    keep: Vec<OsString>,
+    set: Vec<(String, String)>,
+    unset: Vec<String>,
+}
+
+impl MixEnvironment {
+    /// `Ok(true)`: consumed. `Ok(false)`: not one of ours. `Err`: a usage
+    /// error, in Nix's words.
+    pub fn flag(&mut self, a: &mut Argv, s: &str) -> Result<bool, String> {
+        match s {
+            "-i" | "--ignore-env" | "--ignore-environment" => self.ignore = true,
+            "-k" | "--keep" | "--keep-env-var" => self.keep.push(argv::os(&a.value(s)?)),
+            "-u" | "--unset" | "--unset-env-var" => {
+                let name = a.value(s)?;
+                if self.set.iter().any(|(n, _)| *n == name) {
+                    return Err(format!(
+                        "Cannot unset environment variable '{name}' that is set with '--set-env-var'"
+                    ));
+                }
+                self.unset.push(name);
+            }
+            "-s" | "--set-env-var" => {
+                let name = a.value(s)?;
+                let value = a.value(s)?;
+                if self.unset.contains(&name) {
+                    return Err(format!(
+                        "Cannot set environment variable '{name}' that is unset with '--unset-env-var'"
+                    ));
+                }
+                if self.set.iter().any(|(n, _)| *n == name) {
+                    return Err(format!(
+                        "Duplicate definition of environment variable '{name}' with '--set-env-var' is ambiguous"
+                    ));
+                }
+                self.set.push((name, value));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The checks `setEnviron` makes before it changes anything.
+    pub fn check(&self) -> Result<(), String> {
+        if self.ignore && !self.unset.is_empty() {
+            return Err("--unset-env-var does not make sense with --ignore-env".into());
+        }
+        if !self.ignore && !self.keep.is_empty() {
+            return Err("--keep-env-var does not make sense without --ignore-env".into());
+        }
+        Ok(())
+    }
+
+    /// `setEnviron` on `env`: `--ignore-env` first, then the variables that
+    /// are set, then those that are unset.
+    pub fn apply(&self, mut env: BTreeMap<OsString, OsString>) -> BTreeMap<OsString, OsString> {
+        if self.ignore {
+            env.retain(|k, _| self.keep.contains(k));
+        }
+        for (n, v) in &self.set {
+            env.insert(argv::os(n), argv::os(v));
+        }
+        for n in &self.unset {
+            env.remove(&argv::os(n));
+        }
+        env
+    }
+}
+
 /// `Ok(true)`: consumed. `Ok(false)`: not one of ours. `Err`: fall back.
 pub fn common_flag(c: &mut Common, a: &mut Argv, s: &str) -> Result<bool, String> {
     if eval_flag(&mut c.flags, s, || a.value(s))? {
@@ -163,8 +240,12 @@ fn settings_with(c: &Common, use_builder: bool) -> Result<(Config, Transport, Op
     // a nix.conf Nix itself refuses is no reason to hand it to Nix: it stops
     // at the same value with the same text (config-impl.hh:151)
     let cfg = Config::read(&c.flags.overrides).unwrap_or_else(|e| exit(e.report()));
-    if let Some(name) = cfg.left_to_nix() {
-        return Err(format!("the setting '{name}' is not implemented"));
+    // Native `iets search` and `iets run` share this path. They warn about
+    // ignored settings in announce() and keep going.
+    if log::classic()
+        && let Some(why) = cfg.left_to_nix()
+    {
+        return Err(why);
     }
     cfg.announce();
     let url = if use_builder {
@@ -232,10 +313,19 @@ pub fn eval_config_with(c: &Common, cfg: &Config, cache: &EvalArgs) -> EvalConfi
     EvalConfig::new()
         .system(&cfg.system())
         .pure(pure)
+        .restrict_eval(cfg.restrict_eval())
+        .allowed_uris(cfg.allowed_uris())
         .search_path(full_includes(&c.flags.includes))
         .ir_cache(cache.ir_cache())
         .lints(lint::Config::off())
         .lint_root(&entry)
+}
+
+/// `ec` that builds imports on `transport` with the command's own `options`.
+pub fn building(ec: EvalConfig, transport: &Transport, options: &Options) -> EvalConfig {
+    ec.builds(true)
+        .builder_transport(transport.clone())
+        .builder_options(Some(options.clone()))
 }
 
 /// Nix reads `--file -` from stdin. Delegate before looking up a cached result.
@@ -244,16 +334,6 @@ pub(super) fn check_file(file: Option<&str>) -> Result<(), String> {
         return Err("reading the expression from stdin is not implemented".into());
     }
     Ok(())
-}
-
-/// `lookupFileArg`: `<name>` goes through the search path, anything else is a
-/// path relative to the working directory.
-pub fn lookup_file_arg(ev: &mut Evaluator, f: &str, cwd: &[u8]) -> EvalResult<Vec<u8>> {
-    if f.len() > 2 && f.starts_with('<') && f.ends_with('>') {
-        let entries = ev.search_path().to_vec();
-        return ev.find_file(&entries, &f.as_bytes()[1..f.len() - 1], Pos::NONE);
-    }
-    Ok(abs_path(f, cwd))
 }
 
 /// One of the positional arguments, evaluated: an expression under `-E`,
@@ -275,6 +355,27 @@ mod tests {
         let all: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         let mut a = Argv { all: &all, i: 0 };
         nix::global_flag(&mut Common::default(), &mut a, &all[0])
+    }
+
+    /// An import builds on the command's store as its URL says, not on the
+    /// display name, which drops the SSH parameters.
+    #[test]
+    fn an_import_builds_on_the_whole_store_url() {
+        let url =
+            "ssh-ng://u@host:2222?remote-program=/opt/nix/bin/nix-daemon&ssh-key=/k&compress=true";
+        let t = transport_of(url, config::DEFAULT_SYSTEM).unwrap();
+        assert!(matches!(
+            &t,
+            Transport::Ssh {
+                port: Some(2222),
+                key: Some(_),
+                compress: true,
+                ..
+            }
+        ));
+        let ev = building(EvalConfig::new(), &t, &Options::default()).build();
+        let builder = format!("{:?}", ev.realise.builder());
+        assert_eq!(builder, format!("Transport({t:?})"));
     }
 
     #[test]
@@ -311,7 +412,7 @@ mod tests {
             Ok(true)
         );
         assert_eq!(
-            flag(&["--experimental-features", "parse-toml-timestamps"]),
+            flag(&["--experimental-features", "ca-derivations"]),
             Ok(true)
         );
         let all = vec!["-v".to_string()];

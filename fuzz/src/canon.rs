@@ -1,6 +1,6 @@
 //! iets's syntax tree in the form `parse-oracle` prints Nix's: the
 //! desugaring of `parser.y` and the attribute merge of `parser-state.hh`
-//! (Nix 2.34.8), applied to the raw tree iets's parser keeps.
+//! (Nix 2.36.0), applied to the raw tree iets's parser keeps.
 
 use crate::sx::{Sx, atom, float, node};
 use iets::syntax::ast::{
@@ -228,11 +228,11 @@ impl Canon<'_> {
             literal.len()
         });
         let mut resolved = match p.kind {
-            PathKind::Home => [HOME.as_bytes(), token].concat(),
+            PathKind::Home => canon_path(&[HOME.as_bytes(), token].concat()),
             PathKind::Absolute => canon_path(token),
             _ => canon_path(&[BASE.as_bytes(), b"/", token].concat()),
         };
-        if p.kind != PathKind::Home && token.len() > 1 && token.ends_with(b"/") {
+        if (p.kind == PathKind::Home || token.len() > 1) && token.ends_with(b"/") {
             resolved.push(b'/');
         }
         let head = node("path", vec![Sx::Str(resolved)]);

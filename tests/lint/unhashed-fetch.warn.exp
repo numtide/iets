@@ -1,6 +1,6 @@
 warning: [unhashed-fetch] `fetchTarball` is called without a hash, narHash or rev: the result is not reproducible
   at /pwd/lint/unhashed-fetch.nix:1:1
-error: builtins.fetchTarball without a sha256 is not supported
+error: unable to download 'file:///var/empty/x.tar.gz': no cache directory to hold it
        at /pwd/lint/unhashed-fetch.nix:1:1
        … while calling the 'fetchTarball' builtin at /pwd/lint/unhashed-fetch.nix:1:1
        … while calling the 'importRaw' builtin

@@ -1,5 +1,5 @@
 //! The eval target. The input chooses a small expression of a known type
-//! (`generate`). iets and Nix 2.34.8 (`eval-oracle`) evaluate it in pure
+//! (`generate`). iets and Nix 2.36.0 (`eval-oracle`) evaluate it in pure
 //! mode and force it deeply. The two must print the same value, as
 //! `nix-instantiate --eval --strict` prints it, or both must fail. Error
 //! messages are not compared.

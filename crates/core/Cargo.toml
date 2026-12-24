@@ -48,8 +48,12 @@ brotli-decompressor = "6"
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 tonic = { version = "0.14", default-features = false, features = ["codegen", "channel", "transport", "tls-ring"] }
 tonic-prost = "0.14"
+buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-utf8"] }
+connectrpc = { version = "0.10", default-features = false, features = ["client", "zstd"] }
+http = "1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 prost = "0.14"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1"
 # The HTTP client (src/fetch/http/client.rs): the HTTP and TLS halves are the
 # ones tonic already brings.
@@ -84,9 +88,10 @@ stats2 = []
 testkit = ["iets-store/testkit", "iets-sys/testkit"]
 
 [build-dependencies]
+buffa-codegen = "0.9.2"
+connectrpc-build = "0.10"
 sha2 = "0.11"
 tonic-prost-build = "0.14"
-protox = "0.10"
 
 [dev-dependencies]
 iets-sys = { path = "../sys", features = ["testkit"] }

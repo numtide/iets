@@ -11,6 +11,7 @@
   nix-eval-jobs,
   path,
   ast-grep,
+  buf,
   craneLib,
   commonArgs,
   sources,
@@ -140,6 +141,16 @@ in
   ast-grep = runCommand "iets-ast-grep" {
     nativeBuildInputs = [ ast-grep ];
   } "cd ${sources.astGrep} && ast-grep scan && touch $out";
+  # crates/core/proto/buf.yaml; nix_remote.proto is vendored verbatim
+  buf = runCommand "iets-buf" {
+    nativeBuildInputs = [ buf ];
+  } ''
+    export HOME=$TMPDIR
+    cd ${sources.proto}/crates/core/proto
+    buf lint
+    buf format --diff --exit-code --exclude-path nix_remote.proto
+    touch $out
+  '';
   # VERSION is what the release effect publishes; cargo cannot read it
   version =
     let

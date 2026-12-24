@@ -40,7 +40,9 @@ use crate::lint::{LintId, purity};
 use crate::source::scm;
 use crate::store::hash::{HashAlgo, Hasher};
 use crate::store::locate::references_in;
-use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
+use crate::store::nar::{
+    FileType, PathFilter, TreeSink, TreeWriter, nar_hash_filtered, visit_path,
+};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
 use crate::trace::{self, Kind, Obs};
@@ -753,22 +755,42 @@ impl SrcPath {
     /// filter is the caller's to apply ([`SrcPath::accepts`]), because a dump
     /// that records the tree must see what the filter hides.
     pub fn dump(&self, sink: &mut dyn io::Write, filter: &mut PathFilter<'_>) -> io::Result<()> {
+        let mut w = TreeWriter::new(sink);
+        w.header()?;
+        self.visit_filtered(&mut w, filter)?;
+        w.flush()
+    }
+
+    /// The NAR of the store copy: under the tree's own filter.
+    pub fn nar(&self, sink: &mut dyn io::Write) -> io::Result<()> {
+        self.dump(sink, &mut |p, _| self.accepts(p))
+    }
+
+    /// Walks the store copy in canonical NAR order under the tree's own filter.
+    pub fn visit<S: TreeSink>(&self, sink: &mut S) -> io::Result<()> {
+        self.visit_filtered(sink, &mut |p, _| self.accepts(p))
+    }
+
+    fn visit_filtered<S: TreeSink>(
+        &self,
+        sink: &mut S,
+        filter: &mut PathFilter<'_>,
+    ) -> io::Result<()> {
         match &self.src {
-            Src::Fs { root, .. } => dump_path(&below(root, &self.rel), sink, filter),
+            Src::Fs { root, .. } => visit_path(&below(root, &self.rel), sink, filter),
             Src::Spool { name, .. } => treestore::get(name)
                 .ok_or_else(|| {
                     io::Error::other(format!(
                         "the input store no longer holds '{name}'; evaluate again to fetch it"
                     ))
                 })?
-                .dump(&self.rel, &self.in_spool(), sink, filter),
-            Src::Mem(b) => dump_string(b, sink),
+                .visit(&self.rel, &self.in_spool(), sink, filter),
+            Src::Mem(b) => {
+                let len = u64::try_from(b.len())
+                    .map_err(|_| io::Error::other("in-memory source exceeds u64 length"))?;
+                sink.regular(false, len, &mut b.as_slice())
+            }
         }
-    }
-
-    /// The NAR of the store copy: under the tree's own filter.
-    pub fn nar(&self, sink: &mut dyn io::Write) -> io::Result<()> {
-        self.dump(sink, &mut |p, _| self.accepts(p))
     }
 }
 

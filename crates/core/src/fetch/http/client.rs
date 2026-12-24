@@ -168,9 +168,11 @@ fn redirect(first: &Url, from: &Url, to: &Url) -> result::Result<bool, &'static 
 
 /// Process-wide on purpose: it is immutable, costly to build, and holds no
 /// run state, so two sessions may share it.
-fn tls() -> Result<Arc<rustls::ClientConfig>> {
-    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    if let Some(cfg) = TLS.get() {
+pub(crate) fn tls_config(
+    cell: &'static OnceLock<Arc<rustls::ClientConfig>>,
+    alpn: &[u8],
+) -> Result<Arc<rustls::ClientConfig>> {
+    if let Some(cfg) = cell.get() {
         return Ok(cfg.clone());
     }
     let roots = rustls::RootCertStore::from_iter(roots::roots()?.iter().cloned());
@@ -180,8 +182,13 @@ fn tls() -> Result<Arc<rustls::ClientConfig>> {
     let mut cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(TLS.get_or_init(|| Arc::new(cfg)).clone())
+    cfg.alpn_protocols = vec![alpn.to_vec()];
+    Ok(cell.get_or_init(|| Arc::new(cfg)).clone())
+}
+
+fn tls() -> Result<Arc<rustls::ClientConfig>> {
+    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    tls_config(&TLS, b"http/1.1")
 }
 
 const ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";

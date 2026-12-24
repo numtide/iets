@@ -36,7 +36,7 @@ use std::{result, str};
 
 use crate::error::{Error, Result};
 use crate::store::hash::{Hash, HashAlgo, Hasher};
-use crate::store::nar::{FileType, NAR_MAX_DEPTH, PathFilter, TreeWriter};
+use crate::store::nar::{FileType, NAR_MAX_DEPTH, PathFilter, TreeSink, TreeWriter};
 use crate::treestore::pack::{Id, Packs};
 
 use super::unpack;
@@ -893,18 +893,6 @@ impl Tree {
         Ok(file.hash.finish())
     }
 
-    /// The NAR of `node`, with `filter` asked about every entry below it under
-    /// the path Nix would show (`shown`), as `nar::dump_path` asks.
-    pub fn dump_filtered(
-        &self,
-        node: &Node,
-        shown: &Path,
-        sink: &mut dyn Write,
-        filter: &mut PathFilter<'_>,
-    ) -> io::Result<()> {
-        self.write(node, Some(shown), sink, filter)
-    }
-
     fn write(
         &self,
         node: &Node,
@@ -918,13 +906,23 @@ impl Tree {
         w.flush()
     }
 
+    pub fn visit_filtered<S: TreeSink>(
+        &self,
+        node: &Node,
+        shown: &Path,
+        sink: &mut S,
+        filter: &mut PathFilter<'_>,
+    ) -> io::Result<()> {
+        self.node(node, Some(shown), sink, filter, 0)
+    }
+
     /// One node into the writer, in NAR order. The index already holds every
     /// directory's entries sorted by name, so this walk only follows them.
-    fn node(
+    fn node<S: TreeSink>(
         &self,
         n: &Node,
         shown: Option<&Path>,
-        w: &mut TreeWriter<'_>,
+        w: &mut S,
         filter: &mut PathFilter<'_>,
         depth: usize,
     ) -> io::Result<()> {

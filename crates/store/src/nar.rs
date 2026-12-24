@@ -324,25 +324,67 @@ pub fn walk_root(path: &Path) -> &[u8] {
     root
 }
 
+/// Receiver for a file system tree walked in canonical NAR order (pre-order,
+/// directory entries sorted by raw byte name).
+pub trait TreeSink {
+    fn regular(&mut self, executable: bool, len: u64, src: &mut dyn Read) -> io::Result<()>;
+    fn symlink(&mut self, target: &[u8]) -> io::Result<()>;
+    fn dir(&mut self) -> io::Result<()>;
+    fn entry(&mut self, name: &[u8]) -> io::Result<()>;
+    fn end_entry(&mut self) -> io::Result<()>;
+    fn end_dir(&mut self) -> io::Result<()>;
+}
+
+impl TreeSink for TreeWriter<'_> {
+    fn regular(&mut self, executable: bool, len: u64, src: &mut dyn Read) -> io::Result<()> {
+        TreeWriter::regular(self, executable, len, src)
+    }
+    fn symlink(&mut self, target: &[u8]) -> io::Result<()> {
+        TreeWriter::symlink(self, target)
+    }
+    fn dir(&mut self) -> io::Result<()> {
+        TreeWriter::dir(self)
+    }
+    fn entry(&mut self, name: &[u8]) -> io::Result<()> {
+        TreeWriter::entry(self, name)
+    }
+    fn end_entry(&mut self) -> io::Result<()> {
+        TreeWriter::end_entry(self)
+    }
+    fn end_dir(&mut self) -> io::Result<()> {
+        TreeWriter::end_dir(self)
+    }
+}
+
 /// Mirrors archive.cc:SourceAccessor::dumpPath; writes the NAR of `path` into `sink`.
 pub fn dump_path(path: &Path, sink: &mut dyn Write, filter: &mut PathFilter<'_>) -> io::Result<()> {
+    let mut w = TreeWriter::new(sink);
+    w.header()?;
+    visit_path(path, &mut w, filter)?;
+    w.flush()
+}
+
+/// Walks `path` in canonical NAR order, driving `sink` for every accepted node.
+pub fn visit_path<S: TreeSink>(
+    path: &Path,
+    sink: &mut S,
+    filter: &mut PathFilter<'_>,
+) -> io::Result<()> {
     let ft = FileType::of(fs::symlink_metadata(path)?.file_type());
     let mut w = Walk {
-        w: TreeWriter::new(sink),
+        w: sink,
         path: walk_root(path).to_vec(),
         names: Vec::with_capacity(4096),
         index: Vec::with_capacity(256),
     };
-    w.w.header()?;
-    w.node(ft, filter, 0)?;
-    w.w.flush()
+    w.node(ft, filter, 0)
 }
 
 /// The scratch a dump reuses at every level: one path buffer, one arena of entry
 /// names and one entry index, all kept to stack discipline, so walking 40k
 /// entries allocates nothing past the first few levels.
-struct Walk<'a> {
-    w: TreeWriter<'a>,
+struct Walk<'a, S> {
+    w: &'a mut S,
     /// The absolute path of the node being written, as bytes. `PathBuf::pop`
     /// re-parses the whole path to find the last separator; truncation does not.
     path: Vec<u8>,
@@ -351,7 +393,7 @@ struct Walk<'a> {
     index: Vec<(u32, u32, FileType)>,
 }
 
-impl Walk<'_> {
+impl<S: TreeSink> Walk<'_, S> {
     fn cur(&self) -> &Path {
         Path::new(OsStr::from_bytes(&self.path))
     }

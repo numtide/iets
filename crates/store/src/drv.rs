@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::{error, fmt, fs, str};
 
+use serde_core::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+
 use crate::bytescan::Escapes;
 use crate::sys::fx::FxHashMap;
 
@@ -99,6 +101,97 @@ pub struct Derivation {
     pub args: Vec<Vec<u8>>,
     pub env: Vec<(String, Vec<u8>)>,
     pub structured_attrs: Option<String>,
+}
+
+/// Scheduling subset of Nix's `DerivationOptions`, extracted in one pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulingOptions {
+    pub required_system_features: BTreeSet<String>,
+    pub allow_substitutes: bool,
+    pub prefer_local_build: bool,
+}
+
+fn json_string_set(value: serde_json::Value) -> BTreeSet<String> {
+    let serde_json::Value::Array(items) = value else {
+        return BTreeSet::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Streams a `__json` object with `serde_json`, skipping unrelated values via
+/// `IgnoredAny` so no DOM is built. Duplicate keys follow last-key-wins.
+fn parse_scheduling_json(doc: &str) -> Option<(bool, bool, BTreeSet<String>)> {
+    enum Field {
+        AllowSubstitutes,
+        PreferLocalBuild,
+        RequiredSystemFeatures,
+        Other,
+    }
+
+    impl<'de> Deserialize<'de> for Field {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = Field;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON object key")
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Field, E> {
+                    Ok(match v {
+                        "allowSubstitutes" => Field::AllowSubstitutes,
+                        "preferLocalBuild" => Field::PreferLocalBuild,
+                        "requiredSystemFeatures" => Field::RequiredSystemFeatures,
+                        _ => Field::Other,
+                    })
+                }
+            }
+            de.deserialize_identifier(FieldVisitor)
+        }
+    }
+
+    struct SchedulingVisitor;
+
+    impl<'de> Visitor<'de> for SchedulingVisitor {
+        type Value = (bool, bool, BTreeSet<String>);
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut allow = true;
+            let mut local = false;
+            let mut features = BTreeSet::new();
+            while let Some(key) = map.next_key::<Field>()? {
+                match key {
+                    Field::AllowSubstitutes => {
+                        allow = map.next_value::<serde_json::Value>()?.as_bool() == Some(true);
+                    }
+                    Field::PreferLocalBuild => {
+                        local = map.next_value::<serde_json::Value>()?.as_bool() == Some(true);
+                    }
+                    Field::RequiredSystemFeatures => {
+                        features = json_string_set(map.next_value::<serde_json::Value>()?);
+                    }
+                    Field::Other => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok((allow, local, features))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(doc);
+    let out = de.deserialize_map(SchedulingVisitor).ok()?;
+    de.end().ok()?;
+    Some(out)
 }
 
 /// Mirrors derivations.hh:DrvHash.
@@ -719,6 +812,55 @@ impl Derivation {
     /// `env_get` of a value that is UTF-8; `None` for one that is not.
     pub fn env_str(&self, key: &str) -> Option<&str> {
         self.env_get(key).and_then(|v| str::from_utf8(v).ok())
+    }
+
+    /// Extracts `requiredSystemFeatures` (including inferred `ca-derivations`),
+    /// `allowSubstitutes`, and `preferLocalBuild` in one pass over `__json`.
+    pub fn scheduling_options(&self) -> SchedulingOptions {
+        let mut allow_substitutes = true;
+        let mut prefer_local_build = false;
+        let mut required_system_features = BTreeSet::new();
+        if let Some(json) = &self.structured_attrs {
+            if let Some(parsed) = parse_scheduling_json(document_of(json)) {
+                (
+                    allow_substitutes,
+                    prefer_local_build,
+                    required_system_features,
+                ) = parsed;
+            } else {
+                // `serde_json` caps nesting at 128; fall back to the iterative
+                // parser (which also returns empty on malformed JSON).
+                for (key, value) in members(json.as_bytes(), |k| match k {
+                    "allowSubstitutes" => Some("allowSubstitutes"),
+                    "preferLocalBuild" => Some("preferLocalBuild"),
+                    "requiredSystemFeatures" => Some("requiredSystemFeatures"),
+                    _ => None,
+                }) {
+                    match key {
+                        "allowSubstitutes" => allow_substitutes = value == "true",
+                        "preferLocalBuild" => prefer_local_build = value == "true",
+                        "requiredSystemFeatures" => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&value) {
+                                required_system_features = json_string_set(v);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            allow_substitutes = self.allow_substitutes();
+            prefer_local_build = self.env_get("preferLocalBuild").is_some_and(|v| v == b"1");
+            required_system_features = self.declared_system_features();
+        }
+        if !self.has_known_output_paths() {
+            required_system_features.insert("ca-derivations".into());
+        }
+        SchedulingOptions {
+            required_system_features,
+            allow_substitutes,
+            prefer_local_build,
+        }
     }
 
     pub fn allow_substitutes(&self) -> bool {
@@ -1750,5 +1892,86 @@ pub mod tests {
             drv.required_system_features(),
             BTreeSet::from(["kvm".into()])
         );
+    }
+
+    #[test]
+    fn scheduling_options_matches_members_and_edge_cases() {
+        for (path, text) in fixtures() {
+            let drv = Derivation::parse(&text, Derivation::name_from_path(&path).unwrap()).unwrap();
+            let opts = drv.scheduling_options();
+            assert_eq!(opts.allow_substitutes, drv.allow_substitutes(), "{path}");
+            assert_eq!(
+                opts.required_system_features,
+                drv.required_system_features(),
+                "{path}"
+            );
+            let want_local = match &drv.structured_attrs {
+                Some(json) => members(json.as_bytes(), |k| {
+                    (k == "preferLocalBuild").then_some("preferLocalBuild")
+                })
+                .first()
+                .is_some_and(|(_, v)| v == "true"),
+                None => drv.env_get("preferLocalBuild").is_some_and(|v| v == b"1"),
+            };
+            assert_eq!(opts.prefer_local_build, want_local, "{path}");
+        }
+
+        let deep = format!(
+            r#"{{"pad":{}{},"preferLocalBuild":true}}"#,
+            "[".repeat(8192),
+            "]".repeat(8192)
+        );
+        let cases: &[(&str, bool, bool, &[&str])] = &[
+            ("{}", true, false, &[]),
+            (
+                "\u{feff} {\"allowSubstitutes\": false, \"preferLocalBuild\": true} \0}",
+                false,
+                true,
+                &[],
+            ),
+            (
+                r#"{"allowSubstitutes":false,"allowSubstitutes":true,"requiredSystemFeatures":["kvm"],"requiredSystemFeatures":"nope"}"#,
+                true,
+                false,
+                &[],
+            ),
+            (
+                r#"{"\u0061llowSubstitutes":false,"requiredSystemFeatures":["kvm",1,"big-parallel"]}"#,
+                false,
+                false,
+                &["big-parallel", "kvm"],
+            ),
+            (
+                r#"{"nested":{"preferLocalBuild":true,"allowSubstitutes":false},"esc":"a\\\"b\\","preferLocalBuild":"true"}"#,
+                true,
+                false,
+                &[],
+            ),
+            (r#"{"allowSubstitutes":"true"}"#, false, false, &[]),
+            (&deep, true, true, &[]),
+            ("[1]", true, false, &[]),
+            (r#"{"allowSubstitutes":false,"x":[1,2"#, true, false, &[]),
+            (r#"{"allowSubstitutes":false,"x":[}"#, true, false, &[]),
+            (r#"{"allowSubstitutes":false,"x":"unterm"#, true, false, &[]),
+            (
+                "{\"allowSubstitutes\":false,\"x\":\"a\0b\"}",
+                true,
+                false,
+                &[],
+            ),
+            (r#"{"allowSubstitutes":false} trailing"#, true, false, &[]),
+            (r#"{"allowSubstitutes":}"#, true, false, &[]),
+        ];
+        for &(json, want_allow, want_local, want_feats) in cases {
+            let drv = Derivation {
+                structured_attrs: Some(json.to_owned()),
+                ..Default::default()
+            };
+            let opts = drv.scheduling_options();
+            let want_feats: BTreeSet<String> = want_feats.iter().map(|&s| s.to_owned()).collect();
+            assert_eq!(opts.allow_substitutes, want_allow, "{json:.80}");
+            assert_eq!(opts.prefer_local_build, want_local, "{json:.80}");
+            assert_eq!(opts.required_system_features, want_feats, "{json:.80}");
+        }
     }
 }

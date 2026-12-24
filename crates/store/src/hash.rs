@@ -381,33 +381,62 @@ pub fn nix32_encode_into(s: &mut String, bytes: &[u8]) {
     }
 }
 
+/// Decodes `bytes` (non-empty Nix32) into a zeroed `out` of length
+/// `(bytes.len() * 5 - 5) / 8 + 1`, returning any non-zero trailing carry byte.
+fn nix32_decode_into(bytes: &[u8], out: &mut [u8]) -> Result<u8, HashError> {
+    let mut overflow = 0u8;
+    for n in 0..bytes.len() {
+        let c = bytes[bytes.len() - n - 1];
+        let digit = NIX32_DIGITS[usize::from(c)];
+        if digit == 0xff {
+            return Err(HashError(format!(
+                "invalid character in Nix32 (Nix's Base32 variation) string: '{}'",
+                char::from(c)
+            )));
+        }
+        let b = n * 5;
+        let i = b / 8;
+        let j = b % 8;
+        out[i] |= digit << j;
+        let carry = digit.checked_shr((8 - j) as u32).unwrap_or(0);
+        if carry != 0 {
+            if let Some(next) = out.get_mut(i + 1) {
+                *next |= carry;
+            } else {
+                overflow |= carry;
+            }
+        }
+    }
+    Ok(overflow)
+}
+
 /// Mirrors base-nix-32.cc:BaseNix32::decode.
 pub fn nix32_decode(s: &str) -> Result<Vec<u8>, HashError> {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    let mut res: Vec<u8> = vec![0; (bytes.len() * 5 - 5) / 8 + 1];
-    for n in 0..bytes.len() {
-        let c = bytes[bytes.len() - n - 1];
-        let digit = NIX32_DIGITS[c as usize];
-        if digit == 0xff {
-            return Err(HashError(format!(
-                "invalid character in Nix32 (Nix's Base32 variation) string: '{}'",
-                c as char
-            )));
-        }
-        let b = n * 5;
-        let i = b / 8;
-        let j = b % 8;
-        res[i] |= digit << j;
-        let carry = digit.checked_shr((8 - j) as u32).unwrap_or(0);
-        if carry != 0 {
-            if res.len() < i + 2 {
-                res.resize(i + 2, 0);
-            }
-            res[i + 1] |= carry;
-        }
+    let mut res = vec![0; (bytes.len() * 5 - 5) / 8 + 1];
+    let overflow = nix32_decode_into(bytes, &mut res)?;
+    if overflow != 0 {
+        res.push(overflow);
+    }
+    Ok(res)
+}
+
+/// Decodes a Nix32 string into a fixed-size `[u8; N]` without allocating.
+pub fn nix32_decode_fixed<const N: usize>(s: &str) -> Result<[u8; N], HashError> {
+    let bytes = s.as_bytes();
+    let expected_len = if N == 0 { 0 } else { (N * 8).div_ceil(5) };
+    if bytes.len() != expected_len {
+        return Err(HashError(format!(
+            "invalid Nix32 length {}, expected {expected_len}",
+            bytes.len()
+        )));
+    }
+    let mut res = [0u8; N];
+    if N > 0 && nix32_decode_into(bytes, &mut res)? != 0 {
+        return Err(HashError("non-zero padding bits in Nix32 string".into()));
     }
     Ok(res)
 }

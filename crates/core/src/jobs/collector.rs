@@ -30,6 +30,7 @@ use std::{env, fs, thread};
 
 use super::instantiate::Instantiator;
 use super::line::{Line, json_str, json_str_list, split_object, stats_json};
+use super::submit::Submitter;
 use super::{
     FNV_BASIS, Node, attr_join, error_line, find_along_attr_path, fnv_step, node, validate_names,
 };
@@ -49,6 +50,9 @@ pub const MSG_OK: &str = "ok";
 pub const MSG_EXIT: &str = "exit";
 pub const MSG_DO: &str = "do ";
 pub const MSG_NIX_CONFIG: &str = "nix-config";
+/// Before the error line of a job the worker already answered `ok` for; a bare
+/// error line answers the last `do`.
+pub const MSG_LATE: &str = "late ";
 
 pub type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -79,19 +83,38 @@ fn read_peak_rss_mb(status: &mut String) -> u64 {
         .map_or(0, |kb| kb / 1024)
 }
 
+/// Where a worker sends evaluated jobs before reporting them to the collector.
+pub enum WorkerOutput {
+    Direct,
+    Instantiate(Instantiator),
+    Submit(Submitter),
+}
+
+/// Reports a job whose submission ended after its `do` was answered.
+pub fn write_settled(out: &Out, line: &Line) {
+    let mut text = line.render();
+    if matches!(line, Line::Error(_)) {
+        text.splice(0..0, MSG_LATE.bytes());
+    }
+    write_out(out, &text);
+}
+
 /// The worker side (worker.cc:worker): serve `do` requests from stdin until
 /// `exit` or the memory limit.
 pub fn run_worker(
     ev: &mut Evaluator,
     root: Word,
-    inst: Option<Instantiator>,
+    output: WorkerOutput,
     max_memory_mb: u64,
     out: &Out,
 ) -> Result<()> {
-    let restart = serve_commands(ev, root, inst.as_ref(), max_memory_mb, out);
-    if let Some(inst) = inst
-        && let Err(e) = inst.finish()
-    {
+    let restart = serve_commands(ev, root, &output, max_memory_mb, out);
+    let flushed = match output {
+        WorkerOutput::Direct => Ok(()),
+        WorkerOutput::Instantiate(inst) => inst.finish().map(|_| ()),
+        WorkerOutput::Submit(sub) => sub.finish().map(|_| ()),
+    };
+    if let Err(e) = flushed {
         if restart.is_ok() {
             return Err(e);
         }
@@ -106,7 +129,7 @@ pub fn run_worker(
 fn serve_commands(
     ev: &mut Evaluator,
     root: Word,
-    inst: Option<&Instantiator>,
+    output: &WorkerOutput,
     max_memory_mb: u64,
     out: &Out,
 ) -> Result<bool> {
@@ -147,9 +170,10 @@ fn serve_commands(
                 Ok(Node::Job(mut job)) => {
                     job.extra.insert("stats".into(), stats);
                     let line = Line::Job(job);
-                    match inst {
-                        Some(i) => i.push(line),
-                        None => write_out(out, &line.render()),
+                    match output {
+                        WorkerOutput::Direct => write_out(out, &line.render()),
+                        WorkerOutput::Instantiate(i) => i.push(line),
+                        WorkerOutput::Submit(s) => s.push(line),
                     }
                     MSG_OK.into()
                 }
@@ -184,7 +208,11 @@ fn serve_commands(
                 Err(e) => {
                     let mut line = error_line(ev, &path, &e);
                     line.stats = Some(stats);
-                    line.render()
+                    let rendered = line.render();
+                    if let WorkerOutput::Submit(s) = output {
+                        s.push(Line::Error(line));
+                    }
+                    rendered
                 }
             }
         };
@@ -333,6 +361,10 @@ impl Proc {
                 b"restart" => return Ok(Control::Restart),
                 b"ok" => return Ok(Control::Ok),
                 b"nix-config" => ignored::nix_config_seen(),
+                s if s.starts_with(MSG_LATE.as_bytes()) => {
+                    let line = Line::from_fields(split_object(&s[MSG_LATE.len()..])?)?;
+                    (sink.lock().unwrap())(line);
+                }
                 s if s.first() == Some(&b'{') => {
                     let fields = split_object(s).map_err(|e| {
                         Error::Protocol(format!(
@@ -375,8 +407,9 @@ impl Proc {
         drop(self.to);
         let mut buf = Vec::new();
         while read_line(&mut self.from, &mut buf)? {
-            if buf.first() == Some(&b'{') {
-                let fields = split_object(&buf)?;
+            let json = buf.strip_prefix(MSG_LATE.as_bytes()).unwrap_or(&buf);
+            if json.first() == Some(&b'{') {
+                let fields = split_object(json)?;
                 if let [(key, raw)] = fields.as_slice()
                     && key == "error"
                     && let Ok(msg) = serde_json::from_slice::<String>(raw)

@@ -1,0 +1,521 @@
+// Bidirectional ConnectRPC protocol for submitting an evaluated Nix job set.
+// It carries the targets, their store derivation graph, and on-demand source
+// contents without requiring a Nix daemon, ATerm files, or NAR framing.
+edition = "2023";
+
+package nix.eval.v1;
+
+// Receives evaluated job sets from an evaluator.
+service SubmissionService {
+  // Submits one evaluation stream over HTTP/2.
+  //
+  // Protocol flow:
+  // 1. The client sends an `event_batch` starting with one `StreamHeader`.
+  // 2. As jobs evaluate, the client negotiates unseen derivations and sources
+  //    in `offer_nodes` waves. The server replies to each wave with a
+  //    `request_nodes` message echoing `wave_id`.
+  // 3. The client sends `event_batch` and `source_data` messages in
+  //    topological order: every node appears once, after every node its
+  //    handles reference. For a `SourceNode` with `streamed` delivery, all of
+  //    its `source_data` messages follow immediately after the batch holding
+  //    that `SourceNode`, ending with `end` or `abort`, before any event that
+  //    references its handle.
+  // 4. The client may send `heartbeat` while idle to keep long evaluations
+  //    alive across proxy idle timeouts.
+  // 5. The client sends a final `EvalSummary` event and closes its send half.
+  // 6. The server replies with one `receipt` and closes the stream.
+  //
+  // Every uncompressed message is at most 4 MiB.
+  rpc Submit(stream SubmitRequest) returns (stream SubmitResponse);
+}
+
+// Client-to-server message on `SubmissionService.Submit`.
+message SubmitRequest {
+  oneof message {
+    OfferNodes offer_nodes = 1;
+    EventBatch event_batch = 2;
+    SourceData source_data = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+// Server-to-client message on `SubmissionService.Submit`.
+message SubmitResponse {
+  oneof message {
+    RequestNodes request_nodes = 1;
+    SubmissionReceipt receipt = 2;
+  }
+}
+
+// Keepalive sent while evaluation produces no events. Servers ignore it.
+message Heartbeat {}
+
+// Consecutive `EvalEvent` records packed into one frame for compression.
+message EventBatch {
+  repeated EvalEvent events = 1;
+}
+
+// Candidate derivations and sources offered for cache negotiation.
+message OfferNodes {
+  // Client-assigned monotonic non-zero identifier echoed in `RequestNodes`.
+  uint64 wave_id = 1;
+  repeated OfferedNode nodes = 2;
+  repeated OfferedSource sources = 3;
+}
+
+// A candidate store derivation offered during cache negotiation.
+//
+// A server may omit `drv_digest` from `RequestNodes.missing_drv_digests` when
+// it already holds the derivation recipe (keyed by `drv_digest` or
+// `hash_derivation_modulo`), or when `outputs` is non-empty and it already
+// holds every declared output. Omitting it prunes the entire subgraph below
+// this derivation.
+message OfferedNode {
+  // Raw 20-byte store path digest of the derivation path.
+  bytes drv_digest = 1;
+  // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
+  // resolved modulo hash. Unset for deferred or multi-hash derivations.
+  bytes hash_derivation_modulo = 2;
+  // Statically known outputs, sorted by name. Populated only when every
+  // declared output has a statically known store path (input-addressed or
+  // fixed-output). Empty if any output is floating content-addressed or
+  // deferred.
+  repeated OfferedOutput outputs = 3;
+}
+
+// One statically known output of an `OfferedNode`.
+message OfferedOutput {
+  string name = 1;
+  // Raw 20-byte store path digest of the output path.
+  bytes digest = 2;
+}
+
+// A candidate input source offered during cache negotiation.
+message OfferedSource {
+  // Raw 20-byte store path digest of the source store object.
+  bytes digest = 1;
+  // NAR digest and size when evaluation computed them.
+  NarMetadata nar = 2;
+  // True only on a same-host `unix://` transport when the source resides on
+  // the local file system and may be requested via `local_source_digests`.
+  bool has_local_path = 3;
+}
+
+// Server reply selecting which offered derivations and sources to send.
+// Every digest must come from the matching `OfferNodes` wave, each list must
+// contain distinct digests, and `missing_source_digests` and
+// `local_source_digests` must be disjoint.
+message RequestNodes {
+  // Matches `OfferNodes.wave_id`.
+  uint64 wave_id = 1;
+  // Subset of `OfferNodes.nodes[].drv_digest` the server lacks. Omitted
+  // derivations are sent as `PrunedNode` stubs without walking their inputs.
+  repeated bytes missing_drv_digests = 2;
+  // Subset of `OfferNodes.sources[].digest` to deliver in-band via
+  // `inline_content` or `streamed` (`SourceData`).
+  repeated bytes missing_source_digests = 3;
+  // Subset of `OfferNodes.sources[].digest` with `has_local_path = true` to
+  // deliver via `SourceNode.local_hint` instead of `SourceData`. The client
+  // may still fall back to `streamed` if `local_hint` would exceed 4 MiB.
+  repeated bytes local_source_digests = 4;
+}
+
+// Final server acknowledgement after the client sends `EvalSummary` and closes
+// its send half. Servers always set every count field. The client rejects a
+// receipt whose counts do not match `EvalSummary`.
+message SubmissionReceipt {
+  // Excludes sources terminated by `SourceAbort`.
+  uint64 accepted_source_count = 1;
+  uint64 accepted_build_count = 2;
+  uint64 accepted_pruned_count = 3;
+  uint64 accepted_target_count = 4;
+  uint64 accepted_error_count = 5;
+}
+
+// One record in an evaluation stream.
+//
+// Stream order:
+// 1. One `header`.
+// 2. Zero or more `source`, `build`, `pruned`, `target`, and `error` events.
+//    Each `source`, `build`, and `pruned` appears once, after every node its
+//    handles reference. If loading a job's derivation or source fails partway
+//    through, earlier completed dependency nodes remain valid for later
+//    events, and the failing job emits `error` instead of `target`.
+// 3. One `summary`, which closes the stream.
+message EvalEvent {
+  oneof event {
+    StreamHeader header = 1;
+    SourceNode source = 2;
+    BuildNode build = 3;
+    PrunedNode pruned = 4;
+    TargetBinding target = 5;
+    TargetError error = 6;
+    EvalSummary summary = 7;
+  }
+}
+
+message StreamHeader {
+  // Store directory prefix without a trailing slash, such as "/nix/store".
+  // Every `StorePath` in the stream is relative to this directory.
+  string store_dir = 1;
+  // Evaluator name and version, such as "iets/0.5.1".
+  string producer = 2;
+  // Opaque 16-byte identifier shared by every stream of a multi-process run.
+  // Node handles stay scoped to their own stream; `store_path` and `drv_path`
+  // identify shared nodes across streams. Unset for a single-stream run.
+  bytes run_id = 3;
+}
+
+// Hash algorithm used by Nix content addresses and digests.
+enum HashAlgorithm {
+  HASH_ALGORITHM_UNSPECIFIED = 0;
+  HASH_ALGORITHM_MD5 = 1;
+  HASH_ALGORITHM_SHA1 = 2;
+  HASH_ALGORITHM_SHA256 = 3;
+  HASH_ALGORITHM_SHA512 = 4;
+  HASH_ALGORITHM_BLAKE3 = 5;
+}
+
+// Content-addressing method for a store object.
+enum ContentAddressMethod {
+  CONTENT_ADDRESS_METHOD_UNSPECIFIED = 0;
+  // Raw bytes of a single regular file.
+  CONTENT_ADDRESS_METHOD_FLAT = 1;
+  // Nix Archive (NAR) serialization of a file system object.
+  CONTENT_ADDRESS_METHOD_NIX_ARCHIVE = 2;
+  // Raw bytes of a text store object with explicit references, such as
+  // `builtins.toFile` or a store derivation.
+  CONTENT_ADDRESS_METHOD_TEXT = 3;
+}
+
+// A raw cryptographic digest tagged with its algorithm.
+message Digest {
+  HashAlgorithm algorithm = 1;
+  // Raw digest bytes: 16 for MD5, 20 for SHA-1, 32 for SHA-256 and BLAKE3,
+  // and 64 for SHA-512.
+  bytes value = 2;
+}
+
+// A store path relative to `StreamHeader.store_dir`. Its base name is
+// `<nix32(digest)>-<name>`.
+message StorePath {
+  // Raw 20-byte compressed store path digest.
+  bytes digest = 1;
+  // Name component after the digest and `-`.
+  string name = 2;
+}
+
+// Nix Archive (NAR) digest and serialized size of a store object.
+message NarMetadata {
+  // Raw 32-byte SHA-256 digest of the NAR serialization.
+  bytes sha256 = 1;
+  // Exact byte length of the NAR serialization.
+  uint64 size_bytes = 2;
+}
+
+// A store object that exists before any build.
+message SourceNode {
+  // Stream-local 1-based handle, unique across all `SourceNode`, `BuildNode`,
+  // and `PrunedNode` events in the stream. Never reused, even after a
+  // `SourceAbort`.
+  uint32 handle = 1;
+  StorePath store_path = 2;
+  // NAR digest and size when evaluation computed them.
+  NarMetadata nar = 3;
+  // How the store object is content-addressed. Unset only for pre-existing
+  // store objects, such as `builtins.storePath`.
+  oneof content_address {
+    // Flat-hashed single regular file.
+    Digest flat = 4;
+    // SHA-256 NAR-hashed file system object. Its digest is in `nar` when known.
+    NixArchiveAddress nix_archive = 5;
+    // SHA-256 text-hashed store object with explicit references.
+    TextAddress text = 6;
+  }
+  // How this source's bytes are delivered. Unset when the server omitted the
+  // source from `RequestNodes` because it already holds it.
+  oneof delivery {
+    // Small non-executable regular file carried directly in this event.
+    InlineContent inline_content = 7;
+    // Same-host file system path and optional filter. Sent only on `unix://`
+    // when requested via `RequestNodes.local_source_digests`. If evaluation
+    // added the same store object from several paths, this is any one of them.
+    LocalPath local_hint = 8;
+    // Entries follow immediately in `SourceData` messages for `handle`,
+    // terminated by `SourceEnd` or `SourceAbort`.
+    StreamedContent streamed = 9;
+  }
+}
+
+message NixArchiveAddress {}
+
+message TextAddress {
+  // Handles of earlier `SourceNode`s referenced by the text, sorted by store
+  // path. Populated when `delivery` is set; may be empty when cached.
+  repeated uint32 reference_handles = 1;
+}
+
+// A single non-executable regular file held in memory.
+message InlineContent {
+  bytes content = 1;
+}
+
+message StreamedContent {}
+
+// A file or directory on the evaluator's local file system.
+message LocalPath {
+  // Absolute path. Uses raw OS path bytes on Unix and `/`-separated bytes on
+  // Windows.
+  bytes path = 1;
+  // Accepted entries when `path` is a filtered directory from `builtins.path`,
+  // `builtins.filterSource`, or a git worktree. Unset means the entire tree.
+  // Set and empty means an empty directory.
+  PathFilter filter = 2;
+}
+
+// Explicit set of accepted paths relative to a source root.
+message PathFilter {
+  // `/`-separated relative paths, sorted in raw byte order. A directory entry
+  // names only the directory itself. Included children are listed separately.
+  repeated bytes paths = 1;
+}
+
+// Batched file system entries for a `SourceNode` with `streamed` delivery.
+//
+// Entries arrive in canonical pre-order with directory children sorted by raw
+// byte name (the same order as NAR). A single-file or symlink source emits one
+// root entry with `path` unset. A directory source emits its root `directory`
+// entry with `path` unset, followed by descendants with `/`-separated paths
+// relative to the root.
+message SourceData {
+  // Handle of the preceding `SourceNode`.
+  uint32 handle = 1;
+  repeated SourceEntry entries = 2;
+}
+
+message SourceEntry {
+  oneof entry {
+    DirectoryEntry directory = 1;
+    SymlinkEntry symlink = 2;
+    FileEntry file = 3;
+    // Raw bytes of the immediately preceding `file` entry.
+    FileChunk file_chunk = 4;
+    // Marks the complete end of this source's entries.
+    SourceEnd end = 5;
+    // Discards a partially streamed source after a client read error. The
+    // server must not count the source in `accepted_source_count`. The
+    // affected job receives a non-fatal `TargetError`.
+    SourceAbort abort = 6;
+  }
+}
+
+message DirectoryEntry {
+  // `/`-separated path relative to the source root. Unset for the root.
+  bytes path = 1;
+}
+
+message SymlinkEntry {
+  // `/`-separated path relative to the source root. Unset for the root.
+  bytes path = 1;
+  // Raw symlink target bytes.
+  bytes target = 2;
+}
+
+message FileEntry {
+  // `/`-separated path relative to the source root. Unset for the root.
+  bytes path = 1;
+  // Whether the file is executable. Producers always set this field.
+  bool executable = 2;
+  // Exact byte length. Followed by zero or more `file_chunk` entries whose
+  // lengths sum to `size_bytes`.
+  uint64 size_bytes = 3;
+}
+
+message FileChunk {
+  bytes data = 1;
+}
+
+message SourceEnd {}
+
+message SourceAbort {
+  string message = 1;
+}
+
+// A store derivation carrying the full content of its `.drv` file.
+message BuildNode {
+  // Stream-local 1-based handle, unique across all `SourceNode`, `BuildNode`,
+  // and `PrunedNode` events in the stream.
+  uint32 handle = 1;
+  // Derivation path of this store derivation.
+  StorePath drv_path = 2;
+  // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
+  // resolved modulo hash. Unset for deferred or multi-hash derivations.
+  bytes hash_derivation_modulo = 3;
+  // Declared outputs, sorted by name.
+  repeated Output outputs = 4;
+  // Handles of earlier `SourceNode`s in `inputSrcs`, sorted by store path.
+  repeated uint32 input_source_handles = 5;
+  // Dependencies on earlier `BuildNode`s or `PrunedNode`s in `inputDrvs`,
+  // sorted by `drv_path`.
+  repeated InputBuild input_builds = 6;
+  // Target system string, such as "x86_64-linux".
+  string system = 7;
+  // Builder executable path or builtin name, such as "builtin:fetchurl".
+  bytes builder = 8;
+  repeated bytes args = 9;
+  // Builder environment variables, sorted by name, excluding `__json`.
+  repeated EnvVar env = 10;
+  // Raw `__json` payload for derivations with `__structuredAttrs`.
+  bytes structured_attrs_json = 11;
+  // Pre-parsed options from `env`, `structured_attrs_json`, and output kinds.
+  // Raw values stay in `env` and `structured_attrs_json` so the `.drv` ATerm
+  // can be reconstructed without loss.
+  DerivationOptions options = 12;
+}
+
+// Compact stub emitted in place of `BuildNode` when the server omits a
+// derivation from `RequestNodes.missing_drv_digests`. Its transitive inputs
+// are not emitted.
+message PrunedNode {
+  // Stream-local 1-based handle, unique across all `SourceNode`, `BuildNode`,
+  // and `PrunedNode` events in the stream.
+  uint32 handle = 1;
+  StorePath drv_path = 2;
+  // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
+  // resolved modulo hash. Unset for deferred or multi-hash derivations.
+  bytes hash_derivation_modulo = 3;
+  // Declared outputs, sorted by name.
+  repeated Output outputs = 4;
+}
+
+// Pre-parsed subset of Nix's `DerivationOptions` used for scheduling.
+message DerivationOptions {
+  // System features a build machine must provide, sorted. Includes features
+  // that Nix infers itself, such as "ca-derivations".
+  repeated string required_system_features = 1;
+  // Whether outputs may be fetched from substituters (`allowSubstitutes`).
+  // Defaults to true in Nix. Producers always set this field.
+  bool allow_substitutes = 2;
+  // Whether the derivation prefers running locally (`preferLocalBuild`).
+  // Defaults to false in Nix. Producers always set this field.
+  bool prefer_local_build = 3;
+}
+
+message EnvVar {
+  // Raw bytes because Nix ATerm environment names and values need not be UTF-8.
+  bytes name = 1;
+  bytes value = 2;
+}
+
+// A declared output of a store derivation.
+message Output {
+  string name = 1;
+  oneof kind {
+    InputAddressedOutput input_addressed = 2;
+    FixedOutput fixed = 3;
+    FloatingContentAddressedOutput floating_ca = 4;
+    DeferredOutput deferred = 5;
+  }
+}
+
+// Input-addressed output whose output path is determined by hashing the
+// derivation and its inputs before the build.
+message InputAddressedOutput {
+  StorePath store_path = 1;
+}
+
+// Fixed-output content-addressed output with a digest declared before the
+// build.
+message FixedOutput {
+  StorePath store_path = 1;
+  ContentAddressMethod method = 2;
+  Digest digest = 3;
+}
+
+// Floating content-addressed output whose digest and output path are determined
+// when the build completes.
+message FloatingContentAddressedOutput {
+  ContentAddressMethod method = 1;
+  HashAlgorithm hash_algorithm = 2;
+}
+
+// Deferred input-addressed output whose output path depends on an upstream
+// floating content-addressed or deferred output.
+message DeferredOutput {}
+
+// A dependency on outputs of an earlier `BuildNode` or `PrunedNode`.
+message InputBuild {
+  // Handle of an earlier `BuildNode` or `PrunedNode`.
+  uint32 handle = 1;
+  OutputSelection selection = 2;
+}
+
+// Outputs selected from a derivation, including nested dynamic derivations
+// created by `builtins.outputOf`.
+message OutputSelection {
+  // Direct output names, sorted.
+  repeated string outputs = 1;
+  // Dynamic derivation outputs, sorted by `output`.
+  repeated DynamicOutputSelection dynamic = 2;
+}
+
+// Outputs selected from a dynamic derivation produced by `output`.
+message DynamicOutputSelection {
+  // Name of an output whose store object is a store derivation.
+  string output = 1;
+  OutputSelection selection = 2;
+}
+
+// A job binding an attribute path to a `BuildNode` or `PrunedNode`.
+message TargetBinding {
+  repeated string attr_path = 1;
+  // Handle of an earlier `BuildNode` or `PrunedNode`.
+  uint32 handle = 2;
+  // Set with `--meta`. Holds the `meta` attribute as JSON, or "null" if absent.
+  string meta_json = 3;
+  // Set with `--provenance`. Holds where the derivation is defined.
+  SourcePosition position = 4;
+}
+
+// A 1-based source location.
+message SourcePosition {
+  // Local path when available. Otherwise a store path or flake input path.
+  string file = 1;
+  uint32 line = 2;
+  uint32 column = 3;
+}
+
+// An attribute that failed to evaluate, whose derivation or source could not
+// be read, or whose event exceeded the 4 MiB frame limit. An empty `attr_path`
+// marks a failure of the root or of the walk.
+message TargetError {
+  repeated string attr_path = 1;
+  string message = 2;
+  // True when the whole evaluation failed and the evaluator exits non-zero.
+  // False when only this attribute failed.
+  bool fatal = 3;
+}
+
+// Completion state of the evaluation run when a stream closes.
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  // One worker stream of a multi-stream run ended. A later closing stream with
+  // the same `StreamHeader.run_id` will report `COMPLETE` or `FAILED`.
+  RUN_STATUS_PARTIAL = 1;
+  // The final stream of the run, and the full attribute walk finished without
+  // a fatal error.
+  RUN_STATUS_COMPLETE = 2;
+  // The final stream of the run, and the run ended with a fatal error.
+  RUN_STATUS_FAILED = 3;
+}
+
+// Final event closing a stream. Counts cover this stream only.
+message EvalSummary {
+  RunStatus status = 1;
+  // Excludes sources terminated by `SourceAbort`.
+  uint64 source_count = 2;
+  uint64 build_count = 3;
+  uint64 pruned_count = 4;
+  uint64 target_count = 5;
+  uint64 error_count = 6;
+}

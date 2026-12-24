@@ -209,10 +209,13 @@ impl Vm {
         // For Nix, a call is a level of the depth before the function runs. Here it is one after that.
         self.set_calls_before(question.depth - (question.what == what::CALL) as u32);
         self.host.passes += 1;
-        let number = match self.answer(question) {
-            Err(Failed) if par::is_on() => self.answer_alone(question),
-            result => self.finished(question, result),
-        };
+        let result = self.answer(question);
+        let has_failed = result.is_err();
+        // The text of an error can evaluate names again, so helpers can start then.
+        let mut number = if has_failed && self.has_second_pass() { 0 } else { self.finished(question, result) };
+        if has_failed && self.has_second_pass() {
+            number = self.answer_alone(question);
+        }
         self.host.calls.clear();
         self.need_other_for_order();
         if let Some((other, why)) = &self.host.other {

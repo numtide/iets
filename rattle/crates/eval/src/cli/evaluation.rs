@@ -7,7 +7,6 @@ use nixeval::error::{Class, Failed, Msg, Place};
 use nixeval::files::joined;
 use nixeval::internal::inner_path;
 use nixeval::ops::Coerce;
-use nixeval::par;
 use nixeval::print::write_path;
 use nixeval::print_xml::Xml;
 use nixeval::sys;
@@ -268,7 +267,7 @@ impl<'c> Evaluation<'c> {
         let mut out = Vec::new();
         let result = self.format(value, at, &mut out);
         // Nix writes XML while it evaluates, so there is a part of it before an error. Only one thread finds that part.
-        let has_part = matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() && !par::is_on();
+        let has_part = matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() && !self.vm.has_second_pass();
         if result.is_ok() || has_part {
             self.write(&out)?;
         }

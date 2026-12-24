@@ -17,7 +17,7 @@ use crate::heap::Heap;
 use crate::host::{HostBuiltin, HostState};
 use crate::ops::OpsState;
 use crate::origin::Origins;
-use crate::par::{Settings, Shared};
+use crate::par::{self, Settings, Shared};
 use crate::print::PrintState;
 use crate::rank::Ranks;
 use crate::regex::Regexes;
@@ -164,6 +164,7 @@ impl Vm {
     /// The evaluator uses native recursion for some things. Call it on a thread with a large stack; see
     /// `native::stack::with_stack`.
     pub fn new(options: Options) -> std::io::Result<Vm> {
+        par::start_alone();
         let par = Par::new(options.threads);
         // Its region holds the code and the operand stack, too.
         let heap = Heap::new()?;

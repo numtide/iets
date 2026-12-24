@@ -10,7 +10,7 @@ use crate::error::{Class, Failed, Msg, Place};
 use crate::escape::write_json_string;
 use crate::heap::Pending;
 use crate::ops::Peeled;
-use crate::par::How;
+use crate::par::{self, How};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -179,7 +179,7 @@ impl Vm {
     /// If the heap is larger than the limit in the options, copies of this process evaluate the rest. Then the context is not
     /// complete. The second pass of several threads evaluates only a little.
     fn share_of_options(&self) -> Share {
-        if !self.knows_order() {
+        if par::is_on() || self.is_second_pass() {
             return NO_COPIES;
         }
         Share { limit: self.options.heap_step, step: self.options.heap_step }

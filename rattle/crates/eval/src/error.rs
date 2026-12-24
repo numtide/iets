@@ -7,7 +7,6 @@
 use crate::colors::{MAGENTA, paint};
 use crate::builtins::BUILTINS;
 use crate::builtins::host::is_nameless;
-use crate::par;
 use crate::pos::Pos;
 use crate::print::write_path;
 use crate::vm::Vm;
@@ -493,7 +492,7 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_at(&mut self, msg: impl Into<Msg>, at: Place) {
-        if par::is_on() {
+        if self.has_second_pass() {
             return;
         }
         self.error.add_trace(Trace { msg: msg.into(), at, always: false });

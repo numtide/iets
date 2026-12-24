@@ -87,6 +87,19 @@ pub fn is_on() -> bool {
 /// Whether a helper has a handle of a shared table. Before that, the main thread needs no lock.
 static HAS_HELPERS: AtomicBool = AtomicBool::new(false);
 
+/// Whether a helper has evaluated something since `start_alone`.
+static HAD_HELPERS: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn had_helpers() -> bool {
+    HAD_HELPERS.load(Ordering::Relaxed)
+}
+
+/// For a new evaluator.
+pub fn start_alone() {
+    HAD_HELPERS.store(false, Ordering::Relaxed);
+}
+
 fn set_on(is_on: bool) {
     HAS_HELPERS.store(false, Ordering::Relaxed);
     unsafe { *ON.at() = is_on }
@@ -249,6 +262,7 @@ impl<T> Shared<T> {
     /// The handle of a helper thread.
     pub fn again(&self, helper: u32) -> Shared<T> {
         HAS_HELPERS.store(true, Ordering::Relaxed);
+        HAD_HELPERS.store(true, Ordering::Relaxed);
         Shared { at: self.at, me: helper }
     }
 

@@ -179,7 +179,7 @@ impl Vm {
     }
 
     /// Whether nobody sees the current error, because a `tryEval` will catch it.
-    fn is_caught(&mut self) -> bool {
+    pub(crate) fn is_caught(&mut self) -> bool {
         if let Some(is_caught) = self.error.is_caught {
             return is_caught;
         }
@@ -191,7 +191,7 @@ impl Vm {
     /// With several threads, the second pass makes the details of an error. A caught one has no second pass, and its details can
     /// print something.
     fn needs_details(&mut self) -> bool {
-        !par::is_on() || self.par.is_caught_context || self.is_caught()
+        !self.has_second_pass() || self.par.is_caught_context || self.is_caught()
     }
 
     /// The result can be a cell. It is forced, and `pc` runs then.
@@ -536,7 +536,7 @@ impl Vm {
                 if top.kind & 0xFF != record::NATIVE {
                     (*regs.cs).pc = Code::RETURN;
                 }
-                if is_thunk(top.kind) && par::is_on() {
+                if is_thunk(top.kind) && self.has_second_pass() {
                     let body = self.fail_shared(top.kind);
                     self.add_waiting(top.pc, top.fp, body);
                     continue;
@@ -548,7 +548,7 @@ impl Vm {
                     if self.error.cycle == top.kind {
                         self.add_note(Msg::default().shown("entering the infinite recursion"), Place::Unknown);
                     }
-                    let state = *at(top.kind);
+                    let (state, second) = (*at(top.kind), *at(top.kind).add(1));
                     // An application can run a second time inside of itself, and that one failed first.
                     let is_code = state != state::FAILED && state & state::BUSY_APPLY == 0;
                     let body = if is_code { Some(state >> 2) } else { None };
@@ -568,6 +568,7 @@ impl Vm {
                         *at(top.kind) = par::unclaimed(state);
                     } else {
                         write_pair(at(top.kind), state::FAILED, self.error.keep());
+                        self.note_lone_failure(top.kind, state, second);
                     }
                     self.add_waiting(top.pc, top.fp, body);
                     continue;
@@ -647,7 +648,7 @@ impl Vm {
     fn add_context(&mut self, text: Word) {
         // The first pass leaves out the texts of the names before this context. See `needs_details`.
         let is_caught = self.is_caught();
-        let are_new = par::is_on() && !is_caught;
+        let are_new = self.has_second_pass() && !is_caught;
         let was_caught = self.par.is_caught_context;
         self.par.is_caught_context |= is_caught;
         let waiting = self.error.set_aside();

@@ -7,7 +7,7 @@ use crate::ctx::Union;
 use crate::error::{Class, Failed, INTERRUPTED, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
 use crate::lanes::append;
-use crate::par::{self, How};
+use crate::par::How;
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::sym;
@@ -841,7 +841,7 @@ impl Vm {
         why: &str,
         at: Place,
     ) -> Result<T, Failed> {
-        if result.is_err() && !par::is_on() {
+        if result.is_err() && !self.has_second_pass() {
             self.place_call_at(at);
             self.error.place_wrong_type(at);
             self.trace_at(why, at);
@@ -851,7 +851,7 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_part(&mut self, set: Word, name: Sym, text: impl Into<Msg>) -> Failed {
-        if par::is_on() {
+        if self.has_second_pass() {
             return Failed;
         }
         let at = self.attr_place(self.origin_of(set), name);
@@ -1108,7 +1108,7 @@ impl Vm {
 
     #[cold]
     fn trace_attribute(&mut self, set: Word, i: u32) -> Failed {
-        if par::is_on() {
+        if self.has_second_pass() {
             return Failed;
         }
         let shape = self.shape_of(set);

@@ -1,7 +1,5 @@
 //! What Nix does with values: comparison, arithmetic, text of a value, deep evaluation.
 
-use std::collections::HashSet;
-
 use crate::code::desc::{self, Desc};
 use crate::code::{length_of, op, part};
 use crate::ctx::Union;
@@ -9,8 +7,9 @@ use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::escape::write_integer;
 use crate::heap::Recipe;
 use crate::internal::plain_path;
-use crate::lanes::append;
+use crate::lanes_text::append;
 use crate::lex::{Lexer, class, is_class};
+use crate::maps::HashSet;
 use crate::par::{self, How};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
@@ -1091,7 +1090,7 @@ impl Vm {
 
     /// Forces a cell and all that is in it, as `deepSeq` and `--strict` do.
     pub fn deep(&mut self, cell: Word) -> Result<(), Failed> {
-        self.deep_new(cell, &mut HashSet::new())
+        self.deep_new(cell, &mut HashSet::default())
     }
 
     /// As `forced`, for a cell that the program itself needs. If it is a call, the place of the call is its function:

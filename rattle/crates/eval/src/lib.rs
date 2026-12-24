@@ -40,7 +40,9 @@ mod lanes_scan;
 #[cfg(not(feature = "rattle"))]
 #[path = "lanes_scan_rustc.rs"]
 mod lanes_scan;
+mod lanes_text;
 pub mod lex;
+mod maps;
 pub mod nar;
 mod offer;
 pub mod ops;

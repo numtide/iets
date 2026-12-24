@@ -1,6 +1,6 @@
 //! Escapes in the texts of derivations and of JSON.
 
-use crate::lanes::{LANE, append, append_plain, escape};
+use crate::lanes_text::{LANE, append, append_plain, escape};
 
 /// What comes after the backslash in JSON.
 const LETTERS: [u8; 256] = {

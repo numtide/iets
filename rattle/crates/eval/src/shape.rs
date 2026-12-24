@@ -3,9 +3,8 @@
 //! The same shape number means the same names, and the other way round. Name arrays never move, start at a multiple of
 //! 32 bytes, and are filled up with `NONE` to whole lanes of 8.
 
-use std::collections::HashMap;
-
 use crate::lanes::eq8;
+use crate::maps::HashMap;
 use crate::par::{self, Shared};
 use crate::sym::Syms;
 use crate::table::{NumberMap, Numbers, Table, pair};
@@ -190,7 +189,7 @@ impl Shapes {
             plan_of: NumberMap::new(1 << 14),
             removal_of: NumberMap::new(1 << 10),
             removed: vec![u64::MAX; 1 << 10],
-            union_of: HashMap::new(),
+            union_of: HashMap::default(),
             single: NumberMap::new(1 << 12),
             arena: Arena { chunks: Vec::new() },
         };

@@ -2,7 +2,6 @@
 //! write.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,6 +11,7 @@ use crate::error::{Class, Failed, Msg};
 use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path, plain_path};
+use crate::maps::{HashMap, HashSet};
 use crate::nar::{Guide, Part, Tree, nar_hash, nar_hash_of_files, nar_hash_of_text};
 use crate::par::Work;
 use crate::spath::{self, HASH_DIGITS, Method};
@@ -102,12 +102,12 @@ pub(crate) fn is_missing(error: &std::io::Error) -> bool {
 impl Added {
     pub fn new() -> Added {
         Added {
-            objects: HashMap::new(),
-            mounts: HashSet::new(),
-            allowed: HashSet::new(),
-            stored: HashMap::new(),
+            objects: HashMap::default(),
+            mounts: HashSet::default(),
+            allowed: HashSet::default(),
+            stored: HashMap::default(),
             store: Mutex::default(),
-            folders: HashMap::new(),
+            folders: HashMap::default(),
         }
     }
 
@@ -521,7 +521,7 @@ impl Vm {
 
     fn hash_tree(&mut self, path: &[u8], source: &[u8], filter: Word) -> Result<(Digest, Kept), Failed> {
         let (hidden, rest) = self.kept_below(path);
-        let kept = (filter != NONE || hidden.is_some()).then(HashSet::new);
+        let kept = (filter != NONE || hidden.is_some()).then(HashSet::default);
         let mut files = Files { vm: self, path, source, hidden, rest: &rest, filter, kept, is_ahead: false };
         let tree = files.hash();
         let kept = files.kept.map(Arc::new);
@@ -766,7 +766,7 @@ fn parts_reversed(path: &[u8]) -> Vec<Vec<u8>> {
 
 /// All parts of a text that can be the hash of a store path.
 fn hash_parts(text: &[u8]) -> HashSet<&[u8]> {
-    let mut parts = HashSet::new();
+    let mut parts = HashSet::default();
     let mut start = 0;
     while let Some(part) = text.get(start..start + HASH_DIGITS) {
         match part.iter().rposition(|&c| !is_nix32(c)) {

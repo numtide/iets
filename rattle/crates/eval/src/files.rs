@@ -1,6 +1,5 @@
 //! Source files: import, search path, copies to the store.
 
-use std::collections::HashMap;
 use std::io::{ErrorKind, Result as IoResult};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -10,6 +9,7 @@ use crate::check::CheckMode;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::internal::{self, plain_path};
+use crate::maps::HashMap;
 use crate::nar::Known;
 use crate::ops::Coerce;
 use crate::par;
@@ -78,11 +78,11 @@ impl Files {
             files: Table::shared("table of files", 1 << 22, 0),
             importing: Vec::new(),
             ended_imports: AtomicU32::new(0),
-            imported: HashMap::new(),
-            searched: HashMap::new(),
-            entries: HashMap::new(),
-            copied: HashMap::new(),
-            known: HashMap::new(),
+            imported: HashMap::default(),
+            searched: HashMap::default(),
+            entries: HashMap::default(),
+            copied: HashMap::default(),
+            known: HashMap::default(),
             added: Added::new(),
         })
     }

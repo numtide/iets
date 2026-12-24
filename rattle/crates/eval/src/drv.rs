@@ -6,7 +6,6 @@ mod options;
 mod read;
 mod text;
 
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher as _};
 
 use crate::builtins::messages::Level;
@@ -14,7 +13,8 @@ use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::escape::{escape_from, write_escaped};
 use crate::hash::Algo;
-use crate::lanes::append;
+use crate::lanes_text::append;
+use crate::maps::HashMap;
 use crate::ops::Coerce;
 use crate::par::How;
 use crate::spath::{self, Method, NameError, check_name};

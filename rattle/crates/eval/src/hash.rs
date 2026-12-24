@@ -10,7 +10,8 @@ use blocks::Blocks;
 use native::sha256::Sha256;
 
 use crate::error::{Class, Failed, Msg};
-use crate::lanes::{append, digits16};
+use crate::lanes::digits16;
+use crate::lanes_text::append;
 use crate::vm::Vm;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

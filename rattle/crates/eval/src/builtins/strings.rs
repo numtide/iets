@@ -3,7 +3,7 @@
 use super::{Answer, Args, builtins};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
-use crate::lanes::append;
+use crate::lanes_text::append;
 use crate::ops::Coerce;
 use crate::par::How;
 use crate::regex::{self, Regex};

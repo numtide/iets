@@ -6,7 +6,7 @@ use native::sha256::sha256;
 
 use crate::error::Msg;
 use crate::hash::{Algo, Digest, is_nix32, write_base16, write_nix32};
-use crate::lanes::append;
+use crate::lanes_text::append;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NameError(pub Msg);

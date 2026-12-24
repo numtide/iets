@@ -9,12 +9,12 @@
 //! With several threads, no log has this order. Then these functions give any order, and only inside of `Vm::unordered`.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 use crate::error::Failed;
 use crate::exact;
+use crate::maps::{HashMap, HashSet};
 use crate::sym::{self, Syms};
 use crate::table::NumberMap;
 use crate::vm::Vm;
@@ -74,14 +74,14 @@ impl Ranks {
             log: Vec::with_capacity(1 << 15),
             // The system gives this memory without a write.
             noted: vec![false; if cfg!(miri) { 1 << 10 } else { 1 << 17 }],
-            known: HashMap::new(),
+            known: HashMap::default(),
             size: 0,
             searched_to: 0,
             searched: 0,
             first: NumberMap::new(1 << 10),
             indexed: 0,
-            absent: HashMap::new(),
-            files: HashMap::new(),
+            absent: HashMap::default(),
+            files: HashMap::default(),
         }
     }
 
@@ -116,7 +116,7 @@ impl Ranks {
 
     /// `made` has the names of the file, as `exact.rs` found them.
     pub(crate) fn keep_names(&mut self, file: FileId, mut made: Vec<Sym>) {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::<Sym>::default();
         made.retain(|&name| seen.insert(name));
         self.files.insert(file, made.into());
     }

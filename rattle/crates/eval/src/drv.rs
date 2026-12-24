@@ -134,10 +134,20 @@ impl Drvs {
         Drvs { seed: std::hash::RandomState::new().build_hasher().finish() | 1, ..Drvs::default() }
     }
 
-    /// All words that this module keeps.
-    pub(crate) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
-        let first = self.first.values_mut().flat_map(|(attrs, made)| [attrs, made]);
-        self.known.words().chain(self.made.values_mut()).chain(first)
+    /// The words that this module keeps. The attributes of a derivation are only there while something else has them, too. They make
+    /// it faster when the same derivation comes again, but most of the heap can hang on them. `are_needed`: an expression can
+    /// read the text of each derivation.
+    pub(crate) fn words(&mut self, are_needed: bool) -> impl Iterator<Item = &mut Word> {
+        let first = self.first.values_mut().map(|(_, made)| made);
+        self.known.words(are_needed).chain(self.made.values_mut()).chain(first)
+    }
+
+    /// `renew` gives the new word of what is live. It is only for attributes that `words` did not give.
+    pub(crate) fn move_attributes(&mut self, are_needed: bool, renew: impl Fn(Word) -> Option<Word>) {
+        if !are_needed {
+            self.known.move_attributes(&renew);
+        }
+        self.first.retain(|_, (attrs, _)| *attrs == NONE || renew(*attrs).map(|new| *attrs = new).is_some());
     }
 
     /// Forgets the results that are not old.

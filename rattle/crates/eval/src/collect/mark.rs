@@ -2,16 +2,26 @@
 //!
 //! A closure keeps only the slots that its code can read. A cell whose thunk is done becomes the value, if nobody can see the
 //! difference.
+//!
+//! With `MANY`, several threads do this. The one that gives something its mark looks at it, and nobody else writes to it.
+//! Two threads can write the value of a thunk to the same place, but this is the same word.
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use super::area::Area;
-use super::uses::Uses;
+use super::cut::{Cuts, Moves, Part};
+use super::goal::Weight;
+use super::old::Piece;
+use super::roots::Roots;
+use super::team::{Crew, Pool};
+use super::uses::{Uses, locked};
 use crate::alias::Aliases;
 use crate::code::Code;
-use crate::heap::views::{items_in_buffer, items_in_list, owner_of_view, size_of_buffer, size_of_list, size_of_text};
-use crate::heap::{SLOTS, at, header, kind_at, read_pair, state};
+use crate::heap::views::{View, items_in_buffer, items_in_list, size_of_buffer, size_of_list, size_of_text, view_at};
+use crate::heap::{SLOTS, at, header, kind_at, read_pair, read_shared, state};
 use crate::origin::{OriginEntry, Origins};
 use crate::par;
 use crate::set::{COUNT, FLAT, LAYERS};
@@ -24,33 +34,74 @@ use crate::word::*;
 const BATCH: usize = 8;
 /// How many closures `Marker::last` has.
 const LAST: usize = 1 << 13;
+/// The parts of a `Weight`: the bytes of a value, of an attribute, and of a place in a list or an `Env` of Nix.
+const VALUE: usize = 16;
+const ATTRIBUTE: usize = 16;
+const PLACE: usize = 8;
+/// How much work a marker gives to another one, at most and at least.
+const MOST_GIVEN: usize = 1 << 12;
+const LEAST_GIVEN: usize = 1 << 5;
+/// For `Ground::seen_origins`. `SEEN` can mean that nobody knows yet whether there is a new list.
+const SEEN: u8 = 1;
+const SEEN_WITHOUT_LIST: u8 = 2;
 
-pub(super) struct Marker<'v> {
+/// What all markers use.
+pub(super) struct Ground<'v> {
     pub shapes: &'v Shapes,
     pub code: &'v Code,
     pub origins: &'v Origins,
-    pub uses: &'v mut Uses,
+    pub uses: &'v Uses,
     pub objects: Area,
     pub thunks: Area,
-    /// The places outside of the new part that have a word of it. One can be here twice.
-    pub roots: Vec<*mut Word>,
+    /// The builtins whose first argument is the number of an origin.
+    pub readers: [Word; 2],
+    pub seen_origins: Vec<AtomicU8>,
+    pub cuts: Mutex<Cuts>,
+    seen: AtomicUsize,
+}
+
+// SAFETY: the evaluator does not run, so nobody changes a table. `Uses`, the areas and `cuts` are for several threads.
+unsafe impl Sync for Ground<'_> {}
+
+/// What a marker still has to do.
+#[derive(Default)]
+pub(super) struct Work {
     /// Marked, but not looked at.
     open: Vec<Word>,
     /// Places with a thunk that had no mark.
-    places: Vec<*mut Word>,
+    places: Vec<Place>,
     /// What some code needs of a frame: a part of the groups of `Uses`, and the frame.
     closures: Vec<(Range<u32>, Word)>,
-    /// The last closures, because many have the same code and the same frame.
-    last: Vec<u64>,
-    seen_origins: Vec<bool>,
-    /// The builtins whose first argument is the number of an origin.
-    pub(super) readers: [Word; 2],
-    /// New frames around old ones: see `old.rs`.
-    pub(super) whole_frames: HashSet<Word>,
 }
 
-fn batch(len: usize) -> Option<usize> {
-    if len == 0 { None } else { Some(len.min(BATCH)) }
+#[derive(Clone, Copy)]
+struct Place(*mut Word);
+
+// SAFETY: a place in the heap or on a stack. See the head of this file.
+unsafe impl Send for Place {}
+
+pub(super) struct Marker<'v, const MANY: bool> {
+    pub ground: &'v Ground<'v>,
+    pub roots: Roots,
+    work: Work,
+    /// What views show of objects that had no mark.
+    parts: Vec<Part>,
+    /// The last closures, because many have the same code and the same frame.
+    last: Vec<u64>,
+    /// New frames around old ones: see `old.rs`.
+    pub(super) whole_frames: HashSet<Word>,
+    /// The weight of what this marker saw and did not add to `Ground::seen`.
+    weight: usize,
+}
+
+/// Removes the last `count` entries of a list, and gives them to `run`.
+#[inline(always)]
+fn pop_all<T, U: Copy>(list: &mut Vec<T>, near: &mut [U; BATCH], mut read: impl FnMut(T) -> U) -> usize {
+    let count = list.len().min(BATCH);
+    for (near, entry) in near.iter_mut().zip(list.drain(list.len() - count..)) {
+        *near = read(entry);
+    }
+    count
 }
 
 /// The number of words of an object.
@@ -84,66 +135,103 @@ pub(super) unsafe fn size_of_object(shapes: &Shapes, object: *mut u32) -> usize 
     }
 }
 
-impl<'v> Marker<'v> {
+impl<'v> Ground<'v> {
     pub fn new(
         (shapes, code, origins): (&'v Shapes, &'v Code, &'v Origins),
-        uses: &'v mut Uses,
+        uses: &'v Uses,
         (objects, thunks): (Area, Area),
         readers: [Word; 2],
-    ) -> Marker<'v> {
-        Marker {
+    ) -> Ground<'v> {
+        let seen_origins = (0..origins.len()).map(|_| AtomicU8::new(0)).collect();
+        Ground {
             shapes,
             code,
             origins,
             uses,
             objects,
             thunks,
-            roots: Vec::new(),
-            open: Vec::new(),
-            places: Vec::new(),
-            closures: Vec::new(),
-            last: vec![0; LAST],
-            seen_origins: vec![false; origins.len()],
             readers,
-            whole_frames: HashSet::new(),
+            seen_origins,
+            cuts: Mutex::default(),
+            seen: AtomicUsize::new(0),
         }
+    }
+
+    /// The weight of all that has a mark.
+    pub fn seen(&self) -> Weight {
+        Weight(self.seen.load(Ordering::Relaxed))
+    }
+
+    /// Everything that is live has its mark. No word of an old owner in `Moves` is live.
+    pub unsafe fn end(self) -> ((Area, Area), Moves) {
+        let cuts = self.cuts.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let moves = unsafe { cuts.end(&self.objects, |owner| size_of_object(self.shapes, at(owner))) };
+        ((self.objects, self.thunks), moves)
     }
 
     /// Whether a word is one of the new part.
     #[inline(always)]
     pub fn is_new(&self, w: Word) -> bool {
-        if is_thunk(w) { w >= self.thunks.first } else { w >= self.objects.first && is_obj(w) }
+        self.objects.contains(w) || self.thunks.contains(w)
     }
 
     /// Whether something of the new part has a mark. Everything else is live.
-    #[inline(always)]
     pub fn is_live(&self, w: Word) -> bool {
-        !self.is_new(w) || if is_thunk(w) { self.thunks.has(w) } else { self.objects.has(w) }
+        if self.objects.contains(w) { self.objects.has(w) } else { !self.thunks.contains(w) || self.thunks.has(w) }
+    }
+}
+
+impl<'v, const MANY: bool> Marker<'v, MANY> {
+    pub fn new(ground: &'v Ground<'v>) -> Marker<'v, MANY> {
+        Marker {
+            ground,
+            roots: Roots::default(),
+            work: Work::default(),
+            parts: Vec::new(),
+            last: vec![0; LAST],
+            whole_frames: HashSet::new(),
+            weight: 0,
+        }
+    }
+
+    /// Reads a cell. Another marker can write the value of its thunk now.
+    #[inline(always)]
+    pub(super) unsafe fn read(place: *mut Word) -> Word {
+        unsafe { if MANY { par::read(place) } else { *place } }
     }
 
     /// Marks the word of a value or of a cell.
     #[inline(always)]
     pub fn word(&mut self, w: Word) {
-        if self.is_new(w) && if is_thunk(w) { self.thunks.mark(w) } else { self.objects.mark(w) } {
-            self.open.push(w);
+        let ground = self.ground;
+        let is_unknown = if ground.objects.contains(w) {
+            ground.objects.mark::<MANY>(w)
+        } else {
+            ground.thunks.contains(w) && ground.thunks.mark::<MANY>(w)
+        };
+        if is_unknown {
+            self.work.open.push(w);
         }
     }
 
     /// Marks what a place has. The place can get the value of its thunk.
     #[inline(always)]
     pub(super) unsafe fn cell(&mut self, place: *mut Word) {
-        let w = unsafe { *place };
-        if !is_thunk(w) {
-            self.word(w);
-        } else if w >= self.thunks.first && !self.thunks.has(w) {
-            self.places.push(place);
+        let ground = self.ground;
+        let w = unsafe { Self::read(place) };
+        if ground.objects.contains(w) {
+            if ground.objects.mark::<MANY>(w) {
+                self.work.open.push(w);
+            }
+        } else if ground.thunks.contains(w) && !ground.thunks.has(w) {
+            self.work.places.push(Place(place));
         }
     }
 
     /// Marks what a place outside of the new part has.
     #[inline(always)]
     pub unsafe fn root(&mut self, place: *mut Word) {
-        if self.is_new(unsafe { *place }) {
+        if self.ground.is_new(unsafe { Self::read(place) }) {
             self.roots.push(place);
             unsafe { self.cell(place) };
         }
@@ -151,8 +239,8 @@ impl<'v> Marker<'v> {
 
     /// As `root`, for a place whose thunk must stay one.
     pub unsafe fn root_word(&mut self, place: *mut Word) {
-        let w = unsafe { *place };
-        if self.is_new(w) {
+        let w = unsafe { Self::read(place) };
+        if self.ground.is_new(w) {
             self.roots.push(place);
             self.word(w);
         }
@@ -161,7 +249,7 @@ impl<'v> Marker<'v> {
     /// As `root`, for the word of a frame.
     pub unsafe fn root_frame(&mut self, place: *mut Word) {
         let frame = unsafe { *place };
-        if self.is_new(frame) {
+        if self.ground.is_new(frame) {
             self.roots.push(place);
             unsafe { self.frame(frame) };
         }
@@ -170,7 +258,7 @@ impl<'v> Marker<'v> {
     /// Marks a frame without its slots.
     #[inline(always)]
     pub(super) unsafe fn frame(&mut self, frame: Word) {
-        if self.is_new(frame) {
+        if self.ground.objects.contains(frame) {
             self.frame_with(frame, unsafe { *at(frame) });
         }
     }
@@ -178,14 +266,17 @@ impl<'v> Marker<'v> {
     #[inline(always)]
     fn frame_with(&mut self, frame: Word, header: u32) {
         debug_assert_eq!(header as u8, Kind::Frame as u8);
-        if self.objects.mark(frame) {
-            self.objects.cover(frame, (SLOTS + (header >> 8) as usize).div_ceil(2));
+        if self.ground.objects.mark::<MANY>(frame) {
+            let count = (header >> 8) as usize;
+            self.ground.objects.cover::<MANY>(frame, (SLOTS + count).div_ceil(2));
+            self.weight += PLACE * (1 + count);
         }
     }
 
     /// The code goes on at `pc` with the frame at `place` and the operand stack below `sp`.
     pub unsafe fn code_at(&mut self, pc: u32, place: *mut Word, sp: *mut u32) {
-        let open = self.uses.open_at(self.code, pc);
+        let ground = self.ground;
+        let open = ground.uses.open_at(ground.code, pc);
         unsafe {
             for i in 1..=open.height as usize {
                 self.root(sp.sub(i));
@@ -193,15 +284,21 @@ impl<'v> Marker<'v> {
             self.root_frame(place);
             let mut frame = *place;
             for slots in &open.frames {
-                let is_new = self.is_new(frame);
-                for &slot in slots {
-                    let place = at(frame).add(SLOTS + slot as usize);
-                    if is_new { self.cell(place) } else { self.root(place) }
-                }
+                self.slots(frame, slots);
                 frame = self.outer(frame);
             }
-            let groups = self.uses.of(self.code, open.body);
-            self.used(groups, frame);
+            self.used(ground.uses.of(ground.code, open.body), frame);
+        }
+    }
+
+    /// Marks some slots of a frame.
+    #[inline(always)]
+    unsafe fn slots(&mut self, frame: Word, slots: &[u32]) {
+        let first = at(frame).wrapping_add(SLOTS);
+        let is_new = self.ground.objects.contains(frame);
+        for &slot in slots {
+            let place = first.wrapping_add(slot as usize);
+            unsafe { if is_new { self.cell(place) } else { self.root(place) } }
         }
     }
 
@@ -210,7 +307,7 @@ impl<'v> Marker<'v> {
     unsafe fn outer(&mut self, frame: Word) -> Word {
         unsafe {
             let place = at(frame).add(1);
-            if self.is_new(frame) {
+            if self.ground.is_new(frame) {
                 self.frame(*place)
             } else {
                 self.root_frame(place)
@@ -222,15 +319,15 @@ impl<'v> Marker<'v> {
     /// Marks what some code needs of a frame and of the frames around it. A frame on the operand stack is possible.
     #[inline(always)]
     pub(super) unsafe fn used(&mut self, groups: Range<u32>, mut frame: Word) {
+        let ground = self.ground;
         let mut depth = 0;
-        for i in groups {
-            let group = self.uses.group(i);
+        for &group in ground.uses.groups(groups) {
             unsafe {
                 while depth < group.depth {
                     frame = self.outer(frame);
                     depth += 1;
                 }
-                let is_new = self.is_new(frame);
+                let is_new = ground.objects.contains(frame);
                 if !is_new && at(frame).addr() >= CODE_START {
                     // `old.rs` marks all that an old frame has, and the frames around it are old, too.
                     return;
@@ -239,10 +336,7 @@ impl<'v> Marker<'v> {
                     continue;
                 }
                 self.frame(frame);
-                for k in 0..self.uses.slots(group).len() {
-                    let place = at(frame).add(SLOTS + self.uses.slots(group)[k] as usize);
-                    if is_new { self.cell(place) } else { self.root(place) }
-                }
+                self.slots(frame, ground.uses.slots(group));
             }
         }
     }
@@ -258,82 +352,150 @@ impl<'v> Marker<'v> {
     /// What the code of a body needs of its frame.
     #[inline(always)]
     pub(super) fn closure(&mut self, b: BodyId, frame: Word) {
-        if !self.is_new(frame) {
+        let ground = self.ground;
+        if !ground.objects.contains(frame) {
             return;
         }
-        let groups = self.uses.of(self.code, b);
+        let groups = ground.uses.of(ground.code, b);
         if !groups.is_empty() && !self.is_last((groups.start as u64) << 32, frame) {
-            self.closures.push((groups, frame));
+            self.work.closures.push((groups, frame));
         }
     }
 
-    /// Goes on until nothing is left. It reads the start of several objects before it looks at them.
-    pub unsafe fn finish(&mut self) {
-        unsafe {
-            loop {
-                if let Some(n) = batch(self.closures.len()) {
-                    self.finish_closures(n);
-                } else if let Some(n) = batch(self.places.len()) {
-                    self.finish_places(n);
-                } else if let Some(n) = batch(self.open.len()) {
-                    self.finish_words(n);
-                } else {
-                    return;
+    /// Reads the old part, and goes on until nothing is left, with the help of the crew.
+    pub unsafe fn finish(&mut self, old: &[Piece], crew: Crew) {
+        if !MANY {
+            old.iter().for_each(|piece| unsafe { self.old_piece(piece) });
+            while unsafe { self.step() } {}
+            return self.add_weight();
+        }
+        let next = AtomicUsize::new(0);
+        let (ground, pool, roots) = (self.ground, Pool::new(std::mem::take(&mut self.work)), Mutex::new(Roots::default()));
+        crew.together(|| {
+            let mut marker = Marker::<MANY>::new(ground);
+            if pool.enter() {
+                while let Some(piece) = old.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    unsafe {
+                        marker.old_piece(piece);
+                        marker.finish_with(&pool);
+                    }
                 }
+                while let Some(work) = pool.take() {
+                    marker.work = work;
+                    unsafe { marker.finish_with(&pool) };
+                }
+            }
+            marker.add_weight();
+            locked(&roots).append(marker.roots);
+        });
+        self.roots.append(std::mem::take(&mut locked(&roots)));
+    }
+
+    fn add_weight(&mut self) {
+        self.ground.seen.fetch_add(std::mem::take(&mut self.weight), Ordering::Relaxed);
+    }
+
+    /// Does its own work, and gives parts of it to those that have none.
+    unsafe fn finish_with(&mut self, pool: &Pool<Work>) {
+        while unsafe { self.step() } {
+            if pool.is_hungry()
+                && let Some(part) = self.work.part()
+            {
+                pool.give(part);
             }
         }
     }
 
+    /// Does a part of the work. It reads the start of several objects before it looks at them.
     #[inline(always)]
-    unsafe fn finish_closures(&mut self, n: usize) {
-        let mut near = [const { (0..0, 0, 0) }; BATCH];
-        for (near, (groups, frame)) in near.iter_mut().zip(self.closures.drain(self.closures.len() - n..)) {
-            *near = (groups, frame, unsafe { *at(frame) });
+    unsafe fn step(&mut self) -> bool {
+        unsafe {
+            if !self.work.closures.is_empty() {
+                self.finish_closures();
+            } else if !self.work.places.is_empty() {
+                self.finish_places();
+            } else if !self.work.open.is_empty() {
+                self.finish_words();
+            } else if !self.parts.is_empty() {
+                self.finish_parts();
+            } else {
+                return false;
+            }
         }
-        for (groups, frame, header) in near.into_iter().take(n) {
+        true
+    }
+
+    #[inline(always)]
+    unsafe fn finish_closures(&mut self) {
+        let mut near = [((0, 0), 0, 0); BATCH];
+        let count = pop_all(&mut self.work.closures, &mut near, |(groups, frame)| {
+            ((groups.start, groups.end), frame, unsafe { *at(frame) })
+        });
+        for &((start, end), frame, header) in &near[..count] {
             self.frame_with(frame, header);
-            unsafe { self.used(groups, frame) };
+            unsafe { self.used(start..end, frame) };
         }
     }
 
     #[inline(always)]
-    unsafe fn finish_places(&mut self, n: usize) {
-        let mut near = [(std::ptr::null_mut(), 0, (0, 0)); BATCH];
-        for (near, place) in near.iter_mut().zip(self.places.drain(self.places.len() - n..)) {
-            // The place can be there twice, so it can have a value now.
-            let w = unsafe { *place };
-            *near = (place, w, if is_thunk(w) { unsafe { read_pair(at(w)) } } else { (state::DONE, w) });
-        }
-        for &(place, w, (state, second)) in &near[..n] {
+    unsafe fn finish_places(&mut self) {
+        let mut near = [(Place(std::ptr::null_mut()), 0, (0, 0)); BATCH];
+        let count = pop_all(&mut self.work.places, &mut near, |place| {
+            // Another place can have had the same thunk, or this one is there twice. So it can have a value now.
+            let w = unsafe { Self::read(place.0) };
+            (place, w, if is_thunk(w) { unsafe { read_shared::<MANY>(at(w)) } } else { (state::DONE, w) })
+        });
+        for &(place, w, (state, second)) in &near[..count] {
             if state == state::DONE {
-                unsafe { *place = second };
+                unsafe { if MANY { par::publish(place.0, second) } else { *place.0 = second } };
                 self.word(second);
-            } else if self.is_new(w) && self.thunks.mark(w) {
+            } else if self.ground.thunks.mark::<MANY>(w) {
                 unsafe { self.thunk(w, state, second) };
             }
         }
     }
 
     #[inline(always)]
-    unsafe fn finish_words(&mut self, n: usize) {
+    unsafe fn finish_words(&mut self) {
         let mut near = [(0, (0, 0)); BATCH];
-        for (near, w) in near.iter_mut().zip(self.open.drain(self.open.len() - n..)) {
-            *near = (w, unsafe { read_pair(at(w)) });
-        }
-        for &(w, (head, second)) in &near[..n] {
+        let count = pop_all(&mut self.work.open, &mut near, |w| (w, unsafe { read_shared::<MANY>(at(w)) }));
+        for &(w, (head, second)) in &near[..count] {
             unsafe { if is_thunk(w) { self.thunk(w, head, second) } else { self.object(w, head, second) } }
+        }
+    }
+
+    /// What the views of some objects show. If something else needs such an object, it has a mark, and all of it stays.
+    #[cold]
+    #[inline(never)]
+    unsafe fn finish_parts(&mut self) {
+        let ground = self.ground;
+        let mut new = Vec::new();
+        {
+            let mut cuts = locked(&ground.cuts);
+            for part in self.parts.drain(..) {
+                if !ground.objects.has(part.owner) {
+                    cuts.add(part, &mut new);
+                }
+            }
+        }
+        for Part { owner, is_text, units } in new {
+            if !is_text {
+                units.for_each(|i| unsafe { self.cell(at(owner).add(i)) });
+            }
         }
     }
 
     #[inline(always)]
     unsafe fn thunk(&mut self, w: Word, state: u32, second: Word) {
+        let ground = self.ground;
+        self.weight += VALUE;
         if state & 3 == state::DONE {
-            self.thunks.cover(w, 1);
+            ground.thunks.cover::<MANY>(w, 1);
             self.word(second);
         } else if state & 3 == state::APPLY || state & state::BUSY_APPLY != 0 {
             unsafe { self.application(w, par::argument_count(state) as usize) };
         } else {
-            self.thunks.cover(w, 1);
+            ground.thunks.cover::<MANY>(w, 1);
             if state != state::FAILED {
                 self.closure(state >> 2, second);
             }
@@ -341,11 +503,11 @@ impl<'v> Marker<'v> {
     }
 
     unsafe fn application(&mut self, w: Word, count: usize) {
-        self.thunks.cover(w, (SLOTS + count).div_ceil(2));
+        self.ground.thunks.cover::<MANY>(w, units_of_application(count));
         unsafe {
             let words = at(w).add(1);
-            if self.readers.contains(&*words) {
-                self.origin(small_int(*words.add(1)) as OriginId);
+            if self.ground.readers.contains(&Self::read(words)) {
+                self.origin(small_int(Self::read(words.add(1))) as OriginId);
             }
             for i in 0..=count {
                 self.cell(words.add(i));
@@ -355,36 +517,58 @@ impl<'v> Marker<'v> {
 
     /// Marks what the aliases with live thunks need. False if there was nothing new.
     pub fn aliases(&mut self, aliases: &mut Aliases) -> bool {
-        let targets = aliases.targets(|thunk| self.is_live(thunk));
+        let targets = aliases.targets(|thunk| self.ground.is_live(thunk));
         targets.into_iter().for_each(|target| self.word(target));
-        !self.open.is_empty()
+        !self.work.open.is_empty()
     }
 
     /// Marks the lists that a position needs.
     #[inline(always)]
-    pub fn origin(&mut self, origin: OriginId) {
-        if origin != 0 && !self.seen_origins[origin as usize] {
-            self.new_origin(origin);
+    pub fn origin(&mut self, origin: OriginId) -> bool {
+        if origin == 0 {
+            return false;
+        }
+        match self.ground.seen_origins[origin as usize].load(Ordering::Relaxed) {
+            0 => self.new_origin(origin),
+            seen => seen != SEEN_WITHOUT_LIST,
         }
     }
 
     #[inline(never)]
-    fn new_origin(&mut self, mut origin: OriginId) {
-        while origin != 0 && !std::mem::replace(&mut self.seen_origins[origin as usize], true) {
-            origin = match self.origins.entry(origin) {
+    fn new_origin(&mut self, mut origin: OriginId) -> bool {
+        let ground = self.ground;
+        let (first, mut has_list) = (origin, false);
+        while origin != 0 {
+            match ground.seen_origins[origin as usize].compare_exchange(0, SEEN, Ordering::Relaxed, Ordering::Relaxed) {
+                Err(seen) => {
+                    has_list |= seen != SEEN_WITHOUT_LIST;
+                    break;
+                }
+                Ok(_) => {}
+            }
+            origin = match ground.origins.entry(origin) {
                 OriginEntry::Pair { left, right, .. } => {
-                    self.origin(right);
+                    has_list |= self.origin(right);
                     left
                 }
                 OriginEntry::Value(origin) => origin,
-                OriginEntry::Each(list) => return self.word(list),
-                _ => return,
+                OriginEntry::Each(list) => {
+                    has_list |= ground.is_new(list);
+                    self.word(list);
+                    0
+                }
+                _ => 0,
             }
         }
+        if !has_list {
+            ground.seen_origins[first as usize].store(SEEN_WITHOUT_LIST, Ordering::Relaxed);
+        }
+        has_list
     }
 
     #[inline(always)]
     unsafe fn object(&mut self, w: Word, head: u32, second: Word) {
+        let ground = self.ground;
         unsafe {
             let object = at(w);
             let kind = head as u8;
@@ -393,26 +577,32 @@ impl<'v> Marker<'v> {
                 *object.add(COUNT) = 1;
                 *object.add(LAYERS) = *object.add(FLAT);
             }
-            let words = size_of_object(self.shapes, object);
+            let words = size_of_object(ground.shapes, object);
+            self.weight += VALUE;
             if kind == Kind::Mapped as u8 {
+                self.weight += (ATTRIBUTE + VALUE) * words;
                 self.origin(head >> 8);
                 return self.mapped(w, words);
             }
-            self.objects.cover(w, words.div_ceil(2));
+            ground.objects.cover::<MANY>(w, words.div_ceil(2));
             let cells = if kind == Kind::Set as u8 {
+                self.weight += ATTRIBUTE * words;
                 self.origin(head >> 8);
                 SLOTS..words
             } else if kind == Kind::List as u8 {
                 self.owner(object);
+                self.weight += PLACE * words;
                 items_in_list(head >> 8, second)
             } else if kind == Kind::Lambda as u8 {
                 return self.closure(head >> 8, second);
             } else if kind == Kind::Pap as u8 {
+                self.weight += VALUE * words;
                 1..words
             } else if kind == Kind::Overlay as u8 {
                 self.origin(head >> 8);
                 LAYERS..words
             } else if kind == Kind::Str as u8 {
+                self.weight += words * 4;
                 return self.owner(object);
             } else if kind == Kind::Buffer as u8 {
                 items_in_buffer(object)
@@ -426,18 +616,24 @@ impl<'v> Marker<'v> {
         }
     }
 
-    /// Marks what has the content of a text or of a list, if it is a view.
+    /// Notes what has the content of a text or of a list, if it is a view.
     #[inline(always)]
     unsafe fn owner(&mut self, object: *mut u32) {
         unsafe {
-            if let Some(owner) = owner_of_view(object) {
-                self.word(*owner);
+            if let Some(View { owner, first, len }) = view_at(object)
+                && self.ground.objects.contains(owner)
+                && !self.ground.objects.has(owner)
+            {
+                let is_text = kind_at(object) == Kind::Str as u32;
+                self.weight += len * if is_text { 1 } else { PLACE };
+                self.parts.push(Part { owner, is_text, units: first..first + len });
             }
         }
     }
 
     /// A set whose cells are made when somebody reads them. Without a hole, it is a plain set from now on.
     unsafe fn mapped(&mut self, w: Word, words: usize) {
+        let ground = self.ground;
         unsafe {
             let object = at(w);
             let (mut has_holes, end) = (false, words - 2);
@@ -445,19 +641,37 @@ impl<'v> Marker<'v> {
                 if *object.add(i) == HOLE { has_holes = true } else { self.cell(object.add(i)) }
             }
             if !has_holes {
-                *object = header(Kind::Set, *object >> 8);
-                return self.objects.cover(w, end.div_ceil(2));
+                par::publish(object, header(Kind::Set, *object >> 8));
+                return ground.objects.cover::<MANY>(w, end.div_ceil(2));
             }
-            self.objects.cover(w, words.div_ceil(2));
+            ground.objects.cover::<MANY>(w, words.div_ceil(2));
             let (f, source) = (*object.add(end), *object.add(end + 1));
             if is_obj(f) && kind_at(at(f)) == Kind::Frame as u32 {
                 self.frame(f);
-                let groups = self.uses.of_literal(self.code, source);
-                self.used(groups, f);
+                self.used(ground.uses.of_literal(ground.code, source), f);
             } else {
                 self.word(f);
                 self.word(source);
             }
         }
+    }
+}
+
+/// The units of a thunk that applies a function to so many arguments.
+#[inline(always)]
+pub(super) fn units_of_application(count: usize) -> usize {
+    (SLOTS + count).div_ceil(2)
+}
+
+impl Work {
+    /// A part of a large work, for another marker.
+    fn part(&mut self) -> Option<Work> {
+        fn half<T>(list: &mut Vec<T>) -> Vec<T> {
+            list.split_off(list.len() - (list.len() / 2).min(MOST_GIVEN))
+        }
+        if self.open.len() + self.places.len() + self.closures.len() < LEAST_GIVEN {
+            return None;
+        }
+        Some(Work { open: half(&mut self.open), places: half(&mut self.places), closures: half(&mut self.closures) })
     }
 }

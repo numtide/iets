@@ -99,7 +99,7 @@ impl Vm {
         let bytes = bytes_before(self.heap.end_words());
         let goal = match &results.copy {
             Some(copy) => copy.bytes() + copy.step(),
-            None => self.collector.goal,
+            None => self.collector.goal.bytes,
         };
         if bytes < goal && self.options.collect_stress == 0 {
             return self.look_later();
@@ -119,7 +119,7 @@ impl Vm {
         }
         let count = self.collector.count;
         self.safe_point_now(caller, [], &mut [open]);
-        let is_useful = if stress { true } else { self.collector.goal > FIRST_GOAL && results.misses < MAX_MISSES };
+        let is_useful = stress || self.collector.goal.is_poor && results.misses < MAX_MISSES;
         let is_possible = !self.collector.has_copy && !self.heap.is_shared();
         let may_copy = is_possible && self.options.heap_step != usize::MAX;
         if self.collector.count > count && is_useful && may_copy {
@@ -167,11 +167,14 @@ impl Vm {
             }
             crate::sys::clean(self.machine.sp.addr(), OPERANDS_END);
             let poison = (self.options.collect_stress != 0).then_some(POISON);
-            self.heap.shrink(copy.ends, poison, old_word);
+            self.heap.shrink(copy.ends, poison, old_word, &|from, to| crate::sys::zero(from, to));
         }
         if cfg!(debug_assertions) {
             self.heap.note_starts(copy.ends, [Vec::new(), Vec::new()]);
         }
+        self.collector.borders.retain(|border| border.objects <= copy.ends.objects);
+        self.collector.settled = copy.ends;
+        self.collector.crossings.forget();
         self.origins.move_lists(old_word);
         self.aliases.move_words(old_word);
         self.error.cycle = old_word(self.error.cycle).unwrap_or(NONE);

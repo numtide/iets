@@ -8,7 +8,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use native::files::{AFTER, HERE};
 
@@ -276,6 +276,70 @@ impl Drop for NameTable {
     }
 }
 
+/// Entries of the collector at addresses that never change, so several threads can add to them. What nobody wrote is 0.
+pub(crate) struct Lasting<T> {
+    start: *mut T,
+    room: usize,
+    next: AtomicU32,
+    what: &'static str,
+}
+
+/// How many of them there are.
+const LASTING: usize = 3;
+
+impl<T: Copy> Lasting<T> {
+    /// Number `number`. The memory stays for the next evaluator, which wants the same room.
+    pub fn new(number: usize, room: usize, what: &'static str) -> Lasting<T> {
+        static AREAS: [OnceLock<usize>; LASTING] = [const { OnceLock::new() }; LASTING];
+        let room = room_for(if cfg!(miri) { 1 << 23 } else { room * size_of::<T>() });
+        let start = *AREAS[number].get_or_init(|| match memory::reserve(0, room, false) {
+            Ok(start) => start.addr(),
+            Err(_) => exit_full(what),
+        });
+        let start = pointer(start) as *mut T;
+        if cfg!(miri) {
+            unsafe { start.write_bytes(0, room / size_of::<T>()) };
+        }
+        // Entry 0 stays free.
+        Lasting { start, room: room / size_of::<T>(), next: AtomicU32::new(1), what }
+    }
+
+    /// Ends the process if there is no such entry.
+    #[inline(always)]
+    pub fn place(&self, at: u32) -> *mut T {
+        if at as usize >= self.room {
+            exit_full(self.what);
+        }
+        unsafe { self.start.add(at as usize) }
+    }
+
+    /// Entries that `add` has made.
+    #[inline(always)]
+    pub fn part(&self, first: u32, count: u32) -> &[T] {
+        debug_assert!((first + count) as usize <= self.room);
+        // SAFETY: nobody changes them again.
+        unsafe { std::slice::from_raw_parts(self.start.add(first as usize), count as usize) }
+    }
+
+    /// Returns the number of the first one.
+    pub fn add(&self, entries: &[T]) -> u32 {
+        let first = self.next.fetch_add(entries.len() as u32, Ordering::Relaxed);
+        if first as usize + entries.len() > self.room {
+            exit_full(self.what);
+        }
+        // SAFETY: only this thread has these places.
+        unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), self.start.add(first as usize), entries.len()) };
+        first
+    }
+}
+
+impl<T> Drop for Lasting<T> {
+    fn drop(&mut self) {
+        // SAFETY: nobody has a reference to an entry.
+        unsafe { memory::discard(self.start.addr(), self.room * size_of::<T>()) }.expect("madvise");
+    }
+}
+
 /// One of the two areas of the heap. With several threads, each one takes parts of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -489,6 +553,20 @@ pub unsafe fn clean(from: usize, to: usize) {
     }
     zero(from, first);
     zero(last, to);
+}
+
+/// As `clean`, but the memory stays in the process.
+///
+/// # Safety
+/// As for `clean`.
+pub unsafe fn zero(from: usize, to: usize) {
+    unsafe { std::ptr::write_bytes(pointer(from), 0, to - from) };
+}
+
+/// The memory of the process in bytes, if the system tells it.
+pub(crate) fn resident() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/self/statm").ok()?;
+    Some(text.split(' ').nth(1)?.parse::<usize>().ok()? * 4096)
 }
 
 /// A file with this bit in its mode is executable for Nix.

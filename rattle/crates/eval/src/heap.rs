@@ -77,7 +77,7 @@ pub enum Pending {
 
 /// The place of the slots of a set, a frame or a partial application.
 pub const SLOTS: usize = 2;
-const STRING_BYTES: usize = 3;
+pub(crate) const STRING_BYTES: usize = 3;
 /// In the header of a string: `+` made it from a set, so a path on the right side is not copied to the store.
 const FROM_SET: u32 = 1;
 
@@ -320,7 +320,7 @@ pub(crate) struct Ends {
 }
 
 /// The words of `Ends`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct EndWords {
     pub objects: Word,
     pub thunks: Word,
@@ -379,8 +379,11 @@ pub struct Heap {
     guess_limit: usize,
     /// The result of `made` before this thread took the parts of all others.
     made_before: usize,
-    /// The bytes of the parts that a helper took for its task.
+    /// The bytes of the parts that a helper took for its task, and those before the current cell of the task.
     task_bytes: usize,
+    cell_start: usize,
+    /// The result of `resident` at the last collection.
+    resident: usize,
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
@@ -403,6 +406,8 @@ const LEAST_SHARE: usize = 512 << 20;
 static MAIN_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// The bytes of the parts for tasks that needed too much memory.
 static LOST_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// See `Heap::take_paused_bytes`.
+static PAUSED_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// The bytes that the collections have freed, without the ends of parts that nobody had used. Such an end can stay a part of the
 /// heap. So this number can be less than zero, and all sums with it wrap.
 static FREED_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -422,6 +427,7 @@ impl Heap {
         let region = Region::new()?;
         MAIN_BYTES.store(0, Ordering::Relaxed);
         LOST_BYTES.store(0, Ordering::Relaxed);
+        PAUSED_BYTES.store(0, Ordering::Relaxed);
         FREED_BYTES.store(0, Ordering::Relaxed);
         let mut heap = Heap::empty(region.rooms());
         heap.region = Some(region);
@@ -478,6 +484,8 @@ impl Heap {
             guess_limit: usize::MAX,
             made_before: 0,
             task_bytes: 0,
+            cell_start: 0,
+            resident: 0,
             root_frame: 0,
             counts: Counts::default(),
             recent_texts: no_texts(),
@@ -566,7 +574,11 @@ impl Heap {
 
     fn set_objects(&mut self, space: Space) {
         self.ends.objects = sys::pointer(space.next) as *mut u32;
-        (self.object_limit, self.outer_limit, self.object_end) = (space.limit, space.limit, space.end);
+        (self.object_limit, self.object_end) = (space.limit, space.end);
+        if !self.watches {
+            // With several threads, the last look decides, also after the main thread has waited without its parts.
+            self.outer_limit = space.limit;
+        }
     }
 
     fn set_thunks(&mut self, space: Space) {
@@ -602,6 +614,20 @@ impl Heap {
     pub(crate) fn start_task(&mut self) {
         self.task_bytes = 0;
         self.check_share();
+    }
+
+    pub(crate) fn start_cell(&mut self) {
+        self.cell_start = self.task_bytes;
+    }
+
+    /// A helper has to start again with its cell.
+    pub(crate) fn lose_cell(&mut self) {
+        PAUSED_BYTES.fetch_add(self.task_bytes - self.cell_start, Ordering::Relaxed);
+    }
+
+    /// The bytes of the parts for cells that ended early since the last call, because of a pause.
+    pub(crate) fn take_paused_bytes(&self) -> usize {
+        PAUSED_BYTES.swap(0, Ordering::Relaxed)
     }
 
     fn check_share(&self) -> bool {
@@ -758,6 +784,11 @@ impl Heap {
             let end = |part: Part| word_of(sys::pointer(part.first() + part.taken()) as *mut u32);
             return EndWords { objects: end(Part::Objects), thunks: end(Part::Thunks) };
         }
+        self.own_ends()
+    }
+
+    /// Where this thread makes its next object and its next thunk.
+    pub(crate) fn own_ends(&self) -> EndWords {
         EndWords { objects: word_of(self.ends.objects), thunks: word_of(self.ends.thunks) }
     }
 
@@ -769,11 +800,19 @@ impl Heap {
     }
 
     /// After a collection: the new ends. `renew` gives the new word of what is live. Nobody can reach the memory after the ends,
-    /// so it gets clean, or `poison` in each word. The words after the old ends that `copy_words` wrote too much can be dead now.
-    pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>, renew: impl Fn(Word) -> Option<Word>) {
+    /// so `zero` cleans it, or it gets `poison` in each word. The words after the old ends that `copy_words` wrote too much can be
+    /// dead now.
+    pub(crate) unsafe fn shrink(
+        &mut self,
+        to: EndWords,
+        poison: Option<u32>,
+        renew: impl Fn(Word) -> Option<Word>,
+        zero: &dyn Fn(usize, usize),
+    ) {
         for text in self.recent_texts.iter_mut().filter(|text| **text != 0) {
             *text = renew(*text).unwrap_or(0);
         }
+        self.resident = self.resident();
         let old = std::mem::replace(&mut self.ends, Ends { objects: at(to.objects), thunks: at(to.thunks) });
         for (from, to, end) in
             [(self.ends.objects, old.objects, self.object_end), (self.ends.thunks, old.thunks, self.thunk_end)]
@@ -781,9 +820,15 @@ impl Heap {
             let to = to.with_addr((to.addr() + LANE * 4).min(end));
             match poison {
                 Some(word) => unsafe { std::slice::from_raw_parts_mut(from, to.offset_from_unsigned(from)) }.fill(word),
-                None => unsafe { sys::clean(from.addr(), to.addr()) },
+                None => zero(from.addr(), to.addr()),
             }
         }
+    }
+
+    /// The bytes that the heap has had, because freed memory stays.
+    pub(crate) fn resident(&self) -> usize {
+        let ends = self.end_words();
+        self.resident.max((ends.objects - FIRST_OBJECT + (ends.thunks - FIRST_THUNK)) as usize * 8)
     }
 
     /// For a debug build, after a collection: the words of all objects and of all thunks from the fence on.
@@ -1435,7 +1480,7 @@ mod tests {
             let copy = heap.alloc(2);
             unsafe {
                 copy_words(words.as_ptr(), copy, 2);
-                heap.shrink(ends, poison, |_| None);
+                heap.shrink(ends, poison, |_| None, &|from, to| sys::zero(from, to));
                 let left: Vec<u32> = (0..LANE).map(|i| *copy.add(i)).collect();
                 assert_eq!(left, [poison.unwrap_or(0); LANE]);
             }

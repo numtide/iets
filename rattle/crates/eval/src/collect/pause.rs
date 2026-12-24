@@ -44,8 +44,9 @@ impl Vm {
     /// The helpers may work until the heap has so many bytes, and some more: the main thread needs time to come to a safe point
     /// where a collection is of use.
     pub(super) fn let_helpers_use(&mut self, bytes: usize) {
-        let more = (2 * self.unused_room()).max(bytes / 4);
-        self.par.team.set_room(bytes.saturating_add(more));
+        let more = self.unused_room().max(bytes / 8);
+        let is_resting = self.collector.goal.rest > 0;
+        self.par.team.set_room(if is_resting { 0 } else { bytes.saturating_add(more) });
     }
 
     /// For a helper that wakes: a collection can have moved or freed all that it remembers.

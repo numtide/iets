@@ -20,7 +20,7 @@ pub enum Modulo {
 
 #[derive(Clone)]
 pub struct Record {
-    /// The set from which it was made, or `NONE` if it comes from the store.
+    /// The set from which it was made. `NONE` if it comes from the store, or if a collection has freed the set.
     pub attrs: Word,
     pub modulo: Modulo,
     /// The names in the order of their texts, and the strings of the paths. A string is a placeholder if nobody knows the
@@ -48,9 +48,18 @@ impl Known {
         self.index.bytes() + self.records.all().iter().map(record).sum::<usize>()
     }
 
-    pub(super) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
+    pub(super) fn words(&mut self, with_attributes: bool) -> impl Iterator<Item = &mut Word> {
         let records = self.records.all_mut().iter_mut();
-        records.flat_map(|record| record.outputs.iter_mut().map(|output| &mut output.1).chain([&mut record.attrs]))
+        records.flat_map(move |record| {
+            let attrs = with_attributes.then_some(&mut record.attrs);
+            record.outputs.iter_mut().map(|output| &mut output.1).chain(attrs)
+        })
+    }
+
+    pub(super) fn move_attributes(&mut self, renew: impl Fn(Word) -> Option<Word>) {
+        for record in self.records.all_mut().iter_mut().filter(|record| record.attrs != NONE) {
+            record.attrs = renew(record.attrs).unwrap_or(NONE);
+        }
     }
 
     /// Takes all strings that are not old out of the records, and forgets the attributes of these derivations.

@@ -26,7 +26,7 @@ fn main() {
         ["hash-speed"] => hash_speed(),
         ["heap", pages, mib] => heap(pages == "huge", mib.parse().unwrap()),
         ["map"] => {
-            vm::reserve(HEAP, HEAP_BYTES, true).unwrap();
+            vm::reserve(HEAP, HEAP_BYTES, 0).unwrap();
             print!("{}", std::fs::read_to_string("/proc/self/maps").unwrap());
         }
         ["fault", kind] => fail(kind),
@@ -83,7 +83,7 @@ fn hash_speed() {
 /// Writes one word in each 64 bytes, as an evaluator that fills its heap does.
 fn heap(huge: bool, mib: usize) {
     let start = Instant::now();
-    vm::reserve(HEAP, HEAP_BYTES, huge).unwrap();
+    vm::reserve(HEAP, HEAP_BYTES, if huge { 0 } else { vm::SMALL_PAGES }).unwrap();
     let reserved = start.elapsed();
     let start = Instant::now();
     for at in (HEAP..HEAP + (mib << 20)).step_by(64) {
@@ -99,7 +99,7 @@ fn heap(huge: bool, mib: usize) {
 
 fn fail(kind: &str) {
     fault::catch(3);
-    vm::reserve(HEAP, HEAP_BYTES, true).unwrap();
+    vm::reserve(HEAP, HEAP_BYTES, 0).unwrap();
     let end = HEAP + HEAP_BYTES - 4096;
     unsafe { fault::guard(without_provenance_mut(end), 4096, "error: the heap is full (24 GiB)\n").unwrap() };
     unsafe { without_provenance_mut::<u8>(HEAP).write(1) };

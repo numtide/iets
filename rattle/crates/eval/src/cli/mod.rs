@@ -55,7 +55,10 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
         let start = Evaluation::new(command, options.clone(), stdin.clone(), written);
         let mut evaluation = start.map_err(|error| cannot("start the evaluator", error))?;
         let mut result = evaluation.run();
-        if result.is_err() && evaluation.vm.has_second_pass() && reason_to_start(&evaluation.vm, &options, false).is_none() {
+        if result.is_err()
+            && evaluation.vm.has_second_pass()
+            && reason_to_start(&evaluation.vm, &options, false).is_none()
+        {
             counts::note("# second pass");
             result = messages::quietly(|| evaluation.run_alone(stdin.clone()));
         }

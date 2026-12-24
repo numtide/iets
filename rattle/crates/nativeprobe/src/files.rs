@@ -74,7 +74,7 @@ fn cool(bytes: &'static [u8]) {
 /// Reads all texts into one region, each at a multiple of 64.
 fn keep(paths: &[String]) -> u64 {
     const ROOM: usize = 1 << 30;
-    let region = vm::reserve(0, ROOM + (2 << 20), true).unwrap();
+    let region = vm::reserve(0, ROOM + (2 << 20), 0).unwrap();
     let region = region.wrapping_add(region.addr().wrapping_neg() % (2 << 20));
     let region = unsafe { std::slice::from_raw_parts_mut(region, ROOM) };
     let (mut at, mut sum) = (0, 0);

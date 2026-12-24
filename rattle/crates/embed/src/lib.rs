@@ -14,6 +14,12 @@ use nixeval::vm::{Lint, Options};
 
 const STACK: usize = 1 << 30;
 
+#[cfg(not(feature = "rattle"))]
+mod memory;
+#[cfg(not(feature = "rattle"))]
+#[global_allocator]
+static HEAP: memory::Memory = memory::Memory;
+
 // A shared library of Rattle has no `main` that brings one.
 #[cfg(feature = "rattle")]
 #[global_allocator]

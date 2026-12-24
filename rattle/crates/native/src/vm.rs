@@ -4,15 +4,19 @@ use std::io::{Error, Result};
 use std::ptr::without_provenance_mut;
 
 unsafe extern "C" {
-    fn native_reserve(at: usize, bytes: usize, huge_pages: i32) -> i64;
+    fn native_reserve(at: usize, bytes: usize, huge_from: usize) -> i64;
     fn native_discard(at: usize, bytes: usize) -> i32;
     fn native_protect(at: usize, bytes: usize) -> i32;
     fn native_populate(at: usize, bytes: usize);
 }
 
+/// `reserve` without huge pages.
+pub const SMALL_PAGES: usize = usize::MAX;
+
 /// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory.
-pub fn reserve(at: usize, bytes: usize, huge_pages: bool) -> Result<*mut u8> {
-    let got = unsafe { native_reserve(at, bytes, i32::from(huge_pages)) };
+/// From the byte `huge_from` on, a page is 2 MiB.
+pub fn reserve(at: usize, bytes: usize, huge_from: usize) -> Result<*mut u8> {
+    let got = unsafe { native_reserve(at, bytes, huge_from) };
     if got < 0 { Err(Error::from_raw_os_error(-got as i32)) } else { Ok(without_provenance_mut(got as usize)) }
 }
 
@@ -51,10 +55,10 @@ mod tests {
 
     #[test]
     fn reserves_once_and_gives_back() {
-        let heap = reserve(AT, BYTES, true).unwrap();
+        let heap = reserve(AT, BYTES, 0).unwrap();
         assert_eq!(heap.addr(), AT);
-        assert_eq!(reserve(AT + (1 << 30), 4096, false).unwrap_err().raw_os_error(), Some(17));
-        assert!(reserve(0, 1 << 30, false).unwrap().addr() > AT + BYTES);
+        assert_eq!(reserve(AT + (1 << 30), 4096, SMALL_PAGES).unwrap_err().raw_os_error(), Some(17));
+        assert!(reserve(0, 1 << 30, SMALL_PAGES).unwrap().addr() > AT + BYTES);
 
         let page = without_provenance_mut::<u8>(AT + BYTES - 4096);
         unsafe {

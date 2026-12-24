@@ -1,6 +1,7 @@
 /* Address space for the heap, the evaluation stack and tables. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
 
@@ -9,8 +10,8 @@
 #endif
 
 /* Reserves zeroed bytes at exactly `at`, or anywhere if that is 0. They take memory when touched, and stay out of core
- * dumps. Returns the address, or minus an error number. */
-int64_t native_reserve(uintptr_t at, size_t bytes, int huge_pages) {
+ * dumps. From `huge_from` on, the pages are huge. Returns the address, or minus an error number. */
+int64_t native_reserve(uintptr_t at, size_t bytes, size_t huge_from) {
   int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED_NOREPLACE : 0);
   void *got = mmap((void *)at, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
   if (got == MAP_FAILED) return -errno;
@@ -20,7 +21,7 @@ int64_t native_reserve(uintptr_t at, size_t bytes, int huge_pages) {
   }
   /* Both are advice: a kernel without them still gives a correct region. */
   madvise(got, bytes, MADV_DONTDUMP);
-  if (huge_pages) madvise(got, bytes, MADV_HUGEPAGE);
+  if (huge_from < bytes) madvise((char *)got + huge_from, bytes - huge_from, MADV_HUGEPAGE);
   return (int64_t)(uintptr_t)got;
 }
 
@@ -35,3 +36,14 @@ void native_populate(uintptr_t at, size_t bytes) {
 
 /* Makes each access to these pages a fault. */
 int native_protect(uintptr_t at, size_t bytes) { return mprotect((void *)at, bytes, PROT_NONE) ? errno : 0; }
+
+/* Zeroed pages for an allocator, or NULL. */
+void *native_area(size_t bytes) {
+  void *got = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  return got == MAP_FAILED ? NULL : got;
+}
+void *native_area_resize(void *at, size_t old, size_t bytes) {
+  void *got = mremap(at, old, bytes, MREMAP_MAYMOVE);
+  return got == MAP_FAILED ? NULL : got;
+}
+void native_area_end(void *at, size_t bytes) { munmap(at, bytes); }

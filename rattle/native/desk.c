@@ -369,8 +369,8 @@ typedef struct { uint32_t what; uint64_t count; } count_call;
 static void run_count(void *p) { count_call *c = p; c->count = core.count(c->what); }
 static void f_statistics(void *s, void *to, void (*put)(void *, ec_text, uint64_t)) {
   (void)s;
-  static const char *const own_names[] = {"questions", "crossed", "nested"};
-  static const char *const names[] = {"bytes", "files", "values", "threads", "passes"};
+  static const char *const own_names[] = {"asked", "crossed", "nested"};
+  static const char *const names[] = {"bytes", "sources", "values", "threads", "passes"};
   uint64_t counts[] = {asked, crossed, nested};
   for (uint32_t i = 0; i < 3; i++) put(to, (ec_text){own_names[i], strlen(own_names[i])}, counts[i]);
   for (uint32_t i = 0; i < 5 && !atomic_load(&desk.is_broken); i++) {

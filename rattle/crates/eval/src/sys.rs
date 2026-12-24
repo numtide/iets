@@ -44,6 +44,8 @@ pub const THUNK_START: usize = 16 << 30;
 const GUARD_BYTES: usize = 64 << 20;
 const STACK_GUARD_BYTES: usize = 2 << 20;
 const HUGE_PAGE: usize = 2 << 20;
+/// The first bytes of an area are in small pages. A small program with many threads uses only these.
+const HUGE_FROM: usize = 4 << 20;
 const CONTROL_BYTES: usize = 64 << 20;
 
 /// The text and the exit status of Nix when its own stack is full.
@@ -80,9 +82,8 @@ pub fn limit_memory(bytes: usize) {
 }
 
 impl Room {
-    /// Reserves `before` bytes at `at`, or anywhere if that is 0, and then as much of the room as the system gives. Returns
-    /// the address and the bytes of the room.
-    fn reserve(&self, at: usize, before: usize) -> Result<(usize, usize)> {
+    /// Reserves as much of the room as the system gives, at `at`, or anywhere if that is 0. Returns its address and its bytes.
+    fn reserve(&self, at: usize) -> Result<(usize, usize)> {
         let limit = free_bytes().unwrap_or(usize::MAX) / self.share;
         let least = self.bytes / 64;
         let most = MOST_BYTES.load(Ordering::Relaxed) / 100 * self.percent;
@@ -91,7 +92,7 @@ impl Room {
             bytes /= 2;
         }
         loop {
-            match memory::reserve(at, before + bytes, true) {
+            match memory::reserve(at, bytes, HUGE_FROM) {
                 Ok(start) => return Ok((start.addr(), bytes)),
                 Err(error) if bytes <= least => return Err(error),
                 Err(_) => bytes /= 2,
@@ -186,7 +187,7 @@ impl Stacks {
         let operands = BASE + STACK_BYTES + (number as usize - 1) * HELPER_STACK_BYTES;
         let known = &CONTROLS[number as usize];
         if known.get().is_none() {
-            let control = memory::reserve(0, HELPER_STACK_BYTES, false)?.addr();
+            let control = memory::reserve(0, HELPER_STACK_BYTES, memory::SMALL_PAGES)?.addr();
             for start in [operands, control] {
                 unsafe { memory::protect(start + HELPER_STACK_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES) }?;
             }
@@ -274,13 +275,14 @@ impl Drop for Region {
 }
 
 fn reserve_areas() -> Result<Areas> {
-    let control = memory::reserve(0, CONTROL_BYTES, false)?.addr();
+    let control = memory::reserve(0, CONTROL_BYTES, memory::SMALL_PAGES)?.addr();
     for (at, bytes) in table_areas() {
-        memory::reserve(at, bytes, false)?;
+        memory::reserve(at, bytes, memory::SMALL_PAGES)?;
     }
-    memory::reserve(BASE, if has_address_limit() { STACK_BYTES } else { ALL_STACK_BYTES }, false)?;
-    let (_, objects) = OBJECTS.reserve(CODE_START, CODE_BYTES)?;
-    let (_, thunks) = THUNKS.reserve(BASE + THUNK_START, 0)?;
+    memory::reserve(BASE, if has_address_limit() { STACK_BYTES } else { ALL_STACK_BYTES }, memory::SMALL_PAGES)?;
+    memory::reserve(CODE_START, CODE_BYTES, HUGE_FROM)?;
+    let (_, objects) = OBJECTS.reserve(BASE + OBJECT_START)?;
+    let (_, thunks) = THUNKS.reserve(BASE + THUNK_START)?;
     let areas = Areas { control, objects: objects - GUARD_BYTES, thunks: thunks - GUARD_BYTES };
     guard(control + CONTROL_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
     guard(BASE + STACK_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
@@ -303,7 +305,7 @@ mod memory {
     use std::io::Result;
     use std::ptr::without_provenance;
 
-    pub use vm::reserve;
+    pub use vm::{SMALL_PAGES, reserve};
 
     pub unsafe fn discard(at: usize, bytes: usize) -> Result<()> {
         unsafe { vm::discard(without_provenance(at), bytes) }
@@ -322,7 +324,9 @@ mod memory {
     use std::io::Result;
     use std::sync::Once;
 
-    pub fn reserve(at: usize, bytes: usize, _huge_pages: bool) -> Result<*mut u8> {
+    pub const SMALL_PAGES: usize = usize::MAX;
+
+    pub fn reserve(at: usize, bytes: usize, _huge_from: usize) -> Result<*mut u8> {
         static HEAP: Once = Once::new();
         HEAP.call_once(|| assert!(allocate(BASE + THUNK_START + THUNKS.bytes) <= TABLES));
         Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
@@ -519,7 +523,7 @@ impl Texts {
         let mut areas = TEXT_AREAS.lock().expect("no panic");
         let (start, bytes) = match areas.free.pop() {
             Some(area) => area,
-            None => TEXTS.reserve(0, 0)?,
+            None => TEXTS.reserve(0)?,
         };
         areas.used.push((start, bytes));
         Ok(Texts { start, next: start, end: start + bytes })

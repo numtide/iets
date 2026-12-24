@@ -527,7 +527,8 @@ impl Code {
 
     /// The memory of the tables beside the code.
     pub fn table_bytes(&self) -> usize {
-        let forms = self.forms.all().iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
+        let forms =
+            self.forms.all().iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
         let lists = self.units.bytes() + self.asserts.bytes() + self.names.bytes();
         let code = self.bodies.bytes() + self.descs.bytes() + self.lits.bytes() + self.caches.bytes();
         let scopes = self.consts.bytes() + self.scopes.bytes() + self.scope_names.bytes() + self.lates.bytes();

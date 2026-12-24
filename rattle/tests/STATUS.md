@@ -177,6 +177,7 @@ is a URL is ignored with the warning that Nix writes when a download fails.
 the store.
 
 - `auto`: the database in the state folder, if this user can write there. Else the daemon, if its socket exists.
+  Then references come from the database first, if this user can read it, and from the daemon if they are not there.
 - `daemon` and `unix://PATH`, with `NIX_DAEMON_SOCKET_PATH` and `NIX_STATE_DIR`: the daemon.
 - `local`: this program reads the SQLite file itself, also while others write to it. Nix writes to it at the start. So
   `local` works here for a user without the right to write, where Nix stops with "Permission denied".

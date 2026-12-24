@@ -21,8 +21,7 @@ pub fn each_name(text: &[u8], see: impl FnMut(&[u8])) -> bool {
 /// word `inherit` is always one.
 #[inline(always)]
 fn walk(text: &[u8], find: impl FnMut(usize) -> usize, mut see: impl FnMut(&[u8])) -> bool {
-    let mut walk =
-        Walk { text, find, next: 0, before: 0, is_alone: false, depth: 0, inherit: None, is_clear: true };
+    let mut walk = Walk { text, find, next: 0, before: 0, is_alone: false, depth: 0, inherit: None, is_clear: true };
     walk.next = (walk.find)(0);
     each_piece(text, |piece| match piece {
         Piece::Code { from, to } => walk.code(from, to, &mut see),
@@ -488,7 +487,8 @@ mod tests {
                 let given = [&b"f"[..], b"x", b"abc"].map(|name| (vm.syms.intern(name), NULL));
                 vm.compile_file(file, &given).unwrap();
                 let values = vm.code.left_out_of(file);
-                let texts: Vec<&str> = values.iter().map(|late| &text[late.start as usize..late.end as usize]).collect();
+                let texts: Vec<&str> =
+                    values.iter().map(|late| &text[late.start as usize..late.end as usize]).collect();
                 assert_eq!(texts, [format!("[ {first}{pad}]"), format!("({last}{pad})")]);
                 let made = exact::read(text.as_bytes(), Dialect::default(), &mut syms, &[]).made;
                 assert_eq!(made.iter().any(|&name| syms.text(name) == b"abc"), has_name, "{text}");

@@ -1,12 +1,13 @@
 # Status
 
-This is the state of `rattle-port` on 2026-12-23, after the merge of the threads (package A of the plan), the tests (package F)
-and `scaling.sh`. The oracle is Nix 2.36.0. "Rattle" is `tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md`
+This is the state of 2026-12-24, after the second package for the threads (A2). The parts about the caches and wide inputs are
+from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is `tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md`
 explains the suites and the states of a case.
 
 ## Results
 
-By default, 8 threads evaluate. "Small tasks" is 8 threads with `NIXEVAL_START=0 NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
+By default, 8 threads evaluate. "Small tasks" is 8 threads with `NIXEVAL_START=0 NIXEVAL_BATCH=1`, where nearly each cell is a
+task of its own.
 
 | Suite | Cases | Rattle: 1 thread | default | 8 threads | small tasks | `--check all` | rustc |
 |---|---|---|---|---|---|---|---|
@@ -27,16 +28,16 @@ By default, 8 threads evaluate. "Small tasks" is 8 threads with `NIXEVAL_START=0
 - All of nixpkgs and the private systems are also right with 2 and with 4 threads. **The private systems need
   `NIXEVAL_SOURCES`**, folders with the source trees that the flakes lock (`hosts.sh` sets it), because this program downloads
   nothing. Without it, none of the 37 evaluates. Their names and results are not in this repository.
-- The suite `ways` runs 31 programs with 1 thread, with 8, with 16 and small tasks, and with copies of the process. The six
+- The suite `ways` runs 31 programs with 1 thread, with 8, with 16 and small tasks, and with copies of the process. The
   programs that differ are below.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
 - ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): all quick suites are good, and no program
   had a race.
-- Unit tests: 210 passed with Rattle and 213 with rustc, 0 failed.
+- Unit tests: 216 passed with Rattle and 219 with rustc, 0 failed.
 - Random programs in one run of `gate.sh`: 3,000 about scopes with both kinds of checks, 3,000 with shared items and 200 with
   packages in each way, 20,000 short ones with 1 and with 8 threads, 800 edits of projects, 80 edits of systems, 1,000 TOML
   documents, and 39,996 of the fuzz tool. The only difference is `random/items` below. One more run of 100,000 short programs
-  with 8 threads and small tasks had no wrong value or error; 26,627 of them started again.
+  with 8 threads and small tasks had no wrong value or error; about 12 % of them start again.
 
 `quick.sh` has no case that is not in the files `known` or `starts`.
 
@@ -82,8 +83,14 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
   error after a copy, or shows a cell without a value, it starts again without copies. `NIXEVAL_HEAP_STEP=100000` turns them
   off.
 - **Small address spaces.** With `ulimit -v`, there is one thread, because each thread needs its own part of the addresses.
-- **One thread pays for it**: 2.1 to 2.4 % more instructions for nixpkgs-hello, nixos-server and nixos-plasma than before the
-  threads, and at most 3.3 % in the small programs of `synthetic`. PLAN2.md accepts 2 %.
+- **One thread pays for it**: 3.3 to 3.5 % more instructions for the four workloads than before the threads. DECISIONS.md, point
+  48, accepts 3.5 %.
+- **The number of bodies has a limit** (`par::MAX_BODIES`). With more than 3.1 million, the program starts again with one
+  thread. All of nixpkgs has 1.28 million with several threads, because each thread leaves a part of its blocks empty.
+- **What uses processor time.** With 8 threads, nixos-server needs 1.9 times the cycles of one thread, but 24 % more
+  instructions. In a profile of 4,600 million cycles, 160 million were waits for locks, and 200 to 300 million were helpers
+  that look for a task before they sleep. Before each thread had its own blocks of code, a third of all cycles were waits for
+  the lock of the code. The rest is slower instructions, probably from misses in the caches and from two threads on one core.
 
 ## Do the tests find a fault?
 
@@ -200,45 +207,34 @@ The files of a store with another `root` are not found. A socket path with more 
 
 ## Speed
 
-iets is `iets-rust-c3427aca`: "1" has `--workers 1`, and its default is 4 workers. The new program uses 4 threads for one
-result, and 8 for all of nixpkgs. Both have no cache in the first two tables. The machine has 16 cores with 2 threads each,
-and other programs always ran there too.
+iets is `iets-rust-c3427aca`: "1" has `--workers 1`, and its default is 4 workers. The new program uses 8 threads. Both have no
+cache in the first two tables. The machine has 16 cores with 2 threads each, and other programs always ran there too.
 
-Time in ms against the number of threads, from `scaling.sh` for `b26767d1`: the median of up to 10 rounds. Other programs used
-1 to 17 % of the machine, and for all of nixpkgs 14 to 42 %. `scaling.csv` has all numbers.
+Time in ms against the number of threads, from `scaling.sh` for `338d3aa0`: the median of up to 8 rounds. **Other programs used
+30 to 49 % of the machine**, so the times are too long, and the gains with many threads too small. `scaling.csv` has all numbers.
 
-| | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | best gain |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| nixpkgs-hello | 57 | 57 | 56 | 52 | 46 | 49 | 51 | 59 | 65 | | 1.2 |
-| iets | 72 | 60 | 57 | 45 | 54 | 54 | 59 | 64 | 70 | 78 | 1.6 |
-| nixos-minimal | 371 | 278 | 230 | 204 | 205 | 196 | 196 | 208 | 222 | 252 | 1.9 |
-| iets | 631 | 373 | 287 | 245 | 214 | 209 | 212 | 220 | 230 | 243 | 3.0 |
-| nixos-server | 519 | 383 | 326 | 289 | 326 | 331 | 302 | 284 | 293 | 315 | 1.8 |
-| iets | 820 | 482 | 383 | 338 | 305 | 304 | 298 | 305 | 315 | 325 | 2.8 |
-| nixos-plasma | 844 | 528 | 435 | 394 | 459 | 455 | 405 | 378 | 373 | 402 | 2.3 |
-| iets | 1,201 | 704 | 547 | 437 | 371 | 356 | 344 | 344 | 352 | 365 | 3.5 |
-| systems (16 hosts) | 4,759 | 2,948 | 2,348 | 2,308 | 2,171 | 2,141 | 2,329 | 2,156 | 2,439 | 2,819 | 2.2 |
-| iets | 7,841 | 4,374 | 3,048 | 2,380 | 1,794 | 1,480 | 1,230 | 1,145 | 1,162 | 1,253 | 6.9 |
-| all of nixpkgs | 17,570? | | 5,470? | 4,330 | 3,165 | 2,918 | 2,445 | 2,140? | 2,290? | 2,375 | 7 to 8 |
-| iets | 27,440? | 16,160? | 11,830 | 10,443 | 8,630? | 7,723? | 7,673 | 7,723? | 8,648? | 8,444 | 3.6 |
+| | 1 | 2 | 4 | 8 | 16 | gain with 8 | processor time: 1 / 8 | memory: 1 / 8 |
+|---|---|---|---|---|---|---|---|---|
+| nixpkgs-hello | 52 | 56 | 51 | 55 | 64 | 1.0 | 58 / 127 ms | 32 / 124 MB |
+| iets | 72 | 54 | 53 | 59 | 70 | 1.2 | 72 / 219 ms | 93 / 215 MB |
+| nixos-minimal | 411 | 295 | 214 | 199 | 204 | 2.1 | 479 / 946 ms | 222 / 326 MB |
+| iets | 755 | 435 | 283 | 258 | 268 | 2.9 | 753 / 1,400 ms | 571 / 730 MB |
+| nixos-server | 601 | 433 | 328 | 294 | 323 | 2.0 | 686 / 1,280 ms | 265 / 395 MB |
+| iets | 933 | 570 | 409 | 393 | 403 | 2.4 | 929 / 2,027 ms | 660 / 849 MB |
+| nixos-plasma | 898 | 505 | 412 | 342 | 339 | 2.6 | 967 / 1,617 ms | 380 / 505 MB |
+| iets | 1,328 | 771 | 464 | 400 | 401 | 3.3 | 1,321 / 2,274 ms | 792 / 1,061 MB |
 
-"?": less than two runs without much foreign load.
+- **With each number of threads, this program is faster than iets for the three systems.** iets gains more from threads.
+- **nixos-server and nixos-minimal gain only 2.0 to 2.3 times from 8 threads.** The aim was 2.5. In 28 % of the time at most two
+  threads have work: at the start, and in two parts of about 20 ms in the middle. nixpkgs-hello gains nothing, and takes 4 times
+  the memory of one thread.
+- The new default against the old one (`f6de4c38` with 4 threads), 11 alternating rounds with `--check off`, others used 39 to
+  58 %: nixos-server 383 ms instead of 493 ms, nixos-plasma 384 ms instead of 658 ms. The processor time is 1,303 ms instead of
+  1,236 ms, and 1,607 ms instead of 1,764 ms. The memory is 381 MB instead of 340 MB, and 486 MB instead of 485 MB.
 
-- **Against iets with the same number of threads**, this program is faster up to 4 threads, except for nixpkgs-hello with 4.
-  **With 6 threads or more, iets is faster for nixos-plasma and for many hosts, and from 6 to 12 for nixos-server.** For all
-  of nixpkgs, this program is 2.4 to 3.8 times faster with 4 threads and more.
-- **One system does not gain from more than 4 threads.** Only the main thread starts more helpers when some wait, and it can
-  wait itself. A build that starts all helpers at once has 270 ms instead of 320 ms for nixos-server with 8 threads, and 339
-  ms instead of 430 ms for nixos-plasma (medians of 15 and 9 alternating rounds, load 8). It needs 34 to 42 % more processor
-  time and 21 to 26 % more memory. The next package must do this better.
-- **The merged program is not clearly slower than prototype P** (`d43edcc1`), which PLAN2.md measured with a gain of 1.87. In
-  two series of alternating runs with `--check off`, nixos-server had 542 and 526 ms in P with one thread, and 528 and 524 ms
-  here. With 4 threads, P had 291 and 295 ms, and this program 318 and 292 ms. So the gain is 1.86 and 1.78 for P, and 1.66
-  and 1.79 here. With 8 threads P is 13 to 20 % faster, for the reason above.
-
-With the caches, from `bench.sh` for `de687017`: the median of 10 rounds, and 3 for all of nixpkgs. **Other programs used 32
-to 62 % of the machine**, so the times are too long, and only the instructions are exact. "Warm" is the same question again,
-and "edit" is a new `networking.hostName`.
+With the caches, from `bench.sh` for `de687017`, where the default was 4 threads: the median of 10 rounds, and 3 for all of
+nixpkgs. **Other programs used 32 to 62 % of the machine**, so the times are too long, and only the instructions are exact.
+"Warm" is the same question again, and "edit" is a new `networking.hostName`.
 
 | Workload | Cache | 1 thread | default | iets 1 | iets default | instructions: 1 / iets 1 |
 |---|---|---|---|---|---|---|

@@ -70,7 +70,8 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
 - An entry of a shared table does not change after its number is known, except where its module says so. A read needs no lock.
   A search, `len()` and `all()` need `let _lock = table.lock();`, and an insertion looks again after the lock
   (`par::look_again`).
-- Do not parse, read files or wait for another program while you have a lock. The connection to the Nix daemon has a lock of its own, because an answer can take 20 ms.
+- Do not parse, read files or wait for another program while you have a lock. The connection to the Nix daemon has a lock of
+  its own, because an answer can take 20 ms.
 - **Do not evaluate and do not wait while you have a lock.** The order of locks: files, derivations, blocks of
   code, contexts or origins, shapes, symbols. A thread can take a lock two times.
 - A new table for all threads is a `par::Shared`, with `again(helper)` in `Vm::for_helper`. A cache that is only for speed is
@@ -199,8 +200,8 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ../../tests/semantics/run.sh check BIN                    270 cases from Nix
     ../../tests/gate.sh                                       all that has to be right before a merge
 
-The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 300 M, minimal 3022 M, server 3913 M, plasma 6550 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are
+The instructions of a workload may not grow without a reason in the commit message. The rattle build has: hello 302 M, minimal
+3057 M, server 3961 M, plasma 6617 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are
 searches for the order of names (`rank.rs`): `==` of gem sets needs it, and hackage-packages.nix is 16.7 MB long.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.

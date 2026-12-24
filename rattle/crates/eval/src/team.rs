@@ -313,7 +313,6 @@ impl Vm {
 
     /// As `need_order`, at the end of the evaluation.
     pub(crate) fn note_order(&mut self) {
-        if std::env::var_os("ORDER_DEBUG").is_some() { eprintln!("NOTE second {} doubt {} {}", self.par.is_second, self.par.is_in_doubt, std::backtrace::Backtrace::force_capture()); }
         self.par.needs_order = true;
     }
 

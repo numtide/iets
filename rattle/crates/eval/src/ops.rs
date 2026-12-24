@@ -814,7 +814,8 @@ impl Vm {
             };
             let at = Place::Attribute(self.origin_of(v), sym::OUT_PATH);
             let result = self.nested_at(from.at, |vm| vm.peeled_more(Peeled { value, at, ..from }, then));
-            return result.map_err(|_| self.trace_part(v, sym::OUT_PATH, while_using("using", "the `outPath` attribute")));
+            return result
+                .map_err(|_| self.trace_part(v, sym::OUT_PATH, while_using("using", "the `outPath` attribute")));
         }
         then(self, from)
     }

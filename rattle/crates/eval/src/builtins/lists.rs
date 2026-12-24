@@ -40,7 +40,8 @@ fn elem_at(vm: &mut Vm, a: Args) -> Answer {
         Some(&item) => Ok(item),
         None => {
             let n = vm.length(list);
-            let msg = Msg::new("'builtins.elemAt' called with index ").shown(index).text(" on a list of size ").shown(n);
+            let msg =
+                Msg::new("'builtins.elemAt' called with index ").shown(index).text(" on a list of size ").shown(n);
             Err(vm.failed(Class::Eval, msg))
         }
     }
@@ -360,7 +361,11 @@ fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
             Err(Failed) => return Err(bad_key(vm, &keys, key, element, &found)),
         }
         if add_next(vm, f, element, &mut waiting).is_err() {
-            return Err(about_element(vm, Msg::new("while calling ").shown("operator").text(" on genericClosure element "), element));
+            return Err(about_element(
+                vm,
+                Msg::new("while calling ").shown("operator").text(" on genericClosure element "),
+                element,
+            ));
         }
     }
     Ok(vm.heap.list(&found))

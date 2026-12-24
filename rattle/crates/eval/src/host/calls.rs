@@ -9,8 +9,8 @@ use native::host::{self, there};
 use super::errors::HostError;
 use super::{Vm, number_of_place};
 use crate::builtins::messages::Message;
-use crate::error::{Class, Failed, INTERRUPTED};
 use crate::code::Code;
+use crate::error::{Class, Failed, INTERRUPTED};
 use crate::run::{IN_BUILTIN, Record, record};
 use crate::word::*;
 

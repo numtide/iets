@@ -700,7 +700,8 @@ impl<'t> Exact<'t> {
         let end = self.tokens.last.1;
         let token = self.tokens.next()?;
         if let Some(docs) = &mut self.docs
-            && let Some((from, to)) = self.tokens.lexer.text.get(end as usize..token.start as usize).and_then(doc_comment)
+            && let Some((from, to)) =
+                self.tokens.lexer.text.get(end as usize..token.start as usize).and_then(doc_comment)
         {
             docs.before.insert(token.start, (end + from as u32, end + to as u32));
         }
@@ -1300,7 +1301,10 @@ mod tests {
         assert_eq!(docs("{ /** a */ # b\n /* c */ x.y = { z }: z; }"), [(30, "/** a */")]);
         assert_eq!(docs("{ /** a */ x = /** b */ (y: z: y); }"), [(25, "/** a */"), (28, "/** a */")]);
         assert_eq!(docs("{ /** a */ x = /** b */ y: z: y; }"), [(24, "/** b */"), (27, "/** b */")]);
-        assert_eq!(docs("[ (/** a */ x: with x; y: y) (/***/ x: 1) (/**/ x: 1) (/*** a */ x: 1) ]"), [(12, "/** a */")]);
+        assert_eq!(
+            docs("[ (/** a */ x: with x; y: y) (/***/ x: 1) (/**/ x: 1) (/*** a */ x: 1) ]"),
+            [(12, "/** a */")]
+        );
         assert_eq!(docs("\"/** a */\" + ''/** b */ ${/** c */ x: x}''"), [(35, "/** c */")]);
     }
 }

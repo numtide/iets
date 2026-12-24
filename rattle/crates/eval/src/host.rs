@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use native::host::layout::{self, Failure, Functions, Question, Text, state, what};
 use native::host::{self, Other};
 
-use crate::builtins::messages::quietly;
 use crate::builtins::internal_builtin;
+use crate::builtins::messages::quietly;
 use crate::error::{Class, Failed, INTERRUPTED, Place, Step};
 use crate::par::{self, Settings, Shared};
 use crate::parse::has_relative_path;

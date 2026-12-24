@@ -5,8 +5,8 @@
 
 use std::ops::Range;
 
-use crate::builtins::messages::quietly;
 use crate::builtins::host::is_nameless;
+use crate::builtins::messages::quietly;
 use crate::builtins::{BUILTINS, Builtin, Last};
 use crate::code::{Arg, Body, Code, MAX_LOCAL_SLOT, OPERATIONS, desc, length_of, op};
 use crate::error::{Failed, Msg, Place, Step, Trace};

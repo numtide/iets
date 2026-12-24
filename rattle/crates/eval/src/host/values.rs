@@ -150,7 +150,10 @@ impl Vm {
                     Some(builtin) => self.heap.partial(builtin, &arguments),
                     None => {
                         let name = Some(self.syms.intern(&value.text()));
-                        self.know_function(value.own.id, HostFunction { name, is_builtin: true, ..HostFunction::default() });
+                        self.know_function(
+                            value.own.id,
+                            HostFunction { name, is_builtin: true, ..HostFunction::default() },
+                        );
                         self.function_word(value.own.id)
                     }
                 }
@@ -204,9 +207,8 @@ impl Vm {
     fn keep_function(&mut self, value: &Value, function: &Function, formals: &[layout::Formal]) {
         let mut name_of = |name: u32| (name != 0).then(|| self.name_of_host(name));
         let (name, argument) = (name_of(function.name), name_of(function.argument));
-        let formals = (function.has_formals != 0).then(|| {
-            formals.iter().map(|formal| (self.name_of_host(formal.name), formal.has_default != 0)).collect()
-        });
+        let formals = (function.has_formals != 0)
+            .then(|| formals.iter().map(|formal| (self.name_of_host(formal.name), formal.has_default != 0)).collect());
         let (has_ellipsis, at) = (function.has_ellipsis != 0, place_of_number(value.pos));
         self.know_function(value.own.id, HostFunction { name, is_builtin: false, argument, formals, has_ellipsis, at });
     }
@@ -274,7 +276,8 @@ impl Vm {
             return b"a function".to_vec();
         }
         let (name, arguments) = self.builtin_and_arguments(value);
-        let start = if arguments.is_empty() { "the built-in function '" } else { "the partially applied built-in function '" };
+        let start =
+            if arguments.is_empty() { "the built-in function '" } else { "the partially applied built-in function '" };
         [start.as_bytes(), &name, b"'"].concat()
     }
 

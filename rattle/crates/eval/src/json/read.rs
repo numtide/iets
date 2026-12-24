@@ -507,5 +507,7 @@ impl Vm {
 
 pub(crate) fn nul_message(text: &[u8]) -> Msg {
     let shown = text.split(|&c| c == 0).collect::<Vec<_>>().join("␀".as_bytes());
-    Msg::new("input string '").bytes(&shown).text("' cannot be represented as Nix string because it contains null bytes")
+    Msg::new("input string '")
+        .bytes(&shown)
+        .text("' cannot be represented as Nix string because it contains null bytes")
 }

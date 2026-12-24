@@ -4,9 +4,9 @@
 //! control record that it removes, so a step holds only numbers. `report.rs` makes the text of Nix from them, and only if
 //! somebody reads the error.
 
-use crate::colors::{MAGENTA, paint};
 use crate::builtins::BUILTINS;
 use crate::builtins::host::is_nameless;
+use crate::colors::{MAGENTA, paint};
 use crate::pos::Pos;
 use crate::print::write_path;
 use crate::vm::Vm;

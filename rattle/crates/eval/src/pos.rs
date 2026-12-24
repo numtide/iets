@@ -3,10 +3,10 @@
 use std::ops::Range;
 
 use crate::error::Msg;
+use crate::host::HOST_FILE;
 use crate::lex::line_end;
 use crate::skip::skip_group;
 use crate::source::{BodySource, DYNAMIC_NAME, SELECTING, Within};
-use crate::host::HOST_FILE;
 use crate::vm::Vm;
 use crate::word::{BodyId, FileId, NONE};
 

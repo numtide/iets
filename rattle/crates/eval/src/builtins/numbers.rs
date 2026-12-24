@@ -82,9 +82,7 @@ fn round(vm: &mut Vm, a: Args, how: fn(f64) -> f64, why: &str) -> Answer {
                 let why = " a loss of precision occurred in previous Nix versions because the NixInt argument ";
                 msg.text(why).shown(i).text(" was rounded to ").shown(rounded as i64).text(".")
             } else {
-                msg.text(" the NixInt argument ")
-                    .shown(i)
-                    .text(" caused undefined behavior in previous Nix versions.")
+                msg.text(" the NixInt argument ").shown(i).text(" caused undefined behavior in previous Nix versions.")
             };
             msg.text("\n\tFuture Nix versions might implement the correct behavior.")
         }

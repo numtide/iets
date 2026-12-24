@@ -527,7 +527,9 @@ impl Vm {
             return Ok(copied);
         }
         if path.ends_with(b".drv") {
-            return Err(self.failed(Class::Eval, Msg::new("file names are not allowed to end in '").shown(".drv").text("'")));
+            return Err(
+                self.failed(Class::Eval, Msg::new("file names are not allowed to end in '").shown(".drv").text("'"))
+            );
         }
         let name = store_name(path);
         let added = self.add_tree(path, Adding { name, method: Method::Nar, filter: NONE, references: 0 });

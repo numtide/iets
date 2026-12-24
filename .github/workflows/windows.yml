@@ -30,7 +30,7 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
-      - run: cargo nextest run --locked --no-fail-fast
+      - run: cargo nextest run --workspace --locked --no-fail-fast
       # nextest does not run doctests
       - if: ${{ !cancelled() }}
-        run: cargo test --locked --doc
+        run: cargo test --workspace --locked --doc

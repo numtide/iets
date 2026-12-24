@@ -71,8 +71,8 @@ curve='
     off = points > 1 ? sprintf(" (the law is off by at most %.0f %%)", most) : ""
     return 100 * s
   }
-  # A row for a summary.
-  function is_good(key, n) {return (key, n) in ms && !noisy[key, n]}
+  # A row for a summary. The value counts, because awk makes an empty element when a program reads one that is missing.
+  function is_good(key, n) {return ms[key, n] > 0 && !noisy[key, n]}
   # The number of threads with the least time. Sets `enough`: the smallest number that needs at most 5 % more.
   function best(key,   i, n, b) {
     for (i = 1; i <= count; i++) {n = numbers[i]; if (is_good(key, n) && (!b || ms[key, n] < ms[key, b])) b = n}
@@ -113,7 +113,7 @@ if [ "${1:-}" = compare ]; then
         split(key, name, ",")
         for (i = 1; i <= count; i++) {
           n = numbers[i]
-          if (!((old "," key, n) in ms) || !((new "," key, n) in ms)) continue
+          if (!ms[old "," key, n] || !ms[new "," key, n]) continue
           if (!found++) {
             printf "\n%s, %s, %s, %s: %s and %s\n", name[2], name[4], name[3], name[1], old, new
             printf "%7s %23s %15s %23s %23s\n", "threads", "time ms", "speedup", "CPU ms", "all MB"
@@ -417,7 +417,7 @@ table() {
         name = names[p]; one = ms[start_of(name), 1]
         for (i = 1; i <= count; i++) {
           n = numbers[i]
-          if (!((name, n) in ms)) continue
+          if (!ms[name, n]) continue
           split(line[name, n], f, ",")
           speedup = one ? sprintf("%.2f%s", one / f[8], noisy[start_of(name), 1] ? "?" : "") : "-"
           printf "%-8s %7d %4d %8.1f %8.1f %7s %6s %5.1f %7.0f %6.0f %8.0f %8.0f %6.0f %6.0f %5d %4d %5.0f %%%s\n", name, n, f[18], f[8], f[12],

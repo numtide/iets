@@ -1,0 +1,41 @@
+[package]
+name = "iets-sys"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "What differs between operating systems, for iets"
+repository.workspace = true
+
+[dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "mm", "net", "param", "thread", "process", "termios", "time"] }
+getrandom = "0.4"
+itoa = "1"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+rstest = { version = "0.28.0", default-features = false }
+
+[target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
+hegeltest = "0.54.2"
+
+[features]
+# helpers for the tests of the crates above
+testkit = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

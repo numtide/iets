@@ -1,8 +1,7 @@
 //! Each embedded command reads references from its configured eval store.
 #![cfg(unix)]
 
-mod e2e;
-mod hermetic;
+use iets_e2e::e2e;
 
 use std::io::ErrorKind;
 use std::os::{fd::OwnedFd, unix::net::UnixListener};

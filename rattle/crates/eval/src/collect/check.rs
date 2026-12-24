@@ -7,9 +7,14 @@ use crate::par;
 use crate::vm::Vm;
 use crate::word::*;
 
-pub(super) fn check_words(vm: &Vm) {
+pub(super) fn check_words(vm: &mut Vm) {
+    let of_tables = vm.words_of_tables();
+    let vm = &*vm;
     if vm.collector.is_mixed {
-        return check_mixed(vm);
+        return check_mixed(vm, &of_tables);
+    }
+    for word in of_tables {
+        assert!(is_known(vm, word), "a table has the word {word:#x}");
     }
     for (word, words) in vm.heap.all_objects() {
         let size = unsafe { size_of_object(&vm.shapes, at(word)) };
@@ -48,7 +53,7 @@ fn owner_of(words: &[u32]) -> Option<&Word> {
 
 /// The same after an evaluation with several threads. A thread notes only its own objects, so this goes from one object to the
 /// next, and it checks only the area of a thunk.
-fn check_mixed(vm: &Vm) {
+fn check_mixed(vm: &Vm, of_tables: &[Word]) {
     let ends = vm.heap.end_words();
     let mut starts = vec![false; (ends.objects - FIRST_OBJECT) as usize];
     let objects = |look: &mut dyn FnMut(Word, &[u32])| {
@@ -61,25 +66,33 @@ fn check_mixed(vm: &Vm) {
         assert_eq!(word, ends.objects, "the end of the last object");
     };
     objects(&mut |word, _| starts[(word - FIRST_OBJECT) as usize] = true);
+    let is_known = |cell: Word| {
+        if is_obj(cell) {
+            cell < FIRST_OBJECT || cell < ends.objects && starts[(cell - FIRST_OBJECT) as usize]
+        } else {
+            !is_thunk(cell) || cell < ends.thunks
+        }
+    };
     objects(&mut |word, words| {
         for &cell in cells_of(words) {
-            let is_known = if is_obj(cell) {
-                cell < FIRST_OBJECT || cell < ends.objects && starts[(cell - FIRST_OBJECT) as usize]
-            } else {
-                !is_thunk(cell) || cell < ends.thunks
-            };
-            assert!(is_known, "{word:#x} {words:x?} has the word {cell:#x}");
+            assert!(is_known(cell), "{word:#x} {words:x?} has the word {cell:#x}");
         }
     });
+    for &word in of_tables {
+        assert!(is_known(word), "a table has the word {word:#x}");
+    }
 }
 
 fn check(vm: &Vm, word: Word, words: &[u32], cells: &[Word]) {
     for &cell in cells {
-        let is_known = if is_obj(cell) {
-            cell < FIRST_OBJECT || vm.heap.is_object(cell)
-        } else {
-            !is_thunk(cell) || cell < FIRST_THUNK + NO_THUNKS || vm.heap.is_known_thunk(cell)
-        };
-        assert!(is_known, "{word:#x} {words:x?} has the word {cell:#x}");
+        assert!(is_known(vm, cell), "{word:#x} {words:x?} has the word {cell:#x}");
+    }
+}
+
+fn is_known(vm: &Vm, word: Word) -> bool {
+    if is_obj(word) {
+        word < FIRST_OBJECT || vm.heap.is_object(word)
+    } else {
+        !is_thunk(word) || word < FIRST_THUNK + NO_THUNKS || vm.heap.is_known_thunk(word)
     }
 }

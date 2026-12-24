@@ -507,9 +507,10 @@ impl Team {
     }
 
     /// During a pause. `renew` gives the new word of what is live. Nobody needs a task for a dead value.
-    pub fn move_words(&mut self, renew: impl Fn(Word) -> Option<Word>) {
+    pub fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
+        self.walked.clear();
         let caught = std::mem::take(&mut *self.caught);
-        *self.caught = caught.into_iter().filter_map(&renew).collect();
+        *self.caught = caught.into_iter().filter_map(renew).collect();
         self.queue.tasks.retain_mut(|task| renew(task.source).map(|source| task.source = source).is_some());
     }
 
@@ -884,7 +885,7 @@ mod tests {
         assert!(team.pause().is_some());
         team.put_back(Task { stops: 1, ..first });
         assert!(team.take().is_none());
-        team.move_words(|source| (source == 1).then_some(3));
+        team.move_words(&|source| (source == 1).then_some(3));
         team.resume();
         let left: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| (task.source, task.stops)).collect();
         assert_eq!(left, [(3, 1)]);

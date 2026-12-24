@@ -13,18 +13,17 @@ use crate::word::*;
 pub(crate) const DEAD: Word = 0xC000_0007;
 
 /// The plan for all words.
-pub(super) struct Slide<'v> {
-    shapes: &'v Shapes,
+pub(super) struct Slide {
     objects: Area,
     thunks: Area,
     root_frame: Word,
 }
 
-impl<'v> Slide<'v> {
+impl Slide {
     /// Returns the new ends, too.
-    pub fn new(shapes: &'v Shapes, mut objects: Area, mut thunks: Area, root_frame: Word) -> (Slide<'v>, EndWords) {
+    pub fn new(mut objects: Area, mut thunks: Area, root_frame: Word) -> (Slide, EndWords) {
         let ends = EndWords { objects: objects.plan(), thunks: thunks.plan() };
-        (Slide { shapes, objects, thunks, root_frame }, ends)
+        (Slide { objects, thunks, root_frame }, ends)
     }
 
     #[inline(always)]
@@ -72,9 +71,9 @@ impl<'v> Slide<'v> {
 
     /// All words get their new values before the objects move, and an object moves before the next one is read. A later one lies
     /// behind its new place.
-    pub unsafe fn move_all(&self) {
+    pub unsafe fn move_all(&self, shapes: &Shapes) {
         self.objects.each(|w, to, units| unsafe {
-            self.object(at(w));
+            self.object(shapes, at(w));
             copy(w, to, units);
         });
         self.thunks.each(|w, to, units| unsafe {
@@ -84,12 +83,12 @@ impl<'v> Slide<'v> {
     }
 
     #[inline(always)]
-    unsafe fn object(&self, object: *mut u32) {
+    unsafe fn object(&self, shapes: &Shapes, object: *mut u32) {
         unsafe {
             let (head, second) = read_pair(object);
             let kind = head as u8;
             if kind == Kind::Set as u8 {
-                self.cells(object.add(SLOTS), self.shapes.size(second) as usize);
+                self.cells(object.add(SLOTS), shapes.size(second) as usize);
             } else if kind == Kind::Frame as u8 {
                 *object.add(1) = self.frame(second);
                 self.cells(object.add(SLOTS), (head >> 8) as usize);
@@ -105,7 +104,7 @@ impl<'v> Slide<'v> {
                 self.cells(object.add(1), (head >> 8) as usize + 1);
             } else if kind == Kind::Mapped as u8 {
                 // The number of a literal is less than each new word, so it stays.
-                self.cells(object.add(SLOTS), size_of_object(self.shapes, object) - SLOTS);
+                self.cells(object.add(SLOTS), size_of_object(shapes, object) - SLOTS);
             } else if kind == Kind::Overlay as u8 {
                 self.overlay(object);
             } else if kind == Kind::Buffer as u8 {

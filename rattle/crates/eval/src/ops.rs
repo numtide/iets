@@ -152,6 +152,14 @@ fn starts_as_literal(text: &[u8]) -> bool {
     matches!(text[0], b'{' | b'[') || is_function()
 }
 
+impl OpsState {
+    #[cfg(debug_assertions)]
+    pub(crate) fn words_before_fence(&self) -> impl Iterator<Item = Word> {
+        let of_running = self.running.iter().flat_map(|comparison| [comparison.a, comparison.b]);
+        self.evaluated.iter().map(|&(cell, _)| cell).chain(of_running)
+    }
+}
+
 impl Vm {
     /// Runs a native function that can call itself. Too many levels are an error, as they are for Nix.
     #[inline(always)]
@@ -872,7 +880,7 @@ impl Vm {
                 return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
             };
             let inner = Peeled { value, called: true, at: Place::Attribute(origin, sym::TO_STRING) };
-            let result = self.nested_at(from.at, |vm| vm.peeled_more(inner, then));
+            let result = self.keeping(origin, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(inner, then)));
             return result.map_err(|_| {
                 self.trace_origin(origin, sym::TO_STRING, "while using the result of the `__toString` attribute")
             });
@@ -882,8 +890,8 @@ impl Vm {
                 self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));
             };
-            let at = Place::Attribute(origin, sym::OUT_PATH);
-            let result = self.nested_at(from.at, |vm| vm.peeled_more(Peeled { value, at, ..from }, then));
+            let inner = Peeled { value, at: Place::Attribute(origin, sym::OUT_PATH), ..from };
+            let result = self.keeping(origin, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(inner, then)));
             return result.map_err(|_| self.trace_origin(origin, sym::OUT_PATH, "while using the `outPath` attribute"));
         }
         then(self, from)

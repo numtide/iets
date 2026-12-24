@@ -115,7 +115,7 @@ impl Origins {
     }
 
     /// `renew` gives the new words of the lists that are live. No set has the origin of another one.
-    pub(crate) fn move_lists(&mut self, renew: impl Fn(Word) -> Option<Word>) {
+    pub(crate) fn move_lists(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
         let All { entries, index, lists } = &mut *self.all;
         if lists.is_empty() {
             return;

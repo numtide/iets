@@ -291,6 +291,11 @@ impl Vm {
 
     /// `scopedImport`: the names of `scope` are defined in the file.
     pub fn import_with(&mut self, scope: Word, path: &[u8]) -> Result<Word, Failed> {
+        if self.is_helper() {
+            // The names go into the code as words, and only the main thread can keep these in their places: see `keep_all`.
+            self.stop();
+            return Err(Failed);
+        }
         let shape = self.shape_of(scope);
         let names = self.shapes.names(shape).to_vec();
         let extra: Vec<(Sym, Word)> = names.into_iter().zip(self.slots(scope).iter().copied()).collect();

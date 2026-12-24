@@ -57,7 +57,7 @@ def run-tests [ctx: record]: nothing -> int {
 
   # The scratch flakes: `shell` for a-c, `scratch` for e-g (its default shell
   # names a package that must stay absent from the store until f).
-  let locked = (open --raw flake.lock | from json | get nodes.nixpkgs.locked)
+  let locked: record<rev: string> = (open --raw flake.lock | from json | get nodes.nixpkgs.locked)
   let rev = $locked.rev
   let lock = {
     nodes: {
@@ -293,9 +293,10 @@ def run-tests [ctx: record]: nothing -> int {
     $r.stdout
   }
   with-env $denv { cd $tracked; ^direnv allow }
-  let first = (do $load {} | from json)
+  let first: record<DIRENV_WATCHES: string> = (do $load {} | from json)
   let state = ($first | transpose k v | where k starts-with DIRENV_ | transpose -rd)
-  let watches = (^direnv show_dump $first.DIRENV_WATCHES | from json | get path)
+  let shown: table<path: string> = (^direnv show_dump $first.DIRENV_WATCHES | from json)
+  let watches = $shown.path
   let idle = (do $load $state)
   '{"greeting": "yo"}' | save -f $"($tracked)/versions.json"
   ^touch -d "5 seconds" $"($tracked)/versions.json"

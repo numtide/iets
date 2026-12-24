@@ -77,6 +77,20 @@ pub use ffi::{
 #[cfg(windows)]
 pub use fs::stderr_file_id;
 
+/// Keep the drive or UNC share at the root when following an absolute path.
+pub fn append_anchor<'a>(
+    parts: &mut (impl Iterator<Item = &'a [u8]> + Clone),
+    result: &mut Vec<u8>,
+) {
+    if cfg!(windows) {
+        let prefix: Vec<&[u8]> = parts.clone().take(3).collect();
+        for component in parts.take(anchor_len(&prefix)) {
+            result.push(b'/');
+            result.extend_from_slice(component);
+        }
+    }
+}
+
 /// The identity a regular file bound to process stderr has in the read set.
 #[cfg(not(windows))]
 pub fn stderr_file_id() -> Option<(u64, u64)> {
@@ -93,6 +107,7 @@ pub fn stderr_file_id() -> Option<(u64, u64)> {
 
 pub use imp::{
     advise_huge, beneath, discard, futex_wait, futex_wake, note_allocator_arena, start_writeback,
+    without_symlinks,
 };
 pub use vm::resident;
 

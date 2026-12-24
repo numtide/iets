@@ -66,6 +66,7 @@ pub const STACK_BYTES: usize = 64 << 20;
 const HELPER_STACK_BYTES: usize = 8 << 20;
 const ALL_STACK_BYTES: usize = STACK_BYTES + (MAX_THREADS - 1) * HELPER_STACK_BYTES;
 pub const CODE_START: usize = BASE + ALL_STACK_BYTES;
+const _: () = assert!(CODE_START < 1 << 31);
 pub const CODE_BYTES: usize = (1 << 30) - CONSTANT_BYTES;
 const CONSTANT_BYTES: usize = 1 << 28;
 /// The offset of the first object.

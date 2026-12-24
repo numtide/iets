@@ -21,9 +21,9 @@ pub type CtxId = u32;
 pub type FileId = u32;
 pub type LitId = u32;
 
-/// The address of the heap. It is above the range where Linux puts the `brk` heap of this program, and it fits in a signed
-/// displacement of 32 bits.
-pub const BASE: usize = 0x6000_0000;
+/// The address of the heap. It lies directly after the tables of `sys.rs`. So the end of the operand stacks fits in a signed number
+/// of 32 bits, too, and a comparison with it is one instruction.
+pub const BASE: usize = 0x5C00_0000;
 
 /// "Absent", for every kind of number.
 pub const NONE: u32 = u32::MAX;

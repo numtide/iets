@@ -89,7 +89,8 @@ pub(crate) fn at(w: Word) -> *mut u32 {
 /// The word of an object, a thunk or a frame.
 #[inline(always)]
 pub(crate) fn word_of(p: *mut u32) -> Word {
-    (p.addr().wrapping_sub(BASE) >> 3) as u32
+    // Not `(address - BASE) >> 3`: LLVM makes a constant of 64 bits from `BASE` then.
+    ((p.addr() >> 3) as u32).wrapping_sub((BASE >> 3) as u32)
 }
 
 #[inline(always)]

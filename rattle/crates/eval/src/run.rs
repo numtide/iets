@@ -1330,7 +1330,7 @@ pub(crate) enum Found {
 
 #[inline(always)]
 pub(crate) fn args_at(sp: *mut u32) -> Args {
-    Args((sp.addr().wrapping_sub(BASE) / 4) as u32)
+    Args(((sp.addr() / 4) as u32).wrapping_sub((BASE / 4) as u32))
 }
 
 #[inline(always)]

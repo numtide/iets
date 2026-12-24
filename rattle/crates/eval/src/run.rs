@@ -14,7 +14,7 @@ use crate::error::{Class, Step, TOO_MANY_CALLS};
 use crate::heap::{SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::sys::{CODE_START, Stacks, pointer};
-use crate::team::{Claim, HELPER_NATIVE_DEPTH};
+use crate::team::Claim;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -126,8 +126,12 @@ pub(crate) struct Machine {
 }
 
 /// A call has at most two native levels: one that compares or prints, and one that forces a part of it. Each one can use
-/// 50 KB, because the stack of the evaluator has 1 GiB.
+/// 50 KB: see `NATIVE_STACK`.
 pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * MAX_CALLS;
+
+/// The native stack of each thread that evaluates. Only touched pages take memory. A helper with a smaller one would give up
+/// where the main thread can go on, again and again for each level of a deep value.
+pub const NATIVE_STACK: usize = 1 << 30;
 
 /// The default of `max-call-depth`.
 const MAX_CALLS: u32 = 10_000;
@@ -147,7 +151,7 @@ impl Machine {
             max_calls: MAX_CALLS as usize,
             limit: records,
             native_depth: 0,
-            most_native: if stacks.operands == BASE { MAX_NATIVE_DEPTH } else { HELPER_NATIVE_DEPTH },
+            most_native: MAX_NATIVE_DEPTH,
             operand_limit: stacks.operands + stacks.operand_bytes / 4 * 3,
             control_limit: stacks.control + stacks.control_bytes / 4 * 3,
             is_pulled: false,

@@ -20,10 +20,6 @@ use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
 
-/// The native stack of a helper thread. Only touched pages take memory.
-pub(crate) const NATIVE_STACK: usize = 256 << 20;
-/// A helper with more nested native functions gives up.
-pub(crate) const HELPER_NATIVE_DEPTH: u32 = 4000;
 /// How often a `tryEval` of a helper can catch an error in one task. A helper gives a thunk that failed back, so the thunk runs
 /// again each time.
 const MOST_CAUGHT: u32 = 200;
@@ -179,7 +175,11 @@ impl Vm {
         (sp, cs): (*mut u32, *mut Record),
     ) -> Claim {
         let is_full = || cs.addr() > self.machine.control_limit || sp.addr() > self.machine.operand_limit;
-        if HELPER && (self.par.stopped || self.par.team.must_stop() || is_full()) || !self.heap.keep_room(HELPER) {
+        if HELPER && (self.par.stopped || self.par.team.must_stop()) || !self.heap.keep_room(HELPER) {
+            return Claim::Stop;
+        }
+        if HELPER && is_full() {
+            self.par.team.note_too_deep();
             return Claim::Stop;
         }
         let owner = if HELPER { self.par.me } else { 0 };
@@ -619,6 +619,24 @@ mod tests {
             in builtins.genList (i: builtins.elemAt xs (8999 - i * 10)) 900";
         let threads = native::stack::with_stack(1 << 30, move || eval_with_threads(8, chain));
         assert_eq!(threads, "error: stack overflow; max-call-depth exceeded");
+    }
+
+    #[test]
+    fn helpers_end_if_everything_is_too_deep() {
+        let chain = |count: u32| {
+            format!(
+                "let drvs = builtins.genList (i: derivation {{
+                   name = \"n${{toString i}}\"; system = \"s\"; builder = \"/b\";
+                   needs = builtins.genList (k: builtins.elemAt drvs (i - 1 - k)) (if i < 5 then i else 5);
+                 }}) {count};
+                 in builtins.stringLength (builtins.elemAt drvs ({count} - 1)).drvPath"
+            )
+        };
+        // Nix can evaluate 3332 of them.
+        for (count, expected) in [(3300, "53"), (5000, "error: stack overflow; max-call-depth exceeded")] {
+            let result = native::stack::with_stack(1 << 30, move || eval_with_threads(8, &chain(count)));
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]

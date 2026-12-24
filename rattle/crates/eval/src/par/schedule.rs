@@ -151,6 +151,10 @@ mod stop {
     pub const ALL: u32 = 2;
 }
 
+/// After so many tasks that were too deep, the main thread goes on alone. In a chain of values that is nearly too deep for Nix,
+/// each task would start one level lower and lose all that it does. The main thread would wait for each of them.
+const MOST_TOO_DEEP: u32 = 8;
+
 /// What a thread reads without a lock.
 struct Signs {
     parkers: [Parker; MAX_THREADS],
@@ -166,6 +170,8 @@ struct Signs {
     stops: [AtomicU32; MAX_THREADS],
     /// How often there was a pause.
     pauses: AtomicU32,
+    /// How many tasks ended because of `max-call-depth`.
+    too_deep: AtomicU32,
     /// See `Team::set_room`.
     heap: AtomicUsize,
 }
@@ -283,6 +289,7 @@ impl Team {
             ready: AtomicU32::new(0),
             stops: [const { AtomicU32::new(0) }; MAX_THREADS],
             pauses: AtomicU32::new(0),
+            too_deep: AtomicU32::new(0),
             heap: AtomicUsize::new(usize::MAX),
         };
         super::set_on(settings.most > 1);
@@ -332,6 +339,18 @@ impl Team {
         let _lock = self.turns.lock();
         let thunk = self.turns.waits[0];
         thunk != 0 && self.turns.is_cycle(self.me, thunk)
+    }
+
+    /// A task of this helper has come to `max-call-depth`.
+    #[cold]
+    pub fn note_too_deep(&self) {
+        self.signs.too_deep.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether helpers are of no use until the end of this evaluation.
+    #[inline(always)]
+    pub fn is_too_deep(&self) -> bool {
+        self.signs.too_deep.load(Ordering::Relaxed) >= MOST_TOO_DEEP
     }
 
     /// How many tasks this thread has given away. See `drop_tasks`.
@@ -668,6 +687,7 @@ impl Team {
             self.queue.tasks.clear();
             self.queue.works.clear();
         }
+        self.signs.too_deep.store(0, Ordering::Relaxed);
         self.go_on();
     }
 

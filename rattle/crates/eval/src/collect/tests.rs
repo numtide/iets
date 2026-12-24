@@ -4,7 +4,7 @@ use crate::testing::{check_heap, eval, eval_as_program, many, vm_with};
 use crate::vm::Options;
 
 /// Loops of native code and of the code of the evaluator, with values that live and values that die.
-const PROGRAMS: [&str; 9] = [
+const PROGRAMS: [&str; 12] = [
     "builtins.foldl' (a: i: a + toString i) \"\" (builtins.genList (i: i) 300)",
     "let go = n: s: if n == 0 then s else go (n - 1) (s // { ${toString n} = [ n s.a ]; }); in go 60 { a = 1; }",
     "builtins.sort (a: b: a.k < b.k) (builtins.genList (i: { k = builtins.bitAnd (i * 7) 31; v = [ i ]; }) 100)",
@@ -13,6 +13,13 @@ const PROGRAMS: [&str; 9] = [
     "builtins.zipAttrsWith (n: vs: builtins.foldl' builtins.add 0 vs) (builtins.genList (i: { a = i; \"b${toString (i / 9)}\" = i; }) 50)",
     "let f = { a, b ? a + 1, ... }@args: [ a b (builtins.attrNames args) ]; in map (i: f { a = i; c = i; }) [ 1 2 3 ]",
     "builtins.tryEval (builtins.deepSeq (map (i: if i == 40 then throw \"x\" else [ i ]) (builtins.genList (i: i) 50)) 1)",
+    // Buffers that grow at both ends, and views of their parts, which live longer than the buffer or the original text.
+    "let grow = b: n: builtins.foldl' (l: i: if i / 3 * 3 == i then [ i ] ++ l else l ++ [ [ n i ] ]) b (builtins.genList (i: i) 90);
+      base = grow [ 0 ] 1; drop = n: l: if n == 0 then l else drop (n - 1) (builtins.tail l); in [ (grow base 2) (grow base 3) (drop 80 base) (drop 70 (grow base 4)) ]",
+    "let grow = b: n: builtins.foldl' (s: i: s + toString (n * i) + \"-\") b (builtins.genList (i: i) 120); base = grow (builtins.toFile \"x\" \"\") 1;
+      part = s: builtins.genList (i: builtins.substring (i * 9) (i * 11) s) 20; in [ (grow base 2) (grow base 3) (part base) (part (grow base 4)) ]",
+    "let front = n: builtins.foldl' (s: i: \"${toString (n * i)}-\" + s) \"\" (builtins.genList (i: i) 120); tail = s: if s == \"\" then [ ] else [ s ] ++ tail (builtins.substring 40 100000 s);
+      in [ (front 1) (tail (front 7)) (builtins.split \"(-[0-9]4)\" (front 3)) ]",
     "builtins.mapAttrs (n: v: builtins.concatStringsSep n v) (builtins.groupBy (s: builtins.substring 0 1 s) (map toString (builtins.genList (i: i) 40)))",
 ];
 

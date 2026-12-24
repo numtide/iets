@@ -5,12 +5,12 @@ use std::thread::Builder;
 use native::near::Processors;
 
 use crate::collect::Held;
-use crate::error::Failed;
+use crate::error::{Class, Failed};
 use crate::heap::{at, read_shared, state};
 use crate::par::{self, How, Task, Work};
-use crate::run::Args;
+use crate::run::{Args, NATIVE_STACK};
 use crate::sym;
-use crate::team::NATIVE_STACK;
+use crate::sys::room_for;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -160,6 +160,9 @@ impl Vm {
     }
 
     fn offer(&mut self, task: Task) {
+        if self.par.team.is_too_deep() {
+            return;
+        }
         let start = self.par.team.settings.start;
         if self.par.offered < start && !self.is_helper() {
             // A small evaluation ends before a helper can start.
@@ -205,7 +208,7 @@ impl Vm {
                 }
                 vm.help();
             };
-            let Ok(thread) = Builder::new().stack_size(NATIVE_STACK).spawn(body) else { return };
+            let Ok(thread) = Builder::new().stack_size(room_for(NATIVE_STACK)).spawn(body) else { return };
             self.par.team.add_helper(number, thread);
         }
     }
@@ -285,13 +288,22 @@ impl Vm {
         self.heap.start_task();
         let given = self.par.team.given();
         for i in task.next..task.end {
+            if self.par.team.is_too_deep() {
+                break;
+            }
             if self.par.team.must_stop() {
                 self.par.team.put_back(Task { next: i, ..task });
                 break;
             }
             self.par.start_task();
             let cell = self.cell_of(&task, i);
-            if !self.is_running(cell) && self.help_with(cell, task.how, 0).is_err() && self.par.team.is_pausing() {
+            if self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok() {
+                continue;
+            }
+            if self.error.current.class == Class::Recursion {
+                self.par.team.note_too_deep();
+            }
+            if self.par.team.is_pausing() {
                 self.put_rest_back(&task, i);
                 break;
             }

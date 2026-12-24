@@ -1,5 +1,5 @@
 # foldl' over many numbers, with large numbers and floating ones
-# memory 542 each number has a cell and a frame, and nobody frees them
+# memory 500 the first collection is at 512 MB
 let
   inherit (builtins) foldl' genList bitAnd bitXor;
   random = state: i: bitAnd (state * 1103515245 + 12345) 2147483647;

@@ -141,15 +141,15 @@ const fn base64_size(bytes: usize) -> usize {
 
 /// The bytes are one number, the last byte first.
 pub fn write_nix32(bytes: &[u8], out: &mut Vec<u8>) {
-    let mut have = nix32_size(bytes.len()) * 5 - bytes.len() * 8;
-    let mut bits = 0u32;
-    for &byte in bytes.iter().rev() {
-        bits = (bits << 8 | byte as u32) & 0xFFFF;
-        have += 8;
-        while have >= 5 {
-            have -= 5;
-            out.push(NIX32[(bits >> have) as usize & 31]);
-        }
+    let digit = |bits: u64, at: usize| NIX32[(bits >> (5 * at)) as usize & 31];
+    let (groups, rest) = bytes.as_chunks::<5>();
+    if !rest.is_empty() {
+        let bits = rest.iter().rev().fold(0, |bits, &byte| bits << 8 | byte as u64);
+        out.extend((0..nix32_size(rest.len())).rev().map(|at| digit(bits, at)));
+    }
+    for &[a, b, c, d, e] in groups.iter().rev() {
+        let bits = u64::from_le_bytes([a, b, c, d, e, 0, 0, 0]);
+        out.extend_from_slice(&[7, 6, 5, 4, 3, 2, 1, 0].map(|at| digit(bits, at)));
     }
 }
 

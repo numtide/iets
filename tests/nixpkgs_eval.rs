@@ -6,7 +6,7 @@
 //! `IETS_TEST_NIXPKGS_NIX`, the output of that binary on the whole of
 //! nixpkgs, replaces its run.
 
-mod hermetic;
+use iets_e2e::hermetic;
 
 use hermetic::{Iets, bin};
 use rstest::rstest;

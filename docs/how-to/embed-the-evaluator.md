@@ -5,7 +5,7 @@
 > ([Sessions and memory](../reference/library.md#sessions-and-memory)). The
 > API can change.
 
-The crate is a library with a thin `iets` binary on top. Your program links
+The `iets` crate is a library with a thin `iets` binary on top. Your program links
 the library and calls its entry points, which
 [Using iets as a library](../reference/library.md) lists. Nothing is
 process-global, so evaluators can run side by side in one process.
@@ -99,7 +99,7 @@ without the tracing cache.
 `api::value` is the safe way to read values: `Eval<'e>` wraps the evaluator,
 and `Value<'e>` can't outlive the memory it points into. It's also the only
 way in, because the `runtime::Word` that `api::evaluate` returns is opaque
-outside the crate.
+outside `iets-core`.
 
 ```rust
 use iets::api::value::Eval;

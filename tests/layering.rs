@@ -45,7 +45,7 @@ const REACHES: &[(&str, &[&str])] = &[
     ),
     (
         "src/cli/classic/shell.rs",
-        &["build", "compile", "devenv", "eval", "remote", "store"],
+        &["build", "devenv", "eval", "remote", "store"],
     ),
     (
         "src/cli/devenv.rs",
@@ -60,7 +60,7 @@ const REACHES: &[(&str, &[&str])] = &[
         &["build", "eval", "jobs", "remote", "store"],
     ),
     ("src/cli/render/text.rs", &["store"]),
-    ("src/cli/search.rs", &["eval", "parallel", "trace"]),
+    ("src/cli/search.rs", &["eval", "trace"]),
 ];
 
 /// Locked, so `REACHES` can only shrink. Lower it when an entry goes.
@@ -73,14 +73,13 @@ const WORD_IN_SIGNATURES: &[&str] = &[
     "src/cli/classic/instantiate.rs",
     "src/cli/classic/mod.rs",
     "src/cli/classic/nix.rs",
-    "src/cli/classic/shell.rs",
     "src/cli/jobs.rs",
     "src/cli/mod.rs",
     "src/cli/search.rs",
 ];
 
 /// Locked, so `WORD_IN_SIGNATURES` can only shrink.
-const WORD_LEN: usize = 7;
+const WORD_LEN: usize = 6;
 
 const RULE: &str = "\
 docs/explanation/plumbing-and-porcelain.md: a capability is implemented once, below the command line.

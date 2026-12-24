@@ -98,7 +98,7 @@ fn parse(argv: &[String]) -> Result<Inst, String> {
 }
 
 enum Made {
-    /// `--eval`: values were rendered or buffered until registration.
+    /// `--eval`: values were buffered until fallback was ruled out.
     Values,
     /// The default mode: the roots to register and print, and their closure.
     Drvs(Vec<Root>, Option<Box<Plan>>),
@@ -126,17 +126,18 @@ pub fn main(argv: &[String]) -> i32 {
     let eval_options = options.clone();
     match cli::run_reported(Run::on(ec), move |ev, _| {
         let mut values = Vec::new();
-        let mut made = run(ev, &inst, &mut values);
+        let made = run(ev, &inst, &mut values);
         if inst.eval_only && !inst.readonly {
             // Nix keeps the objects evaluated before a later value fails.
-            let registered = apibuild::register(ev, &local(), &eval_options);
-            let registered_ok = registered.is_ok();
-            made = made.and_then(|value| registered.map(|()| value));
-            let fallback = matches!(&made, Err(crate::error::Error::Unsupported(_)))
-                || matches!(&made, Err(crate::error::Error::Eval(e)) if e.kind == crate::eval::ErrorKind::Unsupported);
-            if registered_ok && !fallback {
-                render::bytes_lossy(&values);
+            if let Err(e) = apibuild::register(ev, &local(), &eval_options) {
+                return made.and(Err(e));
             }
+        }
+        // Fallback replays the whole command, including earlier selections.
+        let fallback = matches!(&made, Err(error::Error::Unsupported(_)))
+            || matches!(&made, Err(error::Error::Eval(e)) if e.kind == crate::eval::ErrorKind::Unsupported);
+        if !values.is_empty() && !fallback {
+            render::bytes_lossy(&values);
         }
         made
     }) {
@@ -163,13 +164,10 @@ fn run(ev: &mut Evaluator, i: &Inst, values: &mut Vec<u8>) -> error::Result<Made
             if i.eval_only {
                 let v = if has_args { ev.auto_call(v, args)? } else { v };
                 // Keep complete earlier values if a later expression fails.
-                let mut text: Vec<u8> = Vec::new();
-                print_value(ev, v, i, &mut text)?;
-                if i.readonly {
-                    render::bytes_lossy(&text);
-                } else {
-                    // Registration may fall back, so stdout must still be empty.
-                    values.extend_from_slice(&text);
+                let start = values.len();
+                if let Err(e) = print_value(ev, v, i, values) {
+                    values.truncate(start);
+                    return Err(e.into());
                 }
             } else {
                 // nix-instantiate.cc: one `getDerivations` per attribute path,
@@ -209,6 +207,9 @@ fn print_value(ev: &mut Evaluator, v: Word, i: &Inst, out: &mut Vec<u8>) -> Resu
             out.extend_from_slice(&s);
         }
         Output::Json => {
+            // nix-instantiate.cc forces the selected value, also without
+            // `--strict`: only a nested thunk is an error
+            let v = ev.force(v)?;
             let mut ctx = Vec::new();
             print::print_json(ev, v, out, &mut ctx, i.strict, Pos::NONE)?;
             out.push(b'\n');

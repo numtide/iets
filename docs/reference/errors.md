@@ -159,7 +159,7 @@ where the derivation was defined.
 Any other line is `{"action":"msg","level":N,"msg":TEXT}`: level 0 for
 `error:` and `trace:` lines, 1 for warnings, 3 for the rest (build
 progress, summaries, classic fallback notes). The lines that `--timings`
-and `IETS_STATS` add stay plain text.
+and `IETS_STATS` add ignore `--log-format`.
 
 ### Stale cache entries
 

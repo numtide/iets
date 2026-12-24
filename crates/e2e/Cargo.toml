@@ -1,0 +1,18 @@
+[package]
+name = "iets-e2e"
+version = "0.0.0"
+license.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rstest = { version = "0.28.0", default-features = false }
+tempfile = "3"
+libc = "0.2"
+serde_json = "1"
+
+[dev-dependencies]
+iets-sys = { path = "../sys" }
+iets-store = { path = "../store" }
+tar = { version = "0.4", default-features = false }
+rustix = { version = "1", features = ["process", "thread"] }

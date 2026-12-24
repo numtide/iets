@@ -22,13 +22,15 @@ fn hash_tree(h: &mut Sha256, dir: &Path) {
 }
 
 fn main() -> Result<(), Box<dyn error::Error>> {
-    let fds = protox::compile(["nix_remote.proto"], ["proto"])?;
+    let fds = protox::compile(["nix_remote.proto", "iets/eval/v1/eval.proto"], ["proto"])?;
     tonic_prost_build::configure()
         .build_server(false)
         .build_client(true)
         // The service has its own `Connect` RPC (the worker-protocol tunnel),
         // whose generated method would clash with the transport constructor.
         .build_transport(false)
+        // the same stream for the same jobs
+        .btree_map(".iets.eval")
         .compile_fds(fds)?;
 
     for p in [

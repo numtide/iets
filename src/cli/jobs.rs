@@ -12,6 +12,7 @@ use crate::jobs::cache::Resolver;
 use crate::jobs::collector::{MSG_NIX_CONFIG, Out, Sink, run_collector, run_worker, write_out};
 use crate::jobs::emit::Emitter;
 use crate::jobs::instantiate::{self, Instantiator, Store};
+use crate::jobs::proto::{ProtoStream, written};
 use crate::jobs::{self, Line, Opts};
 use crate::remote::worker::{self, Connection, Transport};
 use crate::runtime::Word;
@@ -46,6 +47,9 @@ struct JobsArgs {
     /// File and stdin bindings, indexed by their position among all auto arguments.
     sources: BTreeMap<usize, Source>,
     worker: bool,
+    /// `--format proto`: one process, as the stream has one set of handles,
+    /// that registers nothing.
+    proto: bool,
     flake: bool,
     /// `--max-jobs`: caps the builds of imports.
     max_jobs: Option<String>,
@@ -108,14 +112,16 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         eval_store: "daemon".into(),
         apply: None,
         select: None,
-        max_memory: DEFAULT_MAX_MEMORY_MB,
+        max_memory: 0,
         sources: BTreeMap::new(),
         worker: false,
+        proto: false,
         flake: false,
         max_jobs: None,
         impure: false,
         quiet: false,
     };
+    let mut max_memory = None;
     let unsupported = |flag: &str, why: &str| -> ! {
         exit(
             CrateError::Unsupported(format!(
@@ -140,7 +146,14 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             "--chunks" => j.opts.chunks = (num(next()) as u32).max(1),
             "--chunk" => j.opts.chunk = num(next()) as u32,
             "--chunk-depth" => j.opts.chunk_depth = num(next()) as u32,
-            "--max-memory-size" => j.max_memory = num(next()),
+            "--max-memory-size" => max_memory = Some(num(next())),
+            "--format" => {
+                j.proto = match next().as_str() {
+                    "json" => false,
+                    "proto" => true,
+                    v => arg_error(format!("--format wants json or proto, got '{v}'")),
+                }
+            }
             "--apply" => j.apply = Some(next()),
             "--select" => j.select = Some(next()),
             "--gc-roots-dir" => {
@@ -191,6 +204,16 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
     if j.worker {
         ignored::hush();
     }
+    if j.proto {
+        j.opts.no_instantiate = true;
+        if max_memory.is_some_and(|mb| mb > 0) {
+            arg_error("--format proto runs in one process, so it takes no --max-memory-size");
+        }
+        if j.apply.is_some() {
+            arg_error("--format proto has no place for the result of --apply");
+        }
+    }
+    j.max_memory = max_memory.unwrap_or(if j.proto { 0 } else { DEFAULT_MAX_MEMORY_MB });
     Config::load_native(&overrides).unwrap_or_else(|e| exit(e.report()));
     // Only the collector owns the original stdin. Its restarted workers
     // get the captured value and open their own file operands.
@@ -255,7 +278,12 @@ fn check_jobs_args(j: &JobsArgs) -> error::Result<Transport> {
         }
         if !bad.is_empty() {
             return Err(CrateError::Usage(format!(
-                "--no-instantiate is incompatible with: {}. These features require instantiated derivations.",
+                "{} is incompatible with: {}. These features require instantiated derivations.",
+                if j.proto {
+                    "--format proto"
+                } else {
+                    "--no-instantiate"
+                },
                 bad.join(", ")
             )));
         }
@@ -313,7 +341,7 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
         return jobs_collector(&argv, a.workers, &j, &transport, t0);
     }
     let mut run = run_for(&a);
-    run.cfg = run.cfg.keep_aterm(!j.opts.no_instantiate);
+    run.cfg = run.cfg.keep_aterm(!j.opts.no_instantiate || j.proto);
     run.cfg = run.cfg.keep_site(j.opts.provenance);
     // imports build on the eval store. `--no-instantiate` is read-only, where
     // Nix refuses the import
@@ -335,6 +363,9 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     if j.worker {
         let run = run.workers(1);
         return cli::run_parallel(run, move |ev, _| jobs_worker(ev, a, &j, &transport));
+    }
+    if j.proto {
+        return cli::run_parallel(run, move |ev, _| jobs_proto(ev, a, &j, t0));
     }
     cli::run_parallel(run, move |ev, _| jobs_single(ev, a, &j, &transport, t0))
 }
@@ -534,6 +565,42 @@ fn jobs_single(
         conn = Some(store.into_connection());
     }
     jobs_finish(&emitter, j, conn.as_mut(), inst_stats, t0)
+}
+
+/// `--format proto`: the walk, with each job's derivations written as it is
+/// found.
+fn jobs_proto(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs, t0: Instant) -> i32 {
+    let root = match jobs_root(ev, a, j) {
+        Ok(r) => r,
+        Err(e) => return report(ev, &e),
+    };
+    let mut stats = jobs::Stats::default();
+    let mut code = 0;
+    let streamed = ProtoStream::new(ev, BufWriter::new(io::stdout())).and_then(|mut out| {
+        let mut sent = Ok(());
+        let walked = jobs::run(ev, root, &mut |line| {
+            if sent.is_ok() {
+                sent = out.line(line);
+            }
+        });
+        sent?;
+        if let Err(e) = walked {
+            code = report(ev, &e);
+            out.error(Vec::new(), e.msg.to_string(), true)?;
+        }
+        stats.jobs = out.summary().targets;
+        stats.errors = out.summary().errors;
+        code = code.max(out.fatal.into());
+        out.finish()
+    });
+    if let Err(e) = written(streamed) {
+        return e.report();
+    }
+    if ev.session().settings().stats >= 1 {
+        ev.print_stats();
+    }
+    jobs_summary(j, stats, None, t0);
+    code
 }
 
 fn worker_error(out: &Out, r: log::Report) -> i32 {

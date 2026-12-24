@@ -11,7 +11,7 @@ NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
 
 | Suite | Cases | Rattle: 1 thread | default | 8 threads | small tasks | `--check all` | rustc |
 |---|---|---|---|---|---|---|---|
-| semantics | 271 | 268 | 268 | 268 | 268 | 268 | 268 |
+| semantics | 276 | 273 | 273 | 273 | 273 | 273 | 273 |
 | review | 78 | 78 | 78 | 78 | 78 | 78 | 78 |
 | caches | 20 | 20 | 20 | 20 | 20 | 20 | 20 |
 | language tests of Nix | 493 | 493 | 493 | 493 | 493 | 493 | 493 |
@@ -33,7 +33,7 @@ NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
 - ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): all quick suites are good, and no program
   had a race.
-- Unit tests: 210 passed with Rattle and 213 with rustc, 0 failed.
+- Unit tests: 212 passed with Rattle and 216 with rustc, 0 failed.
 - Random programs in one run of `gate.sh`: 3,000 about scopes with both kinds of checks, 3,000 with shared items and 200 with
   packages in each way, 20,000 short ones with 1 and with 8 threads, 800 edits of projects, 80 edits of systems, 1,000 TOML
   documents, and 39,996 of the fuzz tool. The only difference is `random/items` below. One more run of 100,000 short programs
@@ -61,11 +61,9 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 ## Several threads
 
 - **New starts.** Some results need the order of a sequential evaluation. Then the program starts again with one thread, and
-  all work is done two times. The file `starts` lists the 192 cases that can do it: they print or trace a set or a list
-  without `--strict`, or they have an error in a set whose order counts. With the default, 190 of the 2,933 quick cases do it.
-  No workload, no private system and no name of nixpkgs starts again.
-- **Each command that prints a set or a list without `--strict` starts again**, also with `--json`. For a large evaluation
-  this costs more than one thread alone.
+  all work is done two times. The file `starts` lists the 48 cases of `quick.sh` that can do it: an error or a warning in a walk
+  whose order counts, an endless recursion, or a cell that two names share. With the default, 17 of the 2,938 quick cases do it,
+  and with small tasks 46. No workload, no private system and no name of nixpkgs starts again.
 - **A long comparison starts again.** Without a sequential order, nobody knows if `==` of sets that contain themselves ends.
   So a comparison with very many pairs, after one that is different, starts again. Before `de687017`, the limit counted all
   comparisons of a thread, and all of nixpkgs started again with 2 threads.

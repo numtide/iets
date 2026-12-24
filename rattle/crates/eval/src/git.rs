@@ -567,7 +567,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Folder {
-            let folder = std::env::temp_dir().join(format!("nixeval-{name}-{}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("nixeval-git-{name}-{}", std::process::id()));
             let folder = Folder(folder.as_os_str().as_bytes().to_vec());
             fs::create_dir_all(path_of(&folder.place("source"))).unwrap();
             fs::write(path_of(&folder.place("history")), HISTORY).unwrap();

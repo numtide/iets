@@ -68,11 +68,19 @@ fn check_with(threads: u32) {
     native::stack::with_stack(1 << 30, move || check(&FILES, threads));
 }
 
+/// Nix recorded the cases with `/proc/1` as a user who cannot read it. In a build sandbox, that process is our own.
+fn needs_a_foreign_process(expression: &str) -> bool {
+    expression.contains("/proc/1/") && std::fs::read("/proc/1/environ").is_ok()
+}
+
 fn check(files: &[(&str, &str)], threads: u32) {
     let mut wrong = Vec::new();
     for (file, text) in files {
         for case in format!("\n{text}").split("\n> ").skip(1) {
             let (expression, result) = case.split_once('\n').unwrap_or((case, ""));
+            if needs_a_foreign_process(expression) {
+                continue;
+            }
             let mut options = Options { threads: many(threads), ..Options::default() };
             for (mark, feature) in [("#timestamps", "parse-toml-timestamps"), ("#flakes", "flakes")] {
                 if expression.contains(mark) {

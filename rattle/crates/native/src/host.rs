@@ -39,7 +39,7 @@ unsafe extern "C" {
     fn native_host_list(path: Text, to: *mut u8, put: PutEntry) -> u64;
     fn native_host_locate(path: Text, to: *mut u8, put: Put) -> u64;
     fn native_host_references(path: Text, is_valid: *mut u32, to: *mut u8, put: Put) -> u64;
-    fn native_host_add(object: *const Object);
+    fn native_host_add(object: *const Object, to: *mut u8, put: extern "C" fn(*mut u8, Text));
     fn native_host_need(path: Text);
 }
 
@@ -220,8 +220,6 @@ pub fn forget_places() {
     }
 }
 
-/// A regular file, and one of which only `kind` says if it is executable.
-const REGULAR: i32 = 1;
 const UNKNOWN: i32 = 6;
 
 /// An `ec_file_type`.
@@ -246,11 +244,14 @@ pub fn read(path: &[u8], to: &mut [u8]) -> Result<usize> {
     Ok(text.len())
 }
 
-/// The names in a folder with an `ec_file_type`. It asks for no file, because one can be away already.
+/// The names in a folder with an `ec_file_type`. A regular file can be executable: only `kind` tells it. A file can be away
+/// already, so only one of an unknown type is asked for.
 pub fn list(path: &[u8]) -> Result<Vec<(Vec<u8>, i32)>> {
     let mut names: Vec<(Vec<u8>, i32)> = Vec::new();
     checked(unsafe { native_host_list(Text::new(path), address(&mut names), put_entry) })?;
-    names.iter_mut().filter(|(_, kind)| *kind == UNKNOWN).for_each(|(_, kind)| *kind = REGULAR);
+    for (name, kind) in names.iter_mut().filter(|(_, kind)| *kind == UNKNOWN) {
+        *kind = self::kind(&[path, b"/", name].concat())?;
+    }
     Ok(names)
 }
 
@@ -270,8 +271,16 @@ pub enum Source<'s> {
     Flat(&'s [u8]),
 }
 
+pub enum Given {
+    Good,
+    /// The source has changed. The store has it at this path.
+    Changed(Vec<u8>),
+    /// The host takes this object only if the evaluation needs it.
+    TooEarly,
+}
+
 /// Gives a new store object to the host. With `is_early`, the evaluation perhaps does not need it: see `need`.
-pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) {
+pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) -> Given {
     let texts = |texts: &[&[u8]]| -> Vec<Text> { texts.iter().map(|text| Text::new(text)).collect() };
     let (kind, text, source, kept) = match source {
         Source::Derivation(text) => (1, text, &b""[..], None),
@@ -293,7 +302,13 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) {
         is_early: is_early as u32,
         zero: 0,
     };
-    unsafe { native_host_add(&object) }
+    let mut answers: Vec<Vec<u8>> = Vec::new();
+    unsafe { native_host_add(&object, address(&mut answers), put_text) }
+    match answers.pop() {
+        None => Given::Good,
+        Some(path) if path.is_empty() => Given::TooEarly,
+        Some(path) => Given::Changed(path),
+    }
 }
 
 /// Says that the evaluation needs an object that was early.

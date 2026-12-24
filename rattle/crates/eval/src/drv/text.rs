@@ -111,7 +111,7 @@ impl Vm {
         let made = self.result_set(drv, &outputs);
         self.check_written(draft, inputs, drv)?;
         if native::host::is_there() {
-            self.give_to_host(drv, &inputs.references, Source::Derivation(text));
+            self.give_to_host(drv, &inputs.references, Source::Derivation(text))?;
         }
         let _lock = self.drvs.lock();
         self.drvs.bytes += text.len() as u64;

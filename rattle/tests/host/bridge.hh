@@ -111,6 +111,9 @@ struct Bridge
     boost::unordered_flat_map<uint32_t, PosTable::Origin> origins;
     std::vector<Value *, traceable_allocator<Value *>> shown;
 
+    /// If it is set, this host cannot begin again, and this file changes each time after the evaluator has read it.
+    std::string grows;
+
     std::mutex failuresLock;
     std::vector<std::exception_ptr> failures{nullptr};
 
@@ -192,7 +195,7 @@ struct Bridge
                 c.counts["list"]++;
                 return c.guarded([&] {
                     for (auto & [name, type] : c.state.rootFS->readDirectory(CanonPath(view(path))))
-                        put(to, text(name), type && *type != SourceAccessor::tRegular ? typeOf({.type = *type}) : EC_UNKNOWN);
+                        put(to, text(name), type ? typeOf({.type = *type}) : EC_UNKNOWN);
                 });
             },
             .locate = [](void * self, ec_text folder, void * to, ec_put put) {
@@ -221,7 +224,13 @@ struct Bridge
                         for (auto & r : c.state.store->queryPathInfo(p)->references) put(to, text(c.state.store->printStorePath(r)));
                 });
             },
-            .add = [](void * self, const ec_object * o) { of(self).add(*o); },
+            .add = [](void * self, const ec_object * o, void * to, ec_put put) {
+                auto & c = of(self);
+                if (c.grows.empty() || o->kind == EC_DERIVATION || o->kind == EC_TEXT) return void(c.add(*o));
+                if (o->is_early) return put(to, text(""));
+                c.append(c.grows, "a");
+                if (auto now = c.add(*o)) put(to, text(c.state.store->printStorePath(*now)));
+            },
             .need = [](void * self, ec_text path) {
                 auto & c = of(self);
                 std::lock_guard l(c.addLock);
@@ -538,7 +547,8 @@ struct Bridge
 
     /* ---- Objects ---- */
 
-    void add(const ec_object & o)
+    /// The path of a source that has changed.
+    std::optional<StorePath> add(const ec_object & o)
     {
         std::lock_guard l(addLock);
         std::string name(view(o.path));
@@ -558,14 +568,14 @@ struct Bridge
         }
         if (state.settings.isReadOnly()) {
             if (o.kind == EC_DERIVATION) unwritten.emplace(path, std::string(view(o.text)));
-            return;
+            return std::nullopt;
         }
         std::optional<StorePath> got;
         if (o.kind == EC_DERIVATION && parses) {
             got = store.writeDerivation(derivation::parse(store, std::string(view(o.text)), Derivation::nameFromPath(path)));
         } else if (o.kind == EC_DERIVATION || o.kind == EC_TEXT) {
             store.addTempRoot(path);
-            if (store.isValidPath(path)) return;
+            if (store.isValidPath(path)) return std::nullopt;
             StringSource s{view(o.text)};
             got = store.addToStoreFromDump(s, path.name(), FileSerialisationMethod::Flat, ContentAddressMethod::Raw::Text, HashAlgorithm::SHA256, references);
         } else {
@@ -576,7 +586,9 @@ struct Bridge
             auto method = o.kind == EC_TREE ? ContentAddressMethod::Raw::NixArchive : ContentAddressMethod::Raw::Flat;
             got = store.addToStore(path.name(), {state.rootFS, CanonPath(source)}, method, HashAlgorithm::SHA256, references, filter);
         }
-        if (got != path) writeFull(2, fmt("BRIDGE: '%s' is '%s' in the store\n", name, store.printStorePath(*got)));
+        if (got == path) return std::nullopt;
+        if (grows.empty()) writeFull(2, fmt("BRIDGE: '%s' is '%s' in the store\n", name, store.printStorePath(*got)));
+        return got;
     }
 
     void need(const std::string & path)

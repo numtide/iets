@@ -19,7 +19,7 @@ use crate::store::{Store, Trouble};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
 use crate::word::*;
-use native::host::Source;
+use native::host::{Given, Source};
 
 /// The files of a tree that a filter kept, as paths that start with the slash of its root.
 pub(crate) type Kept = Option<Arc<HashSet<Vec<u8>>>>;
@@ -654,28 +654,30 @@ impl Vm {
     }
 
     fn add_object(&mut self, adding: &Adding, digest: &Digest, object: Object) -> Result<Sym, Failed> {
-        let path = self.fixed_path(adding.name, adding.method, digest, adding.references)?;
-        let item = self.syms.intern(&path);
+        let mut path = self.fixed_path(adding.name, adding.method, digest, adding.references)?;
+        let mut item = self.syms.intern(&path);
         if native::host::is_there() {
             let references: Vec<Sym> = self.ctxs.elems(object.references()).iter().map(|elem| elem.item).collect();
             let names = object.kept_names();
-            match &object {
-                Object::Text { text, .. } => self.give_to_host(item, &references, Source::Text(text)),
+            item = match &object {
+                Object::Text { text, .. } => self.give_to_host(item, &references, Source::Text(text))?,
                 Object::Tree { source, .. } if adding.method == Method::Flat => {
-                    self.give_to_host(item, &references, Source::Flat(source));
+                    self.give_to_host(item, &references, Source::Flat(source))?
                 }
                 Object::Tree { source, .. } => {
-                    self.give_to_host(item, &references, Source::Tree(source, names.as_deref()));
+                    self.give_to_host(item, &references, Source::Tree(source, names.as_deref()))?
                 }
-                Object::Texts { .. } => {}
-            }
+                Object::Texts { .. } => item,
+            };
+            path = self.syms.text(item).to_vec();
         }
         self.keep_object(&path, object);
         Ok(item)
     }
 
-    /// Gives a new object to the host, one time. No other thread sees the path before the host has the object.
-    pub(crate) fn give_to_host(&mut self, path: Sym, references: &[Sym], source: Source) {
+    /// Gives a new object to the host, one time. No other thread sees the path before the host has the object. Returns the
+    /// path, which is another one if the source has changed.
+    pub(crate) fn give_to_host(&mut self, mut path: Sym, references: &[Sym], source: Source) -> Result<Sym, Failed> {
         for &reference in references {
             self.expect_used(reference);
         }
@@ -683,12 +685,17 @@ impl Vm {
             let _lock = self.files.lock();
             let is_early = self.is_helper();
             if !self.files.added.given.contains_key(&path) {
-                self.files.added.given.insert(path, is_early);
                 let references: Vec<&[u8]> = references.iter().map(|&path| self.syms.text(path)).collect();
-                native::host::add(self.syms.text(path), &references, source, is_early);
+                match native::host::add(self.syms.text(path), &references, source, is_early) {
+                    Given::Good => {}
+                    Given::Changed(now) => path = self.syms.intern(&now),
+                    Given::TooEarly => self.need_main()?,
+                }
+                self.files.added.given.insert(path, is_early);
             }
         }
         self.use_object(path);
+        Ok(path)
     }
 
     /// Whether the host has this object, but does not know if the evaluation needs it.
@@ -750,7 +757,7 @@ impl Vm {
         let item = self.syms.intern(&path);
         if native::host::is_there() {
             let references: Vec<Sym> = self.ctxs.elems(references).iter().map(|elem| elem.item).collect();
-            self.give_to_host(item, &references, Source::Text(text));
+            self.give_to_host(item, &references, Source::Text(text))?;
         }
         let _lock = self.files.lock();
         if !self.files.added.objects.contains_key(&path) {

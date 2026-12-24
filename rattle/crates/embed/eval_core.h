@@ -215,7 +215,7 @@ typedef struct ec_values {
 enum ec_file_type { EC_MISSING, EC_REGULAR, EC_EXECUTABLE, EC_FOLDER, EC_LINK, EC_SPECIAL, EC_UNKNOWN };
 
 typedef void (*ec_put)(void *to, ec_text part);
-typedef void (*ec_put_entry)(void *to, ec_text name, uint32_t type); /* EC_UNKNOWN: ask `type` */
+typedef void (*ec_put_entry)(void *to, ec_text name, uint32_t type); /* EC_REGULAR: it can be executable; EC_UNKNOWN: ask `type` */
 
 enum ec_object_kind {
   EC_DERIVATION = 1,     /* text */
@@ -264,8 +264,10 @@ typedef struct ec_host {
   ec_failure (*references)(void *self, ec_text path, uint32_t *is_valid, void *to, ec_put put);
   /* A new object. The host copies all and returns at once. It writes later. With EC_READ_ONLY it writes nothing and keeps
    * the texts of derivations, because a derivation of Nix can need them. The core gives an object one time, and before it
-   * gives any other object, value or question that has its path. */
-  void (*add)(void *self, const ec_object *object);
+   * gives any other object, value or question that has its path.
+   * If the program cannot begin again, the host writes a source at once, because it can change. Then `put` gets the path of
+   * what the store has now, if it is another one. For an early source, `put` gets an empty text: the host did not take it. */
+  void (*add)(void *self, const ec_object *object, void *to, ec_put put);
   /* The evaluation needs an early object, and with it all of its references. The core says so before it gives a value or a
    * question that has the path, and in the end for each object that Nix would have written, but for no other one. */
   void (*need)(void *self, ec_text path);

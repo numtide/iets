@@ -236,7 +236,7 @@ uint64_t native_host_locate(ec_text path, void *to, ec_put put) { return ANY_THR
 uint64_t native_host_references(ec_text path, uint32_t *is_valid, void *to, ec_put put) {
   return ANY_THREAD(host->references(host->self, path, is_valid, to, put));
 }
-void native_host_add(const ec_object *object) { enter(); host->add(host->self, object); leave(); }
+void native_host_add(const ec_object *object, void *to, ec_put put) { enter(); host->add(host->self, object, to, put); leave(); }
 void native_host_need(ec_text path) { enter(); host->need(host->self, path); leave(); }
 
 /* Runs a function on the asking thread. It can ask questions, and this thread answers them. */

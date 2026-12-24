@@ -8,6 +8,7 @@
 //   host questions           many small questions: how much memory each one keeps
 //   host memory              a flake that no disk has
 //   host unwritten           pure and read-only: only what an earlier evaluation wrote is in the store
+//   host changes             a source that changes all the time, in a program that cannot begin again
 //   host open                starts that cannot work
 #include "bridge.hh"
 #include "nix/cmd/common-eval-args.hh"
@@ -316,6 +317,36 @@ static void memory()
     std::cout << got << "\n";
 }
 
+/// Each store path in the answers must be there, and the closure of each derivation.
+static void changes()
+{
+    auto folder = std::filesystem::path(getEnv("TMPDIR").value_or("/tmp")) / fmt("changes-%d", getpid());
+    auto log = folder / "src" / "log";
+    createDirs(log.parent_path());
+    writeFile(log, "a");
+    writeFile(folder / "tree.nix", "[ \"${./src}\" \"${./src}\" ]");
+    writeFile(folder / "flat.nix", "[ (builtins.path { path = ./src/log; recursive = false; }) ]");
+    writeFile(folder / "filtered.nix", "[ (builtins.path { path = ./src; name = \"f\"; filter = p: t: baseNameOf p != \"x\"; }) ]");
+    writeFile(
+        folder / "many.nix",
+        "builtins.genList (i: (derivation { name = \"d\"; system = \"s\"; builder = \"/b\";"
+        " src = builtins.path { path = ./src; name = \"s${toString i}\"; }; }).drvPath) 500");
+    Session session;
+    session.bridge->grows = log.string();
+    for (std::string name : {"tree.nix", "flat.nix", "filtered.nix", "many.nix"}) {
+        auto paths = nlohmann::json::parse(session.file((folder / name).string()));
+        for (std::string path : paths) {
+            auto & store = *session.state->store;
+            StorePathSet closure;
+            store.computeFSClosure(store.parseStorePath(path), closure);
+            check(closure.size() == (name == "many.nix" ? 2 : 1), fmt("%s of %s has %d paths", path, name, closure.size()));
+        }
+        if (name == "tree.nix") check(paths[0] == paths[1], "one source has two paths");
+        std::cout << name << " " << paths.size() << "\n";
+    }
+    std::filesystem::remove_all(folder);
+}
+
 /// `x` needs the .drv files of two derivations, and `y` only the one that the store has.
 static void unwritten()
 {
@@ -503,6 +534,7 @@ int main(int argc, char ** argv)
         else if (mode == "questions") questions();
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();
+        else if (mode == "changes") changes();
         else if (mode == "open") starts();
         else throw UsageError("unknown mode '%s'", mode);
     });

@@ -294,17 +294,28 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source) {
     unsafe { native_host_add(&object) }
 }
 
+/// No `dyn`: Rattle prepares each type behind one when the program starts.
+struct Job {
+    run: fn(*mut u8),
+    state: *mut u8,
+}
+
 extern "C" fn run_job(job: *mut u8) {
-    unsafe { (*job.cast::<&mut dyn FnMut()>())() }
+    let job = unsafe { &*job.cast::<Job>() };
+    (job.run)(job.state)
+}
+
+fn run_work<T, F: FnOnce() -> T>(state: *mut u8) {
+    let (work, result) = unsafe { &mut *state.cast::<(Option<F>, Option<T>)>() };
+    *result = work.take().map(|work| work());
 }
 
 /// Runs `work` on the asking thread, while this one waits. Only the main thread of the evaluator can call it.
-pub fn there<T>(work: impl FnOnce() -> T) -> T {
-    let (mut work, mut result) = (Some(work), None);
-    let mut run = || result = work.take().map(|work| work());
-    let mut job: &mut dyn FnMut() = &mut run;
+pub fn there<T, F: FnOnce() -> T>(work: F) -> T {
+    let mut state: (Option<F>, Option<T>) = (Some(work), None);
+    let mut job = Job { run: run_work::<T, F>, state: address(&mut state) };
     unsafe { native_on_host(run_job, address(&mut job)) };
-    result.expect("the asking thread did the work")
+    state.1.expect("the asking thread did the work")
 }
 
 /// What only the asking thread can call: in `there`, or in one of `Functions` that says so. What an answer points to stays until

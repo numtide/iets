@@ -10,17 +10,20 @@ let
       inherit root;
       fileset = fs.unions files;
     };
-  bin = [
+  crates = [
     ../Cargo.toml
     ../Cargo.lock
-    ../build.rs
-    ../proto
+    ../crates
+  ];
+  bin = crates ++ [
     ../src
     ../docs/reference
   ];
 in
 {
   bin = sourceOf bin;
+  # rstest expands the syntax and e2e test cases at compile time.
+  testCrates = sourceOf (crates ++ [ ../tests/lang ]);
   test = sourceOf (
     bin
     ++ [
@@ -31,9 +34,9 @@ in
     ]
   );
   ab = sourceOf [
-    ../Cargo.toml
-    ../Cargo.lock
-    ../examples/ab.rs
+    ../bench/Cargo.toml
+    ../bench/Cargo.lock
+    ../bench/ab.rs
   ];
   bench = sourceOf [
     ../bench/Cargo.toml

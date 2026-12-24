@@ -415,11 +415,20 @@ impl Vm {
 
     /// Whether the store had the object before this evaluation.
     pub(crate) fn is_stored(&mut self, path: Sym) -> Result<bool, Failed> {
-        let path = self.syms.text(path).to_vec();
-        match self.stored_references(&path) {
-            Ok(references) => Ok(references.is_some()),
-            Err(trouble) => Err(self.fail_store(&path, trouble)),
+        let text = self.syms.text(path).to_vec();
+        match self.stored_references(&text) {
+            Ok(references) => Ok(references.is_some() && !self.is_only_named(path)?),
+            Err(trouble) => Err(self.fail_store(&text, trouble)),
         }
+    }
+
+    /// Whether the host knows the object from this evaluation, but does not write it.
+    fn is_only_named(&mut self, path: Sym) -> Result<bool, Failed> {
+        let is_given = {
+            let _lock = self.files.lock();
+            self.options.read_only && self.files.added.given.contains(&path)
+        };
+        Ok(is_given && self.file_kind(&self.syms.text(path).to_vec(), false)?.is_none())
     }
 
     /// Whether this evaluation made the store object.

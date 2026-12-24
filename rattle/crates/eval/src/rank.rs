@@ -160,6 +160,10 @@ impl Vm {
             let known = names.into_iter().zip(0..).map(|(_, i)| (Reverse((0, i)), i)).collect::<Vec<_>>();
             return InOrder { known: known.into_iter().rev().collect(), unknown: Vec::new() };
         }
+        self.in_order_of_log(names)
+    }
+
+    fn in_order_of_log(&mut self, names: impl IntoIterator<Item = Sym>) -> InOrder {
         if self.ranks.known.is_empty() {
             let first = first_names().zip(0..).map(|(name, i)| (self.syms.intern(name), (0, i)));
             self.ranks.known.extend(first);
@@ -201,11 +205,19 @@ impl Vm {
 
     /// Some slots of a set in the order of Nix.
     pub(crate) fn slots_in_order(&mut self, shape: ShapeId, slots: Vec<u32>) -> Vec<u32> {
-        if slots.len() < 2 || !self.knows_order() {
-            return slots;
-        }
+        if slots.len() < 2 || !self.knows_order() { slots } else { self.slots_in_order_of_log(shape, slots) }
+    }
+
+    /// Without the order of all threads, this is the order in which the main thread met the names. It is the right one if no
+    /// helper was the first to meet one of them.
+    pub(crate) fn likely_slot_order(&mut self, shape: ShapeId) -> Vec<u32> {
+        let slots: Vec<u32> = (0..self.shapes.size(shape)).collect();
+        if slots.len() < 2 { slots } else { self.slots_in_order_of_log(shape, slots) }
+    }
+
+    fn slots_in_order_of_log(&mut self, shape: ShapeId, slots: Vec<u32>) -> Vec<u32> {
         let names: Vec<Sym> = slots.iter().map(|&slot| self.shapes.names(shape)[slot as usize]).collect();
-        let mut order = self.in_order(names);
+        let mut order = self.in_order_of_log(names);
         let mut sorted = Vec::with_capacity(slots.len());
         while let Some(i) = self.next_made(&mut order) {
             sorted.push(slots[i as usize]);

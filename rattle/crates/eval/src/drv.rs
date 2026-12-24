@@ -567,7 +567,6 @@ impl Vm {
             return Err(self.failed(Class::Library, problem));
         }
         let made = self.write_derivation(draft, &inputs, outputs)?;
-        self.check_written(draft, &inputs, made)?;
         let _lock = self.drvs.lock();
         self.drvs.count += 1;
         Ok(made)

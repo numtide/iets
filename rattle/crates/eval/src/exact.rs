@@ -3,15 +3,16 @@
 //! It gives the errors, their order and the order of the symbols exactly as Nix does. It is slow, so it runs only on a text
 //! that a faster parser refuses, and for `--check all`. It has no native recursion, so a deep text cannot fill the stack.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::Msg;
 use crate::grammar::*;
 use crate::json::nul_message;
-use crate::lex::{Dialect, Lexer, Tok, parse_float, parse_integer};
+use crate::lex::{Dialect, Lexer, Tok, comment_end, line_end, parse_float, parse_integer};
 use crate::parse::{MAX_FORMALS, SyntaxError};
 use crate::print::write_name;
 use crate::rank::first_names;
+use crate::scan::space_end;
 use crate::settings::disabled_feature;
 use crate::skip::find_marks;
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, text_end, unescaped};
@@ -558,6 +559,43 @@ pub fn read(text: &[u8], dialect: Dialect, syms: &mut Syms, base: &[Sym]) -> Rea
     Reading { warnings: parser.warnings, result, skips_are_right, made: parser.made }
 }
 
+/// For the start of each function: the start and the end of its comment `/** … */`, which `:doc` of the REPL shows.
+pub fn doc_comments(text: &[u8], dialect: Dialect) -> HashMap<u32, (u32, u32)> {
+    let mut syms = Syms::new();
+    let mut parser = Exact::new(text, dialect, &mut syms);
+    parser.docs = Some(Docs::default());
+    _ = parser.parse();
+    parser.docs.take().map(|docs| docs.of_functions).unwrap_or_default()
+}
+
+/// The last comment `/** … */` in the space between two tokens, but not `/**/` or `/***`.
+fn doc_comment(space: &[u8]) -> Option<(usize, usize)> {
+    let (mut found, mut at) = (None, 0);
+    loop {
+        at = space_end(space, at);
+        match space.get(at..)? {
+            [b'#', ..] => at = line_end(space, at),
+            [b'/', b'*', rest @ ..] => {
+                let Some(end) = comment_end(space, at) else { return found };
+                if matches!(rest, [b'*', c, ..] if !b"/*".contains(c)) {
+                    found = Some((at, end));
+                }
+                at = end;
+            }
+            _ => return found,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Docs {
+    /// For the start of a token: the comment before it.
+    before: HashMap<u32, (u32, u32)>,
+    /// The start of each function.
+    starts: HashMap<NodeId, u32>,
+    of_functions: HashMap<u32, (u32, u32)>,
+}
+
 /// The symbols of Nix before it reads the first file. Of two free names in a set, Nix reports the older symbol.
 pub fn first_symbols() -> Syms {
     let mut syms = Syms::empty(1 << 13);
@@ -582,6 +620,7 @@ struct Exact<'t> {
     stack: Vec<Entry>,
     warnings: Vec<Warning>,
     made: Vec<Sym>,
+    docs: Option<Docs>,
 }
 
 /// The state after a symbol was made, `yy_lr_goto_state_`.
@@ -617,7 +656,8 @@ impl<'t> Exact<'t> {
             seen_marks: 0,
             skips_are_right: true,
         };
-        Exact { tokens, syms, nodes: Vec::new(), stack: Vec::new(), warnings: Vec::new(), made: Vec::new() }
+        let (nodes, stack, warnings, made) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        Exact { tokens, syms, nodes, stack, warnings, made, docs: None }
     }
 
     /// The loop of `BisonParser::parse`. It reads a token only when the state needs one, because the order of the errors
@@ -634,7 +674,7 @@ impl<'t> Exact<'t> {
             if ROWS[state as usize] != NO_ROW {
                 let token = match ahead.take() {
                     Some(token) => token,
-                    None => self.tokens.next()?,
+                    None => self.next_token()?,
                 };
                 match action(state, token.symbol as usize) {
                     Some(NO_ACTION) => return Err(self.unexpected(state, &token)),
@@ -654,6 +694,40 @@ impl<'t> Exact<'t> {
             }
             self.reduce(DEFAULTS[state as usize] as usize)?;
         }
+    }
+
+    fn next_token(&mut self) -> Result<Token, SyntaxError> {
+        let end = self.tokens.last.1;
+        let token = self.tokens.next()?;
+        if let Some(docs) = &mut self.docs
+            && let Some((from, to)) = self.tokens.lexer.text.get(end as usize..token.start as usize).and_then(doc_comment)
+        {
+            docs.before.insert(token.start, (end + from as u32, end + to as u32));
+        }
+        Ok(token)
+    }
+
+    /// `ExprLambda::setDocComment`: the comment before `at` belongs to `node`, if this is a function without a comment, and
+    /// then to the function that is its body.
+    fn note_doc(&mut self, node: NodeId, at: u32) {
+        let Some(docs) = &mut self.docs else { return };
+        let (Some(&comment), mut node) = (docs.before.get(&at), node) else { return };
+        while let Node::Lambda { body, .. } = &self.nodes[node as usize]
+            && let Some(start) = docs.starts.get(&node)
+            && !docs.of_functions.contains_key(start)
+        {
+            docs.of_functions.insert(*start, comment);
+            node = *body;
+        }
+    }
+
+    fn function(&mut self, start: u32, formals: Vec<Formal>, arg: Option<Sym>, body: NodeId) -> NodeId {
+        let function = self.add(Node::Lambda { formals, arg, body });
+        if let Some(docs) = &mut self.docs {
+            docs.starts.insert(function, start);
+        }
+        self.note_doc(function, start);
+        function
     }
 
     fn top(&self) -> &Entry {
@@ -695,7 +769,7 @@ impl<'t> Exact<'t> {
             Rule::Lambda => {
                 let body = node(parts, 2);
                 let arg = Some(self.name(&parts[0]));
-                self.add(Node::Lambda { formals: Vec::new(), arg, body })
+                self.function(start, Vec::new(), arg, body)
             }
             Rule::PatternLambda => self.pattern(start, take(parts, 0), None, node(parts, 2))?,
             Rule::PatternThenName => {
@@ -1005,7 +1079,7 @@ impl<'t> Exact<'t> {
             let msg = Msg::new("too many formal arguments, implementation supports at most ").shown(MAX_FORMALS);
             return Err(error_at(start, msg));
         }
-        Ok(self.add(Node::Lambda { formals, arg, body }))
+        Ok(self.function(start, formals, arg, body))
     }
 
     fn inherit(&mut self, set: NodeId, names: Value, kind: Kind) -> Result<NodeId, SyntaxError> {
@@ -1054,6 +1128,7 @@ impl<'t> Exact<'t> {
             }
             Name::Dynamic(name) => self.set(inner).dynamic.push((name, value)),
         }
+        self.note_doc(value, at);
         Ok(set)
     }
 
@@ -1203,5 +1278,29 @@ fn node(parts: &[Entry], i: usize) -> NodeId {
     match parts[i].value {
         Value::Node(node) => node,
         _ => unreachable!("no expression"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::doc_comments;
+    use crate::lex::Dialect;
+
+    fn docs(text: &str) -> Vec<(u32, &str)> {
+        let docs = doc_comments(text.as_bytes(), Dialect::default());
+        let mut docs: Vec<_> = docs.iter().map(|(&at, &(from, to))| (at, &text[from as usize..to as usize])).collect();
+        docs.sort_unstable();
+        docs
+    }
+
+    #[test]
+    fn comments_of_functions() {
+        assert_eq!(docs("/** a */ x: y: x"), [(9, "/** a */"), (12, "/** a */")]);
+        assert_eq!(docs("/** a */ x: /** b */ y: x"), [(9, "/** a */"), (21, "/** b */")]);
+        assert_eq!(docs("{ /** a */ # b\n /* c */ x.y = { z }: z; }"), [(30, "/** a */")]);
+        assert_eq!(docs("{ /** a */ x = /** b */ (y: z: y); }"), [(25, "/** a */"), (28, "/** a */")]);
+        assert_eq!(docs("{ /** a */ x = /** b */ y: z: y; }"), [(24, "/** b */"), (27, "/** b */")]);
+        assert_eq!(docs("[ (/** a */ x: with x; y: y) (/***/ x: 1) (/**/ x: 1) (/*** a */ x: 1) ]"), [(12, "/** a */")]);
+        assert_eq!(docs("\"/** a */\" + ''/** b */ ${/** c */ x: x}''"), [(35, "/** c */")]);
     }
 }

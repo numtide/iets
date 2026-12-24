@@ -60,6 +60,8 @@ pub struct HostState {
     depth: u32,
     calls: calls::Log,
     answers: answers::Answers,
+    /// The comments of the functions in each file, from `doc_comments`.
+    docs: HashMap<FileId, HashMap<u32, (u32, u32)>>,
     errors: Vec<errors::Kept>,
     /// Who has to do the work in place of this evaluator, and why.
     other: Option<(Other, String)>,
@@ -92,6 +94,7 @@ impl HostState {
             depth: 0,
             calls: calls::Log::default(),
             answers: answers::Answers::default(),
+            docs: HashMap::new(),
             errors: Vec::new(),
             other: None,
             passes: 0,

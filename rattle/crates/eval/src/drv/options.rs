@@ -63,16 +63,21 @@ impl Vm {
     }
 
     /// A derivation that is not in the store yet has its options read again, to write it.
-    pub(super) fn check_written(&mut self, draft: &Draft, inputs: &Inputs, made: Word) -> Checked {
+    pub(super) fn check_written(&mut self, draft: &Draft, inputs: &Inputs, drv: Sym) -> Checked {
         if self.options.read_only || draft.options.is_empty() && draft.graph.is_none() {
             return Ok(());
         }
-        let path = self.member_named(made, "drvPath").map(|path| self.text_of(path).to_vec()).unwrap_or_default();
-        if Path::new(OsStr::from_bytes(&path)).exists() {
-            return Ok(());
+        let is_there = if native::host::is_there() {
+            self.is_stored(drv)?
+        } else {
+            Path::new(OsStr::from_bytes(self.syms.text(drv))).exists()
+        };
+        if !is_there && self.read_options(draft, inputs).is_err() {
+            let msg = Msg::new("while checking derivation '").bytes(self.syms.text(drv)).text("'");
+            self.trace(msg, None);
+            return Err(Failed);
         }
-        let read = self.read_options(draft, inputs).map(drop);
-        self.explain(read, &format!("while checking derivation '{}'", String::from_utf8_lossy(&path)))
+        Ok(())
     }
 
     pub(super) fn check_options(&mut self, draft: &Draft, inputs: &Inputs) -> Checked {

@@ -109,6 +109,7 @@ impl Vm {
             outputs.push((name, self.output_string(drv, name, paths.get(i).map_or(b"", |path| path))));
         }
         let made = self.result_set(drv, &outputs);
+        self.check_written(draft, inputs, drv)?;
         if native::host::is_there() {
             self.give_to_host(drv, &inputs.references, Source::Derivation(text));
         }

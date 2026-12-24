@@ -37,6 +37,9 @@ fn start(from: &layout::Options) -> Result<(), String> {
     std::panic::set_hook(Box::new(|info| host::end(&info.to_string())));
     let is_shown = from.flags & flag::WARNINGS_ARE_SHOWN != 0;
     messages::set_level(if is_shown { Level::Info } else { Level::Error });
+    if from.max_bytes != 0 {
+        nixeval::sys::limit_memory(from.max_bytes as usize);
+    }
     let options = options(from);
     let [_, home] = from.folders();
     let body = move || {

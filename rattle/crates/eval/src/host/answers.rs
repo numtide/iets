@@ -1,14 +1,19 @@
 //! Values of this evaluator, as the host gets them.
 
+use std::collections::HashMap;
+
 use native::host::layout::{Attr, CORE, Formal, Function, HOST, Ref, Text, Value, kind};
 
 use super::{Sym, Vm, number_of_place};
 use crate::builtins::host::is_of_host;
 use crate::ctx::{Elem, tag};
+use crate::exact::doc_comments;
 use crate::internal;
+use crate::pos::Pos;
+use crate::sym;
 use crate::word::*;
 
-/// Nix shows the names of a set in the order in which it made them. Nobody reads the order of a larger set.
+/// The order of the names decides which error Nix shows first. Nobody reads the order of a larger set.
 const MOST_IN_ORDER: u32 = 100;
 
 /// What the last answer points to.
@@ -83,7 +88,9 @@ impl Vm {
 
     fn view_set(&mut self, set: Word, out: &mut Value) {
         let (shape, origin, count) = (self.shape_of(set), self.origin_of(set), self.set_size(set));
-        let order = if count <= MOST_IN_ORDER && self.knows_order() { self.slot_order(shape) } else { Vec::new() };
+        // Nix does not go through the names of a derivation, and with several threads they need a search in many files.
+        let is_read = self.knows_order() || self.shapes.find(shape, sym::DRV_PATH).is_none();
+        let order = if count <= MOST_IN_ORDER && is_read { self.likely_slot_order(shape) } else { Vec::new() };
         let mut attrs = std::mem::take(&mut self.host.answers.attrs);
         attrs.clear();
         for k in 0..count {
@@ -119,6 +126,7 @@ impl Vm {
             }
         }
         let name = self.function_name(body);
+        let doc = pos.map_or([0; 2], |pos| self.doc_of_function(pos));
         let answers = &mut self.host.answers;
         answers.formals = formals;
         let function = answers.function.insert(Function {
@@ -129,9 +137,21 @@ impl Vm {
             has_ellipsis: form.is_some_and(|form| form.ellipsis) as u32,
             formal_count: answers.formals.len(),
             formals: answers.formals.as_ptr(),
-            doc: [0; 2],
+            doc,
         });
         (out.kind, out.pos, out.function) = (kind::FUNCTION, number_of_place(pos), function);
+    }
+
+    /// The start and the end of the comment that `:doc` shows.
+    fn doc_of_function(&mut self, Pos { file, byte }: Pos) -> [u64; 2] {
+        if !self.host.docs.contains_key(&file) {
+            let (text, dialect) = (self.files.text(file), self.dialect());
+            let has_docs = text.windows(3).any(|bytes| bytes == b"/**");
+            let docs = if has_docs { doc_comments(text, dialect) } else { HashMap::new() };
+            self.host.docs.insert(file, docs);
+        }
+        let place = |byte| number_of_place(Some(Pos { file, byte }));
+        self.host.docs[&file].get(&byte).map_or([0; 2], |&(from, to)| [place(from), place(to)])
     }
 
     /// A builtin, perhaps with some arguments.

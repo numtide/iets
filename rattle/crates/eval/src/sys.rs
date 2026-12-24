@@ -43,6 +43,7 @@ pub const THUNK_START: usize = 16 << 30;
 /// An access here ends the process with a text, so the hot paths need no check of their own.
 const GUARD_BYTES: usize = 64 << 20;
 const STACK_GUARD_BYTES: usize = 2 << 20;
+const HUGE_PAGE: usize = 2 << 20;
 const CONTROL_BYTES: usize = 64 << 20;
 
 /// The text and the exit status of Nix when its own stack is full.
@@ -62,11 +63,21 @@ const ENOUGH_BYTES: usize = 13 << 29;
 struct Room {
     bytes: usize,
     share: usize,
+    /// How many percent of `most_bytes` it can have. Nixpkgs makes 2 bytes of objects for each byte of thunks.
+    percent: usize,
 }
 
-const OBJECTS: Room = Room { bytes: THUNK_START - OBJECT_START, share: 5 };
-const THUNKS: Room = Room { bytes: 8 << 30, share: 10 };
-const TEXTS: Room = Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8 };
+const OBJECTS: Room = Room { bytes: THUNK_START - OBJECT_START, share: 5, percent: 80 };
+const THUNKS: Room = Room { bytes: 8 << 30, share: 10, percent: 45 };
+const TEXTS: Room = Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8, percent: 100 };
+
+/// See `limit_memory`.
+static MOST_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Objects and thunks get about so many bytes, if this comes before the first evaluator of the process.
+pub fn limit_memory(bytes: usize) {
+    MOST_BYTES.store(bytes, Ordering::Relaxed);
+}
 
 impl Room {
     /// Reserves `before` bytes at `at`, or anywhere if that is 0, and then as much of the room as the system gives. Returns
@@ -74,7 +85,8 @@ impl Room {
     fn reserve(&self, at: usize, before: usize) -> Result<(usize, usize)> {
         let limit = free_bytes().unwrap_or(usize::MAX) / self.share;
         let least = self.bytes / 64;
-        let mut bytes = self.bytes;
+        let most = MOST_BYTES.load(Ordering::Relaxed) / 100 * self.percent;
+        let mut bytes = self.bytes.min(most.max(least)) & !(HUGE_PAGE - 1);
         while bytes > limit && bytes > least {
             bytes /= 2;
         }

@@ -1389,6 +1389,7 @@ impl Gen<'_> {
                     self.push_part(part, 0, self.part_position(part))?;
                 }
                 self.at = node.at;
+                self.note_used(node.at);
                 self.emit(op::CATP, node.b);
             }
             NodeKind::Update => self.update(node)?,
@@ -1403,6 +1404,7 @@ impl Gen<'_> {
                 self.push_part(node.a, part::FIRST, left)?;
                 self.operand_of(node.b, IN_PART)?;
                 self.at = right;
+                self.note_used(node.at);
                 self.emit(op::ADD, 0);
             }
             NodeKind::Sub | NodeKind::Mul | NodeKind::Div => self.arithmetic(node)?,
@@ -1805,15 +1807,20 @@ impl Gen<'_> {
         false
     }
 
+    /// For `Vm::used_pos` of the next operation.
+    fn note_used(&mut self, at: u32) {
+        if let Some(trail) = &mut self.trail {
+            trail.used(self.words.len(), at);
+        }
+    }
+
     /// Pushes the set in `acc`, then `acc` = the name for the next operation.
     fn dynamic_part(&mut self, name: u32) -> Result<()> {
         self.emit(op::PUSH, 0);
         let first = self.words.len();
         self.expr(name & !DYNAMIC, false)?;
-        let at = self.position(name & !DYNAMIC);
-        if let Some(trail) = &mut self.trail {
-            trail.used(self.words.len(), at);
-        } else if self.has_call(first) {
+        self.note_used(self.position(name & !DYNAMIC));
+        if self.trail.is_none() && self.has_call(first) {
             self.state.calls_for_names = true;
         }
         Ok(())

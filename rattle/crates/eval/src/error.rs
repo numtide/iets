@@ -141,7 +141,7 @@ pub enum Place {
     Caller,
     /// The same. Without a position, Nix leaves the whole line out.
     PlacedCaller,
-    /// The operation before that one. It gave the value in `acc`.
+    /// What this operation uses. See `Vm::used_pos`.
     Operand,
     /// In the second of two passes: only a new start shows whether Nix knows the place.
     Early,

@@ -75,7 +75,7 @@ impl Vm {
     }
 
     /// The position of what an operation uses: the expression that gave the name to the selection at an address, such as `x` in
-    /// `a.${x}`, or the `with` of the descriptor at an address. An error about it has this position.
+    /// `a.${x}`, the `with` of the descriptor at an address, or a whole sum. An error about it has this position.
     pub fn used_pos(&mut self, pc: u32) -> Option<Pos> {
         let (file, source, offset) = self.source_at(pc)?;
         let at = source.used.binary_search_by_key(&offset, |used| used.0).ok()?;

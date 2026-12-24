@@ -165,6 +165,7 @@ impl Vm {
                 self.par.near = Processors::near().filter(|near| near.count >= most);
             }
             let near = self.par.near;
+            self.code.share();
             let Ok(vm) = self.for_helper(number) else { return };
             let vm = Moved(Box::new(vm));
             let body = move || {

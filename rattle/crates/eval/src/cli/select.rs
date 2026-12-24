@@ -136,15 +136,15 @@ pub fn auto_call(vm: &mut Vm, first: &mut FirstPass, function: Word, at: Place, 
     if form == NONE {
         return Ok(function);
     }
-    let argument = if vm.code.forms[form as usize].ellipsis { args } else { accepted(vm, body, args)? };
+    let argument = if vm.code.form(form).ellipsis { args } else { accepted(vm, body, args)? };
     first.again_or(vm, |vm| vm.called_at(function, &[argument], at))
 }
 
 /// The arguments that a function without `...` can take.
 fn accepted(vm: &mut Vm, body: BodyId, args: Word) -> Result<Word, Failed> {
-    let form = vm.code.forms[vm.code.body(body).form as usize].clone();
+    let form = vm.code.form(vm.code.body(body).form);
     let (mut taken, mut missing): (Vec<(Sym, Word)>, Vec<Sym>) = Default::default();
-    for (&name, &default) in form.names.iter().zip(&form.defaults) {
+    for (&name, &default) in form.names.iter().zip(form.defaults) {
         match vm.get(args, name) {
             Some(cell) => taken.push((name, cell)),
             None if default != NONE => {}

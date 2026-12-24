@@ -237,8 +237,11 @@ impl Vm {
 
     /// The path of the file whose value is `cell`, if `import` made it. `pc` is the address of its code.
     pub(crate) fn file_of(&self, cell: Word, pc: u32) -> Option<&'static [u8]> {
-        let unit = &self.code.units[self.unit_of(pc)? as usize];
-        let file = self.files.file(unit.file);
+        let number = self.code.units.get(self.code.unit_of(pc)?).of.file;
+        if number == NONE {
+            return None;
+        }
+        let file = self.files.file(number);
         let _lock = self.files.lock();
         (self.files.imported.get(file.path) == Some(&cell)).then_some(file.shown)
     }

@@ -22,7 +22,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn explain_assert(&mut self, number: u32, frame: Word) {
-        let assert = self.code.asserts[number as usize];
+        let assert = self.code.asserts.get(number);
         let file = self.files.file(assert.file);
         let place = Place::Source(Pos { file: assert.file, byte: assert.at });
         let start = assert.at + "assert".len() as u32;
@@ -93,10 +93,7 @@ impl Vm {
     }
 
     fn evaluated(&mut self, frame: Word, late: Late) -> Result<Word, Failed> {
-        let body = {
-            let _lock = self.code.lock();
-            self.code.push_late(late)
-        };
+        let body = self.add_body(|code| code.push_late(late));
         let thunk = self.heap.thunk(body, frame);
         self.forced(thunk)
     }

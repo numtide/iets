@@ -116,8 +116,8 @@ impl Trail {
     pub fn new(number: u32, unit: &Unit, now: &Ends) -> Trail {
         Trail {
             found: UnitSource { unit: number, ..UnitSource::default() },
-            body_shift: unit.body.wrapping_sub(now.body),
-            lit_shift: unit.lit.wrapping_sub(now.lit),
+            body_shift: unit.body.wrapping_sub(now[table::BODIES]),
+            lit_shift: unit.lit.wrapping_sub(now[table::LITS]),
             marks: Vec::new(),
             used: Vec::new(),
             within: Vec::new(),
@@ -229,29 +229,16 @@ pub(crate) fn interpolation_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
 }
 
 impl Vm {
-    /// As `Code::unit_of`, with the lock.
-    pub(crate) fn unit_of(&self, pc: u32) -> Option<u32> {
-        self.last_unit(|unit| unit.pc <= pc)
-    }
-
-    /// As `Code::body_of`, with the lock.
-    pub(crate) fn body_of(&self, pc: u32) -> Option<BodyId> {
-        let _lock = self.code.lock();
-        self.code.body_of(pc)
-    }
-
-    /// As `Code::last_unit`, with the lock.
-    pub(crate) fn last_unit(&self, is_before: impl Fn(&Unit) -> bool) -> Option<u32> {
-        let _lock = self.code.lock();
-        self.code.last_unit(is_before)
-    }
-
     /// The positions of the code of a unit. The last answers are kept.
     pub(crate) fn source_of(&mut self, unit: u32) -> &UnitSource {
         const KEPT: usize = 16;
         let known = &self.parser.known_units;
         let at = known.iter().position(|source| source.unit == unit).unwrap_or_else(|| {
-            let source = self.compile_again(unit, |_, _| {});
+            let source = if self.code.units.get(unit).of.file == NONE {
+                UnitSource { unit, ..UnitSource::default() }
+            } else {
+                self.compile_again(unit, |_, _| {})
+            };
             let known = &mut self.parser.known_units;
             known.truncate(KEPT - 1);
             known.insert(0, source);
@@ -263,26 +250,25 @@ impl Vm {
     /// The positions of a body, and the unit that has it.
     pub fn body_source(&mut self, b: BodyId) -> Option<(FileId, &BodySource)> {
         let pc = self.code.body(b).pc;
-        let unit = self.unit_of(pc)?;
-        let file = self.code.units[unit as usize].file;
+        let unit = self.code.unit_of(pc)?;
+        let file = self.code.units.get(unit).of.file;
         self.source_of(unit).body(b).map(|source| (file, source))
     }
 
     /// The definition of a name in a set, if its value is a thunk with this body.
     pub(crate) fn binding_pos(&mut self, b: BodyId, name: Sym) -> Option<Pos> {
-        let unit = self.last_unit(|unit| unit.body <= b)?;
-        let file = self.code.units[unit as usize].file;
+        let unit = self.code.unit_of_body(b)?;
+        let file = self.code.units.get(unit).of.file;
         self.source_of(unit).binding(b, name).map(|byte| Pos { file, byte })
     }
 
-    /// Compares the last unit with the code that a second compile gives.
-    pub(crate) fn check_second_compile(&mut self) {
-        let number = self.code.units.len() - 1;
-        let unit = self.code.units[number as usize];
+    /// Compares the last unit of this thread with the code that a second compile gives.
+    pub(crate) fn check_second_compile(&mut self, number: u32) {
+        let unit = self.code.units.get(number);
         self.compile_again(number, |vm, second| {
             if let Err(error) = vm.compare_units(&unit, second) {
-                let path = String::from_utf8_lossy(vm.files.file(unit.file).path);
-                panic!("{path}, late {}: the second compile is different: {error}", unit.late as i32);
+                let path = String::from_utf8_lossy(vm.files.file(unit.of.file).path);
+                panic!("{path}, late {}: the second compile is different: {error}", unit.of.late as i32);
             }
         });
     }
@@ -291,6 +277,7 @@ impl Vm {
 /// Compares the code of a unit with a second compile of it, which starts at `second` in all tables.
 struct Compare<'v> {
     vm: &'v Vm,
+    unit: &'v Unit,
     first: &'v Ends,
     second: &'v Ends,
 }
@@ -304,8 +291,9 @@ fn same<T: PartialEq + std::fmt::Debug>(what: &str, a: T, b: T) -> Check {
 impl Vm {
     fn compare_units(&self, unit: &Unit, second: &Ends) -> Check {
         let first = &self.generator.first;
-        same("unit", (unit.pc, unit.body, unit.lit), (first.pc, first.body, first.lit))?;
-        Compare { vm: self, first, second }.run()
+        let starts = (Code::address(first[table::WORDS]), first[table::BODIES], first[table::LITS]);
+        same("unit", (unit.pc, unit.body, unit.lit), starts)?;
+        Compare { vm: self, unit, first, second }.run()
     }
 
     fn same_constant(&self, a: Word, b: Word) -> bool {
@@ -327,19 +315,30 @@ impl Vm {
 
 impl Compare<'_> {
     fn run(&self) -> Check {
-        let (code, first, second) = (&self.vm.code, self.first, self.second);
+        let (code, unit) = (&self.vm.code, self.unit);
+        let (first, second) = (unit.pc, Code::address(self.second[table::WORDS]));
         let mut offset = 0;
-        while second.pc + offset < code.end() {
-            let length = self.operation(first.pc + offset, second.pc + offset);
+        while second + offset < code.end() {
+            let length = self.operation(first + offset, second + offset);
             offset += length.map_err(|error| format!("word {}: {error}", offset / 4))?;
         }
-        same("end of the code", first.pc + offset, second.pc)?;
-        same("bodies", second.body - first.body, code.bodies.len() - second.body)?;
-        (0..second.body - first.body).try_for_each(|i| self.body(i))?;
-        same("late values", second.late - first.late, code.lates.len() - second.late)?;
-        (0..second.late - first.late).try_for_each(|i| self.late(i))?;
-        same("scopes", second.scope - first.scope, code.scopes.len() - second.scope)?;
-        (0..second.scope - first.scope).try_for_each(|i| self.scope(i))
+        let counts = code.ends();
+        let count = |table: usize| counts[table] - self.second[table];
+        same("bodies", unit.body_end - unit.body, count(table::BODIES))?;
+        (0..count(table::BODIES)).try_for_each(|i| self.body(i))?;
+        same("late values", unit.late_end - unit.late, count(table::LATES))?;
+        (0..count(table::LATES)).try_for_each(|i| self.late(i))?;
+        (0..count(table::SCOPES)).try_for_each(|i| self.scope(i))
+    }
+
+    /// The numbers of entry `i` in both compiles.
+    fn both(&self, table: usize, i: u32) -> (u32, u32) {
+        (self.first[table] + i, self.second[table] + i)
+    }
+
+    /// Whether two numbers mean the same entry of the unit.
+    fn same_entry(&self, what: &str, table: usize, a: u32, b: u32) -> Check {
+        same(what, a.wrapping_sub(self.first[table]), b.wrapping_sub(self.second[table]))
     }
 
     /// The length of the operation in bytes.
@@ -349,8 +348,8 @@ impl Compare<'_> {
         let ((operation, arg_a, operands_a), (_, arg_b, operands_b)) = (code.decode(a), code.decode(b));
         match operation.arg {
             Arg::Literal => self.literal(arg_a, arg_b)?,
-            Arg::Late => same("late value", arg_a - self.first.late, arg_b - self.second.late)?,
-            Arg::Assert => same("assert", code.asserts[arg_a as usize].at, code.asserts[arg_b as usize].at)?,
+            Arg::Late => self.same_entry("late value", table::LATES, arg_a, arg_b)?,
+            Arg::Assert => same("assert", code.asserts.get(arg_a).at, code.asserts.get(arg_b).at)?,
             // A second compile makes no origins.
             Arg::Origin => {}
             _ => same(operation.name, arg_a, arg_b)?,
@@ -358,7 +357,7 @@ impl Compare<'_> {
         for (i, (&a, &b)) in operands_a.iter().zip(&operands_b).enumerate() {
             match operation.operands.get(i).copied().unwrap_or(Operand::Desc) {
                 Operand::Desc => self.descriptor(a, b)?,
-                Operand::Cache => same("cache", a - self.first.cache, b - self.second.cache)?,
+                Operand::Cache => self.same_entry("cache", table::CACHES, a, b)?,
                 Operand::Word if self.vm.same_constant(a, b) => {}
                 _ => same(operation.name, a, b)?,
             }
@@ -370,7 +369,7 @@ impl Compare<'_> {
         let code = &self.vm.code;
         match (desc::read(a), desc::read(b)) {
             (Desc::Thunk(a), Desc::Thunk(b)) | (Desc::Function(a), Desc::Function(b)) => {
-                same("body", a - self.first.body, b - self.second.body)
+                self.same_entry("body", table::BODIES, a, b)
             }
             (Desc::Constant(a), Desc::Constant(b)) if self.vm.same_constant(code.consts.get(a), code.consts.get(b)) => {
                 Ok(())
@@ -384,7 +383,7 @@ impl Compare<'_> {
 
     fn literal(&self, a: LitId, b: LitId) -> Check {
         let code = &self.vm.code;
-        same("set", a - self.first.lit, b - self.second.lit)?;
+        self.same_entry("set", table::LITS, a, b)?;
         let (a, b) = (code.lits.get(a), code.lits.get(b));
         same("names", (a.shape, a.n), (b.shape, b.n))?;
         (0..a.n).try_for_each(|i| self.descriptor(code.descs.get(a.desc + i), code.descs.get(b.desc + i)))
@@ -392,38 +391,43 @@ impl Compare<'_> {
 
     fn body(&self, i: u32) -> Check {
         let code = &self.vm.code;
-        let (a, b) = (code.body(self.first.body + i), code.body(self.second.body + i));
+        let (first, second) = self.both(table::BODIES, i);
+        let (a, b) = (code.body(first), code.body(second));
         same("body", (a.header, a.arity, a.in_heap), (b.header, b.arity, b.in_heap))?;
-        same("start of a body", a.pc - self.first.pc, b.pc - self.second.pc)?;
-        same("name", code.first_name_of(self.first.body + i), code.first_name_of(self.second.body + i))?;
+        same("start of a body", a.pc - self.unit.pc, b.pc - Code::address(self.second[table::WORDS]))?;
+        let name = code.name_between(self.second[table::NAMES], code.names.len(), second);
+        same("name", code.first_name_of(first), name)?;
         if a.form == NONE || b.form == NONE {
             return same("form", a.form, b.form);
         }
-        let (a, b) = (&code.forms[a.form as usize], &code.forms[b.form as usize]);
-        same("form", (&a.names, a.ellipsis), (&b.names, b.ellipsis))?;
+        let (a, b) = (code.form(a.form), code.form(b.form));
+        same("form", (a.names, a.ellipsis), (b.names, b.ellipsis))?;
         a.defaults
             .iter()
-            .zip(&b.defaults)
+            .zip(b.defaults)
             .try_for_each(|(&a, &b)| if a == NONE || b == NONE { same("default", a, b) } else { self.descriptor(a, b) })
     }
 
     fn late(&self, i: u32) -> Check {
         let code = &self.vm.code;
-        let (a, b) = (code.lates.get(self.first.late + i), code.lates.get(self.second.late + i));
+        let (a, b) = self.both(table::LATES, i);
+        let (a, b) = (code.lates.get(a), code.lates.get(b));
         same("late value", (a.start, a.end, a.level), (b.start, b.end, b.level))?;
         same("name of a late value", a.name, b.name)?;
-        same("body", a.body - self.first.body, b.body - self.second.body)?;
+        self.same_entry("body", table::BODIES, a.body, b.body)?;
         self.scope_number(a.scope, b.scope)
     }
 
     fn scope_number(&self, a: u32, b: u32) -> Check {
-        let new = if b < self.second.scope { b } else { b - self.second.scope + self.first.scope };
-        same("scope", a, new)
+        let (first, second) = self.both(table::SCOPES, 0);
+        let is_new = (second..self.vm.code.scopes.len()).contains(&b);
+        same("scope", a, if is_new { b - second + first } else { b })
     }
 
     fn scope(&self, i: u32) -> Check {
         let code = &self.vm.code;
-        let (a, b) = (code.scopes.get(self.first.scope + i), code.scopes.get(self.second.scope + i));
+        let (a, b) = self.both(table::SCOPES, i);
+        let (a, b) = (code.scopes.get(a), code.scopes.get(b));
         self.scope_number(a.parent, b.parent)?;
         same("level", a.level, b.level)?;
         if a.first == NONE || b.first == NONE {

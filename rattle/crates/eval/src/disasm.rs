@@ -17,7 +17,7 @@ impl Vm {
         let place = if body.in_heap != 0 { " in the heap" } else { "" };
         let mut out = format!("body {b}{name}: arity {}, slots {}{place}\n", body.arity, body.header >> 8);
         if body.form != NONE {
-            out += &self.show_form(&code.forms[body.form as usize]);
+            out += &self.show_form(code.form(body.form));
         }
         let mut pc = body.pc;
         let mut end = pc;
@@ -71,9 +71,9 @@ impl Vm {
         }
     }
 
-    fn show_form(&self, form: &Form) -> String {
+    fn show_form(&self, form: Form) -> String {
         let mut parts: Vec<String> = Vec::new();
-        for (&name, &default) in form.names.iter().zip(&form.defaults) {
+        for (&name, &default) in form.names.iter().zip(form.defaults) {
             let default = if default == NONE { String::new() } else { format!(" ? {}", self.show_desc(default)) };
             parts.push(self.syms.show(name) + &default);
         }

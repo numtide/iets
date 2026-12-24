@@ -129,7 +129,7 @@ fn function_args(vm: &mut Vm, a: Args) -> Answer {
     if form == NONE {
         return Ok(EMPTY_SET);
     }
-    let form = &vm.code.forms[form as usize];
+    let form = vm.code.form(form);
     let has_default = form.defaults.iter().map(|&default| bool_word(default != NONE));
     let entries: Vec<(Sym, Word)> = form.names.iter().copied().zip(has_default).collect();
     let origin = vm.origin(crate::origin::OriginEntry::Formals(body));

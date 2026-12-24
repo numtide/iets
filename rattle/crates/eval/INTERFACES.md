@@ -9,12 +9,12 @@ disagree, Nix is right.
 |---|---|
 | A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest`, and `../grammar` `../front.sh` |
-| C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
+| C | `code` `room` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
-| Threads | `par` `par/schedule` `team` `offer` `cli/threads`, and `../native/src/park.rs` |
+| Threads | `par` `par/schedule` `team` `offer` `height` `cli/threads`, and `../native/src/{park,near}.rs` |
 
 `vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
 `Files` and so on), and its owner adds fields to that struct. An option goes to `Options`, one line.
@@ -22,8 +22,8 @@ disagree, Nix is right.
 In the file of another team, do only this: add a line to a table (a symbol, an operation, a builtin), or repair a bug with
 a test. Say both in your report.
 
-`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer`, and in no
-other file.
+`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer` `height`, and
+in no other file.
 
 ## What is fixed
 
@@ -36,8 +36,7 @@ other file.
 - A word that native code keeps over a call needs no root: nothing moves, and nothing is freed.
 - A string that you make can be an older object with the same bytes and context. So never change a string.
 - Make a descriptor only with `desc::{local, thunk, constant, function, wide_local}`, and read it with `desc::read`.
-- The tables of the code that the run loop reads are a `FixedTable`, each at a fixed address (`sys.rs`). A full one ends the
-  program with a text.
+- Each table of the code is a `FixedTable` at a fixed address (`sys.rs`). A full one ends the program with a text.
 - A large set literal has the operation `LSET`, a small one `SET`. A place that looks for one of them needs both.
 - A large union of contexts waits until somebody reads it (`ctx.rs`). So take the elements with a function of `Ctxs`.
 - A list that can get large is a `Table`, and a hash table is a `Numbers` or a `NumberMap`. They take memory in large steps,
@@ -58,18 +57,22 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
 - **Read a word that another thread can write one time**, with `par::read` or `par::read_both`, into a local. Such words are
   the state of a thunk and its second word, a slot of a mapped set, the second and third word of an overlay, a cache in the
   code, and the address of late code. The compiler may repeat a plain load, and the second value can be another one.
-- Change a shared table only with its lock. A debug build tests this at each write (`DerefMut` of `par::Shared`). A caller of
-  `with_gen` needs two locks, so it takes `lock_compiler`.
+- Change a shared table only with its lock. A debug build tests this at each write (`DerefMut` of `par::Shared`).
+- **New code needs no lock.** Each thread fills blocks of its own in the tables of the code (`room.rs`). So code that adds to
+  them runs in `vm.in_block(|vm| ..)`, or in `vm.add_body(|code| ..)` for one body without a text. It can run a second time, so
+  it changes nothing else. The numbers of a unit follow each other, but those of two units need not. Do not count from 0 to
+  `len()`: use `code.unit_of(pc)`, `code.unit_of_body(b)` and `code.bodies_of(unit)`.
 - Write such a word with `par::publish`, after all that a reader finds through it. Two threads can compute the same slot, so
   use `par::fill` or `par::replace`, and go on with the word that these return.
-- Read a thunk with `heap.done(cell)`. Do not ask for its state and then for its value.
+- Read a thunk with `heap.settled(cell)` if the evaluation uses the value. It gives nothing for a value that a helper made and
+  that the main thread has not used yet: `vm.force` checks its height first (`height.rs`). `heap.done(cell)` is for all others,
+  such as an offer or a printer. Do not ask for the state of a thunk and then for its value.
 - An entry of a shared table does not change after its number is known, except where its module says so. A read needs no lock.
   A search, `len()` and `all()` need `let _lock = table.lock();`, and an insertion looks again after the lock
   (`par::look_again`).
-- Do not parse, read files or wait for another program while you have a lock. The longest time with one is 2 ms now, for the code
-  of a large file. The connection to the Nix daemon has a lock of its own, because an answer can take 20 ms.
-- **Do not evaluate and do not wait while you have a lock.** The order of locks: code, files, derivations, contexts or
-  origins, shapes, symbols. A thread can take a lock two times.
+- Do not parse, read files or wait for another program while you have a lock. The connection to the Nix daemon has a lock of its own, because an answer can take 20 ms.
+- **Do not evaluate and do not wait while you have a lock.** The order of locks: files, derivations, blocks of
+  code, contexts or origins, shapes, symbols. A thread can take a lock two times.
 - A new table for all threads is a `par::Shared`, with `again(helper)` in `Vm::for_helper`. A cache that is only for speed is
   a field of each `Vm`.
 - Do not write a value back into a list or a slot if `par::is_on()`: another thread reads it.
@@ -94,6 +97,10 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
   value without a force needs a limit, also through `outPath`.
 - A helper makes no list with more than 4 million items from a number (`vm.may_make_items`). If a helper finds no room at all,
   it sleeps until the end, and the main thread takes the thunks that it needs.
+- A helper ends its task if it takes more than its share of the memory (`LEAST_SHARE` in `heap.rs`) and the main thread does not
+  wait for it. A thunk that it leaves gets its recipe back. The tasks that it gave away go, too (`Team::drop_tasks`).
+- A print without `--strict` shows which cells Nix has evaluated. So the caller asks `vm.prepare_to_show()` first. This starts
+  again only if a helper took part and the main thread used something in another order than Nix.
 
 ### After an error
 
@@ -118,7 +125,10 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `Heap::keep_room(is_helper) -> bool` | The only place between two steps that looks at the limits of the heap. False: the helper gives up |
 | `Vm::border(done, all)` | Between two items of the outermost set or list of `--json`. No thunk runs. Copies and collections go here |
 | `Vm::may_print() -> bool` | See above |
-| state word of a thunk | Bits 0 and 1: the kind. `BUSY`: bits 24 to 29 are the thread, bit 30 is `WAITED`. `DONE`: bits 3 to 31 are 0 now, and later a number for `Tracked` |
+| `par::has_helpers()` | False until the main thread starts the first helper. Before that, the order is that of Nix, also with `par::is_on()` |
+| record `TRY` in a helper | Its `fp` is no frame, but a number (`Team::given`) |
+| operand stack of a helper | Two numbers lie at the start of each thunk that runs (`height.rs`). They are no cells |
+| state word of a thunk | Bits 0 and 1: the kind. `BUSY`: bits 24 to 29 are the thread, bit 30 is `WAITED`. `DONE`: bit 3 is `EARLY`, and the bits after it are a height (`height.rs`). All are 0 after the first use by the main thread, and with one thread |
 
 ## Add a builtin
 

@@ -355,15 +355,14 @@ impl Vm {
 
     /// Whether it is better to read one name at a time than to merge all names of an overlay.
     fn is_partial_overlay(&self, argument: Word, form: u32) -> bool {
-        self.heap.kind(argument) == Some(Kind::Overlay) && self.code.forms[form as usize].ellipsis
+        self.heap.kind(argument) == Some(Kind::Overlay) && self.code.form(form).ellipsis
     }
 
     /// Fills the slots. A slot without a value gets `HOLE`. True if there is one.
     unsafe fn bind_each(&mut self, set: Word, form: u32, function: Word, to: *mut u32) -> Result<bool, Failed> {
         let mut has_defaults = false;
-        for i in 0..self.code.forms[form as usize].names.len() {
-            let pattern = &self.code.forms[form as usize];
-            let (name, default) = (pattern.names[i], pattern.defaults[i]);
+        let pattern = self.code.form(form);
+        for (i, (&name, &default)) in pattern.names.iter().zip(pattern.defaults).enumerate() {
             let word = match self.get(set, name) {
                 Some(word) => word,
                 None if default == NONE => {
@@ -409,9 +408,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn make_pattern_plan(&mut self, form: u32, shape: ShapeId, function: Word) -> Result<u32, Failed> {
-        let pattern = &self.code.forms[form as usize];
+        let pattern = self.code.form(form);
         let mut plan = Vec::with_capacity(pattern.names.len());
-        for (&name, &default) in pattern.names.iter().zip(&pattern.defaults) {
+        for (&name, &default) in pattern.names.iter().zip(pattern.defaults) {
             let slot = self.shapes.find(shape, name).unwrap_or(NONE);
             if slot == NONE && default == NONE {
                 return Err(self.fail_missing(form, shape, function));
@@ -436,11 +435,10 @@ impl Vm {
     /// Fills the slots with `HOLE`, in the order of the symbols. The result is the frame, which can move.
     unsafe fn bind_defaults(&mut self, form: u32, mut frame: *mut u32) -> *mut u32 {
         unsafe {
-            for i in 0..self.code.forms[form as usize].defaults.len() {
+            for (i, &default) in self.code.form(form).defaults.iter().enumerate() {
                 if *frame.add(SLOTS + 1 + i) != HOLE {
                     continue;
                 }
-                let default = self.code.forms[form as usize].defaults[i];
                 let (word, new) = self.build::<true>(default, frame);
                 frame = new;
                 *frame.add(SLOTS + 1 + i) = word;
@@ -474,8 +472,8 @@ impl Vm {
 
     #[cold]
     fn fail_missing(&mut self, form: u32, shape: ShapeId, function: Word) -> Failed {
-        let pattern = &self.code.forms[form as usize];
-        let needed = pattern.names.iter().zip(&pattern.defaults).filter(|entry| *entry.1 == NONE);
+        let pattern = self.code.form(form);
+        let needed = pattern.names.iter().zip(pattern.defaults).filter(|entry| *entry.1 == NONE);
         let missing = needed.map(|entry| *entry.0).filter(|&name| self.shapes.find(shape, name).is_none());
         let missing: Vec<Sym> = missing.collect();
         let name = self.first_made(&missing).expect("a name");
@@ -484,12 +482,12 @@ impl Vm {
 
     #[cold]
     fn fail_unexpected(&mut self, form: u32, shape: ShapeId, function: Word) -> Failed {
-        let known = &self.code.forms[form as usize].names;
+        let known = self.code.form(form).names;
         let names = self.shapes.names(shape).iter().copied();
         let unexpected: Vec<Sym> = names.filter(|name| known.binary_search(name).is_err()).collect();
         let name = self.first_made(&unexpected).expect("a name");
         let failed = self.fail_names(Class::Type, function, "with unexpected", name);
-        let names = self.code.forms[form as usize].names.iter().map(|&name| self.syms.text(name));
+        let names = known.iter().map(|&name| self.syms.text(name));
         self.error.current.similar = similar_names(self.syms.text(name), names);
         failed
     }
@@ -692,6 +690,9 @@ impl Vm {
         self.machine.cs = cs;
         let excess = self.excess(0);
         if excess == 0 {
+            if self.is_helper() {
+                self.note_top(cs);
+            }
             return true;
         }
         self.fail_here(Class::Recursion, TOO_MANY_CALLS);

@@ -52,9 +52,6 @@ pub struct Par {
     pub(crate) has_skipped: bool,
     /// A copy of the process has evaluated a part of the result. So a cell can have no value here, and one in Nix.
     pub(crate) has_forgotten: bool,
-    /// For a helper: the highest address in the control stack that the thunk needs which runs now. What it reads from another
-    /// helper counts as if it ran here.
-    top: usize,
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
     /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
@@ -104,7 +101,6 @@ impl Par {
             doubts: 0,
             has_skipped: false,
             has_forgotten: false,
-            top: 0,
             offered: 0,
             near: None,
         }
@@ -154,79 +150,6 @@ impl Vm {
         let owner = if HELPER { self.par.me } else { 0 };
         let claimed = both(busy | owner << par::OWNER_SHIFT, second);
         if unsafe { par::change_both(thunk, both(state, second), claimed) } { Claim::Mine } else { Claim::Again }
-    }
-
-    // Nix evaluates a thunk where somebody needs it first, and that is an error if too many calls are active there. So a helper
-    // notes the height of each evaluation, and the main thread looks at it when it uses the value for the first time.
-
-    /// For a helper, after the push of the record of a thunk. The result is the new `sp`.
-    #[inline(always)]
-    pub(crate) unsafe fn open_height(&mut self, record: *mut Record, sp: *mut u32) -> *mut u32 {
-        let outer = std::mem::replace(&mut self.par.top, record.addr());
-        // SAFETY: a free place of the operand stack. The evaluation of the thunk starts above it.
-        unsafe {
-            (sp as *mut usize).write_unaligned(outer);
-            sp.add(2)
-        }
-    }
-
-    /// At the end of a thunk of a helper. The result is its height in bytes.
-    #[inline(always)]
-    pub(crate) unsafe fn close_height(&mut self, record: *mut Record) -> usize {
-        // SAFETY: `open_height` wrote it.
-        let outer = unsafe { ((*record).stack() as *const usize).read_unaligned() };
-        let top = self.par.top;
-        self.par.top = top.max(outer);
-        top - record.addr()
-    }
-
-    /// A helper uses the value of a thunk with this state at the place `cs`.
-    #[inline(always)]
-    pub(crate) fn note_height(&mut self, state: u32, cs: *mut Record) {
-        const { assert!(size_of::<Record>() == 2 * state::EARLY as usize) };
-        let height = state & !(2 * state::EARLY - 1);
-        if height != 0 {
-            self.par.top = self.par.top.max(cs.addr() + height as usize);
-        }
-    }
-
-    /// Before the use of the value of a thunk that is done, at the place `cs`. False if this can be too deep for Nix.
-    #[inline(always)]
-    pub(crate) fn may_use<const MANY: bool, const HELPER: bool>(
-        &mut self,
-        thunk: *mut u32,
-        state: u32,
-        cs: *mut Record,
-    ) -> bool {
-        if HELPER {
-            self.note_height(state, cs);
-            return true;
-        }
-        !MANY || state & state::EARLY == 0 || self.use_early(thunk, state, cs)
-    }
-
-    /// The value of a cell, if it is there and may be used at the place `cs`.
-    #[inline(always)]
-    pub(crate) fn known<const HELPER: bool>(&mut self, cell: Word, cs: *mut Record) -> Option<Word> {
-        if !HELPER || !is_thunk(cell) {
-            return self.heap.settled(cell);
-        }
-        // SAFETY: the address of a thunk.
-        let (state, value) = unsafe { read_shared::<true>(at(cell)) };
-        if state & 3 != state::DONE {
-            return None;
-        }
-        self.note_height(state, cs);
-        Some(value)
-    }
-
-    /// As `may_use`, for the main thread and a value that is `EARLY`.
-    #[inline(never)]
-    pub(crate) fn use_early(&mut self, thunk: *mut u32, state: u32, cs: *mut Record) -> bool {
-        // SAFETY: the state of a thunk that is done. Another thread can read it now.
-        unsafe { par::publish(thunk, state & (state::EARLY - 1)) };
-        let height = (state / (2 * state::EARLY)) as usize;
-        cs.wrapping_add(height) < self.machine.limit || self.may_be_so_high(cs, height) || self.need_order().is_ok()
     }
 
     /// Writes the value of a thunk that this thread has claimed. False if this thread has to give up.

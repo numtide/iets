@@ -42,7 +42,7 @@ pub mod state {
     /// Done with a value whose identity Nix can see, so a slot keeps the thunk word.
     pub const DONE_CELL: u32 = 4;
     /// In a thunk that is done: a helper finished it, and the main thread has not used its value yet. The bits after this one have
-    /// the height of the evaluation in the control stack, in records. See `Vm::may_use`.
+    /// the height of the evaluation. See `height.rs`.
     pub const EARLY: u32 = 8;
     /// Marks an application that runs: `BUSY_APPLY | n << 2 | BUSY`.
     pub const BUSY_APPLY: u32 = 1 << 31;
@@ -261,7 +261,7 @@ pub struct Heap {
     region: Option<Region>,
     /// `None` in the main thread.
     team: Option<Team>,
-    /// The bits that are 0 in the state of a thunk whose value this thread can use at once. See `Vm::may_use`.
+    /// The bits that are 0 in the state of a thunk whose value this thread can use at once. See `height.rs`.
     unsettled: u32,
     /// The bytes for objects and for thunks.
     rooms: (usize, usize),

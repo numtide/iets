@@ -383,8 +383,8 @@ mod memory {
 
     pub fn reserve(at: usize, bytes: usize, _huge_pages: bool) -> Result<*mut u8> {
         static HEAP: Once = Once::new();
-        let (last, bytes) = TABLE_AREAS[TABLE_COUNT - 1];
-        HEAP.call_once(|| assert!(allocate(last + bytes) <= TABLES));
+        let (last, last_bytes) = TABLE_AREAS[TABLE_COUNT - 1];
+        HEAP.call_once(|| assert!(allocate(last + last_bytes) <= TABLES));
         Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
     }
 

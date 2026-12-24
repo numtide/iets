@@ -1,7 +1,7 @@
 //! The sampled profile: what a run says when it cannot collect one, and the
 //! folded lines when it can.
 
-mod hermetic;
+use iets_e2e::hermetic;
 
 use hermetic::{Iets, bin, stderr};
 use iets::eval::{EvalConfig, Pos};

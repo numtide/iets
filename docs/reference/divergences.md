@@ -192,6 +192,15 @@ names them.
   in the section "Bytes that are not UTF-8 in a derivation". Real
   files in `drv/` of nix-conformance hit it.
   (`drv-string-not-utf8`)
+- **Bytes that are not UTF-8 after a NUL in `__json`:** the JSON parser
+  of Nix stops at the first NUL byte, so Nix does not read the bytes after
+  it. iets keeps the whole value, with the bytes after the NUL, as text.
+  That text must be UTF-8. iets then stops with `cannot process __json
+  attribute: it is not UTF-8`, and Nix reads the file. This occurs only
+  if the text before the NUL is a complete JSON object; for `[]` or
+  `{"a":`, Nix also stops. Before the NUL, such bytes are no divergence:
+  iets and Nix both stop with the same JSON parse error.
+  (`drv-json-not-utf8`)
 - **A `blake3` hash:** Nix needs the experimental feature
   `blake3-hashes`; in iets every feature is on (see "Experimental-feature
   builtins"). (`drv-blake3-without-feature`)
@@ -420,7 +429,9 @@ iets stops; Nix has no limit of its own.
 
 ## Experimental-feature builtins
 
-iets has every experimental feature, and the setting is ignored. Nix leaves
+iets always runs with the experimental features it has, and the setting
+does not turn one off. `docs/reference/classic.md` (**Experimental
+features**) lists the features iets does not have. Nix leaves
 `fetchTree` out of `builtins` unless `fetch-tree` or `flakes` is on,
 `fetchClosure` unless `fetch-closure` is, and `outputOf` unless
 `dynamic-derivations` is. In iets `builtins ? fetchTree` is always true, so
@@ -501,6 +512,9 @@ ways:
   build, where Nix fails evaluation.
 - For a cached NAR, iets supports `none`, `br`, `bzip2`, `gzip`, `lz4`,
   `lzip`, `xz` and `zstd` in the narinfo's `Compression` field.
+- When an HTTP or HTTPS cache's narinfo names a `file://` NAR URL, Nix
+  reads the local file. iets refuses the URL. A local file cache can still
+  name a local NAR.
 - A path that is not in the store yet cannot be read during evaluation.
 - `toPath` is not supported. In classic mode the call falls back to the
   real nix.
@@ -770,14 +784,16 @@ valid store path to Nix, with the name `n-`. iets refuses it with
 ## The tracing cache in classic mode
 
 `nix eval`, `nix build`, `nix derivation show`, `nix develop`,
-`nix print-dev-env`, `nix search`, `nix fmt` and `nix-build` answer from
+`nix print-dev-env`, `nix search`, `nix fmt`, `nix run` and `nix-build` answer from
 iets's tracing cache (`docs/explanation/caching.md`,
 `docs/reference/classic.md`). Nix's
 own evaluation cache for flakes is keyed on the locked fingerprint and is
 off for a dirty tree, `-f` and `--expr`; iets's is keyed on the command and
 validated by what the run read. stdout and the exit code of a hit are those
 of the run that wrote the entry, which `tests/classic_cache.rs`
-compares with Nix 2.36.0.
+compares with Nix 2.36.0. `nix run`, `nix fmt` and `nix develop` are the
+exception: their entry holds store paths, and a hit starts the program
+again, so stdout and the exit code are those of that new run.
 
 On stderr:
 
@@ -837,7 +853,7 @@ Class 1 covers these flags:
 | `--indirect`, `--add-drv-link` | Nix does nothing with them either (`nix-build.cc`: "obsolete"; `nix-instantiate.cc`: an empty statement). |
 | `--no-gc-warning` on `nix-build`, `nix-shell` | Only `nix-instantiate` prints that warning. `nix-instantiate` implements the flag. |
 | `--no-location` | It changes `--xml` output only, and `--xml` falls back. |
-| `--experimental-features`, `--extra-experimental-features` | Every feature is always on (see "Experimental-feature builtins"). |
+| `--experimental-features`, `--extra-experimental-features` | The features that iets has are always on (see "Experimental-feature builtins"). A feature that iets does not have falls back in classic mode, and gives an `ignored-setting` warning in iets's own commands (`docs/reference/classic.md`). |
 | `--show-trace`, `--log-format bar` | iets always prints the full trace, and renders builds its own way; `docs/reference/classic.md` lists both. |
 
 These flags are not ignored:
@@ -993,7 +1009,7 @@ things differ from Nix 2.36:
   - A flake input iets downloads itself has a `downloading '<url>'`
     activity, and one fetched by the nix on `PATH` has a `fetching input`
     activity.
-  - The `--timings` and `IETS_STATS` lines stay plain text.
+  - The `--timings` and `IETS_STATS` lines ignore `--log-format`.
 - **`iets build --dry-run --json`** prints the plan (`willBuild`,
   `willSubstitute`, `unknown`, `downloadSize`, `narSize`). `nix build
   --dry-run --json` prints the installables' derived paths. The text on

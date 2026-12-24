@@ -680,6 +680,10 @@ impl Vm {
         self.machine.cs = cs;
         let excess = self.excess(0);
         if excess == 0 {
+            if self.machine.is_pulled {
+                let top = self.records().len() - 1;
+                self.mark(top);
+            }
             return true;
         }
         self.fail_here(Class::Recursion, TOO_MANY_CALLS);

@@ -56,6 +56,10 @@ pub(crate) mod record {
     pub const FUNCTOR: u32 = 7;
     /// Another record, whose kind is in the last mark of `depth.rs`.
     pub const MARK: u32 = 8;
+
+    pub fn is_native(kind: u32) -> bool {
+        !crate::word::is_thunk(kind) && kind & 0xFF == NATIVE
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -212,9 +216,6 @@ impl Vm {
         self.machine.native_depth = self.machine.native_depth.wrapping_sub(1);
         self.machine.sp = sp;
         self.machine.cs = cs;
-        if self.heap.is_past_outer_limit() {
-            self.pull_outside();
-        }
         result
     }
 
@@ -386,7 +387,7 @@ impl Vm {
                 }};
             }
 
-            // What comes after the start of a function: its code, but a full heap comes first.
+            // What comes after the start of a function: its code, but a heap with much garbage comes first.
             macro_rules! started {
                 () => {
                     if cs >= self.machine.limit { Next::Collect } else { Next::Run }
@@ -1070,20 +1071,11 @@ impl Vm {
                                         }
                                     }
                                     write_pair(new, body.header, frame);
-                                    push_record!(record::RETURN, then.addr() as u32, word_of(fp), old_sp);
+                                    push_return!(then, old_sp);
                                     sp = new_sp;
                                     fp = new;
                                     pc = code::at(body.pc);
-                                    if cs < self.machine.limit {
-                                        continue 'code;
-                                    }
-                                    if !self.check_depth(cs) {
-                                        pc = descs.sub(1);
-                                        fp = at((*cs.sub(1)).fp);
-                                        sp = old_sp;
-                                        leave_to!(Next::Fail);
-                                    }
-                                    leave_to!(Next::Collect);
+                                    continue 'code;
                                 }
                                 // The argument of a set pattern is forced first.
                                 let function = acc;
@@ -1219,7 +1211,7 @@ impl Vm {
                             leave_to!(Next::Apply, more);
                         }
                         record::MARK => {
-                            (*top).kind = self.remove_mark();
+                            acc = self.end_marked(top, sp, acc);
                             pc = code::at(Code::RETURN);
                             cs = top.add(1);
                         }

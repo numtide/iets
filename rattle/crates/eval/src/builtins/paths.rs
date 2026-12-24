@@ -3,6 +3,7 @@
 use super::strings::result;
 use super::{Answer, Args, builtins};
 use crate::added::Adding;
+use crate::collect::Caller;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::files::{base_name, parent, store_name};
@@ -35,7 +36,7 @@ builtins! {
 
 impl Vm {
     pub fn need_path(&mut self, cell: Word, text: &'static str) -> Result<(Vec<u8>, CtxId), Failed> {
-        self.need_path_at(cell, Line { text, at: Place::Unknown, cell: 0 })
+        self.need_path_at(cell, Line { text, at: Place::Unknown, cell: 0, caller: Caller::Any })
     }
 
     /// `coerceToPath` in N/eval.cc.
@@ -233,7 +234,7 @@ fn read_path_arg(vm: &mut Vm, name: Sym, cell: Word, at: Place, args: &mut PathA
     match vm.syms.text(name) {
         b"path" => {
             let text = "while evaluating the 'path' attribute passed to 'builtins.path'";
-            let (path, context) = vm.need_path_at(cell, Line { text, at, cell: 0 })?;
+            let (path, context) = vm.need_path_at(cell, Line { text, at, cell: 0, caller: Caller::Any })?;
             (args.path, args.context) = (Some(path), context);
         }
         b"name" => {

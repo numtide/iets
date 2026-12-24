@@ -8,7 +8,7 @@ mod assert;
 pub mod builtins;
 pub mod check;
 pub mod code;
-mod collect;
+pub mod collect;
 pub mod ctx;
 mod daemon;
 mod depth;

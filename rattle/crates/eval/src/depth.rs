@@ -107,11 +107,6 @@ impl Vm {
         self.machine.limit.wrapping_add(if self.machine.is_pulled { PULLED } else { 0 })
     }
 
-    /// Whether so many records surely have not too many calls.
-    pub(crate) fn has_room(&self, cs: *mut Record) -> bool {
-        cs < self.true_limit()
-    }
-
     /// While this is on, each place that compares a height with `Machine::limit` finds the height too large. So the run loop
     /// needs no other test to find out that it is time for `collect.rs`.
     pub(crate) fn set_pulled(&mut self, is_pulled: bool) {
@@ -130,7 +125,7 @@ impl Vm {
 
     /// How many calls are too many, if `more` calls start now.
     pub(crate) fn excess(&mut self, more: usize) -> usize {
-        if self.has_room(self.machine.cs) {
+        if self.machine.cs < self.true_limit() {
             return 0;
         }
         let height = self.records().len();
@@ -176,12 +171,27 @@ impl Vm {
         self.depth.marks.push(Mark { place, kind, calls, limit: self.depth.limit });
     }
 
+    /// Marks a record for `collect.rs`, if it can have a mark: there is none on a higher record.
+    pub(crate) fn mark(&mut self, record: usize) {
+        let first = self.depth.marks.last().map_or(0, |mark| mark.place + 1);
+        // The lower mark stays longer, so the next count is short.
+        for place in [record.saturating_sub(FEW), record] {
+            if place >= first && (place == record || record - first > FEW) {
+                let calls = self.calls_of(place + 1);
+                self.add_mark(place, calls);
+            }
+        }
+    }
+
     /// Gives the record after the end of the stack its kind back.
     #[cold]
     #[inline(never)]
     pub(crate) fn remove_mark(&mut self) -> u32 {
         let mark = self.depth.marks.pop().expect("a mark");
         self.set_limit(mark.limit);
+        if record::is_native(mark.kind) {
+            self.look_outside();
+        }
         mark.kind
     }
 
@@ -190,15 +200,13 @@ impl Vm {
         if self.records()[place].kind != record::MARK {
             return &raw mut self.records()[place].kind;
         }
-        let mark = self.depth.marks.iter_mut().rfind(|mark| mark.place == place);
-        &raw mut mark.expect("the mark of a record").kind
+        let mark = self.depth.marks.binary_search_by_key(&place, |mark| mark.place).expect("the mark of a record");
+        &raw mut self.depth.marks[mark].kind
     }
 
     /// The kind that a record had before its mark.
     pub(crate) fn kind_at(&mut self, place: usize) -> u32 {
-        let kind = self.records()[place].kind;
-        let mark = self.depth.marks.iter().find(|mark| kind == record::MARK && mark.place == place);
-        mark.map_or(kind, |mark| mark.kind)
+        unsafe { *self.place_of_kind(place) }
     }
 
     /// Whether a `tryEval` waits.

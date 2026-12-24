@@ -5,9 +5,11 @@ use std::collections::VecDeque;
 use super::keys::Keys;
 use super::peeksort::peeksort;
 use super::{Answer, Args, BUILTINS, builtins};
+use crate::collect::Caller;
 use crate::error::{Class, Failed, Msg};
 use crate::lanes::equal_or_not_immediate;
 use crate::par::How;
+use crate::safe_point;
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -103,7 +105,7 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
     let mut kept = Vec::with_capacity(n);
     let calls = vm.calls(a, f, list);
     for i in 0..n {
-        vm.safe_point(a, &mut []);
+        safe_point!(vm, Caller::Builtin(a), [], []);
         let result = vm.do_call(&calls, i)?;
         let why = "while evaluating the return value of the filtering function passed to builtins.filter";
         if vm.need(Vm::need_bool, result, why)? {
@@ -120,10 +122,9 @@ fn items_at(vm: &mut Vm, list: Word, places: &[u32]) -> Word {
 }
 
 fn elem(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.elem")?;
-    let wanted = vm.arg(a, 0);
+    let mut list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.elem")?;
     let count = vm.length(list);
-    let word = if count == 0 { None } else { word_of_equal(vm, wanted)? };
+    let word = if count == 0 { None } else { word_of_equal(vm, vm.arg(a, 0))? };
     let mut i = 0;
     while i < count {
         if let Some(word) = word {
@@ -132,7 +133,8 @@ fn elem(vm: &mut Vm, a: Args) -> Answer {
                 break;
             }
         }
-        if vm.cell_eq(wanted, vm.heap.item(list, i))? {
+        safe_point!(vm, Caller::Builtin(a), [list], []);
+        if vm.cell_eq(vm.arg(a, 0), vm.heap.item(list, i))? {
             return Ok(TRUE);
         }
         vm.heap.shorten_item(list, i);
@@ -172,7 +174,7 @@ fn concat_lists(vm: &mut Vm, a: Args) -> Answer {
     let mut lists = Vec::with_capacity(count);
     vm.offer_items(list, How::Value);
     for i in 0..count {
-        vm.safe_point(a, &mut [&mut lists]);
+        safe_point!(vm, Caller::Builtin(a), [], [lists]);
         let why = "while evaluating a value of the list passed to builtins.concatLists";
         lists.push(vm.list_for(vm.heap.item(vm.arg(a, 0), i), why)?);
     }
@@ -195,7 +197,7 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
     let mut lists = Vec::with_capacity(count);
     let calls = vm.calls(a, f, list);
     for i in 0..count {
-        vm.safe_point(a, &mut [&mut lists]);
+        safe_point!(vm, Caller::Builtin(a), [], [lists]);
         let result = vm.do_call(&calls, i)?;
         let result = vm.forced(result)?;
         if !vm.heap.is_list(result) {
@@ -216,7 +218,7 @@ fn foldl_strict(vm: &mut Vm, a: Args) -> Answer {
     vm.set_arg(a, 0, f);
     vm.set_arg(a, 2, list);
     for i in 0..vm.length(list) {
-        vm.safe_point(a, &mut []);
+        safe_point!(vm, Caller::Builtin(a), [], []);
         let result = vm.called(vm.arg(a, 0), &[vm.arg(a, 1), vm.heap.item(vm.arg(a, 2), i)])?;
         vm.set_arg(a, 1, result);
     }
@@ -271,7 +273,7 @@ fn any_or_all(vm: &mut Vm, a: Args, any: bool, why: &Reasons) -> Answer {
     vm.set_arg(a, 0, f);
     vm.set_arg(a, 1, list);
     for i in 0..vm.length(list) {
-        vm.safe_point(a, &mut []);
+        safe_point!(vm, Caller::Builtin(a), [], []);
         let result = vm.called(vm.arg(a, 0), &[vm.heap.item(vm.arg(a, 1), i)])?;
         if vm.need(Vm::need_bool, result, why.result)? == any {
             return Ok(bool_word(any));
@@ -291,7 +293,7 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
     vm.offer_items(list, How::Value);
     let count = vm.length(list);
     for i in 0..count {
-        vm.safe_point(a, &mut []);
+        safe_point!(vm, Caller::Builtin(a), [], []);
         vm.forced(vm.heap.item(vm.arg(a, 1), i))?;
     }
     let mut places: Vec<u32> = (0..count as u32).collect();
@@ -304,7 +306,7 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
         })?;
     } else {
         peeksort(&mut places, |x, y| {
-            vm.safe_point(a, &mut []);
+            safe_point!(vm, Caller::Builtin(a), [], []);
             let items = [x, y].map(|place| vm.heap.item(vm.arg(a, 1), place as usize));
             let result = vm.called(vm.arg(a, 0), &items)?;
             let why = "while evaluating the return value of the sorting function passed to builtins.sort";
@@ -319,7 +321,7 @@ fn partition(vm: &mut Vm, a: Args) -> Answer {
     let (mut right, mut wrong) = (Vec::new(), Vec::new());
     let calls = vm.calls(a, f, list);
     for i in 0..vm.length(list) {
-        vm.safe_point(a, &mut []);
+        safe_point!(vm, Caller::Builtin(a), [], []);
         vm.forced(vm.item_of(&calls, i))?;
         let result = vm.do_call(&calls, i)?;
         let is_right = vm.need(Vm::need_bool, result, PARTITION.result)?;
@@ -335,7 +337,7 @@ fn group_by(vm: &mut Vm, a: Args) -> Answer {
     let mut named = Vec::with_capacity(vm.length(list));
     let calls = vm.calls(a, f, list);
     for i in 0..vm.length(list) {
-        vm.safe_point(a, &mut [&mut named]);
+        safe_point!(vm, Caller::Builtin(a), [], [named]);
         let name = vm.do_call(&calls, i)?;
         named.push((vm.need(Vm::need_name, name, GROUP_BY.result)?, vm.item_of(&calls, i)));
     }
@@ -372,7 +374,7 @@ fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
     let mut waiting: VecDeque<Word> = vm.heap.items(start).expect("a list").iter().copied().collect();
     let (mut found, mut keys) = (Vec::new(), Keys::default());
     while !waiting.is_empty() {
-        vm.safe_point(a, &mut [&mut f, &mut waiting, &mut found, &mut keys]);
+        safe_point!(vm, Caller::Builtin(a), [f], [waiting, found, keys]);
         let element = waiting.pop_front().expect("an element");
         let Ok(key) = vm.need_set(element).and_then(|set| vm.need_attr(set, sym::KEY)) else {
             return Err(about_element(vm, "in genericClosure element ", element));

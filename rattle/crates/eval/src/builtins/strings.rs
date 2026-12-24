@@ -1,12 +1,14 @@
 //! Strings and the formats that are strings.
 
 use super::{Answer, Args, builtins};
+use crate::collect::Caller;
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
 use crate::lanes::append;
 use crate::ops::Coerce;
 use crate::par::How;
 use crate::regex::{self, Regex};
+use crate::safe_point;
 use crate::sym;
 use crate::version;
 use crate::vm::Vm;
@@ -46,7 +48,8 @@ fn part_of(vm: &mut Vm, text: Word, range: Range<usize>) -> Word {
 }
 
 fn to_string(vm: &mut Vm, a: Args) -> Answer {
-    vm.text_for(vm.arg(a, 0), Coerce::MORE, "while evaluating the first argument passed to builtins.toString")
+    let why = "while evaluating the first argument passed to builtins.toString";
+    vm.coerced_by(Caller::Builtin(a), vm.arg(a, 0), Coerce::MORE, why)
 }
 
 fn substring(vm: &mut Vm, a: Args) -> Answer {
@@ -79,15 +82,16 @@ fn string_length(vm: &mut Vm, a: Args) -> Answer {
 
 fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument (the separator string) passed to builtins.concatStringsSep";
-    let separator = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
+    let mut separator = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
     let why =
         "while evaluating the second argument (the list of strings to concat) passed to builtins.concatStringsSep";
-    let list = vm.list_for(vm.arg(a, 1), why)?;
+    let mut list = vm.list_for(vm.arg(a, 1), why)?;
     let mut contexts = Union::default();
     contexts.add(vm.heap.context(separator));
     let mut text = Vec::new();
     vm.offer_items(list, How::Text);
     for i in 0..vm.length(list) {
+        safe_point!(vm, Caller::Builtin(a), [list, separator], []);
         if i > 0 {
             append(vm.text_of(separator), &mut text);
         }
@@ -216,20 +220,20 @@ fn split_version(vm: &mut Vm, a: Args) -> Answer {
     Ok(vm.heap.list(&parts))
 }
 
-type Writer = fn(&mut Vm, Word, &mut Vec<u8>, &mut Union) -> Result<(), Failed>;
+type Writer = fn(&mut Vm, Caller, Word, &mut Vec<u8>, &mut Union) -> Result<(), Failed>;
 
 fn written(vm: &mut Vm, a: Args, write: Writer) -> Answer {
     let (mut text, mut contexts) = (Vec::new(), Union::default());
-    write(vm, vm.arg(a, 0), &mut text, &mut contexts)?;
+    write(vm, Caller::Builtin(a), vm.arg(a, 0), &mut text, &mut contexts)?;
     Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
 }
 
 fn to_json(vm: &mut Vm, a: Args) -> Answer {
-    written(vm, a, |vm, value, text, context| vm.json(value, true, text, context))
+    written(vm, a, |vm, caller, value, text, context| vm.json(caller, value, true, text, context))
 }
 
 fn to_xml(vm: &mut Vm, a: Args) -> Answer {
-    written(vm, a, Vm::xml)
+    written(vm, a, |vm, _, value, text, context| vm.xml(value, text, context))
 }
 
 fn from_json(vm: &mut Vm, a: Args) -> Answer {

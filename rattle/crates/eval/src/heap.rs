@@ -313,7 +313,7 @@ pub struct Heap {
     pub(crate) ends: Ends,
     /// `Space::limit` and `Space::end` of both areas. With one thread, `object_limit` is where `collect.rs` looks at the heap.
     object_limit: usize,
-    /// The same for places between two evaluations, which can free more. It is not after `object_limit`.
+    /// The same for native code between two evaluations, which can free more.
     outer_limit: usize,
     object_end: usize,
     thunk_limit: usize,
@@ -420,7 +420,7 @@ impl Heap {
 
     fn set_objects(&mut self, space: Space) {
         self.ends.objects = sys::pointer(space.next) as *mut u32;
-        (self.object_limit, self.object_end) = (space.limit, space.end);
+        (self.object_limit, self.outer_limit, self.object_end) = (space.limit, space.limit, space.end);
     }
 
     fn set_thunks(&mut self, space: Space) {
@@ -495,16 +495,17 @@ impl Heap {
         self.ends.objects.addr() > self.object_limit
     }
 
-    /// The same between two evaluations of native code, and when one ends.
+    /// The same for native code between two evaluations.
     #[inline(always)]
-    pub(crate) fn is_past_outer_limit(&self) -> bool {
+    pub fn is_past_outer_limit(&self) -> bool {
         self.ends.objects.addr() > self.outer_limit
     }
 
-    /// The next look comes after so many bytes of new objects.
-    pub(crate) fn look_after(&mut self, bytes: usize, outer_bytes: usize) {
-        let limit = |bytes: usize| self.ends.objects.addr().saturating_add(bytes).min(self.object_end - MARGIN);
-        (self.object_limit, self.outer_limit) = (limit(bytes), limit(outer_bytes));
+    /// The next look comes after so many bytes of new objects. Native code between two evaluations looks at once, if it is
+    /// `outside_now`.
+    pub(crate) fn look_after(&mut self, bytes: usize, outside_now: bool) {
+        self.object_limit = self.ends.objects.addr().saturating_add(bytes).min(self.object_end - MARGIN);
+        self.outer_limit = if outside_now { 0 } else { self.object_limit };
     }
 
     pub(crate) fn end_words(&self) -> EndWords {

@@ -2,16 +2,17 @@
 //!
 //! # The rule for all code of the evaluator
 //!
-//! 1. Only a *safe point* frees or moves something. There are two: the start of a function in `run`, and `Vm::safe_point`, which a
-//!    long loop in a builtin calls. An allocation is not a safe point.
+//! 1. Only a *safe point* frees or moves something. There are two: the start of a function in `run`, and the macro `safe_point`
+//!    in a long loop of native code. An allocation is not a safe point.
 //! 2. Native code can keep words, addresses and slices of the heap while it forces a cell or calls a function. What existed
 //!    before that stays where it is: a safe point in there only frees what was made later. So a new builtin needs nothing.
-//! 3. A builtin that calls `safe_point` says that it has no words but its arguments and what it gives to `safe_point`. All other words,
-//!    addresses and slices that it had are wrong after the call. Only the function in the table of the builtins can say so, not
-//!    one that another builtin calls.
-//! 4. A table of `Vm` that keeps words has to give them to `tables` below. A number that comes from a word, such as a key or a
+//! 3. A builtin with a `safe_point` says that it has no words but its arguments and those that it names there. All other
+//!    words, addresses and slices that it had are wrong after the call. Only the function in the table of the builtins can say so.
+//!    A function that it calls needs a `Caller`, and it gives `Caller::Any` to what it calls while it has other words.
+//! 4. The program has only handles while it calls something that takes `Caller::Program`.
+//! 5. A table of `Vm` that keeps words has to give them to `tables` below. A number that comes from a word, such as a key or a
 //!    hash, has to be made again.
-//! 5. A new kind of object needs its size and its cells in `mark.rs` and `slide.rs`, and in `old.rs` if something writes to it
+//! 6. A new kind of object needs its size and its cells in `mark.rs` and `slide.rs`, and in `old.rs` if something writes to it
 //!    after it was made. An operation that reads a slot needs an `Arg` or an `Operand` that `uses.rs` knows.
 //!
 //! With `Options::collect_stress`, each safe point frees all that it can, and what is freed gets a pattern that no value has. So
@@ -30,24 +31,26 @@
 mod area;
 #[cfg(debug_assertions)]
 mod check;
+mod held;
 mod mark;
 mod old;
 mod slide;
 mod uses;
-
-use std::collections::VecDeque;
 
 use crate::builtins::BUILTINS;
 use crate::code::Code;
 use crate::error::Place;
 use crate::heap::{EndWords, FIRST_OBJECT, at, word_of};
 use crate::par;
-use crate::run::{Args, IN_BUILTIN, Next, Record, Regs, record};
+use crate::run::{IN_BUILTIN, Next, Record, Regs, record};
 use crate::sys::OPERANDS_END;
 use crate::vm::Vm;
 use crate::word::*;
 
+pub use held::{Caller, Handle, Held, Seen};
+
 use area::Area;
+use held::Handles;
 use mark::Marker;
 use slide::{DEAD, Slide};
 use uses::Uses;
@@ -57,10 +60,21 @@ const MIB: usize = 1 << 20;
 const FIRST_GOAL: usize = 512 * MIB;
 /// How many bytes of objects are made between two looks at the heap.
 const STEP: usize = 32 * MIB;
-/// The same after a look that was too far inside to free enough, for a place that is not further outside.
-const NEXT_TRY: usize = 64 << 10;
+/// After a look that was too far inside to free enough, a place that is not further outside waits for this part of the heap.
+const NEXT_TRY: usize = 256;
 /// No value has this word in it. As a header, it has no kind.
 const POISON: u32 = 0xC0C0_C0C0;
+
+/// A safe point of native code between two steps of a loop: `safe_point!(vm, caller, [WORD..], [HELD..])`. The variables get the
+/// new words. See the rule above.
+#[macro_export]
+macro_rules! safe_point {
+    ($vm:expr, $caller:expr, [$($word:ident),*], [$($held:expr),*]) => {
+        if $vm.heap.is_past_outer_limit() {
+            [$($word),*] = $vm.safe_point_now($caller, [$($word),*], &mut [$(&mut $held),*]);
+        }
+    };
+}
 
 /// The fields of `Vm` for this module.
 pub(crate) struct Collector {
@@ -76,47 +90,21 @@ pub(crate) struct Collector {
     tried: (usize, usize),
     /// How often the heap was collected.
     count: u64,
-    /// The safe points after the last collection, for `Options::collect_stress`.
+    /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
+    all_points: usize,
+    handles: Handles,
     uses: Uses,
-}
-
-/// What a builtin keeps in its variables at a `safe_point`.
-pub trait Held {
-    /// Calls `add` for the place of each word.
-    fn places(&mut self, add: &mut dyn FnMut(*mut Word));
-}
-
-impl Held for Word {
-    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
-        add(self);
-    }
-}
-
-impl<T: Held> Held for Vec<T> {
-    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
-        self.iter_mut().for_each(|held| held.places(add));
-    }
-}
-
-impl Held for VecDeque<Word> {
-    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
-        self.iter_mut().for_each(|word| word.places(add));
-    }
-}
-
-impl<K> Held for (K, Word) {
-    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
-        add(&raw mut self.1);
-    }
 }
 
 /// What the code has at a safe point, without its records and the tables.
 enum Active<'a, 'h> {
+    /// The upper record gets this value.
+    Value(&'a mut Word),
     /// A function starts.
     Function(&'a mut Regs),
-    /// The arguments on the operand stack, the variables of a builtin, and `pc` and `fp` of the code that goes on after it.
-    Builtin { args: *mut u32, held: &'a mut [&'h mut dyn Held], caller: Option<*mut Record> },
+    /// The arguments on the operand stack, the variables, and `pc` and `fp` of the code that goes on after a builtin.
+    Native { args: *mut u32, words: &'a mut [Word], held: &'a mut [&'h mut dyn Held], caller: Option<*mut Record> },
 }
 
 impl Collector {
@@ -130,6 +118,8 @@ impl Collector {
             tried: (usize::MAX, 0),
             count: 0,
             points: 0,
+            all_points: 0,
+            handles: Handles::default(),
             uses: Uses::default(),
         }
     }
@@ -145,18 +135,32 @@ impl Vm {
         }
     }
 
-    /// The same at the end of a `run`, if what comes next can free more than the last look.
     #[cold]
     #[inline(never)]
-    pub(crate) fn pull_outside(&mut self) {
-        if self.is_time_to_try() {
+    pub(crate) fn pull_with(&mut self, frame: *mut u32) -> *mut u32 {
+        self.pull();
+        frame
+    }
+
+    /// If a look here is no use, the end of this `run` is the next chance.
+    fn look_after_run(&mut self) {
+        let native = self.collector.tried.0.wrapping_sub(1);
+        if native < self.records().len() && record::is_native(self.records()[native].kind) {
+            self.mark(native);
+        }
+    }
+
+    /// A `run` with a mark ends. What comes next can free more.
+    pub(crate) fn look_outside(&mut self) {
+        if self.heap.is_past_outer_limit() {
             self.pull();
         }
     }
 
+    /// Whether a look can have another result than the last one that was too far inside.
     fn is_time_to_try(&mut self) -> bool {
         let (first, bytes) = self.collector.tried;
-        self.records().len() < first || bytes_before(self.heap.end_words()) >= bytes + NEXT_TRY
+        self.records().len() < first || bytes_before(self.heap.end_words()) >= bytes + bytes / NEXT_TRY
     }
 
     pub(crate) fn look_later(&mut self) {
@@ -165,9 +169,9 @@ impl Vm {
         }
         self.collector.tried = (usize::MAX, 0);
         if self.options.collect_stress == 0 {
-            return self.heap.look_after(STEP, STEP);
+            return self.heap.look_after(STEP, false);
         }
-        self.heap.look_after(0, 0);
+        self.heap.look_after(0, true);
         self.pull();
     }
 
@@ -176,19 +180,12 @@ impl Vm {
         self.collector.count
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn pull_with(&mut self, frame: *mut u32) -> *mut u32 {
-        self.pull();
-        frame
-    }
-
     /// Everything in the heap stays for ever.
     pub(crate) fn keep_all(&mut self) {
         self.collector.floor = self.heap.end_words();
     }
 
-    /// A function starts, and the control stack is at the limit, or somebody pulled.
+    /// A function starts, and the heap is past its limit.
     #[cold]
     #[inline(never)]
     pub(crate) unsafe fn collect_in_code(&mut self, regs: &mut Regs) -> Next {
@@ -196,52 +193,87 @@ impl Vm {
             self.set_pulled(false);
             (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
             regs.acc = NULL;
-            unsafe { self.look(Active::Function(regs)) };
+            if self.is_time_to_try() {
+                unsafe { self.look(Active::Function(regs)) };
+            } else {
+                self.look_after_run();
+            }
         }
         Next::Run
     }
 
-    /// A safe point of a builtin between two steps of its loop. See the rule above.
-    #[inline(always)]
-    pub(crate) fn safe_point(&mut self, args: Args, held: &mut [&mut dyn Held]) {
-        if self.heap.is_past_outer_limit() {
-            self.safe_point_now(args, held);
-        }
-    }
-
+    /// `record` is the top one, and it gets the value `acc`. Gives it its kind back. This is a safe point, too: a function that is
+    /// called directly has none at its start.
     #[cold]
     #[inline(never)]
-    fn safe_point_now(&mut self, args: Args, held: &mut [&mut dyn Held]) {
-        let is_builtin = self.native_place() == Code::RETURN || self.native_place() & IN_BUILTIN != 0;
-        debug_assert!(is_builtin, "a safe point of an operation");
-        if !self.collector.is_off && is_builtin && self.is_time_to_try() {
-            // The run loop has written this. See `IN_BUILTIN`.
-            let caller = self.machine.cs;
-            unsafe { self.look(Active::Builtin { args: at(0).add(args.0 as usize), held, caller: Some(caller) }) };
+    pub(crate) unsafe fn end_marked(&mut self, record: *mut Record, sp: *mut u32, mut acc: Word) -> Word {
+        unsafe {
+            (*record).kind = self.remove_mark();
+            if self.machine.is_pulled && !record::is_native((*record).kind) {
+                (self.machine.sp, self.machine.cs) = (sp, record.add(1));
+                self.set_pulled(false);
+                if self.is_time_to_try() {
+                    self.look(Active::Value(&mut acc));
+                } else {
+                    self.look_after_run();
+                }
+            }
         }
+        acc
     }
 
-    /// As `safe_point`, for the native code that starts the evaluation. It has nothing on the stacks.
-    pub fn safe_point_outside(&mut self, held: &mut [&mut dyn Held]) {
-        if self.heap.is_past_outer_limit() && !self.collector.is_off && self.records().is_empty() {
-            unsafe { self.look(Active::Builtin { args: self.machine.sp, held, caller: None }) };
+    /// The rest of the macro `safe_point`.
+    #[cold]
+    #[inline(never)]
+    pub fn safe_point_now<const N: usize>(
+        &mut self,
+        caller: Caller,
+        mut words: [Word; N],
+        held: &mut [&mut dyn Held],
+    ) -> [Word; N] {
+        if self.collector.is_off || !self.is_time_to_try() {
+            return words;
         }
+        let (args, caller) = match caller {
+            Caller::Any => return words,
+            Caller::Program => (self.machine.sp, None),
+            Caller::Builtin(args) => {
+                let is_builtin = self.native_place() == Code::RETURN || self.native_place() & IN_BUILTIN != 0;
+                debug_assert!(is_builtin, "a safe point of an operation");
+                if !is_builtin {
+                    return words;
+                }
+                // The run loop has written this. See `IN_BUILTIN`.
+                (at(0).wrapping_add(args.0 as usize), Some(self.machine.cs))
+            }
+        };
+        debug_assert!(caller.is_some() || self.records().is_empty(), "the program itself is no builtin");
+        unsafe { self.look(Active::Native { args, words: &mut words, held, caller }) };
+        words
+    }
+
+    /// Keeps a word for the program. See `Caller::Program`.
+    pub fn hold(&mut self, word: Word) -> Handle {
+        self.collector.handles.hold(word)
+    }
+
+    pub fn held(&self, handle: Handle) -> Word {
+        self.collector.handles.word(handle)
+    }
+
+    /// Nobody uses the handle again.
+    pub fn drop_handle(&mut self, handle: Handle) {
+        self.collector.handles.release(handle);
     }
 
     unsafe fn look(&mut self, active: Active) {
-        let (first, fence) = self.fence();
-        let stress = self.options.collect_stress;
-        let (all, old) = (bytes_before(self.heap.end_words()), bytes_before(fence));
-        if stress != 0 {
-            // More rarely for a large heap and after many collections, or a test would take hours.
-            let step = if self.collector.count < 20_000 { MIB } else { 16 << 10 };
-            self.collector.points += 1;
-            if self.collector.points >= stress as usize * (1 + all / step) {
-                self.collector.points = 0;
-                unsafe { self.collect(first, fence, active) };
-            }
+        let all = bytes_before(self.heap.end_words());
+        if self.options.collect_stress != 0 {
+            unsafe { self.look_in_test(all, active) };
             return self.look_later();
         }
+        let (first, fence) = self.fence();
+        let old = bytes_before(fence);
         // A collection reads the old part, too.
         let is_due = all >= self.collector.goal;
         if is_due && (all - old) * 2 >= old {
@@ -249,8 +281,26 @@ impl Vm {
             self.collector.goal = FIRST_GOAL.max(bytes_before(self.heap.end_words()) * 2);
             return self.look_later();
         }
-        self.heap.look_after(STEP, if is_due { 0 } else { STEP });
+        self.heap.look_after(STEP, is_due);
         self.collector.tried = (first, all);
+        if is_due {
+            self.look_after_run();
+        }
+    }
+
+    /// `Options::collect_stress`. A test with a large heap or with very many safe points would take hours without the other limits.
+    unsafe fn look_in_test(&mut self, all: usize, active: Active) {
+        let has_many = self.collector.all_points >= 200_000 || self.collector.count >= 10_000;
+        let step = if has_many { 1 << 10 } else { MIB };
+        (self.collector.points, self.collector.all_points) = (self.collector.points + 1, self.collector.all_points + 1);
+        let is_due = self.collector.points >= self.options.collect_stress as usize * (1 + all / step);
+        if is_due || !has_many {
+            let (first, fence) = self.fence();
+            if is_due {
+                self.collector.points = 0;
+                unsafe { self.collect(first, fence, active) };
+            }
+        }
     }
 
     /// The first record that belongs to the active `run`, and the fence.
@@ -261,7 +311,7 @@ impl Vm {
         for place in (0..self.records().len()).rev() {
             let kind = self.place_of_kind(place);
             let number = unsafe { *kind };
-            if is_thunk(number) || number & 0xFF != record::NATIVE {
+            if !record::is_native(number) {
                 continue;
             }
             first = first.max(place + 1);
@@ -301,23 +351,25 @@ impl Vm {
         unsafe {
             let mut marker = Marker::new((shapes, code, origins), &mut collector.uses, areas, readers);
             match &mut active {
+                Active::Value(value) => marker.root(*value),
                 Active::Function(regs) => {
                     fp = word_of(regs.fp);
                     marker.code_at(regs.pc.addr() as u32, &raw mut fp, regs.sp);
                 }
-                Active::Builtin { args, held, caller } => {
+                Active::Native { args, words, held, caller } => {
                     if let Some(caller) = *caller {
                         code_roots(&mut marker, &mut *caller, *args);
                     }
-                    let words = machine.sp.offset_from_unsigned(*args);
-                    (0..words).for_each(|i| marker.root(args.add(i)));
+                    let count = machine.sp.offset_from_unsigned(*args);
+                    (0..count).for_each(|i| marker.root(args.add(i)));
+                    words.iter_mut().for_each(|word| marker.root(word));
                     held.iter_mut().for_each(|held| held.places(&mut |place| marker.root(place)));
                 }
             }
             for (i, &kind) in kinds.iter().enumerate() {
                 record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
             }
-            for word in files.cells().chain(drvs.words()) {
+            for word in files.cells().chain(drvs.words()).chain(collector.handles.words()) {
                 marker.root(word);
             }
             for place in error.places() {
@@ -353,8 +405,10 @@ impl Vm {
             }
             shapes.forget_lists();
         }
-        if let Active::Function(regs) = active {
-            regs.fp = at(fp);
+        match active {
+            Active::Value(_) => {}
+            Active::Function(regs) => regs.fp = at(fp),
+            Active::Native { held, .. } => held.iter_mut().for_each(|held| held.renewed()),
         }
         #[cfg(debug_assertions)]
         check::check_words(self);

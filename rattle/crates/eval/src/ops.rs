@@ -1,8 +1,7 @@
 //! What Nix does with values: comparison, arithmetic, text of a value, deep evaluation.
 
-use std::collections::HashSet;
-
 use crate::code::{op, part};
+use crate::collect::{Caller, Seen};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
@@ -10,6 +9,7 @@ use crate::lanes::append;
 use crate::par::{self, How};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
+use crate::safe_point;
 use crate::sym;
 use crate::vm::Vm;
 use crate::word::*;
@@ -87,6 +87,8 @@ pub(crate) struct Line {
     pub at: Place,
     /// The cell of the value, or 0 for a copy.
     pub cell: Word,
+    /// For the outermost list.
+    pub caller: Caller,
 }
 
 impl Line {
@@ -98,6 +100,26 @@ impl Line {
             false => found.value,
         };
         Line { cell, ..self }
+    }
+}
+
+/// What `deep` has done.
+struct Deep {
+    caller: Caller,
+    /// The sets and lists that have a part that is not done, from the outermost one.
+    open: Vec<Word>,
+    seen: Seen,
+}
+
+impl Deep {
+    fn current(&self) -> Word {
+        *self.open.last().expect("a set or a list")
+    }
+
+    /// The current set or list, before its next part.
+    fn next(&mut self, vm: &mut Vm) -> Word {
+        safe_point!(vm, self.caller, [], [self.open, self.seen]);
+        self.current()
     }
 }
 
@@ -727,7 +749,7 @@ impl Vm {
             return v;
         }
         let how = if flags & part::COPY != 0 { Coerce::COPY } else { Coerce::PLAIN };
-        let line = Line { text: "while evaluating a path segment", at: Place::Caller, cell: 0 };
+        let line = Line { text: "while evaluating a path segment", at: Place::Caller, cell: 0, caller: Caller::Any };
         match self.coerced_with(v, how, line) {
             Ok(text) if first => {
                 let context = self.heap.context(text);
@@ -763,7 +785,7 @@ impl Vm {
     }
 
     /// Gives what a set stands for where a string is needed to `then`: the result of `__toString`, or `outPath`. An error in
-    /// `then` gets a line for each set. `v` is a value, and `at` is where Nix says that it is.
+    /// `then` gets a line for each set. `v` is a value, and `at` is where Nix says that it is. It has no words after `then`.
     pub fn peeled<T>(
         &mut self,
         v: Word,
@@ -782,15 +804,16 @@ impl Vm {
         if !self.is_set(v) {
             return then(self, from);
         }
+        let origin = self.origin_of(v);
         if let Some(f) = self.get(v, sym::TO_STRING) {
             let Ok(value) = self.called(f, &[v]) else {
                 self.place_call(v, sym::TO_STRING);
                 return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
             };
-            let inner = Peeled { value, called: true, at: Place::Attribute(self.origin_of(v), sym::TO_STRING) };
+            let inner = Peeled { value, called: true, at: Place::Attribute(origin, sym::TO_STRING) };
             let result = self.nested_at(from.at, |vm| vm.peeled_more(inner, then));
             return result.map_err(|_| {
-                self.trace_part(v, sym::TO_STRING, "while using the result of the `__toString` attribute")
+                self.trace_origin(origin, sym::TO_STRING, "while using the result of the `__toString` attribute")
             });
         }
         if let Some(cell) = self.get(v, sym::OUT_PATH) {
@@ -798,9 +821,9 @@ impl Vm {
                 self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, "while evaluating the `outPath` attribute"));
             };
-            let at = Place::Attribute(self.origin_of(v), sym::OUT_PATH);
+            let at = Place::Attribute(origin, sym::OUT_PATH);
             let result = self.nested_at(from.at, |vm| vm.peeled_more(Peeled { value, at, ..from }, then));
-            return result.map_err(|_| self.trace_part(v, sym::OUT_PATH, "while using the `outPath` attribute"));
+            return result.map_err(|_| self.trace_origin(origin, sym::OUT_PATH, "while using the `outPath` attribute"));
         }
         then(self, from)
     }
@@ -837,10 +860,15 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_part(&mut self, set: Word, name: Sym, text: impl Into<Msg>) -> Failed {
+        self.trace_origin(self.origin_of(set), name, text)
+    }
+
+    #[cold]
+    fn trace_origin(&mut self, origin: OriginId, name: Sym, text: impl Into<Msg>) -> Failed {
         if par::is_on() {
             return Failed;
         }
-        let at = self.attr_place(self.origin_of(set), name);
+        let at = self.attr_place(origin, name);
         self.trace(text, at);
         Failed
     }
@@ -852,7 +880,17 @@ impl Vm {
 
     /// As `coerced`. `what` is the line that Nix adds for a value that has no text.
     pub fn coerced_for(&mut self, v: Word, how: Coerce, what: &'static str) -> Result<Word, Failed> {
-        self.coerced_with(v, how, Line { text: what, at: Place::Unknown, cell: 0 })
+        self.coerced_by(Caller::Any, v, how, what)
+    }
+
+    pub(crate) fn coerced_by(
+        &mut self,
+        caller: Caller,
+        v: Word,
+        how: Coerce,
+        what: &'static str,
+    ) -> Result<Word, Failed> {
+        self.coerced_with(v, how, Line { text: what, at: Place::Unknown, cell: 0, caller })
     }
 
     fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
@@ -896,7 +934,7 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut Union,
     ) -> Result<(), Failed> {
-        self.coerce_with(v, how, Line { text: what, at: Place::Unknown, cell: 0 }, out, c)
+        self.coerce_with(v, how, Line { text: what, at: Place::Unknown, cell: 0, caller: Caller::Any }, out, c)
     }
 
     pub(crate) fn coerce_with(
@@ -977,7 +1015,7 @@ impl Vm {
 
     fn coerce_items(
         &mut self,
-        list: Word,
+        mut list: Word,
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
@@ -986,8 +1024,9 @@ impl Vm {
         let n = self.length(list);
         self.offer_items(list, How::Text);
         for i in 0..n {
+            safe_point!(self, line.caller, [list], []);
             let item = self.heap.item(list, i);
-            let of_item = Line { text: "while evaluating one element of the list", ..line };
+            let of_item = Line { text: "while evaluating one element of the list", caller: Caller::Any, ..line };
             let result = self.coerce_with(item, how, of_item, out, c);
             if result.is_err() {
                 self.trace_at(line.text, line.at);
@@ -1036,7 +1075,11 @@ impl Vm {
 
     /// Forces a cell and all that is in it, as `deepSeq` and `--strict` do.
     pub fn deep(&mut self, cell: Word) -> Result<(), Failed> {
-        self.deep_new(cell, &mut HashSet::new())
+        self.deep_by(Caller::Any, cell)
+    }
+
+    pub fn deep_by(&mut self, caller: Caller, cell: Word) -> Result<(), Failed> {
+        self.deep_new(cell, &mut Deep { caller, open: Vec::new(), seen: Seen::default() })
     }
 
     /// As `forced`, for a cell that the program itself needs. If it is a call, the place of the call is its function:
@@ -1051,31 +1094,44 @@ impl Vm {
         self.forced(cell).inspect_err(|_| self.error.set_step(Step::Applied(at)))
     }
 
-    fn deep_new(&mut self, cell: Word, seen: &mut HashSet<Word>) -> Result<(), Failed> {
+    fn deep_new(&mut self, cell: Word, deep: &mut Deep) -> Result<(), Failed> {
         let at = self.place_of_call(cell);
         self.nested_at(at, |vm| {
             let v = vm.forced_call(cell)?;
-            if vm.is_set(v) && seen.insert(v) {
-                let order = vm.deep_order(v);
-                vm.offer_slots(v, How::Deep);
-                vm.unordered(order.len(), |vm| {
-                    order.into_iter().try_for_each(|i| {
-                        let cell = vm.slot(v, i);
-                        vm.deep_new(cell, seen).map_err(|_| vm.trace_attribute(v, i))
-                    })
-                })?;
-            } else if vm.heap.is_list(v) && seen.insert(v) {
-                vm.offer_items(v, How::Deep);
-                for i in 0..vm.length(v) {
-                    let result = vm.deep_new(vm.heap.item(v, i), seen);
-                    if result.is_err() {
-                        vm.trace(format!("while evaluating list element at index {i}"), None);
-                    }
-                    result?;
-                }
+            let is_set = vm.is_set(v);
+            if !is_set && !vm.heap.is_list(v) || !deep.seen.insert(v) {
+                return Ok(());
             }
-            Ok(())
+            deep.open.push(v);
+            let result = if is_set { vm.deep_slots(v, deep) } else { vm.deep_items(v, deep) };
+            deep.open.pop();
+            result
         })
+    }
+
+    fn deep_slots(&mut self, set: Word, deep: &mut Deep) -> Result<(), Failed> {
+        let order = self.deep_order(set);
+        self.offer_slots(set, How::Deep);
+        self.unordered(order.len(), |vm| {
+            order.into_iter().try_for_each(|i| {
+                let set = deep.next(vm);
+                let cell = vm.slot(set, i);
+                vm.deep_new(cell, deep).map_err(|_| vm.trace_attribute(deep.current(), i))
+            })
+        })
+    }
+
+    fn deep_items(&mut self, list: Word, deep: &mut Deep) -> Result<(), Failed> {
+        self.offer_items(list, How::Deep);
+        for i in 0..self.length(list) {
+            let list = deep.next(self);
+            let cell = self.heap.item(list, i);
+            if self.deep_new(cell, deep).is_err() {
+                self.trace(format!("while evaluating list element at index {i}"), None);
+                return Err(Failed);
+            }
+        }
+        Ok(())
     }
 
     /// The slots of a set in the order in which Nix forces them. It counts only if more than one can fail.

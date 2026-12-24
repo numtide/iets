@@ -4,6 +4,7 @@
 //! may run has a turn, and with it a part of the heap. A thread that waits or has no task gives both away.
 
 use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
 
@@ -50,6 +51,14 @@ pub enum How {
     Deep,
 }
 
+/// Who gave a task away.
+#[derive(Clone, Copy, Default)]
+pub struct Giver {
+    thread: u32,
+    /// How many tasks this thread gave away before.
+    number: u32,
+}
+
 /// Some cells of a list or of a set, which is a value.
 #[derive(Clone, Copy)]
 pub struct Task {
@@ -59,6 +68,13 @@ pub struct Task {
     pub end: u32,
     /// How many calls Nix has around the cells.
     pub calls: u32,
+    pub giver: Giver,
+}
+
+impl Task {
+    pub fn new(how: How, source: Word, cells: Range<u32>) -> Task {
+        Task { how, source, next: cells.start, end: cells.end, calls: 0, giver: Giver::default() }
+    }
 }
 
 pub enum Waited {
@@ -92,11 +108,20 @@ struct Turns {
 }
 
 /// The cells that wait for a helper.
-#[derive(Default)]
 struct Queue {
     tasks: VecDeque<Task>,
     /// How many parts of tasks the helpers have taken.
     taken: u64,
+    /// Who gave the last task of each helper.
+    givers: [Option<Giver>; MAX_THREADS],
+}
+
+/// Why a helper ends its task, in `Signs::stops`.
+mod stop {
+    /// Nobody needs the values, or they need too much memory.
+    pub const TASK: u32 = 1;
+    /// All helpers end their tasks.
+    pub const ALL: u32 = 2;
 }
 
 /// What a thread reads without a lock.
@@ -110,14 +135,16 @@ struct Signs {
     open: AtomicU32,
     /// The number of threads in `Turns::ready`.
     ready: AtomicU32,
-    /// All helpers end their tasks.
-    stop: AtomicU32,
+    /// For each thread, bits of `stop`.
+    stops: [AtomicU32; MAX_THREADS],
 }
 
 /// The handle of one thread. Thread 0 frees the rest.
 pub struct Team {
     me: u32,
     pub settings: Settings,
+    /// How many tasks this thread has given away.
+    given: u32,
     turns: Shared<Turns>,
     queue: Shared<Queue>,
     /// See `is_new_walk`.
@@ -223,14 +250,15 @@ impl Team {
             room: AtomicU32::new(0),
             open: AtomicU32::new(0),
             ready: AtomicU32::new(0),
-            stop: AtomicU32::new(0),
+            stops: [const { AtomicU32::new(0) }; MAX_THREADS],
         };
         super::set_on(settings.most > 1);
         Team {
             me: 0,
             settings,
+            given: 0,
             turns: Shared::new(turns),
-            queue: Shared::new(Queue::default()),
+            queue: Shared::new(Queue { tasks: VecDeque::new(), taken: 0, givers: [None; MAX_THREADS] }),
             walked: Shared::new(HashSet::new()),
             caught: Shared::new(HashSet::new()),
             signs: Shared::new(signs),
@@ -241,6 +269,7 @@ impl Team {
         Team {
             me: helper,
             settings: self.settings,
+            given: 0,
             turns: self.turns.again(helper),
             queue: self.queue.again(helper),
             walked: self.walked.again(helper),
@@ -249,10 +278,46 @@ impl Team {
         }
     }
 
-    /// Whether the helpers have to end their tasks.
+    /// Whether this helper has to end its task.
     #[inline(always)]
     pub fn must_stop(&self) -> bool {
-        self.signs.stop.load(Ordering::Relaxed) != 0
+        self.signs.stops[self.me as usize].load(Ordering::Relaxed) != 0
+    }
+
+    /// Makes this helper end its task.
+    pub fn stop_task(&self) {
+        self.signs.stops[self.me as usize].fetch_or(stop::TASK, Ordering::Relaxed);
+    }
+
+    /// Whether the main thread waits for this one, directly or not.
+    pub fn has_waiting_main(&self) -> bool {
+        let _lock = self.turns.lock();
+        let thunk = self.turns.waits[0];
+        thunk != 0 && self.turns.is_cycle(self.me, thunk)
+    }
+
+    /// How many tasks this thread has given away. See `drop_tasks`.
+    pub fn given(&self) -> u32 {
+        self.given
+    }
+
+    /// Nobody needs the tasks that this thread has given away after the first `kept` ones, because the evaluation that needed
+    /// them has failed.
+    pub fn drop_tasks(&mut self, kept: u32) {
+        if self.given == kept {
+            return;
+        }
+        let me = self.me;
+        let is_dropped = |giver: Giver| giver.thread == me && giver.number >= kept;
+        let _lock = self.queue.lock();
+        let queue = &mut *self.queue;
+        queue.tasks.retain(|task| !is_dropped(task.giver));
+        self.signs.queued.store(queue.tasks.len() as u32, Ordering::SeqCst);
+        for (giver, stops) in queue.givers.iter().zip(&self.signs.stops) {
+            if giver.is_some_and(is_dropped) {
+                stops.fetch_or(stop::TASK, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Changes who runs. The threads that get a turn wake up after the end of the lock, so that they do not wait for it.
@@ -318,7 +383,9 @@ impl Team {
 
     /// Gives cells to the helpers.
     pub fn push(&mut self, task: Task) {
-        self.queue_task(task, VecDeque::push_back);
+        let giver = Giver { thread: self.me, number: self.given };
+        self.given += 1;
+        self.queue_task(Task { giver, ..task }, VecDeque::push_back);
     }
 
     /// Gives the rest of a task back, which was the oldest one.
@@ -369,9 +436,11 @@ impl Team {
             return None;
         }
         let _lock = self.queue.lock();
-        let Queue { tasks, taken } = &mut *self.queue;
+        let Queue { tasks, taken, givers } = &mut *self.queue;
         let task = tasks.pop_front()?;
         *taken += 1;
+        givers[self.me as usize] = Some(task.giver);
+        self.signs.stops[self.me as usize].fetch_and(!stop::TASK, Ordering::Relaxed);
         self.signs.queued.store(tasks.len() as u32, Ordering::SeqCst);
         Some(task)
     }
@@ -484,7 +553,7 @@ impl Team {
 
     /// See `par::wait_idle`.
     pub(super) fn wait_idle(&mut self) {
-        self.signs.stop.store(1, Ordering::SeqCst);
+        self.signs.stops.iter().for_each(|stops| _ = stops.fetch_or(stop::ALL, Ordering::SeqCst));
         let mut tries = 0;
         while !self.is_idle() {
             tries += 1;
@@ -494,7 +563,7 @@ impl Team {
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
         }
-        self.signs.stop.store(0, Ordering::SeqCst);
+        self.signs.stops.iter().for_each(|stops| _ = stops.fetch_and(!stop::ALL, Ordering::SeqCst));
         // The memory of these values can have others after this.
         let _lock = self.walked.lock();
         self.walked.clear();
@@ -585,7 +654,7 @@ mod tests {
         let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
         let team = &mut vm.par.team;
         for (source, end) in [(1, 7), (2, 1)] {
-            team.push(Task { how: How::Value, source, next: 0, end, calls: 0 });
+            team.push(Task::new(How::Value, source, 0..end));
         }
         let first = team.take().expect("a task");
         team.give_back(Task { next: 3, ..first });

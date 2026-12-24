@@ -126,7 +126,8 @@ impl Vm {
     /// Whether this thread can go on with its evaluation.
     #[inline(always)]
     pub(crate) fn can_start(&mut self) -> bool {
-        self.heap.keep_room(self.is_helper()) && !self.par.stopped
+        let has_to_stop = self.par.stopped || self.is_helper() && self.par.team.must_stop();
+        self.heap.keep_room(self.is_helper()) && !has_to_stop
     }
 
     /// Marks a thunk with the state `busy`. `state` and `second` are what it had.
@@ -286,7 +287,7 @@ impl Vm {
     /// Whether everything ran in the order of Nix until now.
     #[inline(always)]
     pub(crate) fn knows_order(&self) -> bool {
-        !par::is_on() && !self.par.is_second
+        !par::has_helpers() && !self.par.is_second
     }
 
     /// Whether the program has to start again with one thread.
@@ -510,11 +511,12 @@ mod tests {
     #[test]
     fn a_caught_error_that_comes_again_needs_the_order() {
         let options = || Options { threads: many(4), ..Options::default() };
-        let start = "let bad = builtins.toJSON (throw \"x\"); try = builtins.tryEval (builtins.getEnv bad); in";
+        let start = "let many = builtins.deepSeq (builtins.genList (i: i + 1) 9) 1;
+            bad = builtins.toJSON (throw \"x\"); try = builtins.tryEval (builtins.getEnv bad); in";
         // The second pass keeps the list, and with it `try`.
-        let again = format!("{start} [ (if try.success then 1 else builtins.stringLength bad) ]");
+        let again = format!("{start} [ many (if try.success then 1 else builtins.stringLength bad) ]");
         assert_eq!(eval_and_count(options(), &again, true), ("error: x".into(), true));
-        let other = format!("{start} [ (if try.success then 1 else throw \"y\") ]");
+        let other = format!("{start} [ many (if try.success then 1 else throw \"y\") ]");
         assert_eq!(eval_and_count(options(), &other, true), ("error: y".into(), false));
     }
 
@@ -526,6 +528,32 @@ mod tests {
         assert_eq!(eval_with_threads(4, &format!("{list} builtins.deepSeq l 1")), "1");
         let text = format!("{list} builtins.tryEval (builtins.toJSON [ (throw \"x\") l l ])");
         assert_eq!(eval_with_threads(4, &text), "{ success = false; value = false; }");
+    }
+
+    #[test]
+    fn one_thread_alone_knows_the_order() {
+        let options = |threads| Options { threads, ..Options::default() };
+        for (text, strict) in [
+            ("let s = { a = 1 + 1; b = 2; }; in builtins.seq s.a s", false),
+            ("{ a = throw \"a\"; b = throw \"b\"; } == { b = 1; a = 2; }", true),
+        ] {
+            let one = eval_and_count(options(Settings::with_threads(1)), text, strict);
+            assert_eq!(eval_and_count(options(Settings::with_threads(8)), text, strict), one, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_tasks_of_a_failed_evaluation_end() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let text = format!(
+            "let {WORK} endless = builtins.genericClosure {{ startSet = [ {{ key = 0; }} ]; operator = e: [ {{ key = e.key + 1; }} ]; }};
+            in builtins.tryEval (builtins.deepSeq [ (builtins.seq (work 1) (throw \"x\")) endless [ endless (work 2) ] ] 1)"
+        );
+        let cell = vm.eval_text(text.as_bytes(), b"/");
+        assert!(vm.forced(cell).is_ok());
+        while !vm.par.team.is_idle() {
+            std::thread::yield_now();
+        }
     }
 
     #[test]

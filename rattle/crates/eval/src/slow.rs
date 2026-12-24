@@ -191,7 +191,7 @@ impl Vm {
     /// With several threads, the second pass makes the details of an error. A caught one has no second pass, and its details can
     /// print something.
     fn needs_details(&mut self) -> bool {
-        !par::is_on() || self.par.is_caught_context || self.is_caught()
+        !par::has_helpers() || self.par.is_caught_context || self.is_caught()
     }
 
     /// The result can be a cell. It is forced, and `pc` runs then.
@@ -313,7 +313,10 @@ impl Vm {
                     let fp = word_of(regs.fp);
                     self.push_record(regs, kind, Code::RETURN, fp, args);
                 }
-                Last::Try => self.push_record(regs, record::TRY, last, 0, regs.sp),
+                Last::Try => {
+                    let given = self.par.team.given();
+                    self.push_record(regs, record::TRY, last, given, regs.sp);
+                }
                 Last::Context => self.push_record(regs, record::CONTEXT, *args, 0, regs.sp),
             }
             regs.acc = last;
@@ -536,35 +539,11 @@ impl Vm {
                 if top.kind & 0xFF != record::NATIVE {
                     (*regs.cs).pc = Code::RETURN;
                 }
-                if is_thunk(top.kind) && par::is_on() {
-                    let body = self.fail_shared(top.kind);
-                    self.add_waiting(top.pc, top.fp, body);
-                    continue;
-                }
                 if is_thunk(top.kind) {
-                    if !self.is_caught() && self.par.team.was_caught(top.kind) {
-                        self.note_order();
+                    if !par::has_helpers() {
+                        self.explain_thunk(top.kind);
                     }
-                    if self.error.cycle == top.kind {
-                        self.add_note("entering the infinite recursion", Place::Unknown);
-                    }
-                    let state = *at(top.kind);
-                    // An application can run a second time inside of itself, and that one failed first.
-                    let is_code = state != state::FAILED && state & state::BUSY_APPLY == 0;
-                    let body = if is_code { Some(state >> 2) } else { None };
-                    if !self.is_caught()
-                        && let Some((function, args)) = self.heap.busy_call(top.kind)
-                        && let Some(function) = self.heap.done(function)
-                    {
-                        self.add_result(function, &args);
-                    }
-                    if let Some(body) = body
-                        && !self.is_caught()
-                        && let Some(file) = self.file_of(top.kind, self.code.body(body).pc)
-                    {
-                        self.trace(Msg::new("while evaluating the file '").bytes(file).text("':"), None);
-                    }
-                    write_pair(at(top.kind), state::FAILED, self.error.keep());
+                    let body = if par::is_on() { self.fail_shared(top.kind) } else { self.fail_thunk(top.kind) };
                     self.add_waiting(top.pc, top.fp, body);
                     continue;
                 }
@@ -583,6 +562,7 @@ impl Vm {
                     record::MORE if top.pc != 0 => self.add_builtin_result(top.pc - FIRST_BUILTIN),
                     record::PATTERN => self.trace_at(CALL_SITE, Place::PlacedCaller),
                     record::TRY if self.error.current.class.is_caught() && self.may_catch() => {
+                        self.par.team.drop_tasks(top.fp);
                         regs.acc = self.try_result(false, FALSE);
                         self.return_next(regs);
                         return Next::Run;
@@ -601,6 +581,36 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Adds what Nix says about a thunk that fails now.
+    fn explain_thunk(&mut self, thunk: Word) {
+        if !self.is_caught() && self.par.team.was_caught(thunk) {
+            self.note_order();
+        }
+        if self.error.cycle == thunk {
+            self.add_note("entering the infinite recursion", Place::Unknown);
+        }
+        if self.is_caught() {
+            return;
+        }
+        if let Some((function, args)) = self.heap.busy_call(thunk)
+            && let Some(function) = self.heap.done(function)
+        {
+            self.add_result(function, &args);
+        }
+        if let Some(body) = self.heap.busy_body(thunk)
+            && let Some(file) = self.file_of(thunk, self.code.body(body).pc)
+        {
+            self.trace(Msg::new("while evaluating the file '").bytes(file).text("':"), None);
+        }
+    }
+
+    /// Writes the current error to a thunk that runs. The result is the body that failed.
+    unsafe fn fail_thunk(&mut self, thunk: Word) -> Option<BodyId> {
+        let body = self.heap.busy_body(thunk);
+        unsafe { write_pair(at(thunk), state::FAILED, self.error.keep()) };
+        body
     }
 
     /// Writes the current error to a thunk that this thread runs, or gives the thunk back. The result is the body that failed.
@@ -643,7 +653,7 @@ impl Vm {
     fn add_context(&mut self, text: Word) {
         // The first pass leaves out the texts of the names before this context. See `needs_details`.
         let is_caught = self.is_caught();
-        let are_new = par::is_on() && !is_caught;
+        let are_new = par::has_helpers() && !is_caught;
         let was_caught = self.par.is_caught_context;
         self.par.is_caught_context |= is_caught;
         let waiting = self.error.set_aside();

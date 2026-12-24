@@ -268,7 +268,7 @@ impl<'c> Evaluation<'c> {
         let mut out = Vec::new();
         let result = self.format(value, at, &mut out);
         // Nix writes XML while it evaluates, so there is a part of it before an error. Only one thread finds that part.
-        let has_part = matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() && !par::is_on();
+        let has_part = matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() && !par::has_helpers();
         if result.is_ok() || has_part {
             self.write(&out)?;
         }

@@ -87,6 +87,11 @@ pub fn is_on() -> bool {
 /// Whether a helper has a handle of a shared table. Before that, the main thread needs no lock.
 static HAS_HELPERS: AtomicBool = AtomicBool::new(false);
 
+/// Whether the main thread has started a helper. Until then, it does all as a sequential evaluation does.
+pub fn has_helpers() -> bool {
+    HAS_HELPERS.load(Ordering::Relaxed)
+}
+
 fn set_on(is_on: bool) {
     HAS_HELPERS.store(false, Ordering::Relaxed);
     unsafe { *ON.at() = is_on }

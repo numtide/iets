@@ -47,7 +47,7 @@ pub(crate) mod record {
     pub const MORE: u32 = 3;
     /// `acc` is the argument of a set pattern. `pc` = the function word. `fp` = the cell of the argument, or `HOLE`.
     pub const PATTERN: u32 = 4;
-    /// `tryEval`. `pc` = the cell of its argument.
+    /// `tryEval`. `pc` = the cell of its argument. `fp` is no frame but `Team::given` at the start.
     pub const TRY: u32 = 5;
     /// `addErrorContext`. `pc` = the cell of the text.
     pub const CONTEXT: u32 = 6;

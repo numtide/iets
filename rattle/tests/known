@@ -22,10 +22,8 @@ place ways/copies/error-of-caught-value
 exit ways/copies/garbage-20-gb
 exit ways/threads/depth-of-a-chain
 again ways/threads/one-warning
-memory ways/threads/unneeded-endless-memory
 exit ways/race/depth-of-a-chain
 again ways/race/one-warning
-memory ways/race/unneeded-endless-memory
 exit edits/links-of-a-chain/edit
 exit edits/links-of-a-chain/edit-again
 place random/items

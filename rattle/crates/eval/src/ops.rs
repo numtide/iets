@@ -827,7 +827,7 @@ impl Vm {
         why: &str,
         at: Place,
     ) -> Result<T, Failed> {
-        if result.is_err() && !par::is_on() {
+        if result.is_err() && !par::has_helpers() {
             self.place_call_at(at);
             self.error.place_wrong_type(at);
             self.trace_at(why, at);
@@ -837,7 +837,7 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_part(&mut self, set: Word, name: Sym, text: impl Into<Msg>) -> Failed {
-        if par::is_on() {
+        if par::has_helpers() {
             return Failed;
         }
         let at = self.attr_place(self.origin_of(set), name);
@@ -1094,7 +1094,7 @@ impl Vm {
 
     #[cold]
     fn trace_attribute(&mut self, set: Word, i: u32) -> Failed {
-        if par::is_on() {
+        if par::has_helpers() {
             return Failed;
         }
         let shape = self.shape_of(set);

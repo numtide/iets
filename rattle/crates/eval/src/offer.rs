@@ -79,7 +79,7 @@ impl Vm {
                 end = i + 1;
             }
         }
-        (found > 1).then_some(Task { how, source, next, end, calls: 0 })
+        (found > 1).then_some(Task::new(how, source, next..end))
     }
 
     /// Whether a cell has work that nobody does yet. Most cells of a derivation have none.
@@ -136,7 +136,7 @@ impl Vm {
             return None;
         }
         let made = self.heap.list_of(count, |heap, i| heap.app(function, &[heap.item(list, i)]));
-        self.offer(Task { how: How::Value, source: made, next: 1, end: count as u32, calls: 0 });
+        self.offer(Task::new(How::Value, made, 1..count as u32));
         Some(made)
     }
 
@@ -241,15 +241,21 @@ impl Vm {
 
     fn do_task(&mut self, task: Task) {
         self.set_calls_before(task.calls);
+        self.heap.start_task();
+        let given = self.par.team.given();
         for i in task.next..task.end {
             if self.par.team.must_stop() {
-                return;
+                break;
             }
             self.par.start_task();
             let cell = self.cell_of(&task, i);
             if !self.is_running(cell) {
                 let _ = self.help_with(cell, task.how, 0);
             }
+        }
+        if self.par.team.must_stop() {
+            self.heap.give_up_task();
+            self.par.team.drop_tasks(given);
         }
     }
 

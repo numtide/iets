@@ -2,11 +2,13 @@
 
 use std::collections::HashSet;
 
-use crate::code::{op, part};
+use crate::code::desc::{self, Desc};
+use crate::code::{length_of, op, part};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::internal::plain_path;
 use crate::lanes::append;
+use crate::lex::{Lexer, class, is_class};
 use crate::par::{self, How};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
@@ -111,6 +113,15 @@ fn operand_text(op: Arith, which: &str, any_float: bool) -> String {
         Arith::Div => ("operand ", "division"),
     };
     format!("while evaluating the {which} {operand}of the {operation}")
+}
+
+/// Whether a value can be a set, a list or a function: `{`, `[` or `x:`. It may be something else, too.
+fn starts_as_literal(text: &[u8]) -> bool {
+    let is_function = || {
+        let name = Lexer::new(text, 0).word_end(0);
+        is_class(text[0], class::START) && text[name..].trim_ascii_start().starts_with(b":")
+    };
+    matches!(text[0], b'{' | b'[') || is_function()
 }
 
 impl Vm {
@@ -406,7 +417,8 @@ impl Vm {
     /// first pair that differs, so `false` is right only if none of the others fails.
     fn pairs_eq(&mut self, pairs: Vec<(Word, Word)>, mut equal: bool) -> Result<bool, Failed> {
         // A name that only one set has ends the comparison, too.
-        self.unordered(pairs.len() + !equal as usize, |vm| {
+        let limit = self.heap.start_guess();
+        let result = self.unordered(pairs.len() + !equal as usize, |vm| {
             let was_in_doubt = vm.par.is_in_doubt;
             for (x, y) in pairs {
                 if !equal {
@@ -417,7 +429,9 @@ impl Vm {
             }
             vm.par.is_in_doubt = was_in_doubt;
             Ok(equal)
-        })
+        });
+        self.heap.end_guess(limit);
+        result
     }
 
     /// Evaluates the literals that Nix has evaluated when it comes to the slot `at`. They are equal, so nothing can fail.
@@ -457,7 +471,7 @@ impl Vm {
         self.ops.running = running;
     }
 
-    /// The value of a cell, if it is there, or a copy of it if it surely needs no other value: `[ x ]` or `{ a = x; }`.
+    /// The value of a cell, if it is there, or a copy of it if it surely needs no other value: `[ x ]`, `{ a = x; }` or `x: y`.
     fn sure_value(&mut self, cell: Word) -> Option<Word> {
         match self.heap.done(cell) {
             None => self.value_of_literal(cell),
@@ -472,16 +486,12 @@ impl Vm {
         if self.code.word(pc) & 0xFF == op::LATE {
             let number = self.code.word(pc) >> 8;
             let late = self.code.lates.get(number);
-            if !matches!(self.files.text(late.file)[late.start as usize], b'{' | b'[') {
+            if !starts_as_literal(&self.files.text(late.file)[late.start as usize..late.end as usize]) {
                 return None;
             }
             pc = self.compile_at_first_use(number);
         }
-        let is_literal = pc != 0 && matches!(self.code.word(pc) & 0xFF, op::SET | op::LSET | op::LIST) && {
-            let size = 1 + self.code.decode(pc).2.len() as u32;
-            self.code.word(pc + 4 * size) == op::RET
-        };
-        if !is_literal {
+        if pc == 0 || !self.is_literal(pc) {
             return None;
         }
         if !self.knows_order() {
@@ -491,6 +501,17 @@ impl Vm {
         self.ops.literals = self.ops.literals.wrapping_add(1);
         let copy = self.heap.copy_of_waiting(cell);
         self.forced(copy).ok()
+    }
+
+    /// Whether the code of a thunk only makes a set, a list or a function.
+    fn is_literal(&self, pc: u32) -> bool {
+        let word = self.code.word(pc);
+        let is_one = match word & 0xFF {
+            op::SET | op::LSET | op::LIST => true,
+            op::MK => matches!(desc::read(self.code.word(pc + 4)), Desc::Function(_)),
+            _ => false,
+        };
+        is_one && self.code.word(pc + 4 * length_of(word)) == op::RET
     }
 
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.

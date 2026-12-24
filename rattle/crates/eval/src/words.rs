@@ -2,7 +2,8 @@
 //!
 //! `Filter` looks for some words in the whole text. `each_name` walks over the text as `skip.rs` does, and takes each word.
 
-use crate::lanes_scan::classes;
+use crate::code::Late;
+use crate::lanes_scan::{classes, three_in_a_row};
 use crate::lex::{Lexer, WORDS, class, comment_end, is_class, line_end, wide};
 use crate::scan::{Tables, tables};
 use crate::skip::{Piece, each_piece};
@@ -12,8 +13,17 @@ use crate::table::NumberMap;
 
 /// Calls `see` for each name that the parser of Nix makes, and for a few other words. If the answer is `false`, the text has
 /// something that is not clear here, and only `exact.rs` knows its names.
-pub fn each_name(text: &[u8], mut see: impl FnMut(&[u8])) -> bool {
-    let mut walk = Walk { text, before: 0, is_alone: false, depth: 0, inherit: None, is_clear: true };
+pub fn each_name(text: &[u8], see: impl FnMut(&[u8])) -> bool {
+    walk(text, |_| 0, see)
+}
+
+/// `each_name` for the parts of the text that have a wanted word. `find` gives the start of the first one from a place on. The
+/// word `inherit` is always one.
+#[inline(always)]
+fn walk(text: &[u8], find: impl FnMut(usize) -> usize, mut see: impl FnMut(&[u8])) -> bool {
+    let mut walk =
+        Walk { text, find, next: 0, before: 0, is_alone: false, depth: 0, inherit: None, is_clear: true };
+    walk.next = (walk.find)(0);
     each_piece(text, |piece| match piece {
         Piece::Code { from, to } => walk.code(from, to, &mut see),
         Piece::String { from, to } => walk.string(from, to, &mut see),
@@ -22,18 +32,14 @@ pub fn each_name(text: &[u8], mut see: impl FnMut(&[u8])) -> bool {
     walk.is_clear
 }
 
-/// The letters after which no word starts. See `Filter::has_word`.
-static NO_START: Tables = tables([(b"ABCDFGHIJKLMNOabcdfghijklmno", 1), (b"PQRSTUVWXYZpqrstuvwxyz", 2), (b"_", 4)]);
-
 /// Some words that the parser of Nix can make a name of.
 pub(crate) struct Filter {
+    /// In the order of their bytes. One of them is `inherit`, also if nobody asked for it.
     words: Vec<Vec<u8>>,
-    /// By the hash of a word.
+    /// By the hash of a word: whether somebody asked for it.
     hashes: NumberMap,
-    /// The first bytes of the words, the second ones and the third ones.
-    first: Tables,
-    second: Tables,
-    third: Tables,
+    /// The first three bytes of the words. Each word is in one of 8 classes, and similar words are in the same one.
+    prefixes: [Tables; 3],
     /// A bit for the first two bytes of each word.
     starts: Vec<u64>,
 }
@@ -41,76 +47,113 @@ pub(crate) struct Filter {
 impl Filter {
     /// `None` if one of the names is no word, such as `a.b`.
     pub(crate) fn new<'n>(names: impl Iterator<Item = &'n [u8]>) -> Option<Filter> {
-        let nothing = Tables::new([0; 32], [0; 32]);
         let mut filter = Filter {
-            words: Vec::new(),
+            words: names.map(<[u8]>::to_vec).collect(),
             hashes: NumberMap::new(1 << 8),
-            first: nothing,
-            second: nothing,
-            third: nothing,
+            prefixes: [Tables::new([0; 32], [0; 32]); 3],
             starts: vec![0; 1 << 10],
         };
-        for name in names {
-            if name.is_empty() || !name.iter().all(|&c| is_class(c, class::ID)) {
-                return None;
-            }
-            filter.add(name);
+        if filter.words.iter().any(|word| word.is_empty() || !word.iter().all(|&c| is_class(c, class::ID))) {
+            return None;
+        }
+        filter.words.push(INHERIT.to_vec());
+        filter.hashes.set(sym::hash(INHERIT) as u64, 0);
+        filter.words[..filter.words.len() - 1].iter().for_each(|word| filter.hashes.set(sym::hash(word) as u64, 1));
+        filter.words.sort_unstable();
+        for i in 0..filter.words.len() {
+            filter.add_prefix(i);
         }
         Some(filter)
     }
 
-    fn add(&mut self, word: &[u8]) {
-        add_byte(&mut self.first, word[0]);
+    fn add_prefix(&mut self, i: usize) {
+        let class = 1 << (i * 8 / self.words.len());
         // `"a\bc"` is the name `abc`.
-        match word {
-            [_, second, ..] => [*second, b'\\'].into_iter().for_each(|c| self.add_start(word[0], c)),
-            _ => (0..=255).for_each(|c| self.add_start(word[0], c)),
+        for (k, tables) in self.prefixes.iter_mut().enumerate() {
+            match self.words[i].get(k) {
+                Some(&c) => add_byte(tables, class, c),
+                None => (0..=255).for_each(|c| add_byte(tables, class, c)),
+            }
+            if k > 0 {
+                add_byte(tables, class, b'\\');
+            }
         }
-        match word {
-            [_, second, third, ..] => [*second, *third, b'\\'].into_iter().for_each(|c| add_byte(&mut self.third, c)),
-            _ => self.third = Tables::new([u8::MAX; 32], [u8::MAX; 32]),
+        let first = self.words[i][0];
+        match self.words[i].get(1) {
+            Some(&second) => [second, b'\\'].into_iter().for_each(|c| self.add_start(first, c)),
+            None => (0..=255).for_each(|c| self.add_start(first, c)),
         }
-        self.hashes.set(sym::hash(word) as u64, 0);
-        self.words.push(word.to_vec());
     }
 
     fn add_start(&mut self, first: u8, second: u8) {
         let start = first as usize | (second as usize) << 8;
         self.starts[start / 64] |= 1 << (start % 64);
-        add_byte(&mut self.second, second);
     }
 
-    /// If the answer is `false`, the parser of Nix makes none of the names from this text.
-    pub(crate) fn may_have_name(&self, text: &[u8]) -> bool {
-        let mut has_name = false;
-        self.has_a_word(text) && {
-            let is_clear = each_name(text, |name| has_name |= self.can_start(name, 0) && self.has(name));
-            has_name || !is_clear
-        }
-    }
-
-    fn has(&self, word: &[u8]) -> bool {
-        self.hashes.get(sym::hash(word) as u64).is_some()
-    }
-
-    fn has_a_word(&self, text: &[u8]) -> bool {
-        let (lanes, _) = text.as_chunks::<32>();
-        let mut before = 0;
-        for (i, lane) in lanes.iter().enumerate() {
-            let second = classes(lane, &self.second, u8::MAX) >> 1 | 1 << 31;
-            let third = classes(lane, &self.third, u8::MAX) >> 2 | 3 << 30;
-            let letters = classes(lane, &NO_START, u8::MAX);
-            let mut starts = classes(lane, &self.first, u8::MAX) & second & third & !(letters << 1 | before);
-            before = letters >> 31;
-            while starts != 0 {
-                let at = i * 32 + starts.trailing_zeros() as usize;
-                starts &= starts - 1;
-                if self.has_word(text, at) {
-                    return true;
+    /// If the answer is `false`, the parser of Nix makes none of the names from this text. `values` gives values that the text
+    /// has, in their order. So a word in one of them needs no walk over the text before it.
+    pub(crate) fn may_have_name<'c>(&self, text: &[u8], values: impl FnOnce() -> &'c [Late]) -> bool {
+        const SHORT: usize = 1 << 15;
+        let mut at = self.next_name(text, 0);
+        if at < text.len() && text.len() > SHORT {
+            let mut values = values();
+            while at < text.len() {
+                values = &values[values.partition_point(|value| value.end as usize <= at)..];
+                match values.first() {
+                    Some(value) if (value.start as usize) <= at => {
+                        if self.makes_a_name(&text[value.start as usize..value.end as usize]) {
+                            return true;
+                        }
+                        at = self.next_name(text, value.end as usize);
+                    }
+                    _ => break,
                 }
             }
         }
-        (lanes.len() * 32..text.len()).any(|at| self.has_word(text, at))
+        at < text.len() && self.makes_a_name(text)
+    }
+
+    /// A walk over all of the text.
+    fn makes_a_name(&self, text: &[u8]) -> bool {
+        let mut has_name = false;
+        let is_clear = walk(text, |at| self.next_word(text, at), |name| has_name |= self.has(name));
+        has_name || !is_clear
+    }
+
+    fn has(&self, word: &[u8]) -> bool {
+        self.hashes.get(sym::hash(word) as u64) == Some(1)
+    }
+
+    /// The start of the first of the names from here on, or the end of the text.
+    fn next_name(&self, text: &[u8], mut at: usize) -> usize {
+        loop {
+            at = self.next_word(text, at);
+            let is_other = text[at..].starts_with(INHERIT) && !self.has(INHERIT) && {
+                let end = Lexer::new(text, at).word_end(at);
+                end - at == INHERIT.len() && !text[end..].starts_with(b"\\")
+            };
+            if !is_other {
+                return at;
+            }
+            at += INHERIT.len();
+        }
+    }
+
+    /// The start of the first word from here on, or the end of the text.
+    #[inline(never)]
+    fn next_word(&self, text: &[u8], mut at: usize) -> usize {
+        while let Some(lanes) = text.get(at..).and_then(|rest| rest.first_chunk::<66>()) {
+            let mut starts = three_in_a_row(lanes, &self.prefixes);
+            while starts != 0 {
+                let start = at + starts.trailing_zeros() as usize;
+                starts &= starts - 1;
+                if self.has_word(text, start) {
+                    return start;
+                }
+            }
+            at += 64;
+        }
+        (at..text.len()).find(|&at| self.has_word(text, at)).unwrap_or(text.len())
     }
 
     #[inline(always)]
@@ -131,21 +174,32 @@ impl Filter {
         let word = &text[at..Lexer::new(text, at).word_end(at)];
         let is_part = matches!(text[at + word.len()..], [b'\\', next, ..] if is_class(next, class::ID));
         let quote = word.windows(2).position(|two| two == b"''").unwrap_or(word.len());
-        self.has(word) || self.has(&word[..quote]) || is_part && self.words.iter().any(|whole| whole.starts_with(word))
+        let is_one = |word: &[u8]| self.hashes.get(sym::hash(word) as u64).is_some();
+        is_one(word) || quote < word.len() && is_one(&word[..quote]) || is_part && self.has_start(word)
+    }
+
+    /// Whether one of the words starts with `start`.
+    fn has_start(&self, start: &[u8]) -> bool {
+        let next = self.words.partition_point(|word| &word[..] < start);
+        self.words.get(next).is_some_and(|word| word.starts_with(start))
     }
 }
 
-/// `classes` then finds the byte, and also the one with another first bit.
-fn add_byte(tables: &mut Tables, byte: u8) {
-    let (low, high) = ((byte & 15) as usize, (byte >> 4) as usize);
+const INHERIT: &[u8] = b"inherit";
+
+/// `three_in_a_row` then finds the byte.
+fn add_byte(tables: &mut Tables, class: u8, byte: u8) {
     for half in [0, 16] {
-        tables.0[half + low] |= 1 << (high % 8);
-        tables.1[half + high] |= 1 << (high % 8);
+        tables.0[half + (byte & 15) as usize] |= class;
+        tables.1[half + (byte >> 4) as usize] |= class;
     }
 }
 
-struct Walk<'t> {
+struct Walk<'t, F> {
     text: &'t [u8],
+    find: F,
+    /// The start of a wanted word. There is none between the last piece and this place.
+    next: usize,
     /// The last byte of the code before this place, without space and comments.
     before: u8,
     /// Whether nothing but `(` is between this place and the `${` around it.
@@ -156,7 +210,15 @@ struct Walk<'t> {
     is_clear: bool,
 }
 
-impl Walk<'_> {
+impl<F: FnMut(usize) -> usize> Walk<'_, F> {
+    #[inline(always)]
+    fn is_wanted(&mut self, from: usize, to: usize) -> bool {
+        if self.next < from {
+            self.next = (self.find)(from);
+        }
+        self.next < to
+    }
+
     fn mark(&mut self, place: usize, closes: bool) {
         match self.text[place] {
             b'"' | b'\'' => {
@@ -181,6 +243,14 @@ impl Walk<'_> {
         if self.inherit == Some(self.depth) && code.contains(&b';') {
             self.inherit = None;
         }
+        if self.is_wanted(from, to) {
+            self.words(from, to, see);
+        }
+        (self.before, self.is_alone) = (code[code.len() - 1], false);
+    }
+
+    #[inline(always)]
+    fn words(&mut self, from: usize, to: usize, see: &mut impl FnMut(&[u8])) {
         // The end of the last word, path or URI.
         let mut done = from;
         for_each_word(self.text, from, to, |start, end| {
@@ -188,13 +258,12 @@ impl Walk<'_> {
                 return;
             }
             let word = &self.text[start..end.unwrap_or(start + 1)];
-            if end.is_none() || !is_letter(word[0]) || word == b"inherit" {
+            if end.is_none() || !is_letter(word[0]) || word == INHERIT {
                 done = self.word(from, start, see);
             } else {
                 see(word);
             }
         });
-        (self.before, self.is_alone) = (code[code.len() - 1], false);
     }
 
     /// `start` is the first byte of a word. The result is the end of what is there.
@@ -227,7 +296,7 @@ impl Walk<'_> {
         {
             return end;
         }
-        if word == b"inherit" {
+        if word == INHERIT {
             self.see_inherit(end);
         }
         see(word);
@@ -255,6 +324,9 @@ impl Walk<'_> {
 
     #[inline(always)]
     fn string(&mut self, from: usize, to: usize, see: &mut impl FnMut(&[u8])) {
+        if !self.is_wanted(from, to) {
+            return;
+        }
         let text = self.text;
         let mark = if text[from - 1] == b'"' { &b"\""[..] } else { b"''" };
         if !text[..from].ends_with(mark) || !text[to..].starts_with(mark) || !self.is_name(to + mark.len()) {
@@ -336,7 +408,8 @@ mod tests {
     use crate::exact;
     use crate::lex::Dialect;
     use crate::sym::Syms;
-    use crate::testing::Random;
+    use crate::testing::{Random, vm};
+    use crate::word::NULL;
 
     /// The words, or `None` if the text is not clear.
     fn names(text: &str) -> Option<String> {
@@ -385,13 +458,45 @@ mod tests {
             "{ ${''abc''} = 1; }",
             &format!("{}abc", " ".repeat(70)),
         ] {
-            assert!(filter.may_have_name(text.as_bytes()), "{text}");
+            assert!(filter.may_have_name(text.as_bytes(), || &[]), "{text}");
         }
         for text in ["", "abcd", "xabc", "a b c", "ab\\ c", "\u{161}bc", "# abc", "\"abc\""] {
-            assert!(!filter.may_have_name(text.as_bytes()), "{text}");
+            assert!(!filter.may_have_name(text.as_bytes(), || &[]), "{text}");
         }
         assert!(Filter::new([&b"a.b"[..]].into_iter()).is_none());
         assert!(Filter::new([&b""[..]].into_iter()).is_none());
+    }
+
+    #[test]
+    fn a_name_in_a_large_text() {
+        // The parser leaves each of these values out. A word in one of them has no influence on the others.
+        let (fill, pad) = (" ".repeat(1 << 15), " ".repeat(50));
+        for (value, has_name) in [
+            ("f \"abc\" x", false),
+            ("# abc\n f x", false),
+            ("{ a = \"b \\\" abc\"; }", false),
+            ("f (x: abc)", true),
+            ("{ a = \"b\"; \"abc\" = 1; }", true),
+            ("{ inherit (x) \"b\" \"abc\"; }", true),
+            ("{ ${''abc''} = 1; }", true),
+        ] {
+            for (first, last) in [(value, "1"), ("1", value), ("\"abc\"", value), (value, "\"abc\"")] {
+                let text = format!("{{ x1 = [ {first}{pad}];{fill}x2 = ({last}{pad}); }}");
+                let mut syms = Syms::new();
+                let (_lock, mut vm) = vm();
+                let file = vm.files.add_text(b"test", b"/", text.as_bytes());
+                let given = [&b"f"[..], b"x", b"abc"].map(|name| (vm.syms.intern(name), NULL));
+                vm.compile_file(file, &given).unwrap();
+                let values = vm.code.left_out_of(file);
+                let texts: Vec<&str> = values.iter().map(|late| &text[late.start as usize..late.end as usize]).collect();
+                assert_eq!(texts, [format!("[ {first}{pad}]"), format!("({last}{pad})")]);
+                let made = exact::read(text.as_bytes(), Dialect::default(), &mut syms, &[]).made;
+                assert_eq!(made.iter().any(|&name| syms.text(name) == b"abc"), has_name, "{text}");
+                let filter = Filter::new([&b"abc"[..]].into_iter()).unwrap();
+                assert_eq!(filter.may_have_name(text.as_bytes(), || values), has_name, "{first} {last}");
+                assert_eq!(filter.may_have_name(text.as_bytes(), || &[]), has_name, "{first} {last}");
+            }
+        }
     }
 
     #[test]
@@ -416,7 +521,7 @@ mod tests {
             for &made in &reading.made {
                 let name = syms.text(made);
                 let may_have =
-                    Filter::new([name].into_iter()).is_none_or(|filter| filter.may_have_name(text.as_bytes()));
+                    Filter::new([name].into_iter()).is_none_or(|filter| filter.may_have_name(text.as_bytes(), || &[]));
                 assert!(may_have, "{} in {text:?}", name.escape_ascii());
                 assert!(seen.iter().any(|seen| seen == name), "{} in {text:?}", name.escape_ascii());
             }

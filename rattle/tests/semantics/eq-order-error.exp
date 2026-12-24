@@ -1,0 +1,12 @@
+! error:
+!        … while evaluating list element at index 2
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/eq-order-error.nix:6:27:
+!             5|   id = x: x;
+!             6|   make = n: m: { a-name = throw "a"; b-name = id n; c-name = if m then throw "c" else id 1; };
+!              |                           ^
+!             7| in
+! 
+!        error: a
+= 1

@@ -258,6 +258,8 @@ pub struct Heap {
     team: Option<Team>,
     /// The bytes for objects and for thunks.
     rooms: (usize, usize),
+    /// The main thread stops if all threads have taken so many bytes. See `start_guess`.
+    guess_limit: usize,
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
@@ -313,6 +315,7 @@ impl Heap {
             region: None,
             team: None,
             rooms,
+            guess_limit: usize::MAX,
             root_frame: 0,
             counts: Counts::default(),
             recent_texts: vec![0; RECENT_TEXTS],
@@ -359,13 +362,27 @@ impl Heap {
     }
 
     /// Takes new parts if those of this thread are nearly full. This is the only place that looks at the limits of the heap
-    /// between two steps of an evaluation. False: there is no part for a helper, so it has to give up its task.
+    /// between two steps of an evaluation. False: there is no part for a helper, or the main thread is over the limit of a guess. So
+    /// the thread has to give up.
     #[inline(always)]
     pub(crate) fn keep_room(&mut self, is_helper: bool) -> bool {
         if self.hp.addr() <= self.object_limit && self.tp.addr() <= self.thunk_limit {
             return true;
         }
         self.take_parts(is_helper)
+    }
+
+    /// The main thread evaluates something now that Nix perhaps does not evaluate, and it may have no end. So it stops when it has
+    /// made more than everything before. The caller gives the result back to `end_guess`.
+    pub(crate) fn start_guess(&mut self) -> usize {
+        const LEAST: usize = 256 << 20;
+        let taken = Part::Objects.taken() + Part::Thunks.taken();
+        let limit = self.guess_limit.min(taken + taken.max(LEAST));
+        std::mem::replace(&mut self.guess_limit, limit)
+    }
+
+    pub(crate) fn end_guess(&mut self, before: usize) {
+        self.guess_limit = before;
     }
 
     /// The last parts are for the main thread, and for what a helper makes before its next call of `keep_room`.
@@ -375,6 +392,9 @@ impl Heap {
         const KEPT: usize = 16;
         let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
         if is_helper && (is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1)) {
+            return false;
+        }
+        if !is_helper && Part::Objects.taken() + Part::Thunks.taken() > self.guess_limit {
             return false;
         }
         if self.hp.addr() > self.object_limit {

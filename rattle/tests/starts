@@ -182,6 +182,10 @@ semantics/eq-function
 semantics/eq-function-formals
 semantics/eq-function-formals2
 semantics/eq-function-symorder
+semantics/eq-order-endless
+semantics/eq-order-error
+semantics/eq-order-shown
+semantics/eq-order-trace
 semantics/print-lazy
 semantics/rec-blackhole
 semantics/rec-inherit

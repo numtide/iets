@@ -559,6 +559,15 @@ impl Code {
         self.lates.all().binary_search_by_key(&b, |late| late.body).ok().map(|at| at as u32)
     }
 
+    /// The values that the parser left out when it read the whole file, in the order of the text. None is inside of another one.
+    pub(crate) fn left_out_of(&self, file: FileId) -> &[Late] {
+        let lates = self.lates.all();
+        let first = lates.iter().position(|late| late.file == file).unwrap_or(lates.len());
+        let next = |i: &usize| lates[*i].file != file || lates[*i].start < lates[*i - 1].end;
+        let end = (first + 1..lates.len()).find(next).unwrap_or(lates.len());
+        &lates[first..end]
+    }
+
     /// The body that a code address belongs to.
     pub fn body_of(&self, pc: u32) -> Option<BodyId> {
         let unit = self.unit_of(pc)?;

@@ -10,7 +10,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 use crate::error::Failed;
@@ -249,10 +249,14 @@ impl Vm {
 
     /// The first event up to `end` that can have made one of the names.
     fn next_event(&mut self, end: u32, names: &[(Sym, u32)]) -> Option<u32> {
+        let start = names.iter().map(|(name, _)| self.ranks.absent.get(name).copied().unwrap_or(0)).min()?;
+        if start >= end {
+            return None;
+        }
         if self.ranks.searched <= MAX_SEARCHES * self.ranks.size
             && let Some(filter) = Filter::new(names.iter().map(|&(name, _)| self.syms.text(name)))
         {
-            return self.search_texts(end, names, &filter);
+            return self.search_texts(start + 1..=end, names, &filter);
         }
         loop {
             match names.iter().filter_map(|&(name, _)| self.first_event(name)).min() {
@@ -262,16 +266,16 @@ impl Vm {
         }
     }
 
-    /// `next_event` without the index.
-    fn search_texts(&mut self, end: u32, names: &[(Sym, u32)], filter: &Filter) -> Option<u32> {
+    /// `next_event` without the index. The events before these did not make the names.
+    fn search_texts(&mut self, mut events: RangeInclusive<u32>, names: &[(Sym, u32)], filter: &Filter) -> Option<u32> {
         let wanted: HashSet<Sym> = names.iter().map(|&(name, _)| name).collect();
-        let start = names.iter().map(|(name, _)| self.ranks.absent.get(name).copied().unwrap_or(0)).min()?;
-        let found = (start + 1..=end).find(|&event| match self.ranks.log[event as usize - 1] {
+        let end = *events.end();
+        let found = events.find(|&event| match self.ranks.log[event as usize - 1] {
             Event::Name(name) => wanted.contains(&name),
             Event::File(file) if !self.ranks.files.contains_key(&file) => {
                 let text = self.files.text(file);
                 self.ranks.count_search(event, text.len());
-                filter.may_have_name(text)
+                filter.may_have_name(text, || self.code.left_out_of(file))
             }
             _ => self.names_of_event(event).iter().any(|name| wanted.contains(name)),
         });

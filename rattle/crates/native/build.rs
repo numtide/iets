@@ -1,6 +1,6 @@
 /// The C files of `native/`, compiled as `tools/build.sh` does it.
 fn main() {
-    let files = ["sha256", "vm", "fault", "files", "program", "copy", "park"].map(|name| format!("../../native/{name}.c"));
+    let files = ["sha256", "vm", "fault", "files", "program", "copy", "park", "near"].map(|name| format!("../../native/{name}.c"));
     for file in &files {
         println!("cargo::rerun-if-changed={file}");
     }

@@ -4,6 +4,8 @@
 //! evaluates only what failed, and finds the error of Nix with all of its text. What needs the order of a sequential evaluation
 //! calls `Vm::need_order`. Then the program starts again with one thread and a new heap.
 
+use native::near::Processors;
+
 use crate::error::{Class, Errors, Failed};
 use crate::heap::{at, both, read_shared, state, write_pair};
 use crate::par::{self, Settings, Team, Waited};
@@ -50,6 +52,10 @@ pub struct Par {
     pub(crate) has_forgotten: bool,
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
+    /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
+    /// a third less time than threads with two. The main thread can go everywhere, because it is a thread of the caller, but
+    /// the system keeps it near those that wake it.
+    pub(crate) near: Option<Processors>,
 }
 
 /// A thunk that failed in the first pass, as it was before.
@@ -93,6 +99,7 @@ impl Par {
             has_skipped: false,
             has_forgotten: false,
             offered: 0,
+            near: None,
         }
     }
 

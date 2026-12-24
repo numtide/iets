@@ -85,6 +85,7 @@ struct Lane([u32; 8]);
 const CHUNK_LANES: usize = 1 << 15;
 
 /// Arrays that never move.
+#[derive(Default)]
 struct Arena {
     chunks: Vec<Table<Lane>>,
 }
@@ -133,6 +134,8 @@ pub struct Shapes {
     recent: Box<[Recent; RECENT]>,
     /// By the numbers of the plans.
     origins: Vec<Origins>,
+    /// The names and plans that this thread added.
+    arena: Arena,
     all: Shared<All>,
 }
 
@@ -151,7 +154,8 @@ struct All {
     union_of: HashMap<Box<[ShapeId]>, ShapeId>,
     /// The shape with only this name.
     single: NumberMap,
-    arena: Arena,
+    /// The arenas of helpers that have ended.
+    arenas: Vec<Arena>,
 }
 
 fn no_searches() -> Box<[Recent; RECENT]> {
@@ -192,16 +196,20 @@ impl Shapes {
             removed: vec![u64::MAX; 1 << 10],
             union_of: HashMap::new(),
             single: NumberMap::new(1 << 12),
-            arena: Arena { chunks: Vec::new() },
+            arenas: Vec::new(),
         };
-        let mut shapes = Shapes { recent: no_searches(), origins: Vec::new(), all: Shared::new(all) };
+        let mut shapes = Shapes::with(Shared::new(all));
         shapes.intern(&[]);
         shapes
     }
 
     /// The same shapes for a helper thread.
     pub fn again(&self, helper: u32) -> Shapes {
-        Shapes { recent: no_searches(), origins: Vec::new(), all: self.all.again(helper) }
+        Shapes::with(self.all.again(helper))
+    }
+
+    fn with(all: Shared<All>) -> Shapes {
+        Shapes { recent: no_searches(), origins: Vec::new(), arena: Arena::default(), all }
     }
 
     pub fn len(&self) -> usize {
@@ -209,10 +217,11 @@ impl Shapes {
         self.all.shapes.len() as usize
     }
 
-    /// The memory for names and plans.
+    /// The memory for names and plans, without the names from helpers that did not end.
     pub fn bytes(&self) -> usize {
         let _lock = self.all.lock();
-        self.all.arena.bytes() + self.all.shapes.bytes() + self.all.plans.bytes()
+        let names = self.arena.bytes() + self.all.arenas.iter().map(Arena::bytes).sum::<usize>();
+        names + self.all.shapes.bytes() + self.all.plans.bytes()
     }
 
     /// The memory of the tables to find them.
@@ -258,13 +267,14 @@ impl Shapes {
 
     #[cold]
     fn add(&mut self, sorted: &[Sym], hash: u32, slot: usize) -> ShapeId {
+        // Not with the lock: these pages can be new. If another thread is faster, this copy is of no use.
+        let names = self.arena.add(sorted);
         let _lock = self.all.lock();
         let slot = match par::look_again(slot, || self.look(sorted, hash)) {
             Ok(shape) => return shape,
             Err(slot) => slot,
         };
         let all = &mut *self.all;
-        let names = all.arena.add(sorted);
         let number = all.shapes.push(Shape { names, n: sorted.len() as u32, hash, order: NONE, pad: 0 });
         all.index.add(slot, number, |shape| all.shapes.get(shape).hash);
         number
@@ -377,21 +387,21 @@ impl Shapes {
                 _ => runs.push(Run::new(right, first as u32, part.len() as u32)),
             }
         });
+        let shape = self.intern(&names);
+        let plan = self.new_plan(shape, &runs);
         let _lock = self.all.lock();
         if let Some(plan) = self.known_plan(a, b) {
             return plan;
         }
-        let shape = self.intern(&names);
-        let plan = self.add_plan(shape, &runs);
+        let plan = self.all.plans.push(plan);
         self.all.plan_of.insert(pair(a, b), plan);
         plan
     }
 
-    fn add_plan(&mut self, shape: ShapeId, runs: &[Run]) -> PlanId {
+    fn new_plan(&mut self, shape: ShapeId, runs: &[Run]) -> Plan {
         let words: Vec<u32> = runs.iter().map(|run| run.0).collect();
         let size = self.size(shape);
-        let runs = self.all.arena.add(&words) as *const Run;
-        self.all.plans.push(Plan { runs, run_count: words.len() as u32, size, shape })
+        Plan { runs: self.arena.add(&words) as *const Run, run_count: words.len() as u32, size, shape }
     }
 
     /// The shape without the names at some slots, which are in ascending order. `runs` gets the slots that stay.
@@ -429,7 +439,8 @@ impl Shapes {
         if self.all.removed[at] != pair(s, list) {
             self.all.removed[at] = pair(s, list);
         } else if self.known_removal(s, list).is_none() {
-            let plan = self.add_plan(shape, runs);
+            let plan = self.new_plan(shape, runs);
+            let plan = self.all.plans.push(plan);
             self.all.removal_of.insert(pair(s, list), plan);
         }
     }
@@ -466,8 +477,11 @@ impl Shapes {
 
     /// The shape with the names of all these shapes. It is for large sets, which get no plan.
     pub fn union(&mut self, shapes: &[ShapeId]) -> ShapeId {
-        let _lock = self.all.lock();
-        if let Some(&shape) = self.all.union_of.get(shapes) {
+        let known = {
+            let _lock = self.all.lock();
+            self.all.union_of.get(shapes).copied()
+        };
+        if let Some(shape) = known {
             return shape;
         }
         let mut parts: Vec<Vec<Sym>> = shapes.iter().map(|&shape| self.names(shape).to_vec()).collect();
@@ -480,8 +494,18 @@ impl Shapes {
             parts.insert(place, both);
         }
         let shape = self.intern(&parts[0]);
+        let _lock = self.all.lock();
         self.all.union_of.insert(shapes.into(), shape);
         shape
+    }
+}
+
+impl Drop for Shapes {
+    /// The shapes of this thread stay until the end of all threads.
+    fn drop(&mut self) {
+        let _lock = self.all.lock();
+        let arena = std::mem::take(&mut self.arena);
+        self.all.arenas.push(arena);
     }
 }
 

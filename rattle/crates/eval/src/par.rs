@@ -268,6 +268,15 @@ impl<T> Shared<T> {
         Guard(Some(lock))
     }
 
+    /// The lock, if no thread has it now.
+    pub fn try_lock(&self) -> Option<Guard> {
+        if !is_on() {
+            return Some(Guard(None));
+        }
+        let lock = unsafe { &(*self.at).lock };
+        lock.try_lock(self.me).then(|| Guard(Some(lock)))
+    }
+
     pub fn is_locked_here(&self) -> bool {
         unsafe { (*self.at).lock.is_of(self.me) }
     }
@@ -326,6 +335,14 @@ impl Lock {
         while self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             wait_until(|| self.owner.load(Ordering::Relaxed) == 0);
         }
+    }
+
+    fn try_lock(&self, me: u32) -> bool {
+        let is_free = || self.owner.load(Ordering::Relaxed) == 0;
+        let take = || self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst);
+        let is_mine = is_free() && take().is_ok();
+        LOCKS.set(LOCKS.get() + is_mine as u32);
+        is_mine
     }
 
     fn is_of(&self, me: u32) -> bool {

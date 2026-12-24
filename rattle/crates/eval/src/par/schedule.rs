@@ -430,12 +430,13 @@ impl Team {
         self.caught.contains(&thunk)
     }
 
-    /// The oldest task. The caller gives back what is too much for it.
+    /// The oldest task, or `None` if there is none or another thread uses the queue. The caller gives back what is too much for
+    /// it.
     pub fn take(&mut self) -> Option<Task> {
         if self.signs.queued.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let _lock = self.queue.lock();
+        let _lock = self.queue.try_lock()?;
         let Queue { tasks, taken, givers } = &mut *self.queue;
         let task = tasks.pop_front()?;
         *taken += 1;

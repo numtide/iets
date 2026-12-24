@@ -27,8 +27,8 @@ run_with_threads() {
   rm -rf "$races"; mkdir -p "$races"
   # A race must not change the exit status, or each case with one fails.
   export TSAN_OPTIONS="exitcode=0 log_path=$races/race ${symbolizer:+external_symbolizer_path=$symbolizer}"
-  # The other ways have one thread.
-  grep '^race' "$tests/ways/ways" >"$OUT/thread/ways"
+  # The others have one thread, or add nothing to these two.
+  grep -E '^(race|stops) ' "$tests/ways/ways" >"$OUT/thread/ways"
   export WAYS=$OUT/thread/ways SLOWER=30 NIXEVAL_WORKERS=${WORKERS:-8} NIXEVAL_START=0 NIXEVAL_BATCH=1 QUICK=$OUT/thread/quick
   "$tests/quick.sh" "$bin" || code=1
   cat "$races"/* 2>/dev/null | sed -n 's/^SUMMARY: ThreadSanitizer: //p' | sort | uniq -c | sort -rn

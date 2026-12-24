@@ -125,7 +125,7 @@ impl Origins {
     }
 
     /// `renew` gives the new words of the lists that are live.
-    pub(crate) fn move_lists(&mut self, renew: impl Fn(Word) -> Option<Word>) {
+    pub(crate) fn move_lists(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
         let All { entries, index, lists, free } = &mut *self.all;
         if lists.is_empty() {
             return;
@@ -144,6 +144,21 @@ impl Origins {
             let entry = entries.get(number);
             (entry != OriginEntry::Each(NONE)).then(|| entry.hash())
         });
+    }
+
+    /// Whether this is so for all lists that the entry needs. It says no if there are many entries to look at.
+    pub(crate) fn is_all(&self, origin: OriginId, is_so: &dyn Fn(Word) -> bool) -> bool {
+        let mut waiting = vec![origin];
+        for _ in 0..1000 {
+            let Some(origin) = waiting.pop() else { return true };
+            match self.entry(origin) {
+                OriginEntry::Pair { left, right, .. } => waiting.extend([left, right]),
+                OriginEntry::Value(element) => waiting.push(element),
+                OriginEntry::Each(list) if !is_so(list) => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn find(&self, entry: OriginEntry) -> Result<OriginId, usize> {
@@ -377,8 +392,9 @@ let
         let mut origins = Origins::default();
         let first = [16, 24, 32].map(|list| origins.intern(OriginEntry::Each(list)));
         let pair = origins.pair(first[0], 0, 7);
-        origins.move_lists(|list| (list != 24).then_some(list - 8));
+        origins.move_lists(&|list| (list != 24).then_some(list - 8));
         assert_eq!(origins.entry(first[0]), OriginEntry::Each(8));
+        assert!(origins.is_all(pair, &|list| list == 8) && !origins.is_all(pair, &|list| list == 24));
         assert_eq!(origins.intern(OriginEntry::Each(24)), first[2]);
         assert_eq!((origins.intern(OriginEntry::Each(40)), origins.pair(first[0], 0, 7)), (first[1], pair));
         let len = origins.len();

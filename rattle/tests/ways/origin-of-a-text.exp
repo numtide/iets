@@ -1,0 +1,19 @@
+! error:
+!        … while calling the 'toString' builtin
+!          at /pwd/origin-of-a-text.nix:6:1:
+!             5| let work = k: builtins.foldl' (a: i: a + i) k (builtins.genList (i: i) 100); in
+!             6| toString {
+!              | ^
+!             7|   __toString = self: builtins.listToAttrs [
+! 
+!        … while using the result of the `__toString` attribute
+!          at /pwd/origin-of-a-text.nix:7:3:
+!             6| toString {
+!             7|   __toString = self: builtins.listToAttrs [
+!              |   ^
+!             8|     { name = "outPath"; value = builtins.genList work 60 ++ [ (throw "x") ]; }
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1

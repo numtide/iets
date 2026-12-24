@@ -128,3 +128,44 @@ fn handles_stay_between_questions() {
     vm.drop_handle(root);
     assert!(vm.returns() > 10);
 }
+
+/// Two threads fill two parts of the heap. A view in the lower part is made after its owner in the upper part.
+#[test]
+fn an_old_view_keeps_a_new_owner() {
+    let (_lock, mut vm) = vm_with(Options { threads: many(2), ..stress(1) });
+    vm.heap.share();
+    let fence = vm.heap.new_border();
+    let lower = vm.heap.take_area();
+    vm.heap.set_area(crate::heap::Area::default());
+    assert!(vm.heap.keep_room(false));
+    let bytes: Vec<u8> = (0..4000).map(|i| b'a' + (i % 23) as u8).collect();
+    let numbers: Vec<Word> = (0..200).filter_map(small_int_word).collect();
+    vm.heap.string(&[b'-'; 5000], 0);
+    let (text, list) = (vm.heap.string(&bytes, 0), vm.heap.list(&numbers));
+    let upper = vm.heap.take_area();
+    vm.heap.set_area(lower);
+    let part = vm.heap.slice(&vm.syms, text, 100..3100, 0);
+    let tail = vm.heap.tail(list);
+    let both = vm.heap.list(&[part, tail, text]);
+    assert!(
+        [part, tail, both].iter().all(|&word| word < fence.objects) && text > fence.objects && list > fence.objects
+    );
+    vm.heap.join(vec![upper]);
+    let args = vm.machine.sp;
+    unsafe { vm.collect(0, fence, Active::Native { args, words: &mut [], held: &mut [], caller: None }) };
+    let first = vm.heap.item(both, 2);
+    assert!(first < text, "the texts before it are gone");
+    assert!(*vm.text_of(part) == bytes[100..3100] && *vm.text_of(first) == bytes);
+    assert_eq!(vm.heap.items(tail).expect("a list"), &numbers[1..]);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a table has the word")]
+fn a_word_that_nobody_renewed_is_found() {
+    let (_lock, mut vm) = vm_with(Options::default());
+    let text = vm.heap.string(&[b'x'; 200], 0);
+    check::check_words(&mut vm);
+    vm.heap.by_word.texts[0] = text + 1;
+    check::check_words(&mut vm);
+}

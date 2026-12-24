@@ -15,8 +15,7 @@ use crate::word::*;
 pub(crate) const DEAD: Word = 0xC000_0007;
 
 /// The plan for all words.
-pub(super) struct Slide<'v> {
-    shapes: &'v Shapes,
+pub(super) struct Slide {
     objects: Area,
     thunks: Area,
     object_regions: Vec<Region>,
@@ -26,8 +25,17 @@ pub(super) struct Slide<'v> {
     moves: Moves,
 }
 
+struct Unchanged<'v>(&'v Shapes);
+
 // SAFETY: the evaluator does not run, so nobody changes a table.
-unsafe impl Sync for Slide<'_> {}
+unsafe impl Sync for Unchanged<'_> {}
+
+impl Unchanged<'_> {
+    #[inline(always)]
+    fn shapes(&self) -> &Shapes {
+        self.0
+    }
+}
 
 fn plan(area: &Area, crew: Crew) -> (Vec<Region>, Word) {
     let counts = crew.collect(area.regions(), |region| area.count(region));
@@ -36,19 +44,13 @@ fn plan(area: &Area, crew: Crew) -> (Vec<Region>, Word) {
     (regions, end)
 }
 
-impl<'v> Slide<'v> {
+impl Slide {
     /// Returns the new ends, too.
-    pub fn new(
-        shapes: &'v Shapes,
-        (objects, thunks): (Area, Area),
-        moves: Moves,
-        root_frame: Word,
-        crew: Crew,
-    ) -> (Slide<'v>, EndWords) {
+    pub fn new((objects, thunks): (Area, Area), moves: Moves, root_frame: Word, crew: Crew) -> (Slide, EndWords) {
         let (object_regions, objects_end) = plan(&objects, crew);
         let (thunk_regions, thunks_end) = plan(&thunks, crew);
         let ends = EndWords { objects: objects_end, thunks: thunks_end };
-        (Slide { shapes, objects, thunks, object_regions, thunk_regions, root_frame, moves }, ends)
+        (Slide { objects, thunks, object_regions, thunk_regions, root_frame, moves }, ends)
     }
 
     #[inline(always)]
@@ -88,12 +90,12 @@ impl<'v> Slide<'v> {
     }
 
     /// Before the move: the new words of all objects and of all thunks.
-    pub fn starts(&self) -> [Vec<Word>; 2] {
+    pub fn starts(&self, shapes: &Shapes) -> [Vec<Word>; 2] {
         let mut starts = [Vec::new(), Vec::new()];
         for region in 0..self.objects.regions() {
             self.objects.each(&self.object_regions, region, |w, to| unsafe {
                 starts[0].push(to);
-                size_of_object(self.shapes, at(w)).div_ceil(2)
+                size_of_object(shapes, at(w)).div_ceil(2)
             });
         }
         for region in 0..self.thunks.regions() {
@@ -111,19 +113,20 @@ impl<'v> Slide<'v> {
     }
 
     /// Gives all words their new values, and moves the objects and the thunks.
-    pub unsafe fn move_all(&self, crew: Crew) {
-        move_area(&self.objects, &self.object_regions, crew, |w| unsafe { self.object(at(w)).div_ceil(2) });
+    pub unsafe fn move_all(&self, shapes: &Shapes, crew: Crew) {
+        let table = Unchanged(shapes);
+        move_area(&self.objects, &self.object_regions, crew, |w| unsafe { self.object(table.shapes(), at(w)).div_ceil(2) });
         move_area(&self.thunks, &self.thunk_regions, crew, |w| unsafe { self.thunk(at(w)) });
     }
 
     /// Returns the number of words.
     #[inline(always)]
-    unsafe fn object(&self, object: *mut u32) -> usize {
+    unsafe fn object(&self, shapes: &Shapes, object: *mut u32) -> usize {
         unsafe {
             let (head, second) = read_pair(object);
             let kind = head as u8;
             if kind == Kind::Set as u8 {
-                let size = self.shapes.size(second) as usize;
+                let size = shapes.size(second) as usize;
                 self.cells(object.add(SLOTS), size);
                 return SLOTS + size;
             } else if kind == Kind::Frame as u8 {
@@ -134,7 +137,7 @@ impl<'v> Slide<'v> {
                 *object.add(1) = self.frame(second);
                 return 2;
             }
-            let size = size_of_object(self.shapes, object);
+            let size = size_of_object(shapes, object);
             if kind == Kind::List as u8 {
                 let items = items_in_list(head >> 8, second);
                 self.cells(object.add(items.start), items.len());

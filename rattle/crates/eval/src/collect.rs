@@ -11,13 +11,20 @@
 //!    words, addresses and slices that it had are wrong after the call. Only the function in the table of the builtins can say so.
 //!    A function that it calls needs a `Caller`, and it gives `Caller::Any` to what it calls while it has other words.
 //! 4. The program has only handles while it calls something that takes `Caller::Program`.
-//! 5. A table of `Vm` that keeps words has to give them to `tables` below. A number that comes from a word, such as a key or a
-//!    hash, has to be made again.
-//! 6. A new kind of object needs its size and its cells in `mark.rs` and `slide.rs`, and in `old.rs` if something writes to it
+//! 5. A safe point can free the list of an `OriginId` if nothing live has this origin. Then another entry gets the number. Code that
+//!    reads an origin after a call with a safe point of its own makes this call inside of `Vm::keeping`.
+//! 6. What outlives a safe point in a field of `Vm`, and is a word or comes from one, such as a key or a hash, belongs to
+//!    `move_tables` in `tables.rs`. That function names all fields, so a new one does not compile without an answer. A table that
+//!    only makes something faster goes into `ByWord`. A new `static` or `thread_local` must have no words.
+//! 7. A word in the code stays good only if `keep_all` comes after it, and only the main thread can do that. A helper has to stop.
+//! 8. An answer about a cell is old as soon as something is forced or called, also if the word is still the same: a thunk has a
+//!    value now, a text has a symbol now. So a loop asks again after each item that was not done. See `elem`.
+//! 9. A new kind of object needs its size and its cells in `mark.rs` and `slide.rs`, and in `old.rs` if something writes to it
 //!    after it was made. An operation that reads a slot needs an `Arg` or an `Operand` that `uses.rs` knows.
 //!
 //! With `Options::collect_stress`, each safe point frees all that it can, and what is freed gets a pattern that no value has. So
-//! a break of the rule soon gives a crash or a wrong value.
+//! a break of the rule soon gives a crash or a wrong value. A debug build also checks after each collection and each way back that
+//! every word in the heap and in the tables is the start of something.
 //!
 //! # How a safe point knows what native code has
 //!
@@ -43,6 +50,7 @@ mod pause;
 mod results;
 mod roots;
 mod slide;
+mod tables;
 mod team;
 #[cfg(test)]
 mod tests;
@@ -67,6 +75,7 @@ use goal::{Goal, Weight};
 use held::Handles;
 use mark::{Ground, Marker};
 use old::Crossings;
+use results::Copy;
 use roots::SortedRoots;
 use slide::{DEAD, Slide};
 use team::Crew;
@@ -115,8 +124,12 @@ pub(crate) struct Collector {
     /// How often the heap was collected, and how often a copy of it went back.
     count: u64,
     returns: u64,
-    /// There is a copy of the heap. See `results.rs`.
-    has_copy: bool,
+    /// See `results.rs`. Nothing before its ends has moved since.
+    copy: Option<Copy>,
+    /// How many copies there were.
+    copies: u64,
+    /// The origins that native code reads after a call with a safe point of its own. See `Vm::keeping`.
+    origins: Vec<OriginId>,
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
     all_points: usize,
@@ -161,12 +174,19 @@ impl Collector {
             tried: (usize::MAX, 0),
             count: 0,
             returns: 0,
-            has_copy: false,
+            copy: None,
+            copies: 0,
+            origins: Vec::new(),
             points: 0,
             all_points: 0,
             handles: Handles::default(),
             uses: None,
         }
+    }
+
+    /// Whether no native code has given something to keep.
+    pub(super) fn is_empty(&mut self) -> bool {
+        self.origins.is_empty() && self.handles.words().next().is_none()
     }
 
     /// `last` is the upper record that has a look. The records of all later looks are gone.
@@ -442,6 +462,7 @@ impl Vm {
     /// Returns what is live after the fence.
     unsafe fn collect(&mut self, first: usize, fence: EndWords, active: Active) -> Weight {
         self.collector.count += 1;
+        self.drop_copy_after(fence);
         let crew = self.crew(bytes_before(self.heap.end_words()) - bytes_before(fence));
         unsafe {
             if crew.count > 1 {
@@ -472,11 +493,11 @@ impl Vm {
         let mut fp = 0;
         let seen;
         self.swap_failed();
-        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, sets, collector, par, .. } = self;
+        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, .. } = self;
         let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
         let ground = Ground::new((shapes, code, origins), uses, areas, readers);
-        unsafe {
+        let slide = unsafe {
             let mut marker = Marker::<MANY>::new(&ground);
             match &mut active {
                 Active::Value(value) => marker.root(*value),
@@ -501,14 +522,15 @@ impl Vm {
             for word in files.cells().chain(words).chain(collector.handles.words()) {
                 marker.root(word);
             }
-            for failure in &mut par.failed {
-                marker.root_word(&raw mut failure.thunk);
-            }
+            par.failed.iter().for_each(|failure| marker.word(failure.thunk));
             for place in error.places() {
                 if let Place::Attribute(origin, _) | Place::Set(origin, _) = place {
                     marker.origin(origin);
                 }
             }
+            collector.origins.iter().for_each(|&origin| {
+                marker.origin(origin);
+            });
             let old = collector.crossings.pieces(&collector.borders, fence, collector.is_mixed);
             marker.finish(&old, crew);
             while marker.aliases(aliases) {
@@ -517,29 +539,25 @@ impl Vm {
             let roots = marker.roots.sorted();
             seen = ground.seen();
             let (areas, moves) = ground.end();
-            let (slide, ends) = Slide::new(shapes, areas, moves, heap.root_frame, crew);
+            let (slide, ends) = Slide::new(areas, moves, heap.root_frame, crew);
             clean_stack(&slide, segment, machine.sp, &roots);
             roots.change(crew, |w| slide.word(w));
             drvs.move_attributes(are_needed, |w| slide.new_word(w));
-            origins.move_lists(|list| slide.new_word(list));
-            aliases.move_words(|w| slide.new_word(w));
-            par.team.move_words(|w| slide.new_word(w));
-            error.cycle = slide.new_word(error.cycle).unwrap_or(NONE);
-            sets.forget_searches();
-            let starts = cfg!(debug_assertions).then(|| slide.starts());
-            slide.move_all(crew);
+            let starts = cfg!(debug_assertions).then(|| slide.starts(shapes));
+            slide.move_all(shapes, crew);
             let poison = (self.options.collect_stress != 0).then_some(POISON);
             let clean = |from, to| crew.clean(from, to);
             collector.borders.retain(|border| border.objects <= fence.objects);
             slide.borders().for_each(|objects| collector.borders.push(EndWords { objects, ..ends }));
             collector.settled = ends;
             collector.crossings.note_collection(old, fence, ends);
-            heap.shrink(ends, poison, |w| slide.new_word(w), &clean);
+            heap.shrink(ends, poison, &clean);
             if let Some(starts) = starts {
                 heap.note_starts(fence, starts);
             }
-            shapes.forget_lists();
-        }
+            slide
+        };
+        self.move_tables(&|word| slide.new_word(word));
         self.swap_failed();
         match active {
             Active::Value(_) => {}

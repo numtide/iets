@@ -2,7 +2,7 @@
 # `quick.sh` runs all lines that are active. A package of the plan makes the line of its work active.
 #
 # The number after a sign is what the file NIXEVAL_COUNTS has to show at least, in the sum of all programs. Without that, a
-# setting that has no effect any more would look good.
+# setting that has no effect any more would look good. A way with `only=often` is for the programs with the line "# often".
 plain     NIXEVAL_WORKERS=1
 threads   NIXEVAL_WORKERS=8  tasks>1000
 race      NIXEVAL_WORKERS=16 NIXEVAL_START=0 NIXEVAL_BATCH=1  tasks>1000
@@ -10,3 +10,5 @@ copies    NIXEVAL_WORKERS=1 NIXEVAL_HEAP_STEP=0  copies>50
 borders   NIXEVAL_WORKERS=1 NIXEVAL_COLLECT_STRESS=30  collections>1000
 back      NIXEVAL_WORKERS=1 NIXEVAL_COLLECT_STRESS=7  returns>50
 pauses    NIXEVAL_WORKERS=8 NIXEVAL_START=0 NIXEVAL_BATCH=1 NIXEVAL_COLLECT_STRESS=30  collections>1000
+often     NIXEVAL_WORKERS=1 NIXEVAL_COLLECT_STRESS=1  only=often  collections>1000
+stops     NIXEVAL_WORKERS=8 NIXEVAL_START=0 NIXEVAL_BATCH=1 NIXEVAL_COLLECT_STRESS=3  only=often  collections>100

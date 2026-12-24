@@ -1,4 +1,5 @@
 # --strict | `elem` finds a text that becomes a name while it evaluates the items before it
+# often
 let
   inherit (builtins) attrNames elem foldl' genList head length seq tail;
   nameOf = text: head (attrNames { ${text} = 1; });
@@ -12,4 +13,4 @@ let
   alone = k: let name = nameOf "alone-${toString k}"; in
     elem ("al" + "one-${toString k}") ([ (seq name (work 1)) ] ++ genList work 40 ++ [ name 3 4 ]);
   known = k: let text = "known-${toString k}"; in [ (elem text [ (work 1) (nameOf text) ]) (elem text [ (nameOf "${text}?") (work 2) "known" ]) ];
-in map (k: [ (shared k) (alone k) (known k) ]) (genList (k: k) 60)
+in map (k: [ (shared k) (alone k) (known k) ]) (genList (k: k) 15)

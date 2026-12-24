@@ -14,6 +14,7 @@
 #   # parallel        the state `idle` is possible
 #   # fails           Nix gives an error. A program without this line that ends with an error compares nothing: its state is `test`
 #   # again WHY       it may start again, because of WHY
+#   # often           it also runs in the ways with `only=often`: with so many collections, others need too much time
 set -u
 . "$(dirname "$0")/../lib.sh"
 mode=$1; bin=$(full_path "$2"); shift 2
@@ -92,9 +93,13 @@ runs=0
 rm -f "$SCRATCH"/counts.*
 while read -r way settings; do
   need=$(grep -o '[a-z]*>[0-9]*' <<<"$settings")
-  settings=$(sed 's/ *[a-z]*>[0-9]*//' <<<"$settings")
-  for name in "${names[@]}"; do echo "$way $name $settings"; done | sed 's/ *$//' | xargs -P "${JOBS_WAYS:-3}" -L 1 "$tests/ways/run.sh" batch "$bin"
-  runs=$((runs + ${#names[@]}))
+  only=$(sed -n 's/.* only=\([a-z]*\).*/\1/p' <<<"$settings")
+  settings=$(sed 's/ *[a-z]*>[0-9]*//; s/ *only=[a-z]*//' <<<"$settings")
+  some=()
+  for name in "${names[@]}"; do [ -n "$only" ] && ! has "$name" "$only" || some+=("$name"); done
+  [ ${#some[@]} != 0 ] || continue
+  for name in "${some[@]}"; do echo "$way $name $settings"; done | sed 's/ *$//' | xargs -P "${JOBS_WAYS:-3}" -L 1 "$tests/ways/run.sh" batch "$bin"
+  runs=$((runs + ${#some[@]}))
   if [ -n "$need" ]; then
     found=$(count "${need%>*}" "$SCRATCH/counts.$way")
     runs=$((runs + 1))

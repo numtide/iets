@@ -93,7 +93,11 @@ settings change that for each program that a script starts:
 - `NIXEVAL_START=0 NIXEVAL_BATCH=1`: the helpers start at the first cell and not after 100 of them, and each cell with work goes to
   a helper, not a group of 4. A small program tests nothing of the threads without this.
 
-Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `gate.sh` has to be good, and also `gate.sh races`.
+Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `gate.sh` has to be good. Its last part is `races`: only
+ThreadSanitizer finds a wrong order of memory, because the processors of the tests do not show it.
+
+After a change of `collect*`, or a new field that keeps a word, also write a program for `ways` that fails without the new code. Give it the
+line "# often", if a collection has to come between two calls: then it also runs with one at each safe point.
 The random programs find less than half of the faults that somebody puts into the threads. So read each such change for races, too.
 
 ## States of a case

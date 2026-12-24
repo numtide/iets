@@ -23,9 +23,9 @@ rustc_bin=$CARGO_TARGET_DIR/release/nixeval
 mkdir -p "$GATE"
 
 parts=(build units quick quick-rustc library order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
-  repeat-server repeat-nixpkgs instructions limits scopes growth items threads tables packages edits systems fuzz fuzz-state)
-# These run only if you name them. A change of data that several threads use needs `races`, which takes 5 minutes.
-others=(races scaling)
+  repeat-server repeat-nixpkgs instructions limits scopes growth items threads tables packages edits systems fuzz fuzz-state races)
+# These run only if you name them.
+others=(scaling)
 
 not_run() { echo "$*"; exit 3; }
 info() { echo "$*"; exit 4; }

@@ -20,7 +20,7 @@ task of its own.
 | builtins, 17 files with 1,415 cases | 17 | 17 | 17 | 17 | 17 | 17 | 17 |
 | edits, 61 cases with 4 runs each | 244 | 242 | 242 | 242 | 242 | 242 | 242 |
 | garbage, 60 programs with 1 thread and with the default | 120 | 120 | 120 | 120 | 120 | 120 | 120 |
-| ways, 41 programs in 7 ways | 286 | 262 | 262 | 262 | 262 | 262 | 262 |
+| ways, 53 programs in 7 ways, and 10 of them in 2 more | 399 | 375 | 375 | 375 | 375 | | 375 |
 | workloads | 11 | 11 | 11 | 11 | 11 | 11 | 11 |
 | nixpkgs, sample | 725 | 725 | 725 | 725 | 725 | 725 | 725 |
 | nixpkgs in one process, JSON and warnings | 1 | 1 | 1 | 1 | | | |
@@ -31,8 +31,11 @@ task of its own.
 - All of nixpkgs and the 37 private systems are right with 1, 2, 4, 8 and 16 threads. **The private systems need
   `NIXEVAL_SOURCES`**, folders with the source trees that the flakes lock (`hosts.sh` sets it), because this program downloads
   nothing. Without it, none of the 37 evaluates. Their names and results are not in this repository.
-- The suite `ways` runs 40 programs with 1 thread, with 8, with 16 and small tasks, with copies of the process, and with collections
-  at many places, with 1 and with 8 threads. 3 more programs are only in `gate.sh slow`. The programs that differ are below.
+- The suite `ways` runs 53 programs with 1 thread, with 8, with 16 and small tasks, with copies of the process, and with collections
+  at many places, with 1 and with 8 threads. 3 more programs are only in `gate.sh slow`. The programs that differ are below. Its
+  numbers are for the repair of the words that tables kept, and all others in the table are for `8f19af54`.
+- On the machine of the tests, `iets/eval-okay-virtual-copy` is `BAD` since 2026-12-24: the Nix store there has the object now that the
+  test expects to be missing. The program of the commit before fails in the same way.
 - The suite `garbage` runs 60 programs that make much garbage. Two of them need more memory than Nix: `loop-fold` (467 MB with one
   thread, 475 MB with the default, 466 MB in Nix) and `loop-try` (107, 114 and 81 MB).
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
@@ -41,7 +44,7 @@ task of its own.
   30th and 100th safe point, with 1 and with 8 threads.
 - ThreadSanitizer: no race in two runs of all quick suites with 8 threads and small tasks (a build with rustc). The
   second run had a collection at each third safe point.
-- Unit tests: 233 passed with Rattle and 236 with rustc, 0 failed.
+- Unit tests: 237 passed with Rattle and 240 with rustc, 0 failed.
 - Random programs for the final commit: 20 minutes. 3,000 about scopes with both kinds of checks and 18,000 with
   collections; 7,000 with shared items, 5,000 with texts and lists that grow, and 400 with packages, in each way; 80,000 short
   ones with 1 and with 8 threads, most of them with collections; 800 edits of projects, 80 edits of systems, 1,000 TOML documents, and
@@ -171,6 +174,26 @@ quick suites had to find it.
 - In the prototypes of the plan, `random/items.py` found 14 of 40 faults in the threads and 26 of 40 in the collector, and
   `random/edits.py` 12 of 37 in the images. Most of the others are limits, counters and settings. So a change of the threads
   also needs a reader who looks for races.
+
+After the merge of the collector, a review put 28 faults into places that keep words, and the suites did not find 13 of them. It also
+found three faults that were there. The programs of `ways` whose names end in `garbage`, `results` or `items`, and some more, are for
+them. 37 faults, one at a time in a build with rustc:
+
+| Fault | Found by |
+|---|---|
+| The three of the review: `elem`, the hash of a long text, the origin in `peeled_more` | `ways` |
+| Two that were there, too, and that the list in `collect/tables.rs` showed: the copy of the heap after an inner collection, and `scopedImport` in a helper | `ways`, and for the second one a unit test, because `ways` sees it only in 2 of 16 runs |
+| A word that a safe point does not name: the separator, the long text, `found`, the keys, `seen` | `ways` |
+| A table that `move_tables` leaves out: searches, plans of `removeAttrs`, hashes, texts, origins; and all of them after a way back | `ways` |
+| The same for failed thunks and their recipes, and for the tasks of helpers | `ways`, in 5 to 9 of 12 runs, so `gate.sh` with its many runs |
+| The word of `tryEval`, handles, `keep_all`, cells of files and messages at a way back, the depth of a value from a helper, two faults in growing views | `ways` |
+| Aliases, words on the stack, literals, the identity of a function | `gate.sh collections` |
+| A view in the old part of the heap with an owner in the new part | the unit test `an_old_view_keeps_a_new_owner` |
+| A `publish` without `Release` | `gate.sh races` only |
+
+Four have no effect that a test could see. `Errors::cycle` always lies before the fence, because only a native call runs while an error is on
+its way. A helper never uses its old errors. Tasks that stay after a caught error cost only time. `elem` also looks again after a
+collection at an item that has a value: this counts only if another thread makes the symbol at that moment.
 
 ## Wide inputs
 

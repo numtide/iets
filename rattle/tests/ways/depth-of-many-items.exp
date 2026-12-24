@@ -1,0 +1,26 @@
+! error:
+!        … while calling the 'toString' builtin
+!          at /pwd/depth-of-many-items.nix:9:4:
+!             8|   at = n: if n == 0 then length (concatLists [ [ ] (map (x: x) items) ]) + foldl' (a: b: a + b) 0 items else 1 + at (n - 1);
+!             9| in toString [ (at 8000) items ]
+!              |    ^
+!            10|
+! 
+!        … while evaluating the first argument passed to builtins.toString
+! 
+!        … in an operand of '+'
+!          at /pwd/depth-of-many-items.nix:8:114:
+!             7|   items = genList (i: down (2500 + i)) 300;
+!             8|   at = n: if n == 0 then length (concatLists [ [ ] (map (x: x) items) ]) + foldl' (a: b: a + b) 0 items else 1 + at (n - 1);
+!              |                                                                                                                  ^
+!             9| in toString [ (at 8000) items ]
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: stack overflow; max-call-depth exceeded
+!        at /pwd/depth-of-many-items.nix:6:47:
+!             5|   inherit (builtins) concatLists foldl' genList length;
+!             6|   down = n: if n == 0 then 0 else 1 + down (n - 1);
+!              |                                               ^
+!             7|   items = genList (i: down (2500 + i)) 300;
+= 1

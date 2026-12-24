@@ -305,8 +305,8 @@ impl Part {
     #[inline(always)]
     pub const fn step(self) -> usize {
         match self {
-            Part::Objects => 32 << 20,
-            Part::Thunks => 16 << 20,
+            Part::Objects => 16 << 20,
+            Part::Thunks => 8 << 20,
         }
     }
 

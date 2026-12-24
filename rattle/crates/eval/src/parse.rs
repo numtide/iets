@@ -397,7 +397,10 @@ pub fn parse(t: &[u8], y: &mut Syms, dir: &[u8], late: bool, out: &mut Tree) -> 
 
 /// Whether the text has the grammar of Nix only if somebody knows the folder for its relative paths.
 pub fn has_relative_path(t: &[u8]) -> bool {
-    let (mut syms, mut tree) = (Syms::new(), Tree::new());
+    if !t.contains(&b'/') {
+        return false;
+    }
+    let (mut syms, mut tree) = (Syms::small(), Tree::new());
     let mut fails = |dir| parse(t, &mut syms, dir, false, &mut tree).is_err();
     fails(b"") && !fails(b"/")
 }

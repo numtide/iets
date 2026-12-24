@@ -1,6 +1,6 @@
 //! The start of the evaluator for a host. `eval_core.h` is the interface, and `native/desk.c` has the functions of `ec_core`.
 
-use std::thread::Builder;
+use std::thread::{Builder, JoinHandle};
 
 use native::host;
 use native::host::layout::{self, flag};
@@ -30,7 +30,7 @@ pub extern "C" fn eval_core_open(host: *const u8, options: *const u8, why: *mut 
 }
 
 /// Starts the thread of the evaluator.
-fn start(from: &layout::Options) -> Result<(), String> {
+fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
     if let Some(feature) = unknown_feature(&from.features()) {
         return Err(format!("the experimental feature '{feature}' is not known"));
     }
@@ -46,7 +46,7 @@ fn start(from: &layout::Options) -> Result<(), String> {
         native::fault::use_signal_stack();
         nixeval::host::serve(options, home);
     };
-    Builder::new().stack_size(STACK).spawn(body).map(|_| ()).map_err(|error| error.to_string())
+    Builder::new().stack_size(STACK).spawn(body).map_err(|error| error.to_string())
 }
 
 fn options(from: &layout::Options) -> Options {

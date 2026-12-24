@@ -1,0 +1,6 @@
+# Differences of the evaluator behind eval_core.h that the program does not have. Nix gives the place of a call that it did not
+# evaluate yet to `forceValue` (`Value::determinePos`). A value of the evaluator has no such place, so a trace has one line less.
+place nix/eval-fail-genList-3
+place nix/eval-fail-zipAttrsWith-3
+place nix/eval-fail-zipAttrsWith-4
+place semantics/threads-first-error

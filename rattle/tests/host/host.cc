@@ -1,0 +1,461 @@
+// host.cc    a small Nix with the evaluator behind eval_core.h, for tests. run.sh says how to use it.
+//
+//   host eval ARG..          nix-instantiate --eval, but the evaluator gets the files
+//   host again FILE          many sessions, one after the other, in one process
+//   host stop [LOOP]         an interrupt in each kind of loop
+//   host dead                too little memory: Nix goes on without the evaluator
+//   host fork FILE           children of a process with an evaluator
+//   host questions           many small questions: how much memory each one keeps
+//   host memory              a flake that no disk has
+//   host open                starts that cannot work
+#include "bridge.hh"
+#include "nix/cmd/common-eval-args.hh"
+#include "nix/expr/attr-path.hh"
+#include "nix/expr/eval-gc.hh"
+#include "nix/expr/print-ambiguous.hh"
+#include "nix/expr/value-to-json.hh"
+#include "nix/expr/value-to-xml.hh"
+#include "nix/flake/settings.hh"
+#include "nix/main/shared.hh"
+#include "nix/store/store-open.hh"
+#include "nix/util/current-process.hh"
+#include "nix/util/terminal.hh"
+
+#include <chrono>
+#include <iostream>
+#include <sys/wait.h>
+#include <thread>
+
+using namespace nix;
+using Clock = std::chrono::steady_clock;
+
+static bool beginsAgain = false;
+
+/// As Nix does it: the program starts again, in the order of one thread or without the evaluator.
+[[noreturn]] void nix::coreStopped(EvalState &, const CoreStopped & e)
+{
+    if (!beginsAgain) throw e;
+    setenv("HOST_CORE", e.why == EC_CAREFUL ? "order" : "off", 1);
+    if (auto log = getEnv("_NIX_EVAL_CORE_LOG")) Bridge::append(*log, fmt("again (%s): %s\n", getenv("HOST_CORE"), e.what()));
+    auto args = tokenizeString<std::vector<std::string>>(readFile("/proc/self/cmdline"), std::string("\0", 1));
+    restoreProcessContext();
+    execv("/proc/self/exe", stringsToCharPtrs({args.begin(), args.end()}).data());
+    throw SysError("starting again");
+}
+
+static double since(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
+
+static long residentMB()
+{
+    auto words = tokenizeString<std::vector<std::string>>(readFile("/proc/self/statm"));
+    return std::stol(words.at(1)) * getpagesize() >> 20;
+}
+
+static size_t threads() { return std::distance(std::filesystem::directory_iterator("/proc/self/task"), {}); }
+
+static int problems = 0;
+
+static void check(bool isGood, const std::string & what)
+{
+    if (isGood) return;
+    problems++;
+    std::cout << "BAD: " << what << "\n";
+}
+
+struct Session
+{
+    std::shared_ptr<EvalState> state;
+    std::optional<Bridge> bridge;
+
+    explicit Session(uint32_t flags = 0)
+    {
+        state = std::make_shared<EvalState>(LookupPath{}, openStore(), fetchSettings, evalSettings);
+        std::string why;
+        if (!bridge.emplace(*state).open(why, flags)) throw Error("there is no evaluator: %s", why);
+    }
+
+    std::string json(Value & v)
+    {
+        NixStringContext context;
+        std::ostringstream out;
+        printValueAsJSON(*state, true, v, noPos, out, context, false);
+        return out.str();
+    }
+
+    std::string file(const std::string & path)
+    {
+        auto v = state->allocValue();
+        if (!bridge->file(state->rootPath(CanonPath(path)), *v)) throw Error("'%s' is not for the evaluator", path);
+        return json(*v);
+    }
+
+    /// The value of a text, without its inner values.
+    void force(std::string_view expression)
+    {
+        ec_value out;
+        auto t = text(expression);
+        bridge->ask(bridge->core->file(bridge->core->self, text("a text"), &t, 0, &out));
+    }
+
+    std::string result(std::string_view expression)
+    {
+        try {
+            force(expression);
+            return "";
+        } catch (Error & e) {
+            return e.info().msg.str();
+        }
+    }
+};
+
+static std::string byNix(const std::string & path)
+{
+    EvalState state(LookupPath{}, openStore(), fetchSettings, evalSettings);
+    Value v;
+    state.evalFile(state.rootPath(CanonPath(path)), v);
+    NixStringContext context;
+    std::ostringstream out;
+    printValueAsJSON(state, true, v, noPos, out, context, false);
+    return out.str();
+}
+
+/* ---- Modes ---- */
+
+static void again(const std::string & path)
+{
+    auto want = byNix(path);
+    long first = 0, last = 0;
+    size_t before = threads();
+    const int count = 20;
+    for (int i = 0; i < count; i++) {
+        Session session;
+        check(session.file(path) == want, fmt("the value of session %d", i));
+        session.bridge.reset();
+        last = residentMB();
+        check(threads() == before, fmt("%d threads are left", threads() - before));
+        if (i == 1) first = last;
+    }
+    // The collector of Nix keeps the values of each session.
+    check(last < first + 100, fmt("%d MB after 2 sessions, %d MB after %d", first, last, count));
+    std::cout << fmt("%d sessions, %d MB after the second one, %d MB after the last one\n", count, first, last);
+}
+
+/// Each one runs for a long time in another loop of the evaluator, and then fails, so a part of it runs two times.
+static const std::map<std::string, std::string> loops{
+    {"calls", "let f = n: if n == 0 then 0 else f (n - 1); in builtins.foldl' (a: i: a + f 1000) 0 (builtins.genList (i: i) 100000)"},
+    {"items", "builtins.length (builtins.concatLists (builtins.genList (i: builtins.genList (j: i) 1000) 100000))"},
+    {"threads", "builtins.foldl' (a: b: a + b) 0 (map (i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 10000)) (builtins.genList (i: i) 10000))"},
+    {"sort", "builtins.length (builtins.sort (a: b: a < b) (builtins.genList (i: i * 7919 / 13) 10000000))"},
+    {"equal", "let x = i: builtins.genList (j: { a = j; }) 10000000; in x 1 == x 2"},
+    {"deep", "builtins.deepSeq (builtins.genList (i: { a = [ i ]; }) 10000000) 1"},
+    {"json", "builtins.stringLength (builtins.toJSON (builtins.genList (i: { a = [ i ]; }) 10000000))"},
+    {"closure", "builtins.length (builtins.genericClosure { startSet = [ { key = 0; } ]; operator = x: if x.key > 10000000 then [ ] else [ { key = x.key + 1; } ]; })"},
+    {"text", "builtins.stringLength (builtins.foldl' (a: i: a + \"text\") \"\" (builtins.genList (i: i) 200000))"},
+    {"replace", "let t = builtins.concatStringsSep \"a\" (builtins.genList toString 10000000); in builtins.stringLength (builtins.replaceStrings [ \"a\" ] [ \"b\" ] t)"},
+    {"hash", "builtins.foldl' (a: i: builtins.hashString \"sha512\" a) \"\" (builtins.genList (i: i) 10000000)"},
+    {"match", "builtins.length (builtins.filter (i: builtins.match \"(a|b)*c\" \"ababababab${toString i}\" == null) (builtins.genList (i: i) 10000000))"},
+    {"caught", "builtins.length (builtins.filter (i: (builtins.tryEval (throw \"x\")).success) (builtins.genList (i: i) 10000000))"},
+    {"sets", "builtins.length (builtins.attrNames (builtins.foldl' (a: i: a // { ${toString i} = i; }) { } (builtins.genList (i: i) 1000000)))"},
+    {"groups", "builtins.length (builtins.attrNames (builtins.groupBy (i: toString (i / 3)) (builtins.genList (i: i) 10000000)))"},
+    {"names", "let s = builtins.listToAttrs (builtins.genList (i: { name = toString i; value = i; }) 1000000); in builtins.length (builtins.concatMap (i: builtins.attrNames s) (builtins.genList (i: i) 1000))"},
+    {"known", "let x = builtins.genList (i: { a = i; }) 3000000; in builtins.deepSeq x (builtins.foldl' (a: i: a && x == builtins.map (y: y) x) true (builtins.genList (i: i) 1000))"},
+};
+
+static void stop(const std::string & only)
+{
+    const double most = 5000 * std::stod(getEnv("SLOWER").value_or("1"));
+    double worst = 0;
+    int hits = 0;
+    for (auto & [name, expression] : loops) {
+        if (!only.empty() && name != only) continue;
+        // No collector runs, so the values of one loop are enough for one session.
+        Session session;
+        for (int delay : {30, 300, 1500}) {
+            std::string failing = "builtins.seq (" + expression + ") (throw \"the end\")", got;
+            std::atomic<bool> isReady = false;
+            bool isStopped = false;
+            Clock::time_point stopped;
+            std::thread other([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+                if (isReady) return;
+                stopped = Clock::now();
+                session.bridge->core->stop(session.bridge->core->self);
+            });
+            try {
+                session.force(failing);
+            } catch (Interrupted &) {
+                got = "interrupted";
+            } catch (Error & e) {
+                got = e.info().msg.str();
+            } catch (CoreStopped & e) {
+                got = e.what();
+                isStopped = true;
+            }
+            isReady = true;
+            auto end = Clock::now();
+            other.join();
+            if (got == "interrupted") {
+                hits++;
+                auto took = std::chrono::duration<double, std::milli>(end - stopped).count();
+                worst = std::max(worst, took);
+                check(took < most, fmt("'%s' went on for %.0f ms after the interrupt", name, took));
+            } else
+                check(got == "the end", fmt("'%s' gives '%s'", name, got));
+            if (isStopped) break;
+            // The interrupt can come after the end of the question. Then it is for the next one.
+            session.result("1");
+            check(session.result("1") == "", "a question after an interrupt fails");
+        }
+    }
+    check(!only.empty() || hits >= int(loops.size()), fmt("only %d interrupts", hits));
+    std::cout << fmt("%d interrupts, the slowest one took %.0f ms\n", hits, worst);
+}
+
+static void dead()
+{
+    setenv("BRIDGE_BYTES", "300000000", 1);
+    Session session;
+    uint32_t why = 0;
+    std::string what;
+    try {
+        session.force("builtins.foldl' (a: b: a + b.i) 0 (builtins.genList (i: { inherit i; j = [ i i i i i i i i ]; }) 20000000)");
+    } catch (CoreStopped & e) {
+        why = e.why;
+        what = e.what();
+    }
+    check(why == EC_DEAD, fmt("the class of the error is %d", why));
+    Value v;
+    session.state->eval(session.state->parseExprFromString("1 + 1", session.state->rootPath(CanonPath::root)), v);
+    check(v.integer().value == 2, "Nix cannot go on");
+    // Each later question fails in the same way.
+    try {
+        session.force("1");
+        check(false, "a question to a dead evaluator has an answer");
+    } catch (CoreStopped & e) {
+        check(e.why == EC_DEAD, "a second error has another class");
+    }
+    auto start = Clock::now();
+    session.bridge.reset();
+    check(since(start) < 1000, "the end waits");
+    std::cout << what << "\n";
+}
+
+static void children(const std::string & path)
+{
+    Session session;
+    auto want = session.file(path);
+    for (int i = 0; i < 20; i++) {
+        pid_t child = fork();
+        if (!child) {
+            Value v;
+            session.state->eval(session.state->parseExprFromString("1 + 1", session.state->rootPath(CanonPath::root)), v);
+            _exit(v.integer().value == 2 ? 0 : 1);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        check(status == 0, fmt("the status of a child is %d", status));
+    }
+    session.bridge->forgetFiles();
+    check(session.file(path) == want, "the evaluator gives another value after its children");
+    std::cout << "20 children\n";
+}
+
+static void questions()
+{
+    Session session;
+    session.force("map (i: i) [ 1 2 3 ]");
+    for (std::string expression : {"1 + 1", "throw \"x\"", "builtins.length (builtins.genList (i: { a = i; }) 1000)", "let", "abc"}) {
+        const int count = std::stoi(getEnv("COUNT").value_or("20000"));
+        auto want = session.result(expression);
+        long before = residentMB();
+        auto start = Clock::now();
+        for (int i = 0; i < count; i++) check(session.result(expression) == want, "another answer");
+        std::cout << fmt("%-60s %5.1f us and %5.1f KB for each question\n", expression, since(start) * 1000 / count, (residentMB() - before) * 1024.0 / count);
+    }
+}
+
+static void memory()
+{
+    evalSettings.pureEval = true;
+    Session session;
+    auto tree = make_ref<MemorySourceAccessor>();
+    tree->addFile(CanonPath("/flake.nix"), R"({ outputs = { self }: {
+      a = import ./b.nix; b = builtins.readFile ./c; d = builtins.attrNames (builtins.readDir ./.); e = self.outPath;
+      f = (derivation { name = "x"; system = "y"; builder = "z"; src = ./c; }).drvPath; g = import (self + "/b.nix"); }; })");
+    tree->addFile(CanonPath("/b.nix"), "6 * 7");
+    tree->addFile(CanonPath("/c"), "a text");
+    auto & state = *session.state;
+    auto at = state.store->storeDir + "/" + std::string(32, 'a') + "-source";
+    state.storeFS->mount(CanonPath(at), tree);
+    state.allowPath(state.store->parseStorePath(at));
+    auto outputs = [&](Value & flake) {
+        auto self = state.buildBindings(1);
+        self.alloc(state.s.outPath).mkString(at, {NixStringContextElem{NixStringContextElem::Opaque{state.store->parseStorePath(at)}}}, state.mem);
+        auto vSelf = state.allocValue(), arg = state.allocValue(), v = state.allocValue();
+        vSelf->mkAttrs(self);
+        auto args = state.buildBindings(1);
+        args.insert(state.symbols.create("self"), vSelf);
+        arg->mkAttrs(args);
+        state.forceAttrs(flake, noPos, "");
+        state.callFunction(*flake.attrs()->get(state.symbols.create("outputs"))->value, *arg, *v, noPos);
+        return session.json(*v);
+    };
+    Value ours, theirs;
+    auto file = state.rootPath(CanonPath(at + "/flake.nix"));
+    check(!pathExists(at), "a disk has the tree");
+    check(session.bridge->file(file, ours), "the file is not for the evaluator");
+    auto got = outputs(ours);
+    state.evalFile(file, theirs);
+    auto want = outputs(theirs);
+    check(got == want, fmt("%s, but Nix gives %s", got, want));
+    std::cout << got << "\n";
+}
+
+static void starts()
+{
+    Session session;
+    EvalState other(LookupPath{}, openStore(), fetchSettings, evalSettings);
+    std::string why;
+    auto start = Clock::now();
+    check(!Bridge(other).open(why), "a second evaluator starts");
+    check(since(start) < 1000, "the second start waits");
+    std::cout << "a second evaluator: " << why << "\n";
+    session.bridge.reset();
+
+    ec_host host{.version = EC_VERSION + 1, .size = sizeof(ec_host)};
+    ec_options options{.version = EC_VERSION, .size = sizeof(ec_options)};
+    char reason[256] = "";
+    check(!eval_core_open(&host, &options, reason, sizeof reason), "it takes a host with another version");
+    std::cout << "another version: " << reason << "\n";
+    host = {.version = EC_VERSION, .size = sizeof(ec_host)};
+    options.size--;
+    check(!eval_core_open(&host, &options, reason, sizeof reason), "it takes options with another size");
+    std::cout << "another size: " << reason << "\n";
+    Session last;
+    check(last.result("1") == "", "no evaluator starts after these errors");
+}
+
+/* ---- nix-instantiate --eval ---- */
+
+struct Request
+{
+    Strings files, attrPaths;
+    bool readsStdin = false, parses = false, strict = false, hasPlaces = true, writes = false;
+    enum { Plain, Raw, XML, JSON } format = Plain;
+};
+
+/// The printer of Nix does not know which values the evaluator has. So Nix gets them before.
+static void lookInside(Bridge & bridge, Value & v, std::set<const void *> & seen)
+{
+    bridge.look(v);
+    if (v.type() == nAttrs && seen.insert(v.attrs()).second)
+        for (auto & a : *v.attrs()) lookInside(bridge, *a.value, seen);
+    else if (v.type() == nList && seen.insert(&v).second)
+        for (auto item : v.listView()) lookInside(bridge, *item, seen);
+}
+
+static void print(EvalState & state, Bridge * bridge, const Request & request, const Bindings & autoArgs, Value & root)
+{
+    for (auto & path : request.attrPaths) {
+        auto & v = *findAlongAttrPath(state, path, autoArgs, root).first;
+        state.forceValue(v, v.determinePos(noPos));
+        Value result;
+        if (autoArgs.empty()) result = v;
+        else state.autoCallFunction(autoArgs, v, result);
+        NixStringContext context;
+        switch (request.format) {
+        case Request::Raw: std::cout << *state.coerceToString(noPos, result, context, "while generating the nix-instantiate output"); break;
+        case Request::XML: printValueAsXML(state, request.strict, request.hasPlaces, result, std::cout, context, noPos); break;
+        case Request::JSON: printValueAsJSON(state, request.strict, result, v.determinePos(noPos), std::cout, context); std::cout << std::endl; break;
+        case Request::Plain:
+            std::set<const void *> seen;
+            if (request.strict) state.forceValueDeep(result);
+            else if (bridge) lookInside(*bridge, result, seen);
+            seen.clear();
+            printAmbiguous(state, result, std::cout, &seen, &context);
+            std::cout << std::endl;
+        }
+    }
+}
+
+static void evaluateFile(EvalState & state, Bridge * bridge, const SourcePath & path, Value & v)
+{
+    try {
+        if (!bridge || !bridge->file(path, v)) state.evalFile(path, v);
+    } catch (Error & e) {
+        // nix-instantiate evaluates its files without this trace of an import.
+        auto & traces = e.unsafeInfo().traces;
+        if (!traces.empty() && filterANSIEscapes(traces.front().hint.str(), true) == fmt("while evaluating the file '%s':", path.to_string())) {
+            traces.pop_front();
+            e.recalcWhat();
+        }
+        throw;
+    }
+}
+
+static void evaluate(Strings args)
+{
+    struct Args : LegacyArgs, MixEvalArgs { using LegacyArgs::LegacyArgs; };
+    Request request;
+    Args parser("nix-instantiate", [&](Strings::iterator & arg, const Strings::iterator & end) {
+        if (*arg == "-") request.readsStdin = true;
+        else if (*arg == "--eval") ;
+        else if (*arg == "--read-write-mode") request.writes = true;
+        else if (*arg == "--parse") request.parses = true;
+        else if (*arg == "-A" || *arg == "--attr") request.attrPaths.push_back(getArg(*arg, arg, end));
+        else if (*arg == "--raw") request.format = Request::Raw;
+        else if (*arg == "--xml") request.format = Request::XML;
+        else if (*arg == "--json") request.format = Request::JSON;
+        else if (*arg == "--no-location") request.hasPlaces = false;
+        else if (*arg == "--strict") request.strict = true;
+        else if (arg->starts_with("-")) return false;
+        else request.files.push_back(*arg);
+        return true;
+    });
+    parser.parseCmdline(args);
+    if (!request.writes) settings.readOnlyMode = true;
+    if (request.attrPaths.empty()) request.attrPaths = {""};
+    auto state = std::make_shared<EvalState>(parser.lookupPath, openStore(), fetchSettings, evalSettings);
+    if (request.parses) {
+        auto e = request.readsStdin ? state->parseStdin() : state->parseExprFromFile(lookupFileArg(*state, request.files.front()));
+        e->show(state->symbols, std::cout);
+        std::cout << "\n";
+        return;
+    }
+    auto & autoArgs = *parser.getAutoArgs(*state);
+    std::optional<Bridge> bridge;
+    auto kind = getEnv("HOST_CORE").value_or("");
+    if (std::string why; kind != "off" && !bridge.emplace(*state).open(why, kind == "order" ? EC_IN_ORDER : 0)) throw Error("there is no evaluator: %s", why);
+    auto theBridge = bridge ? &*bridge : nullptr;
+    for (auto & file : request.files) {
+        auto path = resolveExprPath(lookupFileArg(*state, file));
+        Value root;
+        evaluateFile(*state, theBridge, path, root);
+        print(*state, theBridge, request, autoArgs, root);
+    }
+}
+
+int main(int argc, char ** argv)
+{
+    Strings args(argv + 1, argv + argc);
+    if (args.empty()) return 2;
+    auto mode = args.front();
+    args.pop_front();
+    int status = handleExceptions("nix-instantiate", [&] {
+        initNix();
+        initGC();
+        flakeSettings.configureEvalSettings(evalSettings);
+        if (mode == "eval") {
+            beginsAgain = true;
+            evaluate(args);
+        } else if (mode == "again") again(args.front());
+        else if (mode == "stop") stop(args.empty() ? "" : args.front());
+        else if (mode == "dead") dead();
+        else if (mode == "fork") children(args.front());
+        else if (mode == "questions") questions();
+        else if (mode == "memory") memory();
+        else if (mode == "open") starts();
+        else throw UsageError("unknown mode '%s'", mode);
+    });
+    return status ? status : problems != 0;
+}

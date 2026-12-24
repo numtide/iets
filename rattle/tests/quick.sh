@@ -6,6 +6,7 @@
 # have the state `again`.
 # PARTS="cli edits" runs only these parts.
 # WAS=FOLDER, the folder of an earlier run: prints each case that was good there and is not good now.
+# KNOWN=FILE has more lines for the file `known`.
 # The settings NIXEVAL_* and OPTIONS="--check all" are for each evaluation: OPTIONS go in front of its arguments.
 set -u
 . "$(dirname "$0")/lib.sh"
@@ -55,7 +56,7 @@ export -f in_shell rust_tests rattle_tests
 export root QUICK
 
 known=$SCRATCH/known
-{ grep -v '^#' "$tests/known"; sed '/^#/d; s/^/again /' "$tests/starts"; } | LC_ALL=C sort >"$known"
+{ grep -hv '^#' "$tests/known" ${KNOWN:-}; sed '/^#/d; s/^/again /' "$tests/starts"; } | LC_ALL=C sort >"$known"
 if [ $# = 0 ]; then
   (cd "$root" && nice -n 15 tools/build.sh o3 nixeval_cli) >"$QUICK/build.txt" 2>&1 || { grep -v ^note "$QUICK/build.txt"; exit 1; }
   bin=$OUT/nixeval_cli.o3

@@ -7,8 +7,9 @@ pub mod layout;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::thread::JoinHandle;
 
 use layout::{Functions, Object, Text};
 
@@ -23,6 +24,7 @@ unsafe extern "C" {
         why: *mut u8,
         room: usize,
         start: extern "C" fn(&layout::Options, *mut u8, usize) -> i32,
+        join: extern "C" fn(),
     ) -> *const u8;
     fn native_functions(functions: *const Functions);
     fn native_serve(failure: u64);
@@ -78,16 +80,30 @@ pub fn was_stopped() -> bool {
 /// `eval_core_open`: `start` starts the thread that calls `serve`, after the tests of the versions and of the processor.
 pub fn open(host: *const u8, options: *const u8, why: *mut u8, room: usize, start: Start) -> *const u8 {
     *START.write().expect("no panic") = Some(start);
-    unsafe { native_open(host, options, why, room, start_or_say_why) }
+    unsafe { native_open(host, options, why, room, start_or_say_why, join) }
 }
 
-type Start = fn(&layout::Options) -> std::result::Result<(), String>;
+type Start = fn(&layout::Options) -> std::result::Result<JoinHandle<()>, String>;
 
 static START: RwLock<Option<Start>> = RwLock::new(None);
+static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+extern "C" fn join() {
+    if let Some(thread) = THREAD.lock().expect("no panic").take() {
+        // A panic does not come here: it ends in `end`.
+        let _ = thread.join();
+    }
+}
 
 extern "C" fn start_or_say_why(options: &layout::Options, why: *mut u8, room: usize) -> i32 {
     let start = START.read().expect("no panic").expect("`open` has set it");
-    let Err(reason) = start(options) else { return 1 };
+    let reason = match start(options) {
+        Ok(thread) => {
+            *THREAD.lock().expect("no panic") = Some(thread);
+            return 1;
+        }
+        Err(reason) => reason,
+    };
     let size = reason.len().min(room - 1);
     unsafe {
         std::ptr::copy_nonoverlapping(reason.as_ptr(), why, size);

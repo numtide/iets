@@ -759,7 +759,7 @@ struct Bridge
             break;
         case nPath:
             out.kind = EC_PATH;
-            out.tree = v.pathAccessor() == &*state.rootFS ? 0 : (void *) v.pathAccessor() == (void *) &*state.corepkgsFS ? 1 : 2;
+            out.tree = v.pathAccessor() == &*state.rootFS ? 0 : v.pathAccessor() == &*ref<SourceAccessor>(state.corepkgsFS) ? 1 : 2;
             out.text = text(v.pathStrView());
             out.self = toRef(onHeap(&v));
             break;

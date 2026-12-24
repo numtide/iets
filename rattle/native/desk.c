@@ -65,6 +65,7 @@ static struct {
 
 static const ec_host *host;
 static functions core;
+static void (*join)(void); /* waits for the end of the main thread of the evaluator */
 static uint64_t asked, crossed, nested;
 static uint32_t active; /* questions that wait for their answer */
 static _Atomic uint32_t stopped;
@@ -387,6 +388,7 @@ static void f_stop(void *s) {
 }
 
 static void close_desk(void) {
+  join();
   native_uncatch();
   host = NULL;
   for (int i = 0; i < MOST_THREADS; i++) atomic_store(&limits[i], NULL);
@@ -416,8 +418,8 @@ static const ec_core own = {
 static const char *refusal(const ec_host *the_host, const ec_options *options) {
   if (atomic_load(&desk.is_broken)) return "the core of this process has ended with an error";
   if (host) return "there is a core already";
-  if (the_host->version != EC_VERSION || the_host->size != sizeof(ec_host)) return "the host has another version";
-  if (options->version != EC_VERSION || options->size != sizeof(ec_options)) return "the options have another version";
+  if (the_host->version != EC_VERSION || the_host->size != sizeof(ec_host)) return "the host has another version or size";
+  if (options->version != EC_VERSION || options->size != sizeof(ec_options)) return "the options have another version or size";
   if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("fma"))
     return "this processor has no AVX2, BMI2 or FMA";
   return NULL;
@@ -426,7 +428,8 @@ static const char *refusal(const ec_host *the_host, const ec_options *options) {
 /* Starts the thread of the evaluator, or writes why not and returns 0. */
 typedef int start(const ec_options *options, char *why, size_t room);
 
-const ec_core *native_open(const ec_host *the_host, const ec_options *options, char *why, size_t room, start *run) {
+const ec_core *native_open(const ec_host *the_host, const ec_options *options, char *why, size_t room, start *run,
+                           void (*wait)(void)) {
   static int knows_copies;
   const char *no = refusal(the_host, options);
   if (no) {
@@ -435,6 +438,7 @@ const ec_core *native_open(const ec_host *the_host, const ec_options *options, c
   }
   if (!knows_copies) knows_copies = !pthread_atfork(NULL, NULL, on_fork);
   host = the_host;
+  join = wait;
   atomic_store(&desk.dead, 0);
   atomic_store(&desk.turn, CORE);
   asked = crossed = nested = 0;

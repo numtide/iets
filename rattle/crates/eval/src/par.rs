@@ -188,7 +188,8 @@ pub unsafe fn replace(p: *mut u32, start: Word, word: Word) -> Word {
         return word;
     }
     let place = unsafe { &*(p as *const AtomicU32) };
-    // An exchange that fails is no write, but ThreadSanitizer takes it for one.
+    // An exchange that fails is no write, but ThreadSanitizer takes it for one. If two threads fill a slot at the same time, it
+    // can still report a race with a plain read after that.
     let now = place.load(Ordering::Acquire);
     if now != start {
         return now;

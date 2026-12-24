@@ -7,6 +7,7 @@
 //   host fork FILE           children of a process with an evaluator
 //   host questions           many small questions: how much memory each one keeps
 //   host memory              a flake that no disk has
+//   host unwritten           pure and read-only: only what an earlier evaluation wrote is in the store
 //   host open                starts that cannot work
 #include "bridge.hh"
 #include "nix/cmd/common-eval-args.hh"
@@ -313,6 +314,49 @@ static void memory()
     std::cout << got << "\n";
 }
 
+/// `x` needs the .drv files of two derivations, and `y` only the one that the store has.
+static void unwritten()
+{
+    auto tree = make_ref<MemorySourceAccessor>();
+    std::string d = "i: derivation { name = \"d${toString i}\"; system = \"s\"; builder = \"/b\"; }";
+    std::string needs = "is: (derivation { name = \"x\"; system = \"s\"; builder = \"/b\"; a = map (i: (import ./d.nix i).drvPath) is; }).drvPath";
+    tree->addFile(CanonPath("/d.nix"), std::move(d));
+    tree->addFile(CanonPath("/needs.nix"), std::move(needs));
+    tree->addFile(CanonPath("/first.nix"), "(import ./d.nix 5).drvPath");
+    tree->addFile(CanonPath("/x.nix"), "import ./needs.nix [ 5 3 ]");
+    tree->addFile(CanonPath("/y.nix"), "import ./needs.nix [ 5 ]");
+    auto folder = [&](EvalState & state) {
+        auto at = state.store->storeDir + "/" + std::string(32, 'b') + "-source";
+        state.storeFS->mount(CanonPath(at), tree);
+        state.allowPath(state.store->parseStorePath(at));
+        return at;
+    };
+    auto byNix = [&](const std::string & name) {
+        EvalState state(LookupPath{}, openStore(), fetchSettings, evalSettings);
+        Value v;
+        state.evalFile(state.rootPath(CanonPath(folder(state) + "/" + name)), v);
+        NixStringContext context;
+        return std::string(state.forceString(v, context, noPos, ""));
+    };
+    auto tried = [](auto && run) {
+        try {
+            return run();
+        } catch (Error & e) {
+            return e.info().msg.str();
+        }
+    };
+    evalSettings.pureEval = true;
+    byNix("first.nix");
+    settings.readOnlyMode = true;
+    Session session;
+    auto at = folder(*session.state);
+    for (std::string name : {"x.nix", "y.nix"}) {
+        auto got = tried([&] { return session.file(at + "/" + name); }), want = tried([&] { return byNix(name); });
+        check(got.find(want) != got.npos, fmt("%s gives %s, but Nix %s", name, got, want));
+        std::cout << got << "\n";
+    }
+}
+
 static void starts()
 {
     Session session;
@@ -456,6 +500,7 @@ int main(int argc, char ** argv)
         else if (mode == "fork") children(args.front());
         else if (mode == "questions") questions();
         else if (mode == "memory") memory();
+        else if (mode == "unwritten") unwritten();
         else if (mode == "open") starts();
         else throw UsageError("unknown mode '%s'", mode);
     });

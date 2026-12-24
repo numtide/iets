@@ -441,13 +441,13 @@ impl Vm {
         }
     }
 
-    /// Whether the host knows the object from this evaluation, but does not write it.
+    /// Whether the host knows the object only from this evaluation, and does not write it.
     fn is_only_named(&mut self, path: Sym) -> Result<bool, Failed> {
         let is_given = {
             let _lock = self.files.lock();
             self.options.read_only && self.files.added.given.contains(&path)
         };
-        Ok(is_given && self.file_kind(&self.syms.text(path).to_vec(), false)?.is_none())
+        Ok(is_given && !self.host_has_object(path)?)
     }
 
     /// Whether this evaluation made the store object.

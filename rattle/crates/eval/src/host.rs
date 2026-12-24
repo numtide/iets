@@ -63,6 +63,8 @@ pub struct HostState {
     /// The comments of the functions in each file, from `doc_comments`.
     docs: HashMap<FileId, HashMap<u32, (u32, u32)>>,
     errors: Vec<errors::Kept>,
+    /// The answers of `host_has_object`.
+    stored: HashMap<Sym, bool>,
     /// Who has to do the work in place of this evaluator, and why.
     other: Option<(Other, String)>,
     passes: u64,
@@ -96,6 +98,7 @@ impl HostState {
             answers: answers::Answers::default(),
             docs: HashMap::new(),
             errors: Vec::new(),
+            stored: HashMap::new(),
             other: None,
             passes: 0,
         }
@@ -198,6 +201,7 @@ impl Vm {
         match question.what {
             what::FORGET => {
                 self.forget_files();
+                self.host.stored.clear();
                 return 0;
             }
             what::FLAGS => {

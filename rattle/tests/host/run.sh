@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
 # LIBRARY is libnixcore.a of rustc, or embed.so of tools/build.sh.
-# The parts: open again stop dead fork questions memory (modes of host.cc), and `language` and `workloads` of quick.sh.
+# The parts: open again stop dead fork questions memory unwritten (modes of host.cc), and `language` and `workloads` of quick.sh.
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part.
 set -u
 . "$(dirname "$0")/../lib.sh"
@@ -10,7 +10,7 @@ OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
-[ $# -gt 0 ] || set -- open again stop dead fork questions memory language workloads
+[ $# -gt 0 ] || set -- open again stop dead fork questions memory unwritten language workloads
 clean_env
 export HOME=$SCRATCH/home SLOWER RATTLE_HOME
 mkdir -p "$HOME"

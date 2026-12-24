@@ -10,6 +10,7 @@ use super::errors::HostError;
 use super::{Vm, number_of_place};
 use crate::builtins::messages::Message;
 use crate::code::Code;
+use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, INTERRUPTED};
 use crate::run::{IN_BUILTIN, Record, record};
 use crate::word::*;
@@ -241,6 +242,22 @@ impl Vm {
             let error = there(|| HostError::new(number));
             self.fail_host(error)
         })
+    }
+
+    /// Whether the store itself has an object. `references` says yes for each object that this evaluation gave to the host, and
+    /// `type` obeys the rules of a pure evaluation.
+    pub(crate) fn host_has_object(&mut self, path: Sym) -> Result<bool, Failed> {
+        if let Some(&is_there) = self.host.stored.get(&path) {
+            return Ok(is_there);
+        }
+        self.depth_to_ask(false)?;
+        let context = [self.encoded_elem(Elem { item: path, tag: tag::PATH })];
+        let is_there = there(|| asking::realise(b"", &context)).is_ok();
+        if host::was_stopped() {
+            return Err(self.failed(Class::Interrupted, INTERRUPTED));
+        }
+        self.host.stored.insert(path, is_there);
+        Ok(is_there)
     }
 
     /// Gives a message to the host. The caller has asked `may_print`.

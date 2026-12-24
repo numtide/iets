@@ -851,6 +851,7 @@ pub fn dir_hash(p: &Path, buf: &mut DirBuf) -> io::Result<Digest32> {
     Ok(h.finalize().into())
 }
 
+#[cfg(test)]
 pub fn read_dir_kinds(p: &Path) -> io::Result<Vec<(Vec<u8>, Kind)>> {
     let mut out = Vec::new();
     for e in fs::read_dir(p)? {
@@ -868,11 +869,11 @@ fn accepts(accepted: Option<&HashSet<PathBuf>>, p: &Path) -> bool {
 
 const UNTRUSTED_TREE: Digest32 = [0; 32];
 
-/// The same two hashes `tree_fingerprint` computes, taken from the NAR dump
-/// that is already walking the tree. The dump offers every directory entry to
-/// its filter in NAR order, which is the order `tree_fingerprint` walks in, so
-/// feeding each offer to `entry` reproduces both digests byte for byte and no
-/// second `read_dir` walk is needed.
+/// A tree's two hashes, taken from the NAR dump that is already walking it:
+/// what `lstat` reports for every accepted entry (`stat_hash`) and the
+/// `(relative path, type)` of every entry the filter saw (`seen_hash`). The
+/// dump offers every directory entry to its filter, and each offer goes to
+/// `entry`.
 pub struct TreeFp {
     root_len: usize,
     stat_h: Sha256,
@@ -906,7 +907,7 @@ impl TreeFp {
     }
 
     /// One directory entry the dump offered to the filter, and what the filter
-    /// answered. Rejected entries reach `seen_hash` only, as in `walk_fp`.
+    /// answered. Rejected entries reach `seen_hash` only.
     pub fn entry(&mut self, p: &Path, t: FileType, accepted: bool) {
         let rel = &p.as_os_str().as_bytes()[self.root_len..];
         hash_tree_entry(&mut self.seen_h, rel, nar_kind(t));
@@ -940,7 +941,7 @@ fn hash_tree_entry(h: &mut Sha256, rel: &[u8], kind: Kind) {
     h.update([kind.to_u8()]);
 }
 
-fn hash_tree_stat(h: &mut Sha256, path: &Path, rel: &[u8], st: &fs::Metadata) -> io::Result<Kind> {
+fn hash_tree_stat(h: &mut Sha256, path: &Path, rel: &[u8], st: &fs::Metadata) -> io::Result<()> {
     let kind = Kind::of_file_type(&st.file_type());
     hash_tree_entry(h, rel, kind);
     let (dev, ino) = file_id(path, st);
@@ -956,70 +957,11 @@ fn hash_tree_stat(h: &mut Sha256, path: &Path, rel: &[u8], st: &fs::Metadata) ->
     if kind == Kind::Symlink {
         h.update(fs::read_link(path)?.as_os_str().as_bytes());
     }
-    Ok(kind)
-}
-
-/// Walks `root` like the NAR dump does (sorted entries, no descent into
-/// rejected directories) and hashes what `lstat` reports for every accepted
-/// entry (`stat_hash`) and the `(relative path, type)` of every entry the
-/// filter saw (`seen_hash`). No file contents are read.
-pub fn tree_fingerprint(
-    root: &Path,
-    accepted: Option<&HashSet<PathBuf>>,
-) -> io::Result<(Digest32, Digest32)> {
-    tree_fingerprint_with(root, &mut |p| accepts(accepted, p), true)
-}
-
-fn tree_fingerprint_with(
-    root: &Path,
-    accept: &mut dyn FnMut(&Path) -> bool,
-    hash_names: bool,
-) -> io::Result<(Digest32, Digest32)> {
-    let mut stat_h = Sha256::new();
-    let mut seen_h = Sha256::new();
-    let mut names = hash_names.then_some(&mut seen_h);
-    walk_fp(root, &mut Vec::new(), accept, &mut stat_h, &mut names, 0)?;
-    Ok((stat_h.finalize().into(), seen_h.finalize().into()))
-}
-
-fn walk_fp(
-    path: &Path,
-    rel: &mut Vec<u8>,
-    accept: &mut dyn FnMut(&Path) -> bool,
-    stat_h: &mut Sha256,
-    seen_h: &mut Option<&mut Sha256>,
-    depth: usize,
-) -> io::Result<()> {
-    if depth > 64 {
-        return Err(io::Error::other("tree too deep"));
-    }
-    let st = fs::symlink_metadata(path)?;
-    let kind = hash_tree_stat(stat_h, path, rel, &st)?;
-    if kind == Kind::Directory {
-        let mut entries = read_dir_kinds(path)?;
-        entries.sort();
-        let parent_len = rel.len();
-        let mut child = PathBuf::new();
-        for (name, ekind) in entries {
-            path.clone_into(&mut child);
-            child.push(OsStr::from_bytes(&name));
-            rel.push(b'/');
-            rel.extend_from_slice(&name);
-            if let Some(seen) = seen_h {
-                hash_tree_entry(seen, rel, ekind);
-            }
-            if accept(&child) {
-                walk_fp(&child, rel, accept, stat_h, seen_h, depth + 1)?;
-            }
-            rel.truncate(parent_len);
-        }
-    }
     Ok(())
 }
 
 /// NAR hash of `root` under the recorded filter, plus the `seen_hash` and the
-/// current `stat_hash`, for the slow path of `Tree` validation. The dump gives
-/// all three, so the caller never needs `tree_fingerprint` again afterwards.
+/// current `stat_hash`, for `Tree` validation. One dump gives all three.
 pub fn tree_rehash(
     root: &Path,
     accepted: Option<&HashSet<PathBuf>>,
@@ -1166,57 +1108,29 @@ mod tests {
         assert!(t.take().is_empty(), "and it leaves no observation");
     }
 
-    /// The fused fingerprint must be byte-identical to the separate walk, or
-    /// every cache entry a dump writes would miss on validation.
-    #[rstest]
-    fn dump_fingerprint_matches_the_separate_walk(#[from(tree)] dir: Tree) {
-        for accepted in [
-            None,
-            Some(
-                [dir.join("a.txt"), dir.join("sub")]
-                    .into_iter()
-                    .collect::<HashSet<PathBuf>>(),
-            ),
-        ] {
-            let mut fp = TreeFp::new(&dir).unwrap();
-            let mut filter = |p: &Path, t: FileType| {
-                let keep = accepts(accepted.as_ref(), p);
-                fp.entry(p, t, keep);
-                keep
-            };
-            nar::nar_hash_filtered(&dir, HashAlgo::Sha256, &mut filter).unwrap();
-            assert_eq!(
-                fp.finish().unwrap(),
-                tree_fingerprint(&dir, accepted.as_ref()).unwrap()
-            );
-        }
-    }
-
     #[rstest]
     #[case("/")]
     #[case("////////////////")]
-    fn rehash_matches_walk_with_trailing_separators(#[from(tree)] dir: Tree, #[case] suffix: &str) {
+    fn rehash_ignores_trailing_separators(#[from(tree)] dir: Tree, #[case] suffix: &str) {
         let mut spelling = dir.as_os_str().to_owned();
         spelling.push(suffix);
         let root = Path::new(&spelling);
         let (_, seen, stat, _) = tree_rehash(root, None).unwrap();
-        assert_eq!((stat, seen), tree_fingerprint(root, None).unwrap());
+        let (_, plain_seen, plain_stat, _) = tree_rehash(&dir, None).unwrap();
+        assert_eq!((stat, seen), (plain_stat, plain_seen));
     }
 
     #[rstest]
     fn fingerprint_changes_with_content_size_and_seen_entries(#[from(tree)] dir: Tree) {
-        let (a, sa) = tree_fingerprint(&dir, None).unwrap();
-        let (b, sb) = tree_fingerprint(&dir, None).unwrap();
+        let (_, sa, a, _) = tree_rehash(&dir, None).unwrap();
+        let (_, sb, b, _) = tree_rehash(&dir, None).unwrap();
         assert_eq!((a, sa), (b, sb));
         fs::write(dir.join("new-file"), b"x").unwrap();
-        let (c, sc) = tree_fingerprint(&dir, None).unwrap();
+        let (nar, sc, c, newest) = tree_rehash(&dir, None).unwrap();
         assert_ne!(a, c);
         assert_ne!(sa, sc);
-        let (nar, seen, stat, newest) = tree_rehash(&dir, None).unwrap();
         let written = fs::symlink_metadata(dir.join("new-file")).unwrap();
         assert_eq!(newest, mtime_secs(&written));
-        assert_eq!(stat, c);
-        assert_eq!(seen, sc);
         assert_eq!(
             nar,
             hash_to_digest(&crate::store::nar::nar_hash(&dir).unwrap())

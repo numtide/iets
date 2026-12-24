@@ -120,11 +120,6 @@ pub fn file_id(path: &Path, _m: &Metadata) -> (u64, u64) {
     rustix::fs::stat(path).map_or((0, 0), |s| (s.st_dev, s.st_ino))
 }
 
-pub fn followed_stamp(path: &Path, _m: &Metadata) -> io::Result<((u64, u64), i64)> {
-    let s = rustix::fs::stat(path)?;
-    Ok(((s.st_dev, s.st_ino), change_time(&s)))
-}
-
 pub fn opened_stamp(f: &File, _m: &Metadata) -> io::Result<((u64, u64), i64)> {
     let s = rustix::fs::fstat(f)?;
     Ok(((s.st_dev, s.st_ino), change_time(&s)))

@@ -286,7 +286,7 @@ Against real Nix, on a NixOS flake with 31 locked inputs and a devShell:
 | `nix eval --raw --option eval-cache false` | 4.28 s |
 | `iets eval --raw --no-tracing-cache` | 0.49 s |
 | `iets eval --raw`, cache miss | 0.56 s |
-| `iets eval --raw`, cache hit | 0.02 s |
+| `iets eval --raw`, cache hit, metadata-only validation | 0.02 s |
 
 The same flake's whole NixOS system configuration: `nix` 7.21 s, iets
 1.27 s uncached.

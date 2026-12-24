@@ -350,8 +350,8 @@ error names the last address.
 ## NAR
 
 The NAR iets writes is byte-identical to `nix-store --dump`. The tracing
-cache keeps the NAR hash of each copied tree, and dumps the tree again only
-when its metadata changed (`docs/explanation/caching.md`).
+cache keeps the NAR hash of each copied tree, and dumps the tree again to
+validate a hit (`docs/explanation/caching.md`).
 `docs/explanation/transports.md` says how this is tested and how fast it is.
 
 ## Known limits

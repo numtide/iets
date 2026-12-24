@@ -213,9 +213,9 @@ also hash the observed file and tree contents.
 One tree is not walked. A `path:` input that names a store path, such as
 `path:/nix/store/…-source`, whose name is the NAR hash of the directory
 itself, records only the path's kind: still a directory, so still the same
-bytes. Validating a nixpkgs pinned that way costs two system calls, where one
-`lstat` per file would cost 0.51 s. A store path whose name is not the hash
-of its content, such as a build output, keeps its tree observation.
+bytes. Validating a nixpkgs pinned that way costs two system calls instead
+of a dump of the tree. A store path whose name is not the hash of its
+content, such as a build output, keeps its tree observation.
 
 A derivation output the run built, and anything read below it, is not an
 observation. The derivation fixes the output, and the derivation follows

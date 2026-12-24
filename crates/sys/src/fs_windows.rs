@@ -177,10 +177,6 @@ pub fn ctime_ns(path: &Path, _m: &Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-pub fn followed_stamp(path: &Path, m: &Metadata) -> io::Result<((u64, u64), i64)> {
-    opened_stamp(&open_for_attributes(path, 0)?, m)
-}
-
 pub fn opened_stamp(f: &File, _m: &Metadata) -> io::Result<((u64, u64), i64)> {
     Ok((
         open_id(f).ok_or_else(io::Error::last_os_error)?,

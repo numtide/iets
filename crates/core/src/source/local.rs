@@ -502,11 +502,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         sys::fs::set_times(root, 100, true).unwrap();
-        let old = trace::tree_fingerprint(root, None).unwrap();
+        let (_, seen, stat, _) = trace::tree_rehash(root, None).unwrap();
         let mut fp = Some(TreeFp::new(root).unwrap());
         sys::fs::set_times(root, 200, true).unwrap();
         let (_, _, mtime) = dump_and_max_mtime(root, &mut fp).unwrap();
-        assert_eq!(fp.unwrap().finish(), Some(old));
+        assert_eq!(fp.unwrap().finish(), Some((stat, seen)));
         assert_eq!(mtime, 100);
     }
 

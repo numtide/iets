@@ -82,10 +82,6 @@ pub fn file_id(_path: &Path, m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 
-pub fn followed_stamp(_path: &Path, m: &Metadata) -> io::Result<((u64, u64), i64)> {
-    Ok(((m.dev(), m.ino()), change_time(m)))
-}
-
 /// The identity and change time associated with the handle supplying the bytes.
 pub fn opened_stamp(_f: &File, m: &Metadata) -> io::Result<((u64, u64), i64)> {
     Ok(((m.dev(), m.ino()), change_time(m)))

@@ -434,7 +434,8 @@ version, description)` that the walk found. The tracing cache keeps it,
 keyed on the installable, the `--arg`s, the search path, `pure-eval` and
 the build id. The regexes are not in the key, so any search over a package
 set that did not change is a hit. When last measured on a pinned nixpkgs,
-a hit took 0.08 s where an evaluation took 6.5 s, and the index was 4 MB.
+an evaluation took 6.5 s and the index was 4 MB. A hit rehashes the files
+and trees the search observed.
 
 `--timings` reports the hit or the miss. `IETS_CACHE=0` and
 `IETS_CACHE_DIR` (`docs/reference/settings.md`) work under both names. The

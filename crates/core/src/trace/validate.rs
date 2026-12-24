@@ -391,7 +391,7 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Filtered, Trace, TreeFp, file_obs, sha256, tree_fingerprint, tree_rehash};
+    use super::super::{Filtered, Trace, TreeFp, file_obs, sha256, tree_rehash};
     use super::*;
     use crate::store::nar;
     #[cfg(unix)]
@@ -442,7 +442,7 @@ mod tests {
         let root = dir.path();
         let accepted = HashSet::new();
         fs::write(root.join("before"), b"").unwrap();
-        let (_, seen) = tree_fingerprint(root, Some(&accepted)).unwrap();
+        let (_, seen, _, _) = tree_rehash(root, Some(&accepted)).unwrap();
         fs::rename(root.join("before"), root.join("after")).unwrap();
 
         // A directory can change names without changing its metadata (e.g.
@@ -552,7 +552,7 @@ mod tests {
     }
 
     /// A rewrite of the same size in the same timestamp tick leaves the stat
-    /// as it was, so a file that fresh is hashed again.
+    /// as it was, so every hit hashes the file again.
     #[test]
     fn a_file_written_just_now_is_rehashed() {
         let trace = Trace::enabled();
@@ -569,7 +569,7 @@ mod tests {
         trace.read_file(&f).unwrap();
         let mut obs = trace.take();
         let r = validate(&mut obs, 2).unwrap();
-        assert_eq!(r.rehashed, 1, "a future mtime is not trusted either");
+        assert_eq!(r.rehashed, 1, "a future mtime changes nothing");
     }
 
     #[test]
@@ -714,7 +714,7 @@ mod tests {
         assert_eq!(
             validate(&mut obs, 1).unwrap().rehashed,
             1,
-            "a preserved mtime does not age the ctime"
+            "an old mtime changes nothing"
         );
 
         let mut bytes = fs::File::create(&f).unwrap();

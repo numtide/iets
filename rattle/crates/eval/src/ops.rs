@@ -474,7 +474,8 @@ impl Vm {
         // A name that only one set has ends the comparison, too.
         let count = pairs.len() + !equal as usize;
         let mut caught = None;
-        let limit = self.heap.start_guess();
+        let unused = self.unused_room();
+        let limit = self.heap.start_guess(unused);
         let result = self.unordered(count, |vm| {
             let was_in_doubt = vm.par.is_in_doubt;
             for (x, y) in pairs {

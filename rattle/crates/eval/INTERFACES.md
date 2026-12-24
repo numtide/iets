@@ -110,6 +110,10 @@ without a cell: helpers read and hash the files of a large tree (`pipe.rs`) whil
   it sleeps until the end, and the main thread takes the thunks that it needs.
 - A helper ends its task if it takes more than its share of the memory (`LEAST_SHARE` in `heap.rs`) and the main thread does not
   wait for it. A thunk that it leaves gets its recipe back. The tasks that it gave away go, too (`Team::drop_tasks`).
+- A helper has the same limits for the depth as the main thread. After eight tasks that were too deep, no helper takes a task
+  until the end of this evaluation (`Team::note_too_deep`): in a chain that is nearly too deep, each of them loses all its work.
+- A guess is something that the main thread evaluates and Nix perhaps not: `Heap::start_guess` and `end_guess` around it. It ends
+  if all threads have made much more than before, so all that makes garbage has to count in `made()`.
 - A print without `--strict` shows which cells Nix has evaluated. So the caller asks `vm.prepare_to_show()` first. This starts
   again only if a helper took part and the main thread used something in another order than Nix.
 
@@ -138,6 +142,7 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `Vm::may_print() -> bool` | See above |
 | `par::has_helpers()` | False until the main thread starts the first helper. Before that, the order is that of Nix, also with `par::is_on()` |
 | record `TRY` in a helper | Its `fp` is no frame, but a number (`Team::given`) |
+| record `NATIVE` | Bits 8 to 14 of the kind are the `Next`, bit 15 is `HAS_LOOK` (`Vm::fence`), and the bits from 16 on are the native depth (`depth.rs`) |
 | operand stack of a helper | Two numbers lie at the start of each thunk that runs (`height.rs`). They are no cells |
 | state word of a thunk | Bits 0 and 1: the kind. `BUSY`: bits 24 to 29 are the thread, bit 30 is `WAITED`. `DONE`: bit 3 is `EARLY`, and the bits after it are a height (`height.rs`). All are 0 after the first use by the main thread, and with one thread |
 
@@ -161,8 +166,12 @@ With several threads, only the main thread frees memory (`collect/pause.rs`). It
 the next thunk and gives the rest back. So a helper keeps no word between two tasks. If a new cache of a `Vm` has words, clear it
 in `Vm::forget_before_pause`. A new table with words in `par::Team` belongs into `Team::move_words`.
 
-Prove a change with `NIXEVAL_COLLECT_STRESS=1 NIXEVAL_WORKERS=1 tests/quick.sh BIN`, and with `NIXEVAL_WORKERS=8`. Then nearly each safe point frees all that it
-can, freed words are `0xC0C0C0C0`, and each result goes back to an older heap. A debug build checks each word of the heap, too.
+A collection comes when the heap has more than `Collector::goal` bytes, or when one of the two areas has
+lost half of the room that it had after the last collection. The objects of constants are no part of the heap: `Code` has a table of its own for them (`table::OBJECTS`), and no collection looks at them.
+
+Prove a change with `tests/gate.sh collections`. There nearly each safe point frees all that it can
+(`NIXEVAL_COLLECT_STRESS`), freed words are `0xC0C0C0C0`, and each result goes back to an older heap. A debug build checks each
+word of the heap, too.
 
 ## Add a builtin
 

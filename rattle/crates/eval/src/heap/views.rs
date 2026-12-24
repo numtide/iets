@@ -159,18 +159,43 @@ impl Heap {
             let text = heap.text_of(y, part);
             (text.as_ptr(), text.len())
         };
-        let mut joins = 0;
+        let mut growth = Growth::Copy(0);
+        let mut sizes = Sizes { len, longest: 0, size: 0, before: 0 };
         if len >= LEAST_BYTES {
-            let sizes = Sizes::of(parts, len, |part| self.text_of(y, part).len());
-            match self.growth_of_text(parts[sizes.longest], &sizes) {
-                Growth::Copy(count) => joins = count,
-                growth => {
-                    let view = self.grown::<Byte>(parts, &sizes, growth, bytes);
-                    return self.text_view(view, context);
-                }
-            }
+            sizes = Sizes::of(parts, len, |part| self.text_of(y, part).len());
+            growth = self.growth_of_text(parts[sizes.longest], &sizes);
         }
-        let (word, room) = self.text_object(Kind::Str, joins * JOINED, len, context);
+        self.joined_text(parts, &sizes, growth, context, bytes)
+    }
+
+    /// The string of `before`, the bytes of a long string, and `after`.
+    pub fn surround(&mut self, y: &Syms, before: &[u8], text: Word, after: &[u8], context: CtxId) -> Word {
+        let size = self.text_of(y, text).len();
+        if before.is_empty() && after.is_empty() {
+            return self.slice(y, text, 0..size, context);
+        }
+        let sizes = Sizes { len: before.len() + size + after.len(), longest: 1, size, before: before.len() };
+        let growth = self.growth_of_text(text, &sizes);
+        self.joined_text(&[0, 1, 2], &sizes, growth, context, |heap, part| {
+            let bytes = [before, heap.text_of(y, text), after][part as usize];
+            (bytes.as_ptr(), bytes.len())
+        })
+    }
+
+    #[inline(always)]
+    fn joined_text(
+        &mut self,
+        parts: &[Word],
+        sizes: &Sizes,
+        growth: Growth,
+        context: CtxId,
+        bytes: impl Fn(&Heap, Word) -> (*const u8, usize),
+    ) -> Word {
+        let Growth::Copy(joins) = growth else {
+            let view = self.grown::<Byte>(parts, sizes, growth, bytes);
+            return self.text_view(view, context);
+        };
+        let (word, room) = self.text_object(Kind::Str, joins * JOINED, sizes.len, context);
         let to = room.as_mut_ptr();
         self.copy_parts::<Byte>(to, parts, None, bytes);
         self.shared(word)
@@ -431,10 +456,11 @@ mod tests {
                 }
             };
             let words = |parts: &[(Word, Vec<u8>)]| parts.iter().map(|part| part.0).collect::<Vec<Word>>();
-            texts.push((
-                heap.join_texts(&syms, &words(&new_text), 1),
-                new_text.into_iter().flat_map(|part| part.1).collect(),
-            ));
+            let joined = match &new_text[..] {
+                [before, text, after] if step % 2 == 0 => heap.surround(&syms, &before.1, text.0, &after.1, 1),
+                parts => heap.join_texts(&syms, &words(parts), 1),
+            };
+            texts.push((joined, new_text.into_iter().flat_map(|part| part.1).collect()));
             let words: Vec<Word> = new_list.iter().map(|part| part.0).collect();
             lists.push((heap.join_lists(&words), new_list.into_iter().flat_map(|part| part.1).collect()));
         }
@@ -474,10 +500,13 @@ mod tests {
               list = builtins.foldl' (a: b: a ++ [ b ]) [ ] (builtins.genList (i: i) 100);
               ends = builtins.genList (i: base + toString i) 200;
               starts = builtins.genList (i: \"${toString i}${base}\") 200;
+              seps = builtins.genList (i: builtins.concatStringsSep \"|\" [ \"a\" (toString i) long \"b\" ]) 200;
+              long = builtins.concatStringsSep \"\" (builtins.genList (i: \"line ${toString i} \") 1000);
               lists = builtins.genList (i: [ i ] ++ list ++ [ i ]) 200;
               size = builtins.stringLength base;
               is_right = i: builtins.elemAt ends i == base + toString i && builtins.substring size 9 (builtins.elemAt ends i) == toString i
-                && builtins.elemAt starts i == toString i + base && builtins.elemAt lists i == [ i ] ++ list ++ [ i ];
+                && builtins.elemAt starts i == toString i + base && builtins.elemAt seps i == \"a|\" + toString i + \"|\" + long + \"|b\"
+                && builtins.elemAt lists i == [ i ] ++ list ++ [ i ];
             in [ (builtins.all is_right (builtins.genList (i: i) 200)) (builtins.length list) (builtins.substring 0 14 base) ]";
         assert_eq!(eval(program), "[ true 100 \"line 0 line 1 \" ]");
         assert_eq!(eval_with_threads(8, program), eval(program));

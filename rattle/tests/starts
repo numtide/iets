@@ -40,6 +40,7 @@ semantics/dyn-merge
 semantics/eq-function
 semantics/eq-function-formals
 semantics/eq-function-symorder
+semantics/eq-functions-shared
 semantics/eq-literals-stay
 semantics/eq-order-endless
 semantics/eq-order-error

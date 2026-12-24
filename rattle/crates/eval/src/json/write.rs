@@ -5,6 +5,7 @@ use std::ops::Range;
 use native::copy::{Answer, Side};
 
 use super::float_text;
+use crate::collect::{Caller, Results};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
 use crate::escape::{write_integer, write_json_string};
@@ -25,6 +26,10 @@ struct Writer<'w> {
     share: Share,
     /// The next set or list is the outermost one of the result.
     is_outer: bool,
+    caller: Caller,
+    /// If the caller is known: the sets and lists that have a part that is not written, from the outermost one.
+    open: Vec<Word>,
+    results: Results,
 }
 
 /// When copies of this process write parts of the text. See `write_in_copy`.
@@ -42,7 +47,7 @@ const MANY_RESULTS: usize = 8;
 const NO_COPIES: Share = Share { limit: usize::MAX, step: 0 };
 
 /// Writes one part of a set or a list.
-type Part<'p> = &'p mut dyn FnMut(&mut Vm, usize, &mut Writer) -> Result<(), Failed>;
+type Part<'p> = &'p mut dyn FnMut(&mut Vm, Word, usize, &mut Writer) -> Result<(), Failed>;
 
 /// The work of a copy.
 struct Done {
@@ -69,8 +74,18 @@ impl Done {
 }
 
 impl<'w> Writer<'w> {
-    fn new(out: &'w mut Vec<u8>, contexts: &'w mut Union) -> Writer<'w> {
-        Writer { out, contexts, problem: None, strict: true, share: NO_COPIES, is_outer: false }
+    fn new(caller: Caller, out: &'w mut Vec<u8>, contexts: &'w mut Union) -> Writer<'w> {
+        Writer {
+            out,
+            contexts,
+            problem: None,
+            strict: true,
+            share: NO_COPIES,
+            is_outer: false,
+            caller,
+            open: Vec::new(),
+            results: Results::default(),
+        }
     }
 
     #[inline(always)]
@@ -128,11 +143,19 @@ fn len_before_problem(text: &[u8], error: std::str::Utf8Error) -> usize {
 
 impl Vm {
     /// Adds a value or cell as JSON to `out`, and its context to `c`. With `copy`, a path goes to the store.
-    pub fn json(&mut self, v: Word, copy: bool, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
-        self.json_with(v, copy, Place::Unknown, Writer::new(out, c))
+    pub fn json(
+        &mut self,
+        caller: Caller,
+        v: Word,
+        copy: bool,
+        out: &mut Vec<u8>,
+        c: &mut Union,
+    ) -> Result<(), Failed> {
+        self.json_with(v, copy, Place::Unknown, Writer::new(caller, out, c))
     }
 
-    /// The same for `--json`. `at` is the place of the value. After an error, `out` has the text that Nix writes before it.
+    /// The same for `--json` of the program. `at` is the place of the value. After an error, `out` has the text that Nix writes
+    /// before it.
     pub fn print_json(
         &mut self,
         v: Word,
@@ -142,15 +165,17 @@ impl Vm {
         c: &mut Union,
     ) -> Result<(), Failed> {
         let share = self.share_of_options();
-        self.json_with(v, true, at, Writer { strict, share, is_outer: true, ..Writer::new(out, c) })
+        self.json_with(v, true, at, Writer { strict, share, is_outer: true, ..Writer::new(Caller::Program, out, c) })
     }
 
     /// The same for `nix eval --json`: a path stays as it is, there is no part of the text before an error, and the error of the
     /// JSON library has no more words.
     pub fn eval_json(&mut self, v: Word, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         let start = out.len();
-        let mut writer = Writer { share: self.share_of_options(), is_outer: true, ..Writer::new(out, c) };
+        let mut writer =
+            Writer { share: self.share_of_options(), is_outer: true, ..Writer::new(Caller::Program, out, c) };
         let written = self.write_json(v, false, Place::Unknown, &mut writer);
+        self.end_results(&mut writer.results);
         let result = match writer.problem.take() {
             Some((text, _)) if written.is_ok() => Err(self.failed(Class::Library, text)),
             _ => written,
@@ -168,7 +193,7 @@ impl Vm {
         c: &mut Union,
         problem: &mut Option<String>,
     ) -> Result<(), Failed> {
-        let mut writer = Writer::new(out, c);
+        let mut writer = Writer::new(Caller::Any, out, c);
         writer.string(self.syms.text(name));
         writer.out.push(b':');
         self.write_json(value, true, Place::Unknown, &mut writer)?;
@@ -178,7 +203,7 @@ impl Vm {
         Ok(())
     }
 
-    /// Between two results of the outermost set or list, when no thunk runs. Only here can the program copy itself or collect.
+    /// Between two results of the outermost set or list, when no thunk runs. Only here can the program copy itself.
     pub(crate) fn border(&mut self, done: usize, all: usize) {
         if done == 1 && all >= MANY_RESULTS {
             self.par.team.widen();
@@ -186,9 +211,11 @@ impl Vm {
     }
 
     /// If the heap is larger than the limit in the options, copies of this process evaluate the rest. Then the context is not
-    /// complete. The second pass of several threads evaluates only a little.
+    /// complete. The second pass of several threads evaluates only a little. One thread goes back to an older heap instead, see
+    /// `collect::Results`, if the limit is not lower than for that.
     fn share_of_options(&self) -> Share {
-        if par::is_on() || !self.knows_order() {
+        let can_go_back = !self.collector.is_off && self.options.heap_step >= crate::collect::FIRST_GOAL;
+        if par::is_on() || !self.knows_order() || can_go_back {
             return NO_COPIES;
         }
         Share { limit: self.options.heap_step, step: self.options.heap_step }
@@ -196,7 +223,9 @@ impl Vm {
 
     fn json_with(&mut self, v: Word, copy: bool, at: Place, mut writer: Writer) -> Result<(), Failed> {
         let start = writer.out.len();
-        self.write_json(v, copy, at, &mut writer).inspect_err(|_| writer.out.truncate(start))?;
+        let written = self.write_json(v, copy, at, &mut writer);
+        self.end_results(&mut writer.results);
+        written.inspect_err(|_| writer.out.truncate(start))?;
         let Some((text, end)) = writer.problem else { return Ok(()) };
         writer.out.truncate(end);
         Err(self.failed(Class::Eval, format!("JSON serialization error: {text}")))
@@ -281,7 +310,7 @@ impl Vm {
         to.out.push(b'[');
         self.offer_items(list, How::Json);
         let length = self.length(list);
-        self.write_parts(length, to, |vm, i, to| {
+        self.write_parts(list, length, to, |vm, list, i, to| {
             if vm.write_json(vm.heap.item(list, i), copy, at, to).is_err() {
                 vm.trace_at(format!("while evaluating list element at index {i}"), at);
                 return Err(Failed);
@@ -296,18 +325,26 @@ impl Vm {
     #[inline(always)]
     fn write_parts(
         &mut self,
+        mut whole: Word,
         count: usize,
         to: &mut Writer,
-        mut write: impl FnMut(&mut Vm, usize, &mut Writer) -> Result<(), Failed>,
+        mut write: impl FnMut(&mut Vm, Word, usize, &mut Writer) -> Result<(), Failed>,
     ) -> Result<(), Failed> {
         let is_outer = std::mem::take(&mut to.is_outer);
+        if to.caller.is_known() {
+            to.open.push(whole);
+        }
         let mut i = 0;
         while i < count {
             if is_outer {
                 self.border(i, count);
             }
+            if to.caller.is_known() {
+                self.between_results(to.caller, &mut to.results, &mut to.open);
+                whole = *to.open.last().expect("the whole");
+            }
             if self.heap.bytes() >= to.share.limit {
-                let next = self.write_in_copy(i..count, to, &mut write)?;
+                let next = self.write_in_copy(whole, i..count, to, &mut write)?;
                 if next > i {
                     i = next;
                     continue;
@@ -316,9 +353,10 @@ impl Vm {
             if i > 0 {
                 to.out.push(b',');
             }
-            write(self, i, to)?;
+            write(self, whole, i, to)?;
             i += 1;
         }
+        to.open.pop();
         Ok(())
     }
 
@@ -329,14 +367,20 @@ impl Vm {
     /// it belongs to a value of several parts.
     #[cold]
     #[inline(never)]
-    fn write_in_copy(&mut self, parts: Range<usize>, to: &mut Writer, write: Part) -> Result<usize, Failed> {
+    fn write_in_copy(
+        &mut self,
+        whole: Word,
+        parts: Range<usize>,
+        to: &mut Writer,
+        write: Part,
+    ) -> Result<usize, Failed> {
         // No helper may run while the process is copied. An error of a file wins over all later errors.
         self.finish_checks()?;
         let first = parts.start;
         let side = if self.has_wrong_code() { None } else { native::copy::start().ok() };
         let answer = match side {
             Some(Side::Copy(answer)) => {
-                let text = self.parts_of_copy(parts, to, &answer, write).into_bytes();
+                let text = self.parts_of_copy(whole, parts, to, &answer, write).into_bytes();
                 answer.send(&text)
             }
             Some(Side::Original(copy)) => copy.answer(),
@@ -352,7 +396,14 @@ impl Vm {
         Ok(done.next)
     }
 
-    fn parts_of_copy(&mut self, parts: Range<usize>, outer: &Writer, answer: &Answer, write: Part) -> Done {
+    fn parts_of_copy(
+        &mut self,
+        whole: Word,
+        parts: Range<usize>,
+        outer: &Writer,
+        answer: &Answer,
+        write: Part,
+    ) -> Done {
         self.checks.forget_helpers();
         let limit = self.heap.bytes() + outer.share.step;
         let first = parts.start;
@@ -363,8 +414,10 @@ impl Vm {
                 done.text.push(b',');
             }
             let mut contexts = Union::default();
-            let mut to = Writer { strict: outer.strict, ..Writer::new(&mut done.text, &mut contexts) };
-            let is_written = write(self, i, &mut to).is_ok() && to.problem.is_none();
+            let open = outer.open.clone();
+            let mut to =
+                Writer { strict: outer.strict, open, ..Writer::new(Caller::Any, &mut done.text, &mut contexts) };
+            let is_written = write(self, whole, i, &mut to).is_ok() && to.problem.is_none();
             if !is_written || answer.has_messages() {
                 done.text.truncate(end);
                 done.is_stuck = true;
@@ -397,11 +450,11 @@ impl Vm {
         let size = self.set_size(v) as usize;
         self.offer_slots(v, How::Json);
         to.out.push(b'{');
-        self.write_parts(size, to, |vm, k, to| {
-            let (name, cell) = vm.nth_by_name(v, shape, k as u32);
+        self.write_parts(v, size, to, |vm, set, k, to| {
+            let (name, cell) = vm.nth_by_name(set, shape, k as u32);
             to.string(vm.syms.text(name));
             to.out.push(b':');
-            let at = Place::Attribute(vm.origin_of(v), name);
+            let at = Place::Attribute(vm.origin_of(set), name);
             if vm.write_json(cell, copy, at, to).is_err() {
                 let msg = Msg::new("while evaluating attribute '").bytes(&vm.quoted_name(name)).text("'");
                 vm.trace_at(msg, at);

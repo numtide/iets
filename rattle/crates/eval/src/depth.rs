@@ -28,6 +28,8 @@ const FEW: usize = 64;
 const SPAN: usize = 512;
 /// The places of `Depth::waiting`.
 const KNOWN: usize = 1 << 12;
+/// `Machine::limit` is lower by so many records while `Machine::is_pulled`.
+const PULLED: usize = 1 << 36;
 
 /// Builtins with `Last::Value` where Nix has one more level when it forces the argument.
 const NESTING: [&str; 10] = [
@@ -115,7 +117,7 @@ impl Vm {
             return most as u32;
         }
         if height - first > SPAN {
-            self.mark(|place, _| place + 1 == height);
+            self.mark_first(|place, _| place + 1 == height);
         }
         (self.calls_of(height) + native) as u32
     }
@@ -128,17 +130,22 @@ impl Vm {
     /// How many native functions are active that Nix counts as calls. `start_call` only changes `Machine::limit`.
     fn native_calls(&self) -> usize {
         let limit = self.machine.first_record.wrapping_add(self.depth.limit);
-        limit.addr().wrapping_sub(self.machine.limit.addr()) / size_of::<Record>()
+        limit.addr().wrapping_sub(self.true_limit().addr()) / size_of::<Record>()
     }
 
     fn set_limit(&mut self, limit: usize) {
         let nested = self.native_calls();
         self.depth.limit = limit;
+        let is_pulled = std::mem::take(&mut self.machine.is_pulled);
         self.machine.limit = self.machine.first_record.wrapping_add(limit).wrapping_sub(nested);
+        self.set_pulled(is_pulled);
     }
 
     /// How many calls are too many, if `more` calls start now.
     pub(crate) fn excess(&mut self, more: usize) -> usize {
+        if self.machine.cs < self.true_limit() {
+            return 0;
+        }
         let height = self.records().len();
         let calls = self.calls_of(height) + self.native_calls() + more;
         let excess = calls.saturating_sub(self.machine.max_calls + 1);
@@ -167,25 +174,35 @@ impl Vm {
         let needed = height + native;
         let calls = self.calls_of(height);
         let room = self.limit_after(height, calls, native) - needed;
-        self.mark(|place, limit| limit > needed + room / 2 || place + 1 == height && height - first > FEW);
+        self.mark_first(|place, limit| limit > needed + room / 2 || place + 1 == height && height - first > FEW);
     }
 
     /// Marks the first record that is good, if there is one. `is_good` gets its place and the limit after it.
-    fn mark(&mut self, is_good: impl Fn(usize, usize) -> bool) {
+    fn mark_first(&mut self, is_good: impl Fn(usize, usize) -> bool) {
         let (first, mut calls, mut native) = self.counted();
         for place in first..self.records().len() {
             calls += self.calls_at(place);
-            let record = self.records()[place];
-            if !is_thunk(record.kind) && record.kind & 0xFF == record::NATIVE {
-                let started_later = self.machine.native_depth - record.fp;
+            let kind = self.records()[place].kind;
+            if record::is_native(kind) {
+                let started_later = self.machine.native_depth - record::native_depth(kind);
                 native = native.max(self.native_calls().saturating_sub(started_later as usize));
             }
             let limit = self.limit_after(place + 1, calls, native);
             if is_good(place, limit) {
-                let kind = std::mem::replace(&mut self.records()[place].kind, record::MARK);
+                self.records()[place].kind = record::MARK;
                 self.depth.marks.push(Mark { place, kind, calls, native, limit: self.depth.limit });
                 self.set_limit(limit);
                 return;
+            }
+        }
+    }
+
+    /// Marks a record for `collect.rs`, if it can have a mark: there is none on it or on a higher one.
+    pub(crate) fn mark(&mut self, record: usize) {
+        // The lower mark stays longer, so the next count is short.
+        for wanted in [record.saturating_sub(FEW), record] {
+            if wanted >= self.counted().0 {
+                self.mark_first(|place, _| place == wanted);
             }
         }
     }
@@ -196,16 +213,38 @@ impl Vm {
     pub(crate) fn remove_mark(&mut self) -> u32 {
         let mark = self.depth.marks.pop().expect("a mark");
         self.set_limit(mark.limit);
+        if record::is_native(mark.kind) {
+            self.look_outside();
+        }
         mark.kind
     }
 
     /// The kind that a record had before its mark.
     pub(crate) fn kind_at(&mut self, place: usize) -> u32 {
-        let kind = self.records()[place].kind;
-        if kind != record::MARK {
-            return kind;
+        // SAFETY: a record or a mark, which nothing changes here.
+        unsafe { *self.place_of_kind(place) }
+    }
+
+    /// `Machine::limit` without the effect of `set_pulled`.
+    fn true_limit(&self) -> *mut Record {
+        self.machine.limit.wrapping_add(if self.machine.is_pulled { PULLED } else { 0 })
+    }
+
+    /// While this is on, each place that compares a height with `Machine::limit` finds the height too large. So the run loop
+    /// needs no other test to find out that it is time for `collect.rs`.
+    pub(crate) fn set_pulled(&mut self, is_pulled: bool) {
+        let limit = self.true_limit();
+        self.machine.limit = limit.wrapping_sub(if is_pulled { PULLED } else { 0 });
+        self.machine.is_pulled = is_pulled;
+    }
+
+    /// Where the kind of a record is, which can have a mark.
+    pub(crate) fn place_of_kind(&mut self, place: usize) -> *mut u32 {
+        if self.records()[place].kind != record::MARK {
+            return &raw mut self.records()[place].kind;
         }
-        self.depth.marks.iter().find(|mark| mark.place == place).expect("a mark").kind
+        let mark = self.depth.marks.binary_search_by_key(&place, |mark| mark.place).expect("the mark of a record");
+        &raw mut self.depth.marks[mark].kind
     }
 
     /// Whether a `tryEval` waits.
@@ -254,7 +293,8 @@ impl Vm {
         if is_thunk(record.kind) {
             return self.heap.is_applying(record.kind);
         }
-        matches!(record.kind, record::RETURN | record::FUNCTOR | NATIVE_CALL)
+        // The upper half of a native record has other things.
+        matches!(record.kind & 0xFFFF & !record::HAS_LOOK, record::RETURN | record::FUNCTOR | NATIVE_CALL)
     }
 
     /// How many operators hold the code that goes on at `pc`, or have their operation there.

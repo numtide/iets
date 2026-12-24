@@ -23,9 +23,11 @@ const TABLES: usize = 0x1800_0000;
 const MORE_TABLES: usize = BASE + THUNK_START + THUNKS.bytes;
 const TABLE_STEP: usize = 1 << 28;
 /// How many tables `code.rs` has.
-pub const TABLE_COUNT: usize = 13;
+pub const TABLE_COUNT: usize = 14;
 /// The number of the code itself.
 pub const WORDS: usize = 5;
+/// The number of the constant objects. They lie after the code, so a word can say where they are.
+const CONSTANT_OBJECTS: usize = 13;
 /// The address and the largest size of each table, by its number. See the constants in `code.rs`.
 const TABLE_AREAS: [(usize, usize); TABLE_COUNT] = [
     (TABLES, 1 << 28),
@@ -41,13 +43,19 @@ const TABLE_AREAS: [(usize, usize); TABLE_COUNT] = [
     (MORE_TABLES + 5 * TABLE_STEP, 1 << 26),
     (MORE_TABLES + 6 * TABLE_STEP, 1 << 26),
     (MORE_TABLES + 7 * TABLE_STEP, 1 << 26),
+    (CODE_START + CODE_BYTES, CONSTANT_BYTES),
 ];
 const _: () = assert!(TABLE_AREAS[4].0 + TABLE_AREAS[4].1 <= BASE);
 
-/// The address and the room of each table that has an area of its own.
+/// Whether a table lies between the stacks and the objects. It is as large as it wants then, even in a limited address space.
+const fn has_whole_area(table: usize) -> bool {
+    matches!(table, WORDS | CONSTANT_OBJECTS)
+}
+
+/// The address and the room of each other table.
 fn table_areas() -> impl Iterator<Item = (usize, usize)> {
-    let own = |&(number, _): &(usize, &(usize, usize))| number != WORDS;
-    TABLE_AREAS.iter().enumerate().filter(own).map(|(_, &(at, bytes))| (at, room_for(bytes)))
+    let own = |&number: &usize| !has_whole_area(number);
+    (0..TABLE_COUNT).filter(own).map(|number| (TABLE_AREAS[number].0, room_for(TABLE_AREAS[number].1)))
 }
 
 /// The operand stack, the code, the objects, then the thunks. All of the first two parts has addresses of 32 bits.
@@ -56,14 +64,19 @@ pub const STACK_BYTES: usize = 64 << 20;
 const HELPER_STACK_BYTES: usize = 8 << 20;
 const ALL_STACK_BYTES: usize = STACK_BYTES + (MAX_THREADS - 1) * HELPER_STACK_BYTES;
 pub const CODE_START: usize = BASE + ALL_STACK_BYTES;
-pub const CODE_BYTES: usize = 1 << 30;
+pub const CODE_BYTES: usize = (1 << 30) - CONSTANT_BYTES;
+const CONSTANT_BYTES: usize = 1 << 28;
 /// The offset of the first object.
-pub const OBJECT_START: usize = ALL_STACK_BYTES + CODE_BYTES;
+pub const OBJECT_START: usize = ALL_STACK_BYTES + CODE_BYTES + CONSTANT_BYTES;
 /// The offset of the first thunk. A word says how far a thunk is from `BASE`, so a small heap has the same offset.
 pub const THUNK_START: usize = 16 << 30;
 /// An access here ends the process with a text, so the hot paths need no check of their own.
 const GUARD_BYTES: usize = 64 << 20;
 const STACK_GUARD_BYTES: usize = 2 << 20;
+/// The end of what the main thread can use of its operand stack.
+pub const OPERANDS_END: usize = BASE + STACK_BYTES - STACK_GUARD_BYTES;
+/// The bytes of the operand stack of a helper.
+pub const HELPER_OPERANDS: usize = HELPER_STACK_BYTES - STACK_GUARD_BYTES;
 const CONTROL_BYTES: usize = 64 << 20;
 
 /// The text and the exit status of Nix when its own stack is full.
@@ -125,9 +138,10 @@ fn address_limit() -> Option<usize> {
     line.split_whitespace().next()?.parse().ok()
 }
 
-/// How many of the `bytes` for a table or a stack fit. They are at most 1 GiB.
+/// How many of the `bytes` for a table or a stack fit.
 pub fn room_for(bytes: usize) -> usize {
-    free_bytes().map_or(bytes, |free| bytes * free.min(ENOUGH_BYTES) / ENOUGH_BYTES)
+    let part = |free: usize| (bytes as u128 * free.min(ENOUGH_BYTES) as u128 / ENOUGH_BYTES as u128) as usize;
+    free_bytes().map_or(bytes, part)
 }
 
 /// Whether the address space has a limit. Then there is no room for the stacks of helper threads.
@@ -274,8 +288,8 @@ impl Part {
     #[inline(always)]
     pub const fn step(self) -> usize {
         match self {
-            Part::Objects => 64 << 20,
-            Part::Thunks => 32 << 20,
+            Part::Objects => 32 << 20,
+            Part::Thunks => 16 << 20,
         }
     }
 
@@ -305,13 +319,20 @@ impl Part {
         Some((self.first() + start, self.first() + start + bytes))
     }
 
+    /// Everything after so many bytes is free again. With one thread only.
+    pub fn free_after(self, bytes: usize) -> usize {
+        let taken = bytes.next_multiple_of(self.step());
+        self.next().store(taken, Ordering::Relaxed);
+        self.first() + taken
+    }
+
     /// All that is left, for one thread that goes on alone.
     pub fn take_rest(self, room: usize) -> Option<(usize, usize)> {
         let start = self.next().swap(room, Ordering::Relaxed);
         (start < room).then_some((self.first() + start, self.first() + room))
     }
 
-    fn first(self) -> usize {
+    pub fn first(self) -> usize {
         BASE + if self == Part::Objects { OBJECT_START } else { THUNK_START }
     }
 }
@@ -323,7 +344,7 @@ impl Drop for Region {
             (self.areas.control, CONTROL_BYTES - STACK_GUARD_BYTES),
             (BASE, STACK_BYTES - STACK_GUARD_BYTES),
             (BASE + STACK_BYTES, if has_address_limit() { 0 } else { ALL_STACK_BYTES - STACK_BYTES }),
-            (CODE_START, CODE_BYTES + self.areas.objects),
+            (CODE_START, CODE_BYTES + CONSTANT_BYTES + self.areas.objects),
             (BASE + THUNK_START, self.areas.thunks),
         ];
         for (at, bytes) in parts.into_iter().chain(table_areas()) {
@@ -339,7 +360,7 @@ fn reserve_areas() -> Result<Areas> {
         memory::reserve(at, bytes, false)?;
     }
     memory::reserve(BASE, if has_address_limit() { STACK_BYTES } else { ALL_STACK_BYTES }, false)?;
-    let (_, objects) = OBJECTS.reserve(CODE_START, CODE_BYTES)?;
+    let (_, objects) = OBJECTS.reserve(CODE_START, CODE_BYTES + CONSTANT_BYTES)?;
     let (_, thunks) = THUNKS.reserve(BASE + THUNK_START, 0)?;
     let areas = Areas { control, objects: objects - GUARD_BYTES, thunks: thunks - GUARD_BYTES };
     guard(control + CONTROL_BYTES - STACK_GUARD_BYTES, STACK_GUARD_BYTES, STACK_TEXT)?;
@@ -384,7 +405,7 @@ mod memory {
 
     pub fn reserve(at: usize, bytes: usize, _huge_pages: bool) -> Result<*mut u8> {
         static HEAP: Once = Once::new();
-        let (last, last_bytes) = TABLE_AREAS[TABLE_COUNT - 1];
+        let (last, last_bytes) = TABLE_AREAS[CONSTANT_OBJECTS - 1];
         HEAP.call_once(|| assert!(allocate(last + last_bytes) <= TABLES));
         Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
     }
@@ -443,6 +464,21 @@ pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
         // Nothing reads what was there. If the system refuses, the pages stay.
         let _ = unsafe { memory::discard(first, end - first) };
     }
+}
+
+/// Makes this part zero. A large part goes back to the system, which gives clean pages for it later.
+///
+/// # Safety
+/// It lies in the region, and nobody needs what is there.
+pub unsafe fn clean(from: usize, to: usize) {
+    const PAGE: usize = 4096;
+    let (first, last) = (from.next_multiple_of(PAGE), to / PAGE * PAGE);
+    let zero = |from: usize, to: usize| unsafe { std::ptr::write_bytes(pointer(from), 0, to - from) };
+    if last < first + 64 * PAGE || cfg!(miri) || unsafe { memory::discard(first, last - first) }.is_err() {
+        return zero(from, to);
+    }
+    zero(from, first);
+    zero(last, to);
 }
 
 /// A file with this bit in its mode is executable for Nix.
@@ -521,7 +557,7 @@ pub struct FixedTable<T, const NUMBER: usize> {
 impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
     pub fn new(what: &'static str) -> FixedTable<T, NUMBER> {
         let bytes = TABLE_AREAS[NUMBER].1;
-        let room = (if NUMBER == WORDS { bytes } else { room_for(bytes) } / size_of::<T>()) as u32;
+        let room = (if has_whole_area(NUMBER) { bytes } else { room_for(bytes) } / size_of::<T>()) as u32;
         FixedTable { cursor: Cursor { next: 0, end: room, room, is_over: false, what }, entry: PhantomData }
     }
 
@@ -568,6 +604,11 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
         // SAFETY: there is room, and nobody has a reference to it.
         unsafe { self.start().cast_mut().add(number as usize).write(entry) };
         number
+    }
+
+    /// Room for some entries, which the caller writes.
+    pub fn room(&mut self, count: usize) -> Option<*mut T> {
+        self.cursor.take(count).map(|first| self.place(first))
     }
 
     /// As `push`, for some entries. Returns the number of the first one.

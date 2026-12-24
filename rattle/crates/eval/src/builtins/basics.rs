@@ -1,6 +1,7 @@
 //! Types, evaluation order, errors and output.
 
 use super::{Answer, Args, builtins, messages};
+use crate::collect::Caller;
 use crate::error::{Class, Msg};
 use crate::ops::Coerce;
 use crate::sym;
@@ -62,7 +63,7 @@ fn seq(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn deep_seq(vm: &mut Vm, a: Args) -> Answer {
-    vm.deep(vm.arg(a, 0))?;
+    vm.deep_by(Caller::Builtin(a), vm.arg(a, 0))?;
     Ok(vm.arg(a, 1))
 }
 

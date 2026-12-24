@@ -134,6 +134,18 @@ impl Drvs {
         Drvs { seed: std::hash::RandomState::new().build_hasher().finish() | 1, ..Drvs::default() }
     }
 
+    /// All words that this module keeps.
+    pub(crate) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
+        let first = self.first.values_mut().flat_map(|(attrs, made)| [attrs, made]);
+        self.known.words().chain(self.made.values_mut()).chain(first)
+    }
+
+    /// Forgets the results that are not old.
+    pub(crate) fn forget_results(&mut self, is_old: impl Fn(Word) -> bool) {
+        self.made.retain(|_, made| is_old(*made));
+        self.first.retain(|_, (attrs, made)| is_old(*attrs) && is_old(*made));
+    }
+
     /// The memory for what stays of each derivation.
     pub fn table_bytes(&self) -> usize {
         self.known.bytes() + self.made.capacity() * size_of::<(u128, Word)>()

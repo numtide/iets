@@ -8,6 +8,7 @@ use crate::builtins::messages::Level;
 use crate::check::CheckMode;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
+use crate::heap::Heap;
 use crate::internal::{self, plain_path};
 use crate::maps::HashMap;
 use crate::nar::Known;
@@ -54,8 +55,8 @@ pub struct Files {
     importing: Vec<Vec<u8>>,
     /// Changes when a thread is ready with one of these.
     ended_imports: AtomicU32,
-    /// The result cell for each path that was imported, before and after the links are resolved.
-    imported: HashMap<Vec<u8>, Word>,
+    /// For each path that was imported, before and after the links are resolved.
+    imported: HashMap<Vec<u8>, Import>,
     /// The results of the search, by the path that was tried.
     searched: HashMap<Vec<u8>, Option<Vec<u8>>>,
     /// Whether an entry of the search path exists.
@@ -64,6 +65,13 @@ pub struct Files {
     /// Files of complete store objects, by their paths on the disk. Each is a regular file.
     pub(crate) known: HashMap<&'static [u8], Known>,
     pub(crate) added: Added,
+}
+
+#[derive(Clone, Copy)]
+struct Import {
+    /// The result.
+    cell: Word,
+    body: BodyId,
 }
 
 impl Files {
@@ -85,6 +93,20 @@ impl Files {
             known: HashMap::default(),
             added: Added::new(),
         })
+    }
+
+    /// The results of all imports.
+    pub(crate) fn cells(&mut self) -> impl Iterator<Item = &mut Word> {
+        self.imported.values_mut().map(|import| &mut import.cell)
+    }
+
+    /// The files whose cells are not old are not evaluated any more.
+    pub(crate) fn renew_cells(&mut self, heap: &mut Heap, is_old: impl Fn(Word) -> bool) {
+        let mut renewed: HashMap<Word, Word> = HashMap::default();
+        for import in self.imported.values_mut().filter(|import| !is_old(import.cell)) {
+            let cell = renewed.entry(import.cell).or_insert_with(|| heap.thunk(import.body, heap.root_frame));
+            import.cell = *cell;
+        }
     }
 
     /// The memory for small files, and for the paths of all files.
@@ -179,43 +201,43 @@ impl Vm {
     pub fn import(&mut self, path: &[u8]) -> Word {
         match self.imported(path) {
             Some(cell) => cell,
-            None => self.import_new(path).unwrap_or(ERR),
+            None => self.import_new(path).map_or(ERR, |import| import.cell),
         }
     }
 
     fn imported(&self, path: &[u8]) -> Option<Word> {
         let _lock = self.files.lock();
-        self.files.imported.get(path).copied()
+        self.files.imported.get(path).map(|import| import.cell)
     }
 
     #[inline(never)]
-    fn import_new(&mut self, path: &[u8]) -> Result<Word, Failed> {
+    fn import_new(&mut self, path: &[u8]) -> Result<Import, Failed> {
         let plain = self.read_plain(path)?;
         let file = if plain.is_some() { path.to_vec() } else { self.resolve_import(path)? };
-        let cell = match self.start_import(&file) {
-            Some(cell) => cell,
+        let import = match self.start_import(&file) {
+            Some(import) => import,
             None => {
-                let cell = self.import_file(&file, plain);
+                let import = self.import_file(&file, plain);
                 let _lock = self.files.lock();
                 self.files.importing.retain(|other| *other != file);
                 self.files.ended_imports.fetch_add(1, Ordering::Relaxed);
-                let cell = cell?;
-                self.files.imported.insert(file, cell);
-                cell
+                let import = import?;
+                self.files.imported.insert(file, import);
+                import
             }
         };
         let _lock = self.files.lock();
-        self.files.imported.insert(path.to_vec(), cell);
-        Ok(cell)
+        self.files.imported.insert(path.to_vec(), import);
+        Ok(import)
     }
 
-    /// The result cell of a file, or `None` if this thread has to make it. Another thread can be about to make it.
-    fn start_import(&mut self, file: &[u8]) -> Option<Word> {
+    /// The result of a file, or `None` if this thread has to make it. Another thread can be about to make it.
+    fn start_import(&mut self, file: &[u8]) -> Option<Import> {
         loop {
             let ended = {
                 let _lock = self.files.lock();
-                if let Some(&cell) = self.files.imported.get(file) {
-                    return Some(cell);
+                if let Some(&import) = self.files.imported.get(file) {
+                    return Some(import);
                 }
                 if !self.files.importing.iter().any(|other| other == file) {
                     self.files.importing.push(file.to_vec());
@@ -227,13 +249,15 @@ impl Vm {
         }
     }
 
-    fn import_file(&mut self, file: &[u8], plain: Option<SourceText>) -> Result<Word, Failed> {
+    fn import_file(&mut self, file: &[u8], plain: Option<SourceText>) -> Result<Import, Failed> {
         self.tell_file(file)?;
         let f = match plain {
             Some(source) => self.add_plain(file, source),
             None => self.read_source(file)?,
         };
-        self.compiled(f, &[])
+        let cell = self.compiled(f, &[])?;
+        let body = self.heap.waiting_body(cell).expect("a new thunk");
+        Ok(Import { cell, body })
     }
 
     /// Reads a store file that is no link and no folder, without a question for its status. `None` is any other path.
@@ -262,7 +286,7 @@ impl Vm {
         }
         let file = self.files.file(number);
         let _lock = self.files.lock();
-        (self.files.imported.get(file.path) == Some(&cell)).then_some(file.shown)
+        (self.files.imported.get(file.path).map(|import| import.cell) == Some(cell)).then_some(file.shown)
     }
 
     /// `scopedImport`: the names of `scope` are defined in the file.
@@ -270,6 +294,7 @@ impl Vm {
         let shape = self.shape_of(scope);
         let names = self.shapes.names(shape).to_vec();
         let extra: Vec<(Sym, Word)> = names.into_iter().zip(self.slots(scope).iter().copied()).collect();
+        self.keep_all();
         self.tell_file(path)?;
         let file = self.resolve_import(path)?;
         let f = self.read_source(&file)?;

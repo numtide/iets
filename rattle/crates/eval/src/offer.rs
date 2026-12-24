@@ -4,9 +4,11 @@ use std::thread::Builder;
 
 use native::near::Processors;
 
+use crate::collect::Held;
 use crate::error::Failed;
 use crate::heap::{at, read_shared, state};
 use crate::par::{self, How, Task, Work};
+use crate::run::Args;
 use crate::sym;
 use crate::team::NATIVE_STACK;
 use crate::vm::Vm;
@@ -16,15 +18,23 @@ use crate::word::*;
 const MAX_LEVELS: u32 = 20;
 /// The items of a longer list are work for more than one helper.
 const FEW_ITEMS: usize = 4;
+/// Perhaps nobody needs a cell that no helper can end between two pauses.
+const MOST_STOPS: u32 = 8;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
 
 /// See `Vm::calls`.
 pub(crate) struct Calls {
-    function: Word,
-    list: Word,
-    /// A thunk for each call, or `None` if the calls run one after the other.
+    /// The place of the function and of the list among the arguments of a builtin.
+    args: Args,
+    /// With several threads, a thunk for each call.
     made: Option<Word>,
+}
+
+impl Held for Calls {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        self.made.iter_mut().for_each(|made| add(made));
+    }
 }
 
 impl Vm {
@@ -114,18 +124,27 @@ impl Vm {
         }
     }
 
-    /// Prepares the calls of a function with each item of a list, which the caller is about to do in this order.
+    /// Prepares the calls of a function with each item of a list, which the caller is about to do in this order. Both are the
+    /// first two arguments of a builtin from now on, so the caller needs no other copy of them.
     #[inline(always)]
-    pub(crate) fn calls(&mut self, function: Word, list: Word) -> Calls {
+    pub(crate) fn calls(&mut self, args: Args, function: Word, list: Word) -> Calls {
+        self.set_arg(args, 0, function);
+        self.set_arg(args, 1, list);
         let made = if par::is_on() { self.offer_calls(function, list) } else { None };
-        Calls { function, list, made }
+        Calls { args, made }
+    }
+
+    /// The item for a call.
+    #[inline(always)]
+    pub(crate) fn item_of(&self, calls: &Calls, i: usize) -> Word {
+        self.heap.item(self.arg(calls.args, 1), i)
     }
 
     #[inline(always)]
     pub(crate) fn do_call(&mut self, calls: &Calls, i: usize) -> Result<Word, Failed> {
         match calls.made {
             Some(made) => self.forced(self.heap.item(made, i)),
-            None => self.called(calls.function, &[self.heap.item(calls.list, i)]),
+            None => self.called(self.arg(calls.args, 0), &[self.item_of(calls, i)]),
         }
     }
 
@@ -196,6 +215,7 @@ impl Vm {
         let mut turn = self.par.team.sleep_idle(None);
         while let Some(area) = turn {
             self.set_area(area);
+            self.forget_before_pause();
             while let Some(task) = self.next_task() {
                 if self.par.team.has_open_turn() {
                     self.start_helpers();
@@ -207,6 +227,7 @@ impl Vm {
                 let area = self.take_area();
                 let Some(area) = self.par.team.give_way(area) else { return };
                 self.set_area(area);
+                self.forget_before_pause();
             }
             let area = self.take_area();
             turn = self.par.team.sleep_idle(Some(area));
@@ -239,7 +260,7 @@ impl Vm {
         }
         let end = task.end.min(task.next + self.par.team.settings.batch);
         if end < task.end {
-            self.par.team.give_back(Task { next: end, ..task });
+            self.par.team.give_back(Task { next: end, stops: 0, ..task });
         }
         Some(Task { end, ..task })
     }
@@ -265,17 +286,31 @@ impl Vm {
         let given = self.par.team.given();
         for i in task.next..task.end {
             if self.par.team.must_stop() {
+                self.par.team.put_back(Task { next: i, ..task });
                 break;
             }
             self.par.start_task();
             let cell = self.cell_of(&task, i);
-            if !self.is_running(cell) {
-                let _ = self.help_with(cell, task.how, 0);
+            if !self.is_running(cell) && self.help_with(cell, task.how, 0).is_err() && self.par.team.is_pausing() {
+                self.put_rest_back(&task, i);
+                break;
             }
         }
-        if self.par.team.must_stop() {
+        if self.par.team.is_task_over() {
             self.heap.give_up_task();
             self.par.team.drop_tasks(given);
+        }
+    }
+
+    /// The task has to wait in the middle of its cell `i`.
+    fn put_rest_back(&mut self, task: &Task, i: u32) {
+        let stops = 1 + if i == task.next { task.stops } else { 0 };
+        let rest = match stops < MOST_STOPS {
+            true => Task { next: i, stops, ..*task },
+            false => Task { next: i + 1, stops: 0, ..*task },
+        };
+        if rest.next < rest.end {
+            self.par.team.put_back(rest);
         }
     }
 

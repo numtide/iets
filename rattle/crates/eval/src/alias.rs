@@ -27,6 +27,20 @@ pub struct Aliases {
 }
 
 impl Aliases {
+    /// The targets of the thunks that are live.
+    pub(crate) fn targets(&mut self, is_live: impl Fn(Word) -> bool) -> Vec<Word> {
+        self.known.extend(self.new.drain(..));
+        self.known.iter().filter(|(thunk, _)| is_live(**thunk)).map(|(_, alias)| alias.target).collect()
+    }
+
+    /// `renew` gives the new word of what is live.
+    pub(crate) fn move_words(&mut self, renew: impl Fn(Word) -> Option<Word>) {
+        let known = std::mem::take(&mut self.known).into_iter();
+        let moved = known
+            .filter_map(|(thunk, Alias { target, pc })| Some((renew(thunk)?, Alias { target: renew(target)?, pc })));
+        self.known = moved.collect();
+    }
+
     fn find(&mut self, thunk: Word) -> Option<Alias> {
         self.known.extend(self.new.drain(..));
         self.known.get(&thunk).copied()

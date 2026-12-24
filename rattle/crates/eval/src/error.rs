@@ -242,6 +242,14 @@ impl Errors {
         raised.sum::<usize>() + traces.sum::<usize>() + self.links.len() * size_of::<Link>()
     }
 
+    /// All places that a message can need.
+    pub(crate) fn places(&self) -> impl Iterator<Item = Place> {
+        let errors = self.raised.iter().map(|raised| &raised.error).chain([&self.current]);
+        let of_step = |link: &Link| if let Step::Applied(at) = link.step { Some(at) } else { None };
+        let steps = self.links.iter().filter_map(of_step);
+        errors.map(|error| error.at).chain(self.traces.iter().map(|trace| trace.at)).chain(steps)
+    }
+
     fn start(&mut self, error: EvalError) {
         self.finish();
         self.current = error;

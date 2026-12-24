@@ -28,12 +28,12 @@ const MAX_LAYERS: usize = 32;
 
 // The words of an overlay.
 /// One layer with all names, or 0. The other layers do not count then.
-const FLAT: usize = 2;
+pub(crate) const FLAT: usize = 2;
 /// The number of names, or more.
 const BOUND: usize = 3;
-const COUNT: usize = 4;
+pub(crate) const COUNT: usize = 4;
 /// Each layer is a `Set` or a `Mapped`. A later one wins.
-const LAYERS: usize = 5;
+pub(crate) const LAYERS: usize = 5;
 
 #[derive(Clone, Copy)]
 struct Found {
@@ -60,6 +60,11 @@ impl SetState {
     pub fn new() -> SetState {
         let nothing = Found { overlay: 0, name: 0, leaf: ERR, slot: 0 };
         SetState { found: vec![nothing; FOUND], names: Vec::new(), runs: Vec::new() }
+    }
+
+    /// The words of the overlays have changed.
+    pub(crate) fn forget_searches(&mut self) {
+        self.found.iter_mut().for_each(|found| found.overlay = 0);
     }
 }
 
@@ -652,6 +657,9 @@ impl Vm {
                 *object.add(LAYERS + next - 1) = *object.add(LAYERS + next);
             }
             *object.add(COUNT) = count as u32 - 1;
+            if (LAYERS + count) % 2 == 1 {
+                self.heap.fill_unit(object.add(LAYERS + count - 1));
+            }
         }
     }
 
@@ -759,7 +767,8 @@ impl Vm {
     }
 }
 
-/// What `copy_words` writes too much gets its value from the next run, or lies after the end of the new object.
+/// What `copy_words` writes too much gets its value from the next run, or lies after the end of the new object. This object is the
+/// last one, so that memory gets clean again.
 #[inline(always)]
 unsafe fn copy_runs(runs: &[Run], left: *const Word, right: *const Word, mut to: *mut Word) {
     unsafe {
@@ -768,6 +777,7 @@ unsafe fn copy_runs(runs: &[Run], left: *const Word, right: *const Word, mut to:
             copy_words(from, to, run.count());
             to = to.add(run.count());
         }
+        (to as *mut [u32; 8]).write_unaligned([0; 8]);
     }
 }
 

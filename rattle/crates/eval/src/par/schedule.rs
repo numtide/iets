@@ -5,13 +5,14 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use native::park::Parker;
 
 use super::{MAX_THREADS, Shared, WAITED, is_busy, owner_of};
 use crate::heap::{Area, at, state};
+use crate::sys::Part;
 use crate::word::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,11 +75,13 @@ pub struct Task {
     /// How many calls Nix has around the cells.
     pub calls: u32,
     pub giver: Giver,
+    /// How often a helper had to stop in the middle of the first cell.
+    pub stops: u32,
 }
 
 impl Task {
     pub fn new(how: How, source: Word, cells: Range<u32>) -> Task {
-        Task { how, source, next: cells.start, end: cells.end, calls: 0, giver: Giver::default() }
+        Task { how, source, next: cells.start, end: cells.end, calls: 0, giver: Giver::default(), stops: 0 }
     }
 }
 
@@ -120,11 +123,23 @@ struct Queue {
     taken: u64,
     /// Who gave the last task of each helper.
     givers: [Option<Giver>; MAX_THREADS],
+    /// The helpers may not work now, so `Signs::queued` is 0.
+    is_closed: bool,
 }
 
 impl Queue {
     fn new() -> Queue {
-        Queue { tasks: VecDeque::new(), works: VecDeque::new(), taken: 0, givers: [None; MAX_THREADS] }
+        Queue {
+            tasks: VecDeque::new(),
+            works: VecDeque::new(),
+            taken: 0,
+            givers: [None; MAX_THREADS],
+            is_closed: false,
+        }
+    }
+
+    fn show(&self, signs: &Signs) {
+        signs.queued.swap(if self.is_closed { 0 } else { self.tasks.len() as u32 }, Ordering::SeqCst);
     }
 }
 
@@ -132,14 +147,14 @@ impl Queue {
 mod stop {
     /// Nobody needs the values, or they need too much memory.
     pub const TASK: u32 = 1;
-    /// All helpers end their tasks.
+    /// All helpers end their tasks. Perhaps they go on with them later.
     pub const ALL: u32 = 2;
 }
 
 /// What a thread reads without a lock.
 struct Signs {
     parkers: [Parker; MAX_THREADS],
-    /// The number of tasks.
+    /// The number of tasks that a helper can take.
     queued: AtomicU32,
     /// `Turns::free`, or 0 if no helper is idle.
     room: AtomicU32,
@@ -149,6 +164,10 @@ struct Signs {
     ready: AtomicU32,
     /// For each thread, bits of `stop`.
     stops: [AtomicU32; MAX_THREADS],
+    /// How often there was a pause.
+    pauses: AtomicU32,
+    /// See `Team::set_room`.
+    heap: AtomicUsize,
 }
 
 /// The handle of one thread. Thread 0 frees the rest.
@@ -263,6 +282,8 @@ impl Team {
             open: AtomicU32::new(0),
             ready: AtomicU32::new(0),
             stops: [const { AtomicU32::new(0) }; MAX_THREADS],
+            pauses: AtomicU32::new(0),
+            heap: AtomicUsize::new(usize::MAX),
         };
         super::set_on(settings.most > 1);
         Team {
@@ -293,7 +314,12 @@ impl Team {
     /// Whether this helper has to end its task.
     #[inline(always)]
     pub fn must_stop(&self) -> bool {
-        self.signs.stops[self.me as usize].load(Ordering::Relaxed) != 0
+        self.own_stops() != 0
+    }
+
+    #[inline(always)]
+    fn own_stops(&self) -> u32 {
+        self.signs.stops[self.me as usize].load(Ordering::Relaxed)
     }
 
     /// Makes this helper end its task.
@@ -324,7 +350,7 @@ impl Team {
         let _lock = self.queue.lock();
         let queue = &mut *self.queue;
         queue.tasks.retain(|task| !is_dropped(task.giver));
-        self.signs.queued.store(queue.tasks.len() as u32, Ordering::SeqCst);
+        queue.show(&self.signs);
         for (giver, stops) in queue.givers.iter().zip(&self.signs.stops) {
             if giver.is_some_and(is_dropped) {
                 stops.fetch_or(stop::TASK, Ordering::Relaxed);
@@ -409,7 +435,10 @@ impl Team {
         {
             let _lock = self.queue.lock();
             add(&mut self.queue.tasks, task);
-            self.signs.queued.swap(self.queue.tasks.len() as u32, Ordering::SeqCst);
+            self.queue.show(&self.signs);
+            if self.queue.is_closed {
+                return;
+            }
         }
         if self.signs.room.load(Ordering::SeqCst) == 0 {
             return;
@@ -458,6 +487,13 @@ impl Team {
         self.caught.insert(thunk);
     }
 
+    /// During a pause. `renew` gives the new word of what is live. Nobody needs a task for a dead value.
+    pub fn move_words(&mut self, renew: impl Fn(Word) -> Option<Word>) {
+        let caught = std::mem::take(&mut *self.caught);
+        *self.caught = caught.into_iter().filter_map(&renew).collect();
+        self.queue.tasks.retain_mut(|task| renew(task.source).map(|source| task.source = source).is_some());
+    }
+
     pub fn was_caught(&self, thunk: Word) -> bool {
         let _lock = self.caught.lock();
         self.caught.contains(&thunk)
@@ -470,13 +506,50 @@ impl Team {
             return None;
         }
         let _lock = self.queue.try_lock()?;
-        let Queue { tasks, taken, givers, .. } = &mut *self.queue;
-        let task = tasks.pop_front()?;
-        *taken += 1;
-        givers[self.me as usize] = Some(task.giver);
+        let queue = &mut *self.queue;
+        if queue.is_closed {
+            return None;
+        }
+        let task = queue.tasks.pop_front()?;
+        queue.taken += 1;
+        queue.givers[self.me as usize] = Some(task.giver);
         self.signs.stops[self.me as usize].fetch_and(!stop::TASK, Ordering::Relaxed);
-        self.signs.queued.store(tasks.len() as u32, Ordering::SeqCst);
+        queue.show(&self.signs);
         Some(task)
+    }
+
+    /// Whether the helpers have to end their tasks now, but one of them can go on with each task later.
+    pub fn is_pausing(&self) -> bool {
+        self.own_stops() & stop::ALL != 0 || !self.has_room()
+    }
+
+    /// Whether nobody goes on with the task of this helper. See `stop_task` and `drop_tasks`.
+    pub fn is_task_over(&self) -> bool {
+        self.own_stops() & stop::TASK != 0
+    }
+
+    /// Keeps the rest of a task while `is_pausing`.
+    pub fn put_back(&mut self, rest: Task) {
+        let _lock = self.queue.lock();
+        if self.is_task_over() {
+            return;
+        }
+        self.queue.tasks.push_front(rest);
+        self.queue.is_closed = self.is_pausing();
+        self.queue.show(&self.signs);
+    }
+
+    /// Lets the helpers work if they may.
+    fn open(&mut self) {
+        {
+            let _lock = self.queue.lock();
+            self.queue.is_closed = self.is_pausing();
+            self.queue.show(&self.signs);
+            if self.queue.is_closed {
+                return;
+            }
+        }
+        self.arrange(|turns, signs| turns.use_free(signs));
     }
 
     /// Sleeps until there is a task. A new helper has no turn yet. `None`: the helper has to end.
@@ -589,9 +662,31 @@ impl Team {
 
     /// See `par::wait_idle`.
     pub(super) fn wait_idle(&mut self) {
+        self.stop_all();
+        {
+            let _lock = self.queue.lock();
+            self.queue.tasks.clear();
+            self.queue.works.clear();
+        }
+        self.go_on();
+    }
+
+    fn go_on(&mut self) {
+        self.signs.stops.iter().for_each(|stops| _ = stops.fetch_and(!stop::ALL, Ordering::SeqCst));
+        self.open();
+    }
+
+    /// Until `go_on`, no helper works.
+    fn stop_all(&mut self) {
         self.signs.stops.iter().for_each(|stops| _ = stops.fetch_or(stop::ALL, Ordering::SeqCst));
+        {
+            let _lock = self.queue.lock();
+            self.queue.is_closed = true;
+            self.queue.show(&self.signs);
+        }
         let mut tries = 0;
         while !self.is_idle() {
+            self.wake_all();
             tries += 1;
             if tries < 100 {
                 std::thread::yield_now();
@@ -599,19 +694,65 @@ impl Team {
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
         }
-        self.signs.stops.iter().for_each(|stops| _ = stops.fetch_and(!stop::ALL, Ordering::SeqCst));
-        // The memory of these values can have others after this.
+        // The memory of these values can have others after this, and nobody has ended these walks.
         let _lock = self.walked.lock();
         self.walked.clear();
     }
 
-    pub(crate) fn is_idle(&mut self) -> bool {
-        {
-            let _lock = self.queue.lock();
-            self.queue.tasks.clear();
-            self.queue.works.clear();
-            self.signs.queued.store(0, Ordering::SeqCst);
+    /// The main thread wants all helpers to end, but some can wait for a thunk of it.
+    fn wake_all(&mut self) {
+        self.arrange(|turns, signs| {
+            for thread in 1..MAX_THREADS {
+                let thunk = std::mem::take(&mut turns.waits[thread]);
+                if thunk != 0 {
+                    forget_question(thunk);
+                    turns.ready.push_back(thread as u32);
+                }
+            }
+            turns.use_free(signs);
+        });
+    }
+
+    /// Only the main thread goes on. It can be in the middle of an evaluation, and has no lock. The result is the parts of the
+    /// heap that nobody has now, or `None` if a helper has left and kept its part.
+    pub fn pause(&mut self) -> Option<Vec<Area>> {
+        self.stop_all();
+        if self.has_lost() {
+            self.go_on();
+            return None;
         }
+        Some(self.areas())
+    }
+
+    /// The helpers end their tasks if the parts of the heap have more than so many bytes.
+    pub fn set_room(&mut self, bytes: usize) {
+        self.signs.heap.store(bytes, Ordering::Relaxed);
+        self.open();
+    }
+
+    pub fn has_room(&self) -> bool {
+        Part::Objects.taken() + Part::Thunks.taken() <= self.signs.heap.load(Ordering::Relaxed)
+    }
+
+    /// The end of a pause. Each helper forgets the words that it has: see `is_other_pause`.
+    pub fn resume(&mut self) {
+        self.signs.pauses.fetch_add(1, Ordering::Release);
+        self.go_on();
+    }
+
+    /// Whether there was a pause since a helper called this with the same place.
+    pub fn is_other_pause(&self, last: &mut u32) -> bool {
+        let now = self.signs.pauses.load(Ordering::Acquire);
+        std::mem::replace(last, now) != now
+    }
+
+    /// The parts of the heap that no thread has.
+    pub fn areas(&mut self) -> Vec<Area> {
+        let _lock = self.turns.lock();
+        std::mem::take(&mut self.turns.areas)
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
         let _lock = self.turns.lock();
         let turns = &*self.turns;
         turns.free == turns.width - 1 && turns.ready.is_empty() && turns.waits.iter().all(|&thunk| thunk == 0)
@@ -667,6 +808,14 @@ fn ask_owner(thunk: Word) -> bool {
     }
 }
 
+/// The contrary of `ask_owner`, if nobody waits for the thunk any more.
+fn forget_question(thunk: Word) {
+    // SAFETY: the address of a thunk.
+    let place = unsafe { &*(at(thunk) as *const AtomicU32) };
+    let without = |state: u32| is_busy(state).then_some(state & !WAITED);
+    let _ = place.try_update(Ordering::SeqCst, Ordering::SeqCst, without);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,6 +848,26 @@ mod tests {
         assert_eq!(tasks, [(1, 3, 7), (2, 0, 1)]);
         assert_eq!(team.taken(), 3);
         assert!(team.is_idle());
+    }
+
+    #[test]
+    fn a_pause_keeps_the_tasks_for_live_values() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let team = &mut vm.par.team;
+        for source in [1, 2] {
+            team.push(Task::new(How::Value, source, 0..1));
+        }
+        team.set_room(0);
+        assert!(team.take().is_none());
+        team.set_room(usize::MAX);
+        let first = team.take().expect("a task");
+        assert!(team.pause().is_some());
+        team.put_back(Task { stops: 1, ..first });
+        assert!(team.take().is_none());
+        team.move_words(|source| (source == 1).then_some(3));
+        team.resume();
+        let left: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| (task.source, task.stops)).collect();
+        assert_eq!(left, [(3, 1)]);
     }
 
     #[test]

@@ -680,11 +680,14 @@ impl Gen<'_> {
     /// The value of a node that needs no code.
     fn constant(&mut self, node: Node) -> Option<Word> {
         Some(match node.kind {
-            NodeKind::Int => self.heap.int(((node.b as u64) << 32 | node.a as u64) as i64),
-            NodeKind::Float => self.heap.float(self.tree.floats[node.a as usize]),
+            NodeKind::Int => {
+                let bits = (node.b as u64) << 32 | node.a as u64;
+                small_int_word(bits as i64).unwrap_or_else(|| self.code.wide_constant(Kind::Big, bits))
+            }
+            NodeKind::Float => self.code.wide_constant(Kind::Float, self.tree.floats[node.a as usize].to_bits()),
             NodeKind::Text => sym_word(node.a),
-            NodeKind::LongText => self.heap.string(self.tree.text(node.a), 0),
-            NodeKind::Path | NodeKind::RawPath => self.heap.path(self.tree.text(node.a)),
+            NodeKind::LongText => self.code.text_constant(Kind::Str, self.tree.text(node.a)),
+            NodeKind::Path | NodeKind::RawPath => self.code.text_constant(Kind::Path, self.tree.text(node.a)),
             NodeKind::Var => match self.meaning(node.a) {
                 Meaning::Constant(word) => word,
                 _ => return None,
@@ -1473,7 +1476,7 @@ impl Gen<'_> {
             let mut known = self.origins.lines.borrow_mut();
             known.entry(self.file).or_insert_with(|| Lines::new(self.text)).line_col(at)
         };
-        let path = self.heap.string(self.path, 0);
+        let path = self.code.text_constant(Kind::Str, self.path);
         let mut entries = [
             (sym::COLUMN, self.number_desc(column)),
             (sym::FILE, self.const_desc(path)),

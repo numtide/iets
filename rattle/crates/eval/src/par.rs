@@ -97,6 +97,12 @@ fn set_on(is_on: bool) {
     unsafe { *ON.at() = is_on }
 }
 
+/// While all helpers sleep, the main thread can write to shared tables without their locks. Returns what to give to the next
+/// call, after which the locks are necessary again.
+pub(crate) fn need_locks(are_needed: bool) -> bool {
+    HAS_HELPERS.swap(are_needed, Ordering::Relaxed)
+}
+
 // A word that another thread can write is read one time, with one of these functions. The compiler can load a plain one again,
 // and get another value then.
 

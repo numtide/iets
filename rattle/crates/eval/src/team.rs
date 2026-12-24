@@ -48,7 +48,7 @@ pub struct Par {
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
     pub(crate) is_caught_context: bool,
     caught: u32,
-    failed: Vec<Failure>,
+    pub(crate) failed: Vec<Failure>,
     /// How many walks through a set are active whose order is not that of Nix.
     unordered: u32,
     /// Nix perhaps does not evaluate what this thread evaluates now, because it knows the result before.
@@ -68,10 +68,10 @@ pub struct Par {
 }
 
 /// A thunk that failed in the first pass, as it was before.
-struct Failure {
-    thunk: Word,
-    state: u32,
-    second: Word,
+pub(crate) struct Failure {
+    pub thunk: Word,
+    pub state: u32,
+    pub second: Word,
 }
 
 /// Tables and buffers that only make a running thread faster. They go to the next thread with the turn, so there is one of each for
@@ -161,6 +161,9 @@ impl Vm {
     /// Whether this thread can go on with its evaluation.
     #[inline(always)]
     pub(crate) fn can_start<const HELPER: bool>(&mut self) -> bool {
+        if self.heap.has_new_part() {
+            self.pull();
+        }
         let has_to_stop = self.par.stopped || HELPER && self.par.team.must_stop();
         self.heap.keep_room(HELPER) && !has_to_stop
     }
@@ -519,7 +522,8 @@ impl Vm {
             // SAFETY: the address of a thunk, and there is one thread now.
             unsafe { write_pair(at(thunk), state, second) };
         }
-        self.heap.take_all();
+        let areas = self.par.team.areas();
+        self.heap.join(areas);
         self.error = Errors::new();
         self.par.stopped = false;
         self.par.is_second = true;
@@ -622,7 +626,10 @@ mod tests {
         let options = || Options { threads: many(4), ..Options::default() };
         for (body, can_start_again) in [
             ("let l = map work [ 1 2 3 4 ]; in builtins.deepSeq l { inherit l; a = work 5; b = [ (work 6) ]; }", false),
-            ("let l = map work [ 1 2 3 4 ]; in [ (builtins.tryEval (builtins.deepSeq [ (throw \"x\") l ] 1)).success l ]", true),
+            (
+                "let l = map work [ 1 2 3 4 ]; in [ (builtins.tryEval (builtins.deepSeq [ (throw \"x\") l ] 1)).success l ]",
+                true,
+            ),
             ("let l = map work [ 1 2 3 4 ]; in builtins.seq (builtins.any (x: x > 0) l) l", true),
         ] {
             let text = format!("let {WORK} in {body}");

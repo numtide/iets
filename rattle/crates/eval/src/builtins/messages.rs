@@ -79,6 +79,11 @@ pub fn start_again() {
     }
 }
 
+/// How many messages this evaluation gave.
+pub(crate) fn count() -> usize {
+    MESSAGES.lock().expect("no panic while it was locked").now.len()
+}
+
 /// Writes whole lines. Nobody can use an error of this write.
 pub fn write(message: &[u8]) {
     if is_muted() {

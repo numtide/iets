@@ -72,12 +72,17 @@ pub struct Origins {
 struct All {
     entries: Table<OriginEntry>,
     index: Numbers,
+    /// The entries `Each`.
+    lists: Vec<OriginId>,
 }
 
 impl Default for Origins {
     fn default() -> Origins {
-        let all =
-            All { entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12), index: Numbers::new(1 << 13) };
+        let all = All {
+            entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12),
+            index: Numbers::new(1 << 13),
+            lists: Vec::new(),
+        };
         let mut origins = Origins::with(Shared::new(all));
         // Nobody reads entry 0.
         origins.intern(OriginEntry::Lit(NONE));
@@ -101,8 +106,31 @@ impl Origins {
     }
 
     #[inline(always)]
-    fn entry(&self, origin: OriginId) -> OriginEntry {
+    pub(crate) fn entry(&self, origin: OriginId) -> OriginEntry {
         self.all.entries.get(origin)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.all.entries.len() as usize
+    }
+
+    /// `renew` gives the new words of the lists that are live. No set has the origin of another one.
+    pub(crate) fn move_lists(&mut self, renew: impl Fn(Word) -> Option<Word>) {
+        let All { entries, index, lists } = &mut *self.all;
+        if lists.is_empty() {
+            return;
+        }
+        lists.retain(|&number| {
+            let entry = &mut entries[number as usize];
+            let OriginEntry::Each(list) = *entry else { unreachable!("an entry with a list") };
+            let new = renew(list);
+            *entry = OriginEntry::Each(new.unwrap_or(NONE));
+            new.is_some()
+        });
+        index.index_again(entries.len(), |number| {
+            let entry = entries.get(number);
+            (entry != OriginEntry::Each(NONE)).then(|| entry.hash())
+        });
     }
 
     fn find(&self, entry: OriginEntry) -> Result<OriginId, usize> {
@@ -124,6 +152,9 @@ impl Origins {
             exit_full("table of positions");
         }
         let number = all.entries.push(entry);
+        if matches!(entry, OriginEntry::Each(_)) {
+            all.lists.push(number);
+        }
         all.index.add(slot, number, |number| all.entries.get(number).hash());
         number
     }
@@ -227,9 +258,7 @@ impl Vm {
     pub fn attr_file(&mut self, origin: OriginId, name: Sym) -> Option<FileId> {
         let file = match self.written(origin, name)? {
             (OriginEntry::Lit(literal), _) => self.code.units.get(self.code.unit_of_literal(literal)?).of.file,
-            (OriginEntry::Formals(body), _) => {
-                self.code.units.get(self.code.unit_of(self.code.body(body).pc)?).of.file
-            }
+            (OriginEntry::Formals(body), _) => self.code.units.get(self.code.unit_of(self.code.body(body).pc)?).of.file,
             (OriginEntry::Dynamic { at, .. }, _) => at.file,
             _ => return None,
         };

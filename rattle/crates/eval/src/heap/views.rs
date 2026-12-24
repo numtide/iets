@@ -10,6 +10,8 @@
 //! The words of a buffer: header, capacity, start and end of the part that is in use, content. The numbers are units: bytes of a
 //! text, or items of a list.
 
+use std::ops::Range;
+
 use super::*;
 
 /// A shorter text or list costs less as a copy than as a view.
@@ -33,6 +35,8 @@ const VIEW_LIST: u32 = 0xFF_FFFE;
 /// Such a list goes to a buffer at its first join. So the header of a joined list is never `VIEW_LIST`.
 const LARGE_LIST: usize = FIRST_SPECIAL as usize / 2;
 
+/// The header of a buffer has this for items, and 0 for bytes.
+const OF_ITEMS: u32 = 1;
 const CAPACITY: usize = 1;
 /// The start and the end. They change together.
 const USED: usize = 2;
@@ -107,16 +111,74 @@ pub(super) unsafe fn special_items(object: *const u32) -> (*const Word, usize) {
     }
 }
 
-/// Whether two texts with these headers can be one object.
-pub(super) fn is_same_header(a: u32, b: u32) -> bool {
-    (a ^ b) & !((MOST_JOINS * JOINED) << 8) == 0
+/// The number of words of a list object, from its header and its second word.
+#[inline(always)]
+pub(crate) fn size_of_list(x: u32, second: u32) -> usize {
+    match x {
+        LONG_LIST => 2 + second as usize,
+        VIEW_LIST => 4,
+        _ => 1 + (x & !JOINED_LIST) as usize,
+    }
+}
+
+/// The words of a list object that are items. A view has none.
+#[inline(always)]
+pub(crate) fn items_in_list(x: u32, second: u32) -> Range<usize> {
+    match x {
+        LONG_LIST => 2..2 + second as usize,
+        VIEW_LIST => 0..0,
+        _ => 1..1 + (x & !JOINED_LIST) as usize,
+    }
+}
+
+/// The number of words of a string or a path.
+///
+/// # Safety
+/// `object` is one.
+#[inline(always)]
+pub(crate) unsafe fn size_of_text(object: *const u32) -> usize {
+    unsafe { if *object & VIEW << 8 != 0 { 5 } else { text_words(*object.add(2)) } }
+}
+
+/// The place of the word of the owner, if a text or a list is a view.
+///
+/// # Safety
+/// `object` is a text or a list.
+#[inline(always)]
+pub(crate) unsafe fn owner_of_view(object: *mut u32) -> Option<*mut Word> {
+    let head = unsafe { *object };
+    if head as u8 == Kind::List as u8 {
+        (head >> 8 == VIEW_LIST).then(|| object.wrapping_add(2))
+    } else {
+        (head & VIEW << 8 != 0).then(|| object.wrapping_add(3))
+    }
+}
+
+/// The number of words of a buffer.
+///
+/// # Safety
+/// `buffer` is one.
+pub(crate) unsafe fn size_of_buffer(buffer: *mut u32) -> usize {
+    let (head, capacity) = unsafe { read_pair(buffer) };
+    CONTENT + if head >> 8 == OF_ITEMS { capacity as usize } else { (capacity as usize).div_ceil(4) }
+}
+
+/// The words of a buffer that are items in use.
+///
+/// # Safety
+/// `buffer` is one, and no other thread runs.
+pub(crate) unsafe fn items_in_buffer(buffer: *mut u32) -> Range<usize> {
+    unsafe {
+        let (start, end) = read_pair(buffer.add(USED));
+        if *buffer >> 8 == OF_ITEMS { CONTENT + start as usize..CONTENT + end as usize } else { 0..0 }
+    }
 }
 
 /// The addresses of the part of a buffer that is in use.
-#[cfg(test)]
-pub(super) fn used_bytes(buffer: *const u32) -> (usize, usize) {
+#[cfg(any(test, debug_assertions))]
+pub(super) fn used_bytes(buffer: *mut u32) -> (usize, usize) {
     let (unit, start, end) =
-        unsafe { (if *buffer >> 8 == 1 { 4 } else { 1 }, *buffer.add(USED), *buffer.add(USED + 1)) };
+        unsafe { (if *buffer >> 8 == OF_ITEMS { 4 } else { 1 }, *buffer.add(USED), *buffer.add(USED + 1)) };
     let content = buffer.addr() + CONTENT * 4;
     (content + start as usize * unit, content + end as usize * unit)
 }
@@ -242,7 +304,7 @@ impl Heap {
     }
 
     /// A part of a string or a path, with a new context.
-    pub fn slice(&mut self, y: &Syms, w: Word, range: std::ops::Range<usize>, context: CtxId) -> Word {
+    pub fn slice(&mut self, y: &Syms, w: Word, range: Range<usize>, context: CtxId) -> Word {
         let from = self.text_of(y, w)[range.clone()].as_ptr();
         if range.len() >= LEAST_BYTES && is_obj(w) {
             let text = self.view_of_text(w);
@@ -251,9 +313,8 @@ impl Heap {
             }
             return self.text_view(View { first: text.first + range.start, len: range.len(), ..text }, context);
         }
-        let (word, room) = self.text_object(Kind::Str, 0, range.len(), context);
-        unsafe { std::ptr::copy_nonoverlapping(from, room.as_mut_ptr(), range.len()) };
-        self.shared(word)
+        // SAFETY: a new text does not move this one.
+        self.string(unsafe { std::slice::from_raw_parts(from, range.len()) }, context)
     }
 
     /// Whether a text is a string with this context, and `+` treats it as any other string.
@@ -402,7 +463,11 @@ impl Heap {
         };
         let object = self.alloc(CONTENT + (capacity * U::BYTES).div_ceil(4));
         unsafe {
-            write_pair(object, header(Kind::Buffer, (U::BYTES == Item::BYTES) as u32), capacity as u32);
+            write_pair(
+                object,
+                header(Kind::Buffer, if U::BYTES == Item::BYTES { OF_ITEMS } else { 0 }),
+                capacity as u32,
+            );
             write_pair(object.add(USED), start as u32, (start + len) as u32);
         }
         View { owner: word_of(object), first: U::FIRST + start, len }

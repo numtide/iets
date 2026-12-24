@@ -29,6 +29,7 @@ const BLOCK: Ends = {
     block[table::UNITS] = 1 << 11;
     block[table::LITS] = 1 << 10;
     block[table::CONSTS] = 1 << 10;
+    block[table::OBJECTS] = 1 << 12;
     block
 };
 
@@ -121,7 +122,8 @@ impl Code {
 
     fn take_rest(&mut self) -> Kept {
         let lock = self.blocks.lock();
-        let kept = Kept { cursors: self.cursors().map(|cursor| *cursor), units: Arc::clone(&self.units_end), _lock: lock };
+        let kept =
+            Kept { cursors: self.cursors().map(|cursor| *cursor), units: Arc::clone(&self.units_end), _lock: lock };
         self.start_block();
         kept
     }
@@ -145,10 +147,11 @@ impl Code {
         }
     }
 
-    /// As `roll_back`, but the constants stay, because `GenState::consts` can have their numbers.
+    /// As `roll_back`, but the constants and their objects stay, because `GenState::consts` can have their numbers.
     pub(crate) fn drop_unit(&mut self, ends: &Ends) {
         let mut ends = *ends;
         ends[table::CONSTS] = self.consts.len();
+        ends[table::OBJECTS] = self.objects.len();
         self.roll_back(&ends);
     }
 
@@ -255,7 +258,8 @@ mod tests {
     /// The bodies of all blocks. Each one is found by its number and by its address.
     fn bodies(vm: &Vm) -> Vec<BodyId> {
         let code = &vm.code;
-        let units = code.blocks.all.iter().flat_map(|block| block.start[table::UNITS]..block.units.load(Ordering::Acquire));
+        let units =
+            code.blocks.all.iter().flat_map(|block| block.start[table::UNITS]..block.units.load(Ordering::Acquire));
         let mut found = Vec::new();
         for unit in units {
             let Unit { body, body_end, .. } = code.units.get(unit);
@@ -281,8 +285,7 @@ mod tests {
         }
         let bodies = bodies(&vm);
         assert!(bodies.windows(2).all(|two| two[0] < two[1]));
-        let functions: Vec<BodyId> =
-            bodies.into_iter().filter(|&b| b >= first && vm.code.body(b).arity > 0).collect();
+        let functions: Vec<BodyId> = bodies.into_iter().filter(|&b| b >= first && vm.code.body(b).arity > 0).collect();
         assert_eq!(functions.len(), 4 * 2 + 2 * BLOCK[table::BODIES] as usize);
         let has_new_block = |vm: &mut Vm, b: BodyId| {
             let before = vm.code.blocks.all.len();

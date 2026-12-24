@@ -6,6 +6,7 @@
 //!
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
+use crate::heap;
 use crate::par::{self, Shared};
 use crate::room::Blocks;
 use crate::sys::{CODE_BYTES, CODE_START, Cursor, FixedTable, TABLE_COUNT, exit_full};
@@ -415,6 +416,7 @@ pub mod table {
     pub const FORMS: usize = 10;
     pub const ASSERTS: usize = 11;
     pub const NAMES: usize = 12;
+    pub const OBJECTS: usize = 13;
 }
 
 /// The number of the next entry in each table.
@@ -459,6 +461,8 @@ pub struct Code {
     pub asserts: FixedTable<Assert, { table::ASSERTS }>,
     /// Only for functions with a name. `DYNAMIC` and an origin stand for the name that the attribute with this origin got last.
     pub names: FixedTable<(BodyId, Sym), { table::NAMES }>,
+    /// The objects of `consts`. They lie outside of the heap, so their words can be in the code: a collection does not change them.
+    pub objects: FixedTable<[u32; 2], { table::OBJECTS }>,
     pub(crate) blocks: Shared<Blocks>,
     /// The end of the units that are complete in the block of this thread.
     pub(crate) units_end: Arc<AtomicU32>,
@@ -477,7 +481,9 @@ impl Code {
     pub fn new() -> Code {
         let units_end = Arc::default();
         let mut code = Code::with(Shared::new(Blocks::new(&units_end)), units_end);
-        code.push_words(&[operation(op::RET, 0)]);
+        let pc = code.push_words(&[operation(op::RET, 0)]);
+        // The number 0 is for `state::FAILED`.
+        code.bodies.push(Body { pc, ..Body::THUNK });
         code.scopes.push(Scope { parent: 0, level: 0, first: 0, end: 0, at: 0 });
         code
     }
@@ -497,6 +503,7 @@ impl Code {
             forms: FixedTable::new("table of patterns"),
             asserts: FixedTable::new("table of asserts"),
             names: FixedTable::new("table of function names"),
+            objects: FixedTable::new("table of texts and numbers"),
             blocks,
             units_end,
             is_alone: true,
@@ -520,6 +527,7 @@ impl Code {
             &mut self.forms.cursor,
             &mut self.asserts.cursor,
             &mut self.names.cursor,
+            &mut self.objects.cursor,
         ]
     }
 
@@ -539,6 +547,7 @@ impl Code {
             self.forms.len(),
             self.asserts.len(),
             self.names.len(),
+            self.objects.len(),
         ]
     }
 
@@ -553,7 +562,8 @@ impl Code {
         let scopes = self.scope_names.bytes(ends[table::SCOPE_NAMES]) + self.scopes.bytes(ends[table::SCOPES]);
         let units = self.lates.bytes(ends[table::LATES]) + self.units.bytes(ends[table::UNITS]);
         let others = self.forms.bytes(ends[table::FORMS]) + self.asserts.bytes(ends[table::ASSERTS]);
-        read + scopes + units + others + self.names.bytes(ends[table::NAMES])
+        let names = self.names.bytes(ends[table::NAMES]);
+        read + scopes + units + others + names + self.objects.bytes(ends[table::OBJECTS])
     }
 
     /// The address of a word.
@@ -593,6 +603,20 @@ impl Code {
             let body = self.bodies.place(b);
             Body { pc: par::read(&raw const (*body).pc), ..*body }
         }
+    }
+
+    /// A string without a context or a path. If it does not fit, the unit is made again: see `is_over`.
+    pub(crate) fn text_constant(&mut self, kind: Kind, bytes: &[u8]) -> Word {
+        let Some(object) = self.objects.room(heap::text_words(bytes.len() as u32).div_ceil(2)) else { return NULL };
+        unsafe { heap::fill_text(object.cast(), heap::header(kind, 0), bytes.len(), 0) }.copy_from_slice(bytes);
+        heap::word_of(object.cast())
+    }
+
+    /// The same for an integer that needs 64 bits, or a float.
+    pub(crate) fn wide_constant(&mut self, kind: Kind, bits: u64) -> Word {
+        let Some(object) = self.objects.room(2) else { return NULL };
+        unsafe { heap::fill_wide(object.cast(), kind, bits) };
+        heap::word_of(object.cast())
     }
 
     pub fn push_body(&mut self, words: &[u32], body: Body) -> BodyId {

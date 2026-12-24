@@ -6,6 +6,7 @@
 use crate::alias::Aliases;
 use crate::check::{CheckMode, Checks};
 use crate::code::Code;
+use crate::collect::Collector;
 use crate::ctx::Ctxs;
 use crate::depth::Depth;
 use crate::drv::{Drafts, Drvs};
@@ -70,10 +71,14 @@ pub struct Options {
     pub store: Reference,
     pub system: Vec<u8>,
     /// When the heap has more bytes than this, copies of the process evaluate the rest of a JSON result. The heap of each
-    /// copy can grow by as much.
+    /// copy can grow by as much. One thread does this only if the number is less than `collect::FIRST_GOAL`. If it is larger, the
+    /// evaluator can go back to an older heap between two results, and with `usize::MAX` it never forgets a value.
     pub heap_step: usize,
     /// How many threads evaluate.
     pub threads: Settings,
+    /// For tests: after so many safe points, one of them frees all that it can. 0 means that the size of the heap says when to
+    /// do this.
+    pub collect_stress: u32,
 }
 
 impl Default for Options {
@@ -98,6 +103,7 @@ impl Default for Options {
             system: b"x86_64-linux".to_vec(),
             heap_step: 512 << 20,
             threads: Settings::with_threads(1),
+            collect_stress: 0,
         }
     }
 }
@@ -108,6 +114,7 @@ pub struct Vm {
     pub par: Par,
     pub options: Options,
     pub heap: Heap,
+    pub(crate) collector: Collector,
     pub syms: Syms,
     pub shapes: Shapes,
     pub sets: SetState,
@@ -173,6 +180,7 @@ impl Vm {
             code: Code::new(),
             machine: Machine::new(heap.stacks()),
             heap,
+            collector: Collector::new(false),
             slow: SlowState::new(1 << 12),
             ops: OpsState::default(),
             error: Errors::new(),
@@ -192,6 +200,8 @@ impl Vm {
         };
         vm.set_max_calls(vm.options.max_call_depth);
         vm.define_builtins();
+        vm.keep_all();
+        vm.start_looking();
         Ok(vm)
     }
 
@@ -201,6 +211,7 @@ impl Vm {
             par: self.par.again(helper),
             options: self.options.clone(),
             heap: self.heap.again(self.par.team.again(helper)),
+            collector: Collector::new(true),
             syms: self.syms.again(helper),
             shapes: self.shapes.again(helper),
             sets: SetState::default(),

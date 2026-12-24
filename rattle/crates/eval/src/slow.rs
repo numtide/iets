@@ -93,6 +93,7 @@ impl Vm {
         regs.next = match regs.next {
             Next::Apply => unsafe { self.apply(&mut regs) },
             Next::Fail => unsafe { self.unwind(&mut regs) },
+            Next::Collect => unsafe { self.collect_in_code(&mut regs) },
             next => next,
         };
         regs
@@ -693,6 +694,10 @@ impl Vm {
         if excess == 0 {
             if self.is_helper() {
                 self.note_top(cs);
+            }
+            if self.machine.is_pulled {
+                let top = self.records().len() - 1;
+                self.mark(top);
             }
             return true;
         }

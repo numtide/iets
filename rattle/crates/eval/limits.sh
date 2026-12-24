@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# limits.sh BIN   checks that each full area ends the program with a text and exit 1
+# limits.sh BIN   checks that each full area ends the program with a text and exit 1, but only if nothing in it is free
 # With 8 GB of address space, the objects have 1 GB and the thunks have 512 MB, so a full heap is cheap.
 # It also checks that the evaluator works with a small address space, and without helper threads.
 set -uo pipefail
@@ -28,14 +28,16 @@ full="error: evaluator heap is full"
 numbers="builtins.genList (i: i)"
 expect "small heap" 8000000 0 100000 "builtins.length ($numbers 100000)"
 expect "one list over the guard" 8000000 1 "$full" "builtins.length ($numbers 1000000000)"
-expect "many small thunks" 8000000 1 "$full" \
+expect "many live lists" 8000000 1 "$full" "builtins.deepSeq (builtins.genList (i: $numbers 1000) 1000000) 1"
+expect "many live functions" 8000000 1 "$full" "builtins.deepSeq (builtins.genList (i: x: i) 100000000) 1"
+expect "many small thunks" 8000000 0 1000000000 \
   "builtins.foldl' (n: x: n + builtins.length ($numbers 100000)) 0 ($numbers 10000)"
 expect "a list that grows" 8000000 0 30000 "builtins.length (builtins.foldl' (l: x: [ x ] ++ l) [ ] ($numbers 30000))"
-expect "many joined lists" 8000000 1 "$full" \
+expect "many joined lists" 8000000 0 2000000000 \
   "let list = $numbers 100000; in builtins.foldl' (n: x: n + builtins.length (list ++ list)) 0 ($numbers 10000)"
 expect "a text that doubles" 8000000 1 "$full" \
   "builtins.stringLength (builtins.foldl' (s: x: s + s) \"abcdefgh\" ($numbers 40))"
-expect "large sets" 8000000 1 "$full" \
+expect "large sets" 8000000 0 100000000 \
   "let set = n: builtins.listToAttrs (map (i: { name = \"n\${toString i}\"; value = n; }) ($numbers 1000)); in builtins.foldl' (n: x: n + builtins.length (builtins.attrNames (set x))) 0 ($numbers 100000)"
 names="builtins.length (builtins.attrNames (builtins.foldl' (set: i: if i / 2 * 2 == i then set // { \"n\${toString i}\" = i; } else { \"n\${toString i}\" = i; } // set) { } ($numbers 100000)))"
 expect "names of a set that grows" 8000000 0 100000 "$names"
@@ -45,6 +47,9 @@ expect "a text with many store paths" 8000000 0 60000 \
 for limit in 3000000 4000000 5000000 6000000; do
   expect "$limit KB of address space" $limit 0 1000000 "builtins.length (builtins.fromJSON (builtins.toJSON ($numbers 1000000)))"
   expect "a full heap in $limit KB" $limit 1 "$full" "builtins.length ($numbers 1000000000)"
+done
+for limit in 12000000 50000000; do
+  expect "$limit KB of address space" $limit 0 100000 "builtins.length ($numbers 100000)"
 done
 # `timeout` is one of them.
 large=$(mktemp --suffix=.nix) bad=$(mktemp --suffix=.nix)

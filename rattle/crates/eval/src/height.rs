@@ -9,7 +9,7 @@
 //! records in front of it are counted.
 
 use crate::depth::MOST_ALONE;
-use crate::heap::{at, read_shared, state};
+use crate::heap::{FIRST_OBJECT, at, read_shared, state};
 use crate::par;
 use crate::run::Record;
 use crate::vm::Vm;
@@ -20,6 +20,8 @@ const UNIT: u32 = 2 * state::EARLY;
 /// The first height that is a number of calls.
 const HIGH: u32 = 1024 * UNIT;
 const _: () = assert!(size_of::<Record>() == UNIT as usize);
+/// So many calls are too many for everybody. The state of a thunk may not look like the word of an object: see `old.rs`.
+const MOST: u32 = (FIRST_OBJECT - HIGH) / UNIT - 1;
 
 /// The fields of `Vm` for this module, in a helper. Both are for the thunk that runs now.
 #[derive(Default)]
@@ -68,7 +70,7 @@ impl Vm {
     #[inline(never)]
     fn close_high(&mut self, record: *mut Record, height: u32, calls: u32) -> u32 {
         let calls = calls.max(height / UNIT * self.calls_of_record());
-        let height = HIGH + calls.min((u32::MAX - HIGH) / UNIT) * UNIT;
+        let height = HIGH + calls.min(MOST) * UNIT;
         self.note_high(height, record);
         height
     }
@@ -149,6 +151,6 @@ impl Vm {
     #[inline(never)]
     fn has_calls_for(&mut self, cs: *mut Record, height: u32) -> bool {
         let calls = if height < HIGH { height / UNIT * self.calls_of_record() } else { (height - HIGH) / UNIT };
-        self.active_calls_at(cs) + calls as usize <= self.machine.max_calls
+        calls < MOST && self.active_calls_at(cs) + calls as usize <= self.machine.max_calls
     }
 }

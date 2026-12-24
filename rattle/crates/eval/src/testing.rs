@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::builtins::BUILTINS;
 use crate::error::Failed;
-use crate::heap::{Heap, state};
+use crate::heap::{Heap, is_constant, state};
 use crate::par::{self, Settings};
 use crate::vm::{Options, Vm};
 use crate::word::*;
@@ -208,7 +208,7 @@ impl Check<'_> {
     fn view(&self, words: &[u32], owner: Word, start: usize, bytes: usize) -> Checked {
         ensure(words.len() <= 6, "wrong size")?;
         let heap = &self.vm.heap;
-        ensure(heap.is_object(owner), "no owner")?;
+        ensure(heap.is_object(owner) || is_constant(owner), "no owner")?;
         let (from, units) = match heap.kind(owner) {
             Some(Kind::Str | Kind::Path) => {
                 (heap.text_of_object(owner).as_ptr().addr(), heap.text_of_object(owner).len())
@@ -300,7 +300,8 @@ impl Check<'_> {
 
     fn cell(&self, cell: Word) -> Checked {
         let known = if is_obj(cell) {
-            self.vm.heap.is_object(cell) && self.vm.heap.kind(cell) != Some(Kind::Frame)
+            let is_known = self.vm.heap.is_object(cell) || is_constant(cell);
+            is_known && self.vm.heap.kind(cell) != Some(Kind::Frame)
         } else if is_thunk(cell) {
             self.vm.heap.is_known_thunk(cell)
         } else if is_symbol(cell) {

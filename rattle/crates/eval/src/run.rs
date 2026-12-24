@@ -11,7 +11,7 @@
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::{Class, Step, TOO_MANY_CALLS};
-use crate::heap::{SLOTS, at, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
+use crate::heap::{SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::sys::{CODE_START, Stacks, pointer};
 use crate::team::{Claim, HELPER_NATIVE_DEPTH};
@@ -39,9 +39,11 @@ impl Record {
 pub(crate) mod record {
     /// Continue at `pc` with `fp`.
     pub const RETURN: u32 = 0;
-    /// `NATIVE | next << 8`: leave `run`. `next` tells whether native code calls a function or forces a cell. `fp` =
-    /// `Machine::native_depth`, for `depth.rs`.
+    /// `NATIVE | next << 8 | HAS_LOOK | native_depth << 16`: leave `run`. `next` tells whether native code calls a function or
+    /// forces a cell. `Machine::native_depth` is for `depth.rs`. See `IN_BUILTIN` for `pc` and `fp`.
     pub const NATIVE: u32 = 1;
+    /// The record has a look, see `collect.rs`.
+    pub const HAS_LOOK: u32 = 1 << 15;
     /// `BUILTIN | number << 8`: `acc` is its last argument. The other ones lie at `sp`.
     pub const BUILTIN: u32 = 2;
     /// `MORE | n << 8`: apply `acc` to the `n` words at `sp`. `pc` = the builtin that gives `acc`, or 0.
@@ -56,6 +58,22 @@ pub(crate) mod record {
     pub const FUNCTOR: u32 = 7;
     /// Another record, whose kind is in the last mark of `depth.rs`.
     pub const MARK: u32 = 8;
+
+    const DEPTH: u32 = 16;
+    const _: () = assert!(super::MAX_NATIVE_DEPTH < 1 << (31 - DEPTH));
+
+    #[inline(always)]
+    pub fn native(next: super::Next, depth: u32) -> u32 {
+        NATIVE | (next as u32) << 8 | depth << DEPTH
+    }
+
+    pub fn is_native(kind: u32) -> bool {
+        !crate::word::is_thunk(kind) && kind & 0xFF == NATIVE
+    }
+
+    pub fn native_depth(kind: u32) -> u32 {
+        kind >> DEPTH
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,6 +97,8 @@ pub(crate) enum Next {
     Apply,
     /// Handle the error in `vm.error`.
     Fail,
+    /// A function starts, and it is time to look at the heap. See `collect.rs`.
+    Collect,
 }
 
 /// The arguments of a builtin: an index into the operand stack.
@@ -101,6 +121,8 @@ pub(crate) struct Machine {
     /// A helper gives up at these addresses, because its stacks are smaller than those of the main thread.
     pub operand_limit: usize,
     pub control_limit: usize,
+    /// Whether the next start of a function goes to `Next::Collect`. See `Vm::pull`.
+    pub is_pulled: bool,
 }
 
 /// A call has at most two native levels: one that compares or prints, and one that forces a part of it. Each one can use
@@ -111,7 +133,8 @@ pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * MAX_CALLS;
 const MAX_CALLS: u32 = 10_000;
 
 /// A bit in `Record::pc` of a builtin whose call has no other record. The first record after the top one has a `pc`, too: it
-/// tells where native code runs, and `run` leaves it as it is.
+/// tells where native code runs, and `run` leaves it as it is. For a builtin, it also has the `fp` of the code that called it, and
+/// this code goes on with the `fp` that is there after the call, because a safe point can move the frame.
 pub(crate) const IN_BUILTIN: u32 = 1;
 
 impl Machine {
@@ -127,6 +150,7 @@ impl Machine {
             most_native: if stacks.operands == BASE { MAX_NATIVE_DEPTH } else { HELPER_NATIVE_DEPTH },
             operand_limit: stacks.operands + stacks.operand_bytes / 4 * 3,
             control_limit: stacks.control + stacks.control_bytes / 4 * 3,
+            is_pulled: false,
         }
     }
 }
@@ -271,6 +295,9 @@ impl Vm {
         crate::count!(self.heap.counts.frames);
         let words = SLOTS + (header >> 8) as usize;
         if in_heap {
+            if self.heap.is_past_limit() {
+                self.pull();
+            }
             return (self.heap.alloc_in::<MANY>(words), sp);
         }
         let frame = sp.map_addr(|address| address.wrapping_add(7) & !7);
@@ -289,7 +316,8 @@ impl Vm {
             let words = SLOTS + (*frame >> 8) as usize;
             let copy = self.heap.alloc_in::<MANY>(words);
             copy_words(frame, copy, words);
-            copy
+            // The last thing, so that a frame of this function costs nothing.
+            if self.heap.is_past_limit() { self.pull_with(copy) } else { copy }
         }
     }
 
@@ -406,26 +434,32 @@ impl Vm {
                 }};
             }
 
+            // What comes after the start of a function: its code, but a heap with much garbage comes first.
+            macro_rules! started {
+                () => {
+                    if cs >= self.machine.limit { Next::Collect } else { Next::Run }
+                };
+            }
+
             // Starts a function without a pattern that takes exactly `count` arguments. Else, the result is false.
             macro_rules! enter {
-                ($function:expr, $arguments:expr) => {{
+                ($function:expr, $arguments:expr, $copy:expr) => {{
                     let (body, frame) = self.function($function);
                     let fits = body.arity as u32 == count && body.form == NONE;
                     if fits {
                         let (new, new_sp) = self.new_frame::<MANY>(body.header, body.in_heap != 0, sp);
                         write_pair(new, body.header, frame);
-                        copy_words($arguments, new.add(SLOTS), count as usize);
+                        $copy($arguments, new.add(SLOTS), count as usize);
                         sp = new_sp;
                         fp = new;
                         pc = code::at(body.pc);
-                        next = Next::Run;
+                        next = started!();
                     }
                     fits
                 }};
             }
 
-            (*cs).kind = record::NATIVE | (next as u32) << 8;
-            (*cs).fp = self.machine.native_depth;
+            (*cs).kind = record::native(next, self.machine.native_depth);
             (*cs).sp = sp.addr() as u32;
             cs = cs.add(1);
             sp = sp.add(count as usize);
@@ -493,7 +527,7 @@ impl Vm {
                                 if cs >= self.machine.limit && !self.check_depth(cs) {
                                     pc = code::at(Code::RETURN);
                                     next = Next::Fail;
-                                } else if !enter!(acc, arguments) {
+                                } else if !enter!(acc, arguments, copy_arguments::<MANY>) {
                                     pc = code::at(Code::RETURN);
                                     std::ptr::copy_nonoverlapping(arguments, sp, count as usize);
                                     sp = sp.add(count as usize);
@@ -504,7 +538,7 @@ impl Vm {
                     }
                 }
                 if next == Next::Apply
-                    && !enter!(acc, sp.sub(count as usize))
+                    && !enter!(acc, sp.sub(count as usize), copy_words)
                     && let Some(mut function) = self.known::<HELPER>(acc, cs)
                 {
                     if let Some(held) = self.held_count(function) {
@@ -544,6 +578,7 @@ impl Vm {
                             sp = new_sp;
                             fp = new;
                             pc = code::at(body.pc);
+                            next = started!();
                         }
                     }
                 }
@@ -680,6 +715,9 @@ impl Vm {
                             }
                             fp = frame;
                             pc = self.code_of::<MANY>(*at($function) >> 8);
+                            if cs >= self.machine.limit {
+                                leave_to!(Next::Collect);
+                            }
                         };
                     }
                     crate::count!(
@@ -1177,7 +1215,12 @@ impl Vm {
                                 self.machine.sp = args.add(last + 1);
                                 self.machine.cs = cs;
                                 (*cs).pc = pc.addr() as u32 | IN_BUILTIN;
-                                try_acc!((builtin.f)(self, args_at(args)));
+                                (*cs).fp = word_of(fp);
+                                acc = (builtin.f)(self, args_at(args));
+                                fp = at((*cs).fp);
+                                if acc == ERR {
+                                    leave_to!(Next::Fail);
+                                }
                                 pc = then;
                                 let next = *pc;
                                 force!(pc);
@@ -1230,15 +1273,15 @@ impl Vm {
                         record::BUILTIN => {
                             let builtin = BUILTINS.get_unchecked(more as usize);
                             pc = code::at(record.pc & !IN_BUILTIN);
-                            fp = at(record.fp);
                             sp = record.stack();
                             let end = sp.add(builtin.arity as usize);
                             *end.sub(1) = acc;
                             self.machine.sp = end;
                             self.machine.cs = cs;
                             acc = (builtin.f)(self, args_at(sp));
+                            fp = at((*cs).fp);
                             if acc == ERR {
-                                self.add_waiting(record.pc, record.fp, None);
+                                self.add_waiting(record.pc, (*cs).fp, None);
                                 pc = code::at(Code::RETURN);
                                 leave_to!(Next::Fail);
                             }
@@ -1250,7 +1293,7 @@ impl Vm {
                             leave_to!(Next::Apply, more);
                         }
                         record::MARK => {
-                            (*top).kind = self.remove_mark();
+                            acc = self.end_marked(top, sp, acc);
                             pc = code::at(Code::RETURN);
                             cs = top.add(1);
                         }

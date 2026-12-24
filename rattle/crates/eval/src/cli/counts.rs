@@ -22,5 +22,12 @@ pub fn note(lines: &str) {
 /// At the end of an evaluation.
 pub fn note_work(vm: &Vm) {
     let team = &vm.par.team;
-    note(&format!("threads {}\ntasks {}\ncopies {}", team.width(), team.taken(), native::copy::count()));
+    let copies = native::copy::count();
+    note(&format!(
+        "threads {}\ntasks {}\ncopies {copies}\ncollections {}\nreturns {}",
+        team.width(),
+        team.taken(),
+        vm.collections(),
+        vm.returns()
+    ));
 }

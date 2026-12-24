@@ -440,6 +440,7 @@ impl Vm {
     /// Frees all dead objects and thunks after the fence. The records before `first` belong to native code.
     #[inline(never)]
     unsafe fn collect(&mut self, first: usize, fence: EndWords, mut active: Active) {
+        assert!(!self.collector.is_off, "a collection, but another one has words");
         self.collector.count += 1;
         let readers = [internal_builtin("__lineOfPosition"), internal_builtin("__columnOfPosition")];
         let kinds: Vec<*mut u32> = (first..self.records().len()).map(|place| self.place_of_kind(place)).collect();

@@ -80,7 +80,7 @@ An installable becomes derivation roots.
 
 ```
 iets plumbing resolve [EVAL FLAGS]
-       [--prefixes package|dev-shell|package-set|none]
+       [--prefixes package|dev-shell|package-set|app|none]
        [--want first|all] [--walk context|get-drvs|to-install]
        [--dump-drvs DIR] [--no-drvs]
 ```
@@ -95,9 +95,10 @@ iets plumbing resolve [EVAL FLAGS]
 
 `--prefixes package` is the default: `#hello` is tried at
 `packages.<system>.hello`, then `legacyPackages.<system>.hello`, then
-`hello`, as `nix build` tries it. `dev-shell` and `package-set` are the
-other two `getActualAttrPaths` tables of Nix. `none` uses the fragment as
-the attribute path itself.
+`hello`, as `nix build` tries it. `dev-shell`, `package-set` and `app` are
+the other `getActualAttrPaths` tables of Nix: those of `nix develop`,
+`nix search` and `nix run`. `none` uses the fragment as the attribute path
+itself.
 
 `--walk` picks one of the walks Nix has:
 

@@ -13,6 +13,7 @@ use crate::api::{self, build as apibuild};
 use crate::argv;
 use crate::build::Target;
 use crate::build::render::Style;
+use crate::cli::build::source_override;
 use crate::cli::help::{self, arg_error, each_arg};
 use crate::cli::{self, EvalArgs, Input, evaluate, parse_eval_args, render, report, run_for};
 use crate::error::{self, Error as CrateError};
@@ -53,8 +54,8 @@ Print {\"attrPaths\", \"roots\"}: the attribute paths that were tried, and
 one object per derivation root with \"drv\", \"output\" and \"attr\".
 
   --prefixes WHICH      the attribute paths a flake fragment is tried at:
-                        package (the default), dev-shell, package-set, or
-                        none for the fragment itself
+                        package (the default), dev-shell, package-set, app,
+                        or none for the fragment itself
   --want first|all      stop at the first path that is there, or take all
   --walk HOW            how a value becomes roots: context (the default, the
                         derivations its string context and drvPath name),
@@ -149,7 +150,7 @@ fn resolve(argv: &[String]) -> i32 {
                 "none" => None,
                 _ => Some(Prefixes::parse(&v).unwrap_or_else(|| {
                     arg_error(format!(
-                        "--prefixes wants none, package, dev-shell or package-set, got '{v}'"
+                        "--prefixes wants none, package, dev-shell, package-set or app, got '{v}'"
                     ))
                 })),
             };
@@ -551,7 +552,7 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--fetch-to" => {
-            o.fetch_to = Some(next().into());
+            o.fetch_to = Some(argv::os(&next()).into());
             true
         }
         "--gc-root" => {
@@ -563,11 +564,7 @@ fn op_build(argv: &[String]) -> i32 {
             true
         }
         "--source" => {
-            let spec = next();
-            let Some((store, local)) = spec.split_once('=') else {
-                arg_error(format!("--source wants STOREPATH=LOCAL, got '{spec}'"))
-            };
-            o.sources.insert(store.to_string(), local.into());
+            source_override(&mut o.sources, &next());
             true
         }
         _ => false,

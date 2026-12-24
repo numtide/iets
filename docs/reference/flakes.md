@@ -101,9 +101,9 @@ Each scheme keeps the query parameters Nix keeps for it. As in Nix,
 
 ## `builtins.getFlake`
 
-`builtins.getFlake REF` takes an absolute path, `/abs` or `path:/abs`, or a
-local SCM reference such as `git+file:///abs?ref=main&rev=SHA`, and returns
-what `callFlake` returns.
+`builtins.getFlake REF` takes an absolute path, `/abs` or `path:/abs`, a
+`git` reference such as `git+file:///abs?ref=main`, a tarball URL, or a
+`github:` or `gitlab:` reference, and returns what `callFlake` returns.
 
 ```nix
 (builtins.getFlake "/home/you/project").outputs
@@ -120,8 +120,17 @@ what `callFlake` returns.
   tree.
 - The lock rule holds. Nix locks a missing input in memory; iets
   falls back to Nix.
-- Remote references (`github:`, `git+https:`) and the tree of a fetched
-  input are unsupported.
+- A `github:` or `gitlab:` reference without a `rev` asks the forge which
+  commit the `ref` names, `HEAD` without one. iets keeps the answer for
+  `tarball-ttl`. Such a run is not cached. Pure evaluation needs the `rev`.
+- A `git` reference with a `ref` and no `rev`, or to a repository that is
+  not a local directory, is fetched as `fetchTree` fetches it. A local
+  repository with neither is read in place, local edits included.
+- A tarball URL is downloaded on each impure evaluation. Pure evaluation
+  needs its `narHash`. With a `narHash`, the flake has no `lastModified`;
+  Nix has one.
+- Other references (`sourcehut:`, a `file+` URL, a registry id) and
+  the tree of a fetched input are unsupported.
 
 ## Locked inputs
 
@@ -145,8 +154,8 @@ The root tree and `path:` inputs never need this.
    Other repositories use a clone under `$XDG_CACHE_HOME/iets/git/`.
    The tree must match the lock's `narHash`.
 
-`file` inputs are not supported. Their store path is the flat hash of the
-bytes, which the lock's `narHash` does not give.
+A `file` input is downloaded without unpacking. Its `outPath` is a regular
+file named by the lock's `narHash`, not by the flat hash of its bytes.
 
 With `IETS_OFFLINE=1`, any download is an error that names the URL. A flake
 whose inputs are all in the input store still evaluates.
@@ -185,6 +194,19 @@ Each forge gets the header it wants:
 | gitlab | `OAuth2:T` | `Authorization: Bearer T` |
 | gitlab | `PAT:T` | `Private-token: T` |
 | gitlab | anything else | split on the first colon, as a header of its own |
+
+### `netrc-file`
+
+An HTTPS download that carries no `Authorization` header of its own, and
+whose URL names no `user:password`, sends the login and password of its
+host's entry in `netrc-file` as Basic credentials, as libcurl does for Nix.
+Unlike Nix, a plain `http://` download sends nothing, so a token never
+travels in the clear. The default
+is `$NIX_CONF_DIR/netrc`; a missing file sends nothing. This is how the
+Git LFS batch API of a private repository cloned over HTTPS gets its
+credentials: a remote over SSH asks `git-lfs-authenticate` instead.
+Like the other headers, the credentials do not follow a redirect to
+another host.
 
 ### What the tree keeps
 
@@ -248,15 +270,31 @@ What each input type needs:
 |---|---|---|
 | `path` | an absolute `path` | also a `narHash` |
 | `github`, `gitlab`, `sourcehut` | a `rev` (a full commit hash) | the same |
-| `git` | a `narHash` | also a `rev` |
-| `tarball` | a `narHash` | the same |
+| `git` | a `url` | also a `rev` |
+| `tarball`, `file` | a `url` | also a `narHash` |
 
-Other types and a URL argument are errors. A flake's lock file needs a
+Other types are errors. A URL argument names the same inputs as a set. A
+`git` input given as a set is fetched `shallow` unless the set says
+otherwise, as in Nix. A flake's lock file needs a
 `narHash` for every node except a relative `path` input.
 
 A `github`, `gitlab` or `sourcehut` input with only a `rev` is downloaded
 on first use. Later runs reuse it. With only a `narHash`, it is read from
 a store that already has the tree, but cannot be downloaded.
+
+A `tarball` input without a `narHash` is downloaded on every impure
+evaluation, and that evaluation is not cached. Its `lastModified` is the
+newest member time of the archive. A zip gets none from iets, where Nix
+reads its member times in the local time zone.
+
+A server can name the locked form of a tarball URL: it answers with the
+header `Link: <URL>; rel="immutable"` (the lockable tarball protocol of
+Nix). iets then takes the `rev`,
+`revCount` and `lastModified` of that URL for the tree, as Nix does. A
+`narHash` in it is not used: the tree has the hash of the download. The
+URL must be a tarball URL; any other reference is an error. A tarball
+input that has a `narHash` is not downloaded for this, so it has no such
+attributes.
 
 The result has the attributes Nix returns:
 
@@ -294,6 +332,6 @@ under it goes to your working tree, where only the files git tracks are
 visible. Reading an untracked file fails with Nix's `Path '...' in the
 repository ... is not tracked by Git` error.
 
-iets embeds `call-flake.nix` from Nix 2.34.8 as it is. It calls it with the
+iets embeds `call-flake.nix` from Nix 2.36.0 as it is. It calls it with the
 lock file text, `{ root = { sourceInfo; dir; }; }` and
 `builtins.fetchTree`.

@@ -3,8 +3,7 @@
 //! source, and substitution from a binary cache.
 #![cfg(unix)]
 
-mod e2e;
-mod hermetic;
+use iets_e2e::{e2e, store};
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -79,7 +78,7 @@ fn run_custom(s: &Store, case: &str, url: &str, env: &[(&str, &str)]) {
             .success()
     );
 
-    let fetch = format!("{case}.fetch");
+    let fetch = format!("{case}.fetch-\u{10ff80}");
     let o = s
         .iets()
         .envs(env.iter().copied())

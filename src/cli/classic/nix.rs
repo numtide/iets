@@ -1,17 +1,18 @@
 //! `nix` (src/nix): the subcommands iets implements — `eval`, `build`,
-//! `derivation show`, `print-dev-env`, `develop`, `search`, `fmt` and `flake
-//! prefetch-inputs` — with the same exec fallback as the rest of classic mode
-//! for everything else.
+//! `derivation show`, `print-dev-env`, `develop`, `search`, `fmt`, `run` and
+//! `flake prefetch-inputs` — with the same exec fallback as the rest of
+//! classic mode for everything else.
 //! See `docs/reference/classic.md`.
 
 use std::iter;
+use std::path::{PathBuf, is_separator};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::{
-    Argv, Common, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt, local,
-    lookup_file_arg, settings, shell_settings, store_given,
+    Argv, Common, building, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt,
+    local, lookup_file_arg, run, settings, shell_settings, store_given,
 };
 use crate::api::build::{self, Dispatch, Root};
 use crate::api::{self, flake, installable};
@@ -24,8 +25,8 @@ use crate::provenance::Provenance;
 use crate::remote::plan::Plan;
 use crate::remote::worker::{Options, Transport};
 use crate::runtime::Word;
-use crate::store::path::StorePath;
-use crate::{config, error, ignored, print, session};
+use crate::store::path::{StorePath, store_dir};
+use crate::{argv, config, error, ignored, print, session, sys};
 
 const NAME: &str = "nix";
 /// filetransfer.hh: the default of `http-connections`.
@@ -53,7 +54,7 @@ const GLOBALS: &[(&str, usize)] = &[
     ("-k", 0),
 ];
 
-fn global_arity(s: &str) -> Option<usize> {
+pub(crate) fn global_arity(s: &str) -> Option<usize> {
     let listed = GLOBALS.iter().find(|(f, _)| *f == s).map(|(_, n)| *n);
     listed.or_else(|| config::flag(s).map(|(_, v)| usize::from(v.is_none())))
 }
@@ -91,6 +92,7 @@ pub fn main(argv: &[String]) -> i32 {
         "print-dev-env" => dev_env_main(argv, &rest),
         "develop" => develop::main(argv, &rest),
         "fmt" => fmt::main(argv, &rest),
+        "run" => run::main(argv, &rest),
         "search" => search::classic_main(argv, &rest),
         "derivation" if rest.get(k).is_some_and(|s| s == "show") => {
             rest.remove(k);
@@ -123,7 +125,8 @@ fn find_sub(argv: &[String]) -> Result<usize, String> {
 
 /// `Ok(true)`: consumed. `Ok(false)`: not one of ours. `Err`: fall back.
 pub fn global_flag(c: &mut Common, a: &mut Argv, s: &str) -> Result<bool, String> {
-    if global_arity(s).is_none() {
+    // eval_flag handles help in native mode and leaves it to Nix in classic mode.
+    if !matches!(s, "-h" | "--help") && global_arity(s).is_none() {
         return Ok(false);
     }
     match s {
@@ -145,7 +148,7 @@ fn parse_eval(argv: &[String]) -> Result<Nix, String> {
         match s {
             "--json" => n.json = true,
             "--raw" => n.raw = true,
-            // an evaluation that would build falls back, so there is no log
+            // build logs are always shown
             "-L" | "--print-build-logs" => {}
             _ => return Ok(false),
         }
@@ -194,6 +197,11 @@ impl Nix {
         let mut a = Argv { all: argv, i: 0 };
         while a.i < argv.len() {
             let s = argv[a.i].clone();
+            // args.cc:Args::parse: what follows the first `--` is positional
+            if s == "--" {
+                self.installables.extend_from_slice(&argv[a.i + 1..]);
+                break;
+            }
             if !own(self, &mut a, &s)? {
                 match s.as_str() {
                     "--expr" => self.expr = Some(a.value(&s)?),
@@ -277,11 +285,11 @@ fn eval_main(argv: &[String], rest: &[String]) -> i32 {
         Ok(n) => n,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let (cfg, _, _) = match nix_settings(&mut n.c, n.file.is_some(), true) {
+    let (cfg, transport, options) = match nix_settings(&mut n.c, n.file.is_some(), true) {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&n.c, &cfg);
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
     let run = n.run(ec, "nix eval", false, n.json);
     print_cached(argv, run, move |ev| eval_run(ev, &n))
 }
@@ -353,7 +361,7 @@ fn build_main(argv: &[String], rest: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&n.c, &cfg);
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
     let run = n.run(ec, "nix build", false, false);
     // a hit skips the evaluation and nothing else: the upload, the build,
     // the out-links and the roots all happen in `realise`
@@ -447,48 +455,146 @@ fn prefetch_inputs_main(argv: &[String], rest: &[String]) -> i32 {
     i32::from(failed.into_inner())
 }
 
+fn parse_dev_env(argv: &[String]) -> Result<Nix, String> {
+    let mut n = Nix::default();
+    n.parse(argv, |n, _, s| {
+        if s != "--json" {
+            return Ok(false);
+        }
+        n.json = true;
+        Ok(true)
+    })?;
+    if n.expr.is_some() || n.file.is_some() {
+        return Err("'nix print-dev-env' with '--expr' or '--file' is not implemented".into());
+    }
+    if n.installables.len() > 1 {
+        return Err("'nix print-dev-env' takes one installable".into());
+    }
+    n.check_args_with_flake()?;
+    if let Some(what) = n.installables.first() {
+        check_flake_installable(what)?;
+    }
+    Ok(n)
+}
+
+/// Store paths and output selections need Nix's installable parser. An
+/// explicit `path:` reference can still name a flake inside the store.
+pub(super) fn check_flake_installable(what: &str) -> Result<(), String> {
+    if what.contains('^') {
+        return Err(format!("the installable '{what}' selects outputs"));
+    }
+    // Nix only tries a store path for an installable with a slash.
+    // A local link named `nixpkgs` must not shadow the registry ID.
+    if !what.contains(is_separator) {
+        return Ok(());
+    }
+    let path = PathBuf::from(argv::os(what));
+    let bare = !what.contains(['#', '?']) && (path.is_absolute() || !flake::has_scheme(what));
+    if path.starts_with(store_dir())
+        || (bare && sys::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(store_dir())))
+    {
+        return Err(format!("the installable '{what}' is a store path"));
+    }
+    Ok(())
+}
+
+/// `nix print-dev-env`: `iets print-dev-env` on the classic settings. The
+/// environment runs here, so it takes `store` and not `builder`, as `nix
+/// develop` does.
 fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
-    let mut pass: Vec<String> = Vec::new();
-    let mut flakes = 0;
-    for s in rest {
-        if s.starts_with('-') && s != "--json" {
-            fallback(NAME, argv, &format!("'{s}' is not implemented"));
-        }
-        if !s.starts_with('-') {
-            flakes += 1;
-        }
-        pass.push(s.clone());
+    let mut n = match parse_dev_env(rest) {
+        Ok(n) => n,
+        Err(reason) => fallback(NAME, argv, &reason),
+    };
+    let (cfg, transport, options) = match nix_settings(&mut n.c, false, false) {
+        Ok(t) => t,
+        Err(reason) => fallback(NAME, argv, &reason),
+    };
+    if matches!(transport, Transport::Grpc(_)) {
+        fallback(
+            NAME,
+            argv,
+            "print-dev-env needs a Nix daemon; grpc:// only builds",
+        );
     }
-    if flakes > 1 {
-        fallback(NAME, argv, "'nix print-dev-env' takes one installable");
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
+    let mut a = EvalArgs::new();
+    a.includes = n.c.flags.includes.clone();
+    a.pure = n.c.flags.pure;
+    a.json = n.json;
+    let installable = n.installables.pop().unwrap_or_else(|| ".".into());
+    a.input = Some(Input::Flake(installable));
+    match devenv::classic_print_dev_env(ec, a, transport, options) {
+        Outcome::Ok(()) => 0,
+        Outcome::Failed(code) => code,
+        Outcome::Unsupported(reason) => fallback(NAME, argv, &reason),
     }
-    // no flag reached here, so main.cc's default stands
-    pass.push("--pure-eval".into());
-    devenv::cmd_print_dev_env(&pass)
 }
 
 /// The value one installable names: an attribute of the `--expr`/`--file`
 /// value, or a flake output attribute.
 pub(super) fn resolve(ev: &mut Evaluator, n: &Nix, what: &str, cwd: &[u8]) -> EvalResult<Word> {
     let args = auto_args(ev, &n.c.flags.args, cwd)?;
+    Ok(find(ev, n, what, cwd, args, installable::Prefixes::Package)?.value)
+}
+
+/// `nix run`: the program of the one installable, and the closure to upload.
+/// installable-value.cc:getCursors auto-calls an `--expr`/`--file` value;
+/// a flake output is taken as it is. The sources the program is in go to the
+/// local store here, where it runs. The last part lists the store paths
+/// needed on a cache hit when all outputs are known before the build.
+pub(super) fn program(
+    ev: &mut Evaluator,
+    n: &Nix,
+    options: &Options,
+) -> error::Result<(installable::Program, Box<Plan>, Option<Vec<String>>)> {
+    let cwd = cwd();
+    let what = n.installables.first().map_or(".", String::as_str);
+    // Attribute selection and the final call share the same --arg thunks.
+    let args = auto_args(ev, &n.c.flags.args, &cwd)?;
+    let mut found = find(ev, n, what, &cwd, args, installable::Prefixes::App)?;
+    if n.expr.is_some() || n.file.is_some() {
+        found.value = ev.auto_call(found.value, args)?;
+    }
+    let p = installable::to_program(ev, found.value, &found.path)?;
+    build::register_sources(ev, &p.sources, &local(), options)?;
+    let plan = build::plan(ev, &Root::paths(&p.roots))?;
+    let paths = build::static_outputs(&plan, &p.roots).map(|mut paths| {
+        paths.extend(p.sources.iter().map(StorePath::to_full_string));
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    });
+    Ok((p, Box::new(plan), paths))
+}
+
+/// [`resolve`] with the attribute path the value was found at, which is
+/// empty for an `--expr`/`--file` value (its cursor is a root of its own).
+fn find(
+    ev: &mut Evaluator,
+    n: &Nix,
+    what: &str,
+    cwd: &[u8],
+    args: Word,
+    prefixes: installable::Prefixes,
+) -> EvalResult<installable::Found> {
+    let rootless = |value| installable::Found {
+        value,
+        path: Vec::new(),
+    };
     // installable-attr-path.cc:parse: `.` is the whole value.
     let attr = if what == "." { "" } else { what };
     if let Some(e) = &n.expr {
         let root = ev.eval_string(e, cwd)?;
-        return installable::find_along_attr_path(ev, root, attr, args);
+        return installable::find_along_attr_path(ev, root, attr, args).map(rootless);
     }
     if let Some(f) = &n.file {
         let p = lookup_file_arg(ev, f, cwd)?;
         let root = ev.eval_file(&p, Pos::NONE)?;
-        return installable::find_along_attr_path(ev, root, attr, args);
+        return installable::find_along_attr_path(ev, root, attr, args).map(rootless);
     }
-    if what.contains('^') || ev.is_store_path_text(what.as_bytes()) {
-        return Err(Error::boxed(
-            ErrorKind::Unsupported,
-            format!("the installable '{what}' is a store path"),
-            Pos::NONE,
-        ));
-    }
+    check_flake_installable(what)
+        .map_err(|why| Error::boxed(ErrorKind::Unsupported, why, Pos::NONE))?;
     let (loc, fragment) = what.split_once('#').unwrap_or((what, ""));
     let fr = cli::flake_ref(loc, cwd)
         .map_err(|e| Error::boxed(ErrorKind::Unsupported, e.to_string(), Pos::NONE))?;
@@ -497,11 +603,11 @@ pub(super) fn resolve(ev: &mut Evaluator, n: &Nix, what: &str, cwd: &[u8]) -> Ev
         ev,
         outputs,
         loc,
-        installable::Prefixes::Package,
+        prefixes,
         fragment,
         installable::Want::First,
     )?;
-    Ok(found.remove(0).value)
+    Ok(found.remove(0))
 }
 
 /// The targets as a cache entry's roots, one per installable. The outputs
@@ -643,6 +749,49 @@ mod tests {
         assert!(parse_eval(&args(&["--verbose", "--expr", "1"])).is_ok());
         assert!(parse_build(&args(&["--quiet", ".#a"])).unwrap().c.quiet);
         assert_eq!(find_sub(&args(&["--verbose", "build", ".#a"])), Ok(1));
+    }
+
+    #[test]
+    fn print_dev_env_takes_the_global_flags() {
+        let xp = |name: &str| (name.to_string(), "nix-command flakes".to_string());
+        let before = args(&[
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "print-dev-env",
+        ]);
+        assert_eq!(find_sub(&before), Ok(2));
+        let n = parse_dev_env(&before[..2]).unwrap();
+        assert!(n.installables.is_empty());
+        assert_eq!(n.c.flags.overrides, [xp("extra-experimental-features")]);
+        let after = args(&[
+            ".#a",
+            "--experimental-features",
+            "nix-command flakes",
+            "--json",
+        ]);
+        let n = parse_dev_env(&after).unwrap();
+        assert_eq!(n.installables, [".#a"]);
+        assert!(n.json);
+        assert_eq!(n.c.flags.overrides, [xp("experimental-features")]);
+        let option = args(&[
+            "--option",
+            "extra-experimental-features",
+            "nix-command flakes",
+        ]);
+        let n = parse_dev_env(&option).unwrap();
+        assert_eq!(n.c.flags.overrides, [xp("extra-experimental-features")]);
+        for line in [
+            &["--expr", "1"][..],
+            &["-f", "a.nix"],
+            &[".#a", ".#b"],
+            &["--profile", "p"],
+            &[".#shell^out"],
+        ] {
+            assert!(parse_dev_env(&args(line)).is_err(), "{line:?}");
+        }
+        let source = format!("{}/abc-source", store_dir());
+        assert!(parse_dev_env(&args(&[&source])).is_err());
+        assert!(parse_dev_env(&args(&[&format!("path:{source}")])).is_ok());
     }
 
     #[test]

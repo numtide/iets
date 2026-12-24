@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{
-    Argv, Common, common_flag, eval_config, eval_input, fallback, local, settings, store_given,
+    Argv, Common, building, common_flag, eval_config, eval_input, fallback, local, settings,
+    store_given,
 };
 use crate::api::build::{Dispatch, Root};
 use crate::api::{self, EvalArgs, Input, build as apibuild, installable};
@@ -82,7 +83,7 @@ pub fn main(argv: &[String]) -> i32 {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let ec = eval_config(&b.c, &cfg);
+    let ec = building(eval_config(&b.c, &cfg), &transport, &options);
     let run_ = cached(&b, ec);
     // a hit skips the evaluation and nothing else: the upload, the build, the
     // links and the printing all happen in `realise`, as on a miss

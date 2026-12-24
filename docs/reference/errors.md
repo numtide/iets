@@ -45,7 +45,7 @@ dash means the code has no kind of its own.
 | `hash-fixed` | — | a level-3 record: the hash `fix-hashes` wrote, at the file, line and column it changed, with the byte span and the new text |
 | `ignored-flag` | — | a level-1 record: a flag that has no effect, and why (`docs/reference/divergences.md`) |
 | `ignored-setting` | — | a level-1 record: a Nix setting that has no effect, and why (`docs/reference/settings.md`) |
-| `unknown-setting` | — | a level-1 record: a setting Nix 2.34.8 does not know either, with Nix's text |
+| `unknown-setting` | — | a level-1 record: a setting Nix 2.36.0 does not know either, with Nix's text |
 | `unknown-lint` | — | a level-1 record: a lint name in an `iets.toml` or in `IETS_LINT` that the registry does not have (`docs/reference/lints.md`) |
 | `cache-invalidated` | — | a level-3 record: what changed under a tracing cache entry, so the run evaluates again |
 | `io` | `ErrorKind::Io`, `Error::Io` | a file that cannot be read or written |
@@ -98,7 +98,7 @@ record's `hint` field.
 | 0 | Success. |
 | 1 | Any error. Also a build failure that has no code of its own. |
 | 2 | A usage error, such as `iets eval --bogus`. Classic mode uses 1, as Nix does. |
-| 3 | A feature iets lacks, such as import from derivation. Classic mode falls back to Nix instead. |
+| 3 | A feature iets lacks, such as an import from derivation it cannot build. Classic mode falls back to Nix instead. |
 | 1, 2 | `iets diff` alone follows `diff(1)`: 0 the two are equal, 1 they differ, 2 a usage error or any other failure (`docs/reference/commands.md`). |
 | 100 | A build failed (`PermanentFailure`, `InputRejected`, `DependencyFailed`). |
 | 101 | A build timed out. |
@@ -159,7 +159,7 @@ where the derivation was defined.
 Any other line is `{"action":"msg","level":N,"msg":TEXT}`: level 0 for
 `error:` and `trace:` lines, 1 for warnings, 3 for the rest (build
 progress, summaries, classic fallback notes). The lines that `--timings`
-and `IETS_STATS` add stay plain text.
+and `IETS_STATS` add ignore `--log-format`.
 
 ### Stale cache entries
 
@@ -222,7 +222,7 @@ build still go out.
 ## `sid`: the session
 
 Every record carries a `sid`, activity records too, on stderr and in the
-`json-log-path` file. Use it to group the records of one run. Nix 2.34.8 has
+`json-log-path` file. Use it to group the records of one run. Nix 2.36.0 has
 no such field. By default each run makes a new UUIDv7, for example
 `019e037b-f603-7443-8071-cfd8585ec8c6`, which sorts by start time.
 `IETS_SESSION_ID=ID` sets it, and `eval-jobs` passes its own id to its
@@ -261,7 +261,7 @@ site and has the kind the lint reports:
 | `eq-type-mismatch`, `eq-function` | `binary` with `==` or `!=` |
 | `or-non-attrs` | `select` with a `default` |
 | `impure-builtin` | `apply`; if there is none, `select`; if there is none, `var` |
-| `unhashed-fetch`, `ifd`, `ifd-local-output`, `read-through-copy` | `apply` |
+| `unhashed-fetch`, `ifd`, `read-through-copy` | `apply` |
 | `rev-count` | a `name` of an `inherit`; if there is none, `apply` (`builtins.getAttr`); if there is none, `select` |
 | `unknown-allow` | no node: the word in the comment |
 | all other lints | a `bind` or a `name`; if there is none, a `string` with an interpolation, a `binary` with `+`, or an `apply` |

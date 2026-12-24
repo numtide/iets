@@ -1,11 +1,11 @@
-//! `nix derivation show` (src/nix/derivation-show.cc, Nix 2.34.8): the JSON of
+//! `nix derivation show` (src/nix/derivation-show.cc, Nix 2.36.0): the JSON of
 //! the store derivations the installables evaluate to, and with `-r` of their
 //! whole input-derivation closure. The document is
 //! `crate::api::drvshow`'s; this file is the command line and the printing.
 //! See `docs/reference/classic.md`.
 
 use super::nix::{Nix, nix_settings, print_cached, resolve};
-use super::{eval_config, fallback};
+use super::{building, eval_config, fallback};
 use crate::api::{drvshow, installable};
 use crate::cli::{cwd, render};
 
@@ -37,12 +37,12 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
         Ok(n) => n,
         Err(reason) => fallback(NAME, argv, &reason),
     };
-    let (cfg, _, _) = match nix_settings(&mut n.c, n.file.is_some(), true) {
+    let (cfg, transport, options) = match nix_settings(&mut n.c, n.file.is_some(), true) {
         Ok(t) => t,
         Err(reason) => fallback(NAME, argv, &reason),
     };
     let pretty = n.pretty.unwrap_or_else(render::pretty);
-    let ec = eval_config(&n.c, &cfg);
+    let ec = building(eval_config(&n.c, &cfg), &transport, &options);
     // `-r` and the indentation make another document, so both are in the key
     let run = n.run(ec, "nix derivation show", n.recursive, pretty);
     print_cached(argv, run, move |ev| {

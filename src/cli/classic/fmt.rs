@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str;
 
-use super::{Argv, Common, eval_config, fallback, local, nix};
+use super::{Argv, Common, building, eval_config, fallback, local, nix};
 use crate::api::build::{self, Dispatch, Options, Plan, Root, Style, Transport};
 use crate::api::flake::{self, FlakeRef};
 use crate::api::installable::{self, Prefixes, Want};
@@ -27,8 +27,7 @@ struct Fmt {
     args: Vec<String>,
 }
 
-/// What a run remembers: the output that holds the formatter and the program
-/// inside it. Neither can hold a newline.
+/// The store path and the formatter inside it, separated by NUL as in run.
 struct Built {
     out_path: String,
     program: String,
@@ -37,17 +36,17 @@ struct Built {
 impl Built {
     fn decode(bytes: &[u8]) -> Option<Built> {
         let text = str::from_utf8(bytes).ok()?;
-        let mut lines = text.lines();
+        let (out_path, program) = text.split_once('\0')?;
         Some(Built {
-            out_path: lines.next()?.to_string(),
-            program: lines.next()?.to_string(),
+            out_path: out_path.to_string(),
+            program: program.to_string(),
         })
     }
 }
 
 /// What the run remembers, for [`Built::decode`] next time.
 fn remembered(app: &installable::App) -> Vec<u8> {
-    format!("{}\n{}\n", app.out_path, app.program).into_bytes()
+    format!("{}\0{}", app.out_path, app.program).into_bytes()
 }
 
 /// args.cc:Args::parse: the first `--` is consumed and everything after it is
@@ -97,7 +96,7 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
     a.input = Some(Input::Flake(".".into()));
     a.attr = Some(attr.clone());
     a.pure = f.c.flags.pure;
-    let ec = eval_config(&f.c, &cfg);
+    let ec = building(eval_config(&f.c, &cfg), &transport, &options);
     let run = Run::on(ec).cached(&a, "fmt");
 
     if let Some(hit) = run.hit_result().as_deref().and_then(Built::decode)
@@ -120,12 +119,16 @@ pub fn main(argv: &[String], rest: &[String]) -> i32 {
         Outcome::Ok(r) => r,
     };
     let Resolved { app, plan } = r;
-    match realise(&app, *plan, &transport, &options) {
-        Ok(0) => {
+    let roots = [Root {
+        drv: app.drv.clone(),
+        output: app.output.clone(),
+    }];
+    match realise(&roots, *plan, &transport, &options, true) {
+        Ok(Some(_)) => {
             keep(link.as_deref(), &app.out_path);
             exec(&app.program, &f.args, &fr.dir)
         }
-        Ok(code) => code,
+        Ok(None) => 1,
         Err(e) => e.report(),
     }
 }
@@ -144,7 +147,8 @@ fn out_link(dir: &Path, attr: &str) -> Option<PathBuf> {
 /// the store directory: a planted entry can then point `nix fmt` at no file of
 /// its choosing. What the store holds under that name is the daemon's to say.
 fn usable(hit: &Built) -> bool {
-    cachefs::program_of_output(&hit.out_path, &hit.program) && Path::new(&hit.program).exists()
+    cachefs::program_of_output(&hit.out_path, &hit.program)
+        && Path::new(&argv::os(&hit.program)).exists()
 }
 
 /// Links `out_path` in the roots store and registers the link with the local
@@ -201,39 +205,43 @@ fn resolve(ev: &mut Evaluator, fr: &FlakeRef, attr: &str) -> error::Result<Resol
     })
 }
 
-/// Builds the formatter and brings its closure to the local store, because the
-/// formatter runs here whatever the builder is (docs/reference/classic.md).
-/// `keep` roots what this leaves behind.
-fn realise(
-    app: &installable::App,
+/// Builds `roots` and brings their closures to the local store, because the
+/// program runs here whatever the builder is (docs/reference/classic.md).
+/// The answer is one output path per root, or `None` for a build that failed
+/// and reported itself. Nothing roots what this leaves behind.
+pub(super) fn realise(
+    roots: &[Root],
     plan: Plan,
     transport: &Transport,
     options: &Options,
-) -> error::Result<i32> {
-    let roots = vec![Root {
-        drv: app.drv.clone(),
-        output: app.output.clone(),
-    }];
+    quiet: bool,
+) -> error::Result<Option<Vec<String>>> {
     let style = Style {
-        quiet: true,
+        quiet,
         ..Style::detect()
     };
     let mut d = Dispatch::open(transport, options, plan, Provenance::off(), style)?;
-    d.realise(&roots, &|p| p.name().to_string())?;
+    let built = d.realise(roots, &|p| p.name().to_string())?;
     if d.d.exit != 0 {
-        return Ok(1);
+        return Ok(None);
     }
-    d.d.out_links(&[(app.out_path.clone(), None)])?;
-    Ok(0)
+    let paths = built.paths(roots)?;
+    let here: Vec<_> = paths.iter().map(|p| (p.clone(), None)).collect();
+    d.d.out_links(&here)?;
+    Ok(Some(paths))
 }
 
 /// formatter.cc: the program with the user's arguments after it, `PRJ_ROOT`
 /// set to the flake directory, and this process replaced by it.
 fn exec(program: &str, args: &[String], flake_dir: &Path) -> i32 {
-    let mut cmd = Command::new(program);
+    let path = argv::os(program);
+    let mut cmd = Command::new(&path);
     cmd.args(args.iter().map(|a| argv::os(a)))
         .env("PRJ_ROOT", flake_dir);
-    let e = process::exec(&mut cmd, program);
-    log::line(&format!("error: unable to execute '{program}': {e}"));
+    let e = process::exec(&mut cmd, path);
+    log::line(&format!(
+        "error: unable to execute '{}': {e}",
+        argv::text(program)
+    ));
     1
 }

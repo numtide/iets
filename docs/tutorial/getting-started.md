@@ -7,10 +7,10 @@ see why the second run of anything is nearly free.
 You need a working `nix` with flakes, and a running `nix-daemon`.
 Stay in one terminal and run the commands in order, because later steps use files and variables from earlier ones.
 
-iets is tested against Nix 2.34.8, and "the same answers" means the answers
-of that release. Newer releases, such as Nix 2.35, aren't tested. The places
+iets is tested against Nix 2.36.0, and "the same answers" means the answers
+of that release. Newer releases aren't tested. The places
 where iets knowingly differs are in
-[Known divergences from Nix 2.34](../reference/divergences.md).
+[Known divergences from Nix 2.36](../reference/divergences.md).
 
 ## Build iets
 
@@ -116,7 +116,7 @@ iets eval --impure --strict --json -I nixpkgs=$nixpkgs hello.nix
 {"drv":"/nix/store/2bkip97lh6y3dws9inyhjssyayh9vfhq-hello-2.12.3.drv","name":"hello-2.12.3"}
 ```
 
-Nix 2.34.8 prints the same derivation path for the same tree. That's the
+Nix 2.36.0 prints the same derivation path for the same tree. That's the
 point: same input, same `.drv`.
 
 Select one attribute with `-A`:

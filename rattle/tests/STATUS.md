@@ -1,8 +1,8 @@
 # Status
 
-This is the state of `rattle-port` on 2026-12-23, after the merge of the threads (package A of the plan), the tests (package F)
-and `scaling.sh`. The oracle is Nix 2.36.0. "Rattle" is `tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md`
-explains the suites and the states of a case.
+This is the state of `rattle-Q` on 2026-12-24: the merge of the threads (package A of the plan), the tests (package F) and
+`scaling.sh`, and then the faster single thread (package Q). The oracle is Nix 2.36.0. "Rattle" is `tools/build.sh o3`, and
+"rustc" is `cargo build --release`. `README.md` explains the suites and the states of a case.
 
 ## Results
 
@@ -11,12 +11,12 @@ NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
 
 | Suite | Cases | Rattle: 1 thread | default | 8 threads | small tasks | `--check all` | rustc |
 |---|---|---|---|---|---|---|---|
-| semantics | 271 | 268 | 268 | 268 | 268 | 268 | 268 |
+| semantics | 278 | 275 | 275 | 275 | 275 | 275 | 275 |
 | review | 78 | 78 | 78 | 78 | 78 | 78 | 78 |
 | caches | 20 | 20 | 20 | 20 | 20 | 20 | 20 |
 | language tests of Nix | 493 | 493 | 493 | 493 | 493 | 493 | 493 |
 | language tests of iets | 364 | 363 | 363 | 363 | 363 | 363 | 363 |
-| command line | 591 | 591 | 591 | 591 | 591 | 591 | 591 |
+| command line | 593 | 593 | 593 | 593 | 593 | 593 | 593 |
 | builtins, 17 files with 1,415 cases | 17 | 17 | 17 | 17 | 17 | 17 | 17 |
 | edits, 61 cases with 4 runs each | 244 | 242 | 242 | 242 | 242 | 242 | 242 |
 | workloads | 11 | 11 | 11 | 11 | 11 | 11 | 11 |
@@ -28,12 +28,12 @@ NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
 - All of nixpkgs and the private systems are also right with 2 and with 4 threads. **The private systems need
   `NIXEVAL_SOURCES`**, folders with the source trees that the flakes lock (`hosts.sh` sets it), because this program downloads
   nothing. Without it, none of the 37 evaluates. Their names and results are not in this repository.
-- The suite `ways` runs 31 programs with 1 thread, with 8, with 16 and small tasks, and with copies of the process. The six
+- The suite `ways` runs 35 programs with 1 thread, with 8, with 16 and small tasks, and with copies of the process. The six
   programs that differ are below.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
 - ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): all quick suites are good, and no program
   had a race.
-- Unit tests: 210 passed with Rattle and 213 with rustc, 0 failed.
+- Unit tests: 215 passed with Rattle and 218 with rustc, 0 failed.
 - Random programs in one run of `gate.sh`: 3,000 about scopes with both kinds of checks, 3,000 with shared items and 200 with
   packages in each way, 20,000 short ones with 1 and with 8 threads, 800 edits of projects, 80 edits of systems, 1,000 TOML
   documents, and 39,996 of the fuzz tool. The only difference is `random/items` below. One more run of 100,000 short programs
@@ -61,8 +61,8 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 ## Several threads
 
 - **New starts.** Some results need the order of a sequential evaluation. Then the program starts again with one thread, and
-  all work is done two times. The file `starts` lists the 192 cases that can do it: they print or trace a set or a list
-  without `--strict`, or they have an error in a set whose order counts. With the default, 190 of the 2,933 quick cases do it.
+  all work is done two times. The file `starts` lists the 203 cases that can do it: they print or trace a set or a list
+  without `--strict`, or they have an error in a set whose order counts. With the default, 198 of the 2,958 quick cases do it.
   No workload, no private system and no name of nixpkgs starts again.
 - **Each command that prints a set or a list without `--strict` starts again**, also with `--json`. For a large evaluation
   this costs more than one thread alone.
@@ -78,8 +78,11 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
   error after a copy, or shows a cell without a value, it starts again without copies. `NIXEVAL_HEAP_STEP=100000` turns them
   off.
 - **Small address spaces.** With `ulimit -v`, there is one thread, because each thread needs its own part of the addresses.
+- **A filter that traces.** `builtins.path` gives files to the helpers while its filter runs, in a tree of 64 files or more. If
+  the filter prints a trace, or if a file cannot be read, the program starts again with one thread.
 - **One thread pays for it**: 2.1 to 2.4 % more instructions for nixpkgs-hello, nixos-server and nixos-plasma than before the
-  threads, and at most 3.3 % in the small programs of `synthetic`. PLAN2.md accepts 2 %.
+  threads, and at most 3.3 % in the small programs of `synthetic`. PLAN2.md accepts 2 %. Package Q took away 3.2, 3.9 and 10.5 %
+  after that, or 10.5, 11.7 and 20.7 % in the build of rustc.
 
 ## Do the tests find a fault?
 

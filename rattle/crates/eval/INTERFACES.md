@@ -7,7 +7,7 @@ disagree, Nix is right.
 
 | Team | Files in `src/` |
 |---|---|
-| A | `word` `sys` `lanes*` `heap` `sym` `shape` `set` `table` `testing` |
+| A | `word` `sys` `lanes*` `maps` `heap` `sym` `shape` `set` `table` `testing` |
 | B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest`, and `../grammar` `../front.sh` |
 | C | `code` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
@@ -187,12 +187,19 @@ Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
     ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
     ./workloads.sh BIN                                        the four workloads and their instructions
     ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 5 minutes
-    ../../tests/semantics/run.sh check BIN                    270 cases from Nix
+    ../../tests/semantics/run.sh check BIN                    278 cases from Nix
     ../../tests/gate.sh                                       all that has to be right before a merge
 
-The instructions of a workload may not grow without a reason in the commit message. The rattle build has:
-hello 300 M, minimal 3022 M, server 3913 M, plasma 6550 M (`workloads.sh` counts with `--check off` and one thread). About 900 M of plasma are
-searches for the order of names (`rank.rs`): `==` of gem sets needs it, and hackage-packages.nix is 16.7 MB long.
+The instructions of a workload may not grow without a reason in the commit message (`workloads.sh` counts with `--check off` and
+one thread):
+
+| Build | hello | minimal | server | plasma |
+|---|---|---|---|---|
+| Rattle | 290 M | 2895 M | 3758 M | 5855 M |
+| rustc | 302 M | 3082 M | 4006 M | 6154 M |
+
+The C++ `nix` gets the build of rustc, so count both. Large searches for the order of names (`rank.rs`) read a file with the exact
+parser: one read of hackage-packages.nix, 16.8 MB, costs 1000 M. `==` of sets with many names can need it.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
 

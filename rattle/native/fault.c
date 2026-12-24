@@ -2,10 +2,10 @@
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdatomic.h>
-#include <stdlib.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -27,8 +27,8 @@ static void (*on_end)(const char *text, size_t size);
 static __thread int is_own;
 static struct sigaction before[65];
 /* The threads of the next evaluator use the same ones again. */
-enum { MOST_STACKS = 64 };
-static char stacks[MOST_STACKS][64 << 10];
+enum { MOST_STACKS = 64, SIGNAL_STACK = 64 << 10 };
+static void *stacks[MOST_STACKS];
 static _Atomic size_t stack_count;
 static const int faults[] = {SIGSEGV, SIGBUS, SIGTRAP, SIGILL, SIGABRT};
 
@@ -86,12 +86,20 @@ int native_guard(uintptr_t at, size_t bytes, const char *text, size_t size) {
   return 1;
 }
 
+/* Not from `malloc`: its first memory can lie where the heap of the evaluator has to be. */
+static void *new_stack(void) {
+  size_t number = atomic_fetch_add(&stack_count, 1);
+  if (number < MOST_STACKS && stacks[number]) return stacks[number];
+  void *stack = mmap(NULL, SIGNAL_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (stack == MAP_FAILED) end(trap_text, sizeof trap_text - 1);
+  if (number < MOST_STACKS) stacks[number] = stack;
+  return stack;
+}
+
 /* Gives this thread a second stack for the handlers. A thread that a handler stops for ever needs one of its own. */
 void native_signal_stack(void) {
-  const size_t size = 64 << 10;
-  size_t number = atomic_fetch_add(&stack_count, 1);
   is_own = 1;
-  sigaltstack(&(stack_t){.ss_sp = number < MOST_STACKS ? stacks[number] : malloc(size), .ss_size = size}, NULL);
+  sigaltstack(&(stack_t){.ss_sp = new_stack(), .ss_size = SIGNAL_STACK}, NULL);
   if (!on_end) return;
   /* The other signals are for the threads of the host. */
   sigset_t others;

@@ -1074,10 +1074,9 @@ impl Vm {
                         } else if is_builtin(acc) {
                             let number = acc - FIRST_BUILTIN;
                             let builtin = BUILTINS.get_unchecked(number as usize);
-                            if builtin.arity as u32 == a && matches!(builtin.last, Last::Cell | Last::Value) {
-                                if cs >= self.machine.limit && !self.check_builtin(cs, then.addr() as u32) {
-                                    leave_to!(Next::Fail);
-                                }
+                            // Near the limit of the calls, the other way has a record that is counted.
+                            let is_far = cs < self.machine.limit;
+                            if builtin.arity as u32 == a && matches!(builtin.last, Last::Cell | Last::Value) && is_far {
                                 let args = sp;
                                 let last = (a as usize).wrapping_sub(1);
                                 for i in 0..last {

@@ -1,7 +1,7 @@
 /// The C files of `native/`, compiled as `tools/build.sh` does it.
 fn main() {
     let files =
-        ["fault", "program", "desk", "near"].map(|name| format!("../../native/{name}.c"));
+        ["fault", "program", "desk"].map(|name| format!("../../native/{name}.c"));
     for file in &files {
         println!("cargo::rerun-if-changed={file}");
     }

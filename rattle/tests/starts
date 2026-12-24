@@ -2,7 +2,8 @@
 # `NIXEVAL_HEAP_STEP=0` do it after copies of the process, and the others if several threads evaluate. They have an error or a
 # text whose order only one thread knows, or a text that shows a cell without a value in Nix that a helper has evaluated. Most of
 # them are so only if each cell with work is a task for a helper (`NIXEVAL_START=0 NIXEVAL_BATCH=1`). A new line needs a reason: a
-# real program can lose half of its time there.
+# real program can lose half of its time there. The programs of `random/items` are full of traces and of errors that something catches:
+# 22 % start again with small tasks, 4 % with 8 threads, and 1 % after a collection.
 builtins/argument_order.txt
 builtins/fuzz.txt
 builtins/order.txt
@@ -31,6 +32,12 @@ nix/eval-fail-derivation-name
 nix/eval-fail-derivation-stack-trace
 nix/eval-fail-derivation-structuredAttrs-stack-overflow
 nix/eval-okay-dynamic-attrs-3
+random/items/back
+random/items/borders
+random/items/copies
+random/items/pauses
+random/items/race
+random/items/threads
 review/nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\"))).success 1 ]"
 review/nix --eval --strict -E 'let t = builtins.fromTOML "zz=1\nbb=2\ncc=3\n"; u = n: builtins.mapAttrs (m: v: if n == m then throw "x" else 7) t; in map (n: (builtins.tryEval (t == u n)).success) [ "zz" "bb" "cc" ]'
 review/nix --eval -E "map (n: import $files/show-order.nix (builtins.fromTOML (builtins.concatStringsSep \"\\n\" (builtins.genList (i: \"key\${toString (n * i)} = 1\") n)))) [ 13 14 29 30 60 ]" --strict

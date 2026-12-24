@@ -107,8 +107,15 @@ fn reason_to_start(vm: &Vm, options: &Options, has_failed: bool) -> Option<&'sta
 const HEAP_STEP: &[u8] = b"NIXEVAL_HEAP_STEP";
 
 fn heap_step() -> Option<usize> {
-    String::from_utf8(sys::env(HEAP_STEP)?).ok()?.parse::<usize>().ok()?.checked_mul(1 << 20)
+    number_in(HEAP_STEP)?.checked_mul(1 << 20)
 }
+
+fn number_in(variable: &[u8]) -> Option<usize> {
+    String::from_utf8(sys::env(variable)?).ok()?.parse().ok()
+}
+
+/// `Options::collect_stress`.
+const COLLECT_STRESS: &[u8] = b"NIXEVAL_COLLECT_STRESS";
 
 fn options(command: &Command) -> Result<Options, Stop> {
     let default = Options::default();
@@ -123,5 +130,6 @@ fn options(command: &Command) -> Result<Options, Stop> {
     };
     command.settings.fill(&mut options, &command.include);
     options.threads = threads(command, &options);
+    options.collect_stress = number_in(COLLECT_STRESS).unwrap_or(0) as u32;
     Ok(options)
 }

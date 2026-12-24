@@ -268,7 +268,8 @@ impl Check<'_> {
 
     fn cell(&self, cell: Word) -> Checked {
         let known = if is_obj(cell) {
-            self.vm.heap.is_object(cell) && self.vm.heap.kind(cell) != Some(Kind::Frame)
+            let is_known = self.vm.heap.is_object(cell) || self.vm.code.is_constant(cell);
+            is_known && self.vm.heap.kind(cell) != Some(Kind::Frame)
         } else if is_thunk(cell) {
             self.vm.heap.is_known_thunk(cell)
         } else if is_symbol(cell) {

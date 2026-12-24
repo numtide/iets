@@ -6,6 +6,7 @@
 //!
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
+use crate::heap;
 use crate::par;
 use crate::sys::{CODE_BYTES, CODE_START, FixedTable, exit_full};
 use crate::table::{NumberMap, Table};
@@ -387,6 +388,8 @@ pub struct Ends {
     pub form: u32,
     pub assert: u32,
     pub name: u32,
+    /// See `Code::first_constant`.
+    pub object: u32,
 }
 
 /// An `assert`. For the message of a failed `assert a == b`, Nix evaluates `a` and `b` again.
@@ -413,6 +416,8 @@ pub const NEW_CACHE: u64 = u64::MAX;
 
 pub struct Code {
     next: usize,
+    /// The first address of the constants. They fill the area from its end.
+    first_constant: usize,
     pub bodies: FixedTable<Body, 0>,
     pub lits: FixedTable<Lit, 1>,
     pub caches: FixedTable<u64, 2>,
@@ -440,6 +445,7 @@ impl Code {
     pub fn new() -> Code {
         let mut code = Code {
             next: CODE_START,
+            first_constant: CODE_START + CODE_BYTES,
             bodies: FixedTable::new("table of functions"),
             lits: FixedTable::new("table of sets"),
             caches: FixedTable::new("table of selections"),
@@ -454,7 +460,9 @@ impl Code {
             names: Table::shared("table of function names", 1 << 24, 1 << 8),
             later_names: NumberMap::new(1 << 8),
         };
-        code.push_words(&[operation(op::RET, 0)]);
+        let pc = code.push_words(&[operation(op::RET, 0)]);
+        // The number 0 is for `state::FAILED`.
+        code.bodies.push(Body { pc, ..Body::THUNK });
         code.scopes.push(Scope { parent: 0, level: 0, first: 0, end: 0, at: 0 });
         code
     }
@@ -462,12 +470,43 @@ impl Code {
     /// The address of the first of the new words.
     pub fn push_words(&mut self, words: &[u32]) -> u32 {
         let pc = self.next;
-        if CODE_START + CODE_BYTES - pc < words.len() * 4 {
+        if self.first_constant - pc < words.len() * 4 {
             exit_full("code area");
         }
         self.next += words.len() * 4;
         unsafe { std::slice::from_raw_parts_mut(at(pc as u32) as *mut u32, words.len()) }.copy_from_slice(words);
         pc as u32
+    }
+
+    /// Room for an object that is a constant. It lies outside of the heap, so its word can be in the code: a collection does not
+    /// change that.
+    fn new_constant(&mut self, words: usize) -> *mut u32 {
+        let bytes = words.next_multiple_of(2) * 4;
+        if self.first_constant - self.next < bytes {
+            exit_full("code area");
+        }
+        self.first_constant -= bytes;
+        at(self.first_constant as u32) as *mut u32
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_constant(&self, w: Word) -> bool {
+        (self.first_constant..CODE_START + CODE_BYTES).contains(&heap::at(w).addr())
+    }
+
+    /// A string without a context or a path.
+    pub(crate) fn text_constant(&mut self, kind: Kind, bytes: &[u8]) -> Word {
+        assert!(bytes.len() < CODE_BYTES, "a text of a file");
+        let object = self.new_constant(heap::text_words(bytes.len() as u32));
+        unsafe { heap::fill_text(object, heap::header(kind, 0), bytes.len(), 0) }.copy_from_slice(bytes);
+        heap::word_of(object)
+    }
+
+    /// An integer that needs 64 bits, or a float.
+    pub(crate) fn wide_constant(&mut self, kind: Kind, bits: u64) -> Word {
+        let object = self.new_constant(4);
+        unsafe { heap::fill_wide(object, kind, bits) };
+        heap::word_of(object)
     }
 
     /// The address of the next word.
@@ -527,7 +566,8 @@ impl Code {
 
     /// The memory of the tables beside the code.
     pub fn table_bytes(&self) -> usize {
-        let forms = self.forms.all().iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
+        let forms =
+            self.forms.all().iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
         let lists = self.units.bytes() + self.asserts.bytes() + self.names.bytes();
         let code = self.bodies.bytes() + self.descs.bytes() + self.lits.bytes() + self.caches.bytes();
         let scopes = self.consts.bytes() + self.scopes.bytes() + self.scope_names.bytes() + self.lates.bytes();
@@ -581,6 +621,7 @@ impl Code {
             form: self.forms.len(),
             assert: self.asserts.len(),
             name: self.names.len(),
+            object: (CODE_START + CODE_BYTES - self.first_constant) as u32,
         }
     }
 
@@ -598,6 +639,7 @@ impl Code {
         self.forms.truncate(ends.form);
         self.asserts.truncate(ends.assert);
         self.names.truncate(ends.name);
+        self.first_constant = CODE_START + CODE_BYTES - ends.object as usize;
     }
 
     /// The code of a body in words. The number of words of the last operation is not checked.

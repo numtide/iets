@@ -1,0 +1,404 @@
+//! Frees what nobody can reach, inside of one evaluation.
+//!
+//! # The rule for all code of the evaluator
+//!
+//! 1. Only a *safe point* frees or moves something. There are two: the start of a function in `run`, and `Vm::safe_point`, which a
+//!    long loop in a builtin calls. An allocation is not a safe point.
+//! 2. Native code can keep words, addresses and slices of the heap while it forces a cell or calls a function. What existed
+//!    before that stays where it is: a safe point in there only frees what was made later. So a new builtin needs nothing.
+//! 3. A builtin that calls `safe_point` says that it has no words but its arguments and what it gives to `safe_point`. All other words,
+//!    addresses and slices that it had are wrong after the call. Only the function in the table of the builtins can say so, not
+//!    one that another builtin calls.
+//! 4. A table of `Vm` that keeps words has to give them to `tables` below. A number that comes from a word, such as a key or a
+//!    hash, has to be made again.
+//! 5. A new kind of object needs its size and its cells in `mark.rs` and `slide.rs`, and in `old.rs` if something writes to it
+//!    after it was made. An operation that reads a slot needs an `Arg` or an `Operand` that `uses.rs` knows.
+//!
+//! With `Options::collect_stress`, each safe point frees all that it can, and what is freed gets a pattern that no value has. So
+//! a break of the rule soon gives a crash or a wrong value.
+//!
+//! # How a safe point knows what native code has
+//!
+//! It does not. Each `run` pushes a `NATIVE` record, which stands for the native code below it. The first look at the heap after
+//! that gives the record a *stamp*: where the heap ended. All that this native code can have lies before this place, the
+//! *fence*. A collection reads the whole part before the fence as roots, and frees and moves only the part after it. The records
+//! and the operand stack from there on belong to `run`, which has nothing else when a function starts.
+//!
+//! So a loop in Nix code can free all that it made. A builtin that calls functions, such as `sort`, can free what these calls
+//! make, but its own part only with a `safe_point`. A look comes at least after each 32 MiB, so that a fence is not much too high.
+
+mod area;
+#[cfg(debug_assertions)]
+mod check;
+mod mark;
+mod old;
+mod slide;
+mod uses;
+
+use std::collections::VecDeque;
+
+use crate::builtins::BUILTINS;
+use crate::code::Code;
+use crate::error::Place;
+use crate::heap::{EndWords, FIRST_OBJECT, at, word_of};
+use crate::par;
+use crate::run::{Args, IN_BUILTIN, Next, Record, Regs, record};
+use crate::sys::OPERANDS_END;
+use crate::vm::Vm;
+use crate::word::*;
+
+use area::Area;
+use mark::Marker;
+use slide::{DEAD, Slide};
+use uses::Uses;
+
+const MIB: usize = 1 << 20;
+/// Nothing is freed before the heap has so many bytes. An ordinary system needs less.
+const FIRST_GOAL: usize = 512 * MIB;
+/// How many bytes of objects are made between two looks at the heap.
+const STEP: usize = 32 * MIB;
+/// The same for a place that is outside of the evaluation that could not free enough.
+const OUTER_STEP: usize = 64 << 10;
+/// No value has this word in it. As a header, it has no kind.
+const POISON: u32 = 0xC0C0_C0C0;
+
+/// The fields of `Vm` for this module.
+pub(crate) struct Collector {
+    /// The stamps: the number of an entry, from 1. The upper records have the higher ones.
+    looks: Vec<EndWords>,
+    /// Everything before this stays for ever, because the code has words of it.
+    floor: EndWords,
+    /// The next collection is for a heap with so many bytes.
+    goal: usize,
+    /// Several threads have filled the heap, so there are gaps in it.
+    is_off: bool,
+    /// How often the heap was collected.
+    count: u64,
+    /// The safe points after the last collection, for `Options::collect_stress`.
+    points: usize,
+    uses: Uses,
+}
+
+/// What a builtin keeps in its variables at a `safe_point`.
+pub trait Held {
+    /// Calls `add` for the place of each word.
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word));
+}
+
+impl Held for Word {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        add(self);
+    }
+}
+
+impl<T: Held> Held for Vec<T> {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        self.iter_mut().for_each(|held| held.places(add));
+    }
+}
+
+impl Held for VecDeque<Word> {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        self.iter_mut().for_each(|word| word.places(add));
+    }
+}
+
+impl<K> Held for (K, Word) {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        add(&raw mut self.1);
+    }
+}
+
+/// What the code has at a safe point, without its records and the tables.
+enum Active<'a, 'h> {
+    /// A function starts.
+    Function(&'a mut Regs),
+    /// The arguments on the operand stack, the variables of a builtin, and `pc` and `fp` of the code that goes on after it.
+    Builtin { args: *mut u32, held: &'a mut [&'h mut dyn Held], caller: Option<*mut Record> },
+}
+
+impl Collector {
+    pub fn new() -> Collector {
+        let floor = EndWords { objects: FIRST_OBJECT, thunks: FIRST_THUNK };
+        Collector {
+            looks: Vec::new(),
+            floor,
+            goal: FIRST_GOAL,
+            is_off: par::is_on(),
+            count: 0,
+            points: 0,
+            uses: Uses::default(),
+        }
+    }
+}
+
+impl Vm {
+    /// Lets the next start of a function look at the heap.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pull(&mut self) {
+        if !self.collector.is_off {
+            self.set_pulled(true);
+        }
+    }
+
+    pub(crate) fn look_later(&mut self) {
+        if self.collector.is_off {
+            return;
+        }
+        if self.options.collect_stress == 0 {
+            return self.heap.look_after(STEP, STEP);
+        }
+        self.heap.look_after(0, 0);
+        self.pull();
+    }
+
+    /// How often this evaluation has freed something.
+    pub fn collections(&self) -> u64 {
+        self.collector.count
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pull_with(&mut self, frame: *mut u32) -> *mut u32 {
+        self.pull();
+        frame
+    }
+
+    /// Everything in the heap stays for ever.
+    pub(crate) fn keep_all(&mut self) {
+        self.collector.floor = self.heap.end_words();
+    }
+
+    /// A function starts, and the control stack is at the limit, or somebody pulled.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn collect_in_code(&mut self, regs: &mut Regs) -> Next {
+        if self.machine.is_pulled {
+            self.set_pulled(false);
+            (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
+            regs.acc = NULL;
+            unsafe { self.look(Active::Function(regs)) };
+        }
+        Next::Run
+    }
+
+    /// A safe point of a builtin between two steps of its loop. See the rule above.
+    #[inline(always)]
+    pub(crate) fn safe_point(&mut self, args: Args, held: &mut [&mut dyn Held]) {
+        if self.heap.is_past_outer_limit() {
+            self.safe_point_now(args, held);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn safe_point_now(&mut self, args: Args, held: &mut [&mut dyn Held]) {
+        let is_builtin = self.native_place() == Code::RETURN || self.native_place() & IN_BUILTIN != 0;
+        debug_assert!(is_builtin, "a safe point of an operation");
+        if !self.collector.is_off && is_builtin {
+            // The run loop has written this. See `IN_BUILTIN`.
+            let caller = self.machine.cs;
+            unsafe { self.look(Active::Builtin { args: at(0).add(args.0 as usize), held, caller: Some(caller) }) };
+        }
+    }
+
+    /// As `safe_point`, for the native code that starts the evaluation. It has nothing on the stacks.
+    pub fn safe_point_outside(&mut self, held: &mut [&mut dyn Held]) {
+        if self.heap.is_past_outer_limit() && !self.collector.is_off && self.records().is_empty() {
+            unsafe { self.look(Active::Builtin { args: self.machine.sp, held, caller: None }) };
+        }
+    }
+
+    unsafe fn look(&mut self, active: Active) {
+        let (first, fence) = self.fence();
+        let stress = self.options.collect_stress;
+        let bytes = |ends: EndWords| (ends.objects - FIRST_OBJECT + (ends.thunks - FIRST_THUNK)) as usize * 8;
+        let (all, old) = (bytes(self.heap.end_words()), bytes(fence));
+        if stress != 0 {
+            // More rarely for a large heap and after many collections, or a test would take hours.
+            let step = if self.collector.count < 20_000 { MIB } else { 16 << 10 };
+            self.collector.points += 1;
+            if self.collector.points >= stress as usize * (1 + all / step) {
+                self.collector.points = 0;
+                unsafe { self.collect(first, fence, active) };
+            }
+            return self.look_later();
+        }
+        // A collection reads the old part, too.
+        let is_due = all >= self.collector.goal;
+        if is_due && (all - old) * 2 >= old {
+            unsafe { self.collect(first, fence, active) };
+            self.collector.goal = FIRST_GOAL.max(bytes(self.heap.end_words()) * 2);
+            return self.look_later();
+        }
+        self.heap.look_after(STEP, if is_due { OUTER_STEP } else { STEP });
+    }
+
+    /// The first record that belongs to the active `run`, and the fence.
+    fn fence(&mut self) -> (usize, EndWords) {
+        const STAMP: u32 = 16;
+        // The kinds of the `NATIVE` records from the top down to one with a stamp. All lower ones have a stamp, too.
+        let (mut first, mut kinds, mut stamp) = (0, Vec::new(), 0);
+        for place in (0..self.records().len()).rev() {
+            let kind = self.place_of_kind(place);
+            let number = unsafe { *kind };
+            if is_thunk(number) || number & 0xFF != record::NATIVE {
+                continue;
+            }
+            first = first.max(place + 1);
+            stamp = number >> STAMP;
+            if stamp != 0 {
+                break;
+            }
+            kinds.push(kind);
+        }
+        if first == 0 {
+            return (0, self.collector.floor);
+        }
+        self.collector.looks.truncate(stamp as usize);
+        if !kinds.is_empty() {
+            self.collector.looks.push(self.heap.end_words());
+            kinds.into_iter().for_each(|kind| unsafe { *kind |= (stamp + 1) << STAMP });
+        }
+        let (fence, floor) = (self.collector.looks.last().expect("a look"), self.collector.floor);
+        let fence = EndWords { objects: fence.objects.max(floor.objects), thunks: fence.thunks.max(floor.thunks) };
+        (first, fence)
+    }
+
+    /// Frees all dead objects and thunks after the fence. The records before `first` belong to native code.
+    #[inline(never)]
+    unsafe fn collect(&mut self, first: usize, fence: EndWords, mut active: Active) {
+        self.collector.count += 1;
+        let readers = [self.internal_builtin("__lineOfPosition"), self.internal_builtin("__columnOfPosition")];
+        let kinds: Vec<*mut u32> = (first..self.records().len()).map(|place| self.place_of_kind(place)).collect();
+        let segment = match first.checked_sub(1) {
+            Some(native) => self.records()[native].stack(),
+            None => self.machine.sp,
+        };
+        let end = self.heap.end_words();
+        let mut fp = 0;
+        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, sets, collector, .. } = self;
+        let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
+        unsafe {
+            let mut marker = Marker::new((shapes, code, origins), &mut collector.uses, areas, readers);
+            match &mut active {
+                Active::Function(regs) => {
+                    fp = word_of(regs.fp);
+                    marker.code_at(regs.pc.addr() as u32, &raw mut fp, regs.sp);
+                }
+                Active::Builtin { args, held, caller } => {
+                    if let Some(caller) = *caller {
+                        code_roots(&mut marker, &mut *caller, *args);
+                    }
+                    let words = machine.sp.offset_from_unsigned(*args);
+                    (0..words).for_each(|i| marker.root(args.add(i)));
+                    held.iter_mut().for_each(|held| held.places(&mut |place| marker.root(place)));
+                }
+            }
+            for (i, &kind) in kinds.iter().enumerate() {
+                record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
+            }
+            for word in files.cells().chain(drvs.words()) {
+                marker.root(word);
+            }
+            for place in error.places() {
+                if let Place::Attribute(origin, _) | Place::Set(origin, _) = place {
+                    marker.origin(origin);
+                }
+            }
+            marker.old_objects(FIRST_OBJECT);
+            marker.old_thunks(FIRST_THUNK);
+            marker.finish();
+            while marker.aliases(aliases) {
+                marker.finish();
+            }
+
+            let Marker { mut roots, objects, thunks, .. } = marker;
+            // A place that is there twice would get a wrong word.
+            roots.sort_unstable();
+            roots.dedup();
+            let (slide, ends) = Slide::new(shapes, objects, thunks, heap.root_frame);
+            clean_stack(&slide, segment, machine.sp, &roots);
+            for &root in &roots {
+                *root = slide.word(*root);
+            }
+            origins.move_lists(|list| slide.word(list));
+            aliases.move_words(|w| slide.new_word(w));
+            error.cycle = slide.new_word(error.cycle).unwrap_or(NONE);
+            sets.forget_searches();
+            slide.move_all();
+            let poison = (self.options.collect_stress != 0).then_some(POISON);
+            heap.shrink(ends, poison, |w| slide.new_word(w));
+            if cfg!(debug_assertions) {
+                heap.note_starts(fence, slide.starts());
+            }
+            shapes.forget_lists();
+        }
+        if let Active::Function(regs) = active {
+            regs.fp = at(fp);
+        }
+        #[cfg(debug_assertions)]
+        check::check_words(self);
+    }
+}
+
+/// Marks what a record needs when the value for it is there. `kind` is where its kind is.
+unsafe fn record_roots(marker: &mut Marker, record: &mut Record, kind: *mut u32) {
+    let sp = record.stack();
+    let mut args = |count: usize| (0..count).for_each(|i| unsafe { marker.root(sp.add(i)) });
+    unsafe {
+        let has_code = if is_thunk(*kind) {
+            marker.root_word(kind);
+            true
+        } else {
+            let number = (*kind >> 8) as usize;
+            match *kind & 0xFF {
+                record::RETURN => true,
+                record::BUILTIN => {
+                    args(BUILTINS[number].arity as usize - 1);
+                    true
+                }
+                record::MORE => {
+                    args(number);
+                    false
+                }
+                record::PATTERN => {
+                    marker.root_word(&raw mut record.pc);
+                    marker.root(&raw mut record.fp);
+                    false
+                }
+                record::TRY | record::CONTEXT | record::FUNCTOR => {
+                    marker.root(&raw mut record.pc);
+                    false
+                }
+                kind => unreachable!("a record with the kind {kind}"),
+            }
+        };
+        if has_code {
+            code_roots(marker, record, sp);
+        }
+    }
+}
+
+/// Marks what the code needs that goes on at the `pc` of a record.
+unsafe fn code_roots(marker: &mut Marker, record: &mut Record, sp: *mut u32) {
+    let pc = record.pc & !IN_BUILTIN;
+    if pc != Code::RETURN {
+        unsafe { marker.code_at(pc, &raw mut record.fp, sp) };
+    }
+}
+
+/// Removes the old words of the new part from the operand stack, because a frame there can have slots that nothing has filled.
+unsafe fn clean_stack(slide: &Slide, from: *mut u32, to: *mut u32, roots: &[*mut Word]) {
+    let mut roots = roots[roots.partition_point(|&root| root < from)..].iter().peekable();
+    unsafe {
+        for i in 0..to.offset_from_unsigned(from) {
+            let place = from.add(i);
+            if roots.next_if(|&&root| root == place).is_none() && slide.is_new(*place) {
+                *place = DEAD;
+            }
+        }
+        crate::sys::clean(to.addr(), OPERANDS_END);
+    }
+}

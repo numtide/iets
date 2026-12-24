@@ -60,12 +60,17 @@ pub struct Origins {
 struct All {
     entries: Table<OriginEntry>,
     index: Numbers,
+    /// The entries `Each`.
+    lists: Vec<OriginId>,
 }
 
 impl Default for Origins {
     fn default() -> Origins {
-        let all =
-            All { entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12), index: Numbers::new(1 << 13) };
+        let all = All {
+            entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12),
+            index: Numbers::new(1 << 13),
+            lists: Vec::new(),
+        };
         let mut origins = Origins { all: Shared::new(all), lines: RefCell::default() };
         // Nobody reads entry 0.
         origins.intern(OriginEntry::Lit(NONE));
@@ -85,8 +90,26 @@ impl Origins {
     }
 
     #[inline(always)]
-    fn entry(&self, origin: OriginId) -> OriginEntry {
+    pub(crate) fn entry(&self, origin: OriginId) -> OriginEntry {
         self.all.entries.get(origin)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.all.entries.len() as usize
+    }
+
+    /// `renew` gives the new words of the lists.
+    pub(crate) fn move_lists(&mut self, renew: impl Fn(Word) -> Word) {
+        let All { entries, index, lists } = &mut *self.all;
+        for &number in lists.iter() {
+            let entry = &mut entries[number as usize];
+            if let OriginEntry::Each(list) = entry {
+                *list = renew(*list);
+            }
+        }
+        if !lists.is_empty() {
+            index.index_again(entries.len(), |number| entries.get(number).hash());
+        }
     }
 
     fn find(&self, entry: OriginEntry) -> Result<OriginId, usize> {
@@ -108,6 +131,9 @@ impl Origins {
             exit_full("table of positions");
         }
         let number = all.entries.push(entry);
+        if matches!(entry, OriginEntry::Each(_)) {
+            all.lists.push(number);
+        }
         all.index.add(slot, number, |number| all.entries.get(number).hash());
         number
     }
@@ -195,9 +221,7 @@ impl Vm {
     pub fn attr_file(&mut self, origin: OriginId, name: Sym) -> Option<FileId> {
         let file = match self.written(origin, name)? {
             (OriginEntry::Lit(literal), _) => self.code.units[self.unit_of_literal(literal)? as usize].file,
-            (OriginEntry::Formals(body), _) => {
-                self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file
-            }
+            (OriginEntry::Formals(body), _) => self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file,
             (OriginEntry::Dynamic { at, .. }, _) => at.file,
             _ => return None,
         };

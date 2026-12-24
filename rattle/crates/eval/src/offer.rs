@@ -5,6 +5,7 @@ use std::thread::Builder;
 use crate::error::Failed;
 use crate::heap::{at, read_shared, state};
 use crate::par::{self, How, Task};
+use crate::run::Args;
 use crate::sym;
 use crate::team::NATIVE_STACK;
 use crate::vm::Vm;
@@ -19,9 +20,9 @@ const LOOKS: u32 = 400;
 
 /// See `Vm::calls`.
 pub(crate) struct Calls {
-    function: Word,
-    list: Word,
-    /// A thunk for each call, or `None` if the calls run one after the other.
+    /// The place of the function and of the list among the arguments of a builtin.
+    args: Args,
+    /// With several threads, a thunk for each call.
     made: Option<Word>,
 }
 
@@ -112,18 +113,27 @@ impl Vm {
         }
     }
 
-    /// Prepares the calls of a function with each item of a list, which the caller is about to do in this order.
+    /// Prepares the calls of a function with each item of a list, which the caller is about to do in this order. Both are the
+    /// first two arguments of a builtin from now on, so the caller needs no other copy of them.
     #[inline(always)]
-    pub(crate) fn calls(&mut self, function: Word, list: Word) -> Calls {
+    pub(crate) fn calls(&mut self, args: Args, function: Word, list: Word) -> Calls {
+        self.set_arg(args, 0, function);
+        self.set_arg(args, 1, list);
         let made = if par::is_on() { self.offer_calls(function, list) } else { None };
-        Calls { function, list, made }
+        Calls { args, made }
+    }
+
+    /// The item for a call.
+    #[inline(always)]
+    pub(crate) fn item_of(&self, calls: &Calls, i: usize) -> Word {
+        self.heap.item(self.arg(calls.args, 1), i)
     }
 
     #[inline(always)]
     pub(crate) fn do_call(&mut self, calls: &Calls, i: usize) -> Result<Word, Failed> {
         match calls.made {
             Some(made) => self.forced(self.heap.item(made, i)),
-            None => self.called(calls.function, &[self.heap.item(calls.list, i)]),
+            None => self.called(self.arg(calls.args, 0), &[self.item_of(calls, i)]),
         }
     }
 

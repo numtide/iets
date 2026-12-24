@@ -83,6 +83,11 @@ impl Files {
         })
     }
 
+    /// The results of all imports.
+    pub(crate) fn cells(&mut self) -> impl Iterator<Item = &mut Word> {
+        self.imported.values_mut()
+    }
+
     /// The memory for small files, and for the paths of all files.
     pub fn text_bytes(&self) -> usize {
         self.texts.bytes()
@@ -248,6 +253,7 @@ impl Vm {
         let shape = self.shape_of(scope);
         let names = self.shapes.names(shape).to_vec();
         let extra: Vec<(Sym, Word)> = names.into_iter().zip(self.slots(scope).iter().copied()).collect();
+        self.keep_all();
         self.tell_file(path)?;
         let file = self.resolve_import(path)?;
         let f = self.read_source(&file)?;

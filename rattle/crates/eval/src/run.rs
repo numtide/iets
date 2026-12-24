@@ -39,7 +39,8 @@ impl Record {
 pub(crate) mod record {
     /// Continue at `pc` with `fp`.
     pub const RETURN: u32 = 0;
-    /// `NATIVE | next << 8`: leave `run`. `next` tells whether native code calls a function or forces a cell.
+    /// `NATIVE | next << 8 | stamp << 16`: leave `run`. `next` tells whether native code calls a function or forces a cell. The
+    /// stamp is for `collect.rs`. See `IN_BUILTIN` for `pc` and `fp`.
     pub const NATIVE: u32 = 1;
     /// `BUILTIN | number << 8`: `acc` is its last argument. The other ones lie at `sp`.
     pub const BUILTIN: u32 = 2;
@@ -78,6 +79,8 @@ pub(crate) enum Next {
     Apply,
     /// Handle the error in `vm.error`.
     Fail,
+    /// A function starts, and it is time to look at the heap. See `collect.rs`.
+    Collect,
 }
 
 /// The arguments of a builtin: an index into the operand stack.
@@ -100,6 +103,8 @@ pub(crate) struct Machine {
     /// A helper gives up at these addresses, because its stacks are smaller than those of the main thread.
     pub operand_limit: usize,
     pub control_limit: usize,
+    /// Whether the next start of a function goes to `Next::Collect`. See `Vm::pull`.
+    pub is_pulled: bool,
 }
 
 /// A call has at most two native levels: one that compares or prints, and one that forces a part of it. Each one can use
@@ -110,7 +115,8 @@ pub(crate) const MAX_NATIVE_DEPTH: u32 = 2 * MAX_CALLS;
 const MAX_CALLS: u32 = 10_000;
 
 /// A bit in `Record::pc` of a builtin whose call has no other record. The first record after the top one has a `pc`, too: it
-/// tells where native code runs, and `run` leaves it as it is.
+/// tells where native code runs, and `run` leaves it as it is. For a builtin, it also has the `fp` of the code that called it, and
+/// this code goes on with the `fp` that is there after the call, because a safe point can move the frame.
 pub(crate) const IN_BUILTIN: u32 = 1;
 
 impl Machine {
@@ -126,6 +132,7 @@ impl Machine {
             most_native: if stacks.operands == BASE { MAX_NATIVE_DEPTH } else { HELPER_NATIVE_DEPTH },
             operand_limit: stacks.operands + stacks.operand_bytes / 4 * 3,
             control_limit: stacks.control + stacks.control_bytes / 4 * 3,
+            is_pulled: false,
         }
     }
 }
@@ -203,6 +210,9 @@ impl Vm {
     #[inline(always)]
     fn leave(&mut self, result: Word, sp: *mut u32, cs: *mut Record) -> Word {
         self.machine.native_depth = self.machine.native_depth.wrapping_sub(1);
+        if self.heap.is_past_outer_limit() {
+            self.pull();
+        }
         self.machine.sp = sp;
         self.machine.cs = cs;
         result
@@ -242,6 +252,9 @@ impl Vm {
         crate::count!(self.heap.counts.frames);
         let words = SLOTS + (header >> 8) as usize;
         if in_heap {
+            if self.heap.is_past_limit() {
+                self.pull();
+            }
             return (self.heap.alloc_in::<MANY>(words), sp);
         }
         let frame = sp.map_addr(|address| address.wrapping_add(7) & !7);
@@ -260,7 +273,8 @@ impl Vm {
             let words = SLOTS + (*frame >> 8) as usize;
             let copy = self.heap.alloc_in::<MANY>(words);
             copy_words(frame, copy, words);
-            copy
+            // The last thing, so that a frame of this function costs nothing.
+            if self.heap.is_past_limit() { self.pull_with(copy) } else { copy }
         }
     }
 
@@ -372,6 +386,13 @@ impl Vm {
                 }};
             }
 
+            // What comes after the start of a function: its code, but a full heap comes first.
+            macro_rules! started {
+                () => {
+                    if cs >= self.machine.limit { Next::Collect } else { Next::Run }
+                };
+            }
+
             // Starts a function without a pattern that takes exactly `count` arguments. Else, the result is false.
             macro_rules! enter {
                 ($function:expr, $arguments:expr) => {{
@@ -384,7 +405,7 @@ impl Vm {
                         sp = new_sp;
                         fp = new;
                         pc = code::at(body.pc);
-                        next = Next::Run;
+                        next = started!();
                     }
                     fits
                 }};
@@ -502,6 +523,7 @@ impl Vm {
                             sp = new_sp;
                             fp = new;
                             pc = code::at(body.pc);
+                            next = started!();
                         }
                     }
                 }
@@ -624,6 +646,9 @@ impl Vm {
                             }
                             fp = frame;
                             pc = self.code_of::<MANY>(*at($function) >> 8);
+                            if cs >= self.machine.limit {
+                                leave_to!(Next::Collect);
+                            }
                         };
                     }
                     crate::count!(
@@ -1045,11 +1070,20 @@ impl Vm {
                                         }
                                     }
                                     write_pair(new, body.header, frame);
-                                    push_return!(then, old_sp);
+                                    push_record!(record::RETURN, then.addr() as u32, word_of(fp), old_sp);
                                     sp = new_sp;
                                     fp = new;
                                     pc = code::at(body.pc);
-                                    continue 'code;
+                                    if cs < self.machine.limit {
+                                        continue 'code;
+                                    }
+                                    if !self.check_depth(cs) {
+                                        pc = descs.sub(1);
+                                        fp = at((*cs.sub(1)).fp);
+                                        sp = old_sp;
+                                        leave_to!(Next::Fail);
+                                    }
+                                    leave_to!(Next::Collect);
                                 }
                                 // The argument of a set pattern is forced first.
                                 let function = acc;
@@ -1107,7 +1141,12 @@ impl Vm {
                                 self.machine.sp = args.add(last + 1);
                                 self.machine.cs = cs;
                                 (*cs).pc = pc.addr() as u32 | IN_BUILTIN;
-                                try_acc!((builtin.f)(self, args_at(args)));
+                                (*cs).fp = word_of(fp);
+                                acc = (builtin.f)(self, args_at(args));
+                                fp = at((*cs).fp);
+                                if acc == ERR {
+                                    leave_to!(Next::Fail);
+                                }
                                 pc = then;
                                 let next = *pc;
                                 force!(pc);
@@ -1160,15 +1199,15 @@ impl Vm {
                         record::BUILTIN => {
                             let builtin = BUILTINS.get_unchecked(more as usize);
                             pc = code::at(record.pc & !IN_BUILTIN);
-                            fp = at(record.fp);
                             sp = record.stack();
                             let end = sp.add(builtin.arity as usize);
                             *end.sub(1) = acc;
                             self.machine.sp = end;
                             self.machine.cs = cs;
                             acc = (builtin.f)(self, args_at(sp));
+                            fp = at((*cs).fp);
                             if acc == ERR {
-                                self.add_waiting(record.pc, record.fp, None);
+                                self.add_waiting(record.pc, (*cs).fp, None);
                                 pc = code::at(Code::RETURN);
                                 leave_to!(Next::Fail);
                             }

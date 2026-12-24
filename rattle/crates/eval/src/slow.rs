@@ -92,6 +92,7 @@ impl Vm {
         regs.next = match regs.next {
             Next::Apply => unsafe { self.apply(&mut regs) },
             Next::Fail => unsafe { self.unwind(&mut regs) },
+            Next::Collect => unsafe { self.collect_in_code(&mut regs) },
             next => next,
         };
         regs

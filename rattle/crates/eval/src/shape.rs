@@ -416,6 +416,12 @@ impl Shapes {
         self.intern(names)
     }
 
+    /// The words of the lists have changed.
+    pub(crate) fn forget_lists(&mut self) {
+        self.all.removed.fill(u64::MAX);
+        self.all.removal_of = NumberMap::new(1 << 10);
+    }
+
     /// The plan for a set with this shape without the names of a list, if they met before.
     #[inline(always)]
     pub(crate) fn known_removal(&self, s: ShapeId, list: Word) -> Option<PlanId> {

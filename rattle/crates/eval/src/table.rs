@@ -135,7 +135,7 @@ impl Entry {
 
 /// 32 well mixed bits.
 #[inline(always)]
-fn spread(key: u64) -> u64 {
+pub(crate) fn spread(key: u64) -> u64 {
     key.wrapping_mul(SPREAD) >> 32
 }
 
@@ -282,6 +282,19 @@ impl Numbers {
                     }
                 }
             });
+        }
+    }
+
+    /// The hashes have changed. The things have the numbers below `count`. With one thread only.
+    pub fn index_again(&mut self, count: u32, hash_of: impl Fn(u32) -> u32) {
+        let slots = self.slots.view();
+        for at in 0..=slots.mask {
+            // SAFETY: a place of the table.
+            unsafe { *slots.place(at) = 0 };
+        }
+        for number in 0..count {
+            // SAFETY: a place of the table.
+            unsafe { *free_place(slots, hash_of(number)) = number + 1 };
         }
     }
 

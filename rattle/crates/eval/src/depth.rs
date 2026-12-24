@@ -24,6 +24,8 @@ pub(crate) const MAX_OPERATORS: u32 = 6;
 const MOST: usize = 2 + MAX_OPERATORS as usize;
 /// The count starts after the last mark. This many records without a mark are not too slow.
 const FEW: usize = 64;
+/// `Machine::limit` is lower by so many records while `Machine::is_pulled`.
+const PULLED: usize = 1 << 36;
 
 /// Builtins with `Last::Value` where Nix has one more level when it forces the argument.
 const NESTING: [&str; 10] = [
@@ -97,17 +99,40 @@ impl Vm {
     /// How many native functions are active that Nix counts as calls. `start_call` only changes `Machine::limit`.
     fn native_calls(&self) -> usize {
         let limit = self.machine.first_record.wrapping_add(self.depth.limit);
-        limit.addr().wrapping_sub(self.machine.limit.addr()) / size_of::<Record>()
+        limit.addr().wrapping_sub(self.true_limit().addr()) / size_of::<Record>()
+    }
+
+    /// `Machine::limit` without the effect of `set_pulled`.
+    fn true_limit(&self) -> *mut Record {
+        self.machine.limit.wrapping_add(if self.machine.is_pulled { PULLED } else { 0 })
+    }
+
+    /// Whether so many records surely have not too many calls.
+    pub(crate) fn has_room(&self, cs: *mut Record) -> bool {
+        cs < self.true_limit()
+    }
+
+    /// While this is on, each place that compares a height with `Machine::limit` finds the height too large. So the run loop
+    /// needs no other test to find out that it is time for `collect.rs`.
+    pub(crate) fn set_pulled(&mut self, is_pulled: bool) {
+        let limit = self.true_limit();
+        self.machine.limit = limit.wrapping_sub(if is_pulled { PULLED } else { 0 });
+        self.machine.is_pulled = is_pulled;
     }
 
     fn set_limit(&mut self, limit: usize) {
         let nested = self.native_calls();
         self.depth.limit = limit;
+        let is_pulled = std::mem::take(&mut self.machine.is_pulled);
         self.machine.limit = self.machine.first_record.wrapping_add(limit).wrapping_sub(nested);
+        self.set_pulled(is_pulled);
     }
 
     /// How many calls are too many, if `more` calls start now.
     pub(crate) fn excess(&mut self, more: usize) -> usize {
+        if self.has_room(self.machine.cs) {
+            return 0;
+        }
         let height = self.records().len();
         let calls = self.calls_of(height) + self.native_calls() + more;
         let excess = calls.saturating_sub(self.machine.max_calls + 1);
@@ -158,6 +183,15 @@ impl Vm {
         let mark = self.depth.marks.pop().expect("a mark");
         self.set_limit(mark.limit);
         mark.kind
+    }
+
+    /// Where the kind of a record is, which can have a mark.
+    pub(crate) fn place_of_kind(&mut self, place: usize) -> *mut u32 {
+        if self.records()[place].kind != record::MARK {
+            return &raw mut self.records()[place].kind;
+        }
+        let mark = self.depth.marks.iter_mut().rfind(|mark| mark.place == place);
+        &raw mut mark.expect("the mark of a record").kind
     }
 
     /// The kind that a record had before its mark.
@@ -211,7 +245,8 @@ impl Vm {
         if is_thunk(record.kind) {
             return self.heap.is_applying(record.kind);
         }
-        matches!(record.kind, record::RETURN | record::FUNCTOR | NATIVE_CALL)
+        // Without the stamp of a native call.
+        matches!(record.kind & 0xFFFF, record::RETURN | record::FUNCTOR | NATIVE_CALL)
     }
 
     /// How many operators hold the code that goes on at `pc`, or have their operation there.

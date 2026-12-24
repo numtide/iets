@@ -29,7 +29,7 @@ pub struct Record {
     pub inputs: CtxId,
 }
 
-/// The records by the symbols of the paths. A reader needs no lock, because a record never moves or changes.
+/// The records by the symbols of the paths. A reader needs no lock, because a record never moves, and only `collect.rs` changes one.
 pub struct Known {
     index: NumberMap,
     records: Table<Record>,
@@ -45,6 +45,11 @@ impl Known {
     pub fn bytes(&self) -> usize {
         let record = |record: &Record| size_of::<Record>() + record.outputs.capacity() * size_of::<(Sym, Word)>();
         self.index.bytes() + self.records.all().iter().map(record).sum::<usize>()
+    }
+
+    pub(super) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
+        let records = self.records.all_mut().iter_mut();
+        records.flat_map(|record| record.outputs.iter_mut().map(|output| &mut output.1).chain([&mut record.attrs]))
     }
 
     pub fn get(&self, drv: Sym) -> Option<&Record> {

@@ -41,6 +41,8 @@ pub const THUNK_START: usize = 16 << 30;
 /// An access here ends the process with a text, so the hot paths need no check of their own.
 const GUARD_BYTES: usize = 64 << 20;
 const STACK_GUARD_BYTES: usize = 2 << 20;
+/// The end of what the main thread can use of its operand stack.
+pub const OPERANDS_END: usize = BASE + STACK_BYTES - STACK_GUARD_BYTES;
 const CONTROL_BYTES: usize = 64 << 20;
 
 /// The text and the exit status of Nix when its own stack is full.
@@ -354,6 +356,21 @@ pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
         // Nothing reads what was there. If the system refuses, the pages stay.
         let _ = unsafe { memory::discard(first, end - first) };
     }
+}
+
+/// Makes this part zero. A large part goes back to the system, which gives clean pages for it later.
+///
+/// # Safety
+/// It lies in the region, and nobody needs what is there.
+pub unsafe fn clean(from: usize, to: usize) {
+    const PAGE: usize = 4096;
+    let (first, last) = (from.next_multiple_of(PAGE), to / PAGE * PAGE);
+    let zero = |from: usize, to: usize| unsafe { std::ptr::write_bytes(pointer(from), 0, to - from) };
+    if last < first + 64 * PAGE || cfg!(miri) || unsafe { memory::discard(first, last - first) }.is_err() {
+        return zero(from, to);
+    }
+    zero(from, first);
+    zero(last, to);
 }
 
 /// A source that stays for the rest of the process.

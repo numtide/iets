@@ -30,7 +30,7 @@ def load [files: list<string>]: nothing -> table {
     # and put the name in `command`
     open $f | get results | each {|r|
       let v2 = ("measurements" in $r)
-      let t = if $v2 { $r.measurements | each {|m| $m.time_wall_clock.value } } else { $r.times }
+      let t: list<oneof<int, float>> = if $v2 { $r.measurements | each {|m| $m.time_wall_clock.value } } else { $r.times }
       { workload: $w, cache: (if $cold { "cold" } else { "warm" }), name: (if $v2 { $r.name } else { $r.command }), mean: ($t | math avg), min: ($t | math min), max: ($t | math max), runs: ($t | length) }
     }
   } | flatten

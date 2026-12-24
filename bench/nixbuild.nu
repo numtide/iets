@@ -34,7 +34,7 @@ def stamped [cmd: string]: nothing -> table {
 def nix-phases [rows: table, fetch_s: float]: nothing -> record {
   let t0 = ($rows | where l == START | first | get t)
   let end = ($rows | where l == EXIT | first | get t)
-  let recs = ($rows | where l starts-with "@nix " | each {|r| ($r.l | str substring 5.. | from json) | insert t $r.t })
+  let recs: table<action: string, t: float> = ($rows | where l starts-with "@nix " | each {|r| ($r.l | str substring 5.. | from json) | insert t $r.t })
   let copy = ($recs | where action == start and type? == 103 | get -o 0.t)
   let builds = ($recs | where action == start and type? == 105)
   let b0 = ($builds | get -o 0.t | default $end)

@@ -75,6 +75,9 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
   nixos-server this took no time that could be measured (275 ms against 273 ms, the best of 15 runs).
 - **Memory.** In the worst test, with strings that double and that nobody needs, a helper takes 14 GB where one thread takes
   0.9 GB. If the heap is full, the helper stops, and the main thread goes on.
+- **Memory of ordinary systems.** 4 threads need more memory than one, because up to 28 helpers exist, and about 1 MB for each
+  one. MEASURED with `--check off` at a load of 40, one thread and the median of 4 threads: nixpkgs-hello 29 and 43 MB (79 MB
+  before the caches went with the turn), nixos-server 262 and 300 MB (335), nixos-plasma 355 and 416 MB (485).
 - **Copies of the process.** Only one thread uses them: above 512 MiB of heap, a copy writes each part of a `--json`, and its
   memory goes back at its end. A value that many parts share is computed again in each copy. If the evaluation ends with an
   error after a copy, or shows a cell without a value, it starts again without copies. `NIXEVAL_HEAP_STEP=100000` turns them

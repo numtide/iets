@@ -76,7 +76,8 @@ the main thread writes texts to stderr, makes errors that stay, and ends the pro
 - **Do not evaluate and do not wait while you have a lock.** The order of locks: code, files, derivations, contexts or
   origins, shapes, symbols. A thread can take a lock two times.
 - A new table for all threads is a `par::Shared`, with `again(helper)` in `Vm::for_helper`. A cache that is only for speed is
-  a field of each `Vm`.
+  a field of each `Vm`. If it is large, put it into `team::Caches`: it goes to the next thread with the turn, because there can
+  be 28 threads, and only 4 of them run. A thread that waits has none, so keep no index into such a cache over a force.
 - Do not write a value back into a list or a slot if `par::is_on()`: another thread reads it.
 - After a call that can evaluate, `Err(Failed)` or `ERR` can also mean "this thread gives up". So return it at once. Only
   `tryEval` catches an error, and it asks `vm.may_catch()`.

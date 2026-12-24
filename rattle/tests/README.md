@@ -58,6 +58,7 @@ copies of the process, if it can make them.
 | `nixpkgs.sh BIN [SET]` | each name of nixpkgs, or of a set such as `python3Packages` |
 | `hosts.sh BIN` | the systems of private flakes. Its report has only numbers |
 | `random/programs.py SEED COUNT BIN..` | programs about scopes and frames |
+| `random/growth.py SEED COUNT BIN` | programs that make texts and lists longer and shorter, from new and from older values |
 | `random/items.py SEED COUNT BIN` | programs with many items that share values, in each way: random borders of a collector, too |
 | `random/threads.py SEED COUNT BIN` | short programs with many errors, with one thread and with 8, without Nix. `FUZZ=PROGRAM` takes those of `fuzz` |
 | `random/tables.py SEED COUNT BIN` | TOML documents: the order of the names. `BIG=1` makes large tables |

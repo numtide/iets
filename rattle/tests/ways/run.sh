@@ -4,13 +4,13 @@
 # WAYS=FILE is another file of ways. SLOW=1 adds the programs that need more than a few seconds.
 # STATES=FILE gets a line "STATE ways/WAY/NAME" for each run. These states come after those of the other suites:
 #   again    all output is right, but the evaluator started from the beginning to get it
-#   memory   all output is right, but it needs more memory than one thread does
+#   memory   all output is right, but it needs more memory than the program allows
 #   idle     all output is right, but the program has to use its helper threads and did not
 #   unused   the settings of the way have no effect
 #
 # Line 1 of a program is "# <flags for nix-instantiate> | <what it proves>". After it can come:
 #   # slow            leave it out without SLOW=1
-#   # memory 1.10     the limit for `memory`, as a ratio to one thread without other settings
+#   # memory race 2000    the limit for `memory` in the way `race`, in MB
 #   # parallel        the state `idle` is possible
 #   # fails           Nix gives an error. A program without this line that ends with an error compares nothing: its state is `test`
 #   # again WHY       it may start again, because of WHY
@@ -54,11 +54,10 @@ check() {
   if has "$name" fails; then [ "$(cat "$dir/want.code")" != 0 ]; else [ "$(cat "$dir/want.code")" = 0 ]; fi || state=test
   [ ! -e "$dir/counts" ] || cat "$dir/counts" >>"$SCRATCH/counts.$way"
   if [ "$state" = ok ] && [ "$way" != plain ]; then
-    limit=$(directive "$name" memory)
-    if [ -n "$limit" ]; then with_peak "$dir/plain" "$name" NIXEVAL_WORKERS=1 >/dev/null; fi
+    limit=$(directive "$name" "memory $way")
     if grep -qs '^again ' "$dir/counts" && [ "$(sed -n 's/^again //p' "$dir/counts" | sort -u)" != "$(directive "$name" again)" ]; then
       state=again
-    elif [ -n "$limit" ] && awk -v limit="$limit" '{v[NR] = $1} END {exit !(v[1] > limit * v[2])}' "$dir/peak" "$dir/plain"; then
+    elif [ -n "$limit" ] && [ "$(cat "$dir/peak")" -gt $((limit * 1000)) ]; then
       state=memory
     elif has "$name" parallel && [[ $way = @(threads|race)* ]] && [ "$(count tasks "$dir/counts")" -lt 100 ]; then
       state=idle
@@ -68,7 +67,7 @@ check() {
   [ "$state" != ok ] || return
   echo "--- $state $way/$name: $(head -1 "$name.nix" | sed 's/.*| *//')"
   differences "$dir"
-  echo "peak of the memory: $(cat "$dir"/{peak,plain} 2>/dev/null | tr '\n' ' ')KiB. $(summary_of_counts "$dir/counts")"
+  echo "peak of the memory: $(cat "$dir/peak") KiB. $(summary_of_counts "$dir/counts")"
 }
 
 if [ "$mode" = batch ]; then

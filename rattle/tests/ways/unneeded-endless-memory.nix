@@ -1,5 +1,7 @@
 # --json --strict | the same, with much work after it. A thread that goes on without an end needs more memory
-# memory 1.10
+# memory threads 1100
+# memory race 3500
+# memory pauses 3000
 # slow
 let
   forever = builtins.genericClosure { startSet = [ { key = 0; } ]; operator = e: [ { key = e.key + 1; } ]; };

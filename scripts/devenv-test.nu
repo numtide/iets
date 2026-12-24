@@ -287,7 +287,11 @@ def run-tests [ctx: record]: nothing -> int {
     PATH: ([($iets | path dirname)] ++ $env.PATH),
   }
   hide-env -i DIRENV_DIR DIRENV_FILE DIRENV_DIFF DIRENV_WATCHES
-  let load = {|state: record| with-env ($denv | merge $state) { cd $tracked; ^direnv export json | complete | get stdout } }
+  let load = {|state: record|
+    let r = (with-env ($denv | merge $state) { cd $tracked; ^direnv export json | complete })
+    if $r.exit_code != 0 { error make -u {msg: $"direnv export json: ($r.stderr | str trim)"} }
+    $r.stdout
+  }
   with-env $denv { cd $tracked; ^direnv allow }
   let first = (do $load {} | from json)
   let state = ($first | transpose k v | where k starts-with DIRENV_ | transpose -rd)

@@ -15,7 +15,9 @@
 use ../scripts/lib.nu [require-real-nix]
 
 def usage [host: string]: nothing -> string {
-  "usage\nexit\n" | ^ssh -T $host o+e>| lines | where $it =~ 'Free build time left|Build count|CPU time' | uniq | str join "; "
+  let r = ("usage\nexit\n" | ^ssh -T $host | complete)
+  let found = ([$r.stdout $r.stderr] | str join "\n" | lines | where $it =~ 'Free build time left|Build count|CPU time' | uniq)
+  if ($found | is-empty) { $"unknown, ssh exit ($r.exit_code)" } else { $found | str join "; " }
 }
 
 def ver [cmd: string]: nothing -> string {
@@ -24,8 +26,9 @@ def ver [cmd: string]: nothing -> string {
 
 # every stderr and stdout line with its arrival time, then EXIT
 def stamped [cmd: string]: nothing -> table {
-  let sh = "t0=$EPOCHREALTIME; { " + $cmd + "; } 2>&1 | while IFS= read -r l; do printf '%s\\t%s\\n' \"$EPOCHREALTIME\" \"$l\"; done; printf '%s\\tEXIT\\n' \"$EPOCHREALTIME\"; printf '%s\\tSTART\\n' \"$t0\""
-  ^bash -c $sh | lines | parse "{t}\t{l}" | update t { into float }
+  let sh = "set -o pipefail; t0=$EPOCHREALTIME; { " + $cmd + "; } 2>&1 | while IFS= read -r l; do printf '%s\\t%s\\n' \"$EPOCHREALTIME\" \"$l\"; done; rc=$?; printf '%s\\tEXIT\\n' \"$EPOCHREALTIME\"; printf '%s\\tSTART\\n' \"$t0\"; exit $rc"
+  let out = (^bash -c $sh)
+  $out | lines | parse "{t}\t{l}" | update t { into float }
 }
 
 def nix-phases [rows: table, fetch_s: float]: nothing -> record {
@@ -113,8 +116,9 @@ def main [] {
         [({ case: $c.name, client: nix, run: $i } | merge (nix-phases $n $fetch_s))]
       }
       let d = (mktemp -d)
-      let ie = (stamped $"($ietsb) --timings (do $iets_out $c.fetch $d) ($wd)/($c.file) ($marker)")
-      rm -rf $d
+      let ie = (try {
+        stamped $"($ietsb) --timings (do $iets_out $c.fetch $d) ($wd)/($c.file) ($marker)"
+      } finally { rm -rf $d })
       $nix | append ({ case: $c.name, client: "iets w4", run: $i } | merge (iets-phases $ie))
     } | flatten
   } | flatten)

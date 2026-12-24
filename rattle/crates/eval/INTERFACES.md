@@ -138,6 +138,7 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `par::wait_idle(vm)` | All helpers sleep, no task waits, nobody has a lock, and no thunk belongs to a helper. The next task wakes them. The only way to stop threads, for the main thread when it runs no thunk. `vm.par.team.has_lost()`: a helper without room kept its thunks |
 | `Vm::go_alone() -> bool` | The start of the second pass. False: start again |
 | `Heap::keep_room(is_helper) -> bool` | The only place between two steps that looks at the limits of the heap. False: the helper gives up |
+| `sys::Part::step()` | What a thread takes of the heap at once: 16 MiB for objects, 8 MiB for thunks. If the main thread gets the part that comes directly after its own, the two become one |
 | `Vm::border(done, all)` | Between two items of the outermost set or list of `--json`. No thunk runs. Copies go here |
 | `Vm::may_print() -> bool` | See above |
 | `par::has_helpers()` | False until the main thread starts the first helper. Before that, the order is that of Nix, also with `par::is_on()` |
@@ -160,14 +161,20 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `Vm::has_forgotten()` | After an error, the traces can differ from those of Nix, and a cell can have no value where Nix has one. So evaluate again without `Options::heap_step` |
 
 A new builtin needs nothing of this. If it runs a loop that calls a function or forces cells, and what it keeps can be named, add a
-`safe_point!`: without it, only what each single call makes can be freed.
+`safe_point!`: without it, only what each single call makes can be freed. If a later change gives such a loop one more word, also inside
+of a struct, name it there.
 
 With several threads, only the main thread frees memory (`collect/pause.rs`). It stops the helpers, and each one ends its task at
 the next thunk and gives the rest back. So a helper keeps no word between two tasks. If a new cache of a `Vm` has words, clear it
 in `Vm::forget_before_pause`. A new table with words in `par::Team` belongs into `Team::move_words`.
 
-A collection comes when the heap has more than `Collector::goal` bytes, or when one of the two areas has
-lost half of the room that it had after the last collection. The objects of constants are no part of the heap: `Code` has a table of its own for them (`table::OBJECTS`), and no collection looks at them.
+A collection comes when the heap has more than `Collector::goal` bytes, or when one of the two areas has lost half of the room that
+it had after the last collection. The objects of constants are no part of the heap: `Code` has a table of its own for them
+(`table::OBJECTS`), and no collection looks at them.
+
+A collection reads the old part of the heap from one object to the next, up to the place that `Heap::new_border` gave. So no object
+and no thunk may start before this place and end after it. The words after the end of the heap have to be 0 or `0xC0C0C0C0`: a frame
+can start with them.
 
 Prove a change with `tests/gate.sh collections`. There nearly each safe point frees all that it can
 (`NIXEVAL_COLLECT_STRESS`), freed words are `0xC0C0C0C0`, and each result goes back to an older heap. A debug build checks each

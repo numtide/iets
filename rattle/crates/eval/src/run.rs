@@ -750,6 +750,36 @@ impl Vm {
                                 continue 'code;
                             };
                         }
+                        // One arm for each kind of jump: a shared one has to find out its kind again.
+                        macro_rules! jump_if_bool {
+                            ($wanted:expr) => {{
+                                let a = *pc >> 8;
+                                if acc != TRUE && acc != FALSE {
+                                    self.fail_condition(acc);
+                                    leave_to!(Next::Fail);
+                                }
+                                jump_if!(acc == $wanted, a, 1);
+                            }};
+                        }
+                        macro_rules! jump_if_constant {
+                            ($wanted:expr) => {{
+                                let a = *pc >> 8;
+                                let constant = *pc.add(1);
+                                let equal = acc == constant || is_obj(acc) && self.equals_constant(acc, constant);
+                                jump_if!(equal == $wanted, a, 2);
+                            }};
+                        }
+                        macro_rules! jump_if_has {
+                            ($wanted:expr) => {{
+                                let a = *pc >> 8;
+                                let has = if let Some((_, slot)) = known_slot!(*pc.add(1), *pc.add(2)) {
+                                    slot != NONE
+                                } else {
+                                    self.find(acc, *pc.add(1), *pc.add(2)) != ERR
+                                };
+                                jump_if!(has == $wanted, a, 3);
+                            }};
+                        }
                         'calls: {
                             match *(pc as *const u8) as u32 {
                                 op::RET => break 'returns,
@@ -869,16 +899,8 @@ impl Vm {
                                         force!(pc);
                                     }
                                 }
-                                op::JHAS | op::JNHAS => {
-                                    let word = *pc;
-                                    let a = word >> 8;
-                                    let has = if let Some((_, slot)) = known_slot!(*pc.add(1), *pc.add(2)) {
-                                        slot != NONE
-                                    } else {
-                                        self.find(acc, *pc.add(1), *pc.add(2)) != ERR
-                                    };
-                                    jump_if!(has == (word & 0xFF == op::JHAS), a, 3);
-                                }
+                                op::JHAS => jump_if_has!(true),
+                                op::JNHAS => jump_if_has!(false),
                                 op::JHASD => {
                                     let a = *pc >> 8;
                                     let set = pop!();
@@ -894,22 +916,10 @@ impl Vm {
                                     pc = pc.add(1);
                                 }
                                 op::JMP => pc = pc.add((*pc >> 8) as usize),
-                                op::JF | op::JT => {
-                                    let word = *pc;
-                                    let a = word >> 8;
-                                    if acc != TRUE && acc != FALSE {
-                                        self.fail_condition(acc);
-                                        leave_to!(Next::Fail);
-                                    }
-                                    jump_if!((acc == TRUE) == (word & 0xFF == op::JT), a, 1);
-                                }
-                                op::JEQK | op::JNEK => {
-                                    let word = *pc;
-                                    let a = word >> 8;
-                                    let constant = *pc.add(1);
-                                    let equal = acc == constant || is_obj(acc) && self.equals_constant(acc, constant);
-                                    jump_if!(equal == (word & 0xFF == op::JEQK), a, 2);
-                                }
+                                op::JF => jump_if_bool!(FALSE),
+                                op::JT => jump_if_bool!(TRUE),
+                                op::JEQK => jump_if_constant!(true),
+                                op::JNEK => jump_if_constant!(false),
                                 op::JEQ | op::JNE => {
                                     let word = *pc;
                                     let a = word >> 8;

@@ -7,7 +7,7 @@ use native::copy::{Answer, Side};
 use super::float_text;
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
-use crate::escape::write_json_string;
+use crate::escape::{write_integer, write_json_string};
 use crate::heap::Pending;
 use crate::ops::Peeled;
 use crate::par::How;
@@ -221,21 +221,20 @@ impl Vm {
             to.string(&path);
             return Ok(());
         }
-        let text = match v {
-            NULL => "null".to_string(),
-            TRUE => "true".to_string(),
-            FALSE => "false".to_string(),
+        match v {
+            NULL => to.out.extend_from_slice(b"null"),
+            TRUE => to.out.extend_from_slice(b"true"),
+            FALSE => to.out.extend_from_slice(b"false"),
             _ => match (self.heap.as_int(v), self.heap.as_float(v)) {
-                (Some(i), _) => i.to_string(),
-                (_, Some(f)) => float_text(f),
+                (Some(i), _) => write_integer(i, to.out),
+                (_, Some(f)) => to.out.extend_from_slice(float_text(f).as_bytes()),
                 _ => {
                     let msg = Msg::new("cannot convert ").bytes(&self.type_text(v)).text(" to JSON");
                     let own = self.place_of_value(v);
                     return Err(self.failed_at(msg, first_known(own, at)));
                 }
             },
-        };
-        to.out.extend_from_slice(text.as_bytes());
+        }
         Ok(())
     }
 

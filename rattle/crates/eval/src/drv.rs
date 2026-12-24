@@ -281,8 +281,10 @@ impl Vm {
 
     fn flag(&mut self, attrs: Word, name: Sym, shown: &str) -> Result<bool, Failed> {
         let Some(cell) = self.get(attrs, name) else { return Ok(false) };
-        let flag = self.need_bool(cell);
-        self.explain(flag, &format!("while evaluating the {shown} attribute passed to builtins.derivationStrict"))
+        self.need_bool(cell).inspect_err(|_| {
+            let text = format!("while evaluating the {shown} attribute passed to builtins.derivationStrict");
+            self.trace(text, None);
+        })
     }
 
     fn read_attribute(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {

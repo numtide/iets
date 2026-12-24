@@ -22,7 +22,7 @@ use crate::source::{
     DynamicName, SELECTING, Trail, UnitSource, WHOLE_SET, interpolation_of, position_of, selection_text, start_of,
 };
 use crate::sym::{self, Syms};
-use crate::table::{NumberMap, Table, pair};
+use crate::table::{NumberMap, Spare, Table, pair};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -67,6 +67,11 @@ pub struct GenState {
     /// The inner one last, with the byte of the `with`.
     withs: Vec<(Local, u32)>,
     sources: Vec<SourceAt>,
+    /// For descriptors, and for names with their descriptors.
+    descs: Spare<u32>,
+    pairs: Spare<(Sym, u32)>,
+    /// For `push_literal`.
+    literal_names: Vec<Sym>,
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
 }
@@ -94,6 +99,9 @@ impl GenState {
             outer: Vec::new(),
             withs: Vec::new(),
             sources: Vec::new(),
+            descs: Spare::default(),
+            pairs: Spare::default(),
+            literal_names: Vec::new(),
             first: code.ends(),
         }
     }
@@ -1039,7 +1047,7 @@ impl Gen<'_> {
     /// The names of a set that is not recursive, without its dynamic names.
     fn literal(&mut self, set: u32) -> Result<LitId> {
         let tree = self.tree;
-        let mut entries = Vec::with_capacity(tree.sets[set as usize].count as usize);
+        let mut entries = self.state.pairs.take();
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC == 0) {
             let descriptor = match binding.kind {
                 BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
@@ -1049,17 +1057,22 @@ impl Gen<'_> {
             entries.push((binding.name, descriptor));
         }
         entries.sort_unstable_by_key(|&(name, descriptor)| pair(name, descriptor));
-        Ok(self.push_literal(set, &entries))
+        let literal = self.push_literal(set, &entries);
+        self.state.pairs.put(entries);
+        Ok(literal)
     }
 
     /// `entries` has the static names of `set`, sorted by symbol. Without a `set`, the names have no positions.
     fn push_literal(&mut self, set: u32, entries: &[(Sym, u32)]) -> LitId {
-        let names: Vec<Sym> = entries.iter().map(|entry| entry.0).collect();
-        let descs: Vec<u32> = entries.iter().map(|entry| entry.1).collect();
-        let shape = self.shapes.intern(&names);
+        self.state.literal_names.clear();
+        self.state.literal_names.extend(entries.iter().map(|entry| entry.0));
+        let shape = self.shapes.intern(&self.state.literal_names);
+        let mut descs = self.state.descs.take();
+        descs.extend(entries.iter().map(|entry| entry.1));
         let desc = self.code.descs.extend(&descs);
+        self.state.descs.put(descs);
         let number = self.code.lits.len();
-        let has_positions = set != NONE && !names.is_empty();
+        let has_positions = set != NONE && !entries.is_empty();
         let origin = if self.trail.is_none() && has_positions { self.origins.literal(number) } else { 0 };
         if let Some(trail) = &mut self.trail
             && has_positions
@@ -1068,7 +1081,7 @@ impl Gen<'_> {
                 trail.name(number, binding.name, binding.at);
             }
         }
-        self.code.lits.push(Lit { shape, n: names.len() as u32, desc, origin })
+        self.code.lits.push(Lit { shape, n: entries.len() as u32, desc, origin })
     }
 
     fn note_set(&mut self, literal: LitId, node: Node) {
@@ -1120,7 +1133,7 @@ impl Gen<'_> {
         if names.is_empty() {
             return Ok(slots);
         }
-        let mut descs = Vec::with_capacity(names.len());
+        let mut descs = self.state.descs.take();
         for (binding, outer) in names {
             let descriptor = match binding.kind {
                 BindingKind::Inherited => outer,
@@ -1139,6 +1152,7 @@ impl Gen<'_> {
         self.emit(op::SETS, descs.len() as u32);
         self.operand(slots[0].1);
         self.words.extend_from_slice(&descs);
+        self.state.descs.put(descs);
         Ok(slots)
     }
 
@@ -1324,9 +1338,10 @@ impl Gen<'_> {
             NodeKind::With => return self.with(node, tail),
             NodeKind::Set => return self.set(node, tail),
             NodeKind::List => {
-                let mut items = Vec::with_capacity(node.b as usize);
+                let mut items = self.state.descs.take();
                 self.items(node, &mut items)?;
                 self.list(&items);
+                self.state.descs.put(items);
             }
             NodeKind::Assert => {
                 let mut passed = Vec::new();
@@ -1468,13 +1483,14 @@ impl Gen<'_> {
         }
         self.at = node.at;
         let count = self.tree.extra[node.b as usize];
-        let mut args = Vec::with_capacity(count as usize);
+        let mut args = self.state.descs.take();
         for i in 1..=count {
             args.push(self.desc(self.tree.extra[(node.b + i) as usize])?);
         }
         self.at = node.at;
         self.emit(op::CALL, count);
         self.words.extend_from_slice(&args);
+        self.state.descs.put(args);
         Ok(())
     }
 

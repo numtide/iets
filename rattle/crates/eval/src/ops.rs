@@ -6,6 +6,7 @@ use crate::code::desc::{self, Desc};
 use crate::code::{length_of, op, part};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place, Step, TOO_MANY_CALLS};
+use crate::escape::write_integer;
 use crate::internal::plain_path;
 use crate::lanes::append;
 use crate::lex::{Lexer, class, is_class};
@@ -13,6 +14,7 @@ use crate::par::{self, How};
 use crate::parse::canonical_path;
 use crate::print::{fixed_float, write_name};
 use crate::sym;
+use crate::table::Spare;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -25,6 +27,9 @@ pub struct OpsState {
     running: Vec<Comparison>,
     /// The bytes of a file that `nar_hash` reads.
     pub(crate) buffer: Vec<u8>,
+    /// For the words of a new list, and for the names and cells of a new set.
+    pub(crate) words: Spare<Word>,
+    pub(crate) pairs: Spare<(Sym, Word)>,
 }
 
 /// A comparison of two sets with the same names.
@@ -985,7 +990,7 @@ impl Vm {
             FALSE | NULL if how.more => {}
             _ => {
                 if let Some(i) = self.heap.as_int(v).filter(|_| how.more) {
-                    out.extend_from_slice(i.to_string().as_bytes());
+                    write_integer(i, out);
                 } else if let Some(f) = self.heap.as_float(v).filter(|_| how.more) {
                     out.extend_from_slice(fixed_float(f).as_bytes());
                 } else {

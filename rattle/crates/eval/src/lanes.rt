@@ -37,7 +37,7 @@ pub fn digits16(bytes: &[u8; 16]) -> [u8; 32] {
 }
 
 /// The bytes that `escape` handles at once.
-const LANE: usize = 32;
+pub const LANE: usize = 32;
 
 /// A bit for each byte below 32, each `"` and each `\\`, and a bit for each byte above 127.
 #[inline(always)]
@@ -56,6 +56,58 @@ pub fn append(text: &[u8], out: &mut Vec<u8>) {
         std::ptr::copy_nonoverlapping(text.as_ptr(), out.as_mut_ptr().add(out.len()), text.len());
         out.set_len(out.len() + text.len());
     }
+}
+
+/// Adds a text of up to `LANE` bytes with quotes, if no byte needs an escape. The result says whether all bytes are ASCII.
+#[inline(always)]
+pub fn append_plain(text: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+    let size = text.len();
+    assert!(size <= LANE);
+    out.reserve(LANE + 2);
+    // SAFETY: there is room for `LANE + 2` bytes, and `copy_ends` writes `size` of them.
+    unsafe {
+        let to = out.as_mut_ptr().add(out.len());
+        let (special, high) = quoted(copy_ends(text, to.add(1)));
+        if special != 0 {
+            return None;
+        }
+        *to = b'"';
+        *to.add(size + 1) = b'"';
+        out.set_len(out.len() + size + 2);
+        Some(high == 0)
+    }
+}
+
+/// Copies a text of up to `LANE` bytes. The result has all its bytes, some of them twice, and spaces.
+#[inline(always)]
+unsafe fn copy_ends(text: &[u8], to: *mut u8) -> u8x32 {
+    let size = text.len();
+    let spaces = u8x16::splat(b' ');
+    unsafe {
+        if let (Some(first), Some(last)) = (text.first_chunk::<16>(), text.last_chunk::<16>()) {
+            (to as *mut [u8; 16]).write_unaligned(*first);
+            (to.add(size - 16) as *mut [u8; 16]).write_unaligned(*last);
+            return joined(u8x16::from_array(*first), u8x16::from_array(*last));
+        }
+        if let (Some(first), Some(last)) = (text.first_chunk::<8>(), text.last_chunk::<8>()) {
+            (to as *mut [u8; 8]).write_unaligned(*first);
+            (to.add(size - 8) as *mut [u8; 8]).write_unaligned(*last);
+            let both = [u64::from_le_bytes(*first), u64::from_le_bytes(*last)];
+            return joined(std::mem::transmute::<[u64; 2], u8x16>(both), spaces);
+        }
+        let mut bytes = [b' '; 16];
+        for (i, &c) in text.iter().enumerate() {
+            bytes[i] = c;
+            *to.add(i) = c;
+        }
+        joined(u8x16::from_array(bytes), spaces)
+    }
+}
+
+#[inline(always)]
+fn joined(low: u8x16, high: u8x16) -> u8x32 {
+    // SAFETY: both have 32 bytes, and all of them are valid.
+    unsafe { std::mem::transmute([low, high]) }
 }
 
 /// Escapes the text from `start` to the end, where it is. `letters` has what comes after the backslash. A control character

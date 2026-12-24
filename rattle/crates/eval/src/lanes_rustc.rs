@@ -43,6 +43,19 @@ pub fn append(text: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(text);
 }
 
+pub const LANE: usize = 32;
+
+/// See `lanes.rt`.
+pub fn append_plain(text: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+    if text.iter().any(|&c| c < b' ' || matches!(c, b'"' | b'\\')) {
+        return None;
+    }
+    out.push(b'"');
+    out.extend_from_slice(text);
+    out.push(b'"');
+    Some(text.is_ascii())
+}
+
 /// See `lanes.rt`.
 pub fn escape(text: &mut Vec<u8>, start: usize, letters: &[u8; 256], as_numbers: bool) -> bool {
     let plain = text.split_off(start);

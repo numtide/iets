@@ -100,7 +100,7 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
     let f =
         vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.filter")?;
     let n = vm.length(list);
-    let mut kept = Vec::with_capacity(n);
+    let mut kept = vm.ops.words.take();
     let calls = vm.calls(f, list);
     for i in 0..n {
         let item = vm.heap.item(list, i);
@@ -110,7 +110,9 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
             kept.push(item);
         }
     }
-    Ok(if kept.len() == n { list } else { vm.heap.list(&kept) })
+    let made = if kept.len() == n { list } else { vm.heap.list(&kept) };
+    vm.ops.words.put(kept);
+    Ok(made)
 }
 
 fn elem(vm: &mut Vm, a: Args) -> Answer {
@@ -162,28 +164,30 @@ fn others_before(items: &[Word], word: Word) -> usize {
 
 fn concat_lists(vm: &mut Vm, a: Args) -> Answer {
     let list = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.concatLists")?;
-    let mut lists = Vec::with_capacity(vm.length(list));
+    let mut lists = vm.ops.words.take();
     vm.offer_items(list, How::Value);
     for i in 0..vm.length(list) {
         let why = "while evaluating a value of the list passed to builtins.concatLists";
         lists.push(vm.list_for(vm.heap.item(list, i), why)?);
     }
-    Ok(joined(vm, &lists))
+    Ok(joined(vm, lists))
 }
 
-/// One list that is not empty stays the same value.
-fn joined(vm: &mut Vm, lists: &[Word]) -> Word {
+/// One list that is not empty stays the same value. `lists` is a spare buffer.
+fn joined(vm: &mut Vm, lists: Vec<Word>) -> Word {
     let mut filled = lists.iter().filter(|&&list| list != EMPTY_LIST);
-    match (filled.next(), filled.next()) {
+    let made = match (filled.next(), filled.next()) {
         (None, _) => EMPTY_LIST,
         (Some(&list), None) => list,
-        _ => vm.heap.join_lists(lists),
-    }
+        _ => vm.heap.join_lists(&lists),
+    };
+    vm.ops.words.put(lists);
+    made
 }
 
 fn concat_map(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &CONCAT_MAP)?;
-    let mut lists = Vec::with_capacity(vm.length(list));
+    let mut lists = vm.ops.words.take();
     let calls = vm.calls(f, list);
     for i in 0..vm.length(list) {
         let result = vm.do_call(&calls, i)?;
@@ -196,7 +200,7 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
         }
         lists.push(result);
     }
-    Ok(joined(vm, &lists))
+    Ok(joined(vm, lists))
 }
 
 fn foldl_strict(vm: &mut Vm, a: Args) -> Answer {
@@ -293,7 +297,7 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
 
 fn partition(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &PARTITION)?;
-    let (mut right, mut wrong) = (Vec::new(), Vec::new());
+    let (mut right, mut wrong) = (vm.ops.words.take(), vm.ops.words.take());
     let calls = vm.calls(f, list);
     for i in 0..vm.length(list) {
         let item = vm.heap.item(list, i);
@@ -302,35 +306,35 @@ fn partition(vm: &mut Vm, a: Args) -> Answer {
         if vm.need(Vm::need_bool, result, PARTITION.result)? { right.push(item) } else { wrong.push(item) }
     }
     let entries = [(sym::RIGHT, vm.heap.list(&right)), (sym::WRONG, vm.heap.list(&wrong))];
+    vm.ops.words.put(right);
+    vm.ops.words.put(wrong);
     Ok(vm.set_from(&entries, 0))
 }
 
 fn group_by(vm: &mut Vm, a: Args) -> Answer {
     let (f, list) = function_and_list(vm, a, &GROUP_BY)?;
-    let mut named = Vec::with_capacity(vm.length(list));
+    let mut named = vm.ops.pairs.take();
     let calls = vm.calls(f, list);
     for i in 0..vm.length(list) {
         let item = vm.heap.item(list, i);
         let name = vm.do_call(&calls, i)?;
         named.push((vm.need(Vm::need_name, name, GROUP_BY.result)?, item));
     }
-    let groups = grouped(vm, named, |_, _, group| group);
-    Ok(vm.set_from(&groups, 0))
+    Ok(grouped(vm, named, |_, _, group| group))
 }
 
-/// For each name, what `make` gives for the list of its items, in the order of the names.
-pub(super) fn grouped(
-    vm: &mut Vm,
-    mut named: Vec<(Sym, Word)>,
-    make: impl Fn(&mut Vm, Sym, Word) -> Word,
-) -> Vec<(Sym, Word)> {
+/// The set that has for each name what `make` gives for the list of its items. `named` is a spare buffer.
+pub(super) fn grouped(vm: &mut Vm, mut named: Vec<(Sym, Word)>, make: impl Fn(&mut Vm, Sym, Word) -> Word) -> Word {
     named.sort_by_key(|entry| entry.0);
-    let mut groups = Vec::new();
+    let mut groups = vm.ops.pairs.take();
     for group in named.chunk_by(|x, y| x.0 == y.0) {
         let list = vm.heap.list_of(group.len(), |_, i| group[i].1);
         groups.push((group[0].0, make(vm, group[0].0, list)));
     }
-    groups
+    let set = vm.set_from(&groups, 0);
+    vm.ops.pairs.put(named);
+    vm.ops.pairs.put(groups);
+    set
 }
 
 fn generic_closure(vm: &mut Vm, a: Args) -> Answer {

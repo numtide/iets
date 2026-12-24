@@ -155,12 +155,14 @@ fn compiled(vm: &mut Vm, expression: Word, why: &str) -> Result<Rc<Regex>, Faile
 
 /// The texts of the groups of the last match. A group without a match gives null.
 fn group_texts(vm: &mut Vm, regex: &Regex, text: Word) -> Word {
-    let mut texts = Vec::with_capacity(regex.groups());
+    let mut texts = vm.ops.words.take();
     for i in 0..regex.groups() {
         let group = vm.regexes.matcher.group(i);
         texts.push(group.map_or(NULL, |(start, end)| part_of(vm, text, start..end)));
     }
-    vm.heap.list(&texts)
+    let made = vm.heap.list(&texts);
+    vm.ops.words.put(texts);
+    made
 }
 
 fn match_(vm: &mut Vm, a: Args) -> Answer {

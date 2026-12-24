@@ -31,8 +31,8 @@ are hashes, so `drvPath` and `outPath` work with no store.
 
 The network is out at the dependency level. `tokio`, `rustls`, `tonic` and
 `mimalloc` do not compile for this target, or have no use on it, so
-`Cargo.toml` leaves them out, and `src/fetch/http/client_none.rs` and
-`src/remote/grpc_none.rs` take their place.
+`crates/core/Cargo.toml` leaves them out, and `crates/core/src/fetch/http/client_none.rs` and
+`crates/core/src/remote/grpc_none.rs` take their place.
 
 ## The stack
 

@@ -3,8 +3,7 @@
 //! source, and substitution from a binary cache.
 #![cfg(unix)]
 
-mod e2e;
-mod hermetic;
+use iets_e2e::{e2e, store};
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};

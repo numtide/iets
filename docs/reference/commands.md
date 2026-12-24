@@ -690,6 +690,7 @@ lines have no `stats`.
 | instantiation (the default) | identical result | Every job's `.drv` is in the store before its line is printed. See **Instantiation** below. |
 | `--no-instantiate` | identical | `system` from the `system` attribute (`unknown` without one), no `requiredSystemFeatures`, no `inputDrvs`, no roots. Refused with `--show-input-drvs`, `--check-cache-status` or `--constituents`, with the same message. |
 | `--dump-drvs DIR` | iets only | Writes each derivation the evaluation creates to `DIR/<drv basename>`, but not the aggregates that `--constituents` rewrites afterwards. Needs no daemon with `--no-instantiate`. |
+| `--format proto` | iets only | Writes the jobs with their full derivations as Protobuf instead of JSON lines. See **Protobuf output** below. |
 | `--eval-store URL` | supported | `daemon`, `unix:///path`, `ssh-ng://host`. Cache status and constituents read the `.drv`s back from `/nix/store`, so they need the local daemon, as nix-eval-jobs needs a local store. |
 | `--gc-roots-dir DIR` | identical | A `DIR/<drv basename>` link, registered as a GC root, for every job and every rewritten aggregate. Skipped when the link exists. Nothing with `--no-instantiate`. iets creates `DIR`; nix-eval-jobs gives an error per job when it is missing. |
 | `--check-cache-status` | identical | `isCached`, `cacheStatus`, `neededBuilds`, `neededSubstitutes`. See **Cache status** below. |
@@ -710,7 +711,7 @@ lines have no `stats`.
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |
 | `--repair` | error | iets never repairs store paths. |
 
-- stdout: one JSON line per job or error.
+- stdout: one JSON line per job or error, or the `--format proto` stream.
 - stderr: the summary line, unless `--quiet`.
 - Exit: 0 when only jobs fail (their errors are in the job lines); 1 on a
   fatal error, such as a stack overflow.
@@ -755,6 +756,23 @@ An error line:
 
 The error text has no color codes. It is also printed on stderr. An error
 line from a worker process has `stats` too.
+
+### Protobuf output
+
+`--format proto` writes a self-contained description of the job set: the jobs,
+their complete derivation graph, and where to find the sources. The output is a
+stream of `iets.eval.v1.EvalEvent` messages, defined in
+[`eval.proto`](../../crates/core/proto/iets/eval/v1/eval.proto). Each message
+is preceded by its length as a varint.
+
+Each derivation and source is sent once, after everything it refers to. An
+existing store path, as with `builtins.storePath`, is sent by name only: its
+content is only in the store it came from.
+
+As with `--no-instantiate`, iets needs no daemon, writes nothing to the store
+and does not build import from derivation. The options that
+`--no-instantiate` refuses are refused here too, and so is `--apply`.
+Evaluation runs in a single process, so `--max-memory-size` can only be 0.
 
 ### Instantiation
 

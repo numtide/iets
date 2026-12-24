@@ -1,0 +1,177 @@
+// A self-contained description of a job set: its jobs, their complete
+// derivation graph, and where to find the sources. This is the output of
+// `iets eval-jobs --format proto`.
+syntax = "proto3";
+
+package iets.eval.v1;
+
+// The stream is a sequence of events in this order:
+//
+// 1. `header`
+// 2. for each attribute, either
+//    - `source` and `build` for each node that is new in the stream, inputs
+//      first, and then `target`; or
+//    - `error`
+// 3. `summary`, which marks the stream as complete
+message EvalEvent {
+  oneof event {
+    StreamHeader header = 1;
+    SourceNode source = 2;
+    BuildNode build = 3;
+    TargetBinding target = 4;
+    TargetError error = 5;
+    EvalSummary summary = 6;
+  }
+}
+
+message StreamHeader {
+  // The store directory, such as "/nix/store". The other store paths in the
+  // stream are names inside this directory, such as "HASH-hello-2.12.1".
+  string store_dir = 1;
+}
+
+// An input that exists before any build: a file or directory from the
+// evaluation, or an existing store path.
+message SourceNode {
+  // Identifies this node in later events. Unique among all source and build
+  // nodes of the stream.
+  uint32 handle = 1;
+  string store_path = 2;
+  // Set together with `origin`.
+  ContentAddress content_address = 3;
+  // The hash and size of the source as a NAR, if the evaluation computed them.
+  optional bytes nar_sha256 = 4;
+  optional uint64 nar_size = 5;
+  // Handles of the sources that a `text` source refers to.
+  repeated uint32 references = 6;
+  // Where to read the content. Unset for an existing store path, as with
+  // `builtins.storePath`: its content is only in the store it came from.
+  oneof origin {
+    // An absolute path.
+    LocalPath local = 7;
+    // A path relative to the directory where iets keeps fetched inputs.
+    LocalPath input_store = 8;
+    bytes text = 9;
+  }
+}
+
+message LocalPath {
+  bytes path = 1;
+  // The files to copy from the directory `path`. Unset means all of them.
+  //
+  // Set for a `builtins.path` or `builtins.filterSource` with a filter, and for
+  // a git repository, where only tracked files are part of the source. The
+  // evaluation has already run the filter and this is its result. Whoever
+  // copies the source has to apply it, or the content will not match the hash.
+  FileList include = 2;
+}
+
+message FileList {
+  // Files and directories, relative to `LocalPath.path`. A directory stands for
+  // itself only; its content is listed separately.
+  repeated bytes paths = 1;
+}
+
+enum ContentAddressMethod {
+  CONTENT_ADDRESS_METHOD_UNSPECIFIED = 0;
+  CONTENT_ADDRESS_METHOD_FLAT = 1;
+  CONTENT_ADDRESS_METHOD_NAR = 2;
+  CONTENT_ADDRESS_METHOD_TEXT = 3;
+}
+
+// A derivation, with the full content of its `.drv` file.
+message BuildNode {
+  uint32 handle = 1;
+  string drv_path = 2;
+  // The SHA-256 that Nix calls hashDerivationModulo. It stays the same when
+  // only the way a fixed-output input is fetched changes. Set if all output
+  // paths are known before the build.
+  optional bytes hash_modulo = 3;
+  repeated Output outputs = 4;
+  // Handles of SourceNodes.
+  repeated uint32 input_sources = 5;
+  repeated InputBuild input_builds = 6;
+  string system = 7;
+  bytes builder = 8;
+  repeated bytes args = 9;
+  // The environment variables of the builder, without `__json`.
+  repeated EnvVar env = 10;
+  // The value of `__json` for a derivation with `__structuredAttrs`: a JSON
+  // object with its attributes.
+  optional string structured_attrs = 11;
+  // What the building machine has to support, such as "kvm". Includes the
+  // features that Nix adds itself, such as "ca-derivations".
+  repeated string required_system_features = 12;
+}
+
+message EnvVar {
+  string name = 1;
+  bytes value = 2;
+}
+
+message Output {
+  string name = 1;
+  // Unset if the path depends on the result of a build. This is the case for
+  // floating content-addressed outputs, and for the outputs of derivations that
+  // have one of those as an input.
+  optional string store_path = 2;
+  // Set if the output is content-addressed.
+  optional ContentAddress content_address = 3;
+}
+
+message ContentAddress {
+  // What is hashed: the file, the NAR, or the file as `builtins.toFile` does.
+  ContentAddressMethod method = 1;
+  // The name Nix uses, such as "sha256".
+  string hash_algorithm = 2;
+  // Set for fixed outputs and for sources with the flat method.
+  optional bytes digest = 3;
+}
+
+message InputBuild {
+  // Handle of a BuildNode.
+  uint32 handle = 1;
+  OutputSelection selection = 2;
+}
+
+// The outputs of a derivation that another derivation uses.
+message OutputSelection {
+  repeated string outputs = 1;
+  // For dynamic derivations, which `builtins.outputOf` creates: the key is an
+  // output that is itself a `.drv` file, the value the outputs used of that.
+  map<string, OutputSelection> dynamic = 2;
+}
+
+// A job: the attribute path of a derivation.
+message TargetBinding {
+  repeated string attr_path = 1;
+  // Handle of a BuildNode.
+  uint32 handle = 2;
+  // Set with --meta: the `meta` attribute as JSON, "null" if there is none.
+  optional string meta_json = 3;
+  // Set with --provenance: where the derivation is defined.
+  Position position = 4;
+}
+
+message Position {
+  // A local path if the file has one, otherwise its store path or the flake
+  // input it belongs to.
+  string file = 1;
+  // Line and column start at 1.
+  uint32 line = 2;
+  uint32 column = 3;
+}
+
+// An attribute that failed to evaluate.
+message TargetError {
+  repeated string attr_path = 1;
+  string message = 2;
+  // The whole evaluation counts as failed, and `iets eval-jobs` exits with an
+  // error. Otherwise only this attribute failed.
+  bool fatal = 3;
+}
+
+message EvalSummary {
+  uint64 targets = 1;
+  uint64 errors = 2;
+}

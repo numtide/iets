@@ -10,6 +10,7 @@ pub mod constituents;
 pub mod emit;
 pub mod instantiate;
 pub mod line;
+pub mod proto;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;

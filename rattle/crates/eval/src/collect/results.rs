@@ -23,6 +23,9 @@ const PART: usize = 2;
 /// If the results cost so many times more bytes than without a way back, they need values that got lost.
 const MAX_COST: usize = 2;
 
+/// After so many copies that never went back, for example because of messages, the loop makes no more.
+const MAX_MISSES: usize = 2;
+
 /// `Options::collect_stress` makes a new copy after so many results.
 const TEST_PERIOD: usize = 16;
 
@@ -31,6 +34,7 @@ const TEST_PERIOD: usize = 16;
 pub struct Results {
     count: usize,
     copy: Option<Copy>,
+    misses: usize,
 }
 
 struct Copy {
@@ -40,7 +44,8 @@ struct Copy {
     /// The code that waits below the loop: how many records, and the end of the operand stack.
     below: (usize, *mut u32),
     messages: usize,
-    /// `Results::count` when the evaluator was in this state for the last time.
+    /// `Results::count` when the evaluator was in this state for the first and for the last time.
+    first: usize,
     count: usize,
     /// How many bytes a result needed directly after the copy was made.
     usual_cost: Option<usize>,
@@ -103,13 +108,14 @@ impl Vm {
                 unsafe { self.go_back(copy) };
                 return self.look_later();
             }
+            results.misses += (copy.count == copy.first) as usize;
             self.end_results(results);
         }
         let count = self.collector.count;
         self.safe_point_now(caller, [], &mut [open]);
-        let is_large = self.collector.goal > FIRST_GOAL;
+        let is_useful = if stress { true } else { self.collector.goal > FIRST_GOAL && results.misses < MAX_MISSES };
         let may_copy = !self.collector.has_copy && self.options.heap_step != usize::MAX;
-        if self.collector.count > count && (is_large || stress) && may_copy {
+        if self.collector.count > count && is_useful && may_copy {
             results.copy = Some(self.copy_heap(results.count));
         }
     }
@@ -126,6 +132,7 @@ impl Vm {
             thunks: words(FIRST_THUNK, ends.thunks),
             below: (self.records().len(), self.machine.sp),
             messages: messages::count(),
+            first: count,
             count,
             usual_cost: None,
         };

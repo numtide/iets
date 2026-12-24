@@ -78,6 +78,13 @@ const STACK_GUARD_BYTES: usize = 2 << 20;
 const HUGE_PAGE: usize = 2 << 20;
 /// The first bytes of an area are in small pages. A small program with many threads uses only these.
 const HUGE_FROM: usize = 4 << 20;
+
+/// If the system has no free area of 2 MiB more, each huge page costs a long search. A program for users must not depend on that, so
+/// with a host all pages are small. This costs about 5 % when there are free areas.
+fn huge_from() -> usize {
+    if native::host::is_there() { memory::SMALL_PAGES } else { HUGE_FROM }
+}
+
 /// The end of what the main thread can use of its operand stack.
 pub const OPERANDS_END: usize = BASE + STACK_BYTES - STACK_GUARD_BYTES;
 /// The bytes of the operand stack of a helper.
@@ -129,7 +136,7 @@ impl Room {
             bytes /= 2;
         }
         loop {
-            match memory::reserve(at, bytes, if self.has_huge_pages { HUGE_FROM } else { memory::SMALL_PAGES }) {
+            match memory::reserve(at, bytes, if self.has_huge_pages { huge_from() } else { memory::SMALL_PAGES }) {
                 Ok(start) => return Ok((start.addr(), bytes)),
                 Err(error) if bytes <= least => return Err(error),
                 Err(_) => bytes /= 2,
@@ -387,7 +394,7 @@ fn reserve_areas() -> Result<Areas> {
         memory::reserve(at, bytes, memory::SMALL_PAGES)?;
     }
     memory::reserve(BASE, if has_address_limit() { STACK_BYTES } else { ALL_STACK_BYTES }, memory::SMALL_PAGES)?;
-    memory::reserve(CODE_START, CODE_BYTES + CONSTANT_BYTES, HUGE_FROM)?;
+    memory::reserve(CODE_START, CODE_BYTES + CONSTANT_BYTES, huge_from())?;
     let (_, objects) = OBJECTS.reserve(BASE + OBJECT_START)?;
     let (_, thunks) = THUNKS.reserve(BASE + THUNK_START)?;
     let areas = Areas { control, objects: objects - GUARD_BYTES, thunks: thunks - GUARD_BYTES };

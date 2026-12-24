@@ -12,9 +12,9 @@
 
 /* Reserves zeroed bytes at exactly `at`, or anywhere if that is 0. They take memory when touched, and stay out of core
  * dumps. From `huge_from` to HUGE_TO, the pages are huge. Returns the address, or minus an error number. */
-/* When the kernel has no free area of 2 MiB more, it looks for one at each fault, and can need 12 s for 1 GB. Small pages
- * always need 0.3 s. So only as much is huge as a usual evaluation takes. */
-static const size_t HUGE_TO = 512 << 20;
+/* After some GB, the kernel often has no free area of 2 MiB more. It then looks for one at each fault, and needs up to 12 s
+ * for 1 GB. Small pages always need 0.3 s. */
+static const size_t HUGE_TO = (size_t)2 << 30;
 int64_t native_reserve(uintptr_t at, size_t bytes, size_t huge_from) {
   int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED_NOREPLACE : 0);
   void *got = mmap((void *)at, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);

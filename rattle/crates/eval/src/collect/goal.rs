@@ -2,8 +2,8 @@
 //!
 //! Nix has a collector, too. The heap here may need up to 1.3 times the memory of Nix, but not more. The marks show what is live, and
 //! `Weight` says what Nix needs for the same values. This gives the size of the heap for the next collection. So a program that
-//! keeps most of what it makes has few of them: the same values need three to four times the memory in Nix. Each thread can make its
-//! part of the new bytes, and the number of the threads changes nothing.
+//! keeps most of what it makes has few of them: the same values need three to four times the memory in Nix. The goal is the same for
+//! any number of threads. Only the first one has some room for the parts that the helpers have not filled yet.
 
 use super::*;
 use crate::sys;

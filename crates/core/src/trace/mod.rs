@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
 
 use crate::cachefs;
@@ -99,6 +98,8 @@ pub enum Obs {
         /// False when the final component was independently observed as regular.
         follow: bool,
         size: u64,
+        /// The evaluator read exactly the size reported by metadata.
+        sized: bool,
         mtime_ns: i64,
         /// A copy can preserve the mtime. Writes in the same filesystem
         /// timestamp tick can also share this kernel-supplied change time.
@@ -119,7 +120,6 @@ pub enum Obs {
     Tree {
         root: Vec<u8>,
         nar_hash: Digest32,
-        /// UNTRUSTED_TREE requires checking the NAR content.
         stat_hash: Digest32,
         filtered: Option<Filtered>,
         /// The newest `lstat` mtime in the tree, in seconds, when the
@@ -366,8 +366,6 @@ fn next_readset() -> u64 {
 }
 
 struct Inner {
-    /// Sampled before the reads whose bytes this trace records.
-    stable_before: i64,
     obs: Mutex<Vec<Obs>>,
     readset: AtomicU64,
     uncacheable: AtomicBool,
@@ -388,7 +386,6 @@ impl Trace {
 
     pub fn enabled_in(store: Option<store::Store>) -> Trace {
         Trace(Some(Arc::new(Inner {
-            stable_before: stable_before(),
             obs: Mutex::new(Vec::new()),
             readset: AtomicU64::new(next_readset()),
             uncacheable: AtomicBool::new(false),
@@ -496,7 +493,7 @@ impl Trace {
 
     /// Record bytes provided by a caller that has already read the file.
     pub fn file(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8]) {
-        self.record_bytes(path, meta, bytes, None);
+        self.record_bytes(path, meta, bytes, None, false);
     }
 
     fn record_bytes(
@@ -505,8 +502,11 @@ impl Trace {
         meta: &fs::Metadata,
         bytes: &[u8],
         stamp: Option<((u64, u64), i64)>,
+        sized: bool,
     ) {
-        let Some(inner) = &self.0 else { return };
+        if !self.is_on() {
+            return;
+        }
         // Streams such as procfs can change without updating their size or times.
         if bytes.len() as u64 != meta.len() {
             self.mark_uncacheable();
@@ -517,17 +517,19 @@ impl Trace {
                 sha256(bytes),
                 stamp,
                 true,
-                inner.stable_before,
+                sized,
             ));
         }
     }
 
     /// Take the stamp before the read, from the descriptor that supplies the bytes.
+    /// `sized`: `read` stops at the size the metadata reports.
     pub(crate) fn read_with(
         &self,
         path: &[u8],
         file: &fs::File,
         meta: &fs::Metadata,
+        sized: bool,
         read: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
         if !self.is_on() {
@@ -535,7 +537,7 @@ impl Trace {
         }
         let stamp = sys::fs::opened_stamp(file, meta).ok();
         let bytes = read(file)?;
-        self.record_bytes(path, meta, &bytes, stamp);
+        self.record_bytes(path, meta, &bytes, stamp, sized);
         Ok(bytes)
     }
 
@@ -545,7 +547,7 @@ impl Trace {
         file: &fs::File,
         meta: &fs::Metadata,
     ) -> io::Result<Vec<u8>> {
-        self.read_with(path.as_os_str().as_bytes(), file, meta, |mut f| {
+        self.read_with(path.as_os_str().as_bytes(), file, meta, false, |mut f| {
             let mut bytes = Vec::new();
             f.read_to_end(&mut bytes)?;
             Ok(bytes)
@@ -639,7 +641,7 @@ impl Trace {
 
     /// A tree copied to the store. `accepted` is the filter result, `None`
     /// for an unfiltered copy. `fp` is what the NAR dump's filter recorded;
-    /// without it validation must check the NAR content.
+    /// without it a filtered or dated tree is uncacheable.
     pub fn tree(
         &self,
         root: &Path,
@@ -679,7 +681,7 @@ impl Trace {
         if !self.is_on() {
             return;
         }
-        let (stat_hash, seen_hash) = match fp.and_then(TreeFp::finish_for_cache) {
+        let (stat_hash, seen_hash) = match fp.and_then(TreeFp::finish) {
             Some(pair) => pair,
             // A later walk cannot certify the bytes, filter calls, or mtime
             // of the original dump. A bare NAR digest can still be checked.
@@ -749,23 +751,9 @@ fn exec_bit(st: &fs::Metadata) -> u32 {
     if is_executable(st) { 0o100 } else { 0 }
 }
 
-/// Filesystems may timestamp distinct writes within two seconds identically.
-const RACY_NS: i64 = 2_000_000_000;
-
-/// A recorded mtime that requires validation by content.
-const UNTRUSTED_MTIME: i64 = i64::MIN;
-
-fn stable_before() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_nanos()).ok())
-        .map_or(i64::MIN, |now| now.saturating_sub(RACY_NS))
-}
-
 /// A caller-supplied digest must be verified before trusting the pathname.
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
-    stamped_file_obs(path, meta, hash, None, true, i64::MIN)
+    stamped_file_obs(path, meta, hash, None, true, false)
 }
 
 fn stamped_file_obs(
@@ -774,18 +762,15 @@ fn stamped_file_obs(
     hash: Digest32,
     stamp: Option<((u64, u64), i64)>,
     follow: bool,
-    stable_before: i64,
+    sized: bool,
 ) -> Obs {
     let ((dev, ino), ctime) = stamp.unwrap_or_default();
-    let mtime = mtime_ns(meta);
-    // A writer can restore mtime. A recent ctime can still match another
-    // write in the same tick, even if a slow read has since finished.
-    let trusted = ctime != 0 && mtime.max(ctime) < stable_before;
     Obs::File {
         path: path.to_vec(),
         follow,
         size: meta.len(),
-        mtime_ns: if trusted { mtime } else { UNTRUSTED_MTIME },
+        sized,
+        mtime_ns: mtime_ns(meta),
         ctime_ns: ctime,
         dev,
         ino,
@@ -866,6 +851,7 @@ pub fn dir_hash(p: &Path, buf: &mut DirBuf) -> io::Result<Digest32> {
     Ok(h.finalize().into())
 }
 
+#[cfg(test)]
 pub fn read_dir_kinds(p: &Path) -> io::Result<Vec<(Vec<u8>, Kind)>> {
     let mut out = Vec::new();
     for e in fs::read_dir(p)? {
@@ -883,16 +869,13 @@ fn accepts(accepted: Option<&HashSet<PathBuf>>, p: &Path) -> bool {
 
 const UNTRUSTED_TREE: Digest32 = [0; 32];
 
-/// The same two hashes `tree_fingerprint` computes, taken from the NAR dump
-/// that is already walking the tree. The dump offers every directory entry to
-/// its filter in NAR order, which is the order `tree_fingerprint` walks in, so
-/// feeding each offer to `entry` reproduces both digests byte for byte and no
-/// second `read_dir` walk is needed.
+/// A tree's two hashes, taken from the NAR dump that is already walking it:
+/// what `lstat` reports for every accepted entry (`stat_hash`) and the
+/// `(relative path, type)` of every entry the filter saw (`seen_hash`). The
+/// dump offers every directory entry to its filter, and each offer goes to
+/// `entry`.
 pub struct TreeFp {
     root_len: usize,
-    /// A regular file newer than this cutoff may still change within its timestamp tick.
-    stable_before: i64,
-    trusted: bool,
     stat_h: Sha256,
     seen_h: Sha256,
     /// The newest mtime among the root and the accepted entries, in seconds.
@@ -912,14 +895,8 @@ impl TreeFp {
     /// Seeds the fingerprint with the root's own `lstat`, the one node the
     /// dump never offers to the filter. `None` when the root cannot be read.
     pub fn new(root: &Path) -> Option<TreeFp> {
-        Self::with_cutoff(root, stable_before())
-    }
-
-    fn with_cutoff(root: &Path, stable_before: i64) -> Option<TreeFp> {
         let mut fp = TreeFp {
             root_len: nar::walk_root(root).len(),
-            stable_before,
-            trusted: true,
             stat_h: Sha256::new(),
             seen_h: Sha256::new(),
             newest: i64::MIN,
@@ -930,7 +907,7 @@ impl TreeFp {
     }
 
     /// One directory entry the dump offered to the filter, and what the filter
-    /// answered. Rejected entries reach `seen_hash` only, as in `walk_fp`.
+    /// answered. Rejected entries reach `seen_hash` only.
     pub fn entry(&mut self, p: &Path, t: FileType, accepted: bool) {
         let rel = &p.as_os_str().as_bytes()[self.root_len..];
         hash_tree_entry(&mut self.seen_h, rel, nar_kind(t));
@@ -945,17 +922,9 @@ impl TreeFp {
             return;
         };
         self.newest = self.newest.max(mtime_secs(&st));
-        match hash_tree_stat(&mut self.stat_h, p, rel, &st) {
-            Ok((Kind::Regular, last_change)) => self.trusted &= last_change < self.stable_before,
-            Ok(_) => {}
-            Err(_) => self.ok = false,
+        if hash_tree_stat(&mut self.stat_h, p, rel, &st).is_err() {
+            self.ok = false;
         }
-    }
-
-    fn finish_for_cache(self) -> Option<(Digest32, Digest32)> {
-        let trusted = self.trusted;
-        self.finish()
-            .map(|(stat, seen)| (if trusted { stat } else { UNTRUSTED_TREE }, seen))
     }
 
     /// `(stat_hash, seen_hash)`, or `None` when any `lstat` on the way failed
@@ -972,21 +941,14 @@ fn hash_tree_entry(h: &mut Sha256, rel: &[u8], kind: Kind) {
     h.update([kind.to_u8()]);
 }
 
-fn hash_tree_stat(
-    h: &mut Sha256,
-    path: &Path,
-    rel: &[u8],
-    st: &fs::Metadata,
-) -> io::Result<(Kind, i64)> {
+fn hash_tree_stat(h: &mut Sha256, path: &Path, rel: &[u8], st: &fs::Metadata) -> io::Result<()> {
     let kind = Kind::of_file_type(&st.file_type());
     hash_tree_entry(h, rel, kind);
     let (dev, ino) = file_id(path, st);
-    let mtime = mtime_ns(st);
-    let ctime = ctime_ns(path, st);
     let fields = [
         st.len().to_le_bytes(),
-        mtime.to_le_bytes(),
-        ctime.to_le_bytes(),
+        mtime_ns(st).to_le_bytes(),
+        ctime_ns(path, st).to_le_bytes(),
         dev.to_le_bytes(),
         ino.to_le_bytes(),
     ];
@@ -995,91 +957,23 @@ fn hash_tree_stat(
     if kind == Kind::Symlink {
         h.update(fs::read_link(path)?.as_os_str().as_bytes());
     }
-    Ok((
-        kind,
-        if ctime == 0 {
-            i64::MAX
-        } else {
-            mtime.max(ctime)
-        },
-    ))
-}
-
-/// Walks `root` like the NAR dump does (sorted entries, no descent into
-/// rejected directories) and hashes what `lstat` reports for every accepted
-/// entry (`stat_hash`) and the `(relative path, type)` of every entry the
-/// filter saw (`seen_hash`). No file contents are read.
-pub fn tree_fingerprint(
-    root: &Path,
-    accepted: Option<&HashSet<PathBuf>>,
-) -> io::Result<(Digest32, Digest32)> {
-    tree_fingerprint_with(root, &mut |p| accepts(accepted, p), true)
-}
-
-fn tree_fingerprint_with(
-    root: &Path,
-    accept: &mut dyn FnMut(&Path) -> bool,
-    hash_names: bool,
-) -> io::Result<(Digest32, Digest32)> {
-    let mut stat_h = Sha256::new();
-    let mut seen_h = Sha256::new();
-    let mut names = hash_names.then_some(&mut seen_h);
-    walk_fp(root, &mut Vec::new(), accept, &mut stat_h, &mut names, 0)?;
-    Ok((stat_h.finalize().into(), seen_h.finalize().into()))
-}
-
-fn walk_fp(
-    path: &Path,
-    rel: &mut Vec<u8>,
-    accept: &mut dyn FnMut(&Path) -> bool,
-    stat_h: &mut Sha256,
-    seen_h: &mut Option<&mut Sha256>,
-    depth: usize,
-) -> io::Result<()> {
-    if depth > 64 {
-        return Err(io::Error::other("tree too deep"));
-    }
-    let st = fs::symlink_metadata(path)?;
-    let (kind, _) = hash_tree_stat(stat_h, path, rel, &st)?;
-    if kind == Kind::Directory {
-        let mut entries = read_dir_kinds(path)?;
-        entries.sort();
-        let parent_len = rel.len();
-        let mut child = PathBuf::new();
-        for (name, ekind) in entries {
-            path.clone_into(&mut child);
-            child.push(OsStr::from_bytes(&name));
-            rel.push(b'/');
-            rel.extend_from_slice(&name);
-            if let Some(seen) = seen_h {
-                hash_tree_entry(seen, rel, ekind);
-            }
-            if accept(&child) {
-                walk_fp(&child, rel, accept, stat_h, seen_h, depth + 1)?;
-            }
-            rel.truncate(parent_len);
-        }
-    }
     Ok(())
 }
 
 /// NAR hash of `root` under the recorded filter, plus the `seen_hash` and the
-/// current `stat_hash`, for the slow path of `Tree` validation. The dump gives
-/// all three, so the caller never needs `tree_fingerprint` again afterwards.
+/// current `stat_hash`, for `Tree` validation. One dump gives all three.
 pub fn tree_rehash(
     root: &Path,
     accepted: Option<&HashSet<PathBuf>>,
 ) -> io::Result<(Digest32, Digest32, Digest32, i64)> {
-    tree_rehash_with(root, &mut |p| accepts(accepted, p), None)
+    tree_rehash_with(root, &mut |p| accepts(accepted, p))
 }
 
 fn tree_rehash_with(
     root: &Path,
     accept: &mut dyn FnMut(&Path) -> bool,
-    cache_cutoff: Option<i64>,
 ) -> io::Result<(Digest32, Digest32, Digest32, i64)> {
-    let mut fp = TreeFp::with_cutoff(root, cache_cutoff.unwrap_or(i64::MIN))
-        .ok_or_else(|| io::Error::other("tree is gone"))?;
+    let mut fp = TreeFp::new(root).ok_or_else(|| io::Error::other("tree is gone"))?;
     let mut filter = |p: &Path, t: FileType| -> bool {
         let keep = accept(p);
         fp.entry(p, t, keep);
@@ -1087,12 +981,9 @@ fn tree_rehash_with(
     };
     let (h, _) = nar::nar_hash_filtered(root, HashAlgo::Sha256, &mut filter)?;
     let newest = fp.newest;
-    let (stat_hash, seen_hash) = if cache_cutoff.is_some() {
-        fp.finish_for_cache()
-    } else {
-        fp.finish()
-    }
-    .ok_or_else(|| io::Error::other("tree changed while it was read"))?;
+    let (stat_hash, seen_hash) = fp
+        .finish()
+        .ok_or_else(|| io::Error::other("tree changed while it was read"))?;
     Ok((hash_to_digest(&h), seen_hash, stat_hash, newest))
 }
 
@@ -1217,57 +1108,29 @@ mod tests {
         assert!(t.take().is_empty(), "and it leaves no observation");
     }
 
-    /// The fused fingerprint must be byte-identical to the separate walk, or
-    /// every cache entry a dump writes would miss on validation.
-    #[rstest]
-    fn dump_fingerprint_matches_the_separate_walk(#[from(tree)] dir: Tree) {
-        for accepted in [
-            None,
-            Some(
-                [dir.join("a.txt"), dir.join("sub")]
-                    .into_iter()
-                    .collect::<HashSet<PathBuf>>(),
-            ),
-        ] {
-            let mut fp = TreeFp::new(&dir).unwrap();
-            let mut filter = |p: &Path, t: FileType| {
-                let keep = accepts(accepted.as_ref(), p);
-                fp.entry(p, t, keep);
-                keep
-            };
-            nar::nar_hash_filtered(&dir, HashAlgo::Sha256, &mut filter).unwrap();
-            assert_eq!(
-                fp.finish().unwrap(),
-                tree_fingerprint(&dir, accepted.as_ref()).unwrap()
-            );
-        }
-    }
-
     #[rstest]
     #[case("/")]
     #[case("////////////////")]
-    fn rehash_matches_walk_with_trailing_separators(#[from(tree)] dir: Tree, #[case] suffix: &str) {
+    fn rehash_ignores_trailing_separators(#[from(tree)] dir: Tree, #[case] suffix: &str) {
         let mut spelling = dir.as_os_str().to_owned();
         spelling.push(suffix);
         let root = Path::new(&spelling);
         let (_, seen, stat, _) = tree_rehash(root, None).unwrap();
-        assert_eq!((stat, seen), tree_fingerprint(root, None).unwrap());
+        let (_, plain_seen, plain_stat, _) = tree_rehash(&dir, None).unwrap();
+        assert_eq!((stat, seen), (plain_stat, plain_seen));
     }
 
     #[rstest]
     fn fingerprint_changes_with_content_size_and_seen_entries(#[from(tree)] dir: Tree) {
-        let (a, sa) = tree_fingerprint(&dir, None).unwrap();
-        let (b, sb) = tree_fingerprint(&dir, None).unwrap();
+        let (_, sa, a, _) = tree_rehash(&dir, None).unwrap();
+        let (_, sb, b, _) = tree_rehash(&dir, None).unwrap();
         assert_eq!((a, sa), (b, sb));
         fs::write(dir.join("new-file"), b"x").unwrap();
-        let (c, sc) = tree_fingerprint(&dir, None).unwrap();
+        let (nar, sc, c, newest) = tree_rehash(&dir, None).unwrap();
         assert_ne!(a, c);
         assert_ne!(sa, sc);
-        let (nar, seen, stat, newest) = tree_rehash(&dir, None).unwrap();
         let written = fs::symlink_metadata(dir.join("new-file")).unwrap();
         assert_eq!(newest, mtime_secs(&written));
-        assert_eq!(stat, c);
-        assert_eq!(seen, sc);
         assert_eq!(
             nar,
             hash_to_digest(&crate::store::nar::nar_hash(&dir).unwrap())

@@ -1,5 +1,5 @@
 //! Checks a recorded read set against the world, on a few threads. Any
-//! mismatch is a miss. Stat-only checks come first; a file whose stat
+//! mismatch is a miss. An open and a stat come first; a file whose stat
 //! changed is rehashed and accepted when its content did not.
 
 use crate::sys::{self, OsStrExt};

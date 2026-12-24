@@ -218,9 +218,9 @@ read.
 
 On a clean nixpkgs checkout with 1,066,246 commits, storing the count
 halves a miss that doesn't read `revCount` (2.23 s to 1.18 s) and a hit
-(1.09 s to 0.63 s). A hit reads the state of each of the 54,000 files of
-the tree (`lstat`) and starts `git ls-files`, `git status` and
-`git rev-parse`.
+(1.09 s to 0.63 s, measured before a hit opened each file). A hit reads
+the state of each of the 54,000 files of the tree (`lstat`), opens each
+regular file, and starts `git ls-files`, `git status` and `git rev-parse`.
 
 One tree is not walked. A `path:` input that names a store path, such as
 `path:/nix/store/…-source`, whose name is the NAR hash of the directory

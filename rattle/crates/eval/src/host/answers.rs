@@ -164,20 +164,10 @@ impl Vm {
 
     pub(super) fn context_texts(&mut self, context: CtxId) -> Vec<Vec<u8>> {
         let elems = self.ctxs.elems(context).to_vec();
-        elems.into_iter().map(|elem| self.context_text(elem)).collect()
+        elems.into_iter().map(|elem| self.encoded_elem(elem)).collect()
     }
 
-    /// `NixStringContextElem::to_string`, without the store folder.
-    pub(super) fn context_text(&self, elem: Elem) -> Vec<u8> {
-        let path = self.syms.text(elem.item);
-        let path = &path[self.options.store_dir.len() + 1..];
-        match elem.tag & 3 {
-            tag::PATH => path.to_vec(),
-            tag::WHOLE => [b"=", path].concat(),
-            _ => [b"!", self.syms.text(elem.tag >> 2), b"!", path].concat(),
-        }
-    }
-
+    /// See `encoded_elem`.
     pub(super) fn context_elem(&mut self, text: &[u8]) -> Elem {
         let (path, tag) = match text {
             [b'=', path @ ..] => (path, tag::WHOLE),
@@ -187,8 +177,12 @@ impl Vm {
             }
             _ => (text, tag::PATH),
         };
-        let path = [&self.options.store_dir[..], b"/", path].concat();
-        Elem { item: self.syms.intern(&path), tag }
+        let item = match path {
+            // A derivation that is itself an output. See `is_nested`.
+            [b'!', ..] => self.syms.intern(path),
+            _ => self.syms.intern(&[&self.options.store_dir[..], b"/", path].concat()),
+        };
+        Elem { item, tag }
     }
 }
 

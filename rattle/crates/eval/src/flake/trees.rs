@@ -254,7 +254,7 @@ impl Vm {
     #[cold]
     fn fail_download(&mut self, what: &str, path: &[u8]) -> Failed {
         let msg = Msg::new("not supported yet: a download, of '").text(what).text("' to '").bytes(path).text("'");
-        self.failed(Class::Unsupported, msg)
+        self.fail_unsupported(msg)
     }
 
     /// `builtins.fetchTree`

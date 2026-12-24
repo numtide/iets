@@ -336,21 +336,11 @@ fn to_file(vm: &mut Vm, a: Args) -> Answer {
     let references = vm.heap.context(text);
     if let Some(&elem) = vm.sorted_context(references).iter().find(|elem| elem.tag != tag::PATH) {
         let msg = Msg::new("files created by builtins.toFile may not reference derivations, but ").bytes(&name);
-        let msg = msg.text(" references ").bytes(&encoded_elem(vm, elem));
+        let msg = msg.text(" references ").bytes(&vm.encoded_elem(elem));
         return Err(vm.failed(Class::Eval, msg));
     }
     let path = vm.add_text(&name, &vm.text_of(text).to_vec(), references)?;
     Ok(vm.string_of_path(path))
-}
-
-/// `NixStringContextElem::to_string` of Nix
-fn encoded_elem(vm: &Vm, elem: Elem) -> Vec<u8> {
-    let name = base_name(vm.syms.text(elem.item));
-    match elem.tag & 3 {
-        tag::OUTPUT => [b"!", vm.syms.text(elem.tag >> 2), b"!", name].concat(),
-        tag::WHOLE => [b"=", name].concat(),
-        _ => name.to_vec(),
-    }
 }
 
 fn store_path(vm: &mut Vm, a: Args) -> Answer {

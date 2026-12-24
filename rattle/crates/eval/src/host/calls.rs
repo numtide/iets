@@ -10,8 +10,8 @@ use super::errors::HostError;
 use super::{Vm, number_of_place};
 use crate::builtins::messages::Message;
 use crate::error::{Class, Failed, INTERRUPTED};
-use crate::pos::Pos;
-use crate::run::IN_BUILTIN;
+use crate::code::Code;
+use crate::run::{IN_BUILTIN, Record, record};
 use crate::word::*;
 
 /// What the host did in the first pass of a question. The second pass must not do it again: a build that failed, a download,
@@ -37,13 +37,23 @@ impl Log {
     }
 }
 
+/// Builtins that only give a value, or a derivation that nobody needs.
+const HARMLESS: [&str; 6] =
+    ["derivationStrict", "flakeRefToString", "getContext", "getEnv", "outputOf", "parseFlakeRef"];
+
 /// So many parts of two arguments are compared. After this, they are not the same.
 const MOST_PARTS: u32 = 100_000;
+
+/// The address of the code that waits for a record, if it has one.
+fn place_of_record(of: &Record) -> Option<u32> {
+    let has_code = is_thunk(of.kind) || matches!(of.kind & 0xFF, record::RETURN | record::BUILTIN | record::NATIVE);
+    Some(of.pc).filter(|&pc| has_code && pc & !IN_BUILTIN != Code::RETURN)
+}
 
 impl Vm {
     /// Asks on the asking thread, and copies the answer there.
     fn ask_host(&mut self, depth: u32, ask: impl FnOnce(u64, u32) -> Answer) -> Result<Word, HostError> {
-        let pos = number_of_place(self.place_that_asks());
+        let pos = self.place_that_asks();
         let before = std::mem::replace(&mut self.host.depth, depth);
         let answer = there(|| match ask(pos, depth) {
             Ok(value) => Ok(self.value_of_host(&value)),
@@ -53,20 +63,24 @@ impl Vm {
         answer.map(|value| self.value_or_strange(value).unwrap_or(ERR))
     }
 
-    /// The place of the operation that needs the host.
-    fn place_that_asks(&mut self) -> Option<Pos> {
-        let pc = self.native_place();
-        if pc & IN_BUILTIN != 0 {
-            return self.code_pos(pc & !IN_BUILTIN);
+    /// The place of the operation that needs the host. If the question itself does, this is the place that came with it.
+    fn place_that_asks(&mut self) -> u64 {
+        let mut pc = self.native_place();
+        let is_call = pc & IN_BUILTIN != 0;
+        if !is_call {
+            pc = self.records().iter().rev().find_map(place_of_record).unwrap_or(0);
         }
-        let waiting = self.records().last()?.pc & !IN_BUILTIN;
-        let operation = crate::details::operation_before(&self.code, waiting)?;
-        self.code_pos(operation)
+        let operation = match pc & !IN_BUILTIN {
+            0 => return self.host.asker,
+            call if is_call => Some(call),
+            waiting => crate::details::operation_before(&self.code, waiting),
+        };
+        number_of_place(operation.and_then(|pc| self.code_pos(pc)))
     }
 
     /// The depth for a question to the host, if this thread can ask one now.
-    fn depth_to_ask(&mut self) -> Result<u32, Failed> {
-        self.need_main_for_host()?;
+    fn depth_to_ask(&mut self, has_effects: bool) -> Result<u32, Failed> {
+        self.need_main_for_host(has_effects)?;
         let depth = self.depth_now();
         // After `stop`, the depth can be wrong.
         if host::was_stopped() { Err(self.failed(Class::Interrupted, INTERRUPTED)) } else { Ok(depth) }
@@ -76,7 +90,7 @@ impl Vm {
         let has_value = !self.is_helper() && there(|| asking::look(value)) == state::DONE;
         let was_in_doubt = self.par.is_in_doubt;
         self.par.is_in_doubt &= !has_value;
-        let depth = self.depth_to_ask();
+        let depth = self.depth_to_ask(true);
         self.par.is_in_doubt = was_in_doubt;
         // The call of `hostValue` is none for Nix.
         let answer = self.ask_host(depth?.saturating_sub(1), |pos, depth| asking::force(value, pos, depth));
@@ -102,7 +116,7 @@ impl Vm {
     }
 
     fn ask_one_time(&mut self, name: &str, arguments: &[Word]) -> Result<Word, Failed> {
-        let depth = self.depth_to_ask()?;
+        let depth = self.depth_to_ask(!HARMLESS.contains(&name))?;
         if self.is_second_pass()
             && let Some(answer) = self.known_answer(name, arguments)?
         {
@@ -210,7 +224,7 @@ impl Vm {
 
     /// Lets the host make the outputs of a context. The result is the text with the paths of these.
     pub(crate) fn realise_by_host(&mut self, text: &[u8], context: CtxId) -> Result<Vec<u8>, Failed> {
-        self.depth_to_ask()?;
+        self.depth_to_ask(true)?;
         let contexts = self.context_texts(context);
         let key: Vec<Vec<u8>> = std::iter::once(text.to_vec()).chain(contexts.iter().cloned()).collect();
         // Nix asks for each use. Only the second pass must not.

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::error::{Class, Failed, Msg};
+use crate::error::{Failed, Msg};
 use crate::vm::Vm;
 use crate::word::Sym;
 
@@ -140,6 +140,7 @@ impl Vm {
         let path = self.syms.text(drv).to_vec();
         match crate::sys::read_file(&path) {
             Ok(text) => Ok(text),
+            Err(_) if native::host::is_there() => Err(self.leave_to_host("a derivation that only the host knows")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(self.fail_not_valid(&path)),
             Err(error) => Err(self.fail_io("opening", &path, error)),
         }
@@ -148,7 +149,7 @@ impl Vm {
     #[cold]
     pub(super) fn fail_drv_text(&mut self, drv: Sym) -> Failed {
         let msg = Msg::new("not supported yet: the format of '").bytes(self.syms.text(drv)).text("'");
-        self.failed(Class::Unsupported, msg)
+        self.fail_unsupported(msg)
     }
 }
 

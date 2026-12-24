@@ -71,7 +71,6 @@ static _Atomic uint32_t stopped;
 enum { MOST_THREADS = 64 };
 static _Atomic size_t *_Atomic limits[MOST_THREADS];
 
-int nixeval_serve(const ec_options *options);
 void native_catch_for_host(void (*handler)(const char *text, size_t size));
 void native_uncatch(void);
 int native_own(int is_own);
@@ -414,10 +413,6 @@ static const ec_core own = {
   .stop = f_stop, .end = f_end,
 };
 
-#define EXPORT __attribute__((visibility("default")))
-
-EXPORT uint32_t eval_core_most(void) { return 1; }
-
 static const char *refusal(const ec_host *the_host, const ec_options *options) {
   if (atomic_load(&desk.is_broken)) return "the core of this process has ended with an error";
   if (host) return "there is a core already";
@@ -428,7 +423,10 @@ static const char *refusal(const ec_host *the_host, const ec_options *options) {
   return NULL;
 }
 
-EXPORT const ec_core *eval_core_open(const ec_host *the_host, const ec_options *options, char *why, size_t room) {
+/* Starts the thread of the evaluator, or writes why not and returns 0. */
+typedef int start(const ec_options *options, char *why, size_t room);
+
+const ec_core *native_open(const ec_host *the_host, const ec_options *options, char *why, size_t room, start *run) {
   static int knows_copies;
   const char *no = refusal(the_host, options);
   if (no) {
@@ -442,10 +440,10 @@ EXPORT const ec_core *eval_core_open(const ec_host *the_host, const ec_options *
   asked = crossed = nested = 0;
   active = 0;
   native_catch_for_host(on_end);
-  int error = nixeval_serve(options);
-  if (error) set_why(strerror(error), strlen(strerror(error)));
-  else if (!answered()) return &own;
-  snprintf(why, room, "%s", desk.why);
+  if (run(options, why, room)) {
+    if (!answered()) return &own;
+    snprintf(why, room, "%s", desk.why);
+  }
   if (!atomic_load(&desk.is_broken)) close_desk();
   return NULL;
 }

@@ -75,6 +75,8 @@ pub struct Inputs {
     /// The hash for each derivation, and the outputs. It is not complete if `deferred`.
     pub masked: Vec<([u8; 32], Vec<Sym>)>,
     pub deferred: bool,
+    /// See `Vm::gives_features_to_host`.
+    pub is_for_host: bool,
     /// The context without `tag::WHOLE`.
     pub context: CtxId,
 }
@@ -127,7 +129,21 @@ impl Vm {
         Ok(inputs)
     }
 
+    /// Whether the host makes each derivation that uses an experimental feature, and each one that depends on such a one or
+    /// on one that this evaluator did not make. The host reads the inputs in the store, so without a store it cannot do that.
+    pub(super) fn gives_features_to_host(&self) -> bool {
+        native::host::is_there() && !self.options.read_only
+    }
+
+    fn is_plain(&self, drv: Sym) -> bool {
+        self.drvs.known.get(drv).is_some_and(|record| record.attrs != NONE && record.modulo != Modulo::Deferred)
+    }
+
     fn mask(&mut self, drv: Sym, outputs: &[Sym], inputs: &mut Inputs) -> Result<(), Failed> {
+        if self.gives_features_to_host() && !self.is_plain(drv) {
+            inputs.is_for_host = true;
+            return Ok(());
+        }
         match self.record_of(drv)?.modulo {
             Modulo::Deferred => inputs.deferred = true,
             Modulo::Whole(hash) => inputs.masked.push((hash, outputs.to_vec())),
@@ -198,7 +214,7 @@ impl Vm {
             return Ok(Modulo::Fixed(native::sha256::sha256(&seed)));
         }
         let inputs = self.inputs_of(context)?;
-        if inputs.deferred || read.outputs.iter().any(|output| output.path.is_empty()) {
+        if inputs.deferred || inputs.is_for_host || read.outputs.iter().any(|output| output.path.is_empty()) {
             return Ok(Modulo::Deferred);
         }
         let mut masked = text[..read.inputs.start].to_vec();

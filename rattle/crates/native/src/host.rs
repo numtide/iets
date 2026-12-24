@@ -17,6 +17,13 @@ type Put = extern "C" fn(*mut u8, Text);
 type PutEntry = extern "C" fn(*mut u8, Text, u32);
 
 unsafe extern "C" {
+    fn native_open(
+        host: *const u8,
+        options: *const u8,
+        why: *mut u8,
+        room: usize,
+        start: extern "C" fn(&layout::Options, *mut u8, usize) -> i32,
+    ) -> *const u8;
     fn native_functions(functions: *const Functions);
     fn native_serve(failure: u64);
     fn native_last_answer(text: *const u8, size: usize);
@@ -66,6 +73,27 @@ pub fn unwatch(thread: u32) {
 #[inline]
 pub fn was_stopped() -> bool {
     unsafe { native_was_stopped() != 0 }
+}
+
+/// `eval_core_open`: `start` starts the thread that calls `serve`, after the tests of the versions and of the processor.
+pub fn open(host: *const u8, options: *const u8, why: *mut u8, room: usize, start: Start) -> *const u8 {
+    *START.write().expect("no panic") = Some(start);
+    unsafe { native_open(host, options, why, room, start_or_say_why) }
+}
+
+type Start = fn(&layout::Options) -> std::result::Result<(), String>;
+
+static START: RwLock<Option<Start>> = RwLock::new(None);
+
+extern "C" fn start_or_say_why(options: &layout::Options, why: *mut u8, room: usize) -> i32 {
+    let start = START.read().expect("no panic").expect("`open` has set it");
+    let Err(reason) = start(options) else { return 1 };
+    let size = reason.len().min(room - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(reason.as_ptr(), why, size);
+        why.add(size).write(0);
+    }
+    0
 }
 
 /// Ends the evaluator. Without a host, this ends the process.
@@ -250,23 +278,17 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source) {
     unsafe { native_host_add(&object) }
 }
 
+extern "C" fn run_job(job: *mut u8) {
+    unsafe { (*job.cast::<&mut dyn FnMut()>())() }
+}
+
 /// Runs `work` on the asking thread, while this one waits. Only the main thread of the evaluator can call it.
 pub fn there<T>(work: impl FnOnce() -> T) -> T {
-    struct Job<W, T> {
-        work: Option<W>,
-        result: Option<T>,
-    }
-    extern "C" fn run<W: FnOnce() -> T, T>(job: *mut u8) {
-        let job = unsafe { &mut *job.cast::<Job<W, T>>() };
-        job.result = job.work.take().map(|work| work());
-    }
-    fn runner<W: FnOnce() -> T, T>(_: &Job<W, T>) -> extern "C" fn(*mut u8) {
-        run::<W, T>
-    }
-    let mut job = Job { work: Some(work), result: None };
-    let run = runner(&job);
-    unsafe { native_on_host(run, address(&mut job)) };
-    job.result.expect("the asking thread did the work")
+    let (mut work, mut result) = (Some(work), None);
+    let mut run = || result = work.take().map(|work| work());
+    let mut job: &mut dyn FnMut() = &mut run;
+    unsafe { native_on_host(run_job, address(&mut job)) };
+    result.expect("the asking thread did the work")
 }
 
 /// What only the asking thread can call: in `there`, or in one of `Functions` that says so. What an answer points to stays until

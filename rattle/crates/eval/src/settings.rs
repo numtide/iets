@@ -4,6 +4,35 @@ use crate::builtins::messages::{self, Level, Message};
 use crate::error::{Class, Failed};
 use crate::vm::Vm;
 
+/// All features of Nix 2.36.0. What each one changes in an evaluation is in INTERFACES.md, "The host". A feature that is not
+/// here can change the language or a derivation.
+const FEATURES: [&str; 20] = [
+    "auto-allocate-uids",
+    "blake3-hashes",
+    "ca-derivations",
+    "cgroups",
+    "configurable-impure-env",
+    "dynamic-derivations",
+    "external-builders",
+    "fetch-closure",
+    "fetch-tree",
+    "flakes",
+    "git-hashing",
+    "impure-derivations",
+    "local-overlay-store",
+    "mounted-ssh-store",
+    "nix-command",
+    "parse-toml-timestamps",
+    "pipe-operators",
+    "read-only-local-store",
+    "recursive-nix",
+    "verified-fetches",
+];
+
+pub fn unknown_feature(features: &[String]) -> Option<&str> {
+    features.iter().map(String::as_str).find(|feature| !FEATURES.contains(feature))
+}
+
 pub(crate) fn warn(text: &str) {
     if messages::shows(Level::Warning) {
         messages::write(format!("warning: {text}\n").as_bytes());

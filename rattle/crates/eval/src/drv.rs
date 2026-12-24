@@ -94,7 +94,18 @@ struct Draft {
     needs_rpc: bool,
 }
 
+/// In place of a result: the host has to make the derivation. See `Vm::gives_features_to_host`.
+const FOR_HOST: Word = NONE;
+
 impl Draft {
+    /// Whether it is a kind of derivation that an experimental feature brings.
+    fn uses_features(&self) -> bool {
+        self.content_addressed
+            || self.impure
+            || self.submits_outputs
+            || matches!(self.method, Some(Method::Text | Method::Git))
+    }
+
     fn reset(&mut self) {
         for text in [&mut self.name, &mut self.env, &mut self.args, &mut self.json, &mut self.options] {
             clear_buffer(text);
@@ -229,6 +240,10 @@ impl Vm {
         let warnings = self.drafts.warnings;
         let result = self.read_attributes(attrs, &mut draft).and_then(|()| self.new_derivation(&mut draft));
         match result {
+            Ok(FOR_HOST) => {
+                self.drafts.spare.push(draft);
+                return self.host_builtin("derivationStrict", &[attrs]);
+            }
             Ok(made) => {
                 // A second one must give the warnings about its hash and its options again.
                 if warnings == self.drafts.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
@@ -538,8 +553,12 @@ impl Vm {
         Ok(Some(text))
     }
 
+    /// The result, or `FOR_HOST`.
     fn new_derivation(&mut self, draft: &mut Draft) -> Result<Word, Failed> {
         let inputs = self.inputs_of(draft.context)?;
+        if self.gives_features_to_host() && (inputs.is_for_host || draft.uses_features()) {
+            return Ok(FOR_HOST);
+        }
         self.check_draft(draft)?;
         let outputs = self.outputs_of(draft)?;
         // Nix does not read the options of the other kinds here.

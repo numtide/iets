@@ -63,7 +63,7 @@ impl Vm {
     fn fail_lock(&mut self, why: &str) -> Failed {
         let msg =
             format!("the lock file of the flake is not complete: {why} (this evaluator does not change lock files)");
-        self.failed(Class::Unsupported, msg)
+        self.fail_unsupported(msg)
     }
 
     fn member(&mut self, set: Word, name: Sym) -> Option<Word> {

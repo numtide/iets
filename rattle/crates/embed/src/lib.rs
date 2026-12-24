@@ -1,4 +1,4 @@
-//! The start of the evaluator for a host. `eval_core.h` is the interface.
+//! The start of the evaluator for a host. `eval_core.h` is the interface, and `native/desk.c` has the functions of `ec_core`.
 
 use std::thread::Builder;
 
@@ -8,14 +8,32 @@ use nixeval::builtins::messages::{self, Level};
 use nixeval::check::CheckMode;
 use nixeval::host::HostBuiltin;
 use nixeval::par::Settings;
+use nixeval::settings::unknown_feature;
 use nixeval::store::Reference;
 use nixeval::vm::{Lint, Options};
 
 const STACK: usize = 1 << 30;
 
-/// Starts the thread of the evaluator. The result is 0 or the number of an error of the system. See `native/desk.c`.
+// A shared library of Rattle has no `main` that brings one.
+#[cfg(feature = "rattle")]
+#[global_allocator]
+static HEAP: std::alloc::Heap = std::alloc::Heap;
+
 #[unsafe(no_mangle)]
-pub extern "C" fn nixeval_serve(from: &layout::Options) -> i32 {
+pub extern "C" fn eval_core_most() -> u32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eval_core_open(host: *const u8, options: *const u8, why: *mut u8, room: usize) -> *const u8 {
+    host::open(host, options, why, room, start)
+}
+
+/// Starts the thread of the evaluator.
+fn start(from: &layout::Options) -> Result<(), String> {
+    if let Some(feature) = unknown_feature(&from.features()) {
+        return Err(format!("the experimental feature '{feature}' is not known"));
+    }
     std::panic::set_hook(Box::new(|info| host::end(&info.to_string())));
     let is_shown = from.flags & flag::WARNINGS_ARE_SHOWN != 0;
     messages::set_level(if is_shown { Level::Info } else { Level::Error });
@@ -25,10 +43,7 @@ pub extern "C" fn nixeval_serve(from: &layout::Options) -> i32 {
         native::fault::use_signal_stack();
         nixeval::host::serve(options, home);
     };
-    match Builder::new().stack_size(STACK).spawn(body) {
-        Ok(_) => 0,
-        Err(error) => error.raw_os_error().unwrap_or(11),
-    }
+    Builder::new().stack_size(STACK).spawn(body).map(|_| ()).map_err(|error| error.to_string())
 }
 
 fn options(from: &layout::Options) -> Options {

@@ -701,7 +701,7 @@ impl Vm {
             Trouble::Host(_) => unreachable!("see above"),
             Trouble::Own(text) => {
                 let msg = Msg::new("cannot ask the store for '").bytes(path).text("': ").text(&text);
-                self.failed(Class::Unsupported, msg)
+                self.fail_unsupported(msg)
             }
         }
     }
@@ -759,7 +759,7 @@ impl Vm {
         }
         let msg = Msg::new("not supported yet: a build during the evaluation, of '").bytes(self.syms.text(drv));
         let msg = msg.text("^").bytes(self.syms.text(output)).text("'");
-        Err(self.failed(Class::Unsupported, msg))
+        Err(self.fail_unsupported(msg))
     }
 
     /// The context of the text of a file: the references of its store object that occur in the text.

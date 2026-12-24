@@ -54,13 +54,15 @@ pub struct HostState {
     builtins: HashMap<Vec<u8>, Word>,
     /// How many functions of the host wait for an answer of this evaluator.
     nested: u32,
+    /// The place that came with the question.
+    asker: u64,
     /// The depth that the host got with the last call of one of its functions.
     depth: u32,
     calls: calls::Log,
     answers: answers::Answers,
     errors: Vec<errors::Kept>,
     /// Who has to do the work in place of this evaluator, and why.
-    other: Option<(Other, &'static str)>,
+    other: Option<(Other, String)>,
     passes: u64,
 }
 
@@ -86,6 +88,7 @@ impl HostState {
             names: HashMap::new(),
             builtins: HashMap::new(),
             nested: 0,
+            asker: 0,
             depth: 0,
             calls: calls::Log::default(),
             answers: answers::Answers::default(),
@@ -209,8 +212,8 @@ impl Vm {
         };
         self.host.calls.clear();
         self.need_other_for_order();
-        if let Some((other, why)) = self.host.other {
-            host::refuse(other, why);
+        if let Some((other, why)) = &self.host.other {
+            host::refuse(*other, why);
             return 0;
         }
         number
@@ -258,7 +261,7 @@ impl Vm {
 
     fn need_other_for_order(&mut self) {
         if self.needs_order() {
-            self.host.other.get_or_insert((Other::InOrder, "the order of the evaluation is not known"));
+            self.host.other.get_or_insert((Other::InOrder, "the order of the evaluation is not known".to_string()));
         }
     }
 
@@ -273,6 +276,13 @@ impl Vm {
     fn answer(&mut self, question: &Question) -> Result<Word, Failed> {
         let asker = place_of_number(if question.pos == 0 { layout::ASKER } else { question.pos });
         let asker = asker.map_or(Place::Unknown, Place::Source);
+        let before = std::mem::replace(&mut self.host.asker, question.pos);
+        let result = self.answer_for(question, asker);
+        self.host.asker = before;
+        result
+    }
+
+    fn answer_for(&mut self, question: &Question, asker: Place) -> Result<Word, Failed> {
         match question.what {
             what::FILE => {
                 let path = question.path();
@@ -303,11 +313,11 @@ impl Vm {
 
     /// Says that only the host can do this work. Nobody catches this error.
     #[cold]
-    pub(crate) fn leave_to_host(&mut self, why: &'static str) -> Failed {
+    pub(crate) fn leave_to_host(&mut self, why: &str) -> Failed {
         if self.need_main().is_err() {
             return Failed;
         }
-        self.host.other.get_or_insert((Other::Host, why));
+        self.host.other.get_or_insert((Other::Host, why.to_string()));
         self.stop();
         Failed
     }

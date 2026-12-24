@@ -5,9 +5,10 @@
 #   check CRATE    type check a crate and all those below it
 #   dev PROGRAM    a quick build: .build/PROGRAM.dev
 #   o3 PROGRAM     all crates optimized as one, debug assertions off: .build/PROGRAM.o3
+#   lib CRATE      as o3, but a shared library for a program in C: .build/CRATE.so
 #   test CRATE     run the #[test] functions; each WORD is a part of their names
 #
-# For dev and o3, the words go to `rattle object`, as in `o3 probe -- --no-fallback`. See README.md.
+# For dev, o3 and lib, the words go to `rattle object`, as in `o3 probe -- --no-fallback`. See README.md.
 
 # Adapted from rusty-rattle's tools/build.sh: MIT, Copyright (c) 2026 T3 Tools Inc., LICENSE.rusty-rattle.
 set -euo pipefail
@@ -18,7 +19,7 @@ usage() { sed -n '/^# build.sh/,/^$/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 mode=${1:-} crate=
 case $mode in
   std) shift ;;
-  check | dev | o3 | test) crate=${2:-}; [ "$crate" ] || usage; shift 2 ;;
+  check | dev | o3 | lib | test) crate=${2:-}; [ "$crate" ] || usage; shift 2 ;;
   *) usage ;;
 esac
 [ "${1:-}" != -- ] || shift
@@ -44,6 +45,9 @@ for it in "${library[@]}"; do
   roots[$it]=$RATTLE_SRC/library/$it/src/lib.rt options[$it]="" stem[$it]=$RATTLE_HOME/lib/$compiler/$it
 done
 
+# Whether all crates become one optimized object.
+is_final() { [[ $mode = o3 || $mode = lib ]]; }
+
 is_library() { [[ " ${library[*]} " == *" $1 "* ]]; }
 
 read_list() {
@@ -54,8 +58,8 @@ read_list() {
     [ -f "$root" ] || fail "$name: there is no file $root"
     names+=("$name")
     roots[$name]=$root deps[$name]="core std" options[$name]="--feature $name/rattle"
-    stem[$name]=$OUT/$([ "$mode" = o3 ] && echo o3 || echo dev)/$name
-    [ "$mode" != o3 ] || options[$name]+=" --no-debug-assertions $name"
+    stem[$name]=$OUT/$(is_final && echo o3 || echo dev)/$name
+    ! is_final || options[$name]+=" --no-debug-assertions $name"
     for word in $words; do
       case $word in
         +feature=* | +env=*) word=${word#+} options[$name]+=" --${word%%=*} $name/${word#*=}" ;;
@@ -155,13 +159,17 @@ image() {
   local it cc sources=()
   # shellcheck disable=SC2206 # the names are words
   for it in $(closure "$1"); do sources+=(${c_files[$it]:-}); done
-  if [ ! "${CC:-}" ]; then
+  local shape=(-static -no-pie)
+  if [ "$mode" = lib ]; then
+    shape=(-shared -fPIC -Wl,-z,nodelete)
+    CC=${LIB_CC:-gcc}
+  elif [ ! "${CC:-}" ]; then
     CC=$PWD/.build/cc/bin/x86_64-unknown-linux-musl-cc
     [ -x "$CC" ] || nix build --inputs-from .. 'nixpkgs#pkgsStatic.stdenv.cc^out' --out-link .build/cc
   fi
   # Without this, the C compiler of nixpkgs adds PIE, fortify and stack protector options.
   export NIX_HARDENING_ENABLE=
-  cc=("$CC" -static -no-pie -O2 -march=x86-64-v3 -Wall -Wextra -Werror "$2.imports.o" "${sources[@]}" -o "$2.image")
+  cc=("$CC" "${shape[@]}" -O2 -march=x86-64-v3 -Wall -Wextra -Werror "$2.imports.o" "${sources[@]}" -o "$2.image")
   run imports "$1" --output "$2.imports.o" "${objects[@]}"
   unless_done "$2.image.key" "${cc[*]} $(cat "$2.imports.o" "${sources[@]}" | sha256sum)" timed image "$1" "${cc[@]}"
 }
@@ -171,7 +179,7 @@ program() {
   local it objects=() with_image=()
   rm -f "$2"  # so that nobody runs an old program after an error
   check "$1"
-  if [ "$mode" = o3 ]; then
+  if is_final; then
     object "$1" -O3 --whole-program "${@:3}"
     objects=("${stem[$1]}.rts")
   else
@@ -183,6 +191,8 @@ program() {
   for it in $(closure "$1"); do
     if [ "${foreign[$it]:-}" ]; then image "$1" "$2"; with_image=(--image "$2.image"); break; fi
   done
+  # A program that loads a library gives its threads the usual stacks, not those of a program of Rattle.
+  [ "$mode" != lib ] || with_image+=(--stack-size $((64 << 20)) --foreign-stack $((1 << 20)))
   run link "$1" --unproved "${with_image[@]}" --output "$2" "${objects[@]}"
   chmod +x "$2"
 }
@@ -197,6 +207,10 @@ case $mode in
   dev | o3)
     program "$crate" "$OUT/$crate.$mode" "$@"
     ls -l "$OUT/$crate.$mode"
+    ;;
+  lib)
+    program "$crate" "$OUT/$crate.so" "$@"
+    ls -l "$OUT/$crate.so"
     ;;
   test)
     # The harness is a program that depends on the crate, which is built again with its tests.

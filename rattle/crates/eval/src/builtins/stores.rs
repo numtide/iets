@@ -3,6 +3,7 @@
 use super::{Answer, Args, builtins};
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg, Place};
+use crate::files::base_name;
 use crate::hash;
 use crate::ops::Coerce;
 use crate::spath::{self, Method};
@@ -143,6 +144,9 @@ fn add_output_dependencies(vm: &mut Vm, a: Args) -> Answer {
 fn get_context(vm: &mut Vm, a: Args) -> Answer {
     let text = vm.need(Vm::need_string, vm.arg(a, 0), "while evaluating the argument passed to builtins.getContext")?;
     let elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
+    if elems.iter().any(|&elem| vm.is_nested(elem)) {
+        return vm.host_builtin("getContext", &[text]);
+    }
     let all_outputs = vm.name_of(b"allOutputs");
     let mut entries = Vec::new();
     // The elements are in the order of the paths, so those of one path lie together.
@@ -248,17 +252,43 @@ impl Vm {
     /// The elements of a context in the order of Nix: paths, whole derivations, outputs.
     pub(crate) fn sorted_context(&mut self, context: CtxId) -> Vec<Elem> {
         let mut elems = self.ctxs.elems(context).to_vec();
-        elems.sort_by_cached_key(|elem| {
+        elems.sort_by_cached_key(|&elem| {
             let kind = elem.tag & 3;
             let output = if kind == tag::OUTPUT { self.syms.text(elem.tag >> 2) } else { b"" };
-            (kind, self.syms.text(elem.item), output)
+            (kind, self.is_nested(elem), self.syms.text(elem.item), output)
         });
         elems
     }
 
+    /// Whether it is an output of a derivation that is itself an output. Its `item` is that output as `encoded_elem` has it.
+    /// Only a host gives such an element, and only the host can do more with it than to keep it.
+    pub(crate) fn is_nested(&self, elem: Elem) -> bool {
+        self.syms.text(elem.item).starts_with(b"!")
+    }
+
+    /// `NixStringContextElem::to_string` of Nix
+    pub(crate) fn encoded_elem(&self, elem: Elem) -> Vec<u8> {
+        let name = base_name(self.syms.text(elem.item));
+        match elem.tag & 3 {
+            tag::OUTPUT => [b"!", self.syms.text(elem.tag >> 2), b"!", name].concat(),
+            tag::WHOLE => [b"=", name].concat(),
+            _ => name.to_vec(),
+        }
+    }
+
+    /// `!b!!a!x.drv` is `STORE/x.drv^a^b`.
+    fn show_item(&self, item: &[u8]) -> Vec<u8> {
+        match item.strip_prefix(b"!").and_then(|rest| Some(rest.split_at(rest.iter().position(|&c| c == b'!')?))) {
+            Some((output, rest)) => [&self.show_item(&rest[1..])[..], b"^", output].concat(),
+            None if item.starts_with(b"/") => item.to_vec(),
+            None => [&self.options.store_dir[..], b"/", item].concat(),
+        }
+    }
+
     /// An element of a context as an error message shows it.
     pub fn show_context_elem(&self, elem: Elem) -> Vec<u8> {
-        let path = self.syms.text(elem.item);
+        let path = self.show_item(self.syms.text(elem.item));
+        let path = &path[..];
         match elem.tag & 3 {
             tag::OUTPUT => [path, b"^", self.syms.text(elem.tag >> 2)].concat(),
             tag::WHOLE => [path, b" (deep)"].concat(),

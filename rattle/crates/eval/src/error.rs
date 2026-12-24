@@ -451,7 +451,17 @@ impl Vm {
 
     #[cold]
     pub fn unsupported(&mut self, what: &str) -> Failed {
-        self.failed(Class::Unsupported, format!("not supported yet: {what}"))
+        self.fail_unsupported(Msg::new("not supported yet: ").text(what))
+    }
+
+    /// This evaluator cannot do it. A host can.
+    #[cold]
+    pub(crate) fn fail_unsupported(&mut self, msg: impl Into<Msg>) -> Failed {
+        let msg = msg.into();
+        if native::host::is_there() {
+            return self.leave_to_host(&String::from_utf8_lossy(msg.as_bytes()));
+        }
+        self.failed(Class::Unsupported, msg)
     }
 
     /// Adds a trace if `result` is a failure.

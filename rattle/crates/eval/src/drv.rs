@@ -23,6 +23,7 @@ use crate::table::clear_buffer;
 use crate::vm::Vm;
 use crate::word::*;
 
+pub(crate) use content::Long;
 use known::Known;
 use options::{BUILDER_RPC, is_option};
 
@@ -48,7 +49,6 @@ pub(crate) struct Drafts {
     /// Drafts that nobody uses, for their buffers. The attributes of a derivation can make other derivations.
     spare: Vec<Draft>,
     texts: [Vec<u8>; 2],
-    long: Vec<content::Long>,
     /// How many warnings this thread gave about options.
     pub(crate) warnings: u64,
 }

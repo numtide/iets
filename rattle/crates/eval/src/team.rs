@@ -6,13 +6,14 @@
 
 use std::mem::swap;
 
+use crate::by_word::ByWord;
 use crate::drv::Drafts;
 
 use native::near::Processors;
 
 use crate::error::{Class, Failed};
 use crate::r#gen::Parser;
-use crate::heap::{self, Area, at, both, read_shared, state, write_pair};
+use crate::heap::{Area, at, both, read_shared, state, write_pair};
 use crate::par::{self, Settings, Team, Waited};
 use crate::run::Record;
 use crate::set::SetState;
@@ -74,7 +75,7 @@ pub(crate) struct Failure {
 /// a turn and not for a thread. A thread without a turn has empty ones.
 #[derive(Default)]
 pub(crate) struct Caches {
-    texts: Vec<Word>,
+    by_word: ByWord,
     names: sym::Recent,
     sets: SetState,
     parser: Parser,
@@ -85,13 +86,7 @@ pub(crate) struct Caches {
 
 impl Caches {
     fn new() -> Caches {
-        Caches {
-            texts: heap::no_texts(),
-            names: sym::nothing_recent(),
-            sets: SetState::new(),
-            parser: Parser::new(),
-            ..Caches::default()
-        }
+        Caches { by_word: ByWord::new(), names: sym::nothing_recent(), parser: Parser::new(), ..Caches::default() }
     }
 }
 
@@ -329,7 +324,7 @@ impl Vm {
     }
 
     pub(crate) fn set_area(&mut self, mut area: Area) {
-        if area.caches.texts.is_empty() {
+        if area.caches.by_word.texts.is_empty() {
             area.caches = Caches::new();
         }
         self.swap_caches(&mut area.caches);
@@ -337,7 +332,7 @@ impl Vm {
     }
 
     fn swap_caches(&mut self, caches: &mut Caches) {
-        swap(&mut self.heap.recent_texts, &mut caches.texts);
+        swap(&mut self.heap.by_word, &mut caches.by_word);
         swap(&mut self.syms.recent, &mut caches.names);
         swap(&mut self.sets, &mut caches.sets);
         swap(&mut self.parser, &mut caches.parser);

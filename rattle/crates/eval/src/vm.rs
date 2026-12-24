@@ -183,7 +183,7 @@ impl Vm {
             options,
             syms: Syms::shared(),
             shapes: Shapes::new(),
-            sets: SetState::new(),
+            sets: SetState::default(),
             origins: Origins::default(),
             generator: GenState::new()?,
             parser: Parser::new(),

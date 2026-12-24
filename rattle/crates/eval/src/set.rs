@@ -36,8 +36,8 @@ pub(crate) const COUNT: usize = 4;
 pub(crate) const LAYERS: usize = 5;
 
 #[derive(Clone, Copy)]
-struct Found {
-    overlay: Word,
+pub(crate) struct Found {
+    pub overlay: Word,
     name: Sym,
     /// A set that is no overlay, or `ERR` if the name is absent.
     leaf: Word,
@@ -47,8 +47,6 @@ struct Found {
 /// The fields of `Vm` for this module. See `team::Caches`.
 #[derive(Default)]
 pub struct SetState {
-    /// The last searches in overlays.
-    found: Vec<Found>,
     /// Empty lists with room.
     names: Vec<Sym>,
     runs: Vec<Run>,
@@ -56,16 +54,8 @@ pub struct SetState {
 
 const FOUND: usize = 4096;
 
-impl SetState {
-    pub fn new() -> SetState {
-        let nothing = Found { overlay: 0, name: 0, leaf: ERR, slot: 0 };
-        SetState { found: vec![nothing; FOUND], names: Vec::new(), runs: Vec::new() }
-    }
-
-    /// The words of the overlays have changed.
-    pub(crate) fn forget_searches(&mut self) {
-        self.found.iter_mut().for_each(|found| found.overlay = 0);
-    }
+pub(crate) fn no_searches() -> Vec<Found> {
+    vec![Found { overlay: 0, name: 0, leaf: ERR, slot: 0 }; FOUND]
 }
 
 #[inline(always)]
@@ -724,12 +714,12 @@ impl Vm {
     #[inline(never)]
     fn overlay_get(&mut self, s: Word, y: Sym) -> Option<Word> {
         let at = found_at(s, y);
-        let found = self.sets.found[at];
+        let found = self.heap.by_word.searches[at];
         let (leaf, slot) = if found.overlay == s && found.name == y {
             (found.leaf, found.slot)
         } else {
             let (leaf, slot) = self.search(s, y).unwrap_or((ERR, 0));
-            self.sets.found[at] = Found { overlay: s, name: y, leaf, slot };
+            self.heap.by_word.searches[at] = Found { overlay: s, name: y, leaf, slot };
             (leaf, slot)
         };
         if leaf == ERR { None } else { Some(unsafe { self.read_slot(leaf, slot) }) }

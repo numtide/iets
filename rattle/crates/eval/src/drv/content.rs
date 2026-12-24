@@ -12,7 +12,7 @@ const SLOTS: usize = 1 << 12;
 const LONG: usize = 256;
 
 #[derive(Clone, Copy, Default)]
-pub struct Long {
+pub(crate) struct Long {
     word: Word,
     hash: (u64, u64),
 }
@@ -265,16 +265,26 @@ impl Vm {
             key.add_number(mark::STRING, context as u64);
             return add_text(text, key);
         }
-        if self.drafts.long.is_empty() {
-            self.drafts.long.resize(SLOTS, Long::default());
-        }
+        let seed = self.drvs.seed;
+        let hash_of = |text| {
+            let mut hash = Key(seed, FOLD_2);
+            add_text(text, &mut hash).map(|()| (hash.0, hash.1))
+        };
         let slot = string as usize % SLOTS;
-        if self.drafts.long[slot].word != string {
-            let mut hash = Key(self.drvs.seed, FOLD_2);
-            add_text(text, &mut hash)?;
-            self.drafts.long[slot] = Long { word: string, hash: (hash.0, hash.1) };
-        }
-        let hash = self.drafts.long[slot].hash;
+        let known = self.heap.by_word.hashes.get(slot).filter(|long| long.word == string);
+        let hash = match known.map(|long| long.hash) {
+            Some(hash) => {
+                debug_assert_eq!(Some(hash), hash_of(text), "a word of another text");
+                hash
+            }
+            None => {
+                let hash = hash_of(text)?;
+                let hashes = &mut self.heap.by_word.hashes;
+                hashes.resize(SLOTS, Long::default());
+                hashes[slot] = Long { word: string, hash };
+                hash
+            }
+        };
         key.add_number(mark::LONG, context as u64);
         key.add_number(hash.0, hash.1);
         Some(())

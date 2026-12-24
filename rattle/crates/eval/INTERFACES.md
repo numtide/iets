@@ -85,7 +85,8 @@ without a cell: helpers read and hash the files of a large tree (`pipe.rs`) whil
   code, contexts or origins, shapes, symbols. A thread can take a lock two times.
 - A new table for all threads is a `par::Shared`, with `again(helper)` in `Vm::for_helper`. A cache that is only for speed is
   a field of each `Vm`. If it is large, put it into `team::Caches`: it goes to the next thread with the turn, because there can
-  be 28 threads, and only 4 of them run. A thread that waits has none, so keep no index into such a cache over a force.
+  be 28 threads, and only 4 of them run. A thread that waits has none, so keep no index into such a cache over a force. A cache
+  with words in it, or with keys that come from words, is a field of `ByWord` (`by_word.rs`): see "Memory that nobody needs".
 - Do not write a value back into a list or a slot if `par::is_on()`: another thread reads it.
 - After a call that can evaluate, `Err(Failed)` or `ERR` can also mean "this thread gives up". So return it at once. Only
   `tryEval` catches an error, and it asks `vm.may_catch()`.
@@ -157,7 +158,8 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `Caller::Builtin(args)`, `Caller::Program`, `Caller::Any` | Who called a function with a safe point. A function that has words which it does not name gives `Any` to what it calls, and then there is no safe point |
 | `Vm::hold`, `Vm::held`, `Vm::drop_handle` | The words of the program, which has nothing on the stacks: the command line, or a host such as Nix |
 | `Vm::between_results(caller, results, open)`, `Vm::end_results` | As `safe_point!`, for a loop that turns one value after the other into text and needs no value again. The evaluator can go back to an older heap there: `collect/results.rs` |
-| `Vm::keep_all()` | Everything in the heap stays for ever, because code has a word of it |
+| `Vm::keep_all()` | Everything in the heap stays for ever, because code has a word of it. A helper cannot do this: it stops |
+| `Vm::keeping(origin, f)` | Calls `f`, which has a safe point of its own if a `Caller` goes to it, and keeps the list of an origin that the code reads after it |
 | `Vm::has_forgotten()` | After an error, the traces can differ from those of Nix, and a cell can have no value where Nix has one. So evaluate again without `Options::heap_step` |
 
 A new builtin needs nothing of this. If it runs a loop that calls a function or forces cells, and what it keeps can be named, add a
@@ -165,8 +167,12 @@ A new builtin needs nothing of this. If it runs a loop that calls a function or 
 of a struct, name it there.
 
 With several threads, only the main thread frees memory (`collect/pause.rs`). It stops the helpers, and each one ends its task at
-the next thunk and gives the rest back. So a helper keeps no word between two tasks. If a new cache of a `Vm` has words, clear it
-in `Vm::forget_before_pause`. A new table with words in `par::Team` belongs into `Team::move_words`.
+the next thunk and gives the rest back. So a helper keeps no word between two tasks.
+
+`collect/tables.rs` has the list of all that keeps words, and `Vm::move_tables` there gives them their new ones. It names each field of
+`Vm`, so a new field does not compile without an answer. A collection, the way back to an older heap and the check of a debug build
+use only this function. A new cache with words is a field of `ByWord`; a new table with words in `par::Team` belongs into
+`Team::move_words`.
 
 A collection comes when the heap has more than `Collector::goal` bytes, or when one of the two areas has lost half of the room that
 it had after the last collection. The objects of constants are no part of the heap: `Code` has a table of its own for them

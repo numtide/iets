@@ -30,6 +30,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::by_word::ByWord;
 use crate::par::{self, Team};
 use crate::sym::Syms;
 use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
@@ -384,8 +385,7 @@ pub struct Heap {
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
-    /// The last texts, by their `sample`, or 0. See `team::Caches`.
-    pub(crate) recent_texts: Vec<Word>,
+    pub(crate) by_word: ByWord,
     objects: Starts,
     thunks: Starts,
 }
@@ -441,7 +441,7 @@ impl Heap {
         Heap {
             root_frame: self.root_frame,
             team: Some(team),
-            recent_texts: Vec::new(),
+            by_word: ByWord::default(),
             unsettled: 3 | HEIGHT,
             ..Heap::empty(self.rooms)
         }
@@ -480,7 +480,7 @@ impl Heap {
             task_bytes: 0,
             root_frame: 0,
             counts: Counts::default(),
-            recent_texts: no_texts(),
+            by_word: ByWord::new(),
             objects: Starts::new(FIRST_OBJECT),
             thunks: Starts::new(FIRST_THUNK),
         }
@@ -773,12 +773,9 @@ impl Heap {
         ends
     }
 
-    /// After a collection: the new ends. `renew` gives the new word of what is live. Nobody can reach the memory after the ends,
-    /// so it gets clean, or `poison` in each word. The words after the old ends that `copy_words` wrote too much can be dead now.
-    pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>, renew: impl Fn(Word) -> Option<Word>) {
-        for text in self.recent_texts.iter_mut().filter(|text| **text != 0) {
-            *text = renew(*text).unwrap_or(0);
-        }
+    /// After a collection: the new ends. Nobody can reach the memory after them, so it gets clean, or `poison` in each word. The
+    /// words after the old ends that `copy_words` wrote too much can be dead now.
+    pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>) {
         let old = std::mem::replace(&mut self.ends, Ends { objects: at(to.objects), thunks: at(to.thunks) });
         for (from, to, end) in
             [(self.ends.objects, old.objects, self.object_end), (self.ends.thunks, old.thunks, self.thunk_end)]
@@ -1114,13 +1111,13 @@ impl Heap {
             return known;
         }
         let text = self.new_string(bytes, context);
-        self.recent_texts[place] = text;
+        self.by_word.texts[place] = text;
         text
     }
 
     #[inline(always)]
     fn known_text(&self, place: usize, bytes: &[u8], context: CtxId) -> Option<Word> {
-        let known = self.recent_texts[place];
+        let known = self.by_word.texts[place];
         let is_same = known != 0 && unsafe { *at(known).add(1) == context && *self.text_at(known) == *bytes };
         is_same.then_some(known)
     }
@@ -1146,7 +1143,7 @@ impl Heap {
             self.ends.objects = at(text);
             return known;
         }
-        self.recent_texts[place] = text;
+        self.by_word.texts[place] = text;
         text
     }
 
@@ -1450,7 +1447,7 @@ mod tests {
             let copy = heap.alloc(2);
             unsafe {
                 copy_words(words.as_ptr(), copy, 2);
-                heap.shrink(ends, poison, |_| None);
+                heap.shrink(ends, poison);
                 let left: Vec<u32> = (0..LANE).map(|i| *copy.add(i)).collect();
                 assert_eq!(left, [poison.unwrap_or(0); LANE]);
             }

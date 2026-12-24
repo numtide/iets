@@ -6,6 +6,7 @@ pub mod added;
 mod alias;
 mod assert;
 pub mod builtins;
+mod by_word;
 pub mod check;
 pub mod code;
 mod colors;

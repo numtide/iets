@@ -92,7 +92,7 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
             append(vm.text_of(separator), &mut text.after);
         }
         let cell = vm.heap.item(list, i);
-        if text.add_long(vm, cell, &mut contexts) {
+        if i < FEW_ITEMS && text.add_long(vm, cell, &mut contexts) {
             continue;
         }
         let end = text.after.len();
@@ -114,6 +114,8 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
 
 /// From this size on, an item of `concatStringsSep` can be a text that a loop makes longer.
 const LONG: usize = 1024;
+/// Only so many items are looked at before they are copied: a loop that makes a text longer has short lists.
+const FEW_ITEMS: usize = 8;
 
 /// The text of `concatStringsSep`. If one string is longer than all before it, it stays where it is, so that the heap can add to it.
 #[derive(Default)]
@@ -128,8 +130,11 @@ impl Joined {
     fn add_long(&mut self, vm: &Vm, cell: Word, contexts: &mut Union) -> bool {
         let Some(new) = vm.heap.done(cell).filter(|&value| vm.heap.is_string(value)) else { return false };
         let size = vm.text_of(new).len();
+        if size < LONG {
+            return false;
+        }
         let long = self.long.map_or(&[][..], |long| vm.text_of(long));
-        if size < LONG || size <= self.before.len() + long.len() + self.after.len() {
+        if size <= self.before.len() + long.len() + self.after.len() {
             return false;
         }
         self.before.extend_from_slice(long);

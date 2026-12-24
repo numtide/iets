@@ -109,7 +109,7 @@ pub(super) unsafe fn special_items(object: *const u32) -> (*const Word, usize) {
 
 /// Whether two texts with these headers can be one object.
 pub(super) fn is_same_header(a: u32, b: u32) -> bool {
-    (a ^ b) & !(MOST_JOINS * JOINED << 8) == 0
+    (a ^ b) & !((MOST_JOINS * JOINED) << 8) == 0
 }
 
 /// The addresses of the part of a buffer that is in use.
@@ -155,17 +155,29 @@ impl Heap {
     /// The string of the bytes of some strings and paths.
     pub fn join_texts(&mut self, y: &Syms, parts: &[Word], context: CtxId) -> Word {
         let len = parts.iter().map(|&part| self.text_of(y, part).len()).sum();
-        let bytes = |heap: &Heap, part: Word| {
+        if len >= LEAST_BYTES {
+            return self.join_long_texts(y, parts, len, context);
+        }
+        let (word, room) = self.text_object(Kind::Str, 0, len, context);
+        let mut to = room.as_mut_ptr();
+        for &part in parts {
+            let text = self.text_of(y, part);
+            unsafe {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+                to = to.add(text.len());
+            }
+        }
+        self.shared(word)
+    }
+
+    #[inline(never)]
+    fn join_long_texts(&mut self, y: &Syms, parts: &[Word], len: usize, context: CtxId) -> Word {
+        let sizes = Sizes::of(parts, len, |part| self.text_of(y, part).len());
+        let growth = self.growth_of_text(parts[sizes.longest], &sizes);
+        self.joined_text(parts, &sizes, growth, context, |heap, part| {
             let text = heap.text_of(y, part);
             (text.as_ptr(), text.len())
-        };
-        let mut growth = Growth::Copy(0);
-        let mut sizes = Sizes { len, longest: 0, size: 0, before: 0 };
-        if len >= LEAST_BYTES {
-            sizes = Sizes::of(parts, len, |part| self.text_of(y, part).len());
-            growth = self.growth_of_text(parts[sizes.longest], &sizes);
-        }
-        self.joined_text(parts, &sizes, growth, context, bytes)
+        })
     }
 
     /// The string of `before`, the bytes of a long string, and `after`.

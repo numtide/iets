@@ -286,6 +286,7 @@ pub fn fetch_tarball_unhashed(
     name: &str,
     pos: Pos,
 ) -> EvalResult<StorePath> {
+    ev.require_writable_store_demand()?;
     let local = check_fetch_url(ev, url, pos)?;
     ev.trace().mark_uncacheable();
     fetchable(url, pos)?;

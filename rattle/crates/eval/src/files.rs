@@ -251,6 +251,7 @@ impl Vm {
 
     /// Files can have changed. The next import reads them again.
     pub(crate) fn forget_files(&mut self) {
+        self.forget_files_of_host();
         let _lock = self.files.lock();
         let files = &mut *self.files;
         files.imported.clear();
@@ -423,8 +424,7 @@ impl Vm {
     /// The path of `<name>`. `search` is a value that is a list of sets with `prefix` and `path`.
     pub fn find_file(&mut self, search: Word, name: &[u8]) -> Word {
         if native::host::is_there() {
-            let name = self.heap.string(name, 0);
-            return self.host_builtin("findFile", &[search, name]).unwrap_or(ERR);
+            return self.find_file_of_host(search, name).unwrap_or(ERR);
         }
         self.search_entries(search).and_then(|entries| self.find_file_in(&entries, name)).unwrap_or(ERR)
     }

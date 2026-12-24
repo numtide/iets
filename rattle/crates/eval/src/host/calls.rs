@@ -116,6 +116,51 @@ impl Vm {
         self.ask_one_time(name, arguments)
     }
 
+    /// `<name>`. Only the own search path of Nix stays the same.
+    pub(crate) fn find_file_of_host(&mut self, search: Word, name: &[u8]) -> Result<Word, Failed> {
+        let symbol = self.syms.intern(name);
+        let (is_usual, known) = {
+            let _lock = self.host.known.lock();
+            let nix_path = self.host.known.nix_path;
+            let is_usual = nix_path.is_some_and(|path| path == search || self.heap.done(path) == Some(search));
+            (is_usual, self.host.known.files.get(&symbol).copied())
+        };
+        if let Some(found) = known.filter(|_| is_usual) {
+            return Ok(found);
+        }
+        let text = self.heap.string(name, 0);
+        let found = self.host_builtin("findFile", &[search, text])?;
+        if is_usual {
+            let _lock = self.host.known.lock();
+            self.host.known.files.insert(symbol, found);
+        }
+        Ok(found)
+    }
+
+    /// `getEnv`. Nix gives the error for a wrong argument.
+    pub(crate) fn variable_of_host(&mut self, argument: Word) -> Result<Word, Failed> {
+        let name = self.heap.done(argument).filter(|&name| self.heap.is_string(name) && self.heap.context(name) == 0);
+        let Some(name) = name else { return self.host_builtin("getEnv", &[argument]) };
+        let symbol = self.syms.intern(&self.text_of(name).to_vec());
+        let known = {
+            let _lock = self.host.known.lock();
+            self.host.known.variables.get(&symbol).copied()
+        };
+        if let Some(value) = known {
+            return Ok(value);
+        }
+        let value = self.host_builtin("getEnv", &[argument])?;
+        let _lock = self.host.known.lock();
+        self.host.known.variables.insert(symbol, value);
+        Ok(value)
+    }
+
+    /// The search path can have other files from now on.
+    pub(crate) fn forget_files_of_host(&mut self) {
+        let _lock = self.host.known.lock();
+        self.host.known.files.clear();
+    }
+
     fn ask_one_time(&mut self, name: &str, arguments: &[Word]) -> Result<Word, Failed> {
         let depth = self.depth_to_ask(!HARMLESS.contains(&name))?;
         if self.is_second_pass()

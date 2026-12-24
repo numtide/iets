@@ -163,6 +163,9 @@ impl Vm {
     }
 
     pub(crate) fn keep_builtin_of_host(&mut self, name: &str, value: Word) {
+        if name == "nixPath" {
+            self.host.known.nix_path = Some(value);
+        }
         self.host.builtins.insert(name.as_bytes().to_vec(), value);
     }
 

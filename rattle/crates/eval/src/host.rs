@@ -76,6 +76,10 @@ struct Known {
     functions: HashMap<u64, values::HostFunction>,
     /// The places of the names in the sets of the host.
     places: Vec<HashMap<Sym, u32>>,
+    nix_path: Option<Word>,
+    /// Answers of Nix that stay the same: `<name>` in its own search path, and variables of the environment.
+    files: HashMap<Sym, Word>,
+    variables: HashMap<Sym, Word>,
 }
 
 impl HostState {
